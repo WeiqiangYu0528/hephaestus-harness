@@ -164,7 +164,10 @@ pub fn validate(log: &EventLog) -> Result<(), Vec<LogViolation>> {
             Some(SurfaceEvent::ToolResult(result)) => {
                 results.insert(result.call.clone(), result);
             }
-            _ => {}
+            Some(SurfaceEvent::Preamble(_))
+            | Some(SurfaceEvent::UserMessage(_))
+            | Some(SurfaceEvent::Shadow(_))
+            | None => {}
         }
     }
 
@@ -391,9 +394,9 @@ mod tests {
 
     // Test 1: the §9.1 worked example (two overlapped tool calls; `bash` finishes before
     // `read` even though it was dispatched second) must validate cleanly. `StepStarted`
-    // precedes every event at (0,0) here — unlike design.md's illustrative row order, where
-    // it trails the `UserMessage` — because `UnopenedStep` is defined over log order, and a
-    // "well-formed" fixture has to actually satisfy every rule, not just echo the doc table.
+    // precedes every event at (0,0) here, following design.md §9.1's normative table: a step
+    // is opened before any event tagged with it, so a "well-formed" fixture has to actually
+    // satisfy every rule, not just echo the doc table.
     #[test]
     fn a_well_formed_turn_validates() {
         let mut log = log_with_preamble();
