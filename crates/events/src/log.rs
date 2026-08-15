@@ -21,8 +21,9 @@ pub struct EventLog {
     occupied: BTreeMap<SurfaceKey, Seq>,
     /// Single-node shadow targets that have already been superseded.
     superseded: BTreeSet<SurfaceKey>,
-    /// Whole-step ranges shadowed by a `Replace`.
-    shadow_ranges: Vec<SurfaceRange>,
+    /// Whole-step ranges shadowed by a `Replace`, paired with the `Seq` of the `Shadow`
+    /// that produced each one (reported as `AppendError::AppendIntoShadowedRange::shadowed_by`).
+    shadow_ranges: Vec<(Seq, SurfaceRange)>,
     /// Calls dispatched or skipped, with no result yet.
     open_calls: BTreeSet<ToolCallId>,
     /// Calls that already have a `ToolResult`.
@@ -162,6 +163,7 @@ impl EventLog {
             SurfaceEvent::Preamble(_) | SurfaceEvent::UserMessage(_) => {
                 let key = surface_event.op().key();
                 self.check_not_occupied(key)?;
+                self.check_not_shadowed(key)?;
                 Ok(Effect::Occupy { key })
             }
             SurfaceEvent::AssistantMessage(message) => {
@@ -175,6 +177,7 @@ impl EventLog {
                 }
                 let key = surface_event.op().key();
                 self.check_not_occupied(key)?;
+                self.check_not_shadowed(key)?;
                 Ok(Effect::Occupy { key })
             }
             SurfaceEvent::ToolResult(result) => {
@@ -194,6 +197,7 @@ impl EventLog {
                 }
                 let key = surface_event.op().key();
                 self.check_not_occupied(key)?;
+                self.check_not_shadowed(key)?;
                 Ok(Effect::OccupyAndAnswerCall {
                     key,
                     call: result.call.clone(),
@@ -232,7 +236,7 @@ impl EventLog {
                     if self
                         .shadow_ranges
                         .iter()
-                        .any(|existing| existing.covers(range))
+                        .any(|(_, existing)| existing.covers(range))
                     {
                         return Err(AppendError::RangeAlreadyShadowed { range: *range });
                     }
@@ -245,6 +249,20 @@ impl EventLog {
     fn check_not_occupied(&self, key: SurfaceKey) -> Result<(), AppendError> {
         if let Some(&held_by) = self.occupied.get(&key) {
             return Err(AppendError::KeyOccupied { key, held_by });
+        }
+        Ok(())
+    }
+
+    /// Rejects a non-`Shadow` surface event whose key falls inside an existing `Replace`
+    /// range. `Shadow` events never call this — a widening `Replace` legitimately lands
+    /// inside an earlier range (nested compaction).
+    fn check_not_shadowed(&self, key: SurfaceKey) -> Result<(), AppendError> {
+        if let Some(&(shadowed_by, _)) = self
+            .shadow_ranges
+            .iter()
+            .find(|(_, range)| range.contains(&key))
+        {
+            return Err(AppendError::AppendIntoShadowedRange { key, shadowed_by });
         }
         Ok(())
     }
@@ -268,7 +286,7 @@ impl EventLog {
                 self.superseded.insert(target);
             }
             Effect::Replace { range } => {
-                self.shadow_ranges.push(range);
+                self.shadow_ranges.push((seq, range));
             }
             Effect::OpenCall { call } => {
                 self.open_calls.insert(call);
@@ -327,6 +345,15 @@ pub enum AppendError {
     RangeAlreadyShadowed {
         /// The range that adds nothing new.
         range: SurfaceRange,
+    },
+    /// A non-`Shadow` surface event whose key falls inside an existing `Replace` range.
+    /// Its `Seq` is higher than the shadow's, so the projection does not hide it and it
+    /// surfaces beside the summary — breaking the pairing guarantee (spec §6.1).
+    AppendIntoShadowedRange {
+        /// The key that landed inside a shadowed range.
+        key: SurfaceKey,
+        /// The `Seq` of the `Shadow` whose range contains it.
+        shadowed_by: Seq,
     },
     /// Superseding a `Lane::Results` node with a non-`ToolResult` replacement, or
     /// superseding a non-`Results` node with a `ToolResult` replacement.
@@ -388,6 +415,12 @@ impl std::fmt::Display for AppendError {
                 write!(
                     f,
                     "{range:?} is already fully covered by an existing shadow"
+                )
+            }
+            AppendError::AppendIntoShadowedRange { key, shadowed_by } => {
+                write!(
+                    f,
+                    "{key:?} falls inside the range shadowed by {shadowed_by:?}"
                 )
             }
             AppendError::ReplacementRoleMismatch { key } => {
@@ -791,6 +824,64 @@ mod tests {
         log.append(
             Timestamp(4),
             shadow_replace_body(range3, user_replacement()),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn append_into_a_shadowed_range_is_rejected() {
+        // Plan amendment 0885daa, Task 4 test 12b. A non-`Shadow` event whose key falls
+        // inside an already-shadowed range must be rejected: its `Seq` is higher than the
+        // shadow's, so `project`'s "higher seq wins" rule would surface it beside the
+        // summary — a visible tool result whose call was compacted away.
+        let mut log = log_with_preamble();
+        for step in 0..4u32 {
+            log.append(Timestamp(step as u64 + 1), user_message_body(0, step, 0))
+                .unwrap();
+        }
+        let range = SurfaceRange::new(StepId::new(0, 0), StepId::new(0, 3)).unwrap();
+        let shadow_seq = log
+            .append(
+                Timestamp(10),
+                shadow_replace_body(range, user_replacement()),
+            )
+            .unwrap();
+
+        let err = log
+            .append(Timestamp(11), user_message_body(0, 2, 1))
+            .unwrap_err();
+        assert_eq!(
+            err,
+            AppendError::AppendIntoShadowedRange {
+                key: SurfaceKey::node(StepId::new(0, 2), Lane::Prelude, 1),
+                shadowed_by: shadow_seq,
+            }
+        );
+
+        // Positive control (i): a `UserMessage` outside the range still succeeds.
+        log.append(Timestamp(12), user_message_body(0, 4, 0))
+            .unwrap();
+
+        // Positive control (ii): a widening `Shadow::Replace` legitimately lands inside the
+        // earlier range. This is the regression guard for nested compaction.
+        let wider_range = SurfaceRange::new(StepId::new(0, 0), StepId::new(0, 9)).unwrap();
+        log.append(
+            Timestamp(13),
+            shadow_replace_body(wider_range, user_replacement()),
+        )
+        .unwrap();
+
+        // Positive control (iii): a `Shadow::Supersede` of a surviving node outside the
+        // range still succeeds. Step 10 is outside both the original range (0,0)..=(0,3)
+        // and the widened one from control (ii), (0,0)..=(0,9).
+        log.append(Timestamp(14), tool_call_dispatched_body("t1", 0, 10, 0))
+            .unwrap();
+        log.append(Timestamp(15), tool_result_body("t1", 0, 10, 0))
+            .unwrap();
+        let outside_target = SurfaceKey::node(StepId::new(0, 10), Lane::Results, 0);
+        log.append(
+            Timestamp(16),
+            shadow_supersede_body(outside_target, tool_result_replacement("t1")),
         )
         .unwrap();
     }

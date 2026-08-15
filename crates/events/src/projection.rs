@@ -7,6 +7,8 @@
 //! `core`, `providers`, and `server` cannot fabricate a context that is not a projection
 //! of a real log.
 
+use std::collections::BTreeMap;
+
 use crate::content::{ContentBlock, SystemPrompt, ToolSchemaSnapshot};
 use crate::ids::{Seq, ToolCallId};
 use crate::log::EventLog;
@@ -178,16 +180,44 @@ fn covered_by_higher(shadows: &[(Seq, &Shadow)], key: SurfaceKey, seq: Seq) -> b
 }
 
 /// The visible body a `Shadow`'s replacement projects to.
-fn shadow_replacement_body(replacement: &ShadowReplacement) -> NodeBody {
+///
+/// `is_error` on a `ToolResult` replacement is **inherited** from the superseded target
+/// event, never hardcoded: `sh.op == Supersede { target }` resolves to the
+/// `SurfaceEvent::ToolResult` occupying `target`, via `surface_by_key`, and its
+/// `is_error()` is what this projects. `ShadowReplacement::ToolResult` deliberately
+/// carries no error flag of its own — eviction replaces an outcome's *rendering*, not the
+/// outcome, and whether the call failed has exactly one source of truth. Hardcoding
+/// `false` would make an evicted **failed** `cargo build` — the most common oversized
+/// output there is — project as a success.
+///
+/// If the target cannot be resolved to a `ToolResult` (unreachable in practice: `append`
+/// rejects any `Supersede` whose target is missing, and a `Replace` has no single target),
+/// this defaults to `false` and stays total rather than panicking.
+fn shadow_replacement_body(
+    op: &ShadowOp,
+    replacement: &ShadowReplacement,
+    surface_by_key: &BTreeMap<SurfaceKey, &SurfaceEvent>,
+) -> NodeBody {
     match replacement {
         ShadowReplacement::User { content } => NodeBody::User {
             content: content.clone(),
         },
-        ShadowReplacement::ToolResult { call, content } => NodeBody::ToolResult {
-            call: call.clone(),
-            content: content.clone(),
-            is_error: false,
-        },
+        ShadowReplacement::ToolResult { call, content } => {
+            let is_error = match op {
+                ShadowOp::Supersede { target } => {
+                    matches!(
+                        surface_by_key.get(target),
+                        Some(SurfaceEvent::ToolResult(result)) if result.is_error()
+                    )
+                }
+                ShadowOp::Replace { .. } => false,
+            };
+            NodeBody::ToolResult {
+                call: call.clone(),
+                content: content.clone(),
+                is_error,
+            }
+        }
     }
 }
 
@@ -216,6 +246,16 @@ pub fn project(log: &EventLog) -> ModelContext {
             SurfaceEvent::ToolResult(_) => None,
             SurfaceEvent::Shadow(shadow) => Some((*seq, shadow)),
         })
+        .collect();
+
+    // Every non-`Shadow` surface event, keyed by the coordinate it occupies. `append`
+    // guarantees at most one `Append`-op event per key (`KeyOccupied`), so this is a
+    // straight lookup — used to resolve a `Supersede`'s target back to the original event
+    // it evicted, so `shadow_replacement_body` can inherit its error status.
+    let surface_by_key: BTreeMap<SurfaceKey, &SurfaceEvent> = surface
+        .iter()
+        .filter(|(_, event)| !matches!(event, SurfaceEvent::Shadow(_)))
+        .map(|(_, event)| (event.op().key(), *event))
         .collect();
 
     let mut system_prompt = None;
@@ -279,7 +319,11 @@ pub fn project(log: &EventLog) -> ModelContext {
                         key,
                         source: seq,
                         shadowed: true,
-                        body: shadow_replacement_body(&shadow.replacement),
+                        body: shadow_replacement_body(
+                            &shadow.op,
+                            &shadow.replacement,
+                            &surface_by_key,
+                        ),
                     });
                 }
             }

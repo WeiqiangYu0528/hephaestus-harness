@@ -654,6 +654,117 @@ fn oversized_output_is_superseded_in_place() {
 }
 
 #[test]
+fn evicting_a_failed_result_stays_an_error() {
+    // The outcome-preservation test (plan amendment 0885daa, Task 5 test 12b): evicting a
+    // `Failed` result must still project as an error. Same shape as
+    // `oversized_output_is_superseded_in_place`, but the superseded result is a failure —
+    // e.g. a failed `cargo build`, the most common oversized output in a coding agent.
+    let mut log = EventLog::new(SessionId::new("s1"));
+    let mut clock = Clock::new();
+    clock.append(&mut log, preamble_event(SYSTEM_PROMPT_TEXT));
+    clock.append(&mut log, dispatched_event("bash", (0, 0), 1, "bash"));
+    let full_output = "error[E0308]: mismatched types\n".repeat(20_000);
+    clock.append(
+        &mut log,
+        EventBody::Surface(SurfaceEvent::ToolResult(ToolResult {
+            call: ToolCallId::new("bash"),
+            step: StepId::new(0, 0),
+            slot: 1,
+            outcome: ToolOutcome::Failed {
+                class: ErrorClass::ToolFailure,
+                message: full_output.clone(),
+            },
+        })),
+    );
+
+    let preview = "head ... tail (compiler errors, stored at /var/log/bash-output.txt)";
+    clock.append(
+        &mut log,
+        EventBody::Surface(SurfaceEvent::Shadow(Shadow {
+            op: ShadowOp::Supersede {
+                target: SurfaceKey::node(StepId::new(0, 0), Lane::Results, 1),
+            },
+            replacement: ShadowReplacement::ToolResult {
+                call: ToolCallId::new("bash"),
+                content: vec![ContentBlock::text(preview)],
+            },
+            cause: ShadowCause::OversizedOutput {
+                path: "/var/log/bash-output.txt".to_string(),
+                bytes: full_output.len() as u64,
+                tokens: 12_500,
+            },
+        })),
+    );
+
+    let context = project(&log);
+    let results: Vec<&ContextNode> = context
+        .nodes()
+        .iter()
+        .filter(|n| n.key() == SurfaceKey::node(StepId::new(0, 0), Lane::Results, 1))
+        .collect();
+    assert_eq!(results.len(), 1);
+    assert!(results[0].shadowed());
+    match results[0].body() {
+        NodeBody::ToolResult {
+            call,
+            content,
+            is_error,
+        } => {
+            assert_eq!(call, &ToolCallId::new("bash"));
+            assert_eq!(content, &vec![ContentBlock::text(preview)]);
+            // The whole point of the test: eviction must inherit the underlying outcome's
+            // error status, not hardcode `false`.
+            assert!(
+                *is_error,
+                "evicting a Failed result must still project as an error"
+            );
+        }
+        other => panic!("expected a ToolResult node, got {other:?}"),
+    }
+
+    // Positive control in the same test, so this proves inheritance rather than a flipped
+    // constant: run the `Ok` case and assert `is_error == false`.
+    let mut ok_log = EventLog::new(SessionId::new("s1"));
+    let mut ok_clock = Clock::new();
+    ok_clock.append(&mut ok_log, preamble_event(SYSTEM_PROMPT_TEXT));
+    ok_clock.append(&mut ok_log, dispatched_event("bash", (0, 0), 1, "bash"));
+    ok_clock.append(
+        &mut ok_log,
+        tool_result_ok_event("bash", (0, 0), 1, "build succeeded"),
+    );
+    ok_clock.append(
+        &mut ok_log,
+        EventBody::Surface(SurfaceEvent::Shadow(Shadow {
+            op: ShadowOp::Supersede {
+                target: SurfaceKey::node(StepId::new(0, 0), Lane::Results, 1),
+            },
+            replacement: ShadowReplacement::ToolResult {
+                call: ToolCallId::new("bash"),
+                content: vec![ContentBlock::text(preview)],
+            },
+            cause: ShadowCause::OversizedOutput {
+                path: "/var/log/bash-output.txt".to_string(),
+                bytes: 100,
+                tokens: 25,
+            },
+        })),
+    );
+    let ok_context = project(&ok_log);
+    let ok_results: Vec<&ContextNode> = ok_context
+        .nodes()
+        .iter()
+        .filter(|n| n.key() == SurfaceKey::node(StepId::new(0, 0), Lane::Results, 1))
+        .collect();
+    assert_eq!(ok_results.len(), 1);
+    match ok_results[0].body() {
+        NodeBody::ToolResult { is_error, .. } => {
+            assert!(!*is_error, "evicting an Ok result must stay non-error");
+        }
+        other => panic!("expected a ToolResult node, got {other:?}"),
+    }
+}
+
+#[test]
 fn shadowing_never_touches_the_preamble() {
     let mut log = base_with_first_compaction();
     let mut clock = Clock::new();
