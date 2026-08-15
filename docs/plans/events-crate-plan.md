@@ -517,7 +517,11 @@ pub enum ShadowCause {
 In `surface.rs`:
 1. `surface_set_is_closed` — the census. Assert
    `SurfaceEvent::NAMES == ["preamble","user_message","assistant_message","tool_result","shadow"]`
-   and `SurfaceEvent::VARIANTS == 5`. Add a comment above it:
+   and `SurfaceEvent::VARIANTS == 5`. The test must also contain an exhaustive
+   `match` over a `&SurfaceEvent` binding all five variants with no `_` arm, so a
+   sixth variant breaks this test at compile time rather than leaving the consts
+   silently stale (review finding: consts alone stay green when a variant is added).
+   Add a comment above it:
    *"Changing this test means changing what the model can see. Update
    docs/design/events-crate.md §3.1 in the same commit."*
 2. `kind_matches_names` — build one value of each variant, collect `kind()`, assert the result
