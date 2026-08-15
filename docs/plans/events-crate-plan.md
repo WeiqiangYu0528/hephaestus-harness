@@ -1289,7 +1289,7 @@ crate. Build each log with `EventLog::append`.
 12b. `evicting_a_failed_result_stays_an_error` — the outcome-preservation test. Same shape as
     test 12, but the superseded result is
     `ToolOutcome::Failed { class: ErrorClass::ToolFailure, message: <3 MB of compiler errors> }`.
-    Supersede it with the usual `ShadowReplacement::ToolResult { call, content: preview }`.
+    Supersede it with the usual `ShadowReplacement::ToolResult { content: preview }`.
     Assert the projected node has **`is_error == true`** and carries the preview text. Then run
     the `Ok` case in the same test and assert `is_error == false`, so the test proves the flag
     is *inherited* rather than merely constant. A failing build is the likeliest oversized

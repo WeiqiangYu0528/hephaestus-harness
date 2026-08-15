@@ -1312,7 +1312,7 @@ hypothetical, but a reviewer who weighs belt-and-braces higher could reasonably 
 **Q10 — What happens to the append/validate split if `server` wants a fast bulk loader?**
 §7's scope rule presumes `append`/`append_event` are the only ways to build an `EventLog`. A
 server loading a 100k-event session may eventually want a fast path that skips the incremental
-checks. If it does, it bypasses **all fifteen** `AppendError` checks, not just one — so the
+checks. If it does, it bypasses **all sixteen** `AppendError` checks, not just one — so the
 answer would be to revisit the scope rule wholesale (probably: `validate()` becomes the
 complete mirror, and the bulk path is required to run it), not to keep individual checks
 mirrored on speculation. That is why `SeqNotContiguous` was deleted rather than kept as
