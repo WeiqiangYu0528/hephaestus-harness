@@ -9,11 +9,17 @@
 //! Internal dependencies: NONE. Everything else depends on this crate.
 
 pub mod content;
+pub mod error;
 pub mod ids;
+pub mod journal;
+pub mod metrics;
 pub mod surface;
 pub mod surface_key;
 
 pub use content::*;
+pub use error::*;
 pub use ids::*;
+pub use journal::*;
+pub use metrics::*;
 pub use surface::*;
 pub use surface_key::*;
