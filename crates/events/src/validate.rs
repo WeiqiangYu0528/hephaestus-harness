@@ -83,16 +83,9 @@ pub enum LogViolation {
         /// The `Seq` it pointed at.
         into: Seq,
     },
-    /// `events[i].seq != Seq(i as u64)`. Unreachable through this crate's own `EventLog`
-    /// mutators today — `append`/`append_event` both enforce contiguity before an event is
-    /// ever stored — but kept as a defense-in-depth check, in the same spirit as
-    /// `JournalEvent::TurnEndReason::Interrupted`: data this crate never produces itself but
-    /// must still be able to recognize if it shows up (e.g. from a future loader in
-    /// `server`).
-    SeqNotContiguous {
-        /// The index where contiguity broke.
-        at: usize,
-    },
+    // NO `SeqNotContiguous`. Contiguity is an `AppendError` (`SeqOutOfOrder`) and
+    // `append`/`append_event` are the only ways an `EventLog` is built (`read_jsonl`
+    // included), so the check is unreachable — do not re-add it.
 }
 
 impl std::fmt::Display for LogViolation {
@@ -139,9 +132,6 @@ impl std::fmt::Display for LogViolation {
                     "steering item {item:?} drained into {into:?}, which is not a UserMessage"
                 )
             }
-            LogViolation::SeqNotContiguous { at } => {
-                write!(f, "log index {at} does not hold Seq({at})")
-            }
         }
     }
 }
@@ -152,8 +142,6 @@ impl std::fmt::Display for LogViolation {
 pub fn validate(log: &EventLog) -> Result<(), Vec<LogViolation>> {
     let events = log.events();
     let mut violations = Vec::new();
-
-    violations.extend(seq_contiguity_violations(events));
 
     if !events
         .iter()
@@ -289,19 +277,6 @@ pub fn validate(log: &EventLog) -> Result<(), Vec<LogViolation>> {
     } else {
         Err(violations)
     }
-}
-
-/// `events[i].seq != Seq(i as u64)`, checked directly against a slice rather than an
-/// `EventLog` so the rule can be unit-tested against a hand-built `Vec<Event>` — see
-/// [`LogViolation::SeqNotContiguous`] for why `EventLog`'s own mutators never produce this
-/// shape.
-fn seq_contiguity_violations(events: &[Event]) -> Vec<LogViolation> {
-    events
-        .iter()
-        .enumerate()
-        .filter(|(i, e)| e.seq != Seq(*i as u64))
-        .map(|(i, _)| LogViolation::SeqNotContiguous { at: i })
-        .collect()
 }
 
 #[cfg(test)]
@@ -781,40 +756,9 @@ mod tests {
                 item: SteerItemId::new("i1"),
                 into: Seq(0),
             },
-            LogViolation::SeqNotContiguous { at: 0 },
         ];
         for violation in samples {
             assert!(!violation.to_string().is_empty());
         }
-    }
-
-    #[test]
-    fn seq_not_contiguous_is_reported() {
-        // `EventLog`'s own mutators (`append`/`append_event`) both enforce contiguity before
-        // an event is ever stored, so no sequence of calls against the public `EventLog` API
-        // can produce a gap for `validate` to find — that enforcement is exactly why this
-        // check is normally unreachable (see `LogViolation::SeqNotContiguous`'s doc comment).
-        // This test exercises the detection logic directly against a hand-built `Vec<Event>`
-        // instead, since `Event`'s fields are public even though `EventLog::events` is not
-        // constructible out of order.
-        let events = vec![
-            Event {
-                seq: Seq(0),
-                session: SessionId::new("s1"),
-                at: Timestamp(0),
-                body: preamble_body(),
-            },
-            Event {
-                seq: Seq(2), // should be Seq(1)
-                session: SessionId::new("s1"),
-                at: Timestamp(1),
-                body: step_started_body(0, 0),
-            },
-        ];
-
-        assert_eq!(
-            seq_contiguity_violations(&events),
-            vec![LogViolation::SeqNotContiguous { at: 1 }]
-        );
     }
 }
