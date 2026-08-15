@@ -1,0 +1,7 @@
+//! Event types and the closed-surface invariant.
+//!
+//! Foundation crate: the append-only session event log vocabulary. Only a small
+//! closed set of event types may modify the model-visible surface
+//! ("model-visible <=> logged" — see docs/design.md 3.1).
+//!
+//! Internal dependencies: NONE. Everything else depends on this crate.
