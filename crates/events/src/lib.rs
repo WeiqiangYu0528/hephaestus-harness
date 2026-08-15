@@ -8,8 +8,12 @@
 //!
 //! Internal dependencies: NONE. Everything else depends on this crate.
 
+pub mod content;
 pub mod ids;
+pub mod surface;
 pub mod surface_key;
 
+pub use content::*;
 pub use ids::*;
+pub use surface::*;
 pub use surface_key::*;
