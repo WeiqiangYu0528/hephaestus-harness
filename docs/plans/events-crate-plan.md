@@ -1325,7 +1325,9 @@ pub enum LogViolation {
     DanglingSourceDelta { step: StepId, seq: Seq },
     /// `SteeringDrained.into` pointing at something other than a `UserMessage`.
     BadSteerLink { item: SteerItemId, into: Seq },
-    SeqNotContiguous { at: usize },
+    // NO `SeqNotContiguous` variant. Contiguity is an `AppendError` (`SeqOutOfOrder`), and
+    // `append`/`append_event` are the only ways an `EventLog` is built (`read_jsonl` included),
+    // so a non-contiguous log cannot exist and the check would be unreachable. Do not add it.
 }
 
 impl std::fmt::Display for LogViolation { /* one line each, naming the rule violated */ }
@@ -1338,9 +1340,10 @@ pub fn validate(log: &EventLog) -> Result<(), Vec<LogViolation>>;
 **Scope rule — do not mirror `AppendError` as `LogViolation`.** Every path into an `EventLog`
 goes through `append` or `append_event`, `read_jsonl` included, so anything `append` rejects is
 already impossible and a matching `validate()` branch would be unreachable code. In particular
-do **not** add checks for: a second preamble, an occupied surface key, a duplicate or unknown
-tool result, non-dense slots, a missing shadow target, a double supersede, an already-shadowed
-range, superseding the preamble, or **appending into a shadowed range**
+do **not** add checks for: **seq contiguity** (`SeqOutOfOrder`), a second preamble, an occupied
+surface key, a duplicate or unknown tool result, non-dense slots, a missing shadow target, a
+double supersede, an already-shadowed range, a `Replace` across an open call, superseding the
+preamble, or **appending into a shadowed range**
 (`AppendError::AppendIntoShadowedRange`, Task 4 check 7b — it is an append error precisely
 because such a node would surface beside the summary and break the projection's pairing
 guarantee, so it must be impossible rather than merely reported).
@@ -1350,7 +1353,6 @@ that may not have arrived yet, and cross-references resolved after the fact.
 
 Rules, in this order (accumulate, do not short-circuit):
 
-- `SeqNotContiguous` — `events[i].seq != Seq(i as u64)`.
 - `MissingPreamble` — no `SurfaceEvent::Preamble` anywhere.
 - Build `calls: BTreeMap<ToolCallId, (StepId, u16)>` from every `AssistantMessage`, then:
   `UnansweredCall` for a call with no `ToolResult`; `OrphanResult` for a result whose call is
@@ -1423,7 +1425,9 @@ pub fn read_jsonl<R: std::io::BufRead>(
 In `validate.rs` — one test per violation, each building the minimal log that triggers it and
 asserting the exact variant, plus:
 
-1. `a_well_formed_turn_validates` — the §9.1 log from Task 5 returns `Ok(())`.
+1. `a_well_formed_turn_validates` — the §9.1 log from Task 5 returns `Ok(())`. Note the §9.1
+   table opens the step (`StepStarted{(0,0)}`) *before* the user message that triggered the
+   turn; that ordering is normative and is what `UnopenedStep` requires.
 2. `unanswered_call_is_reported` — dispatch a call, never result it (build via
    `append_event` to bypass nothing — the append path allows this since the result may still be
    coming). Assert `UnansweredCall`.
@@ -1461,7 +1465,9 @@ In `storage.rs`:
 ### Acceptance criteria
 
 - `validate` returns all violations, never panics, and is not called from `append` or `project`.
-- Every `LogViolation` variant is produced by at least one test.
+- Every `LogViolation` variant is produced by at least one test **against a log built through
+  `EventLog::append`** — no hand-built `Vec<Event>` fixtures. If a violation cannot be reached
+  that way, it is an `AppendError` in disguise and does not belong in `validate()`.
 - `read_jsonl` goes through `EventLog::append_event`, so a corrupt export cannot produce a log
   that violates the append invariants.
 - `SCHEMA_VERSION` is declared once, in `lib.rs`, with the "no migrations pre-1.0" comment.

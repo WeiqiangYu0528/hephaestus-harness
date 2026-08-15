@@ -920,9 +920,11 @@ pub enum AppendError {
 event is durable, so a bad append is a caught bug rather than a corrupt log. The expensive
 whole-log ones live in `validate()`.
 
-The division is not taste: **every path into an `EventLog` goes through `append` or
-`append_event`** — including `read_jsonl` and the server's SQLite load — so an invariant checked
-there is total, and re-checking it in `validate()` would be unreachable code. `validate()`
+The division rests on one **precondition, and it is load-bearing: every path into an `EventLog`
+goes through `append` or `append_event`** — `read_jsonl` and the server's SQLite load included.
+`EventLog`'s fields are private and those two are its only mutators, so the precondition holds
+by construction today. Given it, an invariant checked there is total and re-checking it in
+`validate()` would be unreachable code. `validate()`
 therefore covers only what a single append genuinely cannot see: facts that depend on events
 that may not have arrived yet (an unanswered call), or on cross-references resolved after the
 fact (`source_deltas`, steer links). Do not mirror an `AppendError` as a `LogViolation`.
@@ -946,7 +948,10 @@ pub enum LogViolation {
     DanglingSourceDelta { step: StepId, seq: Seq },
     /// `SteeringDrained.into` pointing at something other than a `UserMessage`.
     BadSteerLink { item: SteerItemId, into: Seq },
-    SeqNotContiguous { at: usize },
+    // NO `SeqNotContiguous`. Contiguity is an `AppendError` (`SeqOutOfOrder`) and `append` /
+    // `append_event` are the only ways an `EventLog` is built, so a non-contiguous one cannot
+    // exist and the check would be unreachable. Deleted deliberately — see §10 Q10 before
+    // re-adding it.
 }
 
 /// Whole-log structural check. Run on import (Claude Code session importer, design.md 3.9),
@@ -1085,8 +1090,8 @@ Operator types "fix the failing test". The model emits `read` (slot 0) then `bas
 | 0 | `Journal SessionStarted{cwd, model, parent:None}` | — |
 | 1 | `Surface Preamble{system_prompt, tools:[read,write,edit,bash,grep,glob]}` | `Preamble` |
 | 2 | `Journal TurnStarted{turn 0, UserInput}` | — |
-| 3 | `Surface UserMessage{step (0,0), slot 0, Human, "fix the failing test"}` | `(0,0)/Prelude/0` |
-| 4 | `Journal StepStarted{(0,0)}` | — |
+| 3 | `Journal StepStarted{(0,0)}` | — |
+| 4 | `Surface UserMessage{step (0,0), slot 0, Human, "fix the failing test"}` | `(0,0)/Prelude/0` |
 | 5 | `Journal RequestStarted{(0,0), prefix_digest:"a1…"}` | — |
 | 6 | `Journal Metric{CachePrefix{hit:false, break_reason:Some(FirstRequest)}}` | — |
 | 7–19 | `Journal StreamDelta{…}` ×13 | — |
@@ -1100,6 +1105,12 @@ Operator types "fix the failing test". The model emits `read` (slot 0) then `bas
 | 27 | **`Surface ToolResult{read, step (0,0), slot 0, Ok}`** | `(0,0)/Results/0` |
 | 28 | `Journal Metric{Tokens{…}}` | — |
 | 29 | `Journal StepEnded{(0,0)}` | — |
+
+Note seq 3 before seq 4: **`StepStarted` opens the step before any event carrying that
+`StepId`, the triggering user message included.** It reads backwards — the message is what
+causes the turn — but every event tagged `(0,0)` is inside step `(0,0)`, and `validate()`'s
+`UnopenedStep` rule enforces exactly that. This table is copied verbatim into test fixtures
+(plan Task 5 test 6, Task 6 test 1), so the ordering here is normative, not illustrative.
 
 `project()` output, ordered by `SurfaceKey`:
 
@@ -1269,3 +1280,13 @@ and unreachable checks rot. The counter-argument is defense in depth — if some
 last line of defense and it would not be there. I judged an untestable branch worse than that
 hypothetical, but a reviewer who weighs belt-and-braces higher could reasonably disagree.
 *(Raised by the Task 1 review; recorded here rather than silently settled.)*
+
+**Q10 — What happens to the append/validate split if `server` wants a fast bulk loader?**
+§7's scope rule presumes `append`/`append_event` are the only ways to build an `EventLog`. A
+server loading a 100k-event session may eventually want a fast path that skips the incremental
+checks. If it does, it bypasses **all fifteen** `AppendError` checks, not just one — so the
+answer would be to revisit the scope rule wholesale (probably: `validate()` becomes the
+complete mirror, and the bulk path is required to run it), not to keep individual checks
+mirrored on speculation. That is why `SeqNotContiguous` was deleted rather than kept as
+defense in depth. Revisit if and when a benchmark justifies the bulk path.
+*(Raised by the Task 6 review.)*
