@@ -118,14 +118,30 @@ pub enum SurfaceKey {
 
 /// An inclusive range of **whole steps**. This is the only shape a compaction cut can take,
 /// which is how "never cut mid-tool-result" is made unrepresentable rather than merely checked.
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
-pub struct SurfaceRange { pub from: StepId, pub through: StepId }
+///
+/// Fields are private and `Deserialize` is hand-written, so `new()` is the *only* way a
+/// `SurfaceRange` comes into existence — see §2.2. An inverted range (`from > through`) would
+/// make `contains()` always false, i.e. a compaction cut that silently shadows nothing.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize)]
+pub struct SurfaceRange { from: StepId, through: StepId }
 
 impl SurfaceRange {
+    /// The only constructor. `None` when `from > through`.
+    pub fn new(from: StepId, through: StepId) -> Option<Self>;
+    /// First step in the range, inclusive. (Wire field name stays `from`.)
+    pub fn first_step(&self) -> StepId;
+    /// Last step in the range, inclusive. (Wire field name stays `through`.)
+    pub fn last_step(&self) -> StepId;
     /// `false` for `SurfaceKey::Preamble` — the cache prefix can never be inside a cut.
     pub fn contains(&self, key: &SurfaceKey) -> bool;
     pub fn overlaps(&self, other: &SurfaceRange) -> bool;
     pub fn covers(&self, other: &SurfaceRange) -> bool;
+}
+
+impl<'de> Deserialize<'de> for SurfaceRange {
+    /// Decodes `{from, through}` into a private shadow struct, then routes through `new()`,
+    /// so a hand-edited jsonl line or a corrupt SQLite row cannot smuggle in an inverted range.
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error>;
 }
 
 /// Where an event lands on the surface. Computed by `SurfaceEvent::op()`, never stored on
@@ -142,7 +158,8 @@ pub enum SurfaceOp {
 
 impl SurfaceOp {
     /// The coordinate the resulting node occupies.
-    /// `Append{at} -> at`; `Replace{range} -> Node{ step: range.from, lane: Prelude, slot: 0 }`;
+    /// `Append{at} -> at`;
+    /// `Replace{range} -> Node{ step: range.first_step(), lane: Prelude, slot: 0 }`;
     /// `Supersede{target} -> target`.
     pub fn key(&self) -> SurfaceKey;
 }
@@ -162,6 +179,30 @@ Three properties fall out of this and carry most of the design's weight:
 3. **The cache prefix is unshadowable.** `SurfaceKey::Preamble` is not a `Node`, so no
    `SurfaceRange` can contain it. design.md 2.7's "frozen at session start, never rewritten"
    is therefore structural, not a code-review rule.
+
+### 2.2 Where an invariant gets enforced
+
+"Unrepresentable" only holds if *every* path into a value is guarded. There are three, and this
+crate uses a single rule to decide which needs a guard:
+
+| Path in | Guard |
+|---|---|
+| Rust construction by another crate | private fields + a fallible constructor |
+| `Deserialize` (jsonl import, SQLite row decode, protocol wire) | hand-written `Deserialize` routing through that constructor |
+| `EventLog::append` / `append_event` | the append-time checks in §7 |
+
+The rule: **an invariant that relates an event to the rest of the log belongs in the append
+checks; an invariant internal to a single value belongs in the type.** Log-relative invariants
+(a result's call must have been dispatched, slots must be dense, a shadow's target must exist)
+are checked once in `append`, and because `read_jsonl` funnels through `append_event`, the
+import path inherits every one of them for free. Value-internal invariants get no such
+inheritance — a corrupt value is already malformed before the log ever sees it.
+
+`SurfaceRange` is the only value-internal invariant in the crate today (`from <= through`), so
+it is the only type with private fields and a hand-written `Deserialize`. Everything else is
+either invariant-free (the id newtypes, `StepId`) or log-relative (`AssistantMessage`'s dense
+slots, `ToolResult`'s pairing). Do not add a validating `Deserialize` to a type without a
+value-internal invariant to defend — see §10 Q9.
 
 ---
 
@@ -871,6 +912,9 @@ Encoding rules:
   is byte-deterministic — a prerequisite for digesting a log and for `jsonl` diffing.
 - Field order is declaration order and is part of the format for diffing purposes; don't
   reorder fields casually.
+- `Deserialize` is derived everywhere **except** `SurfaceRange`, whose hand-written impl routes
+  through `SurfaceRange::new` so an inverted range cannot enter through a jsonl line or a
+  SQLite row. See §2.2 for when a type earns that treatment.
 
 ### 8.2 Schema version
 
@@ -1115,3 +1159,11 @@ v1 re-projects the whole log per request: O(n log n) with n in the low thousands
 nothing next to a network round trip. `replace_generation` exists so a client can tell append
 from rewrite, which is the hook an incremental `project_from(&ModelContext, &[Event])` would
 need. Deferred until a benchmark says otherwise; the signature is compatible.
+
+**Q9 — Should an inverted `SurfaceRange` also be rejected at append time?**
+No, in this spec: §2.2 makes it unconstructable, so an append check would be unreachable code,
+and unreachable checks rot. The counter-argument is defense in depth — if someone later relaxes
+`SurfaceRange` (say, adds a `const fn` constructor for tests), the append path would be the
+last line of defense and it would not be there. I judged an untestable branch worse than that
+hypothetical, but a reviewer who weighs belt-and-braces higher could reasonably disagree.
+*(Raised by the Task 1 review; recorded here rather than silently settled.)*

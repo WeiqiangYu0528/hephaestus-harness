@@ -67,6 +67,15 @@ Spec: [docs/design/events-crate.md](../design/events-crate.md). Parent decisions
     ```
 16. **Do not implement anything outside the task's listed files.** If a task needs a type from
     a later task, it is a plan bug — report it instead of inventing the type.
+17. **Value-internal invariants live in the type; log-relative invariants live in `append`.**
+    A type whose *own* fields can be mutually inconsistent (today: only `SurfaceRange`, where
+    `from > through` is nonsense) gets private fields, a fallible constructor, and a
+    hand-written `Deserialize` routing through it — otherwise a struct literal in another
+    crate or a corrupt jsonl line bypasses the check. An invariant that relates an event to the
+    rest of the log (a result's call must exist, slots must be dense) belongs in
+    `EventLog::append` instead, and gets the import path for free because `read_jsonl` funnels
+    through `append_event`. **Do not add a validating `Deserialize` to a type that has no
+    value-internal invariant** — see docs/design/events-crate.md §2.2.
 
 ### Serde conventions (identical in every task)
 
@@ -81,6 +90,7 @@ Spec: [docs/design/events-crate.md](../design/events-crate.md). Parent decisions
 - `EventBody` is **externally** tagged (serde default) so the JSON reads
   `{"surface": {...}}` / `{"journal": {...}}`.
 - `Event` carries `#[serde(deny_unknown_fields)]`.
+- `Deserialize` is derived on every type **except `SurfaceRange`**, per constraint 17.
 
 ---
 
@@ -179,17 +189,41 @@ impl SurfaceKey {
 }
 
 /// An inclusive range of WHOLE STEPS — the only shape a compaction cut can take.
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
-pub struct SurfaceRange { pub from: StepId, pub through: StepId }
+///
+/// FIELDS ARE PRIVATE and `Deserialize` is HAND-WRITTEN. `new()` must be the only way this
+/// type comes into existence: an inverted range (`from > through`) makes `contains()` always
+/// false, i.e. a compaction cut that silently shadows nothing. Derived `Deserialize` or `pub`
+/// fields would each reopen that hole. See Global Constraint 17.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize)]
+pub struct SurfaceRange { from: StepId, through: StepId }
 
 impl SurfaceRange {
-    /// Returns `None` if `from > through`.
+    /// THE ONLY CONSTRUCTOR. Returns `None` if `from > through`.
     pub fn new(from: StepId, through: StepId) -> Option<Self>;
+    /// First step, inclusive. Wire field name stays `from`.
+    pub fn first_step(&self) -> StepId;
+    /// Last step, inclusive. Wire field name stays `through`.
+    pub fn last_step(&self) -> StepId;
     /// Always `false` for `SurfaceKey::Preamble` — the cache prefix is unshadowable.
     pub fn contains(&self, key: &SurfaceKey) -> bool;
     pub fn overlaps(&self, other: &SurfaceRange) -> bool;
     /// `true` when `self` covers every step `other` covers.
     pub fn covers(&self, other: &SurfaceRange) -> bool;
+}
+
+// Hand-written so the wire format is unchanged (`{"from":…,"through":…}`) but every decoded
+// value has passed `new()`. Do NOT derive `Deserialize` on `SurfaceRange`.
+impl<'de> serde::Deserialize<'de> for SurfaceRange {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        #[derive(serde::Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Raw { from: StepId, through: StepId }
+
+        let raw = Raw::deserialize(d)?;
+        SurfaceRange::new(raw.from, raw.through).ok_or_else(|| {
+            serde::de::Error::custom("SurfaceRange: `from` must be <= `through`")
+        })
+    }
 }
 
 /// Where an event lands on the surface.
@@ -204,7 +238,7 @@ pub enum SurfaceOp {
 impl SurfaceOp {
     /// The coordinate the resulting node occupies.
     /// `Append{at} => at`
-    /// `Replace{range} => SurfaceKey::Node { step: range.from, lane: Lane::Prelude, slot: 0 }`
+    /// `Replace{range} => SurfaceKey::Node { step: range.first_step(), lane: Prelude, slot: 0 }`
     /// `Supersede{target} => target`
     pub fn key(&self) -> SurfaceKey;
 }
@@ -238,12 +272,24 @@ In `surface_key.rs`:
    `(0,0)/Prelude/0`, `(0,0)/Results/7`, `(0,2)/Results/0`; does not contain `(0,3)/Prelude/0`
    or `(1,0)/Prelude/0`.
 8. `range_new_rejects_inverted`: `SurfaceRange::new(StepId::new(1,0), StepId::new(0,0))`
-   is `None`.
+   is `None`. Also assert `new(s, s)` for a single step is `Some` (a one-step range is legal).
 9. `covers_and_overlaps`: `(0,0)..=(0,9)` covers `(0,2)..=(0,4)`; `(0,0)..=(0,3)` overlaps but
    does not cover `(0,2)..=(0,5)`.
 10. `op_key_placement`: `Append{at: k}.key() == k`;
     `Replace{range: (0,2)..=(0,5)}.key() == Node{ step: (0,2), lane: Prelude, slot: 0 }`;
-    `Supersede{target: k}.key() == k`.
+    `Supersede{target: k}.key() == k`. Construct the range with
+    `SurfaceRange::new(..).expect("valid range")` — there is no other way to build one.
+11. `range_accessors_report_the_bounds`: `new((0,2), (0,5))` has `first_step() == (0,2)` and
+    `last_step() == (0,5)`.
+12. `range_wire_format_is_unchanged`: `serde_json::to_string` of `new((0,2), (0,5))` equals
+    `{"from":{"turn":0,"step":2},"through":{"turn":0,"step":5}}`, and that string deserializes
+    back to an equal value. Privacy must not change the wire shape.
+13. `deserializing_an_inverted_range_fails`: `serde_json::from_str::<SurfaceRange>(
+    r#"{"from":{"turn":1,"step":0},"through":{"turn":0,"step":0}}"#)` is `Err`, and the error
+    message mentions `from` and `through`. **This is the test that closes the jsonl/SQLite
+    hole** — a corrupt or hand-edited row cannot smuggle in a cut that shadows nothing.
+14. `deserializing_an_unknown_field_fails`: the same JSON plus `"lane":2` is `Err`
+    (`deny_unknown_fields` on the private `Raw`).
 
 ### Acceptance criteria
 
@@ -251,6 +297,10 @@ In `surface_key.rs`:
 - `SurfaceRange::contains` returns `false` for `Preamble` — verified by test 6.
 - `SurfaceRange` exposes no constructor or field combination that can address a sub-step
   position (there is no lane or slot anywhere in its API).
+- **`SurfaceRange` has private fields and a hand-written `Deserialize`.** Grep check:
+  `surface_key.rs` contains no `pub from` / `pub through`, and `SurfaceRange`'s `derive` list
+  does not include `Deserialize`. Both bypass vectors — struct literal from another crate, and
+  raw deserialization — are covered by tests 13 and 14.
 - `cargo test -p hephaestus-events` green; `python3 scripts/check_boundaries.py` green.
 
 ---
@@ -868,8 +918,11 @@ Check order inside `append` (fail on the first violation):
    (`ShadowTargetMissing`); `superseded` must not (`AlreadySuperseded`); replacement role must
    match `target.lane()` (`ReplacementRoleMismatch`: `Results` ⟺ `ShadowReplacement::ToolResult`).
 6. `Shadow::Replace { range }` → at least one key in `occupied` must be inside `range`
-   (`ShadowTargetMissing { key: SurfaceKey::Node { step: range.from, lane: Prelude, slot: 0 } }`);
-   no existing shadow range may `covers(range)` (`RangeAlreadyShadowed`).
+   (`ShadowTargetMissing { key: SurfaceKey::Node { step: range.first_step(), lane: Prelude,
+   slot: 0 } }`);
+   no existing shadow range may `covers(range)` (`RangeAlreadyShadowed`). Do **not** add a
+   well-formedness check on `range` itself: `SurfaceRange::new` is the only constructor and it
+   already rejects inverted ranges, so such a branch would be unreachable (constraint 17).
 7. All `Append`-op surface events → `occupied` must not already hold `op().key()`
    (`KeyOccupied`). Shadows do not take this check (a `Replace` deliberately lands on an
    already-occupied, now-shadowed key).
@@ -1224,6 +1277,11 @@ In `storage.rs`:
 14. `jsonl_is_deterministic` — serializing the same log twice produces byte-identical output.
 15. `jsonl_rejects_a_corrupt_line` — a line with an unknown field yields `JsonlError::Decode`
     naming the line number (this is `deny_unknown_fields` doing its job).
+15b. `jsonl_rejects_an_inverted_range` — hand-edit the `CompactionStarted` line of an exported
+    log so its range reads `{"from":{"turn":1,"step":0},"through":{"turn":0,"step":0}}`, and
+    assert `JsonlError::Decode` at that line. This proves `SurfaceRange`'s hand-written
+    `Deserialize` (Task 1, constraint 17) actually guards the import path, not just Rust
+    construction — an inverted range would be a compaction cut that silently shadows nothing.
 16. `jsonl_rejects_an_out_of_order_line` — swap two lines → `JsonlError::Append` with
     `SeqOutOfOrder`.
 
