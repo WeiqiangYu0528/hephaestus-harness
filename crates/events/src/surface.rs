@@ -423,6 +423,17 @@ mod tests {
                 "shadow"
             ]
         );
+
+        // Exhaustive match, no `_` arm: adding a sixth variant is a compile error here,
+        // so the census can't go stale silently.
+        let event = sample_preamble();
+        match &event {
+            SurfaceEvent::Preamble(_) => "preamble",
+            SurfaceEvent::UserMessage(_) => "user_message",
+            SurfaceEvent::AssistantMessage(_) => "assistant_message",
+            SurfaceEvent::ToolResult(_) => "tool_result",
+            SurfaceEvent::Shadow(_) => "shadow",
+        };
     }
 
     #[test]
@@ -574,6 +585,13 @@ mod tests {
             ],
         });
 
+        let user_message = SurfaceEvent::UserMessage(UserMessage {
+            step: StepId::new(0, 0),
+            slot: 0,
+            origin: UserOrigin::Steer,
+            content: vec![ContentBlock::text("hold on")],
+        });
+
         let assistant = SurfaceEvent::AssistantMessage(AssistantMessage {
             step: StepId::new(0, 0),
             content: vec![ContentBlock::text("working on it")],
@@ -664,6 +682,7 @@ mod tests {
         ];
 
         let all: Vec<(SurfaceEvent, &str)> = std::iter::once((preamble, "preamble"))
+            .chain(std::iter::once((user_message, "user_message")))
             .chain(std::iter::once((assistant, "assistant_message")))
             .chain(tool_results.into_iter().map(|e| (e, "tool_result")))
             .chain(shadows.into_iter().map(|e| (e, "shadow")))
@@ -675,6 +694,12 @@ mod tests {
                 json.contains(&format!("\"type\":\"{expected_type}\"")),
                 "missing type discriminant {expected_type} in {json}"
             );
+            if expected_type == "user_message" {
+                assert!(
+                    json.contains("\"origin\":\"steer\""),
+                    "missing snake_case origin discriminant in {json}"
+                );
+            }
             let round_tripped: SurfaceEvent = serde_json::from_str(&json).unwrap();
             assert_eq!(round_tripped, event);
         }
