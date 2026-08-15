@@ -405,6 +405,60 @@ fn permutation_changes_provenance_but_not_the_view() {
 }
 
 #[test]
+fn views_of_visibly_different_logs_differ() {
+    // The other half of the honesty guard for `projection_is_permutation_invariant`.
+    // `permutation_changes_provenance_but_not_the_view` pins that two logs with the SAME
+    // visible content produce the SAME `model_view()`. But nothing so far pins the converse:
+    // that two logs with genuinely DIFFERENT visible content produce DIFFERENT
+    // `model_view()`s. A degenerate `model_view()` — say, reduced to a node count, or to
+    // `()` — would sail through every `assert_eq!` in this file and still be wrong. This
+    // test pins content-, count-, and shadow-sensitivity from that other side.
+
+    // (1) Content sensitivity: two logs, identical in structure, differing in exactly one
+    // `ContentBlock`'s text.
+    fn build_with_text(text: &str) -> EventLog {
+        let mut log = EventLog::new(SessionId::new("s1"));
+        let mut clock = Clock::new();
+        clock.append(&mut log, preamble_event(SYSTEM_PROMPT_TEXT));
+        step_pair(&mut log, &mut clock, 0, text);
+        log
+    }
+    let hello = project(&build_with_text("hello"));
+    let goodbye = project(&build_with_text("goodbye"));
+    assert_ne!(hello.model_view(), goodbye.model_view());
+
+    // (2) Node-count sensitivity: one extra step_pair, nothing else different.
+    fn build_with_steps(steps: u32) -> EventLog {
+        let mut log = EventLog::new(SessionId::new("s1"));
+        let mut clock = Clock::new();
+        clock.append(&mut log, preamble_event(SYSTEM_PROMPT_TEXT));
+        for step in 0..steps {
+            step_pair(&mut log, &mut clock, step, "message");
+        }
+        log
+    }
+    let one_step = project(&build_with_steps(1));
+    let two_steps = project(&build_with_steps(2));
+    assert_ne!(one_step.model_view(), two_steps.model_view());
+
+    // (3) Shadowed-status sensitivity: the same steps, with vs. without the compaction
+    // shadow from `base_with_first_compaction` applied over them.
+    fn build_unshadowed() -> EventLog {
+        let mut log = EventLog::new(SessionId::new("s1"));
+        let mut clock = Clock::new();
+        clock.append(&mut log, preamble_event(SYSTEM_PROMPT_TEXT));
+        for step in 0..4u32 {
+            step_pair(&mut log, &mut clock, step, "message");
+        }
+        step_pair(&mut log, &mut clock, 4, "still going");
+        log
+    }
+    let unshadowed = project(&build_unshadowed());
+    let shadowed = project(&base_with_first_compaction());
+    assert_ne!(unshadowed.model_view(), shadowed.model_view());
+}
+
+#[test]
 fn steered_away_call_still_fills_its_slot() {
     let log = steered_away_log();
     let context = project(&log);
