@@ -201,6 +201,9 @@ impl EventLog {
             }
             SurfaceEvent::Shadow(shadow) => match &shadow.op {
                 ShadowOp::Supersede { target } => {
+                    if matches!(target, SurfaceKey::Preamble) {
+                        return Err(AppendError::PreambleUnshadowable);
+                    }
                     if !self.occupied.contains_key(target) {
                         return Err(AppendError::ShadowTargetMissing { key: *target });
                     }
@@ -311,6 +314,10 @@ pub enum AppendError {
         /// The key with nothing to shadow.
         key: SurfaceKey,
     },
+    /// `Supersede { target: SurfaceKey::Preamble }`. `Replace` cannot express this (a
+    /// `SurfaceRange` never contains `Preamble`), but `Supersede` takes any `SurfaceKey`.
+    /// Rewriting the frozen system prompt breaks cache-prefix stability (docs/design.md 2.7).
+    PreambleUnshadowable,
     /// A shadow naming a target that has already been superseded.
     AlreadySuperseded {
         /// The already-superseded key.
@@ -367,6 +374,12 @@ impl std::fmt::Display for AppendError {
             }
             AppendError::ShadowTargetMissing { key } => {
                 write!(f, "shadow names {key:?}, which has no events yet")
+            }
+            AppendError::PreambleUnshadowable => {
+                write!(
+                    f,
+                    "the preamble cannot be superseded: the cache prefix is frozen"
+                )
             }
             AppendError::AlreadySuperseded { key } => {
                 write!(f, "{key:?} has already been superseded")
@@ -682,6 +695,69 @@ mod tests {
             )
             .unwrap_err();
         assert_eq!(err, AppendError::ReplacementRoleMismatch { key: target });
+    }
+
+    #[test]
+    fn supersede_of_the_preamble_is_rejected() {
+        let mut log = log_with_preamble();
+        log.append(Timestamp(1), tool_call_dispatched_body("t1", 0, 0, 0))
+            .unwrap();
+        log.append(Timestamp(2), tool_result_body("t1", 0, 0, 0))
+            .unwrap();
+        let len_before = log.len();
+        let next_seq_before = log.next_seq();
+
+        let err = log
+            .append(
+                Timestamp(3),
+                shadow_supersede_body(SurfaceKey::Preamble, user_replacement()),
+            )
+            .unwrap_err();
+        assert_eq!(err, AppendError::PreambleUnshadowable);
+        assert_eq!(log.len(), len_before);
+        assert_eq!(log.next_seq(), next_seq_before);
+
+        // Positive control: the same supersede against a real node still succeeds.
+        let target = SurfaceKey::node(StepId::new(0, 0), Lane::Results, 0);
+        log.append(
+            Timestamp(4),
+            shadow_supersede_body(target, tool_result_replacement("t1")),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn supersede_of_a_non_results_node_rejects_a_tool_result_replacement() {
+        let mut log = log_with_preamble();
+        log.append(Timestamp(1), user_message_body(0, 0, 0))
+            .unwrap();
+        let target = SurfaceKey::node(StepId::new(0, 0), Lane::Prelude, 0);
+        let err = log
+            .append(
+                Timestamp(2),
+                shadow_supersede_body(target, tool_result_replacement("t1")),
+            )
+            .unwrap_err();
+        assert_eq!(err, AppendError::ReplacementRoleMismatch { key: target });
+    }
+
+    #[test]
+    fn replace_requires_at_least_one_target_in_range() {
+        let mut log = log_with_preamble();
+        let range = SurfaceRange::new(StepId::new(5, 0), StepId::new(5, 3)).unwrap();
+        let err = log
+            .append(Timestamp(1), shadow_replace_body(range, user_replacement()))
+            .unwrap_err();
+        assert_eq!(
+            err,
+            AppendError::ShadowTargetMissing {
+                key: SurfaceKey::Node {
+                    step: StepId::new(5, 0),
+                    lane: Lane::Prelude,
+                    slot: 0,
+                },
+            }
+        );
     }
 
     #[test]

@@ -48,7 +48,9 @@ impl Lane {
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SurfaceKey {
-    /// The system prompt / cache prefix. Unshadowable, appended at most once per log.
+    /// The system prompt / cache prefix. Unshadowable structurally against `Replace` (a
+    /// `SurfaceRange` never contains `Preamble`) and by an append check against `Supersede`;
+    /// appended at most once per log.
     Preamble,
     /// A coordinate within a step: `(step, lane, slot)`.
     Node {
