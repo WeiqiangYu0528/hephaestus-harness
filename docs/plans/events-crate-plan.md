@@ -914,6 +914,13 @@ pub enum AppendError {
     AppendIntoShadowedRange { key: SurfaceKey, shadowed_by: Seq },
     /// Superseding a `Lane::Results` node with a non-`ToolResult` replacement, or superseding
     /// a non-`Results` node with a `ToolResult` replacement.
+    /// A `Replace` whose range contains a dispatched-but-unanswered call. The pending
+    /// `ToolResult`'s key is inside the range, so `AppendIntoShadowedRange` would reject it and
+    /// the call would sit in `open_calls` forever — a log that can never satisfy `validate()`.
+    ReplaceAcrossOpenCall { range: SurfaceRange, call: ToolCallId },
+    /// The replacement's role does not match what it replaces. ONE rule, BOTH shadow ops:
+    /// superseding a `Results` slot requires `ShadowReplacement::ToolResult`; everything else
+    /// — superseding a non-`Results` node, and *every* `Replace` — requires `User`.
     ReplacementRoleMismatch { key: SurfaceKey },
     SeqOutOfOrder { expected: Seq, found: Seq },
     WrongSession,
@@ -947,12 +954,29 @@ Check order inside `append` (fail on the first violation):
       directions: `Results` ⟺ `ShadowReplacement::ToolResult`. A `Results` target with a
       `User` replacement is an error, and so is a non-`Results` target with a `ToolResult`
       replacement.
-6. `Shadow::Replace { range }` → at least one key in `occupied` must be inside `range`
-   (`ShadowTargetMissing { key: SurfaceKey::Node { step: range.first_step(), lane: Prelude,
-   slot: 0 } }`);
-   no existing shadow range may `covers(range)` (`RangeAlreadyShadowed`). Do **not** add a
-   well-formedness check on `range` itself: `SurfaceRange::new` is the only constructor and it
-   already rejects inverted ranges, so such a branch would be unreachable (constraint 17).
+6. `Shadow::Replace { range }` → in this order:
+   a. Replacement must be `ShadowReplacement::User` (`ReplacementRoleMismatch { key:
+      op().key() }`). A compaction summary is prose; a `ToolResult` replacement here would
+      place a tool-result node at the range head with no preceding tool call — a pairing
+      violation (spec §6.1) — and there is no single target to inherit `is_error` from. The
+      role rule is therefore uniform across both shadow ops: `Results`-slot supersede ⟺
+      `ToolResult`, everything else ⟺ `User`.
+   b. At least one key in `occupied` must be inside `range`
+      (`ShadowTargetMissing { key: SurfaceKey::Node { step: range.first_step(), lane: Prelude,
+      slot: 0 } }`).
+   c. No key in `range` may belong to a dispatched-but-unanswered call
+      (`ReplaceAcrossOpenCall { range, call }`). **This closes a state hole opened by check
+      7b**: the pending `ToolResult`'s key lies inside the range, so 7b would reject it and the
+      call would stay in `open_calls` forever, in a log that can never satisfy `validate()`'s
+      `UnansweredCall` rule. Cutting across an open call is always a `core` bug — pi, openclaw,
+      and dsh all snap the cut to keep call/result pairing balanced — so fail at the illegal
+      cut rather than stranding the call.
+      **This requires `open_calls` to carry each call's `StepId`**; widen it from
+      `BTreeSet<ToolCallId>` to `BTreeMap<ToolCallId, StepId>`, populated from
+      `ToolCallDispatched`/`ToolCallSkipped`.
+   d. No existing shadow range may `covers(range)` (`RangeAlreadyShadowed`). Do **not** add a
+      well-formedness check on `range` itself: `SurfaceRange::new` is the only constructor and
+      it already rejects inverted ranges, so such a branch would be unreachable (constraint 17).
 7. All `Append`-op surface events → `occupied` must not already hold `op().key()`
    (`KeyOccupied`). Shadows do not take this check (a `Replace` deliberately lands on an
    already-occupied, now-shadowed key).
@@ -1009,6 +1033,11 @@ Write a small `fn log_with_preamble() -> EventLog` helper for the fixtures.
     direction: a `ShadowReplacement::ToolResult` superseding `(0,0)/Prelude/0` →
     `ReplacementRoleMismatch`. Both directions must be covered; the role check is an equality
     between two booleans and a one-sided test passes even if one side is wired wrong.
+11d. `replace_with_a_tool_result_replacement_is_rejected` — a `Shadow::Replace` over
+    `(0,0)..=(0,1)` carrying `ShadowReplacement::ToolResult` → `ReplacementRoleMismatch { key }`
+    where `key` is the range head. Positive control in the same test: the identical `Replace`
+    with a `User` replacement succeeds. Without this the projection would emit a tool-result
+    node at a range head with no preceding call.
 11c. `supersede_of_the_preamble_is_rejected` — **the cache-prefix guard.** On a log holding a
     preamble plus at least one step, append
     `Shadow { op: Supersede { target: SurfaceKey::Preamble },
@@ -1027,6 +1056,13 @@ Write a small `fn log_with_preamble() -> EventLog` helper for the fixtures.
     widening `Shadow::Replace` over `(0,0)..=(0,9)` (Replace is exempt), (iii) a
     `Shadow::Supersede` of a surviving node outside the range. Without (ii) this check would
     silently break nested compaction.
+12c. `replace_across_an_open_call_is_rejected` — the state-hole guard. Dispatch a call in step
+    `(0,1)` and do **not** answer it; append a `Shadow::Replace` over `(0,0)..=(0,1)` →
+    `ReplaceAcrossOpenCall { range, call }`, asserting the reported call id. Then two positive
+    controls: (i) answering the call first, then the same `Replace`, succeeds; (ii) a `Replace`
+    over `(0,0)..=(0,0)` — not covering the open call's step — succeeds while the call is still
+    open. Then the state assertion that gives the test its point: after the rejection, appending
+    the pending `ToolResult` still **succeeds**, proving the call was never stranded.
 13. `errors_leave_the_log_untouched` — for three distinct error cases, assert `len()`,
     `next_seq()`, and `events()` are all identical before and after.
 14. `append_event_requires_contiguity` — an event with `seq = next_seq() + 1` →
@@ -1042,8 +1078,10 @@ Write a small `fn log_with_preamble() -> EventLog` helper for the fixtures.
 - No public way to construct an `Event` with a caller-chosen `Seq` *and* have it accepted out of
   order: `append_event` is the only path and it enforces contiguity.
 - All `EventLog` fields private; no `pub fn events_mut`, no `DerefMut`.
-- Every `AppendError` variant is produced by at least one test — all **14**, including
-  `PreambleUnshadowable` and `AppendIntoShadowedRange`.
+- Every `AppendError` variant is produced by at least one test — all **15**, including
+  `PreambleUnshadowable`, `AppendIntoShadowedRange`, and `ReplaceAcrossOpenCall`.
+- No legal sequence of appends can reach a state where an open call is unanswerable. Check
+  6c is the guard; test 12c is the proof.
 - No path through `append` accepts a `Shadow` whose resulting node would occupy
   `SurfaceKey::Preamble`. `Replace` is covered structurally; `Supersede` by check 5a.
 - `cargo test -p hephaestus-events` green; `python3 scripts/check_boundaries.py` green.

@@ -826,10 +826,12 @@ Algorithm (v1, straightforward — optimize only with a benchmark):
 3. For each non-`Shadow` surface event: compute `op().key()`; drop it if some shadow with a
    higher `Seq` covers that key; otherwise emit a node.
 4. For each `Shadow`: emit its replacement node at `op().key()`, unless a *wider*, higher-seq
-   shadow covers that key. For a `ShadowReplacement::ToolResult`, resolve the superseded
-   target event and inherit its `is_error()`; the replacement carries no flag of its own. (A
-   target that cannot be resolved is unreachable — `append` rejects such a shadow — so default
-   to `false` and keep `project` total rather than panicking.)
+   shadow covers that key. A `ShadowReplacement::ToolResult` is reachable only under
+   `Supersede` — `append` rejects a `Replace` carrying one (`ReplacementRoleMismatch`) — and
+   inherits `is_error()` from the superseded target event; the replacement carries no flag of
+   its own. Both unreachable corners (a `Replace` with a `ToolResult` replacement, a target
+   that cannot be resolved) default to `false`: `project` stays total rather than panicking,
+   but neither is a live path.
 5. Sort nodes by `SurfaceKey`. Extract the preamble. `replace_generation` = number of shadows
    that produced a surviving node.
 
@@ -895,7 +897,17 @@ pub enum AppendError {
     /// surface beside the summary — breaking §6.1's pairing guarantee. `Shadow` events are
     /// exempt: a widening compaction legitimately places its summary inside the earlier range.
     AppendIntoShadowedRange { key: SurfaceKey, shadowed_by: Seq },
-    /// Superseding a `Results` slot with a non-`ToolResult` replacement.
+    /// A `Replace` whose range contains a dispatched-but-unanswered call. The pending
+    /// `ToolResult` would land inside the shadowed range and be rejected by
+    /// `AppendIntoShadowedRange`, stranding the call in `open_calls` forever — a log that can
+    /// never satisfy `validate()`. Compaction must snap its cut so no open call crosses it
+    /// (pi, openclaw, and dsh all enforce the same rule); this makes violating it loud.
+    ReplaceAcrossOpenCall { range: SurfaceRange, call: ToolCallId },
+    /// The replacement's role does not match what it replaces. One rule, both shadow ops:
+    /// superseding a `Results` slot requires `ShadowReplacement::ToolResult`; **everything
+    /// else — superseding a non-`Results` node, and every `Replace` — requires `User`.**
+    /// A compaction summary is prose, not a tool result: a `ToolResult` node placed at a
+    /// range head has no preceding tool call, which is a pairing violation (§6.1).
     ReplacementRoleMismatch { key: SurfaceKey },
     /// `append_event` with a non-contiguous `Seq`.
     SeqOutOfOrder { expected: Seq, found: Seq },
