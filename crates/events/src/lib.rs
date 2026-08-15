@@ -16,8 +16,10 @@ pub mod journal;
 pub mod log;
 pub mod metrics;
 pub mod projection;
+pub mod storage;
 pub mod surface;
 pub mod surface_key;
+pub mod validate;
 
 pub use content::*;
 pub use error::*;
@@ -27,5 +29,12 @@ pub use journal::*;
 pub use log::*;
 pub use metrics::*;
 pub use projection::*;
+pub use storage::*;
 pub use surface::*;
 pub use surface_key::*;
+pub use validate::*;
+
+/// Bumped on ANY change to the event vocabulary. Pre-1.0 there are no migrations: a session
+/// header naming a different version is rejected outright (docs/design.md 4.5, "no
+/// compatibility promises"). Stored once per session by `server`, never per event.
+pub const SCHEMA_VERSION: u32 = 0;
