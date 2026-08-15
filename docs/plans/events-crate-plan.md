@@ -956,11 +956,15 @@ Check order inside `append` (fail on the first violation):
 7. All `Append`-op surface events → `occupied` must not already hold `op().key()`
    (`KeyOccupied`). Shadows do not take this check (a `Replace` deliberately lands on an
    already-occupied, now-shadowed key).
-7b. All **non-`Shadow`** surface events → `op().key()` must not fall inside any range in
-   `shadow_ranges` (`AppendIntoShadowedRange { key, shadowed_by }`, where `shadowed_by` is the
-   `Seq` of the shadow whose range contains it). `Shadow` events are **exempt** — a widening
-   `Replace` over `(0,0)..=(0,9)` legitimately places its summary at `(0,0)/Prelude/0`, inside
-   the earlier `(0,0)..=(0,3)` range, and test 12 requires that to keep working.
+7b. All surface events **except `Shadow{Replace}`** → the key they occupy or target must not
+   fall inside any range in `shadow_ranges` (`AppendIntoShadowedRange { key, shadowed_by }`,
+   where `shadowed_by` is the `Seq` of the shadow whose range contains it). For the four
+   node-producing events the checked key is `op().key()`; for `Shadow{Supersede}` it is the
+   `target` — a supersede into a compacted range would orphan its preview node beside the
+   summary exactly like a direct append (review finding: the exemption is `Replace`-only,
+   not `Shadow`-wide). Only `Replace` is **exempt** — a widening `Replace` over
+   `(0,0)..=(0,9)` legitimately places its summary at `(0,0)/Prelude/0`, inside the earlier
+   `(0,0)..=(0,3)` range, and test 12 requires that to keep working.
    Why this is an append error and not a `validate()` finding: the new node's `Seq` is higher
    than the shadow's, so `project`'s "higher seq wins" rule does **not** hide it and it
    surfaces beside the summary — a visible tool result whose assistant call was compacted away.
@@ -1020,7 +1024,7 @@ Write a small `fn log_with_preamble() -> EventLog` helper for the fixtures.
     `UserMessage` at `(0,2)/Prelude/1` → `AppendIntoShadowedRange { key, shadowed_by }`; assert
     the reported `shadowed_by` is the shadow's `Seq`. Then three positive controls that must
     still succeed: (i) a `UserMessage` at `(0,4)/Prelude/0` (outside the range), (ii) a
-    widening `Shadow::Replace` over `(0,0)..=(0,9)` (shadows are exempt), (iii) a
+    widening `Shadow::Replace` over `(0,0)..=(0,9)` (Replace is exempt), (iii) a
     `Shadow::Supersede` of a surviving node outside the range. Without (ii) this check would
     silently break nested compaction.
 13. `errors_leave_the_log_untouched` — for three distinct error cases, assert `len()`,
