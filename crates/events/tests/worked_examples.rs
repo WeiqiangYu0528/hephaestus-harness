@@ -332,33 +332,76 @@ fn projection_is_permutation_invariant() {
     // construction under which both orderings could land the same `Seq` on the same call
     // (that would require bash's `Seq` to be simultaneously less than and greater than
     // read's). What design.md 2.3 and the worked example's "byte-identical" phrasing
-    // actually claim is order-independence of what reaches the model — key, body, and
-    // shadowed status — which is exactly what this comparison checks.
-    type Visible = (
-        Option<SystemPrompt>,
-        Vec<ToolSchemaSnapshot>,
-        Vec<(SurfaceKey, NodeBody, bool)>,
-        u32,
-    );
-
-    fn visible(ctx: &ModelContext) -> Visible {
-        (
-            ctx.system_prompt().cloned(),
-            ctx.tools().to_vec(),
-            ctx.nodes()
-                .iter()
-                .map(|n| (n.key(), n.body().clone(), n.shadowed()))
-                .collect(),
-            ctx.replace_generation(),
-        )
-    }
-
+    // actually claim is order-independence of what reaches the model — exactly what
+    // `ModelContext::model_view()` captures.
     let a = build(["bash", "read"], false);
     let b = build(["read", "bash"], false);
     let c = build(["read", "bash"], true);
 
-    assert_eq!(visible(&project(&a)), visible(&project(&b)));
-    assert_eq!(visible(&project(&b)), visible(&project(&c)));
+    assert_eq!(project(&a).model_view(), project(&b).model_view());
+    assert_eq!(project(&b).model_view(), project(&c).model_view());
+}
+
+#[test]
+fn permutation_changes_provenance_but_not_the_view() {
+    // The honesty guard for `projection_is_permutation_invariant`: without this test, an
+    // over-stripped `model_view()` (say, reduced to a node count) would still make that
+    // test pass. This test pins down that (a) the model view really is equal across the
+    // two permutations, (b) the provenance (`sources()`) really does differ between them —
+    // proving the two logs aren't secretly identical — and (c) full `ModelContext` equality
+    // therefore fails, which is exactly why test 7 compares `model_view()` and not
+    // `project(&a) == project(&b)`.
+    fn build(order: [&str; 2]) -> EventLog {
+        let mut log = EventLog::new(SessionId::new("s1"));
+        let mut clock = Clock::new();
+        clock.append(&mut log, preamble_event(SYSTEM_PROMPT_TEXT));
+        clock.append(
+            &mut log,
+            user_event((0, 0), 0, UserOrigin::Human, "fix the failing test"),
+        );
+        clock.append(
+            &mut log,
+            assistant_event(
+                (0, 0),
+                vec![call_ref("read", 0, "read"), call_ref("bash", 1, "bash")],
+                "on it",
+            ),
+        );
+        clock.append(&mut log, dispatched_event("read", (0, 0), 0, "read"));
+        clock.append(&mut log, dispatched_event("bash", (0, 0), 1, "bash"));
+        for id in order {
+            let (slot, text) = if id == "read" {
+                (0, "fn foo() { ... }")
+            } else {
+                (1, "tests still failing")
+            };
+            clock.append(&mut log, tool_result_ok_event(id, (0, 0), slot, text));
+        }
+        log
+    }
+
+    let a = build(["bash", "read"]);
+    let b = build(["read", "bash"]);
+
+    // The model view is identical — the whole point of the theorem.
+    assert_eq!(project(&a).model_view(), project(&b).model_view());
+
+    // But provenance genuinely differs: the two results were assigned different `Seq`s
+    // depending on append order. Sorting the raw `Seq` values would NOT show this — both
+    // logs consume the same total event count, so they mint the exact same set of `Seq`
+    // integers regardless of which result is appended first; sorting throws away exactly
+    // the "which node got which `Seq`" fact this test exists to check. `nodes()` (and
+    // hence `sources()`) is already in a canonical, deterministic order — sorted by
+    // `SurfaceKey`, not by append order — so comparing the sequences as-is is the
+    // apples-to-apples comparison: position `i` is "the source of the same model-visible
+    // node" in both logs, and that's exactly where the two permutations disagree.
+    let sources_a: Vec<Seq> = project(&a).sources().collect();
+    let sources_b: Vec<Seq> = project(&b).sources().collect();
+    assert_ne!(sources_a, sources_b);
+
+    // And so full `ModelContext` equality (which includes `source`) fails, documenting why
+    // test 7 must compare `model_view()` rather than `project(&a) == project(&b)`.
+    assert_ne!(project(&a), project(&b));
 }
 
 #[test]

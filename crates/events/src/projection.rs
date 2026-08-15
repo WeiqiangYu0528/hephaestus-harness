@@ -90,6 +90,55 @@ impl ModelContext {
     pub fn is_empty(&self) -> bool {
         self.nodes.is_empty()
     }
+
+    /// Everything the model would receive, and nothing else — [`ContextNode::source`]
+    /// excluded. This is the equality the determinism theorem
+    /// (`projection_is_permutation_invariant`) is stated over.
+    pub fn model_view(&self) -> ModelView<'_> {
+        ModelView {
+            system_prompt: self.system_prompt.as_ref(),
+            tools: &self.tools,
+            nodes: self
+                .nodes
+                .iter()
+                .map(|node| NodeView {
+                    key: node.key,
+                    body: &node.body,
+                    shadowed: node.shadowed,
+                })
+                .collect(),
+            replace_generation: self.replace_generation,
+        }
+    }
+}
+
+/// An opaque comparison token: the model's view of a [`ModelContext`], with the harness's
+/// own bookkeeping (`ContextNode::source`) stripped out.
+///
+/// Private fields, no constructor, and no accessors — it can only be compared and printed.
+/// That is deliberate: it exists so the determinism theorem is statable in the API, and it
+/// must not become an alternative input to providers (`providers` takes `&ModelContext`, not
+/// `&ModelView`) — Global Constraint 10 requires that the only way to obtain something
+/// provider-shaped stays [`project`]. Borrowing from the `ModelContext` it was built from,
+/// with no way back to an owned value, keeps that constraint intact.
+///
+/// `PartialEq` but deliberately not `Eq`: [`ToolCallRef::args`](crate::surface::ToolCallRef)
+/// is a `serde_json::Value`, which has no `Eq` impl.
+#[derive(Clone, PartialEq, Debug)]
+pub struct ModelView<'a> {
+    system_prompt: Option<&'a SystemPrompt>,
+    tools: &'a [ToolSchemaSnapshot],
+    nodes: Vec<NodeView<'a>>,
+    replace_generation: u32,
+}
+
+/// One node as it appears in a [`ModelView`] — everything model-visible about a
+/// [`ContextNode`] except its `source`. Stays private to this module.
+#[derive(Clone, PartialEq, Debug)]
+struct NodeView<'a> {
+    key: SurfaceKey,
+    body: &'a NodeBody,
+    shadowed: bool,
 }
 
 impl ContextNode {
