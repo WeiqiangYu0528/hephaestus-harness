@@ -10,17 +10,6 @@ use crate::content::{ContentBlock, ErrorClass, SystemPrompt, ToolSchemaSnapshot}
 use crate::ids::{Seq, StepId, ToolCallId};
 use crate::surface_key::{Lane, SurfaceKey, SurfaceOp, SurfaceRange};
 
-mod sealed {
-    /// Implemented only for the five surface payloads in this module. Prevents any
-    /// downstream type from posing as a surface payload.
-    ///
-    /// Not yet bounded on anything within this task — later tasks constrain generic
-    /// helpers on it. `allow(dead_code)` documents that this is deliberate, not an
-    /// unused leftover.
-    #[allow(dead_code)]
-    pub trait SurfacePayload {}
-}
-
 /// THE CLOSED SET. Adding a variant extends what the model can see and requires updating
 /// `NAMES`, `VARIANTS`, `kind()`, `op()`, the census test, and docs/design/events-crate.md
 /// §3.1 in the same change. Deliberately NOT `#[non_exhaustive]`.
@@ -108,8 +97,6 @@ pub struct Preamble {
     pub tools: Vec<ToolSchemaSnapshot>,
 }
 
-impl sealed::SurfacePayload for Preamble {}
-
 /// A message attributed to the human, or synthesized on their behalf. Exists so every
 /// origin of user-visible input — typed, steered, follow-up, injected instructions, or
 /// synthetic — is recorded uniformly.
@@ -124,8 +111,6 @@ pub struct UserMessage {
     /// The message content.
     pub content: Vec<ContentBlock>,
 }
-
-impl sealed::SurfacePayload for UserMessage {}
 
 /// Where a `UserMessage` came from.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
@@ -159,8 +144,6 @@ pub struct AssistantMessage {
     /// Exactly which `StreamDelta` events assembled this message. May be empty.
     pub source_deltas: Vec<Seq>,
 }
-
-impl sealed::SurfacePayload for AssistantMessage {}
 
 /// One tool call as issued by the model, referenced (not owned) by the assistant message
 /// that produced it.
@@ -209,8 +192,6 @@ pub struct ToolResult {
     /// What happened when the call was (or wasn't) run.
     pub outcome: ToolOutcome,
 }
-
-impl sealed::SurfacePayload for ToolResult {}
 
 impl ToolResult {
     /// `true` for `Failed` and `Synthetic` — what the provider renders as an error
@@ -276,8 +257,6 @@ pub struct Shadow {
     pub cause: ShadowCause,
 }
 
-impl sealed::SurfacePayload for Shadow {}
-
 /// The shadowing operation: which prior surface content is affected, and how.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -315,9 +294,16 @@ pub enum ShadowReplacement {
     },
     /// Replaces a shadowed tool result. Required when superseding a `Lane::Results`
     /// slot, so eviction cannot break pairing.
+    ///
+    /// Deliberately carries NEITHER an error flag NOR a call id. Eviction replaces an
+    /// outcome's *rendering*, not the outcome: which call this answers and whether it
+    /// failed are both facts about the superseded `ToolResult`, which stays their single
+    /// source of truth. The projection inherits `call` and `is_error` together from the
+    /// target (§6.1). Do not "fix" this by adding either field — two sources for one fact
+    /// is how a failed `cargo build` came to project as a success, and how a supersede
+    /// could once emit a `tool_result` whose id matched no `tool_use` (a hard provider
+    /// 400).
     ToolResult {
-        /// The call the replaced result belongs to.
-        call: ToolCallId,
         /// The replacement content.
         content: Vec<ContentBlock>,
     },
@@ -397,7 +383,6 @@ mod tests {
                 target: SurfaceKey::node(StepId::new(0, 0), Lane::Results, 0),
             },
             replacement: ShadowReplacement::ToolResult {
-                call: ToolCallId::new("t1"),
                 content: vec![ContentBlock::text("evicted")],
             },
             cause: ShadowCause::OversizedOutput {
@@ -549,7 +534,6 @@ mod tests {
         let supersede = SurfaceEvent::Shadow(Shadow {
             op: ShadowOp::Supersede { target },
             replacement: ShadowReplacement::ToolResult {
-                call: ToolCallId::new("t1"),
                 content: vec![ContentBlock::text("evicted")],
             },
             cause: ShadowCause::OversizedOutput {
@@ -670,7 +654,6 @@ mod tests {
                     target: SurfaceKey::node(StepId::new(0, 0), Lane::Results, 0),
                 },
                 replacement: ShadowReplacement::ToolResult {
-                    call: ToolCallId::new("t1"),
                     content: vec![ContentBlock::text("evicted")],
                 },
                 cause: ShadowCause::OversizedOutput {

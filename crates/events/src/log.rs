@@ -24,9 +24,11 @@ pub struct EventLog {
     /// Whole-step ranges shadowed by a `Replace`, paired with the `Seq` of the `Shadow`
     /// that produced each one (reported as `AppendError::AppendIntoShadowedRange::shadowed_by`).
     shadow_ranges: Vec<(Seq, SurfaceRange)>,
-    /// Calls dispatched or skipped, with no result yet, paired with the `StepId` they were
-    /// dispatched/skipped in (needed to detect a `Replace` that would cross an open call).
-    open_calls: BTreeMap<ToolCallId, StepId>,
+    /// Calls dispatched or skipped, with no result yet, paired with the `(StepId, u16)`
+    /// coordinate they were dispatched/skipped at. The step half detects a `Replace` that
+    /// would cross an open call; the slot half is what makes `ResultCoordinateMismatch`
+    /// total — a `ToolResult` must match its dispatch's full coordinate, not just its step.
+    open_calls: BTreeMap<ToolCallId, (StepId, u16)>,
     /// Calls that already have a `ToolResult`.
     answered_calls: BTreeSet<ToolCallId>,
     has_preamble: bool,
@@ -45,7 +47,11 @@ enum Effect {
     /// A `Shadow::Replace` records its shadowed range.
     Replace { range: SurfaceRange },
     /// A journal dispatch/skip opens a call.
-    OpenCall { call: ToolCallId, step: StepId },
+    OpenCall {
+        call: ToolCallId,
+        step: StepId,
+        slot: u16,
+    },
     /// No index update (most journal events).
     None,
 }
@@ -70,7 +76,7 @@ impl EventLog {
     ///
     /// On any error `self` is unchanged: every check runs before any index is mutated.
     pub fn append(&mut self, at: Timestamp, body: EventBody) -> Result<Seq, AppendError> {
-        let effect = self.validate(&body)?;
+        let effect = self.check_append(&body)?;
         let seq = self.next_seq;
         self.apply(effect, seq);
         self.events.push(Event {
@@ -95,7 +101,7 @@ impl EventLog {
         if event.session != self.session {
             return Err(AppendError::WrongSession);
         }
-        let effect = self.validate(&event.body)?;
+        let effect = self.check_append(&event.body)?;
         self.apply(effect, event.seq);
         self.next_seq = event.seq.next();
         self.events.push(event);
@@ -135,7 +141,7 @@ impl EventLog {
     }
 
     /// Runs every check `append`/`append_event` share, without mutating any index.
-    fn validate(&self, body: &EventBody) -> Result<Effect, AppendError> {
+    fn check_append(&self, body: &EventBody) -> Result<Effect, AppendError> {
         match body {
             EventBody::Journal(journal_event) => Ok(Self::validate_journal(journal_event)),
             EventBody::Surface(surface_event) => self.validate_surface(surface_event),
@@ -145,10 +151,11 @@ impl EventLog {
     /// Journal events carry no log-relative invariant except opening a call.
     fn validate_journal(journal_event: &JournalEvent) -> Effect {
         match journal_event {
-            JournalEvent::ToolCallDispatched { call, step, .. }
-            | JournalEvent::ToolCallSkipped { call, step, .. } => Effect::OpenCall {
+            JournalEvent::ToolCallDispatched { call, step, slot, .. }
+            | JournalEvent::ToolCallSkipped { call, step, slot, .. } => Effect::OpenCall {
                 call: call.clone(),
                 step: *step,
+                slot: *slot,
             },
             _ => Effect::None,
         }
@@ -194,9 +201,23 @@ impl EventLog {
                         call: result.call.clone(),
                     });
                 }
-                if !self.open_calls.contains_key(&result.call) {
-                    return Err(AppendError::UnknownCall {
+                let &(dispatch_step, dispatch_slot) =
+                    self.open_calls
+                        .get(&result.call)
+                        .ok_or_else(|| AppendError::UnknownCall {
+                            call: result.call.clone(),
+                        })?;
+                // The result must land at the coordinate its dispatch declared. Left
+                // unchecked this is a second route to an unanswerable call: a `Replace`
+                // legally covers the *claimed* step while the call was dispatched
+                // elsewhere, and the pending result then hits `AppendIntoShadowedRange`
+                // forever — check 6c only guards the range against the dispatch step, so
+                // this is what makes that guard total.
+                if (dispatch_step, dispatch_slot) != (result.step, result.slot) {
+                    return Err(AppendError::ResultCoordinateMismatch {
                         call: result.call.clone(),
+                        expected: SurfaceKey::node(dispatch_step, Lane::Results, dispatch_slot),
+                        found: SurfaceKey::node(result.step, Lane::Results, result.slot),
                     });
                 }
                 let key = surface_event.op().key();
@@ -252,11 +273,16 @@ impl EventLog {
                     // Check 6c: no key in `range` may belong to a dispatched-but-
                     // unanswered call. Otherwise the pending `ToolResult`'s key would
                     // land inside the range, `AppendIntoShadowedRange` (check 7b) would
-                    // reject it, and the call would sit in `open_calls` forever.
+                    // reject it, and the call would sit in `open_calls` forever. Only the
+                    // step half of the coordinate matters here — the range addresses
+                    // whole steps, so the slot is irrelevant to whether it crosses this
+                    // open call.
                     // Iterate in `BTreeMap` order so the reported call is deterministic.
-                    if let Some((call, _)) = self.open_calls.iter().find(|(_, step)| {
-                        range.first_step() <= **step && **step <= range.last_step()
-                    }) {
+                    if let Some((call, _)) = self
+                        .open_calls
+                        .iter()
+                        .find(|(_, (step, _))| range.contains_step(*step))
+                    {
                         return Err(AppendError::ReplaceAcrossOpenCall {
                             range: *range,
                             call: call.clone(),
@@ -318,8 +344,8 @@ impl EventLog {
             Effect::Replace { range } => {
                 self.shadow_ranges.push((seq, range));
             }
-            Effect::OpenCall { call, step } => {
-                self.open_calls.insert(call, step);
+            Effect::OpenCall { call, step, slot } => {
+                self.open_calls.insert(call, (step, slot));
             }
             Effect::None => {}
         }
@@ -349,6 +375,19 @@ pub enum AppendError {
     DuplicateResult {
         /// The call that was already answered.
         call: ToolCallId,
+    },
+    /// A `ToolResult` landing at a different coordinate than its dispatch declared. Left
+    /// unchecked this is a second route to an unanswerable call: a `Replace` legally
+    /// covers the *claimed* step while the call was dispatched elsewhere, and the pending
+    /// result then hits `AppendIntoShadowedRange` forever. `ReplaceAcrossOpenCall` only
+    /// guards the dispatch step, so this check is what makes that guard total.
+    ResultCoordinateMismatch {
+        /// The call whose result disagreed with its dispatch.
+        call: ToolCallId,
+        /// The coordinate the dispatch declared.
+        expected: SurfaceKey,
+        /// The coordinate the result actually claimed.
+        found: SurfaceKey,
     },
     /// An `AssistantMessage` where `calls[i].slot != i as u16`.
     SlotNotDense {
@@ -432,6 +471,16 @@ impl std::fmt::Display for AppendError {
             }
             AppendError::DuplicateResult { call } => {
                 write!(f, "{call:?} already has a tool result")
+            }
+            AppendError::ResultCoordinateMismatch {
+                call,
+                expected,
+                found,
+            } => {
+                write!(
+                    f,
+                    "{call:?} result landed at {found:?}, but its dispatch declared {expected:?}"
+                )
             }
             AppendError::SlotNotDense { index, slot } => {
                 write!(
@@ -584,9 +633,15 @@ mod tests {
         })
     }
 
-    fn tool_result_replacement(call: &str) -> ShadowReplacement {
+    /// `_call` is vestigial: `ShadowReplacement::ToolResult` no longer carries a call id
+    /// (C1) — which call a supersede answers is inherited from the target it resolves, not
+    /// named by the replacement. Call sites keep passing a label anyway, purely so the test
+    /// reads "replacement standing in for call X"; a mismatched-call supersede is therefore
+    /// unrepresentable now, not merely rejected, and there is no runtime check left to test
+    /// for it (see the comment on `supersede_of_a_results_slot_needs_a_tool_result_replacement`
+    /// below).
+    fn tool_result_replacement(_call: &str) -> ShadowReplacement {
         ShadowReplacement::ToolResult {
-            call: ToolCallId::new(call),
             content: vec![ContentBlock::text("evicted")],
         }
     }
@@ -706,6 +761,74 @@ mod tests {
     }
 
     #[test]
+    fn result_at_the_wrong_coordinate_is_rejected() {
+        // I1 / check 4c. TDD note: against pre-fix code (no coordinate check between the
+        // `UnknownCall`/`DuplicateResult` checks and the occupancy checks), every `append`
+        // below that this test expects to fail would instead have SUCCEEDED — this test
+        // was run red against that code before `ResultCoordinateMismatch` was added.
+        let mut log = log_with_preamble();
+        log.append(Timestamp(1), tool_call_dispatched_body("t1", 0, 0, 0))
+            .unwrap();
+
+        // Wrong step: dispatched at (0,0)/Results/0, result claims step (0,1).
+        let err = log
+            .append(Timestamp(2), tool_result_body("t1", 0, 1, 0))
+            .unwrap_err();
+        assert_eq!(
+            err,
+            AppendError::ResultCoordinateMismatch {
+                call: ToolCallId::new("t1"),
+                expected: SurfaceKey::node(StepId::new(0, 0), Lane::Results, 0),
+                found: SurfaceKey::node(StepId::new(0, 1), Lane::Results, 0),
+            }
+        );
+
+        // Right step, wrong slot.
+        let err = log
+            .append(Timestamp(3), tool_result_body("t1", 0, 0, 3))
+            .unwrap_err();
+        assert_eq!(
+            err,
+            AppendError::ResultCoordinateMismatch {
+                call: ToolCallId::new("t1"),
+                expected: SurfaceKey::node(StepId::new(0, 0), Lane::Results, 0),
+                found: SurfaceKey::node(StepId::new(0, 0), Lane::Results, 3),
+            }
+        );
+
+        // The state proof, which is the point of the check: a legal `Replace` elsewhere in
+        // the log does not change the picture. A result mis-claiming a coordinate INSIDE
+        // that shadowed range is still rejected as a coordinate mismatch (not stranded
+        // behind `AppendIntoShadowedRange`), and the correctly-coordinated result for `t1`
+        // still succeeds afterward — the call was never stranded.
+        for step in 5..10u32 {
+            log.append(Timestamp(step as u64 + 10), user_message_body(0, step, 0))
+                .unwrap();
+        }
+        let range = SurfaceRange::new(StepId::new(0, 5), StepId::new(0, 9)).unwrap();
+        log.append(
+            Timestamp(20),
+            shadow_replace_body(range, user_replacement()),
+        )
+        .unwrap();
+
+        let err = log
+            .append(Timestamp(21), tool_result_body("t1", 0, 7, 0))
+            .unwrap_err();
+        assert_eq!(
+            err,
+            AppendError::ResultCoordinateMismatch {
+                call: ToolCallId::new("t1"),
+                expected: SurfaceKey::node(StepId::new(0, 0), Lane::Results, 0),
+                found: SurfaceKey::node(StepId::new(0, 7), Lane::Results, 0),
+            }
+        );
+
+        log.append(Timestamp(22), tool_result_body("t1", 0, 0, 0))
+            .unwrap();
+    }
+
+    #[test]
     fn skipped_call_may_be_answered() {
         let mut log = log_with_preamble();
         log.append(Timestamp(1), tool_call_skipped_body("t1", 0, 0, 0))
@@ -761,6 +884,12 @@ mod tests {
 
     #[test]
     fn supersede_of_a_results_slot_needs_a_tool_result_replacement() {
+        // A mismatched-call supersede — a `ShadowReplacement::ToolResult` naming a call
+        // other than the target's — used to be a runtime check (`ReplacementRoleMismatch`
+        // covered only the role, not the identity). After C1, `ShadowReplacement::ToolResult`
+        // carries no call id at all, so a replacement can no longer *name* a call to mismatch
+        // against — the defect is unrepresentable in the type, not merely rejected at append
+        // time. There is no test to write here: the compiler is the check.
         let mut log = log_with_preamble();
         log.append(Timestamp(1), tool_call_dispatched_body("t1", 0, 0, 0))
             .unwrap();

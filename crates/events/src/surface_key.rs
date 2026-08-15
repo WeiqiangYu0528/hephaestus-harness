@@ -130,13 +130,18 @@ impl SurfaceRange {
         self.through
     }
 
+    /// Whether `step` falls within this range.
+    pub fn contains_step(&self, step: StepId) -> bool {
+        self.from <= step && step <= self.through
+    }
+
     /// Whether `key` falls within this range.
     ///
     /// Always `false` for `SurfaceKey::Preamble` — the cache prefix is unshadowable.
     pub fn contains(&self, key: &SurfaceKey) -> bool {
         match key.step() {
             None => false,
-            Some(step) => self.from <= step && step <= self.through,
+            Some(step) => self.contains_step(step),
         }
     }
 
@@ -292,9 +297,13 @@ mod tests {
 
     #[test]
     fn deserializing_an_unknown_field_fails() {
+        // A VALID range (`from <= through`) plus an extra field, so this fails ONLY because
+        // of `deny_unknown_fields` on the private `Raw` shadow struct — an inverted range
+        // would fail for a different reason and `deserializing_an_inverted_range_fails`
+        // already covers that.
         assert!(
             serde_json::from_str::<SurfaceRange>(
-                r#"{"from":{"turn":1,"step":0},"through":{"turn":0,"step":0},"lane":2}"#
+                r#"{"from":{"turn":0,"step":0},"through":{"turn":0,"step":3},"lane":2}"#
             )
             .is_err()
         );

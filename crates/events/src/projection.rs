@@ -77,8 +77,16 @@ impl ModelContext {
         &self.nodes
     }
 
-    /// Number of `Shadow`s that produced a surviving node. Lets a client tell tail growth
-    /// from a rewrite, and lets `core` attribute a cache break to `HistoryRewritten`.
+    /// Number of `Shadow` events in the log — one per rewrite, **monotonic**, regardless
+    /// of whether the resulting node survived a later, wider shadow. Lets a client
+    /// distinguish tail growth from a rewrite and lets `core` attribute a cache break to
+    /// `HistoryRewritten` (dsh's `replaceGeneration`).
+    ///
+    /// It is deliberately NOT a census of surviving shadow nodes: a second, wider
+    /// compaction that swallows the first summary would leave such a count at 1, and a
+    /// client caching on it would miss a rewrite that definitely happened — defeating the
+    /// field's only purpose. A change detector that can fail to change is not a change
+    /// detector.
     pub fn replace_generation(&self) -> u32 {
         self.replace_generation
     }
@@ -181,18 +189,21 @@ fn covered_by_higher(shadows: &[(Seq, &Shadow)], key: SurfaceKey, seq: Seq) -> b
 
 /// The visible body a `Shadow`'s replacement projects to.
 ///
-/// `is_error` on a `ToolResult` replacement is **inherited** from the superseded target
-/// event, never hardcoded: `sh.op == Supersede { target }` resolves to the
-/// `SurfaceEvent::ToolResult` occupying `target`, via `surface_by_key`, and its
-/// `is_error()` is what this projects. `ShadowReplacement::ToolResult` deliberately
-/// carries no error flag of its own — eviction replaces an outcome's *rendering*, not the
-/// outcome, and whether the call failed has exactly one source of truth. Hardcoding
-/// `false` would make an evicted **failed** `cargo build` — the most common oversized
-/// output there is — project as a success.
+/// `call` AND `is_error` on a `ToolResult` replacement are both **inherited** from the
+/// superseded target event, never taken from the replacement or hardcoded:
+/// `sh.op == Supersede { target }` resolves to the `SurfaceEvent::ToolResult` occupying
+/// `target`, via `surface_by_key`, and its `call` and `is_error()` are what this projects.
+/// `ShadowReplacement::ToolResult` deliberately carries neither of its own — eviction
+/// replaces an outcome's *rendering*, not the outcome, and which call it answers and
+/// whether that call failed each have exactly one source of truth. Hardcoding `is_error`
+/// to `false` would make an evicted **failed** `cargo build` — the most common oversized
+/// output there is — project as a success; letting the replacement name its own `call`
+/// would let a supersede emit a `tool_result` whose id matches no `tool_use` at all.
 ///
 /// If the target cannot be resolved to a `ToolResult` (unreachable in practice: `append`
 /// rejects any `Supersede` whose target is missing, and a `Replace` has no single target),
-/// this defaults to `false` and stays total rather than panicking.
+/// this falls back to an empty call id and `is_error: false`, and stays total rather than
+/// panicking.
 fn shadow_replacement_body(
     op: &ShadowOp,
     replacement: &ShadowReplacement,
@@ -202,18 +213,18 @@ fn shadow_replacement_body(
         ShadowReplacement::User { content } => NodeBody::User {
             content: content.clone(),
         },
-        ShadowReplacement::ToolResult { call, content } => {
-            let is_error = match op {
-                ShadowOp::Supersede { target } => {
-                    matches!(
-                        surface_by_key.get(target),
-                        Some(SurfaceEvent::ToolResult(result)) if result.is_error()
-                    )
-                }
-                ShadowOp::Replace { .. } => false,
+        ShadowReplacement::ToolResult { content } => {
+            let (call, is_error) = match op {
+                ShadowOp::Supersede { target } => match surface_by_key.get(target) {
+                    Some(SurfaceEvent::ToolResult(result)) => {
+                        (result.call.clone(), result.is_error())
+                    }
+                    _ => (ToolCallId::new(""), false),
+                },
+                ShadowOp::Replace { .. } => (ToolCallId::new(""), false),
             };
             NodeBody::ToolResult {
-                call: call.clone(),
+                call,
                 content: content.clone(),
                 is_error,
             }
@@ -331,7 +342,12 @@ pub fn project(log: &EventLog) -> ModelContext {
     }
 
     nodes.sort_by_key(|node| node.key);
-    let replace_generation = nodes.iter().filter(|node| node.shadowed).count() as u32;
+    // The number of `Shadow` EVENTS in the log — one per rewrite, monotonic — not the
+    // count of surviving shadow-produced nodes (§6/I2). A wider, later compaction that
+    // swallows an earlier summary still counts both: the earlier rewrite happened, and a
+    // client attributing a cache break to `HistoryRewritten` must not miss it just because
+    // its node no longer survives.
+    let replace_generation = shadows.len() as u32;
 
     ModelContext {
         system_prompt,

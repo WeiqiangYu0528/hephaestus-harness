@@ -605,6 +605,7 @@ mod tests {
     #[test]
     fn every_journal_variant_round_trips() {
         let events = all_variants();
+        assert_eq!(events.len(), 28, "JournalEvent has 28 variants");
         let json = serde_json::to_string(&events).unwrap();
         let round_tripped: Vec<JournalEvent> = serde_json::from_str(&json).unwrap();
         assert_eq!(round_tripped, events);
@@ -718,10 +719,4 @@ mod tests {
             assert_eq!(round_tripped, sample);
         }
     }
-
-    // `error.rs` and `metrics.rs` declare no `const` items: retry budgets, backoff bases,
-    // and timeouts are `core`'s policy, not `events`'s data. Not mechanically checkable
-    // from within a test; verified by source review (see the task report).
-    #[test]
-    fn no_numeric_policy_constants() {}
 }

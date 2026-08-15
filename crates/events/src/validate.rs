@@ -42,14 +42,22 @@ pub enum LogViolation {
         /// The call named by the orphaned result.
         call: ToolCallId,
     },
-    /// A `ToolResult` whose `step`/`slot` disagrees with the slot its call was declared at.
+    /// A `ToolResult`'s coordinate disagrees with the assistant message that declared the
+    /// call. Both halves of the coordinate are carried so the message can never read "slot
+    /// 1 but slot 1" when it is the *step* that differs. (`append` already forces the
+    /// result to match its **dispatch**; this catches a dispatch that disagreed with the
+    /// assistant message.)
     SlotMismatch {
         /// The call whose result disagrees with its declaration.
         call: ToolCallId,
-        /// The slot (or step) the call was declared at.
-        declared: u16,
+        /// The step the assistant message declared this call at.
+        declared_step: StepId,
+        /// The slot the assistant message declared this call at.
+        declared_slot: u16,
+        /// The step the result actually claims.
+        actual_step: StepId,
         /// The slot the result actually claims.
-        actual: u16,
+        actual_slot: u16,
     },
     /// `ToolCallSkipped` with no `ToolOutcome::Synthetic` result (docs/design.md 2.4).
     SkippedWithoutSyntheticResult {
@@ -103,12 +111,14 @@ impl std::fmt::Display for LogViolation {
             }
             LogViolation::SlotMismatch {
                 call,
-                declared,
-                actual,
+                declared_step,
+                declared_slot,
+                actual_step,
+                actual_slot,
             } => {
                 write!(
                     f,
-                    "{call:?} declared at slot {declared} but resulted at slot {actual}"
+                    "{call:?} declared at {declared_step:?} slot {declared_slot} but resulted at {actual_step:?} slot {actual_slot}"
                 )
             }
             LogViolation::SkippedWithoutSyntheticResult { call } => {
@@ -135,6 +145,8 @@ impl std::fmt::Display for LogViolation {
         }
     }
 }
+
+impl std::error::Error for LogViolation {}
 
 /// Whole-log structural check. Run on import (docs/design.md 3.9), on crash recovery, and in
 /// tests — never on the hot path. Returns EVERY violation, not just the first. Never panics,
@@ -180,8 +192,10 @@ pub fn validate(log: &EventLog) -> Result<(), Vec<LogViolation>> {
             Some(result) if result.step != *step || result.slot != *slot => {
                 violations.push(LogViolation::SlotMismatch {
                     call: call.clone(),
-                    declared: *slot,
-                    actual: result.slot,
+                    declared_step: *step,
+                    declared_slot: *slot,
+                    actual_step: result.step,
+                    actual_slot: result.slot,
                 });
             }
             Some(_) => {}
@@ -485,10 +499,14 @@ mod tests {
 
     #[test]
     fn slot_mismatch_is_reported() {
-        // The assistant declares `t1` at slot 1; its result claims slot 2 instead — a
-        // *different* wrong slot than `a`'s real slot 0, so the two `ToolResult`s don't
-        // collide on the same `SurfaceKey` (append would reject that as `KeyOccupied`,
-        // which is exactly the kind of check `validate` must not duplicate).
+        // `EventLog::append` now rejects a `ToolResult` whose coordinate disagrees with
+        // ITS OWN dispatch (`AppendError::ResultCoordinateMismatch`, log.rs) — so a
+        // mismatch between a result and its dispatch can no longer reach `validate()` at
+        // all. What append cannot see is a dispatch that itself disagreed with the
+        // assistant message: here `t1` is declared at slot 1 by the assistant message, but
+        // its `ToolCallDispatched` names slot 2 instead. The eventual result matches ITS
+        // dispatch (slot 2), so `append` accepts every step below; only a whole-log pass
+        // can catch that the dispatch drifted from what the assistant actually declared.
         let mut log = log_with_preamble();
         log.append(Timestamp(1), step_started_body(0, 0)).unwrap();
         log.append(
@@ -503,7 +521,7 @@ mod tests {
         .unwrap();
         log.append(Timestamp(3), tool_call_dispatched_body("a", 0, 0, 0))
             .unwrap();
-        log.append(Timestamp(4), tool_call_dispatched_body("t1", 0, 0, 1))
+        log.append(Timestamp(4), tool_call_dispatched_body("t1", 0, 0, 2))
             .unwrap();
         log.append(Timestamp(5), tool_result_body("a", 0, 0, 0))
             .unwrap();
@@ -514,8 +532,10 @@ mod tests {
             validate(&log),
             Err(vec![LogViolation::SlotMismatch {
                 call: ToolCallId::new("t1"),
-                declared: 1,
-                actual: 2,
+                declared_step: StepId::new(0, 0),
+                declared_slot: 1,
+                actual_step: StepId::new(0, 0),
+                actual_slot: 2,
             }])
         );
     }
@@ -741,8 +761,10 @@ mod tests {
             },
             LogViolation::SlotMismatch {
                 call: ToolCallId::new("t1"),
-                declared: 0,
-                actual: 1,
+                declared_step: StepId::new(0, 0),
+                declared_slot: 0,
+                actual_step: StepId::new(0, 0),
+                actual_slot: 1,
             },
             LogViolation::SkippedWithoutSyntheticResult {
                 call: ToolCallId::new("t1"),

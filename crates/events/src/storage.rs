@@ -129,6 +129,30 @@ pub enum JsonlError {
     },
 }
 
+impl std::fmt::Display for JsonlError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            JsonlError::Io(e) => write!(f, "i/o error reading jsonl: {e}"),
+            JsonlError::Decode { line, source } => {
+                write!(f, "line {line}: failed to decode event: {source}")
+            }
+            JsonlError::Append { line, source } => {
+                write!(f, "line {line}: rejected by append: {source}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for JsonlError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            JsonlError::Io(e) => Some(e),
+            JsonlError::Decode { source, .. } => Some(source),
+            JsonlError::Append { source, .. } => Some(source),
+        }
+    }
+}
+
 /// Rebuilds an `EventLog` from a jsonl export, one line per `Event`. Every line goes through
 /// `EventLog::append_event`, so a corrupt or hand-edited export cannot produce a log that
 /// violates any append invariant — decoding a line is not enough to make it durable.
@@ -416,7 +440,6 @@ mod tests {
                     target: SurfaceKey::node(StepId::new(0, 0), Lane::Results, 0),
                 },
                 replacement: ShadowReplacement::ToolResult {
-                    call: ToolCallId::new("t1"),
                     content: vec![ContentBlock::text("preview")],
                 },
                 cause: ShadowCause::OversizedOutput {

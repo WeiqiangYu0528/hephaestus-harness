@@ -590,7 +590,10 @@ fn nested_compaction_shadows_the_earlier_summary() {
         }
         other => panic!("expected a User node, got {other:?}"),
     }
-    assert_eq!(context.replace_generation(), 1);
+    // Two `Shadow` events were applied to this log (the base compaction plus this nested
+    // one), even though only one summary node survives the second, wider replace —
+    // `replace_generation` counts applied shadows, not surviving shadow nodes (I2).
+    assert_eq!(context.replace_generation(), 2);
 }
 
 #[test]
@@ -600,6 +603,10 @@ fn oversized_output_is_superseded_in_place() {
     clock.append(&mut log, preamble_event(SYSTEM_PROMPT_TEXT));
     clock.append(&mut log, dispatched_event("bash", (0, 0), 1, "bash"));
     let full_output = "x".repeat(50_000);
+    // The call id of the result this eviction will supersede. Captured once so the
+    // assertion below can compare against it directly, rather than a separately
+    // hand-written literal that could drift from what was actually superseded.
+    let superseded_call = ToolCallId::new("bash");
     clock.append(
         &mut log,
         tool_result_ok_event("bash", (0, 0), 1, &full_output),
@@ -613,7 +620,6 @@ fn oversized_output_is_superseded_in_place() {
                 target: SurfaceKey::node(StepId::new(0, 0), Lane::Results, 1),
             },
             replacement: ShadowReplacement::ToolResult {
-                call: ToolCallId::new("bash"),
                 content: vec![ContentBlock::text(preview)],
             },
             cause: ShadowCause::OversizedOutput {
@@ -634,7 +640,9 @@ fn oversized_output_is_superseded_in_place() {
     assert!(results[0].shadowed());
     match results[0].body() {
         NodeBody::ToolResult { call, content, .. } => {
-            assert_eq!(call, &ToolCallId::new("bash"));
+            // `ShadowReplacement::ToolResult` carries no call id of its own (C1) — this
+            // must be inherited from the SUPERSEDED RESULT, not the replacement.
+            assert_eq!(call, &superseded_call);
             assert_eq!(content, &vec![ContentBlock::text(preview)]);
             assert_ne!(content, &vec![ContentBlock::text(full_output.clone())]);
         }
@@ -685,7 +693,6 @@ fn evicting_a_failed_result_stays_an_error() {
                 target: SurfaceKey::node(StepId::new(0, 0), Lane::Results, 1),
             },
             replacement: ShadowReplacement::ToolResult {
-                call: ToolCallId::new("bash"),
                 content: vec![ContentBlock::text(preview)],
             },
             cause: ShadowCause::OversizedOutput {
@@ -739,7 +746,6 @@ fn evicting_a_failed_result_stays_an_error() {
                 target: SurfaceKey::node(StepId::new(0, 0), Lane::Results, 1),
             },
             replacement: ShadowReplacement::ToolResult {
-                call: ToolCallId::new("bash"),
                 content: vec![ContentBlock::text(preview)],
             },
             cause: ShadowCause::OversizedOutput {
@@ -783,7 +789,6 @@ fn shadowing_never_touches_the_preamble() {
                 target: SurfaceKey::node(StepId::new(0, 4), Lane::Results, 1),
             },
             replacement: ShadowReplacement::ToolResult {
-                call: ToolCallId::new("bash"),
                 content: vec![ContentBlock::text("preview")],
             },
             cause: ShadowCause::OversizedOutput {
