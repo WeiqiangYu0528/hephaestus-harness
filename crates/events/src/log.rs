@@ -220,6 +220,7 @@ impl EventLog {
                     if is_results_slot != is_tool_result_replacement {
                         return Err(AppendError::ReplacementRoleMismatch { key: *target });
                     }
+                    self.check_not_shadowed(*target)?;
                     Ok(Effect::Supersede { target: *target })
                 }
                 ShadowOp::Replace { range } => {
@@ -253,8 +254,9 @@ impl EventLog {
         Ok(())
     }
 
-    /// Rejects a non-`Shadow` surface event whose key falls inside an existing `Replace`
-    /// range. `Shadow` events never call this — a widening `Replace` legitimately lands
+    /// Rejects a key that falls inside an existing `Replace` range. Every surface event
+    /// except `Shadow::Replace` calls this — for `Shadow::Supersede` the checked key is its
+    /// `target`. `Replace` never calls this — a widening `Replace` legitimately lands
     /// inside an earlier range (nested compaction).
     fn check_not_shadowed(&self, key: SurfaceKey) -> Result<(), AppendError> {
         if let Some(&(shadowed_by, _)) = self
@@ -346,9 +348,10 @@ pub enum AppendError {
         /// The range that adds nothing new.
         range: SurfaceRange,
     },
-    /// A non-`Shadow` surface event whose key falls inside an existing `Replace` range.
-    /// Its `Seq` is higher than the shadow's, so the projection does not hide it and it
-    /// surfaces beside the summary — breaking the pairing guarantee (spec §6.1).
+    /// A surface event other than `Shadow::Replace` whose key falls inside an existing
+    /// `Replace` range (for `Shadow::Supersede` the checked key is its `target`). Its `Seq`
+    /// is higher than the shadow's, so the projection does not hide it and it surfaces
+    /// beside the summary — breaking the pairing guarantee (spec §6.1).
     AppendIntoShadowedRange {
         /// The key that landed inside a shadowed range.
         key: SurfaceKey,
@@ -882,6 +885,59 @@ mod tests {
         log.append(
             Timestamp(16),
             shadow_supersede_body(outside_target, tool_result_replacement("t1")),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn supersede_into_a_shadowed_range_is_rejected() {
+        // Plan amendment 661a19c, Task 4 check 7b: the shadowed-range exemption is
+        // `Replace`-only, not `Shadow`-wide. A `Supersede` whose `target` falls inside an
+        // already-`Replace`d range must be rejected for the same reason a direct append is:
+        // its `Seq` is higher than the `Replace`'s, so `covered_by_higher` cannot hide the
+        // preview node and it surfaces orphaned beside the summary.
+        let mut log = log_with_preamble();
+        for step in 0..4u32 {
+            log.append(Timestamp(step as u64 + 1), user_message_body(0, step, 0))
+                .unwrap();
+        }
+        log.append(Timestamp(5), tool_call_dispatched_body("t1", 0, 2, 1))
+            .unwrap();
+        log.append(Timestamp(6), tool_result_body("t1", 0, 2, 1))
+            .unwrap();
+
+        let range = SurfaceRange::new(StepId::new(0, 0), StepId::new(0, 3)).unwrap();
+        let replace_seq = log
+            .append(
+                Timestamp(10),
+                shadow_replace_body(range, user_replacement()),
+            )
+            .unwrap();
+
+        let target = SurfaceKey::node(StepId::new(0, 2), Lane::Results, 1);
+        let err = log
+            .append(
+                Timestamp(11),
+                shadow_supersede_body(target, tool_result_replacement("t1")),
+            )
+            .unwrap_err();
+        assert_eq!(
+            err,
+            AppendError::AppendIntoShadowedRange {
+                key: target,
+                shadowed_by: replace_seq,
+            }
+        );
+
+        // Positive control: a `Supersede` of a node OUTSIDE the range still succeeds.
+        log.append(Timestamp(12), tool_call_dispatched_body("t2", 0, 10, 0))
+            .unwrap();
+        log.append(Timestamp(13), tool_result_body("t2", 0, 10, 0))
+            .unwrap();
+        let outside_target = SurfaceKey::node(StepId::new(0, 10), Lane::Results, 0);
+        log.append(
+            Timestamp(14),
+            shadow_supersede_body(outside_target, tool_result_replacement("t2")),
         )
         .unwrap();
     }
