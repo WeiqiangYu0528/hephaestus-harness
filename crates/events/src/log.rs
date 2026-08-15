@@ -5,7 +5,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::event::{Event, EventBody};
-use crate::ids::{Seq, SessionId, Timestamp, ToolCallId};
+use crate::ids::{Seq, SessionId, StepId, Timestamp, ToolCallId};
 use crate::journal::JournalEvent;
 use crate::surface::{ShadowOp, ShadowReplacement, SurfaceEvent};
 use crate::surface_key::{Lane, SurfaceKey, SurfaceRange};
@@ -24,8 +24,9 @@ pub struct EventLog {
     /// Whole-step ranges shadowed by a `Replace`, paired with the `Seq` of the `Shadow`
     /// that produced each one (reported as `AppendError::AppendIntoShadowedRange::shadowed_by`).
     shadow_ranges: Vec<(Seq, SurfaceRange)>,
-    /// Calls dispatched or skipped, with no result yet.
-    open_calls: BTreeSet<ToolCallId>,
+    /// Calls dispatched or skipped, with no result yet, paired with the `StepId` they were
+    /// dispatched/skipped in (needed to detect a `Replace` that would cross an open call).
+    open_calls: BTreeMap<ToolCallId, StepId>,
     /// Calls that already have a `ToolResult`.
     answered_calls: BTreeSet<ToolCallId>,
     has_preamble: bool,
@@ -44,7 +45,7 @@ enum Effect {
     /// A `Shadow::Replace` records its shadowed range.
     Replace { range: SurfaceRange },
     /// A journal dispatch/skip opens a call.
-    OpenCall { call: ToolCallId },
+    OpenCall { call: ToolCallId, step: StepId },
     /// No index update (most journal events).
     None,
 }
@@ -59,7 +60,7 @@ impl EventLog {
             occupied: BTreeMap::new(),
             superseded: BTreeSet::new(),
             shadow_ranges: Vec::new(),
-            open_calls: BTreeSet::new(),
+            open_calls: BTreeMap::new(),
             answered_calls: BTreeSet::new(),
             has_preamble: false,
         }
@@ -144,8 +145,11 @@ impl EventLog {
     /// Journal events carry no log-relative invariant except opening a call.
     fn validate_journal(journal_event: &JournalEvent) -> Effect {
         match journal_event {
-            JournalEvent::ToolCallDispatched { call, .. }
-            | JournalEvent::ToolCallSkipped { call, .. } => Effect::OpenCall { call: call.clone() },
+            JournalEvent::ToolCallDispatched { call, step, .. }
+            | JournalEvent::ToolCallSkipped { call, step, .. } => Effect::OpenCall {
+                call: call.clone(),
+                step: *step,
+            },
             _ => Effect::None,
         }
     }
@@ -190,7 +194,7 @@ impl EventLog {
                         call: result.call.clone(),
                     });
                 }
-                if !self.open_calls.contains(&result.call) {
+                if !self.open_calls.contains_key(&result.call) {
                     return Err(AppendError::UnknownCall {
                         call: result.call.clone(),
                     });
@@ -224,6 +228,17 @@ impl EventLog {
                     Ok(Effect::Supersede { target: *target })
                 }
                 ShadowOp::Replace { range } => {
+                    // Check 6a: `Replace` requires a `User` replacement. A compaction
+                    // summary is prose; a `ToolResult` replacement here would place a
+                    // tool-result node at the range head with no preceding tool call — a
+                    // pairing violation. Together with the `Supersede` role check, the
+                    // rule is uniform: superseding a `Results` slot requires
+                    // `ToolResult`, everything else requires `User`.
+                    if !matches!(shadow.replacement, ShadowReplacement::User { .. }) {
+                        return Err(AppendError::ReplacementRoleMismatch {
+                            key: surface_event.op().key(),
+                        });
+                    }
                     let has_target = self.occupied.keys().any(|key| range.contains(key));
                     if !has_target {
                         return Err(AppendError::ShadowTargetMissing {
@@ -232,6 +247,19 @@ impl EventLog {
                                 lane: Lane::Prelude,
                                 slot: 0,
                             },
+                        });
+                    }
+                    // Check 6c: no key in `range` may belong to a dispatched-but-
+                    // unanswered call. Otherwise the pending `ToolResult`'s key would
+                    // land inside the range, `AppendIntoShadowedRange` (check 7b) would
+                    // reject it, and the call would sit in `open_calls` forever.
+                    // Iterate in `BTreeMap` order so the reported call is deterministic.
+                    if let Some((call, _)) = self.open_calls.iter().find(|(_, step)| {
+                        range.first_step() <= **step && **step <= range.last_step()
+                    }) {
+                        return Err(AppendError::ReplaceAcrossOpenCall {
+                            range: *range,
+                            call: call.clone(),
                         });
                     }
                     if self
@@ -290,8 +318,8 @@ impl EventLog {
             Effect::Replace { range } => {
                 self.shadow_ranges.push((seq, range));
             }
-            Effect::OpenCall { call } => {
-                self.open_calls.insert(call);
+            Effect::OpenCall { call, step } => {
+                self.open_calls.insert(call, step);
             }
             Effect::None => {}
         }
@@ -357,6 +385,15 @@ pub enum AppendError {
         key: SurfaceKey,
         /// The `Seq` of the `Shadow` whose range contains it.
         shadowed_by: Seq,
+    },
+    /// A `Replace` whose range contains a dispatched-but-unanswered call. The pending
+    /// `ToolResult`'s key is inside the range, so `AppendIntoShadowedRange` would reject it
+    /// and the call would sit in `open_calls` forever.
+    ReplaceAcrossOpenCall {
+        /// The range that would cross the open call.
+        range: SurfaceRange,
+        /// The call that hasn't been answered yet.
+        call: ToolCallId,
     },
     /// Superseding a `Lane::Results` node with a non-`ToolResult` replacement, or
     /// superseding a non-`Results` node with a `ToolResult` replacement.
@@ -424,6 +461,12 @@ impl std::fmt::Display for AppendError {
                 write!(
                     f,
                     "{key:?} falls inside the range shadowed by {shadowed_by:?}"
+                )
+            }
+            AppendError::ReplaceAcrossOpenCall { range, call } => {
+                write!(
+                    f,
+                    "{range:?} would cross open call {call:?}, which has no result yet"
                 )
             }
             AppendError::ReplacementRoleMismatch { key } => {
@@ -940,6 +983,76 @@ mod tests {
             shadow_supersede_body(outside_target, tool_result_replacement("t2")),
         )
         .unwrap();
+    }
+
+    #[test]
+    fn replace_with_a_tool_result_replacement_is_rejected() {
+        // Plan amendment df01b66, Task 4 check 6a: a `Replace` requires a `User`
+        // replacement. A `ToolResult` replacement here would place a tool-result node at
+        // the range head with no preceding tool call — a pairing violation.
+        let mut log = log_with_preamble();
+        log.append(Timestamp(1), user_message_body(0, 0, 0))
+            .unwrap();
+        log.append(Timestamp(2), user_message_body(0, 1, 0))
+            .unwrap();
+        let range = SurfaceRange::new(StepId::new(0, 0), StepId::new(0, 1)).unwrap();
+        let key = SurfaceKey::node(StepId::new(0, 0), Lane::Prelude, 0);
+
+        let err = log
+            .append(
+                Timestamp(3),
+                shadow_replace_body(range, tool_result_replacement("t1")),
+            )
+            .unwrap_err();
+        assert_eq!(err, AppendError::ReplacementRoleMismatch { key });
+
+        // Positive control: the identical `Replace` with a `User` replacement succeeds.
+        log.append(Timestamp(4), shadow_replace_body(range, user_replacement()))
+            .unwrap();
+    }
+
+    #[test]
+    fn replace_across_an_open_call_is_rejected() {
+        // Plan amendment df01b66, Task 4 check 6c: the state-hole guard. A `Replace`
+        // whose range crosses a dispatched-but-unanswered call must be rejected, or the
+        // call's pending `ToolResult` would land inside the shadowed range and
+        // `AppendIntoShadowedRange` would strand it in `open_calls` forever.
+        let mut log = log_with_preamble();
+        log.append(Timestamp(1), user_message_body(0, 0, 0))
+            .unwrap();
+        log.append(Timestamp(2), tool_call_dispatched_body("t1", 0, 1, 0))
+            .unwrap();
+
+        let range = SurfaceRange::new(StepId::new(0, 0), StepId::new(0, 1)).unwrap();
+        let err = log
+            .append(Timestamp(3), shadow_replace_body(range, user_replacement()))
+            .unwrap_err();
+        assert_eq!(
+            err,
+            AppendError::ReplaceAcrossOpenCall {
+                range,
+                call: ToolCallId::new("t1"),
+            }
+        );
+
+        // Positive control (ii): a `Replace` that does not cover the open call's step
+        // succeeds while the call is still open.
+        let narrower_range = SurfaceRange::new(StepId::new(0, 0), StepId::new(0, 0)).unwrap();
+        log.append(
+            Timestamp(4),
+            shadow_replace_body(narrower_range, user_replacement()),
+        )
+        .unwrap();
+
+        // The state assertion that gives the test its point: after the rejection above,
+        // the pending `ToolResult` still succeeds — the call was never stranded.
+        log.append(Timestamp(5), tool_result_body("t1", 0, 1, 0))
+            .unwrap();
+
+        // Positive control (i): answering the call first, then the same wide `Replace`,
+        // succeeds.
+        log.append(Timestamp(6), shadow_replace_body(range, user_replacement()))
+            .unwrap();
     }
 
     #[test]
