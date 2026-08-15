@@ -1,0 +1,1117 @@
+# `events` — Design Spec
+
+The foundation crate. Defines the append-only session event vocabulary, the closed-surface
+invariant, the ordering/causality model that makes overlapped tool execution replayable, and
+the projection function that turns a log into the model-visible context.
+
+Binding parent decisions: [docs/design.md](../design.md) 2.1 (event-sourced state), 2.3
+(overlapped execution), 2.4 (steering + synthetic results), 2.7 (frozen prompt / cache-prefix
+invariant), 3.1 (closed-surface invariant, SQLite + jsonl), 3.2 (shadow-summary compaction),
+3.4 (oversized-output eviction), 3.10 (metrics-as-events, replay runner), 4.2 (crate graph),
+4.3 (central error/retry taxonomy). This spec does not re-decide any of them; genuine
+disagreements are parked in [§10 Open questions](#10-open-questions).
+
+Status: spec, pre-implementation. Implementation plan:
+[docs/plans/events-crate-plan.md](../plans/events-crate-plan.md).
+
+---
+
+## 1. What this crate is, and is not
+
+`events` is a **vocabulary crate**. It owns:
+
+- the event types and their serde encoding,
+- the *positions* those events occupy on the model-visible surface,
+- an in-memory `EventLog` that mints sequence numbers and rejects structurally illegal appends,
+- `project()`: log → `ModelContext`,
+- `validate()`: whole-log structural check (for imports, replay, and crash recovery),
+- the JSONL codec and the row shape the SQLite layer stores.
+
+It owns **no behavior**. Zero internal dependencies (enforced by `scripts/check_boundaries.py`),
+and external dependencies limited to `serde` + `serde_json` + `std`. In particular:
+
+| Tempting to put here | Actually belongs in | Why |
+|---|---|---|
+| Anthropic/OpenAI content-block types, wire encoding | `providers` | `ModelContext` is the boundary; providers translate it. Events store neutral `ContentBlock`s. |
+| Tool definitions, JSON-schema builders, renderers | `tools` | Events store an opaque `serde_json::Value` for args and an opaque `ToolSchemaSnapshot` for the catalog. |
+| Approval policy, allowlist matching, bash parsing | `core` (`ToolOrchestrator`) | Events record the *decision*, never how it was reached. |
+| Retry budgets, backoff constants, timeouts | `core` | AGENTS.md requires every retry constant to cite its incident. `events` holds the taxonomy (`ErrorClass`, `Recovery`), not the numbers. |
+| Token counting, pricing, context-window tables | `core` / `providers` | Events record measured numbers; they do not know how to measure. |
+| SQLite, WAL, transactions, single-writer locking | `server` | `events` exposes `EventRow` and the JSONL codec; persistence is the server's job. |
+| Clocks, UUID/ULID generation, RNG | callers | `events` never reads a clock or generates an id. Timestamps and session/tool-call ids are *supplied*. This is what makes replay bit-exact and tests deterministic. |
+| Compaction strategy, summarizer prompts, cut-point search | `core` | `events` defines which cuts are *legal* (structurally); choosing one is policy. |
+
+Consequences of "no clock, no RNG": every constructor is a pure function of its arguments, so a
+replay of the same log produces the same objects, and the whole crate is testable without mocks.
+
+---
+
+## 2. Identifiers and the surface coordinate system
+
+```rust
+/// Position in the session's total log order. Minted by `EventLog::append`, never by hand.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct Seq(pub u64);
+
+/// Milliseconds since the Unix epoch, supplied by the caller. Never an ordering authority.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct Timestamp(pub u64);
+
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct SessionId(String);
+
+/// Provider-assigned tool-call id (e.g. Anthropic `toolu_...`). Opaque to this crate.
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct ToolCallId(String);
+
+/// Identifies a queued steering/follow-up item so enqueue and drain can be paired.
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct SteerItemId(String);
+
+/// Ordinal of a turn within a session (0-based).
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct TurnId(pub u32);
+
+/// A step is one model request plus the tools it called. `(turn, step)` is 0-based, dense.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Serialize, Deserialize)]
+pub struct StepId { pub turn: TurnId, pub step: u32 }
+```
+
+Turn/step vocabulary follows dsh: *a step is one model request plus the tools it calls; a turn
+is zero or more steps.* Both ordinals are assigned by the `core` loop, dense and monotonic.
+
+### 2.1 The surface coordinate
+
+The model-visible context is not "the log in log order". It is a set of **nodes**, each at a
+coordinate that is *derived from the event's typed identity* — never stored free-form, never
+derived from `Seq`:
+
+```rust
+/// Ordering band within a step. Derived `Ord` = declaration order.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Lane {
+    /// User-role messages admitted before the step's model request:
+    /// human input, steering, follow-ups, project instructions, synthetic continues.
+    Prelude,
+    /// The step's single assistant message.
+    Assistant,
+    /// One slot per tool call the assistant emitted, in the assistant's own call order.
+    Results,
+}
+
+/// Total order over the model-visible surface. Derived `Ord`: `Preamble` sorts before every
+/// `Node`; `Node`s sort lexicographically by `(step, lane, slot)`.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SurfaceKey {
+    /// The frozen session preamble. Exactly one per session; structurally unshadowable.
+    Preamble,
+    Node { step: StepId, lane: Lane, slot: u16 },
+}
+
+/// An inclusive range of **whole steps**. This is the only shape a compaction cut can take,
+/// which is how "never cut mid-tool-result" is made unrepresentable rather than merely checked.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct SurfaceRange { pub from: StepId, pub through: StepId }
+
+impl SurfaceRange {
+    /// `false` for `SurfaceKey::Preamble` — the cache prefix can never be inside a cut.
+    pub fn contains(&self, key: &SurfaceKey) -> bool;
+    pub fn overlaps(&self, other: &SurfaceRange) -> bool;
+    pub fn covers(&self, other: &SurfaceRange) -> bool;
+}
+
+/// Where an event lands on the surface. Computed by `SurfaceEvent::op()`, never stored on
+/// the append-only variants — see §3.2.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SurfaceOp {
+    Append { at: SurfaceKey },
+    /// Compaction: shadow whole steps, place the replacement at the range head.
+    Replace { range: SurfaceRange },
+    /// Oversized-output eviction: replace exactly one node in place.
+    Supersede { target: SurfaceKey },
+}
+
+impl SurfaceOp {
+    /// The coordinate the resulting node occupies.
+    /// `Append{at} -> at`; `Replace{range} -> Node{ step: range.from, lane: Prelude, slot: 0 }`;
+    /// `Supersede{target} -> target`.
+    pub fn key(&self) -> SurfaceKey;
+}
+```
+
+Three properties fall out of this and carry most of the design's weight:
+
+1. **Surface order is independent of log order.** A tool result's coordinate is fixed at
+   dispatch time by `(step, Results, slot)` where `slot` is the call's index in the assistant
+   message. Whichever of two overlapped tools finishes first, the projection renders them in
+   the model's call order. This is dsh's rule — *only dispatch and body overlap; durable
+   results stay model-ordered* — expressed as a type rather than a convention.
+2. **Illegal compaction cuts are unrepresentable.** `SurfaceRange` addresses whole steps, so a
+   cut cannot land between an assistant message and its tool results, or between two result
+   slots. pi and openclaw both enforce this at runtime by snapping a cut point; here there is
+   nothing to snap.
+3. **The cache prefix is unshadowable.** `SurfaceKey::Preamble` is not a `Node`, so no
+   `SurfaceRange` can contain it. design.md 2.7's "frozen at session start, never rewritten"
+   is therefore structural, not a code-review rule.
+
+---
+
+## 3. The closed surface
+
+### 3.1 The five surface events
+
+```rust
+/// The closed set. Only these five event bodies may put bytes in front of the model.
+/// Adding a variant is a deliberate act: update `NAMES`, `VARIANTS`, `op()`, `kind()`,
+/// the census test, and §3.1 of this document in the same change.
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum SurfaceEvent {
+    Preamble(Preamble),
+    UserMessage(UserMessage),
+    AssistantMessage(AssistantMessage),
+    ToolResult(ToolResult),
+    Shadow(Shadow),
+}
+
+impl SurfaceEvent {
+    pub const VARIANTS: usize = 5;
+    pub const NAMES: [&'static str; Self::VARIANTS] =
+        ["preamble", "user_message", "assistant_message", "tool_result", "shadow"];
+
+    /// Exhaustive match, no wildcard arm — adding a variant is a compile error here.
+    pub fn kind(&self) -> &'static str;
+    /// The surface coordinate/operation. Derived, not stored (except for `Shadow`).
+    pub fn op(&self) -> SurfaceOp;
+    pub fn step(&self) -> Option<StepId>;
+}
+```
+
+Payloads:
+
+```rust
+/// The frozen model-visible prefix: system prompt + the tool catalog as sent.
+/// Exactly one per session, appended before any turn. Snapshotting the catalog is what makes
+/// replay exact (design.md 3.10) and makes tool-schema drift a visible cache-break cause.
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+pub struct Preamble {
+    pub system_prompt: SystemPrompt,
+    pub tools: Vec<ToolSchemaSnapshot>,
+}
+
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct SystemPrompt(pub String);
+
+/// Opaque snapshot of one tool as advertised to the provider. `events` never interprets
+/// `input_schema`; `tools` owns its construction.
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+pub struct ToolSchemaSnapshot {
+    pub name: String,
+    pub description: String,
+    pub input_schema: serde_json::Value,
+}
+
+/// A user-role message. All dynamic content enters the surface this way (design.md 2.7).
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+pub struct UserMessage {
+    pub step: StepId,
+    /// Position within the step's prelude, in admission order.
+    pub slot: u16,
+    pub origin: UserOrigin,
+    pub content: Vec<ContentBlock>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UserOrigin {
+    /// Typed by the operator to open or continue a turn.
+    Human,
+    /// Drained from the steer channel (design.md 2.4).
+    Steer,
+    /// Drained from the follow-up channel.
+    FollowUp,
+    /// AGENTS.md / CLAUDE.md content, injected as an append-only user message.
+    ProjectInstructions,
+    /// Harness-authored nudge (e.g. "continue") that the model must see as user input.
+    Synthetic,
+}
+
+/// The anchor for one provider response. Assembled from durable `StreamDelta` journal events;
+/// `source_deltas` names exactly which ones (dsh's `sourceEventSeqs`), including the empty
+/// list for a content-less finish.
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+pub struct AssistantMessage {
+    pub step: StepId,
+    pub content: Vec<ContentBlock>,
+    /// Model order. Defines the `Results` slots for this step. `calls[i].slot == i`.
+    pub calls: Vec<ToolCallRef>,
+    pub stop_reason: StopReason,
+    pub source_deltas: Vec<Seq>,
+}
+
+/// What the model emitted. If the harness repairs malformed arguments before dispatch, the
+/// repaired form appears on `JournalEvent::ToolCallDispatched`, never here — the surface shows
+/// the model what it actually said.
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+pub struct ToolCallRef {
+    pub id: ToolCallId,
+    pub slot: u16,
+    pub name: String,
+    pub args: serde_json::Value,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StopReason { EndTurn, ToolUse, MaxTokens, StopSequence, Refusal, Aborted, Error }
+
+/// Fills exactly one `Results` slot. Every dispatched *or skipped* call gets exactly one of
+/// these — the paired-result rule (design.md 2.4, openclaw's synthetic results).
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+pub struct ToolResult {
+    pub call: ToolCallId,
+    pub step: StepId,
+    /// Redundant with the assistant message's `calls[i].slot`; stored so the surface
+    /// coordinate is derivable without walking the log. `validate()` checks agreement.
+    pub slot: u16,
+    pub outcome: ToolOutcome,
+}
+
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum ToolOutcome {
+    Ok { content: Vec<ContentBlock> },
+    /// The tool ran and failed. `class` comes from the central taxonomy (§6).
+    Failed { class: ErrorClass, message: String },
+    /// The tool never ran. Emitted so the transcript stays structurally paired.
+    Synthetic { reason: SyntheticReason, message: String },
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SyntheticReason {
+    /// A queued steer message skipped the unstarted tail of the batch.
+    SteeredAway,
+    /// The turn was aborted (user interrupt, crash recovery).
+    Aborted,
+    /// The approval policy denied it.
+    Denied,
+    /// Approval was never answered within the orchestrator's window.
+    ApprovalTimeout,
+}
+
+/// Compaction and oversized-output eviction. Never mutates: appends a node that shadows or
+/// replaces existing ones (dsh). The shadowed events stay in the log for replay and export.
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+pub struct Shadow {
+    pub op: ShadowOp,
+    pub replacement: ShadowReplacement,
+    pub cause: ShadowCause,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ShadowOp {
+    /// Compaction: whole steps only.
+    Replace { range: SurfaceRange },
+    /// Eviction: one node, in place.
+    Supersede { target: SurfaceKey },
+}
+
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+#[serde(tag = "as", rename_all = "snake_case")]
+pub enum ShadowReplacement {
+    /// Renders as a user-role node. Used by compaction.
+    User { content: Vec<ContentBlock> },
+    /// Renders as a tool result for `call`. Required when superseding a `Results` slot, so
+    /// eviction cannot break call/result pairing.
+    ToolResult { call: ToolCallId, content: Vec<ContentBlock> },
+}
+
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+#[serde(tag = "cause", rename_all = "snake_case")]
+pub enum ShadowCause {
+    /// design.md 3.2, v1 tier: cheap pruning, no model call.
+    Pruning { nodes_pruned: u32 },
+    /// design.md 3.2, v1.1 tier: summary event shadowing a range.
+    Summary { model: String, tokens_before: u64, tokens_after: u64 },
+    /// design.md 3.4: full output stays in the log, preview + path go to the model.
+    OversizedOutput { path: String, bytes: u64, tokens: u64 },
+}
+```
+
+Neutral content:
+
+```rust
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ContentBlock {
+    Text { text: String },
+    Thinking { text: String, signature: Option<String> },
+}
+```
+
+### 3.2 How "model-visible ⟺ logged" is enforced
+
+The invariant has two halves, and they are enforced differently.
+
+**(a) Everything model-visible is logged.** Seven mechanisms, all machine-checkable:
+
+1. **Split body.** `EventBody` is `Surface(SurfaceEvent) | Journal(JournalEvent)`. `project()`
+   matches exclusively on `EventBody::Surface`; a journal-only log projects to a context with
+   no nodes. This is a test, not a comment.
+2. **Closed enum + census.** `SurfaceEvent` is not `#[non_exhaustive]`, carries
+   `VARIANTS`/`NAMES` constants, and a `surface_set_is_closed` test asserts the exact list.
+   Adding a variant fails the test and forces a spec update — the same discipline as the
+   `ALLOWED` map in `scripts/check_boundaries.py`.
+3. **No wildcard arms.** `kind()`, `op()`, and `project()`'s dispatch match `SurfaceEvent`
+   exhaustively with no `_` arm, so a new variant is a compile error until it is placed.
+4. **Sealed payloads.** A private `sealed::SurfacePayload` trait is implemented for the five
+   payload structs only; downstream crates cannot mint a type that poses as a surface payload.
+5. **Derived coordinates.** `op()` computes the coordinate from typed identity for four of the
+   five variants. Only `Shadow` carries an explicit op, because relocation *is* its payload.
+   Nothing can place a node at an arbitrary coordinate.
+6. **No public constructor for `ModelContext`.** Its fields are private, it has no
+   `Deserialize` impl, and the only function returning one is `project(&EventLog)`. `core`,
+   `providers`, and `server` therefore *cannot* hand a provider a context that is not a
+   projection of a log — the invariant crosses crate boundaries by type, not by review.
+7. **Provenance on every node.** Each `ContextNode` carries `source: Seq`. `ModelContext::
+   sources()` plus a test asserting every source resolves inside the log gives a mechanical
+   "every model-visible byte traces to a logged event".
+
+**(b) The projection is a total function of the log.** No hidden state, no clock, no
+configuration. `project(log)` is deterministic, and re-projecting a reloaded log yields an
+identical `ModelContext`. This is the half that makes resume, fork, and the replay runner
+(design.md 3.10) sound.
+
+The converse — *logged ⟹ model-visible* — is deliberately false: journal events are logged and
+invisible. dsh's phrasing "model-visible ⟺ logged" means "no model-visible state exists outside
+the log", which is exactly (a) + (b). This spec uses that reading throughout.
+
+**What `events` cannot enforce**, and must be enforced next door: that `providers` builds a
+request *only* from `ModelContext` and never from a raw `&[Event]`. Mitigation: `providers`'
+public request-building entry point takes `&ModelContext` and nothing else, and the crate never
+imports `EventLog`. Worth a future lint in `check_boundaries.py` (§10, Q6).
+
+---
+
+## 4. Journal events
+
+Log-only. Never model-visible. This is where every observation, decision, measurement, and
+failure lands.
+
+```rust
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum JournalEvent {
+    // ---- session lifecycle ----
+    SessionStarted {
+        cwd: String,
+        model: String,
+        /// `Some` for a child session (design.md 2.9). Deferred capability; the link exists
+        /// now so enabling subagents is not a log-format change.
+        parent: Option<ParentLink>,
+        /// `Some` when this session was forked from another at a point (design.md 4.4).
+        forked_from: Option<ParentLink>,
+    },
+    SessionEnded { reason: SessionEndReason },
+
+    // ---- turn / step lifecycle ----
+    TurnStarted { turn: TurnId, trigger: TurnTrigger },
+    TurnEnded { turn: TurnId, reason: TurnEndReason },
+    StepStarted { step: StepId },
+    StepEnded { step: StepId },
+
+    // ---- model request / stream ----
+    RequestStarted {
+        step: StepId,
+        model: String,
+        /// Opaque digest of the exact cacheable prefix, computed by `core`. Used to attribute
+        /// cache breaks; `events` never hashes anything.
+        prefix_digest: String,
+        params_digest: String,
+    },
+    RequestFinished { step: StepId, stop_reason: StopReason },
+    RequestFailed { step: StepId, error: HarnessError },
+    /// Durable and never dropped (dsh). `AssistantMessage.source_deltas` names the ones it
+    /// was assembled from.
+    StreamDelta { step: StepId, block: u32, delta: Delta },
+
+    // ---- tools ----
+    /// Logged *before* execution. `args` may differ from the assistant message's `args` if the
+    /// orchestrator repaired them.
+    ToolCallDispatched { call: ToolCallId, step: StepId, slot: u16, name: String, args: serde_json::Value },
+    /// The call was never dispatched. MUST be followed by a synthetic `ToolResult`.
+    ToolCallSkipped { call: ToolCallId, step: StepId, slot: u16, reason: SyntheticReason },
+    /// Live-only progress. Never model content (openclaw's rule), never in `ModelContext`.
+    ToolProgress { call: ToolCallId, message: String },
+    ToolCallFinished { call: ToolCallId, duration_ms: u64 },
+
+    // ---- approvals (design.md 2.5) ----
+    ApprovalRequested { call: ToolCallId, summary: String, policy: String },
+    ApprovalDecided { call: ToolCallId, decision: ApprovalDecision },
+
+    // ---- steering (design.md 2.4) ----
+    SteeringEnqueued {
+        item: SteerItemId,
+        channel: SteerChannel,
+        drain: DrainMode,
+        /// Held here so a crash between enqueue and drain does not lose operator input.
+        content: Vec<ContentBlock>,
+    },
+    /// `into` is the `Seq` of the `UserMessage` surface event the item became.
+    SteeringDrained { item: SteerItemId, into: Seq },
+    SteeringDropped { item: SteerItemId, reason: String },
+
+    // ---- errors & recovery (design.md 4.3) ----
+    ErrorOccurred { error: HarnessError },
+    RetryScheduled { attempt: u32, delay_ms: u64, error: HarnessError },
+    RecoveryApplied { recovery: Recovery, detail: String },
+
+    // ---- compaction / eviction bookkeeping (the shadow itself is a surface event) ----
+    CompactionStarted { range: SurfaceRange, strategy: CompactionStrategy },
+    CompactionCompleted { shadow: Seq },
+    /// openclaw's audit-before-accept: the summary was produced and rejected; history intact.
+    CompactionRejected { reason: String },
+
+    // ---- measurement (design.md 3.10) ----
+    Metric { sample: MetricSample },
+
+    // ---- child sessions (design.md 2.9, deferred capability, vocabulary reserved) ----
+    ChildSpawned { child: SessionId, call: ToolCallId },
+    ChildSettled { child: SessionId, outcome: ChildOutcome },
+}
+```
+
+Supporting types (abridged; full forms in the plan):
+
+```rust
+pub struct ParentLink { pub session: SessionId, pub at: Seq }
+
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum Delta {
+    Text { text: String },
+    Thinking { text: String },
+    /// Partial JSON for a tool call's arguments, as it streams.
+    ToolArgs { call: ToolCallId, json_fragment: String },
+}
+
+pub enum TurnTrigger { UserInput, FollowUp, Resume, Replay }
+pub enum TurnEndReason { Completed, Aborted, Error, MaxSteps, /* appended by crash recovery only */ Interrupted }
+pub enum SessionEndReason { Closed, Aborted, Error }
+pub enum ApprovalDecision { AllowOnce, AllowAlways, Deny, Cancelled, TimedOut }
+pub enum SteerChannel { Steer, FollowUp }
+pub enum DrainMode { All, OneAtATime }
+pub enum CompactionStrategy { Prune, Summarize }
+pub enum ChildOutcome { Completed, Failed, Aborted }
+```
+
+`TurnEndReason::Interrupted` is reserved for crash recovery: no loop path emits it, so its
+presence in a log unambiguously means "the process died mid-turn" (dsh's rule — recovery
+appends, never truncates).
+
+### 4.1 Error taxonomy (design.md 4.3)
+
+```rust
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ErrorClass {
+    RateLimit, Overloaded, Timeout, Transport, Auth,
+    ContextOverflow, ProviderRefusal, InvalidRequest,
+    ToolFailure, SandboxDenied, ApprovalDenied, Internal,
+}
+
+/// The five recoveries named in design.md 4.3.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Recovery { Retry, Rotate, FallBack, Compress, Abort }
+
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+pub struct HarnessError {
+    pub class: ErrorClass,
+    /// What the harness decided to do. Recorded, not computed here — the policy is `core`'s.
+    pub recovery: Recovery,
+    pub message: String,
+    /// Provider-supplied `retry-after`, verbatim. Data, not a tuned constant.
+    pub retry_after_ms: Option<u64>,
+    pub source: ErrorSource,
+}
+
+#[serde(tag = "source", rename_all = "snake_case")]
+pub enum ErrorSource {
+    Provider { name: String, status: Option<u16> },
+    Tool { name: String, call: ToolCallId },
+    Sandbox { label: String },
+    Harness,
+}
+```
+
+`events` contains **no retry budget, no backoff base, no timeout**. Those live in `core` with
+their incident comments, per AGENTS.md. `ErrorClass::default_recovery()` is deliberately *not*
+provided: mapping class → recovery is policy.
+
+### 4.2 Metrics (design.md 3.10)
+
+```rust
+#[serde(tag = "metric", rename_all = "snake_case")]
+pub enum MetricSample {
+    Tokens { model: String, input: u64, output: u64, cache_read: u64, cache_write: u64 },
+    /// The cache-break instrumentation design.md 2.7 requires.
+    CachePrefix { hit: bool, prefix_digest: String, break_reason: Option<CacheBreakReason> },
+    Latency { phase: LatencyPhase, ms: u64 },
+}
+
+#[serde(rename_all = "snake_case")]
+pub enum CacheBreakReason {
+    FirstRequest,
+    SystemPromptChanged,
+    ToolCatalogChanged,
+    /// A `Shadow` rewrote history behind the cache point — compaction's real cost.
+    HistoryRewritten,
+    ModelChanged,
+    ParamsChanged,
+    TtlExpired,
+    TransportRetry,
+}
+
+#[serde(rename_all = "snake_case")]
+pub enum LatencyPhase { TimeToFirstToken, Request, ToolExecution, TurnTotal }
+```
+
+Tool-call counts are *not* a metric variant: they are derivable from `ToolCallDispatched`
+events by the replay runner. Per design.md 1.7, additions must earn their place.
+
+---
+
+## 5. Ordering and causality
+
+### 5.1 Three orders, deliberately distinct
+
+| Order | Defined by | Authority for |
+|---|---|---|
+| **Log order** | `Seq`, minted by the single writer | durability, replay input, "what happened when" |
+| **Surface order** | `SurfaceKey` | what the model sees |
+| **Causal order (≺)** | typed references between events | which log orders are *valid* |
+
+Wall-clock `Timestamp` is authority for nothing; it is telemetry.
+
+### 5.2 The causal order
+
+`a ≺ b` (a must precede b in any valid log) exactly when one of these holds:
+
+1. `a` is `SessionStarted`; `b` is anything else in the session.
+2. `a` is `Preamble`; `b` carries a `StepId`.
+3. `a` is `TurnStarted(t)` and `b` is in turn `t`; or `b` is `TurnEnded(t)` and `a` is in turn
+   `t`. Same for `StepStarted`/`StepEnded`.
+4. `a` is `AssistantMessage(s)` and `b` is `ToolCallDispatched`/`ToolCallSkipped` for a call
+   listed in `s.calls`.
+5. `a` is `ToolCallDispatched(c)` or `ToolCallSkipped(c)`; `b` is `ToolResult(c)`.
+6. `a` is `ApprovalRequested(c)`; `b` is `ApprovalDecided(c)`; both ≺ `ToolResult(c)`.
+7. `a` is `StreamDelta` listed in `b.source_deltas` for `b = AssistantMessage`.
+8. `a` is a surface event whose key is inside a `Shadow`'s range/target; `b` is that `Shadow`.
+9. `a` is `SteeringEnqueued(i)`; `b` is `SteeringDrained(i)`, and `b`'s `into` event ≺ `b`.
+
+Everything else is **concurrent**. The single writer serializes concurrent events into some
+linear extension of ≺; which one it picks depends on real-world timing (which of two overlapped
+tools finished first) and is not reproducible — nor does it need to be.
+
+### 5.3 The determinism theorem
+
+> **Projection determinism.** Let `E` be a set of events and `L₁`, `L₂` two linear extensions
+> of ≺ over `E` (differing only in seq assignment). Then `project(L₁) == project(L₂)`.
+
+Sketch:
+
+- Node coordinates come from `SurfaceEvent::op()`, a pure function of the event payload. No
+  coordinate depends on `Seq`.
+- Node ordering is by `SurfaceKey`, which is a total order.
+- The only place `Seq` enters the projection is shadow resolution ("the node at a contested key
+  is the one from the highest-seq event"). Contests are impossible by construction:
+  - `EventLog::append` rejects a second `Append` at an occupied key (`KeyOccupied`),
+  - rejects a `Supersede` whose target is already superseded (`AlreadySuperseded`),
+  - rejects a `Replace` whose range is already fully covered by an existing shadow
+    (`RangeAlreadyShadowed`),
+  - and requires a shadow's range/target to name keys **already present in the log**, which by
+    rule 8 makes every shadow causally after everything it touches.
+  Nested compaction (a later, wider range covering an earlier summary) is still legal and
+  unambiguous: the earlier summary's key is inside the later range, and rule 8 orders them.
+
+This is the precise sense in which design.md 2.3's "events must be order-independent" holds. It
+is *not* the stronger claim that the log itself is commutative or that two live runs produce
+identical logs — see §10 Q1.
+
+### 5.4 Replay exactness
+
+Because coordinates are derived, timestamps are supplied, and no event body is computed from
+ambient state, replaying a persisted log through `EventLog::append_event` reconstructs a
+byte-identical event set, and `project()` over it reconstructs a byte-identical `ModelContext`.
+That is the property the replay runner (design.md 3.10) rests on.
+
+---
+
+## 6. The projection
+
+```rust
+/// Model-visible context. No public constructor, no `Deserialize`: the only way to obtain one
+/// is `project()`. That is how the closed-surface invariant crosses crate boundaries.
+#[derive(Clone, PartialEq, Debug)]
+pub struct ModelContext { /* private */ }
+
+#[derive(Clone, PartialEq, Debug)]
+pub struct ContextNode { /* private */ }
+
+#[derive(Clone, PartialEq, Debug)]
+pub enum NodeBody {
+    User { content: Vec<ContentBlock> },
+    Assistant { content: Vec<ContentBlock>, calls: Vec<ToolCallRef> },
+    ToolResult { call: ToolCallId, content: Vec<ContentBlock>, is_error: bool },
+}
+
+impl ModelContext {
+    pub fn system_prompt(&self) -> Option<&SystemPrompt>;
+    pub fn tools(&self) -> &[ToolSchemaSnapshot];
+    /// Sorted by `SurfaceKey`, ascending. The model's view, in order.
+    pub fn nodes(&self) -> &[ContextNode];
+    /// Increments once per applied `Shadow`. Lets a client distinguish tail growth from a
+    /// rewrite, and lets `core` attribute a cache break to `HistoryRewritten` (dsh's
+    /// `replaceGeneration`).
+    pub fn replace_generation(&self) -> u32;
+    /// Every `Seq` that contributed a visible node. Provenance for the invariant test.
+    pub fn sources(&self) -> impl Iterator<Item = Seq> + '_;
+}
+
+impl ContextNode {
+    pub fn key(&self) -> SurfaceKey;
+    pub fn source(&self) -> Seq;
+    pub fn body(&self) -> &NodeBody;
+    /// `true` when this node was produced by a `Shadow`.
+    pub fn shadowed(&self) -> bool;
+}
+
+/// Pure, total, deterministic. O(n log n) in log length.
+pub fn project(log: &EventLog) -> ModelContext;
+```
+
+### 6.1 Contract
+
+`project` is:
+
+- **Pure** — no I/O, no clock, no allocation-order dependence, no configuration.
+- **Total** — defined on every `&EventLog`, including malformed ones. A log missing its
+  preamble projects to `system_prompt() == None`; a result with no matching call still
+  projects (it just has a slot nobody references). Structural complaints are `validate()`'s
+  job, so a broken session can still be *inspected* rather than being unrenderable.
+- **Deterministic** — §5.3.
+- **Shadow-respecting** — a node whose key is inside a `Replace` range from a higher-seq event
+  is dropped; a node whose key is the `target` of a `Supersede` from a higher-seq event is
+  replaced in place.
+- **Pairing-preserving** — since `Replace` ranges are whole steps and `Supersede` replaces a
+  `Results` slot with another tool result, no reachable projection can show an assistant tool
+  call without its result, or a result without its call.
+- **Journal-blind** — adding, removing, or reordering journal events never changes the output.
+
+Algorithm (v1, straightforward — optimize only with a benchmark):
+
+1. Walk the log once, collecting `(Seq, &SurfaceEvent)`.
+2. Build the shadow set: for each `Shadow`, record its range/target and its `Seq`.
+3. For each non-`Shadow` surface event: compute `op().key()`; drop it if some shadow with a
+   higher `Seq` covers that key; otherwise emit a node.
+4. For each `Shadow`: emit its replacement node at `op().key()`, unless a *wider*, higher-seq
+   shadow covers that key.
+5. Sort nodes by `SurfaceKey`. Extract the preamble. `replace_generation` = number of shadows
+   that produced a surviving node.
+
+### 6.2 Where it lives, who consumes it
+
+`events::project` — the crate has no internal deps, so every consumer can reach it.
+
+- `core` calls `project` before each model request and hands the `ModelContext` to `providers`.
+- `providers` translates `ModelContext` → provider wire format (grouping consecutive
+  `NodeBody::ToolResult` nodes into one Anthropic user message, etc.).
+- `server` calls `project` to answer client queries and to serve the replay runner.
+- Context experiments (design.md 2.1) are *alternative projections over the same log*. v1 ships
+  one; the signature is deliberately `fn(&EventLog) -> ModelContext` so a second can sit beside
+  it without touching the vocabulary.
+
+---
+
+## 7. The log
+
+```rust
+/// In-memory materialization of one session's log, plus the indexes needed to reject illegal
+/// appends in O(log n). The `server` crate persists it; `events` never touches a disk.
+pub struct EventLog { /* private */ }
+
+impl EventLog {
+    pub fn new(session: SessionId) -> Self;
+    /// Mints the next `Seq` and appends. The only mutator. Callers never choose a `Seq`.
+    pub fn append(&mut self, at: Timestamp, body: EventBody) -> Result<Seq, AppendError>;
+    /// Replay/load path: the event's `Seq` must equal the next expected one.
+    pub fn append_event(&mut self, event: Event) -> Result<(), AppendError>;
+    pub fn session(&self) -> &SessionId;
+    pub fn events(&self) -> &[Event];
+    pub fn surface_events(&self) -> impl Iterator<Item = (Seq, &SurfaceEvent)> + '_;
+    pub fn next_seq(&self) -> Seq;
+    pub fn len(&self) -> usize;
+    pub fn is_empty(&self) -> bool;
+}
+
+#[derive(Clone, PartialEq, Debug)]
+pub enum AppendError {
+    /// A second `Preamble`. The cache prefix is frozen at session start (design.md 2.7).
+    PreambleAlreadyPresent,
+    /// Any surface event before the preamble.
+    PreambleMissing,
+    /// Two `Append`s at the same `SurfaceKey`.
+    KeyOccupied { key: SurfaceKey, held_by: Seq },
+    /// `ToolResult` for a call that was never dispatched or skipped.
+    UnknownCall { call: ToolCallId },
+    /// A second `ToolResult` for the same call.
+    DuplicateResult { call: ToolCallId },
+    /// `AssistantMessage` where `calls[i].slot != i`.
+    SlotNotDense { index: usize, slot: u16 },
+    /// A shadow naming a key/range with no events yet — would break causal rule 8.
+    ShadowTargetMissing { key: SurfaceKey },
+    AlreadySuperseded { key: SurfaceKey },
+    RangeAlreadyShadowed { range: SurfaceRange },
+    /// Superseding a `Results` slot with a non-`ToolResult` replacement.
+    ReplacementRoleMismatch { key: SurfaceKey },
+    /// `append_event` with a non-contiguous `Seq`.
+    SeqOutOfOrder { expected: Seq, found: Seq },
+    /// An event for a different session.
+    WrongSession,
+}
+```
+
+`append` enforces the cheap, incremental invariants — the ones that must hold *before* the
+event is durable, so a bad append is a caught bug rather than a corrupt log. The expensive
+whole-log ones live in `validate()`:
+
+```rust
+#[derive(Clone, PartialEq, Debug)]
+pub enum LogViolation {
+    MissingPreamble,
+    /// An assistant tool call with no `ToolResult`. The paired-result rule (design.md 2.4).
+    UnansweredCall { step: StepId, call: ToolCallId },
+    /// A `ToolResult` whose call appears in no assistant message.
+    OrphanResult { call: ToolCallId },
+    /// `ToolResult.slot` disagrees with the assistant message's `calls[i].slot`.
+    SlotMismatch { call: ToolCallId, declared: u16, actual: u16 },
+    /// `ToolCallSkipped` with no synthetic result (openclaw's rule).
+    SkippedWithoutSyntheticResult { call: ToolCallId },
+    /// A step carrying events with no `StepStarted`, or a turn never closed.
+    UnopenedStep { step: StepId },
+    UnclosedTurn { turn: TurnId },
+    /// `AssistantMessage.source_deltas` naming a `Seq` that is not a `StreamDelta` of that step.
+    DanglingSourceDelta { step: StepId, seq: Seq },
+    /// `SteeringDrained.into` pointing at something other than a `UserMessage`.
+    BadSteerLink { item: SteerItemId, into: Seq },
+    SeqNotContiguous { at: usize },
+}
+
+/// Whole-log structural check. Run on import (Claude Code session importer, design.md 3.9),
+/// on crash recovery, and in tests. Never on the hot path.
+pub fn validate(log: &EventLog) -> Result<(), Vec<LogViolation>>;
+```
+
+Crash recovery is an *append*, never a truncation: if the tail shows an open turn, the server
+appends `TurnEnded { reason: Interrupted }` and, for each dispatched-but-unanswered call, a
+synthetic `ToolResult { Synthetic { Aborted, .. } }`. That is a `server` behavior; `events`
+just makes it expressible and `validate()` makes it checkable.
+
+---
+
+## 8. Serialization and storage
+
+### 8.1 Envelope
+
+```rust
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Event {
+    pub seq: Seq,
+    pub session: SessionId,
+    pub at: Timestamp,
+    pub body: EventBody,
+}
+
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EventBody {
+    Surface(SurfaceEvent),
+    Journal(JournalEvent),
+}
+
+impl Event {
+    /// Stable string for the SQLite `kind` column and for metrics grouping.
+    pub fn kind(&self) -> &'static str;
+    pub fn surface(&self) -> Option<&SurfaceEvent>;
+    pub fn is_surface(&self) -> bool;
+    pub fn turn(&self) -> Option<TurnId>;
+    pub fn step(&self) -> Option<StepId>;
+}
+```
+
+Encoding rules:
+
+- `EventBody` is externally tagged (`{"surface": {...}}` / `{"journal": {...}}`); the inner
+  enums are internally tagged on `"type"`. The split is visible in the JSON, so a human reading
+  a `jsonl` export can see at a glance which lines touched the model.
+- `deny_unknown_fields` on `Event`. Pre-1.0 we fail loud rather than silently dropping data.
+- **No `HashMap`/`HashSet` in any serialized type.** Use `Vec` or `BTreeMap`, so serialization
+  is byte-deterministic — a prerequisite for digesting a log and for `jsonl` diffing.
+- Field order is declaration order and is part of the format for diffing purposes; don't
+  reorder fields casually.
+
+### 8.2 Schema version
+
+```rust
+/// Bumped on ANY change to the event vocabulary. Pre-1.0 there are no migrations: a session
+/// whose header names a different version is rejected outright (dsh's SESSION_FORMAT_VERSION
+/// stance, and design.md 4.5's "no compatibility promises").
+pub const SCHEMA_VERSION: u32 = 0;
+```
+
+The version lives in the session header (a `server` concern: a `sessions` table column, and the
+first line of a `jsonl` export), **not** on every event. Rationale: it is a property of a log,
+not of an event, and repeating it 10⁵ times is pure waste.
+
+Evolution policy while pre-1.0: add/rename/remove freely, bump `SCHEMA_VERSION`, and let old
+logs be unreadable. Once real replay corpora exist (imported Claude Code sessions, design.md
+3.9), promote the importer to a versioned reader — an explicit, later decision.
+
+### 8.3 What the SQLite layer (in `server`, not in scope here) gets
+
+```rust
+/// Column-shaped view of an event. `server` maps this onto:
+///   CREATE TABLE events(
+///     seq INTEGER PRIMARY KEY, session TEXT NOT NULL, at INTEGER NOT NULL,
+///     kind TEXT NOT NULL, surface INTEGER NOT NULL,
+///     turn INTEGER, step INTEGER, lane INTEGER, slot INTEGER,
+///     body TEXT NOT NULL);
+///   CREATE INDEX events_surface ON events(session, surface, turn, step, lane, slot);
+pub struct EventRow<'a> {
+    pub seq: u64,
+    pub session: &'a str,
+    pub at: u64,
+    pub kind: &'static str,
+    pub surface: bool,
+    pub turn: Option<u32>,
+    pub step: Option<u32>,
+    pub lane: Option<u8>,
+    pub slot: Option<u16>,
+    pub body: String, // serde_json of `EventBody`
+}
+
+impl Event {
+    pub fn to_row(&self) -> Result<EventRow<'_>, serde_json::Error>;
+}
+
+pub fn row_to_event(
+    seq: u64, session: &str, at: u64, body_json: &str,
+) -> Result<Event, serde_json::Error>;
+
+/// `jsonl export` (design.md 3.1). One `Event` per line, log order.
+pub fn write_jsonl<W: std::io::Write>(log: &EventLog, w: &mut W) -> std::io::Result<()>;
+pub fn read_jsonl<R: std::io::BufRead>(session: SessionId, r: R) -> Result<EventLog, JsonlError>;
+```
+
+Why these columns exist:
+
+- `kind` + `surface`: the server can answer "give me the surface events for this session" with
+  an indexed scan and zero JSON parsing — the projection's hot input.
+- `turn/step/lane/slot`: `ORDER BY` reproduces `SurfaceKey` order in SQL, so a client can page
+  the model-visible history without materializing the whole log.
+- `body` as JSON text: pre-1.0, schema churn must not require a migration per field.
+
+What the server owns and `events` deliberately does not: the single-writer lock, transactions,
+batching, WAL config, the `sessions` table (id, cwd, schema version, parent/fork lineage,
+created/updated), and compression.
+
+---
+
+## 9. Worked examples
+
+### 9.1 A turn with two overlapped tool calls
+
+Operator types "fix the failing test". The model emits `read` (slot 0) then `bash` (slot 1);
+`bash` needs approval and *still* finishes first.
+
+| Seq | Body | Surface key |
+|---|---|---|
+| 0 | `Journal SessionStarted{cwd, model, parent:None}` | — |
+| 1 | `Surface Preamble{system_prompt, tools:[read,write,edit,bash,grep,glob]}` | `Preamble` |
+| 2 | `Journal TurnStarted{turn 0, UserInput}` | — |
+| 3 | `Surface UserMessage{step (0,0), slot 0, Human, "fix the failing test"}` | `(0,0)/Prelude/0` |
+| 4 | `Journal StepStarted{(0,0)}` | — |
+| 5 | `Journal RequestStarted{(0,0), prefix_digest:"a1…"}` | — |
+| 6 | `Journal Metric{CachePrefix{hit:false, break_reason:Some(FirstRequest)}}` | — |
+| 7–19 | `Journal StreamDelta{…}` ×13 | — |
+| 20 | `Surface AssistantMessage{step (0,0), calls:[read#0, bash#1], ToolUse, source_deltas:[7..=19]}` | `(0,0)/Assistant/0` |
+| 21 | `Journal ToolCallDispatched{read, slot 0}` | — |
+| 22 | `Journal ToolCallDispatched{bash, slot 1}` | — |
+| 23 | `Journal ApprovalRequested{bash, "cargo test"}` | — |
+| 24 | `Journal ApprovalDecided{bash, AllowOnce}` | — |
+| 25 | **`Surface ToolResult{bash, step (0,0), slot 1, Ok}`** | `(0,0)/Results/1` |
+| 26 | `Journal ToolCallFinished{bash, 8140ms}` | — |
+| 27 | **`Surface ToolResult{read, step (0,0), slot 0, Ok}`** | `(0,0)/Results/0` |
+| 28 | `Journal Metric{Tokens{…}}` | — |
+| 29 | `Journal StepEnded{(0,0)}` | — |
+
+`project()` output, ordered by `SurfaceKey`:
+
+```
+Preamble            system prompt + 6 tool schemas
+(0,0)/Prelude/0     User      "fix the failing test"
+(0,0)/Assistant/0   Assistant text + calls [read, bash]
+(0,0)/Results/0     ToolResult(read)     <- logged LAST, shown FIRST
+(0,0)/Results/1     ToolResult(bash)
+```
+
+The model sees results in its own call order regardless of completion order. Swap seq 25 and
+27 — a perfectly valid alternative linear extension of ≺ — and the projection is byte-identical
+(§5.3). This is the property design.md 2.3 demands, and the headline test in the plan is
+exactly this permutation.
+
+### 9.2 The same turn, steered away mid-batch
+
+A steer message lands after `read` is dispatched but before `bash` starts.
+
+| Seq | Body | Surface key |
+|---|---|---|
+| 20 | `Surface AssistantMessage{step (0,0), calls:[read#0, bash#1], ToolUse}` | `(0,0)/Assistant/0` |
+| 21 | `Journal ToolCallDispatched{read, slot 0}` | — |
+| 22 | `Journal SteeringEnqueued{item s1, Steer, OneAtATime, "check the fixtures first"}` | — |
+| 23 | `Journal ToolCallSkipped{bash, slot 1, SteeredAway}` | — |
+| 24 | **`Surface ToolResult{bash, slot 1, Synthetic{SteeredAway, "Skipped due to a queued user message."}}`** | `(0,0)/Results/1` |
+| 25 | `Surface ToolResult{read, slot 0, Ok}` | `(0,0)/Results/0` |
+| 26 | `Journal StepEnded{(0,0)}` | — |
+| 27 | `Journal StepStarted{(0,1)}` | — |
+| 28 | **`Surface UserMessage{step (0,1), slot 0, Steer, "check the fixtures first"}`** | `(0,1)/Prelude/0` |
+| 29 | `Journal SteeringDrained{item s1, into: Seq(28)}` | — |
+
+Projection:
+
+```
+(0,0)/Assistant/0   Assistant + calls [read, bash]
+(0,0)/Results/0     ToolResult(read)          Ok
+(0,0)/Results/1     ToolResult(bash)          is_error, "Skipped due to a queued user message."
+(0,1)/Prelude/0     User "check the fixtures first"
+```
+
+Both slots are filled, so the transcript is structurally valid for the provider and for the
+prefix cache — openclaw's rule, made mandatory by `AppendError::UnknownCall` +
+`LogViolation::SkippedWithoutSyntheticResult` rather than by convention. The steer text exists
+twice on purpose: durably on the enqueue (survives a crash before drain) and on the surface
+event it became, with `SteeringDrained.into` linking them.
+
+### 9.3 Compaction shadowing a range
+
+After four steps the context is over threshold. `core` picks steps `(0,0)..=(0,3)` — it cannot
+pick anything finer, because `SurfaceRange` addresses whole steps.
+
+| Seq | Body | Effect |
+|---|---|---|
+| 140 | `Journal CompactionStarted{range (0,0)..=(0,3), Prune}` | — |
+| 141 | `Surface Shadow{ Replace{range}, User{"<pruned 4 steps: …>"}, Pruning{nodes_pruned: 11} }` | node at `(0,0)/Prelude/0` |
+| 142 | `Journal CompactionCompleted{shadow: Seq(141)}` | — |
+| 143 | `Journal Metric{CachePrefix{hit:false, break_reason: Some(HistoryRewritten)}}` | — |
+
+Projection after:
+
+```
+Preamble             unchanged — structurally outside every range
+(0,0)/Prelude/0      User "<pruned 4 steps: …>"     (shadowed() == true)
+(0,4)/Prelude/0      User …                          (live tail continues)
+…
+replace_generation() == 1
+```
+
+Everything from seq 0..140 is still in the log: `jsonl export`, the replay runner, and a future
+"undo compaction" all read it. A later, wider compaction over `(0,0)..=(0,9)` shadows the
+summary too (its key is inside the range, its seq is lower) and is accepted, because
+`RangeAlreadyShadowed` only rejects a range already *fully covered*.
+
+### 9.4 Oversized output evicted (same mechanism, single node)
+
+`bash` returns 3.1 MB. `core` writes the full output to a file and appends:
+
+| Seq | Body | Effect |
+|---|---|---|
+| 25 | `Surface ToolResult{bash, slot 1, Ok{ …3.1 MB… }}` | node at `(0,0)/Results/1` |
+| 26 | `Surface Shadow{ Supersede{target:(0,0)/Results/1}, ToolResult{call: bash, content: head+tail+path+tokens}, OversizedOutput{path, bytes: 3_251_utf8, tokens: 812_431} }` | replaces that node in place |
+
+The slot stays filled by a tool result for the same call, so pairing survives — enforced by
+`AppendError::ReplacementRoleMismatch`. The full output stays in the log (design.md 3.4).
+Superseding it twice is rejected (`AlreadySuperseded`), which is what keeps §5.3's contest-free
+argument true.
+
+---
+
+## 10. Open questions
+
+Genuinely contestable choices, flagged rather than silently decided. None of these contradict
+design.md; where one stretches a decision, it says so.
+
+**Q1 — "Events must be order-independent" (design.md 2.3): which reading?**
+I implemented the reading *"the projection is invariant across all valid linear extensions of
+the causal order"* (§5.3). I did **not** implement the stronger reading *"the log itself is an
+unordered set"*, because shadowing fundamentally needs an ordering (a summary must come after
+what it summarizes) and because a total `Seq` is what makes SQLite paging, resume, and crash
+recovery cheap. If the intended reading was the stronger one, this spec needs revisiting.
+
+**Q2 — Should `Preamble` snapshot full tool JSON schemas?**
+Yes in this spec: exact replay (design.md 3.10) and honest cache-break attribution both require
+knowing the bytes that were sent. Cost: ~4–8 KB of duplicated JSON per session, and every
+tool-description edit invalidates old sessions' replay fidelity in a *visible* way. Cheaper
+alternative: store a digest plus a catalog version, and resolve schemas out of band. That makes
+replay depend on the harness build, which I think defeats the purpose — but it is a real
+trade-off and a reasonable person could take it.
+
+**Q3 — `ToolProgress` in the durable log?**
+Currently yes (journal). It is live-only UI data that will never be read again, and a chatty
+tool can add thousands of rows. Options: (a) keep it durable (current); (b) mark it ephemeral
+and exclude it from `jsonl` export; (c) move it entirely to the client protocol and out of the
+log. (c) is tempting but breaks "the log is the single source of truth" for what the *operator*
+saw. Recommend deciding before the server crate lands.
+
+**Q4 — Image content blocks.**
+`ContentBlock` has only `Text` and `Thinking`. None of the six v1 tools returns an image, and
+design.md 1.7 says additions must earn their place. But adding a variant later is a
+`SCHEMA_VERSION` bump that invalidates existing logs. If image support is likely inside the
+pre-1.0 window, adding the variant now is cheaper than adding it later.
+
+**Q5 — Child sessions: shared or separate `Seq` space?**
+This spec gives each child its own `EventLog` and `Seq` space, linked by
+`ParentLink { session, at }`, with `ChildSpawned`/`ChildSettled` in the parent's journal. The
+alternative — children interleaved into the parent's log — makes "one session, one file" false
+and makes the projection non-local. Subagents are deferred (design.md 2.9), so this is a
+vocabulary reservation, not an implementation; but the `parent` field must exist now or
+enabling subagents becomes a log-format break.
+
+**Q6 — Machine-checking the `providers` half of the invariant.**
+`events` can guarantee that a `ModelContext` is always a projection. It cannot guarantee that
+`providers` builds its request from one. A `check_boundaries.py` extension — "no crate other
+than `events` and `server` may name `EventLog` in a public signature" — would close the gap
+cheaply. Not proposed as part of this crate's work; flagging so it is a decision, not an
+oversight.
+
+**Q7 — `deny_unknown_fields` + hard version rejection.**
+Chosen for fail-loud (dsh's stance, design.md 4.5). The cost lands the first time an old log is
+worth keeping — e.g. a corpus of imported Claude Code sessions used as a replay baseline. If
+that corpus becomes valuable before 1.0, this needs a versioned reader, not a relaxed decoder.
+
+**Q8 — Incremental projection.**
+v1 re-projects the whole log per request: O(n log n) with n in the low thousands, which is
+nothing next to a network round trip. `replace_generation` exists so a client can tell append
+from rewrite, which is the hook an incremental `project_from(&ModelContext, &[Event])` would
+need. Deferred until a benchmark says otherwise; the signature is compatible.
