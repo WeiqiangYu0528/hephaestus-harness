@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+#![deny(missing_docs)]
 //! Event types and the closed-surface invariant.
 //!
 //! Foundation crate: the append-only session event log vocabulary. Only a small
@@ -5,3 +7,9 @@
 //! ("model-visible <=> logged" — see docs/design.md 3.1).
 //!
 //! Internal dependencies: NONE. Everything else depends on this crate.
+
+pub mod ids;
+pub mod surface_key;
+
+pub use ids::*;
+pub use surface_key::*;
