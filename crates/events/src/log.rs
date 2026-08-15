@@ -1,0 +1,875 @@
+//! The append-only session log. `EventLog::append` is where the invariants documented
+//! elsewhere in this crate stop being documentation: it mints every `Seq` and rejects the
+//! structurally illegal appends listed in `AppendError` before an event can become durable.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use crate::event::{Event, EventBody};
+use crate::ids::{Seq, SessionId, Timestamp, ToolCallId};
+use crate::journal::JournalEvent;
+use crate::surface::{ShadowOp, ShadowReplacement, SurfaceEvent};
+use crate::surface_key::{Lane, SurfaceKey, SurfaceRange};
+
+/// In-memory materialization of one session's log plus the indexes needed to reject
+/// illegal appends. `server` persists it; `events` never touches a disk.
+#[derive(Clone, Debug)]
+pub struct EventLog {
+    session: SessionId,
+    events: Vec<Event>,
+    next_seq: Seq,
+    /// Where every live `Append`-op surface event currently sits.
+    occupied: BTreeMap<SurfaceKey, Seq>,
+    /// Single-node shadow targets that have already been superseded.
+    superseded: BTreeSet<SurfaceKey>,
+    /// Whole-step ranges shadowed by a `Replace`.
+    shadow_ranges: Vec<SurfaceRange>,
+    /// Calls dispatched or skipped, with no result yet.
+    open_calls: BTreeSet<ToolCallId>,
+    /// Calls that already have a `ToolResult`.
+    answered_calls: BTreeSet<ToolCallId>,
+    has_preamble: bool,
+}
+
+/// The index update produced by a successful validation, applied only once the whole
+/// event has been accepted. Keeps `append`/`append_event` from mutating anything before
+/// every check has passed.
+enum Effect {
+    /// An `Append`-op surface event (including `Preamble`) takes a fresh key.
+    Occupy { key: SurfaceKey },
+    /// A `ToolResult` both occupies a key and pairs off its call.
+    OccupyAndAnswerCall { key: SurfaceKey, call: ToolCallId },
+    /// A `Shadow::Supersede` marks its target superseded.
+    Supersede { target: SurfaceKey },
+    /// A `Shadow::Replace` records its shadowed range.
+    Replace { range: SurfaceRange },
+    /// A journal dispatch/skip opens a call.
+    OpenCall { call: ToolCallId },
+    /// No index update (most journal events).
+    None,
+}
+
+impl EventLog {
+    /// Starts an empty log for `session`.
+    pub fn new(session: SessionId) -> Self {
+        Self {
+            session,
+            events: Vec::new(),
+            next_seq: Seq::ZERO,
+            occupied: BTreeMap::new(),
+            superseded: BTreeSet::new(),
+            shadow_ranges: Vec::new(),
+            open_calls: BTreeSet::new(),
+            answered_calls: BTreeSet::new(),
+            has_preamble: false,
+        }
+    }
+
+    /// Mints the next `Seq` and appends. THE ONLY MUTATOR for live writes.
+    ///
+    /// On any error `self` is unchanged: every check runs before any index is mutated.
+    pub fn append(&mut self, at: Timestamp, body: EventBody) -> Result<Seq, AppendError> {
+        let effect = self.validate(&body)?;
+        let seq = self.next_seq;
+        self.apply(effect, seq);
+        self.events.push(Event {
+            seq,
+            session: self.session.clone(),
+            at,
+            body,
+        });
+        self.next_seq = seq.next();
+        Ok(seq)
+    }
+
+    /// Replay/load path: `event.seq` must equal `self.next_seq()` and `event.session` must
+    /// match. Runs the same invariant checks as `append`.
+    pub fn append_event(&mut self, event: Event) -> Result<(), AppendError> {
+        if event.seq != self.next_seq {
+            return Err(AppendError::SeqOutOfOrder {
+                expected: self.next_seq,
+                found: event.seq,
+            });
+        }
+        if event.session != self.session {
+            return Err(AppendError::WrongSession);
+        }
+        let effect = self.validate(&event.body)?;
+        self.apply(effect, event.seq);
+        self.next_seq = event.seq.next();
+        self.events.push(event);
+        Ok(())
+    }
+
+    /// The session this log belongs to.
+    pub fn session(&self) -> &SessionId {
+        &self.session
+    }
+
+    /// Every event appended so far, in `Seq` order.
+    pub fn events(&self) -> &[Event] {
+        &self.events
+    }
+
+    /// The surface events appended so far, paired with their `Seq`, in order.
+    pub fn surface_events(&self) -> impl Iterator<Item = (Seq, &SurfaceEvent)> + '_ {
+        self.events
+            .iter()
+            .filter_map(|e| e.body.as_surface().map(|s| (e.seq, s)))
+    }
+
+    /// The `Seq` the next `append` will mint.
+    pub fn next_seq(&self) -> Seq {
+        self.next_seq
+    }
+
+    /// The number of events appended so far.
+    pub fn len(&self) -> usize {
+        self.events.len()
+    }
+
+    /// `true` if no event has been appended yet.
+    pub fn is_empty(&self) -> bool {
+        self.events.is_empty()
+    }
+
+    /// Runs every check `append`/`append_event` share, without mutating any index.
+    fn validate(&self, body: &EventBody) -> Result<Effect, AppendError> {
+        match body {
+            EventBody::Journal(journal_event) => Ok(Self::validate_journal(journal_event)),
+            EventBody::Surface(surface_event) => self.validate_surface(surface_event),
+        }
+    }
+
+    /// Journal events carry no log-relative invariant except opening a call.
+    fn validate_journal(journal_event: &JournalEvent) -> Effect {
+        match journal_event {
+            JournalEvent::ToolCallDispatched { call, .. }
+            | JournalEvent::ToolCallSkipped { call, .. } => Effect::OpenCall { call: call.clone() },
+            _ => Effect::None,
+        }
+    }
+
+    fn validate_surface(&self, surface_event: &SurfaceEvent) -> Result<Effect, AppendError> {
+        if matches!(surface_event, SurfaceEvent::Preamble(_)) {
+            if self.has_preamble {
+                return Err(AppendError::PreambleAlreadyPresent);
+            }
+        } else if !self.has_preamble {
+            return Err(AppendError::PreambleMissing);
+        }
+
+        match surface_event {
+            SurfaceEvent::Preamble(_) | SurfaceEvent::UserMessage(_) => {
+                let key = surface_event.op().key();
+                self.check_not_occupied(key)?;
+                Ok(Effect::Occupy { key })
+            }
+            SurfaceEvent::AssistantMessage(message) => {
+                for (index, call) in message.calls.iter().enumerate() {
+                    if call.slot != index as u16 {
+                        return Err(AppendError::SlotNotDense {
+                            index,
+                            slot: call.slot,
+                        });
+                    }
+                }
+                let key = surface_event.op().key();
+                self.check_not_occupied(key)?;
+                Ok(Effect::Occupy { key })
+            }
+            SurfaceEvent::ToolResult(result) => {
+                // Checked in this order (rather than the reverse) so that a call which has
+                // already been answered once is reported as `DuplicateResult` even though
+                // it is no longer present in `open_calls` (see `apply`, which moves it out
+                // of `open_calls` on the first success).
+                if self.answered_calls.contains(&result.call) {
+                    return Err(AppendError::DuplicateResult {
+                        call: result.call.clone(),
+                    });
+                }
+                if !self.open_calls.contains(&result.call) {
+                    return Err(AppendError::UnknownCall {
+                        call: result.call.clone(),
+                    });
+                }
+                let key = surface_event.op().key();
+                self.check_not_occupied(key)?;
+                Ok(Effect::OccupyAndAnswerCall {
+                    key,
+                    call: result.call.clone(),
+                })
+            }
+            SurfaceEvent::Shadow(shadow) => match &shadow.op {
+                ShadowOp::Supersede { target } => {
+                    if !self.occupied.contains_key(target) {
+                        return Err(AppendError::ShadowTargetMissing { key: *target });
+                    }
+                    if self.superseded.contains(target) {
+                        return Err(AppendError::AlreadySuperseded { key: *target });
+                    }
+                    let is_results_slot = target.lane() == Some(Lane::Results);
+                    let is_tool_result_replacement =
+                        matches!(shadow.replacement, ShadowReplacement::ToolResult { .. });
+                    if is_results_slot != is_tool_result_replacement {
+                        return Err(AppendError::ReplacementRoleMismatch { key: *target });
+                    }
+                    Ok(Effect::Supersede { target: *target })
+                }
+                ShadowOp::Replace { range } => {
+                    let has_target = self.occupied.keys().any(|key| range.contains(key));
+                    if !has_target {
+                        return Err(AppendError::ShadowTargetMissing {
+                            key: SurfaceKey::Node {
+                                step: range.first_step(),
+                                lane: Lane::Prelude,
+                                slot: 0,
+                            },
+                        });
+                    }
+                    if self
+                        .shadow_ranges
+                        .iter()
+                        .any(|existing| existing.covers(range))
+                    {
+                        return Err(AppendError::RangeAlreadyShadowed { range: *range });
+                    }
+                    Ok(Effect::Replace { range: *range })
+                }
+            },
+        }
+    }
+
+    fn check_not_occupied(&self, key: SurfaceKey) -> Result<(), AppendError> {
+        if let Some(&held_by) = self.occupied.get(&key) {
+            return Err(AppendError::KeyOccupied { key, held_by });
+        }
+        Ok(())
+    }
+
+    /// Applies the index update decided by `validate`. Only ever called after every check
+    /// has passed, and only ever mutates — never fails.
+    fn apply(&mut self, effect: Effect, seq: Seq) {
+        match effect {
+            Effect::Occupy { key } => {
+                if key == SurfaceKey::Preamble {
+                    self.has_preamble = true;
+                }
+                self.occupied.insert(key, seq);
+            }
+            Effect::OccupyAndAnswerCall { key, call } => {
+                self.occupied.insert(key, seq);
+                self.open_calls.remove(&call);
+                self.answered_calls.insert(call);
+            }
+            Effect::Supersede { target } => {
+                self.superseded.insert(target);
+            }
+            Effect::Replace { range } => {
+                self.shadow_ranges.push(range);
+            }
+            Effect::OpenCall { call } => {
+                self.open_calls.insert(call);
+            }
+            Effect::None => {}
+        }
+    }
+}
+
+/// Everything `EventLog::append`/`append_event` can reject an append for.
+#[derive(Clone, PartialEq, Debug)]
+pub enum AppendError {
+    /// A second `Preamble` was appended; a log may have at most one.
+    PreambleAlreadyPresent,
+    /// Any surface event other than `Preamble` appended before the preamble exists.
+    PreambleMissing,
+    /// An `Append`-op surface event named a `SurfaceKey` some earlier event already holds.
+    KeyOccupied {
+        /// The key that was already taken.
+        key: SurfaceKey,
+        /// The `Seq` of the event currently holding it.
+        held_by: Seq,
+    },
+    /// A `ToolResult` for a call with no `ToolCallDispatched` / `ToolCallSkipped`.
+    UnknownCall {
+        /// The call the result claims to answer.
+        call: ToolCallId,
+    },
+    /// A second `ToolResult` for a call that already has one.
+    DuplicateResult {
+        /// The call that was already answered.
+        call: ToolCallId,
+    },
+    /// An `AssistantMessage` where `calls[i].slot != i as u16`.
+    SlotNotDense {
+        /// The index into `calls` where density broke.
+        index: usize,
+        /// The slot found there instead of `index`.
+        slot: u16,
+    },
+    /// A shadow naming a key or range with no events yet.
+    ShadowTargetMissing {
+        /// The key with nothing to shadow.
+        key: SurfaceKey,
+    },
+    /// A shadow naming a target that has already been superseded.
+    AlreadySuperseded {
+        /// The already-superseded key.
+        key: SurfaceKey,
+    },
+    /// A `Replace` whose range is already fully covered by an existing shadow.
+    RangeAlreadyShadowed {
+        /// The range that adds nothing new.
+        range: SurfaceRange,
+    },
+    /// Superseding a `Lane::Results` node with a non-`ToolResult` replacement, or
+    /// superseding a non-`Results` node with a `ToolResult` replacement.
+    ReplacementRoleMismatch {
+        /// The target whose replacement doesn't match its role.
+        key: SurfaceKey,
+    },
+    /// `Event::seq` did not equal the log's `next_seq()` in `append_event`.
+    SeqOutOfOrder {
+        /// The `Seq` the log expected next.
+        expected: Seq,
+        /// The `Seq` the event actually carried.
+        found: Seq,
+    },
+    /// `Event::session` did not match the log's session in `append_event`.
+    WrongSession,
+}
+
+impl std::fmt::Display for AppendError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            AppendError::PreambleAlreadyPresent => {
+                write!(f, "preamble already present: a log may have at most one")
+            }
+            AppendError::PreambleMissing => {
+                write!(f, "surface event appended before the preamble exists")
+            }
+            AppendError::KeyOccupied { key, held_by } => {
+                write!(f, "surface key {key:?} already occupied by {held_by:?}")
+            }
+            AppendError::UnknownCall { call } => {
+                write!(
+                    f,
+                    "tool result for {call:?}, which was never dispatched or skipped"
+                )
+            }
+            AppendError::DuplicateResult { call } => {
+                write!(f, "{call:?} already has a tool result")
+            }
+            AppendError::SlotNotDense { index, slot } => {
+                write!(
+                    f,
+                    "assistant message call {index} has non-dense slot {slot}"
+                )
+            }
+            AppendError::ShadowTargetMissing { key } => {
+                write!(f, "shadow names {key:?}, which has no events yet")
+            }
+            AppendError::AlreadySuperseded { key } => {
+                write!(f, "{key:?} has already been superseded")
+            }
+            AppendError::RangeAlreadyShadowed { range } => {
+                write!(
+                    f,
+                    "{range:?} is already fully covered by an existing shadow"
+                )
+            }
+            AppendError::ReplacementRoleMismatch { key } => {
+                write!(f, "replacement role does not match the lane of {key:?}")
+            }
+            AppendError::SeqOutOfOrder { expected, found } => {
+                write!(f, "expected seq {expected:?}, found {found:?}")
+            }
+            AppendError::WrongSession => write!(f, "event belongs to a different session"),
+        }
+    }
+}
+
+impl std::error::Error for AppendError {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::content::{ContentBlock, SystemPrompt};
+    use crate::ids::StepId;
+    use crate::surface::{
+        AssistantMessage, Preamble, Shadow, ShadowCause, StopReason, SyntheticReason, ToolCallRef,
+        ToolOutcome, ToolResult, UserMessage, UserOrigin,
+    };
+
+    fn preamble_body() -> EventBody {
+        EventBody::Surface(SurfaceEvent::Preamble(Preamble {
+            system_prompt: SystemPrompt("you are a helpful agent".to_string()),
+            tools: vec![],
+        }))
+    }
+
+    fn log_with_preamble() -> EventLog {
+        let mut log = EventLog::new(SessionId::new("s1"));
+        log.append(Timestamp(0), preamble_body()).unwrap();
+        log
+    }
+
+    fn journal_step_started(turn: u32, step: u32) -> EventBody {
+        EventBody::Journal(JournalEvent::StepStarted {
+            step: StepId::new(turn, step),
+        })
+    }
+
+    fn user_message_body(turn: u32, step: u32, slot: u16) -> EventBody {
+        EventBody::Surface(SurfaceEvent::UserMessage(UserMessage {
+            step: StepId::new(turn, step),
+            slot,
+            origin: UserOrigin::Human,
+            content: vec![ContentBlock::text("hi")],
+        }))
+    }
+
+    fn assistant_message_body(turn: u32, step: u32, calls: Vec<ToolCallRef>) -> EventBody {
+        let stop_reason = if calls.is_empty() {
+            StopReason::EndTurn
+        } else {
+            StopReason::ToolUse
+        };
+        EventBody::Surface(SurfaceEvent::AssistantMessage(AssistantMessage {
+            step: StepId::new(turn, step),
+            content: vec![ContentBlock::text("ok")],
+            calls,
+            stop_reason,
+            source_deltas: vec![],
+        }))
+    }
+
+    fn tool_call_ref(id: &str, slot: u16) -> ToolCallRef {
+        ToolCallRef {
+            id: ToolCallId::new(id),
+            slot,
+            name: "read".to_string(),
+            args: serde_json::json!({}),
+        }
+    }
+
+    fn tool_result_body(call: &str, turn: u32, step: u32, slot: u16) -> EventBody {
+        EventBody::Surface(SurfaceEvent::ToolResult(ToolResult {
+            call: ToolCallId::new(call),
+            step: StepId::new(turn, step),
+            slot,
+            outcome: ToolOutcome::Ok { content: vec![] },
+        }))
+    }
+
+    fn synthetic_tool_result_body(call: &str, turn: u32, step: u32, slot: u16) -> EventBody {
+        EventBody::Surface(SurfaceEvent::ToolResult(ToolResult {
+            call: ToolCallId::new(call),
+            step: StepId::new(turn, step),
+            slot,
+            outcome: ToolOutcome::Synthetic {
+                reason: SyntheticReason::SteeredAway,
+                message: "skipped".to_string(),
+            },
+        }))
+    }
+
+    fn tool_call_dispatched_body(call: &str, turn: u32, step: u32, slot: u16) -> EventBody {
+        EventBody::Journal(JournalEvent::ToolCallDispatched {
+            call: ToolCallId::new(call),
+            step: StepId::new(turn, step),
+            slot,
+            name: "read".to_string(),
+            args: serde_json::json!({}),
+        })
+    }
+
+    fn tool_call_skipped_body(call: &str, turn: u32, step: u32, slot: u16) -> EventBody {
+        EventBody::Journal(JournalEvent::ToolCallSkipped {
+            call: ToolCallId::new(call),
+            step: StepId::new(turn, step),
+            slot,
+            reason: SyntheticReason::SteeredAway,
+        })
+    }
+
+    fn tool_result_replacement(call: &str) -> ShadowReplacement {
+        ShadowReplacement::ToolResult {
+            call: ToolCallId::new(call),
+            content: vec![ContentBlock::text("evicted")],
+        }
+    }
+
+    fn user_replacement() -> ShadowReplacement {
+        ShadowReplacement::User {
+            content: vec![ContentBlock::text("summary")],
+        }
+    }
+
+    fn shadow_supersede_body(target: SurfaceKey, replacement: ShadowReplacement) -> EventBody {
+        EventBody::Surface(SurfaceEvent::Shadow(Shadow {
+            op: ShadowOp::Supersede { target },
+            replacement,
+            cause: ShadowCause::Pruning { nodes_pruned: 1 },
+        }))
+    }
+
+    fn shadow_replace_body(range: SurfaceRange, replacement: ShadowReplacement) -> EventBody {
+        EventBody::Surface(SurfaceEvent::Shadow(Shadow {
+            op: ShadowOp::Replace { range },
+            replacement,
+            cause: ShadowCause::Pruning { nodes_pruned: 1 },
+        }))
+    }
+
+    #[test]
+    fn append_mints_contiguous_seqs() {
+        let mut log = EventLog::new(SessionId::new("s1"));
+        let s0 = log
+            .append(Timestamp(0), journal_step_started(0, 0))
+            .unwrap();
+        let s1 = log
+            .append(Timestamp(1), journal_step_started(0, 1))
+            .unwrap();
+        let s2 = log
+            .append(Timestamp(2), journal_step_started(0, 2))
+            .unwrap();
+        assert_eq!(s0, Seq(0));
+        assert_eq!(s1, Seq(1));
+        assert_eq!(s2, Seq(2));
+        assert_eq!(log.next_seq(), Seq(3));
+    }
+
+    #[test]
+    fn second_preamble_is_rejected() {
+        let mut log = log_with_preamble();
+        let len_before = log.len();
+        let err = log.append(Timestamp(1), preamble_body()).unwrap_err();
+        assert_eq!(err, AppendError::PreambleAlreadyPresent);
+        assert_eq!(log.len(), len_before);
+    }
+
+    #[test]
+    fn surface_event_before_preamble_is_rejected() {
+        let mut log = EventLog::new(SessionId::new("s1"));
+        let err = log
+            .append(Timestamp(0), user_message_body(0, 0, 0))
+            .unwrap_err();
+        assert_eq!(err, AppendError::PreambleMissing);
+
+        let mut journal_only_log = EventLog::new(SessionId::new("s1"));
+        let seq = journal_only_log
+            .append(Timestamp(0), journal_step_started(0, 0))
+            .unwrap();
+        assert_eq!(seq, Seq(0));
+    }
+
+    #[test]
+    fn duplicate_surface_key_is_rejected() {
+        let mut log = log_with_preamble();
+        let first = log
+            .append(Timestamp(1), user_message_body(0, 0, 0))
+            .unwrap();
+        let err = log
+            .append(Timestamp(2), user_message_body(0, 0, 0))
+            .unwrap_err();
+        assert_eq!(
+            err,
+            AppendError::KeyOccupied {
+                key: SurfaceKey::node(StepId::new(0, 0), Lane::Prelude, 0),
+                held_by: first,
+            }
+        );
+    }
+
+    #[test]
+    fn result_without_dispatch_is_rejected() {
+        let mut log = log_with_preamble();
+        let err = log
+            .append(Timestamp(1), tool_result_body("t1", 0, 0, 0))
+            .unwrap_err();
+        assert_eq!(
+            err,
+            AppendError::UnknownCall {
+                call: ToolCallId::new("t1")
+            }
+        );
+    }
+
+    #[test]
+    fn duplicate_result_is_rejected() {
+        let mut log = log_with_preamble();
+        log.append(Timestamp(1), tool_call_dispatched_body("t1", 0, 0, 0))
+            .unwrap();
+        log.append(Timestamp(2), tool_result_body("t1", 0, 0, 0))
+            .unwrap();
+        let err = log
+            .append(Timestamp(3), tool_result_body("t1", 0, 0, 0))
+            .unwrap_err();
+        assert_eq!(
+            err,
+            AppendError::DuplicateResult {
+                call: ToolCallId::new("t1")
+            }
+        );
+    }
+
+    #[test]
+    fn skipped_call_may_be_answered() {
+        let mut log = log_with_preamble();
+        log.append(Timestamp(1), tool_call_skipped_body("t1", 0, 0, 0))
+            .unwrap();
+        let seq = log
+            .append(Timestamp(2), synthetic_tool_result_body("t1", 0, 0, 0))
+            .unwrap();
+        assert_eq!(seq, Seq(2));
+    }
+
+    #[test]
+    fn non_dense_slots_are_rejected() {
+        let mut log = log_with_preamble();
+        let body = assistant_message_body(0, 0, vec![tool_call_ref("t1", 1)]);
+        let err = log.append(Timestamp(1), body).unwrap_err();
+        assert_eq!(err, AppendError::SlotNotDense { index: 0, slot: 1 });
+    }
+
+    #[test]
+    fn supersede_requires_an_existing_target() {
+        let mut log = log_with_preamble();
+        let target = SurfaceKey::node(StepId::new(0, 0), Lane::Results, 0);
+        let err = log
+            .append(
+                Timestamp(1),
+                shadow_supersede_body(target, tool_result_replacement("t1")),
+            )
+            .unwrap_err();
+        assert_eq!(err, AppendError::ShadowTargetMissing { key: target });
+    }
+
+    #[test]
+    fn double_supersede_is_rejected() {
+        let mut log = log_with_preamble();
+        log.append(Timestamp(1), tool_call_dispatched_body("t1", 0, 0, 0))
+            .unwrap();
+        log.append(Timestamp(2), tool_result_body("t1", 0, 0, 0))
+            .unwrap();
+        let target = SurfaceKey::node(StepId::new(0, 0), Lane::Results, 0);
+        log.append(
+            Timestamp(3),
+            shadow_supersede_body(target, tool_result_replacement("t1")),
+        )
+        .unwrap();
+        let err = log
+            .append(
+                Timestamp(4),
+                shadow_supersede_body(target, tool_result_replacement("t1")),
+            )
+            .unwrap_err();
+        assert_eq!(err, AppendError::AlreadySuperseded { key: target });
+    }
+
+    #[test]
+    fn supersede_of_a_results_slot_needs_a_tool_result_replacement() {
+        let mut log = log_with_preamble();
+        log.append(Timestamp(1), tool_call_dispatched_body("t1", 0, 0, 0))
+            .unwrap();
+        log.append(Timestamp(2), tool_result_body("t1", 0, 0, 0))
+            .unwrap();
+        let target = SurfaceKey::node(StepId::new(0, 0), Lane::Results, 0);
+        let err = log
+            .append(
+                Timestamp(3),
+                shadow_supersede_body(target, user_replacement()),
+            )
+            .unwrap_err();
+        assert_eq!(err, AppendError::ReplacementRoleMismatch { key: target });
+    }
+
+    #[test]
+    fn replace_of_an_already_covered_range_is_rejected() {
+        let mut log = log_with_preamble();
+        // One occupied key per step in 0..=3, so every range checked below has something
+        // to shadow.
+        for step in 0..4u32 {
+            log.append(Timestamp(step as u64 + 1), user_message_body(0, step, 0))
+                .unwrap();
+        }
+
+        let range1 = SurfaceRange::new(StepId::new(0, 0), StepId::new(0, 3)).unwrap();
+        log.append(
+            Timestamp(2),
+            shadow_replace_body(range1, user_replacement()),
+        )
+        .unwrap();
+
+        let range2 = SurfaceRange::new(StepId::new(0, 1), StepId::new(0, 2)).unwrap();
+        let err = log
+            .append(
+                Timestamp(3),
+                shadow_replace_body(range2, user_replacement()),
+            )
+            .unwrap_err();
+        assert_eq!(err, AppendError::RangeAlreadyShadowed { range: range2 });
+
+        // Widening/nesting outward is legal: this range is not covered by the earlier one.
+        let range3 = SurfaceRange::new(StepId::new(0, 0), StepId::new(0, 9)).unwrap();
+        log.append(
+            Timestamp(4),
+            shadow_replace_body(range3, user_replacement()),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn errors_leave_the_log_untouched() {
+        let mut log = log_with_preamble();
+        let before_len = log.len();
+        let before_next_seq = log.next_seq();
+        let before_events = log.events().to_vec();
+
+        let _ = log.append(Timestamp(1), preamble_body());
+        assert_eq!(log.len(), before_len);
+        assert_eq!(log.next_seq(), before_next_seq);
+        assert_eq!(log.events(), before_events.as_slice());
+
+        let _ = log.append(Timestamp(1), tool_result_body("missing", 0, 0, 0));
+        assert_eq!(log.len(), before_len);
+        assert_eq!(log.next_seq(), before_next_seq);
+        assert_eq!(log.events(), before_events.as_slice());
+
+        let target = SurfaceKey::node(StepId::new(9, 9), Lane::Results, 0);
+        let _ = log.append(
+            Timestamp(1),
+            shadow_supersede_body(target, tool_result_replacement("t1")),
+        );
+        assert_eq!(log.len(), before_len);
+        assert_eq!(log.next_seq(), before_next_seq);
+        assert_eq!(log.events(), before_events.as_slice());
+    }
+
+    #[test]
+    fn append_event_requires_contiguity() {
+        let log = log_with_preamble();
+        let session = log.session().clone();
+        let next = log.next_seq();
+
+        let mut wrong_seq_log = log.clone();
+        let bad_seq_event = Event {
+            seq: next.next(),
+            session: session.clone(),
+            at: Timestamp(5),
+            body: journal_step_started(0, 1),
+        };
+        let err = wrong_seq_log.append_event(bad_seq_event).unwrap_err();
+        assert_eq!(
+            err,
+            AppendError::SeqOutOfOrder {
+                expected: next,
+                found: next.next(),
+            }
+        );
+
+        let mut wrong_session_log = log.clone();
+        let wrong_session_event = Event {
+            seq: next,
+            session: SessionId::new("other-session"),
+            at: Timestamp(5),
+            body: journal_step_started(0, 1),
+        };
+        let err = wrong_session_log
+            .append_event(wrong_session_event)
+            .unwrap_err();
+        assert_eq!(err, AppendError::WrongSession);
+    }
+
+    #[test]
+    fn round_trip_through_append_event() {
+        let mut log = log_with_preamble();
+
+        log.append(Timestamp(1), journal_step_started(0, 0))
+            .unwrap();
+        log.append(Timestamp(2), user_message_body(0, 0, 0))
+            .unwrap();
+        log.append(
+            Timestamp(3),
+            assistant_message_body(0, 0, vec![tool_call_ref("t1", 0), tool_call_ref("t2", 1)]),
+        )
+        .unwrap();
+        log.append(Timestamp(4), tool_call_dispatched_body("t1", 0, 0, 0))
+            .unwrap();
+        log.append(Timestamp(5), tool_call_skipped_body("t2", 0, 0, 1))
+            .unwrap();
+        log.append(Timestamp(6), tool_result_body("t1", 0, 0, 0))
+            .unwrap();
+        log.append(Timestamp(7), synthetic_tool_result_body("t2", 0, 0, 1))
+            .unwrap();
+        log.append(Timestamp(8), journal_step_started(0, 1))
+            .unwrap();
+        log.append(Timestamp(9), user_message_body(0, 1, 0))
+            .unwrap();
+        log.append(Timestamp(10), assistant_message_body(0, 1, vec![]))
+            .unwrap();
+        let target = SurfaceKey::node(StepId::new(0, 0), Lane::Results, 0);
+        log.append(
+            Timestamp(11),
+            shadow_supersede_body(target, tool_result_replacement("t1")),
+        )
+        .unwrap();
+        let range = SurfaceRange::new(StepId::new(0, 1), StepId::new(0, 1)).unwrap();
+        log.append(
+            Timestamp(12),
+            shadow_replace_body(range, user_replacement()),
+        )
+        .unwrap();
+        log.append(Timestamp(13), journal_step_started(0, 2))
+            .unwrap();
+        log.append(Timestamp(14), user_message_body(0, 2, 0))
+            .unwrap();
+        log.append(Timestamp(15), assistant_message_body(0, 2, vec![]))
+            .unwrap();
+        log.append(Timestamp(16), journal_step_started(0, 3))
+            .unwrap();
+        log.append(Timestamp(17), user_message_body(0, 3, 0))
+            .unwrap();
+        log.append(Timestamp(18), assistant_message_body(0, 3, vec![]))
+            .unwrap();
+        log.append(Timestamp(19), journal_step_started(0, 4))
+            .unwrap();
+
+        assert_eq!(log.len(), 20);
+
+        let json = serde_json::to_string(log.events()).unwrap();
+        let decoded: Vec<Event> = serde_json::from_str(&json).unwrap();
+
+        let mut replay = EventLog::new(log.session().clone());
+        for event in decoded {
+            replay.append_event(event).unwrap();
+        }
+
+        assert_eq!(replay.events(), log.events());
+    }
+
+    #[test]
+    fn surface_events_iterator_yields_only_surface() {
+        let mut log = EventLog::new(SessionId::new("s1"));
+        let s1 = log.append(Timestamp(0), preamble_body()).unwrap();
+        for i in 0..9u32 {
+            log.append(Timestamp((i + 1) as u64), journal_step_started(0, i))
+                .unwrap();
+        }
+        let s2 = log
+            .append(Timestamp(50), user_message_body(0, 0, 0))
+            .unwrap();
+        let s3 = log
+            .append(Timestamp(51), assistant_message_body(0, 0, vec![]))
+            .unwrap();
+        log.append(Timestamp(52), journal_step_started(0, 100))
+            .unwrap();
+
+        let surface: Vec<(Seq, &SurfaceEvent)> = log.surface_events().collect();
+        assert_eq!(surface.len(), 3);
+        assert_eq!(
+            surface.iter().map(|(seq, _)| *seq).collect::<Vec<_>>(),
+            vec![s1, s2, s3]
+        );
+    }
+}
