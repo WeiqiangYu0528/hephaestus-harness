@@ -366,12 +366,6 @@ pub enum ErrorClass {
 ### `crates/events/src/surface.rs`
 
 ```rust
-mod sealed {
-    /// Implemented only for the five surface payloads in this module. Prevents any downstream
-    /// type from posing as a surface payload.
-    pub trait SurfacePayload {}
-}
-
 /// THE CLOSED SET. Adding a variant extends what the model can see and requires updating
 /// `NAMES`, `VARIANTS`, `kind()`, `op()`, the census test, and docs/design/events-crate.md §3.1
 /// in the same change. Deliberately NOT `#[non_exhaustive]`.
@@ -497,7 +491,12 @@ impl ShadowOp {
 pub enum ShadowReplacement {
     User { content: Vec<ContentBlock> },
     /// Required when superseding a `Lane::Results` slot, so eviction cannot break pairing.
-    ToolResult { call: ToolCallId, content: Vec<ContentBlock> },
+    /// Carries NEITHER a call id NOR an error flag: which call it answers and whether that
+    /// call failed are facts about the superseded `ToolResult`, and the projection inherits
+    /// both from it (Task 5 step 5). Adding either field back re-creates two sources of truth
+    /// for one fact — the exact defect that let a supersede emit a `tool_result` whose id
+    /// matched no `tool_use`.
+    ToolResult { content: Vec<ContentBlock> },
 }
 
 #[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
@@ -509,8 +508,10 @@ pub enum ShadowCause {
 }
 ```
 
-`sealed::SurfacePayload` is implemented for `Preamble`, `UserMessage`, `AssistantMessage`,
-`ToolResult`, `Shadow` and nothing else.
+Do **not** add a `sealed::SurfacePayload` marker trait. An earlier draft mandated one, but
+nothing in the crate is generic over it, so it constrained nothing and was deleted — a guard
+that guards nothing spends an auditor's trust. The closed set is enforced by the census test,
+the absence of wildcard arms, and derived coordinates (spec §3.2).
 
 ### Tests (inline, test-first)
 
@@ -894,6 +895,11 @@ pub enum AppendError {
     /// `ToolResult` for a call with no `ToolCallDispatched` / `ToolCallSkipped`.
     UnknownCall { call: ToolCallId },
     DuplicateResult { call: ToolCallId },
+    /// A `ToolResult` landing at a different coordinate than its dispatch declared. Without
+    /// this, a `Replace` legally covers the *claimed* step while the call was dispatched
+    /// elsewhere, and the pending result then hits `AppendIntoShadowedRange` forever —
+    /// a second route to the unanswerable-call state check 6c exists to prevent.
+    ResultCoordinateMismatch { call: ToolCallId, expected: SurfaceKey, found: SurfaceKey },
     /// `AssistantMessage` where `calls[i].slot != i as u16`.
     SlotNotDense { index: usize, slot: u16 },
     /// A shadow naming a key or range with no events yet.
@@ -935,7 +941,13 @@ Check order inside `append` (fail on the first violation):
 2. Any other surface event → reject `PreambleMissing` if `!has_preamble`.
 3. `AssistantMessage` → `calls[i].slot == i as u16` for all `i`, else `SlotNotDense`.
 4. `ToolResult` → **check `answered_calls` FIRST** (`DuplicateResult`), *then* `open_calls`
-   (`UnknownCall`). Order matters and is not interchangeable: a successful append moves the
+   (`UnknownCall`), *then* the coordinate: the `(StepId, u16)` recorded for this call at
+   dispatch must equal `(result.step, result.slot)`, else `ResultCoordinateMismatch { call,
+   expected, found }` with both as `SurfaceKey::Node { step, lane: Results, slot }`. **This
+   makes check 6c total**: 6c only guards the range against the *dispatch* step, so a result
+   free to claim a different step could still strand itself behind
+   `AppendIntoShadowedRange`. It also requires `open_calls` to store the slot alongside the
+   step — `BTreeMap<ToolCallId, (StepId, u16)>`. Order matters and is not interchangeable: a successful append moves the
    call out of `open_calls` into `answered_calls`, so a second result for the same call is
    absent from `open_calls` and the reversed order would report `UnknownCall` — technically
    true but actively misleading, and it would fail test 6. On success move the call from
@@ -971,9 +983,10 @@ Check order inside `append` (fail on the first violation):
       `UnansweredCall` rule. Cutting across an open call is always a `core` bug — pi, openclaw,
       and dsh all snap the cut to keep call/result pairing balanced — so fail at the illegal
       cut rather than stranding the call.
-      **This requires `open_calls` to carry each call's `StepId`**; widen it from
-      `BTreeSet<ToolCallId>` to `BTreeMap<ToolCallId, StepId>`, populated from
-      `ToolCallDispatched`/`ToolCallSkipped`.
+      **This requires `open_calls` to carry each call's coordinate**; widen it from
+      `BTreeSet<ToolCallId>` to `BTreeMap<ToolCallId, (StepId, u16)>`, populated from
+      `ToolCallDispatched`/`ToolCallSkipped` (both carry `step` and `slot`). Check 4 uses the
+      same map.
    d. No existing shadow range may `covers(range)` (`RangeAlreadyShadowed`). Do **not** add a
       well-formedness check on `range` itself: `SurfaceRange::new` is the only constructor and
       it already rejects inverted ranges, so such a branch would be unreachable (constraint 17).
@@ -1015,6 +1028,14 @@ Write a small `fn log_with_preamble() -> EventLog` helper for the fixtures.
    `KeyOccupied { held_by: Seq(..) }`.
 5. `result_without_dispatch_is_rejected` — `UnknownCall`.
 6. `duplicate_result_is_rejected` — dispatch, result, result → `DuplicateResult`.
+6b. `result_at_the_wrong_coordinate_is_rejected` — dispatch a call at step `(0,0)` slot 0,
+   then append its `ToolResult` claiming step `(0,1)` → `ResultCoordinateMismatch { call,
+   expected, found }`; assert both keys. Repeat with the right step but slot 3 → same variant.
+   Then the state proof, which is the point of the check: dispatch at `(0,0)`, append a
+   `Replace` over `(0,5)..=(0,9)` (legal — it does not cover `(0,0)`), then a result claiming
+   step `(0,7)` must be rejected by `ResultCoordinateMismatch` **and** the correct result at
+   `(0,0)` must still succeed afterwards. Without this check the `(0,7)` claim is accepted,
+   `AppendIntoShadowedRange` then rejects it forever, and the call is stranded.
 7. `skipped_call_may_be_answered` — `ToolCallSkipped` then a `Synthetic` `ToolResult` succeeds.
    This is the steering path from docs/design/events-crate.md §9.2.
 8. `non_dense_slots_are_rejected` — an `AssistantMessage` with `calls[0].slot == 1` →
@@ -1078,8 +1099,9 @@ Write a small `fn log_with_preamble() -> EventLog` helper for the fixtures.
 - No public way to construct an `Event` with a caller-chosen `Seq` *and* have it accepted out of
   order: `append_event` is the only path and it enforces contiguity.
 - All `EventLog` fields private; no `pub fn events_mut`, no `DerefMut`.
-- Every `AppendError` variant is produced by at least one test — all **15**, including
-  `PreambleUnshadowable`, `AppendIntoShadowedRange`, and `ReplaceAcrossOpenCall`.
+- Every `AppendError` variant is produced by at least one test — all **16**, including
+  `PreambleUnshadowable`, `AppendIntoShadowedRange`, `ReplaceAcrossOpenCall`, and
+  `ResultCoordinateMismatch`.
 - No legal sequence of appends can reach a state where an open call is unanswerable. Check
   6c is the guard; test 12c is the proof.
 - No path through `append` accepts a `Shadow` whose resulting node would occupy
@@ -1182,16 +1204,20 @@ Algorithm:
    `covered_by_higher(key, seq)`; else emit a node with `shadowed = true` and body from
    `ShadowReplacement`:
    - `User` → `NodeBody::User`.
-   - `ToolResult` → `NodeBody::ToolResult` whose **`is_error` is inherited from the superseded
-     target event**, not hardcoded. Resolve `sh.op` = `Supersede { target }` to the
-     `SurfaceEvent::ToolResult` occupying `target` and use its `is_error()`.
+   - `ToolResult` → `NodeBody::ToolResult` whose **`call` AND `is_error` are both inherited
+     from the superseded target event**, not taken from the replacement or hardcoded. Resolve
+     `sh.op` = `Supersede { target }` to the `SurfaceEvent::ToolResult` occupying `target` and
+     use its `call` and `is_error()`. The replacement carries only `content`.
      `ShadowReplacement::ToolResult` deliberately carries no error flag: eviction replaces an
      outcome's *rendering*, not the outcome, and whether the call failed is a fact about the
      call with exactly one source of truth. Hardcoding `false` makes an evicted **failed**
      `cargo build` — the most common oversized output there is — project as a success, so the
      model reads a broken build as a working one. If the target cannot be resolved (unreachable:
      `append` rejects such a shadow), default to `false` and keep `project` total.
-6. Sort nodes by `key()`. `replace_generation` = count of surviving shadow-produced nodes.
+6. Sort nodes by `key()`. `replace_generation` = **the number of `Shadow` events in the log**
+   — one per rewrite, monotonic — NOT the count of surviving shadow-produced nodes. A wider
+   second compaction that swallows the first summary must still bump it, or a client caching on
+   the field misses a rewrite that happened (spec §6).
 
 Do not optimize. O(n·s) with s = shadow count is fine at v1 scale; add a benchmark before
 touching it.
@@ -1252,7 +1278,9 @@ crate. Build each log with `EventLog::append`.
     still present; `replace_generation() == 1`; live step `(0,4)` nodes survive.
 11. `nested_compaction_shadows_the_earlier_summary` — after test 10, append a second
     `Shadow::Replace` over `(0,0)..=(0,5)`. Assert exactly one shadow node survives (the second
-    one) and `replace_generation() == 1` again (one *surviving* shadow node).
+    one) and **`replace_generation() == 2`** — two `Shadow` events were applied, so the
+    counter advances even though only one summary node survives. Assert the 2 explicitly: this
+    is the regression guard for the field's whole purpose.
 12. `oversized_output_is_superseded_in_place` (spec §9.4) — a big `ToolResult` at
     `(0,0)/Results/1`, then a `Shadow::Supersede` with a `ToolResult` replacement. Assert:
     exactly one node at `(0,0)/Results/1`; it is a `ToolResult` for the same call; its text is
@@ -1316,7 +1344,14 @@ pub enum LogViolation {
     UnansweredCall { step: StepId, call: ToolCallId },
     /// A `ToolResult` whose call appears in no `AssistantMessage`.
     OrphanResult { call: ToolCallId },
-    SlotMismatch { call: ToolCallId, declared: u16, actual: u16 },
+    /// A `ToolResult`'s coordinate disagrees with the assistant message that declared the
+    /// call. Carries BOTH halves so the message can never read "slot 1 but slot 1" when it is
+    /// the step that differs.
+    SlotMismatch {
+        call: ToolCallId,
+        declared_step: StepId, declared_slot: u16,
+        actual_step: StepId, actual_slot: u16,
+    },
     /// `ToolCallSkipped` with no `ToolOutcome::Synthetic` result.
     SkippedWithoutSyntheticResult { call: ToolCallId },
     UnopenedStep { step: StepId },
@@ -1356,8 +1391,10 @@ Rules, in this order (accumulate, do not short-circuit):
 - `MissingPreamble` — no `SurfaceEvent::Preamble` anywhere.
 - Build `calls: BTreeMap<ToolCallId, (StepId, u16)>` from every `AssistantMessage`, then:
   `UnansweredCall` for a call with no `ToolResult`; `OrphanResult` for a result whose call is
-  absent; `SlotMismatch` when `ToolResult.slot != declared slot` or
-  `ToolResult.step != declared step`.
+  absent; `SlotMismatch` when `ToolResult.slot` or `ToolResult.step` disagrees with the
+  assistant message's `calls[i]`, reporting both halves of each coordinate. (Append already
+  forces the result to match its *dispatch*; this catches a dispatch that disagreed with the
+  assistant message, so the check stays reachable.)
 - `SkippedWithoutSyntheticResult` — for every `ToolCallSkipped`, its result must exist and be
   `ToolOutcome::Synthetic`.
 - `UnopenedStep` — an event carrying `StepId` with no preceding `StepStarted` for that step.

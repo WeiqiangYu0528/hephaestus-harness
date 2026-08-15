@@ -383,12 +383,14 @@ pub enum ShadowReplacement {
     /// Renders as a tool result for `call`. Required when superseding a `Results` slot, so
     /// eviction cannot break call/result pairing.
     ///
-    /// Deliberately carries NO error flag. Eviction replaces an outcome's *rendering*, not the
-    /// outcome: whether the call failed is a fact about the call, and the superseded
-    /// `ToolResult` event remains its single source of truth. The projection inherits
-    /// `is_error` from the target (§6.1). Do not "fix" this by adding a field — two sources
-    /// for one fact is exactly how a failed `cargo build` came to project as a success.
-    ToolResult { call: ToolCallId, content: Vec<ContentBlock> },
+    /// Deliberately carries NEITHER an error flag NOR a call id. Eviction replaces an
+    /// outcome's *rendering*, not the outcome: which call this answers and whether it failed
+    /// are both facts about the superseded `ToolResult`, which stays their single source of
+    /// truth. The projection inherits `call` and `is_error` together from the target (§6.1).
+    /// Do not "fix" this by adding either field — two sources for one fact is how a failed
+    /// `cargo build` came to project as a success, and how a supersede could once emit a
+    /// `tool_result` whose id matched no `tool_use` (a hard provider 400).
+    ToolResult { content: Vec<ContentBlock> },
 }
 
 #[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
@@ -418,7 +420,10 @@ pub enum ContentBlock {
 
 The invariant has two halves, and they are enforced differently.
 
-**(a) Everything model-visible is logged.** Seven mechanisms, all machine-checkable:
+**(a) Everything model-visible is logged.** Six mechanisms, all machine-checkable. Six real
+ones beat seven with a decorative entry — an earlier draft counted a `sealed::SurfacePayload`
+marker trait here, but nothing was ever generic over it, so it constrained nothing and was
+deleted. A guard that guards nothing is worse than no guard: it spends an auditor's trust.
 
 1. **Split body.** `EventBody` is `Surface(SurfaceEvent) | Journal(JournalEvent)`. `project()`
    matches exclusively on `EventBody::Surface`; a journal-only log projects to a context with
@@ -429,16 +434,17 @@ The invariant has two halves, and they are enforced differently.
    `ALLOWED` map in `scripts/check_boundaries.py`.
 3. **No wildcard arms.** `kind()`, `op()`, and `project()`'s dispatch match `SurfaceEvent`
    exhaustively with no `_` arm, so a new variant is a compile error until it is placed.
-4. **Sealed payloads.** A private `sealed::SurfacePayload` trait is implemented for the five
-   payload structs only; downstream crates cannot mint a type that poses as a surface payload.
-5. **Derived coordinates.** `op()` computes the coordinate from typed identity for four of the
-   five variants. Only `Shadow` carries an explicit op, because relocation *is* its payload.
-   Nothing can place a node at an arbitrary coordinate.
-6. **No public constructor for `ModelContext`.** Its fields are private, it has no
+4. **Derived coordinates and derived identity.** `op()` computes the coordinate from typed
+   identity for four of the five variants — only `Shadow` carries an explicit op, because
+   relocation *is* its payload — so nothing can place a node at an arbitrary coordinate.
+   The same rule governs content: a `Shadow`'s `ToolResult` replacement carries neither `call`
+   nor `is_error`, inheriting both from the node it supersedes, so a replacement cannot
+   disagree with what it replaces.
+5. **No public constructor for `ModelContext`.** Its fields are private, it has no
    `Deserialize` impl, and the only function returning one is `project(&EventLog)`. `core`,
    `providers`, and `server` therefore *cannot* hand a provider a context that is not a
    projection of a log — the invariant crosses crate boundaries by type, not by review.
-7. **Provenance on every node.** Each `ContextNode` carries `source: Seq`. `ModelContext::
+6. **Provenance on every node.** Each `ContextNode` carries `source: Seq`. `ModelContext::
    sources()` plus a test asserting every source resolves inside the log gives a mechanical
    "every model-visible byte traces to a logged event".
 
@@ -758,9 +764,15 @@ impl ModelContext {
     pub fn tools(&self) -> &[ToolSchemaSnapshot];
     /// Sorted by `SurfaceKey`, ascending. The model's view, in order.
     pub fn nodes(&self) -> &[ContextNode];
-    /// Increments once per applied `Shadow`. Lets a client distinguish tail growth from a
-    /// rewrite, and lets `core` attribute a cache break to `HistoryRewritten` (dsh's
-    /// `replaceGeneration`).
+    /// Number of `Shadow` events in the log — one per rewrite, **monotonic**, regardless of
+    /// whether the resulting node survived a later, wider shadow. Lets a client distinguish
+    /// tail growth from a rewrite and lets `core` attribute a cache break to
+    /// `HistoryRewritten` (dsh's `replaceGeneration`).
+    ///
+    /// It is deliberately NOT a census of surviving shadow nodes: a second, wider compaction
+    /// that swallows the first summary would leave such a count at 1, and a client caching on
+    /// it would miss a rewrite that definitely happened — defeating the field's only purpose.
+    /// A change detector that can fail to change is not a change detector.
     pub fn replace_generation(&self) -> u32;
     /// Every `Seq` that contributed a visible node. Provenance for the invariant test.
     pub fn sources(&self) -> impl Iterator<Item = Seq> + '_;
@@ -828,12 +840,13 @@ Algorithm (v1, straightforward — optimize only with a benchmark):
 4. For each `Shadow`: emit its replacement node at `op().key()`, unless a *wider*, higher-seq
    shadow covers that key. A `ShadowReplacement::ToolResult` is reachable only under
    `Supersede` — `append` rejects a `Replace` carrying one (`ReplacementRoleMismatch`) — and
-   inherits `is_error()` from the superseded target event; the replacement carries no flag of
-   its own. Both unreachable corners (a `Replace` with a `ToolResult` replacement, a target
-   that cannot be resolved) default to `false`: `project` stays total rather than panicking,
-   but neither is a live path.
-5. Sort nodes by `SurfaceKey`. Extract the preamble. `replace_generation` = number of shadows
-   that produced a surviving node.
+   inherits **both `call` and `is_error()`** from the superseded target event; the replacement
+   carries neither. Both unreachable corners (a `Replace` with a `ToolResult` replacement, a
+   target that cannot be resolved) fall back to an empty call id and `false`: `project` stays
+   total rather than panicking, but neither is a live path.
+5. Sort nodes by `SurfaceKey`. Extract the preamble. `replace_generation` = **the number of
+   `Shadow` events in the log**, not the number that produced a surviving node. Monotonic by
+   construction, per the contract in §6.
 
 ### 6.2 Where it lives, who consumes it
 
@@ -882,6 +895,12 @@ pub enum AppendError {
     UnknownCall { call: ToolCallId },
     /// A second `ToolResult` for the same call.
     DuplicateResult { call: ToolCallId },
+    /// A `ToolResult` landing at a different coordinate than its dispatch declared. Left
+    /// unchecked this is a second route to an unanswerable call: a `Replace` legally covers
+    /// the *claimed* step while the call was dispatched elsewhere, and the pending result then
+    /// hits `AppendIntoShadowedRange` forever. `ReplaceAcrossOpenCall` (§7) only guards the
+    /// dispatch step, so this check is what makes that guard total.
+    ResultCoordinateMismatch { call: ToolCallId, expected: SurfaceKey, found: SurfaceKey },
     /// `AssistantMessage` where `calls[i].slot != i`.
     SlotNotDense { index: usize, slot: u16 },
     /// A shadow naming a key/range with no events yet — would break causal rule 8.
@@ -937,8 +956,15 @@ pub enum LogViolation {
     UnansweredCall { step: StepId, call: ToolCallId },
     /// A `ToolResult` whose call appears in no assistant message.
     OrphanResult { call: ToolCallId },
-    /// `ToolResult.slot` disagrees with the assistant message's `calls[i].slot`.
-    SlotMismatch { call: ToolCallId, declared: u16, actual: u16 },
+    /// A `ToolResult`'s coordinate disagrees with the assistant message that declared the call.
+    /// Both halves of the coordinate are carried so the message can never read "slot 1 but
+    /// slot 1" when it is the *step* that differs. (Append already forces the result to match
+    /// its **dispatch**; this catches a dispatch that disagreed with the assistant message.)
+    SlotMismatch {
+        call: ToolCallId,
+        declared_step: StepId, declared_slot: u16,
+        actual_step: StepId, actual_slot: u16,
+    },
     /// `ToolCallSkipped` with no synthetic result (openclaw's rule).
     SkippedWithoutSyntheticResult { call: ToolCallId },
     /// A step carrying events with no `StepStarted`, or a turn never closed.
@@ -1196,10 +1222,12 @@ summary too (its key is inside the range, its seq is lower) and is accepted, bec
 | Seq | Body | Effect |
 |---|---|---|
 | 25 | `Surface ToolResult{bash, slot 1, Ok{ …3.1 MB… }}` | node at `(0,0)/Results/1` |
-| 26 | `Surface Shadow{ Supersede{target:(0,0)/Results/1}, ToolResult{call: bash, content: head+tail+path+tokens}, OversizedOutput{path, bytes: 3_251_utf8, tokens: 812_431} }` | replaces that node in place |
+| 26 | `Surface Shadow{ Supersede{target:(0,0)/Results/1}, ToolResult{content: head+tail+path+tokens}, OversizedOutput{path, bytes: 3_251_utf8, tokens: 812_431} }` | replaces that node in place |
 
 The slot stays filled by a tool result for the same call, so pairing survives — enforced by
-`AppendError::ReplacementRoleMismatch`. The full output stays in the log (design.md 3.4).
+`AppendError::ReplacementRoleMismatch` for the *role*, and structurally for the *identity*:
+the replacement carries no call id at all, so it cannot name a call other than the one it
+supersedes. The full output stays in the log (design.md 3.4).
 Superseding it twice is rejected (`AlreadySuperseded`), which is what keeps §5.3's contest-free
 argument true.
 
