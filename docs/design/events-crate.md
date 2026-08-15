@@ -382,6 +382,12 @@ pub enum ShadowReplacement {
     User { content: Vec<ContentBlock> },
     /// Renders as a tool result for `call`. Required when superseding a `Results` slot, so
     /// eviction cannot break call/result pairing.
+    ///
+    /// Deliberately carries NO error flag. Eviction replaces an outcome's *rendering*, not the
+    /// outcome: whether the call failed is a fact about the call, and the superseded
+    /// `ToolResult` event remains its single source of truth. The projection inherits
+    /// `is_error` from the target (§6.1). Do not "fix" this by adding a field — two sources
+    /// for one fact is exactly how a failed `cargo build` came to project as a success.
     ToolResult { call: ToolCallId, content: Vec<ContentBlock> },
 }
 
@@ -802,7 +808,15 @@ pub fn project(log: &EventLog) -> ModelContext;
   replaced in place.
 - **Pairing-preserving** — since `Replace` ranges are whole steps and `Supersede` replaces a
   `Results` slot with another tool result, no reachable projection can show an assistant tool
-  call without its result, or a result without its call.
+  call without its result, or a result without its call. This holds only because
+  `AppendError::AppendIntoShadowedRange` (§7) exists: without it a node appended *after* a
+  `Replace`, with a key inside that range, outlives the shadow (the projection's "higher seq
+  wins" rule correctly declines to cover it) and surfaces next to the summary — a visible tool
+  result whose call was compacted away. The rejection is what makes this bullet true.
+- **Outcome-preserving** — superseding a tool result never changes whether the call failed.
+  `is_error` is inherited from the superseded event, so an oversized *failed* result evicts to
+  a preview that is still an error. Getting this wrong makes a failed build read as a
+  successful one, which is worse than losing the output entirely.
 - **Journal-blind** — adding, removing, or reordering journal events never changes the output.
 
 Algorithm (v1, straightforward — optimize only with a benchmark):
@@ -812,7 +826,10 @@ Algorithm (v1, straightforward — optimize only with a benchmark):
 3. For each non-`Shadow` surface event: compute `op().key()`; drop it if some shadow with a
    higher `Seq` covers that key; otherwise emit a node.
 4. For each `Shadow`: emit its replacement node at `op().key()`, unless a *wider*, higher-seq
-   shadow covers that key.
+   shadow covers that key. For a `ShadowReplacement::ToolResult`, resolve the superseded
+   target event and inherit its `is_error()`; the replacement carries no flag of its own. (A
+   target that cannot be resolved is unreachable — `append` rejects such a shadow — so default
+   to `false` and keep `project` total rather than panicking.)
 5. Sort nodes by `SurfaceKey`. Extract the preamble. `replace_generation` = number of shadows
    that produced a surviving node.
 
@@ -873,6 +890,11 @@ pub enum AppendError {
     PreambleUnshadowable,
     AlreadySuperseded { key: SurfaceKey },
     RangeAlreadyShadowed { range: SurfaceRange },
+    /// A non-`Shadow` surface event whose key falls inside an existing `Replace` range. Its
+    /// `Seq` is higher than the shadow's, so the projection would *not* hide it and it would
+    /// surface beside the summary — breaking §6.1's pairing guarantee. `Shadow` events are
+    /// exempt: a widening compaction legitimately places its summary inside the earlier range.
+    AppendIntoShadowedRange { key: SurfaceKey, shadowed_by: Seq },
     /// Superseding a `Results` slot with a non-`ToolResult` replacement.
     ReplacementRoleMismatch { key: SurfaceKey },
     /// `append_event` with a non-contiguous `Seq`.
@@ -884,7 +906,14 @@ pub enum AppendError {
 
 `append` enforces the cheap, incremental invariants — the ones that must hold *before* the
 event is durable, so a bad append is a caught bug rather than a corrupt log. The expensive
-whole-log ones live in `validate()`:
+whole-log ones live in `validate()`.
+
+The division is not taste: **every path into an `EventLog` goes through `append` or
+`append_event`** — including `read_jsonl` and the server's SQLite load — so an invariant checked
+there is total, and re-checking it in `validate()` would be unreachable code. `validate()`
+therefore covers only what a single append genuinely cannot see: facts that depend on events
+that may not have arrived yet (an unanswered call), or on cross-references resolved after the
+fact (`source_deltas`, steer links). Do not mirror an `AppendError` as a `LogViolation`.
 
 ```rust
 #[derive(Clone, PartialEq, Debug)]
@@ -1150,6 +1179,15 @@ The slot stays filled by a tool result for the same call, so pairing survives �
 `AppendError::ReplacementRoleMismatch`. The full output stays in the log (design.md 3.4).
 Superseding it twice is rejected (`AlreadySuperseded`), which is what keeps §5.3's contest-free
 argument true.
+
+Now the case that matters more in practice: **`bash` fails and prints 3.1 MB of compiler
+errors.** A failing build is the single most likely source of oversized output in a coding
+agent, so eviction of an error result is mainline, not an edge case. Seq 25 is then
+`ToolOutcome::Failed { class: ToolFailure, .. }`, and the seq 26 `Shadow` is byte-identical to
+the one above — `ShadowReplacement::ToolResult` carries no error flag. The projection inherits
+`is_error: true` from seq 25, so the model sees an *error* result containing the preview and
+the path. Had the replacement carried its own flag, the two would have been free to disagree,
+and the model would read a failed build as a success and confidently continue on top of it.
 
 ---
 

@@ -906,6 +906,12 @@ pub enum AppendError {
     AlreadySuperseded { key: SurfaceKey },
     /// A `Replace` whose range is already fully covered by an existing shadow.
     RangeAlreadyShadowed { range: SurfaceRange },
+    /// A non-`Shadow` surface event whose key falls inside an existing `Replace` range. Such a
+    /// node has a HIGHER `Seq` than the shadow, so the projection's "higher seq wins" rule
+    /// correctly declines to hide it — it would surface next to the summary, a visible tool
+    /// result whose call was compacted away. `Shadow` events are EXEMPT: a widening compaction
+    /// legitimately lands inside the earlier range.
+    AppendIntoShadowedRange { key: SurfaceKey, shadowed_by: Seq },
     /// Superseding a `Lane::Results` node with a non-`ToolResult` replacement, or superseding
     /// a non-`Results` node with a `ToolResult` replacement.
     ReplacementRoleMismatch { key: SurfaceKey },
@@ -950,6 +956,18 @@ Check order inside `append` (fail on the first violation):
 7. All `Append`-op surface events → `occupied` must not already hold `op().key()`
    (`KeyOccupied`). Shadows do not take this check (a `Replace` deliberately lands on an
    already-occupied, now-shadowed key).
+7b. All **non-`Shadow`** surface events → `op().key()` must not fall inside any range in
+   `shadow_ranges` (`AppendIntoShadowedRange { key, shadowed_by }`, where `shadowed_by` is the
+   `Seq` of the shadow whose range contains it). `Shadow` events are **exempt** — a widening
+   `Replace` over `(0,0)..=(0,9)` legitimately places its summary at `(0,0)/Prelude/0`, inside
+   the earlier `(0,0)..=(0,3)` range, and test 12 requires that to keep working.
+   Why this is an append error and not a `validate()` finding: the new node's `Seq` is higher
+   than the shadow's, so `project`'s "higher seq wins" rule does **not** hide it and it
+   surfaces beside the summary — a visible tool result whose assistant call was compacted away.
+   That is a live counterexample to the projection's pairing guarantee (spec §6.1), so it has
+   to be impossible, not merely reportable. It is also always a `core` bug (compaction must
+   never cut across a step with open calls), and rejecting at the write points the stack trace
+   at the cause.
 8. Journal `ToolCallDispatched` / `ToolCallSkipped` → insert the call into `open_calls`.
 
 On success, push the event and increment `next_seq`. **On any error, `self` is unchanged** —
@@ -998,6 +1016,13 @@ Write a small `fn log_with_preamble() -> EventLog` helper for the fixtures.
 12. `replace_of_an_already_covered_range_is_rejected` — shadow `(0,0)..=(0,3)`, then
     `(0,1)..=(0,2)` → `RangeAlreadyShadowed`. But shadowing `(0,0)..=(0,9)` afterwards
     **succeeds** (widening/nesting outward is legal).
+12b. `append_into_a_shadowed_range_is_rejected` — shadow `(0,0)..=(0,3)`, then append a
+    `UserMessage` at `(0,2)/Prelude/1` → `AppendIntoShadowedRange { key, shadowed_by }`; assert
+    the reported `shadowed_by` is the shadow's `Seq`. Then three positive controls that must
+    still succeed: (i) a `UserMessage` at `(0,4)/Prelude/0` (outside the range), (ii) a
+    widening `Shadow::Replace` over `(0,0)..=(0,9)` (shadows are exempt), (iii) a
+    `Shadow::Supersede` of a surviving node outside the range. Without (ii) this check would
+    silently break nested compaction.
 13. `errors_leave_the_log_untouched` — for three distinct error cases, assert `len()`,
     `next_seq()`, and `events()` are all identical before and after.
 14. `append_event_requires_contiguity` — an event with `seq = next_seq() + 1` →
@@ -1013,8 +1038,8 @@ Write a small `fn log_with_preamble() -> EventLog` helper for the fixtures.
 - No public way to construct an `Event` with a caller-chosen `Seq` *and* have it accepted out of
   order: `append_event` is the only path and it enforces contiguity.
 - All `EventLog` fields private; no `pub fn events_mut`, no `DerefMut`.
-- Every `AppendError` variant is produced by at least one test — all **13**, including
-  `PreambleUnshadowable`.
+- Every `AppendError` variant is produced by at least one test — all **14**, including
+  `PreambleUnshadowable` and `AppendIntoShadowedRange`.
 - No path through `append` accepts a `Shadow` whose resulting node would occupy
   `SurfaceKey::Preamble`. `Replace` is covered structurally; `Supersede` by check 5a.
 - `cargo test -p hephaestus-events` green; `python3 scripts/check_boundaries.py` green.
@@ -1113,8 +1138,17 @@ Algorithm:
        `Synthetic`.
 5. For each `Shadow` at `(seq, sh)`: `key = sh.op.as_surface_op().key()`; skip if
    `covered_by_higher(key, seq)`; else emit a node with `shadowed = true` and body from
-   `ShadowReplacement` (`User` → `NodeBody::User`; `ToolResult` → `NodeBody::ToolResult` with
-   `is_error: false`).
+   `ShadowReplacement`:
+   - `User` → `NodeBody::User`.
+   - `ToolResult` → `NodeBody::ToolResult` whose **`is_error` is inherited from the superseded
+     target event**, not hardcoded. Resolve `sh.op` = `Supersede { target }` to the
+     `SurfaceEvent::ToolResult` occupying `target` and use its `is_error()`.
+     `ShadowReplacement::ToolResult` deliberately carries no error flag: eviction replaces an
+     outcome's *rendering*, not the outcome, and whether the call failed is a fact about the
+     call with exactly one source of truth. Hardcoding `false` makes an evicted **failed**
+     `cargo build` — the most common oversized output there is — project as a success, so the
+     model reads a broken build as a working one. If the target cannot be resolved (unreachable:
+     `append` rejects such a shadow), default to `false` and keep `project` total.
 6. Sort nodes by `key()`. `replace_generation` = count of surviving shadow-produced nodes.
 
 Do not optimize. O(n·s) with s = shadow count is fine at v1 scale; add a benchmark before
@@ -1182,6 +1216,14 @@ crate. Build each log with `EventLog::append`.
     exactly one node at `(0,0)/Results/1`; it is a `ToolResult` for the same call; its text is
     the preview, not the 3 MB body; `shadowed() == true`; the original full text is still
     findable in `log.events()`.
+12b. `evicting_a_failed_result_stays_an_error` — the outcome-preservation test. Same shape as
+    test 12, but the superseded result is
+    `ToolOutcome::Failed { class: ErrorClass::ToolFailure, message: <3 MB of compiler errors> }`.
+    Supersede it with the usual `ShadowReplacement::ToolResult { call, content: preview }`.
+    Assert the projected node has **`is_error == true`** and carries the preview text. Then run
+    the `Ok` case in the same test and assert `is_error == false`, so the test proves the flag
+    is *inherited* rather than merely constant. A failing build is the likeliest oversized
+    output in a coding agent; projecting it as a success is worse than losing the output.
 13. `shadowing_never_touches_the_preamble` — after tests 10 and 12, `system_prompt()` is
     unchanged and equal to the appended one.
 
@@ -1250,6 +1292,19 @@ impl std::fmt::Display for LogViolation { /* one line each, naming the rule viol
 /// tests — never on the hot path. Returns EVERY violation, not just the first.
 pub fn validate(log: &EventLog) -> Result<(), Vec<LogViolation>>;
 ```
+
+**Scope rule — do not mirror `AppendError` as `LogViolation`.** Every path into an `EventLog`
+goes through `append` or `append_event`, `read_jsonl` included, so anything `append` rejects is
+already impossible and a matching `validate()` branch would be unreachable code. In particular
+do **not** add checks for: a second preamble, an occupied surface key, a duplicate or unknown
+tool result, non-dense slots, a missing shadow target, a double supersede, an already-shadowed
+range, superseding the preamble, or **appending into a shadowed range**
+(`AppendError::AppendIntoShadowedRange`, Task 4 check 7b — it is an append error precisely
+because such a node would surface beside the summary and break the projection's pairing
+guarantee, so it must be impossible rather than merely reported).
+
+`validate()` covers only what a single append genuinely cannot see: facts depending on events
+that may not have arrived yet, and cross-references resolved after the fact.
 
 Rules, in this order (accumulate, do not short-circuit):
 
