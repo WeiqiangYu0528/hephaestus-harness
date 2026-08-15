@@ -111,7 +111,8 @@ pub enum Lane {
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SurfaceKey {
-    /// The frozen session preamble. Exactly one per session; structurally unshadowable.
+    /// The frozen session preamble. Exactly one per session. Unshadowable: structurally
+    /// against `Replace`, and by an explicit append check against `Supersede` (§2.1 note 3).
     Preamble,
     Node { step: StepId, lane: Lane, slot: u16 },
 }
@@ -176,9 +177,15 @@ Three properties fall out of this and carry most of the design's weight:
    cut cannot land between an assistant message and its tool results, or between two result
    slots. pi and openclaw both enforce this at runtime by snapping a cut point; here there is
    nothing to snap.
-3. **The cache prefix is unshadowable.** `SurfaceKey::Preamble` is not a `Node`, so no
-   `SurfaceRange` can contain it. design.md 2.7's "frozen at session start, never rewritten"
-   is therefore structural, not a code-review rule.
+3. **The cache prefix is unshadowable — by two different mechanisms, and the asymmetry
+   matters.** For `Replace`, it is structural: `SurfaceKey::Preamble` is not a `Node`, so no
+   `SurfaceRange` can contain it and there is nothing to check. For `Supersede`, it is *not*
+   structural — `Supersede { target }` takes any `SurfaceKey`, `Preamble` included — so it
+   requires an explicit gate, `AppendError::PreambleUnshadowable` (§7). Do not read the
+   `Replace` guarantee as covering both: an early draft of this spec did, and the resulting
+   plan text omitted the `Supersede` check, which let a log rewrite the system prompt in
+   violation of design.md 2.7. Any future shadow-like operation must state which of the two
+   mechanisms protects it.
 
 ### 2.2 Where an invariant gets enforced
 
@@ -822,6 +829,10 @@ pub enum AppendError {
     SlotNotDense { index: usize, slot: u16 },
     /// A shadow naming a key/range with no events yet — would break causal rule 8.
     ShadowTargetMissing { key: SurfaceKey },
+    /// `Supersede { target: SurfaceKey::Preamble }` — the one shadow the type system does not
+    /// forbid on its own. Rewriting the frozen system prompt would break cache-prefix
+    /// stability (design.md 2.7) and the AGENTS.md hard rule. See §2.1 note 3.
+    PreambleUnshadowable,
     AlreadySuperseded { key: SurfaceKey },
     RangeAlreadyShadowed { range: SurfaceRange },
     /// Superseding a `Results` slot with a non-`ToolResult` replacement.

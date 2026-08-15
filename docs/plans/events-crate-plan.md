@@ -898,6 +898,11 @@ pub enum AppendError {
     SlotNotDense { index: usize, slot: u16 },
     /// A shadow naming a key or range with no events yet.
     ShadowTargetMissing { key: SurfaceKey },
+    /// `Supersede { target: SurfaceKey::Preamble }`. `Replace` cannot express this (a
+    /// `SurfaceRange` never contains `Preamble`), but `Supersede` takes any `SurfaceKey`, so
+    /// this is the ONLY thing standing between the log and a rewritten system prompt —
+    /// Global Constraint 3 and docs/design.md 2.7.
+    PreambleUnshadowable,
     AlreadySuperseded { key: SurfaceKey },
     /// A `Replace` whose range is already fully covered by an existing shadow.
     RangeAlreadyShadowed { range: SurfaceRange },
@@ -916,11 +921,26 @@ Check order inside `append` (fail on the first violation):
 1. `Preamble` → reject if `has_preamble`; else set it.
 2. Any other surface event → reject `PreambleMissing` if `!has_preamble`.
 3. `AssistantMessage` → `calls[i].slot == i as u16` for all `i`, else `SlotNotDense`.
-4. `ToolResult` → `open_calls` must contain the call (`UnknownCall`); `answered_calls` must not
-   (`DuplicateResult`). On success move it from `open_calls` to `answered_calls`.
-5. `Shadow::Supersede { target }` → `occupied` must contain `target`
-   (`ShadowTargetMissing`); `superseded` must not (`AlreadySuperseded`); replacement role must
-   match `target.lane()` (`ReplacementRoleMismatch`: `Results` ⟺ `ShadowReplacement::ToolResult`).
+4. `ToolResult` → **check `answered_calls` FIRST** (`DuplicateResult`), *then* `open_calls`
+   (`UnknownCall`). Order matters and is not interchangeable: a successful append moves the
+   call out of `open_calls` into `answered_calls`, so a second result for the same call is
+   absent from `open_calls` and the reversed order would report `UnknownCall` — technically
+   true but actively misleading, and it would fail test 6. On success move the call from
+   `open_calls` to `answered_calls`.
+5. `Shadow::Supersede { target }` → in this order:
+   a. `target` must not be `SurfaceKey::Preamble` (`PreambleUnshadowable`). **This check is
+      load-bearing and has no structural backstop.** `Replace` cannot name the preamble because
+      `SurfaceRange::contains` is false for it, but `Supersede` takes a bare `SurfaceKey`, and
+      every later check passes for a preamble target: `occupied` *does* contain it, `superseded`
+      is empty, and `target.lane()` is `None` so the role check compares `false != false` and
+      lets a `ShadowReplacement::User` through. Without this branch the log can rewrite the
+      frozen system prompt — Global Constraint 3, docs/design.md 2.7.
+   b. `occupied` must contain `target` (`ShadowTargetMissing`).
+   c. `superseded` must not contain `target` (`AlreadySuperseded`).
+   d. Replacement role must match `target.lane()` (`ReplacementRoleMismatch`), in **both**
+      directions: `Results` ⟺ `ShadowReplacement::ToolResult`. A `Results` target with a
+      `User` replacement is an error, and so is a non-`Results` target with a `ToolResult`
+      replacement.
 6. `Shadow::Replace { range }` → at least one key in `occupied` must be inside `range`
    (`ShadowTargetMissing { key: SurfaceKey::Node { step: range.first_step(), lane: Prelude,
    slot: 0 } }`);
@@ -954,10 +974,27 @@ Write a small `fn log_with_preamble() -> EventLog` helper for the fixtures.
 8. `non_dense_slots_are_rejected` — an `AssistantMessage` with `calls[0].slot == 1` →
    `SlotNotDense { index: 0, slot: 1 }`.
 9. `supersede_requires_an_existing_target` — `ShadowTargetMissing`.
+9b. `replace_requires_at_least_one_target_in_range` — the `Replace` half of the same rule,
+    currently untested: on a log whose only step is `(0,0)`, a `Shadow::Replace` over
+    `(5,0)..=(5,3)` → `ShadowTargetMissing { key: Node { step: (5,0), lane: Prelude, slot: 0 } }`.
+    Assert the reported key, not just the variant — it is synthesized from the range head and a
+    wrong `first_step()` would otherwise go unnoticed.
 10. `double_supersede_is_rejected` — `AlreadySuperseded`. (This is what keeps the projection
     contest-free; see spec §5.3.)
 11. `supersede_of_a_results_slot_needs_a_tool_result_replacement` — a `ShadowReplacement::User`
     superseding `(0,0)/Results/1` → `ReplacementRoleMismatch`.
+11b. `supersede_of_a_non_results_node_rejects_a_tool_result_replacement` — the converse
+    direction: a `ShadowReplacement::ToolResult` superseding `(0,0)/Prelude/0` →
+    `ReplacementRoleMismatch`. Both directions must be covered; the role check is an equality
+    between two booleans and a one-sided test passes even if one side is wired wrong.
+11c. `supersede_of_the_preamble_is_rejected` — **the cache-prefix guard.** On a log holding a
+    preamble plus at least one step, append
+    `Shadow { op: Supersede { target: SurfaceKey::Preamble },
+    replacement: ShadowReplacement::User { .. }, cause: ShadowCause::Pruning { .. } }`.
+    Assert `Err(AppendError::PreambleUnshadowable)`, and assert `log.len()` and `next_seq()`
+    are unchanged. Then assert the positive control still works: the same supersede against a
+    real `(0,0)/Results/0` node succeeds. Without the first assertion the log can rewrite the
+    frozen system prompt (Global Constraint 3, docs/design.md 2.7).
 12. `replace_of_an_already_covered_range_is_rejected` — shadow `(0,0)..=(0,3)`, then
     `(0,1)..=(0,2)` → `RangeAlreadyShadowed`. But shadowing `(0,0)..=(0,9)` afterwards
     **succeeds** (widening/nesting outward is legal).
@@ -976,7 +1013,10 @@ Write a small `fn log_with_preamble() -> EventLog` helper for the fixtures.
 - No public way to construct an `Event` with a caller-chosen `Seq` *and* have it accepted out of
   order: `append_event` is the only path and it enforces contiguity.
 - All `EventLog` fields private; no `pub fn events_mut`, no `DerefMut`.
-- Every `AppendError` variant is produced by at least one test.
+- Every `AppendError` variant is produced by at least one test — all **13**, including
+  `PreambleUnshadowable`.
+- No path through `append` accepts a `Shadow` whose resulting node would occupy
+  `SurfaceKey::Preamble`. `Replace` is covered structurally; `Supersede` by check 5a.
 - `cargo test -p hephaestus-events` green; `python3 scripts/check_boundaries.py` green.
 
 ---
