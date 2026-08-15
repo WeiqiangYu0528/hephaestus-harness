@@ -765,7 +765,7 @@ pub enum ChildOutcome { Completed, Failed, Aborted }
 ### Tests (inline, test-first)
 
 In `journal.rs`:
-1. `every_journal_variant_round_trips` — construct one value of **every** variant (all 27),
+1. `every_journal_variant_round_trips` — construct one value of **every** variant (all 28),
    push them into a `Vec<JournalEvent>`, serialize the vec, deserialize, assert equality. This
    is the guard against a variant that cannot be encoded.
 2. `kinds_are_unique_and_snake_case` — collect `kind()` for the same vec; assert every string is
@@ -787,7 +787,7 @@ In `journal.rs`:
 
 ### Acceptance criteria
 
-- 27 `JournalEvent` variants, each with a doc comment saying why it exists.
+- 28 `JournalEvent` variants, each with a doc comment saying why it exists.
 - `error.rs` declares no `const`, no default-recovery mapping, no `impl Error`.
 - No `HashMap`/`HashSet` anywhere.
 - `cargo test -p hephaestus-events` green; `python3 scripts/check_boundaries.py` green.
