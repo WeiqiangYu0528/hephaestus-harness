@@ -93,12 +93,17 @@ impl SurfaceKey {
 }
 
 /// An inclusive range of WHOLE STEPS — the only shape a compaction cut can take.
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+///
+/// FIELDS ARE PRIVATE and `Deserialize` is HAND-WRITTEN. `new()` must be the only way this
+/// type comes into existence: an inverted range (`from > through`) makes `contains()` always
+/// false, i.e. a compaction cut that silently shadows nothing. Derived `Deserialize` or `pub`
+/// fields would each reopen that hole.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize)]
 pub struct SurfaceRange {
     /// First step included in the range.
-    pub from: StepId,
+    from: StepId,
     /// Last step included in the range.
-    pub through: StepId,
+    through: StepId,
 }
 
 impl SurfaceRange {
@@ -111,6 +116,16 @@ impl SurfaceRange {
         } else {
             Some(Self { from, through })
         }
+    }
+
+    /// First step, inclusive. Wire field name stays `from`.
+    pub fn first_step(&self) -> StepId {
+        self.from
+    }
+
+    /// Last step, inclusive. Wire field name stays `through`.
+    pub fn last_step(&self) -> StepId {
+        self.through
     }
 
     /// Whether `key` falls within this range.
@@ -131,6 +146,23 @@ impl SurfaceRange {
     /// `true` when `self` covers every step `other` covers.
     pub fn covers(&self, other: &SurfaceRange) -> bool {
         self.from <= other.from && other.through <= self.through
+    }
+}
+
+// Hand-written so the wire format is unchanged (`{"from":…,"through":…}`) but every decoded
+// value has passed `new()`. Do NOT derive `Deserialize` on `SurfaceRange`.
+impl<'de> Deserialize<'de> for SurfaceRange {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Raw {
+            from: StepId,
+            through: StepId,
+        }
+
+        let raw = Raw::deserialize(d)?;
+        SurfaceRange::new(raw.from, raw.through)
+            .ok_or_else(|| serde::de::Error::custom("SurfaceRange: `from` must be <= `through`"))
     }
 }
 
@@ -159,13 +191,13 @@ impl SurfaceOp {
     /// The coordinate the resulting node occupies.
     ///
     /// `Append{at} => at`;
-    /// `Replace{range} => SurfaceKey::Node { step: range.from, lane: Lane::Prelude, slot: 0 }`;
+    /// `Replace{range} => SurfaceKey::Node { step: range.first_step(), lane: Lane::Prelude, slot: 0 }`;
     /// `Supersede{target} => target`.
     pub fn key(&self) -> SurfaceKey {
         match self {
             SurfaceOp::Append { at } => *at,
             SurfaceOp::Replace { range } => SurfaceKey::Node {
-                step: range.from,
+                step: range.first_step(),
                 lane: Lane::Prelude,
                 slot: 0,
             },
@@ -220,6 +252,50 @@ mod tests {
     #[test]
     fn range_new_rejects_inverted() {
         assert!(SurfaceRange::new(StepId::new(1, 0), StepId::new(0, 0)).is_none());
+
+        let s = StepId::new(0, 0);
+        assert!(SurfaceRange::new(s, s).is_some());
+    }
+
+    #[test]
+    fn range_accessors_report_the_bounds() {
+        let range = SurfaceRange::new(StepId::new(0, 2), StepId::new(0, 5)).unwrap();
+        assert_eq!(range.first_step(), StepId::new(0, 2));
+        assert_eq!(range.last_step(), StepId::new(0, 5));
+    }
+
+    #[test]
+    fn range_wire_format_is_unchanged() {
+        let range = SurfaceRange::new(StepId::new(0, 2), StepId::new(0, 5)).unwrap();
+        let json = serde_json::to_string(&range).unwrap();
+        assert_eq!(
+            json,
+            r#"{"from":{"turn":0,"step":2},"through":{"turn":0,"step":5}}"#
+        );
+
+        let round_tripped: SurfaceRange = serde_json::from_str(&json).unwrap();
+        assert_eq!(round_tripped, range);
+    }
+
+    #[test]
+    fn deserializing_an_inverted_range_fails() {
+        let err = serde_json::from_str::<SurfaceRange>(
+            r#"{"from":{"turn":1,"step":0},"through":{"turn":0,"step":0}}"#,
+        )
+        .unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("from"));
+        assert!(msg.contains("through"));
+    }
+
+    #[test]
+    fn deserializing_an_unknown_field_fails() {
+        assert!(
+            serde_json::from_str::<SurfaceRange>(
+                r#"{"from":{"turn":1,"step":0},"through":{"turn":0,"step":0},"lane":2}"#
+            )
+            .is_err()
+        );
     }
 
     #[test]
