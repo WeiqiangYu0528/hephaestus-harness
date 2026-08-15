@@ -1,0 +1,594 @@
+//! Integration tests: the four worked examples from docs/design/events-crate.md §9.
+//!
+//! These are the acceptance evidence for the whole `events` crate. Every log here is
+//! built purely through `EventLog::append`, exactly as `server`'s replay path will build
+//! one, and every assertion goes through `project()` — never at a private field.
+
+use hephaestus_events::*;
+
+/// Mints increasing `Timestamp`s so call sites don't have to. `Timestamp` carries no
+/// ordering invariant in `append`, so the exact values never matter to the assertions —
+/// only that `append` succeeds.
+struct Clock(u64);
+
+impl Clock {
+    fn new() -> Self {
+        Clock(0)
+    }
+
+    fn append(&mut self, log: &mut EventLog, body: EventBody) -> Seq {
+        let seq = log.append(Timestamp(self.0), body).unwrap();
+        self.0 += 1;
+        seq
+    }
+}
+
+fn preamble_event(system_prompt: &str) -> EventBody {
+    EventBody::Surface(SurfaceEvent::Preamble(Preamble {
+        system_prompt: SystemPrompt(system_prompt.to_string()),
+        tools: vec![
+            ToolSchemaSnapshot {
+                name: "read".to_string(),
+                description: "reads a file".to_string(),
+                input_schema: serde_json::json!({}),
+            },
+            ToolSchemaSnapshot {
+                name: "bash".to_string(),
+                description: "runs a shell command".to_string(),
+                input_schema: serde_json::json!({}),
+            },
+        ],
+    }))
+}
+
+fn user_event(step: (u32, u32), slot: u16, origin: UserOrigin, text: &str) -> EventBody {
+    EventBody::Surface(SurfaceEvent::UserMessage(UserMessage {
+        step: StepId::new(step.0, step.1),
+        slot,
+        origin,
+        content: vec![ContentBlock::text(text)],
+    }))
+}
+
+fn assistant_event(step: (u32, u32), calls: Vec<ToolCallRef>, text: &str) -> EventBody {
+    let stop_reason = if calls.is_empty() {
+        StopReason::EndTurn
+    } else {
+        StopReason::ToolUse
+    };
+    EventBody::Surface(SurfaceEvent::AssistantMessage(AssistantMessage {
+        step: StepId::new(step.0, step.1),
+        content: vec![ContentBlock::text(text)],
+        calls,
+        stop_reason,
+        source_deltas: vec![],
+    }))
+}
+
+fn call_ref(id: &str, slot: u16, name: &str) -> ToolCallRef {
+    ToolCallRef {
+        id: ToolCallId::new(id),
+        slot,
+        name: name.to_string(),
+        args: serde_json::json!({}),
+    }
+}
+
+fn dispatched_event(id: &str, step: (u32, u32), slot: u16, name: &str) -> EventBody {
+    EventBody::Journal(JournalEvent::ToolCallDispatched {
+        call: ToolCallId::new(id),
+        step: StepId::new(step.0, step.1),
+        slot,
+        name: name.to_string(),
+        args: serde_json::json!({}),
+    })
+}
+
+fn skipped_event(id: &str, step: (u32, u32), slot: u16, reason: SyntheticReason) -> EventBody {
+    EventBody::Journal(JournalEvent::ToolCallSkipped {
+        call: ToolCallId::new(id),
+        step: StepId::new(step.0, step.1),
+        slot,
+        reason,
+    })
+}
+
+fn tool_result_ok_event(id: &str, step: (u32, u32), slot: u16, text: &str) -> EventBody {
+    EventBody::Surface(SurfaceEvent::ToolResult(ToolResult {
+        call: ToolCallId::new(id),
+        step: StepId::new(step.0, step.1),
+        slot,
+        outcome: ToolOutcome::Ok {
+            content: vec![ContentBlock::text(text)],
+        },
+    }))
+}
+
+fn tool_result_synthetic_event(
+    id: &str,
+    step: (u32, u32),
+    slot: u16,
+    reason: SyntheticReason,
+    message: &str,
+) -> EventBody {
+    EventBody::Surface(SurfaceEvent::ToolResult(ToolResult {
+        call: ToolCallId::new(id),
+        step: StepId::new(step.0, step.1),
+        slot,
+        outcome: ToolOutcome::Synthetic {
+            reason,
+            message: message.to_string(),
+        },
+    }))
+}
+
+/// Appends a plain `UserMessage` + `AssistantMessage` pair at `step`, with no tool calls.
+fn step_pair(log: &mut EventLog, clock: &mut Clock, step: u32, text: &str) {
+    clock.append(log, user_event((0, step), 0, UserOrigin::Human, text));
+    clock.append(log, assistant_event((0, step), vec![], "ack"));
+}
+
+const SYSTEM_PROMPT_TEXT: &str = "you are a careful coding agent";
+
+/// Steps 0..=4, each a plain user/assistant pair, followed by a `Shadow::Replace` over
+/// `(0,0)..=(0,3)` — the setup shared by the compaction worked examples (§9.3).
+fn base_with_first_compaction() -> EventLog {
+    let mut log = EventLog::new(SessionId::new("s1"));
+    let mut clock = Clock::new();
+    clock.append(&mut log, preamble_event(SYSTEM_PROMPT_TEXT));
+    for step in 0..4u32 {
+        step_pair(&mut log, &mut clock, step, "message");
+    }
+    step_pair(&mut log, &mut clock, 4, "still going");
+
+    let range = SurfaceRange::new(StepId::new(0, 0), StepId::new(0, 3)).unwrap();
+    clock.append(
+        &mut log,
+        EventBody::Surface(SurfaceEvent::Shadow(Shadow {
+            op: ShadowOp::Replace { range },
+            replacement: ShadowReplacement::User {
+                content: vec![ContentBlock::text("<pruned 4 steps: ...>")],
+            },
+            cause: ShadowCause::Pruning { nodes_pruned: 8 },
+        })),
+    );
+    log
+}
+
+/// The §9.2 log: `read` dispatched and completed, `bash` steered away, then the steer
+/// message lands as a `UserMessage` in the next step.
+fn steered_away_log() -> EventLog {
+    let mut log = EventLog::new(SessionId::new("s1"));
+    let mut clock = Clock::new();
+    clock.append(&mut log, preamble_event(SYSTEM_PROMPT_TEXT));
+    clock.append(
+        &mut log,
+        assistant_event(
+            (0, 0),
+            vec![call_ref("read", 0, "read"), call_ref("bash", 1, "bash")],
+            "on it",
+        ),
+    );
+    clock.append(&mut log, dispatched_event("read", (0, 0), 0, "read"));
+    clock.append(
+        &mut log,
+        EventBody::Journal(JournalEvent::SteeringEnqueued {
+            item: SteerItemId::new("s1"),
+            channel: SteerChannel::Steer,
+            drain: DrainMode::OneAtATime,
+            content: vec![ContentBlock::text("check the fixtures first")],
+        }),
+    );
+    clock.append(
+        &mut log,
+        skipped_event("bash", (0, 0), 1, SyntheticReason::SteeredAway),
+    );
+    clock.append(
+        &mut log,
+        tool_result_synthetic_event(
+            "bash",
+            (0, 0),
+            1,
+            SyntheticReason::SteeredAway,
+            "Skipped due to a queued user message.",
+        ),
+    );
+    clock.append(
+        &mut log,
+        tool_result_ok_event("read", (0, 0), 0, "fn foo() { ... }"),
+    );
+    clock.append(
+        &mut log,
+        EventBody::Journal(JournalEvent::StepEnded {
+            step: StepId::new(0, 0),
+        }),
+    );
+    clock.append(
+        &mut log,
+        EventBody::Journal(JournalEvent::StepStarted {
+            step: StepId::new(0, 1),
+        }),
+    );
+    let steer_seq = clock.append(
+        &mut log,
+        user_event((0, 1), 0, UserOrigin::Steer, "check the fixtures first"),
+    );
+    clock.append(
+        &mut log,
+        EventBody::Journal(JournalEvent::SteeringDrained {
+            item: SteerItemId::new("s1"),
+            into: steer_seq,
+        }),
+    );
+    log
+}
+
+#[test]
+fn overlapped_tool_calls_are_shown_in_model_order() {
+    let mut log = EventLog::new(SessionId::new("s1"));
+    let mut clock = Clock::new();
+    clock.append(&mut log, preamble_event(SYSTEM_PROMPT_TEXT));
+    clock.append(
+        &mut log,
+        user_event((0, 0), 0, UserOrigin::Human, "fix the failing test"),
+    );
+    clock.append(
+        &mut log,
+        assistant_event(
+            (0, 0),
+            vec![call_ref("read", 0, "read"), call_ref("bash", 1, "bash")],
+            "on it",
+        ),
+    );
+    clock.append(&mut log, dispatched_event("read", (0, 0), 0, "read"));
+    clock.append(&mut log, dispatched_event("bash", (0, 0), 1, "bash"));
+    // `bash` is dispatched second (it's slot 1) but its result is LOGGED first.
+    clock.append(
+        &mut log,
+        tool_result_ok_event("bash", (0, 0), 1, "tests still failing"),
+    );
+    clock.append(
+        &mut log,
+        tool_result_ok_event("read", (0, 0), 0, "fn foo() { ... }"),
+    );
+
+    let context = project(&log);
+    let keys: Vec<SurfaceKey> = context.nodes().iter().map(|n| n.key()).collect();
+    assert_eq!(
+        keys,
+        vec![
+            SurfaceKey::node(StepId::new(0, 0), Lane::Prelude, 0),
+            SurfaceKey::node(StepId::new(0, 0), Lane::Assistant, 0),
+            SurfaceKey::node(StepId::new(0, 0), Lane::Results, 0),
+            SurfaceKey::node(StepId::new(0, 0), Lane::Results, 1),
+        ]
+    );
+
+    match context.nodes()[2].body() {
+        NodeBody::ToolResult { call, .. } => assert_eq!(call, &ToolCallId::new("read")),
+        other => panic!("expected a ToolResult node at Results/0, got {other:?}"),
+    }
+}
+
+#[test]
+fn projection_is_permutation_invariant() {
+    fn build(order: [&str; 2], approval_after_results: bool) -> EventLog {
+        let mut log = EventLog::new(SessionId::new("s1"));
+        let mut clock = Clock::new();
+        clock.append(&mut log, preamble_event(SYSTEM_PROMPT_TEXT));
+        clock.append(
+            &mut log,
+            user_event((0, 0), 0, UserOrigin::Human, "fix the failing test"),
+        );
+        clock.append(
+            &mut log,
+            assistant_event(
+                (0, 0),
+                vec![call_ref("read", 0, "read"), call_ref("bash", 1, "bash")],
+                "on it",
+            ),
+        );
+        clock.append(&mut log, dispatched_event("read", (0, 0), 0, "read"));
+        clock.append(&mut log, dispatched_event("bash", (0, 0), 1, "bash"));
+
+        let approval = |log: &mut EventLog, clock: &mut Clock| {
+            clock.append(
+                log,
+                EventBody::Journal(JournalEvent::ApprovalRequested {
+                    call: ToolCallId::new("bash"),
+                    summary: "run cargo test".to_string(),
+                    policy: "shell".to_string(),
+                }),
+            );
+            clock.append(
+                log,
+                EventBody::Journal(JournalEvent::ApprovalDecided {
+                    call: ToolCallId::new("bash"),
+                    decision: ApprovalDecision::AllowOnce,
+                }),
+            );
+        };
+
+        if !approval_after_results {
+            approval(&mut log, &mut clock);
+        }
+        for id in order {
+            let (slot, text) = if id == "read" {
+                (0, "fn foo() { ... }")
+            } else {
+                (1, "tests still failing")
+            };
+            clock.append(&mut log, tool_result_ok_event(id, (0, 0), slot, text));
+        }
+        if approval_after_results {
+            approval(&mut log, &mut clock);
+        }
+        log
+    }
+
+    // `ContextNode::source()` is deliberately left out of this comparison. `Seq` is
+    // assigned strictly by append order, so when `bash`'s and `read`'s results genuinely
+    // trade places, their absolute `Seq` values necessarily trade too — there is no log
+    // construction under which both orderings could land the same `Seq` on the same call
+    // (that would require bash's `Seq` to be simultaneously less than and greater than
+    // read's). What design.md 2.3 and the worked example's "byte-identical" phrasing
+    // actually claim is order-independence of what reaches the model — key, body, and
+    // shadowed status — which is exactly what this comparison checks.
+    type Visible = (
+        Option<SystemPrompt>,
+        Vec<ToolSchemaSnapshot>,
+        Vec<(SurfaceKey, NodeBody, bool)>,
+        u32,
+    );
+
+    fn visible(ctx: &ModelContext) -> Visible {
+        (
+            ctx.system_prompt().cloned(),
+            ctx.tools().to_vec(),
+            ctx.nodes()
+                .iter()
+                .map(|n| (n.key(), n.body().clone(), n.shadowed()))
+                .collect(),
+            ctx.replace_generation(),
+        )
+    }
+
+    let a = build(["bash", "read"], false);
+    let b = build(["read", "bash"], false);
+    let c = build(["read", "bash"], true);
+
+    assert_eq!(visible(&project(&a)), visible(&project(&b)));
+    assert_eq!(visible(&project(&b)), visible(&project(&c)));
+}
+
+#[test]
+fn steered_away_call_still_fills_its_slot() {
+    let log = steered_away_log();
+    let context = project(&log);
+
+    assert_eq!(context.nodes().len(), 4);
+    let keys: Vec<SurfaceKey> = context.nodes().iter().map(|n| n.key()).collect();
+    assert_eq!(
+        keys,
+        vec![
+            SurfaceKey::node(StepId::new(0, 0), Lane::Assistant, 0),
+            SurfaceKey::node(StepId::new(0, 0), Lane::Results, 0),
+            SurfaceKey::node(StepId::new(0, 0), Lane::Results, 1),
+            SurfaceKey::node(StepId::new(0, 1), Lane::Prelude, 0),
+        ]
+    );
+
+    match context.nodes()[2].body() {
+        NodeBody::ToolResult {
+            call,
+            content,
+            is_error,
+        } => {
+            assert_eq!(call, &ToolCallId::new("bash"));
+            assert!(*is_error);
+            assert_eq!(
+                content,
+                &vec![ContentBlock::text("Skipped due to a queued user message.")]
+            );
+        }
+        other => panic!("expected a ToolResult node at Results/1, got {other:?}"),
+    }
+
+    // The steer message's key (0,1)/Prelude/0 sorts after both (0,0)/Results/* keys, so
+    // it appears after both results in `nodes()` — asserted above via the key ordering.
+    match context.nodes()[3].body() {
+        NodeBody::User { content } => {
+            assert_eq!(
+                content,
+                &vec![ContentBlock::text("check the fixtures first")]
+            );
+        }
+        other => panic!("expected a User node at (0,1)/Prelude/0, got {other:?}"),
+    }
+}
+
+#[test]
+fn every_assistant_call_has_a_visible_result() {
+    let log = steered_away_log();
+    let context = project(&log);
+
+    let mut checked_any = false;
+    for node in context.nodes() {
+        if let NodeBody::Assistant { calls, .. } = node.body() {
+            for call in calls {
+                checked_any = true;
+                let has_result = context.nodes().iter().any(
+                    |n| matches!(n.body(), NodeBody::ToolResult { call: c, .. } if c == &call.id),
+                );
+                assert!(has_result, "no ToolResult found for call {:?}", call.id);
+            }
+        }
+    }
+    assert!(checked_any, "fixture had no AssistantMessage node to check");
+}
+
+#[test]
+fn compaction_shadows_a_range() {
+    let log = base_with_first_compaction();
+    let context = project(&log);
+
+    let in_range: Vec<&ContextNode> = context
+        .nodes()
+        .iter()
+        .filter(|n| {
+            n.key()
+                .step()
+                .is_some_and(|step| step >= StepId::new(0, 0) && step <= StepId::new(0, 3))
+        })
+        .collect();
+    assert_eq!(in_range.len(), 1);
+    assert!(in_range[0].shadowed());
+    assert_eq!(
+        in_range[0].key(),
+        SurfaceKey::node(StepId::new(0, 0), Lane::Prelude, 0)
+    );
+    match in_range[0].body() {
+        NodeBody::User { content } => {
+            assert_eq!(content, &vec![ContentBlock::text("<pruned 4 steps: ...>")]);
+        }
+        other => panic!("expected a User node, got {other:?}"),
+    }
+
+    assert_eq!(
+        context.system_prompt(),
+        Some(&SystemPrompt(SYSTEM_PROMPT_TEXT.to_string()))
+    );
+    assert_eq!(context.replace_generation(), 1);
+
+    let live: Vec<&ContextNode> = context
+        .nodes()
+        .iter()
+        .filter(|n| n.key().step() == Some(StepId::new(0, 4)))
+        .collect();
+    assert_eq!(live.len(), 2, "the live tail at step (0,4) must survive");
+}
+
+#[test]
+fn nested_compaction_shadows_the_earlier_summary() {
+    let mut log = base_with_first_compaction();
+    let range = SurfaceRange::new(StepId::new(0, 0), StepId::new(0, 5)).unwrap();
+    log.append(
+        Timestamp(1_000),
+        EventBody::Surface(SurfaceEvent::Shadow(Shadow {
+            op: ShadowOp::Replace { range },
+            replacement: ShadowReplacement::User {
+                content: vec![ContentBlock::text("<pruned 6 steps: ...>")],
+            },
+            cause: ShadowCause::Pruning { nodes_pruned: 12 },
+        })),
+    )
+    .unwrap();
+
+    let context = project(&log);
+    let shadow_nodes: Vec<&ContextNode> = context.nodes().iter().filter(|n| n.shadowed()).collect();
+    assert_eq!(shadow_nodes.len(), 1);
+    match shadow_nodes[0].body() {
+        NodeBody::User { content } => {
+            assert_eq!(content, &vec![ContentBlock::text("<pruned 6 steps: ...>")]);
+        }
+        other => panic!("expected a User node, got {other:?}"),
+    }
+    assert_eq!(context.replace_generation(), 1);
+}
+
+#[test]
+fn oversized_output_is_superseded_in_place() {
+    let mut log = EventLog::new(SessionId::new("s1"));
+    let mut clock = Clock::new();
+    clock.append(&mut log, preamble_event(SYSTEM_PROMPT_TEXT));
+    clock.append(&mut log, dispatched_event("bash", (0, 0), 1, "bash"));
+    let full_output = "x".repeat(50_000);
+    clock.append(
+        &mut log,
+        tool_result_ok_event("bash", (0, 0), 1, &full_output),
+    );
+
+    let preview = "head ... tail (50000 bytes, stored at /var/log/bash-output.txt)";
+    clock.append(
+        &mut log,
+        EventBody::Surface(SurfaceEvent::Shadow(Shadow {
+            op: ShadowOp::Supersede {
+                target: SurfaceKey::node(StepId::new(0, 0), Lane::Results, 1),
+            },
+            replacement: ShadowReplacement::ToolResult {
+                call: ToolCallId::new("bash"),
+                content: vec![ContentBlock::text(preview)],
+            },
+            cause: ShadowCause::OversizedOutput {
+                path: "/var/log/bash-output.txt".to_string(),
+                bytes: 50_000,
+                tokens: 12_500,
+            },
+        })),
+    );
+
+    let context = project(&log);
+    let results: Vec<&ContextNode> = context
+        .nodes()
+        .iter()
+        .filter(|n| n.key() == SurfaceKey::node(StepId::new(0, 0), Lane::Results, 1))
+        .collect();
+    assert_eq!(results.len(), 1);
+    assert!(results[0].shadowed());
+    match results[0].body() {
+        NodeBody::ToolResult { call, content, .. } => {
+            assert_eq!(call, &ToolCallId::new("bash"));
+            assert_eq!(content, &vec![ContentBlock::text(preview)]);
+            assert_ne!(content, &vec![ContentBlock::text(full_output.clone())]);
+        }
+        other => panic!("expected a ToolResult node, got {other:?}"),
+    }
+
+    // The full output is still in the log, even though it's no longer visible.
+    let full_output_still_present = log.events().iter().any(|event| {
+        if let Some(SurfaceEvent::ToolResult(result)) = event.body.as_surface()
+            && let ToolOutcome::Ok { content } = &result.outcome
+        {
+            return content == &vec![ContentBlock::text(full_output.clone())];
+        }
+        false
+    });
+    assert!(full_output_still_present);
+}
+
+#[test]
+fn shadowing_never_touches_the_preamble() {
+    let mut log = base_with_first_compaction();
+    let mut clock = Clock::new();
+    // Layer the oversized-output mechanism on top too (at the live step (0,4), outside
+    // the already-compacted range), so this log exercises both shadow mechanisms at once.
+    clock.append(&mut log, dispatched_event("bash", (0, 4), 1, "bash"));
+    let full_output = "y".repeat(20_000);
+    clock.append(
+        &mut log,
+        tool_result_ok_event("bash", (0, 4), 1, &full_output),
+    );
+    clock.append(
+        &mut log,
+        EventBody::Surface(SurfaceEvent::Shadow(Shadow {
+            op: ShadowOp::Supersede {
+                target: SurfaceKey::node(StepId::new(0, 4), Lane::Results, 1),
+            },
+            replacement: ShadowReplacement::ToolResult {
+                call: ToolCallId::new("bash"),
+                content: vec![ContentBlock::text("preview")],
+            },
+            cause: ShadowCause::OversizedOutput {
+                path: "/tmp/out".to_string(),
+                bytes: 20_000,
+                tokens: 5_000,
+            },
+        })),
+    );
+
+    let context = project(&log);
+    assert_eq!(
+        context.system_prompt(),
+        Some(&SystemPrompt(SYSTEM_PROMPT_TEXT.to_string()))
+    );
+}

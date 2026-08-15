@@ -15,6 +15,7 @@ pub mod ids;
 pub mod journal;
 pub mod log;
 pub mod metrics;
+pub mod projection;
 pub mod surface;
 pub mod surface_key;
 
@@ -25,5 +26,6 @@ pub use ids::*;
 pub use journal::*;
 pub use log::*;
 pub use metrics::*;
+pub use projection::*;
 pub use surface::*;
 pub use surface_key::*;
