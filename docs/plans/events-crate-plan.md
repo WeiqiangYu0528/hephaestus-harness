@@ -1063,7 +1063,24 @@ impl ModelContext {
     /// Every `Seq` that contributed a visible node — provenance for the invariant test.
     pub fn sources(&self) -> impl Iterator<Item = Seq> + '_;
     pub fn is_empty(&self) -> bool;
+    /// Everything the model would receive, and nothing else — `source` excluded.
+    /// This is the equality the determinism theorem is stated over; see test 7.
+    pub fn model_view(&self) -> ModelView<'_>;
 }
+
+/// An opaque comparison token: the model's view with the harness's bookkeeping stripped.
+///
+/// Private fields, NO constructor, NO accessors — it can only be compared and printed. That is
+/// deliberate: it exists so the determinism theorem is statable in the API, and it must not
+/// become a second way to hand content to a provider (`providers` takes `&ModelContext`).
+/// Borrowing from a `ModelContext` that only `project()` can produce, with no way back, is
+/// what keeps Global Constraint 10 intact.
+///
+/// `PartialEq` but NOT `Eq` — `ToolCallRef::args` is a `serde_json::Value`, which is not `Eq`.
+/// Contents: `system_prompt`, `tools`, `replace_generation`, and per node `(key, body,
+/// shadowed)`. Everything `ModelContext` exposes except `ContextNode::source`.
+#[derive(Clone, PartialEq, Debug)]
+pub struct ModelView<'a> { /* private */ }
 
 impl ContextNode {
     pub fn key(&self) -> SurfaceKey;
@@ -1130,8 +1147,21 @@ crate. Build each log with `EventLog::append`.
    `Results/0` is `read`'s result.
 7. `projection_is_permutation_invariant` — the headline test. Build the §9.1 log twice: once
    with `bash`'s result appended before `read`'s, once with the order swapped (all other events
-   identical, seqs renumbered accordingly). Assert `project(a) == project(b)`. Extend to a
-   third permutation that also moves the `ApprovalRequested`/`ApprovalDecided` journal pair.
+   identical, seqs renumbered accordingly). Assert
+   **`assert_eq!(project(&a).model_view(), project(&b).model_view())`**. Extend to a third
+   permutation that also moves the `ApprovalRequested`/`ApprovalDecided` journal pair.
+
+   **Compare `model_view()`, NOT `project(a) == project(b)`.** Full `ModelContext` equality is
+   mathematically unsatisfiable here and asserting it would be a bug in the test, not a bug in
+   the code: `ContextNode::source` is the `Seq` that produced the node, and differing `Seq`
+   assignment is the entire content of "two linear extensions". `bash`'s result node genuinely
+   carries `Seq(25)` in one log and `Seq(27)` in the other. The theorem's claim is that the
+   *model* cannot tell which tool finished first — see spec §5.3.
+7b. `permutation_changes_provenance_but_not_the_view` — the guard that keeps test 7 honest.
+   Over the same two logs, assert the model views are equal **and** that the `sources()`
+   multisets differ. Without this, `model_view()` could be silently over-stripped (say, down to
+   just the node count) and test 7 would still pass. Also assert `project(&a) != project(&b)`
+   under full equality, which documents *why* test 7 uses the view.
 8. `steered_away_call_still_fills_its_slot` (spec §9.2) — `read` dispatched and completed,
    `bash` skipped with a `Synthetic{SteeredAway}` result, then a `Steer` `UserMessage` in step
    `(0,1)`. Assert: four nodes; `Results/1` is a `ToolResult` for `bash` with
@@ -1157,12 +1187,14 @@ crate. Build each log with `EventLog::append`.
 
 ### Acceptance criteria
 
-- `ModelContext` and `ContextNode` have no public fields, no `new`, no `Default`, no
-  `Deserialize`. Verify by grepping `projection.rs` for `pub fn new` and `Deserialize`.
+- `ModelContext`, `ContextNode`, and `ModelView` have no public fields, no `new`, no `Default`,
+  no `Deserialize`. Verify by grepping `projection.rs` for `pub fn new` and `Deserialize`.
+  `ModelView` additionally has **no accessors** — it can only be compared and printed.
 - `project` never panics and has no `unwrap()` on an `Option` that could be `None` in a
   malformed log.
 - Test 7 (permutation invariance) and test 8 (steered-away pairing) both pass — these are the
-  two properties docs/design.md 2.3 and 2.4 turn on.
+  two properties docs/design.md 2.3 and 2.4 turn on. Test 7 compares `model_view()`; test 7b
+  proves the view is not over-stripped.
 - `cargo test -p hephaestus-events` green; `python3 scripts/check_boundaries.py` green.
 
 ---

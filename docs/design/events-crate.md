@@ -675,13 +675,26 @@ tools finished first) and is not reproducible — nor does it need to be.
 ### 5.3 The determinism theorem
 
 > **Projection determinism.** Let `E` be a set of events and `L₁`, `L₂` two linear extensions
-> of ≺ over `E` (differing only in seq assignment). Then `project(L₁) == project(L₂)`.
+> of ≺ over `E` (differing only in seq assignment). Then
+> `project(L₁).model_view() == project(L₂).model_view()`.
+
+**The theorem is stated over the model view, and it has to be.** `ContextNode::source` names
+the log position that produced the node, and log positions are *precisely* what differs between
+two linear extensions: when two concurrent tool results swap arrival order, the same surface
+node carries `Seq(k)` in `L₁` and `Seq(k+1)` in `L₂`. Full-struct equality over `ModelContext`
+is therefore unsatisfiable here — an earlier draft of this spec asserted it anyway, which was
+simply a false claim. The payload of the theorem is *the model cannot tell which of two
+concurrent tools finished first*, not that the harness's bookkeeping is identical. `ModelView`
+(§6) is exactly "everything the model would receive, and nothing else", so it is the right
+equality for that claim and it is a type, not a test convention.
 
 Sketch:
 
 - Node coordinates come from `SurfaceEvent::op()`, a pure function of the event payload. No
   coordinate depends on `Seq`.
 - Node ordering is by `SurfaceKey`, which is a total order.
+- Node *bodies* are pure functions of the event payload. The only `Seq`-derived field on a node
+  is `source`, which `ModelView` excludes.
 - The only place `Seq` enters the projection is shadow resolution ("the node at a contested key
   is the one from the highest-seq event"). Contests are impossible by construction:
   - `EventLog::append` rejects a second `Append` at an occupied key (`KeyOccupied`),
@@ -703,6 +716,16 @@ Because coordinates are derived, timestamps are supplied, and no event body is c
 ambient state, replaying a persisted log through `EventLog::append_event` reconstructs a
 byte-identical event set, and `project()` over it reconstructs a byte-identical `ModelContext`.
 That is the property the replay runner (design.md 3.10) rests on.
+
+This is the **stronger** claim of the two, and it uses full `ModelContext` equality —
+provenance included. It can, because replay reconstructs the *same* log with the *same* `Seq`
+assignment, so `source` is identical node for node. The two claims are complementary and
+neither subsumes the other:
+
+| Claim | Same event set, different `Seq` assignment | Equality used |
+|---|---|---|
+| §5.3 Projection determinism | yes — the point of the theorem | `ModelView` (provenance excluded) |
+| §5.4 Replay exactness | no — identical log, identical `Seq`s | `ModelContext` (provenance included) |
 
 ---
 
@@ -735,7 +758,22 @@ impl ModelContext {
     pub fn replace_generation(&self) -> u32;
     /// Every `Seq` that contributed a visible node. Provenance for the invariant test.
     pub fn sources(&self) -> impl Iterator<Item = Seq> + '_;
+    /// Everything the model would receive, and nothing else — provenance excluded.
+    /// The equality the determinism theorem (§5.3) is stated over.
+    pub fn model_view(&self) -> ModelView<'_>;
 }
+
+/// An opaque comparison token: what the model sees, with the harness's bookkeeping stripped.
+///
+/// Deliberately minimal — private fields, no constructor, no accessors. It exists to make
+/// §5.3 statable and testable, and it is *not* an alternative way to hand content to a
+/// provider: `providers` takes `&ModelContext` (§6.2). Borrowing from a `ModelContext` that
+/// only `project()` can produce, plus having no way back, is what keeps it from becoming a
+/// closed-surface backdoor (§3.2 mechanism 6).
+///
+/// `PartialEq` but not `Eq`: `ToolCallRef::args` is a `serde_json::Value`, which is not `Eq`.
+#[derive(Clone, PartialEq, Debug)]
+pub struct ModelView<'a> { /* private: system_prompt, tools, nodes (key/body/shadowed), replace_generation */ }
 
 impl ContextNode {
     pub fn key(&self) -> SurfaceKey;
@@ -1033,9 +1071,12 @@ Preamble            system prompt + 6 tool schemas
 ```
 
 The model sees results in its own call order regardless of completion order. Swap seq 25 and
-27 — a perfectly valid alternative linear extension of ≺ — and the projection is byte-identical
+27 — a perfectly valid alternative linear extension of ≺ — and the model view is identical
 (§5.3). This is the property design.md 2.3 demands, and the headline test in the plan is
-exactly this permutation.
+exactly this permutation. Note what *does* legitimately differ between the two logs: each
+result node's `source` — `Seq(25)` vs `Seq(27)` for `bash`. That is the harness's record of
+when it learned the result, not something the model ever sees, which is why the theorem is
+stated over `ModelView` rather than over `ModelContext`.
 
 ### 9.2 The same turn, steered away mid-batch
 
