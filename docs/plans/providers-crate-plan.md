@@ -1306,12 +1306,10 @@ fn live_config(env_key: &str) -> Option<ProviderConfig>;
 lands with `core` rather than here:
 
 1. **The `ToolBatchInvalidated` response.** `core` must append a paired result for every voided
-   call, using `SyntheticReason::TruncatedArguments` — spec §10 Q1 is RULED and routed to the
-   `events` owner, with acceptance recommended. **No task in this plan is blocked by it:**
-   `providers` never mints a `ToolResult` and never names `SyntheticReason`, so the variant is
-   `core`'s dependency, not this crate's. If it slips, `core`'s interim is
-   `Synthetic { Aborted, "arguments truncated at the output limit" }`, recorded as a known
-   defect (the log would misattribute the abort to the operator) rather than absorbed silently.
+   call, using `SyntheticReason::TruncatedBatch` — spec §10 Q1 is RULED and routed to the
+   `events` owner, which shipped the variant. **No task in this plan was blocked by it:**
+   `providers` never mints a `ToolResult` and never names `SyntheticReason`, so the variant was
+   `core`'s dependency, not this crate's.
 2. **Logging the shaping divergence.** `core` appends
    `RecoveryApplied { recovery: FallBack, detail }` whenever `ShapedRequest::diagnostics`
    is not clean (spec §4.5). The counting is done and tested in Task 3; only the append is

@@ -729,7 +729,7 @@ than the Anthropic one. They are listed exhaustively so that "generic" does not 
 
 | Wire | Emitted |
 |---|---|
-| first chunk with `choices[0].delta.role` | `MessageStarted { model }` (from the chunk's `model`; falls back to `RequestParams::model` if absent) |
+| first chunk with `choices[0].delta.role`, **or** — if no chunk ever carries one — synthesized immediately before the first content/tool-call/thinking event | `MessageStarted { model }` (from that chunk's `model` if present, else `RequestParams::model` fallback) |
 | `delta.content` (first non-empty) | `BlockStarted { block: 0, kind: Text }`, then `Delta { block: 0, Delta::Text }` |
 | `delta.reasoning_content` (first non-empty) | `BlockStarted { kind: Thinking }`, then `Delta { .., Delta::Thinking }` — the DeepSeek/vLLM convention; absent on OpenAI |
 | `delta.tool_calls[i]` with `id` + `function.name` | `BlockStarted { block, kind: ToolUse { call, name } }` |
@@ -738,6 +738,20 @@ than the Anthropic one. They are listed exhaustively so that "generic" does not 
 | `finish_reason` | stop reason (§5.4); `BlockFinished` for any open text/thinking block first |
 | `usage` (final chunk) | stashed into `Finished` |
 | `data: [DONE]` | end of stream |
+
+**`MessageStarted` is guaranteed, not optional.** Older llama.cpp/vLLM builds — this dialect's
+own target population — routinely stream content without ever sending `delta.role` at all.
+Gating `MessageStarted` on `role`'s presence would silently drop it for exactly the servers this
+dialect exists to support, which contradicts three things at once: `ProviderEvent::MessageStarted`'s
+own doc ("`core` records THIS one"), this table's row above (which promises the event, not a
+maybe), and `tests/live.rs`'s own first-event assertion on the OpenAI path. So the normalizer
+synthesizes it: the instant the first content, tool-call, or thinking event is about to be
+queued and no `MessageStarted` has been queued yet, one is queued first, using that chunk's
+`model` if present, else the configured fallback model. The boundary is exact: a stream that
+never emits **any** content-bearing event — an empty or keepalive-only 200 (§9.6) — synthesizes
+nothing, because there is no first content event to synthesize in front of. On this dialect that
+case still yields a bare `Finished` with no `MessageStarted` ever queued; the Anthropic dialect
+reads the identical shape of bytes differently (§9.6).
 
 Tolerance rules, each fixture-tested against a recorded transcript from a server that needs it:
 
@@ -1140,6 +1154,15 @@ Recorded rather than discovered later.
    covers only the case where the server closed the HTTP response *cleanly* after an incomplete
    answer. The per-endpoint quirks config (§10 Q3) is the fix when local models are actually
    run. Stated here so it is not rediscovered as a bug.
+7. **An empty or keepalive-only 200 response is read differently by each dialect, on purpose.**
+   Anthropic's wire promises a `message_stop` on every well-formed reply, so a connection that
+   closes without ever sending one is `Err(ProviderError { class: Transport, .. })` (§3.1's
+   second consequence). The OpenAI-compatible dialect's rule 3 tolerance (§5.3) reads the
+   identical bytes as a polite `Ok(Finished { stop_reason: EndTurn, usage: None, cache: {
+   unreported: true, .. }, .. })`, with no `MessageStarted` ever emitted (§5.3's guarantee fires
+   only in front of a content event, and there is none here). Both outcomes are RULED, not
+   defects — `core` must be prepared to handle "the model said nothing" from either dialect, in
+   whichever shape that dialect reports it.
 
 ---
 
@@ -1150,19 +1173,17 @@ design review and all three are now **RULED**; the original reasoning is kept so
 be re-examined rather than merely obeyed.
 
 **Q1 — `SyntheticReason` has no variant for a truncated tool batch, and this crate cannot add
-one. → RULED: routed to the `events` owner; `SyntheticReason::TruncatedArguments` recommended
-for acceptance.**
+one. → RULED: routed to the `events` owner; `events` shipped `SyntheticReason::TruncatedBatch`.**
 This spec's side of the seam is unchanged either way — `providers` never mints a `ToolResult`
-and never names `SyntheticReason` — so no task in this crate is blocked. The dependency is
-`core`'s, and it lands with the loop. If the variant slips, `core`'s interim is
+and never names `SyntheticReason` — so no task in this crate is blocked. The dependency was
+`core`'s, and it lands with the loop. Had the variant slipped, `core`'s interim would have been
 `Synthetic { Aborted, "arguments truncated at the output limit" }` with the misleading
 attribution recorded as a known defect rather than absorbed silently.
 §3.3 rules that a length stop voids the whole tool batch. `core` must then append a paired
-result (design.md 2.4) for every voided call, and the existing vocabulary has no honest slot for
+result (design.md 2.4) for every voided call, and the existing vocabulary had no honest slot for
 it: `ToolOutcome::Failed` means "the tool ran and failed" (it did not run), and
-`ToolOutcome::Synthetic`'s reasons are `SteeredAway | Aborted | Denied | ApprovalTimeout` (none
-is true). `Synthetic { Aborted, … }` is *misleading in the log* — a replay would attribute the
-abort to the operator. The fix is one variant, `SyntheticReason::TruncatedArguments`, in
+`ToolOutcome::Synthetic`'s reasons were `SteeredAway | Aborted | Denied | ApprovalTimeout` (none
+is true). The fix was one variant, `SyntheticReason::TruncatedBatch`, in
 `events` — a `SCHEMA_VERSION` bump in a crate this pipeline does not own. The whole point of the
 taxonomy is that a log tells the truth about why a tool did not run, and the invalidated-batch
 path is the one failure mode this crate is *certain* will fire in practice.
