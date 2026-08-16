@@ -393,7 +393,11 @@ Known gap, recorded rather than papered over: killing a timed-out child does not
 descendants (`sleep 100 &` survives). Process-group isolation needs `libc`/`pre_exec` and this
 crate is `#![forbid(unsafe_code)]`; the real answer is the sandbox (design.md 2.6), which owns
 process containment. Until then, `bash`'s timeout is a timeout on the *child*, and the spec
-says so rather than implying more.
+says so rather than implying more. The same gap has a second, easier-to-miss symptom on the
+*successful* path: a command that exits 0 but backgrounds a descendant holding the pipes open
+(`npm run dev &`, `make -j &`) does not return until the drain loop's own deadline, so it
+consumes the full `exec_timeout` before reporting `Exited{0}` — the field symptom is "this
+command always takes exactly the timeout, then succeeds," not a hang and not a `TimedOut`.
 
 ---
 
@@ -568,15 +572,23 @@ one call, small enough that a stray 200k-line log does not depend on eviction to
   succeeds and leaves a junk directory. It loses to this: the alternative forces the model to
   call `bash mkdir -p`, which moves work out of the constrained tool and into the unconstrained
   one. A harness should not make its safest tool insufficient. (§12 Q2.)
-- **Atomic**: written to a temp file in the same directory, `fsync`-free but renamed into
-  place, so an interrupted write never leaves a truncated source file. When the target already
-  exists its mode is copied onto the temp file first, so `rename` does not silently drop the
-  executable bit — the bug that makes a rewritten script stop running.
-  <!-- TODO(spec-alignment, pending whole-branch review): "the same directory" above doesn't
-  yet reflect write_file_atomic's canonicalize-first contract for a pre-existing symlinked
-  target (temp-and-rename land in the *canonical* target's directory, not path's own parent —
-  see the trait doc on ops::FsOperations::write_file_atomic in crates/tools/src/ops/mod.rs).
-  Exact wording here is the whole-branch review's call, not this fix batch's. -->
+- **Atomic**: written temp-file-and-rename, `fsync`-free, so an interrupted write never leaves
+  a truncated source file. When the target already exists, the path is canonicalized first —
+  symlinks followed, matching `stat`'s own "follows symlinks" doctrine — and the temp file is
+  created, written, and renamed into place in the *canonical* target's directory, which is not
+  necessarily `path`'s own parent when an ancestor or the leaf is a symlink; a symlinked `path`
+  therefore updates the file the link points at, since `rename` never follows symlinks and so
+  never replaces the link itself. When the target does not yet exist there is nothing to
+  resolve, and it is written at that literal path. Either way its mode is copied onto the temp
+  file first when a prior file existed, so `rename` does not silently drop the executable bit —
+  the bug that makes a rewritten script stop running.
+
+  Honesty note: for a pre-existing target this means the seam's actual filesystem operations
+  land on the canonicalized path, not literally `resolve(cwd, arg)` as handed to the call — §6's
+  path guarantee describes the argument a tool passes to the seam, not the path the OS
+  ultimately touches for a write. Containment for writes is therefore the sandbox's job, not
+  this seam's — §6 concedes exactly this (a symlink can point anywhere no lexical check
+  catches).
 - Result: `[wrote src/a.rs: 42 lines, 1.2 KB]`, or `[overwrote src/a.rs: was 30 lines, now 42]`.
   The before/after is what lets a human spot a truncating write in the transcript.
 - Existing path is a directory → `Err(failed)`.
@@ -803,6 +815,15 @@ characters, which is its author's problem and not worth a mode flag.
   directories) rather than `*`'s (excludes a leading dot): `**` in any position is a *segment*
   operator, not a *name* matcher, so it carries no opinion about a segment's first character.
   `src/**` therefore matches `src/.hidden/x`, and bare `**` matches `.hidden`.
+
+  **Known residual, ratified close-as-won't-fix.** A `**` not adjacent to `/` on either side —
+  e.g. `src/**.rs`, where `**` is immediately followed by `.rs` with no separating `/` — falls
+  outside every row of the table above and degrades to two independent single-`*` translations,
+  matching only within one path segment rather than the description's unqualified "zero or more
+  path segments." Same overpromise family as the `a/**`-where-`a`-is-a-file case (unreachable in
+  practice, since `glob` returns files only): narrow, since models rarely place `**` mid-segment,
+  and not special-cased for the same reason `{a,b}` brace expansion is not — a correct four-way
+  branch costs more than a well-documented, slightly-too-narrow three-way one.
 - Output: matching paths, one per line, sorted lexicographically, then `[42 matches]`. Sorting
   by modification time (recently-touched first) is genuinely useful and genuinely
   non-deterministic; it is recorded as an experiment rather than shipped, because deterministic
@@ -1040,3 +1061,23 @@ build artifacts. Fixing it means the `ignore` crate (a real dependency) and a re
 loss: a harness that cannot see its own build output cannot debug a build. Deferred as an
 experiment with a measurable question rather than decided by default, but it will be the first
 complaint in real use, and it is worth knowing that in advance.
+
+**Q5 — `grep`'s `evicted_body` re-derives structure by parsing its own text output.**
+`execute` builds `hits: Vec<FileHit>` with exact per-file match counts, then discards it once
+`body` is assembled; `evicted_body` (§7) receives only `full: &str` and `args`, not that
+structure, so it recovers per-file counts by parsing GNU-format `path:line:text` /
+`path-line-text` output — a grammar that is inherently ambiguous once a path may itself contain
+colons or hyphen-digit-hyphen runs. Three review rounds hardened that parser into a two-pass
+classifier with three documented residual families: an established-prefix veto that can drop a
+file named `<other>-N-...` at `context > 0` (R1); a colon-path match line's own path colliding
+with the `:N:` separator grammar under the same veto (R3); and the base case, a path containing
+a literal `:<digits>:` substring, which truncates unrecoverably regardless of context
+(`notes:1:draft.txt`, documented and pinned). Two exits, addressed to `core`'s eviction-seam
+design rather than decided here: (a) carry structure through the seam — change
+`Tool::evicted_body`'s signature so `core` hands back what `execute` already computed instead of
+only the rendered text, which is `core`'s contract to redesign (§7); or (b) derive the preview
+from count mode's own `path:N` rendering via `parse_count_lines`, already ambiguity-free (its
+whole remainder after the path is the digit count, nothing else to collide with), rather than
+parsing content mode's richer and genuinely ambiguous grammar. Recorded rather than fixed here —
+the parser is correct enough to ship and the residuals are narrow and documented, but the defect
+class only goes away by picking one of these two exits.
