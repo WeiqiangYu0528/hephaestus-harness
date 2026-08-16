@@ -73,6 +73,7 @@ pub fn find<'a>(tools: &'a [Box<dyn Tool>], name: &str) -> Option<&'a dyn Tool> 
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeSet;
+    use std::path::{Path, PathBuf};
 
     use hephaestus_events::{ErrorClass, SyntheticReason};
 
@@ -334,6 +335,65 @@ mod tests {
 
     // ---- 7: no_tool_touches_a_path_it_was_not_given ----
 
+    /// Whether `opened` is a path the containment guarantee (tools-crate.md §6, amended by
+    /// Task 6 review I2) allows a tool to touch, given that it was handed `target =
+    /// resolve(cwd, arg)`: exactly `target`; a path beneath `target`, for `grep`/`glob`'s
+    /// `read_dir` recursion; or exactly `target`'s own parent directory, for `write`'s
+    /// `create_dir_all` before a new file's first write.
+    ///
+    /// Deliberately NOT `target.starts_with(&opened)` (any ancestor of `target`, all the way up
+    /// to `/`) — that wider check was Task 6's original predicate and a review finding (I1)
+    /// caught it admitting paths this guarantee never licenses: `/` itself satisfies
+    /// `target.starts_with(Path::new("/"))` for any absolute `target`, and so would every
+    /// directory between `/` and `target`'s parent, none of which any of the six tools ever
+    /// actually opens — `create_dir_all`'s own multi-level directory walk happens *inside*
+    /// `LocalFsOperations`, below this seam; `RecordingFs` only ever sees the one path it was
+    /// called with, `target.parent()` itself.
+    fn is_within_containment_guarantee(opened: &Path, target: &Path) -> bool {
+        opened == target || opened.starts_with(target) || Some(opened) == target.parent()
+    }
+
+    #[test]
+    fn containment_predicate_rejects_every_ancestor_except_the_immediate_parent() {
+        // Pins the I1 fix directly, independent of any tool: the predicate above must not
+        // repeat the mistake of admitting `/` (or any other ancestor besides the one
+        // `write` actually touches) just because it happens to be a prefix of `target`.
+        let target = PathBuf::from("/some/deep/nested/target.txt");
+
+        assert!(
+            !is_within_containment_guarantee(Path::new("/"), &target),
+            "the root directory must never be treated as within the guarantee"
+        );
+        assert!(
+            !is_within_containment_guarantee(Path::new("/some"), &target),
+            "a distant ancestor must not be admitted just because it prefixes target"
+        );
+        assert!(
+            !is_within_containment_guarantee(Path::new("/some/deep"), &target),
+            "an ancestor two levels up must not be admitted"
+        );
+
+        // The one ancestor the guarantee actually allows: target's own immediate parent.
+        assert!(is_within_containment_guarantee(
+            Path::new("/some/deep/nested"),
+            &target
+        ));
+
+        // The unchanged cases: the target itself, and a path beneath it.
+        assert!(is_within_containment_guarantee(&target, &target));
+        assert!(is_within_containment_guarantee(
+            Path::new("/some/deep/nested/target.txt/inner"),
+            &target
+        ));
+
+        // A sibling — sharing target's parent but not equal to it, not beneath target, and not
+        // target's parent either — must still be rejected.
+        assert!(!is_within_containment_guarantee(
+            Path::new("/some/deep/nested/other.txt"),
+            &target
+        ));
+    }
+
     #[test]
     fn no_tool_touches_a_path_it_was_not_given() {
         let dir = TempDir::new("catalog-path-containment");
@@ -373,6 +433,18 @@ mod tests {
             ),
         ];
 
+        // Coverage guard: the hand-enumerated cases above, plus the documented `bash`
+        // exclusion, must cover exactly `catalog()`'s names — so a seventh path-taking tool
+        // added later cannot silently escape this invariant by going unmentioned here.
+        let mut covered: BTreeSet<&str> = cases.iter().map(|(tool, _, _)| tool.name()).collect();
+        covered.insert("bash");
+        let all_names: BTreeSet<&str> = catalog().iter().map(|tool| tool.name()).collect();
+        assert_eq!(
+            covered, all_names,
+            "this test's cases plus the documented bash exclusion must cover every name in \
+             catalog() — a new tool must be added to one or the other"
+        );
+
         for (tool, args, path_arg) in cases {
             let fs = RecordingFs::new();
             let context = ctx(dir.path(), &fs);
@@ -380,17 +452,42 @@ mod tests {
 
             let target = resolve(dir.path(), path_arg);
             for (method, opened) in fs.recorded_calls() {
-                // Exactly the resolved argument (`read`/`edit`); beneath it, for `grep`/`glob`'s
-                // `read_dir` recursion (spec §6); or its own parent directory, the one ancestor
-                // case — `write`'s `create_dir_all` before a new file's first write. Any path
-                // outside that lineage (a sibling directory, or anywhere else) fails this.
                 assert!(
-                    opened == target || opened.starts_with(&target) || target.starts_with(&opened),
-                    "{}: {method} touched {opened:?}, which is neither {target:?} nor on its \
-                     ancestor/descendant line",
+                    is_within_containment_guarantee(&opened, &target),
+                    "{}: {method} touched {opened:?}, which the containment guarantee \
+                     (tools-crate.md §6) does not license for target {target:?}",
                     tool.name()
                 );
             }
         }
+    }
+
+    // ---- find() ----
+
+    #[test]
+    fn find_returns_the_matching_tool_by_exact_name() {
+        let tools = catalog();
+        let found = find(&tools, "read").expect("read must be found by its exact name");
+        assert_eq!(found.name(), "read");
+    }
+
+    #[test]
+    fn find_is_case_sensitive() {
+        let tools = catalog();
+        assert!(
+            find(&tools, "READ").is_none(),
+            "find must not match a differently-cased name"
+        );
+    }
+
+    #[test]
+    fn find_returns_none_for_an_unknown_name() {
+        let tools = catalog();
+        assert!(find(&tools, "does-not-exist").is_none());
+    }
+
+    #[test]
+    fn find_returns_none_for_an_empty_slice() {
+        assert!(find(&[], "read").is_none());
     }
 }

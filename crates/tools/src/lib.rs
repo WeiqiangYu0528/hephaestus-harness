@@ -48,10 +48,10 @@ mod catalog;
 pub mod ops;
 pub mod path;
 pub mod preview;
-pub mod schema;
+mod schema;
 pub mod tool;
-pub mod tools;
-pub mod walk;
+mod tools;
+mod walk;
 
 #[cfg(test)]
 mod testutil;

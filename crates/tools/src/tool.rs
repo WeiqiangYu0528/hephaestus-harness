@@ -16,7 +16,7 @@ pub trait Tool: Send + Sync {
     fn name(&self) -> &'static str;
     /// The `description` field of the advertised schema.
     fn description(&self) -> &'static str;
-    /// The JSON Schema for `args`, built with [`crate::schema`].
+    /// The JSON Schema for `args`, built with the crate's internal `schema` module.
     fn input_schema(&self) -> serde_json::Value;
     /// System-prompt text, included only when this tool is in the active catalog.
     fn prompt_snippet(&self) -> &'static str;
