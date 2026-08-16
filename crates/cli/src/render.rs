@@ -14,8 +14,7 @@
 //! is renamed. `hephaestus-events` is now a direct dependency (Cargo.toml +
 //! `scripts/check_boundaries.py`'s `ALLOWED` map, Task 4 Step 0), so every function below
 //! matches `NodeBody`/`SurfaceKey`/`AppendError`/... as real Rust enums. `cli` uses `events`
-//! for the *vocabulary* only — `EventLog`/`project`/`validate` belong to the server and appear
-//! in this file only inside `#[cfg(test)]`.
+//! for the *vocabulary* only — the log/projection/validation machinery stays server-side.
 #![allow(dead_code)]
 
 use hephaestus_events::{AppendError, ContentBlock, Event, Lane, NodeBody, SurfaceKey};
@@ -333,9 +332,13 @@ fn append_error_tag(error: &AppendError) -> &'static str {
 /// category implies a recovery, a `→ <command>` line. Exhaustive over `ErrorData`, no `_` arm:
 /// a new variant is a compile error here until this function is taught about it.
 ///
-/// `session` is the REPL's current session id, used to complete a `resume` suggestion; falls
-/// back to the id embedded in the error itself (`ErrorData::Session`'s own `session` field) so
-/// the suggestion is still correct even when the caller has none to offer.
+/// `session` is the REPL's current session id — merely where the REPL happens to be sitting,
+/// not necessarily what the error is about. The `resume` suggestion instead prefers the id
+/// embedded in the error itself (`ErrorData::Session`'s own `session` field), which always
+/// names the session the failure was ABOUT, falling back to this parameter only if that one
+/// were ever absent. Precedence matters: when the REPL is on session `s2` and receives an
+/// error about `s1` (e.g. a stale subscription), suggesting `resume s2` is a valid command
+/// that points at the wrong log — worse than no suggestion, because it looks right.
 pub fn render_error(err: &RpcError, session: Option<&str>) -> String {
     let Some(data) = &err.data else {
         // Envelope-level failure (parse/invalid-request/method-not-found/invalid-params): no
@@ -405,7 +408,11 @@ pub fn render_error(err: &RpcError, session: Option<&str>) -> String {
                 state,
                 SessionErrorKind::NotLoaded | SessionErrorKind::Poisoned
             ) {
-                let id = session.unwrap_or_else(|| err_session.as_str());
+                // `err_session` — not `session` — names the id: see the parameter's doc
+                // comment above for why the precedence is inverted.
+                let id = err_session.as_str();
+                _ = session; // kept for signature stability; consulted only if `err_session`
+                // were ever absent, which `ErrorData::Session`'s type rules out.
                 out.push_str(&format!("   {ARROW}resume {id}\n"));
             }
             out
@@ -666,6 +673,24 @@ mod tests {
         let out = render_error(&not_loaded_error(), None);
         assert!(out.contains("→ resume"), "{out}");
         assert!(out.contains("s1"), "{out}");
+    }
+
+    /// `ErrorData::Session` always names the session the failure was ABOUT; `session` (the
+    /// caller's current-session parameter) is merely where the REPL happens to be. When they
+    /// differ, the suggestion must name the error's own session — `resume s2` would be a valid
+    /// command pointing at the wrong log.
+    #[test]
+    fn suggestion_names_the_errors_session_not_the_current_one() {
+        let err = RpcError::from_data(
+            ErrorData::Session {
+                session: SessionId::new("s1"),
+                state: SessionErrorKind::NotLoaded,
+            },
+            "session s1 exists on disk but is not resident",
+        );
+        let out = render_error(&err, Some("s2"));
+        assert!(out.contains("resume s1"), "{out}");
+        assert!(!out.contains("s2"), "{out}");
     }
 
     #[test]
