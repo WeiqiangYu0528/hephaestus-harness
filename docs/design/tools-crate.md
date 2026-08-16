@@ -426,7 +426,9 @@ exercised — it matters only at the pathological end (`max_bytes: 0` or similar
 the correct degradation is "notice + advice, nothing else," not fabricated content and not a
 budget violation past what the mandatory lines cost. `grep`'s `evicted_body` (§8.5) is held to
 this exactly; other overrides' pathological-budget behavior is unaudited and tracked
-separately. (Task 4 review I3.)
+separately. (Task 4 review I3.) The default `head_tail` above predates this rule and clamps
+the WHOLE assembled preview — notice included — absolutely, which can degrade to an empty body
+rather than overshoot; that gap is tracked separately, not fixed by this amendment.
 
 The sequence `core` runs, which this seam exists to make writable without re-reading this spec:
 

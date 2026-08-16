@@ -338,7 +338,8 @@ impl Tool for Grep {
         let mut counts: Vec<(String, u64)> = if mode == "count" {
             parse_count_lines(full)
         } else {
-            parse_content_lines(full)
+            let context_gt_zero = args.get("context").and_then(|v| v.as_u64()).unwrap_or(0) > 0;
+            parse_content_lines(full, context_gt_zero)
         };
         // Busiest files first: the file with the most matches is the most useful one to see
         // while deciding how to narrow, and it is what §11.4's worked example itself shows
@@ -473,40 +474,35 @@ fn human_tokens(n: u64) -> String {
     }
 }
 
-/// Locates the leftmost `:<digits>:` or `-<digits>-` run in `line` — whichever starts first —
-/// and returns `(start, is_colon)` where `start` is the byte index of the opening `:`/`-`.
-/// `is_colon` distinguishes a match line's `path:N:text` separator from a context line's
-/// `path-N-text` one (spec §8.5, GNU grep's own convention).
+/// The plain `path:N:text` extractor: first colon in `line`, a digit run, a second colon —
+/// with NO awareness of the `-N-` context-line shape at all. Match lines (`content_blocks`,
+/// spec §8.5), `path` and `text` may contain almost anything; this takes the FIRST colon,
+/// which is correct whenever `path` itself has no earlier colon (see
+/// `colon_digit_colon_shape_inside_a_path_is_a_documented_residual_limitation` for the case
+/// where it does).
 ///
-/// This exists because the naive version (`match_line_path`'s old body: "first colon, then a
-/// digit run, then another colon") accepted any `X:<digits>:` shape wherever it first occurred
-/// in the line — so a context line whose TEXT happens to contain a timestamp, e.g.
-/// `a.txt-1-2026-08-17 12:30:45 INFO boot`, has its `12:30:45` mistaken for a `path:N:`
-/// separator and tallies a phantom file (Task 4 review I2). Scanning for whichever separator
-/// shape — colon or dash — occurs FIRST fixes that: a genuine context line's `-N-` always
-/// precedes any colon that might appear later in its free-form text, because the walker never
-/// puts a `-<digits>-` run inside a match line before the `:<digits>:` that starts it.
-///
-/// Residual limitation (documented, not silently wrong): if `path` itself contains a
-/// `:<digits>:`-shaped substring — e.g. a real match line for a file named
-/// `notes:1:draft.txt` — that substring is indistinguishable from the genuine `:<line>:`
-/// separator that follows it, because GNU grep's format has no escaping. The leftmost one
-/// wins, truncating the path. Ordinary colon-containing paths without that exact shape (no
-/// digit run flanked by two colons) are unaffected, since the leftmost `:<digits>:` found is
-/// still the real separator; see the two `colon_containing_path_*` tests.
-fn find_separator(line: &str) -> Option<(usize, bool)> {
+/// Deliberately naive about hyphens: a real match line's own path can contain a
+/// hyphen-digit-hyphen run (a date-named file, `2026-08-17.log`) that looks exactly like a
+/// context line's `-N-` separator. Treating any such run as disqualifying — round 1's I2 fix —
+/// silently dropped every match in a date-named file (Task 4 review round 2, C1: a worse class
+/// of bug than the overcount it replaced, since it fires at the DEFAULT `context: 0` with no
+/// context lines involved at all). This function never looks at hyphens, so it cannot make
+/// that mistake; callers decide when hyphens matter (see `parse_content_lines`).
+fn naive_colon_path(line: &str) -> Option<&str> {
+    // Scans for the leftmost VALID `:<digits>:` occurrence — not just whether the very first
+    // colon in the line happens to be one. A path containing an early colon that isn't itself
+    // followed by digits (`weird:path.txt:5:content`, whose first colon precedes "path.txt")
+    // must fall through to the next colon rather than give up entirely.
     let bytes = line.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
-        let b = bytes[i];
-        if b == b':' || b == b'-' {
+        if bytes[i] == b':' {
             let mut j = i + 1;
             while j < bytes.len() && bytes[j].is_ascii_digit() {
                 j += 1;
             }
-            let had_digits = j > i + 1;
-            if had_digits && j < bytes.len() && bytes[j] == b {
-                return Some((i, b == b':'));
+            if j > i + 1 && j < bytes.len() && bytes[j] == b':' {
+                return Some(&line[..i]);
             }
         }
         i += 1;
@@ -514,29 +510,91 @@ fn find_separator(line: &str) -> Option<(usize, bool)> {
     None
 }
 
-/// If `line` has content mode's match-line shape `path:N:text`, returns `path`. Context lines
-/// (`path-N-text`), `--` separators, and bracket notes all return `None`. Used only by
-/// `evicted_body`, which has no filesystem access and must recover per-file counts by reading
-/// the body a previous call already produced.
-fn match_line_path(line: &str) -> Option<&str> {
-    let (start, is_colon) = find_separator(line)?;
-    if !is_colon {
-        return None;
+/// True if `line` contains a `-<digits>-` run ANYWHERE whose prefix (the text before that run's
+/// opening `-`) is a path already confirmed real by some OTHER line's `naive_colon_path` — i.e.
+/// a genuine match line for that file exists elsewhere in the body, which only a CONTEXT line
+/// belonging to that same file would be prefixed with. Checks every such run in `line`, not
+/// just the leftmost, because a context line can contain more than one hyphen-digit-hyphen
+/// shape (its own `path-N-` prefix, plus perhaps a date inside its free-form text) and the
+/// genuine one is not always leftmost — e.g. a context line for a date-named file itself,
+/// `2026-08-17.log-9-...`, has an earlier, spurious `-08-` inside its own path before the real
+/// `-9-` separator.
+fn has_established_dash_prefix(line: &str, established: &std::collections::HashSet<&str>) -> bool {
+    let bytes = line.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'-' {
+            let mut j = i + 1;
+            while j < bytes.len() && bytes[j].is_ascii_digit() {
+                j += 1;
+            }
+            if j > i + 1 && j < bytes.len() && bytes[j] == b'-' && established.contains(&line[..i])
+            {
+                return true;
+            }
+        }
+        i += 1;
     }
-    Some(&line[..start])
+    false
 }
 
 /// Tallies content-mode match lines (`path:N:text`) by path, ignoring context lines, `--`
 /// separators, and bracket notes.
-fn parse_content_lines(full: &str) -> Vec<(String, u64)> {
+///
+/// `context_gt_zero` mirrors the call's own `context` argument (spec §8.5).
+///
+/// At `context: 0` (the default, and the common case), `content_blocks` never emits a context
+/// line or a `--` separator — EVERY non-bracket line unambiguously IS a match line — so this
+/// uses `naive_colon_path` directly and never consults the `-<digits>-` shape at all (Task 4
+/// review round 2, C1's binding constraint). Consulting it here would misclassify a match line
+/// whose own path contains a hyphen-digit-hyphen run (a date-named file) as a phantom context
+/// line, which is exactly the round-2 regression.
+///
+/// At `context > 0`, both context and match lines are possible, and EITHER can carry a
+/// misleading shape: a context line's free-form text can contain a colon-digit-colon-shaped
+/// timestamp (round 1's I2 phantom), and a match line's own path can contain a
+/// hyphen-digit-hyphen-shaped date (round 2's C1 regression). Neither the colon-only rule nor
+/// the hyphen-aware rule alone is safe, so this uses a two-pass classifier:
+///
+/// 1. Pass one collects `naive_colon_path`'s candidate for every non-bracket, non-`--` line
+///    into `established` — including any phantom candidate from a context line's embedded
+///    timestamp, since at this point nothing is confirmed yet, only candidates are gathered.
+/// 2. Pass two accepts a line's naive candidate as a genuine match UNLESS the line ALSO
+///    contains a `-<digits>-` run whose prefix is itself in `established` — which only a
+///    context line sharing that established file's path can have, since a match line's own
+///    `display` never appears as a `-N-`-prefixed substring inside itself (it appears once, at
+///    the very start, followed by `:`, per `content_blocks`'s own construction).
+///
+/// This resolves both mandatory probes: the timestamp context line `a.txt-1-2026-08-17
+/// 12:30:45 INFO boot` is vetoed by its `-1-` prefix ("a.txt") being established from the real
+/// match line `a.txt:2:needle`; the date-named match line `2026-08-17.log:5:boom` has no
+/// `-<digits>-` prefix that is itself established (its only such run, `-08-`, has prefix
+/// "2026", which is not a real path), so it is accepted via the naive colon path.
+fn parse_content_lines(full: &str, context_gt_zero: bool) -> Vec<(String, u64)> {
+    let body_lines = || {
+        full.lines()
+            .filter(|line| *line != "--" && !line.starts_with('['))
+    };
+
+    let matches: Vec<&str> = if context_gt_zero {
+        let established: std::collections::HashSet<&str> =
+            body_lines().filter_map(naive_colon_path).collect();
+        body_lines()
+            .filter_map(|line| {
+                let candidate = naive_colon_path(line)?;
+                if has_established_dash_prefix(line, &established) {
+                    None
+                } else {
+                    Some(candidate)
+                }
+            })
+            .collect()
+    } else {
+        body_lines().filter_map(naive_colon_path).collect()
+    };
+
     let mut tally: Vec<(String, u64)> = Vec::new();
-    for line in full.lines() {
-        if line == "--" || line.starts_with('[') {
-            continue;
-        }
-        let Some(path) = match_line_path(line) else {
-            continue;
-        };
+    for path in matches {
         match tally.iter_mut().find(|(p, _)| p == path) {
             Some(entry) => entry.1 += 1,
             None => tally.push((path.to_string(), 1)),
@@ -560,15 +618,28 @@ fn parse_count_lines(full: &str) -> Vec<(String, u64)> {
 }
 
 /// Recovers `(total_matches, num_files)` from `execute`'s own files-mode footer line
-/// (`[{total} matches in {n} files]`, spec §8.5) if `full`'s last bracketed line has exactly
-/// that shape. `evicted_body`'s files-mode branch used to filter out every `[`-prefixed line —
-/// including this one — and fall back to reporting only the file count, discarding the real
-/// match total it had already computed (Task 4 review M1). Returns `None`, never a guess, when
-/// the footer is missing or does not parse — the honest-degradation rule that governs every
-/// other eviction note in this file.
+/// (`[{total} matches in {n} files]`, spec §8.5) by finding the ONE bracketed line in `full`
+/// that parses against that exact grammar. `evicted_body`'s files-mode branch used to filter
+/// out every `[`-prefixed line — including this one — and fall back to reporting only the file
+/// count, discarding the real match total it had already computed (Task 4 review M1). Returns
+/// `None`, never a guess, when no bracketed line parses — the honest-degradation rule that
+/// governs every other eviction note in this file.
+///
+/// Scans every bracketed line rather than assuming the footer is the last one (Task 4 review
+/// I4): `execute` appends `[skipped N binary files]` / `[skipped N unreadable files]` AFTER the
+/// footer when either applies, so `.rev().find(...)` picked the skip note instead — which never
+/// parses as the footer grammar (its first token is "skipped", not a number) and silently fell
+/// back to under-reporting exactly when something was skipped. Skip notes are harmless to scan
+/// past since only the genuine footer's shape ever parses successfully.
 fn parse_files_mode_footer(full: &str) -> Option<(u64, usize)> {
-    let footer = full.lines().rev().find(|l| l.starts_with('['))?;
-    let inner = footer.strip_prefix('[')?.strip_suffix(']')?;
+    full.lines()
+        .filter(|l| l.starts_with('[') && l.ends_with(']'))
+        .find_map(parse_footer_shape)
+}
+
+/// The footer grammar itself: `[{total} matches in {n} files]`, token for token.
+fn parse_footer_shape(line: &str) -> Option<(u64, usize)> {
+    let inner = line.strip_prefix('[')?.strip_suffix(']')?;
     let mut parts = inner.split_whitespace();
     let total: u64 = parts.next()?.parse().ok()?;
     if parts.next()? != "matches" {
@@ -1192,28 +1263,95 @@ mod tests {
         assert!(!body.contains("matches"));
     }
 
-    // ---- evicted_body content-line discriminator (Task 4 review I2) ----
+    #[test]
+    fn parse_files_mode_footer_finds_the_footer_even_when_a_skip_note_follows_it() {
+        // Task 4 review round 2, I4: `execute` appends `[skipped N binary files]` AFTER the
+        // `[T matches in M files]` footer whenever anything was skipped, but the old
+        // `parse_files_mode_footer` took the LAST bracket line — the skip note, not the footer
+        // — so recovery silently failed exactly when something was skipped. Fixed by scanning
+        // every bracket line for the one that parses as the footer's exact grammar, regardless
+        // of position.
+        let full = "a.txt\nb.txt\n[3 matches in 2 files]\n[skipped 1 binary files]";
+        assert_eq!(
+            parse_files_mode_footer(full),
+            Some((3, 2)),
+            "the footer must be found even with a skip note after it"
+        );
+    }
 
     #[test]
-    fn evicted_body_context_probe_does_not_tally_a_phantom_file_from_timestamp_context_line() {
-        // The reviewer's exact probe: a context line whose free-form TEXT happens to contain
-        // a `12:30:45`-shaped timestamp, immediately followed by the real match line. Before
-        // the leftmost-separator fix, `match_line_path` found the first `X:digits:` shape
-        // ANYWHERE in the line — including inside the timestamp — and tallied a phantom file
-        // named something like "a.txt-1-2026-08-17 12".
-        let dir = TempDir::new("grep-eviction-timestamp-context");
-        dir.write("a.txt", "2026-08-17 12:30:45 INFO boot\nneedle\n");
+    fn evicted_body_on_files_mode_recovers_the_total_past_a_trailing_binary_skip_note() {
+        // I4's end-to-end case, built from a real `execute()` run: a binary file mixed in
+        // triggers a `[skipped 1 binary files]` note AFTER the real footer, and the total must
+        // still be recovered rather than silently falling back to the file count.
+        let dir = TempDir::new("grep-eviction-files-skip-note");
+        dir.write("a.txt", "needle\nneedle again\n");
+        dir.write("b.txt", "needle\n");
+        dir.write("c.bin", "needle\0binary");
         let local = crate::ops::local::LocalFsOperations;
         let context = ctx(dir.path(), &local);
         let full = Grep
             .execute(
                 &context,
-                serde_json::json!({ "pattern": "needle", "context": 1 }),
+                serde_json::json!({ "pattern": "needle", "mode": "files" }),
             )
             .unwrap();
         assert_eq!(
             full,
-            "a.txt-1-2026-08-17 12:30:45 INFO boot\na.txt:2:needle"
+            "a.txt\nb.txt\n[3 matches in 2 files]\n[skipped 1 binary files]"
+        );
+
+        let evicted = Eviction {
+            path: ".hephaestus/out/x.txt".to_string(),
+            bytes: 10,
+            tokens: 5,
+        };
+        let budget = PreviewBudget {
+            head_lines: 0,
+            tail_lines: 0,
+            max_bytes: 500,
+        };
+        let body = Grep.evicted_body(
+            &serde_json::json!({ "pattern": "needle", "mode": "files" }),
+            &full,
+            &evicted,
+            budget,
+        );
+
+        assert!(
+            body.starts_with("[3 matches in 2 files"),
+            "recovered despite the trailing skip note: {body}"
+        );
+    }
+
+    // ---- evicted_body content-line discriminator (Task 4 review I2, round 2 C1) ----
+
+    #[test]
+    fn evicted_body_does_not_tally_a_phantom_file_from_a_timestamp_context_line_at_context_2() {
+        // Round 1's I2 probe, rebuilt at context:2 (the reviewer's mandated combo) with a
+        // richer fixture so the timestamp line is genuinely a CONTEXT line surrounded by real
+        // content, not the whole file. A context line's free-form TEXT happens to contain a
+        // `12:30:45`-shaped timestamp; the naive colon-only rule alone would mistake it for a
+        // match line's `:N:` separator and tally a phantom file.
+        let dir = TempDir::new("grep-eviction-timestamp-context");
+        dir.write(
+            "a.txt",
+            "line0 filler\n2026-08-17 12:30:45 INFO boot\nneedle\nline3 filler\n",
+        );
+        let local = crate::ops::local::LocalFsOperations;
+        let context = ctx(dir.path(), &local);
+        let full = Grep
+            .execute(
+                &context,
+                serde_json::json!({ "pattern": "needle", "context": 2 }),
+            )
+            .unwrap();
+        assert_eq!(
+            full,
+            "a.txt-1-line0 filler\n\
+             a.txt-2-2026-08-17 12:30:45 INFO boot\n\
+             a.txt:3:needle\n\
+             a.txt-4-line3 filler"
         );
 
         let evicted = Eviction {
@@ -1228,7 +1366,7 @@ mod tests {
         };
 
         let body = Grep.evicted_body(
-            &serde_json::json!({ "pattern": "needle", "context": 1 }),
+            &serde_json::json!({ "pattern": "needle", "context": 2 }),
             &full,
             &evicted,
             budget,
@@ -1249,13 +1387,67 @@ mod tests {
     }
 
     #[test]
-    fn colon_containing_path_without_a_digit_colon_shape_parses_correctly() {
-        // Paths may legally contain colons on Unix. The leftmost-separator discriminator only
-        // breaks when a colon-digit-colon shape appears inside the path text itself (see the
+    fn evicted_body_does_not_drop_date_named_match_lines_at_the_default_context_zero() {
+        // Task 4 review round 2, C1's critical regression, built from a real `execute()` run.
+        // At the default `context: 0` there are no context lines and no `--` separators at all
+        // (spec §8.5) — every non-bracket line unambiguously IS a match line — so a match
+        // line's own hyphen-digit-hyphen-shaped path (a date-named file) must never be treated
+        // as a competing context-line separator. Two date-named files, so a fix that merely
+        // stops dropping the first one but merges both into a phantom cannot pass either.
+        let dir = TempDir::new("grep-eviction-date-named-file");
+        dir.write("2026-08-17.log", "boom\nboom again\n");
+        dir.write("2026-08-18.log", "boom\n");
+        let local = crate::ops::local::LocalFsOperations;
+        let context = ctx(dir.path(), &local);
+        let full = Grep
+            .execute(&context, serde_json::json!({ "pattern": "boom" }))
+            .unwrap();
+        assert_eq!(
+            full,
+            "2026-08-17.log:1:boom\n2026-08-17.log:2:boom again\n2026-08-18.log:1:boom"
+        );
+
+        let evicted = Eviction {
+            path: ".hephaestus/out/dates.txt".to_string(),
+            bytes: 100,
+            tokens: 12,
+        };
+        let budget = PreviewBudget {
+            head_lines: 0,
+            tail_lines: 0,
+            max_bytes: 500,
+        };
+
+        let body = Grep.evicted_body(
+            &serde_json::json!({ "pattern": "boom" }),
+            &full,
+            &evicted,
+            budget,
+        );
+
+        let expected_notice = format!(
+            "[3 matches in 2 files — too large to show; full output saved to {} ({})]",
+            evicted.path,
+            human_tokens(evicted.tokens)
+        );
+        assert_eq!(
+            body,
+            format!(
+                "{expected_notice}\n2026-08-17.log: 2\n2026-08-18.log: 1\n\
+                 [narrow with path or glob, or use mode=\"files\"]"
+            ),
+            "neither date-named file's matches may be dropped or merged: {body}"
+        );
+    }
+
+    #[test]
+    fn colon_containing_path_without_a_digit_colon_shape_parses_correctly_at_context_0() {
+        // Paths may legally contain colons on Unix. `naive_colon_path` only breaks when a
+        // colon-digit-colon shape appears inside the path text itself (see the
         // residual-limitation test below), which "weird:path.txt" does not: its lone colon is
         // followed by a non-digit, so it is never mistaken for a `:N:` separator.
         let full = "weird:path.txt:5:content\nweird:path.txt:9:more";
-        let tally = parse_content_lines(full);
+        let tally = parse_content_lines(full, false);
         assert_eq!(tally, vec![("weird:path.txt".to_string(), 2)]);
     }
 
@@ -1263,15 +1455,14 @@ mod tests {
     fn colon_digit_colon_shape_inside_a_path_is_a_documented_residual_limitation() {
         // GNU grep's `path:line:text` format has no escaping (spec §8.5). When `path` itself
         // contains a `:<digits>:`-shaped substring — e.g. a file literally named
-        // "notes:1:draft.txt" — the leftmost-separator heuristic that fixes the timestamp-
-        // context phantom above cannot distinguish that substring from the genuine `:<line>:`
-        // separator that follows it, and truncates the path to "notes" instead of the true
-        // "notes:1:draft.txt". This is a bounded, documented residual of a genuinely ambiguous
-        // grammar (see `find_separator`'s doc comment) — not a phantom-by-default failure like
-        // the bug above, since ordinary colon-containing paths without this exact shape are
-        // handled correctly (previous test).
+        // "notes:1:draft.txt" — `naive_colon_path` cannot distinguish that substring from the
+        // genuine `:<line>:` separator that follows it, and truncates the path to "notes"
+        // instead of the true "notes:1:draft.txt". This is a bounded, documented residual of a
+        // genuinely ambiguous grammar — not a phantom-by-default failure like the C1/I2 bugs
+        // fixed elsewhere in this file, since ordinary colon-containing paths without this
+        // exact shape are handled correctly (previous test).
         let full = "notes:1:draft.txt:5:some text";
-        let tally = parse_content_lines(full);
+        let tally = parse_content_lines(full, false);
         assert_eq!(
             tally,
             vec![("notes".to_string(), 1)],
