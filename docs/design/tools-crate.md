@@ -744,11 +744,38 @@ characters, which is its author's problem and not worth a mode flag.
 
 - Matches **files only**. Directories as results are mostly noise for a coding agent, and
   `**/` patterns get confusing when both are eligible.
-- Implemented by compiling the pattern to a `regex` over the relative path: `**/` →
-  `(?:[^/]+/)*`, `*` → `[^/]*`, `?` → `[^/]`, `[a-z]` passed through as a character class,
-  everything else escaped. One matcher engine in the crate, not two. `{a,b}` brace expansion is
-  deliberately not supported — it doubles the translation's complexity for a pattern models
-  rarely reach for, and two `glob` calls cost less than a subtly wrong matcher.
+- Implemented by compiling the pattern to a `regex` over the relative path. The translation
+  table:
+
+  | Pattern construct | Regex | Segments matched |
+  |---|---|---|
+  | `**/` (anywhere, followed by `/`) | `(?:[^/]+/)*` | zero or more, including hidden ones |
+  | trailing `/**` (pattern ends with `/**`) | the `/**` suffix compiles as a unit to `(?:/[^/]+)+`, appended after the literal prefix that precedes it (e.g. `src/**` → `^src(?:/[^/]+)+$`) | one or more, including hidden ones |
+  | bare `**` (the whole pattern is exactly `**`) | `^.*$` | every relative path the walker yields, including hidden ones |
+  | `*` | `[^/.][^/]*` at a segment start, `[^/]*` otherwise | zero or more chars, not crossing `/`; excludes a leading dot at a segment start |
+  | `?` | `[^/]` | exactly one char, not crossing `/` |
+  | `[a-z]` | passed through as a character class | — |
+  | everything else | escaped | literal |
+
+  One matcher engine in the crate, not two. `{a,b}` brace expansion is deliberately not
+  supported — it doubles the translation's complexity for a pattern models rarely reach for,
+  and two `glob` calls cost less than a subtly wrong matcher.
+
+  **Why trailing and bare `**` get segment semantics too, not just `**/`.** The two new rows
+  are an amendment (Task 3 review finding I2): the original table only special-cased the
+  three-char `**/` sequence, so `src/**` degraded to two single-`*` translations and silently
+  missed `src/a/b.rs` — while `Glob::description` already told the model "`**` matches zero or
+  more path segments" without qualifying the position, and `src/**` (match everything under
+  `src`) is the form the gitignore/globstar convention trains every model to reach for first. A
+  matcher that only honors `**/` produces a *silent under-match* on that pattern — a search that
+  looks complete but is not, this project's named serious failure class — rather than a loud
+  error the model could act on. The ruling is to extend the matcher to what the description
+  already promises, not to reword the description down to what the matcher used to do.
+
+  **Dotfiles.** Both new forms follow `**/`'s existing precedent (traverses hidden
+  directories) rather than `*`'s (excludes a leading dot): `**` in any position is a *segment*
+  operator, not a *name* matcher, so it carries no opinion about a segment's first character.
+  `src/**` therefore matches `src/.hidden/x`, and bare `**` matches `.hidden`.
 - Output: matching paths, one per line, sorted lexicographically, then `[42 matches]`. Sorting
   by modification time (recently-touched first) is genuinely useful and genuinely
   non-deterministic; it is recorded as an experiment rather than shipped, because deterministic
