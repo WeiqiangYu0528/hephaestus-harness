@@ -24,7 +24,7 @@ use crate::surface::{SurfaceEvent, ToolOutcome, ToolResult};
 /// module docs for what this deliberately does NOT check (anything
 /// `EventLog::append`/`append_event` already rejects at insert time).
 ///
-/// **Wire format, frozen at `SCHEMA_VERSION = 0` / `PROTOCOL_VERSION = 0` (docs/design.md
+/// **Wire format, frozen at the current `SCHEMA_VERSION` / `PROTOCOL_VERSION` (docs/design.md
 /// 4.5, no compatibility promises).** This rides the JSON-RPC `error.data` field verbatim
 /// (docs/design/server-crate.md §5.6) alongside `AppendError`. Renaming a variant or field
 /// here is a protocol change, not a refactor.

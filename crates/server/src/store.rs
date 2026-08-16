@@ -873,9 +873,11 @@ impl SessionStore {
             })?;
 
         // Fix 4: `schema_version as u32` is a fail-open cast in a fail-closed gate — a stored
-        // value like `4294967296` (one past `u32::MAX`) wraps to `0`, which happens to equal
-        // `hephaestus_events::SCHEMA_VERSION` and would silently PASS this gate. `try_from`
-        // makes "does not fit in `u32`" its own rejection instead of a bit-truncated alias.
+        // value like `4294967296` (one past `u32::MAX`) wraps to `0`. That collision with
+        // `hephaestus_events::SCHEMA_VERSION` is latent today (the constant is `1`, not `0`)
+        // but would silently PASS this gate again the moment `SCHEMA_VERSION` is ever bumped
+        // back to `0`. `try_from` makes "does not fit in `u32`" its own rejection instead of a
+        // bit-truncated alias, so the gate doesn't depend on which value the wrap lands on.
         let found_schema_version = match u32::try_from(schema_version) {
             Ok(version) => version,
             Err(_) => {
@@ -2365,8 +2367,12 @@ mod tests {
     /// for the kind filter), not an in-memory scan of `loaded.log.events()` — so it must
     /// answer identically whether or not this process happens to have the session loaded.
     /// Fix 4: `schema_version as u32` on the stored `i64` fails open — `4294967296 as u32`
-    /// wraps to `0`, which equals `hephaestus_events::SCHEMA_VERSION` and would wrongly pass
-    /// the gate. `u32::try_from` must reject it instead.
+    /// wraps to `0`. Today that collision with `hephaestus_events::SCHEMA_VERSION` is latent
+    /// (the constant is `1`, not `0`), so this test can't rely on the wrap producing a wrong
+    /// *value*; it pins the wrap being rejected as an out-of-range *value* at all, by asserting
+    /// `found == u32::MAX` — the sentinel `u32::try_from` failure maps to. That assertion would
+    /// go red if `try_from` were reverted to the `as` cast, regardless of what `SCHEMA_VERSION`
+    /// happens to be at the time.
     #[test]
     fn load_rejects_an_out_of_range_stored_schema_version() {
         let path = temp_db_path();
@@ -2388,10 +2394,16 @@ mod tests {
         match err {
             StoreError::EventSchemaVersion {
                 session: s,
+                found,
                 expected,
-                ..
             } => {
                 assert_eq!(s, session);
+                assert_eq!(
+                    found,
+                    u32::MAX,
+                    "u32::try_from's rejection sentinel — pins the rejection PATH, not a \
+                     version-dependent wrapped value"
+                );
                 assert_eq!(expected, hephaestus_events::SCHEMA_VERSION);
             }
             other => panic!("expected EventSchemaVersion, got {other:?}"),

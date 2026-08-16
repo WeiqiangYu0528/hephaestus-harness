@@ -372,7 +372,7 @@ impl EventLog {
 
 /// Everything `EventLog::append`/`append_event` can reject an append for.
 ///
-/// **Wire format, frozen at `SCHEMA_VERSION = 0` / `PROTOCOL_VERSION = 0` (docs/design.md
+/// **Wire format, frozen at the current `SCHEMA_VERSION` / `PROTOCOL_VERSION` (docs/design.md
 /// 4.5, no compatibility promises).** This rides the JSON-RPC `error.data` field verbatim
 /// (docs/design/server-crate.md §5.6) so a client can match on a specific variant instead of
 /// string-matching `Display`. Renaming a variant or field here is a protocol change, not a

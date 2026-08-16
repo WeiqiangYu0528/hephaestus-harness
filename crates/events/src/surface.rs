@@ -248,7 +248,8 @@ pub enum SyntheticReason {
     /// Streamed tool-call arguments can be valid-but-incomplete, so no call in a truncated
     /// message can be trusted. Named for the batch, not this call's arguments: every call in
     /// the message is voided, so in a three-call message where only the third was cut, the
-    /// first two carry this reason too.
+    /// first two carry this reason too. A variant called `TruncatedArguments` would state
+    /// something false about them and inflate any replay that counts failure modes.
     TruncatedBatch,
 }
 
@@ -830,14 +831,10 @@ mod tests {
         };
         assert_eq!(tag, "steered_away");
 
-        let all = [
-            SyntheticReason::SteeredAway,
-            SyntheticReason::Aborted,
-            SyntheticReason::Denied,
-            SyntheticReason::ApprovalTimeout,
-            SyntheticReason::TruncatedBatch,
-        ];
-        assert_eq!(all.len(), 5, "SyntheticReason has 5 variants");
+        // The exhaustive match above (no `_` arm) is the tripwire: a sixth variant fails the
+        // build here before it can go uncounted. A separate `all` array with a length
+        // assertion added nothing — its count could drift from the match above without
+        // either failing.
     }
 
     #[test]
