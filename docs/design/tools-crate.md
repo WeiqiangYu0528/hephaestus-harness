@@ -363,8 +363,16 @@ pub fn display_path(path: &Path, cwd: &Path) -> String;
 
 with a guarantee stated as a contract and enforced by a test per path-taking tool:
 
-> The only paths a tool opens are `resolve(ctx.cwd, <path argument>)` and, for `glob`/`grep`,
-> paths reached by `FsOperations::read_dir` recursion beneath it.
+> The only paths a tool opens are `resolve(ctx.cwd, <path argument>)`; that resolved path's own
+> parent directory, for `write`'s `create_dir_all` (§8.2); and, for `glob`/`grep`, paths reached
+> by `FsOperations::read_dir` recursion beneath it.
+
+The parent-directory clause is the drifted half of that sentence, not a change to what `write`
+does: §8.2 has specified parent-directory creation since Task 2 (§12 Q2 records the trade-off),
+and this guarantee simply hadn't caught up — same shape as the §5.2 fix in b749780 (Task 6
+review I2). `core`'s pre-dispatch containment check must treat a contained `write` call as also
+touching that one ancestor, not only the resolved leaf path, or a `write` whose target passes
+containment could still reach one directory further up than the check accounted for.
 
 **`bash` gets no allowlisting, no denylist, and no `rm -rf` special case.** design.md 3.5 puts
 command classification in `core`, against a tree-sitter-bash parse rather than raw strings,
