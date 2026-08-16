@@ -142,30 +142,11 @@ impl<R: BufRead> Iterator for SseReader<R> {
     }
 }
 
-/// Yields at most `chunk` bytes per `read`, so a fixture (or an in-test transcript) can be
-/// replayed across arbitrary chunk boundaries. Read-only; framing correctness must not depend
-/// on how the underlying transport happens to deliver bytes. Promoted to `tests/support/` in
-/// Task 4.
-#[cfg(test)]
-pub(crate) struct ChunkedReader<R: std::io::Read> {
-    inner: R,
-    chunk: usize,
-}
-
-#[cfg(test)]
-impl<R: std::io::Read> ChunkedReader<R> {
-    pub(crate) fn new(inner: R, chunk: usize) -> Self {
-        ChunkedReader { inner, chunk }
-    }
-}
-
-#[cfg(test)]
-impl<R: std::io::Read> std::io::Read for ChunkedReader<R> {
-    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        let limit = self.chunk.min(buf.len());
-        self.inner.read(&mut buf[..limit])
-    }
-}
+// `ChunkedReader` lived here as test-only scaffolding through Task 1–3. Task 4 promotes it to
+// `crates/providers/tests/support/mod.rs`, where every dialect's fixture-replay harness
+// (`normalize_at_all_chunk_sizes`) now provides this module's chunk-boundary coverage
+// transitively — every fixture test exercises `SseReader` at chunk sizes 1, 3, 7, 64, and
+// whole-file. It is not duplicated here; `chunk_boundaries_are_invisible` (below) moved with it.
 
 #[cfg(test)]
 mod tests {
@@ -274,25 +255,6 @@ mod tests {
         );
         assert_eq!(reader.next(), None);
         assert_eq!(reader.next(), None);
-    }
-
-    fn three_frame_transcript() -> Vec<u8> {
-        b"event: message_start\ndata: {\"a\":1}\n\nevent: content_block_delta\ndata: {\"b\":2}\ndata: {\"c\":3}\n\nevent: message_stop\ndata: {}\n\n".to_vec()
-    }
-
-    #[test]
-    fn chunk_boundaries_are_invisible() {
-        let transcript = three_frame_transcript();
-        let expected: Vec<Result<SseFrame, SseError>> =
-            SseReader::new(BufReader::new(&transcript[..])).collect();
-        assert_eq!(expected.len(), 3);
-
-        for chunk in [1usize, 3, 7, 64] {
-            let reader = ChunkedReader::new(&transcript[..], chunk);
-            let got: Vec<Result<SseFrame, SseError>> =
-                SseReader::new(BufReader::new(reader)).collect();
-            assert_eq!(got, expected, "mismatch at chunk size {chunk}");
-        }
     }
 
     #[test]

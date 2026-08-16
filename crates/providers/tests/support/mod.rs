@@ -1,8 +1,9 @@
-//! Fixture builders for the shaping test suite.
+//! Fixture builders for the shaping test suite, plus the offline fixture-replay harness the
+//! normalizer suites (Tasks 4, 5) use.
 //!
-//! This is the only place in the crate allowed to name `EventLog` (Global Constraint 1 of
-//! docs/plans/providers-crate-plan.md) — everything here is test code. Each builder appends
-//! through `EventLog::append` and returns `events::project(&log)`.
+//! The `ModelContext` builders are the only place in the crate allowed to name `EventLog`
+//! (Global Constraint 1 of docs/plans/providers-crate-plan.md) — everything here is test code.
+//! Each builder appends through `EventLog::append` and returns `events::project(&log)`.
 
 #![allow(dead_code)]
 
@@ -12,6 +13,70 @@ use hephaestus_events::{
     StopReason, SurfaceEvent, SurfaceKey, SystemPrompt, Timestamp, ToolCallId, ToolCallRef,
     ToolOutcome, ToolResult, ToolSchemaSnapshot, UserMessage, UserOrigin, project,
 };
+use hephaestus_providers::{ProviderError, ProviderEvent};
+use std::io::Read;
+
+// ---------------------------------------------------------------------------------------
+// Fixture-replay harness (Task 4). Dialect-agnostic: used by both `normalize_anthropic.rs`
+// and (Task 5) `normalize_openai.rs`.
+// ---------------------------------------------------------------------------------------
+
+/// Reads a fixture file byte-exactly. `path` is relative to `crates/providers/tests/fixtures/`.
+pub fn fixture(path: &str) -> Vec<u8> {
+    let full = format!("{}/tests/fixtures/{path}", env!("CARGO_MANIFEST_DIR"));
+    std::fs::read(&full).unwrap_or_else(|e| panic!("failed to read fixture {full}: {e}"))
+}
+
+/// Yields at most `chunk` bytes per `read`, so a fixture is replayed across arbitrary chunk
+/// boundaries. Promoted here from Task 1 (`crates/providers/src/sse.rs`), where the type
+/// duplicated this one for `sse.rs`'s own unit tests; chunk-boundary coverage for framing now
+/// lives here, exercised transitively by every fixture test via `normalize_at_all_chunk_sizes`.
+pub struct ChunkedReader<R: Read> {
+    inner: R,
+    chunk: usize,
+}
+
+impl<R: Read> ChunkedReader<R> {
+    /// Wraps `inner`, capping every `read()` call at `chunk` bytes.
+    pub fn new(inner: R, chunk: usize) -> Self {
+        ChunkedReader { inner, chunk }
+    }
+}
+
+impl<R: Read> Read for ChunkedReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let limit = self.chunk.min(buf.len());
+        self.inner.read(&mut buf[..limit])
+    }
+}
+
+/// The chunk sizes every fixture test must pass at. 1 catches byte-at-a-time reassembly; 7 is
+/// coprime with every frame length in the fixtures; `usize::MAX` is the whole file.
+pub const CHUNK_SIZES: [usize; 5] = [1, 3, 7, 64, usize::MAX];
+
+/// Runs `normalize` over `fixture` at every size in `CHUNK_SIZES` and asserts all five produce
+/// the identical sequence, then returns it. **Every fixture test goes through this**, so chunk
+/// invariance is structural rather than remembered.
+pub fn normalize_at_all_chunk_sizes<'a, F, I>(
+    bytes: &'a [u8],
+    make: F,
+) -> Vec<Result<ProviderEvent, ProviderError>>
+where
+    F: Fn(Box<dyn std::io::BufRead + 'a>) -> I,
+    I: Iterator<Item = Result<ProviderEvent, ProviderError>>,
+{
+    let mut reference: Option<Vec<Result<ProviderEvent, ProviderError>>> = None;
+    for chunk in CHUNK_SIZES {
+        let reader = ChunkedReader::new(bytes, chunk);
+        let buffered: Box<dyn std::io::BufRead + 'a> = Box::new(std::io::BufReader::new(reader));
+        let events: Vec<Result<ProviderEvent, ProviderError>> = make(buffered).collect();
+        match &reference {
+            Some(expected) => assert_eq!(&events, expected, "mismatch at chunk size {chunk}"),
+            None => reference = Some(events),
+        }
+    }
+    reference.expect("CHUNK_SIZES is non-empty")
+}
 
 /// A tiny append helper: mints a fresh, monotonically increasing `Timestamp` per call so
 /// fixture bodies below don't have to thread one through by hand.
