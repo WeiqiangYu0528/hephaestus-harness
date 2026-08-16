@@ -140,6 +140,15 @@ impl EventLog {
         self.events.is_empty()
     }
 
+    /// The event at `seq`, or `None` if it is past the end.
+    ///
+    /// O(1): `append` mints `Seq`s densely from zero and `append_event` enforces contiguity,
+    /// so `seq` is an index. That contiguity is an invariant of this type, not an assumption
+    /// about callers — see `AppendError::SeqOutOfOrder`.
+    pub fn get(&self, seq: Seq) -> Option<&Event> {
+        self.events.get(seq.0 as usize)
+    }
+
     /// Runs every check `append`/`append_event` share, without mutating any index.
     fn check_append(&self, body: &EventBody) -> Result<Effect, AppendError> {
         match body {
@@ -1311,6 +1320,73 @@ mod tests {
         }
 
         assert_eq!(replay.events(), log.events());
+    }
+
+    #[test]
+    fn get_returns_the_event_at_that_seq() {
+        let mut log = EventLog::new(SessionId::new("s1"));
+        for i in 0..10u32 {
+            log.append(Timestamp(i as u64), journal_step_started(0, i))
+                .unwrap();
+        }
+        for i in 0..10u64 {
+            let event = log.get(Seq(i)).expect("seq within range");
+            assert_eq!(event.seq, Seq(i));
+        }
+    }
+
+    #[test]
+    fn get_past_the_end_is_none() {
+        let mut log = EventLog::new(SessionId::new("s1"));
+        for i in 0..10u32 {
+            log.append(Timestamp(i as u64), journal_step_started(0, i))
+                .unwrap();
+        }
+        assert_eq!(log.get(Seq(10)), None);
+        assert_eq!(log.get(Seq(9999)), None);
+    }
+
+    #[test]
+    fn get_on_an_empty_log_is_none() {
+        let log = EventLog::new(SessionId::new("s1"));
+        assert_eq!(log.get(Seq(0)), None);
+    }
+
+    #[test]
+    fn get_agrees_with_events_slice() {
+        let mut log = EventLog::new(SessionId::new("s1"));
+        for i in 0..10u32 {
+            log.append(Timestamp(i as u64), journal_step_started(0, i))
+                .unwrap();
+        }
+        for i in 0..10usize {
+            assert_eq!(log.get(Seq(i as u64)), Some(&log.events()[i]));
+        }
+    }
+
+    #[test]
+    fn get_resolves_provenance() {
+        use crate::event::EventBody;
+        use crate::projection::project;
+
+        let mut log = log_with_preamble();
+        log.append(Timestamp(1), tool_call_dispatched_body("t1", 0, 0, 0))
+            .unwrap();
+        log.append(Timestamp(2), tool_result_body("t1", 0, 0, 0))
+            .unwrap();
+        let target = SurfaceKey::node(StepId::new(0, 0), Lane::Results, 0);
+        log.append(
+            Timestamp(3),
+            shadow_supersede_body(target, tool_result_replacement("t1")),
+        )
+        .unwrap();
+
+        let context = project(&log);
+        assert!(!context.nodes().is_empty());
+        for source in context.sources() {
+            let event = log.get(source).expect("provenance seq must resolve");
+            assert!(matches!(event.body, EventBody::Surface(_)));
+        }
     }
 
     #[test]
