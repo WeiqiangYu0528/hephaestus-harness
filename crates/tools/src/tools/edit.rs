@@ -115,14 +115,21 @@ impl Tool for Edit {
             .fs
             .read_file(&resolved)
             .map_err(|e| map_read_err(&display, &e))?;
-        let text = String::from_utf8_lossy(&raw).into_owned();
 
-        let positions: Vec<usize> = text
-            .match_indices(args.old_string.as_str())
-            .map(|(i, _)| i)
-            .collect();
+        // Byte search, not string search. `old_string` arrives as a JSON string so it is
+        // always valid UTF-8 — but `raw` (the file on disk) may not be, and this module's own
+        // doc (and the spec: edit "splices bytes… performs NO normalization") prohibits lossy
+        // round-tripping the file just to search it. Matching bytes against bytes needs no
+        // UTF-8 validity on either side, so an invalid-UTF-8 region of the file is neither a
+        // match nor an obstacle: it just fails the byte comparison at every offset that
+        // overlaps it, exactly like any other non-matching bytes would. `from_utf8_lossy` is
+        // used below only where its output is *displayed* (diagnostics, the echoed region) —
+        // never where it is written.
+        let needle = args.old_string.as_bytes();
+        let positions = find_positions(&raw, needle);
 
         if positions.is_empty() {
+            let text = String::from_utf8_lossy(&raw);
             let mut msg = format!("no match for old_string in {display}");
             if let Some(d) = diagnose(&text, &args.old_string) {
                 msg.push_str("; ");
@@ -134,7 +141,7 @@ impl Tool for Edit {
         if positions.len() > 1 && !replace_all {
             let lines = positions
                 .iter()
-                .map(|&p| line_number_at(&text, p).to_string())
+                .map(|&p| line_number_at(&raw, p).to_string())
                 .collect::<Vec<_>>()
                 .join(", ");
             return Err(ToolFailure::failed(format!(
@@ -149,12 +156,12 @@ impl Tool for Edit {
             // regions is how a rename floods the context.
             let lines = positions
                 .iter()
-                .map(|&p| line_number_at(&text, p).to_string())
+                .map(|&p| line_number_at(&raw, p).to_string())
                 .collect::<Vec<_>>()
                 .join(", ");
-            let new_text = text.replace(args.old_string.as_str(), &args.new_string);
+            let new_raw = splice_all(&raw, &positions, needle.len(), args.new_string.as_bytes());
             ctx.fs
-                .write_file_atomic(&resolved, new_text.as_bytes())
+                .write_file_atomic(&resolved, &new_raw)
                 .map_err(|e| ToolFailure::failed(format!("{display}: {e}")))?;
             return Ok(format!(
                 "[edited {display}: {} replacements at lines {lines}]",
@@ -164,20 +171,21 @@ impl Tool for Edit {
 
         // Exactly one match, whichever way we got here.
         let pos = positions[0];
-        let start_line = line_number_at(&text, pos);
-        let new_text = format!(
-            "{}{}{}",
-            &text[..pos],
-            args.new_string,
-            &text[pos + args.old_string.len()..]
-        );
+        let start_line = line_number_at(&raw, pos);
+        let mut new_raw = Vec::with_capacity(raw.len() - needle.len() + args.new_string.len());
+        new_raw.extend_from_slice(&raw[..pos]);
+        new_raw.extend_from_slice(args.new_string.as_bytes());
+        new_raw.extend_from_slice(&raw[pos + needle.len()..]);
 
         ctx.fs
-            .write_file_atomic(&resolved, new_text.as_bytes())
+            .write_file_atomic(&resolved, &new_raw)
             .map_err(|e| ToolFailure::failed(format!("{display}: {e}")))?;
 
         let note = format!("[edited {display}: 1 replacement at line {start_line}]");
-        let region = render_changed_region(&new_text, start_line, &args.new_string);
+        // Display-only lossy decode for the echoed region — never written; see the byte-search
+        // note above.
+        let rendered = String::from_utf8_lossy(&new_raw);
+        let region = render_changed_region(&rendered, start_line, &args.new_string);
         Ok(format!("{note}\n{region}"))
     }
 
@@ -284,9 +292,50 @@ fn strip_trailing_whitespace_per_line(s: &str) -> String {
         .join("\n")
 }
 
-/// The 1-based line on which byte offset `pos` of `text` falls.
-fn line_number_at(text: &str, pos: usize) -> usize {
-    text[..pos].matches('\n').count() + 1
+/// The 1-based line on which byte offset `pos` of `raw` falls. Counts `\n` (0x0A) bytes
+/// directly rather than slicing `raw` as `str`: 0x0A never appears as a continuation or lead
+/// byte of a multi-byte UTF-8 sequence, so this is exact even when `raw` contains invalid
+/// UTF-8 elsewhere — and, unlike a `str` slice, it can never panic on a non-boundary offset.
+fn line_number_at(raw: &[u8], pos: usize) -> usize {
+    raw[..pos].iter().filter(|&&b| b == b'\n').count() + 1
+}
+
+/// Non-overlapping byte offsets of `needle` in `haystack`, advancing past each match the way
+/// `str::match_indices` does (so two adjacent `"aa"` inside `"aaa"` still yield one match, not
+/// two overlapping ones — consistent with this function's previous string-based behavior).
+/// Plain byte comparison: works identically whether or not `haystack` is valid UTF-8, which is
+/// exactly the point — see the byte-search note at the call site in [`Edit::execute`].
+fn find_positions(haystack: &[u8], needle: &[u8]) -> Vec<usize> {
+    let mut positions = Vec::new();
+    if needle.is_empty() || needle.len() > haystack.len() {
+        return positions;
+    }
+    let mut start = 0;
+    while start + needle.len() <= haystack.len() {
+        if haystack[start..start + needle.len()] == *needle {
+            positions.push(start);
+            start += needle.len();
+        } else {
+            start += 1;
+        }
+    }
+    positions
+}
+
+/// Splices `new` into `haystack` at every offset in `positions` (each followed by
+/// `needle_len` bytes of the original match), left to right. The untouched spans between
+/// matches are copied verbatim byte-for-byte, so any invalid UTF-8 there survives unchanged —
+/// this is the `replace_all` counterpart of the single-match splice in [`Edit::execute`].
+fn splice_all(haystack: &[u8], positions: &[usize], needle_len: usize, new: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(haystack.len());
+    let mut last = 0;
+    for &p in positions {
+        out.extend_from_slice(&haystack[last..p]);
+        out.extend_from_slice(new);
+        last = p + needle_len;
+    }
+    out.extend_from_slice(&haystack[last..]);
+    out
 }
 
 /// `%6d\t%s`, matching `read`'s numbering so a model can cite a line back to `edit` and see the
@@ -590,7 +639,7 @@ mod tests {
     #[test]
     fn line_number_prefix_diagnostic_fires_on_a_pasted_read_prefix() {
         let dir = TempDir::new("edit-diag-line-numbers");
-        dir.write("a.txt", "let x = 1;\n");
+        let path = dir.write("a.txt", "let x = 1;\n");
         let local = crate::ops::local::LocalFsOperations;
         let context = ctx(dir.path(), &local);
 
@@ -606,12 +655,15 @@ mod tests {
             .unwrap_err();
 
         assert!(err.message().contains("line-number prefixes"));
+        // A diagnostic classifies a failure; it never edits (spec §8.3) — the file on disk
+        // must be byte-identical to what it was before the call.
+        assert_eq!(local.read_file(&path).unwrap(), b"let x = 1;\n".as_slice());
     }
 
     #[test]
     fn crlf_diagnostic_fires_on_an_lf_needle_against_a_crlf_file() {
         let dir = TempDir::new("edit-diag-crlf");
-        dir.write("a.txt", "one\r\ntwo\r\n");
+        let path = dir.write("a.txt", "one\r\ntwo\r\n");
         let local = crate::ops::local::LocalFsOperations;
         let context = ctx(dir.path(), &local);
 
@@ -629,12 +681,18 @@ mod tests {
             .unwrap_err();
 
         assert!(err.message().contains("CRLF"));
+        // A diagnostic classifies a failure; it never edits (spec §8.3) — the file on disk
+        // must be byte-identical to what it was before the call.
+        assert_eq!(
+            local.read_file(&path).unwrap(),
+            b"one\r\ntwo\r\n".as_slice()
+        );
     }
 
     #[test]
     fn trailing_whitespace_diagnostic_fires_on_a_needle_missing_it() {
         let dir = TempDir::new("edit-diag-trailing-ws");
-        dir.write("a.txt", "one  \ntwo\n");
+        let path = dir.write("a.txt", "one  \ntwo\n");
         let local = crate::ops::local::LocalFsOperations;
         let context = ctx(dir.path(), &local);
 
@@ -652,6 +710,40 @@ mod tests {
             .unwrap_err();
 
         assert!(err.message().contains("trailing whitespace"));
+        // A diagnostic classifies a failure; it never edits (spec §8.3) — the file on disk
+        // must be byte-identical to what it was before the call.
+        assert_eq!(local.read_file(&path).unwrap(), b"one  \ntwo\n".as_slice());
+    }
+
+    #[test]
+    fn a_diagnosed_failure_never_calls_write_file_atomic() {
+        // Stronger than the byte-identical checks on the three diagnostic tests above: this
+        // asserts on the *seam calls themselves*, so it would catch even a write that happened
+        // to write back identical bytes (which a byte-identical-on-disk check alone could not
+        // distinguish from "no write happened").
+        let dir = TempDir::new("edit-diag-never-writes");
+        dir.write("a.txt", "one\r\ntwo\r\n");
+        let recording = RecordingFs::new();
+        let context = ctx(dir.path(), &recording);
+
+        let err = Edit
+            .execute(
+                &context,
+                serde_json::json!({
+                    "path": "a.txt",
+                    "old_string": "one\ntwo",
+                    "new_string": "ONE\nTWO"
+                }),
+            )
+            .unwrap_err();
+
+        assert!(err.message().contains("CRLF"));
+        let expected = crate::path::resolve(dir.path(), "a.txt");
+        assert_eq!(
+            recording.recorded_calls(),
+            vec![("read_file", expected)],
+            "a diagnostic must classify a failure without ever writing"
+        );
     }
 
     #[test]
@@ -673,10 +765,27 @@ mod tests {
 
     #[test]
     fn diagnose_prefers_line_number_prefix_when_more_than_one_would_fire() {
-        // A CRLF file whose needle both has a pasted line-number prefix AND would match after
-        // CRLF normalization: line-number prefix must win, so the message is deterministic.
-        let haystack = "one\r\ntwo\r\n";
-        let needle = "    2\ttwo";
+        // The needle has a pasted line-number prefix ("  1\t") which, once stripped, matches
+        // the haystack — the LineNumberPrefix arm fires. Independently (verified below), the
+        // haystack's own trailing-whitespace strip also makes the *unstripped* needle match —
+        // the TrailingWhitespace arm would fire too, on its own. With both arms genuinely
+        // live, `diagnose`'s fixed check order is what makes LineNumberPrefix win; a fixture
+        // where only one arm could ever fire wouldn't exercise that order at all.
+        let haystack = "  1\tfoo  \nfoo\n";
+        let needle = "  1\tfoo";
+
+        // The TrailingWhitespace arm's condition, evaluated independently of `diagnose`'s
+        // ordering, to confirm this fixture isn't accidentally single-arm.
+        let trimmed = strip_trailing_whitespace_per_line(haystack);
+        assert_ne!(
+            trimmed, haystack,
+            "fixture must actually have trailing whitespace to strip"
+        );
+        assert!(
+            trimmed.contains(needle),
+            "TrailingWhitespace arm must independently match for this test to be non-vacuous"
+        );
+
         assert_eq!(
             diagnose(haystack, needle),
             Some(MatchDiagnostic::LineNumberPrefix)
@@ -734,6 +843,82 @@ mod tests {
                 ("read_file", expected.clone()),
                 ("write_file_atomic", expected),
             ]
+        );
+    }
+
+    #[test]
+    fn invalid_utf8_outside_the_edited_region_is_preserved_byte_for_byte() {
+        let dir = TempDir::new("edit-invalid-utf8-outside");
+        let path = dir.path().join("a.bin");
+        let original: Vec<u8> = [
+            b"line1\n".as_slice(),
+            &[0xFF, 0xFE],
+            b"\nold text\nmore\n".as_slice(),
+        ]
+        .concat();
+        std::fs::write(&path, &original).expect("write fixture");
+        let local = crate::ops::local::LocalFsOperations;
+        let context = ctx(dir.path(), &local);
+
+        let out = Edit
+            .execute(
+                &context,
+                serde_json::json!({
+                    "path": "a.bin",
+                    "old_string": "old text",
+                    "new_string": "new text"
+                }),
+            )
+            .unwrap();
+        assert!(out.starts_with("[edited a.bin"));
+
+        let on_disk = local.read_file(&path).unwrap();
+        let expected: Vec<u8> = [
+            b"line1\n".as_slice(),
+            &[0xFF, 0xFE],
+            b"\nnew text\nmore\n".as_slice(),
+        ]
+        .concat();
+        assert_eq!(
+            on_disk, expected,
+            "invalid UTF-8 bytes outside the edited region must survive on disk unchanged"
+        );
+    }
+
+    #[test]
+    fn editing_a_region_adjacent_to_invalid_utf8_preserves_it() {
+        let dir = TempDir::new("edit-invalid-utf8-adjacent");
+        let path = dir.path().join("a.bin");
+        let original: Vec<u8> = [
+            b"abc".as_slice(),
+            &[0xFF],
+            b"OLD".as_slice(),
+            &[0xFE],
+            b"xyz\n".as_slice(),
+        ]
+        .concat();
+        std::fs::write(&path, &original).expect("write fixture");
+        let local = crate::ops::local::LocalFsOperations;
+        let context = ctx(dir.path(), &local);
+
+        Edit.execute(
+            &context,
+            serde_json::json!({ "path": "a.bin", "old_string": "OLD", "new_string": "NEW" }),
+        )
+        .unwrap();
+
+        let on_disk = local.read_file(&path).unwrap();
+        let expected: Vec<u8> = [
+            b"abc".as_slice(),
+            &[0xFF],
+            b"NEW".as_slice(),
+            &[0xFE],
+            b"xyz\n".as_slice(),
+        ]
+        .concat();
+        assert_eq!(
+            on_disk, expected,
+            "invalid UTF-8 bytes adjacent to the edited region must survive on disk unchanged"
         );
     }
 
