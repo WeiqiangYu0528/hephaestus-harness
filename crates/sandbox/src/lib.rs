@@ -10,10 +10,15 @@
 mod honesty;
 mod policy;
 mod seatbelt;
+#[cfg(test)]
+mod test_support;
 
 pub use honesty::{Backend, Caveat, Enforcement, Unenforced};
 pub use policy::{Network, PolicyError, Reads, SandboxPolicy, WritableRoot};
-pub use seatbelt::{RUNNER_ERROR_PREFIX, SANDBOX_EXEC, seatbelt_argv, seatbelt_profile};
+// `seatbelt_argv` is deliberately not re-exported: see its doc comment in `seatbelt.rs` and
+// Task 5 Step 0 item 2 (Global Constraint 7a, spec §5.3). `seatbelt_profile`, `SANDBOX_EXEC`,
+// and `RUNNER_ERROR_PREFIX` carry no `Enforcement` and stay public.
+pub use seatbelt::{RUNNER_ERROR_PREFIX, SANDBOX_EXEC, seatbelt_profile};
 
 /// Transform a command into a confined invocation of the same command.
 ///
@@ -21,9 +26,24 @@ pub use seatbelt::{RUNNER_ERROR_PREFIX, SANDBOX_EXEC, seatbelt_argv, seatbelt_pr
 /// `SandboxPolicy::new`; an unsupported platform is *reported* as
 /// `Enforcement::Unenforced`, not thrown — so a caller cannot route around the label by
 /// matching a `None` or an `Err` (spec §2).
+///
+/// Branches on `cfg!(target_os = "macos")` (a runtime-constant `bool`), not on
+/// `#[cfg(target_os = "macos")]` (a compile-time-erased attribute), **deliberately**: both arms
+/// call only platform-independent code (Global Constraint 14 — `seatbelt.rs` has no
+/// `cfg(target_os = …)` of its own, precisely so it type-checks and stays reachable on every
+/// target), so both compile unconditionally either way, and `cfg!()` is what keeps
+/// `seatbelt::seatbelt_argv` — `pub(crate)` since Task 5 Step 0 item 2, no longer `pub` and
+/// therefore no longer presumed live by the dead-code lint on its own — reachable from a
+/// non-macOS `cargo clippy --all-targets -- -D warnings`. With `#[cfg(target_os = "macos")]`
+/// instead, the macOS arm (`seatbelt_argv`'s only call site) is erased outright on every other
+/// platform, so the plain `lib` target there has no consumer for it at all — the exact plan
+/// defect Step 0 item 1 fixed for `MACOS_SEATBELT_CAVEATS`, recurring here because item 2's fix
+/// removed the `pub` re-export that had been the constant's stand-in immunity. At runtime this
+/// still takes exactly one arm, identically to the attribute form: `cfg!()` is a compile-time
+/// constant, so the branch not matching the actual target is dead-code-eliminated by the
+/// optimizer, not skipped by hand-written logic.
 pub fn confine(command: &[String], policy: &SandboxPolicy) -> ConfinedCommand {
-    #[cfg(target_os = "macos")]
-    {
+    if cfg!(target_os = "macos") {
         // Seatbelt enforces the file-write policy as written, with one measured gap:
         // a hard link inside a writable root reaches the inode outside it (spec §5.2).
         // Hence Partial, never Full — no v1 backend has closed its last caveat.
@@ -31,15 +51,12 @@ pub fn confine(command: &[String], policy: &SandboxPolicy) -> ConfinedCommand {
             argv: seatbelt::seatbelt_argv(command, policy),
             enforcement: Enforcement::Partial {
                 backend: Backend::MacosSeatbelt,
-                caveats: honesty::MACOS_SEATBELT_CAVEATS,
+                caveats: Backend::MacosSeatbelt.caveats(),
             },
             profile: Some(seatbelt::seatbelt_profile(policy)),
             writable_root_count: policy.writable_roots().len(),
         }
-    }
-
-    #[cfg(not(target_os = "macos"))]
-    {
+    } else {
         // No stub backend, by design (spec §6): a `landlock_confine` that returns its input is
         // a silent no-op wearing the name of a sandbox. The honest artifact is the absence of a
         // backend plus a label that says so, on the same channel a real backend uses.
@@ -120,42 +137,15 @@ impl ConfinedCommand {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::{Path, PathBuf};
+    use crate::test_support::TempDir;
+    #[cfg(target_os = "macos")]
+    use std::path::Path;
 
     // Acceptance criterion (not a runtime test): `there_is_no_argv_accessor`.
     // `grep -n 'pub fn' crates/sandbox/src/lib.rs` must show only `into_parts`, `enforcement`,
     // `profile`, and `label` on `ConfinedCommand` — no accessor returns the argv without the
     // enforcement label (spec §5.3, Global Constraint 7). Recorded here so a reviewer runs the
     // grep deliberately rather than trusting that no such accessor was added.
-
-    /// A uniquely-named temporary directory, removed when dropped. Same shape as the
-    /// `TempDir` helpers in `policy.rs` and `seatbelt.rs` — process id + an atomic counter,
-    /// unique per call even under a parallel `cargo test`.
-    struct TempDir(PathBuf);
-
-    impl TempDir {
-        fn new(label: &str) -> Self {
-            use std::sync::atomic::{AtomicU64, Ordering};
-            static COUNTER: AtomicU64 = AtomicU64::new(0);
-            let counter = COUNTER.fetch_add(1, Ordering::Relaxed);
-            let dir = std::env::temp_dir().join(format!(
-                "hephaestus-sandbox-lib-test-{label}-{}-{counter}",
-                std::process::id(),
-            ));
-            std::fs::create_dir_all(&dir).expect("create unique temp dir for lib test");
-            Self(dir)
-        }
-
-        fn path(&self) -> &Path {
-            &self.0
-        }
-    }
-
-    impl Drop for TempDir {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
 
     /// Test 1, the pin. Runs on every platform: no v1 backend — macOS included — ever reports
     /// `Full`. Spec §5.2 and §10 Q5 both rest on this test existing.
@@ -292,21 +282,70 @@ mod tests {
     }
 
     /// Test 7. Pins Global Constraints 3 and 4: `confine` spawns nothing and touches no
-    /// filesystem. `tmp` is a directory made solely for this test, so its entry count
-    /// (starting empty) is not disturbed by unrelated tests running in parallel — a check
-    /// against the shared OS temp directory would be flaky for that reason.
+    /// filesystem.
+    ///
+    /// The filesystem assertion is rewritten from Task 4's (an unchanged directory entry
+    /// count — near-vacuous, and racy against any test that ever watched a shared directory)
+    /// to two positive assertions over the crate's own output, which observe no shared state
+    /// and are therefore parallel-safe by construction (Task 5 Step 0 item 3). Both guard
+    /// against the realistic violation: an implementation that writes the profile to a temp
+    /// file and passes `-f <path>` instead of `-p <profile text>`. They are macOS-only because
+    /// off macOS `confine` emits no profile and no seatbelt argv to make either claim about.
     #[test]
     fn confine_is_pure() {
         let tmp = TempDir::new("purity");
         let policy = SandboxPolicy::new([tmp.path().to_path_buf()]).unwrap();
-        let command = vec!["/bin/echo".to_string()];
+        // Deliberately not an existing path (unlike `/bin/echo`, used elsewhere in this file):
+        // this test's own second assertion checks that no argv element names an existing
+        // filesystem path, and a real, absolute command path would be a false positive.
+        let command = vec!["not-a-real-executable-for-purity-test".to_string()];
 
-        let entries_before = std::fs::read_dir(tmp.path()).unwrap().count();
         let first = confine(&command, &policy);
         let second = confine(&command, &policy);
-        let entries_after = std::fs::read_dir(tmp.path()).unwrap().count();
-
         assert_eq!(first, second);
-        assert_eq!(entries_before, entries_after);
+
+        #[cfg(target_os = "macos")]
+        {
+            let expected_profile = seatbelt_profile(&policy);
+            let (argv, _) = first.into_parts();
+
+            assert!(
+                argv.iter().any(|arg| arg == &expected_profile),
+                "profile text does not appear verbatim as an argv element: {argv:?}"
+            );
+
+            for arg in &argv {
+                if arg == SANDBOX_EXEC || arg.starts_with("WRITABLE_ROOT_") {
+                    continue;
+                }
+                assert!(
+                    !Path::new(arg).exists(),
+                    "argv element names an existing filesystem path outside SANDBOX_EXEC and \
+                     the WRITABLE_ROOT_n values: {arg}"
+                );
+            }
+        }
+    }
+
+    /// Item 4 (Step 0): an **ungated** guard for the unenforced-label rule. Test 3b above
+    /// (`unenforced_label_has_no_policy_clause`) covers the same rule but is `cfg`'d to
+    /// non-macOS only, so a macOS developer can delete the guard in `label()` and the suite
+    /// stays green. This test constructs a `ConfinedCommand` directly — reachable because
+    /// `tests` is a child module of this file, so the struct's private fields are visible here
+    /// — with `Enforcement::Unenforced` and a **non-zero** `writable_root_count`. The non-zero
+    /// count is the whole point: with zero, this test would pass even against a deleted guard.
+    #[test]
+    fn unenforced_label_has_no_policy_clause_with_nonzero_roots() {
+        let confined = ConfinedCommand {
+            argv: vec!["/bin/echo".to_string()],
+            enforcement: Enforcement::Unenforced {
+                reason: Unenforced::UnsupportedPlatform { os: "linux" },
+            },
+            profile: None,
+            writable_root_count: 3,
+        };
+
+        let label = confined.label();
+        assert!(!label.contains("confined to"), "label was: {label}");
     }
 }

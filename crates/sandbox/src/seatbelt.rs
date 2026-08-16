@@ -73,7 +73,16 @@ pub fn seatbelt_profile(policy: &SandboxPolicy) -> String {
 /// option. An empty `command` yields the argv with nothing after `--` — `sandbox-exec` then
 /// prints its usage and runs nothing, measured; fail-closed, no extra error type (spec §4.4).
 /// Root order is the policy's normalized order (Task 1), so the argv is deterministic.
-pub fn seatbelt_argv(command: &[String], policy: &SandboxPolicy) -> Vec<String> {
+///
+/// `pub(crate)`, not `pub` — deliberately (Global Constraint 7a, spec §5.3; Task 5 Step 0 item
+/// 2). This is a spawnable argv with no `Enforcement` attached to it; handing it to any `core`
+/// author directly would let a caller build and spawn a confined-looking command while
+/// discarding the honesty label `confine`/`ConfinedCommand` exist to make unavoidable, and —
+/// ungated as it is — it would also produce a `/usr/bin/sandbox-exec …` argv on Linux, for a
+/// binary that is not there. `confine` (in `lib.rs`) is the only sanctioned caller; a widen
+/// back to `pub` undoes the constraint this comment names, so do not "fix" a caller elsewhere
+/// in the crate needing it by re-exporting — route through `confine` instead.
+pub(crate) fn seatbelt_argv(command: &[String], policy: &SandboxPolicy) -> Vec<String> {
     let mut argv = Vec::with_capacity(3 + policy.writable_roots().len() * 2 + 1 + command.len());
     argv.push(SANDBOX_EXEC.to_string());
     argv.push("-p".to_string());
@@ -99,36 +108,8 @@ pub(crate) fn writable_root_param(index: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::{Path, PathBuf};
-
-    /// A uniquely-named temporary directory, removed when dropped. Same shape as
-    /// `policy::tests::TempDir` — process id + an atomic counter, unique per call even under
-    /// a parallel `cargo test`.
-    struct TempDir(PathBuf);
-
-    impl TempDir {
-        fn new(label: &str) -> Self {
-            use std::sync::atomic::{AtomicU64, Ordering};
-            static COUNTER: AtomicU64 = AtomicU64::new(0);
-            let counter = COUNTER.fetch_add(1, Ordering::Relaxed);
-            let dir = std::env::temp_dir().join(format!(
-                "hephaestus-sandbox-seatbelt-test-{label}-{}-{counter}",
-                std::process::id(),
-            ));
-            std::fs::create_dir_all(&dir).expect("create unique temp dir for seatbelt test");
-            Self(dir)
-        }
-
-        fn path(&self) -> &Path {
-            &self.0
-        }
-    }
-
-    impl Drop for TempDir {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
+    use crate::test_support::TempDir;
+    use std::path::Path;
 
     /// Test 1. Full-text `assert_eq!` against a literal expected string — not reconstructed
     /// from `PROFILE_PREAMBLE` or `writable_root_param`, because a test that rebuilds the

@@ -129,6 +129,15 @@ impl Backend {
             Backend::MacosSeatbelt => "macos-seatbelt",
         }
     }
+
+    /// This backend's known enforcement gaps, independent of any invocation.
+    /// Distinct from `Enforcement::caveats()`, which reports what a *particular* invocation
+    /// had. **A backend may report `Full` only when this is empty** (spec §5.2, §5.6).
+    pub fn caveats(self) -> &'static [Caveat] {
+        match self {
+            Backend::MacosSeatbelt => MACOS_SEATBELT_CAVEATS,
+        }
+    }
 }
 
 /// A known, reproducible gap in a backend's enforcement of the policy as written.
@@ -180,8 +189,14 @@ impl Unenforced {
 /// The caveat set of the macOS Seatbelt backend. `&'static` because the set is a property of
 /// the backend, not of the invocation — fixed at compile time, so `Enforcement` stays `Copy`.
 ///
-/// Consumed by `confine`'s macOS arm to construct `Enforcement::Partial`, and by this module's
-/// own tests.
+/// Its only non-test consumer is `Backend::caveats()`, not `confine`'s macOS arm directly: that
+/// arm is `cfg`'d out on every non-macOS build, so a direct reference here would leave this
+/// constant with no unconditional consumer and `cargo clippy --all-targets -- -D warnings`
+/// would fail off macOS with "constant is never used" (Task 5 Step 0 item 1 — a plan defect
+/// Task 4's own criteria introduced by asking for the now-removed `dead_code`-allow attribute
+/// to be deleted without this accessor to replace it). `Backend::caveats()` is `pub fn`, compiled
+/// on every platform, so routing through it gives the constant an unconditional consumer with
+/// no `cfg` and no `allow` anywhere near it.
 pub(crate) const MACOS_SEATBELT_CAVEATS: &[Caveat] = &[Caveat::HardLinkTraversal];
 
 #[cfg(test)]

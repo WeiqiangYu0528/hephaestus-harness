@@ -159,38 +159,8 @@ impl std::error::Error for PolicyError {}
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::TempDir;
     use std::path::Path;
-
-    /// A uniquely-named temporary directory, removed when dropped. Follows the
-    /// `temp_db_path` precedent in `server` (process id + an atomic counter, unique
-    /// per call even under a parallel `cargo test`), with cleanup added because
-    /// these directories only need to live for the test, not the process.
-    struct TempDir(PathBuf);
-
-    impl TempDir {
-        fn new() -> Self {
-            use std::sync::atomic::{AtomicU64, Ordering};
-            static COUNTER: AtomicU64 = AtomicU64::new(0);
-            let counter = COUNTER.fetch_add(1, Ordering::Relaxed);
-            let dir = std::env::temp_dir().join(format!(
-                "hephaestus-sandbox-policy-test-{}-{}",
-                std::process::id(),
-                counter
-            ));
-            std::fs::create_dir_all(&dir).expect("create unique temp dir for policy test");
-            Self(dir)
-        }
-
-        fn path(&self) -> &Path {
-            &self.0
-        }
-    }
-
-    impl Drop for TempDir {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
 
     #[test]
     fn relative_root_is_rejected() {
@@ -205,7 +175,7 @@ mod tests {
 
     #[test]
     fn missing_root_is_rejected() {
-        let tmp = TempDir::new();
+        let tmp = TempDir::new("missing-root");
         let missing = tmp.path().join("does-not-exist");
         let err = SandboxPolicy::new([missing.clone()]).unwrap_err();
         match err {
@@ -219,7 +189,7 @@ mod tests {
 
     #[test]
     fn root_is_canonicalized() {
-        let tmp = TempDir::new();
+        let tmp = TempDir::new("canonicalize");
         let target = tmp.path().join("target");
         std::fs::create_dir(&target).unwrap();
         let link = tmp.path().join("link");
@@ -240,7 +210,7 @@ mod tests {
 
     #[test]
     fn roots_are_sorted_and_deduplicated() {
-        let tmp = TempDir::new();
+        let tmp = TempDir::new("sort-dedup");
         let a = tmp.path().join("a");
         let b = tmp.path().join("b");
         std::fs::create_dir(&a).unwrap();
@@ -263,7 +233,7 @@ mod tests {
 
     #[test]
     fn nested_root_is_dropped() {
-        let tmp = TempDir::new();
+        let tmp = TempDir::new("nested-root");
         let parent = tmp.path().join("parent");
         let child = parent.join("child");
         std::fs::create_dir_all(&child).unwrap();
@@ -291,7 +261,7 @@ mod tests {
 
     #[test]
     fn markers_are_fixed() {
-        let tmp = TempDir::new();
+        let tmp = TempDir::new("markers-fixed");
         let policy = SandboxPolicy::new([tmp.path().to_path_buf()]).unwrap();
         assert_eq!(policy.network, Network::Uncontrolled);
         assert_eq!(policy.reads, Reads::Unrestricted);
