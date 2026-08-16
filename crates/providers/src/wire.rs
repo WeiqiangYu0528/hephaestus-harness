@@ -4,3 +4,4 @@
 //! `crate::normalize` reaches into them.
 
 pub(crate) mod anthropic;
+pub(crate) mod openai;
