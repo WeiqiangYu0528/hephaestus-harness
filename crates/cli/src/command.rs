@@ -159,9 +159,17 @@ pub fn parse(line: &str) -> Result<Command, ParseError> {
             })
         }
         "close" => Ok(Command::Close),
-        "say" => Ok(Command::Say {
-            text: rest.to_string(),
-        }),
+        "say" => {
+            if rest.is_empty() {
+                return Err(ParseError::MissingArgument {
+                    verb: "say",
+                    expected: "text",
+                });
+            }
+            Ok(Command::Say {
+                text: rest.to_string(),
+            })
+        }
         "context" | "ctx" => Ok(Command::Context),
         "log" => parse_log(rest),
         "seq" => parse_seq(rest),
@@ -177,9 +185,17 @@ pub fn parse(line: &str) -> Result<Command, ParseError> {
                 path: path.to_string(),
             })
         }
-        "raw" => Ok(Command::Raw {
-            line: rest.to_string(),
-        }),
+        "raw" => {
+            if rest.is_empty() {
+                return Err(ParseError::MissingArgument {
+                    verb: "raw",
+                    expected: "a json line",
+                });
+            }
+            Ok(Command::Raw {
+                line: rest.to_string(),
+            })
+        }
         "wire" => parse_wire(rest),
         "help" => Ok(Command::Help),
         "quit" => Ok(Command::Quit),
@@ -279,6 +295,9 @@ Commands:
   wire on|off                    echo every frame both directions
   help                           this text
   quit                           exit
+
+Blank lines and lines starting with '#' are accepted and do nothing (scripts and
+transcripts stay pasteable).
 
 No line editing here — the REPL is a throwaway ratatui replaces. Run it under
 `rlwrap hephaestus repl` for history, search, and readline-style editing.
@@ -506,6 +525,20 @@ mod tests {
             Err(ParseError::MissingArgument {
                 verb: "export",
                 expected: "a path",
+            })
+        );
+        assert_eq!(
+            parse("say"),
+            Err(ParseError::MissingArgument {
+                verb: "say",
+                expected: "text",
+            })
+        );
+        assert_eq!(
+            parse("raw"),
+            Err(ParseError::MissingArgument {
+                verb: "raw",
+                expected: "a json line",
             })
         );
     }
