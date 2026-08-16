@@ -281,6 +281,7 @@ fn synthetic_reason_tag(reason: SyntheticReason) -> &'static str {
         SyntheticReason::Aborted => "aborted",
         SyntheticReason::Denied => "denied",
         SyntheticReason::ApprovalTimeout => "approval_timeout",
+        SyntheticReason::TruncatedBatch => "truncated_batch",
     }
 }
 

@@ -611,6 +611,26 @@ mod tests {
         assert_eq!(round_tripped, events);
     }
 
+    // Task 10: `SyntheticReason::TruncatedBatch` also appears here — the other place
+    // `SyntheticReason` is embedded, besides `events::ToolOutcome::Synthetic` (see
+    // `surface::tests::truncated_batch_round_trips`).
+    #[test]
+    fn tool_call_skipped_truncated_batch_round_trips() {
+        let event = JournalEvent::ToolCallSkipped {
+            call: ToolCallId::new("t3"),
+            step: StepId::new(1, 2),
+            slot: 2,
+            reason: SyntheticReason::TruncatedBatch,
+        };
+        let json = serde_json::to_string(&event).unwrap();
+        assert!(
+            json.contains("\"reason\":\"truncated_batch\""),
+            "missing truncated_batch reason in {json}"
+        );
+        let round_tripped: JournalEvent = serde_json::from_str(&json).unwrap();
+        assert_eq!(round_tripped, event);
+    }
+
     #[test]
     fn kinds_are_unique_and_snake_case() {
         let events = all_variants();

@@ -37,4 +37,6 @@ pub use validate::*;
 /// Bumped on ANY change to the event vocabulary. Pre-1.0 there are no migrations: a session
 /// header naming a different version is rejected outright (docs/design.md 4.5, "no
 /// compatibility promises"). Stored once per session by `server`, never per event.
-pub const SCHEMA_VERSION: u32 = 0;
+///
+/// 0 -> 1: `SyntheticReason::TruncatedBatch` (events-crate-plan.md Task 10).
+pub const SCHEMA_VERSION: u32 = 1;

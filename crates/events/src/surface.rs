@@ -242,6 +242,14 @@ pub enum SyntheticReason {
     Denied,
     /// Approval for the call was not granted in time.
     ApprovalTimeout,
+    /// The assistant message declaring this call ended at a length stop
+    /// (`StopReason::MaxTokens`), so the WHOLE batch was discarded unexecuted.
+    ///
+    /// Streamed tool-call arguments can be valid-but-incomplete, so no call in a truncated
+    /// message can be trusted. Named for the batch, not this call's arguments: every call in
+    /// the message is voided, so in a three-call message where only the third was cut, the
+    /// first two carry this reason too.
+    TruncatedBatch,
 }
 
 /// A shadowing operation: a compaction replace or a single-node supersede. Exists so
@@ -740,5 +748,103 @@ mod tests {
             json,
             r#"{"step":{"turn":0,"step":0},"content":[{"type":"text","text":"hi"}],"calls":[{"id":"t1","slot":0,"name":"read","args":{}}],"stop_reason":"tool_use","source_deltas":[1]}"#
         );
+    }
+
+    // Task 10: `SyntheticReason::TruncatedBatch`. RED before this task: the variant did
+    // not exist, so this file did not compile — there is no meaningful "test fails, code
+    // absent" run to show beyond that.
+
+    #[test]
+    fn truncated_batch_round_trips() {
+        let result = SurfaceEvent::ToolResult(ToolResult {
+            call: ToolCallId::new("t1"),
+            step: StepId::new(0, 0),
+            slot: 0,
+            outcome: ToolOutcome::Synthetic {
+                reason: SyntheticReason::TruncatedBatch,
+                message: "batch discarded: length stop".to_string(),
+            },
+        });
+        let json = serde_json::to_string(&result).unwrap();
+        assert!(
+            json.contains("\"reason\":\"truncated_batch\""),
+            "missing truncated_batch reason in {json}"
+        );
+        let round_tripped: SurfaceEvent = serde_json::from_str(&json).unwrap();
+        assert_eq!(round_tripped, result);
+
+        // The other place `SyntheticReason` appears: `JournalEvent::ToolCallSkipped`.
+        // Covered in `journal.rs`'s `tool_call_skipped_truncated_batch_round_trips`,
+        // which lives beside that type's other fixtures.
+    }
+
+    #[test]
+    fn synthetic_reason_tags_are_pinned() {
+        // The tag is wire format; a round-trip test alone would pass under any
+        // self-consistent encoding, so pin the literal strings.
+        let tag = |r: SyntheticReason| serde_json::to_string(&r).unwrap();
+        assert_eq!(tag(SyntheticReason::SteeredAway), "\"steered_away\"");
+        assert_eq!(tag(SyntheticReason::Aborted), "\"aborted\"");
+        assert_eq!(tag(SyntheticReason::Denied), "\"denied\"");
+        assert_eq!(
+            tag(SyntheticReason::ApprovalTimeout),
+            "\"approval_timeout\""
+        );
+        assert_eq!(tag(SyntheticReason::TruncatedBatch), "\"truncated_batch\"");
+
+        let tags = [
+            "steered_away",
+            "aborted",
+            "denied",
+            "approval_timeout",
+            "truncated_batch",
+        ];
+        let mut sorted = tags.to_vec();
+        sorted.sort_unstable();
+        sorted.dedup();
+        assert_eq!(sorted.len(), tags.len(), "duplicate tag found among {tags:?}");
+        for t in tags {
+            let mut chars = t.chars();
+            let first = chars.next().unwrap();
+            assert!(first.is_ascii_lowercase(), "{t} must start lowercase");
+            for c in chars {
+                assert!(
+                    c.is_ascii_lowercase() || c == '_',
+                    "{t} contains illegal character {c:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn synthetic_reason_census() {
+        // Exhaustive match, no `_` arm: adding a sixth reason is a compile error here,
+        // so the census can't go stale silently.
+        let reason = SyntheticReason::SteeredAway;
+        let tag = match reason {
+            SyntheticReason::SteeredAway => "steered_away",
+            SyntheticReason::Aborted => "aborted",
+            SyntheticReason::Denied => "denied",
+            SyntheticReason::ApprovalTimeout => "approval_timeout",
+            SyntheticReason::TruncatedBatch => "truncated_batch",
+        };
+        assert_eq!(tag, "steered_away");
+
+        let all = [
+            SyntheticReason::SteeredAway,
+            SyntheticReason::Aborted,
+            SyntheticReason::Denied,
+            SyntheticReason::ApprovalTimeout,
+            SyntheticReason::TruncatedBatch,
+        ];
+        assert_eq!(all.len(), 5, "SyntheticReason has 5 variants");
+    }
+
+    #[test]
+    fn schema_version_is_one() {
+        // `SCHEMA_VERSION` is a wire fact, not an implementation detail. This bump (0 ->
+        // 1, adding `SyntheticReason::TruncatedBatch`) was deliberate: a session created
+        // under 0 is now correctly rejected on load (docs/design.md 4.5).
+        assert_eq!(crate::SCHEMA_VERSION, 1);
     }
 }
