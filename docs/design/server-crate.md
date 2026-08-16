@@ -165,6 +165,14 @@ Append order, per batch:
    updated_at`.
 3. Commit.
 
+**A poisoned session records why.** `StoreError::Poisoned { session, cause: Box<StoreError> }`
+captures the underlying failure at the moment of poisoning, and `Error::source()` returns it.
+Without this the loop is invisible and unbreakable: the client resumes (which succeeds — disk
+*reads* are fine), appends, poisons again, and nothing anywhere says "the disk is full". Since
+`StoreError` is not `Serialize`, the cause reaches the wire folded into `RpcError.message`
+rather than as structured data — no client will branch on `SQLITE_FULL` versus `SQLITE_IOERR`,
+but an operator needs to read it.
+
 If step 1 fails, nothing happened — the in-memory log is unchanged (events guarantees "on any
 error, `self` is unchanged"). If step 3 fails, the in-memory log is **ahead of disk** and there
 is no un-append API. The session handle is then marked **poisoned**: every subsequent request
@@ -289,11 +297,29 @@ The alternative surfaces nothing and recovers nothing.
   variant exists.
 - **Any append rejected during repair becomes residue, never a panic.** Repair runs against a
   log it did not build and must treat every `AppendError` as "this violation could not be
-  fixed". Two real cases: a duplicate `ToolCallDispatched` (a legal sequence) where the
-  coordinate lookup and the open-call set disagree, and a `Replace` range covering a
-  *declared-but-undispatched* call — `ReplaceAcrossOpenCall` guards dispatched calls only, so
-  compaction can legally shadow a case-(b) call's step and the repair's append then hits
-  `AppendIntoShadowedRange`. Neither is a crash; both are residue.
+  fixed". The realistic case is a duplicate `ToolCallDispatched` (a legal sequence) where the
+  coordinate lookup and the open-call set disagree.
+
+  Precision about *which* append can fail, because an earlier draft of this spec got it
+  backwards twice: `AppendIntoShadowedRange` is checked for **surface events only**
+  (events plan Task 4, check 7b). `ToolCallSkipped` is a **journal** event, so case (b)'s
+  first append can never hit it. The append that gets rejected is the **`ToolResult`** — and
+  by then the skip is already durable, so the residue `validate()` reports is
+  `SkippedWithoutSyntheticResult`, not `UnansweredCall`. See §4.2a.
+
+### 4.2a Known limitation: compaction over an undispatched call
+
+`AppendError::ReplaceAcrossOpenCall` guards calls in `open_calls` — i.e. **dispatched** ones. A
+case-(b) call (declared by an `AssistantMessage`, never dispatched) is not in that set, so a
+`Replace` may legally shadow its step. Recovery's `ToolResult` then hits
+`AppendIntoShadowedRange`, the violation becomes residue, and the session is unrepairable —
+the same "data loss dressed as caution" §4.1 rejected, reappearing in a sub-case.
+
+**Unreachable in v1**: nothing appends a `Shadow` until `turn/compact` is served. The intended
+resolution, for whoever lights up compaction: extend `ReplaceAcrossOpenCall` to cover
+*declared-but-unanswered* calls, not merely dispatched ones — the `AssistantMessage` already
+declares every call in the range, so the check has the information it needs. **This must be
+fixed before `Capability::Compaction` moves to `served`.**
 
 ### 4.3 What a failed repair leaves behind
 
@@ -353,6 +379,11 @@ pub struct ClientMessage {
 
 /// Server → client. Disjoint by shape: a response carries `id` + `result`/`error`, a
 /// notification carries `method`.
+///
+/// CLIENT GUIDANCE: branch on the presence of a `"method"` key before decoding — present
+/// means notification, absent means response. Serde's `untagged` will try each arm in turn and
+/// report a useless "data did not match any variant" on a malformed message; an explicit check
+/// gives a diagnosable failure.
 #[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum ServerMessage {
@@ -432,19 +463,31 @@ method is unknown and make capability negotiation a lie — hence the dedicated 
 
 ### 5.3 Methods
 
-| Method | Capability | v1 |
-|---|---|---|
-| `initialize` | — | served |
-| `session/create`, `session/resume`, `session/list`, `session/close` | `Sessions` | served |
-| `log/append` | `Append` | served |
-| `log/events`, `log/eventsBySeq` | `EventStream` | served |
-| `log/context` | `Projection` | served |
-| `log/export` | `Export` | served |
-| `stream/subscribe`, `stream/unsubscribe` | `EventStream` | served |
-| `turn/submit` | `TurnExecution` | **not served** |
-| `turn/steer`, `turn/interrupt` | `Steering` | **not served** |
-| `turn/compact` | `Compaction` | **not served** |
-| `approval/respond` | `Approvals` | **not served** |
+| Method | Capability | Needs a **loaded** session | v1 |
+|---|---|---|---|
+| `initialize` | — | — | served |
+| `session/create` | `Sessions` | — | served |
+| `session/resume` | `Sessions` | it *does* the loading | served |
+| `session/list` | `Sessions` | no — SQL only | served |
+| `session/close` | `Sessions` | **yes** — it appends | served |
+| `log/append` | `Append` | **yes** | served |
+| `log/events` | `EventStream` | no — SQL only | served |
+| `log/eventsBySeq` | `EventStream` | **yes** — uses `EventLog::get` | served |
+| `log/context` | `Projection` | **yes** — projects the in-memory log | served |
+| `log/export` | `Export` | **yes** | served |
+| `stream/subscribe`, `stream/unsubscribe` | `EventStream` | no | served |
+| `turn/submit` | `TurnExecution` | **yes** | **not served** |
+| `turn/steer`, `turn/interrupt` | `Steering` | **yes** | **not served** |
+| `turn/compact` | `Compaction` | **yes** | **not served** |
+| `approval/respond` | `Approvals` | **yes** | **not served** |
+
+**Residency is a real precondition, and it must be visible.** A session on disk is not
+automatically in memory: only `session/resume` loads one. Methods marked "yes" answer `-32001`
+with `SessionErrorKind::NotLoaded` when the session exists but is not resident — never
+`Unknown`, which would be a lie about a session `session/list` just returned, and which would
+push a client into a speculative `session/resume`. That matters because **`session/resume` runs
+crash recovery**: a client that auto-retries a *read* on `Unknown` would mutate the log it is
+trying to read.
 
 ```rust
 #[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
@@ -588,7 +631,7 @@ pub struct RpcError {
 | `-32700` | Parse error *(standard)* | line is not JSON |
 | `-32600` | Invalid request *(standard)* | bad envelope, batch, client notification, method before `initialize` |
 | `-32601` | Method not found *(standard)* | method is not in this protocol version at all |
-| `-32602` | Invalid params *(standard)* | params fail to decode |
+| `-32602` | Invalid params *(standard)* | method is known, its params fail to decode |
 | `-32603` | Internal error *(standard)* | a bug |
 | `-32000` | **Not yet served** | method exists, this build does not serve it |
 | `-32001` | **Session** | unknown / exists / closed / poisoned |
@@ -599,6 +642,10 @@ pub struct RpcError {
 | `-32006` | **Subscription** | not subscribed |
 | `-32007` | **Approval** | unknown approval id |
 | `-32008` | **Not found** | the session exists; the thing asked for inside it does not |
+
+Classification is **structural, never string-matched** (§6.3): whether a method is known is
+decided by `Request::is_known_method`, not by inspecting serde's `Display` text. That is what
+makes `-32601` and `-32602` genuinely distinguishable rather than leaving one of them dead.
 
 Nine application categories, chosen so that **each implies a different client action** — give
 up on a feature, reload a session, fix params, show a rejection, report a broken disk. One code
@@ -632,7 +679,20 @@ pub enum ErrorData {
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum SessionErrorKind { Unknown, Exists, Closed, Poisoned }
+pub enum SessionErrorKind {
+    /// No such session on disk.
+    Unknown,
+    Exists,
+    Closed,
+    /// In-memory log is ahead of disk after a failed commit; reload required (§2.3).
+    Poisoned,
+    /// The session EXISTS on disk but is not resident in memory. Distinct from `Unknown`
+    /// because the client actions differ absolutely: `NotLoaded` means "call `session/resume`,
+    /// then retry", `Unknown` means "this session does not exist, stop asking". Conflating
+    /// them pushes a client into speculative resumes — and `session/resume` runs crash
+    /// recovery, so a client auto-retrying a *read* would mutate the log it is trying to read.
+    NotLoaded,
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -761,6 +821,23 @@ inside the server. Exempting server-side appends now would set a precedent that 
 thing `core` does would violate. Mechanically: every `SessionStore` method that appends returns
 the seqs it minted, and dispatch fans them out through the one notification path, ordered
 before the response as always.
+
+### 6.3 Classifying a bad line
+
+Four outcomes, decided by structure alone — no matching on serde's `Display` output, which is
+not a stable interface:
+
+| Input | Code |
+|---|---|
+| not valid UTF-8, or not valid JSON | `-32700` |
+| valid JSON with no `method` string — **including a JSON array (a batch)** | `-32600` |
+| `method` present but `!Request::is_known_method(m)` | `-32601` |
+| `method` known, full decode fails | `-32602` |
+
+`is_known_method` lives in `protocol` beside `Request::method()` and is backed by a
+`Request::METHODS` constant with a census test asserting the two agree — the same discipline as
+`SurfaceEvent::NAMES` in `events`. Without this split, `-32602` is unreachable: every
+params-decode failure on a known method gets misfiled as an envelope error.
 
 ---
 

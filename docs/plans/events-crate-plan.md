@@ -1543,7 +1543,9 @@ impl EventLog {
 }
 ```
 
-Implement as a bounds-checked index, **not** a scan or a binary search. Do not add a `HashMap`
+Implement as a bounds-checked index, **not** a scan or a binary search. Convert with
+`usize::try_from(seq.0).ok()?` rather than `as usize`: on a 32-bit target a `u64` seq past
+`usize::MAX` would silently truncate and return the wrong event. Do not add a `HashMap`
 (Global Constraint 7) — there is nothing to index.
 
 ### Tests (inline)
@@ -1551,6 +1553,8 @@ Implement as a bounds-checked index, **not** a scan or a binary search. Do not a
 1. `get_returns_the_event_at_that_seq` — build a 10-event log; for every `i`, `get(Seq(i))`
    is `Some` and its `.seq` equals `Seq(i)`.
 2. `get_past_the_end_is_none` — `get(Seq(10))` and `get(Seq(9999))` on that log are `None`.
+2b. `get_rejects_a_seq_beyond_usize` — `get(Seq(u64::MAX))` is `None`, not a panic and not a
+   truncated index.
 3. `get_on_an_empty_log_is_none` — `EventLog::new(...).get(Seq(0))` is `None`.
 4. `get_agrees_with_events_slice` — for every `i`, `get(Seq(i)) == Some(&log.events()[i])`.
    This is the assertion that pins the O(1) indexing to the contiguity invariant: if `Seq` ever

@@ -254,7 +254,17 @@ pub enum ErrorData {
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum SessionErrorKind { Unknown, Exists, Closed, Poisoned }
+pub enum SessionErrorKind {
+    Unknown,
+    Exists,
+    Closed,
+    Poisoned,
+    /// Session EXISTS on disk but is not resident in memory. Distinct from `Unknown` because
+    /// the client actions differ absolutely: "call `session/resume`, then retry" vs "stop
+    /// asking". Conflating them pushes clients into speculative resumes — and `session/resume`
+    /// runs crash recovery, so a client auto-retrying a READ would mutate the log.
+    NotLoaded,
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -321,6 +331,8 @@ In `error.rs`:
 8. `code_mapping_is_stable` — assert the exact integer for every `ErrorData` variant against
    the table in spec §5.6, **including `UnknownSeq → -32008`**. These numbers are wire format;
    this test is what freezes them.
+8a. `session_error_kinds_round_trip` — every `SessionErrorKind` variant serializes to a
+   distinct snake_case string and back, `"not_loaded"` included.
 8b. `unknown_seq_is_not_invalid_params` — assert `ErrorData::UnknownSeq{..}.code()` is
    `-32008` and explicitly `!= codes::INVALID_PARAMS`, with a comment: the params decoded
    fine, the seqs are simply absent. Same shape of mistake as `-32601` for an unserved method,
@@ -427,6 +439,17 @@ impl Request {
     pub fn session(&self) -> Option<&SessionId>;
     /// The method string, matching the serde rename exactly.
     pub fn method(&self) -> &'static str;
+
+    /// Every method name this protocol version defines, in declaration order.
+    /// Hand-maintained and pinned by a census test (test 3b) — serde exposes no variant list,
+    /// and `method()` needs a value, so there is nothing to derive from. Same discipline as
+    /// `SurfaceEvent::NAMES` in `events`.
+    pub const METHODS: &'static [&'static str];
+
+    /// Membership in `METHODS`. Transport uses this to tell `-32601` (no such method) from
+    /// `-32602` (known method, bad params) STRUCTURALLY, instead of matching serde's `Display`
+    /// text — which is not a stable interface, and whose use left `-32602` unreachable.
+    pub fn is_known_method(method: &str) -> bool;
 }
 ```
 
@@ -515,6 +538,12 @@ In `request.rs`:
    `"method"` field. These strings are wire format; drift between the enum and `method()` is
    exactly what this catches.
 3. `method_names_are_unique` — collect all `method()` values, assert no duplicates.
+3b. `methods_census` — collect `method()` from one value of every variant and assert the set
+   equals `Request::METHODS` exactly (both directions: no missing entry, no stale one). Adding
+   a method without listing it fails here, which is the only thing keeping `is_known_method`
+   honest.
+3c. `is_known_method_matches_the_census` — true for every entry in `METHODS`; false for
+   `"nope"`, `""`, `"Session/Create"` (case differs), and `"log/events "` (trailing space).
 4. `capability_mapping_is_total` — `initialize → None`; `turn/submit → TurnExecution`;
    `turn/steer` and `turn/interrupt → Steering`; `turn/compact → Compaction`;
    `approval/respond → Approvals`; every other method into the served set.
@@ -649,7 +678,13 @@ pub enum StoreError {
     SessionExists(SessionId),
     SessionClosed(SessionId),
     /// In-memory log is ahead of disk after a failed commit; reload required (spec §2.3).
-    Poisoned(SessionId),
+    /// CARRIES THE CAUSE: without it the failure loop is invisible and unbreakable — the
+    /// client resumes (which succeeds, since disk *reads* are fine), appends, poisons again,
+    /// and nothing anywhere records that the disk is full. `Error::source()` returns it.
+    Poisoned { session: SessionId, cause: Box<StoreError> },
+    /// Session exists on disk but is not resident in memory. NOT `UnknownSession` — see
+    /// spec §5.3's residency table.
+    NotLoaded(SessionId),
     /// `sessions.next_seq` disagreed with `MAX(seq)+1` — a partially applied write.
     Inconsistent { session: SessionId, next_seq: u64, max_seq: Option<u64> },
     Append(AppendError),
@@ -875,9 +910,15 @@ and never guesses a coordinate.
 /// # Append rejections are residue, never panics
 /// This function repairs a log it did not build. EVERY `AppendError` is caught and the
 /// corresponding violation is carried into the residue. Do NOT `unwrap`/`expect` on an
-/// append. Two real cases: duplicate `ToolCallDispatched` events (a legal sequence) where the
-/// coordinate lookup and the open-call set disagree, and a `Replace` range covering a
-/// declared-but-undispatched call, where the repair's append hits `AppendIntoShadowedRange`.
+/// append. The realistic case is duplicate `ToolCallDispatched` events (a legal sequence)
+/// where the coordinate lookup and the open-call set disagree.
+///
+/// Be precise about WHICH append can fail: `AppendIntoShadowedRange` is checked for **surface
+/// events only** (events plan Task 4, check 7b), and `ToolCallSkipped` is a **journal** event,
+/// so case (b)'s first append can never hit it. The append that gets rejected is the
+/// **`ToolResult`** — and the skip is durable by then, so the residue reads
+/// `SkippedWithoutSyntheticResult`, not `UnansweredCall`. See spec §4.2a for the compaction
+/// sub-case, which is unreachable until `turn/compact` is served.
 pub fn repair(
     log: &mut EventLog,
     now: Timestamp,
@@ -1068,9 +1109,10 @@ Dispatch rules:
 | `StoreError` | `ErrorData` |
 |---|---|
 | `UnknownSession` | `Session { state: Unknown }` |
+| `NotLoaded` | `Session { state: NotLoaded }` — never `Unknown`; see spec §5.3 |
 | `SessionExists` | `Session { state: Exists }` |
 | `SessionClosed` | `Session { state: Closed }` |
-| `Poisoned` | `Session { state: Poisoned }` |
+| `Poisoned { cause }` | `Session { state: Poisoned }`, with `cause` folded into `message` — `StoreError` is not `Serialize`, and no client branches on `SQLITE_FULL` vs `SQLITE_IOERR`, but an operator must be able to read it |
 | `DbSchemaVersion` | `VersionMismatch { which: DbSchema, .. }` |
 | `EventSchemaVersion` | `VersionMismatch { which: EventSchema, .. }` |
 | `Append(e)` | `AppendRejected { error: e }` — **the typed value, not a string** |
@@ -1123,6 +1165,13 @@ Dispatch rules:
 16. `subscribe_from_beyond_the_end_emits_nothing` — `from_seq` greater than `next_seq` emits
     **no** historical notifications (not the whole log, not an inverted range), then streams
     subsequent appends normally.
+16b. `reads_on_an_unloaded_session_say_not_loaded` — create a session in one `SessionStore`,
+    reopen the DB fresh (so nothing is resident), then call `log/context`, `log/eventsBySeq`,
+    `log/append` and `log/export`: each answers `-32001` with
+    `SessionErrorKind::NotLoaded`, **not** `Unknown`. Then assert `session/list` and
+    `log/events` still succeed unloaded, and that after `session/resume` the four succeed.
+    This pins spec §5.3's residency table; without it a client's only recovery from a read
+    failure is a speculative resume, which runs crash recovery and mutates the log.
 17. `close_and_resume_notify_subscribers` — **the streaming-completeness test.** Subscribe,
     then (a) `session/close` pushes a `stream/event` for the `SessionEnded` before the
     `session_closed` response; and (b) on a session needing repair, `session/resume` pushes one
@@ -1175,9 +1224,17 @@ pub fn serve_stdio(server: &mut Server) -> Result<(), ServeError>;
 /// (the failure pi documents for its RPC mode). Rust clients are unaffected either way.
 pub fn write_message<W: Write>(w: &mut W, msg: &ServerMessage) -> std::io::Result<()>;
 
-/// Parses one NDJSON line. A malformed line becomes a `-32700` parse-error response (or
-/// `-32600` if it is JSON but not a valid envelope), NOT a fatal error: one bad line must not
-/// kill a session. Recovers `id` when possible so the client can correlate.
+/// Parses one NDJSON line. A malformed line NEVER kills the session; it becomes an error
+/// response. Recovers `id` when possible so the client can correlate.
+///
+/// Classification is STRUCTURAL — never match on serde's `Display` text (spec §6.3):
+///   not valid UTF-8, or not valid JSON              => -32700
+///   valid JSON with no `method` string, incl. a
+///     JSON array (a batch, rejected per §5.1)       => -32600
+///   `method` present, `!Request::is_known_method`   => -32601
+///   `method` known, full decode fails               => -32602
+/// Implement by decoding to `serde_json::Value` first and reading `.get("method")`. Without
+/// this split `-32602` is unreachable: every bad-params case on a known method is misfiled.
 pub fn read_message(line: &str) -> Result<ClientMessage, RpcError>;
 
 #[derive(Debug)]
@@ -1194,6 +1251,11 @@ pub enum ServeError { Io(std::io::Error) }
 3. `malformed_line_is_not_fatal` — input of `{garbage}\n` then a line of valid JSON that is not
    a valid envelope, then a valid request: yields `-32700`, then `-32600`, **then** the valid
    response; the loop did not exit.
+3c. `classification_is_structural` — table-driven over the four cases in spec §6.3: a
+   non-UTF-8 byte sequence and `{oops` → `-32700`; `{"jsonrpc":"2.0","id":1}` (no method) and
+   a **JSON array batch** `[{...},{...}]` → `-32600`; `{"method":"nope",...}` → `-32601`;
+   `{"method":"session/create","params":{"cwd":42}}` (known method, bad params) → `-32602`.
+   The last case is the one that was unreachable; assert it explicitly.
 3b. `parse_error_recovers_the_id_when_possible` — a line whose `id` is readable but whose
    `method` is unknown answers `-32601` **with that `id`**, so the client can correlate; a line
    that is not JSON at all answers `id: null`.
@@ -1230,5 +1292,5 @@ Not part of this plan:
   seam capabilities from `not_yet_served` to `served`, and fills the approval registry.
 - Replay runner (design.md 3.10): reads the `metrics` view and re-runs a logged session against
   a modified config.
-- Doc fix: `EventRow`'s DDL comment in `crates/events/src/storage.rs` says
-  `seq INTEGER PRIMARY KEY`; the real key is `(session, seq)` (spec §2.1).
+(The `EventRow` DDL doc-comment correction, previously parked here, is folded into the
+final fix batch.)
