@@ -12,6 +12,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use serde::{Deserialize, Serialize};
+
 use crate::event::Event;
 use crate::ids::{Seq, SteerItemId, StepId, ToolCallId, TurnId};
 use crate::journal::JournalEvent;
@@ -21,7 +23,13 @@ use crate::surface::{SurfaceEvent, ToolOutcome, ToolResult};
 /// One structural defect a whole-log pass can find but a single `append` cannot. See the
 /// module docs for what this deliberately does NOT check (anything
 /// `EventLog::append`/`append_event` already rejects at insert time).
-#[derive(Clone, PartialEq, Debug)]
+///
+/// **Wire format, frozen at `SCHEMA_VERSION = 0` / `PROTOCOL_VERSION = 0` (docs/design.md
+/// 4.5, no compatibility promises).** This rides the JSON-RPC `error.data` field verbatim
+/// (docs/design/server-crate.md §5.6) alongside `AppendError`. Renaming a variant or field
+/// here is a protocol change, not a refactor.
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+#[serde(tag = "violation", rename_all = "snake_case")]
 pub enum LogViolation {
     /// No `SurfaceEvent::Preamble` anywhere in the log. `append` allows a journal-only log
     /// indefinitely — `AppendError::PreambleMissing` only fires for a *surface* event — so a
@@ -297,7 +305,7 @@ pub fn validate(log: &EventLog) -> Result<(), Vec<LogViolation>> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::Timestamp;
     use crate::content::{ContentBlock, SystemPrompt};
@@ -785,5 +793,52 @@ mod tests {
         for violation in samples {
             assert!(!violation.to_string().is_empty());
         }
+    }
+
+    /// One value of every `LogViolation` variant. `pub(crate)` so `log.rs`'s
+    /// `variant_tags_are_unique_and_snake_case` test can reuse it without duplicating the
+    /// sample list.
+    pub(crate) fn all_log_violations() -> Vec<LogViolation> {
+        vec![
+            LogViolation::MissingPreamble,
+            LogViolation::UnansweredCall {
+                step: StepId::new(0, 0),
+                call: ToolCallId::new("t1"),
+            },
+            LogViolation::OrphanResult {
+                call: ToolCallId::new("t1"),
+            },
+            LogViolation::SlotMismatch {
+                call: ToolCallId::new("t1"),
+                declared_step: StepId::new(0, 0),
+                declared_slot: 0,
+                actual_step: StepId::new(0, 0),
+                actual_slot: 1,
+            },
+            LogViolation::SkippedWithoutSyntheticResult {
+                call: ToolCallId::new("t1"),
+            },
+            LogViolation::UnopenedStep {
+                step: StepId::new(0, 0),
+            },
+            LogViolation::UnclosedTurn { turn: TurnId(0) },
+            LogViolation::DanglingSourceDelta {
+                step: StepId::new(0, 0),
+                seq: Seq(0),
+            },
+            LogViolation::BadSteerLink {
+                item: SteerItemId::new("i1"),
+                into: Seq(0),
+            },
+        ]
+    }
+
+    #[test]
+    fn log_violations_round_trip() {
+        let violations = all_log_violations();
+        assert_eq!(violations.len(), 9, "one sample per LogViolation variant");
+        let json = serde_json::to_string(&violations).unwrap();
+        let decoded: Vec<LogViolation> = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded, violations);
     }
 }

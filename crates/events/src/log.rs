@@ -4,6 +4,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use serde::{Deserialize, Serialize};
+
 use crate::event::{Event, EventBody};
 use crate::ids::{Seq, SessionId, StepId, Timestamp, ToolCallId};
 use crate::journal::JournalEvent;
@@ -362,7 +364,14 @@ impl EventLog {
 }
 
 /// Everything `EventLog::append`/`append_event` can reject an append for.
-#[derive(Clone, PartialEq, Debug)]
+///
+/// **Wire format, frozen at `SCHEMA_VERSION = 0` / `PROTOCOL_VERSION = 0` (docs/design.md
+/// 4.5, no compatibility promises).** This rides the JSON-RPC `error.data` field verbatim
+/// (docs/design/server-crate.md §5.6) so a client can match on a specific variant instead of
+/// string-matching `Display`. Renaming a variant or field here is a protocol change, not a
+/// refactor.
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+#[serde(tag = "error", rename_all = "snake_case")]
 pub enum AppendError {
     /// A second `Preamble` was appended; a log may have at most one.
     PreambleAlreadyPresent,
@@ -1411,6 +1420,162 @@ mod tests {
         assert_eq!(
             surface.iter().map(|(seq, _)| *seq).collect::<Vec<_>>(),
             vec![s1, s2, s3]
+        );
+    }
+
+    /// One value of every `AppendError` variant, unit and field-carrying alike.
+    fn all_append_errors() -> Vec<AppendError> {
+        vec![
+            AppendError::PreambleAlreadyPresent,
+            AppendError::PreambleMissing,
+            AppendError::KeyOccupied {
+                key: SurfaceKey::node(StepId::new(0, 0), Lane::Prelude, 0),
+                held_by: Seq(0),
+            },
+            AppendError::UnknownCall {
+                call: ToolCallId::new("t1"),
+            },
+            AppendError::DuplicateResult {
+                call: ToolCallId::new("t1"),
+            },
+            AppendError::ResultCoordinateMismatch {
+                call: ToolCallId::new("t1"),
+                expected: SurfaceKey::node(StepId::new(0, 0), Lane::Results, 0),
+                found: SurfaceKey::node(StepId::new(0, 1), Lane::Results, 3),
+            },
+            AppendError::SlotNotDense { index: 0, slot: 1 },
+            AppendError::ShadowTargetMissing {
+                key: SurfaceKey::node(StepId::new(0, 0), Lane::Results, 0),
+            },
+            AppendError::PreambleUnshadowable,
+            AppendError::AlreadySuperseded {
+                key: SurfaceKey::node(StepId::new(0, 0), Lane::Results, 0),
+            },
+            AppendError::RangeAlreadyShadowed {
+                range: SurfaceRange::new(StepId::new(0, 0), StepId::new(0, 1)).unwrap(),
+            },
+            AppendError::AppendIntoShadowedRange {
+                key: SurfaceKey::node(StepId::new(0, 2), Lane::Prelude, 1),
+                shadowed_by: Seq(1),
+            },
+            AppendError::ReplaceAcrossOpenCall {
+                range: SurfaceRange::new(StepId::new(0, 0), StepId::new(0, 1)).unwrap(),
+                call: ToolCallId::new("t1"),
+            },
+            AppendError::ReplacementRoleMismatch {
+                key: SurfaceKey::node(StepId::new(0, 0), Lane::Results, 0),
+            },
+            AppendError::SeqOutOfOrder {
+                expected: Seq(3),
+                found: Seq(5),
+            },
+            AppendError::WrongSession,
+        ]
+    }
+
+    /// Hand-rolled `^[a-z][a-z0-9_]*$` check — no regex crate (Global Constraint 2).
+    fn is_snake_case_tag(tag: &str) -> bool {
+        let mut chars = tag.chars();
+        match chars.next() {
+            Some(first) if first.is_ascii_lowercase() => {}
+            _ => return false,
+        }
+        chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+    }
+
+    #[test]
+    fn append_errors_round_trip() {
+        let errors = all_append_errors();
+        assert_eq!(errors.len(), 16, "one sample per AppendError variant");
+        let json = serde_json::to_string(&errors).unwrap();
+        let decoded: Vec<AppendError> = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded, errors);
+    }
+
+    #[test]
+    fn variant_tags_are_unique_and_snake_case() {
+        use crate::validate::LogViolation;
+
+        let mut append_tags = Vec::new();
+        for error in all_append_errors() {
+            let value = serde_json::to_value(&error).unwrap();
+            let tag = value
+                .get("error")
+                .and_then(|v| v.as_str())
+                .expect("AppendError JSON carries an `error` tag")
+                .to_string();
+            assert!(!tag.is_empty());
+            assert!(is_snake_case_tag(&tag), "not snake_case: {tag}");
+            append_tags.push(tag);
+        }
+        let mut unique_append = append_tags.clone();
+        unique_append.sort();
+        unique_append.dedup();
+        assert_eq!(
+            unique_append.len(),
+            append_tags.len(),
+            "duplicate AppendError tags: {append_tags:?}"
+        );
+
+        let mut violation_tags = Vec::new();
+        for violation in crate::validate::tests::all_log_violations() {
+            let value = serde_json::to_value(&violation).unwrap();
+            let tag = value
+                .get("violation")
+                .and_then(|v| v.as_str())
+                .expect("LogViolation JSON carries a `violation` tag")
+                .to_string();
+            assert!(!tag.is_empty());
+            assert!(is_snake_case_tag(&tag), "not snake_case: {tag}");
+            violation_tags.push(tag);
+        }
+        let mut unique_violation = violation_tags.clone();
+        unique_violation.sort();
+        unique_violation.dedup();
+        assert_eq!(
+            unique_violation.len(),
+            violation_tags.len(),
+            "duplicate LogViolation tags: {violation_tags:?}"
+        );
+        let _ = LogViolation::MissingPreamble; // keeps the import honest if the list above shrinks
+    }
+
+    #[test]
+    fn surface_range_validation_still_applies() {
+        // `AppendError::RangeAlreadyShadowed` carries a `SurfaceRange`; its hand-written
+        // `Deserialize` must still reject an inverted range even reached through this new
+        // door (the derived `Deserialize` on `AppendError` delegates field deserialization
+        // to `SurfaceRange`'s own impl, not a derived one).
+        let json = r#"{"error":"range_already_shadowed","range":{"from":{"turn":1,"step":0},"through":{"turn":0,"step":0}}}"#;
+        let result: Result<AppendError, _> = serde_json::from_str(json);
+        assert!(result.is_err(), "inverted range must not deserialize");
+    }
+
+    #[test]
+    fn display_is_unchanged() {
+        // Byte-identical to the `Display` output captured before this task added the serde
+        // derive/tag — pins that tagging the wire format does not perturb human-readable
+        // output.
+        assert_eq!(
+            AppendError::PreambleAlreadyPresent.to_string(),
+            "preamble already present: a log may have at most one"
+        );
+        assert_eq!(
+            AppendError::KeyOccupied {
+                key: SurfaceKey::node(StepId::new(0, 0), Lane::Prelude, 0),
+                held_by: Seq(3),
+            }
+            .to_string(),
+            "surface key Node { step: StepId { turn: TurnId(0), step: 0 }, lane: Prelude, slot: 0 } already occupied by Seq(3)"
+        );
+        assert_eq!(
+            AppendError::ResultCoordinateMismatch {
+                call: ToolCallId::new("t1"),
+                expected: SurfaceKey::node(StepId::new(0, 0), Lane::Results, 0),
+                found: SurfaceKey::node(StepId::new(0, 1), Lane::Results, 3),
+            }
+            .to_string(),
+            "ToolCallId(\"t1\") result landed at Node { step: StepId { turn: TurnId(0), step: 1 }, lane: Results, slot: 3 }, but its dispatch declared Node { step: StepId { turn: TurnId(0), step: 0 }, lane: Results, slot: 0 }"
         );
     }
 }
