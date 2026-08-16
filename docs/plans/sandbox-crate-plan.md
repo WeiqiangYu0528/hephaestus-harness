@@ -54,6 +54,15 @@ except by existing.
     `Unenforced`, `Network`, `Reads`, `PolicyError`. Downstream `match`es must keep compiling
     when a caveat is added; a caveat that cannot be added without breaking the world will not
     be added, and that is the failure mode.
+10a. **Every `Enforcement` variant that *claims* enforcement is additionally
+    `#[non_exhaustive]` at the variant level** — `Full` and `Partial`, not `Unenforced`.
+    Type-level `#[non_exhaustive]` blocks exhaustive matching but **not** construction
+    (RFC 2008), and `Backend` is public, so without this a downstream crate can write
+    `Enforcement::Full { backend: MacosSeatbelt }` and log a label this design says nothing may
+    honestly produce. Verified on the workspace toolchain: variant-level `#[non_exhaustive]`
+    makes downstream construction an `E0639`, leaves in-crate construction working, and
+    composes with the type-level attribute (downstream `match` still needs its wildcard).
+    Rationale and the deliberate `Unenforced` asymmetry: spec §5.5.
 
 ### Engineering conventions
 
@@ -260,11 +269,22 @@ pub enum Enforcement {
     ///
     /// **No v1 backend returns this.** It is kept in the vocabulary because it is the state a
     /// future backend earns by closing its last caveat; `no_backend_reports_full` (Task 4)
-    /// pins that nothing constructs it today.
+    /// pins that nothing constructs it today, and the variant-level `non_exhaustive` below
+    /// stops anything downstream from forging one (Global Constraint 10a, spec §5.5).
+    #[non_exhaustive]
     Full { backend: Backend },
     /// The backend enforces the policy with known, enumerated gaps.
+    ///
+    /// Variant-level `non_exhaustive` for the same reason: a downstream
+    /// `Partial { backend, caveats: &[] }` is a quieter forgery of the same kind, claiming
+    /// better enforcement than any backend delivers.
+    #[non_exhaustive]
     Partial { backend: Backend, caveats: &'static [Caveat] },
     /// Nothing was confined. The command runs exactly as it would have unconfined.
+    ///
+    /// **No variant-level attribute, deliberately** (spec §5.5): forging a disclaimer can only
+    /// under-claim, and `core` needs to construct one to test its unenforced path from a macOS
+    /// machine where `confine` will never produce it.
     Unenforced { reason: Unenforced },
 }
 
@@ -399,9 +419,35 @@ Inline in `honesty.rs`.
 ## Task 3: `seatbelt.rs` — profile generation, platform-independently
 
 **Files:** `crates/sandbox/src/seatbelt.rs` (new), `crates/sandbox/src/lib.rs` (edit: `mod`,
-re-exports).
+re-exports), `crates/sandbox/src/honesty.rs` (Step 0 only — three small edits, listed below).
 
-**Depends on:** Task 1.
+**Depends on:** Task 1. Step 0 additionally touches Task 2's file; do it first, in the same
+commit, so `honesty.rs` is not left contradicting the spec while Task 4 is written against it.
+
+### Step 0 — three corrections to `honesty.rs` carried over from the Task 2 review
+
+Each is small and each is a defect that would otherwise mislead the Task 4 implementer, who
+will read `honesty.rs` before reading this plan.
+
+1. **Add `#[non_exhaustive]` to the `Full` and `Partial` variants** (Global Constraint 10a,
+   spec §5.5). Two attribute lines plus the doc notes in this task's Task 2 API sketch above.
+   `Unenforced` is left alone — that asymmetry is the ruling, not an oversight, and its doc
+   comment must say so or a later reader will "fix" it.
+2. **Fix the `Display` doc comment at `honesty.rs:70`.** It currently reads
+   "`ConfinedCommand::label()` (Task 4) splices it in from the policy" — which instructs the
+   Task 4 implementer to do the one thing the append-never-splice ruling forbids (spec §5.4).
+   Replace "splices it in from the policy" with "appends it, from the policy — never splicing
+   into the middle of this output". One line; the contradiction is the whole cost of leaving it.
+3. **Leave `#[allow(dead_code)]` on `MACOS_SEATBELT_CAVEATS` in place for now**, and extend its
+   comment with `Task 4 removes this attribute when confine consumes the constant.` It is
+   genuinely dead until Task 4 exists, so removing it here breaks the build; recording the
+   obligation where the attribute lives is what stops it outliving its reason. Task 4's
+   acceptance criteria carry the matching requirement.
+
+**Step 0 tests:** no new test is required for item 1 — a downstream forgery is a *compile*
+error, which no in-crate test can observe (the crate can always construct its own variants).
+State that in a comment on the attribute rather than writing a test that appears to check it
+and cannot. Items 2 and 3 are comment-only. Task 2's 15 tests must still pass unchanged.
 
 ### Goal
 
@@ -535,12 +581,16 @@ from real temp directories, since Task 1's `new` canonicalizes.
 
 ### Acceptance criteria
 
-- No `cfg(target_os = …)` anywhere in this file (Global Constraint 14).
+- No `cfg(target_os = …)` anywhere in `seatbelt.rs` (Global Constraint 14).
 - `seatbelt_profile` contains no `format!` that takes a path — grep for the root path in the
   implementation, not just the output.
 - The profile text is `(allow default)` + `(deny file-write*)`, with a source comment citing
   the measurement table (spec §4.1).
 - Tests 1, 3, and 9 present. Test 1 uses a literal expected string.
+- **Step 0 landed**: `Full` and `Partial` carry variant-level `#[non_exhaustive]` and
+  `Unenforced` does not; `honesty.rs`'s `Display` doc comment says "appends", not "splices";
+  `MACOS_SEATBELT_CAVEATS`'s `#[allow(dead_code)]` comment names Task 4 as its removal point.
+  Task 2's 15 tests still pass unchanged.
 - `cargo test -p hephaestus-sandbox` green **on macOS and on Linux**;
   `python3 scripts/check_boundaries.py` green.
 
@@ -697,6 +747,11 @@ Inline in `lib.rs`.
 - `label()` is `format!("{enforcement}; {clause}")` on an enforced label and `enforcement`'s
   `Display` verbatim on an unenforced one. No `find`/`replace`/`insert_str` against `Display`'s
   output anywhere — the append rule is checkable by reading the one function.
+- **`#[allow(dead_code)]` is removed from `MACOS_SEATBELT_CAVEATS` in `honesty.rs`**, along
+  with the sentence in its doc comment naming Task 4 as the removal point. `confine`'s macOS
+  arm is the runtime consumer the attribute was waiting for, so leaving it would from here on
+  silently suppress a real dead-code signal — the same reasoning that retired `cli`'s
+  crate-level `allow` at the end of its plan.
 - Tests 1, 3b present and passing. 3b is what stops the label claiming a confinement that a
   non-macOS host never performed.
 - `cargo test -p hephaestus-sandbox` green; `python3 scripts/check_boundaries.py` green.

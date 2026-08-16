@@ -467,10 +467,17 @@ and §5.2 is the one this crate has.
 #[non_exhaustive]
 pub enum Enforcement {
     /// The backend enforces every rule the policy expresses, with no known gap.
+    /// Variant-level `non_exhaustive`: unconstructible outside this crate (§5.5).
+    #[non_exhaustive]
     Full { backend: Backend },
     /// The backend enforces the policy with known, enumerated gaps.
+    /// Variant-level `non_exhaustive` for the same reason — a downstream
+    /// `Partial { caveats: &[] }` would be a quieter forgery of the same kind (§5.5).
+    #[non_exhaustive]
     Partial { backend: Backend, caveats: &'static [Caveat] },
     /// Nothing was confined. The command runs exactly as it would have unconfined.
+    /// **Constructible downstream, deliberately** — forging a disclaimer can only
+    /// under-claim, and `core` needs one to test its unenforced path from macOS (§5.5).
     Unenforced { reason: Unenforced },
 }
 
@@ -597,6 +604,50 @@ individual clauses; the `reads unrestricted; network uncontrolled` text is a sin
 constant, correct because `Reads` and `Network` each have exactly one variant — when either
 gains a second, the compiler will *not* catch this string, so `markers_are_fixed` is the
 tripwire that must be updated alongside it.
+
+### 5.5 An enforcement claim is unforgeable; a disclaimer is not — **[verified]**
+
+> **Ruling: `Full` and `Partial` carry `#[non_exhaustive]` on the *variant*, making them
+> unconstructible outside this crate. `Unenforced` deliberately does not.**
+
+§5.2 says no v1 backend reports `Full`. Until this ruling, that guarantee rested entirely on
+`confine`'s body plus the `no_backend_reports_full` test — not on the type system.
+`#[non_exhaustive]` on the *enum* blocks downstream exhaustive matching but **not** downstream
+construction (RFC 2008), and `Backend::MacosSeatbelt` is public, so any crate could mint
+
+```rust
+Enforcement::Full { backend: Backend::MacosSeatbelt }   // a label nothing may honestly produce
+```
+
+and log it. The same hole admits a quieter forgery: `Partial { backend, caveats: &[] }` renders
+a label omitting the hard-link caveat — claiming better enforcement than any backend delivers.
+Both are the same class of lie, and both are now `E0639` at the construction site.
+
+Verified on the workspace toolchain (rustc 1.96.1), all four properties:
+
+| Property | Result |
+|---|---|
+| Downstream `Full { .. }` construction | `E0639: cannot create non-exhaustive variant using struct expression` |
+| Downstream `Partial { caveats: &[] }` construction | same `E0639` |
+| In-crate construction (what `confine` needs) | compiles |
+| Downstream `match` with the type-level attribute | still requires its `_` wildcard — the two attributes compose |
+
+This is the same idiom as `WritableRoot`'s private field (§3.1): a value of the type is a
+promise that the crate minted it. Here the promise is stronger — *only `confine` can make an
+enforcement claim*, so a label in a log is evidence that this crate produced it.
+
+**Why `Unenforced` is left constructible**, deliberately and asymmetrically:
+
+- Forging it can only ever *under*-claim. The failure mode this whole design targets is a label
+  that overstates confinement; a spurious "nothing was enforced" is safe in the direction that
+  matters and merely wrong in the direction that does not.
+- `core` needs to construct one to test its own handling of the unenforced path *from a macOS
+  dev machine*, where `confine` will never hand it one. Blocking that would push `core` toward
+  either skipping the test or `cfg`-gating its orchestrator logic — both worse than a forgeable
+  disclaimer.
+
+The rule generalizes for future backends: **a variant that asserts something about enforcement
+is minted only by this crate; a variant that disclaims enforcement is anyone's to build.**
 
 ---
 
