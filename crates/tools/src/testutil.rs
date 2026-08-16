@@ -49,17 +49,18 @@ impl Drop for TempDir {
 
 /// Which operation, on which path, should fail — and how.
 ///
-/// `Write`, `ReadDir`, and `Stat` have no caller yet: `read` (Task 1) only needs `ReadFile`.
-/// They exist now because this module is "shared by every later task" (spec §10) and `write`,
-/// `glob`, and directory-walking tools need them next; `#[allow(dead_code)]` keeps this file
-/// from churning every time a task starts using one.
-#[allow(dead_code)]
+/// `Write` and `ReadDir` have no caller yet: `read` (Task 1) needs `ReadFile` and `Stat`. They
+/// exist now because this module is "shared by every later task" (spec §10) and `write` and
+/// directory-walking tools need them next; `#[allow(dead_code)]` on those two variants keeps
+/// this file from churning every time a task starts using one.
 pub(crate) enum FailOn {
     /// Fail `read_file` on this path.
     ReadFile(PathBuf, io::ErrorKind),
     /// Fail `write_file_atomic` on this path.
+    #[allow(dead_code)]
     Write(PathBuf, io::ErrorKind),
     /// Fail `read_dir` on this path.
+    #[allow(dead_code)]
     ReadDir(PathBuf, io::ErrorKind),
     /// Fail `stat` on this path.
     Stat(PathBuf, io::ErrorKind),
@@ -157,6 +158,66 @@ pub(crate) fn ctx<'a>(cwd: &'a Path, fs: &'a dyn FsOperations) -> ToolContext<'a
     }
 }
 
+/// `FsOperations` that records every path it is handed, in call order, then delegates to a
+/// real `LocalFsOperations` backend. Spec §10's path-guarantee tests use this to assert a tool
+/// hands the seam exactly `resolve(cwd, arg)` — no extra normalization, no different path on a
+/// later call.
+pub(crate) struct RecordingFs {
+    inner: crate::ops::local::LocalFsOperations,
+    paths: std::sync::Mutex<Vec<PathBuf>>,
+}
+
+impl RecordingFs {
+    pub(crate) fn new() -> Self {
+        RecordingFs {
+            inner: crate::ops::local::LocalFsOperations,
+            paths: std::sync::Mutex::new(Vec::new()),
+        }
+    }
+
+    /// Every path handed to any seam method, in call order.
+    pub(crate) fn recorded_paths(&self) -> Vec<PathBuf> {
+        self.paths
+            .lock()
+            .expect("RecordingFs mutex poisoned")
+            .clone()
+    }
+
+    fn record(&self, path: &Path) {
+        self.paths
+            .lock()
+            .expect("RecordingFs mutex poisoned")
+            .push(path.to_path_buf());
+    }
+}
+
+impl FsOperations for RecordingFs {
+    fn read_file(&self, path: &Path) -> io::Result<Vec<u8>> {
+        self.record(path);
+        self.inner.read_file(path)
+    }
+
+    fn write_file_atomic(&self, path: &Path, bytes: &[u8]) -> io::Result<()> {
+        self.record(path);
+        self.inner.write_file_atomic(path, bytes)
+    }
+
+    fn create_dir_all(&self, path: &Path) -> io::Result<()> {
+        self.record(path);
+        self.inner.create_dir_all(path)
+    }
+
+    fn stat(&self, path: &Path) -> io::Result<FileMeta> {
+        self.record(path);
+        self.inner.stat(path)
+    }
+
+    fn read_dir(&self, path: &Path) -> io::Result<Vec<DirEntry>> {
+        self.record(path);
+        self.inner.read_dir(path)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -195,6 +256,21 @@ mod tests {
 
         // A different path is untouched — the fake only fails the one path it was told to.
         assert!(failing.read_file(&other).is_ok());
+    }
+
+    #[test]
+    fn recording_fs_records_paths_in_call_order_and_delegates() {
+        let dir = TempDir::new("testutil-recording-fs");
+        let path = dir.write("a.txt", "hi");
+        let recording = RecordingFs::new();
+
+        let out = recording.read_file(&path).unwrap();
+        assert_eq!(out, b"hi");
+
+        let stat = recording.stat(&path).unwrap();
+        assert_eq!(stat.len, 2);
+
+        assert_eq!(recording.recorded_paths(), vec![path.clone(), path]);
     }
 
     #[test]

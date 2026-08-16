@@ -83,24 +83,33 @@ impl Tool for Read {
         let resolved = resolve(ctx.cwd, &args.path);
         let display = display_path(&resolved, ctx.cwd);
 
-        let meta = ctx.fs.stat(&resolved).map_err(|e| {
-            if e.kind() == std::io::ErrorKind::NotFound {
-                ToolFailure::failed(format!("no such file: {display}"))
-            } else {
-                ToolFailure::failed(format!("{display}: {e}"))
-            }
-        })?;
+        let meta = ctx
+            .fs
+            .stat(&resolved)
+            .map_err(|e| map_fs_err(&display, &e))?;
 
-        if meta.kind == FileKind::Dir {
-            return Err(ToolFailure::failed(format!(
-                "{display} is a directory; use glob to list files"
-            )));
+        match meta.kind {
+            FileKind::File => {}
+            FileKind::Dir => {
+                return Err(ToolFailure::failed(format!(
+                    "{display} is a directory; use glob to list files"
+                )));
+            }
+            other => {
+                // Neither a regular file nor a directory: a FIFO, device, socket, or similar.
+                // `fs::read` on these can block forever (a FIFO with no writer) or never
+                // terminate (`/dev/zero`) — reject by kind instead of ever calling `read_file`.
+                return Err(ToolFailure::failed(format!(
+                    "{display} is not a regular file (kind: {other:?}); read only reads regular \
+                     files"
+                )));
+            }
         }
 
         let raw = ctx
             .fs
             .read_file(&resolved)
-            .map_err(|e| ToolFailure::failed(format!("{display}: {e}")))?;
+            .map_err(|e| map_fs_err(&display, &e))?;
 
         if raw.is_empty() {
             return Ok(format!("[file is empty: {display}]"));
@@ -210,6 +219,20 @@ impl Tool for Read {
     }
 }
 
+/// Maps an `io::Error` from either seam call (`stat` or `read_file`) to the same
+/// `ToolFailure` text regardless of which call produced it — so a TOCTOU race (the file is
+/// deleted, or replaced by a directory, between the two calls) is unobservable: the model
+/// sees the spec's own wording, never raw OS error text for these two well-known cases.
+fn map_fs_err(display: &str, e: &std::io::Error) -> ToolFailure {
+    match e.kind() {
+        std::io::ErrorKind::NotFound => ToolFailure::failed(format!("no such file: {display}")),
+        std::io::ErrorKind::IsADirectory => {
+            ToolFailure::failed(format!("{display} is a directory; use glob to list files"))
+        }
+        _ => ToolFailure::failed(format!("{display}: {e}")),
+    }
+}
+
 /// The first `[...]` note in `body`, if any line is one. Used to summarize a result without
 /// re-parsing the full content — the `[...]` convention (spec §8) is a format this crate
 /// emits and may therefore read back.
@@ -222,7 +245,7 @@ fn first_bracket_note(body: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testutil::{FailOn, FailingFs, TempDir, ctx};
+    use crate::testutil::{FailOn, FailingFs, RecordingFs, TempDir, ctx};
 
     fn args(v: serde_json::Value) -> serde_json::Value {
         v
@@ -415,6 +438,121 @@ mod tests {
 
         assert_eq!(err.class(), hephaestus_events::ErrorClass::ToolFailure);
         assert!(err.message().contains("a.txt"));
+    }
+
+    #[test]
+    fn fifo_is_rejected_promptly_naming_the_kind() {
+        // Not a Dir and not a File: a FIFO. `fs::read` on a FIFO with no writer blocks in the
+        // `read(2)` syscall until one opens it — forever, in this test, since nothing ever
+        // will. `read` must reject by `stat`'s reported kind *before* calling `read_file`, so
+        // this returns promptly instead of hanging. Guarded with a bounded receive so a
+        // regression fails the test instead of hanging the suite.
+        let dir = TempDir::new("read-fifo");
+        let fifo_path = dir.path().join("myfifo");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo_path)
+            .status()
+            .expect("run mkfifo");
+        assert!(status.success(), "mkfifo failed");
+
+        let cwd = dir.path().to_path_buf();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let local = crate::ops::local::LocalFsOperations;
+            let context = ctx(&cwd, &local);
+            let result = Read.execute(&context, serde_json::json!({ "path": "myfifo" }));
+            // The receiver may already have timed out and gone away; ignore that case.
+            let _ = tx.send(result);
+        });
+
+        let result = rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("read on a FIFO should fail promptly, not hang");
+        let err = result.unwrap_err();
+        assert_eq!(err.class(), hephaestus_events::ErrorClass::ToolFailure);
+        assert!(
+            err.message().contains("Other"),
+            "message should name the kind: {}",
+            err.message()
+        );
+        assert!(err.message().contains("myfifo"));
+    }
+
+    #[test]
+    fn stat_failure_other_than_not_found_reaches_the_model_naming_the_path() {
+        let dir = TempDir::new("read-stat-fault-injection");
+        let path = dir.write("a.txt", "content\n");
+        let local = crate::ops::local::LocalFsOperations;
+        let failing = FailingFs::new(
+            &local,
+            FailOn::Stat(path, std::io::ErrorKind::PermissionDenied),
+        );
+        let context = ctx(dir.path(), &failing);
+
+        let err = Read
+            .execute(&context, args(serde_json::json!({ "path": "a.txt" })))
+            .unwrap_err();
+
+        assert_eq!(err.class(), hephaestus_events::ErrorClass::ToolFailure);
+        assert!(err.message().contains("a.txt"));
+    }
+
+    #[test]
+    fn read_file_not_found_after_stat_maps_to_no_such_file_message() {
+        // Simulates the TOCTOU race: `stat` succeeds, but the file is gone by the time
+        // `read_file` runs. The model should see the spec's own "no such file" wording, not
+        // raw OS error text — same as when `stat` itself reports NotFound.
+        let dir = TempDir::new("read-toctou-notfound");
+        let path = dir.write("a.txt", "content\n");
+        let local = crate::ops::local::LocalFsOperations;
+        let failing = FailingFs::new(&local, FailOn::ReadFile(path, std::io::ErrorKind::NotFound));
+        let context = ctx(dir.path(), &failing);
+
+        let err = Read
+            .execute(&context, args(serde_json::json!({ "path": "a.txt" })))
+            .unwrap_err();
+
+        assert_eq!(err.message(), "no such file: a.txt");
+    }
+
+    #[test]
+    fn read_file_is_a_directory_after_stat_maps_to_directory_message() {
+        // Simulates the TOCTOU race the other way: `stat` sees a file, but it has been
+        // replaced by a directory by the time `read_file` runs.
+        let dir = TempDir::new("read-toctou-isdir");
+        let path = dir.write("a.txt", "content\n");
+        let local = crate::ops::local::LocalFsOperations;
+        let failing = FailingFs::new(
+            &local,
+            FailOn::ReadFile(path, std::io::ErrorKind::IsADirectory),
+        );
+        let context = ctx(dir.path(), &failing);
+
+        let err = Read
+            .execute(&context, args(serde_json::json!({ "path": "a.txt" })))
+            .unwrap_err();
+
+        assert_eq!(
+            err.message(),
+            "a.txt is a directory; use glob to list files"
+        );
+    }
+
+    #[test]
+    fn seam_calls_receive_exactly_resolve_of_cwd_and_arg() {
+        // Spec §6's path guarantee: a tool hands the seam exactly `resolve(cwd, arg)` — the
+        // same resolved path on every call, no re-derivation, no drift between calls.
+        let dir = TempDir::new("read-path-guarantee");
+        dir.write("sub/a.txt", "content\n");
+        let recording = RecordingFs::new();
+        let context = ctx(dir.path(), &recording);
+
+        Read.execute(&context, args(serde_json::json!({ "path": "sub/a.txt" })))
+            .unwrap();
+
+        let expected = crate::path::resolve(dir.path(), "sub/a.txt");
+        let paths = recording.recorded_paths();
+        assert_eq!(paths, vec![expected.clone(), expected]);
     }
 
     #[test]

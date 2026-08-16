@@ -8,7 +8,8 @@
 
 use std::fs;
 use std::io;
-use std::os::unix::fs::PermissionsExt;
+use std::io::Write;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -22,31 +23,62 @@ impl FsOperations for LocalFsOperations {
         fs::read(path)
     }
 
-    /// Temp file in the same directory, mode copied from the existing file when present,
-    /// then `rename`. No half-written file is ever observable.
+    /// Temp file in the same directory as the real target, mode copied from the existing
+    /// file when present, then `rename`. No half-written file is ever observable.
+    ///
+    /// `path` may be a symlink: the temp file is renamed onto the symlink's *target*, not the
+    /// symlink itself, so the link survives and only the file it points at is replaced.
     fn write_file_atomic(&self, path: &Path, bytes: &[u8]) -> io::Result<()> {
-        let dir = path
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or(Path::new("."));
-
-        let existing_mode = match fs::symlink_metadata(path) {
-            Ok(meta) => Some(meta.permissions().mode()),
+        // `metadata` follows symlinks, matching this seam's "stat follows symlinks" doctrine
+        // (see `stat` below): it reads the mode of whatever `path` ultimately resolves to, not
+        // a symlink's own mode (always 0o120777), and is masked down to the permission bits.
+        let existing_mode = match fs::metadata(path) {
+            Ok(meta) => Some(meta.permissions().mode() & 0o7777),
             Err(e) if e.kind() == io::ErrorKind::NotFound => None,
             Err(e) => return Err(e),
         };
 
-        let tmp_path = temp_sibling(dir);
-        fs::write(&tmp_path, bytes)?;
+        // When `path` already resolves to a file, write through to that real location so a
+        // symlink at `path` is left intact and only its target is replaced. `rename` never
+        // follows symlinks, so renaming onto `path` itself would destroy the link.
+        let real_path = if existing_mode.is_some() {
+            fs::canonicalize(path)?
+        } else {
+            path.to_path_buf()
+        };
+        let dir = real_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
 
-        if let Some(mode) = existing_mode
-            && let Err(e) = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(mode))
-        {
-            let _ = fs::remove_file(&tmp_path);
-            return Err(e);
+        let tmp_path = temp_sibling(dir);
+
+        match existing_mode {
+            Some(mode) => {
+                // Create the temp file at a restrictive mode up front, so its contents are
+                // never briefly world-readable between the write and a later chmod — matters
+                // when the file being replaced is itself restrictive (e.g. 0600).
+                let write_result = fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .mode(0o600)
+                    .open(&tmp_path)
+                    .and_then(|mut file| file.write_all(bytes));
+                if let Err(e) = write_result {
+                    let _ = fs::remove_file(&tmp_path);
+                    return Err(e);
+                }
+                if let Err(e) = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(mode)) {
+                    let _ = fs::remove_file(&tmp_path);
+                    return Err(e);
+                }
+            }
+            None => {
+                fs::write(&tmp_path, bytes)?;
+            }
         }
 
-        if let Err(e) = fs::rename(&tmp_path, path) {
+        if let Err(e) = fs::rename(&tmp_path, &real_path) {
             let _ = fs::remove_file(&tmp_path);
             return Err(e);
         }
@@ -122,6 +154,40 @@ mod tests {
 
         let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o755);
+        assert_eq!(fs::read_to_string(&path).unwrap(), "new");
+    }
+
+    #[test]
+    fn write_file_atomic_through_symlink_preserves_link_and_updates_target() {
+        let dir = TempDir::new("write-atomic-symlink");
+        let target = dir.write("real.txt", "old");
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o640)).unwrap();
+        let link = dir.path().join("link.txt");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+
+        LocalFsOperations.write_file_atomic(&link, b"new").unwrap();
+
+        // The symlink itself is untouched: still a symlink, still pointing at the target.
+        let link_meta = fs::symlink_metadata(&link).unwrap();
+        assert!(link_meta.file_type().is_symlink());
+        assert_eq!(fs::read_link(&link).unwrap(), target);
+
+        // The target's content changed and its mode was preserved (masked to permission bits).
+        assert_eq!(fs::read_to_string(&target).unwrap(), "new");
+        let mode = fs::metadata(&target).unwrap().permissions().mode() & 0o7777;
+        assert_eq!(mode, 0o640);
+    }
+
+    #[test]
+    fn write_file_atomic_preserves_0600_mode() {
+        let dir = TempDir::new("write-atomic-0600");
+        let path = dir.write("secret.txt", "old");
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+
+        LocalFsOperations.write_file_atomic(&path, b"new").unwrap();
+
+        let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o7777;
+        assert_eq!(mode, 0o600);
         assert_eq!(fs::read_to_string(&path).unwrap(), "new");
     }
 
