@@ -1,0 +1,1145 @@
+//! `grep` (spec §8.5): line-oriented regex search over a tree, sharing Task 3's `Walker`,
+//! `GlobMatcher`, and `looks_binary` — the crate has exactly one walk, one matcher, and one
+//! binary sniff (spec §5.1, walk.rs's own doc comment).
+
+use std::io;
+use std::path::PathBuf;
+
+use serde::Deserialize;
+
+use crate::ops::FileKind;
+use crate::path::{display_path, resolve};
+use crate::preview::{Eviction, PreviewBudget};
+use crate::schema;
+use crate::tool::{ResultView, Tool, ToolContext, ToolFailure};
+use crate::walk::{BINARY_SNIFF_BYTES, GlobMatcher, Walker, looks_binary};
+
+/// `grep` (spec §8.5): line-oriented regex search over a tree.
+pub struct Grep;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Args {
+    pattern: String,
+    path: Option<String>,
+    glob: Option<String>,
+    case_insensitive: Option<bool>,
+    mode: Option<Mode>,
+    context: Option<u32>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Mode {
+    Content,
+    Files,
+    Count,
+}
+
+/// One file that had at least one match, with enough state kept around to render whichever
+/// mode was requested: `Content` needs the lines themselves (for context), `Files`/`Count`
+/// need only `display` and `match_idx.len()`.
+struct FileHit {
+    display: String,
+    lines: Vec<String>,
+    match_idx: Vec<usize>,
+}
+
+/// One file the walk found, before it has been read. `rel` is relative to the search root
+/// (what `glob` matches against, mirroring Task 3's own `GlobMatcher::is_match` usage);
+/// `display` is relative to `cwd` (spec §8's shared "paths are `display_path`" convention —
+/// the worked example in §11.4 shows `crates/core/src/loop.rs` for `path: "crates"`, which is
+/// cwd-relative, not root-relative the way `glob`'s own output happens to be).
+struct Candidate {
+    abs: PathBuf,
+    rel: String,
+    display: String,
+}
+
+impl Tool for Grep {
+    fn name(&self) -> &'static str {
+        "grep"
+    }
+
+    fn description(&self) -> &'static str {
+        "Search file contents by regex, line by line. `.` does not cross a newline and there \
+         is no multiline mode; the pattern is a Rust regex with no lookaround and no \
+         backreferences (linear-time matching, so a hostile pattern cannot hang the call). \
+         Skips `.git` and binary files. Results are complete, never truncated."
+    }
+
+    fn input_schema(&self) -> serde_json::Value {
+        schema::object(
+            &[
+                (
+                    "pattern",
+                    schema::string(
+                        "Rust regex (no lookaround, no backreferences). Matched per line.",
+                    ),
+                ),
+                (
+                    "path",
+                    schema::string(
+                        "File or directory to search. Defaults to the working directory.",
+                    ),
+                ),
+                (
+                    "glob",
+                    schema::string("Only search paths matching this glob, e.g. **/*.rs."),
+                ),
+                ("case_insensitive", schema::boolean("Defaults to false.")),
+                (
+                    "mode",
+                    schema::string_enum(
+                        "content: matching lines. files: matching paths. count: matches per \
+                         file. Defaults to content.",
+                        &["content", "files", "count"],
+                    ),
+                ),
+                (
+                    "context",
+                    schema::integer(
+                        "Lines of context around each match in content mode. Defaults to 0.",
+                        0,
+                    ),
+                ),
+            ],
+            &["pattern"],
+        )
+    }
+
+    fn prompt_snippet(&self) -> &'static str {
+        "grep: Search file contents by regex instead of shelling out to grep/rg. Use glob to \
+         find files by name instead. mode=\"files\" or mode=\"count\" surveys a large match \
+         set cheaply before requesting mode=\"content\" for the lines themselves."
+    }
+
+    fn execute(
+        &self,
+        ctx: &ToolContext<'_>,
+        args: serde_json::Value,
+    ) -> Result<String, ToolFailure> {
+        let args: Args = serde_json::from_value(args)
+            .map_err(|e| ToolFailure::invalid_args(format!("grep: {e}")))?;
+
+        let regex = regex::RegexBuilder::new(&args.pattern)
+            .case_insensitive(args.case_insensitive.unwrap_or(false))
+            .build()
+            .map_err(|e| ToolFailure::invalid_args(format!("grep: {e}")))?;
+
+        let glob_matcher = args
+            .glob
+            .as_deref()
+            .map(GlobMatcher::compile)
+            .transpose()
+            .map_err(|msg| ToolFailure::invalid_args(format!("grep: {msg}")))?;
+
+        let context = args.context.unwrap_or(0) as usize;
+        let mode = args.mode.as_ref().unwrap_or(&Mode::Content);
+
+        let root = resolve(ctx.cwd, args.path.as_deref().unwrap_or("."));
+        let display_root = display_path(&root, ctx.cwd);
+
+        let meta = ctx
+            .fs
+            .stat(&root)
+            .map_err(|e| map_root_err(&display_root, &e))?;
+
+        let candidates = match meta.kind {
+            FileKind::File => {
+                let rel = root
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("")
+                    .to_string();
+                vec![Candidate {
+                    abs: root.clone(),
+                    rel,
+                    display: display_root.clone(),
+                }]
+            }
+            FileKind::Dir => {
+                let result = Walker::new(ctx.fs, &root).files();
+                if let Some((_, err)) = result.unreadable.iter().find(|(p, _)| p == &root) {
+                    return Err(ToolFailure::failed(format!("{display_root}: {err}")));
+                }
+                result
+                    .files
+                    .into_iter()
+                    .filter_map(|rel| {
+                        let rel_str = rel.to_str()?.to_string();
+                        let abs = root.join(&rel);
+                        let display = display_path(&abs, ctx.cwd);
+                        Some(Candidate {
+                            abs,
+                            rel: rel_str,
+                            display,
+                        })
+                    })
+                    .collect()
+            }
+            FileKind::Symlink | FileKind::Other => {
+                return Err(ToolFailure::failed(format!(
+                    "{display_root} is not a regular file or directory"
+                )));
+            }
+        };
+
+        let candidates: Vec<Candidate> = match &glob_matcher {
+            Some(m) => candidates
+                .into_iter()
+                .filter(|c| m.is_match(&c.rel))
+                .collect(),
+            None => candidates,
+        };
+
+        let mut hits: Vec<FileHit> = Vec::new();
+        let mut binary_skipped = 0usize;
+        let mut unreadable = 0usize;
+
+        for candidate in &candidates {
+            let raw = match ctx.fs.read_file(&candidate.abs) {
+                Ok(bytes) => bytes,
+                Err(_) => {
+                    // A file that fails to read mid-walk does not abort the search: a search
+                    // that dies on one unreadable file is useless in exactly the repositories
+                    // where search matters most (permission-mixed trees, mid-build races on a
+                    // lockfile, etc). It is reported in a trailing note instead, and every
+                    // other file's matches are still returned.
+                    unreadable += 1;
+                    continue;
+                }
+            };
+            if raw.is_empty() {
+                continue;
+            }
+            let sniff_len = raw.len().min(BINARY_SNIFF_BYTES);
+            if looks_binary(&raw[..sniff_len]) {
+                binary_skipped += 1;
+                continue;
+            }
+            // Lossy decode, matching `read`'s own choice (spec §8.1: "non-UTF-8 that is not
+            // NUL-bearing is decoded lossily and read"): the binary sniff only rules out a NUL
+            // in the first 8 KiB, so a file can still pass it and contain an invalid UTF-8
+            // sequence later — e.g. a stray Latin-1 byte deep in a mostly-ASCII log. Lossy
+            // decode turns that into U+FFFD REPLACEMENT CHARACTER on the offending line rather
+            // than panicking or corrupting neighbouring lines; the same one-line-at-a-time
+            // structure that gives `.` its no-newline-crossing behaviour also contains the
+            // damage to the line it occurred on.
+            let text = String::from_utf8_lossy(&raw).into_owned();
+            let lines: Vec<String> = text.lines().map(str::to_string).collect();
+            let match_idx: Vec<usize> = lines
+                .iter()
+                .enumerate()
+                .filter(|(_, line)| regex.is_match(line))
+                .map(|(i, _)| i)
+                .collect();
+            if match_idx.is_empty() {
+                continue;
+            }
+            hits.push(FileHit {
+                display: candidate.display.clone(),
+                lines,
+                match_idx,
+            });
+        }
+
+        let total_matches: usize = hits.iter().map(|h| h.match_idx.len()).sum();
+        let num_files = hits.len();
+
+        let mut body = if total_matches == 0 {
+            format!("[no matches for \"{}\" under {display_root}]", args.pattern)
+        } else {
+            match mode {
+                Mode::Content => hits
+                    .iter()
+                    .map(|h| content_blocks(&h.display, &h.lines, &h.match_idx, context))
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+                Mode::Files => {
+                    let list = hits
+                        .iter()
+                        .map(|h| h.display.clone())
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    format!("{list}\n[{total_matches} matches in {num_files} files]")
+                }
+                Mode::Count => {
+                    let list = hits
+                        .iter()
+                        .map(|h| format!("{}:{}", h.display, h.match_idx.len()))
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    format!("{list}\n[{total_matches} matches in {num_files} files]")
+                }
+            }
+        };
+
+        if binary_skipped > 0 {
+            body.push_str(&format!("\n[skipped {binary_skipped} binary files]"));
+        }
+        if unreadable > 0 {
+            body.push_str(&format!("\n[skipped {unreadable} unreadable files]"));
+        }
+
+        Ok(body)
+    }
+
+    fn evicted_body(
+        &self,
+        args: &serde_json::Value,
+        full: &str,
+        evicted: &Eviction,
+        budget: PreviewBudget,
+    ) -> String {
+        // Unlike `read`, the raw match list exists nowhere else once this preview replaces it
+        // (spec §7), so the preview has to be a *lossless summary*, not a truncated excerpt —
+        // per-file counts rather than a head/tail of the match list, which would describe two
+        // directories out of four hundred (§11.4's own phrasing). The trait signature hands
+        // this method `full: &str` and `args`, not a `ToolContext` — it cannot re-run the
+        // search — so the per-file counts are recovered by parsing `full`, and `args["mode"]`
+        // says which of the three output shapes it is in.
+        let mode = args
+            .get("mode")
+            .and_then(|v| v.as_str())
+            .unwrap_or("content");
+        let advice = "[narrow with path or glob, or use mode=\"files\"]";
+
+        if mode == "files" {
+            // `files` mode never recorded a count, only "this file has at least one match" —
+            // reporting a fabricated match count would be worse than reporting none, so this
+            // branch summarizes file names only, not counts.
+            let files: Vec<String> = full
+                .lines()
+                .filter(|l| !l.starts_with('['))
+                .map(str::to_string)
+                .collect();
+            let notice = format!(
+                "[{} files — too large to show; full output saved to {} (~{})]",
+                files.len(),
+                evicted.path,
+                human_tokens(evicted.tokens)
+            );
+            return clamp_evicted(&notice, &files, advice, budget);
+        }
+
+        let mut counts: Vec<(String, u64)> = if mode == "count" {
+            parse_count_lines(full)
+        } else {
+            parse_content_lines(full)
+        };
+        // Busiest files first: the file with the most matches is the most useful one to see
+        // while deciding how to narrow, and it is what §11.4's worked example itself shows
+        // (143, then 98, then 71 — strictly descending).
+        counts.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+
+        let total: u64 = counts.iter().map(|(_, c)| c).sum();
+        let nfiles = counts.len();
+        let notice = format!(
+            "[{total} matches in {nfiles} files — too large to show; full output saved to {} \
+             (~{})]",
+            evicted.path,
+            human_tokens(evicted.tokens)
+        );
+        let lines: Vec<String> = counts.iter().map(|(p, c)| format!("{p}: {c}")).collect();
+        clamp_evicted(&notice, &lines, advice, budget)
+    }
+
+    fn render_call(&self, args: &serde_json::Value) -> String {
+        let pattern = args
+            .get("pattern")
+            .and_then(|v| v.as_str())
+            .unwrap_or("<invalid args>");
+        match args.get("path").and_then(|v| v.as_str()) {
+            Some(path) => format!("grep \"{pattern}\" in {path}"),
+            None => format!("grep \"{pattern}\""),
+        }
+    }
+
+    fn render_result(&self, args: &serde_json::Value, result: ResultView<'_>) -> String {
+        match result {
+            ResultView::Ok { body } => {
+                let mode = args
+                    .get("mode")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("content");
+                if mode == "files" || mode == "count" {
+                    first_bracket_note(body)
+                        .unwrap_or_else(|| format!("{} lines", body.lines().count()))
+                } else {
+                    format!("{} lines", body.lines().count())
+                }
+            }
+            ResultView::Failed { message, .. } => message.to_string(),
+            ResultView::Synthetic { message, .. } => message.to_string(),
+            ResultView::Evicted { body, .. } => {
+                first_bracket_note(body).unwrap_or_else(|| body.to_string())
+            }
+        }
+    }
+}
+
+/// One file's content-mode output: match lines (`path:line:text`) and context lines
+/// (`path-line-text`), grouped by proximity with a bare `--` between non-adjacent groups
+/// (spec §8.5, GNU grep's own convention). `match_idx` is 0-based and ascending, `context` is
+/// how many neighbouring lines to pull in on each side of a match.
+fn content_blocks(display: &str, lines: &[String], match_idx: &[usize], context: usize) -> String {
+    // With no context requested, GNU grep never emits `--`: the separator exists to mark a
+    // gap *inside a shown block of context lines*, and with `context: 0` there is no such
+    // block — every match is printed on its own line, however far apart the matches are.
+    if context == 0 {
+        return match_idx
+            .iter()
+            .map(|&i| format!("{display}:{}:{}", i + 1, lines[i]))
+            .collect::<Vec<_>>()
+            .join("\n");
+    }
+
+    let mut is_match = vec![false; lines.len()];
+    for &i in match_idx {
+        is_match[i] = true;
+    }
+
+    let mut ranges: Vec<(usize, usize)> = Vec::new();
+    for &m in match_idx {
+        let start = m.saturating_sub(context);
+        let end = (m + context).min(lines.len().saturating_sub(1));
+        if let Some(last) = ranges.last_mut()
+            && start <= last.1 + 1
+        {
+            last.1 = last.1.max(end);
+            continue;
+        }
+        ranges.push((start, end));
+    }
+
+    let mut out: Vec<String> = Vec::new();
+    for (gi, &(start, end)) in ranges.iter().enumerate() {
+        if gi > 0 {
+            out.push("--".to_string());
+        }
+        for line_idx in start..=end {
+            let n = line_idx + 1;
+            let text = &lines[line_idx];
+            if is_match[line_idx] {
+                out.push(format!("{display}:{n}:{text}"));
+            } else {
+                out.push(format!("{display}-{n}-{text}"));
+            }
+        }
+    }
+    out.join("\n")
+}
+
+/// Maps a `stat` failure on grep's `path` argument, which may name either a file or a
+/// directory, so it cannot borrow `read`'s file-specific "no such file" wording verbatim.
+fn map_root_err(display: &str, e: &io::Error) -> ToolFailure {
+    match e.kind() {
+        io::ErrorKind::NotFound => {
+            ToolFailure::failed(format!("no such file or directory: {display}"))
+        }
+        _ => ToolFailure::failed(format!("{display}: {e}")),
+    }
+}
+
+/// The first `[...]` note in `body`, if any line is one — same convention every tool's
+/// renderer uses (spec §8).
+fn first_bracket_note(body: &str) -> Option<String> {
+    body.lines()
+        .find(|line| line.starts_with('[') && line.ends_with(']'))
+        .map(|line| line.to_string())
+}
+
+/// `~91k tokens`, `~420 tokens` below 1000 — grep's own eviction notice quotes a token count
+/// (spec §11.4), and no other tool's `evicted_body` does, so this rounding is local rather
+/// than joining `preview::human_bytes` (which is byte, not token, units).
+fn human_tokens(n: u64) -> String {
+    if n < 1000 {
+        format!("~{n} tokens")
+    } else {
+        format!("~{}k tokens", ((n as f64) / 1000.0).round() as u64)
+    }
+}
+
+/// If `line` has content mode's match-line shape `path:N:text`, returns `path`. Context lines
+/// (`path-N-text`), `--` separators, and bracket notes all return `None`. Used only by
+/// `evicted_body`, which has no filesystem access and must recover per-file counts by reading
+/// the body a previous call already produced.
+fn match_line_path(line: &str) -> Option<&str> {
+    let colon = line.find(':')?;
+    let (path, rest) = line.split_at(colon);
+    let rest = &rest[1..];
+    let digit_end = rest.find(':')?;
+    let (digits, _) = rest.split_at(digit_end);
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    Some(path)
+}
+
+/// Tallies content-mode match lines (`path:N:text`) by path, ignoring context lines, `--`
+/// separators, and bracket notes.
+fn parse_content_lines(full: &str) -> Vec<(String, u64)> {
+    let mut tally: Vec<(String, u64)> = Vec::new();
+    for line in full.lines() {
+        if line == "--" || line.starts_with('[') {
+            continue;
+        }
+        let Some(path) = match_line_path(line) else {
+            continue;
+        };
+        match tally.iter_mut().find(|(p, _)| p == path) {
+            Some(entry) => entry.1 += 1,
+            None => tally.push((path.to_string(), 1)),
+        }
+    }
+    tally
+}
+
+/// Parses count-mode's own `path:N` lines directly — no ambiguity to resolve, unlike content
+/// mode's `path:N:text`, since count mode's whole remainder after the path is the digit count.
+fn parse_count_lines(full: &str) -> Vec<(String, u64)> {
+    full.lines()
+        .filter(|l| !l.starts_with('['))
+        .filter_map(|line| {
+            let colon = line.rfind(':')?;
+            let (path, rest) = line.split_at(colon);
+            let n: u64 = rest[1..].parse().ok()?;
+            Some((path.to_string(), n))
+        })
+        .collect()
+}
+
+/// Assembles `notice`, as many `lines` as fit under `budget.max_bytes`, an omission marker if
+/// any were dropped, and `advice` — with `notice` and `advice` always present regardless of
+/// the budget, because losing either is worse than a few extra bytes: `notice` is the only
+/// place `evicted.path` and `evicted.tokens` appear, and `advice` is the only actionable
+/// instruction in the whole preview.
+fn clamp_evicted(notice: &str, lines: &[String], advice: &str, budget: PreviewBudget) -> String {
+    let reserved = notice.len() + 1 + advice.len() + 1;
+    let available = budget.max_bytes.saturating_sub(reserved);
+
+    let mut kept: Vec<String> = Vec::new();
+    let mut used = 0usize;
+    for line in lines {
+        let cost = line.len() + 1;
+        if used + cost > available {
+            break;
+        }
+        kept.push(line.clone());
+        used += cost;
+    }
+    let mut omitted = lines.len() - kept.len();
+    if omitted > 0 {
+        // The omission marker itself takes space, and its digit count depends on how many
+        // lines got kept — so this shrinks `kept` until the marker fits too, rather than
+        // reserving a guessed amount of headroom up front.
+        loop {
+            let marker = format!("… {omitted} more files");
+            if used + marker.len() < available || kept.is_empty() {
+                kept.push(marker);
+                break;
+            }
+            let last = kept.pop().expect("kept is non-empty, checked above");
+            used -= last.len() + 1;
+            omitted += 1;
+        }
+    }
+
+    if kept.is_empty() {
+        format!("{notice}\n{advice}")
+    } else {
+        format!("{notice}\n{}\n{advice}", kept.join("\n"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testutil::{FailOn, FailingFs, RecordingFs, TempDir, ctx};
+
+    // ---- content mode ----
+
+    #[test]
+    fn content_mode_returns_path_line_text_sorted_by_path_then_line() {
+        let dir = TempDir::new("grep-content-basic");
+        dir.write("a.txt", "one\ntwo\nthree\n");
+        dir.write("b.txt", "two again\nfour\n");
+        let local = crate::ops::local::LocalFsOperations;
+        let context = ctx(dir.path(), &local);
+
+        let out = Grep
+            .execute(&context, serde_json::json!({ "pattern": "two" }))
+            .unwrap();
+
+        // Walker order is a per-level-sorted DFS (spec §8.5's own determinism clause), which
+        // for this flat two-file fixture is exactly path-then-line order — pinned here rather
+        // than re-sorted (Task 3 review: "walker-order divergence adjudicated fine, §8.5
+        // itself specifies per-level-sorted DFS").
+        assert_eq!(out, "a.txt:2:two\nb.txt:1:two again");
+    }
+
+    #[test]
+    fn context_emits_neighbour_lines_and_a_separator_between_non_adjacent_groups() {
+        let dir = TempDir::new("grep-content-context");
+        dir.write(
+            "a.txt",
+            "l1\nl2 MATCH\nl3\nl4\nl5\nl6\nl7\nl8 MATCH\nl9\nl10\n",
+        );
+        let local = crate::ops::local::LocalFsOperations;
+        let context = ctx(dir.path(), &local);
+
+        let out = Grep
+            .execute(
+                &context,
+                serde_json::json!({ "pattern": "MATCH", "context": 2 }),
+            )
+            .unwrap();
+
+        assert_eq!(
+            out,
+            "a.txt-1-l1\n\
+             a.txt:2:l2 MATCH\n\
+             a.txt-3-l3\n\
+             a.txt-4-l4\n\
+             --\n\
+             a.txt-6-l6\n\
+             a.txt-7-l7\n\
+             a.txt:8:l8 MATCH\n\
+             a.txt-9-l9\n\
+             a.txt-10-l10"
+        );
+    }
+
+    #[test]
+    fn adjacent_context_ranges_merge_into_one_group_without_a_separator() {
+        let dir = TempDir::new("grep-content-merge");
+        dir.write("a.txt", "l1 MATCH\nl2\nl3\nl4 MATCH\nl5\n");
+        let local = crate::ops::local::LocalFsOperations;
+        let context = ctx(dir.path(), &local);
+
+        let out = Grep
+            .execute(
+                &context,
+                serde_json::json!({ "pattern": "MATCH", "context": 1 }),
+            )
+            .unwrap();
+
+        assert!(
+            !out.contains("--"),
+            "ranges [1..=2] and [3..=5] (1-based) touch, so they must merge: {out}"
+        );
+        assert_eq!(
+            out,
+            "a.txt:1:l1 MATCH\na.txt-2-l2\na.txt-3-l3\na.txt:4:l4 MATCH\na.txt-5-l5"
+        );
+    }
+
+    // ---- files / count modes ----
+
+    #[test]
+    fn files_mode_returns_each_matching_path_once() {
+        let dir = TempDir::new("grep-files-mode");
+        dir.write("a.txt", "hit\nhit again\n");
+        dir.write("b.txt", "hit\n");
+        dir.write("c.txt", "nothing here\n");
+        let local = crate::ops::local::LocalFsOperations;
+        let context = ctx(dir.path(), &local);
+
+        let out = Grep
+            .execute(
+                &context,
+                serde_json::json!({ "pattern": "hit", "mode": "files" }),
+            )
+            .unwrap();
+
+        assert_eq!(out, "a.txt\nb.txt\n[3 matches in 2 files]");
+    }
+
+    #[test]
+    fn count_mode_returns_path_colon_count() {
+        let dir = TempDir::new("grep-count-mode");
+        dir.write("a.txt", "hit\nhit again\nhit once more\n");
+        dir.write("b.txt", "hit\n");
+        let local = crate::ops::local::LocalFsOperations;
+        let context = ctx(dir.path(), &local);
+
+        let out = Grep
+            .execute(
+                &context,
+                serde_json::json!({ "pattern": "hit", "mode": "count" }),
+            )
+            .unwrap();
+
+        assert_eq!(out, "a.txt:3\nb.txt:1\n[4 matches in 2 files]");
+    }
+
+    // ---- case_insensitive, glob, path (dir and file), .git ----
+
+    #[test]
+    fn case_insensitive_widens_the_result_set() {
+        let dir = TempDir::new("grep-case-insensitive");
+        dir.write("a.txt", "HELLO world\n");
+        let local = crate::ops::local::LocalFsOperations;
+        let context = ctx(dir.path(), &local);
+
+        let sensitive = Grep
+            .execute(&context, serde_json::json!({ "pattern": "hello" }))
+            .unwrap();
+        assert!(sensitive.starts_with("[no matches"));
+
+        let insensitive = Grep
+            .execute(
+                &context,
+                serde_json::json!({ "pattern": "hello", "case_insensitive": true }),
+            )
+            .unwrap();
+        assert_eq!(insensitive, "a.txt:1:HELLO world");
+    }
+
+    #[test]
+    fn glob_narrows_the_search_to_matching_paths() {
+        let dir = TempDir::new("grep-glob-narrow");
+        dir.write("a.rs", "needle\n");
+        dir.write("a.md", "needle\n");
+        let local = crate::ops::local::LocalFsOperations;
+        let context = ctx(dir.path(), &local);
+
+        let out = Grep
+            .execute(
+                &context,
+                serde_json::json!({ "pattern": "needle", "glob": "*.rs" }),
+            )
+            .unwrap();
+
+        assert_eq!(out, "a.rs:1:needle");
+    }
+
+    #[test]
+    fn path_pointing_at_a_directory_scopes_the_search() {
+        let dir = TempDir::new("grep-path-dir");
+        dir.write("src/a.rs", "needle\n");
+        dir.write("other/b.rs", "needle\n");
+        let local = crate::ops::local::LocalFsOperations;
+        let context = ctx(dir.path(), &local);
+
+        let out = Grep
+            .execute(
+                &context,
+                serde_json::json!({ "pattern": "needle", "path": "src" }),
+            )
+            .unwrap();
+
+        assert_eq!(out, "src/a.rs:1:needle");
+    }
+
+    #[test]
+    fn path_pointing_at_a_single_file_works() {
+        let dir = TempDir::new("grep-path-file");
+        dir.write("a.txt", "needle here\nnothing\n");
+        dir.write("b.txt", "needle here too\n");
+        let local = crate::ops::local::LocalFsOperations;
+        let context = ctx(dir.path(), &local);
+
+        let out = Grep
+            .execute(
+                &context,
+                serde_json::json!({ "pattern": "needle", "path": "a.txt" }),
+            )
+            .unwrap();
+
+        assert_eq!(out, "a.txt:1:needle here");
+    }
+
+    #[test]
+    fn dot_git_is_never_searched() {
+        let dir = TempDir::new("grep-skip-git");
+        dir.write(".git/config", "needle\n");
+        dir.write("src/main.rs", "needle\n");
+        let local = crate::ops::local::LocalFsOperations;
+        let context = ctx(dir.path(), &local);
+
+        let out = Grep
+            .execute(&context, serde_json::json!({ "pattern": "needle" }))
+            .unwrap();
+
+        assert_eq!(out, "src/main.rs:1:needle");
+    }
+
+    // ---- binary skip, no matches, unreadable ----
+
+    #[test]
+    fn binary_files_are_skipped_and_counted() {
+        let dir = TempDir::new("grep-binary-skip");
+        dir.write("a.txt", "needle\n");
+        dir.write("b.bin", "needle\0binary");
+        let local = crate::ops::local::LocalFsOperations;
+        let context = ctx(dir.path(), &local);
+
+        let out = Grep
+            .execute(&context, serde_json::json!({ "pattern": "needle" }))
+            .unwrap();
+
+        assert_eq!(out, "a.txt:1:needle\n[skipped 1 binary files]");
+    }
+
+    #[test]
+    fn no_matches_names_the_pattern_and_the_root_not_an_empty_string() {
+        let dir = TempDir::new("grep-no-matches");
+        dir.write("a.txt", "nothing relevant\n");
+        let local = crate::ops::local::LocalFsOperations;
+        let context = ctx(dir.path(), &local);
+
+        let out = Grep
+            .execute(&context, serde_json::json!({ "pattern": "TODO" }))
+            .unwrap();
+
+        assert_eq!(out, "[no matches for \"TODO\" under .]");
+        assert!(!out.is_empty());
+    }
+
+    #[test]
+    fn unreadable_file_mid_walk_does_not_abort_the_search() {
+        let dir = TempDir::new("grep-fault-injection");
+        let a = dir.write("a.txt", "needle\n");
+        dir.write("b.txt", "needle too\n");
+        let local = crate::ops::local::LocalFsOperations;
+        let failing = FailingFs::new(&local, FailOn::ReadFile(a, io::ErrorKind::PermissionDenied));
+        let context = ctx(dir.path(), &failing);
+
+        let out = Grep
+            .execute(&context, serde_json::json!({ "pattern": "needle" }))
+            .unwrap();
+
+        assert_eq!(out, "b.txt:1:needle too\n[skipped 1 unreadable files]");
+    }
+
+    // ---- non-UTF-8 content ----
+
+    #[test]
+    fn invalid_utf8_content_past_the_sniff_is_decoded_lossily_not_panicking() {
+        // The binary sniff only inspects the first BINARY_SNIFF_BYTES for a NUL, so a file can
+        // still pass it and contain an invalid UTF-8 byte later — testutil's `TempDir::write`
+        // takes `&str`, which by construction cannot hold invalid UTF-8, so this fixture is
+        // built with a direct `std::fs::write` of raw bytes, mirroring edit.rs's own
+        // `invalid_utf8_outside_the_edited_region_is_preserved_byte_for_byte` precedent for
+        // exactly this need.
+        let dir = TempDir::new("grep-invalid-utf8");
+        let path = dir.path().join("a.bin");
+        let bytes: Vec<u8> = [
+            b"needle line\n".as_slice(),
+            &[0xFF, 0xFE],
+            b" trailing\nneedle again\n".as_slice(),
+        ]
+        .concat();
+        std::fs::write(&path, &bytes).expect("write fixture");
+        let local = crate::ops::local::LocalFsOperations;
+        let context = ctx(dir.path(), &local);
+
+        let out = Grep
+            .execute(&context, serde_json::json!({ "pattern": "needle" }))
+            .unwrap();
+
+        assert_eq!(
+            out, "a.bin:1:needle line\na.bin:3:needle again",
+            "the middle line (invalid UTF-8, no needle) contributes no match line; the two \
+             surrounding needle lines are unaffected: {out}"
+        );
+    }
+
+    // ---- invalid pattern ----
+
+    #[test]
+    fn invalid_pattern_is_invalid_args_carrying_the_regex_message() {
+        let dir = TempDir::new("grep-invalid-pattern");
+        let local = crate::ops::local::LocalFsOperations;
+        let context = ctx(dir.path(), &local);
+
+        let err = Grep
+            .execute(&context, serde_json::json!({ "pattern": "(unclosed" }))
+            .unwrap_err();
+
+        assert_eq!(err.class(), hephaestus_events::ErrorClass::InvalidRequest);
+        assert!(err.message().starts_with("grep:"));
+        assert!(err.message().len() > "grep: ".len());
+    }
+
+    #[test]
+    fn lookahead_pattern_is_rejected_loudly_not_silently_mismatched() {
+        let dir = TempDir::new("grep-lookahead");
+        let local = crate::ops::local::LocalFsOperations;
+        let context = ctx(dir.path(), &local);
+
+        let err = Grep
+            .execute(&context, serde_json::json!({ "pattern": "(?=x)" }))
+            .unwrap_err();
+
+        assert_eq!(err.class(), hephaestus_events::ErrorClass::InvalidRequest);
+    }
+
+    // ---- determinism ----
+
+    #[test]
+    fn two_consecutive_runs_produce_byte_identical_output() {
+        let dir = TempDir::new("grep-determinism");
+        dir.write("a.txt", "needle\n");
+        dir.write("b/c.txt", "needle too\n");
+        let local = crate::ops::local::LocalFsOperations;
+        let context = ctx(dir.path(), &local);
+
+        let first = Grep
+            .execute(&context, serde_json::json!({ "pattern": "needle" }))
+            .unwrap();
+        let second = Grep
+            .execute(&context, serde_json::json!({ "pattern": "needle" }))
+            .unwrap();
+
+        assert_eq!(first, second);
+    }
+
+    // ---- eviction ----
+
+    #[test]
+    fn evicted_body_over_a_500_file_result_lists_per_file_counts_and_ends_with_advice() {
+        let dir = TempDir::new("grep-eviction-500");
+        for i in 0..500 {
+            let count = (i % 5) + 1;
+            let content = "needle\n".repeat(count);
+            dir.write(&format!("f{i:04}.txt"), &content);
+        }
+        let local = crate::ops::local::LocalFsOperations;
+        let context = ctx(dir.path(), &local);
+        let full = Grep
+            .execute(&context, serde_json::json!({ "pattern": "needle" }))
+            .unwrap();
+
+        let evicted = Eviction {
+            path: ".hephaestus/out/deadbeef.txt".to_string(),
+            bytes: 500_000,
+            tokens: 91_431,
+        };
+        let budget = PreviewBudget {
+            head_lines: 0,
+            tail_lines: 0,
+            max_bytes: 2000,
+        };
+
+        let body = Grep.evicted_body(
+            &serde_json::json!({ "pattern": "needle" }),
+            &full,
+            &evicted,
+            budget,
+        );
+
+        let expected_total: usize = (0..500).map(|i| (i % 5) + 1).sum();
+        assert!(body.starts_with(&format!("[{expected_total} matches in 500 files")));
+        assert!(body.contains(&evicted.path));
+        assert!(body.contains("91k tokens"));
+        assert!(body.ends_with("[narrow with path or glob, or use mode=\"files\"]"));
+        assert!(body.len() <= budget.max_bytes);
+        // Busiest files first, strictly: whatever fits within the clamp is non-increasing by
+        // count. A budget this small (2000 bytes for a notional 500-file listing) will not fit
+        // every file — that omission is exactly what the "… N more files" marker before the
+        // notice is for — so this reads the counts that DID survive the clamp, in order, and
+        // checks they never increase, rather than asserting a specific low-count file remains.
+        let kept_counts: Vec<u64> = body
+            .lines()
+            .filter_map(|line| line.rsplit_once(": ").and_then(|(_, n)| n.parse().ok()))
+            .collect();
+        assert!(
+            kept_counts.len() > 1,
+            "expected more than one per-file line to survive the clamp: {body}"
+        );
+        assert!(
+            kept_counts.windows(2).all(|w| w[0] >= w[1]),
+            "counts should be non-increasing: {kept_counts:?}"
+        );
+        assert_eq!(kept_counts[0], 5, "the busiest files must sort first");
+    }
+
+    #[test]
+    fn evicted_body_on_count_mode_output_reuses_its_own_counts() {
+        let full = "a.txt:3\nb.txt:7\nc.txt:1\n[11 matches in 3 files]";
+        let evicted = Eviction {
+            path: ".hephaestus/out/abc.txt".to_string(),
+            bytes: 100,
+            tokens: 50,
+        };
+        let budget = PreviewBudget {
+            head_lines: 0,
+            tail_lines: 0,
+            max_bytes: 500,
+        };
+
+        let body = Grep.evicted_body(
+            &serde_json::json!({ "pattern": "x", "mode": "count" }),
+            full,
+            &evicted,
+            budget,
+        );
+
+        assert!(body.starts_with("[11 matches in 3 files"));
+        assert!(body.contains("b.txt: 7"));
+        assert!(body.ends_with("[narrow with path or glob, or use mode=\"files\"]"));
+    }
+
+    #[test]
+    fn evicted_body_on_files_mode_output_lists_names_without_fabricating_counts() {
+        let full = "a.txt\nb.txt\nc.txt\n[3 matches in 3 files]";
+        let evicted = Eviction {
+            path: ".hephaestus/out/def.txt".to_string(),
+            bytes: 100,
+            tokens: 50,
+        };
+        let budget = PreviewBudget {
+            head_lines: 0,
+            tail_lines: 0,
+            max_bytes: 500,
+        };
+
+        let body = Grep.evicted_body(
+            &serde_json::json!({ "pattern": "x", "mode": "files" }),
+            full,
+            &evicted,
+            budget,
+        );
+
+        assert!(body.starts_with("[3 files"));
+        assert!(
+            !body.contains(": "),
+            "files mode has no counts to report: {body}"
+        );
+        assert!(body.contains("a.txt"));
+        assert!(body.ends_with("[narrow with path or glob, or use mode=\"files\"]"));
+    }
+
+    // ---- seam path guarantee (Task 3's pattern) ----
+
+    #[test]
+    fn seam_calls_receive_exactly_resolve_of_cwd_and_path_arg() {
+        let dir = TempDir::new("grep-path-guarantee");
+        dir.write("sub/a.txt", "needle\n");
+        let recording = RecordingFs::new();
+        let context = ctx(dir.path(), &recording);
+
+        Grep.execute(
+            &context,
+            serde_json::json!({ "pattern": "needle", "path": "sub" }),
+        )
+        .unwrap();
+
+        let expected_root = crate::path::resolve(dir.path(), "sub");
+        let expected_file = expected_root.join("a.txt");
+        assert_eq!(
+            recording.recorded_calls(),
+            vec![
+                ("stat", expected_root.clone()),
+                ("read_dir", expected_root),
+                ("read_file", expected_file),
+            ]
+        );
+    }
+
+    // ---- renderers ----
+
+    #[test]
+    fn render_call_formats_pattern_and_path() {
+        assert_eq!(
+            Grep.render_call(&serde_json::json!({ "pattern": "unwrap\\(", "path": "crates" })),
+            "grep \"unwrap\\(\" in crates"
+        );
+    }
+
+    #[test]
+    fn render_call_omits_in_clause_when_path_is_absent() {
+        assert_eq!(
+            Grep.render_call(&serde_json::json!({ "pattern": "TODO" })),
+            "grep \"TODO\""
+        );
+    }
+
+    #[test]
+    fn render_call_does_not_panic_on_malformed_args() {
+        assert!(!Grep.render_call(&serde_json::json!({})).is_empty());
+        assert!(!Grep.render_call(&serde_json::Value::Null).is_empty());
+    }
+
+    #[test]
+    fn render_result_uses_the_bodys_note_in_files_and_count_mode() {
+        let body_ok = ResultView::Ok {
+            body: "a.txt\nb.txt\n[2 matches in 2 files]",
+        };
+        assert_eq!(
+            Grep.render_result(&serde_json::json!({ "mode": "files" }), body_ok),
+            "[2 matches in 2 files]"
+        );
+
+        let count_ok = ResultView::Ok {
+            body: "a.txt:3\n[3 matches in 1 files]",
+        };
+        assert_eq!(
+            Grep.render_result(&serde_json::json!({ "mode": "count" }), count_ok),
+            "[3 matches in 1 files]"
+        );
+    }
+
+    #[test]
+    fn render_result_uses_a_line_count_in_content_mode() {
+        let ok = ResultView::Ok {
+            body: "a.txt:1:x\na.txt:2:y",
+        };
+        assert_eq!(Grep.render_result(&serde_json::json!({}), ok), "2 lines");
+    }
+
+    #[test]
+    fn render_result_does_not_panic_on_malformed_args() {
+        let failed = ResultView::Failed {
+            class: hephaestus_events::ErrorClass::ToolFailure,
+            message: "boom",
+        };
+        assert_eq!(Grep.render_result(&serde_json::Value::Null, failed), "boom");
+    }
+
+    // ---- args ----
+
+    #[test]
+    fn unknown_argument_is_invalid_args() {
+        let dir = TempDir::new("grep-unknown-arg");
+        let local = crate::ops::local::LocalFsOperations;
+        let context = ctx(dir.path(), &local);
+
+        let err = Grep
+            .execute(
+                &context,
+                serde_json::json!({ "pattern": "x", "recursive": true }),
+            )
+            .unwrap_err();
+
+        assert_eq!(err.class(), hephaestus_events::ErrorClass::InvalidRequest);
+        assert!(err.message().contains("recursive"));
+    }
+
+    #[test]
+    fn missing_root_is_a_failure_naming_the_path() {
+        let dir = TempDir::new("grep-missing-root");
+        let local = crate::ops::local::LocalFsOperations;
+        let context = ctx(dir.path(), &local);
+
+        let err = Grep
+            .execute(
+                &context,
+                serde_json::json!({ "pattern": "x", "path": "nope" }),
+            )
+            .unwrap_err();
+
+        assert_eq!(err.class(), hephaestus_events::ErrorClass::ToolFailure);
+        assert!(err.message().contains("nope"));
+    }
+
+    #[test]
+    fn input_schema_serializes_identically_across_calls() {
+        let a = serde_json::to_string(&Grep.input_schema()).unwrap();
+        let b = serde_json::to_string(&Grep.input_schema()).unwrap();
+        assert_eq!(a, b);
+    }
+}

@@ -6,6 +6,7 @@ use crate::ops::FileKind;
 use crate::path::{display_path, resolve};
 use crate::schema;
 use crate::tool::{ResultView, Tool, ToolContext, ToolFailure};
+use crate::walk::{BINARY_SNIFF_BYTES, looks_binary};
 
 /// `read` (spec §8.1): line-numbered paging over a text file.
 pub struct Read;
@@ -22,8 +23,6 @@ struct Args {
 /// enough that a stray 200k-line log does not have to rely on eviction to stay sane.
 const DEFAULT_LIMIT: u32 = 2000;
 const DEFAULT_OFFSET: u32 = 1;
-/// A NUL in this prefix means "binary"; the same sniff `grep` uses in Task 4.
-const BINARY_SNIFF_BYTES: usize = 8 * 1024;
 
 impl Tool for Read {
     fn name(&self) -> &'static str {
@@ -119,7 +118,7 @@ impl Tool for Read {
         }
 
         let sniff_len = raw.len().min(BINARY_SNIFF_BYTES);
-        if raw[..sniff_len].contains(&0u8) {
+        if looks_binary(&raw[..sniff_len]) {
             return Err(ToolFailure::failed(format!(
                 "{display} looks binary ({} bytes); read only reads text",
                 raw.len()
