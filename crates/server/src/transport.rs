@@ -18,7 +18,11 @@ use crate::dispatch::Server;
 /// (see [`read_message`]) rather than aborting the loop.
 #[derive(Debug)]
 pub enum ServeError {
-    /// Reading from `input` or writing to `output` failed.
+    /// Reading from `input` or writing to `output` failed. Notably, a client closing the
+    /// connection mid-session surfaces here as `std::io::ErrorKind::BrokenPipe` on the next
+    /// write — the eventual `main` should map that (`EPIPE`) to a clean process exit rather
+    /// than an error report, since "the other end hung up" is an ordinary way for a client to
+    /// be done, not a transport failure.
     Io(std::io::Error),
 }
 
@@ -45,19 +49,52 @@ impl std::error::Error for ServeError {
 /// A line that fails to parse becomes an error frame written to `output` (see [`read_message`])
 /// instead of a fatal error: one bad line must not kill the session. Only an IO failure ends
 /// the loop early.
+///
+/// **Precondition this single-threaded loop introduces, deviating from design.md §6.1's
+/// reader/writer-thread architecture:** design.md §6.1 puts a reader thread and a writer thread
+/// on either side of the dispatch thread specifically so a subscription push cannot deadlock
+/// behind a half-read request. Collapsing all three into one `read -> handle -> write` loop is
+/// sound only while both of the following hold:
+///
+/// 1. `handle` is non-blocking — it returns after doing in-memory work, never waiting on
+///    another message to arrive. If a future `core` integration lands a blocking turn loop
+///    inside `handle` (running a whole agent turn synchronously), `session/turn/interrupt` sent
+///    by the client cannot be read — let alone dispatched — until that turn finishes, because
+///    this loop is still blocked inside the very `handle` call the interrupt is meant to
+///    preempt.
+/// 2. Every notification this process emits originates from a client request. A client that
+///    pipelines many requests before reading any responses can deadlock: once this loop's
+///    writes and the client's writes both fill their OS pipe buffers, this loop is blocked
+///    writing a response the client isn't reading, and the client is blocked writing a request
+///    this loop isn't reading — neither side can make progress.
+///
+/// The moment either precondition breaks, the fix is the reader/writer-thread split design.md
+/// §6.1 already specifies, not a workaround bolted onto this loop.
 pub fn serve<R: BufRead, W: Write>(
     server: &mut Server,
     mut input: R,
     mut output: W,
 ) -> Result<(), ServeError> {
-    let mut line = String::new();
+    let mut buf: Vec<u8> = Vec::new();
     loop {
-        line.clear();
-        let bytes_read = input.read_line(&mut line).map_err(ServeError::Io)?;
+        buf.clear();
+        // `read_until` rather than `read_line`: `read_line` requires the bytes to be valid
+        // UTF-8 and returns `Err(InvalidData)` otherwise, which would propagate through this
+        // function's `?` and kill the whole session over one mangled line — the exact "one bad
+        // line must not kill the session" invariant this module documents. Reading raw bytes
+        // and lossily converting keeps the stream recoverable: the mangled line fails JSON
+        // parsing below (a normal `-32700`) and the next line still reads fine.
+        let bytes_read = input.read_until(b'\n', &mut buf).map_err(ServeError::Io)?;
         if bytes_read == 0 {
             return Ok(());
         }
-        let text = line.trim_end_matches(['\n', '\r']);
+        let lossy = String::from_utf8_lossy(&buf);
+        let text = lossy.trim_end_matches(['\n', '\r']);
+        if text.trim().is_empty() {
+            // NDJSON convention: a blank line carries no frame and is not a protocol error —
+            // skip it silently rather than answering a spurious `-32700`.
+            continue;
+        }
 
         let (id, parsed) = parse_line(text);
         match parsed {
@@ -146,19 +183,22 @@ fn parse_line(line: &str) -> (Option<RequestId>, Result<ClientMessage, RpcError>
             let text = e.to_string();
             // An adjacently-tagged enum's derived `Deserialize` reports an unrecognized tag
             // value via `serde::de::Error::unknown_variant`, which `serde_json` renders as
-            // "unknown variant `...`, expected one of ...". That is the one shape of failure
-            // that is JSON-RPC's actual `-32601 MethodNotFound`, distinct from every other
-            // envelope defect (missing fields, wrong types, wrong `jsonrpc`), which is
-            // `-32600 InvalidRequest`. This reads the *error text*, not `Request`'s variants —
-            // no method name is named here, so no `Request` matching leaks into this module.
-            let err = if text.contains("unknown variant") {
-                let method = value
-                    .get("method")
-                    .and_then(|m| m.as_str())
-                    .unwrap_or("<unreadable>");
-                RpcError::method_not_found(method)
-            } else {
-                RpcError::invalid_request(text)
+            // "unknown variant `...`, expected one of ...". That is JSON-RPC's actual
+            // `-32601 MethodNotFound` ONLY when the quoted variant is the `method` string
+            // itself. `Request`'s params also carry nested enums (`SessionEndReason`,
+            // `EventBody`, `ApprovalDecision`, ...), so a perfectly valid method with a bad
+            // *nested* value (e.g. `session/close` with `"reason":"bogus_reason"`) trips the
+            // exact same "unknown variant" message — misclassifying that as MethodNotFound
+            // would tell the client a real method doesn't exist. Comparing the quoted variant
+            // against `method` (read from the raw JSON `Value`, not from `Request` — no
+            // `Request` matching leaks into this module) distinguishes the two: everything
+            // else is `-32600 InvalidRequest`.
+            let method = value.get("method").and_then(|m| m.as_str());
+            let err = match method {
+                Some(method) if text.contains(&format!("unknown variant `{method}`")) => {
+                    RpcError::method_not_found(method)
+                }
+                _ => RpcError::invalid_request(text),
             };
             (id, Err(err))
         }
@@ -415,6 +455,119 @@ mod tests {
         }
     }
 
+    /// FIX 1 (reviewer, reproduced live): `Request` carries nested enums (`SessionEndReason`,
+    /// `EventBody`, `ApprovalDecision`, ...), so a bad *nested* value also trips serde's
+    /// "unknown variant" message — but the method name itself (`session/close`) is perfectly
+    /// valid. Only the method-name case is really `-32601`; a bad nested value is a malformed
+    /// request, `-32600`.
+    #[test]
+    fn bad_nested_enum_value_is_invalid_request_not_method_not_found() {
+        let mut server = test_server();
+        let mut input = String::new();
+        input.push_str(
+            "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"session/close\",\
+             \"params\":{\"session\":\"s1\",\"reason\":\"bogus_reason\"}}\n",
+        );
+
+        let mut output = Vec::new();
+        serve(&mut server, Cursor::new(input.into_bytes()), &mut output).unwrap();
+
+        let messages = parse_output(&output);
+        assert_eq!(messages.len(), 1);
+        let resp = response_of(&messages[0]);
+        assert_eq!(resp.id, Some(RequestId::Number(7)));
+        match &resp.outcome {
+            Outcome::Error(e) => assert_eq!(
+                e.code,
+                hephaestus_protocol::codes::INVALID_REQUEST,
+                "a bad *nested* enum value must not be misreported as MethodNotFound"
+            ),
+            other => panic!("expected an invalid-request error, got {other:?}"),
+        }
+    }
+
+    /// FIX 1: the genuinely-unknown-method case must still answer `-32601` (guards against an
+    /// overcorrection that makes every unknown-variant error `-32600`).
+    #[test]
+    fn genuinely_unknown_method_is_still_method_not_found() {
+        let mut server = test_server();
+        let mut input = String::new();
+        input.push_str(
+            "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"totally/unknown\",\"params\":{}}\n",
+        );
+
+        let mut output = Vec::new();
+        serve(&mut server, Cursor::new(input.into_bytes()), &mut output).unwrap();
+
+        let messages = parse_output(&output);
+        assert_eq!(messages.len(), 1);
+        let resp = response_of(&messages[0]);
+        assert_eq!(resp.id, Some(RequestId::Number(9)));
+        match &resp.outcome {
+            Outcome::Error(e) => {
+                assert_eq!(e.code, hephaestus_protocol::codes::METHOD_NOT_FOUND)
+            }
+            other => panic!("expected MethodNotFound, got {other:?}"),
+        }
+    }
+
+    /// FIX 2 (reviewer, reproduced live): a line with invalid UTF-8 must not kill the session —
+    /// `read_line` would return `Err(InvalidData)` and propagate through `serve`'s `?`, which
+    /// contradicts the module's own "one bad line must not kill the session" invariant. Feeds
+    /// [valid, invalid-UTF-8, valid]: the middle line must degrade to a `-32700` frame, and the
+    /// third line must still be answered.
+    #[test]
+    fn invalid_utf8_line_does_not_kill_the_session() {
+        let mut server = test_server();
+        let mut input = initialize_line(1).into_bytes();
+        input.extend_from_slice(b"\xff\xfe not valid utf-8 \xff\n");
+        input.extend_from_slice(create_session_line(2).as_bytes());
+
+        let mut output = Vec::new();
+        serve(&mut server, Cursor::new(input), &mut output).unwrap();
+
+        let messages = parse_output(&output);
+        assert_eq!(messages.len(), 3, "unexpected message count: {messages:?}");
+        match &response_of(&messages[0]).outcome {
+            Outcome::Result(Response::Initialized { .. }) => {}
+            other => panic!("expected Initialized, got {other:?}"),
+        }
+        match &response_of(&messages[1]).outcome {
+            Outcome::Error(e) => assert_eq!(e.code, hephaestus_protocol::codes::PARSE_ERROR),
+            other => panic!("expected a parse error for the invalid-UTF-8 line, got {other:?}"),
+        }
+        match &response_of(&messages[2]).outcome {
+            Outcome::Result(Response::SessionCreated { .. }) => {}
+            other => panic!("expected SessionCreated, got {other:?}"),
+        }
+    }
+
+    /// FOLD-IN (a): a whitespace-only line is NDJSON filler, not a malformed frame — it must be
+    /// skipped silently rather than answered with a spurious `-32700 id: null`. This deliberately
+    /// changes prior behavior (a blank line used to answer an error frame).
+    #[test]
+    fn whitespace_only_lines_are_skipped_silently() {
+        let mut server = test_server();
+        let mut input = String::new();
+        input.push('\n');
+        input.push_str("   \n");
+        input.push_str(&initialize_line(1));
+
+        let mut output = Vec::new();
+        serve(&mut server, Cursor::new(input.into_bytes()), &mut output).unwrap();
+
+        let messages = parse_output(&output);
+        assert_eq!(
+            messages.len(),
+            1,
+            "blank lines must produce no frames: {messages:?}"
+        );
+        match &response_of(&messages[0]).outcome {
+            Outcome::Result(Response::Initialized { .. }) => {}
+            other => panic!("expected Initialized, got {other:?}"),
+        }
+    }
+
     /// Test 4 (brief): U+2028/U+2029 are escaped on the wire so a JS `readline` client can't
     /// mistake them for line terminators, but the frame still parses back to an equal value —
     /// this exercises `write_message` directly, since it is the layer with the escaping
@@ -470,8 +623,12 @@ mod tests {
 
     /// A `Write` that appends into a `Rc<RefCell<Vec<u8>>>` shared with the test, so the test
     /// can inspect what has actually landed in the sink mid-loop rather than only after `serve`
-    /// returns.
-    struct SharedWriter(Rc<RefCell<Vec<u8>>>);
+    /// returns. Also counts `flush()` calls via a shared `Cell`: `write()` alone already makes
+    /// the bytes visible in `output` (it is a plain `Vec`, not a buffered OS pipe), so a test
+    /// that only checks `output` would stay green even if `write_message`'s `flush()` call were
+    /// deleted. The counter makes the flush itself, not just its incidental side effect,
+    /// observable.
+    struct SharedWriter(Rc<RefCell<Vec<u8>>>, Rc<Cell<usize>>);
 
     impl Write for SharedWriter {
         fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
@@ -479,6 +636,7 @@ mod tests {
             Ok(buf.len())
         }
         fn flush(&mut self) -> std::io::Result<()> {
+            self.1.set(self.1.get() + 1);
             Ok(())
         }
     }
@@ -492,6 +650,7 @@ mod tests {
         pos: usize,
         offset: usize,
         output: Rc<RefCell<Vec<u8>>>,
+        flush_count: Rc<Cell<usize>>,
         checked_after_first: Rc<Cell<bool>>,
     }
 
@@ -507,6 +666,10 @@ mod tests {
                 assert!(
                     !self.output.borrow().is_empty(),
                     "message 1 must already be flushed to the sink before line 2 is read"
+                );
+                assert!(
+                    self.flush_count.get() >= 1,
+                    "write_message's flush() must have run before line 2 is read"
                 );
                 self.checked_after_first.set(true);
             }
@@ -537,6 +700,7 @@ mod tests {
     fn output_is_flushed_per_message() {
         let mut server = test_server();
         let shared_output = Rc::new(RefCell::new(Vec::new()));
+        let flush_count = Rc::new(Cell::new(0));
         let checked = Rc::new(Cell::new(false));
 
         let reader = LineFeed {
@@ -547,9 +711,10 @@ mod tests {
             pos: 0,
             offset: 0,
             output: Rc::clone(&shared_output),
+            flush_count: Rc::clone(&flush_count),
             checked_after_first: Rc::clone(&checked),
         };
-        let writer = SharedWriter(Rc::clone(&shared_output));
+        let writer = SharedWriter(Rc::clone(&shared_output), Rc::clone(&flush_count));
 
         serve(&mut server, reader, writer).unwrap();
 
@@ -558,6 +723,11 @@ mod tests {
             "the mid-loop assertion in LineFeed::fill_buf never ran"
         );
         assert_eq!(parse_output(&shared_output.borrow()).len(), 2);
+        assert_eq!(
+            flush_count.get(),
+            2,
+            "each of the 2 messages should have triggered its own flush"
+        );
     }
 
     /// `read_message` in isolation: the public half of `parse_line`, exercised directly rather
