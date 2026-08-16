@@ -276,7 +276,7 @@ answered in §5.6: `code` is a **coarse routing category**, and the full typed v
 /// Validating newtype: deserialization rejects anything but the literal "2.0", so a non-JSON-RPC
 /// line fails at the envelope instead of somewhere confusing downstream. Same technique as
 /// `SurfaceRange`'s hand-written `Deserialize` in `events`.
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)] // Serialize is hand-written: derived unit-struct Serialize emits null, not "2.0"
 pub struct JsonRpcVersion;
 
 impl<'de> Deserialize<'de> for JsonRpcVersion { /* accepts only "2.0" */ }
@@ -326,10 +326,11 @@ pub struct JsonRpcNotification {
 }
 ```
 
-`Request`, `Response`, and `Notification` are **adjacently tagged** — `#[serde(tag = "method",
+`Request` and `Notification` are **adjacently tagged** — `#[serde(tag = "method",
 content = "params")]` — which is precisely JSON-RPC's `{"method": …, "params": …}` shape. So the
 typed enums *are* the wire format; there is no hand-written method-string dispatch table to
-drift out of sync with them.
+drift out of sync with them. (`Response` is *internally* tagged — `#[serde(tag = "type")]`,
+§5.5 — since a result payload has no method/params split.)
 
 **Batches are rejected** with `-32600`. JSON-RPC 2.0 permits array batching; MCP dropped it in
 later revisions, our client is a REPL, and supporting it would complicate the `handle` →

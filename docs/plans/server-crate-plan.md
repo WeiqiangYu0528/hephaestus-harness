@@ -108,7 +108,7 @@ pub const PROTOCOL_VERSION: u32 = 0;
 /// Validating newtype: deserialization accepts ONLY the literal "2.0", so a non-JSON-RPC line
 /// fails at the envelope instead of somewhere confusing downstream. Hand-written `Deserialize`,
 /// same technique as `SurfaceRange` in `events` (Global Constraint 14 note).
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)] // Serialize is hand-written: derived unit-struct Serialize emits null, not "2.0"
 pub struct JsonRpcVersion;
 
 impl JsonRpcVersion { pub const AS_STR: &'static str = "2.0"; }
