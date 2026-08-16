@@ -18,9 +18,25 @@
 use std::io::{BufRead, Write};
 
 use hephaestus_protocol::{
-    ClientMessage, JsonRpcVersion, Notification, Outcome, Request, RequestId, Response, RpcError,
-    ServerMessage,
+    ClientMessage, JsonRpcResponse, JsonRpcVersion, Notification, Outcome, Request, RequestId,
+    Response, RpcError, ServerMessage,
 };
+
+/// Recovers the `id` field from a hand-written line, if present and shaped like one of
+/// `RequestId`'s two forms (a JSON number or a JSON string) — used by `send_raw` to correlate a
+/// line the user typed the same way `request` correlates one it minted itself. Returns `None`
+/// for anything else: unparseable JSON, no `id` field, `id: null`, or an `id` of some other
+/// JSON type — all of which the server itself cannot attribute either, so `send_raw` falls back
+/// to reading exactly one frame.
+fn recover_id(line: &str) -> Option<RequestId> {
+    let value: serde_json::Value = serde_json::from_str(line).ok()?;
+    let id = value.get("id")?;
+    if let Some(n) = id.as_u64() {
+        Some(RequestId::Number(n))
+    } else {
+        id.as_str().map(|s| RequestId::Text(s.to_string()))
+    }
+}
 
 /// The client end of one NDJSON connection. Generic over the streams so the same code serves
 /// real pipes (`main`) and scripted fixtures (tests) — Global Constraint 10.
@@ -29,6 +45,7 @@ pub struct Connection<R: BufRead, W: Write> {
     writer: W,
     next_id: u64,
     trace: bool,
+    desynchronized: bool,
 }
 
 /// What can go wrong driving a `Connection`: transport failures and protocol-framing failures,
@@ -53,6 +70,15 @@ pub enum ClientError {
         /// The id the response actually carried.
         got: RequestId,
     },
+    /// Server answered without an id — it could not attribute a line to a request. The carried
+    /// error is surfaced so the user sees the actual `-32700`/`-32600` text instead of a bare
+    /// "something went wrong".
+    Undirected {
+        /// The server's own error for the line it could not attribute.
+        error: RpcError,
+    },
+    /// Framing is no longer trustworthy; later calls refuse rather than read a stale frame.
+    Desynchronized,
 }
 
 impl std::fmt::Display for ClientError {
@@ -68,6 +94,19 @@ impl std::fmt::Display for ClientError {
             ClientError::UnexpectedId { got } => {
                 write!(f, "response carried an id we never sent: {got:?}")
             }
+            ClientError::Undirected { error } => {
+                write!(
+                    f,
+                    "server could not attribute a line to any request: {} ({})",
+                    error.message, error.code
+                )
+            }
+            ClientError::Desynchronized => {
+                write!(
+                    f,
+                    "connection framing is no longer trustworthy; start a fresh connection"
+                )
+            }
         }
     }
 }
@@ -77,7 +116,10 @@ impl std::error::Error for ClientError {
         match self {
             ClientError::Io(e) => Some(e),
             ClientError::BadMessage { source, .. } => Some(source),
-            ClientError::Disconnected | ClientError::UnexpectedId { .. } => None,
+            ClientError::Disconnected
+            | ClientError::UnexpectedId { .. }
+            | ClientError::Undirected { .. }
+            | ClientError::Desynchronized => None,
         }
     }
 }
@@ -90,6 +132,7 @@ impl<R: BufRead, W: Write> Connection<R, W> {
             writer,
             next_id: 1,
             trace: false,
+            desynchronized: false,
         }
     }
 
@@ -101,6 +144,14 @@ impl<R: BufRead, W: Write> Connection<R, W> {
     /// Whether tracing is currently on.
     pub fn trace(&self) -> bool {
         self.trace
+    }
+
+    /// `true` once any path has left the framing untrustworthy — set by an `Undirected`
+    /// response during `request` and by `BadMessage` mid-`request` (see `correlate`). Modelled
+    /// on the server's own poisoning (server spec §2.3): when state is unknowable, refuse
+    /// loudly and require a fresh connection rather than guessing.
+    pub fn desynchronized(&self) -> bool {
+        self.desynchronized
     }
 
     /// Sends `request` under a fresh id, then reads until the `Response` with that id.
@@ -115,6 +166,10 @@ impl<R: BufRead, W: Write> Connection<R, W> {
         trace_out: &mut dyn Write,
         on_notification: &mut dyn FnMut(&Notification, &mut dyn Write),
     ) -> Result<Result<Response, RpcError>, ClientError> {
+        if self.desynchronized {
+            return Err(ClientError::Desynchronized);
+        }
+
         let id = RequestId::Number(self.next_id);
         self.next_id += 1;
 
@@ -127,38 +182,101 @@ impl<R: BufRead, W: Write> Connection<R, W> {
             .expect("ClientMessage built from valid Request values always serializes");
         self.write_line(&line, trace_out)?;
 
-        loop {
-            match self.read_one(trace_out)? {
-                ServerMessage::Notification(note) => {
-                    on_notification(&note.notification, trace_out);
-                }
-                ServerMessage::Response(resp) => match resp.id {
-                    Some(got) if got == id => {
-                        return Ok(match resp.outcome {
-                            Outcome::Result(r) => Ok(r),
-                            Outcome::Error(e) => Err(e),
-                        });
-                    }
-                    Some(got) => return Err(ClientError::UnexpectedId { got }),
-                    // A response with no id at all cannot be the answer to this request (every
-                    // request this connection sends carries one), and `UnexpectedId::got` has
-                    // nowhere to put "no id" without fabricating one. Not a notification and not
-                    // our answer: it is dropped, and correlation keeps waiting.
-                    None => continue,
-                },
-            }
-        }
+        // Anomalies (an id-less response, an undecodable line) desynchronize the connection:
+        // with one outstanding request, either means the correlation state is no longer known.
+        let resp = self.correlate(&id, trace_out, on_notification, true)?;
+        Ok(match resp.outcome {
+            Outcome::Result(r) => Ok(r),
+            Outcome::Error(e) => Err(e),
+        })
     }
 
-    /// Writes a line exactly as given (the `raw` command). Reads one message and returns it
-    /// undecoded-as-a-pair, since a hand-written line may carry any id or none.
+    /// Writes `line` exactly as given (the `raw` command), then correlates on the `id`
+    /// recovered from it — exactly as `request` does, using the id the user's own line carries
+    /// rather than one this connection minted:
+    ///   * an `id` is recoverable → read until the `Response` bearing it, passing every
+    ///     `Notification` seen along the way to `on_notification` (so `raw` on a subscribed
+    ///     session shows its events too);
+    ///   * no `id` is recoverable → read EXACTLY ONE frame. The server emits exactly one
+    ///     undirected error for a line it cannot attribute, so this is not a guess.
+    ///
+    /// Neither branch sets the desync flag: the no-id branch is synchronized by construction
+    /// (one line in, one frame out), and the id-present branch's own anomalies are not treated
+    /// as evidence of desync the way `request`'s are — `raw` is the tool for deliberately
+    /// provoking a malformed exchange, so encountering one here does not diagnose the
+    /// connection as broken.
     pub fn send_raw(
         &mut self,
         line: &str,
         trace_out: &mut dyn Write,
+        on_notification: &mut dyn FnMut(&Notification, &mut dyn Write),
     ) -> Result<ServerMessage, ClientError> {
+        if self.desynchronized {
+            return Err(ClientError::Desynchronized);
+        }
+
+        let recovered_id = recover_id(line);
         self.write_line(line, trace_out)?;
-        self.read_one(trace_out)
+        match recovered_id {
+            Some(id) => {
+                let resp = self.correlate(&id, trace_out, on_notification, false)?;
+                Ok(ServerMessage::Response(resp))
+            }
+            None => self.read_one(trace_out),
+        }
+    }
+
+    /// Reads frames until the `Response` bearing `id` arrives, passing every `Notification`
+    /// seen along the way to `on_notification`. Shared by `request` and `send_raw`'s
+    /// id-present branch — they differ only in whether an anomaly (an id-less response, an
+    /// undecodable line) sets `desynchronized`, controlled by `desynchronize_on_anomaly`.
+    ///
+    /// A response bearing no id at all cannot be this call's answer (every id this method is
+    /// given to look for was either minted by `request` or recovered from a line the caller
+    /// wrote), so it is `Undirected` rather than silently dropped — dropping it and continuing
+    /// to read is exactly the design error this signature replaces: against an idle server that
+    /// blocks in `read_line` forever.
+    fn correlate(
+        &mut self,
+        id: &RequestId,
+        trace_out: &mut dyn Write,
+        on_notification: &mut dyn FnMut(&Notification, &mut dyn Write),
+        desynchronize_on_anomaly: bool,
+    ) -> Result<JsonRpcResponse, ClientError> {
+        loop {
+            match self.read_one(trace_out) {
+                Ok(ServerMessage::Notification(note)) => {
+                    on_notification(&note.notification, trace_out);
+                }
+                Ok(ServerMessage::Response(resp)) => match resp.id.clone() {
+                    Some(got) if got == *id => return Ok(resp),
+                    Some(got) => return Err(ClientError::UnexpectedId { got }),
+                    None => {
+                        if desynchronize_on_anomaly {
+                            self.desynchronized = true;
+                        }
+                        let error = match resp.outcome {
+                            Outcome::Error(e) => e,
+                            // The protocol never actually sends an id-less success — every
+                            // id-less response is an envelope-level failure — but the match
+                            // must stay exhaustive. Surface an honest `RpcError` rather than
+                            // fabricate one that pretends to be the server's own.
+                            Outcome::Result(_) => RpcError::invalid_request(
+                                "server sent an id-less response with no error payload",
+                            ),
+                        };
+                        return Err(ClientError::Undirected { error });
+                    }
+                },
+                Err(ClientError::BadMessage { line, source }) => {
+                    if desynchronize_on_anomaly {
+                        self.desynchronized = true;
+                    }
+                    return Err(ClientError::BadMessage { line, source });
+                }
+                Err(e) => return Err(e),
+            }
+        }
     }
 
     /// Reads up to `n` notifications, blocking. Returns early on EOF. Backs the `wait`
@@ -205,6 +323,16 @@ impl<R: BufRead, W: Write> Connection<R, W> {
 
     /// Reads one NDJSON line, skipping blank filler lines, echoes it to `trace_out` (as
     /// `<< line`) when tracing is on, and decodes it as a `ServerMessage`.
+    ///
+    /// Decodes strictly (never `from_utf8_lossy`, matching the transport's own documented rule
+    /// — server spec §6.3): lossy decoding would silently substitute replacement characters and
+    /// let a mangled line masquerade as valid text. A non-UTF-8 line is reported the same shape
+    /// as any other undecodable line, `BadMessage`, using `serde_json::Error::io` to build a
+    /// `serde_json::Error` without a real decode attempt (`cli` depends on `serde_json` but not
+    /// `serde` itself — Global Constraint 6 — so the `serde::de::Error::custom` constructor
+    /// other crates use isn't available here). `line` renders the raw bytes' `Debug` form
+    /// rather than a lossily decoded `String`, so the error itself never performs the lossy
+    /// conversion either.
     fn read_one(&mut self, trace_out: &mut dyn Write) -> Result<ServerMessage, ClientError> {
         loop {
             let mut buf: Vec<u8> = Vec::new();
@@ -215,9 +343,21 @@ impl<R: BufRead, W: Write> Connection<R, W> {
             if n == 0 {
                 return Err(ClientError::Disconnected);
             }
-            let text = String::from_utf8_lossy(&buf)
-                .trim_end_matches(['\n', '\r'])
-                .to_string();
+            let text = match String::from_utf8(buf) {
+                Ok(text) => text,
+                Err(e) => {
+                    let bytes = e.into_bytes();
+                    let io_err = std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "line is not valid UTF-8",
+                    );
+                    return Err(ClientError::BadMessage {
+                        line: format!("{bytes:?}"),
+                        source: serde_json::Error::io(io_err),
+                    });
+                }
+            };
+            let text = text.trim_end_matches(['\n', '\r']).to_string();
             if text.trim().is_empty() {
                 // NDJSON filler, not a frame — keep reading.
                 continue;
@@ -295,6 +435,21 @@ mod tests {
             jsonrpc: JsonRpcVersion,
             id: Some(RequestId::Number(id)),
             outcome,
+        });
+        format!("{}\n", serde_json::to_string(&msg).unwrap())
+    }
+
+    /// A real id-less answer: exactly the shape the server sends when it cannot attribute a
+    /// line to any request (a non-UTF-8 line, an unrecoverable parse error, a client
+    /// notification dispatch refuses). This is the fixture `undirected_response_is_returned_not_skipped`
+    /// drives — the pre-fix code `continue`d on it and blocked in `read_line` forever against a
+    /// real pipe (verified separately; a `Cursor` fixture can't reproduce a true hang since it
+    /// always reaches EOF).
+    fn undirected_error_line(error: RpcError) -> String {
+        let msg = ServerMessage::Response(JsonRpcResponse {
+            jsonrpc: JsonRpcVersion,
+            id: None,
+            outcome: Outcome::Error(error),
         });
         format!("{}\n", serde_json::to_string(&msg).unwrap())
     }
@@ -544,25 +699,201 @@ mod tests {
         let mut trace = Vec::new();
 
         let odd = "  {\"foo\" :   1,\"bar\":2}  ";
-        let _ = conn.send_raw(odd, &mut trace);
+        let _ = conn.send_raw(odd, &mut trace, &mut |_, _| {
+            panic!("no notifications scripted")
+        });
 
         assert_eq!(sink.text(), format!("{odd}\n"));
     }
 
     #[test]
     fn send_raw_returns_the_undecoded_message() {
+        // No recoverable `id` in the raw line ("anything, ...` is not even JSON), so this
+        // exercises send_raw's no-id branch: read exactly one frame.
         let body = response_line(99, Outcome::Result(sample_response()));
         let reader = Cursor::new(body.into_bytes());
         let mut conn = Connection::new(reader, Vec::new());
         let mut trace = Vec::new();
 
         let msg = conn
-            .send_raw("anything, unread by the server double", &mut trace)
+            .send_raw(
+                "anything, unread by the server double",
+                &mut trace,
+                &mut |_, _| panic!("no notifications scripted"),
+            )
             .unwrap();
         match msg {
             ServerMessage::Response(r) => assert_eq!(r.id, Some(RequestId::Number(99))),
             ServerMessage::Notification(_) => panic!("expected a response"),
         }
+    }
+
+    #[test]
+    fn undirected_response_is_returned_not_skipped() {
+        // The bug this guards: pre-fix, the `None` arm was `continue`, which against a real
+        // (blocking) pipe reader hangs in `read_until` forever — verified separately, outside
+        // this suite, by reverting to the pre-fix code and driving this exact fixture over a
+        // real `std::io::pipe()` with a timeout: the call never returned within 800ms. A
+        // `Cursor` can't reproduce the hang itself (it always reaches EOF), but it still proves
+        // the fixed behavior: the call must RETURN `Undirected` rather than loop past this frame
+        // hunting for one that will never come.
+        let error = RpcError::parse_error("line is not valid UTF-8");
+        let body = undirected_error_line(error.clone());
+        let reader = Cursor::new(body.into_bytes());
+        let mut conn = Connection::new(reader, Vec::new());
+        let mut trace = Vec::new();
+
+        let result = conn.request(sample_request(), &mut trace, &mut |_, _| {
+            panic!("no notifications scripted")
+        });
+
+        match result {
+            Err(ClientError::Undirected { error: got }) => assert_eq!(got, error),
+            other => panic!("expected Undirected, got {other:?}"),
+        }
+        assert!(conn.desynchronized());
+    }
+
+    #[test]
+    fn send_raw_correlates_a_multi_frame_answer() {
+        // The desync regression this guards: an earlier `send_raw` did a single read, so a raw
+        // line answered by [notification, notification, response] left the response buffered —
+        // the next `request` picked it up and reported `UnexpectedId`, a permanent cascade.
+        let mut script = String::new();
+        script.push_str(&approval_notification_line(1));
+        script.push_str(&approval_notification_line(2));
+        script.push_str(&response_line(99, Outcome::Result(sample_response())));
+        script.push_str(&response_line(1, Outcome::Result(sample_response())));
+        let reader = Cursor::new(script.into_bytes());
+        let mut conn = Connection::new(reader, Vec::new());
+        let mut trace = Vec::new();
+
+        let mut seen: Vec<u64> = Vec::new();
+        let msg = conn
+            .send_raw(
+                r#"{"jsonrpc":"2.0","id":99,"method":"raw/probe"}"#,
+                &mut trace,
+                &mut |note, _| match note {
+                    Notification::ApprovalRequest { approval, .. } => seen.push(approval.0),
+                    Notification::Event { .. } => panic!("unexpected event notification"),
+                },
+            )
+            .unwrap();
+
+        assert_eq!(
+            seen,
+            vec![1, 2],
+            "both notifications must reach the callback"
+        );
+        match msg {
+            ServerMessage::Response(r) => assert_eq!(r.id, Some(RequestId::Number(99))),
+            ServerMessage::Notification(_) => panic!("expected a response"),
+        }
+        assert!(!conn.desynchronized());
+
+        // Nothing left buffered: a following normal request still correlates correctly.
+        let result = conn
+            .request(sample_request(), &mut trace, &mut |_, _| {
+                panic!("no notifications scripted")
+            })
+            .unwrap();
+        assert_eq!(result, Ok(sample_response()));
+    }
+
+    #[test]
+    fn send_raw_without_an_id_reads_one_frame() {
+        let error = RpcError::invalid_request("bad line");
+        let body = undirected_error_line(error.clone());
+        let reader = Cursor::new(body.into_bytes());
+        let mut conn = Connection::new(reader, Vec::new());
+        let mut trace = Vec::new();
+
+        let msg = conn
+            .send_raw("not even json", &mut trace, &mut |_, _| {
+                panic!("no notifications scripted")
+            })
+            .unwrap();
+
+        match msg {
+            ServerMessage::Response(r) => {
+                assert_eq!(r.id, None);
+                assert_eq!(r.outcome, Outcome::Error(error));
+            }
+            ServerMessage::Notification(_) => panic!("expected a response"),
+        }
+        assert!(!conn.desynchronized());
+    }
+
+    #[test]
+    fn desynchronized_connection_refuses() {
+        let error = RpcError::parse_error("line is not valid UTF-8");
+        let body = undirected_error_line(error);
+        let reader = Cursor::new(body.into_bytes());
+        let sink = SharedBuf::default();
+        let mut conn = Connection::new(reader, sink.clone());
+        let mut trace = Vec::new();
+
+        let _ = conn.request(sample_request(), &mut trace, &mut |_, _| {
+            panic!("no notifications scripted")
+        });
+        assert!(conn.desynchronized());
+        let bytes_before = sink.contents().len();
+
+        let result = conn.request(sample_request(), &mut trace, &mut |_, _| {
+            panic!("no notifications scripted")
+        });
+        assert!(matches!(result, Err(ClientError::Desynchronized)));
+
+        let result2 = conn.send_raw("anything", &mut trace, &mut |_, _| {
+            panic!("no notifications scripted")
+        });
+        assert!(matches!(result2, Err(ClientError::Desynchronized)));
+
+        assert_eq!(
+            sink.contents().len(),
+            bytes_before,
+            "a desynchronized connection must write nothing"
+        );
+    }
+
+    #[test]
+    fn bad_message_desynchronizes() {
+        let reader = Cursor::new(b"{garbage}\n".to_vec());
+        let mut conn = Connection::new(reader, Vec::new());
+        let mut trace = Vec::new();
+
+        let result = conn.request(sample_request(), &mut trace, &mut |_, _| {
+            panic!("no notifications scripted")
+        });
+
+        match result {
+            Err(ClientError::BadMessage { line, .. }) => assert_eq!(line, "{garbage}"),
+            other => panic!("expected BadMessage, got {other:?}"),
+        }
+        assert!(conn.desynchronized());
+    }
+
+    #[test]
+    fn non_utf8_line_is_bad_message_not_lossy() {
+        // Strict decoding (Task 2 amendment): `from_utf8_lossy` must appear nowhere, so a
+        // non-UTF-8 line is reported as `BadMessage` rather than silently mangled into
+        // replacement characters and then failed on for an unrelated reason.
+        let mut body = b"{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"kind\":\"".to_vec();
+        body.push(0xFF); // invalid UTF-8 byte
+        body.extend_from_slice(b"\"}}\n");
+        let reader = Cursor::new(body);
+        let mut conn = Connection::new(reader, Vec::new());
+        let mut trace = Vec::new();
+
+        let result = conn.request(sample_request(), &mut trace, &mut |_, _| {
+            panic!("no notifications scripted")
+        });
+
+        match result {
+            Err(ClientError::BadMessage { .. }) => {}
+            other => panic!("expected BadMessage for a non-UTF-8 line, got {other:?}"),
+        }
+        assert!(conn.desynchronized());
     }
 
     // Guards the doc-comment claim `ApprovalId` "did not fabricate" — kept the helper honest by
