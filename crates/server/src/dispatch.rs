@@ -145,13 +145,15 @@ impl Server {
                     // client that just created a session has `last_turn` in hand before it
                     // needs to append — a second round trip to learn it would reintroduce
                     // exactly the cost this field removes. Reading it back is a server-internal
-                    // SQL query, not a client round trip, and cannot plausibly fail: the row
-                    // `create_session` just committed is right there.
-                    let summary = self.store.session_summary(&session).expect(
-                        "`create_session` just succeeded against this session, so its summary \
-                         is readable",
-                    );
-                    vec![ok(Some(id), Response::SessionCreated { summary })]
+                    // SQL query, not a client round trip, but it is NOT infallible: a
+                    // half-written row (Fix 1 — see `ResumeSession` below) is exactly the kind
+                    // of corruption `session_summary`'s pairing checks exist to catch, so this
+                    // goes through the ordinary `store_error` path like every other fallible
+                    // store call rather than `.expect`ing it away.
+                    match self.store.session_summary(&session) {
+                        Ok(summary) => vec![ok(Some(id), Response::SessionCreated { summary })],
+                        Err(e) => vec![store_error(Some(id), e, Some(&session))],
+                    }
                 }
                 Err(e) => vec![store_error(Some(id), e, None)],
             },
@@ -164,12 +166,21 @@ impl Server {
                     let repaired_seqs: Vec<Seq> =
                         repaired.iter().flat_map(repair_action_seqs).collect();
                     let mut out = self.notify_subscribers(&session, &repaired_seqs);
-                    // Task 1a: same reasoning as `SessionCreated` above.
-                    let summary = self.store.session_summary(&session).expect(
-                        "`resume` just succeeded against this session, so its summary is \
-                         readable",
-                    );
-                    out.push(ok(Some(id), Response::SessionResumed { summary, repaired }));
+                    // Fix 1: this used to `.expect(...)`, reasoning the summary "cannot
+                    // plausibly fail" right after `resume` succeeded. That reasoning was wrong:
+                    // `load` (which `resume` calls first) never reads `parent_session`/
+                    // `parent_seq`, so a session with a half-written lineage row loads and
+                    // repairs cleanly — only `session_summary`'s lineage-pairing check catches
+                    // it, and it is designed to return `StoreError::Inconsistent`, not panic
+                    // the single-writer server. The repair notifications above already reflect
+                    // real, committed work, so they are kept in `out` even if the summary read
+                    // that follows fails.
+                    match self.store.session_summary(&session) {
+                        Ok(summary) => {
+                            out.push(ok(Some(id), Response::SessionResumed { summary, repaired }));
+                        }
+                        Err(e) => out.push(store_error(Some(id), e, Some(&session))),
+                    }
                     out
                 }
                 Err(e) => vec![store_error(Some(id), e, Some(&session))],
@@ -1312,6 +1323,65 @@ mod tests {
                 }
             }
             other => panic!("expected SessionResumed, got {other:?}"),
+        }
+    }
+
+    /// Fix 1: a half-written lineage row (`parent_session` set, `parent_seq` NULL) used to
+    /// panic the single-writer server on `session/resume` — `load` never reads
+    /// `parent_session`/`parent_seq`, so the session loads and repairs fine, and only the
+    /// `.expect(...)` on the follow-up `session_summary` call blew up on the
+    /// `StoreError::Inconsistent` that check is designed to return. Must now come back as a
+    /// typed `-32005`/`Storage` error instead.
+    #[test]
+    fn resume_with_half_written_lineage_is_a_typed_error_not_a_panic() {
+        let mut server = test_server();
+        server.handle(initialize(1));
+        let session = expect_session_created(&mut server, 2);
+
+        // A structurally valid log — `resume`'s `repair` must find nothing to fix, so `resume`
+        // itself returns `Ok` and the failure this test targets comes from the follow-up
+        // `session_summary` call, not from recovery.
+        server.handle(msg(
+            3,
+            Request::Append {
+                session: session.clone(),
+                events: vec![preamble_draft(1)],
+            },
+        ));
+
+        server
+            .store
+            .conn_for_test()
+            .execute(
+                "UPDATE sessions SET parent_session = 'x', parent_seq = NULL WHERE id = ?1",
+                rusqlite::params![session.as_str()],
+            )
+            .unwrap();
+
+        let out = server.handle(msg(
+            4,
+            Request::ResumeSession {
+                session: session.clone(),
+            },
+        ));
+
+        match &only_response(&out).outcome {
+            Outcome::Error(e) => {
+                assert_eq!(
+                    e.code, -32005,
+                    "expected the Storage/-32005 category, got {e:?}"
+                );
+                match &e.data {
+                    Some(ErrorData::Storage { detail, .. }) => {
+                        assert!(
+                            detail.contains("parent_session"),
+                            "expected a parent_session detail in {detail:?}"
+                        );
+                    }
+                    other => panic!("expected Storage error data, got {other:?}"),
+                }
+            }
+            other => panic!("expected an error (not a panic), got {other:?}"),
         }
     }
 
