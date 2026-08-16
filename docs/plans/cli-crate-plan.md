@@ -318,12 +318,14 @@ impl<R: BufRead, W: Write> Connection<R, W> {
     /// poisoning (server spec §2.3): when state is unknowable, refuse loudly and require a
     /// fresh connection rather than guessing.
     ///
-    /// Set by: `Undirected` during `request` (with one outstanding request the likeliest cause
-    /// is a stale frame), and `BadMessage` mid-request (an undecodable line could have been
-    /// either a response or a notification, so the correlation state is unknown).
+    /// Set by the CONDITION, not the caller: any anomaly in `correlate` — `Undirected`,
+    /// `UnexpectedId`, or `BadMessage` — sets the flag, whichever method was reading
+    /// (`request`, `send_raw`'s id-present branch, or a `Response` encountered during
+    /// `wait_notifications`). A consumed frame that is not our answer means the framing
+    /// state is unknowable.
     ///
-    /// NOT set by `send_raw`'s undirected answer — that path is synchronized by construction:
-    /// one line in, one frame out.
+    /// NOT set by `send_raw`'s no-id branch — that path is synchronized by construction
+    /// (one line in, one frame out) and never enters `correlate`.
     ///
     /// Draining "until quiescent" was considered and rejected: the protocol has no frame-count
     /// header and no end-of-answer marker, so quiescence is only detectable by a read timeout —
@@ -360,7 +362,9 @@ swallowing it would hide it.
    be conflated.
 6. `eof_before_response_is_disconnected` — an empty reader → `ClientError::Disconnected`.
 7. `undecodable_line_is_bad_message` — `{garbage}` → `BadMessage` carrying the offending line.
-8. `mismatched_id_is_unexpected` — a response with id 7 when 1 was sent → `UnexpectedId`.
+8. `mismatched_id_is_unexpected` — a response with id 7 when 1 was sent → `UnexpectedId`,
+   AND `desynchronized()` is then true (condition-keyed per amendment 6ec4e46: the consumed
+   frame was not our answer).
 9. `trace_echoes_both_directions` — with tracing on, the trace sink contains a `>>` line
    matching what was written and a `<<` line matching what was read; with tracing off it is
    empty.
@@ -379,10 +383,17 @@ swallowing it would hide it.
     assert it correlates correctly — proving nothing was left buffered.
 14. `send_raw_without_an_id_reads_one_frame` — a malformed raw line answered by one undirected
     error returns it as `Ok(ServerMessage)`, and `desynchronized()` stays false.
-15. `desynchronized_connection_refuses` — after test 12, both `request` and `send_raw` return
-    `Err(ClientError::Desynchronized)` immediately, without writing anything to the sink.
+15. `desynchronized_connection_refuses` — after test 12, `request`, `send_raw`, AND
+    `wait_notifications` all return `Err(ClientError::Desynchronized)` immediately, without
+    writing anything to the sink (byte-count assertion).
 16. `bad_message_desynchronizes` — an undecodable line mid-request yields `BadMessage` and
     sets the flag.
+17. `send_raw_id_present_anomaly_desynchronizes` — `resp(id:null)` answering a raw line
+    carrying `"id":99` → `Err(Undirected)` and the flag set (condition-keyed: the id-present
+    branch enters `correlate`).
+18. `wait_refuses_when_desynchronized` — entry guard on `wait_notifications`.
+19. `response_during_wait_desynchronizes` — a stray `Response` during a wait sets the flag
+    and returns the typed error (`UnexpectedId` id-bearing / `Undirected` id-less).
 
 ### Acceptance criteria
 
