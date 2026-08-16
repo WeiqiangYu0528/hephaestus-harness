@@ -414,6 +414,20 @@ pub mod preview {
 }
 ```
 
+**`max_bytes` is a hard cap on variable content; a tool's mandatory notice and advice are
+exempt.** An `evicted_body` override may exceed `budget.max_bytes` only by the length of
+whatever lines it must always emit — the notice (which is the only place `evicted.path` and
+`evicted.tokens` appear) and any closing advice. Everything else it produces — summarized or
+excerpted content, and any omission marker describing what got dropped — is variable and MUST
+fit inside `max_bytes` alongside those mandatory lines, never past it. A notice that silently
+vanishes to spare a few bytes is worse than a small, bounded overshoot from keeping it;
+realistic budgets are large enough relative to a notice's length that this exemption is rarely
+exercised — it matters only at the pathological end (`max_bytes: 0` or similarly tiny), where
+the correct degradation is "notice + advice, nothing else," not fabricated content and not a
+budget violation past what the mandatory lines cost. `grep`'s `evicted_body` (§8.5) is held to
+this exactly; other overrides' pathological-budget behavior is unaudited and tracked
+separately. (Task 4 review I3.)
+
 The sequence `core` runs, which this seam exists to make writable without re-reading this spec:
 
 | # | `core` does | Using |

@@ -22,7 +22,10 @@ pub struct PreviewBudget {
     pub head_lines: usize,
     /// Lines to keep from the end of the body.
     pub tail_lines: usize,
-    /// Hard byte cap on the assembled preview, including the notice.
+    /// Hard byte cap on the preview's variable content — summarized/excerpted material and any
+    /// omission marker. An `evicted_body` override may exceed this only by the length of its
+    /// mandatory notice and advice lines, which are never dropped to fit the budget (spec §7's
+    /// eviction-budget amendment, Task 4 review I3).
     pub max_bytes: usize,
 }
 
