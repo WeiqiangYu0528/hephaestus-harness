@@ -1,0 +1,826 @@
+//! `SessionStore`: the single writer that owns the `rusqlite::Connection` and turns
+//! `events`/`protocol` types into rows (docs/design/server-crate.md §2.3).
+
+use std::cell::Cell;
+use std::collections::BTreeMap;
+use std::path::Path;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use rusqlite::{Connection, params};
+
+use hephaestus_events::{
+    AppendError, EventBody, EventLog, EventRow, JournalEvent, LogViolation, ParentLink, Seq,
+    SessionEndReason, SessionId, Timestamp,
+};
+use hephaestus_protocol::SessionSummary;
+
+use crate::schema;
+
+/// Injected so tests are deterministic; `events` never reads a clock and neither does any
+/// pure path here (Global Constraint 15 — `server` may read the clock only at this seam).
+pub trait Clock: Send + 'static {
+    /// Milliseconds since the Unix epoch, as this clock sees it.
+    fn now_ms(&self) -> u64;
+}
+
+/// The real clock. The only place this crate calls [`SystemTime::now`].
+pub struct SystemClock;
+
+impl Clock for SystemClock {
+    fn now_ms(&self) -> u64 {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("system clock is set before the Unix epoch")
+            .as_millis() as u64
+    }
+}
+
+/// Test double. Returns a fixed value, advanced explicitly. Interior mutability
+/// (`Cell`) so `advance` can take `&self`, matching `Clock::now_ms`'s `&self`.
+pub struct FixedClock {
+    now_ms: Cell<u64>,
+}
+
+impl FixedClock {
+    /// Starts the clock at `start_ms`.
+    pub fn new(start_ms: u64) -> Self {
+        Self {
+            now_ms: Cell::new(start_ms),
+        }
+    }
+
+    /// Moves the clock forward by `ms`.
+    pub fn advance(&self, ms: u64) {
+        self.now_ms.set(self.now_ms.get() + ms);
+    }
+}
+
+impl Clock for FixedClock {
+    fn now_ms(&self) -> u64 {
+        self.now_ms.get()
+    }
+}
+
+/// Everything about one session this process is holding open: the in-memory log every
+/// mutation runs through (Global Constraint 2 — no bypassing `EventLog::append`).
+struct LoadedSession {
+    log: EventLog,
+}
+
+/// Owns the connection. NOT `Clone`, NOT `Sync`; every mutation takes `&mut self`. Single
+/// writer is therefore enforced by ownership — there is no lock to forget to take because
+/// there is nothing to share (docs/design/server-crate.md §2.3).
+pub struct SessionStore {
+    conn: Connection,
+    clock: Box<dyn Clock>,
+    open: BTreeMap<SessionId, LoadedSession>,
+    /// Monotonic per-process counter, paired with the clock to mint session ids. See
+    /// [`SessionStore::next_session_id`].
+    next_counter: u64,
+}
+
+/// What went wrong opening the database, loading a session, or applying a mutation.
+#[derive(Debug)]
+pub enum StoreError {
+    /// A SQLite operation failed.
+    Sqlite(rusqlite::Error),
+    /// Encoding or decoding an event body as JSON failed.
+    Json(serde_json::Error),
+    /// `DB_SCHEMA_VERSION` mismatch on open.
+    DbSchemaVersion {
+        /// The version recorded in the database.
+        found: u32,
+        /// The version this build expects.
+        expected: u32,
+    },
+    /// `events::SCHEMA_VERSION` mismatch on session load.
+    EventSchemaVersion {
+        /// The session whose recorded schema version disagreed.
+        session: SessionId,
+        /// The version recorded for that session.
+        found: u32,
+        /// The version this build expects.
+        expected: u32,
+    },
+    /// No session exists with the given id.
+    UnknownSession(SessionId),
+    /// A session with the given id already exists.
+    SessionExists(SessionId),
+    /// The session is closed and cannot accept further mutation.
+    SessionClosed(SessionId),
+    /// In-memory log is ahead of disk after a failed commit; reload required (spec §2.3).
+    Poisoned(SessionId),
+    /// `sessions.next_seq` disagreed with `MAX(seq)+1` — a partially applied write.
+    Inconsistent {
+        /// The session whose counters disagreed.
+        session: SessionId,
+        /// The cached `next_seq` column.
+        next_seq: u64,
+        /// `MAX(seq) + 1` over that session's events, or `None` if it has none.
+        max_seq: Option<u64>,
+    },
+    /// An event was rejected by one of `EventLog`'s append invariants.
+    Append(AppendError),
+    /// Residual `validate()` violations after recovery (Task 5).
+    Recovery(Vec<LogViolation>),
+}
+
+impl std::fmt::Display for StoreError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            StoreError::Sqlite(e) => write!(f, "sqlite error: {e}"),
+            StoreError::Json(e) => write!(f, "json error: {e}"),
+            StoreError::DbSchemaVersion { found, expected } => write!(
+                f,
+                "db schema version mismatch: found {found}, expected {expected}"
+            ),
+            StoreError::EventSchemaVersion {
+                session,
+                found,
+                expected,
+            } => write!(
+                f,
+                "{session:?}: event schema version mismatch: found {found}, expected {expected}"
+            ),
+            StoreError::UnknownSession(session) => write!(f, "unknown session {session:?}"),
+            StoreError::SessionExists(session) => write!(f, "session {session:?} already exists"),
+            StoreError::SessionClosed(session) => write!(f, "session {session:?} is closed"),
+            StoreError::Poisoned(session) => {
+                write!(f, "session {session:?} is poisoned; a resume is required")
+            }
+            StoreError::Inconsistent {
+                session,
+                next_seq,
+                max_seq,
+            } => write!(
+                f,
+                "{session:?}: next_seq {next_seq} disagrees with MAX(seq)+1 = {max_seq:?}"
+            ),
+            StoreError::Append(e) => write!(f, "append rejected: {e}"),
+            StoreError::Recovery(violations) => {
+                write!(
+                    f,
+                    "recovery left {} violation(s) unresolved",
+                    violations.len()
+                )
+            }
+        }
+    }
+}
+
+impl std::error::Error for StoreError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            StoreError::Sqlite(e) => Some(e),
+            StoreError::Json(e) => Some(e),
+            StoreError::Append(e) => Some(e),
+            _ => None,
+        }
+    }
+}
+
+impl From<rusqlite::Error> for StoreError {
+    fn from(e: rusqlite::Error) -> Self {
+        StoreError::Sqlite(e)
+    }
+}
+
+impl From<serde_json::Error> for StoreError {
+    fn from(e: serde_json::Error) -> Self {
+        StoreError::Json(e)
+    }
+}
+
+/// Column list shared by `list_sessions` and `session_summary`, kept in one place so the
+/// two queries and `row_to_summary` cannot drift apart.
+const SESSION_COLUMNS: &str = "id, cwd, model, created_at, updated_at, next_seq, closed_at, \
+                                parent_session, parent_seq, forked_from_session, forked_from_seq";
+
+fn row_to_summary(row: &rusqlite::Row<'_>) -> rusqlite::Result<SessionSummary> {
+    let id: String = row.get(0)?;
+    let cwd: String = row.get(1)?;
+    let model: String = row.get(2)?;
+    let created_at: i64 = row.get(3)?;
+    let updated_at: i64 = row.get(4)?;
+    let next_seq: i64 = row.get(5)?;
+    let closed_at: Option<i64> = row.get(6)?;
+    let parent_session: Option<String> = row.get(7)?;
+    let parent_seq: Option<i64> = row.get(8)?;
+    let forked_from_session: Option<String> = row.get(9)?;
+    let forked_from_seq: Option<i64> = row.get(10)?;
+
+    Ok(SessionSummary {
+        id: SessionId::new(id),
+        cwd,
+        model,
+        created_at: Timestamp(created_at as u64),
+        updated_at: Timestamp(updated_at as u64),
+        next_seq: Seq(next_seq as u64),
+        closed: closed_at.is_some(),
+        parent: parent_session.map(|session| ParentLink {
+            session: SessionId::new(session),
+            at: Seq(parent_seq.unwrap_or(0) as u64),
+        }),
+        forked_from: forked_from_session.map(|session| ParentLink {
+            session: SessionId::new(session),
+            at: Seq(forked_from_seq.unwrap_or(0) as u64),
+        }),
+    })
+}
+
+/// Inserts one event row. Takes `&Connection` so it works uniformly against a bare
+/// connection or (via `Transaction`'s `Deref`) an open transaction.
+fn insert_event_row(conn: &Connection, row: &EventRow<'_>) -> Result<(), StoreError> {
+    conn.execute(
+        "INSERT INTO events (session, seq, at, kind, surface, turn, step, lane, slot, body)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+        params![
+            row.session,
+            row.seq as i64,
+            row.at as i64,
+            row.kind,
+            row.surface,
+            row.turn.map(i64::from),
+            row.step.map(i64::from),
+            row.lane.map(i64::from),
+            row.slot.map(i64::from),
+            row.body,
+        ],
+    )?;
+    Ok(())
+}
+
+impl SessionStore {
+    /// Opens or creates the database at `path` (`:memory:` accepted for tests — SQLite
+    /// treats that literal path specially, so no branching is needed here).
+    pub fn open(path: &Path, clock: Box<dyn Clock>) -> Result<Self, StoreError> {
+        let conn = Connection::open(path)?;
+        schema::initialize(&conn)?;
+        Ok(Self {
+            conn,
+            clock,
+            open: BTreeMap::new(),
+            next_counter: 0,
+        })
+    }
+
+    /// Mints a fresh session id from the clock plus a monotonic per-process counter:
+    /// `format!("{now_ms:013}-{counter:06}")`. No `uuid` dependency — ids need to be unique
+    /// within one operator's machine, not globally, and the zero-padded decimal format
+    /// sorts lexicographically in creation order, which is exactly `session/list`'s
+    /// newest-first ordering (`ORDER BY id DESC`), for free.
+    fn next_session_id(&mut self, now_ms: u64) -> SessionId {
+        let counter = self.next_counter;
+        self.next_counter += 1;
+        SessionId::new(format!("{now_ms:013}-{counter:06}"))
+    }
+
+    /// Inserts the `sessions` row AND appends `SessionStarted` as `Seq(0)` in ONE
+    /// transaction, so a session and its first event are atomically present or absent.
+    pub fn create_session(
+        &mut self,
+        cwd: &str,
+        model: &str,
+        parent: Option<ParentLink>,
+        forked_from: Option<ParentLink>,
+    ) -> Result<(SessionId, Seq), StoreError> {
+        let now_ms = self.clock.now_ms();
+        let session_id = self.next_session_id(now_ms);
+
+        let mut log = EventLog::new(session_id.clone());
+        let seq = log
+            .append(
+                Timestamp(now_ms),
+                EventBody::Journal(JournalEvent::SessionStarted {
+                    cwd: cwd.to_string(),
+                    model: model.to_string(),
+                    parent: parent.clone(),
+                    forked_from: forked_from.clone(),
+                }),
+            )
+            .map_err(StoreError::Append)?;
+
+        {
+            let event = log.get(seq).expect("just appended");
+            let row = event.to_row()?;
+            let next_seq_value = log.next_seq().0 as i64;
+
+            let tx = self.conn.transaction()?;
+            tx.execute(
+                "INSERT INTO sessions (
+                    id, cwd, model, schema_version, created_at, updated_at, next_seq,
+                    parent_session, parent_seq, forked_from_session, forked_from_seq, closed_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, NULL)",
+                params![
+                    session_id.as_str(),
+                    cwd,
+                    model,
+                    i64::from(hephaestus_events::SCHEMA_VERSION),
+                    now_ms as i64,
+                    now_ms as i64,
+                    next_seq_value,
+                    parent.as_ref().map(|p| p.session.as_str()),
+                    parent.as_ref().map(|p| p.at.0 as i64),
+                    forked_from.as_ref().map(|p| p.session.as_str()),
+                    forked_from.as_ref().map(|p| p.at.0 as i64),
+                ],
+            )?;
+            insert_event_row(&tx, &row)?;
+            tx.commit()?;
+        }
+
+        let next_seq = log.next_seq();
+        self.open.insert(session_id.clone(), LoadedSession { log });
+        Ok((session_id, next_seq))
+    }
+
+    /// Lists sessions, newest-first, optionally filtered to one `cwd`.
+    pub fn list_sessions(
+        &self,
+        limit: u32,
+        cwd: Option<&str>,
+    ) -> Result<Vec<SessionSummary>, StoreError> {
+        let mut summaries = Vec::new();
+        match cwd {
+            Some(cwd) => {
+                let mut stmt = self.conn.prepare(&format!(
+                    "SELECT {SESSION_COLUMNS} FROM sessions WHERE cwd = ?1 ORDER BY id DESC LIMIT ?2"
+                ))?;
+                for row in stmt.query_map(params![cwd, limit], row_to_summary)? {
+                    summaries.push(row?);
+                }
+            }
+            None => {
+                let mut stmt = self.conn.prepare(&format!(
+                    "SELECT {SESSION_COLUMNS} FROM sessions ORDER BY id DESC LIMIT ?1"
+                ))?;
+                for row in stmt.query_map(params![limit], row_to_summary)? {
+                    summaries.push(row?);
+                }
+            }
+        }
+        Ok(summaries)
+    }
+
+    /// Reads one session's summary row.
+    pub fn session_summary(&self, session: &SessionId) -> Result<SessionSummary, StoreError> {
+        self.conn
+            .query_row(
+                &format!("SELECT {SESSION_COLUMNS} FROM sessions WHERE id = ?1"),
+                params![session.as_str()],
+                row_to_summary,
+            )
+            .map_err(|e| match e {
+                rusqlite::Error::QueryReturnedNoRows => StoreError::UnknownSession(session.clone()),
+                other => StoreError::Sqlite(other),
+            })
+    }
+
+    /// Marks a session closed and appends `SessionEnded` recording why.
+    pub fn close_session(
+        &mut self,
+        session: &SessionId,
+        reason: SessionEndReason,
+    ) -> Result<(), StoreError> {
+        let loaded = self
+            .open
+            .get_mut(session)
+            .ok_or_else(|| StoreError::UnknownSession(session.clone()))?;
+
+        let now_ms = self.clock.now_ms();
+        let seq = loaded
+            .log
+            .append(
+                Timestamp(now_ms),
+                EventBody::Journal(JournalEvent::SessionEnded { reason }),
+            )
+            .map_err(StoreError::Append)?;
+
+        {
+            let event = loaded.log.get(seq).expect("just appended");
+            let row = event.to_row()?;
+            let next_seq = loaded.log.next_seq();
+
+            let tx = self.conn.transaction()?;
+            insert_event_row(&tx, &row)?;
+            tx.execute(
+                "UPDATE sessions SET next_seq = ?1, updated_at = ?2, closed_at = ?3 WHERE id = ?4",
+                params![
+                    next_seq.0 as i64,
+                    now_ms as i64,
+                    now_ms as i64,
+                    session.as_str(),
+                ],
+            )?;
+            tx.commit()?;
+        }
+
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use hephaestus_events::{
+        AssistantMessage, ContentBlock, Lane, Preamble, StepId, StopReason, SurfaceEvent,
+        SurfaceKey, SystemPrompt, ToolCallId, ToolOutcome, ToolResult, UserMessage, UserOrigin,
+    };
+
+    use super::*;
+
+    fn open_memory_store(start_ms: u64) -> SessionStore {
+        SessionStore::open(Path::new(":memory:"), Box::new(FixedClock::new(start_ms))).unwrap()
+    }
+
+    /// Minimal `tempfile`-free tempdir: a process- and call-unique directory under
+    /// `std::env::temp_dir()`. No `tempfile` dependency — this crate's dependency list is
+    /// fixed by the plan (Global Constraint 9).
+    fn temp_db_path() -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "hephaestus-server-test-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir.join("session.db")
+    }
+
+    #[test]
+    fn open_creates_the_schema() {
+        let store = open_memory_store(0);
+
+        let mut stmt = store
+            .conn
+            .prepare("SELECT type, name FROM sqlite_master ORDER BY type, name")
+            .unwrap();
+        let names: Vec<(String, String)> = stmt
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect();
+
+        for expected in [
+            ("table", "meta"),
+            ("table", "sessions"),
+            ("table", "events"),
+            ("index", "events_surface"),
+            ("index", "events_kind"),
+            ("view", "metrics"),
+        ] {
+            let (kind, name) = expected;
+            assert!(
+                names.iter().any(|(k, n)| k == kind && n == name),
+                "missing {kind} {name} in sqlite_master: {names:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn open_is_idempotent() {
+        let path = temp_db_path();
+
+        {
+            let _store = SessionStore::open(&path, Box::new(FixedClock::new(0))).unwrap();
+        }
+        let store = SessionStore::open(&path, Box::new(FixedClock::new(0))).unwrap();
+
+        let count: i64 = store
+            .conn
+            .query_row(
+                "SELECT count(*) FROM meta WHERE key = 'db_schema_version'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, 1);
+    }
+
+    #[test]
+    fn db_schema_version_mismatch_is_refused() {
+        let path = temp_db_path();
+
+        {
+            let store = SessionStore::open(&path, Box::new(FixedClock::new(0))).unwrap();
+            store
+                .conn
+                .execute(
+                    "UPDATE meta SET value = '99' WHERE key = 'db_schema_version'",
+                    [],
+                )
+                .unwrap();
+        }
+
+        // `SessionStore` is intentionally not `Debug` (it owns a `Box<dyn Clock>`), so
+        // `unwrap_err` isn't available here — match directly instead.
+        let err = match SessionStore::open(&path, Box::new(FixedClock::new(0))) {
+            Err(e) => e,
+            Ok(_) => panic!("expected DbSchemaVersion, got Ok"),
+        };
+        match err {
+            StoreError::DbSchemaVersion { found, expected } => {
+                assert_eq!(found, 99);
+                assert_eq!(expected, schema::DB_SCHEMA_VERSION);
+            }
+            other => panic!("expected DbSchemaVersion, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn strict_tables_reject_bad_types() {
+        let store = open_memory_store(0);
+        store
+            .conn
+            .execute(
+                "INSERT INTO sessions (id, cwd, model, schema_version, created_at, updated_at, next_seq)
+                 VALUES ('s1', '/repo', 'claude', 0, 0, 0, 0)",
+                [],
+            )
+            .unwrap();
+
+        let err = store
+            .conn
+            .execute(
+                "INSERT INTO events (session, seq, at, kind, surface, body) \
+                 VALUES ('s1', 'not-an-integer', 0, 'k', 0, '{}')",
+                [],
+            )
+            .unwrap_err();
+        assert!(
+            err.to_string().to_lowercase().contains("seq"),
+            "expected a STRICT type-mismatch error naming `seq`, got: {err}"
+        );
+    }
+
+    #[test]
+    fn create_session_is_atomic() {
+        let mut store = open_memory_store(1_000);
+
+        let (session, next_seq) = store.create_session("/repo", "claude", None, None).unwrap();
+        assert_eq!(next_seq, Seq(1));
+
+        let session_count: i64 = store
+            .conn
+            .query_row(
+                "SELECT count(*) FROM sessions WHERE id = ?1",
+                params![session.as_str()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(session_count, 1);
+
+        let event_count: i64 = store
+            .conn
+            .query_row(
+                "SELECT count(*) FROM events WHERE session = ?1",
+                params![session.as_str()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(event_count, 1);
+
+        let kind: String = store
+            .conn
+            .query_row(
+                "SELECT kind FROM events WHERE session = ?1 AND seq = 0",
+                params![session.as_str()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(kind, "session_started");
+    }
+
+    #[test]
+    fn create_session_records_lineage() {
+        let mut store = open_memory_store(1_000);
+
+        let parent = ParentLink {
+            session: SessionId::new("parent-session"),
+            at: Seq(3),
+        };
+        let forked_from = ParentLink {
+            session: SessionId::new("fork-source"),
+            at: Seq(7),
+        };
+
+        let (session, _) = store
+            .create_session(
+                "/repo",
+                "claude",
+                Some(parent.clone()),
+                Some(forked_from.clone()),
+            )
+            .unwrap();
+
+        let summary = store.session_summary(&session).unwrap();
+        assert_eq!(summary.parent, Some(parent));
+        assert_eq!(summary.forked_from, Some(forked_from));
+    }
+
+    #[test]
+    fn list_sessions_filters_and_limits() {
+        let mut store = open_memory_store(1_000);
+
+        let (s1, _) = store
+            .create_session("/repo-a", "claude", None, None)
+            .unwrap();
+        let (s2, _) = store
+            .create_session("/repo-b", "claude", None, None)
+            .unwrap();
+        let (s3, _) = store
+            .create_session("/repo-a", "claude", None, None)
+            .unwrap();
+
+        let all = store.list_sessions(10, None).unwrap();
+        assert_eq!(
+            all.iter().map(|s| s.id.clone()).collect::<Vec<_>>(),
+            vec![s3.clone(), s2.clone(), s1.clone()],
+            "expected newest-first ordering"
+        );
+
+        let filtered = store.list_sessions(10, Some("/repo-a")).unwrap();
+        assert_eq!(
+            filtered.iter().map(|s| s.id.clone()).collect::<Vec<_>>(),
+            vec![s3.clone(), s1.clone()]
+        );
+
+        let limited = store.list_sessions(1, None).unwrap();
+        assert_eq!(limited.len(), 1);
+        assert_eq!(limited[0].id, s3);
+    }
+
+    #[test]
+    fn close_session_marks_closed_and_appends() {
+        let mut store = open_memory_store(1_000);
+        let (session, _) = store.create_session("/repo", "claude", None, None).unwrap();
+
+        store
+            .close_session(&session, SessionEndReason::Closed)
+            .unwrap();
+
+        let summary = store.session_summary(&session).unwrap();
+        assert!(summary.closed);
+
+        let kind: String = store
+            .conn
+            .query_row(
+                "SELECT kind FROM events WHERE session = ?1 AND seq = 1",
+                params![session.as_str()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(kind, "session_ended");
+    }
+
+    #[test]
+    fn unknown_session_errors() {
+        let store = open_memory_store(0);
+        let missing = SessionId::new("missing");
+
+        let err = store.session_summary(&missing).unwrap_err();
+        match err {
+            StoreError::UnknownSession(id) => assert_eq!(id, missing),
+            other => panic!("expected UnknownSession, got {other:?}"),
+        }
+    }
+
+    /// The `Lane::from_u8` consumer: appends events covering all three lanes plus a
+    /// `Preamble` and a journal event, writes each through `Event::to_row`, reads the sort
+    /// columns back out of SQLite, and rebuilds a `SurfaceKey` via `Lane::from_u8`. A
+    /// column nobody can invert is a column nobody can trust.
+    #[test]
+    fn surface_columns_invert_to_the_same_key() {
+        let conn = Connection::open_in_memory().unwrap();
+        schema::initialize(&conn).unwrap();
+        conn.execute(
+            "INSERT INTO sessions (id, cwd, model, schema_version, created_at, updated_at, next_seq)
+             VALUES ('s1', '/repo', 'claude', 0, 0, 0, 0)",
+            [],
+        )
+        .unwrap();
+
+        let mut log = EventLog::new(SessionId::new("s1"));
+        let mut at = 0u64;
+        let mut append = |log: &mut EventLog, body: EventBody| -> Seq {
+            let seq = log.append(Timestamp(at), body).unwrap();
+            at += 1;
+            seq
+        };
+
+        // Preamble: no surface columns.
+        append(
+            &mut log,
+            EventBody::Surface(SurfaceEvent::Preamble(Preamble {
+                system_prompt: SystemPrompt("you are a helpful agent".to_string()),
+                tools: vec![],
+            })),
+        );
+        // A journal event: no surface columns either.
+        append(
+            &mut log,
+            EventBody::Journal(JournalEvent::StepStarted {
+                step: StepId::new(0, 0),
+            }),
+        );
+        // Lane::Prelude.
+        append(
+            &mut log,
+            EventBody::Surface(SurfaceEvent::UserMessage(UserMessage {
+                step: StepId::new(0, 0),
+                slot: 0,
+                origin: UserOrigin::Human,
+                content: vec![ContentBlock::text("hi")],
+            })),
+        );
+        // Lane::Assistant.
+        append(
+            &mut log,
+            EventBody::Surface(SurfaceEvent::AssistantMessage(AssistantMessage {
+                step: StepId::new(0, 0),
+                content: vec![ContentBlock::text("on it")],
+                calls: vec![],
+                stop_reason: StopReason::EndTurn,
+                source_deltas: vec![],
+            })),
+        );
+        // Opens the call `Lane::Results` will answer.
+        append(
+            &mut log,
+            EventBody::Journal(JournalEvent::ToolCallDispatched {
+                call: ToolCallId::new("t1"),
+                step: StepId::new(0, 0),
+                slot: 0,
+                name: "read".to_string(),
+                args: serde_json::json!({}),
+            }),
+        );
+        // Lane::Results.
+        append(
+            &mut log,
+            EventBody::Surface(SurfaceEvent::ToolResult(ToolResult {
+                call: ToolCallId::new("t1"),
+                step: StepId::new(0, 0),
+                slot: 0,
+                outcome: ToolOutcome::Ok { content: vec![] },
+            })),
+        );
+
+        for event in log.events() {
+            let row = event.to_row().unwrap();
+            insert_event_row(&conn, &row).unwrap();
+        }
+
+        type SortColumns = (i64, Option<i64>, Option<i64>, Option<i64>, Option<i64>);
+
+        let mut stmt = conn
+            .prepare("SELECT seq, turn, step, lane, slot FROM events ORDER BY seq")
+            .unwrap();
+        let rows: Vec<SortColumns> = stmt
+            .query_map([], |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                ))
+            })
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect();
+        assert_eq!(rows.len(), 6);
+
+        for (seq, turn, step, lane, slot) in rows {
+            let event = log.get(Seq(seq as u64)).unwrap();
+            match (turn, step, lane, slot) {
+                (None, None, None, None) => {
+                    // Preamble and the journal event: NULL across the board.
+                    assert!(
+                        matches!(event.body, EventBody::Journal(_))
+                            || matches!(event.body.as_surface(), Some(SurfaceEvent::Preamble(_))),
+                        "unexpected NULL-column event at seq {seq}: {event:?}"
+                    );
+                }
+                (Some(turn), Some(step), Some(lane), Some(slot)) => {
+                    let rebuilt = SurfaceKey::node(
+                        StepId::new(turn as u32, step as u32),
+                        Lane::from_u8(lane as u8).expect("valid lane discriminant"),
+                        slot as u16,
+                    );
+                    let expected = event
+                        .body
+                        .as_surface()
+                        .expect("node-bearing row must be a surface event")
+                        .op()
+                        .key();
+                    assert_eq!(rebuilt, expected, "seq {seq} did not invert to its own key");
+                }
+                other => panic!("partially-populated surface columns at seq {seq}: {other:?}"),
+            }
+        }
+    }
+}

@@ -6,8 +6,10 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
-hephaestus-core.workspace = true
 hephaestus-protocol.workspace = true
 hephaestus-events.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+# `bundled` vendors SQLite: identical builds on macOS and Linux CI, and a version new enough
+# for STRICT tables. Do not switch to the system library.
+rusqlite = { version = "0.37", features = ["bundled"] }
