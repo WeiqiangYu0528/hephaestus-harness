@@ -255,6 +255,42 @@ mod tests {
         assert!(serde_json::from_str::<JsonRpcVersion>(r#""2.0""#).is_ok());
     }
 
+    /// `version_field_rejects_anything_but_2_0` only exercises `JsonRpcVersion` in isolation.
+    /// The `jsonrpc` field is actually decoded alongside `#[serde(flatten)]` in `ClientMessage`,
+    /// and through untagged buffering + flatten in `ServerMessage` — neither path is guaranteed
+    /// to preserve a hand-written `Deserialize`'s error once serde's `ContentDeserializer` is
+    /// involved. This test proves rejection survives both real envelope paths, with a positive
+    /// control on each to prove the rejections are about the version and not the frame shape.
+    #[test]
+    fn envelope_rejects_wrong_jsonrpc_version() {
+        // ClientMessage: `jsonrpc` flattened alongside `Request` via `#[serde(flatten)]`.
+        assert!(serde_json::from_str::<ClientMessage>(
+            r#"{"jsonrpc":"1.0","id":1,"method":"placeholder","params":{}}"#
+        )
+        .is_err());
+        assert!(serde_json::from_str::<ClientMessage>(
+            r#"{"jsonrpc":"2","id":1,"method":"placeholder","params":{}}"#
+        )
+        .is_err());
+        assert!(serde_json::from_str::<ClientMessage>(
+            r#"{"jsonrpc":"2.0","id":1,"method":"placeholder","params":{}}"#
+        )
+        .is_ok());
+
+        // ServerMessage: `jsonrpc` decoded through untagged buffering + flatten on the
+        // `JsonRpcResponse` arm. `Response::Placeholder` is a unit variant under serde's
+        // default externally-tagged representation, so it serializes as the bare string
+        // `"placeholder"`, giving `"result":"placeholder"` once flattened.
+        assert!(serde_json::from_str::<ServerMessage>(
+            r#"{"jsonrpc":"1.0","id":1,"result":"placeholder"}"#
+        )
+        .is_err());
+        assert!(serde_json::from_str::<ServerMessage>(
+            r#"{"jsonrpc":"2.0","id":1,"result":"placeholder"}"#
+        )
+        .is_ok());
+    }
+
     #[test]
     fn request_serializes_as_method_and_params() {
         let msg = ClientMessage {
