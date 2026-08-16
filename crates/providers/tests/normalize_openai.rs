@@ -716,3 +716,132 @@ fn fields_only_sse_frame_is_ignored() {
     let with_keepalive = normalize(&modified);
     assert_eq!(with_keepalive, baseline);
 }
+
+// ---------------------------------------------------------------------------------------
+// I1: MessageStarted is guaranteed even when the wire never sends `delta.role` at all —
+// routine on older llama.cpp/vLLM builds, this dialect's own target population (branch
+// review). Gating on `role.is_some()` (the pre-fix behaviour) silently drops the event for
+// exactly the servers this dialect exists to support.
+// ---------------------------------------------------------------------------------------
+
+#[test]
+fn no_role_stream_with_content_synthesizes_message_started_from_chunk_model() {
+    // No chunk ever carries `delta.role` -- only content. The sequence must still START with
+    // MessageStarted, synthesized immediately before the first content event, using that same
+    // chunk's `model`.
+    let bytes = format!(
+        "{}{}",
+        frame(
+            r#"{"model":"local-model-7b","choices":[{"index":0,"delta":{"content":"hi"},"finish_reason":null}]}"#
+        ),
+        frame(
+            r#"{"model":"local-model-7b","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}"#
+        ),
+    )
+    .into_bytes();
+
+    let events = normalize(&bytes);
+    assert_eq!(
+        events.first(),
+        Some(&Ok(ProviderEvent::MessageStarted {
+            model: "local-model-7b".to_string()
+        })),
+        "sequence must START with the synthesized MessageStarted: {events:?}"
+    );
+    assert_eq!(
+        events
+            .iter()
+            .filter(|e| matches!(e, Ok(ProviderEvent::MessageStarted { .. })))
+            .count(),
+        1,
+        "double-emission must be impossible: {events:?}"
+    );
+}
+
+#[test]
+fn no_role_no_model_stream_synthesizes_message_started_from_fallback_model() {
+    // Neither `delta.role` nor `model` ever appears on the wire -- the exact case
+    // `fallback_model` was documented to cover (openai.rs's `new()` doc), but which was
+    // UNREACHABLE before this fix: a no-role stream never emitted MessageStarted at all, so
+    // fallback_model was never read. Now it finally is.
+    let bytes = format!(
+        "{}{}",
+        frame(r#"{"choices":[{"index":0,"delta":{"content":"hi"},"finish_reason":null}]}"#),
+        frame(r#"{"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}"#),
+    )
+    .into_bytes();
+
+    let events = normalize(&bytes);
+    assert_eq!(
+        events.first(),
+        Some(&Ok(ProviderEvent::MessageStarted {
+            model: "fallback-model".to_string()
+        })),
+        "fallback_model must finally be reachable here: {events:?}"
+    );
+}
+
+#[test]
+fn role_present_path_is_unchanged_message_started_from_role_chunk_model() {
+    // The role-present path must be byte-identical to before: MessageStarted still fires on
+    // the first chunk carrying `delta.role`, using THAT chunk's model, not the later
+    // content-carrying chunk's.
+    let bytes = format!(
+        "{}{}{}",
+        frame(r#"{"model":"role-chunk-model","choices":[{"index":0,"delta":{"role":"assistant"},"finish_reason":null}]}"#),
+        frame(r#"{"model":"content-chunk-model","choices":[{"index":0,"delta":{"content":"hi"},"finish_reason":null}]}"#),
+        frame(r#"{"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}"#),
+    )
+    .into_bytes();
+
+    let events = normalize(&bytes);
+    assert_eq!(
+        events.first(),
+        Some(&Ok(ProviderEvent::MessageStarted {
+            model: "role-chunk-model".to_string()
+        })),
+        "role-present path must be unchanged: {events:?}"
+    );
+    assert_eq!(
+        events
+            .iter()
+            .filter(|e| matches!(e, Ok(ProviderEvent::MessageStarted { .. })))
+            .count(),
+        1,
+        "double-emission must be impossible: {events:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------------------
+// I4: the empty/keepalive-only-200 dialect divergence, pinned on the OpenAI side (spec §9.6
+// item 7). Compounds with I1: this is also the boundary I1's synthesis must respect -- nothing
+// arrived, so nothing is synthesized in front of it.
+// ---------------------------------------------------------------------------------------
+
+#[test]
+fn empty_and_keepalive_only_200_yield_finished_with_no_message_started() {
+    // A truly empty body: the SSE reader hits EOF before a single frame. Tolerance rule 3
+    // (spec §5.3) reads this as a polite EndTurn, not a failure -- but nothing ever arrived, so
+    // there is no first content event to synthesize MessageStarted in front of (I1's boundary).
+    let empty_events = normalize(&[]);
+    assert_eq!(
+        empty_events,
+        vec![Ok(ProviderEvent::Finished {
+            stop_reason: StopReason::EndTurn,
+            usage: None,
+            cache: CacheObservation {
+                hit: false,
+                unreported: true,
+            },
+        })],
+        "empty body: exactly bare Finished, no MessageStarted: {empty_events:?}"
+    );
+
+    // A keepalive-only body: one fields-only frame (no `data:` line at all), discarded by the
+    // framer (Task 4/5 review carry), then EOF -- reads identically to truly empty.
+    let keepalive_events = normalize(b"id: heartbeat-1\n\n");
+    assert_eq!(
+        keepalive_events, empty_events,
+        "a keepalive-only body must read identically to a truly empty one: {keepalive_events:?}"
+    );
+}

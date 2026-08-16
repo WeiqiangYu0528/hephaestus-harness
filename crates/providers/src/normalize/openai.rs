@@ -77,7 +77,10 @@ pub struct OpenAiNormalizer<R: std::io::BufRead> {
 
 impl<R: std::io::BufRead> OpenAiNormalizer<R> {
     /// `provider` names the configured endpoint, for `ProviderError::provider`.
-    /// `fallback_model` is used only if no chunk ever carries a `model` field.
+    /// `fallback_model` is used whenever `MessageStarted` fires from a chunk with no `model`
+    /// field — including the no-`delta.role`-at-all case (routine on older llama.cpp/vLLM
+    /// builds), where `MessageStarted` is synthesized in front of the first content event
+    /// (`ensure_message_started`, spec §5.3's guarantee).
     pub fn new(reader: R, provider: String, fallback_model: String) -> Self {
         OpenAiNormalizer {
             sse: SseReader::new(reader),
@@ -129,6 +132,33 @@ impl<R: std::io::BufRead> OpenAiNormalizer<R> {
         self.terminated = true;
     }
 
+    /// Guarantees `MessageStarted` (spec §5.3): a no-op if it has already fired (the
+    /// `message_started` flag makes double-emission impossible), otherwise queues it using
+    /// `model` — the CURRENT chunk's `model` field — falling back to `fallback_model`.
+    ///
+    /// Called from every content-emitting entry point (first text delta, first
+    /// `reasoning_content` delta, and `open_tool_call`), so a stream that never sends
+    /// `delta.role` at all still starts its event sequence with `MessageStarted`, synthesized
+    /// immediately before whatever content arrives first. Also called (redundantly, but
+    /// harmlessly, since it is idempotent) from the `delta.role`-present path in
+    /// `ingest_chunk`, which keeps that path's behaviour byte-identical to before this method
+    /// existed: it still fires on the first chunk carrying `role`, using THAT chunk's model,
+    /// even if that chunk carries no content of its own.
+    ///
+    /// Never called when nothing at all arrives (an empty or keepalive-only 200, spec §9.6):
+    /// there is no content-emitting entry point to call it from, so `finalize` reports a bare
+    /// `Finished` with no `MessageStarted` ever queued — the exact boundary
+    /// `empty_and_keepalive_only_200_yield_finished_with_no_message_started`
+    /// (`tests/normalize_openai.rs`) pins.
+    fn ensure_message_started(&mut self, model: &Option<String>) {
+        if !self.message_started {
+            let model = model.clone().unwrap_or_else(|| self.fallback_model.clone());
+            self.pending
+                .push_back(Ok(ProviderEvent::MessageStarted { model }));
+            self.message_started = true;
+        }
+    }
+
     /// Opens a new tool call. Per the "a tool call's last chunk is (the next one starting, or
     /// the stream ending)" rule (spec §5.3), starting a new call is exactly what closes
     /// whichever call was previously open — so this always finalizes `current_call` first.
@@ -137,13 +167,23 @@ impl<R: std::io::BufRead> OpenAiNormalizer<R> {
     /// arguments never became valid JSON): the terminality contract (spec §3.1) requires an
     /// `Err`, once queued, to be the LAST item, so the caller must stop immediately rather than
     /// opening — and then pushing `BlockStarted`/`Delta` events for — the next call.
-    fn open_tool_call(&mut self, id: String, name: String) -> Option<usize> {
+    ///
+    /// `model` is the chunk currently being ingested, threaded through so `ensure_message_started`
+    /// can synthesize `MessageStarted` here when a tool call is the very first content-bearing
+    /// event of a no-`delta.role` stream (spec §5.3).
+    fn open_tool_call(
+        &mut self,
+        id: String,
+        name: String,
+        model: &Option<String>,
+    ) -> Option<usize> {
         if let Some(prev) = self.current_call.take() {
             self.finalize_tool_call(prev);
             if self.terminated {
                 return None;
             }
         }
+        self.ensure_message_started(model);
         let block = self.next_block;
         self.next_block += 1;
         let slot = self.next_tool_slot;
@@ -222,7 +262,10 @@ impl<R: std::io::BufRead> OpenAiNormalizer<R> {
     /// index-absent servers (some vLLM/llama.cpp builds) are handled by the fallback — a chunk
     /// carrying an `id` starts a new call, and an argument-only chunk belongs to whichever call
     /// is currently open.
-    fn handle_tool_call_delta(&mut self, entry: WireToolCallDelta) {
+    ///
+    /// `model` is the chunk currently being ingested, threaded through to `open_tool_call` (spec
+    /// §5.3's `MessageStarted` guarantee).
+    fn handle_tool_call_delta(&mut self, entry: WireToolCallDelta, model: &Option<String>) {
         let target = match entry.index {
             Some(idx) => match self.by_index.get(&idx).copied() {
                 Some(pos) => pos,
@@ -242,7 +285,7 @@ impl<R: std::io::BufRead> OpenAiNormalizer<R> {
                     // `open_tool_call` may have just finalized (and failed) the previously open
                     // call — propagate that immediately rather than registering/using a call
                     // that was never opened (spec §3.1: nothing may follow the `Err` it queued).
-                    let Some(pos) = self.open_tool_call(id, name) else {
+                    let Some(pos) = self.open_tool_call(id, name, model) else {
                         return;
                     };
                     self.by_index.insert(idx, pos);
@@ -256,7 +299,7 @@ impl<R: std::io::BufRead> OpenAiNormalizer<R> {
                         .as_ref()
                         .and_then(|f| f.name.clone())
                         .unwrap_or_default();
-                    let Some(pos) = self.open_tool_call(id, name) else {
+                    let Some(pos) = self.open_tool_call(id, name, model) else {
                         return;
                     };
                     pos
@@ -393,17 +436,22 @@ impl<R: std::io::BufRead> OpenAiNormalizer<R> {
                 tool_calls,
             } = delta;
 
-            if !self.message_started && role.is_some() {
-                let model = model.clone().unwrap_or_else(|| self.fallback_model.clone());
-                self.pending
-                    .push_back(Ok(ProviderEvent::MessageStarted { model }));
-                self.message_started = true;
+            // spec §5.3's guarantee: fires on the first chunk carrying `role`, using THAT
+            // chunk's model — `ensure_message_started` is idempotent, so this is exactly the
+            // pre-fix `!self.message_started && role.is_some()` gate, unchanged in effect.
+            if role.is_some() {
+                self.ensure_message_started(&model);
             }
 
             if let Some(text) = content
                 && !text.is_empty()
             {
                 if self.text_acc.is_none() {
+                    // No-role streams (spec §5.3's guarantee, branch review I1): the first
+                    // content-bearing event of a stream that never sent `delta.role` at all
+                    // synthesizes MessageStarted immediately in front of it, using this chunk's
+                    // model. A no-op if `role` already started it above.
+                    self.ensure_message_started(&model);
                     self.text_acc = Some(String::new());
                     self.pending.push_back(Ok(ProviderEvent::BlockStarted {
                         block: 0,
@@ -421,6 +469,9 @@ impl<R: std::io::BufRead> OpenAiNormalizer<R> {
                 && !reasoning.is_empty()
             {
                 if self.thinking_acc.is_none() {
+                    // Same guarantee as the text branch above, for a no-role stream whose first
+                    // content is a `reasoning_content` delta instead.
+                    self.ensure_message_started(&model);
                     let block = self.next_block;
                     self.next_block += 1;
                     self.thinking_acc = Some((block, String::new()));
@@ -438,7 +489,10 @@ impl<R: std::io::BufRead> OpenAiNormalizer<R> {
             }
 
             for tc in tool_calls {
-                self.handle_tool_call_delta(tc);
+                // `handle_tool_call_delta` -> `open_tool_call` calls `ensure_message_started`
+                // itself when it opens a new block, covering the no-role stream whose first
+                // content is a tool call.
+                self.handle_tool_call_delta(tc, &model);
                 if self.terminated {
                     return;
                 }

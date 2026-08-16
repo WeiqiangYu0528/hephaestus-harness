@@ -5,6 +5,14 @@
 //! (Global Constraint 1 of docs/plans/providers-crate-plan.md) — everything here is test code.
 //! Each builder appends through `EventLog::append` and returns `events::project(&log)`.
 
+// Five test binaries (shape, normalize_anthropic, normalize_openai, end_to_end, live) share this
+// one module via `mod support;`, and each uses a different subset of it: `shape.rs` exercises
+// the `ModelContext` builders directly, `normalize_anthropic.rs`/`normalize_openai.rs` use only
+// the fixture-replay harness (`fixture`, `ChunkedReader`, `normalize_at_all_chunk_sizes`),
+// `end_to_end.rs` and `live.rs` use a narrower slice again (e.g. `ctx_preamble_with_message`,
+// `assert_terminality`). Per-binary dead-code analysis therefore flags real, used-elsewhere
+// items in every binary that doesn't happen to use them — there is no subset of this file any
+// single binary could keep without the allow (T6 acceptance criterion).
 #![allow(dead_code)]
 
 use hephaestus_events::{

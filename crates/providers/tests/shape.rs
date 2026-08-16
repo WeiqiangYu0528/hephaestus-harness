@@ -190,7 +190,11 @@ fn anthropic_breakpoints_empty_catalog() {
     assert_eq!(assistant["role"], "assistant");
     let assistant_blocks = assistant["content"].as_array().unwrap();
     assert!(
-        assistant_blocks.last().unwrap().get("cache_control").is_some(),
+        assistant_blocks
+            .last()
+            .unwrap()
+            .get("cache_control")
+            .is_some(),
         "expected the rolling breakpoint on the prior assistant message: {assistant}"
     );
 }
@@ -214,7 +218,10 @@ fn anthropic_breakpoints_with_tools() {
         "no marker on any tool entry but the last: {tools:?}"
     );
     assert_eq!(tools.last().unwrap()["cache_control"]["type"], "ephemeral");
-    assert_eq!(shaped.body["system"][0]["cache_control"]["type"], "ephemeral");
+    assert_eq!(
+        shaped.body["system"][0]["cache_control"]["type"],
+        "ephemeral"
+    );
 }
 
 #[test]
@@ -308,7 +315,11 @@ fn anthropic_thinking_hoisted_per_coalesced_message() {
     let ctx = ctx_two_adjacent_assistants_with_thinking();
     let shaped = shape_anthropic(&ctx, &params(), &config()).unwrap();
     let messages = shaped.body["messages"].as_array().unwrap();
-    assert_eq!(messages.len(), 1, "two adjacent Assistant nodes must coalesce");
+    assert_eq!(
+        messages.len(),
+        1,
+        "two adjacent Assistant nodes must coalesce"
+    );
 
     let blocks = messages[0]["content"].as_array().unwrap();
     assert_eq!(blocks.len(), 4);
@@ -542,9 +553,7 @@ fn witness_message_digests_extend_under_growth() {
 
     assert!(!before.message_digests.is_empty());
     assert!(
-        after
-            .message_digests
-            .starts_with(&before.message_digests),
+        after.message_digests.starts_with(&before.message_digests),
         "growth must extend the digest vector, not change its prefix: \
          before={:?} after={:?}",
         before.message_digests,
@@ -572,13 +581,9 @@ fn witness_message_digests_diverge_under_compaction() {
     let before = shape_anthropic(&ctx_n_turns(3), &params(), &config())
         .unwrap()
         .witness;
-    let after = shape_anthropic(
-        &ctx_n_turns_with_step_0_rewritten(3),
-        &params(),
-        &config(),
-    )
-    .unwrap()
-    .witness;
+    let after = shape_anthropic(&ctx_n_turns_with_step_0_rewritten(3), &params(), &config())
+        .unwrap()
+        .witness;
 
     assert_ne!(before.message_digests[0], after.message_digests[0]);
     assert!(!after.message_digests.starts_with(&before.message_digests));

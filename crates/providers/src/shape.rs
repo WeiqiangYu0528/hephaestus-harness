@@ -486,9 +486,9 @@ pub fn shape_openai(
         match node.body() {
             NodeBody::User { content } => {
                 let text = openai_join_text(content, &mut diagnostics);
-                let coalesce = entries
-                    .last()
-                    .is_some_and(|(value, _)| value.get("role").and_then(Value::as_str) == Some("user"));
+                let coalesce = entries.last().is_some_and(|(value, _)| {
+                    value.get("role").and_then(Value::as_str) == Some("user")
+                });
                 if coalesce {
                     if let Some((last_value, last_step)) = entries.last_mut() {
                         let existing = last_value

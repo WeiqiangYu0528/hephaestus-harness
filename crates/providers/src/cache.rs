@@ -130,7 +130,10 @@ pub fn attribute_cache_break(
     if previous.tools_digest != current.tools_digest {
         return Some(CacheBreakReason::ToolCatalogChanged);
     }
-    if !current.message_digests.starts_with(&previous.message_digests) {
+    if !current
+        .message_digests
+        .starts_with(&previous.message_digests)
+    {
         return Some(CacheBreakReason::HistoryRewritten);
     }
     if previous.params_digest != current.params_digest {

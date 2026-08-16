@@ -511,3 +511,38 @@ fn thinking_block_assembles_with_signature() {
         }
     );
 }
+
+// ---------------------------------------------------------------------------------------
+// I4: the empty/keepalive-only-200 dialect divergence, pinned on the Anthropic side (spec
+// §9.6 item 7). Anthropic's wire promises `message_stop` on every well-formed reply, so a
+// connection that closes without ever sending one is ALWAYS `Err(Transport)` — never the
+// polite "nothing to report" reading the OpenAI dialect gives the identical shape of bytes
+// (`normalize_openai.rs`'s `empty_and_keepalive_only_200_yield_finished_with_no_message_started`).
+// ---------------------------------------------------------------------------------------
+
+#[test]
+fn empty_and_keepalive_only_200_are_transport_errors() {
+    // A truly empty body: the SSE reader hits EOF before a single frame, so `message_stop`
+    // never arrives — the terminality contract's second consequence (spec §3.1).
+    let empty_events = normalize(&[]);
+    match empty_events.as_slice() {
+        [Err(e)] => assert_eq!(
+            e.class,
+            ErrorClass::Transport,
+            "empty body: {empty_events:?}"
+        ),
+        other => panic!("empty body: expected exactly one Err(Transport), got {other:?}"),
+    }
+
+    // A keepalive-only body: one fields-only frame (no `data:` line), ignored by the framer,
+    // then EOF with `message_stop` still never seen — same outcome as truly empty.
+    let keepalive_events = normalize(b"id: heartbeat-1\n\n");
+    match keepalive_events.as_slice() {
+        [Err(e)] => assert_eq!(
+            e.class,
+            ErrorClass::Transport,
+            "keepalive-only body: {keepalive_events:?}"
+        ),
+        other => panic!("keepalive-only body: expected exactly one Err(Transport), got {other:?}"),
+    }
+}
