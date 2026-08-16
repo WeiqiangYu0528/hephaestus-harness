@@ -1,19 +1,28 @@
-//! The local filesystem: `LocalFsOperations`, the only `FsOperations` implementation in v1
-//! (spec §5). `LocalExecOperations` lands in Task 5. This is the sole file outside
-//! `testutil.rs` allowed to call `std::fs` (Global Constraint 4) — everything above this
-//! module reaches the filesystem only through the `FsOperations` trait.
+//! The local filesystem and local process execution: `LocalFsOperations` and
+//! `LocalExecOperations`, the only `FsOperations` / `ExecOperations` implementations in v1
+//! (spec §5). This is the sole file outside `testutil.rs` allowed to call `std::fs` or
+//! `std::process::Command` (Global Constraint 4) — everything above this module reaches the
+//! world only through the `FsOperations` / `ExecOperations` traits.
 //!
 //! Unix-only (Global Constraint 15): mode preservation uses
-//! `std::os::unix::fs::PermissionsExt`.
+//! `std::os::unix::fs::PermissionsExt`, and `LocalExecOperations` reads a child's terminating
+//! signal through `std::os::unix::process::ExitStatusExt`.
 
 use std::fs;
 use std::io;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
 
-use super::{DirEntry, FileKind, FileMeta, FsOperations};
+use super::{
+    DirEntry, EnvSpec, ExecOperations, ExecOutcome, ExecRequest, ExecStatus, FileKind, FileMeta,
+    FsOperations,
+};
 
 /// The local filesystem. The only `FsOperations` implementation in v1.
 pub struct LocalFsOperations;
@@ -139,8 +148,228 @@ fn temp_sibling(dir: &Path) -> PathBuf {
     dir.join(format!(".hephaestus-tmp-{pid}-{n}"))
 }
 
+/// Local process execution. Resolves the shell once, at construction, rather than looking it
+/// up on `PATH` at call time (a `PATH`-injection footgun codex answers the same way).
+#[derive(Debug)]
+pub struct LocalExecOperations {
+    shell: PathBuf,
+}
+
+impl LocalExecOperations {
+    /// `/bin/bash`. `Err` if it is missing — loud, not a silent fallback to `/bin/sh`, whose
+    /// grammar would then disagree with `core`'s tree-sitter-bash policy parser (design.md 3.5,
+    /// spec §8.4 and Open Question Q1): `/bin/sh` is `dash` on Debian and `bash --posix` on
+    /// macOS, so if the executor ran it while the classifier parses bash, the two would be
+    /// reasoning about different languages, and which language that is would vary by machine. A
+    /// silent fallback would make that disagreement invisible; this makes it a startup error.
+    pub fn new() -> io::Result<Self> {
+        Self::with_shell(PathBuf::from("/bin/bash"))
+    }
+
+    /// For tests and for a future configured shell.
+    pub fn with_shell(shell: PathBuf) -> io::Result<Self> {
+        if !shell.is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("shell not found: {}", shell.display()),
+            ));
+        }
+        Ok(LocalExecOperations { shell })
+    }
+}
+
+/// A pipe-drain buffer shared between a reader thread and `run`. Written to incrementally (not
+/// just once at EOF) so the timeout path can *snapshot* it without ever calling `join`.
+type SharedBuf = Arc<Mutex<Vec<u8>>>;
+
+/// Spawns a thread that copies `pipe` into `buf` in small chunks, appending after every
+/// successful read rather than accumulating locally and publishing once at EOF. That
+/// incremental append is what makes a snapshot meaningful before the thread has finished: at
+/// any instant, `buf` holds everything read so far, whether or not the pipe has hit EOF yet.
+///
+/// The thread exits on EOF (`Ok(0)`) or a read error; it does not exit early on its own, and
+/// nothing here ever kills it — see `run`'s doc comment for why an unfinished one is left to
+/// finish on its own after a timeout.
+fn spawn_drain(mut pipe: impl Read + Send + 'static, buf: SharedBuf) -> thread::JoinHandle<()> {
+    thread::spawn(move || {
+        let mut chunk = [0u8; 64 * 1024];
+        loop {
+            match pipe.read(&mut chunk) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => buf
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .extend_from_slice(&chunk[..n]),
+            }
+        }
+    })
+}
+
+/// Takes everything drained into `buf` so far, leaving it empty. Safe to call whether or not
+/// the drain thread has finished — that is the entire point of `SharedBuf`.
+fn take_buf(buf: &SharedBuf) -> Vec<u8> {
+    std::mem::take(&mut *buf.lock().unwrap_or_else(|poisoned| poisoned.into_inner()))
+}
+
+impl ExecOperations for LocalExecOperations {
+    /// Spawns `<shell> --noprofile --norc -c <command>` with `current_dir(req.cwd)` and
+    /// `req.env`, drains stdout and stderr on TWO reader threads, and enforces `req.timeout`.
+    ///
+    /// The two threads are not optional: reading one pipe to EOF before the other deadlocks the
+    /// moment the unread pipe's buffer fills (a few tens of KB on Linux/macOS) — the classic way
+    /// a `cargo build` hangs a harness forever. This function itself never reads a pipe; it only
+    /// polls `Child::try_wait` while the two threads do the reading, so the single-drain
+    /// deadlock cannot creep back in by accident.
+    ///
+    /// On timeout: kill the child, THEN SNAPSHOT the reader threads' shared buffers instead of
+    /// joining them, and return `ExecStatus::TimedOut` with whatever output that snapshot holds.
+    /// Descendants are not killed — `#![forbid(unsafe_code)]` rules out process groups (which
+    /// need `libc`/`pre_exec`) and the sandbox owns process containment (spec §6).
+    ///
+    /// # The orphan-pipe hazard (why this function does NOT join after `kill`)
+    ///
+    /// `Child::kill` signals only the immediate `bash` process. On Unix, `bash -c '<script
+    /// with more than one statement>'` does **not** always `exec`-replace itself into its last
+    /// command the way `bash -c '<single bare command>'` does — empirically (verified with
+    /// `ps` against a live `bash -c 'printf ...; sleep 5'`), a multi-statement script forks a
+    /// real child process for its final external command. The same is true, unambiguously, any
+    /// time the script itself backgrounds something (`sleep 5 &`): that is a distinct process by
+    /// construction, on every shell. Either shape leaves a grandchild that inherited this
+    /// `Command`'s piped stdout/stderr file descriptors — inheritance across `fork` needs no
+    /// cooperation from the child — and `kill`ing only `bash` does not touch it. That grandchild
+    /// keeps its own copy of each pipe's write end open for as long as it lives.
+    ///
+    /// A pipe's read end only sees EOF once EVERY copy of its write end is closed. So a reader
+    /// thread blocked in `read_to_end` after such a kill does not unblock when `bash` dies — it
+    /// unblocks only when the orphaned grandchild itself exits or closes the descriptor, which
+    /// can be long after `req.timeout` (confirmed empirically: killing only the `bash` pid while
+    /// an orphaned `sleep 5` still held the pipe left a reader blocked for the orphan's full
+    /// remaining ~5s lifetime, not the configured timeout). A synchronous `join()` on the timeout
+    /// path therefore does not bound the wall-clock time this function can take — it can block
+    /// for the orphan's entire remaining lifetime, or forever, silently defeating `req.timeout`.
+    ///
+    /// The fix is `SharedBuf`: each reader thread appends to a `Arc<Mutex<Vec<u8>>>` as it reads,
+    /// rather than only handing back a `Vec<u8>` at the end via its `JoinHandle`. On timeout this
+    /// function locks and drains that shared buffer directly — a snapshot of everything read so
+    /// far — and returns immediately, never calling `join`. The detached thread is not stopped;
+    /// it keeps reading (into a buffer nobody will look at again) until the pipe it holds
+    /// finally does hit EOF, at which point it exits on its own. Until then, dropping its
+    /// `JoinHandle` here does not stop it (`std::thread` has no "cancel"), so this is a genuine,
+    /// intentional small leak — bounded by the fact that it disappears the moment the orphan
+    /// exits or closes the descriptor, and by that thread having nothing left to do but block in
+    /// `read`, holding no lock and doing no work in the meantime. If a later reader is tempted to
+    /// "simplify" this back into a plain `join()` after `kill()`, this paragraph is why not to:
+    /// the two threads exist specifically so timeout can be BOUNDED, and joining defeats that
+    /// even though it looks correct in every test that never backgrounds anything.
+    fn run(&self, req: ExecRequest<'_>) -> io::Result<ExecOutcome> {
+        let mut cmd = Command::new(&self.shell);
+        cmd.arg("--noprofile")
+            .arg("--norc")
+            .arg("-c")
+            .arg(req.command)
+            .current_dir(req.cwd)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+
+        match req.env {
+            EnvSpec::Inherit => {}
+            EnvSpec::Exact(vars) => {
+                // The environment enters through `EnvSpec` or not at all (spec §6): clearing
+                // first means a test's `Exact` map is the child's WHOLE environment, not an
+                // overlay on whatever this process happened to inherit.
+                cmd.env_clear();
+                cmd.envs(vars);
+            }
+        }
+
+        let mut child = cmd.spawn()?;
+        // `Stdio::piped()` above guarantees both are `Some`.
+        let stdout_pipe = child.stdout.take().expect("stdout was piped");
+        let stderr_pipe = child.stderr.take().expect("stderr was piped");
+
+        let stdout_buf: SharedBuf = Arc::new(Mutex::new(Vec::new()));
+        let stderr_buf: SharedBuf = Arc::new(Mutex::new(Vec::new()));
+        let stdout_reader = spawn_drain(stdout_pipe, Arc::clone(&stdout_buf));
+        let stderr_reader = spawn_drain(stderr_pipe, Arc::clone(&stderr_buf));
+
+        let deadline = Instant::now() + req.timeout;
+        let exit_status = loop {
+            if let Some(status) = child.try_wait()? {
+                break Some(status);
+            }
+            if Instant::now() >= deadline {
+                break None;
+            }
+            thread::sleep(Duration::from_millis(5));
+        };
+
+        // `ExecOutcome`'s fields are `String`, not `Vec<u8>` (spec §5): there is no byte-true
+        // path through this seam for process output the way there is for file contents. A
+        // command's output is display-only from here on, so a lossy decode — replacement
+        // characters for whatever is not valid UTF-8 — is the whole story, matching `read`'s
+        // own choice for file content (spec §8.1) and `bash`'s own documented "binary output is
+        // its author's problem" stance (spec §8.4).
+        match exit_status {
+            Some(status) => {
+                // The child exited (or was never going to time out): its own copy of each
+                // pipe's write end is closed, so joining here is bounded UNLESS the script
+                // itself backgrounded a descendant that also inherited the pipes — the same
+                // "descendants survive" gap spec §6 documents for containment, resurfacing here
+                // for output capture on the *non*-timeout path. That gap is not this function's
+                // to close (sandboxed process-group containment is, design.md 2.6); the timeout
+                // path above is the one this function is responsible for bounding, and does.
+                let _ = stdout_reader.join();
+                let _ = stderr_reader.join();
+                Ok(ExecOutcome {
+                    stdout: String::from_utf8_lossy(&take_buf(&stdout_buf)).into_owned(),
+                    stderr: String::from_utf8_lossy(&take_buf(&stderr_buf)).into_owned(),
+                    status: exec_status_from(status),
+                })
+            }
+            None => {
+                // Kills and reaps only the immediate `bash` child. `wait()` here waits
+                // specifically for THIS pid to change state, which SIGKILL delivers almost
+                // immediately — it does not wait on any grandchild, orphaned or not.
+                let _ = child.kill();
+                let _ = child.wait();
+
+                // Deliberately NOT joined — see the doc comment above. Snapshot whatever the
+                // drain threads have appended so far and return now; the threads themselves are
+                // left running, detached, until whatever still holds the pipes lets go of them.
+                let stdout_bytes = take_buf(&stdout_buf);
+                let stderr_bytes = take_buf(&stderr_buf);
+                drop(stdout_reader);
+                drop(stderr_reader);
+
+                Ok(ExecOutcome {
+                    stdout: String::from_utf8_lossy(&stdout_bytes).into_owned(),
+                    stderr: String::from_utf8_lossy(&stderr_bytes).into_owned(),
+                    status: ExecStatus::TimedOut,
+                })
+            }
+        }
+    }
+}
+
+/// Maps a child's OS exit status onto the seam's vocabulary: a code when it exited on its own,
+/// a signal number when it was killed by one. `code()` is `None` exactly when the process was
+/// terminated by a signal on Unix, so `signal()` is infallible in that branch in practice; the
+/// `unwrap_or(0)` is defensive rather than expected to fire.
+fn exec_status_from(status: std::process::ExitStatus) -> ExecStatus {
+    use std::os::unix::process::ExitStatusExt;
+    match status.code() {
+        Some(code) => ExecStatus::Exited { code },
+        None => ExecStatus::Signalled {
+            signal: status.signal().unwrap_or(0),
+        },
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
+
     use super::*;
     use crate::testutil::TempDir;
 
@@ -245,5 +474,188 @@ mod tests {
 
         let link_kind = entries.iter().find(|e| e.name == "c-link").unwrap().kind;
         assert_eq!(link_kind, FileKind::Symlink);
+    }
+
+    // ---- LocalExecOperations ----
+
+    fn req<'a>(command: &'a str, cwd: &'a Path, env: EnvSpec<'a>) -> ExecRequest<'a> {
+        req_with_timeout(command, cwd, env, Duration::from_secs(5))
+    }
+
+    fn req_with_timeout<'a>(
+        command: &'a str,
+        cwd: &'a Path,
+        env: EnvSpec<'a>,
+        timeout: Duration,
+    ) -> ExecRequest<'a> {
+        ExecRequest {
+            command,
+            cwd,
+            env,
+            timeout,
+        }
+    }
+
+    #[test]
+    fn with_shell_errs_loudly_when_the_shell_binary_is_missing() {
+        // No silent fallback to another shell (spec §8.4, Open Question Q1): a missing
+        // configured shell is a startup error, not a quiet substitution.
+        let err = LocalExecOperations::with_shell(PathBuf::from("/nonexistent/shell/at/all"))
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::NotFound);
+    }
+
+    #[test]
+    fn run_errors_when_cwd_does_not_exist() {
+        // `ExecOutcome` (ops/mod.rs, Task 1) carries no `Debug` impl, so `Result::unwrap_err`
+        // is not callable here — it requires the `Ok` side to be `Debug` too, for the panic
+        // message if the result turns out to be `Ok`. A plain match sidesteps that without
+        // touching a file outside this task's scope.
+        let exec = LocalExecOperations::new().expect("bash must exist for this test suite");
+        let bogus = PathBuf::from("/no/such/directory/hephaestus-tools-test");
+        match exec.run(req("true", &bogus, EnvSpec::Inherit)) {
+            Err(err) => assert_eq!(err.kind(), io::ErrorKind::NotFound),
+            Ok(_) => panic!("expected a spawn error for a nonexistent cwd"),
+        }
+    }
+
+    #[test]
+    fn run_captures_stdout_verbatim_and_a_zero_exit_code() {
+        let dir = TempDir::new("exec-stdout");
+        let exec = LocalExecOperations::new().expect("bash must exist for this test suite");
+        let out = exec
+            .run(req("printf 'a\\nb\\n'", dir.path(), EnvSpec::Inherit))
+            .unwrap();
+        assert_eq!(out.stdout, "a\nb\n");
+        assert_eq!(out.stderr, "");
+        assert_eq!(out.status, ExecStatus::Exited { code: 0 });
+    }
+
+    #[test]
+    fn run_captures_stderr_separately_from_stdout() {
+        let dir = TempDir::new("exec-stderr");
+        let exec = LocalExecOperations::new().expect("bash must exist for this test suite");
+        let out = exec
+            .run(req(
+                "printf 'out\\n'; printf 'err\\n' >&2",
+                dir.path(),
+                EnvSpec::Inherit,
+            ))
+            .unwrap();
+        assert_eq!(out.stdout, "out\n");
+        assert_eq!(out.stderr, "err\n");
+    }
+
+    #[test]
+    fn run_reports_signalled_status_for_kill_minus_9() {
+        let dir = TempDir::new("exec-signal");
+        let exec = LocalExecOperations::new().expect("bash must exist for this test suite");
+        let out = exec
+            .run(req("kill -9 $$", dir.path(), EnvSpec::Inherit))
+            .unwrap();
+        assert_eq!(out.status, ExecStatus::Signalled { signal: 9 });
+    }
+
+    #[test]
+    fn run_honors_cwd_via_current_dir_not_a_process_global() {
+        let dir = TempDir::new("exec-cwd");
+        let exec = LocalExecOperations::new().expect("bash must exist for this test suite");
+        let out = exec.run(req("pwd", dir.path(), EnvSpec::Inherit)).unwrap();
+        // Compared against the CANONICALIZED path, not `dir.path()` verbatim: `std::env::
+        // temp_dir()` returns `/var/folders/...` on macOS, but `/var` is itself a symlink to
+        // `/private/var`. `Command::current_dir` does not set `$PWD` for the child, so bash's
+        // `pwd` builtin falls back to `getcwd(2)`, which reports the physical (symlink-
+        // resolved) path — `/private/var/folders/...` — not the logical one this test started
+        // from. Canonicalizing the expected side makes the assertion match on every platform;
+        // on Linux, where `/tmp` is not itself a symlink, canonicalization is a no-op.
+        let expected = dir
+            .path()
+            .canonicalize()
+            .expect("TempDir path must exist and be canonicalizable");
+        assert_eq!(out.stdout.trim_end(), expected.to_str().unwrap());
+    }
+
+    #[test]
+    fn run_with_env_exact_clears_inherited_vars_and_is_hermetic() {
+        let dir = TempDir::new("exec-env-exact");
+        let exec = LocalExecOperations::new().expect("bash must exist for this test suite");
+        let mut vars = BTreeMap::new();
+        vars.insert("FOO".to_string(), "bar".to_string());
+        // Note: HOME is deliberately absent from `vars` — `EnvSpec::Exact` is the child's WHOLE
+        // environment, so a variable this test process itself has (HOME almost always is) must
+        // come back empty rather than leaking through.
+        let out = exec
+            .run(req(
+                "printf '%s|%s' \"$FOO\" \"$HOME\"",
+                dir.path(),
+                EnvSpec::Exact(&vars),
+            ))
+            .unwrap();
+        assert_eq!(out.stdout, "bar|");
+    }
+
+    // ---- the orphan-pipe hazard (the centerpiece regression test — see `run`'s doc comment) ----
+
+    #[test]
+    fn run_times_out_promptly_even_when_a_backgrounded_descendant_still_holds_the_pipes() {
+        // `sleep 5 &` backgrounds a grandchild that inherits this `Command`'s piped stdout AND
+        // stderr and unambiguously outlives the `bash` process that spawned it — no reliance on
+        // bash's fork-vs-exec optimization for a script's last command, unlike the test below.
+        // Killing only the immediate `bash` pid (this crate has no process groups) leaves that
+        // grandchild holding both pipes open for the remainder of its own ~5s life. A `run` that
+        // joined its reader threads after `kill` would block for that whole remaining duration;
+        // this test pins that it does not, and that the output captured before the kill (the
+        // `printf`) still comes back.
+        let dir = TempDir::new("exec-timeout-orphan-pipe");
+        let exec = LocalExecOperations::new().expect("bash must exist for this test suite");
+
+        let started = Instant::now();
+        let out = exec
+            .run(req_with_timeout(
+                "printf 'started\\n'; sleep 5 & sleep 5",
+                dir.path(),
+                EnvSpec::Inherit,
+                Duration::from_millis(200),
+            ))
+            .unwrap();
+        let elapsed = started.elapsed();
+
+        assert_eq!(out.status, ExecStatus::TimedOut);
+        assert_eq!(out.stdout, "started\n");
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "run() must return well under a second even with an orphaned pipe-holder, took \
+             {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn run_times_out_promptly_when_the_last_statement_is_forked_not_exec_replaced() {
+        // A DIFFERENT hazard shape from the test above, empirically confirmed with `ps` against
+        // a live process (see `run`'s doc comment): `bash -c '<stmt1>; <stmt2>'` forks a real
+        // child for `<stmt2>` rather than `exec`-replacing itself into it, even with no explicit
+        // `&` anywhere. That forked child inherits the pipes exactly as a backgrounded one does,
+        // so it is orphaned by the same "kill only the immediate `bash` pid" limitation.
+        let dir = TempDir::new("exec-timeout-forked-last-command");
+        let exec = LocalExecOperations::new().expect("bash must exist for this test suite");
+
+        let started = Instant::now();
+        let out = exec
+            .run(req_with_timeout(
+                "printf 'started\\n'; sleep 5",
+                dir.path(),
+                EnvSpec::Inherit,
+                Duration::from_millis(200),
+            ))
+            .unwrap();
+        let elapsed = started.elapsed();
+
+        assert_eq!(out.status, ExecStatus::TimedOut);
+        assert_eq!(out.stdout, "started\n");
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "run() must return well under a second even when the last statement was forked, \
+             took {elapsed:?}"
+        );
     }
 }
