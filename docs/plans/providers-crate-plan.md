@@ -522,6 +522,28 @@ use crate::{PrefixWitness, ProviderConfig, ProviderError, RequestParams};
 pub struct ShapedRequest {
     pub body: serde_json::Value,
     pub witness: PrefixWitness,
+    /// What shaping had to discard to produce a request the wire would accept (spec §4.4).
+    pub diagnostics: ShapingDiagnostics,
+}
+
+/// The divergence between what the log says is model-visible and what the wire actually
+/// carried. Spec §10 Q2 is RULED (b): drop *and* measure. A silent drop hides exactly what a
+/// research platform exists to observe.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub struct ShapingDiagnostics {
+    /// `Thinking` blocks dropped for lack of a signature (Anthropic rejects unsigned thinking).
+    /// Most likely source: an imported Claude Code session (design.md 3.9).
+    pub thinking_dropped_unsigned: u32,
+    /// `Thinking` blocks dropped because the target dialect cannot represent them at all (the
+    /// OpenAI-compatible path). Non-zero means a session crossed dialects.
+    pub thinking_dropped_unsupported: u32,
+}
+
+impl ShapingDiagnostics {
+    pub fn is_clean(&self) -> bool;
+    /// Rendered for `JournalEvent::RecoveryApplied { detail }`. **`None` when clean**, so
+    /// `core`'s call site is `if let Some(detail) = …` and a clean request logs nothing.
+    pub fn detail(&self) -> Option<String>;
 }
 
 /// `ModelContext` → Anthropic Messages request body (spec §4.1).
@@ -562,7 +584,8 @@ Rules, from spec §4.1–§4.2. Every one gets a test.
 - `Text { text: "" }` is dropped; a message whose blocks all dropped is dropped, and the
   coalescing rule is re-applied so no two same-role messages end up adjacent.
 - `Thinking { signature: Some(s) }` → `{"type":"thinking","thinking":…,"signature":s}`, first
-  within its message. `Thinking { signature: None }` is **dropped** (spec §4.1, §10 Q2).
+  within its message. `Thinking { signature: None }` is **dropped and counted into
+  `diagnostics.thinking_dropped_unsigned`** (spec §4.1; §10 Q2 ruled (b)).
 - Two `cache_control` breakpoints: the last `tools` entry, and the last content block of the
   last message that is not part of the highest `StepId` present in `ctx.nodes()`.
 
@@ -576,8 +599,19 @@ Rules, from spec §4.1–§4.2. Every one gets a test.
   **no coalescing of tool results**. Consecutive `User` nodes still coalesce.
 - `content` for a `tool` message is the node's `Text` blocks joined with `\n`, prefixed
   `"Error: "` when `is_error` (the wire has no error flag).
-- All `Thinking` blocks are dropped.
+- All `Thinking` blocks are dropped and counted into
+  `diagnostics.thinking_dropped_unsupported`.
 - No `cache_control` anywhere.
+
+**The diagnostics contract, both dialects.** `ShapingDiagnostics` counts every `Thinking` block
+this crate discards, and **only** those — it is not a general warning channel, and adding an
+unrelated field to it is a plan defect to raise. `detail()` returns `None` when clean; when it
+returns `Some`, `core` appends
+`JournalEvent::RecoveryApplied { recovery: Recovery::FallBack, detail }` alongside
+`RequestStarted` for that step (spec §4.5). **Do not mint a new `events` variant for this** —
+`RecoveryApplied` is the one existing event with a free-form `detail` string, and `FallBack`
+("a lesser capability was used in place of the one that failed") is literally what a
+thinking-free transcript is. `core` does the appending; this task only produces the count.
 
 ### `crates/providers/src/digest.rs` — verbatim
 
@@ -688,8 +722,10 @@ Each builds an `EventLog`, appends through `EventLog::append`, and returns
    three text blocks.
 7. `anthropic_assistant_tool_use_blocks_in_slot_order` — `tool_use` ids and order match
    `calls`, and content blocks precede them.
-8. `anthropic_drops_unsigned_thinking_keeps_signed` — and the signed one is the message's first
-   block.
+8. `anthropic_drops_unsigned_thinking_keeps_signed` — the signed one is the message's first
+   block, **and `diagnostics.thinking_dropped_unsigned == 1`** while
+   `thinking_dropped_unsupported == 0`. The drop is measured, not merely performed
+   (spec §10 Q2, ruled (b)).
 9. `anthropic_drops_empty_text_block`.
 10. `anthropic_error_result_sets_is_error`.
 11. `anthropic_rolling_breakpoint_is_before_current_step` — exactly two `cache_control` markers
@@ -700,7 +736,10 @@ Each builds an `EventLog`, appends through `EventLog::append`, and returns
 14. `openai_tool_results_are_separate_messages` — the events §9.1 turn yields
     `system?, user, assistant, tool, tool`.
 15. `openai_error_result_is_prefixed` — content starts with `"Error: "`.
-16. `openai_drops_all_thinking`.
+16. `openai_drops_all_thinking` — **and `diagnostics.thinking_dropped_unsupported == 2`** for
+    `ctx_with_thinking()` (both the signed and the unsigned block), while
+    `thinking_dropped_unsigned == 0`: on this dialect the *reason* is the dialect, not the
+    signature, and the two counters must not be conflated.
 17. `openai_sets_stream_options_include_usage`.
 18. `tool_use_id_round_trips_verbatim` — an id containing `toolu_01ABCdef` and one containing
     `call_xyz` appear byte-identical in the assistant call and in the matching result, in both
@@ -714,6 +753,14 @@ Each builds an `EventLog`, appends through `EventLog::append`, and returns
     64 constants. Pins the algorithm so a "cleanup" cannot silently change it.
 22. `attribute_cache_break_table` — ten cases, one per precedence row, plus one asserting that
     rule 1 wins even when every digest differs (a hit is a hit).
+23. `clean_shaping_reports_no_divergence` — `ctx_two_tool_turn()` (no thinking anywhere) yields
+    `diagnostics.is_clean()` and `detail() == None` in **both** dialects. This is the test that
+    keeps `RecoveryApplied` exceptional: if `detail()` returned `Some` on an ordinary request,
+    every step in every session would log a spurious recovery and the signal would be worthless.
+24. `divergence_detail_names_counts_and_reason` — with `ctx_with_thinking()`, `detail()` is
+    `Some(s)` where `s` contains the count and the reason (unsigned vs unsupported), so the
+    string a human reads in the log says what was lost and why. Assert on substrings, not on
+    the exact sentence — the wording is not a contract.
 
 ### Acceptance criteria
 
@@ -722,6 +769,11 @@ Each builds an `EventLog`, appends through `EventLog::append`, and returns
   `EventBody`.
 - Test 18 present and passing in both dialects.
 - Test 21 present: the digest is pinned, not incidental.
+- Tests 8, 16, 23, and 24 present: **every thinking-block drop is counted, and a clean request
+  reports nothing.** Spec §10 Q2's ruling is mechanized here or it is not mechanized at all —
+  no later task revisits shaping.
+- `ShapingDiagnostics` counts thinking-block drops and nothing else; `grep` shows no other
+  field on it.
 - `cargo test -p hephaestus-providers` green; `python3 scripts/check_boundaries.py` green.
 
 ---
@@ -921,9 +973,11 @@ naming which server needs it:
    otherwise a chunk carrying an `id` starts a new call and argument chunks belong to the most
    recent one. Both paths tested.
 3. **A missing `finish_reason` is not a failure.** A stream ending at `[DONE]` or EOF without one
-   is `EndTurn`, or `ToolUse` if any call parsed. **This is the risky rule** — spec §10 Q3 — so
-   its comment must say so and name the failure it can mask (a crashed local server looks like
-   a polite one).
+   is `EndTurn`, or `ToolUse` if any call parsed. **This is the risky rule** — spec §10 Q3, now
+   RULED in favour of tolerance — so its comment must say so, name the failure it masks (a
+   crashed local server reads as a polite one; spec §9.6), and point at the per-endpoint quirks
+   config as the flagged follow-up experiment. The comment is the only place a reader of this
+   code will meet the limitation; do not shorten it to "tolerate missing finish_reason".
 4. **A missing `usage` is `None`**, with `CacheObservation { hit: false, unreported: true }`.
 5. **`cache_read` from `usage.prompt_tokens_details.cached_tokens` when present, else 0;
    `cache_write` always 0.** No OpenAI-compatible endpoint exposes a cache-write count and
@@ -981,7 +1035,9 @@ All fixture tests go through `normalize_at_all_chunk_sizes`.
 
 - All six tolerance rules appear as named comments in the source, each naming the server that
   needs it, and each has a corresponding numbered test.
-- Test 14 present: tolerance rule 3 does not swallow a truncated stream.
+- Rule 3's comment names spec §9.6 (the accepted limitation) and the quirks-config follow-up.
+- Test 14 present: tolerance rule 3 does not swallow a *transport-level* truncation. That is
+  what bounds the accepted limitation to cleanly-closed incomplete responses.
 - Tests 12 and 13 mirror Task 4's, so both dialects are held to the same identity rules.
 - `cargo test -p hephaestus-providers` green; `python3 scripts/check_boundaries.py` green.
 
@@ -1144,11 +1200,22 @@ fn live_config(env_key: &str) -> Option<ProviderConfig>;
 lands with `core` rather than here:
 
 1. **The `ToolBatchInvalidated` response.** `core` must append a paired result for every voided
-   call — blocked on the `SyntheticReason` ruling in spec §10 Q1.
-2. **Retry, rotate, fall back, compress.** `providers` classifies and reports `retry_after_ms`;
+   call, using `SyntheticReason::TruncatedArguments` — spec §10 Q1 is RULED and routed to the
+   `events` owner, with acceptance recommended. **No task in this plan is blocked by it:**
+   `providers` never mints a `ToolResult` and never names `SyntheticReason`, so the variant is
+   `core`'s dependency, not this crate's. If it slips, `core`'s interim is
+   `Synthetic { Aborted, "arguments truncated at the output limit" }`, recorded as a known
+   defect (the log would misattribute the abort to the operator) rather than absorbed silently.
+2. **Logging the shaping divergence.** `core` appends
+   `RecoveryApplied { recovery: FallBack, detail }` whenever `ShapedRequest::diagnostics`
+   is not clean (spec §4.5). The counting is done and tested in Task 3; only the append is
+   `core`'s.
+3. **Retry, rotate, fall back, compress.** `providers` classifies and reports `retry_after_ms`;
    the budgets and their incident comments are `core`'s (design.md 4.3, AGENTS.md).
-3. **The previous `PrefixWitness`.** `core` holds it across requests and calls
+4. **The previous `PrefixWitness`.** `core` holds it across requests and calls
    `attribute_cache_break`; the function and its table are already done and tested.
-4. **Overlapped dispatch.** `core` starts a tool on `ToolCallParsed` but logs
+5. **Overlapped dispatch.** `core` starts a tool on `ToolCallParsed` but logs
    `ToolCallDispatched` only after the `AssistantMessage` lands (events §5.2 rule 4; spec §2.2).
-5. **An idle-stall guard** (spec §9.1), when an incident sizes it.
+6. **An idle-stall guard** (spec §9.1), when an incident sizes it.
+7. **The per-endpoint quirks config** (spec §10 Q3), when local models are actually run — an
+   experiment with the hypothesis already written, not a v1 gap.

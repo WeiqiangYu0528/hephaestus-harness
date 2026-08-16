@@ -405,10 +405,14 @@ Two things fall out for free, and both are load-bearing:
 |---|---|
 | `Text { text }` | `{"type":"text","text":…}`; an empty string is **dropped** (Anthropic rejects empty text blocks) |
 | `Thinking { text, signature: Some(sig) }` | `{"type":"thinking","thinking":…,"signature":sig}`, emitted **first** within its message |
-| `Thinking { text, signature: None }` | **dropped** — Anthropic rejects unsigned thinking. See §10 Q2. |
+| `Thinking { text, signature: None }` | **dropped and counted** — Anthropic rejects unsigned thinking. §10 Q2 is RULED: the drop is real, and it is measured. |
 
 A message whose blocks all dropped is itself dropped, and if that would leave two same-role
 messages adjacent they coalesce, so the invariant survives.
+
+**Every drop is counted** into `ShapingDiagnostics` (§4.4). A silent divergence between what
+the log says is model-visible and what the wire carries is exactly the thing a research platform
+exists to observe; §10 Q2 records the ruling and §4.4 records where the count surfaces.
 
 **Cache breakpoints.** Anthropic allows four `cache_control` markers. v1 places **two**:
 
@@ -434,7 +438,7 @@ Same walk, different shape. The differences that matter:
 | Assistant tool calls | `tool_use` blocks inside the assistant message | `tool_calls: [{"id","type":"function","function":{"name","arguments": <string>}}]` — arguments are a **JSON-encoded string**, not an object |
 | Tool results | `tool_result` blocks in a `user` message | one `{"role":"tool","tool_call_id":…,"content":…}` message **per result** — no coalescing |
 | Error results | `is_error: true` | no field; the error text is the content, prefixed `Error: ` |
-| Thinking in history | `thinking` block with signature | **dropped** — no portable representation (§10 Q2) |
+| Thinking in history | `thinking` block with signature | **dropped and counted** — no portable representation (§4.4, §10 Q2) |
 | Cache control | explicit breakpoints | none — caching is automatic and unaddressable |
 | Usage | always present | only with `stream_options: {"include_usage": true}`, which we always send |
 
@@ -476,6 +480,29 @@ What does not survive the switch is thinking blocks (§4.1/§4.2), which is §10
 pub struct ShapedRequest {
     pub body: serde_json::Value,
     pub witness: PrefixWitness,
+    /// What shaping had to discard to produce a request the wire would accept. Clean on the
+    /// overwhelming majority of requests; never silent when it is not.
+    pub diagnostics: ShapingDiagnostics,
+}
+
+/// The divergence between what the log says is model-visible and what the wire actually
+/// carried. §10 Q2's ruling: drop *and measure*.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub struct ShapingDiagnostics {
+    /// `Thinking` blocks dropped because they carried no signature and Anthropic rejects
+    /// unsigned thinking (§4.1). Most likely source: an imported Claude Code session
+    /// (design.md 3.9) whose signatures did not survive the import.
+    pub thinking_dropped_unsigned: u32,
+    /// `Thinking` blocks dropped because the target dialect has no representation for them at
+    /// all (§4.2, the OpenAI-compatible path). Non-zero here means a session crossed dialects.
+    pub thinking_dropped_unsupported: u32,
+}
+
+impl ShapingDiagnostics {
+    pub fn is_clean(&self) -> bool;
+    /// Rendered for `JournalEvent::RecoveryApplied { detail }`. `None` when clean, so `core`'s
+    /// call site is `if let Some(detail) = …` and a clean request logs nothing.
+    pub fn detail(&self) -> Option<String>;
 }
 
 /// Component-wise fingerprint of everything that can break a prefix cache. Recorded by `core`
@@ -508,6 +535,33 @@ is a change detector compared against exactly one prior value, where a collision
 *attribution*, never a wrong answer. `std`'s `DefaultHasher` is explicitly rejected — its output
 is not stable across Rust releases, which would make a digest recorded in a log meaningless on
 the next toolchain.
+
+### 4.5 Where a shaping divergence surfaces
+
+`providers` cannot append an event: journal events carry a `StepId` and a `Seq`, which are
+`core`'s to mint (§3). So the seam is the same as everywhere else — this crate *reports*, `core`
+*records*:
+
+> When `diagnostics.detail()` is `Some`, `core` appends
+> `JournalEvent::RecoveryApplied { recovery: Recovery::FallBack, detail }` alongside
+> `RequestStarted` for that step.
+
+`RecoveryApplied` rather than a new `MetricSample` variant, deliberately, and the reasoning is
+worth recording because "emit a metric" is the obvious first instinct:
+
+- **No existing `MetricSample` variant fits.** `Tokens`, `CachePrefix`, and `Latency` are the
+  whole vocabulary, and none of them counts a discarded block. Minting a variant is an `events`
+  change — out of this crate's reach, and a `SCHEMA_VERSION` bump for a counter.
+- **`RecoveryApplied` is the one existing event carrying a free-form `detail` string**, which is
+  exactly the shape a "what did we discard, and why" record wants.
+- **`Recovery::FallBack` is literally true**: events defines it as "a lesser capability was used
+  in place of the one that failed", and a thinking-free transcript substituted for the one the
+  log holds is precisely that. It is not a euphemism chosen to fit an available slot.
+
+The replay runner counts these with the indexed `kind` scan it already has
+(server spec §5.8) — no aggregation method, no new machinery. If these turn out to be frequent
+rather than exceptional, *that* is the finding, and it is the finding a silent drop would have
+hidden.
 
 ---
 
@@ -968,52 +1022,87 @@ Recorded rather than discovered later.
 5. **`Delta::Thinking` is normalized but unreachable in v1**, since `RequestParams` cannot
    request extended thinking (§2.1). The path is implemented and fixture-tested so enabling
    thinking is a params change, not a normalizer change.
+6. **A truncated stream from an OpenAI-compatible endpoint that omits `finish_reason` reads as
+   `EndTurn`.** Accepted, not overlooked — the direct consequence of §5.3's tolerance rule 3,
+   ruled in at §10 Q3. A crashed local server and a polite one that never sends `finish_reason`
+   are indistinguishable on the wire, and rule 3 resolves the ambiguity in favour of the polite
+   one. The blast radius is bounded: a *transport-level* truncation (connection dropped
+   mid-frame) is still `ErrorClass::Transport` via `SseError::Truncated`, so this limitation
+   covers only the case where the server closed the HTTP response *cleanly* after an incomplete
+   answer. The per-endpoint quirks config (§10 Q3) is the fix when local models are actually
+   run. Stated here so it is not rediscovered as a bug.
 
 ---
 
 ## 10. Open questions
 
-Genuinely contestable choices, flagged rather than silently decided.
+Genuinely contestable choices, flagged rather than silently decided. All three were raised at
+design review and all three are now **RULED**; the original reasoning is kept so the rulings can
+be re-examined rather than merely obeyed.
 
 **Q1 — `SyntheticReason` has no variant for a truncated tool batch, and this crate cannot add
-one.**
+one. → RULED: routed to the `events` owner; `SyntheticReason::TruncatedArguments` recommended
+for acceptance.**
+This spec's side of the seam is unchanged either way — `providers` never mints a `ToolResult`
+and never names `SyntheticReason` — so no task in this crate is blocked. The dependency is
+`core`'s, and it lands with the loop. If the variant slips, `core`'s interim is
+`Synthetic { Aborted, "arguments truncated at the output limit" }` with the misleading
+attribution recorded as a known defect rather than absorbed silently.
 §3.3 rules that a length stop voids the whole tool batch. `core` must then append a paired
 result (design.md 2.4) for every voided call, and the existing vocabulary has no honest slot for
 it: `ToolOutcome::Failed` means "the tool ran and failed" (it did not run), and
 `ToolOutcome::Synthetic`'s reasons are `SteeredAway | Aborted | Denied | ApprovalTimeout` (none
-is true). The interim is `Synthetic { Aborted, "arguments truncated at the output limit" }`,
-which is *misleading in the log* — a replay would attribute the abort to the operator. The fix
-is one variant, `SyntheticReason::TruncatedArguments`, in `events` — a `SCHEMA_VERSION` bump in
-a crate this pipeline does not own. **Needs a ruling on whether to amend `events` now or ship
-the misleading interim.** I recommend amending: the whole point of the taxonomy is that a log
-tells the truth about why a tool did not run, and the invalidated-batch path is the one failure
-mode this crate is *certain* will fire in practice.
+is true). `Synthetic { Aborted, … }` is *misleading in the log* — a replay would attribute the
+abort to the operator. The fix is one variant, `SyntheticReason::TruncatedArguments`, in
+`events` — a `SCHEMA_VERSION` bump in a crate this pipeline does not own. The whole point of the
+taxonomy is that a log tells the truth about why a tool did not run, and the invalidated-batch
+path is the one failure mode this crate is *certain* will fire in practice.
 
-**Q2 — Thinking blocks that cannot be replayed.**
+**Q2 — Thinking blocks that cannot be replayed. → RULED: (b), drop *and* measure.**
 §4.1 drops `Thinking` blocks with no signature when shaping Anthropic history, and §4.2 drops
 all thinking when shaping OpenAI history, because neither wire will accept them. The tension is
 real: the log says those blocks are model-visible, and the wire request says otherwise, so the
 projection and the bytes disagree — an arguable stretch of "model-visible ⟺ logged". Three
-positions, and I have taken the first only provisionally:
-(a) **drop silently** (current) — the model still sees a coherent transcript, and nothing fails;
-(b) **drop and emit a metric/journal event** so the divergence is at least *counted*, which fits
-design.md 3.10's instinct that anything worth worrying about should be measurable;
+positions were on the table:
+(a) **drop silently** — the model still sees a coherent transcript, and nothing fails;
+(b) **drop and count the divergence**, which fits design.md 3.10's instinct that anything worth
+worrying about should be measurable;
 (c) **refuse to shape** a context whose thinking cannot be replayed, making mid-session dialect
 rotation an explicit error rather than a quiet content loss.
-This matters most for design.md 3.9's Claude Code session importer, which will bring in
-thinking blocks whose signatures may not survive the import at all. **Needs a human ruling**;
-(b) is the cheapest honest answer.
 
-**Q3 — How lenient may "generic OpenAI-compatible" be?**
+**(b) is ruled**, and the rationale is the one that decides it: a silent drop hides exactly what
+a research platform exists to observe. (a) would make the divergence invisible; (c) would break
+`Recovery::Rotate` (§4.3) for a loss the model tolerates fine. The mechanism is `ShapingDiagnostics`
+on `ShapedRequest` (§4.4) surfacing as `RecoveryApplied { FallBack, detail }` (§4.5) — no new
+`events` variant, which keeps the ruling inside this crate's reach.
+
+This matters most for design.md 3.9's Claude Code session importer, which will bring in thinking
+blocks whose signatures may not survive the import at all. Under this ruling, that shows up as a
+counted, greppable stream of `RecoveryApplied` events on the very first imported replay, rather
+than as a quiet content loss nobody notices.
+
+**Q3 — How lenient may "generic OpenAI-compatible" be? → RULED: tolerance stands, with the
+quirks config flagged as the follow-up experiment.**
 §5.3's tolerance rules — synthesizing a missing `finish_reason`, accepting absent `usage`,
 correlating tool calls without an `index` — are what make design.md 1.6's "generic endpoint …
 unlocks local models" true. They are also each a place where a genuinely broken response is
 silently repaired, in a workspace whose house style is `deny_unknown_fields` and fail-loud.
 Rule 3 is the sharpest case: a stream truncated by a crashed local server looks exactly like a
 well-behaved server that omits `finish_reason`, and we would report `EndTurn` for a truncated
-turn. The alternatives are a per-endpoint `quirks` config (honest, but a config surface for a
-v1 stub) or failing loud and letting the operator discover which servers we reject. I chose
-tolerance because a stub that refuses to talk to llama.cpp does not prove the abstraction is
-honest, which is the whole reason design.md 1.6 asks for this dialect — but a reviewer who
-weights fail-loud higher would reasonably reverse it, and the decision belongs to whoever will
-actually run local models.
+turn. The alternatives were a per-endpoint `quirks` config (honest, but a config surface for a
+v1 stub) or failing loud and letting the operator discover which servers we reject.
+
+**Tolerance is ruled in**, because a stub that refuses to talk to llama.cpp does not prove the
+abstraction is honest, which is the whole reason design.md 1.6 asks for this dialect. Two things
+are recorded as part of the ruling so neither is rediscovered later:
+
+- **The truncated-stream-reads-as-`EndTurn` case is a known, accepted limitation**, written up
+  as §9.6 with its bounded blast radius (a transport-level truncation is still
+  `ErrorClass::Transport`; only a *cleanly closed* incomplete response is affected).
+- **The per-endpoint `quirks` config is the flagged follow-up experiment**, to be opened when
+  local models are actually run — which is the first moment there is evidence about which
+  servers need which tolerance, and therefore the first moment the config could be designed
+  from data rather than from speculation. Per design.md 1.7 it needs a hypothesis before it
+  ships: *a small per-endpoint quirks table removes more misdiagnosed turns than the blanket
+  tolerance rules do, measured by truncated-turn rate across the local servers actually in
+  use.* Until then, tolerance is the v1 answer and §9.6 is its honest cost.
