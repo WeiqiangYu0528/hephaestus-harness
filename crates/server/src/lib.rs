@@ -11,9 +11,11 @@ pub mod recovery;
 pub mod schema;
 pub mod store;
 pub mod subscriptions;
+pub mod transport;
 
 pub use dispatch::*;
 pub use recovery::*;
 pub use schema::*;
 pub use store::*;
 pub use subscriptions::*;
+pub use transport::*;

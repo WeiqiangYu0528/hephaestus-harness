@@ -1,0 +1,577 @@
+//! NDJSON transport: bytes in, bytes out (docs/design/server-crate.md §6, Task 7).
+//!
+//! Everything interesting already happened in `dispatch::Server::handle` — this module reads
+//! LF-delimited JSON-RPC lines, feeds them to `handle`, and writes the results back
+//! LF-delimited. It contains no `SessionStore`, no `EventLog`, and no `Request` matching: it
+//! may only construct the three envelope-level errors (`-32700`/`-32600`/`-32601`) that arise
+//! from a line failing to parse before it ever becomes a `ClientMessage`.
+
+use std::io::{BufRead, Write};
+
+use hephaestus_protocol::{
+    ClientMessage, JsonRpcResponse, JsonRpcVersion, Outcome, RequestId, RpcError, ServerMessage,
+};
+
+use crate::dispatch::Server;
+
+/// What can go wrong serving a connection: only IO, since a malformed line is handled inline
+/// (see [`read_message`]) rather than aborting the loop.
+#[derive(Debug)]
+pub enum ServeError {
+    /// Reading from `input` or writing to `output` failed.
+    Io(std::io::Error),
+}
+
+impl std::fmt::Display for ServeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ServeError::Io(e) => write!(f, "transport IO error: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for ServeError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            ServeError::Io(e) => Some(e),
+        }
+    }
+}
+
+/// Reads NDJSON-framed JSON-RPC messages from `input`, dispatches each through `server`, and
+/// writes every resulting frame to `output`. Returns `Ok(())` when `input` reaches EOF — one
+/// client per call (spec §6.1, Q1); there is no reconnect or multiplexing here.
+///
+/// A line that fails to parse becomes an error frame written to `output` (see [`read_message`])
+/// instead of a fatal error: one bad line must not kill the session. Only an IO failure ends
+/// the loop early.
+pub fn serve<R: BufRead, W: Write>(
+    server: &mut Server,
+    mut input: R,
+    mut output: W,
+) -> Result<(), ServeError> {
+    let mut line = String::new();
+    loop {
+        line.clear();
+        let bytes_read = input.read_line(&mut line).map_err(ServeError::Io)?;
+        if bytes_read == 0 {
+            return Ok(());
+        }
+        let text = line.trim_end_matches(['\n', '\r']);
+
+        let (id, parsed) = parse_line(text);
+        match parsed {
+            Ok(msg) => {
+                for frame in server.handle(msg) {
+                    write_message(&mut output, &frame).map_err(ServeError::Io)?;
+                }
+            }
+            Err(err) => {
+                let frame = ServerMessage::Response(JsonRpcResponse {
+                    jsonrpc: JsonRpcVersion,
+                    id,
+                    outcome: Outcome::Error(err),
+                });
+                write_message(&mut output, &frame).map_err(ServeError::Io)?;
+            }
+        }
+    }
+}
+
+/// Serves one client over the process's own stdin/stdout.
+///
+/// **Coupling this function documents, not `log/export`:** `log/export` (spec §10 Q7) writes to
+/// a client-supplied filesystem path. That is only safe because THIS function is what puts a
+/// `Server` on the wire in practice — a local pipe to a process the operator already started
+/// (design.md 1.3, author-only), so "write wherever the client points" costs nothing a local
+/// shell doesn't already grant the same user. If a future transport listens on anything other
+/// than a unix socket with filesystem permissions (e.g. a network socket), `log/export` must
+/// become a streamed response before that transport ships — the writable path stops being a
+/// transport precondition and becomes a real vulnerability. This is a precondition of *this*
+/// function, not a property of `log/export` itself.
+pub fn serve_stdio(server: &mut Server) -> Result<(), ServeError> {
+    let stdin = std::io::stdin();
+    let stdout = std::io::stdout();
+    serve(server, stdin.lock(), stdout.lock())
+}
+
+/// Writes one message as a single NDJSON line, then flushes.
+///
+/// Escapes U+2028 and U+2029 as ` `/` ` even though `serde_json` emits them as raw
+/// UTF-8: a JavaScript client using `readline` splits lines on those two code points (both are
+/// valid line terminators in the ECMAScript grammar) and would see a truncated frame — the
+/// failure `pi` documents for its RPC mode (spec §10 Q6). The escape is still legal JSON (a
+/// `\uXXXX` string escape), so a Rust client reading it back gets the identical code point
+/// either way; only the wire bytes differ from vanilla `serde_json` output.
+pub fn write_message<W: Write>(w: &mut W, msg: &ServerMessage) -> std::io::Result<()> {
+    let json = serde_json::to_string(msg)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    let mut escaped = String::with_capacity(json.len());
+    for ch in json.chars() {
+        match ch {
+            '\u{2028}' => escaped.push_str("\\u2028"),
+            '\u{2029}' => escaped.push_str("\\u2029"),
+            other => escaped.push(other),
+        }
+    }
+    w.write_all(escaped.as_bytes())?;
+    w.write_all(b"\n")?;
+    w.flush()
+}
+
+/// Parses one NDJSON line. A malformed line becomes a `-32700` parse-error response (or
+/// `-32600` if it is JSON but not a valid envelope), NOT a fatal error: one bad line must not
+/// kill a session. Recovers `id` when possible so the client can correlate.
+pub fn read_message(line: &str) -> Result<ClientMessage, RpcError> {
+    parse_line(line).1
+}
+
+/// The shared implementation behind [`read_message`]: also recovers the `id`, which
+/// `read_message`'s signature (fixed by the protocol design) has no room to return but [`serve`]
+/// needs to attach to the error frame it writes.
+fn parse_line(line: &str) -> (Option<RequestId>, Result<ClientMessage, RpcError>) {
+    let value: serde_json::Value = match serde_json::from_str(line) {
+        Ok(v) => v,
+        Err(e) => return (None, Err(RpcError::parse_error(e.to_string()))),
+    };
+
+    let id = value
+        .get("id")
+        .cloned()
+        .and_then(|v| serde_json::from_value::<RequestId>(v).ok());
+
+    match serde_json::from_value::<ClientMessage>(value.clone()) {
+        Ok(msg) => (id, Ok(msg)),
+        Err(e) => {
+            let text = e.to_string();
+            // An adjacently-tagged enum's derived `Deserialize` reports an unrecognized tag
+            // value via `serde::de::Error::unknown_variant`, which `serde_json` renders as
+            // "unknown variant `...`, expected one of ...". That is the one shape of failure
+            // that is JSON-RPC's actual `-32601 MethodNotFound`, distinct from every other
+            // envelope defect (missing fields, wrong types, wrong `jsonrpc`), which is
+            // `-32600 InvalidRequest`. This reads the *error text*, not `Request`'s variants —
+            // no method name is named here, so no `Request` matching leaks into this module.
+            let err = if text.contains("unknown variant") {
+                let method = value
+                    .get("method")
+                    .and_then(|m| m.as_str())
+                    .unwrap_or("<unreadable>");
+                RpcError::method_not_found(method)
+            } else {
+                RpcError::invalid_request(text)
+            };
+            (id, Err(err))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::{Cell, RefCell};
+    use std::io::Cursor;
+    use std::path::Path;
+    use std::rc::Rc;
+
+    use hephaestus_events::{
+        ContentBlock, Event, EventBody, Seq, SessionId, StepId, SurfaceEvent, Timestamp,
+        UserMessage, UserOrigin,
+    };
+    use hephaestus_protocol::{
+        JsonRpcNotification, Notification, PROTOCOL_VERSION, Request, Response,
+    };
+
+    use super::*;
+    use crate::store::{FixedClock, SessionStore};
+
+    fn test_server() -> Server {
+        Server::new(
+            SessionStore::open(Path::new(":memory:"), Box::new(FixedClock::new(1_000))).unwrap(),
+        )
+    }
+
+    fn line(id: u64, request: Request) -> String {
+        let msg = ClientMessage {
+            jsonrpc: JsonRpcVersion,
+            id: Some(RequestId::Number(id)),
+            request,
+        };
+        format!("{}\n", serde_json::to_string(&msg).unwrap())
+    }
+
+    fn initialize_line(id: u64) -> String {
+        line(
+            id,
+            Request::Initialize {
+                protocol_version: PROTOCOL_VERSION,
+                client: "test-client".to_string(),
+            },
+        )
+    }
+
+    fn create_session_line(id: u64) -> String {
+        line(
+            id,
+            Request::CreateSession {
+                cwd: "/repo".to_string(),
+                model: "claude".to_string(),
+                parent: None,
+                forked_from: None,
+            },
+        )
+    }
+
+    /// Parses `output` (raw NDJSON bytes) into one `ServerMessage` per non-empty line, failing
+    /// loudly if any line is not valid JSON or leaves trailing bytes unparsed — the same
+    /// implicit contract `one_message_per_line` pins explicitly.
+    fn parse_output(output: &[u8]) -> Vec<ServerMessage> {
+        let text = String::from_utf8(output.to_vec()).expect("output must be valid UTF-8");
+        text.lines()
+            .filter(|l| !l.is_empty())
+            .map(|l| serde_json::from_str(l).unwrap_or_else(|e| panic!("bad line {l:?}: {e}")))
+            .collect()
+    }
+
+    fn response_of(msg: &ServerMessage) -> &JsonRpcResponse {
+        match msg {
+            ServerMessage::Response(r) => r,
+            ServerMessage::Notification(n) => panic!("expected a response, got {n:?}"),
+        }
+    }
+
+    /// Test 1 (brief): the §8.1 flow over in-memory pipes — `Initialized`, `SessionCreated`,
+    /// `Appended`, in that order, with nothing else interleaved (no subscriber, so no pushed
+    /// notifications).
+    #[test]
+    fn round_trips_a_session_over_pipes() {
+        let mut server = test_server();
+        let mut input = String::new();
+        input.push_str(&initialize_line(1));
+        input.push_str(&create_session_line(2));
+
+        let mut output = Vec::new();
+        serve(&mut server, Cursor::new(input.into_bytes()), &mut output).unwrap();
+
+        let messages = parse_output(&output);
+        assert_eq!(messages.len(), 2);
+        match &response_of(&messages[0]).outcome {
+            Outcome::Result(Response::Initialized { .. }) => {}
+            other => panic!("expected Initialized, got {other:?}"),
+        }
+        let session = match &response_of(&messages[1]).outcome {
+            Outcome::Result(Response::SessionCreated { session, .. }) => session.clone(),
+            other => panic!("expected SessionCreated, got {other:?}"),
+        };
+
+        // Now append against the freshly created session, over a second `serve` call against
+        // the same `Server` — `handle` is stateful across calls, `serve` just drives it.
+        let append_line = line(
+            3,
+            Request::Append {
+                session,
+                events: vec![hephaestus_protocol::EventDraft {
+                    at: Timestamp(1),
+                    body: EventBody::Surface(SurfaceEvent::Preamble(hephaestus_events::Preamble {
+                        system_prompt: hephaestus_events::SystemPrompt(
+                            "you are helpful".to_string(),
+                        ),
+                        tools: vec![],
+                    })),
+                }],
+            },
+        );
+        let mut output2 = Vec::new();
+        serve(
+            &mut server,
+            Cursor::new(append_line.into_bytes()),
+            &mut output2,
+        )
+        .unwrap();
+        let more = parse_output(&output2);
+        assert_eq!(more.len(), 1);
+        match &response_of(&more[0]).outcome {
+            Outcome::Result(Response::Appended { .. }) => {}
+            other => panic!("expected Appended, got {other:?}"),
+        }
+    }
+
+    /// Test 2 (brief): every message occupies exactly one line — splitting on `\n` yields
+    /// exactly as many non-empty lines as messages produced, even when a message's own string
+    /// content contains an embedded `\n` (which JSON escapes as the two-byte sequence `\n`, not
+    /// a raw newline byte).
+    #[test]
+    fn one_message_per_line() {
+        let mut server = test_server();
+        let mut input = String::new();
+        input.push_str(&initialize_line(1));
+        input.push_str(&create_session_line(2));
+
+        let mut output = Vec::new();
+        serve(&mut server, Cursor::new(input.into_bytes()), &mut output).unwrap();
+        let session = match &response_of(&parse_output(&output)[1]).outcome {
+            Outcome::Result(Response::SessionCreated { session, .. }) => session.clone(),
+            other => panic!("expected SessionCreated, got {other:?}"),
+        };
+
+        // Subscribe, then append a user message whose text embeds a raw newline — this is
+        // where a naive "just split on \n" writer would break the framing.
+        let mut input2 = String::new();
+        input2.push_str(&line(
+            3,
+            Request::Subscribe {
+                session: session.clone(),
+                from_seq: Seq(0),
+            },
+        ));
+        input2.push_str(&line(
+            4,
+            Request::Append {
+                session,
+                events: vec![hephaestus_protocol::EventDraft {
+                    at: Timestamp(1),
+                    body: EventBody::Surface(SurfaceEvent::Preamble(hephaestus_events::Preamble {
+                        system_prompt: hephaestus_events::SystemPrompt(
+                            "line one\nline two".to_string(),
+                        ),
+                        tools: vec![],
+                    })),
+                }],
+            },
+        ));
+
+        let mut output2 = Vec::new();
+        serve(&mut server, Cursor::new(input2.into_bytes()), &mut output2).unwrap();
+
+        let text = String::from_utf8(output2.clone()).unwrap();
+        let non_empty_lines: Vec<&str> = text.lines().filter(|l| !l.is_empty()).collect();
+        let messages = parse_output(&output2);
+        // 1 `Subscribed` response + 1 historical replay of `session_started` (seq 0, nothing
+        // else exists yet) + 1 pushed `stream/event` (the preamble carrying the embedded `\n`)
+        // + 1 `Appended` response.
+        assert_eq!(non_empty_lines.len(), messages.len());
+        assert_eq!(messages.len(), 4, "unexpected message count: {messages:?}");
+    }
+
+    /// Test 3 (brief): a malformed line never kills the loop. `{garbage}` is not valid JSON at
+    /// all (`-32700`); a syntactically valid JSON object missing the envelope fields answers
+    /// `-32600`; the valid request that follows is still answered normally.
+    #[test]
+    fn malformed_line_is_not_fatal() {
+        let mut server = test_server();
+        let mut input = String::new();
+        input.push_str("{garbage}\n");
+        input.push_str("{\"foo\":\"bar\"}\n");
+        input.push_str(&initialize_line(1));
+
+        let mut output = Vec::new();
+        serve(&mut server, Cursor::new(input.into_bytes()), &mut output).unwrap();
+
+        let messages = parse_output(&output);
+        assert_eq!(messages.len(), 3);
+        match &response_of(&messages[0]).outcome {
+            Outcome::Error(e) => assert_eq!(e.code, hephaestus_protocol::codes::PARSE_ERROR),
+            other => panic!("expected a parse error, got {other:?}"),
+        }
+        match &response_of(&messages[1]).outcome {
+            Outcome::Error(e) => assert_eq!(e.code, hephaestus_protocol::codes::INVALID_REQUEST),
+            other => panic!("expected an invalid-request error, got {other:?}"),
+        }
+        match &response_of(&messages[2]).outcome {
+            Outcome::Result(Response::Initialized { .. }) => {}
+            other => panic!("expected Initialized, got {other:?}"),
+        }
+    }
+
+    /// Test 3b (brief): a line whose `id` is readable but whose `method` is unknown answers
+    /// `-32601` carrying that `id`; a line that is not JSON at all cannot recover an `id` and
+    /// answers `id: null`.
+    #[test]
+    fn parse_error_recovers_the_id_when_possible() {
+        let mut server = test_server();
+        let mut input = String::new();
+        input.push_str(
+            "{\"jsonrpc\":\"2.0\",\"id\":42,\"method\":\"totally/unknown\",\"params\":{}}\n",
+        );
+        input.push_str("not json at all\n");
+
+        let mut output = Vec::new();
+        serve(&mut server, Cursor::new(input.into_bytes()), &mut output).unwrap();
+
+        let messages = parse_output(&output);
+        assert_eq!(messages.len(), 2);
+        let first = response_of(&messages[0]);
+        assert_eq!(first.id, Some(RequestId::Number(42)));
+        match &first.outcome {
+            Outcome::Error(e) => {
+                assert_eq!(e.code, hephaestus_protocol::codes::METHOD_NOT_FOUND)
+            }
+            other => panic!("expected MethodNotFound, got {other:?}"),
+        }
+
+        let second = response_of(&messages[1]);
+        assert_eq!(second.id, None);
+        match &second.outcome {
+            Outcome::Error(e) => assert_eq!(e.code, hephaestus_protocol::codes::PARSE_ERROR),
+            other => panic!("expected a parse error, got {other:?}"),
+        }
+    }
+
+    /// Test 4 (brief): U+2028/U+2029 are escaped on the wire so a JS `readline` client can't
+    /// mistake them for line terminators, but the frame still parses back to an equal value —
+    /// this exercises `write_message` directly, since it is the layer with the escaping
+    /// responsibility (spec §10 Q6).
+    #[test]
+    fn line_separators_are_escaped() {
+        let event = Event {
+            seq: Seq(0),
+            session: SessionId::new("s1"),
+            at: Timestamp(0),
+            body: EventBody::Surface(SurfaceEvent::UserMessage(UserMessage {
+                step: StepId::new(0, 0),
+                slot: 0,
+                origin: UserOrigin::Human,
+                content: vec![ContentBlock::text(
+                    "line one\u{2028}line two\u{2029}line three",
+                )],
+            })),
+        };
+        let msg = ServerMessage::Notification(JsonRpcNotification {
+            jsonrpc: JsonRpcVersion,
+            notification: Notification::Event {
+                session: SessionId::new("s1"),
+                event,
+            },
+        });
+
+        let mut output = Vec::new();
+        write_message(&mut output, &msg).unwrap();
+
+        let text = String::from_utf8(output.clone()).unwrap();
+        assert!(
+            !text.contains('\u{2028}') && !text.contains('\u{2029}'),
+            "raw U+2028/U+2029 code points must not appear on the wire: {text:?}"
+        );
+        assert!(text.contains("\\u2028"), "missing escaped U+2028: {text:?}");
+        assert!(text.contains("\\u2029"), "missing escaped U+2029: {text:?}");
+
+        let trimmed = text.trim_end_matches('\n');
+        let round_tripped: ServerMessage = serde_json::from_str(trimmed).unwrap();
+        assert_eq!(round_tripped, msg);
+    }
+
+    /// Test 5 (brief): an empty input reaches EOF immediately and `serve` returns cleanly.
+    #[test]
+    fn eof_ends_the_loop_cleanly() {
+        let mut server = test_server();
+        let mut output = Vec::new();
+        let result = serve(&mut server, Cursor::new(Vec::new()), &mut output);
+        assert!(result.is_ok());
+        assert!(output.is_empty());
+    }
+
+    /// A `Write` that appends into a `Rc<RefCell<Vec<u8>>>` shared with the test, so the test
+    /// can inspect what has actually landed in the sink mid-loop rather than only after `serve`
+    /// returns.
+    struct SharedWriter(Rc<RefCell<Vec<u8>>>);
+
+    impl Write for SharedWriter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.borrow_mut().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// A `BufRead` test double that serves one line per `fill_buf`/`consume` round trip (never
+    /// batching multiple lines into one `fill_buf`, unlike `BufReader` over a real `Read`), so
+    /// the test can assert what has already reached `output` in between two lines being
+    /// consumed by `serve`'s loop.
+    struct LineFeed {
+        lines: Vec<Vec<u8>>,
+        pos: usize,
+        offset: usize,
+        output: Rc<RefCell<Vec<u8>>>,
+        checked_after_first: Rc<Cell<bool>>,
+    }
+
+    impl std::io::Read for LineFeed {
+        fn read(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
+            unreachable!("read_line only calls fill_buf/consume on a manual BufRead impl")
+        }
+    }
+
+    impl BufRead for LineFeed {
+        fn fill_buf(&mut self) -> std::io::Result<&[u8]> {
+            if self.pos == 1 && !self.checked_after_first.get() {
+                assert!(
+                    !self.output.borrow().is_empty(),
+                    "message 1 must already be flushed to the sink before line 2 is read"
+                );
+                self.checked_after_first.set(true);
+            }
+            if self.pos >= self.lines.len() {
+                return Ok(&[]);
+            }
+            Ok(&self.lines[self.pos][self.offset..])
+        }
+
+        fn consume(&mut self, amt: usize) {
+            // `read_until`'s std algorithm calls `consume(0)` once more at EOF, after
+            // `fill_buf` has already returned an empty slice for `pos >= lines.len()` — a
+            // no-op guard here, not an off-by-one in the line bookkeeping above.
+            if self.pos >= self.lines.len() {
+                return;
+            }
+            self.offset += amt;
+            if self.offset >= self.lines[self.pos].len() {
+                self.pos += 1;
+                self.offset = 0;
+            }
+        }
+    }
+
+    /// Test 6 (brief): a message is fully written (and flushed) before the next line is even
+    /// read — not batched until `serve` as a whole returns.
+    #[test]
+    fn output_is_flushed_per_message() {
+        let mut server = test_server();
+        let shared_output = Rc::new(RefCell::new(Vec::new()));
+        let checked = Rc::new(Cell::new(false));
+
+        let reader = LineFeed {
+            lines: vec![
+                initialize_line(1).into_bytes(),
+                create_session_line(2).into_bytes(),
+            ],
+            pos: 0,
+            offset: 0,
+            output: Rc::clone(&shared_output),
+            checked_after_first: Rc::clone(&checked),
+        };
+        let writer = SharedWriter(Rc::clone(&shared_output));
+
+        serve(&mut server, reader, writer).unwrap();
+
+        assert!(
+            checked.get(),
+            "the mid-loop assertion in LineFeed::fill_buf never ran"
+        );
+        assert_eq!(parse_output(&shared_output.borrow()).len(), 2);
+    }
+
+    /// `read_message` in isolation: the public half of `parse_line`, exercised directly rather
+    /// than only through `serve`'s loop.
+    #[test]
+    fn read_message_parses_a_valid_line() {
+        let text = initialize_line(1);
+        let parsed = read_message(text.trim_end_matches('\n')).unwrap();
+        assert_eq!(parsed.id, Some(RequestId::Number(1)));
+    }
+
+    #[test]
+    fn read_message_reports_parse_error_for_non_json() {
+        let err = read_message("not json").unwrap_err();
+        assert_eq!(err.code, hephaestus_protocol::codes::PARSE_ERROR);
+    }
+}
