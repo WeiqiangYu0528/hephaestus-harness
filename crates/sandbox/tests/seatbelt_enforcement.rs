@@ -274,3 +274,67 @@ fn label_is_partial_with_the_hard_link_caveat() {
         other => panic!("expected Partial, got {other:?}"),
     }
 }
+
+/// Test 11. Three writable roots, supplied to `SandboxPolicy::new` out of their sorted order,
+/// so the sorted-enumeration pairing between profile `(param "WRITABLE_ROOT_n")` clauses and
+/// argv `-D WRITABLE_ROOT_n=<path>` flags is exercised for real, not merely counted. That
+/// pairing is only *counted* by the unit test `param_count_matches_root_count` in
+/// `seatbelt.rs` — a swapped index (root 0's path attached to `WRITABLE_ROOT_1`, say) would
+/// still produce the right number of `-D` flags and `(param …)` clauses and pass that test
+/// while granting write access to the wrong directory, fail-open. Here a write inside each of
+/// the three roots must succeed, and a write to a sibling directory outside all three must be
+/// denied with the same non-zero-exit / `Operation not permitted` / absent-file signature as
+/// test 2.
+#[test]
+fn multi_root_pairing_each_root_writable_outside_denied() {
+    let root_a = TempDir::new("multi-root-a");
+    let root_b = TempDir::new("multi-root-b");
+    let root_c = TempDir::new("multi-root-c");
+    let outside = TempDir::new("multi-root-outside");
+
+    let mut sorted_paths = [
+        root_a.path().to_path_buf(),
+        root_b.path().to_path_buf(),
+        root_c.path().to_path_buf(),
+    ];
+    sorted_paths.sort();
+
+    // Supplied as a cyclic rotation of the sorted order, not the sorted order itself — this is
+    // what actually exercises `SandboxPolicy::new`'s sort rather than passing through it by
+    // coincidence of construction order.
+    let policy = SandboxPolicy::new([
+        sorted_paths[1].clone(),
+        sorted_paths[2].clone(),
+        sorted_paths[0].clone(),
+    ])
+    .unwrap();
+    assert_eq!(policy.writable_roots().len(), 3);
+
+    for (label, root) in [("a", &root_a), ("b", &root_b), ("c", &root_c)] {
+        let target = root.path().join("ok.txt");
+        let output = spawn_confined(
+            &sh(&format!("echo {label} > {}", target.display())),
+            &policy,
+        );
+        assert!(
+            output.status.success(),
+            "write into root {label} expected to succeed, stderr: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            std::fs::read_to_string(&target).unwrap(),
+            format!("{label}\n")
+        );
+    }
+
+    let blocked = outside.path().join("blocked.txt");
+    let output = spawn_confined(&sh(&format!("echo x > {}", blocked.display())), &policy);
+
+    assert!(!output.status.success());
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("Operation not permitted"),
+        "stderr was: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(!blocked.exists());
+}
