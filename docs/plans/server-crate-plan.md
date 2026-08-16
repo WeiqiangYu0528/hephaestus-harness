@@ -1059,8 +1059,9 @@ Dispatch rules:
 - `log/eventsBySeq` diffs requested against returned and, when any seq is absent, answers
   `-32008` with `ErrorData::UnknownSeq { session, seqs }` carrying the **missing subset**.
   Never `-32602` — the params decoded fine.
-- On `stream/subscribe`, if `from_seq > snapshot` the historical range is **empty**. Do not
-  emit events below `from_seq`.
+- On `stream/subscribe`, if `from_seq > snapshot` the historical range is **empty**: the
+  historical read emits nothing. Live delivery stays governed by `seq >= snapshot` alone
+  (a future `from_seq` must not starve the subscriber; test `subscribe_from_beyond_the_end_emits_nothing` pins this).
 
 `StoreError → ErrorData` mapping (exhaustive, no `_` arm):
 

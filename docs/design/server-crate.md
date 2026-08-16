@@ -740,7 +740,9 @@ not locking:
 
 1. Record the subscription and snapshot `next_seq`.
 2. Emit historical events `[from_seq, snapshot)` from SQLite. If `from_seq > snapshot` the
-   historical range is **empty**, not inverted — never emit events below `from_seq`.
+   historical range is **empty**, not inverted — the *historical read* emits nothing below
+   `from_seq`. (Live delivery is governed by step 3's `seq >= snapshot` alone: a subscriber
+   with a future `from_seq` still receives live events, else it would starve forever.)
 3. Live events (all with `seq >= snapshot`) flow from the append path as `stream/event`
    notifications.
 
