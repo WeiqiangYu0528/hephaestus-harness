@@ -447,12 +447,15 @@ impl SessionStore {
             })
     }
 
-    /// Marks a session closed and appends `SessionEnded` recording why.
+    /// Marks a session closed and appends `SessionEnded` recording why. Returns the `Seq` it
+    /// minted for that event — so dispatch can fan it out to subscribers through the same
+    /// notification path `append` uses (spec amendment 39f6d6e: every append notifies, not
+    /// just `log/append`).
     pub fn close_session(
         &mut self,
         session: &SessionId,
         reason: SessionEndReason,
-    ) -> Result<(), StoreError> {
+    ) -> Result<Seq, StoreError> {
         let loaded = self
             .open
             .get_mut(session)
@@ -489,7 +492,7 @@ impl SessionStore {
         ) {
             Ok(()) => {
                 loaded.closed = true;
-                Ok(())
+                Ok(seq)
             }
             Err(_) => {
                 loaded.poisoned = true;
@@ -1238,9 +1241,14 @@ mod tests {
         let mut store = open_memory_store(1_000);
         let (session, _) = store.create_session("/repo", "claude", None, None).unwrap();
 
-        store
+        let seq = store
             .close_session(&session, SessionEndReason::Closed)
             .unwrap();
+        assert_eq!(
+            seq,
+            Seq(1),
+            "close_session must return the Seq it minted for session_ended"
+        );
 
         let summary = store.session_summary(&session).unwrap();
         assert!(summary.closed);

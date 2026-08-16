@@ -3,7 +3,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use hephaestus_events::{AppendError, LogViolation, SessionId};
+use hephaestus_events::{AppendError, LogViolation, Seq, SessionId};
 
 use crate::rpc::{ApprovalId, Capability};
 
@@ -48,6 +48,8 @@ pub mod codes {
     pub const SUBSCRIPTION: i32 = -32006;
     /// Unknown approval id.
     pub const APPROVAL: i32 = -32007;
+    /// The session exists; the thing asked for inside it does not.
+    pub const NOT_FOUND: i32 = -32008;
 }
 
 /// The typed value behind `RpcError::data` — the full taxonomy the numeric `code` only
@@ -115,6 +117,15 @@ pub enum ErrorData {
         /// The unknown approval id.
         approval: ApprovalId,
     },
+    /// `log/eventsBySeq` naming seqs the log does not hold — carries the MISSING subset.
+    /// NOT -32602: those params decoded fine. NOT -32001: that category is session lifecycle.
+    UnknownSeq {
+        /// The session the seqs were requested against.
+        session: SessionId,
+        /// The requested seqs that are not present in the log — the missing subset, not the
+        /// requested set.
+        seqs: Vec<Seq>,
+    },
 }
 
 /// What went wrong with a session, named by `ErrorData::Session`.
@@ -157,6 +168,7 @@ impl ErrorData {
             ErrorData::Storage { .. } => codes::STORAGE,
             ErrorData::Subscription { .. } => codes::SUBSCRIPTION,
             ErrorData::Approval { .. } => codes::APPROVAL,
+            ErrorData::UnknownSeq { .. } => codes::NOT_FOUND,
         }
     }
 }
@@ -265,6 +277,10 @@ mod tests {
             ErrorData::Approval {
                 approval: ApprovalId(1),
             },
+            ErrorData::UnknownSeq {
+                session: sample_session(),
+                seqs: vec![Seq(3)],
+            },
         ]
     }
 
@@ -342,6 +358,14 @@ mod tests {
             .code(),
             -32007
         );
+        assert_eq!(
+            ErrorData::UnknownSeq {
+                session: sample_session(),
+                seqs: vec![Seq(3)],
+            }
+            .code(),
+            -32008
+        );
     }
 
     #[test]
@@ -355,6 +379,7 @@ mod tests {
             codes::STORAGE,
             codes::SUBSCRIPTION,
             codes::APPROVAL,
+            codes::NOT_FOUND,
         ];
         for code in application_codes {
             assert!(
@@ -457,5 +482,124 @@ mod tests {
         };
         assert_eq!(data.code(), -32000);
         assert_ne!(data.code(), codes::METHOD_NOT_FOUND);
+    }
+
+    /// `log/eventsBySeq` naming an absent seq is NOT the same category mistake as answering
+    /// `-32601` for a method that does exist but isn't served yet (see
+    /// `not_yet_served_is_not_method_not_found`), pointed the other way: the params here
+    /// decoded perfectly fine — the seqs are simply absent from the log — so claiming
+    /// `INVALID_PARAMS` would misreport a lookup miss as a decode failure.
+    #[test]
+    fn unknown_seq_is_not_invalid_params() {
+        let data = ErrorData::UnknownSeq {
+            session: sample_session(),
+            seqs: vec![Seq(3), Seq(7)],
+        };
+        assert_eq!(data.code(), -32008);
+        assert_ne!(data.code(), codes::INVALID_PARAMS);
+    }
+
+    /// Pins the literal `"kind"` tag for every `ErrorData` variant — the wire-format
+    /// `#[serde(tag = "kind")]` discriminant a client actually routes on — and confirms
+    /// `UnknownSeq` round-trips with its `seqs` subset intact and non-empty.
+    #[test]
+    fn error_data_tags_are_pinned() {
+        let expected_tags = [
+            ("not_initialized", ErrorData::NotInitialized),
+            (
+                "bad_frame",
+                ErrorData::BadFrame {
+                    detail: "x".to_string(),
+                },
+            ),
+            (
+                "not_yet_served",
+                ErrorData::NotYetServed {
+                    capability: Capability::TurnExecution,
+                },
+            ),
+            (
+                "session",
+                ErrorData::Session {
+                    session: sample_session(),
+                    state: SessionErrorKind::Unknown,
+                },
+            ),
+            (
+                "version_mismatch",
+                ErrorData::VersionMismatch {
+                    which: VersionKind::Protocol,
+                    found: 1,
+                    expected: 0,
+                },
+            ),
+            (
+                "append_rejected",
+                ErrorData::AppendRejected {
+                    session: sample_session(),
+                    error: AppendError::PreambleAlreadyPresent,
+                },
+            ),
+            (
+                "recovery_failed",
+                ErrorData::RecoveryFailed {
+                    session: sample_session(),
+                    violations: vec![],
+                },
+            ),
+            (
+                "storage",
+                ErrorData::Storage {
+                    detail: "x".to_string(),
+                    io_kind: None,
+                },
+            ),
+            (
+                "subscription",
+                ErrorData::Subscription {
+                    session: sample_session(),
+                },
+            ),
+            (
+                "approval",
+                ErrorData::Approval {
+                    approval: ApprovalId(1),
+                },
+            ),
+            (
+                "unknown_seq",
+                ErrorData::UnknownSeq {
+                    session: sample_session(),
+                    seqs: vec![Seq(3)],
+                },
+            ),
+        ];
+
+        for (expected_tag, data) in &expected_tags {
+            let value = serde_json::to_value(data).unwrap();
+            assert_eq!(
+                value.get("kind").and_then(|v| v.as_str()),
+                Some(*expected_tag),
+                "expected `kind`: {expected_tag:?} in {value}"
+            );
+        }
+
+        let round_trip_source = ErrorData::UnknownSeq {
+            session: sample_session(),
+            seqs: vec![Seq(3), Seq(7)],
+        };
+        let json = serde_json::to_string(&round_trip_source).unwrap();
+        let round_tripped: ErrorData = serde_json::from_str(&json).unwrap();
+        assert_eq!(round_tripped, round_trip_source);
+        match round_tripped {
+            ErrorData::UnknownSeq { seqs, .. } => {
+                assert!(
+                    !seqs.is_empty(),
+                    "the missing subset must survive round-trip"
+                );
+                assert_eq!(seqs, vec![Seq(3), Seq(7)]);
+            }
+            other => panic!("wrong variant: {other:?}"),
+        }
     }
 }

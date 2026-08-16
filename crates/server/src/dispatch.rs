@@ -10,8 +10,8 @@ use std::path::Path;
 use hephaestus_events::{Seq, SessionId};
 use hephaestus_protocol::{
     Capabilities, ClientMessage, ContextView, ErrorData, EventDraft, JsonRpcNotification,
-    JsonRpcResponse, JsonRpcVersion, Notification, Outcome, PROTOCOL_VERSION, Request, RequestId,
-    Response, RpcError, ServerMessage, SessionErrorKind, VersionKind,
+    JsonRpcResponse, JsonRpcVersion, Notification, Outcome, PROTOCOL_VERSION, RepairAction,
+    Request, RequestId, Response, RpcError, ServerMessage, SessionErrorKind, VersionKind,
 };
 
 use crate::store::{SessionStore, StoreError};
@@ -147,14 +147,23 @@ impl Server {
             },
 
             Request::ResumeSession { session } => match self.store.resume(&session) {
-                Ok((next_seq, repaired)) => vec![ok(
-                    Some(id),
-                    Response::SessionResumed {
-                        session,
-                        next_seq,
-                        repaired,
-                    },
-                )],
+                Ok((next_seq, repaired)) => {
+                    // Every repair mints real seqs (crash-recovery events actually appended to
+                    // the log), so a watching subscriber must see them — same streaming
+                    // contract `log/append` honors (spec amendment 39f6d6e).
+                    let repaired_seqs: Vec<Seq> =
+                        repaired.iter().flat_map(repair_action_seqs).collect();
+                    let mut out = self.notify_subscribers(&session, &repaired_seqs);
+                    out.push(ok(
+                        Some(id),
+                        Response::SessionResumed {
+                            session,
+                            next_seq,
+                            repaired,
+                        },
+                    ));
+                    out
+                }
                 Err(e) => vec![error_data(Some(id), map_store_error(e, Some(&session)))],
             },
 
@@ -167,7 +176,13 @@ impl Server {
 
             Request::CloseSession { session, reason } => {
                 match self.store.close_session(&session, reason) {
-                    Ok(()) => vec![ok(Some(id), Response::SessionClosed { session })],
+                    Ok(seq) => {
+                        // `close_session` appends `SessionEnded` — a real mint, so a watching
+                        // subscriber must see it before the response (spec amendment 39f6d6e).
+                        let mut out = self.notify_subscribers(&session, &[seq]);
+                        out.push(ok(Some(id), Response::SessionClosed { session }));
+                        out
+                    }
                     Err(e) => vec![error_data(Some(id), map_store_error(e, Some(&session)))],
                 }
             }
@@ -231,26 +246,12 @@ impl Server {
             Err(e) => return vec![error_data(Some(id), map_store_error(e, Some(&session)))],
         };
 
-        let watched = self.subs.watches(&session);
-        let log = self
+        let mut out = self.notify_subscribers(&session, &seqs);
+        let next_seq = self
             .store
             .log(&session)
-            .expect("`append` just succeeded against this session, so it is loaded");
-        let next_seq = log.next_seq();
-
-        let mut out = Vec::new();
-        if watched {
-            for &seq in &seqs {
-                let event = log
-                    .get(seq)
-                    .expect("seq was just minted by the append above")
-                    .clone();
-                out.push(notification(Notification::Event {
-                    session: session.clone(),
-                    event,
-                }));
-            }
-        }
+            .expect("`append` just succeeded against this session, so it is loaded")
+            .next_seq();
         out.push(ok(
             Some(id),
             Response::Appended {
@@ -260,6 +261,35 @@ impl Server {
             },
         ));
         out
+    }
+
+    /// THE single notification fan-out helper (spec amendment 39f6d6e): builds `stream/event`
+    /// notifications for `seqs` just minted against `session`, if and only if `session` is
+    /// watched. Used by every path that mints real seqs — `log/append`, `session/close`, and
+    /// `session/resume` alike — so the streaming contract holds uniformly: a subscriber
+    /// receives exactly the events appended while subscribed, regardless of which method
+    /// caused the append. Returns an empty `Vec` for an empty `seqs` or an unwatched session,
+    /// without touching the store.
+    fn notify_subscribers(&self, session: &SessionId, seqs: &[Seq]) -> Vec<ServerMessage> {
+        if seqs.is_empty() || !self.subs.watches(session) {
+            return Vec::new();
+        }
+        let log = self
+            .store
+            .log(session)
+            .expect("caller just minted `seqs` against this session, so it is loaded");
+        seqs.iter()
+            .map(|&seq| {
+                let event = log
+                    .get(seq)
+                    .expect("seq was just minted by the caller above")
+                    .clone();
+                notification(Notification::Event {
+                    session: session.clone(),
+                    event,
+                })
+            })
+            .collect()
     }
 
     /// `log/events`: SQL-served, so it answers even for a session this process has not loaded
@@ -291,8 +321,10 @@ impl Server {
     /// `log/eventsBySeq`: `SessionStore::get_events_by_seq` silently drops any `Seq` with
     /// nothing at that position — a documented contract of that layer, not an oversight. THIS
     /// is the layer that must not let a miss pass unnoticed: diff what was requested against
-    /// what came back and surface any gap as `INVALID_PARAMS`, since a `Seq` a caller cannot
-    /// resolve is exactly that — bad input, not a session-state or storage failure.
+    /// what came back and surface any gap typed, as `ErrorData::UnknownSeq` carrying the
+    /// missing subset (spec amendment 39f6d6e / `codes::NOT_FOUND`, `-32008`). Deliberately
+    /// NOT `INVALID_PARAMS`: the params decoded fine, the seqs are simply absent — the same
+    /// shape of mistake as answering `-32601` for an unserved method, pointed the other way.
     fn dispatch_get_events_by_seq(
         &self,
         id: RequestId,
@@ -311,13 +343,12 @@ impl Server {
             .filter(|seq| !found.contains(seq))
             .collect();
         if !missing.is_empty() {
-            return vec![error_frame(
+            return vec![error_data(
                 Some(id),
-                RpcError::invalid_params(format!(
-                    "log/eventsBySeq: {} of {} requested seq(s) not found: {missing:?}",
-                    missing.len(),
-                    seqs.len(),
-                )),
+                ErrorData::UnknownSeq {
+                    session,
+                    seqs: missing,
+                },
             )];
         }
 
@@ -335,7 +366,10 @@ impl Server {
     /// the two reads and the state change all happen within this one synchronous call, with
     /// nothing else able to interleave. The `Subscribed` response always precedes the
     /// historical notifications, matching the worked example (docs/design/server-crate.md
-    /// §8.1).
+    /// §8.1). If `from_seq >= snapshot` — including `from_seq` beyond the end of the log —
+    /// the historical range `[from_seq, snapshot)` is empty, never inverted: the
+    /// `from_seq < snapshot` guard below is what keeps this from ever querying (let alone
+    /// emitting) events below `from_seq` (spec amendment 39f6d6e).
     fn dispatch_subscribe(
         &mut self,
         id: RequestId,
@@ -388,6 +422,22 @@ impl Server {
     }
 }
 
+/// The seqs one `RepairAction` minted, in the order they were appended — what
+/// `Server::notify_subscribers` needs to fan a repaired `session/resume` out to subscribers.
+/// `UndispatchedCall` mints two (`skip_seq` then `result_seq`); the other two variants mint
+/// one each.
+fn repair_action_seqs(action: &RepairAction) -> Vec<Seq> {
+    match action {
+        RepairAction::SyntheticResult { seq, .. } => vec![*seq],
+        RepairAction::UndispatchedCall {
+            skip_seq,
+            result_seq,
+            ..
+        } => vec![*skip_seq, *result_seq],
+        RepairAction::TurnInterrupted { seq, .. } => vec![*seq],
+    }
+}
+
 /// Builds a successful `ServerMessage::Response`.
 fn ok(id: Option<RequestId>, response: Response) -> ServerMessage {
     ServerMessage::Response(JsonRpcResponse {
@@ -409,7 +459,8 @@ fn error_data(id: Option<RequestId>, data: ErrorData) -> ServerMessage {
 }
 
 /// Builds a `ServerMessage::Response` from an envelope-level `RpcError` (no typed `data`) —
-/// `client_notification`, and `log/eventsBySeq`'s bad-seq case.
+/// used only by the client-notification (`id: None`) refusal in `handle`. Every dispatch-layer
+/// error, by contrast, carries `data: Some(..)` via `error_data` above.
 fn error_frame(id: Option<RequestId>, err: RpcError) -> ServerMessage {
     ServerMessage::Response(JsonRpcResponse {
         jsonrpc: JsonRpcVersion,
@@ -452,6 +503,9 @@ fn describe(data: &ErrorData) -> String {
         ErrorData::Storage { detail, .. } => detail.clone(),
         ErrorData::Subscription { session } => format!("session {session:?} is not subscribed"),
         ErrorData::Approval { approval } => format!("unknown approval {approval:?}"),
+        ErrorData::UnknownSeq { session, seqs } => {
+            format!("session {session:?}: seq(s) not found: {seqs:?}")
+        }
     }
 }
 
@@ -518,10 +572,15 @@ fn map_store_error(err: StoreError, session: Option<&SessionId>) -> ErrorData {
     }
 }
 
+/// Placeholder session id for a `StoreError::Append`/`Recovery` arising from a sessionless
+/// call — see `map_store_error`'s doc comment: not reachable in practice, but a named constant
+/// documents the placeholder instead of a bare literal scattered at the call site.
+const SESSIONLESS_SENTINEL: &str = "<unknown>";
+
 /// See `map_store_error`'s doc comment: only reached by a `StoreError::Append`/`Recovery`
 /// arising from a sessionless call, which does not happen in practice.
 fn sessionless_sentinel() -> SessionId {
-    SessionId::new(String::new())
+    SessionId::new(SESSIONLESS_SENTINEL)
 }
 
 #[cfg(test)]
@@ -1224,6 +1283,455 @@ mod tests {
                 }
             }
             other => panic!("expected SessionResumed, got {other:?}"),
+        }
+    }
+
+    /// Minimal `tempfile`-free tempdir, mirroring `store::tests::temp_db_path` — needed here
+    /// only by `events_filters_by_kind_through_dispatch`, which must exercise a *fresh*
+    /// `SessionStore` over the same on-disk file to prove the residency split at the dispatch
+    /// layer (an in-memory `:memory:` store can never be "not loaded" by a second connection).
+    fn temp_db_path() -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "hephaestus-dispatch-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir.join("session.db")
+    }
+
+    /// Fix batch (plan amendment 39f6d6e), test `events_by_seq_reports_missing_seqs`: a mix of
+    /// present and absent seqs answers `-32008`/`ErrorData::UnknownSeq` naming EXACTLY the
+    /// absent ones — not the requested set, not all of them — and never `-32602`. The
+    /// all-present case still resolves normally.
+    #[test]
+    fn events_by_seq_reports_missing_seqs() {
+        let mut server = test_server();
+        server.handle(initialize(1));
+        let session = expect_session_created(&mut server, 2);
+        server.handle(msg(
+            3,
+            Request::Append {
+                session: session.clone(),
+                events: vec![preamble_draft(1), step_started_draft(2)],
+            },
+        ));
+        // session_started=0, preamble=1, step_started=2 — seqs 5 and 6 do not exist.
+        let out = server.handle(msg(
+            4,
+            Request::GetEventsBySeq {
+                session: session.clone(),
+                seqs: vec![Seq(0), Seq(5), Seq(1), Seq(6)],
+            },
+        ));
+        match expect_error(&out) {
+            ErrorData::UnknownSeq { session: s, seqs } => {
+                assert_eq!(s, session);
+                assert_eq!(
+                    seqs,
+                    vec![Seq(5), Seq(6)],
+                    "exactly the absent seqs, not the requested set and not all of them"
+                );
+            }
+            other => panic!("expected UnknownSeq, got {other:?}"),
+        }
+        match &only_response(&out).outcome {
+            Outcome::Error(e) => {
+                assert_eq!(e.code, -32008);
+                assert_ne!(e.code, hephaestus_protocol::codes::INVALID_PARAMS);
+            }
+            _ => unreachable!(),
+        }
+
+        let ok_out = server.handle(msg(
+            5,
+            Request::GetEventsBySeq {
+                session: session.clone(),
+                seqs: vec![Seq(0), Seq(1)],
+            },
+        ));
+        match expect_result(&ok_out) {
+            Response::Events { events, .. } => {
+                assert_eq!(
+                    events.iter().map(|e| e.seq).collect::<Vec<_>>(),
+                    vec![Seq(0), Seq(1)]
+                );
+            }
+            other => panic!("expected Events, got {other:?}"),
+        }
+    }
+
+    /// Fix batch (plan amendment 39f6d6e), test `close_and_resume_notify_subscribers` — the
+    /// streaming-completeness test: the contract (a subscriber sees exactly the events
+    /// appended while subscribed) holds for every append path, not just `log/append`.
+    /// (a) `session/close` on a watched session pushes the `SessionEnded` notification before
+    /// the `session_closed` response. (b) `session/resume` on a session needing repair pushes
+    /// one notification per repaired event before the `session_resumed` response, with seqs
+    /// matching `repaired`.
+    #[test]
+    fn close_and_resume_notify_subscribers() {
+        // Part (a): close.
+        let mut server = test_server();
+        server.handle(initialize(1));
+        let session = expect_session_created(&mut server, 2);
+        server.handle(msg(
+            3,
+            Request::Subscribe {
+                session: session.clone(),
+                from_seq: Seq(0),
+            },
+        ));
+
+        let out = server.handle(msg(
+            4,
+            Request::CloseSession {
+                session: session.clone(),
+                reason: SessionEndReason::Closed,
+            },
+        ));
+        assert_eq!(out.len(), 2, "1 pushed notification + 1 response");
+        match &out[0] {
+            ServerMessage::Notification(n) => match &n.notification {
+                Notification::Event { session: s, event } => {
+                    assert_eq!(*s, session);
+                    assert!(
+                        matches!(
+                            event.body,
+                            EventBody::Journal(JournalEvent::SessionEnded { .. })
+                        ),
+                        "expected a SessionEnded event, got {event:?}"
+                    );
+                }
+                other => panic!("expected stream/event, got {other:?}"),
+            },
+            other => panic!("expected the notification before the response, got {other:?}"),
+        }
+        match &out[1] {
+            ServerMessage::Response(r) => match &r.outcome {
+                Outcome::Result(Response::SessionClosed { session: s }) => {
+                    assert_eq!(*s, session);
+                }
+                other => panic!("expected SessionClosed, got {other:?}"),
+            },
+            other => panic!("expected the response last, got {other:?}"),
+        }
+
+        // Part (b): resume with a repair needed. Same scenario as `resume_reports_repairs`: a
+        // call dispatched at slot 1 never answered, no `TurnStarted`, so repair yields exactly
+        // one `SyntheticResult`.
+        let mut server = test_server();
+        server.handle(initialize(1));
+        let session = expect_session_created(&mut server, 2);
+        server.handle(msg(
+            3,
+            Request::Append {
+                session: session.clone(),
+                events: vec![
+                    preamble_draft(1),
+                    step_started_draft(2),
+                    EventDraft {
+                        at: Timestamp(3),
+                        body: EventBody::Surface(SurfaceEvent::AssistantMessage(
+                            AssistantMessage {
+                                step: StepId::new(0, 0),
+                                content: vec![ContentBlock::text("on it")],
+                                calls: vec![
+                                    ToolCallRef {
+                                        id: ToolCallId::new("other"),
+                                        slot: 0,
+                                        name: "read".to_string(),
+                                        args: serde_json::json!({}),
+                                    },
+                                    ToolCallRef {
+                                        id: ToolCallId::new("t1"),
+                                        slot: 1,
+                                        name: "read".to_string(),
+                                        args: serde_json::json!({}),
+                                    },
+                                ],
+                                stop_reason: StopReason::ToolUse,
+                                source_deltas: vec![],
+                            },
+                        )),
+                    },
+                    EventDraft {
+                        at: Timestamp(4),
+                        body: EventBody::Journal(JournalEvent::ToolCallDispatched {
+                            call: ToolCallId::new("other"),
+                            step: StepId::new(0, 0),
+                            slot: 0,
+                            name: "read".to_string(),
+                            args: serde_json::json!({}),
+                        }),
+                    },
+                    EventDraft {
+                        at: Timestamp(5),
+                        body: EventBody::Surface(SurfaceEvent::ToolResult(
+                            hephaestus_events::ToolResult {
+                                call: ToolCallId::new("other"),
+                                step: StepId::new(0, 0),
+                                slot: 0,
+                                outcome: hephaestus_events::ToolOutcome::Ok { content: vec![] },
+                            },
+                        )),
+                    },
+                    // `t1` is dispatched at slot 1 and the process dies before it answers.
+                    EventDraft {
+                        at: Timestamp(6),
+                        body: EventBody::Journal(JournalEvent::ToolCallDispatched {
+                            call: ToolCallId::new("t1"),
+                            step: StepId::new(0, 0),
+                            slot: 1,
+                            name: "read".to_string(),
+                            args: serde_json::json!({}),
+                        }),
+                    },
+                ],
+            },
+        ));
+        server.handle(msg(
+            4,
+            Request::Subscribe {
+                session: session.clone(),
+                from_seq: Seq(0),
+            },
+        ));
+
+        let out = server.handle(msg(
+            5,
+            Request::ResumeSession {
+                session: session.clone(),
+            },
+        ));
+        assert_eq!(out.len(), 2, "1 pushed repair notification + 1 response");
+        let notified_seq = match &out[0] {
+            ServerMessage::Notification(n) => match &n.notification {
+                Notification::Event { session: s, event } => {
+                    assert_eq!(*s, session);
+                    event.seq
+                }
+                other => panic!("expected stream/event, got {other:?}"),
+            },
+            other => panic!("expected the notification before the response, got {other:?}"),
+        };
+        match &out[1] {
+            ServerMessage::Response(r) => match &r.outcome {
+                Outcome::Result(Response::SessionResumed { repaired, .. }) => {
+                    assert_eq!(repaired.len(), 1);
+                    match &repaired[0] {
+                        RepairAction::SyntheticResult { seq, call } => {
+                            assert_eq!(*call, ToolCallId::new("t1"));
+                            assert_eq!(
+                                *seq, notified_seq,
+                                "the pushed notification's seq must match the repaired seq"
+                            );
+                        }
+                        other => panic!("expected SyntheticResult, got {other:?}"),
+                    }
+                }
+                other => panic!("expected SessionResumed, got {other:?}"),
+            },
+            other => panic!("expected the response last, got {other:?}"),
+        }
+    }
+
+    /// Fix batch (plan amendment 39f6d6e), test `events_filters_by_kind_through_dispatch`:
+    /// `log/events` with `kinds: Some(["metric"])` returns only metric events — pinning the
+    /// residency split at the dispatch layer by running the request against a session this
+    /// connection's `Server` has never loaded (a fresh `SessionStore` over the same on-disk
+    /// file), proving dispatch forwards the filter straight to `SessionStore::get_events`'s SQL
+    /// path rather than reading everything into memory first.
+    #[test]
+    fn events_filters_by_kind_through_dispatch() {
+        let path = temp_db_path();
+        let session = {
+            let mut server =
+                Server::new(SessionStore::open(&path, Box::new(FixedClock::new(1_000))).unwrap());
+            server.handle(initialize(1));
+            let session = expect_session_created(&mut server, 2);
+            server.handle(msg(
+                3,
+                Request::Append {
+                    session: session.clone(),
+                    events: vec![
+                        preamble_draft(1),
+                        metric_draft(2),
+                        step_started_draft(3),
+                        metric_draft(4),
+                    ],
+                },
+            ));
+            session
+            // `server` (and its `SessionStore`) drop here — the session is on disk but not
+            // loaded by any process.
+        };
+
+        let mut server =
+            Server::new(SessionStore::open(&path, Box::new(FixedClock::new(2_000))).unwrap());
+        server.handle(initialize(1));
+        let out = server.handle(msg(
+            2,
+            Request::GetEvents {
+                session: session.clone(),
+                from_seq: Seq(0),
+                limit: 100,
+                kinds: Some(vec!["metric".to_string()]),
+            },
+        ));
+        match expect_result(&out) {
+            Response::Events { events, .. } => {
+                assert_eq!(
+                    events.iter().map(|e| e.seq).collect::<Vec<_>>(),
+                    vec![Seq(2), Seq(4)],
+                    "seq order, metrics only"
+                );
+                assert!(events.iter().all(|e| e.kind() == "metric"));
+            }
+            other => panic!("expected Events, got {other:?}"),
+        }
+    }
+
+    /// Fix batch (plan amendment 39f6d6e), test `second_initialize_is_a_bad_frame`: a second
+    /// `initialize` on the same connection is refused with `-32600`/`ErrorData::BadFrame`.
+    #[test]
+    fn second_initialize_is_a_bad_frame() {
+        let mut server = test_server();
+        server.handle(initialize(1));
+        let out = server.handle(initialize(2));
+        match expect_error(&out) {
+            ErrorData::BadFrame { .. } => {}
+            other => panic!("expected BadFrame, got {other:?}"),
+        }
+        match &only_response(&out).outcome {
+            Outcome::Error(e) => assert_eq!(e.code, -32600),
+            _ => unreachable!(),
+        }
+    }
+
+    /// Fix batch (plan amendment 39f6d6e), test `two_subscriptions_are_isolated`: an append to
+    /// session A pushes exactly one notification naming A and none naming B; unsubscribing A
+    /// leaves B streaming.
+    #[test]
+    fn two_subscriptions_are_isolated() {
+        let mut server = test_server();
+        server.handle(initialize(1));
+        let a = expect_session_created(&mut server, 2);
+        let b = expect_session_created(&mut server, 3);
+
+        server.handle(msg(
+            4,
+            Request::Subscribe {
+                session: a.clone(),
+                from_seq: Seq(0),
+            },
+        ));
+        server.handle(msg(
+            5,
+            Request::Subscribe {
+                session: b.clone(),
+                from_seq: Seq(0),
+            },
+        ));
+
+        let out = server.handle(msg(
+            6,
+            Request::Append {
+                session: a.clone(),
+                events: vec![preamble_draft(1)],
+            },
+        ));
+        assert_eq!(out.len(), 2, "1 notification (naming A only) + 1 response");
+        match &out[0] {
+            ServerMessage::Notification(n) => match &n.notification {
+                Notification::Event { session: s, .. } => assert_eq!(*s, a),
+                other => panic!("expected stream/event, got {other:?}"),
+            },
+            other => panic!("expected the notification first, got {other:?}"),
+        }
+
+        let unsubscribed = server.handle(msg(7, Request::Unsubscribe { session: a.clone() }));
+        assert!(matches!(
+            &only_response(&unsubscribed).outcome,
+            Outcome::Result(Response::Unsubscribed { .. })
+        ));
+
+        let after_unsub = server.handle(msg(
+            8,
+            Request::Append {
+                session: a.clone(),
+                events: vec![metric_draft(2)],
+            },
+        ));
+        assert_eq!(after_unsub.len(), 1, "A unsubscribed: no notification");
+
+        let b_append = server.handle(msg(
+            9,
+            Request::Append {
+                session: b.clone(),
+                events: vec![preamble_draft(3)],
+            },
+        ));
+        assert_eq!(
+            b_append.len(),
+            2,
+            "B is still streaming, untouched by A's unsubscribe"
+        );
+        match &b_append[0] {
+            ServerMessage::Notification(n) => match &n.notification {
+                Notification::Event { session: s, .. } => assert_eq!(*s, b),
+                other => panic!("expected stream/event, got {other:?}"),
+            },
+            other => panic!("expected the notification first, got {other:?}"),
+        }
+    }
+
+    /// Fix batch (plan amendment 39f6d6e), test `subscribe_from_beyond_the_end_emits_nothing`:
+    /// `from_seq` greater than `next_seq` emits no historical notifications — not the whole
+    /// log, not an inverted range — then streams subsequent appends normally.
+    #[test]
+    fn subscribe_from_beyond_the_end_emits_nothing() {
+        let mut server = test_server();
+        server.handle(initialize(1));
+        let session = expect_session_created(&mut server, 2);
+        server.handle(msg(
+            3,
+            Request::Append {
+                session: session.clone(),
+                events: vec![preamble_draft(1)],
+            },
+        ));
+        // next_seq is 2 (session_started + preamble); subscribe from far beyond it.
+        let out = server.handle(msg(
+            4,
+            Request::Subscribe {
+                session: session.clone(),
+                from_seq: Seq(100),
+            },
+        ));
+        assert_eq!(out.len(), 1, "response only — no historical notifications");
+        match expect_result(&out) {
+            Response::Subscribed { from_seq, .. } => assert_eq!(from_seq, Seq(100)),
+            other => panic!("expected Subscribed, got {other:?}"),
+        }
+
+        let after = server.handle(msg(
+            5,
+            Request::Append {
+                session: session.clone(),
+                events: vec![metric_draft(2)],
+            },
+        ));
+        assert_eq!(
+            after.len(),
+            2,
+            "1 pushed notification + 1 response — streaming resumes normally"
+        );
+        match &after[0] {
+            ServerMessage::Notification(_) => {}
+            other => panic!("expected a notification first, got {other:?}"),
         }
     }
 }
