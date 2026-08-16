@@ -9,10 +9,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use rusqlite::{Connection, params};
 
 use hephaestus_events::{
-    AppendError, EventBody, EventLog, EventRow, JournalEvent, LogViolation, ParentLink, Seq,
-    SessionEndReason, SessionId, Timestamp,
+    AppendError, Event, EventBody, EventLog, EventRow, JournalEvent, LogViolation, ModelContext,
+    ParentLink, Seq, SessionEndReason, SessionId, Timestamp,
 };
-use hephaestus_protocol::SessionSummary;
+use hephaestus_protocol::{EventDraft, SessionSummary};
 
 use crate::schema;
 
@@ -68,7 +68,16 @@ struct LoadedSession {
     /// Set once `close_session` has successfully appended `SessionEnded` for this session.
     /// Consulted so a second `close_session` call is rejected instead of silently appending
     /// a duplicate `session_ended` event into the append-only log (nothing rewrites history).
+    /// Initialized from `sessions.closed_at IS NOT NULL` on `load`, so a session closed in a
+    /// prior process cannot be double-closed after resume — this in-memory flag alone would
+    /// otherwise forget a closure that happened before the current process started.
     closed: bool,
+    /// Set when a SQL commit fails after `log` already advanced past what is on disk (spec
+    /// §2.3 point 3 / Q3). `log` is then ahead-of-disk and there is no un-append API, so every
+    /// further operation against this session is refused until `load` reloads from disk —
+    /// which is authoritative and always converges — and installs a fresh, unpoisoned
+    /// `LoadedSession`.
+    poisoned: bool,
 }
 
 /// Owns the connection. NOT `Clone`, NOT `Sync`; every mutation takes `&mut self`. Single
@@ -127,6 +136,10 @@ pub enum StoreError {
     Append(AppendError),
     /// Residual `validate()` violations after recovery (Task 5).
     Recovery(Vec<LogViolation>),
+    /// I/O failed while exporting a session (`export_jsonl`). Kept distinct from `Sqlite` —
+    /// this is a filesystem failure, not a database one — and the `io::ErrorKind` is
+    /// preserved so a caller can put it in `detail` instead of just a string.
+    Io(std::io::Error),
 }
 
 impl std::fmt::Display for StoreError {
@@ -168,6 +181,7 @@ impl std::fmt::Display for StoreError {
                     violations.len()
                 )
             }
+            StoreError::Io(e) => write!(f, "i/o error: {e}"),
         }
     }
 }
@@ -178,6 +192,7 @@ impl std::error::Error for StoreError {
             StoreError::Sqlite(e) => Some(e),
             StoreError::Json(e) => Some(e),
             StoreError::Append(e) => Some(e),
+            StoreError::Io(e) => Some(e),
             _ => None,
         }
     }
@@ -251,6 +266,50 @@ fn insert_event_row(conn: &Connection, row: &EventRow<'_>) -> Result<(), StoreEr
             row.body,
         ],
     )?;
+    Ok(())
+}
+
+/// Persists the events at `seqs` — already appended to `log` — inside one transaction:
+/// `INSERT` each row, then `UPDATE sessions.next_seq`/`updated_at` (and `closed_at`, when
+/// given). A free function, not a `SessionStore` method: it borrows only `conn`, so a caller
+/// already holding a `&mut LoadedSession` borrowed out of `self.open` (a disjoint field) can
+/// call it without the borrow checker treating that as a second borrow of all of `self` (the
+/// problem an `&mut self` method here would create).
+///
+/// Returning `Err` here is exactly the moment `self` is *ahead of disk*: the caller must have
+/// already applied the mutation to `log` before calling this, so a failure here is the
+/// poisoning trigger (spec §2.3 point 3 / Q3), not a "nothing happened" rejection.
+fn commit_batch(
+    conn: &mut Connection,
+    log: &EventLog,
+    seqs: &[Seq],
+    session: &SessionId,
+    now_ms: u64,
+    next_seq: Seq,
+    closed_at: Option<u64>,
+) -> Result<(), StoreError> {
+    let tx = conn.transaction()?;
+    for &seq in seqs {
+        let event = log.get(seq).expect("seq was just appended to this log");
+        let row = event.to_row()?;
+        insert_event_row(&tx, &row)?;
+    }
+    match closed_at {
+        Some(closed_at) => tx.execute(
+            "UPDATE sessions SET next_seq = ?1, updated_at = ?2, closed_at = ?3 WHERE id = ?4",
+            params![
+                next_seq.0 as i64,
+                now_ms as i64,
+                closed_at as i64,
+                session.as_str(),
+            ],
+        )?,
+        None => tx.execute(
+            "UPDATE sessions SET next_seq = ?1, updated_at = ?2 WHERE id = ?3",
+            params![next_seq.0 as i64, now_ms as i64, session.as_str()],
+        )?,
+    };
+    tx.commit()?;
     Ok(())
 }
 
@@ -334,8 +393,14 @@ impl SessionStore {
         }
 
         let next_seq = log.next_seq();
-        self.open
-            .insert(session_id.clone(), LoadedSession { log, closed: false });
+        self.open.insert(
+            session_id.clone(),
+            LoadedSession {
+                log,
+                closed: false,
+                poisoned: false,
+            },
+        );
         Ok((session_id, next_seq))
     }
 
@@ -392,6 +457,9 @@ impl SessionStore {
             .get_mut(session)
             .ok_or_else(|| StoreError::UnknownSession(session.clone()))?;
 
+        if loaded.poisoned {
+            return Err(StoreError::Poisoned(session.clone()));
+        }
         if loaded.closed {
             return Err(StoreError::SessionClosed(session.clone()));
         }
@@ -404,29 +472,246 @@ impl SessionStore {
                 EventBody::Journal(JournalEvent::SessionEnded { reason }),
             )
             .map_err(StoreError::Append)?;
+        // `EventLog::append` guarantees `loaded.log` is unchanged on `Err`, so returning above
+        // left it untouched — nothing to poison. From here `loaded.log` already carries the
+        // new event; a commit failure below is now the ahead-of-disk case.
 
-        {
-            let event = loaded.log.get(seq).expect("just appended");
-            let row = event.to_row()?;
-            let next_seq = loaded.log.next_seq();
+        let next_seq = loaded.log.next_seq();
+        match commit_batch(
+            &mut self.conn,
+            &loaded.log,
+            &[seq],
+            session,
+            now_ms,
+            next_seq,
+            Some(now_ms),
+        ) {
+            Ok(()) => {
+                loaded.closed = true;
+                Ok(())
+            }
+            Err(_) => {
+                loaded.poisoned = true;
+                Err(StoreError::Poisoned(session.clone()))
+            }
+        }
+    }
 
-            let tx = self.conn.transaction()?;
-            insert_event_row(&tx, &row)?;
-            tx.execute(
-                "UPDATE sessions SET next_seq = ?1, updated_at = ?2, closed_at = ?3 WHERE id = ?4",
-                params![
-                    next_seq.0 as i64,
-                    now_ms as i64,
-                    now_ms as i64,
-                    session.as_str(),
-                ],
-            )?;
-            tx.commit()?;
+    /// Appends a batch. Order (spec §2.3):
+    ///   1. `EventLog::append` per draft, against a *clone* of the live log — all sixteen
+    ///      checks, minting each `Seq`. A rejection returns `StoreError::Append` and discards
+    ///      the clone: the live log, and disk, are untouched, and no SQL has run.
+    ///   2. Once every draft in the batch validates, the clone becomes the live log and ONE
+    ///      transaction inserts every row (`Event::to_row`) and updates
+    ///      `sessions.next_seq`/`updated_at`.
+    ///   3. Commit. On failure the live log is now ahead of disk (step 2 already happened
+    ///      in-memory) with no un-append API to undo it: the session is marked poisoned and
+    ///      `StoreError::Poisoned` is returned. Disk stays authoritative; `load` reloads and
+    ///      converges.
+    pub fn append(
+        &mut self,
+        session: &SessionId,
+        drafts: &[EventDraft],
+    ) -> Result<Vec<Seq>, StoreError> {
+        let loaded = self
+            .open
+            .get_mut(session)
+            .ok_or_else(|| StoreError::UnknownSession(session.clone()))?;
+
+        if loaded.poisoned {
+            return Err(StoreError::Poisoned(session.clone()));
+        }
+        if loaded.closed {
+            return Err(StoreError::SessionClosed(session.clone()));
         }
 
-        loaded.closed = true;
+        // Validate the whole batch against a scratch clone first, so a rejection partway
+        // through leaves the live log — and therefore disk — completely untouched (Global
+        // Constraint 2: no path but `append`/`append_event` ever builds an `EventLog`, and
+        // cloning an already-checked log isn't a second construction path).
+        let mut trial = loaded.log.clone();
+        let mut seqs = Vec::with_capacity(drafts.len());
+        for draft in drafts {
+            let seq = trial
+                .append(draft.at, draft.body.clone())
+                .map_err(StoreError::Append)?;
+            seqs.push(seq);
+        }
 
-        Ok(())
+        // Every draft validated: the batch is now committed to the live log. From this point
+        // a SQL failure is the ahead-of-disk case, not a "nothing happened" rejection.
+        loaded.log = trial;
+        let next_seq = loaded.log.next_seq();
+        let now_ms = self.clock.now_ms();
+
+        match commit_batch(
+            &mut self.conn,
+            &loaded.log,
+            &seqs,
+            session,
+            now_ms,
+            next_seq,
+            None,
+        ) {
+            Ok(()) => Ok(seqs),
+            Err(_) => {
+                loaded.poisoned = true;
+                Err(StoreError::Poisoned(session.clone()))
+            }
+        }
+    }
+
+    /// Loads a session from SQLite. EVERY row goes through `EventLog::append_event` — no
+    /// trusted fast path (spec §2.4, the Q10 ruling). Checks `events::SCHEMA_VERSION`, then
+    /// `sessions.next_seq == MAX(seq)+1`. Does NOT repair; Task 5 owns that.
+    ///
+    /// Replaces whatever `LoadedSession` this process was holding for `session` — including
+    /// clearing `poisoned`, since disk is authoritative and a fresh load always converges to
+    /// it — and initializes `closed` from `closed_at IS NOT NULL`, so a session closed by a
+    /// prior process cannot be double-closed after resume.
+    pub fn load(&mut self, session: &SessionId) -> Result<&EventLog, StoreError> {
+        let (schema_version, closed_at, cached_next_seq): (i64, Option<i64>, i64) = self
+            .conn
+            .query_row(
+                "SELECT schema_version, closed_at, next_seq FROM sessions WHERE id = ?1",
+                params![session.as_str()],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .map_err(|e| match e {
+                rusqlite::Error::QueryReturnedNoRows => StoreError::UnknownSession(session.clone()),
+                other => StoreError::Sqlite(other),
+            })?;
+
+        let found_schema_version = schema_version as u32;
+        if found_schema_version != hephaestus_events::SCHEMA_VERSION {
+            return Err(StoreError::EventSchemaVersion {
+                session: session.clone(),
+                found: found_schema_version,
+                expected: hephaestus_events::SCHEMA_VERSION,
+            });
+        }
+
+        let mut log = EventLog::new(session.clone());
+        {
+            let mut stmt = self
+                .conn
+                .prepare("SELECT seq, at, body FROM events WHERE session = ?1 ORDER BY seq")?;
+            let rows = stmt.query_map(params![session.as_str()], |row| {
+                let seq: i64 = row.get(0)?;
+                let at: i64 = row.get(1)?;
+                let body: String = row.get(2)?;
+                Ok((seq as u64, at as u64, body))
+            })?;
+            for row in rows {
+                let (seq, at, body_json) = row?;
+                let event = hephaestus_events::row_to_event(seq, session.as_str(), at, &body_json)?;
+                // The Q10 ruling: every persisted row re-enters through `append_event`,
+                // inheriting all sixteen checks. A lost or duplicated row surfaces here as
+                // `AppendError::SeqOutOfOrder`, naming the exact position — not silently.
+                log.append_event(event).map_err(StoreError::Append)?;
+            }
+        }
+
+        let observed_next_seq = log.next_seq().0;
+        if observed_next_seq != cached_next_seq as u64 {
+            return Err(StoreError::Inconsistent {
+                session: session.clone(),
+                next_seq: cached_next_seq as u64,
+                max_seq: if log.is_empty() {
+                    None
+                } else {
+                    Some(observed_next_seq)
+                },
+            });
+        }
+
+        self.open.insert(
+            session.clone(),
+            LoadedSession {
+                log,
+                closed: closed_at.is_some(),
+                poisoned: false,
+            },
+        );
+
+        Ok(&self.open.get(session).expect("just inserted").log)
+    }
+
+    /// The in-memory log this process is holding for `session`, if any.
+    pub fn log(&self, session: &SessionId) -> Result<&EventLog, StoreError> {
+        let loaded = self.loaded(session)?;
+        Ok(&loaded.log)
+    }
+
+    /// Page events, optionally filtered by `Event::kind()`, starting at `from` and in `Seq`
+    /// order, from the in-memory log (already fully validated on `load`/`append` — this reads
+    /// it, it does not reconstruct it, so it does not itself need to revisit Q10).
+    pub fn get_events(
+        &self,
+        session: &SessionId,
+        from: Seq,
+        limit: u32,
+        kinds: Option<&[String]>,
+    ) -> Result<Vec<Event>, StoreError> {
+        let loaded = self.loaded(session)?;
+        Ok(loaded
+            .log
+            .events()
+            .iter()
+            .filter(|event| event.seq >= from)
+            .filter(|event| kinds.is_none_or(|kinds| kinds.iter().any(|k| k == event.kind())))
+            .take(limit as usize)
+            .cloned()
+            .collect())
+    }
+
+    /// Resolves specific seqs against the loaded log — provenance, `source_deltas`,
+    /// `SteeringDrained.into`. Uses `EventLog::get`. A `Seq` with nothing at that position is
+    /// omitted rather than erred: every caller in this design derives `seqs` from provenance
+    /// already read out of the same log, so a miss here would be a caller bug, not a
+    /// user-facing condition this task's `StoreError` vocabulary has a variant for.
+    pub fn get_events_by_seq(
+        &self,
+        session: &SessionId,
+        seqs: &[Seq],
+    ) -> Result<Vec<Event>, StoreError> {
+        let loaded = self.loaded(session)?;
+        Ok(seqs
+            .iter()
+            .filter_map(|&seq| loaded.log.get(seq).cloned())
+            .collect())
+    }
+
+    /// The model-visible projection of a session's log. The only way to obtain a
+    /// `ModelContext` is `events::project` (Global Constraint 4) — dispatch converts it to
+    /// `ContextView` at the wire edge, not here.
+    pub fn context(&self, session: &SessionId) -> Result<ModelContext, StoreError> {
+        let loaded = self.loaded(session)?;
+        Ok(hephaestus_events::project(&loaded.log))
+    }
+
+    /// Exports a session's log as JSONL (docs/design.md 3.1) and returns the number of events
+    /// written. `events::write_jsonl`'s `io::Result` maps to `StoreError::Io`, preserving the
+    /// `ErrorKind` so dispatch can carry it in `detail` rather than flattening it to a string.
+    pub fn export_jsonl(&self, session: &SessionId, path: &Path) -> Result<u64, StoreError> {
+        let loaded = self.loaded(session)?;
+        let mut file = std::fs::File::create(path).map_err(StoreError::Io)?;
+        hephaestus_events::write_jsonl(&loaded.log, &mut file).map_err(StoreError::Io)?;
+        Ok(loaded.log.len() as u64)
+    }
+
+    /// Shared lookup behind every read-only session accessor: unknown session, then poisoned
+    /// (Global Constraint 5 — a store whose in-memory state may be ahead of disk refuses
+    /// further use, reads included, until `load` reloads and converges).
+    fn loaded(&self, session: &SessionId) -> Result<&LoadedSession, StoreError> {
+        let loaded = self
+            .open
+            .get(session)
+            .ok_or_else(|| StoreError::UnknownSession(session.clone()))?;
+        if loaded.poisoned {
+            return Err(StoreError::Poisoned(session.clone()));
+        }
+        Ok(loaded)
     }
 }
 
@@ -435,8 +720,9 @@ mod tests {
     use std::path::PathBuf;
 
     use hephaestus_events::{
-        AssistantMessage, ContentBlock, Lane, Preamble, StepId, StopReason, SurfaceEvent,
-        SurfaceKey, SystemPrompt, ToolCallId, ToolOutcome, ToolResult, UserMessage, UserOrigin,
+        AssistantMessage, ContentBlock, Lane, LatencyPhase, MetricSample, Preamble, StepId,
+        StopReason, SurfaceEvent, SurfaceKey, SystemPrompt, ToolCallId, ToolCallRef, ToolOutcome,
+        ToolResult, UserMessage, UserOrigin,
     };
 
     use super::*;
@@ -459,6 +745,101 @@ mod tests {
         ));
         std::fs::create_dir_all(&dir).unwrap();
         dir.join("session.db")
+    }
+
+    // ---- `EventDraft` builders shared by the append/load tests below ----
+
+    fn preamble_draft(at: u64) -> EventDraft {
+        EventDraft {
+            at: Timestamp(at),
+            body: EventBody::Surface(SurfaceEvent::Preamble(Preamble {
+                system_prompt: SystemPrompt("you are a helpful agent".to_string()),
+                tools: vec![],
+            })),
+        }
+    }
+
+    fn step_started_draft(at: u64, step: StepId) -> EventDraft {
+        EventDraft {
+            at: Timestamp(at),
+            body: EventBody::Journal(JournalEvent::StepStarted { step }),
+        }
+    }
+
+    fn user_message_draft(at: u64, step: StepId, slot: u16) -> EventDraft {
+        EventDraft {
+            at: Timestamp(at),
+            body: EventBody::Surface(SurfaceEvent::UserMessage(UserMessage {
+                step,
+                slot,
+                origin: UserOrigin::Human,
+                content: vec![ContentBlock::text("hi")],
+            })),
+        }
+    }
+
+    fn tool_call_ref(id: &str, slot: u16) -> ToolCallRef {
+        ToolCallRef {
+            id: ToolCallId::new(id),
+            slot,
+            name: "read".to_string(),
+            args: serde_json::json!({}),
+        }
+    }
+
+    fn assistant_message_draft(at: u64, step: StepId, calls: Vec<ToolCallRef>) -> EventDraft {
+        let stop_reason = if calls.is_empty() {
+            StopReason::EndTurn
+        } else {
+            StopReason::ToolUse
+        };
+        EventDraft {
+            at: Timestamp(at),
+            body: EventBody::Surface(SurfaceEvent::AssistantMessage(AssistantMessage {
+                step,
+                content: vec![ContentBlock::text("ok")],
+                calls,
+                stop_reason,
+                source_deltas: vec![],
+            })),
+        }
+    }
+
+    fn dispatch_draft(at: u64, call: &str, step: StepId, slot: u16) -> EventDraft {
+        EventDraft {
+            at: Timestamp(at),
+            body: EventBody::Journal(JournalEvent::ToolCallDispatched {
+                call: ToolCallId::new(call),
+                step,
+                slot,
+                name: "read".to_string(),
+                args: serde_json::json!({}),
+            }),
+        }
+    }
+
+    fn tool_result_draft(at: u64, call: &str, step: StepId, slot: u16) -> EventDraft {
+        EventDraft {
+            at: Timestamp(at),
+            body: EventBody::Surface(SurfaceEvent::ToolResult(ToolResult {
+                call: ToolCallId::new(call),
+                step,
+                slot,
+                outcome: ToolOutcome::Ok { content: vec![] },
+            })),
+        }
+    }
+
+    fn metric_draft(at: u64) -> EventDraft {
+        EventDraft {
+            at: Timestamp(at),
+            body: EventBody::Journal(JournalEvent::Metric {
+                sample: MetricSample::Latency {
+                    phase: LatencyPhase::Request,
+                    ms: 1,
+                },
+            }),
+        }
     }
 
     #[test]
@@ -900,5 +1281,387 @@ mod tests {
                 other => panic!("partially-populated surface columns at seq {seq}: {other:?}"),
             }
         }
+    }
+
+    #[test]
+    fn append_mints_contiguous_seqs_and_persists() {
+        let path = temp_db_path();
+        let mut store = SessionStore::open(&path, Box::new(FixedClock::new(1_000))).unwrap();
+        let (session, _) = store.create_session("/repo", "claude", None, None).unwrap();
+
+        let drafts = vec![
+            preamble_draft(1),
+            step_started_draft(2, StepId::new(0, 0)),
+            user_message_draft(3, StepId::new(0, 0), 0),
+        ];
+        let seqs = store.append(&session, &drafts).unwrap();
+        assert_eq!(seqs, vec![Seq(1), Seq(2), Seq(3)]);
+
+        let original_events = store.log(&session).unwrap().events().to_vec();
+
+        // A fresh `SessionStore` over the same file, loaded cold, must see exactly what was
+        // appended — the Q10 payoff for the happy path: load reproduces live state exactly.
+        let mut fresh_store = SessionStore::open(&path, Box::new(FixedClock::new(9_999))).unwrap();
+        let loaded_events = fresh_store.load(&session).unwrap().events().to_vec();
+
+        assert_eq!(loaded_events, original_events);
+    }
+
+    #[test]
+    fn append_batch_is_atomic() {
+        let mut store = open_memory_store(1_000);
+        let (session, _) = store.create_session("/repo", "claude", None, None).unwrap();
+        let before_next_seq = store.log(&session).unwrap().next_seq();
+
+        // Third draft is a second `Preamble` — invalid.
+        let drafts = vec![
+            preamble_draft(1),
+            user_message_draft(2, StepId::new(0, 0), 0),
+            preamble_draft(3),
+        ];
+        let err = store.append(&session, &drafts).unwrap_err();
+        match err {
+            StoreError::Append(AppendError::PreambleAlreadyPresent) => {}
+            other => panic!("expected Append(PreambleAlreadyPresent), got {other:?}"),
+        }
+
+        // Rejection aborts the batch before any SQL runs: no row from the batch — not even
+        // the two individually-valid leading drafts — is in SQLite, and `next_seq` (both the
+        // in-memory log's and the persisted column's) is unchanged.
+        assert_eq!(store.log(&session).unwrap().next_seq(), before_next_seq);
+
+        let event_count: i64 = store
+            .conn
+            .query_row(
+                "SELECT count(*) FROM events WHERE session = ?1",
+                params![session.as_str()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(event_count, 1, "only the original session_started row");
+
+        let persisted_next_seq: i64 = store
+            .conn
+            .query_row(
+                "SELECT next_seq FROM sessions WHERE id = ?1",
+                params![session.as_str()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(persisted_next_seq, before_next_seq.0 as i64);
+
+        // The store itself is not poisoned by a draft-level rejection: a well-formed batch
+        // still succeeds afterward.
+        store.append(&session, &[preamble_draft(4)]).unwrap();
+    }
+
+    #[test]
+    fn append_rejections_surface_the_variant() {
+        let mut store = open_memory_store(1_000);
+        let (session, _) = store.create_session("/repo", "claude", None, None).unwrap();
+
+        let err = store
+            .append(
+                &session,
+                &[
+                    preamble_draft(1),
+                    tool_result_draft(2, "missing", StepId::new(0, 0), 0),
+                ],
+            )
+            .unwrap_err();
+        match err {
+            StoreError::Append(AppendError::UnknownCall { call }) => {
+                assert_eq!(call, ToolCallId::new("missing"));
+            }
+            other => panic!("expected Append(UnknownCall), got {other:?}"),
+        }
+    }
+
+    /// The Q10 ruling's payoff test: a lost row must be loud, at the right row, not silently
+    /// tolerated.
+    #[test]
+    fn load_goes_through_append_event() {
+        let path = temp_db_path();
+        let mut store = SessionStore::open(&path, Box::new(FixedClock::new(1_000))).unwrap();
+        let (session, _) = store.create_session("/repo", "claude", None, None).unwrap();
+
+        store
+            .append(
+                &session,
+                &[
+                    preamble_draft(1),
+                    step_started_draft(2, StepId::new(0, 0)),
+                    user_message_draft(3, StepId::new(0, 0), 0),
+                    assistant_message_draft(4, StepId::new(0, 0), vec![tool_call_ref("t1", 0)]),
+                    dispatch_draft(5, "t1", StepId::new(0, 0), 0),
+                    tool_result_draft(6, "t1", StepId::new(0, 0), 0),
+                ],
+            )
+            .unwrap();
+
+        // Corrupt: delete a middle row with raw SQL, entirely bypassing the store.
+        let deleted = store
+            .conn
+            .execute(
+                "DELETE FROM events WHERE session = ?1 AND seq = 3",
+                params![session.as_str()],
+            )
+            .unwrap();
+        assert_eq!(deleted, 1);
+
+        let mut fresh_store = SessionStore::open(&path, Box::new(FixedClock::new(2_000))).unwrap();
+        let err = fresh_store.load(&session).unwrap_err();
+        match err {
+            StoreError::Append(AppendError::SeqOutOfOrder { expected, found }) => {
+                assert_eq!(expected, Seq(3), "naming the missing position");
+                assert_eq!(found, Seq(4), "the next surviving row after the gap");
+            }
+            other => panic!("expected Append(SeqOutOfOrder), got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn load_checks_the_event_schema_version() {
+        let path = temp_db_path();
+        let session = {
+            let mut store = SessionStore::open(&path, Box::new(FixedClock::new(1_000))).unwrap();
+            let (session, _) = store.create_session("/repo", "claude", None, None).unwrap();
+            store
+                .conn
+                .execute(
+                    "UPDATE sessions SET schema_version = 99 WHERE id = ?1",
+                    params![session.as_str()],
+                )
+                .unwrap();
+            session
+        };
+
+        let mut store = SessionStore::open(&path, Box::new(FixedClock::new(2_000))).unwrap();
+        let err = store.load(&session).unwrap_err();
+        match err {
+            StoreError::EventSchemaVersion {
+                session: s,
+                found,
+                expected,
+            } => {
+                assert_eq!(s, session);
+                assert_eq!(found, 99);
+                assert_eq!(expected, hephaestus_events::SCHEMA_VERSION);
+            }
+            other => panic!("expected EventSchemaVersion, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn load_detects_next_seq_drift() {
+        let path = temp_db_path();
+        let session = {
+            let mut store = SessionStore::open(&path, Box::new(FixedClock::new(1_000))).unwrap();
+            let (session, _) = store.create_session("/repo", "claude", None, None).unwrap();
+            store
+                .conn
+                .execute(
+                    "UPDATE sessions SET next_seq = 99 WHERE id = ?1",
+                    params![session.as_str()],
+                )
+                .unwrap();
+            session
+        };
+
+        let mut store = SessionStore::open(&path, Box::new(FixedClock::new(2_000))).unwrap();
+        let err = store.load(&session).unwrap_err();
+        match err {
+            StoreError::Inconsistent {
+                session: s,
+                next_seq,
+                max_seq,
+            } => {
+                assert_eq!(s, session);
+                assert_eq!(next_seq, 99);
+                // One event on disk (`session_started`, seq 0) => MAX(seq)+1 == 1.
+                assert_eq!(max_seq, Some(1));
+            }
+            other => panic!("expected Inconsistent, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn get_events_filters_by_kind() {
+        let mut store = open_memory_store(1_000);
+        let (session, _) = store.create_session("/repo", "claude", None, None).unwrap();
+
+        store
+            .append(
+                &session,
+                &[
+                    preamble_draft(1),
+                    metric_draft(2),
+                    user_message_draft(3, StepId::new(0, 0), 0),
+                    metric_draft(4),
+                ],
+            )
+            .unwrap();
+
+        let metrics = store
+            .get_events(&session, Seq(0), 100, Some(&["metric".to_string()]))
+            .unwrap();
+        assert_eq!(
+            metrics.iter().map(|e| e.seq).collect::<Vec<_>>(),
+            vec![Seq(2), Seq(4)],
+            "seq order, metrics only"
+        );
+        assert!(metrics.iter().all(|e| e.kind() == "metric"));
+    }
+
+    #[test]
+    fn get_events_by_seq_resolves_provenance() {
+        let mut store = open_memory_store(1_000);
+        let (session, _) = store.create_session("/repo", "claude", None, None).unwrap();
+
+        store
+            .append(
+                &session,
+                &[
+                    preamble_draft(1),
+                    step_started_draft(2, StepId::new(0, 0)),
+                    user_message_draft(3, StepId::new(0, 0), 0),
+                    assistant_message_draft(4, StepId::new(0, 0), vec![tool_call_ref("t1", 0)]),
+                    dispatch_draft(5, "t1", StepId::new(0, 0), 0),
+                    tool_result_draft(6, "t1", StepId::new(0, 0), 0),
+                ],
+            )
+            .unwrap();
+
+        let context = store.context(&session).unwrap();
+        let source = context.sources().next().expect("at least one node");
+
+        let resolved = store.get_events_by_seq(&session, &[source]).unwrap();
+        assert_eq!(resolved.len(), 1);
+        assert_eq!(resolved[0].seq, source);
+        assert_eq!(
+            &resolved[0],
+            store.log(&session).unwrap().get(source).unwrap(),
+            "resolved event must be the one that produced the node"
+        );
+    }
+
+    #[test]
+    fn context_matches_direct_projection() {
+        let mut store = open_memory_store(1_000);
+        let (session, _) = store.create_session("/repo", "claude", None, None).unwrap();
+        store
+            .append(
+                &session,
+                &[
+                    preamble_draft(1),
+                    step_started_draft(2, StepId::new(0, 0)),
+                    user_message_draft(3, StepId::new(0, 0), 0),
+                ],
+            )
+            .unwrap();
+
+        let via_store = store.context(&session).unwrap();
+        let direct = hephaestus_events::project(store.log(&session).unwrap());
+        assert_eq!(via_store, direct);
+    }
+
+    #[test]
+    fn export_jsonl_round_trips() {
+        let mut store = open_memory_store(1_000);
+        let (session, _) = store.create_session("/repo", "claude", None, None).unwrap();
+        store
+            .append(
+                &session,
+                &[
+                    preamble_draft(1),
+                    step_started_draft(2, StepId::new(0, 0)),
+                    user_message_draft(3, StepId::new(0, 0), 0),
+                ],
+            )
+            .unwrap();
+
+        let export_path = temp_db_path().with_file_name("export.jsonl");
+        let count = store.export_jsonl(&session, &export_path).unwrap();
+        assert_eq!(count, 4, "session_started + the 3 appended drafts");
+
+        let file = std::fs::File::open(&export_path).unwrap();
+        let reloaded =
+            hephaestus_events::read_jsonl(session.clone(), std::io::BufReader::new(file)).unwrap();
+
+        assert_eq!(reloaded.events(), store.log(&session).unwrap().events());
+    }
+
+    #[test]
+    fn poisoning_requires_reload() {
+        let mut store = open_memory_store(1_000);
+        let (session, _) = store.create_session("/repo", "claude", None, None).unwrap();
+
+        // Simulate a commit failure: `query_only` makes every subsequent write statement fail
+        // with `SQLITE_READONLY`, portably (unlike chmod, this doesn't depend on the OS not
+        // having a root user around to ignore file permissions).
+        store.conn.execute_batch("PRAGMA query_only = ON;").unwrap();
+
+        let err = store.append(&session, &[preamble_draft(1)]).unwrap_err();
+        match err {
+            StoreError::Poisoned(id) => assert_eq!(id, session),
+            other => panic!("expected Poisoned, got {other:?}"),
+        }
+
+        // The poisoning is sticky: not just append, every operation against this session
+        // refuses until a reload, per Global Constraint 5.
+        assert!(matches!(
+            store.log(&session).unwrap_err(),
+            StoreError::Poisoned(_)
+        ));
+        assert!(matches!(
+            store.append(&session, &[preamble_draft(2)]).unwrap_err(),
+            StoreError::Poisoned(_)
+        ));
+
+        // `load` reloads from disk — still just the original `session_started` row, since the
+        // poisoned append never committed — and clears the poison.
+        store
+            .conn
+            .execute_batch("PRAGMA query_only = OFF;")
+            .unwrap();
+        store.load(&session).unwrap();
+        assert_eq!(store.log(&session).unwrap().next_seq(), Seq(1));
+
+        // The store is usable again.
+        store.append(&session, &[preamble_draft(3)]).unwrap();
+    }
+
+    /// Carry-forward from the Task 3 review (c1d2fee only guarded double-close in-memory,
+    /// within one process): `load` must restore `closed` from `closed_at IS NOT NULL`, or a
+    /// session closed by a prior process could be double-closed after a fresh resume.
+    #[test]
+    fn load_restores_closed_flag_and_rejects_double_close() {
+        let path = temp_db_path();
+        let session = {
+            let mut store = SessionStore::open(&path, Box::new(FixedClock::new(1_000))).unwrap();
+            let (session, _) = store.create_session("/repo", "claude", None, None).unwrap();
+            store
+                .close_session(&session, SessionEndReason::Closed)
+                .unwrap();
+            session
+        };
+
+        // A new process — fresh store, fresh connection, no in-memory history — resumes the
+        // already-closed session.
+        let mut store = SessionStore::open(&path, Box::new(FixedClock::new(2_000))).unwrap();
+        store.load(&session).unwrap();
+
+        let err = store
+            .close_session(&session, SessionEndReason::Closed)
+            .unwrap_err();
+        assert!(
+            matches!(err, StoreError::SessionClosed(_)),
+            "a session closed by a prior process must not be double-closeable after resume, \
+             got {err:?}"
+        );
+
+        // And append must refuse it too, for the same reason.
+        let err = store.append(&session, &[preamble_draft(1)]).unwrap_err();
+        assert!(matches!(err, StoreError::SessionClosed(_)));
     }
 }
