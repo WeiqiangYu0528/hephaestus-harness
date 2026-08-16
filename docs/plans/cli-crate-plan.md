@@ -302,7 +302,11 @@ impl<R: BufRead, W: Write> Connection<R, W> {
     ///     the events, which is also just better);
     ///   * no `id` is recoverable → read EXACTLY ONE frame. The server emits exactly one
     ///     undirected error for a line it cannot attribute, so this is not a guess.
-    /// Neither branch can desynchronize the stream.
+    /// The no-id branch is synchronized by construction. In EITHER branch (and in
+    /// `request`), the desync flag keys on the CONDITION, not the caller: any time the
+    /// loop consumes a frame that is not our answer and cannot be accounted for
+    /// (`Undirected`, `UnexpectedId`, `BadMessage` mid-read), the connection's framing
+    /// is unknowable and the flag is set — when state is unknowable, refuse loudly.
     pub fn send_raw(
         &mut self,
         line: &str,
@@ -752,11 +756,13 @@ Command dispatch rules:
 - Commands needing a session with none set print a local error and send nothing.
 - A `ClientError` ends the loop; an `RpcError` renders and continues. Losing the pipe is fatal;
   being told "no" is not.
-- **One refinement:** `ClientError::Undirected` renders its carried `RpcError` and **continues**.
-  The stream is still synchronized when it arrives (one line in, one frame out), so ending the
-  session would punish a user who merely typed a malformed `raw` line. `Desynchronized`,
-  however, is fatal: once framing is untrustworthy the only honest move is a fresh connection,
-  and v1 has one connection per process.
+- **One refinement:** after ANY `ClientError`, continue-vs-fatal keys on
+  `conn.desynchronized()`, not on the variant. An id-less error frame returned by `send_raw`'s
+  no-id branch arrives as `Ok(ServerMessage)` with the flag clear — render and continue (a
+  user who typed a malformed `raw` line is not punished). Any error that left the flag set is
+  fatal: once framing is untrustworthy the only honest move is a fresh connection, and v1 has
+  one connection per process. (Review finding: keying on the `Undirected` variant described a
+  producer that does not exist — the no-id branch never mints it.)
 
 ### Tests
 
