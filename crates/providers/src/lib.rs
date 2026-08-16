@@ -7,12 +7,16 @@
 //!
 //! Internal dependencies: events.
 
+pub mod classify;
 pub mod config;
 pub mod error;
 pub mod event;
 pub mod sse;
+pub mod transport;
 
+pub use classify::*;
 pub use config::*;
 pub use error::*;
 pub use event::*;
 pub use sse::*;
+pub use transport::*;
