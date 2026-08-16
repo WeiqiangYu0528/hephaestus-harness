@@ -540,6 +540,20 @@ pub const NOTE: &str = "·· ";
 pub const ERR:  &str = "!! ";
 
 pub fn render_context(view: &ContextView) -> String;
+/// One header line, plus — for a SURFACE event — an indented body line. Spec §8 shows the
+/// exact shape and is normative:
+///
+///     seq 4  surface/user_message  step (0,0) slot 0  origin human
+///       content: [text "fix the failing test"]
+///
+/// The body line is not decoration. `context` prints each node's `source` seq specifically so
+/// the user can resolve it with `seq <n>` (spec §5.2); if `seq` returned only the seq and the
+/// kind, it would show strictly LESS than the context output that sent the user there, the
+/// provenance walk would resolve nothing, and `log/eventsBySeq` would be a protocol method no
+/// client meaningfully exercises.
+///
+/// Journal events keep the one-line form for now — `ContextNode::source` always points at a
+/// surface event, so surface bodies are what the walk actually needs.
 pub fn render_event(event: &Event) -> String;
 pub fn render_events(events: &[Event]) -> String;
 pub fn render_sessions(sessions: &[SessionSummary]) -> String;
@@ -593,9 +607,17 @@ pub fn render_error(err: &RpcError, session: Option<&str>) -> String;
     with `UndispatchedCall` showing both seqs (it is two appends, spec §4.1).
 11. `events_render_typed` — the two functions the first attempt could not compile. Render one
     surface `Event` (a `UserMessage`) and one journal `Event` (a `TurnStarted`); assert each
-    line carries the seq and the event kind, and that `render_events` over a slice emits one
-    line per event in seq order. Match on the typed body — a test that inspects rendered JSON
-    would pass against the structural implementation this task exists to replace.
+    carries the seq and the event kind, and that `render_events` over a slice emits entries in
+    seq order. Match on the typed body — a test that inspects rendered JSON would pass against
+    the structural implementation this task exists to replace.
+11b. `surface_events_render_their_body` — **the provenance-walk test.** For a `UserMessage`
+    surface event, assert the output carries `step`, `slot`, `origin`, **and the message text**,
+    matching spec §8's shape. Then the assertion that gives it teeth: render the same event's
+    `ContextView` node via `render_context` and assert `render_event`'s output is a strict
+    superset of what the context line showed. An earlier draft of this test asked only for
+    "the seq and the event kind", which is satisfied by output showing *less* than the context
+    the user came from — the walk resolves nothing and six gates miss it, because the
+    end-to-end `contains()` assertion is already satisfied by the context output.
 12. `empty_event_slice_renders_nothing_alarming` — `render_events(&[])` is empty or a single
     "no events" line, never a panic or a stray header.
 

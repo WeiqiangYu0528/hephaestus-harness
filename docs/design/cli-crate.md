@@ -264,6 +264,13 @@ Key, role, and `source` seq on the header line; content indented. `source` is pr
 it is the input to `seq <n>` — the two commands compose into a provenance walk, which is the
 whole reason `ContextNode::source` exists.
 
+**That composition is a contract, not a suggestion:** `seq <n>` must render *more* than the
+context line the user came from (§8 shows the shape — step, slot, origin, and the content). A
+`seq` that returned only the seq and the kind would show strictly less than its own input,
+making the `source` column noise and `log/eventsBySeq` a protocol method no client meaningfully
+exercises. §8's transcript is normative for this, on the same footing as the events spec's §9.1
+tables.
+
 ### 5.3 Errors — where the typed taxonomy earns its keep
 
 `ErrorData` is not rendered as a blob. The REPL matches on it and, where the category implies a
@@ -446,6 +453,18 @@ started, the REPL says so, and the log is valid again.
   `approve` / `deny` command answering `approval/respond`. The notification-printing path is
   shared with `stream/event`, so this is additive.
 - Nothing about the transport, correlation, or rendering changes.
+
+Two things must be **actively retired**, not merely left alone — recorded here so they land in
+`core`'s brief rather than being rediscovered:
+
+- **`new` stops fabricating a `Preamble`.** Once `core` owns the system prompt and tool
+  catalog, the placeholder becomes a wrong answer rather than an honest one, and a session
+  created by the REPL would carry a preamble the loop did not author. The retirement is a
+  deletion plus a test that `new` issues exactly one protocol call.
+- **`handshake`'s panics need a graceful path.** It currently panics on an unexpected
+  handshake reply, which is defensible only while client and server ship in one binary at one
+  version. The moment versions can skew — a `serve` process outliving a client upgrade — that
+  becomes a crash where a `-32002` message belongs.
 
 ---
 

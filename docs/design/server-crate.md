@@ -1061,3 +1061,15 @@ Simple and right for a single-operator local tool, but it is a protocol request 
 arbitrary file. Acceptable under design.md 1.3 (author only, no compatibility promises) and
 called out so it is a decision rather than an oversight. If the server ever listens on
 anything but a unix socket, this must become a streamed response instead.
+
+**Q8 — `session/list` fails wholesale when one row is corrupt. → DECIDED: per-row degrade, not
+yet implemented.**
+`list_sessions` maps every row through `row_to_summary`, so a single `Inconsistent` row (a
+half-written lineage pair, say) fails the entire listing. That is the wrong shape of fail-loud:
+the user loses sight of every *healthy* session — including the ids they would need to
+investigate the broken one — and a browse operation is exactly where partial results beat none.
+Fail-loud exists to prevent silent progress on wrong data, which a per-row degrade satisfies so
+long as the failure is *reported* rather than skipped: return the summaries that decode, plus an
+explicit entry naming each row that did not and why. Recorded so this is a decision with a
+rationale rather than an accident of `collect::<Result<_, _>>()`; the change belongs with
+whoever next touches `row_to_summary`.
