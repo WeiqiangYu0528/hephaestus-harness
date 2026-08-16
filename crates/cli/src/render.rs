@@ -20,7 +20,11 @@
 //! is gone as of Task 6: `repl::dispatch` is now a real caller of every function here, so
 //! nothing needs a per-item allow either.
 
-use hephaestus_events::{AppendError, ContentBlock, Event, Lane, NodeBody, SurfaceKey};
+use hephaestus_events::{
+    AppendError, ContentBlock, ErrorClass, Event, Lane, NodeBody, Shadow, ShadowCause, ShadowOp,
+    ShadowReplacement, StepId, StopReason, SurfaceEvent, SurfaceKey, SyntheticReason, ToolOutcome,
+    UserOrigin,
+};
 use hephaestus_protocol::{
     Capabilities, Capability, ContextView, ErrorData, Notification, RepairAction, RpcError,
     SessionErrorKind, SessionSummary,
@@ -38,19 +42,19 @@ pub const ERR: &str = "!! ";
 /// The `→ <command>` suggestion marker (docs/design/cli-crate.md §5.3).
 const ARROW: &str = "→ ";
 
+/// `StepId` as `(turn,step)` — the coordinate form used throughout `render_event` and
+/// `render_context` alike.
+fn format_step(step: StepId) -> String {
+    format!("({},{})", step.turn.0, step.step)
+}
+
 /// `SurfaceKey`'s wire tag, as `(turn,step)/lane/slot`, or `preamble`. Matches the enum
 /// directly rather than inspecting its serialized shape.
 fn format_surface_key(key: SurfaceKey) -> String {
     match key {
         SurfaceKey::Preamble => "preamble".to_string(),
         SurfaceKey::Node { step, lane, slot } => {
-            format!(
-                "({},{})/{}/{}",
-                step.turn.0,
-                step.step,
-                lane_tag(lane),
-                slot
-            )
+            format!("{}/{}/{}", format_step(step), lane_tag(lane), slot)
         }
     }
 }
@@ -228,15 +232,198 @@ pub fn render_repairs(repairs: &[RepairAction]) -> String {
     out
 }
 
-/// Renders one event as a single line: its seq and wire kind (`Event::kind()`, itself a typed
-/// match inside `hephaestus_events` — see `SurfaceEvent::kind`/`JournalEvent::kind`).
-pub fn render_event(event: &Event) -> String {
-    format!("seq {}  {}\n", event.seq.0, event.kind())
+/// `UserOrigin`'s wire tag, matched off the Rust enum.
+fn user_origin_tag(origin: UserOrigin) -> &'static str {
+    match origin {
+        UserOrigin::Human => "human",
+        UserOrigin::Steer => "steer",
+        UserOrigin::FollowUp => "follow_up",
+        UserOrigin::ProjectInstructions => "project_instructions",
+        UserOrigin::Synthetic => "synthetic",
+    }
 }
 
-/// Renders a page of events, one line each, in the slice's own order (callers hand this seq-
-/// ordered pages). Empty input renders as a single `(no events)` line — never a panic, never a
-/// stray header.
+/// `StopReason`'s wire tag, matched off the Rust enum.
+fn stop_reason_tag(reason: StopReason) -> &'static str {
+    match reason {
+        StopReason::EndTurn => "end_turn",
+        StopReason::ToolUse => "tool_use",
+        StopReason::MaxTokens => "max_tokens",
+        StopReason::StopSequence => "stop_sequence",
+        StopReason::Refusal => "refusal",
+        StopReason::Aborted => "aborted",
+        StopReason::Error => "error",
+    }
+}
+
+/// `ErrorClass`'s wire tag, matched off the Rust enum.
+fn error_class_tag(class: ErrorClass) -> &'static str {
+    match class {
+        ErrorClass::RateLimit => "rate_limit",
+        ErrorClass::Overloaded => "overloaded",
+        ErrorClass::Timeout => "timeout",
+        ErrorClass::Transport => "transport",
+        ErrorClass::Auth => "auth",
+        ErrorClass::ContextOverflow => "context_overflow",
+        ErrorClass::ProviderRefusal => "provider_refusal",
+        ErrorClass::InvalidRequest => "invalid_request",
+        ErrorClass::ToolFailure => "tool_failure",
+        ErrorClass::SandboxDenied => "sandbox_denied",
+        ErrorClass::ApprovalDenied => "approval_denied",
+        ErrorClass::Internal => "internal",
+    }
+}
+
+/// `SyntheticReason`'s wire tag, matched off the Rust enum.
+fn synthetic_reason_tag(reason: SyntheticReason) -> &'static str {
+    match reason {
+        SyntheticReason::SteeredAway => "steered_away",
+        SyntheticReason::Aborted => "aborted",
+        SyntheticReason::Denied => "denied",
+        SyntheticReason::ApprovalTimeout => "approval_timeout",
+    }
+}
+
+/// `ShadowCause`'s wire tag, matched off the Rust enum.
+fn shadow_cause_tag(cause: &ShadowCause) -> &'static str {
+    match cause {
+        ShadowCause::Pruning { .. } => "pruning",
+        ShadowCause::Summary { .. } => "summary",
+        ShadowCause::OversizedOutput { .. } => "oversized_output",
+    }
+}
+
+/// A tool result's outcome, as a header fact: `ok`, or `failed <class>` / `synthetic <reason>`.
+fn tool_outcome_fact(outcome: &ToolOutcome) -> String {
+    match outcome {
+        ToolOutcome::Ok { .. } => "ok".to_string(),
+        ToolOutcome::Failed { class, .. } => format!("failed {}", error_class_tag(*class)),
+        ToolOutcome::Synthetic { reason, .. } => {
+            format!("synthetic {}", synthetic_reason_tag(*reason))
+        }
+    }
+}
+
+/// A `Shadow`'s header facts: which op, over what, and why.
+fn shadow_facts(shadow: &Shadow) -> String {
+    let op = match &shadow.op {
+        ShadowOp::Replace { range } => format!(
+            "op replace  range {}..{}",
+            format_step(range.first_step()),
+            format_step(range.last_step()),
+        ),
+        ShadowOp::Supersede { target } => {
+            format!("op supersede  target {}", format_surface_key(*target))
+        }
+    };
+    format!("{op}  cause {}", shadow_cause_tag(&shadow.cause))
+}
+
+/// The key facts that belong on a surface event's header line, after `seq <n>  surface/<kind>`
+/// — docs/design/cli-crate.md §8 shows `UserMessage`'s exact shape (`step (0,0) slot 0  origin
+/// human`); the other variants follow the same principle: the coordinates and attribution
+/// that make the event's placement and provenance legible, not its content (that's the body).
+fn surface_facts(surface: &SurfaceEvent) -> String {
+    match surface {
+        SurfaceEvent::Preamble(p) => format!("tools {}", p.tools.len()),
+        SurfaceEvent::UserMessage(m) => format!(
+            "step {} slot {}  origin {}",
+            format_step(m.step),
+            m.slot,
+            user_origin_tag(m.origin),
+        ),
+        SurfaceEvent::AssistantMessage(m) => format!(
+            "step {}  stop_reason {}  calls {}",
+            format_step(m.step),
+            stop_reason_tag(m.stop_reason),
+            m.calls.len(),
+        ),
+        SurfaceEvent::ToolResult(r) => format!(
+            "step {} slot {}  call {}  {}",
+            format_step(r.step),
+            r.slot,
+            r.call.as_str(),
+            tool_outcome_fact(&r.outcome),
+        ),
+        SurfaceEvent::Shadow(s) => shadow_facts(s),
+    }
+}
+
+/// Content blocks as `[<tag> "<text>", ...]` — spec §8's `content:` shape. `{:?}` supplies the
+/// quoting/escaping (the same trick `render_error`'s siblings don't need, since nothing else
+/// here renders arbitrary text back out as a quoted literal).
+fn format_content_blocks(blocks: &[ContentBlock]) -> String {
+    let parts: Vec<String> = blocks
+        .iter()
+        .map(|b| match b {
+            ContentBlock::Text { text } => format!("text {text:?}"),
+            ContentBlock::Thinking { text, .. } => format!("thinking {text:?}"),
+        })
+        .collect();
+    format!("[{}]", parts.join(", "))
+}
+
+/// A surface event's body line (everything after `seq <n>  surface/<kind>  <facts>`):
+/// whatever content it put in front of the model, or — for a failed/synthetic tool result,
+/// which carries a message instead of content — that message.
+fn surface_body(surface: &SurfaceEvent) -> String {
+    match surface {
+        SurfaceEvent::Preamble(p) => format!("system_prompt: {:?}", p.system_prompt.0),
+        SurfaceEvent::UserMessage(m) => format!("content: {}", format_content_blocks(&m.content)),
+        SurfaceEvent::AssistantMessage(m) => {
+            format!("content: {}", format_content_blocks(&m.content))
+        }
+        SurfaceEvent::ToolResult(r) => match &r.outcome {
+            ToolOutcome::Ok { content } => format!("content: {}", format_content_blocks(content)),
+            ToolOutcome::Failed { message, .. } => format!("error: {message:?}"),
+            ToolOutcome::Synthetic { message, .. } => format!("synthetic: {message:?}"),
+        },
+        SurfaceEvent::Shadow(s) => match &s.replacement {
+            ShadowReplacement::User { content } | ShadowReplacement::ToolResult { content } => {
+                format!("content: {}", format_content_blocks(content))
+            }
+        },
+    }
+}
+
+/// Renders one event: a header line, plus — for a SURFACE event — an indented body line
+/// rendering its content (docs/design/cli-crate.md §8, normative; plan amendment f2101d1).
+///
+/// The header names the family (`surface/<kind>` or `journal/<kind>`) and, for surface
+/// events, the coordinates and attribution that answer "where did this seq put bytes in front
+/// of the model" — the whole reason `context` prints `source` and `seq <n>` exists to resolve
+/// it (§5.2's provenance walk: `seq <n>` must show at least as much as the context line that
+/// sent the user there, or the walk resolves nothing and `log/eventsBySeq` is a protocol
+/// method no client meaningfully exercises).
+///
+/// Journal events keep the one-line form: `ContextNode::source` always points at a surface
+/// event, so a journal event's provenance is never what the walk needs.
+///
+/// Matches the typed `SurfaceEvent`/`JournalEvent` throughout — no `serde_json::Value`
+/// inspection, no wire field name string literals (this module's standing discipline; see the
+/// module doc comment).
+pub fn render_event(event: &Event) -> String {
+    match event.surface() {
+        Some(surface) => {
+            let mut out = format!(
+                "seq {}  surface/{}  {}\n",
+                event.seq.0,
+                surface.kind(),
+                surface_facts(surface),
+            );
+            out.push_str("  ");
+            out.push_str(&surface_body(surface));
+            out.push('\n');
+            out
+        }
+        None => format!("seq {}  journal/{}\n", event.seq.0, event.kind()),
+    }
+}
+
+/// Renders a page of events in the slice's own order (callers hand this seq-ordered pages):
+/// each event's `render_event` output back to back — one line for a journal event, a header
+/// plus an indented body line for a surface event (§8). Empty input renders as a single
+/// `(no events)` line — never a panic, never a stray header.
 pub fn render_events(events: &[Event]) -> String {
     if events.is_empty() {
         return "(no events)\n".to_string();
@@ -821,25 +1008,98 @@ mod tests {
         assert!(out.contains("turn_execution"), "{out}");
     }
 
-    /// Test 11 (amended brief): the two functions the first attempt could not compile. One
-    /// surface event, one journal event, both built with typed constructors — a test built
-    /// from hand-written JSON would pass against the structural implementation this task
-    /// exists to replace, so these are real `Event` values, matched through `Event::kind()`.
+    /// Test 11 (amended brief, f2101d1): the two functions the first attempt could not
+    /// compile. One surface event, one journal event, both built with typed constructors — a
+    /// test built from hand-written JSON would pass against the structural implementation
+    /// this task exists to replace, so these are real `Event` values, matched through
+    /// `Event::kind()`. Tightened past "seq and kind": the header must carry the family tag
+    /// (`surface/`/`journal/`) and, for the surface event, its §8 coordinates — a plain
+    /// `contains("user_message")` is satisfied by a one-line render that drops everything
+    /// `seq <n>` exists to resolve (see `surface_events_render_their_body` for the assertion
+    /// that actually catches that regression).
     #[test]
     fn events_render_typed() {
         let surface_line = render_event(&surface_event());
         assert!(surface_line.contains("seq 4"), "{surface_line}");
-        assert!(surface_line.contains("user_message"), "{surface_line}");
+        assert!(surface_line.contains("surface/user_message"), "{surface_line}");
+        assert!(surface_line.contains("step (0,0)"), "{surface_line}");
+        assert!(surface_line.contains("slot 0"), "{surface_line}");
+        assert!(surface_line.contains("origin human"), "{surface_line}");
 
         let journal_line = render_event(&journal_event());
         assert!(journal_line.contains("seq 5"), "{journal_line}");
-        assert!(journal_line.contains("turn_started"), "{journal_line}");
+        assert!(journal_line.contains("journal/turn_started"), "{journal_line}");
 
+        // Surface events now render header + body (two lines); journal events stay one line.
         let both = render_events(&[surface_event(), journal_event()]);
         let lines: Vec<&str> = both.lines().collect();
-        assert_eq!(lines.len(), 2, "{both}");
+        assert_eq!(lines.len(), 3, "{both}");
         assert!(lines[0].contains("seq 4"), "{both}");
-        assert!(lines[1].contains("seq 5"), "{both}");
+        assert!(lines[1].contains("content:"), "{both}");
+        assert!(lines[2].contains("seq 5"), "{both}");
+    }
+
+    /// Test 11b (f2101d1): the provenance-walk test. `context` prints this same event's node
+    /// as `key  role  seq <source>` plus its content — `source` is the input to `seq <n>`
+    /// (§5.2), so `render_event` must show at least as much as that context line, or the walk
+    /// resolves nothing. First: the §8 shape directly (step, slot, origin, content text).
+    /// Second, the assertion with teeth: every substantive token of the context line
+    /// reappears in `render_event`'s output. A bare `contains()` against the whole multi-line
+    /// context block would pass against the pre-fix one-liner too, since some of that block's
+    /// own words ("seq 4", "user…") already show up in unrelated output — that is exactly how
+    /// six review gates missed it. Tokenizing and checking each one is what gives the
+    /// assertion teeth: RED against the pre-fix one-liner (verified before this fix landed —
+    /// see the CLI Task 6 report), GREEN only once the body line actually carries the
+    /// content.
+    #[test]
+    fn surface_events_render_their_body() {
+        let out = render_event(&surface_event());
+        assert!(out.contains("step (0,0)"), "{out}");
+        assert!(out.contains("slot 0"), "{out}");
+        assert!(out.contains("origin human"), "{out}");
+        assert!(out.contains("fix the failing test"), "{out}");
+
+        // The same event's node, as `context` would show it.
+        let ctx = ContextView {
+            system_prompt: None,
+            tools: vec![],
+            nodes: vec![ContextNodeView {
+                key: SurfaceKey::node(StepId::new(0, 0), Lane::Prelude, 0),
+                source: Seq(4),
+                shadowed: false,
+                body: NodeBody::User {
+                    content: vec![ContentBlock::text("fix the failing test")],
+                },
+            }],
+            replace_generation: 0,
+        };
+        let ctx_out = render_context(&ctx);
+        // `render_context` brackets each node in blank lines (system/tools, then the node,
+        // then the footer) — the middle segment is exactly the two lines `context` printed
+        // for this node, nothing else.
+        let node_segment = ctx_out
+            .split("\n\n")
+            .nth(1)
+            .expect("render_context emits a blank-line-delimited node segment");
+
+        for token in substantive_tokens(node_segment) {
+            assert!(
+                out.contains(token),
+                "render_event output is missing context token {token:?} — \
+                 context segment: {node_segment:?}, render_event output: {out:?}"
+            );
+        }
+    }
+
+    /// Alphanumeric runs from `line`, minus the lane tag. Lane is structurally implied by the
+    /// surface variant (`SurfaceEvent::op()` fixes `UserMessage` to `Lane::Prelude` — it is
+    /// never data the event itself carries), and §8's shown `seq <n>` shape for `UserMessage`
+    /// omits it accordingly; every other token `context` prints for this node is real event
+    /// data and must reappear.
+    fn substantive_tokens(line: &str) -> Vec<&str> {
+        line.split(|c: char| !c.is_alphanumeric())
+            .filter(|t| !t.is_empty() && *t != "prelude")
+            .collect()
     }
 
     /// Test 12 (amended brief).
