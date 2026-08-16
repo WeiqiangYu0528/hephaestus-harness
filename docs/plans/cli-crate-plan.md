@@ -32,7 +32,9 @@ Spec: [docs/design/cli-crate.md](../design/cli-crate.md). Upstream:
 
 ### Dependencies — the answer is no
 
-6. **`cli` depends on `hephaestus-server` and `hephaestus-protocol` and nothing else.** No
+6. **`cli` depends on `hephaestus-server`, `hephaestus-protocol`, and `hephaestus-events`.**
+   The third is added deliberately in Task 5, ALLOWED map edited in the same change per
+   AGENTS.md — see that task for the reasoning. Beyond those three: no
    `rustyline` (spec §5.4 — the REPL is a throwaway ratatui replaces; `rlwrap hephaestus repl`
    gets a user history and editing for free), no `clap` (an eleven-command `match` on `&str`),
    no colour crate and **no raw ANSI** (spec §5.1 — prefixes carry structure). If a task feels
@@ -483,9 +485,42 @@ pub fn render_error(err: &RpcError, session: Option<&str>) -> String;
 
 ## Task 5: Session state and the minimal legal append
 
-**Files:** `crates/cli/src/session.rs` (new).
+**Files:** `crates/cli/src/session.rs` (new), `crates/cli/Cargo.toml`,
+`scripts/check_boundaries.py`.
 
 **Depends on:** Tasks 2–4.
+
+### Step 0: `cli` gains a direct dependency on `events`
+
+Add `hephaestus-events.workspace = true` to `crates/cli/Cargo.toml` **and** `"events"` to
+`ALLOWED["cli"]` in `scripts/check_boundaries.py`, in this same change (AGENTS.md: internal
+dependencies are added deliberately, never discovered).
+
+Why this and not a re-export from `protocol`: the framing that "the REPL needs five id types"
+does not survive contact with the code. `protocol`'s public signatures name **22** distinct
+`events` types — `EventBody`, `JournalEvent`, `SurfaceEvent`, `Preamble`, `NodeBody`,
+`AppendError`, `LogViolation`, `SurfaceKey`, and the rest — because `EventDraft` embeds an
+`EventBody`, `Response::Events` embeds an `Event`, and `ErrorData` embeds the whole error
+taxonomy. A "curated" re-export of that is a glob wearing a disguise.
+
+And it would still not be enough: this task's load-bearing test builds an `EventLog`, appends
+the drafts, and runs `validate` — and **neither `EventLog` nor `validate` appears in
+`protocol`'s public API**, so no principled re-export can reach them. The test is not
+incidental; proving the five-event batch is legal *and* minimal is the reason this task exists.
+
+The edge is also not new coupling: `cli → server → events` already exists transitively, the
+edge is downward and acyclic to the zero-dependency foundation crate, and `cli` is the only
+crate in the workspace that lacked it — an oversight in the original skeleton rather than a
+designed constraint, since the REPL's whole job is constructing and rendering events.
+
+**Discipline rule, since the map cannot express it:** `cli` uses `events` for the *vocabulary*
+— constructing drafts, rendering, and test fixtures. It must **not** use `EventLog`, `project`,
+or `validate` in non-test code; the server owns the log and the projection. Enforced by the
+acceptance criteria below rather than by the script, and labelled a convention rather than
+pretending it is a mechanism.
+
+*(If a consumer ever appears that cannot depend on `events`, `protocol` should re-export what
+its signatures name. No such consumer exists, so that is not built today.)*
 
 ### Goal
 
@@ -548,7 +583,7 @@ pub struct FixedClock { /* private */ }
    discriminants and that the `UserMessage` carries `step: (turn,0)`, `slot: 0`,
    `origin: Human`, and the text.
 2. `say_drafts_append_and_validate_clean` — **the load-bearing test.** Build an `EventLog`
-   directly (`hephaestus_events` is reachable transitively through `protocol`), append
+   directly (via the Step 0 dependency), append
    `SessionStarted`, the preamble draft, then two consecutive `say_drafts` batches, and assert
    every append succeeds **and `validate(&log)` returns `Ok(())`**. Two batches, not one:
    a single `say` passes even without `TurnEnded`, so only the second turn proves the closing
@@ -571,6 +606,10 @@ pub struct FixedClock { /* private */ }
 - `say_drafts` returns exactly five drafts; test 2 proves the batch is legal and test 3 proves
   it is minimal.
 - No `Seq` anywhere in this file.
+- `ALLOWED["cli"]` and `crates/cli/Cargo.toml` are edited in this same change, and
+  `check_boundaries.py` passes.
+- **`EventLog`, `project`, and `validate` appear only inside `#[cfg(test)]`** — grep
+  `crates/cli/src` for each outside a test module and find nothing.
 - `cargo test -p hephaestus-cli` green; `python3 scripts/check_boundaries.py` green.
 
 ---
@@ -676,6 +715,12 @@ In `crates/cli/tests/end_to_end.rs` — **real `Server`, real `std::io::pipe()`,
 
 ### Acceptance criteria
 
+- **The crate-level `#![allow(dead_code)]` is removed.** It was scaffolding for Tasks 2–5,
+  when nothing had wired `main` yet; leaving it would silently hide real dead code from here
+  on. Anything still unused at this point gets one of three treatments, deliberately: wired up,
+  deleted, or given a per-item `#[allow(dead_code)]` whose comment says why it exists. Note
+  that `say`'s `turn/submit` arm is **not** dead — it is called behind a capability check that
+  is false today (spec §3.3) — so it needs no allow.
 - `main.rs` is the only file naming `stdin`/`stdout`, and the only one calling
   `std::thread::spawn`.
 - `Server::handle` is never called from `cli` — grep returns nothing (Global Constraint 1).
