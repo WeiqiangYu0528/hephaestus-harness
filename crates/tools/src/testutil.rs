@@ -39,6 +39,25 @@ impl TempDir {
         std::fs::write(&full, contents).expect("write TempDir fixture");
         full
     }
+
+    /// Creates parent directories and a FIFO (named pipe) at `rel` via the `mkfifo` command,
+    /// returns its absolute path. `std::fs` has no FIFO constructor, so this shells out —
+    /// `std::process::Command` lives here rather than in a tool's own test module because
+    /// `testutil.rs` is one of the two files this crate's grep-checkable acceptance criterion
+    /// exempts from the "no `std::fs`/`std::process` outside `ops/local.rs`" rule (Global
+    /// Constraint 4; lib.rs:9-12). Unix-only, like the rest of this crate.
+    pub(crate) fn mkfifo(&self, rel: &str) -> PathBuf {
+        let full = self.path.join(rel);
+        if let Some(parent) = full.parent() {
+            std::fs::create_dir_all(parent).expect("create TempDir fixture parent");
+        }
+        let status = std::process::Command::new("mkfifo")
+            .arg(&full)
+            .status()
+            .expect("run mkfifo");
+        assert!(status.success(), "mkfifo failed");
+        full
+    }
 }
 
 impl Drop for TempDir {
@@ -158,62 +177,64 @@ pub(crate) fn ctx<'a>(cwd: &'a Path, fs: &'a dyn FsOperations) -> ToolContext<'a
     }
 }
 
-/// `FsOperations` that records every path it is handed, in call order, then delegates to a
-/// real `LocalFsOperations` backend. Spec §10's path-guarantee tests use this to assert a tool
-/// hands the seam exactly `resolve(cwd, arg)` — no extra normalization, no different path on a
-/// later call.
+/// `FsOperations` that records every `(method, path)` pair it is handed, in call order, then
+/// delegates to a real `LocalFsOperations` backend. Spec §10's path-guarantee tests use this
+/// to assert a tool hands the seam exactly `resolve(cwd, arg)` — no extra normalization, no
+/// different path on a later call. Recording the method name alongside the path (rather than
+/// just the path) makes an assertion like `[("stat", p), ("read_file", p)]` self-describing:
+/// the test reads as which calls happened, not just how many paths were seen.
 pub(crate) struct RecordingFs {
     inner: crate::ops::local::LocalFsOperations,
-    paths: std::sync::Mutex<Vec<PathBuf>>,
+    calls: std::sync::Mutex<Vec<(&'static str, PathBuf)>>,
 }
 
 impl RecordingFs {
     pub(crate) fn new() -> Self {
         RecordingFs {
             inner: crate::ops::local::LocalFsOperations,
-            paths: std::sync::Mutex::new(Vec::new()),
+            calls: std::sync::Mutex::new(Vec::new()),
         }
     }
 
-    /// Every path handed to any seam method, in call order.
-    pub(crate) fn recorded_paths(&self) -> Vec<PathBuf> {
-        self.paths
+    /// Every `(method, path)` pair handed to the seam, in call order.
+    pub(crate) fn recorded_calls(&self) -> Vec<(&'static str, PathBuf)> {
+        self.calls
             .lock()
             .expect("RecordingFs mutex poisoned")
             .clone()
     }
 
-    fn record(&self, path: &Path) {
-        self.paths
+    fn record(&self, method: &'static str, path: &Path) {
+        self.calls
             .lock()
             .expect("RecordingFs mutex poisoned")
-            .push(path.to_path_buf());
+            .push((method, path.to_path_buf()));
     }
 }
 
 impl FsOperations for RecordingFs {
     fn read_file(&self, path: &Path) -> io::Result<Vec<u8>> {
-        self.record(path);
+        self.record("read_file", path);
         self.inner.read_file(path)
     }
 
     fn write_file_atomic(&self, path: &Path, bytes: &[u8]) -> io::Result<()> {
-        self.record(path);
+        self.record("write_file_atomic", path);
         self.inner.write_file_atomic(path, bytes)
     }
 
     fn create_dir_all(&self, path: &Path) -> io::Result<()> {
-        self.record(path);
+        self.record("create_dir_all", path);
         self.inner.create_dir_all(path)
     }
 
     fn stat(&self, path: &Path) -> io::Result<FileMeta> {
-        self.record(path);
+        self.record("stat", path);
         self.inner.stat(path)
     }
 
     fn read_dir(&self, path: &Path) -> io::Result<Vec<DirEntry>> {
-        self.record(path);
+        self.record("read_dir", path);
         self.inner.read_dir(path)
     }
 }
@@ -259,7 +280,7 @@ mod tests {
     }
 
     #[test]
-    fn recording_fs_records_paths_in_call_order_and_delegates() {
+    fn recording_fs_records_calls_in_call_order_and_delegates() {
         let dir = TempDir::new("testutil-recording-fs");
         let path = dir.write("a.txt", "hi");
         let recording = RecordingFs::new();
@@ -270,7 +291,23 @@ mod tests {
         let stat = recording.stat(&path).unwrap();
         assert_eq!(stat.len, 2);
 
-        assert_eq!(recording.recorded_paths(), vec![path.clone(), path]);
+        assert_eq!(
+            recording.recorded_calls(),
+            vec![("read_file", path.clone()), ("stat", path)]
+        );
+    }
+
+    #[test]
+    fn temp_dir_mkfifo_creates_a_fifo_at_the_given_relative_path() {
+        let dir = TempDir::new("testutil-mkfifo");
+        let path = dir.mkfifo("sub/myfifo");
+
+        let meta = std::fs::symlink_metadata(&path).unwrap();
+        assert!(
+            std::os::unix::fs::FileTypeExt::is_fifo(&meta.file_type()),
+            "mkfifo should create a FIFO"
+        );
+        assert!(path.starts_with(dir.path()));
     }
 
     #[test]

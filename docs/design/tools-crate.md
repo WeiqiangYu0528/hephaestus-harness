@@ -545,6 +545,11 @@ one call, small enough that a stray 200k-line log does not depend on eviction to
   place, so an interrupted write never leaves a truncated source file. When the target already
   exists its mode is copied onto the temp file first, so `rename` does not silently drop the
   executable bit — the bug that makes a rewritten script stop running.
+  <!-- TODO(spec-alignment, pending whole-branch review): "the same directory" above doesn't
+  yet reflect write_file_atomic's canonicalize-first contract for a pre-existing symlinked
+  target (temp-and-rename land in the *canonical* target's directory, not path's own parent —
+  see the trait doc on ops::FsOperations::write_file_atomic in crates/tools/src/ops/mod.rs).
+  Exact wording here is the whole-branch review's call, not this fix batch's. -->
 - Result: `[wrote src/a.rs: 42 lines, 1.2 KB]`, or `[overwrote src/a.rs: was 30 lines, now 42]`.
   The before/after is what lets a human spot a truncating write in the transcript.
 - Existing path is a directory → `Err(failed)`.

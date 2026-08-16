@@ -16,8 +16,23 @@ use std::time::Duration;
 pub trait FsOperations: Send + Sync {
     /// Read a whole file's contents.
     fn read_file(&self, path: &Path) -> io::Result<Vec<u8>>;
-    /// Write via temp-file-and-rename in the same directory, preserving the existing file's
-    /// mode when it exists. No half-written file is ever observable.
+    /// Write via temp-file-and-rename, preserving the existing file's mode when it exists. No
+    /// half-written file is ever observable.
+    ///
+    /// When `path` already resolves to a file, it is canonicalized first — symlinks followed,
+    /// matching `stat`'s own "follows symlinks" doctrine below — and the temp file is created,
+    /// written, and renamed in the *canonical* target's directory, which is not necessarily
+    /// `path`'s own parent when an ancestor or the leaf is a symlink. A symlinked `path`
+    /// therefore updates the file the link points at; `rename` never follows symlinks, so the
+    /// link itself is never replaced. When `path` does not yet exist there is nothing to
+    /// resolve, and it is written at that literal path.
+    ///
+    /// Honesty note: for a pre-existing target this means the seam's actual filesystem
+    /// operations land on the canonicalized path, not literally `resolve(cwd, arg)` as handed
+    /// to this call — §6's path guarantee describes the argument a tool passes to the seam,
+    /// not the path the OS ultimately touches for a write. Containment for writes is therefore
+    /// the sandbox's job, not this seam's — design §6 concedes exactly this (a symlink can
+    /// point anywhere no lexical check catches).
     fn write_file_atomic(&self, path: &Path, bytes: &[u8]) -> io::Result<()>;
     /// Create a directory and all missing parent directories.
     fn create_dir_all(&self, path: &Path) -> io::Result<()>;

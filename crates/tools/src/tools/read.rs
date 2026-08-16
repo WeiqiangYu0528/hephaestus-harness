@@ -95,13 +95,16 @@ impl Tool for Read {
                     "{display} is a directory; use glob to list files"
                 )));
             }
-            other => {
+            _ => {
                 // Neither a regular file nor a directory: a FIFO, device, socket, or similar.
                 // `fs::read` on these can block forever (a FIFO with no writer) or never
                 // terminate (`/dev/zero`) — reject by kind instead of ever calling `read_file`.
+                // Prose, not `{kind:?}`'s Debug render: "Other" means nothing to a model that
+                // never sees the `FileKind` enum, and this crate's own doc comments are the
+                // only place that enum's variants are named.
                 return Err(ToolFailure::failed(format!(
-                    "{display} is not a regular file (kind: {other:?}); read only reads regular \
-                     files"
+                    "{display} is not a regular file (a FIFO, device, or socket); read only \
+                     reads regular files"
                 )));
             }
         }
@@ -448,12 +451,7 @@ mod tests {
         // this returns promptly instead of hanging. Guarded with a bounded receive so a
         // regression fails the test instead of hanging the suite.
         let dir = TempDir::new("read-fifo");
-        let fifo_path = dir.path().join("myfifo");
-        let status = std::process::Command::new("mkfifo")
-            .arg(&fifo_path)
-            .status()
-            .expect("run mkfifo");
-        assert!(status.success(), "mkfifo failed");
+        dir.mkfifo("myfifo");
 
         let cwd = dir.path().to_path_buf();
         let (tx, rx) = std::sync::mpsc::channel();
@@ -471,8 +469,9 @@ mod tests {
         let err = result.unwrap_err();
         assert_eq!(err.class(), hephaestus_events::ErrorClass::ToolFailure);
         assert!(
-            err.message().contains("Other"),
-            "message should name the kind: {}",
+            err.message()
+                .contains("not a regular file (a FIFO, device, or socket)"),
+            "message should describe the kind in prose: {}",
             err.message()
         );
         assert!(err.message().contains("myfifo"));
@@ -551,8 +550,11 @@ mod tests {
             .unwrap();
 
         let expected = crate::path::resolve(dir.path(), "sub/a.txt");
-        let paths = recording.recorded_paths();
-        assert_eq!(paths, vec![expected.clone(), expected]);
+        let calls = recording.recorded_calls();
+        assert_eq!(
+            calls,
+            vec![("stat", expected.clone()), ("read_file", expected)]
+        );
     }
 
     #[test]
