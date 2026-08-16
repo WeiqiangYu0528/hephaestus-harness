@@ -12,8 +12,9 @@ use hephaestus_events::{
     AppendError, Event, EventBody, EventLog, EventRow, JournalEvent, LogViolation, ModelContext,
     ParentLink, Seq, SessionEndReason, SessionId, Timestamp,
 };
-use hephaestus_protocol::{EventDraft, SessionSummary};
+use hephaestus_protocol::{EventDraft, RepairAction, SessionSummary};
 
+use crate::recovery::repair;
 use crate::schema;
 
 /// Injected so tests are deterministic; `events` never reads a clock and neither does any
@@ -675,6 +676,56 @@ impl SessionStore {
         Ok(&self.open.get(session).expect("just inserted").log)
     }
 
+    /// `load` + `repair`, persisting any repairs through the normal `append` path so they are
+    /// themselves invariant-checked (Task 5).
+    ///
+    /// Runs `repair` against a scratch clone of the freshly loaded log — the same
+    /// trial-then-swap shape `append` uses for a multi-draft batch — so a residual-violation
+    /// `Err` (mapped to `StoreError::Recovery`) leaves the live `LoadedSession` exactly as
+    /// `load` left it: nothing partially repaired sits ahead of disk to poison. Once `repair`
+    /// succeeds, the newly appended events are persisted in ONE transaction via the same
+    /// `commit_batch` `append` uses; a commit failure there is the ordinary ahead-of-disk
+    /// case and poisons the session the same way.
+    pub fn resume(&mut self, session: &SessionId) -> Result<(Seq, Vec<RepairAction>), StoreError> {
+        self.load(session)?;
+
+        let now_ms = self.clock.now_ms();
+        let loaded = self
+            .open
+            .get_mut(session)
+            .expect("`load` above just inserted this session");
+        let seq_before = loaded.log.next_seq();
+
+        let mut trial = loaded.log.clone();
+        let actions = repair(&mut trial, Timestamp(now_ms)).map_err(StoreError::Recovery)?;
+
+        if actions.is_empty() {
+            // `repair` appended nothing, so `trial` is identical to `loaded.log` (already
+            // disk-accurate from `load` above) — nothing to persist.
+            return Ok((seq_before, actions));
+        }
+
+        let seqs: Vec<Seq> = (seq_before.0..trial.next_seq().0).map(Seq).collect();
+        let next_seq = trial.next_seq();
+        loaded.log = trial;
+
+        match commit_batch(
+            &mut self.conn,
+            &loaded.log,
+            &seqs,
+            session,
+            now_ms,
+            next_seq,
+            None,
+        ) {
+            Ok(()) => Ok((next_seq, actions)),
+            Err(_) => {
+                loaded.poisoned = true;
+                Err(StoreError::Poisoned(session.clone()))
+            }
+        }
+    }
+
     /// The in-memory log this process is holding for `session`, if any.
     pub fn log(&self, session: &SessionId) -> Result<&EventLog, StoreError> {
         let loaded = self.loaded(session)?;
@@ -733,8 +784,9 @@ impl SessionStore {
             // The `kind IN (...)` probe against a fixed `session` is what `events_kind`
             // exists to serve.
             let start = values.len() + 1;
-            let placeholders: Vec<String> =
-                (0..kinds.len()).map(|i| format!("?{}", start + i)).collect();
+            let placeholders: Vec<String> = (0..kinds.len())
+                .map(|i| format!("?{}", start + i))
+                .collect();
             sql.push_str(&format!(" AND kind IN ({})", placeholders.join(", ")));
             values.extend(kinds.iter().map(|k| Value::Text(k.clone())));
         }
