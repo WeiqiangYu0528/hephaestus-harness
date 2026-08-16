@@ -7,6 +7,8 @@
 //!
 //! Internal dependencies: NONE.
 
+mod honesty;
 mod policy;
 
+pub use honesty::{Backend, Caveat, Enforcement, Unenforced};
 pub use policy::{Network, PolicyError, Reads, SandboxPolicy, WritableRoot};

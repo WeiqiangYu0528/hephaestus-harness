@@ -1,0 +1,292 @@
+//! `Enforcement` — the reported fact, per invocation, of what confining a command actually
+//! achieved.
+
+/// What confining a command actually achieved. A **reported fact**, never a configured
+/// claim (`reports/deepseek-harness.md`).
+#[must_use = "the enforcement label is the honest answer to `was this actually sandboxed?`; \
+              discarding it is the failure mode this type exists to prevent"]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Enforcement {
+    /// The backend enforces every rule the policy expresses, with no known gap.
+    ///
+    /// **No v1 backend returns this.** It is kept in the vocabulary because it is the state a
+    /// future backend earns by closing its last caveat; `no_backend_reports_full` (Task 4)
+    /// pins that nothing constructs it today.
+    Full {
+        /// The backend that achieved full enforcement.
+        backend: Backend,
+    },
+    /// The backend enforces the policy with known, enumerated gaps.
+    Partial {
+        /// The backend that performed the (partial) enforcement.
+        backend: Backend,
+        /// Every known gap in that enforcement, named so the caller does not have to guess.
+        caveats: &'static [Caveat],
+    },
+    /// Nothing was confined. The command runs exactly as it would have unconfined.
+    Unenforced {
+        /// Why nothing was confined.
+        reason: Unenforced,
+    },
+}
+
+impl Enforcement {
+    /// False for `Unenforced` only. `Partial` is enforcement — with holes.
+    pub fn is_enforced(self) -> bool {
+        !matches!(self, Enforcement::Unenforced { .. })
+    }
+
+    /// The backend that ran, if any.
+    pub fn backend(self) -> Option<Backend> {
+        match self {
+            Enforcement::Full { backend } | Enforcement::Partial { backend, .. } => Some(backend),
+            Enforcement::Unenforced { .. } => None,
+        }
+    }
+
+    /// Empty for `Full` and `Unenforced`.
+    pub fn caveats(self) -> &'static [Caveat] {
+        match self {
+            Enforcement::Partial { caveats, .. } => caveats,
+            Enforcement::Full { .. } | Enforcement::Unenforced { .. } => &[],
+        }
+    }
+}
+
+// `reads unrestricted; network uncontrolled` is hard-coded rather than derived from `Reads`
+// and `Network` because both are markers, not settings (policy.rs), and each has exactly one
+// variant today. The day either gains a second variant, this string goes stale and the
+// compiler will not catch it — `markers_are_fixed` (Task 1 test 7) is the tripwire that must
+// be updated alongside it (spec §5.4).
+const VOCABULARY: &str = "reads unrestricted; network uncontrolled";
+
+impl std::fmt::Display for Enforcement {
+    /// Composes, in this fixed order:
+    /// `<level> (<backend id or os>): reads unrestricted; network uncontrolled[; <caveat or
+    /// reason>…]`.
+    ///
+    /// The policy clause (root count) is deliberately absent — `Enforcement` does not carry it
+    /// (spec §5.4); `ConfinedCommand::label()` (Task 4) splices it in from the policy.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Enforcement::Full { backend } => {
+                write!(f, "full ({}): {VOCABULARY}", backend.id())
+            }
+            Enforcement::Partial { backend, caveats } => {
+                write!(f, "partial ({}): {VOCABULARY}", backend.id())?;
+                for caveat in *caveats {
+                    write!(f, "; {}", caveat.reason())?;
+                }
+                Ok(())
+            }
+            Enforcement::Unenforced { reason } => {
+                let os = match reason {
+                    Unenforced::UnsupportedPlatform { os } => *os,
+                };
+                write!(f, "unenforced ({os}): {VOCABULARY}; {}", reason.reason())
+            }
+        }
+    }
+}
+
+/// A sandbox backend implementation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Backend {
+    /// `/usr/bin/sandbox-exec` with a generated profile (spec §4).
+    MacosSeatbelt,
+}
+
+impl Backend {
+    /// Stable identifier for logs and labels: `"macos-seatbelt"`.
+    pub fn id(self) -> &'static str {
+        match self {
+            Backend::MacosSeatbelt => "macos-seatbelt",
+        }
+    }
+}
+
+/// A known, reproducible gap in a backend's enforcement of the policy as written.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Caveat {
+    /// A hard link inside a writable root, pointing at a file outside every writable root, is
+    /// writable through the in-root path. Seatbelt filters on the path presented and a hard
+    /// link is a second legitimate name for the same inode. Measured on macOS 26.5.2;
+    /// `hard_link_out_of_root_is_not_blocked` (Task 5) is the reproduction. Symlinks are
+    /// **not** affected — Seatbelt resolves those before matching (spec §5.2).
+    HardLinkTraversal,
+}
+
+impl Caveat {
+    /// The clause this caveat contributes to a label, e.g.
+    /// `"hard links out of a writable root are not blocked"`.
+    pub fn reason(self) -> &'static str {
+        match self {
+            Caveat::HardLinkTraversal => "hard links out of a writable root are not blocked",
+        }
+    }
+}
+
+/// Why nothing was confined.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Unenforced {
+    /// No backend is implemented for this platform. `os` is `std::env::consts::OS`.
+    UnsupportedPlatform {
+        /// The unsupported platform, e.g. `"linux"`.
+        os: &'static str,
+    },
+}
+
+impl Unenforced {
+    /// e.g. `"no sandbox backend is implemented for this platform; the command ran with the
+    /// full authority of the invoking user"`.
+    pub fn reason(self) -> &'static str {
+        match self {
+            Unenforced::UnsupportedPlatform { .. } => {
+                "no sandbox backend is implemented for this platform; the command ran with the \
+                 full authority of the invoking user"
+            }
+        }
+    }
+}
+
+/// The caveat set of the macOS Seatbelt backend. `&'static` because the set is a property of
+/// the backend, not of the invocation — fixed at compile time, so `Enforcement` stays `Copy`.
+///
+/// Only `#[cfg(test)]` code references this today; `confine` (Task 4) is the runtime
+/// constructor of `Enforcement::Partial` that consumes it outside tests.
+#[allow(dead_code)]
+pub(crate) const MACOS_SEATBELT_CAVEATS: &[Caveat] = &[Caveat::HardLinkTraversal];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every `Caveat` variant that exists today, hand-maintained. `caveat_list_is_complete`
+    /// checks this stays exhaustive via a compile-time match; `every_caveat_has_a_nonempty_reason`
+    /// consumes it.
+    const ALL_CAVEATS: &[Caveat] = &[Caveat::HardLinkTraversal];
+
+    #[test]
+    fn partial_label_names_every_caveat() {
+        let enforcement = Enforcement::Partial {
+            backend: Backend::MacosSeatbelt,
+            caveats: MACOS_SEATBELT_CAVEATS,
+        };
+        assert_eq!(
+            enforcement.to_string(),
+            "partial (macos-seatbelt): reads unrestricted; network uncontrolled; hard links out \
+             of a writable root are not blocked"
+        );
+    }
+
+    #[test]
+    fn unenforced_label_names_the_platform_and_the_consequence() {
+        let enforcement = Enforcement::Unenforced {
+            reason: Unenforced::UnsupportedPlatform { os: "linux" },
+        };
+        assert_eq!(
+            enforcement.to_string(),
+            "unenforced (linux): reads unrestricted; network uncontrolled; no sandbox backend is \
+             implemented for this platform; the command ran with the full authority of the \
+             invoking user"
+        );
+    }
+
+    #[test]
+    fn every_label_states_the_vocabulary() {
+        let labels = [
+            Enforcement::Full {
+                backend: Backend::MacosSeatbelt,
+            }
+            .to_string(),
+            Enforcement::Partial {
+                backend: Backend::MacosSeatbelt,
+                caveats: MACOS_SEATBELT_CAVEATS,
+            }
+            .to_string(),
+            Enforcement::Unenforced {
+                reason: Unenforced::UnsupportedPlatform { os: "linux" },
+            }
+            .to_string(),
+        ];
+        for label in labels {
+            assert!(
+                label.contains("reads unrestricted"),
+                "missing vocabulary clause in: {label}"
+            );
+            assert!(
+                label.contains("network uncontrolled"),
+                "missing vocabulary clause in: {label}"
+            );
+        }
+    }
+
+    #[test]
+    fn every_caveat_has_a_nonempty_reason() {
+        for caveat in ALL_CAVEATS {
+            let reason = caveat.reason();
+            assert!(!reason.is_empty());
+            assert!(!reason.contains(';'));
+        }
+    }
+
+    #[test]
+    fn caveat_list_is_complete() {
+        // Exhaustive within this crate: `#[non_exhaustive]` only blocks exhaustive matching
+        // from *outside* the defining crate, so this match still catches a new `Caveat`
+        // variant at compile time — it will not compile until an arm (and `ALL_CAVEATS`) is
+        // updated for it.
+        let sample = Caveat::HardLinkTraversal;
+        match sample {
+            Caveat::HardLinkTraversal => {
+                assert!(ALL_CAVEATS.contains(&sample));
+            }
+        }
+
+        // Same shape for `Unenforced`: an exhaustive match, one arm per variant, so a new
+        // variant fails to compile here until this test accounts for it.
+        let sample = Unenforced::UnsupportedPlatform { os: "linux" };
+        match sample {
+            Unenforced::UnsupportedPlatform { os: _ } => {
+                assert!(!sample.reason().is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn is_enforced_is_false_only_for_unenforced() {
+        assert!(
+            Enforcement::Full {
+                backend: Backend::MacosSeatbelt
+            }
+            .is_enforced()
+        );
+        assert!(
+            Enforcement::Partial {
+                backend: Backend::MacosSeatbelt,
+                caveats: MACOS_SEATBELT_CAVEATS,
+            }
+            .is_enforced()
+        );
+        assert!(
+            !Enforcement::Unenforced {
+                reason: Unenforced::UnsupportedPlatform { os: "linux" },
+            }
+            .is_enforced()
+        );
+    }
+
+    #[test]
+    fn enforcement_is_copy_and_eq() {
+        let a = Enforcement::Partial {
+            backend: Backend::MacosSeatbelt,
+            caveats: MACOS_SEATBELT_CAVEATS,
+        };
+        let b = a; // `a` remains usable below only if `Enforcement: Copy`.
+        assert_eq!(a, b);
+    }
+}
