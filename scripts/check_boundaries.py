@@ -19,7 +19,7 @@ ALLOWED: dict[str, set[str]] = {
     "sandbox": set(),
     "core": {"events", "providers", "tools", "sandbox"},
     "server": {"core", "protocol", "events"},
-    "cli": {"server", "protocol"},
+    "cli": {"server", "protocol", "events"},
 }
 
 PREFIX = "hephaestus-"

@@ -3,24 +3,22 @@
 //! colour (Global Constraint 6: no colour crate, no raw ANSI — `no_ansi_escapes_anywhere` below
 //! is the standing guard).
 //!
-//! **`render_event`/`render_events` are deliberately NOT implemented in this task.** The
-//! brief's signatures — `fn render_event(event: &Event) -> String`, `fn render_events(events:
-//! &[Event]) -> String` — name `hephaestus_events::Event` directly as a parameter type. Every
-//! other function below reaches the same events-crate vocabulary (`SurfaceKey`, `NodeBody`,
-//! `AppendError`, `LogViolation`, ...) only through VALUES already typed by a `protocol`
-//! struct/enum this crate can name (`ContextView`, `ErrorData`, ...), inspected structurally via
-//! `serde_json` (see `capability_tag`, `error_data_kind`, `append_error_tag`, and friends) — the
-//! same technique `connection.rs`'s tests already use (`approval_notification_line`) to build
-//! fixtures without naming an events type. That workaround has no equivalent for a function
-//! SIGNATURE: `Event` itself must be nameable at that point, which requires `hephaestus-events`
-//! to be a direct dependency of `cli`. It is not one yet — Global Constraint 6 / `docs/plans/
-//! cli-crate-plan.md` Task 5 §0 ("Step 0: `cli`
-//! gains a direct dependency on `events`") is explicit that this is added "in this same change"
-//! as the `ALLOWED` map edit, deliberately, in Task 5, not before. Implementing `render_event`/
-//! `render_events` here would mean taking that dependency a task early. Flagged in the Task 4
-//! report as a plan-brief conflict rather than resolved unilaterally in either direction.
+//! **Typed throughout, not structural.** An earlier draft of this task landed with
+//! `hephaestus-events` still a Task-5-only dependency, and rendered `ContextView`/`Event`
+//! bodies by inspecting their serialized JSON shape — reading the discriminant tag `NodeBody`
+//! puts on the wire, and its text field, as bare object keys. `docs/plans/cli-crate-plan.md`'s
+//! amendment (`c035e12`) rejected that on the plan's own precedent: a renderer keying on wire
+//! field name strings is the `json_extract(body, '$.journal.turn')` hazard in a different
+//! language — it "put[s] event-vocabulary knowledge into SQL" there, and into an untyped
+//! string lookup here, either way silently blank instead of a compile error the moment a field
+//! is renamed. `hephaestus-events` is now a direct dependency (Cargo.toml +
+//! `scripts/check_boundaries.py`'s `ALLOWED` map, Task 4 Step 0), so every function below
+//! matches `NodeBody`/`SurfaceKey`/`AppendError`/... as real Rust enums. `cli` uses `events`
+//! for the *vocabulary* only — `EventLog`/`project`/`validate` belong to the server and appear
+//! in this file only inside `#[cfg(test)]`.
 #![allow(dead_code)]
 
+use hephaestus_events::{AppendError, ContentBlock, Event, Lane, NodeBody, SurfaceKey};
 use hephaestus_protocol::{
     Capabilities, Capability, ContextView, ErrorData, Notification, RepairAction, RpcError,
     SessionErrorKind, SessionSummary,
@@ -38,113 +36,79 @@ pub const ERR: &str = "!! ";
 /// The `→ <command>` suggestion marker (docs/design/cli-crate.md §5.3).
 const ARROW: &str = "→ ";
 
-/// Reads `c`'s own JSON representation as a bare string (`Capability` is a unit-only,
-/// snake_case enum, so its default JSON shape already IS its tag: `"turn_execution"`, ...).
-/// Structural, so a renamed variant can't silently drift from what this prints.
-fn capability_tag(c: &Capability) -> String {
-    serde_json::to_value(c)
-        .ok()
-        .and_then(|v| v.as_str().map(str::to_string))
-        .unwrap_or_else(|| "?".to_string())
-}
-
-/// Same technique as `capability_tag`, for `SessionErrorKind` (`"not_loaded"`, `"poisoned"`,
-/// ...).
-fn session_error_kind_tag(k: &SessionErrorKind) -> String {
-    serde_json::to_value(k)
-        .ok()
-        .and_then(|v| v.as_str().map(str::to_string))
-        .unwrap_or_else(|| "?".to_string())
-}
-
-/// Reads `ErrorData`'s own `"kind"` tag out of its JSON representation. Structural rather than
-/// a hand-duplicated string per variant, so a renamed variant can't drift from the wire.
-fn error_data_kind(data: &ErrorData) -> String {
-    serde_json::to_value(data)
-        .ok()
-        .and_then(|v| v.get("kind").and_then(|k| k.as_str()).map(str::to_string))
-        .unwrap_or_else(|| "?".to_string())
-}
-
-/// Reads the nested `AppendError` variant tag (`ErrorData::AppendRejected { error, .. }`'s
-/// `"error"` field is itself `#[serde(tag = "error", ...)]`-tagged) out of `data`'s JSON
-/// representation — via `data` as a whole, not `error` alone, because `AppendError` is an
-/// events-crate type this module cannot name as a standalone parameter (see the module doc
-/// comment). Reading through `ErrorData`, which CAN be named, sidesteps that without needing
-/// generics or a `serde` dependency. This is what makes `append_rejection_names_the_variant`
-/// structural rather than a string search over a `Display`/message.
-fn append_error_tag(data: &ErrorData) -> String {
-    serde_json::to_value(data)
-        .ok()
-        .and_then(|v| {
-            v.pointer("/error/error")
-                .and_then(|t| t.as_str())
-                .map(str::to_string)
-        })
-        .unwrap_or_else(|| "?".to_string())
-}
-
-/// Formats a `SurfaceKey`'s JSON representation as `(turn,step)/lane/slot`, or `preamble`.
-/// Inspects the JSON shape rather than matching `SurfaceKey`'s Rust variants directly — see the
-/// module doc comment: `hephaestus_events` is not nameable here.
-fn format_surface_key(key: &serde_json::Value) -> String {
-    if let Some(s) = key.as_str() {
-        return s.to_string();
-    }
-    let node = key.get("node");
-    let turn = node
-        .and_then(|n| n.pointer("/step/turn"))
-        .and_then(serde_json::Value::as_u64)
-        .unwrap_or_default();
-    let step = node
-        .and_then(|n| n.pointer("/step/step"))
-        .and_then(serde_json::Value::as_u64)
-        .unwrap_or_default();
-    let lane = node
-        .and_then(|n| n.get("lane"))
-        .and_then(|v| v.as_str())
-        .unwrap_or("?");
-    let slot = node
-        .and_then(|n| n.get("slot"))
-        .and_then(serde_json::Value::as_u64)
-        .unwrap_or_default();
-    format!("({turn},{step})/{lane}/{slot}")
-}
-
-/// Extracts the displayable text out of a `NodeBody`'s JSON representation: its content blocks'
-/// text, joined; a `[N tool call(s)]` marker when the node declared calls; an `(error)` marker
-/// when it is a failed tool result.
-fn node_content_text(body: &serde_json::Value) -> String {
-    let mut text = body
-        .get("content")
-        .and_then(|c| c.as_array())
-        .map(|blocks| {
-            blocks
-                .iter()
-                .filter_map(|b| b.get("text").and_then(|t| t.as_str()))
-                .collect::<Vec<_>>()
-                .join(" ")
-        })
-        .unwrap_or_default();
-
-    if let Some(calls) = body.get("calls").and_then(|c| c.as_array())
-        && !calls.is_empty()
-    {
-        if !text.is_empty() {
-            text.push(' ');
+/// `SurfaceKey`'s wire tag, as `(turn,step)/lane/slot`, or `preamble`. Matches the enum
+/// directly rather than inspecting its serialized shape.
+fn format_surface_key(key: SurfaceKey) -> String {
+    match key {
+        SurfaceKey::Preamble => "preamble".to_string(),
+        SurfaceKey::Node { step, lane, slot } => {
+            format!(
+                "({},{})/{}/{}",
+                step.turn.0,
+                step.step,
+                lane_tag(lane),
+                slot
+            )
         }
-        text.push_str(&format!("[{} tool call(s)]", calls.len()));
     }
+}
 
-    if body
-        .get("is_error")
-        .and_then(serde_json::Value::as_bool)
-        .unwrap_or(false)
-    {
-        text.push_str(" (error)");
+/// `Lane`'s wire tag.
+fn lane_tag(lane: Lane) -> &'static str {
+    match lane {
+        Lane::Prelude => "prelude",
+        Lane::Assistant => "assistant",
+        Lane::Results => "results",
     }
+}
 
-    text
+/// `NodeBody`'s role tag, matched off the Rust enum — the same discriminant the wire format
+/// carries, read here through the type instead of the JSON object it serializes to.
+fn node_role(body: &NodeBody) -> &'static str {
+    match body {
+        NodeBody::User { .. } => "user",
+        NodeBody::Assistant { .. } => "assistant",
+        NodeBody::ToolResult { .. } => "tool_result",
+    }
+}
+
+/// Joins a node's content blocks into one line of text.
+fn content_text(blocks: &[ContentBlock]) -> String {
+    blocks
+        .iter()
+        .map(|b| match b {
+            ContentBlock::Text { text } => text.clone(),
+            ContentBlock::Thinking { text, .. } => format!("(thinking) {text}"),
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// The displayable text for one node: its content, a `[N tool call(s)]` marker when the node
+/// declared calls, an `(error)` marker on a failed tool result.
+fn node_text(body: &NodeBody) -> String {
+    match body {
+        NodeBody::User { content } => content_text(content),
+        NodeBody::Assistant { content, calls } => {
+            let mut text = content_text(content);
+            if !calls.is_empty() {
+                if !text.is_empty() {
+                    text.push(' ');
+                }
+                text.push_str(&format!("[{} tool call(s)]", calls.len()));
+            }
+            text
+        }
+        NodeBody::ToolResult {
+            content, is_error, ..
+        } => {
+            let mut text = content_text(content);
+            if *is_error {
+                text.push_str(" (error)");
+            }
+            text
+        }
+    }
 }
 
 /// Renders the current model-visible context (docs/design/cli-crate.md §5.2): the system
@@ -168,20 +132,14 @@ pub fn render_context(view: &ContextView) -> String {
     out.push('\n');
 
     for node in &view.nodes {
-        let key_json = serde_json::to_value(node.key).unwrap_or(serde_json::Value::Null);
-        let body_json = serde_json::to_value(&node.body).unwrap_or(serde_json::Value::Null);
-        let role = body_json
-            .get("role")
-            .and_then(|v| v.as_str())
-            .unwrap_or("?");
-
         out.push('\n');
         out.push_str(&format!(
-            "{}    {role}        seq {}\n",
-            format_surface_key(&key_json),
+            "{}    {}        seq {}\n",
+            format_surface_key(node.key),
+            node_role(&node.body),
             node.source.0,
         ));
-        let text = node_content_text(&body_json);
+        let text = node_text(&node.body);
         if !text.is_empty() {
             out.push_str("  ");
             out.push_str(&text);
@@ -268,11 +226,27 @@ pub fn render_repairs(repairs: &[RepairAction]) -> String {
     out
 }
 
+/// Renders one event as a single line: its seq and wire kind (`Event::kind()`, itself a typed
+/// match inside `hephaestus_events` — see `SurfaceEvent::kind`/`JournalEvent::kind`).
+pub fn render_event(event: &Event) -> String {
+    format!("seq {}  {}\n", event.seq.0, event.kind())
+}
+
+/// Renders a page of events, one line each, in the slice's own order (callers hand this seq-
+/// ordered pages). Empty input renders as a single `(no events)` line — never a panic, never a
+/// stray header.
+pub fn render_events(events: &[Event]) -> String {
+    if events.is_empty() {
+        return "(no events)\n".to_string();
+    }
+    events.iter().map(render_event).collect()
+}
+
 /// Renders a pushed `stream/event` or `approval/request` notification, prefixed with `NOTE`.
 pub fn render_notification(n: &Notification) -> String {
     match n {
         Notification::Event { session: _, event } => {
-            format!("{NOTE}seq {}  {}\n", event.seq.0, event.kind())
+            format!("{NOTE}{}", render_event(event))
         }
         Notification::ApprovalRequest {
             approval,
@@ -287,16 +261,72 @@ pub fn render_notification(n: &Notification) -> String {
     }
 }
 
+/// `Capability`'s wire tag, matched off the Rust enum.
+fn capability_tag(c: Capability) -> &'static str {
+    match c {
+        Capability::Sessions => "sessions",
+        Capability::Append => "append",
+        Capability::EventStream => "event_stream",
+        Capability::Projection => "projection",
+        Capability::Export => "export",
+        Capability::TurnExecution => "turn_execution",
+        Capability::Steering => "steering",
+        Capability::Approvals => "approvals",
+        Capability::Compaction => "compaction",
+    }
+}
+
 /// Renders the `served`/`not yet` capability split advertised at `initialize` (docs/design/
 /// cli-crate.md §8's connect banner).
 pub fn render_capabilities(caps: &Capabilities) -> String {
-    let served: Vec<String> = caps.served.iter().map(capability_tag).collect();
-    let not_yet: Vec<String> = caps.not_yet_served.iter().map(capability_tag).collect();
+    let served: Vec<&str> = caps.served.iter().copied().map(capability_tag).collect();
+    let not_yet: Vec<&str> = caps
+        .not_yet_served
+        .iter()
+        .copied()
+        .map(capability_tag)
+        .collect();
     format!(
         "served:    {}\nnot yet:   {}\n",
         served.join(" "),
         not_yet.join(" "),
     )
+}
+
+/// `SessionErrorKind`'s wire tag, matched off the Rust enum.
+fn session_error_kind_tag(k: SessionErrorKind) -> &'static str {
+    match k {
+        SessionErrorKind::Unknown => "unknown",
+        SessionErrorKind::Exists => "exists",
+        SessionErrorKind::Closed => "closed",
+        SessionErrorKind::Poisoned => "poisoned",
+        SessionErrorKind::NotLoaded => "not_loaded",
+    }
+}
+
+/// `AppendError`'s wire tag, matched off the Rust enum — exhaustive, no `_` arm, so a new
+/// variant is a compile error here rather than a silent `"?"`. This is what makes
+/// `append_rejection_names_the_variant` structural: the tag comes from the type, not from
+/// searching `Display`'s prose.
+fn append_error_tag(error: &AppendError) -> &'static str {
+    match error {
+        AppendError::PreambleAlreadyPresent => "preamble_already_present",
+        AppendError::PreambleMissing => "preamble_missing",
+        AppendError::KeyOccupied { .. } => "key_occupied",
+        AppendError::UnknownCall { .. } => "unknown_call",
+        AppendError::DuplicateResult { .. } => "duplicate_result",
+        AppendError::ResultCoordinateMismatch { .. } => "result_coordinate_mismatch",
+        AppendError::SlotNotDense { .. } => "slot_not_dense",
+        AppendError::ShadowTargetMissing { .. } => "shadow_target_missing",
+        AppendError::PreambleUnshadowable => "preamble_unshadowable",
+        AppendError::AlreadySuperseded { .. } => "already_superseded",
+        AppendError::RangeAlreadyShadowed { .. } => "range_already_shadowed",
+        AppendError::AppendIntoShadowedRange { .. } => "append_into_shadowed_range",
+        AppendError::ReplaceAcrossOpenCall { .. } => "replace_across_open_call",
+        AppendError::ReplacementRoleMismatch { .. } => "replacement_role_mismatch",
+        AppendError::SeqOutOfOrder { .. } => "seq_out_of_order",
+        AppendError::WrongSession => "wrong_session",
+    }
 }
 
 /// Renders one `RpcError` (docs/design/cli-crate.md §5.3): code, kind, detail — and, where the
@@ -315,24 +345,28 @@ pub fn render_error(err: &RpcError, session: Option<&str>) -> String {
 
     match data {
         // "others" (brief table): code + kind + message, nothing more implied.
-        ErrorData::NotInitialized
-        | ErrorData::BadFrame { .. }
-        | ErrorData::VersionMismatch { .. }
-        | ErrorData::Storage { .. }
-        | ErrorData::Subscription { .. }
-        | ErrorData::Approval { .. } => {
-            format!(
-                "{ERR}{} {}\n   {}\n",
-                err.code,
-                error_data_kind(data),
-                err.message,
-            )
+        ErrorData::NotInitialized => {
+            format!("{ERR}{} not_initialized\n   {}\n", err.code, err.message)
+        }
+        ErrorData::BadFrame { .. } => {
+            format!("{ERR}{} bad_frame\n   {}\n", err.code, err.message)
+        }
+        ErrorData::VersionMismatch { .. } => {
+            format!("{ERR}{} version_mismatch\n   {}\n", err.code, err.message)
+        }
+        ErrorData::Storage { .. } => {
+            format!("{ERR}{} storage\n   {}\n", err.code, err.message)
+        }
+        ErrorData::Subscription { .. } => {
+            format!("{ERR}{} subscription\n   {}\n", err.code, err.message)
+        }
+        ErrorData::Approval { .. } => {
+            format!("{ERR}{} approval\n   {}\n", err.code, err.message)
         }
         ErrorData::NotYetServed { capability } => format!(
-            "{ERR}{} {}\n   capability: {}\n   this build has no agent loop yet\n",
+            "{ERR}{} not_yet_served\n   capability: {}\n   this build has no agent loop yet\n",
             err.code,
-            error_data_kind(data),
-            capability_tag(capability),
+            capability_tag(*capability),
         ),
         ErrorData::UnknownSeq { seqs, .. } => {
             let missing = seqs
@@ -340,20 +374,15 @@ pub fn render_error(err: &RpcError, session: Option<&str>) -> String {
                 .map(|s| s.0.to_string())
                 .collect::<Vec<_>>()
                 .join(", ");
-            format!(
-                "{ERR}{} {}\n   missing: {missing}\n",
-                err.code,
-                error_data_kind(data),
-            )
+            format!("{ERR}{} unknown_seq\n   missing: {missing}\n", err.code)
         }
         ErrorData::AppendRejected { error, .. } => format!(
-            "{ERR}{} {}\n   {}\n   {error}\n",
+            "{ERR}{} append_rejected\n   {}\n   {error}\n",
             err.code,
-            error_data_kind(data),
-            append_error_tag(data),
+            append_error_tag(error),
         ),
         ErrorData::RecoveryFailed { violations, .. } => {
-            let mut out = format!("{ERR}{} {}\n", err.code, error_data_kind(data));
+            let mut out = format!("{ERR}{} recovery_failed\n", err.code);
             for violation in violations {
                 out.push_str(&format!("   {violation}\n"));
             }
@@ -366,7 +395,7 @@ pub fn render_error(err: &RpcError, session: Option<&str>) -> String {
             let mut out = format!(
                 "{ERR}{} session/{}\n   {}\n",
                 err.code,
-                session_error_kind_tag(state),
+                session_error_kind_tag(*state),
                 err.message,
             );
             // NEGATIVE RULE: `Unknown` never suggests `resume` — `resume` runs crash recovery,
@@ -386,158 +415,228 @@ pub fn render_error(err: &RpcError, session: Option<&str>) -> String {
 
 #[cfg(test)]
 mod tests {
+    use hephaestus_events::{
+        EventBody, JournalEvent, LogViolation, Seq, SessionId, StepId, SurfaceEvent, Timestamp,
+        ToolCallId, TurnId, TurnTrigger, UserMessage, UserOrigin,
+    };
+    use hephaestus_protocol::{ApprovalId, ApprovalPrompt, ContextNodeView, VersionKind};
+
     use super::*;
 
     // --- Fixture builders -------------------------------------------------------------
-    //
-    // `cli` depends on `protocol` alone at this task (Global Constraint 6; `hephaestus-events`
-    // is added in Task 5) — every fixture below is hand-written JSON deserialized into a type
-    // `protocol` itself defines (`ContextView`, `RpcError`, `SessionSummary`, `RepairAction`,
-    // `Notification`), the same technique `connection.rs`'s `approval_notification_line`
-    // already uses, so no events-crate type ever has to be named in this module.
 
     fn context_two_nodes() -> ContextView {
-        serde_json::from_str(
-            r#"{
-                "system_prompt": "you are a helpful agent",
-                "tools": [],
-                "nodes": [
-                    {
-                        "key": {"node": {"step": {"turn": 0, "step": 0}, "lane": "prelude", "slot": 0}},
-                        "source": 4,
-                        "shadowed": false,
-                        "body": {"role": "user", "content": [{"type": "text", "text": "fix the failing test"}]}
+        ContextView {
+            system_prompt: Some("you are a helpful agent".to_string()),
+            tools: vec![],
+            nodes: vec![
+                ContextNodeView {
+                    key: SurfaceKey::node(StepId::new(0, 0), Lane::Prelude, 0),
+                    source: Seq(4),
+                    shadowed: false,
+                    body: NodeBody::User {
+                        content: vec![ContentBlock::text("fix the failing test")],
                     },
-                    {
-                        "key": {"node": {"step": {"turn": 0, "step": 0}, "lane": "assistant", "slot": 0}},
-                        "source": 9,
-                        "shadowed": false,
-                        "body": {"role": "assistant", "content": [{"type": "text", "text": "on it"}], "calls": []}
-                    }
-                ],
-                "replace_generation": 0
-            }"#,
-        )
-        .unwrap()
+                },
+                ContextNodeView {
+                    key: SurfaceKey::node(StepId::new(0, 0), Lane::Assistant, 0),
+                    source: Seq(9),
+                    shadowed: false,
+                    body: NodeBody::Assistant {
+                        content: vec![ContentBlock::text("on it")],
+                        calls: vec![],
+                    },
+                },
+            ],
+            replace_generation: 0,
+        }
     }
 
     fn context_empty() -> ContextView {
-        serde_json::from_str(
-            r#"{"system_prompt": null, "tools": [], "nodes": [], "replace_generation": 0}"#,
-        )
-        .unwrap()
-    }
-
-    fn error_json(json: &str) -> RpcError {
-        serde_json::from_str(json).unwrap()
+        ContextView {
+            system_prompt: None,
+            tools: vec![],
+            nodes: vec![],
+            replace_generation: 0,
+        }
     }
 
     fn not_loaded_error() -> RpcError {
-        error_json(
-            r#"{"code": -32001, "message": "session s1 exists on disk but is not resident",
-                 "data": {"kind": "session", "session": "s1", "state": "not_loaded"}}"#,
+        RpcError::from_data(
+            ErrorData::Session {
+                session: SessionId::new("s1"),
+                state: SessionErrorKind::NotLoaded,
+            },
+            "session s1 exists on disk but is not resident",
         )
     }
 
     fn unknown_session_error() -> RpcError {
-        error_json(
-            r#"{"code": -32001, "message": "session s1: Unknown",
-                 "data": {"kind": "session", "session": "s1", "state": "unknown"}}"#,
+        RpcError::from_data(
+            ErrorData::Session {
+                session: SessionId::new("s1"),
+                state: SessionErrorKind::Unknown,
+            },
+            "session s1: Unknown",
         )
     }
 
     fn poisoned_error() -> RpcError {
-        error_json(
-            r#"{"code": -32001,
-                 "message": "session poisoned: underlying rusqlite error: no such table: sessions",
-                 "data": {"kind": "session", "session": "s1", "state": "poisoned"}}"#,
+        RpcError::from_data(
+            ErrorData::Session {
+                session: SessionId::new("s1"),
+                state: SessionErrorKind::Poisoned,
+            },
+            "session poisoned: underlying rusqlite error: no such table: sessions",
         )
     }
 
     fn append_rejected_error() -> RpcError {
-        error_json(
-            r#"{"code": -32003, "message": "append rejected: preamble already present",
-                 "data": {"kind": "append_rejected", "session": "s1",
-                          "error": {"error": "preamble_already_present"}}}"#,
+        RpcError::from_data(
+            ErrorData::AppendRejected {
+                session: SessionId::new("s1"),
+                error: AppendError::PreambleAlreadyPresent,
+            },
+            "append rejected: preamble already present",
         )
     }
 
-    /// One value of every `ErrorData` variant, as `RpcError` JSON — mirrors
-    /// `protocol::error::tests::all_error_data`, hand-written because `cli` cannot construct
-    /// `ErrorData` values natively at this task (Global Constraint 6).
+    /// One value of every `ErrorData` variant — mirrors
+    /// `hephaestus_protocol::error::tests::all_error_data`, built the same typed way.
     fn all_error_data_variants() -> Vec<RpcError> {
         vec![
-            error_json(r#"{"code": -32600, "message": "m", "data": {"kind": "not_initialized"}}"#),
-            error_json(
-                r#"{"code": -32600, "message": "m", "data": {"kind": "bad_frame", "detail": "bad frame"}}"#,
+            RpcError::from_data(ErrorData::NotInitialized, "m"),
+            RpcError::from_data(
+                ErrorData::BadFrame {
+                    detail: "bad frame".to_string(),
+                },
+                "m",
             ),
-            error_json(
-                r#"{"code": -32000, "message": "m",
-                     "data": {"kind": "not_yet_served", "capability": "turn_execution"}}"#,
+            RpcError::from_data(
+                ErrorData::NotYetServed {
+                    capability: Capability::TurnExecution,
+                },
+                "m",
             ),
             unknown_session_error(),
-            error_json(
-                r#"{"code": -32002, "message": "m",
-                     "data": {"kind": "version_mismatch", "which": "protocol", "found": 1, "expected": 0}}"#,
+            RpcError::from_data(
+                ErrorData::VersionMismatch {
+                    which: VersionKind::Protocol,
+                    found: 1,
+                    expected: 0,
+                },
+                "m",
             ),
             append_rejected_error(),
-            error_json(
-                r#"{"code": -32004, "message": "m",
-                     "data": {"kind": "recovery_failed", "session": "s1",
-                              "violations": [{"violation": "missing_preamble"}]}}"#,
+            RpcError::from_data(
+                ErrorData::RecoveryFailed {
+                    session: SessionId::new("s1"),
+                    violations: vec![LogViolation::MissingPreamble],
+                },
+                "m",
             ),
-            error_json(
-                r#"{"code": -32005, "message": "m",
-                     "data": {"kind": "storage", "detail": "disk full", "io_kind": null}}"#,
+            RpcError::from_data(
+                ErrorData::Storage {
+                    detail: "disk full".to_string(),
+                    io_kind: None,
+                },
+                "m",
             ),
-            error_json(
-                r#"{"code": -32006, "message": "m", "data": {"kind": "subscription", "session": "s1"}}"#,
+            RpcError::from_data(
+                ErrorData::Subscription {
+                    session: SessionId::new("s1"),
+                },
+                "m",
             ),
-            error_json(
-                r#"{"code": -32007, "message": "m", "data": {"kind": "approval", "approval": 1}}"#,
+            RpcError::from_data(
+                ErrorData::Approval {
+                    approval: ApprovalId(1),
+                },
+                "m",
             ),
-            error_json(
-                r#"{"code": -32008, "message": "m",
-                     "data": {"kind": "unknown_seq", "session": "s1", "seqs": [3, 7]}}"#,
+            RpcError::from_data(
+                ErrorData::UnknownSeq {
+                    session: SessionId::new("s1"),
+                    seqs: vec![Seq(3), Seq(7)],
+                },
+                "m",
             ),
         ]
     }
 
     fn session_summary() -> SessionSummary {
-        serde_json::from_str(
-            r#"{"id": "s1", "cwd": "/tmp/proj", "model": "claude", "created_at": 0,
-                 "updated_at": 1, "next_seq": 2, "closed": false, "parent": null,
-                 "forked_from": null, "last_turn": 1, "last_step": {"turn": 1, "step": 0}}"#,
-        )
-        .unwrap()
+        SessionSummary {
+            id: SessionId::new("s1"),
+            cwd: "/tmp/proj".to_string(),
+            model: "claude".to_string(),
+            created_at: Timestamp(0),
+            updated_at: Timestamp(1),
+            next_seq: Seq(2),
+            closed: false,
+            parent: None,
+            forked_from: None,
+            last_turn: Some(TurnId(1)),
+            last_step: Some(StepId::new(1, 0)),
+        }
     }
 
     fn repair_actions() -> Vec<RepairAction> {
-        serde_json::from_str(
-            r#"[{"repair": "synthetic_result", "call": "t1", "seq": 3},
-                {"repair": "undispatched_call", "call": "t2", "skip_seq": 4, "result_seq": 5}]"#,
-        )
-        .unwrap()
+        vec![
+            RepairAction::SyntheticResult {
+                call: ToolCallId::new("t1"),
+                seq: Seq(3),
+            },
+            RepairAction::UndispatchedCall {
+                call: ToolCallId::new("t2"),
+                skip_seq: Seq(4),
+                result_seq: Seq(5),
+            },
+        ]
+    }
+
+    fn surface_event() -> Event {
+        Event {
+            seq: Seq(4),
+            session: SessionId::new("s1"),
+            at: Timestamp(0),
+            body: EventBody::Surface(SurfaceEvent::UserMessage(UserMessage {
+                step: StepId::new(0, 0),
+                slot: 0,
+                origin: UserOrigin::Human,
+                content: vec![ContentBlock::text("fix the failing test")],
+            })),
+        }
+    }
+
+    fn journal_event() -> Event {
+        Event {
+            seq: Seq(5),
+            session: SessionId::new("s1"),
+            at: Timestamp(1),
+            body: EventBody::Journal(JournalEvent::TurnStarted {
+                turn: TurnId(0),
+                trigger: TurnTrigger::UserInput,
+            }),
+        }
     }
 
     fn event_notification() -> Notification {
-        serde_json::from_str(
-            r#"{"method": "stream/event", "params": {"session": "s1", "event": {
-                    "seq": 4, "session": "s1", "at": 0,
-                    "body": {"surface": {"type": "user_message",
-                        "step": {"turn": 0, "step": 0}, "slot": 0, "origin": "human",
-                        "content": [{"type": "text", "text": "fix the failing test"}]}}
-                }}}"#,
-        )
-        .unwrap()
+        Notification::Event {
+            session: SessionId::new("s1"),
+            event: surface_event(),
+        }
     }
 
     fn approval_notification() -> Notification {
-        serde_json::from_str(
-            r#"{"method": "approval/request", "params": {"approval": 1, "session": "s1",
-                 "request": {"call": "t1", "summary": "do a thing", "policy": "policy-x"}}}"#,
-        )
-        .unwrap()
+        Notification::ApprovalRequest {
+            approval: ApprovalId(1),
+            session: SessionId::new("s1"),
+            request: ApprovalPrompt {
+                call: ToolCallId::new("t1"),
+                summary: "do a thing".to_string(),
+                policy: "policy-x".to_string(),
+            },
+        }
     }
 
     // --- Tests --------------------------------------------------------------------------
@@ -648,6 +747,35 @@ mod tests {
         assert!(out.contains("turn_execution"), "{out}");
     }
 
+    /// Test 11 (amended brief): the two functions the first attempt could not compile. One
+    /// surface event, one journal event, both built with typed constructors — a test built
+    /// from hand-written JSON would pass against the structural implementation this task
+    /// exists to replace, so these are real `Event` values, matched through `Event::kind()`.
+    #[test]
+    fn events_render_typed() {
+        let surface_line = render_event(&surface_event());
+        assert!(surface_line.contains("seq 4"), "{surface_line}");
+        assert!(surface_line.contains("user_message"), "{surface_line}");
+
+        let journal_line = render_event(&journal_event());
+        assert!(journal_line.contains("seq 5"), "{journal_line}");
+        assert!(journal_line.contains("turn_started"), "{journal_line}");
+
+        let both = render_events(&[surface_event(), journal_event()]);
+        let lines: Vec<&str> = both.lines().collect();
+        assert_eq!(lines.len(), 2, "{both}");
+        assert!(lines[0].contains("seq 4"), "{both}");
+        assert!(lines[1].contains("seq 5"), "{both}");
+    }
+
+    /// Test 12 (amended brief).
+    #[test]
+    fn empty_event_slice_renders_nothing_alarming() {
+        let out = render_events(&[]);
+        assert_eq!(out.lines().count(), 1, "{out}");
+        assert!(!out.contains("panic"), "{out}");
+    }
+
     #[test]
     fn no_ansi_escapes_anywhere() {
         let mut samples = vec![
@@ -659,6 +787,9 @@ mod tests {
             render_notification(&event_notification()),
             render_notification(&approval_notification()),
             render_capabilities(&Capabilities::v1_without_loop()),
+            render_event(&surface_event()),
+            render_events(&[surface_event(), journal_event()]),
+            render_events(&[]),
         ];
         for err in all_error_data_variants() {
             samples.push(render_error(&err, Some("s1")));
