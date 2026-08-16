@@ -1134,6 +1134,9 @@ pub struct ModelContext { /* private fields only */ }
 #[derive(Clone, PartialEq, Debug)]
 pub struct ContextNode { /* private fields only */ }
 
+/// See Task 9 for the serde attributes: `#[derive(..., Serialize, Deserialize)]` plus
+/// `#[serde(tag = "role", rename_all = "snake_case")]`. Task 5 may leave them off; Task 9 is
+/// where the wire shape is fixed and pinned.
 #[derive(Clone, PartialEq, Debug)]
 pub enum NodeBody {
     User { content: Vec<ContentBlock> },
@@ -1509,6 +1512,202 @@ In `storage.rs`:
   that violates the append invariants.
 - `SCHEMA_VERSION` is declared once, in `lib.rs`, with the "no migrations pre-1.0" comment.
 - `cargo test -p hephaestus-events` green; `python3 scripts/check_boundaries.py` green.
+
+---
+
+## Task 7: `EventLog::get` — random access by `Seq`
+
+**Added after the crate merged**, as a prerequisite for the `server` crate (see
+docs/design/server-crate.md §9.1 and §10 Q5). Small and self-contained.
+
+**Files:** `crates/events/src/log.rs` (extend).
+
+### Goal
+
+Three server operations resolve a `Seq` to its event: `GetEventsBySeq` (provenance —
+`ContextNode::source`, `AssistantMessage::source_deltas`, `SteeringDrained::into`,
+`CompactionCompleted::shadow`), crash recovery's dispatch lookup, and any UI showing where a
+context node came from. Without this each is an O(n) scan, and resolving a list of *m* seqs is
+O(n·m) — for a lookup that is O(1), because `append` guarantees `events[i].seq == Seq(i)`.
+
+### API
+
+```rust
+impl EventLog {
+    /// The event at `seq`, or `None` if it is past the end.
+    ///
+    /// O(1): `append` mints `Seq`s densely from zero and `append_event` enforces contiguity,
+    /// so `seq` is an index. That contiguity is an invariant of this type, not an assumption
+    /// about callers — see `AppendError::SeqOutOfOrder`.
+    pub fn get(&self, seq: Seq) -> Option<&Event>;
+}
+```
+
+Implement as a bounds-checked index, **not** a scan or a binary search. Convert with
+`usize::try_from(seq.0).ok()?` rather than `as usize`: on a 32-bit target a `u64` seq past
+`usize::MAX` would silently truncate and return the wrong event. Do not add a `HashMap`
+(Global Constraint 7) — there is nothing to index.
+
+### Tests (inline)
+
+1. `get_returns_the_event_at_that_seq` — build a 10-event log; for every `i`, `get(Seq(i))`
+   is `Some` and its `.seq` equals `Seq(i)`.
+2. `get_past_the_end_is_none` — `get(Seq(10))` and `get(Seq(9999))` on that log are `None`.
+2b. `get_rejects_a_seq_beyond_usize` — `get(Seq(u64::MAX))` is `None`, not a panic and not a
+   truncated index.
+3. `get_on_an_empty_log_is_none` — `EventLog::new(...).get(Seq(0))` is `None`.
+4. `get_agrees_with_events_slice` — for every `i`, `get(Seq(i)) == Some(&log.events()[i])`.
+   This is the assertion that pins the O(1) indexing to the contiguity invariant: if `Seq` ever
+   stopped being dense, this fails rather than silently returning the wrong event.
+5. `get_resolves_provenance` — project a log containing a shadow, take each
+   `ContextNode::source()`, and assert `get` returns an event whose body is a `SurfaceEvent`.
+
+### Acceptance criteria
+
+- O(1); no scan, no binary search, no new field on `EventLog`.
+- Test 4 present — it is what keeps the indexing honest.
+- `cargo test -p hephaestus-events` green; `python3 scripts/check_boundaries.py` green.
+
+---
+
+## Task 8: `Serialize` + `Deserialize` on `AppendError` and `LogViolation`
+
+**Added after the crate merged**, forced by the `server` crate's JSON-RPC ruling (see
+docs/design/server-crate.md §5.6 and §10 Q2/Q4). Prerequisite for server plan Task 1.
+
+**Files:** `crates/events/src/log.rs` (derive on `AppendError`),
+`crates/events/src/validate.rs` (derive on `LogViolation`).
+
+### Goal
+
+The client protocol is JSON-RPC 2.0, whose numeric `code` is only a coarse routing category.
+The full typed error rides in `error.data`, which is the entire reason that envelope costs us
+no taxonomy — and that requires both types to cross the wire. A client must be able to match on
+`AppendError::PreambleAlreadyPresent` instead of string-matching a `Display` message.
+
+`Deserialize` as well as `Serialize`: the REPL *decodes* these, it does not only encode them.
+
+### Change
+
+```rust
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+#[serde(tag = "error", rename_all = "snake_case")]
+pub enum AppendError { /* unchanged — 16 variants */ }
+
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+#[serde(tag = "violation", rename_all = "snake_case")]
+pub enum LogViolation { /* unchanged — 9 variants */ }
+```
+
+Internally tagged, matching the crate's convention. Distinct tag names (`"error"`,
+`"violation"`) so a value is self-describing when it appears nested in `ErrorData`.
+
+**Do not change any variant, field, or field name.** This task adds two derives and two serde
+attributes; if it touches anything else, it is out of scope. Every field type is already
+`Serialize + Deserialize` (`SurfaceKey`, `SurfaceRange`, `ToolCallId`, `Seq`, `StepId`,
+`SteerItemId`, `TurnId`), including `SurfaceRange`'s hand-written validating `Deserialize` —
+which now also guards these payloads, at no extra cost.
+
+**This freezes both shapes into the wire format.** Renaming a field is henceforth a protocol
+change, not a refactor. That is accepted at `SCHEMA_VERSION = 0` / `PROTOCOL_VERSION = 0` with
+no compatibility promises (docs/design.md 4.5); note it in a comment above each enum so the
+next person to reach for a rename knows what it costs.
+
+### Tests (inline)
+
+1. `append_errors_round_trip` — one value of **every** one of the 16 variants into a
+   `Vec<AppendError>`; serialize, deserialize, assert equality. Unit variants
+   (`PreambleAlreadyPresent`, `PreambleMissing`, `PreambleUnshadowable`, `WrongSession`) and
+   field-carrying ones (`ResultCoordinateMismatch`, `AppendIntoShadowedRange`,
+   `ReplaceAcrossOpenCall`) must all be covered.
+2. `log_violations_round_trip` — the same for all 9 `LogViolation` variants.
+3. `variant_tags_are_unique_and_snake_case` — for both enums, collect the `"error"` /
+   `"violation"` tag from each variant's JSON; assert all distinct, non-empty, and
+   `^[a-z][a-z0-9_]*$` (hand-rolled char check, no regex crate).
+4. `surface_range_validation_still_applies` — an `AppendError::RangeAlreadyShadowed` whose JSON
+   carries an inverted range (`from > through`) **fails** to deserialize. The Task 1 guard must
+   not be bypassable through this new door.
+5. `display_is_unchanged` — for three variants, assert `Display` output is byte-identical to
+   before this task (copy the expected strings from the existing `Display` tests). Adding a
+   serde tag must not perturb human-readable output.
+
+### Acceptance criteria
+
+- Exactly two derives and two `#[serde(tag = ...)]` attributes added; no variant, field, or
+  field name touched — `git diff` should be small enough to read at a glance.
+- No new dependency; `events` stays on `serde` + `serde_json` (Global Constraint 2).
+- Test 4 present — the new deserialization door does not bypass `SurfaceRange::new`.
+- `cargo test -p hephaestus-events` green; `python3 scripts/check_boundaries.py` green.
+
+---
+
+## Task 9: `NodeBody`'s wire shape
+
+**Added after the crate merged.** `protocol`'s `ContextNodeView` embeds `NodeBody`, so it must
+serialize — and the orphan rule puts the impl here, not there. Partially landed already: a bare
+`#[derive(Serialize, Deserialize)]` was added during server Task 2. **That derive is not
+enough**, and this task finishes the job.
+
+**Files:** `crates/events/src/projection.rs`.
+
+### Goal
+
+A bare derive freezes serde's *default* representation — externally tagged, PascalCase:
+`{"User":{"content":[…]}}`. That is wrong three ways: it violates the snake_case + explicit-tag
+convention every other serialized enum in this crate follows; it makes `NodeBody` the only
+tagged enum in the workspace with no `#[serde]` attribute; and it nests a pointless extra object
+level. Worse, a round-trip test passes under *any* self-consistent representation, so nothing
+catches it — which is exactly how it shipped green.
+
+### Change
+
+```rust
+/// WIRE FORMAT — see the freeze note below.
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+#[serde(tag = "role", rename_all = "snake_case")]
+pub enum NodeBody {
+    User { content: Vec<ContentBlock> },
+    Assistant { content: Vec<ContentBlock>, calls: Vec<ToolCallRef> },
+    ToolResult { call: ToolCallId, content: Vec<ContentBlock>, is_error: bool },
+}
+```
+
+Tag name `"role"`, ruled deliberately. This crate's convention is **not** a blanket `"type"` —
+it is a tag naming each enum's axis of variation (`"status"` on `ToolOutcome`, `"cause"` on
+`ShadowCause`, `"metric"` on `MetricSample`, `"as"` on `ShadowReplacement`). `NodeBody`'s axis
+is which role the node plays in the transcript, so `"role"`. It also makes a `log/context`
+response read almost exactly like a provider's own message array, which helps anyone diffing
+the two. All three variants are struct variants, so internal tagging is legal; `ContentBlock`'s
+`"type"` tag lives one level down inside `content` and cannot collide.
+
+**Do not change any variant or field name.** This task adds one serde attribute and tests.
+
+**Freeze note**, in a comment above the enum: `NodeBody` is wire format via
+`Response::Context`. Renaming a variant or a field is a protocol change (`PROTOCOL_VERSION`),
+not a refactor. Accepted at version 0 with no compatibility promises (docs/design.md 4.5).
+
+### Tests (inline)
+
+1. `node_body_wire_shape_is_pinned` — **assert literal JSON**, not a round-trip. For each
+   variant, assert the serialized string contains `"role":"user"` / `"role":"assistant"` /
+   `"role":"tool_result"`, and that no key `"User"`, `"Assistant"`, or `"ToolResult"` appears
+   anywhere. A round-trip test is satisfied by any self-consistent encoding and is why the bare
+   derive slipped through — this test is the one that actually constrains the format.
+2. `node_body_round_trips` — all three variants, including an `Assistant` with two
+   `ToolCallRef`s and a `ToolResult` with `is_error: true`.
+3. `tool_result_fields_are_flat` — the `ToolResult` variant's JSON has `role`, `call`,
+   `content`, `is_error` as **sibling** keys (internal tagging, no nesting).
+4. `content_block_tag_does_not_collide` — a `NodeBody::User` whose `content` holds a
+   `ContentBlock::Text` produces `"role":"user"` at the top level and `"type":"text"` inside
+   the content array, both present and distinct.
+
+### Acceptance criteria
+
+- One `#[serde(...)]` attribute added; no variant or field renamed.
+- Test 1 asserts literal tag strings — grep the test for `"role":"tool_result"`.
+- `NodeBody` is no longer the only serialized enum in the workspace without a serde attribute.
+- `cargo test -p hephaestus-events` green; `cargo test -p hephaestus-protocol` green (the
+  shape change ripples into `ContextView`); `python3 scripts/check_boundaries.py` green.
 
 ---
 

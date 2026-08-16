@@ -1,0 +1,436 @@
+//! The JSON-RPC 2.0 envelope: version validation, request/response/notification framing, and
+//! the v1 capability split (docs/design/server-crate.md §5.1, §5.2).
+
+use serde::{Deserialize, Serialize};
+
+use hephaestus_events::{Event, SessionId, ToolCallId};
+
+use crate::error::RpcError;
+use crate::request::Request;
+use crate::response::Response;
+
+/// Validating newtype: deserialization accepts ONLY the literal "2.0", so a non-JSON-RPC line
+/// fails at the envelope instead of somewhere confusing downstream. Hand-written
+/// `Deserialize`, same technique as `SurfaceRange` in `events` (Global Constraint 14 note).
+///
+/// `Serialize` is ALSO hand-written, deliberately deviating from a plain `#[derive(Serialize)]`:
+/// serde's derive maps a fieldless unit struct to `serialize_unit_struct`, which `serde_json`
+/// renders as JSON `null` — not the literal `"2.0"` this type exists to guarantee. A derived
+/// `Serialize` here would silently produce `"jsonrpc":null` on every envelope and break the
+/// very invariant the hand-written `Deserialize` enforces on the way back in.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct JsonRpcVersion;
+
+impl JsonRpcVersion {
+    /// The only value the wire format accepts.
+    pub const AS_STR: &'static str = "2.0";
+}
+
+impl Serialize for JsonRpcVersion {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(Self::AS_STR)
+    }
+}
+
+impl<'de> Deserialize<'de> for JsonRpcVersion {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let s = String::deserialize(d)?;
+        if s == JsonRpcVersion::AS_STR {
+            Ok(JsonRpcVersion)
+        } else {
+            Err(serde::de::Error::custom(format!(
+                "unsupported jsonrpc version {s:?}: only \"2.0\" is accepted"
+            )))
+        }
+    }
+}
+
+/// A JSON-RPC request identifier: either form JSON-RPC 2.0 permits.
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum RequestId {
+    /// A numeric id.
+    Number(u64),
+    /// A string id.
+    Text(String),
+}
+
+/// Client → server.
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+pub struct ClientMessage {
+    /// Must be the literal `"2.0"`.
+    pub jsonrpc: JsonRpcVersion,
+    /// `None` is a client notification; v1 defines none, so dispatch answers `-32600`.
+    pub id: Option<RequestId>,
+    /// The method and its parameters.
+    ///
+    /// `#[serde(flatten)]` and `deny_unknown_fields` are INCOMPATIBLE — do not add
+    /// `deny_unknown_fields` to this or any other struct in this module that flattens an
+    /// adjacently-tagged enum: serde will silently stop rejecting unknown members instead of
+    /// erroring, which defeats the point of "hardening" it.
+    #[serde(flatten)]
+    pub request: Request,
+}
+
+/// Server → client: either a response to a request or a pushed notification.
+///
+/// Untagged: discrimination is by shape alone (a response carries `id` + `result`/`error`, a
+/// notification carries `method` + `params` and no `id`). This is the one deliberately fragile
+/// spot in the envelope — see `server_message_untagged_discrimination`.
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum ServerMessage {
+    /// The answer to one `ClientMessage`.
+    Response(JsonRpcResponse),
+    /// A server-pushed event, uncorrelated with any request.
+    Notification(JsonRpcNotification),
+}
+
+/// The answer to one client request.
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+pub struct JsonRpcResponse {
+    /// Must be the literal `"2.0"`.
+    pub jsonrpc: JsonRpcVersion,
+    /// `None` only when the request was too malformed to recover an id.
+    pub id: Option<RequestId>,
+    /// The result or the error. See the flatten/`deny_unknown_fields` note on `ClientMessage`.
+    #[serde(flatten)]
+    pub outcome: Outcome,
+}
+
+/// A request's outcome: success or failure.
+///
+/// Deliberately NOT adjacently tagged like `Request`/`Notification`: its default (externally
+/// tagged) representation produces exactly JSON-RPC's `{"result": …}` / `{"error": …}` shape
+/// once flattened into `JsonRpcResponse`.
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Outcome {
+    /// The request succeeded.
+    Result(Response),
+    /// The request failed.
+    Error(RpcError),
+}
+
+/// A server-pushed notification: no `id`, because nothing answers it.
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+pub struct JsonRpcNotification {
+    /// Must be the literal `"2.0"`.
+    pub jsonrpc: JsonRpcVersion,
+    /// The notification method and its parameters. See the flatten/`deny_unknown_fields` note
+    /// on `ClientMessage`.
+    #[serde(flatten)]
+    pub notification: Notification,
+}
+
+/// Server-pushed events, framed as JSON-RPC notifications (docs/design/server-crate.md §5.4).
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+#[serde(tag = "method", content = "params")]
+pub enum Notification {
+    /// One event appended to a subscribed session's log.
+    #[serde(rename = "stream/event")]
+    Event {
+        /// The session the event belongs to.
+        session: SessionId,
+        /// The event itself.
+        event: Event,
+    },
+    /// A tool call awaiting a human decision. Nothing generates these until `core` lands
+    /// (docs/design/server-crate.md §7).
+    #[serde(rename = "approval/request")]
+    ApprovalRequest {
+        /// The approval being requested.
+        approval: ApprovalId,
+        /// The session the call belongs to.
+        session: SessionId,
+        /// What is being asked, and why.
+        request: ApprovalPrompt,
+    },
+}
+
+/// What is being asked, and why.
+///
+/// Opaque strings: `protocol` must not know about tools, sandboxes, or policies.
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+pub struct ApprovalPrompt {
+    /// The call awaiting approval.
+    pub call: ToolCallId,
+    /// A human-readable summary of what the call would do.
+    pub summary: String,
+    /// The policy that triggered the approval requirement.
+    pub policy: String,
+}
+
+/// Identifies one approval request, correlating a prompt with its eventual response.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct ApprovalId(pub u64);
+
+/// What this build serves, advertised at `initialize` (docs/design/server-crate.md §5.2).
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+pub struct Capabilities {
+    /// Capabilities this build serves.
+    pub served: Vec<Capability>,
+    /// Methods this protocol version defines that this build does NOT serve. Advertised at
+    /// `initialize` so a client greys out its UI instead of learning by error.
+    pub not_yet_served: Vec<Capability>,
+}
+
+/// One capability named in docs/design/server-crate.md §5.3.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Capability {
+    /// `session/create`, `session/resume`, `session/list`, `session/close`.
+    Sessions,
+    /// `log/append`.
+    Append,
+    /// `log/events`, `log/eventsBySeq`, `stream/subscribe`, `stream/unsubscribe`.
+    EventStream,
+    /// `log/context`.
+    Projection,
+    /// `log/export`.
+    Export,
+    /// `turn/submit`.
+    TurnExecution,
+    /// `turn/steer`, `turn/interrupt`.
+    Steering,
+    /// `approval/respond`.
+    Approvals,
+    /// `turn/compact`.
+    Compaction,
+}
+
+impl Capabilities {
+    /// Exactly the split in docs/design/server-crate.md §5.3: five methods served, four not
+    /// yet.
+    pub fn v1_without_loop() -> Self {
+        Capabilities {
+            served: vec![
+                Capability::Sessions,
+                Capability::Append,
+                Capability::EventStream,
+                Capability::Projection,
+                Capability::Export,
+            ],
+            not_yet_served: vec![
+                Capability::TurnExecution,
+                Capability::Steering,
+                Capability::Approvals,
+                Capability::Compaction,
+            ],
+        }
+    }
+
+    /// Whether this build serves `cap`.
+    pub fn serves(&self, cap: Capability) -> bool {
+        self.served.contains(&cap)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+
+    use hephaestus_events::{Preamble, SurfaceEvent, SystemPrompt};
+
+    use super::*;
+    use crate::error::codes;
+
+    fn sample_event() -> Event {
+        Event {
+            seq: hephaestus_events::Seq(0),
+            session: SessionId::new("s1"),
+            at: hephaestus_events::Timestamp(0),
+            body: hephaestus_events::EventBody::Surface(SurfaceEvent::Preamble(Preamble {
+                system_prompt: SystemPrompt("you are a helpful agent".to_string()),
+                tools: vec![],
+            })),
+        }
+    }
+
+    #[test]
+    fn version_field_rejects_anything_but_2_0() {
+        assert!(serde_json::from_str::<JsonRpcVersion>(r#""1.0""#).is_err());
+        assert!(serde_json::from_str::<JsonRpcVersion>(r#""2""#).is_err());
+        assert!(serde_json::from_str::<JsonRpcVersion>(r#""2.0""#).is_ok());
+    }
+
+    /// `version_field_rejects_anything_but_2_0` only exercises `JsonRpcVersion` in isolation.
+    /// The `jsonrpc` field is actually decoded alongside `#[serde(flatten)]` in `ClientMessage`,
+    /// and through untagged buffering + flatten in `ServerMessage` — neither path is guaranteed
+    /// to preserve a hand-written `Deserialize`'s error once serde's `ContentDeserializer` is
+    /// involved. This test proves rejection survives both real envelope paths, with a positive
+    /// control on each to prove the rejections are about the version and not the frame shape.
+    #[test]
+    fn envelope_rejects_wrong_jsonrpc_version() {
+        // ClientMessage: `jsonrpc` flattened alongside `Request` via `#[serde(flatten)]`.
+        assert!(serde_json::from_str::<ClientMessage>(
+            r#"{"jsonrpc":"1.0","id":1,"method":"initialize","params":{"protocol_version":0,"client":"c"}}"#
+        )
+        .is_err());
+        assert!(serde_json::from_str::<ClientMessage>(
+            r#"{"jsonrpc":"2","id":1,"method":"initialize","params":{"protocol_version":0,"client":"c"}}"#
+        )
+        .is_err());
+        assert!(serde_json::from_str::<ClientMessage>(
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocol_version":0,"client":"c"}}"#
+        )
+        .is_ok());
+
+        // ServerMessage: `jsonrpc` decoded through untagged buffering + flatten on the
+        // `JsonRpcResponse` arm. `Response` is internally tagged (`tag = "type"`), so
+        // `Response::Unsubscribed` serializes as `{"type":"unsubscribed","session":"s1"}`,
+        // giving `"result":{"type":"unsubscribed","session":"s1"}` once flattened.
+        assert!(
+            serde_json::from_str::<ServerMessage>(
+                r#"{"jsonrpc":"1.0","id":1,"result":{"type":"unsubscribed","session":"s1"}}"#
+            )
+            .is_err()
+        );
+        assert!(
+            serde_json::from_str::<ServerMessage>(
+                r#"{"jsonrpc":"2.0","id":1,"result":{"type":"unsubscribed","session":"s1"}}"#
+            )
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn request_serializes_as_method_and_params() {
+        let msg = ClientMessage {
+            jsonrpc: JsonRpcVersion,
+            id: Some(RequestId::Number(1)),
+            request: Request::Initialize {
+                protocol_version: 0,
+                client: "c".to_string(),
+            },
+        };
+        let json = serde_json::to_string(&msg).unwrap();
+        let value: serde_json::Value = serde_json::from_str(&json).unwrap();
+        let mut keys: Vec<&str> = value
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        keys.sort();
+        assert_eq!(keys, vec!["id", "jsonrpc", "method", "params"]);
+
+        let round_tripped: ClientMessage = serde_json::from_str(&json).unwrap();
+        assert_eq!(round_tripped, msg);
+    }
+
+    #[test]
+    fn request_id_accepts_numbers_and_strings() {
+        let n = RequestId::Number(42);
+        let json = serde_json::to_string(&n).unwrap();
+        assert_eq!(json, "42");
+        assert_eq!(serde_json::from_str::<RequestId>(&json).unwrap(), n);
+
+        let t = RequestId::Text("abc".to_string());
+        let json = serde_json::to_string(&t).unwrap();
+        assert_eq!(json, "\"abc\"");
+        assert_eq!(serde_json::from_str::<RequestId>(&json).unwrap(), t);
+    }
+
+    #[test]
+    fn notification_has_no_id() {
+        let note = JsonRpcNotification {
+            jsonrpc: JsonRpcVersion,
+            notification: Notification::Event {
+                session: SessionId::new("s1"),
+                event: sample_event(),
+            },
+        };
+        let json = serde_json::to_string(&note).unwrap();
+        let value: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert!(!value.as_object().unwrap().contains_key("id"));
+        assert!(json.contains("\"method\":\"stream/event\""));
+    }
+
+    #[test]
+    fn server_message_untagged_discrimination() {
+        let response = JsonRpcResponse {
+            jsonrpc: JsonRpcVersion,
+            id: Some(RequestId::Number(1)),
+            outcome: Outcome::Error(RpcError::invalid_request("bad")),
+        };
+        let response_json = serde_json::to_string(&response).unwrap();
+        match serde_json::from_str::<ServerMessage>(&response_json).unwrap() {
+            ServerMessage::Response(r) => assert_eq!(r, response),
+            ServerMessage::Notification(_) => panic!("decoded a response as a notification"),
+        }
+
+        let notification = JsonRpcNotification {
+            jsonrpc: JsonRpcVersion,
+            notification: Notification::Event {
+                session: SessionId::new("s1"),
+                event: sample_event(),
+            },
+        };
+        let notification_json = serde_json::to_string(&notification).unwrap();
+        match serde_json::from_str::<ServerMessage>(&notification_json).unwrap() {
+            ServerMessage::Notification(n) => assert_eq!(n, notification),
+            ServerMessage::Response(_) => panic!("decoded a notification as a response"),
+        }
+    }
+
+    #[test]
+    fn v1_capabilities_split_matches_the_spec() {
+        let caps = Capabilities::v1_without_loop();
+        assert_eq!(
+            caps.served,
+            vec![
+                Capability::Sessions,
+                Capability::Append,
+                Capability::EventStream,
+                Capability::Projection,
+                Capability::Export,
+            ]
+        );
+        assert_eq!(
+            caps.not_yet_served,
+            vec![
+                Capability::TurnExecution,
+                Capability::Steering,
+                Capability::Approvals,
+                Capability::Compaction,
+            ]
+        );
+
+        let all: BTreeSet<Capability> = [
+            Capability::Sessions,
+            Capability::Append,
+            Capability::EventStream,
+            Capability::Projection,
+            Capability::Export,
+            Capability::TurnExecution,
+            Capability::Steering,
+            Capability::Approvals,
+            Capability::Compaction,
+        ]
+        .into_iter()
+        .collect();
+
+        let served: BTreeSet<Capability> = caps.served.iter().copied().collect();
+        let not_yet: BTreeSet<Capability> = caps.not_yet_served.iter().copied().collect();
+
+        // Disjoint AND covering: a new `Capability` variant that is neither served nor
+        // declared unserved fails the coverage half of this assertion.
+        assert!(served.is_disjoint(&not_yet));
+        assert_eq!(&served | &not_yet, all);
+    }
+
+    #[test]
+    fn serves_predicate() {
+        let caps = Capabilities::v1_without_loop();
+        assert!(caps.serves(Capability::Sessions));
+        assert!(!caps.serves(Capability::TurnExecution));
+    }
+
+    // Keeps the `codes` import honest for this module's use of `RpcError::invalid_request`.
+    #[test]
+    fn invalid_request_uses_the_standard_code() {
+        assert_eq!(RpcError::invalid_request("x").code, codes::INVALID_REQUEST);
+    }
+}

@@ -4,6 +4,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use serde::{Deserialize, Serialize};
+
 use crate::event::{Event, EventBody};
 use crate::ids::{Seq, SessionId, StepId, Timestamp, ToolCallId};
 use crate::journal::JournalEvent;
@@ -138,6 +140,22 @@ impl EventLog {
     /// `true` if no event has been appended yet.
     pub fn is_empty(&self) -> bool {
         self.events.is_empty()
+    }
+
+    /// The event at `seq`, or `None` if it is past the end.
+    ///
+    /// O(1): `append` mints `Seq`s densely from zero and `append_event` enforces contiguity,
+    /// so `seq` is an index. That contiguity is an invariant of this type, not an assumption
+    /// about callers — see `AppendError::SeqOutOfOrder`.
+    ///
+    /// Converts via `usize::try_from(seq.0).ok()`, not `as usize`: on a 32-bit target a `u64`
+    /// seq past `usize::MAX` would silently truncate under `as`, and a truncated value can
+    /// land back IN BOUNDS — returning the wrong event instead of `None`. `try_from` makes
+    /// "does not fit in `usize`" its own `None`, not a bit-truncated alias for some other seq.
+    pub fn get(&self, seq: Seq) -> Option<&Event> {
+        usize::try_from(seq.0)
+            .ok()
+            .and_then(|index| self.events.get(index))
     }
 
     /// Runs every check `append`/`append_event` share, without mutating any index.
@@ -353,7 +371,14 @@ impl EventLog {
 }
 
 /// Everything `EventLog::append`/`append_event` can reject an append for.
-#[derive(Clone, PartialEq, Debug)]
+///
+/// **Wire format, frozen at `SCHEMA_VERSION = 0` / `PROTOCOL_VERSION = 0` (docs/design.md
+/// 4.5, no compatibility promises).** This rides the JSON-RPC `error.data` field verbatim
+/// (docs/design/server-crate.md §5.6) so a client can match on a specific variant instead of
+/// string-matching `Display`. Renaming a variant or field here is a protocol change, not a
+/// refactor.
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+#[serde(tag = "error", rename_all = "snake_case")]
 pub enum AppendError {
     /// A second `Preamble` was appended; a log may have at most one.
     PreambleAlreadyPresent,
@@ -1314,6 +1339,86 @@ mod tests {
     }
 
     #[test]
+    fn get_returns_the_event_at_that_seq() {
+        let mut log = EventLog::new(SessionId::new("s1"));
+        for i in 0..10u32 {
+            log.append(Timestamp(i as u64), journal_step_started(0, i))
+                .unwrap();
+        }
+        for i in 0..10u64 {
+            let event = log.get(Seq(i)).expect("seq within range");
+            assert_eq!(event.seq, Seq(i));
+        }
+    }
+
+    #[test]
+    fn get_past_the_end_is_none() {
+        let mut log = EventLog::new(SessionId::new("s1"));
+        for i in 0..10u32 {
+            log.append(Timestamp(i as u64), journal_step_started(0, i))
+                .unwrap();
+        }
+        assert_eq!(log.get(Seq(10)), None);
+        assert_eq!(log.get(Seq(9999)), None);
+    }
+
+    /// `events-crate-plan.md`'s `usize::try_from` amendment: a `Seq` beyond what `usize` can
+    /// hold must answer `None`, not panic and not (on a 32-bit target, where `as usize` would
+    /// truncate `u64::MAX` down to a small, potentially IN-BOUNDS value) a wrong event.
+    #[test]
+    fn get_rejects_a_seq_beyond_usize() {
+        let mut log = EventLog::new(SessionId::new("s1"));
+        for i in 0..10u32 {
+            log.append(Timestamp(i as u64), journal_step_started(0, i))
+                .unwrap();
+        }
+        assert_eq!(log.get(Seq(u64::MAX)), None);
+    }
+
+    #[test]
+    fn get_on_an_empty_log_is_none() {
+        let log = EventLog::new(SessionId::new("s1"));
+        assert_eq!(log.get(Seq(0)), None);
+    }
+
+    #[test]
+    fn get_agrees_with_events_slice() {
+        let mut log = EventLog::new(SessionId::new("s1"));
+        for i in 0..10u32 {
+            log.append(Timestamp(i as u64), journal_step_started(0, i))
+                .unwrap();
+        }
+        for i in 0..10usize {
+            assert_eq!(log.get(Seq(i as u64)), Some(&log.events()[i]));
+        }
+    }
+
+    #[test]
+    fn get_resolves_provenance() {
+        use crate::event::EventBody;
+        use crate::projection::project;
+
+        let mut log = log_with_preamble();
+        log.append(Timestamp(1), tool_call_dispatched_body("t1", 0, 0, 0))
+            .unwrap();
+        log.append(Timestamp(2), tool_result_body("t1", 0, 0, 0))
+            .unwrap();
+        let target = SurfaceKey::node(StepId::new(0, 0), Lane::Results, 0);
+        log.append(
+            Timestamp(3),
+            shadow_supersede_body(target, tool_result_replacement("t1")),
+        )
+        .unwrap();
+
+        let context = project(&log);
+        assert!(!context.nodes().is_empty());
+        for source in context.sources() {
+            let event = log.get(source).expect("provenance seq must resolve");
+            assert!(matches!(event.body, EventBody::Surface(_)));
+        }
+    }
+
+    #[test]
     fn surface_events_iterator_yields_only_surface() {
         let mut log = EventLog::new(SessionId::new("s1"));
         let s1 = log.append(Timestamp(0), preamble_body()).unwrap();
@@ -1335,6 +1440,162 @@ mod tests {
         assert_eq!(
             surface.iter().map(|(seq, _)| *seq).collect::<Vec<_>>(),
             vec![s1, s2, s3]
+        );
+    }
+
+    /// One value of every `AppendError` variant, unit and field-carrying alike.
+    fn all_append_errors() -> Vec<AppendError> {
+        vec![
+            AppendError::PreambleAlreadyPresent,
+            AppendError::PreambleMissing,
+            AppendError::KeyOccupied {
+                key: SurfaceKey::node(StepId::new(0, 0), Lane::Prelude, 0),
+                held_by: Seq(0),
+            },
+            AppendError::UnknownCall {
+                call: ToolCallId::new("t1"),
+            },
+            AppendError::DuplicateResult {
+                call: ToolCallId::new("t1"),
+            },
+            AppendError::ResultCoordinateMismatch {
+                call: ToolCallId::new("t1"),
+                expected: SurfaceKey::node(StepId::new(0, 0), Lane::Results, 0),
+                found: SurfaceKey::node(StepId::new(0, 1), Lane::Results, 3),
+            },
+            AppendError::SlotNotDense { index: 0, slot: 1 },
+            AppendError::ShadowTargetMissing {
+                key: SurfaceKey::node(StepId::new(0, 0), Lane::Results, 0),
+            },
+            AppendError::PreambleUnshadowable,
+            AppendError::AlreadySuperseded {
+                key: SurfaceKey::node(StepId::new(0, 0), Lane::Results, 0),
+            },
+            AppendError::RangeAlreadyShadowed {
+                range: SurfaceRange::new(StepId::new(0, 0), StepId::new(0, 1)).unwrap(),
+            },
+            AppendError::AppendIntoShadowedRange {
+                key: SurfaceKey::node(StepId::new(0, 2), Lane::Prelude, 1),
+                shadowed_by: Seq(1),
+            },
+            AppendError::ReplaceAcrossOpenCall {
+                range: SurfaceRange::new(StepId::new(0, 0), StepId::new(0, 1)).unwrap(),
+                call: ToolCallId::new("t1"),
+            },
+            AppendError::ReplacementRoleMismatch {
+                key: SurfaceKey::node(StepId::new(0, 0), Lane::Results, 0),
+            },
+            AppendError::SeqOutOfOrder {
+                expected: Seq(3),
+                found: Seq(5),
+            },
+            AppendError::WrongSession,
+        ]
+    }
+
+    /// Hand-rolled `^[a-z][a-z0-9_]*$` check — no regex crate (Global Constraint 2).
+    fn is_snake_case_tag(tag: &str) -> bool {
+        let mut chars = tag.chars();
+        match chars.next() {
+            Some(first) if first.is_ascii_lowercase() => {}
+            _ => return false,
+        }
+        chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+    }
+
+    #[test]
+    fn append_errors_round_trip() {
+        let errors = all_append_errors();
+        assert_eq!(errors.len(), 16, "one sample per AppendError variant");
+        let json = serde_json::to_string(&errors).unwrap();
+        let decoded: Vec<AppendError> = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded, errors);
+    }
+
+    #[test]
+    fn variant_tags_are_unique_and_snake_case() {
+        use crate::validate::LogViolation;
+
+        let mut append_tags = Vec::new();
+        for error in all_append_errors() {
+            let value = serde_json::to_value(&error).unwrap();
+            let tag = value
+                .get("error")
+                .and_then(|v| v.as_str())
+                .expect("AppendError JSON carries an `error` tag")
+                .to_string();
+            assert!(!tag.is_empty());
+            assert!(is_snake_case_tag(&tag), "not snake_case: {tag}");
+            append_tags.push(tag);
+        }
+        let mut unique_append = append_tags.clone();
+        unique_append.sort();
+        unique_append.dedup();
+        assert_eq!(
+            unique_append.len(),
+            append_tags.len(),
+            "duplicate AppendError tags: {append_tags:?}"
+        );
+
+        let mut violation_tags = Vec::new();
+        for violation in crate::validate::tests::all_log_violations() {
+            let value = serde_json::to_value(&violation).unwrap();
+            let tag = value
+                .get("violation")
+                .and_then(|v| v.as_str())
+                .expect("LogViolation JSON carries a `violation` tag")
+                .to_string();
+            assert!(!tag.is_empty());
+            assert!(is_snake_case_tag(&tag), "not snake_case: {tag}");
+            violation_tags.push(tag);
+        }
+        let mut unique_violation = violation_tags.clone();
+        unique_violation.sort();
+        unique_violation.dedup();
+        assert_eq!(
+            unique_violation.len(),
+            violation_tags.len(),
+            "duplicate LogViolation tags: {violation_tags:?}"
+        );
+        let _ = LogViolation::MissingPreamble; // keeps the import honest if the list above shrinks
+    }
+
+    #[test]
+    fn surface_range_validation_still_applies() {
+        // `AppendError::RangeAlreadyShadowed` carries a `SurfaceRange`; its hand-written
+        // `Deserialize` must still reject an inverted range even reached through this new
+        // door (the derived `Deserialize` on `AppendError` delegates field deserialization
+        // to `SurfaceRange`'s own impl, not a derived one).
+        let json = r#"{"error":"range_already_shadowed","range":{"from":{"turn":1,"step":0},"through":{"turn":0,"step":0}}}"#;
+        let result: Result<AppendError, _> = serde_json::from_str(json);
+        assert!(result.is_err(), "inverted range must not deserialize");
+    }
+
+    #[test]
+    fn display_is_unchanged() {
+        // Byte-identical to the `Display` output captured before this task added the serde
+        // derive/tag — pins that tagging the wire format does not perturb human-readable
+        // output.
+        assert_eq!(
+            AppendError::PreambleAlreadyPresent.to_string(),
+            "preamble already present: a log may have at most one"
+        );
+        assert_eq!(
+            AppendError::KeyOccupied {
+                key: SurfaceKey::node(StepId::new(0, 0), Lane::Prelude, 0),
+                held_by: Seq(3),
+            }
+            .to_string(),
+            "surface key Node { step: StepId { turn: TurnId(0), step: 0 }, lane: Prelude, slot: 0 } already occupied by Seq(3)"
+        );
+        assert_eq!(
+            AppendError::ResultCoordinateMismatch {
+                call: ToolCallId::new("t1"),
+                expected: SurfaceKey::node(StepId::new(0, 0), Lane::Results, 0),
+                found: SurfaceKey::node(StepId::new(0, 1), Lane::Results, 3),
+            }
+            .to_string(),
+            "ToolCallId(\"t1\") result landed at Node { step: StepId { turn: TurnId(0), step: 1 }, lane: Results, slot: 3 }, but its dispatch declared Node { step: StepId { turn: TurnId(0), step: 0 }, lane: Results, slot: 0 }"
         );
     }
 }

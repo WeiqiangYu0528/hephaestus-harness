@@ -9,6 +9,8 @@
 
 use std::collections::BTreeMap;
 
+use serde::{Deserialize, Serialize};
+
 use crate::content::{ContentBlock, SystemPrompt, ToolSchemaSnapshot};
 use crate::ids::{Seq, ToolCallId};
 use crate::log::EventLog;
@@ -36,7 +38,19 @@ pub struct ContextNode {
 }
 
 /// The content of a [`ContextNode`], by role.
-#[derive(Clone, PartialEq, Debug)]
+///
+/// `Serialize + Deserialize` so `protocol`'s `ContextView` (the wire projection DTO,
+/// docs/design/server-crate.md §5.7) can reuse this type verbatim instead of mirroring it.
+/// This does not reopen the closed-surface invariant: that invariant is about `ModelContext`
+/// having no public constructor and no `Deserialize`, not about the shape of one node's body.
+///
+/// WIRE FORMAT — internally tagged on `"role"`, snake_case, matching this crate's convention
+/// of tagging each enum by its axis of variation (`"status"` on `ToolOutcome`, `"cause"` on
+/// `ShadowCause`, `"metric"` on `MetricSample`). `NodeBody` is wire format via
+/// `Response::Context`, so renaming a variant or a field is a `PROTOCOL_VERSION` change, not a
+/// refactor — accepted at version 0 with no compatibility promises (docs/design.md 4.5).
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+#[serde(tag = "role", rename_all = "snake_case")]
 pub enum NodeBody {
     /// A message attributed to the human, or synthesized on their behalf.
     User {
@@ -605,5 +619,114 @@ mod tests {
                 _ => panic!("expected a ToolResult node"),
             }
         }
+    }
+
+    /// events plan Task 9. Asserts the LITERAL wire shape, not a round-trip: a round-trip
+    /// test is satisfied by any self-consistent encoding (which is exactly how the bare
+    /// `#[derive(Serialize, Deserialize)]` — externally tagged, PascalCase — slipped through
+    /// green). This test is the one that actually pins `#[serde(tag = "role", rename_all =
+    /// "snake_case")]`.
+    #[test]
+    fn node_body_wire_shape_is_pinned() {
+        let user = NodeBody::User {
+            content: vec![ContentBlock::text("hi")],
+        };
+        let assistant = NodeBody::Assistant {
+            content: vec![ContentBlock::text("ok")],
+            calls: vec![],
+        };
+        let tool_result = NodeBody::ToolResult {
+            call: ToolCallId::new("t1"),
+            content: vec![ContentBlock::text("done")],
+            is_error: false,
+        };
+
+        let user_json = serde_json::to_string(&user).unwrap();
+        let assistant_json = serde_json::to_string(&assistant).unwrap();
+        let tool_result_json = serde_json::to_string(&tool_result).unwrap();
+
+        assert!(user_json.contains(r#""role":"user""#), "{user_json}");
+        assert!(
+            assistant_json.contains(r#""role":"assistant""#),
+            "{assistant_json}"
+        );
+        assert!(
+            tool_result_json.contains(r#""role":"tool_result""#),
+            "{tool_result_json}"
+        );
+
+        for json in [&user_json, &assistant_json, &tool_result_json] {
+            assert!(!json.contains(r#""User""#), "found PascalCase key: {json}");
+            assert!(
+                !json.contains(r#""Assistant""#),
+                "found PascalCase key: {json}"
+            );
+            assert!(
+                !json.contains(r#""ToolResult""#),
+                "found PascalCase key: {json}"
+            );
+        }
+    }
+
+    #[test]
+    fn node_body_round_trips() {
+        let bodies = vec![
+            NodeBody::User {
+                content: vec![ContentBlock::text("hi")],
+            },
+            NodeBody::Assistant {
+                content: vec![ContentBlock::text("ok, reading two files")],
+                calls: vec![
+                    ToolCallRef {
+                        id: ToolCallId::new("t1"),
+                        slot: 0,
+                        name: "read".to_string(),
+                        args: serde_json::json!({"path": "a.txt"}),
+                    },
+                    ToolCallRef {
+                        id: ToolCallId::new("t2"),
+                        slot: 1,
+                        name: "read".to_string(),
+                        args: serde_json::json!({"path": "b.txt"}),
+                    },
+                ],
+            },
+            NodeBody::ToolResult {
+                call: ToolCallId::new("t1"),
+                content: vec![ContentBlock::text("boom")],
+                is_error: true,
+            },
+        ];
+
+        let json = serde_json::to_string(&bodies).unwrap();
+        let round_tripped: Vec<NodeBody> = serde_json::from_str(&json).unwrap();
+        assert_eq!(round_tripped, bodies);
+    }
+
+    #[test]
+    fn tool_result_fields_are_flat() {
+        let body = NodeBody::ToolResult {
+            call: ToolCallId::new("t1"),
+            content: vec![ContentBlock::text("done")],
+            is_error: true,
+        };
+        let value = serde_json::to_value(&body).unwrap();
+        let mut keys: Vec<&str> = value.as_object().unwrap().keys().map(String::as_str).collect();
+        keys.sort();
+        assert_eq!(keys, vec!["call", "content", "is_error", "role"]);
+    }
+
+    #[test]
+    fn content_block_tag_does_not_collide() {
+        let body = NodeBody::User {
+            content: vec![ContentBlock::text("hi")],
+        };
+        let value = serde_json::to_value(&body).unwrap();
+        assert_eq!(value.get("role").and_then(|v| v.as_str()), Some("user"));
+        let content = value.get("content").and_then(|v| v.as_array()).unwrap();
+        assert_eq!(
+            content[0].get("type").and_then(|v| v.as_str()),
+            Some("text")
+        );
     }
 }

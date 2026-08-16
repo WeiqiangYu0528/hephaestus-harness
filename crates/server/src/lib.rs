@@ -1,4 +1,21 @@
+#![forbid(unsafe_code)]
+#![deny(missing_docs)]
 //! Core-as-service: owns the SQLite event log (single writer) and exposes
 //! the versioned client protocol (docs/design.md 2.2, 3.1).
 //!
-//! Internal dependencies: core, protocol, events.
+//! Internal dependencies: protocol, events. `hephaestus-core` returns once turn execution
+//! lands (docs/plans/server-crate-plan.md, Global Constraint 9).
+
+pub mod dispatch;
+pub mod recovery;
+pub mod schema;
+pub mod store;
+pub mod subscriptions;
+pub mod transport;
+
+pub use dispatch::*;
+pub use recovery::*;
+pub use schema::*;
+pub use store::*;
+pub use subscriptions::*;
+pub use transport::*;
