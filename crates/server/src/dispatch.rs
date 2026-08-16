@@ -1315,22 +1315,13 @@ mod tests {
         }
     }
 
-    /// Minimal `tempfile`-free tempdir, mirroring `store::tests::temp_db_path` — needed here
-    /// only by `events_filters_by_kind_through_dispatch`, which must exercise a *fresh*
-    /// `SessionStore` over the same on-disk file to prove the residency split at the dispatch
-    /// layer (an in-memory `:memory:` store can never be "not loaded" by a second connection).
-    fn temp_db_path() -> std::path::PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "hephaestus-dispatch-test-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        dir.join("session.db")
-    }
+    // `temp_db_path` — process id + an atomic counter, unique per call even under a parallel
+    // `cargo test` run — is shared from `store::tests`; needed here by
+    // `events_filters_by_kind_through_dispatch` and
+    // `reads_on_an_unloaded_session_say_not_loaded`, each of which must exercise a *fresh*
+    // `SessionStore` over the same on-disk file (an in-memory `:memory:` store can never be
+    // "not loaded" by a second connection).
+    use crate::store::temp_db_path;
 
     /// Fix batch (plan amendment 39f6d6e), test `events_by_seq_reports_missing_seqs`: a mix of
     /// present and absent seqs answers `-32008`/`ErrorData::UnknownSeq` naming EXACTLY the
@@ -1875,7 +1866,10 @@ mod tests {
                 kinds: None,
             },
         ));
-        assert!(matches!(expect_result(&events_out), Response::Events { .. }));
+        assert!(matches!(
+            expect_result(&events_out),
+            Response::Events { .. }
+        ));
 
         // After `session/resume`, all four succeed.
         let resume_out = server.handle(msg(
@@ -1907,7 +1901,10 @@ mod tests {
                 seqs: vec![Seq(0)],
             },
         ));
-        assert!(matches!(expect_result(&by_seq_out), Response::Events { .. }));
+        assert!(matches!(
+            expect_result(&by_seq_out),
+            Response::Events { .. }
+        ));
 
         let append_out = server.handle(msg(
             11,
@@ -1932,5 +1929,53 @@ mod tests {
             expect_result(&export_out),
             Response::Exported { .. }
         ));
+    }
+
+    /// Task 1b test 5 — the queued gap: `StoreError::Poisoned`'s `Display` folds the cause in
+    /// (`store::store_error` uses `err.to_string()`, not a generic per-variant message), but
+    /// nothing pinned that the WIRE `RpcError.message` actually carries it, until now. Poisons
+    /// a session with the same `PRAGMA query_only = ON` technique
+    /// `store::tests::close_session_poisoning_requires_reload` uses in-module, then asserts the
+    /// resulting message contains the underlying rusqlite cause text and `data` is
+    /// `Session { state: Poisoned }`.
+    #[test]
+    fn poisoned_error_carries_the_cause_on_the_wire() {
+        let mut server = test_server();
+        server.handle(initialize(1));
+        let session = expect_session_created(&mut server, 2);
+
+        server
+            .store
+            .conn_for_test()
+            .execute_batch("PRAGMA query_only = ON;")
+            .unwrap();
+
+        let out = server.handle(msg(
+            3,
+            Request::Append {
+                session: session.clone(),
+                events: vec![preamble_draft(1)],
+            },
+        ));
+
+        match &only_response(&out).outcome {
+            Outcome::Error(e) => {
+                assert_eq!(e.code, -32001);
+                assert_eq!(
+                    e.data,
+                    Some(ErrorData::Session {
+                        session: session.clone(),
+                        state: SessionErrorKind::Poisoned,
+                    })
+                );
+                assert!(
+                    e.message.contains("sqlite error:"),
+                    "expected the underlying rusqlite cause text folded into the wire message, \
+                     got: {}",
+                    e.message
+                );
+            }
+            other => panic!("expected an error, got {other:?}"),
+        }
     }
 }
