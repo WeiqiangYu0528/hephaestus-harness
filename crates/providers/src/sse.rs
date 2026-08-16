@@ -157,7 +157,9 @@ impl<R: BufRead> Iterator for SseReader<R> {
 // `crates/providers/tests/support/mod.rs`, where every dialect's fixture-replay harness
 // (`normalize_at_all_chunk_sizes`) now provides this module's chunk-boundary coverage
 // transitively — every fixture test exercises `SseReader` at chunk sizes 1, 3, 7, 64, and
-// whole-file. It is not duplicated here; `chunk_boundaries_are_invisible` (below) moved with it.
+// whole-file. It is not duplicated here; the Task 1 unit test that once lived below it,
+// `chunk_boundaries_are_invisible`, was deleted (not moved) — its coverage is now the fixture
+// harness's, not a standalone test in this file.
 
 #[cfg(test)]
 mod tests {

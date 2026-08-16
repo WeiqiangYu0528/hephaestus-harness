@@ -565,6 +565,137 @@ fn http_error_body_instead_of_sse_is_classified() {
 }
 
 // ---------------------------------------------------------------------------------------
+// Malformed tool arguments are a hard, named error — mirrors Task 4's test 11. This is the
+// terminality-contract regression suite (spec §3.1): a parse failure discovered while closing
+// one tool call must not let ANY further `Ok` slip in behind the `Err` it queues, whether that
+// close is triggered by the next call starting (case A/F) or by the stream's true end (case B).
+// ---------------------------------------------------------------------------------------
+
+#[test]
+fn unparseable_tool_arguments_next_call_starts_is_internal_error() {
+    // Case A/F: `call_BAD`'s arguments never become valid JSON. It is only ever finalized when
+    // `call_GOOD` starts (`open_tool_call`'s "the next one starting closes the previous one"
+    // rule) — so the failure surfaces from INSIDE the handling of `call_GOOD`'s opening chunk,
+    // not between two top-level loop iterations. Before the fix, `open_tool_call` pushed
+    // `call_GOOD`'s `BlockStarted` (and a later `Delta`) right behind the `Err` it had just
+    // queued for `call_BAD` — exactly the §3.1 violation this test exists to catch.
+    let bytes = format!(
+        "{}{}{}",
+        frame(r#"{"choices":[{"index":0,"delta":{"role":"assistant"},"finish_reason":null}]}"#),
+        frame(
+            r#"{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_BAD","function":{"name":"bash","arguments":"{\"cmd\":"}}]},"finish_reason":null}]}"#
+        ),
+        frame(
+            r#"{"choices":[{"index":0,"delta":{"tool_calls":[{"index":1,"id":"call_GOOD","function":{"name":"read","arguments":"{}"}}]},"finish_reason":null}]}"#
+        ),
+    )
+    .into_bytes();
+
+    let events = normalize(&bytes);
+    match events.last().unwrap() {
+        Err(e) => {
+            assert_eq!(e.class, ErrorClass::Internal);
+            assert!(e.message.contains("bash"), "message: {}", e.message);
+        }
+        other => panic!("expected Err(Internal), got {other:?}"),
+    }
+    assert!(
+        !events.iter().any(|e| matches!(
+            e,
+            Ok(ProviderEvent::BlockStarted {
+                kind: BlockKind::ToolUse { name, .. },
+                ..
+            }) if name == "read"
+        )),
+        "call_GOOD must never have been opened once call_BAD's close failed: {events:?}"
+    );
+
+    // Fusion, checked directly against one normalizer instance (not through the chunk-replay
+    // harness), mirroring Task 4's `midstream_error_is_terminal_and_fused`.
+    let mut normalizer = OpenAiNormalizer::new(
+        std::io::BufReader::new(&bytes[..]),
+        "test-provider".to_string(),
+        "fallback-model".to_string(),
+    );
+    let mut saw_err = false;
+    for event in &mut normalizer {
+        if event.is_err() {
+            saw_err = true;
+        }
+    }
+    assert!(saw_err, "the stream must yield an Err before ending");
+    assert_eq!(normalizer.next(), None);
+    assert_eq!(normalizer.next(), None);
+}
+
+#[test]
+fn unparseable_tool_arguments_then_clean_eof_is_internal_error() {
+    // Case B: `call_BAD2`'s arguments never become valid JSON, and the stream simply ends
+    // (clean EOF, no `finish_reason`, no `[DONE]`) — so the failure surfaces from `finalize`'s
+    // call to `close_open_content`, tolerance rule 3's own code path. Before the fix, `finalize`
+    // pushed `ToolBatchInvalidated`/`Finished` unconditionally after that call, so a turn that
+    // failed to parse its arguments ALSO reported a successful `Finished { EndTurn }` — a turn
+    // that both failed and succeeded, exactly what §3.1 exists to prevent.
+    let bytes = format!(
+        "{}{}",
+        frame(r#"{"choices":[{"index":0,"delta":{"role":"assistant"},"finish_reason":null}]}"#),
+        frame(
+            r#"{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_BAD2","function":{"name":"bash","arguments":"{\"cmd\":"}}]},"finish_reason":null}]}"#
+        ),
+    )
+    .into_bytes();
+
+    let events = normalize(&bytes);
+    match events.last().unwrap() {
+        Err(e) => {
+            assert_eq!(e.class, ErrorClass::Internal);
+            assert!(e.message.contains("bash"), "message: {}", e.message);
+        }
+        other => panic!("expected Err(Internal), got {other:?}"),
+    }
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e, Ok(ProviderEvent::Finished { .. }))),
+        "a turn that failed to parse its arguments must never also report Finished: {events:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------------------
+// I2: a nullable `"error"` field present on every chunk must not be read as an error frame.
+// ---------------------------------------------------------------------------------------
+
+#[test]
+fn null_error_field_does_not_kill_a_valid_stream() {
+    // Several OpenAI-compatible gateways carry a nullable `error` field on every chunk (present,
+    // but `null`, on success). The error-frame detector must only treat a non-null `"error"`
+    // value as an error — `v.get("error").is_some()` alone is true even for `"error": null`.
+    let bytes = format!(
+        "{}{}{}",
+        frame(
+            r#"{"error":null,"choices":[{"index":0,"delta":{"role":"assistant","content":"hi"},"finish_reason":null}]}"#
+        ),
+        frame(r#"{"error":null,"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}"#),
+        frame(
+            r#"{"error":null,"choices":[],"usage":{"prompt_tokens":1,"completion_tokens":1}}"#
+        ),
+    )
+    .into_bytes();
+
+    let events = normalize(&bytes);
+    assert!(
+        events.iter().all(|e| e.is_ok()),
+        "a null error field must not fail the stream: {events:?}"
+    );
+    match events.last().unwrap() {
+        Ok(ProviderEvent::Finished { stop_reason, .. }) => {
+            assert_eq!(*stop_reason, StopReason::EndTurn)
+        }
+        other => panic!("expected Finished(EndTurn), got {other:?}"),
+    }
+}
+
+// ---------------------------------------------------------------------------------------
 // A fields-only SSE frame (keepalive) is ignored — mirrors the equivalent Anthropic test
 // (Task 4 review carry, fixed in sse.rs).
 // ---------------------------------------------------------------------------------------

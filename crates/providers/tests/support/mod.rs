@@ -54,9 +54,65 @@ impl<R: Read> Read for ChunkedReader<R> {
 /// coprime with every frame length in the fixtures; `usize::MAX` is the whole file.
 pub const CHUNK_SIZES: [usize; 5] = [1, 3, 7, 64, usize::MAX];
 
-/// Runs `normalize` over `fixture` at every size in `CHUNK_SIZES` and asserts all five produce
-/// the identical sequence, then returns it. **Every fixture test goes through this**, so chunk
-/// invariance is structural rather than remembered.
+/// Structural terminality assertion (spec §3.1): a well-formed normalized sequence contains
+/// **at most one** `Err`, and if present it is the LAST item; otherwise it contains **exactly
+/// one** `Finished` and it is the last item. Any other shape — an `Err` buried mid-sequence, an
+/// `Err` and a `Finished` both present, more than one of either, or a fully-drained sequence
+/// with neither — is a defect: a turn that both failed and succeeded, or one that never
+/// terminated at all.
+///
+/// Called from `normalize_at_all_chunk_sizes` for every chunk size of every fixture, in both
+/// dialect suites, so the contract is checked structurally rather than remembered per-test (the
+/// Task 5 review carry: `OpenAiNormalizer` violated exactly this before the fix — a malformed
+/// tool call's `Err` landed behind further `Ok`s pushed by the same call chain).
+pub fn assert_terminality(events: &[Result<ProviderEvent, ProviderError>]) {
+    let err_positions: Vec<usize> = events
+        .iter()
+        .enumerate()
+        .filter(|(_, e)| e.is_err())
+        .map(|(i, _)| i)
+        .collect();
+    let finished_positions: Vec<usize> = events
+        .iter()
+        .enumerate()
+        .filter(|(_, e)| matches!(e, Ok(ProviderEvent::Finished { .. })))
+        .map(|(i, _)| i)
+        .collect();
+
+    assert!(
+        err_positions.len() <= 1,
+        "at most one Err allowed (spec §3.1): {events:?}"
+    );
+    assert!(
+        finished_positions.len() <= 1,
+        "at most one Finished allowed (spec §3.1): {events:?}"
+    );
+
+    match (err_positions.first(), finished_positions.first()) {
+        (Some(_), Some(_)) => panic!(
+            "a stream may not contain BOTH an Err and a Finished — a turn cannot both fail and \
+             succeed (spec §3.1): {events:?}"
+        ),
+        (Some(&pos), None) => assert_eq!(
+            pos,
+            events.len() - 1,
+            "Err must be the last item (spec §3.1): {events:?}"
+        ),
+        (None, Some(&pos)) => assert_eq!(
+            pos,
+            events.len() - 1,
+            "Finished must be the last item (spec §3.1): {events:?}"
+        ),
+        (None, None) => panic!(
+            "a fully-drained stream must end in either Err or Finished (spec §3.1): {events:?}"
+        ),
+    }
+}
+
+/// Runs `normalize` over `fixture` at every size in `CHUNK_SIZES`, asserts the terminality
+/// contract (`assert_terminality`) holds at each size, asserts all five produce the identical
+/// sequence, then returns it. **Every fixture test goes through this**, so chunk invariance AND
+/// terminality are both structural rather than remembered.
 pub fn normalize_at_all_chunk_sizes<'a, F, I>(
     bytes: &'a [u8],
     make: F,
@@ -70,6 +126,7 @@ where
         let reader = ChunkedReader::new(bytes, chunk);
         let buffered: Box<dyn std::io::BufRead + 'a> = Box::new(std::io::BufReader::new(reader));
         let events: Vec<Result<ProviderEvent, ProviderError>> = make(buffered).collect();
+        assert_terminality(&events);
         match &reference {
             Some(expected) => assert_eq!(&events, expected, "mismatch at chunk size {chunk}"),
             None => reference = Some(events),

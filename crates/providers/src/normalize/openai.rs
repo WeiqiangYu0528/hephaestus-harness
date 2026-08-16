@@ -132,9 +132,17 @@ impl<R: std::io::BufRead> OpenAiNormalizer<R> {
     /// Opens a new tool call. Per the "a tool call's last chunk is (the next one starting, or
     /// the stream ending)" rule (spec §5.3), starting a new call is exactly what closes
     /// whichever call was previously open — so this always finalizes `current_call` first.
-    fn open_tool_call(&mut self, id: String, name: String) -> usize {
+    ///
+    /// Returns `None` when finalizing the previous call just terminated the stream (its
+    /// arguments never became valid JSON): the terminality contract (spec §3.1) requires an
+    /// `Err`, once queued, to be the LAST item, so the caller must stop immediately rather than
+    /// opening — and then pushing `BlockStarted`/`Delta` events for — the next call.
+    fn open_tool_call(&mut self, id: String, name: String) -> Option<usize> {
         if let Some(prev) = self.current_call.take() {
             self.finalize_tool_call(prev);
+            if self.terminated {
+                return None;
+            }
         }
         let block = self.next_block;
         self.next_block += 1;
@@ -159,7 +167,7 @@ impl<R: std::io::BufRead> OpenAiNormalizer<R> {
                 name,
             },
         }));
-        pos
+        Some(pos)
     }
 
     /// Parses `calls[pos]`'s accumulated JSON and emits `ToolCallParsed`, or fails the stream
@@ -231,7 +239,12 @@ impl<R: std::io::BufRead> OpenAiNormalizer<R> {
                         .as_ref()
                         .and_then(|f| f.name.clone())
                         .unwrap_or_default();
-                    let pos = self.open_tool_call(id, name);
+                    // `open_tool_call` may have just finalized (and failed) the previously open
+                    // call — propagate that immediately rather than registering/using a call
+                    // that was never opened (spec §3.1: nothing may follow the `Err` it queued).
+                    let Some(pos) = self.open_tool_call(id, name) else {
+                        return;
+                    };
                     self.by_index.insert(idx, pos);
                     pos
                 }
@@ -243,7 +256,10 @@ impl<R: std::io::BufRead> OpenAiNormalizer<R> {
                         .as_ref()
                         .and_then(|f| f.name.clone())
                         .unwrap_or_default();
-                    self.open_tool_call(id, name)
+                    let Some(pos) = self.open_tool_call(id, name) else {
+                        return;
+                    };
+                    pos
                 }
                 None => match self.current_call {
                     Some(pos) => pos,
@@ -317,15 +333,20 @@ impl<R: std::io::BufRead> OpenAiNormalizer<R> {
 
         // An error frame arrives one of two ways on this wire: Anthropic-style, with an explicit
         // `event: error` name (some proxies add this even on the generic dialect); or bare, as a
-        // `data:` line whose JSON has a top-level `"error"` key and no `event:` name at all — a
-        // server that started an event-stream response and then failed before it ever picked an
-        // event name ("non-SSE error bodies", the plan's shared-with-Task-4 note). Detected on
-        // shape rather than the `event:` label so both funnel through the one classifier both
-        // dialects share.
+        // `data:` line whose JSON has a top-level, NON-NULL `"error"` key and no `event:` name at
+        // all — a server that started an event-stream response and then failed before it ever
+        // picked an event name ("non-SSE error bodies", the plan's shared-with-Task-4 note).
+        // Detected on shape rather than the `event:` label so both funnel through the one
+        // classifier both dialects share.
+        //
+        // The non-null check matters: several OpenAI-compatible gateways carry a nullable
+        // `error` field on EVERY chunk, present but `"error": null` on success, so
+        // `v.get("error").is_some()` alone would fail the first chunk of every stream those
+        // gateways serve.
         let looks_like_error = frame.event.as_deref() == Some("error")
             || serde_json::from_str::<serde_json::Value>(data)
                 .ok()
-                .is_some_and(|v| v.get("error").is_some());
+                .is_some_and(|v| v.get("error").is_some_and(|e| !e.is_null()));
         if looks_like_error {
             let wire = WireError::parse(data);
             let class = classify::classify(None, &wire);
@@ -426,6 +447,14 @@ impl<R: std::io::BufRead> OpenAiNormalizer<R> {
             if let Some(fr) = finish_reason {
                 self.finish_reason_wire = Some(fr);
                 self.close_open_content();
+                // `close_open_content` may finalize (and fail) a still-open tool call. Stop
+                // immediately rather than falling through to the usage stash below — harmless
+                // today (it sets bookkeeping fields, not events), but the terminality contract
+                // (spec §3.1) is a property of the whole call chain, not of what currently
+                // happens to follow a given call site.
+                if self.terminated {
+                    return;
+                }
             }
         }
 
@@ -451,8 +480,16 @@ impl<R: std::io::BufRead> OpenAiNormalizer<R> {
     /// which `Iterator::next` maps to `ErrorClass::Transport` regardless of this function — only
     /// a *cleanly closed* incomplete response is affected. `truncated_stream_is_transport_error`
     /// (in `tests/normalize_openai.rs`) is what keeps this boundary honest.
+    ///
+    /// `close_open_content` can itself fail the stream — finalizing a still-open tool call whose
+    /// arguments never became valid JSON. When it does, this function must stop immediately: the
+    /// terminality contract (spec §3.1) requires the `Err` it just queued to be the LAST item, so
+    /// a turn that failed to parse its arguments must never also report a successful `Finished`.
     fn finalize(&mut self) {
         self.close_open_content();
+        if self.terminated {
+            return;
+        }
 
         let invalidated =
             self.tool_block_seen && self.finish_reason_wire.as_deref() == Some("length");
