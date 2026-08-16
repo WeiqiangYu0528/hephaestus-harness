@@ -1,0 +1,210 @@
+//! Test-only helpers shared by every tool's test module (spec §10). Not part of the public
+//! API: this module is private and only reachable as `crate::testutil` from within the crate.
+
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+
+use crate::ops::{DirEntry, ExecOperations, ExecOutcome, ExecRequest, FileMeta, FsOperations};
+use crate::tool::ToolContext;
+
+/// Temporary directory under `std::env::temp_dir()`, named from the pid and an atomic
+/// counter, recursively deleted on `Drop`. Not `tempfile` — see spec §10.
+pub(crate) struct TempDir {
+    path: PathBuf,
+}
+
+static COUNTER: AtomicU64 = AtomicU64::new(0);
+
+impl TempDir {
+    pub(crate) fn new(label: &str) -> Self {
+        let pid = std::process::id();
+        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!("hephaestus-tools-{label}-{pid}-{n}"));
+        std::fs::create_dir_all(&path).expect("create TempDir");
+        TempDir { path }
+    }
+
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Creates parent directories, writes the file, returns its absolute path.
+    pub(crate) fn write(&self, rel: &str, contents: &str) -> PathBuf {
+        let full = self.path.join(rel);
+        if let Some(parent) = full.parent() {
+            std::fs::create_dir_all(parent).expect("create TempDir fixture parent");
+        }
+        std::fs::write(&full, contents).expect("write TempDir fixture");
+        full
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
+
+/// Which operation, on which path, should fail — and how.
+///
+/// `Write`, `ReadDir`, and `Stat` have no caller yet: `read` (Task 1) only needs `ReadFile`.
+/// They exist now because this module is "shared by every later task" (spec §10) and `write`,
+/// `glob`, and directory-walking tools need them next; `#[allow(dead_code)]` keeps this file
+/// from churning every time a task starts using one.
+#[allow(dead_code)]
+pub(crate) enum FailOn {
+    /// Fail `read_file` on this path.
+    ReadFile(PathBuf, io::ErrorKind),
+    /// Fail `write_file_atomic` on this path.
+    Write(PathBuf, io::ErrorKind),
+    /// Fail `read_dir` on this path.
+    ReadDir(PathBuf, io::ErrorKind),
+    /// Fail `stat` on this path.
+    Stat(PathBuf, io::ErrorKind),
+}
+
+/// Wraps another `FsOperations` and returns a configured error for one operation on one
+/// path. The fault-injection seam Global Constraint 4 requires.
+pub(crate) struct FailingFs<'a> {
+    inner: &'a dyn FsOperations,
+    fail: FailOn,
+}
+
+impl<'a> FailingFs<'a> {
+    pub(crate) fn new(inner: &'a dyn FsOperations, fail: FailOn) -> Self {
+        FailingFs { inner, fail }
+    }
+}
+
+impl FsOperations for FailingFs<'_> {
+    fn read_file(&self, path: &Path) -> io::Result<Vec<u8>> {
+        if let FailOn::ReadFile(p, kind) = &self.fail
+            && p.as_path() == path
+        {
+            return Err(io::Error::new(
+                *kind,
+                format!("injected failure reading {}", p.display()),
+            ));
+        }
+        self.inner.read_file(path)
+    }
+
+    fn write_file_atomic(&self, path: &Path, bytes: &[u8]) -> io::Result<()> {
+        if let FailOn::Write(p, kind) = &self.fail
+            && p.as_path() == path
+        {
+            return Err(io::Error::new(
+                *kind,
+                format!("injected failure writing {}", p.display()),
+            ));
+        }
+        self.inner.write_file_atomic(path, bytes)
+    }
+
+    fn create_dir_all(&self, path: &Path) -> io::Result<()> {
+        self.inner.create_dir_all(path)
+    }
+
+    fn stat(&self, path: &Path) -> io::Result<FileMeta> {
+        if let FailOn::Stat(p, kind) = &self.fail
+            && p.as_path() == path
+        {
+            return Err(io::Error::new(
+                *kind,
+                format!("injected failure stat {}", p.display()),
+            ));
+        }
+        self.inner.stat(path)
+    }
+
+    fn read_dir(&self, path: &Path) -> io::Result<Vec<DirEntry>> {
+        if let FailOn::ReadDir(p, kind) = &self.fail
+            && p.as_path() == path
+        {
+            return Err(io::Error::new(
+                *kind,
+                format!("injected failure read_dir {}", p.display()),
+            ));
+        }
+        self.inner.read_dir(path)
+    }
+}
+
+/// `ExecOperations` that always errors. Lets tasks 1-4 build a `ToolContext` without the
+/// exec implementation, which lands in Task 5.
+pub(crate) struct NoExec;
+
+impl ExecOperations for NoExec {
+    fn run(&self, _req: ExecRequest<'_>) -> io::Result<ExecOutcome> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "NoExec: exec lands in Task 5",
+        ))
+    }
+}
+
+static NO_EXEC: NoExec = NoExec;
+
+/// `ToolContext` over a `TempDir` with `LocalFsOperations`, `NoExec`, and a 1 s timeout.
+pub(crate) fn ctx<'a>(cwd: &'a Path, fs: &'a dyn FsOperations) -> ToolContext<'a> {
+    ToolContext {
+        cwd,
+        fs,
+        exec: &NO_EXEC,
+        exec_timeout: Duration::from_secs(1),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ops::local::LocalFsOperations;
+
+    #[test]
+    fn temp_dir_write_creates_parents_and_is_readable() {
+        let dir = TempDir::new("testutil-write");
+        let path = dir.write("nested/a.txt", "hi");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "hi");
+        assert!(path.starts_with(dir.path()));
+    }
+
+    #[test]
+    fn temp_dir_removes_itself_on_drop() {
+        let path = {
+            let dir = TempDir::new("testutil-drop");
+            dir.path().to_path_buf()
+        };
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn failing_fs_injects_configured_error_only_for_matching_path() {
+        let dir = TempDir::new("testutil-failing-fs");
+        let target = dir.write("a.txt", "content");
+        let other = dir.write("b.txt", "content");
+        let local = LocalFsOperations;
+        let failing = FailingFs::new(
+            &local,
+            FailOn::ReadFile(target.clone(), io::ErrorKind::PermissionDenied),
+        );
+
+        let err = failing.read_file(&target).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+
+        // A different path is untouched — the fake only fails the one path it was told to.
+        assert!(failing.read_file(&other).is_ok());
+    }
+
+    #[test]
+    fn no_exec_always_errors() {
+        let req = ExecRequest {
+            command: "true",
+            cwd: Path::new("/"),
+            env: crate::ops::EnvSpec::Inherit,
+            timeout: Duration::from_secs(1),
+        };
+        assert!(NoExec.run(req).is_err());
+    }
+}
