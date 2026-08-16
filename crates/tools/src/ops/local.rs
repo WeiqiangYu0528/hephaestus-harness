@@ -189,6 +189,17 @@ mod tests {
         let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o7777;
         assert_eq!(mode, 0o600);
         assert_eq!(fs::read_to_string(&path).unwrap(), "new");
+
+        // The existing-file path creates its temp file at a restrictive mode up front (see the
+        // comment in `write_file_atomic`), a second step from the new-file path's plain
+        // `fs::write` — so it gets its own leftover-temp assertion rather than relying on
+        // `write_file_atomic_leaves_no_temp_file_behind`, which only exercises the `None`
+        // branch.
+        let names: Vec<String> = fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, vec!["secret.txt".to_string()]);
     }
 
     #[test]
