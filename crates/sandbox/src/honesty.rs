@@ -180,10 +180,8 @@ impl Unenforced {
 /// The caveat set of the macOS Seatbelt backend. `&'static` because the set is a property of
 /// the backend, not of the invocation — fixed at compile time, so `Enforcement` stays `Copy`.
 ///
-/// Only `#[cfg(test)]` code references this today; `confine` (Task 4) is the runtime
-/// constructor of `Enforcement::Partial` that consumes it outside tests. Task 4 removes this
-/// attribute when `confine` consumes the constant.
-#[allow(dead_code)]
+/// Consumed by `confine`'s macOS arm to construct `Enforcement::Partial`, and by this module's
+/// own tests.
 pub(crate) const MACOS_SEATBELT_CAVEATS: &[Caveat] = &[Caveat::HardLinkTraversal];
 
 #[cfg(test)]
