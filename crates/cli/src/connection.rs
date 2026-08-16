@@ -318,7 +318,11 @@ impl<R: BufRead, W: Write> Connection<R, W> {
     /// unaccounted-for frame, exactly the CONDITION that keys the desync flag (see
     /// `Connection::desynchronized`), not a reason to ignore it: it sets the flag and returns
     /// `UnexpectedId` (id-bearing) or `Undirected` (id-less, carrying the server's own
-    /// `RpcError`), rather than silently dropping it the way an earlier draft did.
+    /// `RpcError`), rather than silently dropping it the way an earlier draft did. An
+    /// undecodable line (`BadMessage`) is the same CONDITION under a different shape and sets
+    /// the same flag — Task 6 whole-branch review Fix 1: the catch-all `Err(e) => return
+    /// Err(e)` below used to let `BadMessage` through without setting it, the one gap in an
+    /// otherwise-uniform rule and a contradiction of this method's own doc.
     pub fn wait_notifications(
         &mut self,
         n: usize,
@@ -346,6 +350,10 @@ impl<R: BufRead, W: Write> Connection<R, W> {
                     });
                 }
                 Err(ClientError::Disconnected) => return Ok(count),
+                Err(ClientError::BadMessage { line, source }) => {
+                    self.desynchronized = true;
+                    return Err(ClientError::BadMessage { line, source });
+                }
                 Err(e) => return Err(e),
             }
         }
@@ -987,6 +995,31 @@ mod tests {
         match result {
             Err(ClientError::UnexpectedId { got }) => assert_eq!(got, RequestId::Number(1)),
             other => panic!("expected UnexpectedId, got {other:?}"),
+        }
+        assert!(conn.desynchronized());
+    }
+
+    #[test]
+    fn bad_message_during_wait_desynchronizes() {
+        // Task 6 whole-branch review, Fix 1: `wait_notifications`'s catch-all `Err(e) =>
+        // return Err(e)` let a `BadMessage` read while waiting pass through WITHOUT setting
+        // `desynchronized` — contradicting `desynchronized()`'s own doc (which lists
+        // `BadMessage` as one of the three conditions that sets it) and breaking symmetry with
+        // `Response`-during-wait (`response_during_wait_desynchronizes`, just above), which
+        // does set it. An undecodable line consumed while waiting is exactly as unaccounted-for
+        // as a stray `Response`: the flag must key on the CONDITION, not on which branch of the
+        // match read it.
+        let reader = Cursor::new(b"{garbage}\n".to_vec());
+        let mut conn = Connection::new(reader, Vec::new());
+        let mut trace = Vec::new();
+
+        let result = conn.wait_notifications(1, &mut trace, &mut |_, _| {
+            panic!("no notifications scripted")
+        });
+
+        match result {
+            Err(ClientError::BadMessage { line, .. }) => assert_eq!(line, "{garbage}"),
+            other => panic!("expected BadMessage, got {other:?}"),
         }
         assert!(conn.desynchronized());
     }

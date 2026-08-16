@@ -178,6 +178,57 @@ fn send<CR: BufRead, CW: Write, W: Write>(
     }
 }
 
+/// Unsubscribes from the OUTGOING session before a session switch, if the REPL currently
+/// believes it is watching one — Task 6 whole-branch review, Fix 2 step 3, mirroring `Close`'s
+/// own guard (see `Command::Close` below) exactly: same "only if `state.watching()`" gate, same
+/// "a refusal renders and continues" handling (the `?` only propagates a FATAL `ClientError`;
+/// a rendered `RpcError` or non-fatal `ClientError` still lets the switch proceed), same
+/// "only flip `watching` off once the server has actually confirmed it" rule.
+///
+/// `incoming` is the session identity about to become current, when it is already known before
+/// the request goes out (`Resume`, which resumes a session the user named) — `None` when it
+/// isn't (`New`, whose session id is minted server-side and unknown until the response comes
+/// back). A `New` therefore always counts as "differs" from whatever is currently watched: it
+/// can never coincide with an existing session. Runs BEFORE the caller's own request, so the
+/// outgoing subscription is torn down while `state.session()` still names the session that
+/// subscription actually belongs to — the exact ordering the bug this closes got backwards:
+/// leaving the switch (via `set_session`) to happen first stranded the old subscription with no
+/// session identity left in `ReplState` that still names it.
+fn unsubscribe_outgoing_if_switching<CR: BufRead, CW: Write, W: Write>(
+    conn: &mut Connection<CR, CW>,
+    state: &mut ReplState,
+    output: &mut W,
+    incoming: Option<&SessionId>,
+) -> Result<(), ClientError> {
+    if !state.watching() {
+        return Ok(());
+    }
+    // Invariant maintained by every `ReplState` mutator: `watching() == true` implies
+    // `session()` is `Some` (`set_watching(true)` is only ever called after a successful
+    // `Subscribe` on a session `require_session` already confirmed exists; `set_session` and
+    // `clear_session` both reset `watching` to `false`). Still matched rather than unwrapped —
+    // an `Option` earns its keep by never trusting an invariant it can check for free.
+    let Some(outgoing) = state.session().cloned() else {
+        return Ok(());
+    };
+    if incoming == Some(&outgoing) {
+        // Resuming the session already current and already watched is not a switch at all.
+        return Ok(());
+    }
+    let unsubscribed = send(
+        conn,
+        output,
+        Some(outgoing.as_str()),
+        Request::Unsubscribe {
+            session: outgoing.clone(),
+        },
+    )?;
+    if unsubscribed.is_some() {
+        state.set_watching(false);
+    }
+    Ok(())
+}
+
 /// The current session, cloned out for the caller to use — or a local error printed straight
 /// to `output` and `None`, for a command that needs a session but has none set. Per the plan's
 /// dispatch rules: "commands needing a session with none set print a local error and send
@@ -217,6 +268,11 @@ fn dispatch<W: Write, CR: BufRead, CW: Write>(
         }
 
         Command::New { cwd, model } => {
+            // Task 6 whole-branch review, Fix 2 step 3: a brand-new session can never coincide
+            // with whatever is currently watched, so `incoming` is always `None` ("always
+            // differs") — see `unsubscribe_outgoing_if_switching`'s doc.
+            unsubscribe_outgoing_if_switching(conn, state, output, None)?;
+
             let created = send(
                 conn,
                 output,
@@ -274,6 +330,12 @@ fn dispatch<W: Write, CR: BufRead, CW: Write>(
 
         Command::Resume { session } => {
             let session_id = SessionId::new(session);
+            // Task 6 whole-branch review, Fix 2 step 3: resuming a DIFFERENT session than the
+            // one currently watched must unsubscribe from the outgoing one first, same as
+            // `New`; resuming the same session that is already current and already watched is
+            // not a switch, so `unsubscribe_outgoing_if_switching` leaves it alone.
+            unsubscribe_outgoing_if_switching(conn, state, output, Some(&session_id))?;
+
             let resp = send(
                 conn,
                 output,
@@ -411,13 +473,18 @@ fn dispatch<W: Write, CR: BufRead, CW: Write>(
                         // the NEXT `say` would open `turn + 1` over a log whose highest turn is
                         // still `turn - 1` — a gap the whole-log legality pass would reject
                         // (Global Constraint 3), accepted silently here and persisting until a
-                        // `resume` re-seeds it from the server. `set_session` is the only public
-                        // `ReplState` mutator that can rewind `next_turn`; watch/close follow
-                        // the same "only mutate state on confirmed success" pattern elsewhere
-                        // in this function (`state.set_watching` runs only once `send` returns
-                        // `Some`). The session id passed back is unchanged — this is a pure
-                        // rollback of the turn counter, not a real re-selection.
-                        state.set_session(session.clone(), turn);
+                        // `resume` re-seeds it from the server. `rewind_turn` (Task 6
+                        // whole-branch review, Fix 2 step 1) is the purpose-built `ReplState`
+                        // mutator for exactly this: it touches `next_turn` alone. It replaces an
+                        // earlier draft that (ab)used `set_session(session.clone(), turn)` for
+                        // the same rollback — harmless before Fix 2 step 2, but `set_session`
+                        // now also resets `watching` to `false` on the theory that it means
+                        // session identity changed, which this call must not claim: the session
+                        // never actually changed, only the turn counter needs correcting. watch/
+                        // close follow the same "only mutate state on confirmed success" pattern
+                        // elsewhere in this function (`state.set_watching` runs only once `send`
+                        // returns `Some`).
+                        state.rewind_turn(turn);
                     }
                 }
             }
@@ -1090,6 +1157,62 @@ mod tests {
         let (result, _output, sink) = run_scripted(&mut state, &script, "close\n");
         assert!(result.is_ok(), "{result:?}");
         assert_eq!(sink.text().lines().count(), 1, "{}", sink.text());
+    }
+
+    // Task 6 whole-branch review, Fix 2 step 3 (RED against pre-fix code): `watch s1` then `new`
+    // used to strand s1's server-side subscription — `set_session` swapped identity to s2 while
+    // `watching` stayed (pre-Fix-2-step-2) or was silently reset without ever telling the server
+    // (Fix 2 step 2 alone), leaving s1 subscribed server-side with nothing left in `ReplState`
+    // that remembers it. The next `unwatch`/`close` would then send `stream/unsubscribe` for
+    // s2 — a session the server never subscribed — earning exactly the spurious refusal the
+    // `Close` guard (`close_unsubscribes_first_when_watching`, above) was built to avoid. This
+    // drives the fix: `New` must unsubscribe from the OUTGOING session (s1) BEFORE proceeding,
+    // mirroring `Close`'s own guard, and `watching()` must read `false` once the switch lands.
+    #[test]
+    fn switching_sessions_while_watching_unsubscribes_first() {
+        let mut state = state_with_session("s1");
+        state.set_watching(true);
+        let mut script = String::new();
+        script.push_str(&response_line(
+            1,
+            Outcome::Result(Response::Unsubscribed {
+                session: SessionId::new("s1"),
+            }),
+        ));
+        script.push_str(&response_line(
+            2,
+            Outcome::Result(Response::SessionCreated {
+                summary: sample_summary("s2", None),
+            }),
+        ));
+        script.push_str(&response_line(
+            3,
+            Outcome::Result(Response::Appended {
+                session: SessionId::new("s2"),
+                seqs: vec![Seq(1)],
+                next_seq: Seq(2),
+            }),
+        ));
+        let (result, output, sink) = run_scripted(&mut state, &script, "new /w none\n");
+
+        assert!(result.is_ok(), "{result:?}");
+        let sent = sink.text();
+        let lines: Vec<&str> = sent.lines().collect();
+        assert_eq!(lines.len(), 3, "{sent}");
+        assert!(
+            lines[0].contains("stream/unsubscribe") && lines[0].contains("\"s1\""),
+            "the OUTGOING session (s1) must be unsubscribed first, before session/create: {sent}"
+        );
+        assert!(
+            lines[1].contains("session/create"),
+            "session/create must follow the unsubscribe: {sent}"
+        );
+        assert!(output.contains("session s2 created"), "{output}");
+        assert_eq!(state.session().map(SessionId::as_str), Some("s2"));
+        assert!(
+            !state.watching(),
+            "switching sessions must leave watching() false"
+        );
     }
 
     #[test]

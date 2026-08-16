@@ -56,9 +56,31 @@ impl ReplState {
 
     /// Makes `session` current and sets the turn ordinal `say` opens next — the value
     /// `next_turn_from` derives from a `session/create` or `session/resume` summary (§3.4).
+    ///
+    /// Resets `watching` to `false` (Task 6 whole-branch review, Fix 2 step 2): this changes
+    /// session identity, and a subscription is a fact about the PREVIOUS session, not this one
+    /// — carrying it forward would make `watching()` claim a session this call never
+    /// subscribed to. Callers that are switching identity while a subscription is live must
+    /// unsubscribe from the OUTGOING session BEFORE calling this (see `repl.rs`'s `New`/
+    /// `Resume` handlers) — this reset only keeps the flag truthful, it does not by itself tell
+    /// the server anything. A caller that only wants to correct `next_turn` after a rejected
+    /// append — the session never actually changed — must use `rewind_turn` instead, which
+    /// touches neither `session` nor `watching`.
     pub fn set_session(&mut self, session: SessionId, next_turn: u32) {
         self.session = Some(session);
         self.next_turn = next_turn;
+        self.watching = false;
+    }
+
+    /// Rewinds `next_turn` back to `turn` without touching `session` or `watching` — unlike
+    /// `set_session`, which now resets `watching` because it means the session identity itself
+    /// changed. Backs `repl.rs`'s failed-`say` rollback (Task 6 Fix 4, retargeted onto this
+    /// method by the Task 6 whole-branch review's Fix 2): a rejected append never actually
+    /// landed a turn on the log, so the ordinal `take_next_turn` already claimed must be given
+    /// back — but the session the REPL is talking to, and whether it is being watched, are both
+    /// unchanged facts that a pure counter correction must not disturb.
+    pub fn rewind_turn(&mut self, turn: u32) {
+        self.next_turn = turn;
     }
 
     /// Drops the current session. `next_turn` resets to 0 and any subscription is forgotten —
@@ -404,6 +426,34 @@ mod tests {
         assert_eq!(state.take_next_turn(), 0);
         assert_eq!(state.take_next_turn(), 1);
         assert_eq!(state.take_next_turn(), 2);
+    }
+
+    // Task 6 whole-branch review, Fix 2 step 1: `rewind_turn` sets ONLY `next_turn` — it must
+    // not touch `session` or `watching`, unlike the `set_session` overload `repl.rs`'s
+    // failed-say rollback used to (ab)use for the same purpose. Drives the point home by
+    // watching a session first: a rollback that went through `set_session` would now also
+    // silently flip `watching` back to `false` (Fix 2 step 2 makes `set_session` do exactly
+    // that, since it now means "session identity changed"), which a turn-counter rollback must
+    // never do — the session never actually changed.
+    #[test]
+    fn rewind_turn_only_touches_next_turn() {
+        let mut state = ReplState::new(Capabilities::v1_without_loop());
+        state.set_session(SessionId::new("s1"), 3);
+        state.set_watching(true);
+        assert_eq!(state.take_next_turn(), 3); // next_turn now 4
+
+        state.rewind_turn(3);
+
+        assert_eq!(state.take_next_turn(), 3, "next_turn must be back to 3");
+        assert_eq!(
+            state.session().map(SessionId::as_str),
+            Some("s1"),
+            "rewind_turn must not touch session identity"
+        );
+        assert!(
+            state.watching(),
+            "rewind_turn must not touch watching — only a real session switch does"
+        );
     }
 
     // Test 8 (brief): `next_turn_from` reads `last_turn` straight off the summary.
