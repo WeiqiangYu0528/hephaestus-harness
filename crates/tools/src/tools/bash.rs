@@ -124,10 +124,7 @@ impl Tool for Bash {
 fn assemble_body(outcome: &crate::ops::ExecOutcome) -> String {
     let mut body = outcome.stdout.clone();
     if !outcome.stderr.is_empty() {
-        if !body.is_empty() {
-            body.push('\n');
-        }
-        body.push_str("[stderr]\n");
+        append_section(&mut body, "[stderr]\n");
         body.push_str(&outcome.stderr);
     }
     match outcome.status {
@@ -137,20 +134,17 @@ fn assemble_body(outcome: &crate::ops::ExecOutcome) -> String {
             }
         }
         ExecStatus::Exited { code } => {
-            if !body.is_empty() {
-                body.push('\n');
-            }
-            body.push_str(&format!("[exit {code}]"));
+            append_section(&mut body, &format!("[exit {code}]"));
         }
         ExecStatus::Signalled { signal } => {
-            if !body.is_empty() {
-                body.push('\n');
-            }
-            body.push_str(&format!("[killed by signal {signal}]"));
+            append_section(&mut body, &format!("[killed by signal {signal}]"));
         }
-        ExecStatus::TimedOut => {
-            unreachable!("execute() intercepts TimedOut before calling assemble_body")
-        }
+        // `execute()` intercepts `ExecStatus::TimedOut` before ever calling `assemble_body`
+        // (it builds the timeout error message from `partial_output` instead) — this arm is
+        // unreachable in practice, but stays a plain no-op rather than `unreachable!()` (review
+        // finding M2) so a future second caller of `assemble_body` gets an empty status section
+        // instead of a panic if that assumption ever stops holding.
+        ExecStatus::TimedOut => {}
     }
     body
 }
@@ -160,13 +154,24 @@ fn assemble_body(outcome: &crate::ops::ExecOutcome) -> String {
 fn partial_output(outcome: &crate::ops::ExecOutcome) -> String {
     let mut body = outcome.stdout.clone();
     if !outcome.stderr.is_empty() {
-        if !body.is_empty() {
-            body.push('\n');
-        }
-        body.push_str("[stderr]\n");
+        append_section(&mut body, "[stderr]\n");
         body.push_str(&outcome.stderr);
     }
     body
+}
+
+/// Appends `section` to `body`, inserting a `\n` separator first only when `body` is non-empty
+/// AND does not already end in one. Stdout and stderr both typically end in their own trailing
+/// `\n` already (from the command's last printed line), so the common case adds no separator at
+/// all — an unconditional `push('\n')` here (the bug review finding M1 caught) would double it,
+/// producing a spurious blank line between every pair of sections. An empty `body` gets no
+/// leading separator either, so a status note on a command with no prior output is not preceded
+/// by a stray blank line (`[exit 3]`, not `\n[exit 3]`).
+fn append_section(body: &mut String, section: &str) {
+    if !body.is_empty() && !body.ends_with('\n') {
+        body.push('\n');
+    }
+    body.push_str(section);
 }
 
 /// `200ms`, `120s` — whichever reads naturally for the configured `Duration`. Whole seconds
@@ -265,6 +270,31 @@ mod tests {
             .unwrap();
 
         assert_eq!(out, "[exit 3]");
+    }
+
+    #[test]
+    fn stdout_stderr_and_exit_code_together_have_no_blank_lines_between_sections() {
+        // Review finding M1: `assemble_body` used to push a separator `\n` unconditionally
+        // before `[stderr]` and before the exit/signal note, without checking whether the
+        // preceding section already ended in one (stdout and stderr both typically do, from
+        // their own trailing `\n`). Combined, that produced a spurious BLANK LINE between every
+        // pair of sections — `"o\n\n[stderr]\ne\n\n[exit 7]"` instead of the spec §8.4 diagram's
+        // exact shape. Neither of the two single-section tests above (`stderr` alone, `exit`
+        // alone with no output) exercises two sections back to back, so neither caught it; this
+        // one pins the exact byte layout when all three sections are present.
+        let dir = TempDir::new("bash-no-blank-lines-between-sections");
+        let fs = LocalFsOperations;
+        let exec = exec();
+        let ctx = bash_ctx(dir.path(), &fs, &exec, Duration::from_secs(5));
+
+        let out = Bash
+            .execute(
+                &ctx,
+                serde_json::json!({ "command": "printf 'o\\n'; printf 'e\\n' >&2; exit 7" }),
+            )
+            .unwrap();
+
+        assert_eq!(out, "o\n[stderr]\ne\n[exit 7]");
     }
 
     #[test]
@@ -406,19 +436,22 @@ mod tests {
             .execute(&ctx, serde_json::json!({ "command": command }))
             .unwrap();
 
-        // Body = stdout + "\n[stderr]\n" + stderr (no status line: exit 0 with output on both
+        // Body = stdout + "[stderr]\n" + stderr (no status line: exit 0 with output on both
         // streams). Each stream is exactly 20000 * 100 bytes = 2,000,000 bytes (99-char line +
         // '\n'), so the whole body's size and shape pins that nothing was capped or dropped.
         //
-        // `split_once("\n[stderr]\n")` matches starting at the `\n` `assemble_body` explicitly
-        // pushes as a separator, NOT stdout's own trailing `\n` — the two are adjacent
-        // (stdout already ends in `\n`, then the separator adds another), and the pattern only
-        // matches starting from the second of the pair. So `stdout_part` comes back byte-for-
-        // byte identical to the raw stdout stream, trailing newline included — no `+ 1` needed.
+        // `append_section` (review finding M1) adds a `\n` separator only when the preceding
+        // section does not already end in one — stdout already ends in its own trailing `\n`
+        // here, so no second one is added, and the boundary is a SINGLE `\n` immediately
+        // followed by `[stderr]\n`. `split_once("\n[stderr]\n")` therefore matches starting at
+        // stdout's own last byte, consuming it as part of the delimiter — `stdout_part` comes
+        // back one byte short of the raw stdout stream (its own trailing `\n` is absorbed into
+        // the match), hence the `+ 1`. `rest` (stderr) is unaffected: nothing follows it to
+        // absorb its own trailing newline.
         let (stdout_part, rest) = out
             .split_once("\n[stderr]\n")
             .expect("stderr section present");
-        assert_eq!(stdout_part.len(), 2_000_000, "stdout must be complete");
+        assert_eq!(stdout_part.len() + 1, 2_000_000, "stdout must be complete");
         assert_eq!(rest.len(), 2_000_000, "stderr must be complete");
         assert_eq!(stdout_part.lines().count(), 20_000);
         assert_eq!(rest.lines().count(), 20_000);
@@ -462,6 +495,30 @@ mod tests {
             out.contains('\u{FFFD}'),
             "expected a replacement character: {out:?}"
         );
+    }
+
+    // ---- seam discipline ----
+
+    #[test]
+    fn bash_never_calls_fs_operations() {
+        // Review finding M4: every other tool in this crate has a `RecordingFs` test pinning
+        // exactly which `FsOperations` calls it makes (spec §6's path guarantee). `bash` is the
+        // one tool that should make NONE — its doc comment already says "This tool never
+        // touches `ctx.fs`", but that claim had no test of its own until now.
+        let dir = TempDir::new("bash-never-touches-fs");
+        let recording = crate::testutil::RecordingFs::new();
+        let exec = exec();
+        let ctx = ToolContext {
+            cwd: dir.path(),
+            fs: &recording,
+            exec: &exec,
+            exec_timeout: Duration::from_secs(5),
+        };
+
+        Bash.execute(&ctx, serde_json::json!({ "command": "printf 'hi\\n'" }))
+            .unwrap();
+
+        assert_eq!(recording.recorded_calls(), Vec::new());
     }
 
     // ---- args ----

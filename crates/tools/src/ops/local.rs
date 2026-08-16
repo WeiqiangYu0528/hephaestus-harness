@@ -211,6 +211,44 @@ fn take_buf(buf: &SharedBuf) -> Vec<u8> {
     std::mem::take(&mut *buf.lock().unwrap_or_else(|poisoned| poisoned.into_inner()))
 }
 
+/// Waits for both drain threads to finish, but never past `deadline` — polled via
+/// `JoinHandle::is_finished`, which does not block, so this loop can check "are we done yet?"
+/// without itself risking the exact hang `SharedBuf` exists to avoid. Whichever thread (if
+/// either) is still running when `deadline` passes is left running, detached: reaping it would
+/// mean blocking on it, which is precisely what a deadline rules out.
+///
+/// This one function is what both branches of `run` share — the timeout branch calls it with a
+/// `deadline` that has, by construction, already passed (so it returns immediately after one
+/// non-blocking check and detaches whatever is still running, same as before this existed), and
+/// the non-timeout branch calls it with the SAME `deadline` the timeout branch would have used,
+/// closing the gap review finding I1 identified: a child that exits well within budget but left
+/// a backgrounded descendant holding the pipes (`sleep 5 & printf 'done\n'`) used to be joined
+/// unconditionally, which could block for that descendant's entire remaining lifetime — far
+/// past `req.timeout` — while still reporting a "successful", on-time `Exited` outcome. Now
+/// every path through `run` is bounded by the same deadline, whether the child itself timed out
+/// or not.
+fn wait_for_drains_until(
+    stdout: thread::JoinHandle<()>,
+    stderr: thread::JoinHandle<()>,
+    deadline: Instant,
+) {
+    loop {
+        if (stdout.is_finished() && stderr.is_finished()) || Instant::now() >= deadline {
+            break;
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+    // Joining an already-finished thread does not block — it just reaps it. A thread that is
+    // still running at this point is left detached, exactly as on the pre-existing timeout path
+    // (see `run`'s doc comment on the orphan-pipe hazard for why that is safe to leave running).
+    if stdout.is_finished() {
+        let _ = stdout.join();
+    }
+    if stderr.is_finished() {
+        let _ = stderr.join();
+    }
+}
+
 impl ExecOperations for LocalExecOperations {
     /// Spawns `<shell> --noprofile --norc -c <command>` with `current_dir(req.cwd)` and
     /// `req.env`, drains stdout and stderr on TWO reader threads, and enforces `req.timeout`.
@@ -221,46 +259,68 @@ impl ExecOperations for LocalExecOperations {
     /// polls `Child::try_wait` while the two threads do the reading, so the single-drain
     /// deadlock cannot creep back in by accident.
     ///
-    /// On timeout: kill the child, THEN SNAPSHOT the reader threads' shared buffers instead of
-    /// joining them, and return `ExecStatus::TimedOut` with whatever output that snapshot holds.
-    /// Descendants are not killed — `#![forbid(unsafe_code)]` rules out process groups (which
-    /// need `libc`/`pre_exec`) and the sandbox owns process containment (spec §6).
+    /// `run` NEVER blocks past `req.timeout` (plus one 5ms poll quantum) on either path — not
+    /// just the path where `bash` itself is still running at the deadline. On timeout: kill the
+    /// child, THEN wait for the reader threads to finish only up to that same deadline, and
+    /// return `ExecStatus::TimedOut` with whatever output was captured by then. When the child
+    /// exits on its own before the deadline: the status is honestly `Exited`/`Signalled` (the
+    /// child DID finish within budget), but the OUTPUT is still bounded by the same deadline —
+    /// see "the orphan-pipe hazard" below for why the child finishing does not, by itself, mean
+    /// the output is complete. Descendants are never killed — `#![forbid(unsafe_code)]` rules
+    /// out process groups (which need `libc`/`pre_exec`) and the sandbox owns process
+    /// containment (spec §6).
     ///
-    /// # The orphan-pipe hazard (why this function does NOT join after `kill`)
+    /// # The orphan-pipe hazard (why this function does NOT unconditionally `join`)
     ///
-    /// `Child::kill` signals only the immediate `bash` process. On Unix, `bash -c '<script
-    /// with more than one statement>'` does **not** always `exec`-replace itself into its last
-    /// command the way `bash -c '<single bare command>'` does — empirically (verified with
-    /// `ps` against a live `bash -c 'printf ...; sleep 5'`), a multi-statement script forks a
-    /// real child process for its final external command. The same is true, unambiguously, any
-    /// time the script itself backgrounds something (`sleep 5 &`): that is a distinct process by
-    /// construction, on every shell. Either shape leaves a grandchild that inherited this
+    /// `Child::kill` signals only the immediate `bash` process, and even when nothing kills it,
+    /// `bash` exiting on its own does not mean every process that ever held a copy of its pipes
+    /// is gone. On Unix, `bash -c '<script with more than one statement>'` does **not** always
+    /// `exec`-replace itself into its last command the way `bash -c '<single bare command>'`
+    /// does — empirically (verified with `ps` against a live `bash -c 'printf ...; sleep 5'`), a
+    /// multi-statement script forks a real child process for its final external command. The
+    /// same is true, unambiguously, any time the script itself backgrounds something
+    /// (`sleep 5 &`): that is a distinct process by construction, on every shell, that keeps
+    /// running after `bash` itself moves on to its next statement (or exits, if backgrounding
+    /// was the last thing the script did). Either shape leaves a grandchild that inherited this
     /// `Command`'s piped stdout/stderr file descriptors — inheritance across `fork` needs no
-    /// cooperation from the child — and `kill`ing only `bash` does not touch it. That grandchild
-    /// keeps its own copy of each pipe's write end open for as long as it lives.
+    /// cooperation from the child. Killing (or simply outliving) `bash` does not touch that
+    /// grandchild; it keeps its own copy of each pipe's write end open for as long as it lives.
     ///
     /// A pipe's read end only sees EOF once EVERY copy of its write end is closed. So a reader
-    /// thread blocked in `read_to_end` after such a kill does not unblock when `bash` dies — it
-    /// unblocks only when the orphaned grandchild itself exits or closes the descriptor, which
-    /// can be long after `req.timeout` (confirmed empirically: killing only the `bash` pid while
-    /// an orphaned `sleep 5` still held the pipe left a reader blocked for the orphan's full
-    /// remaining ~5s lifetime, not the configured timeout). A synchronous `join()` on the timeout
-    /// path therefore does not bound the wall-clock time this function can take — it can block
-    /// for the orphan's entire remaining lifetime, or forever, silently defeating `req.timeout`.
+    /// thread blocked in `read` does not unblock just because `bash` is gone (killed OR exited
+    /// normally) — it unblocks only when every process still holding the pipe, orphaned or not,
+    /// itself exits or closes the descriptor, which can be long after `req.timeout` (confirmed
+    /// empirically: killing only the `bash` pid while an orphaned `sleep 5` still held the pipe
+    /// left a reader blocked for the orphan's full remaining ~5s lifetime; a `bash` that exited
+    /// cleanly after backgrounding one — `sleep 5 & printf 'done\n'` — left a reader blocked for
+    /// the same ~5s despite `bash` itself having finished in milliseconds). A synchronous `join`
+    /// on EITHER path therefore does not bound this function's wall-clock time on its own — it
+    /// can block for an orphan's entire remaining lifetime, or forever, regardless of whether
+    /// the immediate child was killed or exited normally, silently defeating `req.timeout`.
     ///
-    /// The fix is `SharedBuf`: each reader thread appends to a `Arc<Mutex<Vec<u8>>>` as it reads,
-    /// rather than only handing back a `Vec<u8>` at the end via its `JoinHandle`. On timeout this
-    /// function locks and drains that shared buffer directly — a snapshot of everything read so
-    /// far — and returns immediately, never calling `join`. The detached thread is not stopped;
-    /// it keeps reading (into a buffer nobody will look at again) until the pipe it holds
-    /// finally does hit EOF, at which point it exits on its own. Until then, dropping its
-    /// `JoinHandle` here does not stop it (`std::thread` has no "cancel"), so this is a genuine,
-    /// intentional small leak — bounded by the fact that it disappears the moment the orphan
-    /// exits or closes the descriptor, and by that thread having nothing left to do but block in
-    /// `read`, holding no lock and doing no work in the meantime. If a later reader is tempted to
-    /// "simplify" this back into a plain `join()` after `kill()`, this paragraph is why not to:
-    /// the two threads exist specifically so timeout can be BOUNDED, and joining defeats that
-    /// even though it looks correct in every test that never backgrounds anything.
+    /// The fix is `SharedBuf` plus `wait_for_drains_until`: each reader thread appends to an
+    /// `Arc<Mutex<Vec<u8>>>` as it reads, rather than only handing back a `Vec<u8>` at the end
+    /// via its `JoinHandle`, so a snapshot taken before EOF is meaningful. Both branches below
+    /// wait for the drain threads only up to `deadline` — a non-blocking poll via
+    /// `JoinHandle::is_finished` — then snapshot whatever is in the buffers and return. A thread
+    /// still running when the wait gives up is left running, detached: it keeps reading (into a
+    /// buffer nobody will look at again) until the pipe it holds finally does hit EOF, at which
+    /// point it exits on its own. Dropping its `JoinHandle` does not stop it (`std::thread` has
+    /// no "cancel"), so this is a genuine, intentional small leak — bounded by the fact that it
+    /// disappears the moment the orphan exits or closes the descriptor, and by that thread
+    /// having nothing left to do but block in `read`, holding no lock and doing no work in the
+    /// meantime. If a later reader is tempted to "simplify" either branch back into a plain
+    /// `join()`, this paragraph is why not to: bounding wall time is the entire point, on both
+    /// paths, and joining defeats that even though it looks correct in every test that never
+    /// backgrounds anything.
+    ///
+    /// This does mean a snapshot can be missing output that was written but not yet drained the
+    /// instant the deadline (or the immediate child's own exit, on the timeout path) is checked
+    /// — a reader thread wakes as soon as data is available, so in practice the window is just
+    /// the 5ms poll granularity plus however long `kill`/`wait` themselves take, and every test
+    /// in this file that exercises the hazard has measured zero loss across many runs — but nothing
+    /// here guarantees that; a slower machine or a descendant writing at the exact instant of the
+    /// deadline could, in principle, lose a fragment of the last chunk still in flight.
     fn run(&self, req: ExecRequest<'_>) -> io::Result<ExecOutcome> {
         let mut cmd = Command::new(&self.shell);
         cmd.arg("--noprofile")
@@ -304,51 +364,39 @@ impl ExecOperations for LocalExecOperations {
             thread::sleep(Duration::from_millis(5));
         };
 
+        // Only the timeout path needs to touch the child again: kill and reap ONLY the
+        // immediate `bash` process. `wait()` here waits specifically for THIS pid to change
+        // state, which SIGKILL delivers almost immediately — it does not wait on any
+        // grandchild, orphaned or not.
+        if exit_status.is_none() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+
+        // Bounded by `deadline` on BOTH paths — see the doc comment above (review finding I1):
+        // a child that exited on its own is not, by itself, proof the pipes are fully drained.
+        // On the timeout path `deadline` has already passed, so this returns after one
+        // non-blocking check, same as before this helper existed.
+        wait_for_drains_until(stdout_reader, stderr_reader, deadline);
+        let stdout_bytes = take_buf(&stdout_buf);
+        let stderr_bytes = take_buf(&stderr_buf);
+
         // `ExecOutcome`'s fields are `String`, not `Vec<u8>` (spec §5): there is no byte-true
         // path through this seam for process output the way there is for file contents. A
         // command's output is display-only from here on, so a lossy decode — replacement
         // characters for whatever is not valid UTF-8 — is the whole story, matching `read`'s
         // own choice for file content (spec §8.1) and `bash`'s own documented "binary output is
         // its author's problem" stance (spec §8.4).
-        match exit_status {
-            Some(status) => {
-                // The child exited (or was never going to time out): its own copy of each
-                // pipe's write end is closed, so joining here is bounded UNLESS the script
-                // itself backgrounded a descendant that also inherited the pipes — the same
-                // "descendants survive" gap spec §6 documents for containment, resurfacing here
-                // for output capture on the *non*-timeout path. That gap is not this function's
-                // to close (sandboxed process-group containment is, design.md 2.6); the timeout
-                // path above is the one this function is responsible for bounding, and does.
-                let _ = stdout_reader.join();
-                let _ = stderr_reader.join();
-                Ok(ExecOutcome {
-                    stdout: String::from_utf8_lossy(&take_buf(&stdout_buf)).into_owned(),
-                    stderr: String::from_utf8_lossy(&take_buf(&stderr_buf)).into_owned(),
-                    status: exec_status_from(status),
-                })
-            }
-            None => {
-                // Kills and reaps only the immediate `bash` child. `wait()` here waits
-                // specifically for THIS pid to change state, which SIGKILL delivers almost
-                // immediately — it does not wait on any grandchild, orphaned or not.
-                let _ = child.kill();
-                let _ = child.wait();
+        let status = match exit_status {
+            Some(status) => exec_status_from(status),
+            None => ExecStatus::TimedOut,
+        };
 
-                // Deliberately NOT joined — see the doc comment above. Snapshot whatever the
-                // drain threads have appended so far and return now; the threads themselves are
-                // left running, detached, until whatever still holds the pipes lets go of them.
-                let stdout_bytes = take_buf(&stdout_buf);
-                let stderr_bytes = take_buf(&stderr_buf);
-                drop(stdout_reader);
-                drop(stderr_reader);
-
-                Ok(ExecOutcome {
-                    stdout: String::from_utf8_lossy(&stdout_bytes).into_owned(),
-                    stderr: String::from_utf8_lossy(&stderr_bytes).into_owned(),
-                    status: ExecStatus::TimedOut,
-                })
-            }
-        }
+        Ok(ExecOutcome {
+            stdout: String::from_utf8_lossy(&stdout_bytes).into_owned(),
+            stderr: String::from_utf8_lossy(&stderr_bytes).into_owned(),
+            status,
+        })
     }
 }
 
@@ -656,6 +704,73 @@ mod tests {
             elapsed < Duration::from_secs(1),
             "run() must return well under a second even when the last statement was forked, \
              took {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn run_returns_promptly_when_the_child_exits_but_a_backgrounded_descendant_still_holds_the_pipes()
+     {
+        // The NON-timeout counterpart of the two tests above (review finding I1): here the
+        // child (`bash`) exits well within `req.timeout` on its own — `printf 'done\n'` is a
+        // bash BUILTIN, so it runs in-process and `bash` exits immediately after, no fork/exec
+        // for it at all — but `sleep 5 &` was already backgrounded first and inherited both
+        // pipes. `try_wait` reports `Exited` almost instantly, long before the 200ms deadline,
+        // but the orphaned `sleep 5` still holds the pipes open for its own remaining ~5s life.
+        // Before the I1 fix, the non-timeout branch called `.join()` unconditionally and this
+        // call took ~5s, reporting a misleadingly slow "success". The fix applies the same
+        // snapshot-not-join mechanism used on the timeout path to this path too, bounded by the
+        // same `deadline` — this test pins that `run()` returns well under a second, that the
+        // status is still honestly `Exited { code: 0 }` (the child DID exit within budget), and
+        // that the output captured before the deadline (`"done\n"`) still comes back.
+        let dir = TempDir::new("exec-non-timeout-orphan-pipe");
+        let exec = LocalExecOperations::new().expect("bash must exist for this test suite");
+
+        let started = Instant::now();
+        let out = exec
+            .run(req_with_timeout(
+                "sleep 5 & printf 'done\\n'",
+                dir.path(),
+                EnvSpec::Inherit,
+                Duration::from_millis(200),
+            ))
+            .unwrap();
+        let elapsed = started.elapsed();
+
+        assert_eq!(out.status, ExecStatus::Exited { code: 0 });
+        assert_eq!(out.stdout, "done\n");
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "run() must return well under a second even when the child exited but a \
+             backgrounded descendant still holds the pipes, took {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn run_of_a_normal_fast_command_is_not_slowed_by_the_drain_poll() {
+        // The non-regression companion to the test above: an ordinary command with no
+        // descendants at all must not pick up any measurable latency from the new
+        // wait-for-drains-until-deadline loop. Both reader threads see EOF within microseconds
+        // of `bash` exiting (nothing else holds the pipes), so the poll loop's first
+        // non-blocking `is_finished()` check should already see both done, taking neither of
+        // its 5ms sleep steps.
+        let dir = TempDir::new("exec-fast-command-no-slowdown");
+        let exec = LocalExecOperations::new().expect("bash must exist for this test suite");
+
+        let started = Instant::now();
+        let out = exec
+            .run(req_with_timeout(
+                "true",
+                dir.path(),
+                EnvSpec::Inherit,
+                Duration::from_secs(5),
+            ))
+            .unwrap();
+        let elapsed = started.elapsed();
+
+        assert_eq!(out.status, ExecStatus::Exited { code: 0 });
+        assert!(
+            elapsed < Duration::from_millis(100),
+            "a command with no descendants must return almost immediately, took {elapsed:?}"
         );
     }
 }
