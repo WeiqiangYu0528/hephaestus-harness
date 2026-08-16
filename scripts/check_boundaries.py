@@ -35,7 +35,7 @@ EXTERNAL: dict[str, set[str]] = {
     "events": {"serde", "serde_json"},
     "protocol": {"serde", "serde_json"},
     "providers": {"serde", "serde_json"},
-    "tools": {"serde", "serde_json"},
+    "tools": {"serde", "serde_json", "regex"},
     "sandbox": set(),
     "core": {"serde", "serde_json"},
     "server": {"serde", "serde_json", "rusqlite"},

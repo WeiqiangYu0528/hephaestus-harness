@@ -9,3 +9,4 @@ repository.workspace = true
 hephaestus-events.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+regex.workspace = true

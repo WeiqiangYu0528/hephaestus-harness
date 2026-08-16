@@ -25,6 +25,7 @@ pub mod preview;
 pub mod schema;
 pub mod tool;
 pub mod tools;
+pub mod walk;
 
 #[cfg(test)]
 mod testutil;
