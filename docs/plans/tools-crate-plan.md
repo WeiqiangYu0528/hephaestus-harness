@@ -541,7 +541,14 @@ root (an unreadable *root* is a failure; an unreadable *subdirectory* is not).
 
 ## Task 4: `grep`
 
-**Files:** `crates/tools/src/tools/grep.rs`, `src/tools/mod.rs`.
+**Files:** `crates/tools/src/tools/grep.rs`, `src/tools/mod.rs`, `crates/tools/src/tools/read.rs`
+(dedup only — Task 3 review carry-forward M9: `read.rs` still defines a private
+`BINARY_SNIFF_BYTES` and inlines its own NUL check; this task points it at
+`walk::{BINARY_SNIFF_BYTES, looks_binary}` instead, so the crate has exactly one binary sniff,
+which is what `walk.rs`'s own "one number" doc comment already claims. No behavior change is
+intended — `read`'s sniff semantics must stay identical before and after. If `walk::looks_binary`
+and `read`'s inline check disagree on any input, that is a plan defect to report, not a judgment
+call to resolve by picking one).
 
 ### API
 

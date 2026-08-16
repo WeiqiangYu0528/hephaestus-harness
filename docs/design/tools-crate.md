@@ -317,7 +317,10 @@ second matcher.
 
 ### 5.2 No `.gitignore` awareness in v1
 
-`grep` and `glob` skip `.git` and skip binary files; they respect nothing else. Ignoring build
+`grep` skips `.git` and skips binary files; `glob` skips `.git` but does not sniff file
+contents — it matches names against a pattern and never reads a byte of the files it finds, so
+"binary" is not a concept it has (Task 3 review finding M10; §8.6 was already correct, this
+sentence was not). Neither respects anything else. Ignoring build
 directories is a real quality-of-life win and a real dependency (`ignore`), and it is also a
 *correctness* choice — a harness that cannot see `target/` or `dist/` cannot debug a build.
 Deferred to `docs/experiments/` with the measurable question: does gitignore-aware search
