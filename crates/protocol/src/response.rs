@@ -127,6 +127,17 @@ pub enum RepairAction {
         /// The `Seq` of the synthetic result.
         seq: Seq,
     },
+    /// Case (b): the call was declared by an `AssistantMessage` and never dispatched — two
+    /// appends. Distinct from `SyntheticResult` because the operator-visible difference is
+    /// real: "the tool ran and we lost the result" vs "the tool never started".
+    UndispatchedCall {
+        /// The call that was declared but never dispatched.
+        call: ToolCallId,
+        /// The `Seq` of the synthetic `ToolCallSkipped`.
+        skip_seq: Seq,
+        /// The `Seq` of the synthetic `ToolResult`.
+        result_seq: Seq,
+    },
     /// A `TurnEnded { reason: Interrupted }` was appended for a turn the process died mid-way
     /// through.
     TurnInterrupted {
@@ -247,12 +258,17 @@ mod tests {
                 call: ToolCallId::new("t1"),
                 seq: Seq(3),
             },
+            RepairAction::UndispatchedCall {
+                call: ToolCallId::new("t2"),
+                skip_seq: Seq(4),
+                result_seq: Seq(5),
+            },
             RepairAction::TurnInterrupted {
                 turn: TurnId(2),
                 seq: Seq(9),
             },
         ];
-        let expected_tags = ["synthetic_result", "turn_interrupted"];
+        let expected_tags = ["synthetic_result", "undispatched_call", "turn_interrupted"];
         for (action, expected_tag) in actions.iter().zip(expected_tags) {
             let value = serde_json::to_value(action).unwrap();
             assert_eq!(

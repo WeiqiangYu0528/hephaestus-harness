@@ -679,14 +679,46 @@ impl SessionStore {
     /// `load` + `repair`, persisting any repairs through the normal `append` path so they are
     /// themselves invariant-checked (Task 5).
     ///
+    /// Refuses a closed session with `StoreError::SessionClosed`, checked against the
+    /// durable `closed_at` column before any other work — like every other mutation path.
+    /// Appending past a `SessionEnded` is indefensible, and `close_session` never calls
+    /// `validate`, so a closed-but-structurally-invalid session is a real state this guard
+    /// must catch, not a theoretical one.
+    ///
     /// Runs `repair` against a scratch clone of the freshly loaded log — the same
     /// trial-then-swap shape `append` uses for a multi-draft batch — so a residual-violation
     /// `Err` (mapped to `StoreError::Recovery`) leaves the live `LoadedSession` exactly as
-    /// `load` left it: nothing partially repaired sits ahead of disk to poison. Once `repair`
-    /// succeeds, the newly appended events are persisted in ONE transaction via the same
-    /// `commit_batch` `append` uses; a commit failure there is the ordinary ahead-of-disk
-    /// case and poisons the session the same way.
+    /// `load` left it: nothing partially repaired sits ahead of disk to poison. When `validate`
+    /// is already `Ok`, `repair` returns an empty action list and this returns early — nothing
+    /// is appended, and `next_seq` is unchanged. Once `repair` succeeds with real work, the
+    /// newly appended events are persisted in ONE transaction via the same `commit_batch`
+    /// `append` uses; a commit failure there is the ordinary ahead-of-disk case and poisons
+    /// the session the same way.
+    ///
+    /// # State after `StoreError::Recovery`
+    /// The session is left **loaded, unpoisoned, and writable** — deliberate, not an
+    /// oversight. `Poisoned` means "in-memory is ahead of disk, reload to converge"; that
+    /// message would be a lie here, because disk is fine and the log loaded from it is simply
+    /// structurally invalid. Poisoning would tell a caller to do something (`load`) that
+    /// cannot fix the actual problem. The honest signal is the typed residual violation list
+    /// already carried in `StoreError::Recovery`, and `log`/`get_events` keep answering
+    /// normally because the poison flag was never involved.
     pub fn resume(&mut self, session: &SessionId) -> Result<(Seq, Vec<RepairAction>), StoreError> {
+        let closed_at: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT closed_at FROM sessions WHERE id = ?1",
+                params![session.as_str()],
+                |row| row.get(0),
+            )
+            .map_err(|e| match e {
+                rusqlite::Error::QueryReturnedNoRows => StoreError::UnknownSession(session.clone()),
+                other => StoreError::Sqlite(other),
+            })?;
+        if closed_at.is_some() {
+            return Err(StoreError::SessionClosed(session.clone()));
+        }
+
         self.load(session)?;
 
         let now_ms = self.clock.now_ms();
@@ -2020,5 +2052,121 @@ mod tests {
         // And append must refuse it too, for the same reason.
         let err = store.append(&session, &[preamble_draft(1)]).unwrap_err();
         assert!(matches!(err, StoreError::SessionClosed(_)));
+    }
+
+    // `resume` refuses a closed session before doing any work — like every other mutation
+    // path (`close_session`, `append`).
+    #[test]
+    fn resume_refuses_a_closed_session() {
+        let mut store = open_memory_store(1_000);
+        let (session, _) = store.create_session("/repo", "claude", None, None).unwrap();
+        store.append(&session, &[preamble_draft(1)]).unwrap();
+        store
+            .close_session(&session, SessionEndReason::Closed)
+            .unwrap();
+        let next_seq_before = store.session_summary(&session).unwrap().next_seq;
+
+        let err = store.resume(&session).unwrap_err();
+        match err {
+            StoreError::SessionClosed(id) => assert_eq!(id, session),
+            other => panic!("expected SessionClosed, got {other:?}"),
+        }
+
+        assert_eq!(
+            store.session_summary(&session).unwrap().next_seq,
+            next_seq_before,
+            "a refused resume must append nothing"
+        );
+    }
+
+    // `repair` returns an empty action list for an already-valid log (Task 5 acceptance:
+    // "returns early when `validate` is already `Ok`") — `resume` must not append anything
+    // for it.
+    #[test]
+    fn resume_on_a_valid_log_returns_early() {
+        let mut store = open_memory_store(1_000);
+        let (session, _) = store.create_session("/repo", "claude", None, None).unwrap();
+        store.append(&session, &[preamble_draft(1)]).unwrap();
+        let next_seq_before = store.log(&session).unwrap().next_seq();
+
+        let (next_seq, actions) = store.resume(&session).unwrap();
+
+        assert!(actions.is_empty(), "a valid log needs no repair");
+        assert_eq!(next_seq, next_seq_before, "resume must append nothing");
+    }
+
+    // `OrphanResult` is a violation `repair` cannot fix. `resume` must map it to
+    // `StoreError::Recovery` and leave the live, disk-backed log exactly as `load` left it —
+    // the partial repair only ever touched a scratch clone.
+    #[test]
+    fn resume_leaves_the_live_log_untouched_on_residue() {
+        let mut store = open_memory_store(1_000);
+        let (session, _) = store.create_session("/repo", "claude", None, None).unwrap();
+        store
+            .append(
+                &session,
+                &[
+                    preamble_draft(1),
+                    step_started_draft(2, StepId::new(0, 0)),
+                    dispatch_draft(3, "orphan", StepId::new(0, 0), 0),
+                    tool_result_draft(4, "orphan", StepId::new(0, 0), 0),
+                ],
+            )
+            .unwrap();
+        let len_before = store.log(&session).unwrap().len();
+
+        let err = store.resume(&session).unwrap_err();
+        match err {
+            StoreError::Recovery(violations) => {
+                assert_eq!(
+                    violations,
+                    vec![LogViolation::OrphanResult {
+                        call: ToolCallId::new("orphan"),
+                    }]
+                );
+            }
+            other => panic!("expected Recovery, got {other:?}"),
+        }
+
+        assert_eq!(
+            store.log(&session).unwrap().len(),
+            len_before,
+            "log() is poison-gated, but a `Recovery` error does not poison the session — the \
+             clone absorbed the partial repair, so this only proves anything because the live \
+             log truly was left untouched"
+        );
+    }
+
+    // Following `resume_leaves_the_live_log_untouched_on_residue`: `StoreError::Recovery`
+    // must not poison the session. Poisoning means "in-memory ran ahead of disk"; disk is
+    // fine here, the log is just structurally invalid, so every ordinary read accessor must
+    // keep answering.
+    #[test]
+    fn resume_after_recovery_error_is_not_poisoned() {
+        let mut store = open_memory_store(1_000);
+        let (session, _) = store.create_session("/repo", "claude", None, None).unwrap();
+        store
+            .append(
+                &session,
+                &[
+                    preamble_draft(1),
+                    step_started_draft(2, StepId::new(0, 0)),
+                    dispatch_draft(3, "orphan", StepId::new(0, 0), 0),
+                    tool_result_draft(4, "orphan", StepId::new(0, 0), 0),
+                ],
+            )
+            .unwrap();
+
+        let err = store.resume(&session).unwrap_err();
+        assert!(matches!(err, StoreError::Recovery(_)));
+
+        assert!(
+            store.log(&session).is_ok(),
+            "log() must not report Poisoned after a Recovery error"
+        );
+        assert!(
+            store.get_events(&session, Seq(0), 100, None).is_ok(),
+            "get_events must not report Poisoned after a Recovery error"
+        );
     }
 }

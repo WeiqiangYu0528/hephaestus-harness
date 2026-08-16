@@ -3,11 +3,23 @@
 //!
 //! Recovery never truncates or rewrites — every repair is an ordinary `EventLog::append`,
 //! subject to the same sixteen checks a live write goes through (Global Constraint 2/5). The
-//! only two violations this module knows how to heal are `UnansweredCall` (a dispatched call
-//! whose result never landed before the process died) and `UnclosedTurn` (a turn the process
-//! died in the middle of). Everything else `validate()` can report — `OrphanResult`,
-//! `SlotMismatch`, `DanglingSourceDelta`, and so on — is a genuine structural defect that no
-//! append can paper over, and is left as residue for the caller to refuse the session over.
+//! only two violations this module knows how to heal are `UnansweredCall` (a call the process
+//! died without ever answering, whether or not it was dispatched) and `UnclosedTurn` (a turn
+//! the process died in the middle of). Everything else `validate()` can report —
+//! `OrphanResult`, `SlotMismatch`, `DanglingSourceDelta`, and so on — is a genuine structural
+//! defect that no append can paper over, and is left as residue for the caller to refuse the
+//! session over.
+//!
+//! `UnansweredCall` covers two distinct crash windows:
+//!   (a) the call WAS dispatched (`ToolCallDispatched`/`ToolCallSkipped` exists) — the process
+//!       died between dispatch and result. One append: a synthetic `ToolResult` at the
+//!       dispatch's own coordinate.
+//!   (b) the call was only DECLARED, by an `AssistantMessage`, and never dispatched at all —
+//!       the process died in the approval/dispatch gap. Two appends, in order: a
+//!       `ToolCallSkipped` at the message's declared coordinate (opening the call), then the
+//!       synthetic `ToolResult` answering it. Reported as `RepairAction::UndispatchedCall`
+//!       rather than `SyntheticResult` because the operator-visible difference is real: "the
+//!       tool ran and we lost the result" versus "the tool never started".
 
 use hephaestus_events::{
     EventBody, EventLog, JournalEvent, LogViolation, StepId, SurfaceEvent, SyntheticReason,
@@ -17,10 +29,18 @@ use hephaestus_protocol::RepairAction;
 
 /// Repairs a loaded log in place by APPENDING. Never truncates, never rewrites.
 ///
-/// For each `LogViolation::UnansweredCall { step, call }`: finds that call's
-/// `ToolCallDispatched`/`ToolCallSkipped` event to recover its EXACT `(step, slot)` —
-/// guessing trips `AppendError::ResultCoordinateMismatch` — and appends
-/// `ToolResult { call, step, slot, outcome: Synthetic { Aborted, .. } }`.
+/// For each `LogViolation::UnansweredCall { step, call }`:
+///   (a) if a `ToolCallDispatched`/`ToolCallSkipped` event exists for `call`, its EXACT
+///       `(step, slot)` is recovered from that event — guessing trips
+///       `AppendError::ResultCoordinateMismatch` — and a single
+///       `ToolResult { call, step, slot, outcome: Synthetic { Aborted, .. } }` is appended.
+///   (b) otherwise, if an `AssistantMessage` DECLARED `call` (it never reached dispatch — the
+///       process died in the approval/dispatch gap), its declared `(step, slot)` is recovered
+///       from that message, and TWO events are appended in order: a
+///       `ToolCallSkipped { call, step, slot, reason: Aborted }` (opening the call at its
+///       declared coordinate), then the same synthetic `ToolResult` as case (a).
+///   (c) if neither lookup finds a coordinate, `call` cannot be repaired; it is left as
+///       residue for the re-`validate` below to report.
 ///
 /// For each `LogViolation::UnclosedTurn { turn }`: appends `TurnEnded { turn, reason:
 /// Interrupted }`. That reason is emitted ONLY here; no loop path produces it, so its
@@ -31,6 +51,27 @@ use hephaestus_protocol::RepairAction;
 ///
 /// Re-runs `validate` afterwards and returns `Err` with the residue rather than reporting a
 /// half-repaired session.
+///
+/// # On `Err`, the log may already be mutated
+/// `repair` appends as it goes, and an `Err` return does not undo any append that already
+/// succeeded. The caller MUST discard this log and reload from disk — do not keep repairing
+/// or serving it. This matters beyond tidiness: if a dispatch's coordinate diverges from the
+/// `AssistantMessage`'s declaration (`validate` reports `SlotMismatch`), or if a call's
+/// dispatch coordinate itself is ambiguous (two `ToolCallDispatched` events for one call,
+/// disagreeing with each other), an append here can be permanent and wrong even though it
+/// succeeded. [`SessionStore::resume`](crate::store::SessionStore::resume) is immune to this
+/// because it repairs a clone and only swaps it into the live session on success.
+///
+/// # Append rejections become residue, never a panic
+/// This function repairs a log it did not build, so it does not trust that every repair
+/// append it constructs is guaranteed to be accepted. EVERY `AppendError` is caught, the
+/// corresponding violation is left unrepaired, and repair continues with the remaining
+/// violations; the final `validate` call reports whatever is still broken. Do NOT
+/// `unwrap`/`expect` on an append in this function. Two real cases: duplicate
+/// `ToolCallDispatched` events for one call (a legal sequence — see the module docs) where
+/// the coordinate this function reads and the log's own open-call bookkeeping disagree, and a
+/// `Replace` shadow range covering a declared-but-undispatched call, where the repair's
+/// `ToolCallSkipped` append hits `AppendIntoShadowedRange`.
 pub fn repair(log: &mut EventLog, now: Timestamp) -> Result<Vec<RepairAction>, Vec<LogViolation>> {
     let violations = match validate(log) {
         Ok(()) => return Ok(Vec::new()),
@@ -42,59 +83,68 @@ pub fn repair(log: &mut EventLog, now: Timestamp) -> Result<Vec<RepairAction>, V
     // Pass 1: unanswered calls get synthetic results.
     for violation in &violations {
         if let LogViolation::UnansweredCall { call, .. } = violation {
-            let Some((step, slot)) = dispatch_coordinate(log, call) else {
-                // No `ToolCallDispatched`/`ToolCallSkipped` event exists for this call at
-                // all, so there is no coordinate to recover — repair cannot guess one
-                // without risking `ResultCoordinateMismatch` (or worse, `UnknownCall`, since
-                // an undispatched call has no `open_calls` entry to answer). Leave it; the
-                // re-`validate` below reports it as residue.
-                continue;
-            };
-            let seq = log
-                .append(
+            if let Some((step, slot)) = dispatch_coordinate(log, call) {
+                // Case (a): the call was dispatched (or skipped) at a known coordinate.
+                if let Ok(seq) = log.append(now, synthetic_result_body(call.clone(), step, slot))
+                {
+                    actions.push(RepairAction::SyntheticResult {
+                        call: call.clone(),
+                        seq,
+                    });
+                }
+                // On `Err` the append is skipped entirely — nothing here to leave half
+                // done — and the final `validate` below re-reports `call` as residue.
+            } else if let Some((step, slot)) = declared_coordinate(log, call) {
+                // Case (b): declared by an `AssistantMessage`, never dispatched. Open the
+                // call at its declared coordinate first, then answer it — in that order,
+                // so a partial failure leaves at most a dangling skip, never a result with
+                // no dispatch/skip to answer.
+                let Ok(skip_seq) = log.append(
                     now,
-                    EventBody::Surface(SurfaceEvent::ToolResult(ToolResult {
+                    EventBody::Journal(JournalEvent::ToolCallSkipped {
                         call: call.clone(),
                         step,
                         slot,
-                        outcome: ToolOutcome::Synthetic {
-                            reason: SyntheticReason::Aborted,
-                            message: "Interrupted by process exit.".to_string(),
-                        },
-                    })),
-                )
-                .expect(
-                    "dispatch_coordinate recovered this call's own dispatch coordinate, so the \
-                     synthetic result cannot trip ResultCoordinateMismatch — and every other \
-                     append check (UnknownCall, DuplicateResult, key occupancy) is satisfied by \
-                     construction for a call `validate` just reported as unanswered",
-                );
-            actions.push(RepairAction::SyntheticResult {
-                call: call.clone(),
-                seq,
-            });
+                        reason: SyntheticReason::Aborted,
+                    }),
+                ) else {
+                    // The skip itself was rejected; nothing was appended for `call`. Left
+                    // as residue.
+                    continue;
+                };
+                if let Ok(result_seq) =
+                    log.append(now, synthetic_result_body(call.clone(), step, slot))
+                {
+                    actions.push(RepairAction::UndispatchedCall {
+                        call: call.clone(),
+                        skip_seq,
+                        result_seq,
+                    });
+                }
+                // If the result append fails here, the skip is already durable and `call`
+                // still has no result — the final `validate` below reports that as
+                // `SkippedWithoutSyntheticResult` residue instead of `UnansweredCall`.
+            }
+            // Case (c): neither lookup found a coordinate. There is nothing to append —
+            // `call` is left as residue for the final `validate` below.
         }
     }
 
     // Pass 2: unclosed turns close as `Interrupted` — after every synthetic result above, so
     // a turn's `TurnEnded` never lands over a log whose calls are still unanswered.
     for violation in &violations {
-        if let LogViolation::UnclosedTurn { turn } = violation {
-            let seq = log
-                .append(
-                    now,
-                    EventBody::Journal(JournalEvent::TurnEnded {
-                        turn: *turn,
-                        reason: TurnEndReason::Interrupted,
-                    }),
-                )
-                .expect(
-                    "journal events carry no append-time invariant besides opening a call \
-                     (`check_append`'s `Journal` arm is infallible for every other variant), so \
-                     `TurnEnded` can never be rejected",
-                );
+        if let LogViolation::UnclosedTurn { turn } = violation
+            && let Ok(seq) = log.append(
+                now,
+                EventBody::Journal(JournalEvent::TurnEnded {
+                    turn: *turn,
+                    reason: TurnEndReason::Interrupted,
+                }),
+            )
+        {
             actions.push(RepairAction::TurnInterrupted { turn: *turn, seq });
         }
+        // On `Err`, `turn` is left as residue for the final `validate` below.
     }
 
     match validate(log) {
@@ -103,7 +153,20 @@ pub fn repair(log: &mut EventLog, now: Timestamp) -> Result<Vec<RepairAction>, V
     }
 }
 
-/// Locates the dispatch event for `call` and returns its `(StepId, u16)`.
+/// The synthetic `ToolResult` body shared by both repair cases.
+fn synthetic_result_body(call: ToolCallId, step: StepId, slot: u16) -> EventBody {
+    EventBody::Surface(SurfaceEvent::ToolResult(ToolResult {
+        call,
+        step,
+        slot,
+        outcome: ToolOutcome::Synthetic {
+            reason: SyntheticReason::Aborted,
+            message: "Interrupted by process exit.".to_string(),
+        },
+    }))
+}
+
+/// Locates the dispatch/skip event for `call` and returns its `(StepId, u16)` (case a).
 fn dispatch_coordinate(log: &EventLog, call: &ToolCallId) -> Option<(StepId, u16)> {
     log.events()
         .iter()
@@ -122,6 +185,21 @@ fn dispatch_coordinate(log: &EventLog, call: &ToolCallId) -> Option<(StepId, u16
             }) if c == call => Some((*step, *slot)),
             _ => None,
         })
+}
+
+/// The coordinate an `AssistantMessage` DECLARES for `call` (case b). Authoritative: the
+/// assistant message is where `calls[i].slot == i` is an append-time invariant
+/// (`AppendError::SlotNotDense`), and it is the same source `validate()` reads to compute
+/// `UnansweredCall` in the first place, so this is derivation, not guesswork.
+fn declared_coordinate(log: &EventLog, call: &ToolCallId) -> Option<(StepId, u16)> {
+    log.events().iter().find_map(|event| match &event.body {
+        EventBody::Surface(SurfaceEvent::AssistantMessage(message)) => message
+            .calls
+            .iter()
+            .find(|c| &c.id == call)
+            .map(|c| (message.step, c.slot)),
+        _ => None,
+    })
 }
 
 #[cfg(test)]
@@ -213,16 +291,80 @@ mod tests {
         }))
     }
 
+    fn session_started_body() -> EventBody {
+        EventBody::Journal(JournalEvent::SessionStarted {
+            cwd: "/repo".to_string(),
+            model: "claude".to_string(),
+            parent: None,
+            forked_from: None,
+        })
+    }
+
+    fn step_ended_body(turn: u32, step: u32) -> EventBody {
+        EventBody::Journal(JournalEvent::StepEnded {
+            step: StepId::new(turn, step),
+        })
+    }
+
+    fn turn_ended_body(turn: u32, reason: TurnEndReason) -> EventBody {
+        EventBody::Journal(JournalEvent::TurnEnded {
+            turn: TurnId(turn),
+            reason,
+        })
+    }
+
+    /// The prefix every fixture below shares: `session_started`, `preamble`, `turn_started`,
+    /// `step_started`, `user_message`, then an `AssistantMessage` declaring one call per
+    /// entry in `call_ids`, at slots `0..call_ids.len()`. Returns the log positioned exactly
+    /// where the process would sit if it died in the assistant→dispatch gap — the shape
+    /// `undispatched_call_is_skipped_then_answered` and
+    /// `undispatched_repair_uses_the_declared_slot` use directly, and that `clean_session`
+    /// and `multiple_unanswered_calls_in_one_step` extend further.
+    fn session_declaring_calls(call_ids: &[&str]) -> EventLog {
+        let mut log = EventLog::new(SessionId::new("s1"));
+        let mut at = 0u64;
+        let mut push = |log: &mut EventLog, body: EventBody| {
+            log.append(Timestamp(at), body).unwrap();
+            at += 1;
+        };
+        push(&mut log, session_started_body());
+        push(&mut log, preamble_body());
+        push(&mut log, turn_started_body(0, TurnTrigger::UserInput));
+        push(&mut log, step_started_body(0, 0));
+        push(&mut log, user_message_body(0, 0, 0));
+        let calls = call_ids
+            .iter()
+            .enumerate()
+            .map(|(i, id)| tool_call_ref(id, i as u16))
+            .collect();
+        push(&mut log, assistant_message_body(0, 0, calls));
+        log
+    }
+
+    /// A well-formed session shaped exactly like spec §8.1 (docs/design/server-crate.md):
+    /// session_started, preamble, turn_started, step_started, user_message,
+    /// assistant_message (one call), dispatch, result, step_ended, turn_ended. `validate` is
+    /// `Ok(())` on it. Every defect test below differs from this baseline by exactly one
+    /// thing.
+    fn clean_session() -> EventLog {
+        let mut log = session_declaring_calls(&["t1"]);
+        let mut at = log.next_seq().0;
+        let mut push = |log: &mut EventLog, body: EventBody| {
+            log.append(Timestamp(at), body).unwrap();
+            at += 1;
+        };
+        push(&mut log, dispatch_body("t1", 0, 0, 0));
+        push(&mut log, tool_result_ok_body("t1", 0, 0, 0));
+        push(&mut log, step_ended_body(0, 0));
+        push(&mut log, turn_ended_body(0, TurnEndReason::Completed));
+        log
+    }
+
     // Test 1 (brief): a well-formed session (spec §8.1 shape) needs no repair and gets
     // nothing appended.
     #[test]
     fn clean_log_needs_no_repair() {
-        let mut log = log_with_preamble();
-        log.append(Timestamp(1), step_started_body(0, 0)).unwrap();
-        log.append(Timestamp(2), user_message_body(0, 0, 0))
-            .unwrap();
-        log.append(Timestamp(3), assistant_message_body(0, 0, vec![]))
-            .unwrap();
+        let mut log = clean_session();
         assert_eq!(validate(&log), Ok(()));
 
         let before = log.events().to_vec();
@@ -233,6 +375,229 @@ mod tests {
             log.events(),
             before.as_slice(),
             "repair must append nothing"
+        );
+    }
+
+    // The ruling's test: an `AssistantMessage` declares one call and the process dies right
+    // there — the assistant→dispatch crash window. Differs from `clean_session` by exactly
+    // one defect: everything after the assistant message declaring `t1` (no dispatch, no
+    // result, no step_ended, no turn_ended) is simply missing.
+    #[test]
+    fn undispatched_call_is_skipped_then_answered() {
+        let mut log = session_declaring_calls(&["t1"]);
+
+        assert_eq!(
+            validate(&log),
+            Err(vec![LogViolation::UnansweredCall {
+                step: StepId::new(0, 0),
+                call: ToolCallId::new("t1"),
+            }])
+        );
+
+        let actions = repair(&mut log, Timestamp(100)).unwrap();
+
+        assert_eq!(actions.len(), 1);
+        let RepairAction::UndispatchedCall {
+            call,
+            skip_seq,
+            result_seq,
+        } = &actions[0]
+        else {
+            panic!("expected UndispatchedCall, got {:?}", actions[0]);
+        };
+        assert_eq!(*call, ToolCallId::new("t1"));
+        assert!(
+            skip_seq < result_seq,
+            "the skip must land before the result: {skip_seq:?} vs {result_seq:?}"
+        );
+
+        let skip_event = log.get(*skip_seq).expect("the appended skip");
+        assert_eq!(
+            skip_event.body,
+            EventBody::Journal(JournalEvent::ToolCallSkipped {
+                call: ToolCallId::new("t1"),
+                step: StepId::new(0, 0),
+                slot: 0,
+                reason: SyntheticReason::Aborted,
+            })
+        );
+
+        let result_event = log.get(*result_seq).expect("the appended synthetic result");
+        match &result_event.body {
+            EventBody::Surface(SurfaceEvent::ToolResult(result)) => {
+                assert_eq!(result.call, ToolCallId::new("t1"));
+                assert_eq!(result.step, StepId::new(0, 0));
+                assert_eq!(result.slot, 0);
+                assert!(matches!(
+                    result.outcome,
+                    ToolOutcome::Synthetic {
+                        reason: SyntheticReason::Aborted,
+                        ..
+                    }
+                ));
+            }
+            other => panic!("expected a ToolResult, got {other:?}"),
+        }
+
+        // Clears both violation classes: `UnansweredCall` (the result now exists) and
+        // `SkippedWithoutSyntheticResult` (the skip's result is synthetic).
+        assert_eq!(validate(&log), Ok(()));
+    }
+
+    // Three calls declared, crash before any dispatch: each synthetic result must carry the
+    // slot its own `calls[i]` declared (0, 1, 2), not a positional guess over just the
+    // undispatched calls.
+    #[test]
+    fn undispatched_repair_uses_the_declared_slot() {
+        let mut log = session_declaring_calls(&["a", "b", "c"]);
+
+        let actions = repair(&mut log, Timestamp(100)).unwrap();
+        assert_eq!(actions.len(), 3);
+
+        let mut by_call: std::collections::BTreeMap<ToolCallId, (Seq, Seq)> =
+            std::collections::BTreeMap::new();
+        for action in &actions {
+            let RepairAction::UndispatchedCall {
+                call,
+                skip_seq,
+                result_seq,
+            } = action
+            else {
+                panic!("expected UndispatchedCall, got {action:?}");
+            };
+            by_call.insert(call.clone(), (*skip_seq, *result_seq));
+        }
+
+        for (id, expected_slot) in [("a", 0u16), ("b", 1), ("c", 2)] {
+            let (skip_seq, result_seq) = by_call[&ToolCallId::new(id)];
+            let skip = log.get(skip_seq).unwrap();
+            match &skip.body {
+                EventBody::Journal(JournalEvent::ToolCallSkipped { slot, .. }) => {
+                    assert_eq!(*slot, expected_slot, "{id} skip must carry its declared slot");
+                }
+                other => panic!("expected ToolCallSkipped, got {other:?}"),
+            }
+            let result = log.get(result_seq).unwrap();
+            match &result.body {
+                EventBody::Surface(SurfaceEvent::ToolResult(r)) => {
+                    assert_eq!(
+                        r.slot, expected_slot,
+                        "{id} result must carry its declared slot, not a guess"
+                    );
+                }
+                other => panic!("expected a ToolResult, got {other:?}"),
+            }
+        }
+
+        assert_eq!(validate(&log), Ok(()));
+    }
+
+    // The mixed case a single-defect test cannot reach: one call answered, one dispatched but
+    // unanswered (case a), one never dispatched at all (case b) — all three declared by the
+    // same assistant message.
+    #[test]
+    fn multiple_unanswered_calls_in_one_step() {
+        let mut log = session_declaring_calls(&["a", "b", "c"]);
+        log.append(Timestamp(10), dispatch_body("a", 0, 0, 0))
+            .unwrap();
+        log.append(Timestamp(11), dispatch_body("b", 0, 0, 1))
+            .unwrap();
+        log.append(Timestamp(12), tool_result_ok_body("a", 0, 0, 0))
+            .unwrap();
+        // `b` is dispatched and never answered (case a). `c` is declared and never dispatched
+        // at all (case b).
+
+        let mut violations = validate(&log).unwrap_err();
+        violations.sort_by_key(|v| format!("{v:?}"));
+        let mut expected = vec![
+            LogViolation::UnansweredCall {
+                step: StepId::new(0, 0),
+                call: ToolCallId::new("b"),
+            },
+            LogViolation::UnansweredCall {
+                step: StepId::new(0, 0),
+                call: ToolCallId::new("c"),
+            },
+        ];
+        expected.sort_by_key(|v| format!("{v:?}"));
+        assert_eq!(violations, expected);
+
+        let actions = repair(&mut log, Timestamp(100)).unwrap();
+        assert_eq!(actions.len(), 2);
+
+        let mut saw_synthetic_for_b = false;
+        let mut saw_undispatched_for_c = false;
+        for action in &actions {
+            match action {
+                RepairAction::SyntheticResult { call, seq } => {
+                    assert_eq!(*call, ToolCallId::new("b"));
+                    let event = log.get(*seq).unwrap();
+                    match &event.body {
+                        EventBody::Surface(SurfaceEvent::ToolResult(r)) => {
+                            assert_eq!(r.slot, 1, "b must keep its dispatch slot");
+                        }
+                        other => panic!("expected a ToolResult, got {other:?}"),
+                    }
+                    saw_synthetic_for_b = true;
+                }
+                RepairAction::UndispatchedCall {
+                    call, result_seq, ..
+                } => {
+                    assert_eq!(*call, ToolCallId::new("c"));
+                    let event = log.get(*result_seq).unwrap();
+                    match &event.body {
+                        EventBody::Surface(SurfaceEvent::ToolResult(r)) => {
+                            assert_eq!(r.slot, 2, "c must carry its declared slot");
+                        }
+                        other => panic!("expected a ToolResult, got {other:?}"),
+                    }
+                    saw_undispatched_for_c = true;
+                }
+                other => panic!("unexpected action for this fixture: {other:?}"),
+            }
+        }
+        assert!(saw_synthetic_for_b && saw_undispatched_for_c);
+
+        assert_eq!(validate(&log), Ok(()));
+    }
+
+    // `repair` must not panic when one of its own appends is rejected. A duplicate
+    // `ToolCallDispatched` for the same call is a legal append-time sequence (see the module
+    // docs) that leaves the log's open-call bookkeeping pointing at a *different* coordinate
+    // than the one `dispatch_coordinate` finds (it returns the FIRST dispatch event, while
+    // `open_calls` — the append-time source of truth — holds the SECOND, having overwritten
+    // the first). The synthetic result `repair` builds from `dispatch_coordinate` therefore
+    // trips `AppendError::ResultCoordinateMismatch`, and the old `.expect`-based code panicked
+    // here.
+    #[test]
+    fn append_rejection_becomes_residue_not_a_panic() {
+        let mut log = session_declaring_calls(&["t1"]);
+        log.append(Timestamp(10), dispatch_body("t1", 0, 0, 0))
+            .unwrap();
+        // A second dispatch for the same call, at a different slot — legal at the append
+        // level, and it moves `open_calls["t1"]` to (step 0/0, slot 5).
+        log.append(Timestamp(11), dispatch_body("t1", 0, 0, 5))
+            .unwrap();
+
+        let expected = vec![LogViolation::UnansweredCall {
+            step: StepId::new(0, 0),
+            call: ToolCallId::new("t1"),
+        }];
+        assert_eq!(validate(&log), Err(expected.clone()));
+
+        let before = log.events().to_vec();
+
+        // The point of the test: this must return `Err`, not panic.
+        let err = repair(&mut log, Timestamp(100)).unwrap_err();
+
+        assert_eq!(
+            err, expected,
+            "the unfixed UnansweredCall must survive as residue"
+        );
+        assert_eq!(
+            log.events(),
+            before.as_slice(),
+            "the rejected append must leave the log exactly as it was"
         );
     }
 
@@ -634,15 +999,53 @@ mod tests {
         assert_eq!(validate(loaded), Ok(()));
         assert_eq!(loaded.next_seq(), next_seq);
 
+        // Assert durable CONTENT, not just that something landed at each `Seq`: the
+        // reloaded `ToolResult` must carry `Synthetic { Aborted, .. }` at the coordinate
+        // `t1` was actually dispatched at.
+        let mut saw_synthetic_result = false;
+        let mut saw_turn_interrupted = false;
         for action in &actions {
             match action {
-                RepairAction::SyntheticResult { seq, .. } => {
-                    assert!(loaded.get(*seq).is_some());
+                RepairAction::SyntheticResult { call, seq } => {
+                    assert_eq!(*call, ToolCallId::new("t1"));
+                    let event = loaded.get(*seq).expect("the appended synthetic result");
+                    match &event.body {
+                        EventBody::Surface(SurfaceEvent::ToolResult(result)) => {
+                            assert_eq!(result.call, ToolCallId::new("t1"));
+                            assert_eq!(result.step, StepId::new(0, 0));
+                            assert_eq!(result.slot, 0, "must carry the dispatch's own slot");
+                            assert!(matches!(
+                                result.outcome,
+                                ToolOutcome::Synthetic {
+                                    reason: SyntheticReason::Aborted,
+                                    ..
+                                }
+                            ));
+                        }
+                        other => panic!("expected a ToolResult, got {other:?}"),
+                    }
+                    saw_synthetic_result = true;
                 }
-                RepairAction::TurnInterrupted { seq, .. } => {
-                    assert!(loaded.get(*seq).is_some());
+                RepairAction::UndispatchedCall { .. } => {
+                    panic!("this fixture's call was dispatched — case (a), not case (b)");
+                }
+                RepairAction::TurnInterrupted { turn, seq } => {
+                    assert_eq!(*turn, TurnId(0));
+                    let event = loaded.get(*seq).expect("the appended TurnEnded");
+                    assert_eq!(
+                        event.body,
+                        EventBody::Journal(JournalEvent::TurnEnded {
+                            turn: TurnId(0),
+                            reason: TurnEndReason::Interrupted,
+                        })
+                    );
+                    saw_turn_interrupted = true;
                 }
             }
         }
+        assert!(
+            saw_synthetic_result && saw_turn_interrupted,
+            "expected both repair kinds to be present and durable"
+        );
     }
 }
