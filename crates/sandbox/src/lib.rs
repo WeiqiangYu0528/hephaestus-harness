@@ -9,6 +9,8 @@
 
 mod honesty;
 mod policy;
+mod seatbelt;
 
 pub use honesty::{Backend, Caveat, Enforcement, Unenforced};
 pub use policy::{Network, PolicyError, Reads, SandboxPolicy, WritableRoot};
+pub use seatbelt::{RUNNER_ERROR_PREFIX, SANDBOX_EXEC, seatbelt_argv, seatbelt_profile};

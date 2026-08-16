@@ -13,11 +13,26 @@ pub enum Enforcement {
     /// **No v1 backend returns this.** It is kept in the vocabulary because it is the state a
     /// future backend earns by closing its last caveat; `no_backend_reports_full` (Task 4)
     /// pins that nothing constructs it today.
+    ///
+    /// Variant-level `#[non_exhaustive]` (Global Constraint 10a, spec §5.5): this makes
+    /// `Full { .. }` a compile error (`E0639`) outside this crate, so an enforcement claim
+    /// can only ever be minted here — `Backend` is public, so without this a downstream crate
+    /// could otherwise construct and log a label this design says nothing may honestly
+    /// produce. No test covers this attribute: the failure it prevents is a *downstream*
+    /// compile error, and a test written inside this crate can always construct its own
+    /// variants, so it would observe nothing.
+    #[non_exhaustive]
     Full {
         /// The backend that achieved full enforcement.
         backend: Backend,
     },
     /// The backend enforces the policy with known, enumerated gaps.
+    ///
+    /// Variant-level `#[non_exhaustive]` for the same reason as `Full` (Global Constraint
+    /// 10a, spec §5.5): it also blocks the quieter forgery `Partial { caveats: &[] }`, which
+    /// would claim better enforcement than any backend delivers by omitting every caveat. Not
+    /// tested for the same reason as `Full` — unobservable from inside this crate.
+    #[non_exhaustive]
     Partial {
         /// The backend that performed the (partial) enforcement.
         backend: Backend,
@@ -25,6 +40,14 @@ pub enum Enforcement {
         caveats: &'static [Caveat],
     },
     /// Nothing was confined. The command runs exactly as it would have unconfined.
+    ///
+    /// **Deliberately left constructible outside this crate — the asymmetry is the ruling,
+    /// not an oversight (spec §5.5).** Forging this variant can only ever *under*-claim
+    /// enforcement, which is safe in the direction that matters; and `core` needs to
+    /// construct one to exercise its own unenforced-path handling from a macOS dev machine,
+    /// where `confine` will never hand it one. A variant that *asserts* enforcement (`Full`,
+    /// `Partial`) is minted only by this crate; a variant that *disclaims* it is anyone's to
+    /// build.
     Unenforced {
         /// Why nothing was confined.
         reason: Unenforced,
@@ -67,7 +90,8 @@ impl std::fmt::Display for Enforcement {
     /// reason>…]`.
     ///
     /// The policy clause (root count) is deliberately absent — `Enforcement` does not carry it
-    /// (spec §5.4); `ConfinedCommand::label()` (Task 4) splices it in from the policy.
+    /// (spec §5.4); `ConfinedCommand::label()` (Task 4) appends it, from the policy — never
+    /// splicing into the middle of this output.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Enforcement::Full { backend } => {
@@ -157,7 +181,8 @@ impl Unenforced {
 /// the backend, not of the invocation — fixed at compile time, so `Enforcement` stays `Copy`.
 ///
 /// Only `#[cfg(test)]` code references this today; `confine` (Task 4) is the runtime
-/// constructor of `Enforcement::Partial` that consumes it outside tests.
+/// constructor of `Enforcement::Partial` that consumes it outside tests. Task 4 removes this
+/// attribute when `confine` consumes the constant.
 #[allow(dead_code)]
 pub(crate) const MACOS_SEATBELT_CAVEATS: &[Caveat] = &[Caveat::HardLinkTraversal];
 
