@@ -74,25 +74,46 @@ impl Tool for Glob {
         if let Some((_, err)) = result.unreadable.iter().find(|(p, _)| p == &root) {
             return Err(ToolFailure::failed(format!("{display_root}: {err}")));
         }
+        // Every remaining entry is a non-root subdirectory the walk could not read (the root
+        // case above already returned). Discarding them here would make the result silently
+        // incomplete — this project's named serious failure class — so the count survives into
+        // a trailing note below, whichever branch (match / no-match) the result takes
+        // (whole-branch review item I-2).
+        let unreadable_dirs = result.unreadable.len();
 
+        // Match against the walker-root-relative path (what `GlobMatcher` compiles the pattern
+        // against, spec §8.6) but render results `display_path`-relative to `cwd` — spec §8's
+        // normative "paths are display_path" convention, which every other tool follows and
+        // glob's own no-match note (`display_root`, below) already does. `root.join(rel)`
+        // shares the same prefix for every match, so mapping to `display_path` after matching
+        // and before sorting cannot change the relative order between two results — it can only
+        // prepend the same string to both.
         let mut matches: Vec<String> = result
             .files
             .iter()
-            .filter_map(|rel| rel.to_str())
-            .filter(|rel| matcher.is_match(rel))
-            .map(str::to_string)
+            .filter_map(|rel| Some((rel, rel.to_str()?)))
+            .filter(|(_, rel_str)| matcher.is_match(rel_str))
+            .map(|(rel, _)| display_path(&root.join(rel), ctx.cwd))
             .collect();
         matches.sort();
 
         if matches.is_empty() {
-            return Ok(format!(
-                "[no files match {} under {display_root}]",
-                args.pattern
-            ));
+            let mut body = format!("[no files match {} under {display_root}]", args.pattern);
+            if unreadable_dirs > 0 {
+                body.push_str(&format!(
+                    "\n[skipped {unreadable_dirs} unreadable directories]"
+                ));
+            }
+            return Ok(body);
         }
 
         let mut out = matches.join("\n");
         out.push_str(&format!("\n[{} matches]", matches.len()));
+        if unreadable_dirs > 0 {
+            out.push_str(&format!(
+                "\n[skipped {unreadable_dirs} unreadable directories]"
+            ));
+        }
         Ok(out)
     }
 
@@ -194,7 +215,10 @@ mod tests {
             )
             .unwrap();
 
-        assert_eq!(out, "a.rs\n[1 matches]");
+        // Spec §8's normative "paths are display_path, cwd-relative" convention — a model that
+        // feeds this result to `read` needs "src/a.rs", not the walker-root-relative "a.rs"
+        // (whole-branch review item I-1).
+        assert_eq!(out, "src/a.rs\n[1 matches]");
     }
 
     #[test]
@@ -252,9 +276,11 @@ mod tests {
     }
 
     #[test]
-    fn unreadable_subdirectory_is_not_a_failure() {
+    fn unreadable_subdirectory_is_not_a_failure_but_is_reported_in_a_note() {
         // Mirrors the walker's own test: an unreadable *subdirectory* must not fail the whole
         // call — only an unreadable *root* does (spec §6's fault-injection acceptance case).
+        // Whole-branch review item I-2: silently discarding a skipped subdirectory would make
+        // the result look complete when it is not, so it must surface in a trailing note.
         let dir = TempDir::new("glob-unreadable-subdir");
         dir.write("a/x.rs", "");
         dir.write("b/y.rs", "");
@@ -270,7 +296,36 @@ mod tests {
             .execute(&context, serde_json::json!({ "pattern": "**/*.rs" }))
             .unwrap();
 
-        assert_eq!(out, "b/y.rs\n[1 matches]");
+        assert_eq!(
+            out,
+            "b/y.rs\n[1 matches]\n[skipped 1 unreadable directories]"
+        );
+    }
+
+    #[test]
+    fn unreadable_subdirectory_is_reported_even_when_no_files_match() {
+        // The same silent-incompleteness hazard as above, but on the no-match path: without the
+        // note, "[no files match ...]" reads as an authoritative claim the walk cannot actually
+        // back up when a subdirectory could not be read.
+        let dir = TempDir::new("glob-unreadable-subdir-no-match");
+        dir.write("a/x.rs", "");
+        dir.write("b/y.md", "");
+        let a_path = dir.path().join("a");
+        let local = crate::ops::local::LocalFsOperations;
+        let failing = FailingFs::new(
+            &local,
+            FailOn::ReadDir(a_path, std::io::ErrorKind::PermissionDenied),
+        );
+        let context = ctx(dir.path(), &failing);
+
+        let out = Glob
+            .execute(&context, serde_json::json!({ "pattern": "**/*.rs" }))
+            .unwrap();
+
+        assert_eq!(
+            out,
+            "[no files match **/*.rs under .]\n[skipped 1 unreadable directories]"
+        );
     }
 
     #[test]

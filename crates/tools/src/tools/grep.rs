@@ -145,6 +145,12 @@ impl Tool for Grep {
             .stat(&root)
             .map_err(|e| map_root_err(&display_root, &e))?;
 
+        // Non-root entries in `WalkResult.unreadable` (a subdirectory the walk could not
+        // enumerate) — the root case is handled inside the `Dir` arm below and returns before
+        // this is ever read. Discarding them silently would make the result look complete when
+        // it is not (whole-branch review item I-2); the count survives into a trailing note.
+        let mut unreadable_dirs = 0usize;
+
         let candidates = match meta.kind {
             FileKind::File => {
                 let rel = root
@@ -163,6 +169,7 @@ impl Tool for Grep {
                 if let Some((_, err)) = result.unreadable.iter().find(|(p, _)| p == &root) {
                     return Err(ToolFailure::failed(format!("{display_root}: {err}")));
                 }
+                unreadable_dirs = result.unreadable.len();
                 result
                     .files
                     .into_iter()
@@ -280,6 +287,11 @@ impl Tool for Grep {
         }
         if unreadable > 0 {
             body.push_str(&format!("\n[skipped {unreadable} unreadable files]"));
+        }
+        if unreadable_dirs > 0 {
+            body.push_str(&format!(
+                "\n[skipped {unreadable_dirs} unreadable directories]"
+            ));
         }
 
         Ok(body)
@@ -560,10 +572,14 @@ fn has_established_dash_prefix(line: &str, established: &std::collections::HashS
 ///    into `established` — including any phantom candidate from a context line's embedded
 ///    timestamp, since at this point nothing is confirmed yet, only candidates are gathered.
 /// 2. Pass two accepts a line's naive candidate as a genuine match UNLESS the line ALSO
-///    contains a `-<digits>-` run whose prefix is itself in `established` — which only a
-///    context line sharing that established file's path can have, since a match line's own
-///    `display` never appears as a `-N-`-prefixed substring inside itself (it appears once, at
-///    the very start, followed by `:`, per `content_blocks`'s own construction).
+///    contains a `-<digits>-` run whose prefix is itself in `established`. This veto is sound
+///    only under a precondition it does not itself check: that no OTHER established file's
+///    path is a `-<digits>-`-prefixed substring of THIS line. The precondition fails for a
+///    match line whose own path extends an established one that way — a match line for
+///    `notes-1-draft.md` is wrongly vetoed as a phantom context line whenever `notes` is
+///    itself an established match elsewhere in the body. This is a documented residual
+///    (context > 0 only; the `context: 0` path above never consults this veto at all), not a
+///    fact about `content_blocks`'s output in general.
 ///
 /// This resolves both mandatory probes: the timestamp context line `a.txt-1-2026-08-17
 /// 12:30:45 INFO boot` is vetoed by its `-1-` prefix ("a.txt") being established from the real
@@ -958,6 +974,59 @@ mod tests {
 
         assert_eq!(out, "[no matches for \"TODO\" under .]");
         assert!(!out.is_empty());
+    }
+
+    #[test]
+    fn unreadable_subdirectory_is_reported_in_a_trailing_note() {
+        // Whole-branch review item I-2: `execute` only checked `WalkResult.unreadable` for the
+        // root path (grep.rs:163) and silently discarded any non-root entry, producing a
+        // silently-incomplete result — this project's named serious failure class. Distinct
+        // from `unreadable_file_mid_walk_does_not_abort_the_search` below, which exercises a
+        // `read_file` failure (a file grep found but could not open); this exercises a
+        // `read_dir` failure (a subdirectory the walk could not even enumerate).
+        let dir = TempDir::new("grep-unreadable-subdir");
+        dir.write("a/x.txt", "needle\n");
+        dir.write("b/y.txt", "needle too\n");
+        let a_path = dir.path().join("a");
+        let local = crate::ops::local::LocalFsOperations;
+        let failing = FailingFs::new(
+            &local,
+            FailOn::ReadDir(a_path, io::ErrorKind::PermissionDenied),
+        );
+        let context = ctx(dir.path(), &failing);
+
+        let out = Grep
+            .execute(&context, serde_json::json!({ "pattern": "needle" }))
+            .unwrap();
+
+        assert_eq!(
+            out,
+            "b/y.txt:1:needle too\n[skipped 1 unreadable directories]"
+        );
+    }
+
+    #[test]
+    fn unreadable_subdirectory_note_survives_evicted_body_parsing() {
+        // The new note is bracketed like every other skip note, so it must be inert to both
+        // eviction parsers: `parse_files_mode_footer`'s grammar filter (only the exact
+        // `[{total} matches in {n} files]` shape parses; everything else, including this note,
+        // is scanned past) and `parse_content_lines`/`parse_count_lines`'s
+        // `!line.starts_with('[')` content-mode filters.
+        let full = "a.txt\nb.txt\n[3 matches in 2 files]\n[skipped 1 unreadable directories]";
+        assert_eq!(parse_files_mode_footer(full), Some((3, 2)));
+
+        let full_count =
+            "a.txt:3\nb.txt:1\n[4 matches in 2 files]\n[skipped 1 unreadable directories]";
+        assert_eq!(
+            parse_count_lines(full_count),
+            vec![("a.txt".to_string(), 3), ("b.txt".to_string(), 1)]
+        );
+
+        let full_content = "a.txt:1:needle\nb.txt:1:needle\n[skipped 1 unreadable directories]";
+        assert_eq!(
+            parse_content_lines(full_content, false),
+            vec![("a.txt".to_string(), 1), ("b.txt".to_string(), 1)]
+        );
     }
 
     #[test]
