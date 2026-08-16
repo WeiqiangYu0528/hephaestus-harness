@@ -465,7 +465,8 @@ pub enum ToolOutcome {
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum SyntheticReason { SteeredAway, Aborted, Denied, ApprovalTimeout }
+pub enum SyntheticReason { SteeredAway, Aborted, Denied, ApprovalTimeout, TruncatedBatch }
+// TruncatedBatch is added in Task 10; Tasks 2-6 may omit it.
 
 #[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
 pub struct Shadow {
@@ -1708,6 +1709,74 @@ not a refactor. Accepted at version 0 with no compatibility promises (docs/desig
 - `NodeBody` is no longer the only serialized enum in the workspace without a serde attribute.
 - `cargo test -p hephaestus-events` green; `cargo test -p hephaestus-protocol` green (the
   shape change ripples into `ContextView`); `python3 scripts/check_boundaries.py` green.
+
+---
+
+## Task 10: `SyntheticReason::TruncatedBatch`
+
+**Added after the crate merged**, at the request of the `providers` design: a length stop voids
+a whole tool batch, and no existing variant says so honestly. Prerequisite for `core`'s
+retraction handling.
+
+**Files:** `crates/events/src/surface.rs`, `crates/events/src/lib.rs`.
+
+### Goal
+
+When a response ends at `StopReason::MaxTokens`, streamed tool-call arguments may be
+valid-but-incomplete (pi's salvage hazard: a truncated JSON fragment that still parses and
+validates). No call in that message can be trusted, so `core` voids the entire batch and must
+append the paired synthetic results design.md 2.4 requires. Today neither surviving option is
+true: `ToolOutcome::Failed` claims the tool ran, and `Synthetic { Aborted }` claims the session
+was aborted — which would make a replay misattribute a provider-side truncation to an operator
+interrupt.
+
+### Change
+
+```rust
+/// The assistant message declaring this call ended at a length stop
+/// (`StopReason::MaxTokens`), so the WHOLE batch was discarded unexecuted.
+///
+/// Named for the batch, not this call's arguments: every call in the message is voided, so in
+/// a three-call message where only the third was cut, the first two carry this reason too. A
+/// variant called `TruncatedArguments` would state something false about them and inflate any
+/// replay that counts failure modes.
+TruncatedBatch,
+```
+
+Also bump `SCHEMA_VERSION` in `lib.rs` from `0` to `1`, with a comment naming the change. This
+is the crate's **first** vocabulary bump — Tasks 7, 8 and 9 touched an accessor, non-event
+types, and a projection type respectively, none of them the logged vocabulary. Per the
+crate's own no-migrations rule, existing local databases are now rejected on load and must be
+deleted; pre-1.0 that is the intended cost (docs/design.md 4.5), not an accident.
+
+**Do not change any other variant, field, or field name.**
+
+### Tests (inline)
+
+1. `truncated_batch_round_trips` — the variant survives JSON round-trip inside a
+   `ToolOutcome::Synthetic` **and** inside a `JournalEvent::ToolCallSkipped`, which is the
+   other place `SyntheticReason` appears.
+2. `synthetic_reason_tags_are_pinned` — extend the existing tag assertions with the literal
+   `"truncated_batch"`, and assert all five tags are distinct and snake_case. The tag is wire
+   format; a round-trip test alone would pass under any self-consistent encoding.
+3. `synthetic_reason_census` — assert the variant list is exactly
+   `[SteeredAway, Aborted, Denied, ApprovalTimeout, TruncatedBatch]`, so a sixth reason is a
+   deliberate act. Follows `SurfaceEvent::NAMES`.
+4. `schema_version_is_one` — assert `SCHEMA_VERSION == 1`, with a comment that the constant is
+   a wire fact and the bump was deliberate.
+5. `display_is_unchanged_for_existing_variants` — if `SyntheticReason` has a `Display`, assert
+   the four existing renderings are byte-identical to before; adding a variant must not perturb
+   them.
+
+### Acceptance criteria
+
+- One variant and one constant changed; no existing variant, field, or name touched — the
+  `git diff` should read at a glance.
+- `SCHEMA_VERSION == 1` with its explanatory comment.
+- Test 2 present: the tag string is pinned literally, not merely round-tripped.
+- No new dependency.
+- `cargo test --workspace` green (the bump ripples into `server`'s schema-version tests);
+  `python3 scripts/check_boundaries.py` green.
 
 ---
 

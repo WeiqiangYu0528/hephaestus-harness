@@ -355,6 +355,16 @@ pub enum SyntheticReason {
     Denied,
     /// Approval was never answered within the orchestrator's window.
     ApprovalTimeout,
+    /// The assistant message declaring this call ended at a length stop
+    /// (`StopReason::MaxTokens`), so the WHOLE batch was discarded unexecuted.
+    ///
+    /// Streamed tool-call arguments can be valid-but-incomplete — pi's salvage hazard, where a
+    /// truncated JSON fragment still parses and validates. Because no call in the message can
+    /// be trusted, every one of them is voided, which is why this names the *batch* and not
+    /// this call's arguments: in a three-call message where only the third was cut, the first
+    /// two also get this reason, and a variant called `TruncatedArguments` would state
+    /// something false about them (and inflate any replay that counts failure modes).
+    TruncatedBatch,
 }
 
 /// Compaction and oversized-output eviction. Never mutates: appends a node that shadows or
@@ -1052,7 +1062,7 @@ Encoding rules:
 /// Bumped on ANY change to the event vocabulary. Pre-1.0 there are no migrations: a session
 /// whose header names a different version is rejected outright (dsh's SESSION_FORMAT_VERSION
 /// stance, and design.md 4.5's "no compatibility promises").
-pub const SCHEMA_VERSION: u32 = 0;
+pub const SCHEMA_VERSION: u32 = 1;   // 0 -> 1: SyntheticReason::TruncatedBatch (§3.1)
 ```
 
 The version lives in the session header (a `server` concern: a `sessions` table column, and the
@@ -1190,6 +1200,14 @@ Projection:
 (0,0)/Results/1     ToolResult(bash)          is_error, "Skipped due to a queued user message."
 (0,1)/Prelude/0     User "check the fixtures first"
 ```
+
+The same machinery covers a second, provider-driven case with a different reason. When a
+response ends at a length stop, `providers` emits a typed retraction and `core` voids the whole
+batch — no call in a truncated message can be trusted, since streamed argument JSON can be
+valid-but-incomplete. Each declared call then gets
+`ToolResult { outcome: Synthetic { TruncatedBatch, .. } }` at its declared slot, exactly as
+above. The pairing rule is identical; only the reason differs, and it differs *honestly*, so a
+replay can tell "the operator interrupted" from "the model ran out of tokens mid-call".
 
 Both slots are filled, so the transcript is structurally valid for the provider and for the
 prefix cache — openclaw's rule, made mandatory by `AppendError::UnknownCall` +
