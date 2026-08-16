@@ -752,7 +752,16 @@ pub struct ModelContext { /* private */ }
 #[derive(Clone, PartialEq, Debug)]
 pub struct ContextNode { /* private */ }
 
-#[derive(Clone, PartialEq, Debug)]
+/// Serializable because `protocol`'s `ContextNodeView` embeds it (server spec §5.7); the
+/// closed-surface invariant is about `ModelContext` having no public constructor and no
+/// `Deserialize`, not about one node body's shape.
+///
+/// WIRE FORMAT — internally tagged on `"role"`, snake_case. The tag names this enum's axis of
+/// variation (which role the node plays in the transcript), matching how every other tagged
+/// enum here is named: `"status"`, `"cause"`, `"metric"`, `"repair"`. Renaming a variant or a
+/// field is a protocol change, not a refactor.
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+#[serde(tag = "role", rename_all = "snake_case")]
 pub enum NodeBody {
     User { content: Vec<ContentBlock> },
     Assistant { content: Vec<ContentBlock>, calls: Vec<ToolCallRef> },

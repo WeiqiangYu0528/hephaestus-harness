@@ -1134,6 +1134,9 @@ pub struct ModelContext { /* private fields only */ }
 #[derive(Clone, PartialEq, Debug)]
 pub struct ContextNode { /* private fields only */ }
 
+/// See Task 9 for the serde attributes: `#[derive(..., Serialize, Deserialize)]` plus
+/// `#[serde(tag = "role", rename_all = "snake_case")]`. Task 5 may leave them off; Task 9 is
+/// where the wire shape is fixed and pinned.
 #[derive(Clone, PartialEq, Debug)]
 pub enum NodeBody {
     User { content: Vec<ContentBlock> },
@@ -1631,6 +1634,76 @@ next person to reach for a rename knows what it costs.
 - No new dependency; `events` stays on `serde` + `serde_json` (Global Constraint 2).
 - Test 4 present — the new deserialization door does not bypass `SurfaceRange::new`.
 - `cargo test -p hephaestus-events` green; `python3 scripts/check_boundaries.py` green.
+
+---
+
+## Task 9: `NodeBody`'s wire shape
+
+**Added after the crate merged.** `protocol`'s `ContextNodeView` embeds `NodeBody`, so it must
+serialize — and the orphan rule puts the impl here, not there. Partially landed already: a bare
+`#[derive(Serialize, Deserialize)]` was added during server Task 2. **That derive is not
+enough**, and this task finishes the job.
+
+**Files:** `crates/events/src/projection.rs`.
+
+### Goal
+
+A bare derive freezes serde's *default* representation — externally tagged, PascalCase:
+`{"User":{"content":[…]}}`. That is wrong three ways: it violates the snake_case + explicit-tag
+convention every other serialized enum in this crate follows; it makes `NodeBody` the only
+tagged enum in the workspace with no `#[serde]` attribute; and it nests a pointless extra object
+level. Worse, a round-trip test passes under *any* self-consistent representation, so nothing
+catches it — which is exactly how it shipped green.
+
+### Change
+
+```rust
+/// WIRE FORMAT — see the freeze note below.
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+#[serde(tag = "role", rename_all = "snake_case")]
+pub enum NodeBody {
+    User { content: Vec<ContentBlock> },
+    Assistant { content: Vec<ContentBlock>, calls: Vec<ToolCallRef> },
+    ToolResult { call: ToolCallId, content: Vec<ContentBlock>, is_error: bool },
+}
+```
+
+Tag name `"role"`, ruled deliberately. This crate's convention is **not** a blanket `"type"` —
+it is a tag naming each enum's axis of variation (`"status"` on `ToolOutcome`, `"cause"` on
+`ShadowCause`, `"metric"` on `MetricSample`, `"as"` on `ShadowReplacement`). `NodeBody`'s axis
+is which role the node plays in the transcript, so `"role"`. It also makes a `log/context`
+response read almost exactly like a provider's own message array, which helps anyone diffing
+the two. All three variants are struct variants, so internal tagging is legal; `ContentBlock`'s
+`"type"` tag lives one level down inside `content` and cannot collide.
+
+**Do not change any variant or field name.** This task adds one serde attribute and tests.
+
+**Freeze note**, in a comment above the enum: `NodeBody` is wire format via
+`Response::Context`. Renaming a variant or a field is a protocol change (`PROTOCOL_VERSION`),
+not a refactor. Accepted at version 0 with no compatibility promises (docs/design.md 4.5).
+
+### Tests (inline)
+
+1. `node_body_wire_shape_is_pinned` — **assert literal JSON**, not a round-trip. For each
+   variant, assert the serialized string contains `"role":"user"` / `"role":"assistant"` /
+   `"role":"tool_result"`, and that no key `"User"`, `"Assistant"`, or `"ToolResult"` appears
+   anywhere. A round-trip test is satisfied by any self-consistent encoding and is why the bare
+   derive slipped through — this test is the one that actually constrains the format.
+2. `node_body_round_trips` — all three variants, including an `Assistant` with two
+   `ToolCallRef`s and a `ToolResult` with `is_error: true`.
+3. `tool_result_fields_are_flat` — the `ToolResult` variant's JSON has `role`, `call`,
+   `content`, `is_error` as **sibling** keys (internal tagging, no nesting).
+4. `content_block_tag_does_not_collide` — a `NodeBody::User` whose `content` holds a
+   `ContentBlock::Text` produces `"role":"user"` at the top level and `"type":"text"` inside
+   the content array, both present and distinct.
+
+### Acceptance criteria
+
+- One `#[serde(...)]` attribute added; no variant or field renamed.
+- Test 1 asserts literal tag strings — grep the test for `"role":"tool_result"`.
+- `NodeBody` is no longer the only serialized enum in the workspace without a serde attribute.
+- `cargo test -p hephaestus-events` green; `cargo test -p hephaestus-protocol` green (the
+  shape change ripples into `ContextView`); `python3 scripts/check_boundaries.py` green.
 
 ---
 

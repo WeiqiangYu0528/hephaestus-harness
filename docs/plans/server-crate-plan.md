@@ -485,7 +485,12 @@ impl ContextView {
 }
 ```
 
-`NodeBody` is `events`' type and already `Serialize + Deserialize`; reuse it, do not mirror it.
+`NodeBody` is `events`' type — reuse it, do not mirror it. **It does not yet serialize**: the
+derive and its `#[serde(tag = "role", rename_all = "snake_case")]` attribute are events plan
+**Task 9**, which must land before this task compiles. Do not add the derive from here (the
+orphan rule would force it into `events` anyway, and a bare derive freezes the wrong shape —
+see Task 9). If Task 9 has not landed, stop and report rather than reaching across the crate
+boundary.
 
 ### Tests (inline)
 
@@ -503,13 +508,22 @@ In `request.rs`:
    `approval/respond → Approvals`; every other method into the served set.
 5. `event_draft_has_no_seq_field` — serialize an `EventDraft`; assert its keys are exactly
    `["at","body"]`. The machine-check for Global Constraint 3.
-6. `session_accessor` — `initialize` and `session/list` → `None`; all others → `Some`.
+6. `session_accessor` — `None` for `initialize`, `session/list`, **`session/create`** (it
+   creates the id, it does not carry one) and **`approval/respond`** (it carries an
+   `ApprovalId`, not a session); `Some` for every other variant. Dispatch must therefore not
+   assume a session-bearing request — see Task 6.
 7. `unknown_method_fails_to_deserialize` — `{"method":"nope","params":{}}` fails, so dispatch
    can map the failure to `-32601`.
 
 In `response.rs`:
 8. `every_response_variant_round_trips` — all 11.
-9. `repair_actions_round_trip` — both variants, `"repair"` tag asserted.
+8b. `response_tag_values_are_pinned` — **assert the literal `"type"` string for every variant**
+   (`"initialized"`, `"session_created"`, `"session_resumed"`, `"sessions"`,
+   `"session_closed"`, `"appended"`, `"events"`, `"context"`, `"subscribed"`,
+   `"unsubscribed"`, `"exported"`). These are wire format; a round-trip test passes under any
+   self-consistent encoding and would not catch a rename.
+9. `repair_actions_round_trip` — both variants, with the literal `"repair"` values
+   `"synthetic_result"` and `"turn_interrupted"` asserted.
 
 In `view.rs`:
 10. `context_view_mirrors_the_projection` — build a small `EventLog` (preamble, user message,
@@ -517,6 +531,13 @@ In `view.rs`:
     `system_prompt`, `replace_generation`, and each node's `source` against the corresponding
     `ContextNode::source()`.
 11. `context_view_round_trips` — the view from test 10 survives JSON round-trip unchanged.
+12. `context_view_carries_tools` — the fixture's preamble must hold **two non-empty**
+    `ToolSchemaSnapshot`s with real `input_schema` JSON objects; assert both survive conversion
+    and round-trip. `tools` has only ever been exercised empty, which proves nothing about the
+    nested `serde_json::Value`.
+13. `node_bodies_use_the_role_tag` — assert a converted `ContextView`'s JSON contains
+    `"role":"assistant"` and `"role":"tool_result"`, pinning events Task 9's shape from the
+    consumer side too.
 
 ### Acceptance criteria
 
@@ -524,7 +545,8 @@ In `view.rs`:
 - `capability()`, `session()`, `method()` are exhaustive, no `_` arm.
 - `view.rs` contains no reverse conversion; grep for `into_model_context` and
   `impl.*From<ContextView>` returns nothing.
-- Tests 2 and 3 present — the method strings are wire format.
+- Tests 2, 3, 8b and 9 present — method strings and tag values are wire format, and only
+  literal assertions constrain them.
 - `cargo test -p hephaestus-protocol` green; `python3 scripts/check_boundaries.py` green.
 
 ---
@@ -909,6 +931,11 @@ impl Subscriptions {
 
 Dispatch rules:
 
+- **Do not route off `Request::session()`.** It is `None` for `initialize`, `session/list`,
+  `session/create`, and `approval/respond`. Match on the request variant; use `session()` only
+  to look up an *existing* session for the variants that carry one. When `core` lands,
+  `approval/respond` resolves its session through the pending-approval registry keyed by
+  `ApprovalId`, never through `session()`.
 - Any method before `initialize` → `-32600` with `ErrorData::NotInitialized`.
 - A second `initialize` → `-32600` with `ErrorData::BadFrame`.
 - `initialize` with a different `protocol_version` → `-32002` with
