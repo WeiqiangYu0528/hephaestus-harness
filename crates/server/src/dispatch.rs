@@ -140,28 +140,36 @@ impl Server {
                 parent,
                 forked_from,
             } => match self.store.create_session(&cwd, &model, parent, forked_from) {
-                Ok((session, next_seq)) => {
-                    vec![ok(Some(id), Response::SessionCreated { session, next_seq })]
+                Ok((session, _next_seq)) => {
+                    // Task 1a: carry the WHOLE summary (not just `session`/`next_seq`) so a
+                    // client that just created a session has `last_turn` in hand before it
+                    // needs to append — a second round trip to learn it would reintroduce
+                    // exactly the cost this field removes. Reading it back is a server-internal
+                    // SQL query, not a client round trip, and cannot plausibly fail: the row
+                    // `create_session` just committed is right there.
+                    let summary = self.store.session_summary(&session).expect(
+                        "`create_session` just succeeded against this session, so its summary \
+                         is readable",
+                    );
+                    vec![ok(Some(id), Response::SessionCreated { summary })]
                 }
                 Err(e) => vec![store_error(Some(id), e, None)],
             },
 
             Request::ResumeSession { session } => match self.store.resume(&session) {
-                Ok((next_seq, repaired)) => {
+                Ok((_next_seq, repaired)) => {
                     // Every repair mints real seqs (crash-recovery events actually appended to
                     // the log), so a watching subscriber must see them — same streaming
                     // contract `log/append` honors (spec amendment 39f6d6e).
                     let repaired_seqs: Vec<Seq> =
                         repaired.iter().flat_map(repair_action_seqs).collect();
                     let mut out = self.notify_subscribers(&session, &repaired_seqs);
-                    out.push(ok(
-                        Some(id),
-                        Response::SessionResumed {
-                            session,
-                            next_seq,
-                            repaired,
-                        },
-                    ));
+                    // Task 1a: same reasoning as `SessionCreated` above.
+                    let summary = self.store.session_summary(&session).expect(
+                        "`resume` just succeeded against this session, so its summary is \
+                         readable",
+                    );
+                    out.push(ok(Some(id), Response::SessionResumed { summary, repaired }));
                     out
                 }
                 Err(e) => vec![store_error(Some(id), e, Some(&session))],
@@ -465,7 +473,11 @@ fn error_data(id: Option<RequestId>, data: ErrorData) -> ServerMessage {
 /// not the re-poisoning — docs/design/server-crate.md §2.3). `describe` still backs every
 /// dispatch-layer error that never originates from a `StoreError` (`NotInitialized`,
 /// `BadFrame`, `NotYetServed`, ...), via `error_data` below.
-fn store_error(id: Option<RequestId>, err: StoreError, session: Option<&SessionId>) -> ServerMessage {
+fn store_error(
+    id: Option<RequestId>,
+    err: StoreError,
+    session: Option<&SessionId>,
+) -> ServerMessage {
     let message = err.to_string();
     let data = map_store_error(err, session);
     ServerMessage::Response(JsonRpcResponse {
@@ -675,7 +687,7 @@ mod tests {
     fn expect_session_created(server: &mut Server, id: u64) -> SessionId {
         let out = server.handle(msg(id, create_session_request()));
         match expect_result(&out) {
-            Response::SessionCreated { session, .. } => session,
+            Response::SessionCreated { summary } => summary.id,
             other => panic!("expected SessionCreated, got {other:?}"),
         }
     }
@@ -1289,12 +1301,8 @@ mod tests {
             },
         ));
         match expect_result(&out) {
-            Response::SessionResumed {
-                session: s,
-                repaired,
-                ..
-            } => {
-                assert_eq!(s, session);
+            Response::SessionResumed { summary, repaired } => {
+                assert_eq!(summary.id, session);
                 assert_eq!(repaired.len(), 1);
                 match &repaired[0] {
                     RepairAction::SyntheticResult { call, .. } => {

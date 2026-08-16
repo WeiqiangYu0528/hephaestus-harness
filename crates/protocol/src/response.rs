@@ -2,7 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use hephaestus_events::{Event, ParentLink, Seq, SessionId, Timestamp, ToolCallId, TurnId};
+use hephaestus_events::{Event, ParentLink, Seq, SessionId, StepId, Timestamp, ToolCallId, TurnId};
 
 use crate::rpc::Capabilities;
 use crate::view::ContextView;
@@ -27,17 +27,16 @@ pub enum Response {
     },
     /// Answers `session/create`.
     SessionCreated {
-        /// The newly created session.
-        session: SessionId,
-        /// The `Seq` the next append will mint.
-        next_seq: Seq,
+        /// The newly created session's summary. Carries the WHOLE summary — not just
+        /// `session`/`next_seq` — because a client that just created a session needs
+        /// `last_turn` before it can append, and a second round trip to learn it would
+        /// reintroduce exactly the cost this field removes.
+        summary: SessionSummary,
     },
     /// Answers `session/resume`.
     SessionResumed {
-        /// The resumed session.
-        session: SessionId,
-        /// The `Seq` the next append will mint.
-        next_seq: Seq,
+        /// The resumed session's summary, for the same reason `SessionCreated` carries one.
+        summary: SessionSummary,
         /// What crash recovery appended while reopening this session.
         repaired: Vec<RepairAction>,
     },
@@ -114,6 +113,11 @@ pub struct SessionSummary {
     pub parent: Option<ParentLink>,
     /// Set when this session began as a fork of another, rather than a fresh spawn.
     pub forked_from: Option<ParentLink>,
+    /// Highest turn opened; `None` before the first `TurnStarted`.
+    pub last_turn: Option<TurnId>,
+    /// Highest step opened; `None` before the first `StepStarted`. Distinct from `last_turn`
+    /// because a turn can be open with no step in it yet.
+    pub last_step: Option<StepId>,
 }
 
 /// What crash recovery appended, so a UI can report what it healed (spec §4).
@@ -186,6 +190,8 @@ mod tests {
             closed: false,
             parent: None,
             forked_from: None,
+            last_turn: Some(TurnId(1)),
+            last_step: Some(StepId::new(1, 0)),
         }
     }
 
@@ -199,12 +205,10 @@ mod tests {
                 capabilities: Capabilities::v1_without_loop(),
             },
             Response::SessionCreated {
-                session: SessionId::new("s1"),
-                next_seq: Seq(0),
+                summary: sample_session_summary(),
             },
             Response::SessionResumed {
-                session: SessionId::new("s1"),
-                next_seq: Seq(5),
+                summary: sample_session_summary(),
                 repaired: vec![RepairAction::TurnInterrupted {
                     turn: TurnId(0),
                     seq: Seq(4),
@@ -310,5 +314,64 @@ mod tests {
                 "expected `type`: {expected_tag:?} in {value}"
             );
         }
+    }
+
+    /// Test 7 (brief): `SessionSummary` serializes `last_turn`/`last_step` (both the `None`
+    /// and populated cases), and `SessionCreated`/`SessionResumed` now carry `"summary"` —
+    /// the wire-shape change that eliminates the client's second round trip.
+    #[test]
+    fn summary_wire_pins() {
+        let empty = SessionSummary {
+            last_turn: None,
+            last_step: None,
+            ..sample_session_summary()
+        };
+        let json = serde_json::to_value(&empty).unwrap();
+        assert_eq!(
+            json.get("last_turn"),
+            Some(&serde_json::Value::Null),
+            "expected null last_turn in {json}"
+        );
+        assert_eq!(
+            json.get("last_step"),
+            Some(&serde_json::Value::Null),
+            "expected null last_step in {json}"
+        );
+
+        let populated = SessionSummary {
+            last_turn: Some(TurnId(3)),
+            last_step: Some(StepId::new(3, 1)),
+            ..sample_session_summary()
+        };
+        let json = serde_json::to_value(&populated).unwrap();
+        assert_eq!(
+            json.get("last_turn").and_then(|v| v.as_u64()),
+            Some(3),
+            "expected last_turn: 3 in {json}"
+        );
+        assert_eq!(
+            json.get("last_step").cloned(),
+            Some(serde_json::to_value(StepId::new(3, 1)).unwrap()),
+            "expected last_step: StepId(3, 1) in {json}"
+        );
+
+        let created = Response::SessionCreated {
+            summary: sample_session_summary(),
+        };
+        let created_json = serde_json::to_value(&created).unwrap();
+        assert!(
+            created_json.get("summary").is_some(),
+            "SessionCreated must carry `summary`: {created_json}"
+        );
+
+        let resumed = Response::SessionResumed {
+            summary: sample_session_summary(),
+            repaired: vec![],
+        };
+        let resumed_json = serde_json::to_value(&resumed).unwrap();
+        assert!(
+            resumed_json.get("summary").is_some(),
+            "SessionResumed must carry `summary`: {resumed_json}"
+        );
     }
 }

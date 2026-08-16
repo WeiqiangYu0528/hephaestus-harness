@@ -8,13 +8,25 @@ use crate::store::StoreError;
 /// The SQL shape. Distinct from `events::SCHEMA_VERSION`, which versions the event
 /// vocabulary: adding an index bumps this, adding a journal variant bumps that. Pre-1.0 there
 /// are no migrations — a mismatch is refused (docs/design.md 4.5).
-pub const DB_SCHEMA_VERSION: u32 = 0;
+///
+/// Bumped 0 -> 1: added `sessions.last_turn`/`last_step_turn`/`last_step_step` (docs/plans/
+/// cli-crate-plan.md Task 1a).
+pub const DB_SCHEMA_VERSION: u32 = 1;
 
-/// Exactly the DDL in docs/design/server-crate.md §2.1. Applied inside one transaction.
+/// Exactly the DDL in docs/design/server-crate.md §2.1 (plus the Task 1a `last_turn`/
+/// `last_step_*` columns). Applied inside one transaction.
 ///
 /// `sessions.next_seq` is a cache — `MAX(seq) + 1` from `events` is the truth, and load
 /// asserts they agree. `events` is `PRIMARY KEY (session, seq)`, not a global `seq` primary
 /// key: `Seq` is per-session, so a global key would collide on every session's `Seq(0)`.
+///
+/// `last_turn`/`last_step_turn`/`last_step_step` are the SAME kind of cache, following the
+/// `next_seq` precedent exactly: `MAX(events.turn)` cannot serve this because
+/// `TurnStarted`/`StepStarted` are journal events, so `events.turn`/`events.step` are `NULL`
+/// for the very rows that open a turn/step — a `MAX` over those columns misses a turn opened
+/// but not yet spoken into and hands the next client an ordinal already in use. `last_step_turn`
+/// and `last_step_step` are `NULL` together (a lineage-style pair; a half-written pair is
+/// `StoreError::Inconsistent`, not a fabricated default).
 pub const DDL: &str = "
 CREATE TABLE meta (
   key   TEXT PRIMARY KEY,
@@ -33,7 +45,10 @@ CREATE TABLE sessions (
   parent_seq          INTEGER,
   forked_from_session TEXT,
   forked_from_seq     INTEGER,
-  closed_at           INTEGER
+  closed_at           INTEGER,
+  last_turn           INTEGER,
+  last_step_turn      INTEGER,
+  last_step_step      INTEGER
 ) STRICT;
 
 CREATE TABLE events (
