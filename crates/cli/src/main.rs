@@ -11,6 +11,7 @@
 mod command;
 mod connection;
 mod render;
+mod session;
 
 fn main() {
     println!("hephaestus 0.1.0-dev — event-sourced agent harness (pre-1.0)");
