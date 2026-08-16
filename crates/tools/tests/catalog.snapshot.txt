@@ -1,0 +1,179 @@
+[
+  {
+    "name": "read",
+    "description": "Read a text file as line-numbered, paged text. Prefer this over `cat`/`head`/`tail` in bash: output is line-numbered so locations can be cited back to `edit`, and paging via offset/limit is a stated contract rather than a silent cap.",
+    "input_schema": {
+      "additionalProperties": false,
+      "properties": {
+        "limit": {
+          "description": "Maximum lines to return. Defaults to 2000.",
+          "minimum": 1,
+          "type": "integer"
+        },
+        "offset": {
+          "description": "First line to return, 1-based. Defaults to 1.",
+          "minimum": 1,
+          "type": "integer"
+        },
+        "path": {
+          "description": "File to read. Relative paths resolve against the working directory.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "path"
+      ],
+      "type": "object"
+    }
+  },
+  {
+    "name": "write",
+    "description": "Create or replace a whole file. There is no append mode and no partial write — use `edit` to change part of an existing file. Missing parent directories are created automatically.",
+    "input_schema": {
+      "additionalProperties": false,
+      "properties": {
+        "content": {
+          "description": "Complete new contents of the file. Replaces the file entirely.",
+          "type": "string"
+        },
+        "path": {
+          "description": "File to write. Relative paths resolve against the working directory.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "path",
+        "content"
+      ],
+      "type": "object"
+    }
+  },
+  {
+    "name": "edit",
+    "description": "Replace an exact, unique occurrence of text in a file. old_string must match verbatim — including whitespace and line endings — and appear exactly once unless replace_all is set. There is no fuzzy or whitespace-insensitive matching: a non-match is reported, never guessed.",
+    "input_schema": {
+      "additionalProperties": false,
+      "properties": {
+        "new_string": {
+          "description": "Text to replace it with.",
+          "type": "string"
+        },
+        "old_string": {
+          "description": "Exact text to replace, copied verbatim from the file. Must appear exactly once unless replace_all is true.",
+          "type": "string"
+        },
+        "path": {
+          "description": "File to edit.",
+          "type": "string"
+        },
+        "replace_all": {
+          "description": "Replace every occurrence instead of requiring exactly one. Defaults to false.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "path",
+        "old_string",
+        "new_string"
+      ],
+      "type": "object"
+    }
+  },
+  {
+    "name": "bash",
+    "description": "Run a shell command in the working directory. Runs to completion, or until the harness's timeout fires and kills it. A non-zero exit code is not an error — the output tells you what happened, and you decide what to do about it. There is no way to change the working directory per call (use `cd x && y` inside the command) and no background mode: one command, one call.",
+    "input_schema": {
+      "additionalProperties": false,
+      "properties": {
+        "command": {
+          "description": "Shell command to run in the working directory.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "command"
+      ],
+      "type": "object"
+    }
+  },
+  {
+    "name": "grep",
+    "description": "Search file contents by regex, line by line. `.` does not cross a newline and there is no multiline mode; the pattern is a Rust regex with no lookaround and no backreferences (linear-time matching, so a hostile pattern cannot hang the call). Skips `.git` and binary files. Results are complete, never truncated.",
+    "input_schema": {
+      "additionalProperties": false,
+      "properties": {
+        "case_insensitive": {
+          "description": "Defaults to false.",
+          "type": "boolean"
+        },
+        "context": {
+          "description": "Lines of context around each match in content mode. Defaults to 0.",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "glob": {
+          "description": "Only search paths matching this glob, e.g. **/*.rs.",
+          "type": "string"
+        },
+        "mode": {
+          "description": "content: matching lines. files: matching paths. count: matches per file. Defaults to content.",
+          "enum": [
+            "content",
+            "files",
+            "count"
+          ],
+          "type": "string"
+        },
+        "path": {
+          "description": "File or directory to search. Defaults to the working directory.",
+          "type": "string"
+        },
+        "pattern": {
+          "description": "Rust regex (no lookaround, no backreferences). Matched per line.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "pattern"
+      ],
+      "type": "object"
+    }
+  },
+  {
+    "name": "glob",
+    "description": "Find files by name pattern. Matches files only, never directories. * and ? do not cross a /, ** matches zero or more path segments, and * does not match a leading dot — use **/.foo to reach a dotfile. No {a,b} brace expansion. Results are sorted and complete, never truncated.",
+    "input_schema": {
+      "additionalProperties": false,
+      "properties": {
+        "path": {
+          "description": "Directory to search from. Defaults to the working directory.",
+          "type": "string"
+        },
+        "pattern": {
+          "description": "Glob over paths relative to the search root, e.g. src/**/*.rs. Supports *, ?, ** and [ranges]; * does not cross / or match a leading dot.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "pattern"
+      ],
+      "type": "object"
+    }
+  }
+]
+
+----- prompt_section -----
+
+# Tools
+
+read: Returns a file line-numbered, `cat -n` style. A partial read names how to get the rest with offset; don't re-read a file you already have in full.
+
+write: Creates or replaces an entire file; there is no append or partial-write mode. Use edit instead when only part of an existing file needs to change — write throws away anything not repeated in content.
+
+edit: Prefer edit over write for changing an existing file. old_string must appear exactly once — include the lines above and below it if it does not. Copy it from the file verbatim, without read's line-number prefixes.
+
+bash: Use read, grep, and glob instead of cat, grep, and find: they are cheaper and their output is structured. Reach for bash when a command has an effect — building, testing, git — rather than to look at files.
+
+grep: Search file contents by regex instead of shelling out to grep/rg. Use glob to find files by name instead. mode="files" or mode="count" surveys a large match set cheaply before requesting mode="content" for the lines themselves.
+
+glob: Find files by name instead of shelling out to `find`. **/*.ext searches recursively from path (or the working directory); results are sorted, complete, and never truncated.
