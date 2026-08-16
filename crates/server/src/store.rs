@@ -65,6 +65,10 @@ impl Clock for FixedClock {
 /// mutation runs through (Global Constraint 2 — no bypassing `EventLog::append`).
 struct LoadedSession {
     log: EventLog,
+    /// Set once `close_session` has successfully appended `SessionEnded` for this session.
+    /// Consulted so a second `close_session` call is rejected instead of silently appending
+    /// a duplicate `session_ended` event into the append-only log (nothing rewrites history).
+    closed: bool,
 }
 
 /// Owns the connection. NOT `Clone`, NOT `Sync`; every mutation takes `&mut self`. Single
@@ -330,7 +334,8 @@ impl SessionStore {
         }
 
         let next_seq = log.next_seq();
-        self.open.insert(session_id.clone(), LoadedSession { log });
+        self.open
+            .insert(session_id.clone(), LoadedSession { log, closed: false });
         Ok((session_id, next_seq))
     }
 
@@ -387,6 +392,10 @@ impl SessionStore {
             .get_mut(session)
             .ok_or_else(|| StoreError::UnknownSession(session.clone()))?;
 
+        if loaded.closed {
+            return Err(StoreError::SessionClosed(session.clone()));
+        }
+
         let now_ms = self.clock.now_ms();
         let seq = loaded
             .log
@@ -414,6 +423,8 @@ impl SessionStore {
             )?;
             tx.commit()?;
         }
+
+        loaded.closed = true;
 
         Ok(())
     }
@@ -664,6 +675,11 @@ mod tests {
 
         let summary = store.session_summary(&session).unwrap();
         assert!(summary.closed);
+        assert_eq!(
+            summary.next_seq,
+            Seq(2),
+            "next_seq must advance past the appended session_ended event"
+        );
 
         let kind: String = store
             .conn
@@ -674,6 +690,68 @@ mod tests {
             )
             .unwrap();
         assert_eq!(kind, "session_ended");
+    }
+
+    #[test]
+    fn double_close_is_rejected() {
+        let mut store = open_memory_store(1_000);
+        let (session, _) = store.create_session("/repo", "claude", None, None).unwrap();
+
+        store
+            .close_session(&session, SessionEndReason::Closed)
+            .unwrap();
+
+        let summary_after_first_close = store.session_summary(&session).unwrap();
+        assert!(summary_after_first_close.closed);
+
+        let closed_at_after_first_close: i64 = store
+            .conn
+            .query_row(
+                "SELECT closed_at FROM sessions WHERE id = ?1",
+                params![session.as_str()],
+                |row| row.get(0),
+            )
+            .unwrap();
+
+        let err = store
+            .close_session(&session, SessionEndReason::Closed)
+            .unwrap_err();
+        match err {
+            StoreError::SessionClosed(id) => assert_eq!(id, session),
+            other => panic!("expected SessionClosed, got {other:?}"),
+        }
+
+        let summary_after_second_close = store.session_summary(&session).unwrap();
+        assert_eq!(
+            summary_after_second_close.next_seq, summary_after_first_close.next_seq,
+            "next_seq must not advance on a rejected second close"
+        );
+
+        let closed_at_after_second_close: i64 = store
+            .conn
+            .query_row(
+                "SELECT closed_at FROM sessions WHERE id = ?1",
+                params![session.as_str()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            closed_at_after_second_close, closed_at_after_first_close,
+            "closed_at must not change on a rejected second close"
+        );
+
+        let event_count: i64 = store
+            .conn
+            .query_row(
+                "SELECT count(*) FROM events WHERE session = ?1",
+                params![session.as_str()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            event_count, 2,
+            "a rejected second close must not append a duplicate session_ended event"
+        );
     }
 
     #[test]
