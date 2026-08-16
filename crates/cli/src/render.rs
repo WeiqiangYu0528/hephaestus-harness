@@ -343,16 +343,21 @@ fn append_error_tag(error: &AppendError) -> &'static str {
 /// error about `s1` (e.g. a stale subscription), suggesting `resume s2` is a valid command
 /// that points at the wrong log — worse than no suggestion, because it looks right.
 ///
-/// `session`'s one other job (Task 6, closing the carry-forward from Task 4's review): when it
-/// EQUALS the error's own session, the suggestion is suppressed. The only way `repl::dispatch`
-/// can observe a `NotLoaded`/`Poisoned` error about the REPL's own current session is if
-/// `resume <that id>` was the command that just produced this very error — `ReplState::
-/// set_session` only runs on a SUCCESSFUL `session/create`/`session/resume` (see session.rs),
-/// so the current session can equal the failing one only through that command itself, never
-/// through some other request failing incidentally. Printing `→ resume <id>` right under a
-/// `resume <id>` that just failed with exactly that error would tell the user to retry the
-/// command that just didn't work — worse than silence, not because it points at the wrong
-/// session (it doesn't) but because it is not new information.
+/// `session`'s one other job (Task 6, closing the carry-forward from Task 4's review, then
+/// narrowed by Task 6 Fix 3): when it EQUALS the error's own session AND `state` is
+/// `NotLoaded`, the suggestion is suppressed. `NotLoaded` is the only kind where the premise
+/// actually holds: `ReplState::set_session` only runs on a SUCCESSFUL `session/create`/
+/// `session/resume` (see session.rs), so the current session can equal a `NotLoaded`-failing
+/// one only through `resume <that id>` having just produced this very error — printing `→
+/// resume <id>` right under a `resume <id>` that just failed with exactly that error would
+/// tell the user to retry the command that just didn't work.
+///
+/// `Poisoned`, by contrast, is NOT suppressed even when `session` matches — the original
+/// (Task 6, pre-Fix-3) version suppressed both kinds identically, which was wrong: a plain
+/// `say`/`context` on the session the REPL is ALREADY sitting on can itself return `Poisoned`
+/// (the session was fine when it was resumed; something broke it since), and `resume` is the
+/// documented recovery for exactly that ("reload to converge" — docs/design/cli-crate.md §8).
+/// Suppressing it there would hide the one command that fixes the problem.
 pub fn render_error(err: &RpcError, session: Option<&str>) -> String {
     let Some(data) = &err.data else {
         // Envelope-level failure (parse/invalid-request/method-not-found/invalid-params): no
@@ -425,9 +430,11 @@ pub fn render_error(err: &RpcError, session: Option<&str>) -> String {
                 // `err_session` — not `session` — names the id: see the parameter's doc
                 // comment above for why the precedence is inverted. `session` itself is
                 // consulted here only to suppress the suggestion when it names the same
-                // session as the error — see that same doc comment for why.
+                // session as the error AND the error is `NotLoaded` — see that same doc
+                // comment for why `Poisoned` is deliberately excluded (Task 6 Fix 3).
                 let id = err_session.as_str();
-                if session != Some(id) {
+                let suppress = session == Some(id) && matches!(state, SessionErrorKind::NotLoaded);
+                if !suppress {
                     out.push_str(&format!("   {ARROW}resume {id}\n"));
                 }
             }
@@ -709,10 +716,11 @@ mod tests {
         assert!(!out.contains("s2"), "{out}");
     }
 
-    /// Task 6: the `session` parameter's genuine use — see `render_error`'s doc comment. When
-    /// the REPL's current session IS the one the error is about, the only way to reach this
-    /// call is `resume <id>` having just failed with exactly this error, so the suggestion
-    /// would be advising a retry of the command that just failed.
+    /// Task 6 (narrowed by Fix 3): the `session` parameter's genuine use — see
+    /// `render_error`'s doc comment. When the REPL's current session IS the one `NotLoaded`
+    /// error is about, the only way to reach this call is `resume <id>` having just failed
+    /// with exactly this error, so the suggestion would be advising a retry of the command
+    /// that just failed.
     #[test]
     fn suggestion_suppressed_when_it_matches_the_current_session() {
         let out = render_error(&not_loaded_error(), Some("s1"));
@@ -720,6 +728,18 @@ mod tests {
         assert!(!out.contains("resume"), "{out}");
         // The rest of the error still renders — only the suggestion is suppressed.
         assert!(out.contains("session/not_loaded"), "{out}");
+    }
+
+    /// Task 6 Fix 3 (RED against the pre-fix code, which suppressed both `NotLoaded` and
+    /// `Poisoned` identically once `session` matched): a plain `say`/`context` on the session
+    /// the REPL is already sitting on can itself return `Poisoned` — it did not just come from
+    /// a `resume` that failed the same way `NotLoaded` requires — so `resume` is genuinely new,
+    /// actionable information here and must NOT be suppressed even though `session` names the
+    /// same id the error is about.
+    #[test]
+    fn poisoned_still_suggests_resume_when_it_matches_the_current_session() {
+        let out = render_error(&poisoned_error(), Some("s1"));
+        assert!(out.contains("→ resume s1"), "{out}");
     }
 
     #[test]

@@ -96,6 +96,12 @@ pub fn run<R: BufRead, W: Write, CR: BufRead, CW: Write>(
     let mut line = String::new();
     loop {
         let _ = write!(output, "\n> ");
+        // Task 6 Fix 2: `main` hands this a real `StdoutLock`, which is a `LineWriter` — it
+        // buffers everything until it has seen a `'\n'`, and `"\n> "` ends in a bare space, not
+        // a newline, so without this flush the prompt sits invisible in the `LineWriter`'s
+        // buffer across the blocking `read_line` below. An interactive user would see no
+        // prompt at all until whatever the loop writes next happens to contain a `'\n'`.
+        let _ = output.flush();
         line.clear();
         let bytes_read = input.read_line(&mut line).map_err(ClientError::Io)?;
         if bytes_read == 0 {
@@ -386,14 +392,33 @@ fn dispatch<W: Write, CR: BufRead, CW: Write>(
                         events: drafts,
                     },
                 )?;
-                if let Some(Response::Appended { seqs, .. }) = appended {
-                    let first = seqs.first().map(|s| s.0).unwrap_or_default();
-                    let last = seqs.last().map(|s| s.0).unwrap_or(first);
-                    let _ = writeln!(
-                        output,
-                        "appended {} events — seq {first}..{last}",
-                        seqs.len()
-                    );
+                match appended {
+                    Some(Response::Appended { seqs, .. }) => {
+                        let first = seqs.first().map(|s| s.0).unwrap_or_default();
+                        let last = seqs.last().map(|s| s.0).unwrap_or(first);
+                        let _ = writeln!(
+                            output,
+                            "appended {} events — seq {first}..{last}",
+                            seqs.len()
+                        );
+                    }
+                    _ => {
+                        // Task 6 Fix 4: `take_next_turn` above already claimed ordinal `turn`
+                        // before this send even went out — a `send` that comes back `None`
+                        // means the append was rejected (a typed `RpcError`, already rendered)
+                        // or answered with a non-`Appended` variant, so `turn` never actually
+                        // landed on the log. Left alone, the counter would stay advanced and
+                        // the NEXT `say` would open `turn + 1` over a log whose highest turn is
+                        // still `turn - 1` — a gap the whole-log legality pass would reject
+                        // (Global Constraint 3), accepted silently here and persisting until a
+                        // `resume` re-seeds it from the server. `set_session` is the only public
+                        // `ReplState` mutator that can rewind `next_turn`; watch/close follow
+                        // the same "only mutate state on confirmed success" pattern elsewhere
+                        // in this function (`state.set_watching` runs only once `send` returns
+                        // `Some`). The session id passed back is unchanged — this is a pure
+                        // rollback of the turn counter, not a real re-selection.
+                        state.set_session(session.clone(), turn);
+                    }
                 }
             }
         }
@@ -573,7 +598,7 @@ fn dispatch<W: Write, CR: BufRead, CW: Write>(
 
 #[cfg(test)]
 mod tests {
-    use std::cell::RefCell;
+    use std::cell::{Cell, RefCell};
     use std::io::Cursor;
     use std::rc::Rc;
 
@@ -605,6 +630,89 @@ mod tests {
         }
         fn flush(&mut self) -> std::io::Result<()> {
             Ok(())
+        }
+    }
+
+    /// A `Write` that appends into a shared `Vec<u8>` and counts `flush()` calls via a shared
+    /// `Cell` — same technique `crates/server/src/transport.rs`'s `SharedWriter` uses (Task 6
+    /// Fix 2). `write()` alone already makes bytes visible in a plain `Vec` (it is not a
+    /// buffered OS pipe), so a test that only inspects the sink's bytes would stay green even
+    /// if the `flush()` this fix adds to `run`'s prompt write were deleted — the counter makes
+    /// the flush call itself observable, not just its incidental side effect.
+    struct FlushCountingBuf {
+        output: Rc<RefCell<Vec<u8>>>,
+        flush_count: Rc<Cell<usize>>,
+    }
+
+    impl Write for FlushCountingBuf {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.output.borrow_mut().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            self.flush_count.set(self.flush_count.get() + 1);
+            Ok(())
+        }
+    }
+
+    /// A `BufRead` that serves one scripted line per `fill_buf`/`consume` round trip (mirrors
+    /// `crates/server/src/transport.rs`'s `LineFeed`), so the test can assert what has already
+    /// landed in the shared output sink the moment `run`'s loop calls `read_line` for the very
+    /// first time — i.e., strictly after the prompt write, and before anything the user typed
+    /// is consumed. `real_stdout` (a `LineWriter`) would buffer `"\n> "` until a `'\n'` crosses
+    /// it, which the blocking `read_line` that follows never supplies — this double reproduces
+    /// that ordering hazard without needing a real pipe.
+    struct PromptCheckingInput {
+        lines: Vec<Vec<u8>>,
+        pos: usize,
+        offset: usize,
+        output: Rc<RefCell<Vec<u8>>>,
+        flush_count: Rc<Cell<usize>>,
+        checked: Rc<Cell<bool>>,
+    }
+
+    impl std::io::Read for PromptCheckingInput {
+        fn read(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
+            unreachable!("read_line only calls fill_buf/consume on a manual BufRead impl")
+        }
+    }
+
+    impl BufRead for PromptCheckingInput {
+        fn fill_buf(&mut self) -> std::io::Result<&[u8]> {
+            if self.pos == 0 && !self.checked.get() {
+                let out = self.output.borrow();
+                let text = String::from_utf8_lossy(&out);
+                assert!(
+                    text.contains("\n> "),
+                    "the prompt must already be in the sink before the first line is read: \
+                     {text:?}"
+                );
+                assert!(
+                    self.flush_count.get() >= 1,
+                    "the prompt write must be flushed before blocking on read_line — otherwise \
+                     an interactive user watching a LineWriter-buffered stdout sees no prompt \
+                     at all until the NEXT '\\n' happens to cross it"
+                );
+                self.checked.set(true);
+            }
+            if self.pos >= self.lines.len() {
+                return Ok(&[]);
+            }
+            Ok(&self.lines[self.pos][self.offset..])
+        }
+
+        fn consume(&mut self, amt: usize) {
+            // `read_until`'s std algorithm calls `consume(0)` once more at EOF, after
+            // `fill_buf` has already returned an empty slice for `pos >= lines.len()` — a
+            // no-op guard here, not an off-by-one in the line bookkeeping above.
+            if self.pos >= self.lines.len() {
+                return;
+            }
+            self.offset += amt;
+            if self.offset >= self.lines[self.pos].len() {
+                self.pos += 1;
+                self.offset = 0;
+            }
         }
     }
 
@@ -800,6 +908,53 @@ mod tests {
         assert!(output.contains("appended 5 events — seq 2..6"), "{output}");
     }
 
+    // Task 6 Fix 4 (RED against pre-fix code): a failed `say` used to burn a turn ordinal —
+    // `state.take_next_turn()` ran BEFORE the send, and nothing rolled it back when the answer
+    // came back an `RpcError` instead of `Appended`. This drives two `say`s: the first answered
+    // with a typed error (which one doesn't matter — the round trip failing is the point), the
+    // second with a real `Appended`. Decoding the SECOND `log/append`'s own drafts is what
+    // actually catches the bug: if it opens turn 1, the ordinal the first (rejected) `say`
+    // already claimed was silently burned, leaving a gap the whole-log legality pass would flag
+    // (Global Constraint 3) — the fix must make it reuse turn 0 instead.
+    #[test]
+    fn failed_say_does_not_burn_a_turn_ordinal() {
+        let mut state = state_with_session("s1");
+        let error = RpcError::from_data(
+            ErrorData::NotYetServed {
+                capability: Capability::TurnExecution,
+            },
+            "this build has no agent loop yet",
+        );
+        let mut script = String::new();
+        script.push_str(&response_line(1, Outcome::Error(error)));
+        script.push_str(&response_line(
+            2,
+            Outcome::Result(Response::Appended {
+                session: SessionId::new("s1"),
+                seqs: vec![Seq(2), Seq(3), Seq(4), Seq(5), Seq(6)],
+                next_seq: Seq(7),
+            }),
+        ));
+
+        let (result, _output, sink) = run_scripted(&mut state, &script, "say first\nsay second\n");
+
+        assert!(result.is_ok(), "{result:?}");
+        let sent = sink.text();
+        let lines: Vec<&str> = sent.lines().collect();
+        assert_eq!(lines.len(), 2, "expected exactly 2 requests sent: {sent}");
+
+        let second: serde_json::Value = serde_json::from_str(lines[1]).unwrap();
+        let events = second["params"]["events"].as_array().expect("events array");
+        let turn = events[0]["body"]["journal"]["turn"]
+            .as_u64()
+            .expect("first event is TurnStarted, carrying a turn field");
+        assert_eq!(
+            turn, 0,
+            "the second `say` must reuse turn 0 — the first `say`'s rejected append never \
+             actually landed a turn 0: {sent}"
+        );
+    }
+
     // Test 9 (brief): a pasted transcript with blank lines and `#` comments runs without
     // spurious errors.
     #[test]
@@ -811,6 +966,50 @@ mod tests {
         assert!(sink.text().is_empty(), "{}", sink.text());
         assert!(!output.contains(ERR), "{output}");
         assert!(output.contains("Commands:"), "{output}");
+    }
+
+    // Task 6 Fix 2 (RED against pre-fix code): `main` hands `run` a real `StdoutLock`, which is
+    // a `LineWriter` — it buffers everything up to and including the last `'\n'` it has seen,
+    // and `"\n> "` ends in a bare space, not a newline, so the prompt sat in the `LineWriter`'s
+    // internal buffer, invisible to an interactive user, until whatever the loop wrote NEXT
+    // happened to contain a `'\n'` (the following command's own output, one full round trip
+    // later — exactly what the report's own transcript shows: every prompt glued to the
+    // preceding output instead of appearing before the user typed). `PromptCheckingInput`
+    // reproduces the ordering hazard without a real pipe: it asserts, the moment `run` calls
+    // `read_line` for the first time, that the prompt bytes are already in the sink AND that a
+    // `flush()` was actually observed — not just that the bytes ended up in a plain `Vec`
+    // eventually, which would pass even without the fix (see `FlushCountingBuf`'s doc comment).
+    #[test]
+    fn prompt_is_flushed_before_blocking_on_input() {
+        let mut state = v1_state();
+        let clock = FixedClock::new(1_700_000_000_000);
+        // `run`'s script for `conn`: unused here — `quit` sends nothing.
+        let mut conn = Connection::new(Cursor::new(Vec::new()), Vec::new());
+
+        let output = Rc::new(RefCell::new(Vec::new()));
+        let flush_count = Rc::new(Cell::new(0));
+        let checked = Rc::new(Cell::new(false));
+
+        let input = PromptCheckingInput {
+            lines: vec![b"quit\n".to_vec()],
+            pos: 0,
+            offset: 0,
+            output: Rc::clone(&output),
+            flush_count: Rc::clone(&flush_count),
+            checked: Rc::clone(&checked),
+        };
+        let mut out = FlushCountingBuf {
+            output: Rc::clone(&output),
+            flush_count: Rc::clone(&flush_count),
+        };
+
+        let result = run(&mut conn, &mut state, &clock, input, &mut out);
+
+        assert!(result.is_ok(), "{result:?}");
+        assert!(
+            checked.get(),
+            "the mid-loop assertion in PromptCheckingInput::fill_buf never ran"
+        );
     }
 
     // --- A few more, exercising paths the brief's 9 don't already cover ---------------------

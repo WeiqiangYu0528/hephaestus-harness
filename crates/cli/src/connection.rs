@@ -10,7 +10,10 @@
 //! module owns no process-level IO handle of its own; only `main` does.
 //!
 //! `repl.rs` is the real caller as of Task 6 — the blanket `#![allow(dead_code)]` that covered
-//! Tasks 2-5 (no caller yet) is gone; every public item here is reachable now.
+//! Tasks 2-5 (no caller yet) is gone. One exception, corrected by Task 6 Fix 1: `trace()` has
+//! no production caller (only this module's own tests call it) and carries a per-item
+//! `#[allow(dead_code)]` documenting that rather than silently relying on `pub` visibility
+//! making the lint moot either way.
 
 use std::io::{BufRead, Write};
 
@@ -18,6 +21,8 @@ use hephaestus_protocol::{
     ClientMessage, JsonRpcResponse, JsonRpcVersion, Notification, Outcome, Request, RequestId,
     Response, RpcError, ServerMessage,
 };
+
+use crate::render;
 
 /// Recovers the `id` field from a hand-written line, if present and shaped like one of
 /// `RequestId`'s two forms (a JSON number or a JSON string) — used by `send_raw` to correlate a
@@ -154,6 +159,18 @@ impl<R: BufRead, W: Write> Connection<R, W> {
     }
 
     /// Whether tracing is currently on.
+    ///
+    /// Task 6 Fix 1: no production caller reaches this getter yet — `repl.rs` flips tracing
+    /// with `set_trace` (the `wire on`/`wire off` command) but never reads it back; only this
+    /// module's own tests do (`trace_echoes_both_directions`, `tracing_off_produces_no_trace_output`).
+    /// A production caller arrives with the TUI, which will want to reflect tracing state in a
+    /// status line rather than just setting it blind. Kept (not deleted) and annotated rather
+    /// than reshaping the tests around some other accessor: it is a genuine, minimal public API
+    /// a `Connection` should offer, and `#[allow(dead_code)]` says so honestly instead of
+    /// silently relying on `pub` in a library crate never tripping the lint regardless of
+    /// whether anything outside `#[cfg(test)]` calls it — the same false-negative this task's
+    /// Fix 1 closes for `render::SENT`/`render::RECV`.
+    #[allow(dead_code, reason = "no production caller yet — arrives with the TUI")]
     pub fn trace(&self) -> bool {
         self.trace
     }
@@ -344,7 +361,12 @@ impl<R: BufRead, W: Write> Connection<R, W> {
         self.writer.write_all(b"\n").map_err(ClientError::Io)?;
         self.writer.flush().map_err(ClientError::Io)?;
         if self.trace {
-            writeln!(trace_out, ">> {line}").map_err(ClientError::Io)?;
+            // Task 6 Fix 1: was the bare literal `">> {line}"` — a second, un-cross-checked
+            // definition of the exact prefix `render::SENT` already names. `render::SENT` had
+            // no caller anywhere in the crate (its `pub` visibility means `dead_code` can never
+            // fire on it regardless), so the duplication was silent. Routed through the one
+            // real constant instead.
+            writeln!(trace_out, "{}{line}", render::SENT).map_err(ClientError::Io)?;
         }
         Ok(())
     }
@@ -394,7 +416,9 @@ impl<R: BufRead, W: Write> Connection<R, W> {
                 continue;
             }
             if self.trace {
-                writeln!(trace_out, "<< {text}").map_err(ClientError::Io)?;
+                // Task 6 Fix 1: same duplication as `write_line`'s `>>`, mirrored here for
+                // `render::RECV` — see that comment.
+                writeln!(trace_out, "{}{text}", render::RECV).map_err(ClientError::Io)?;
             }
             return match serde_json::from_str::<ServerMessage>(&text) {
                 Ok(msg) => Ok(msg),
