@@ -15,7 +15,10 @@
 //! `scripts/check_boundaries.py`'s `ALLOWED` map, Task 4 Step 0), so every function below
 //! matches `NodeBody`/`SurfaceKey`/`AppendError`/... as real Rust enums. `cli` uses `events`
 //! for the *vocabulary* only — the log/projection/validation machinery stays server-side.
-#![allow(dead_code)]
+//!
+//! The blanket `#![allow(dead_code)]` that covered Tasks 2-5 (nothing called this module yet)
+//! is gone as of Task 6: `repl::dispatch` is now a real caller of every function here, so
+//! nothing needs a per-item allow either.
 
 use hephaestus_events::{AppendError, ContentBlock, Event, Lane, NodeBody, SurfaceKey};
 use hephaestus_protocol::{
@@ -339,6 +342,17 @@ fn append_error_tag(error: &AppendError) -> &'static str {
 /// were ever absent. Precedence matters: when the REPL is on session `s2` and receives an
 /// error about `s1` (e.g. a stale subscription), suggesting `resume s2` is a valid command
 /// that points at the wrong log — worse than no suggestion, because it looks right.
+///
+/// `session`'s one other job (Task 6, closing the carry-forward from Task 4's review): when it
+/// EQUALS the error's own session, the suggestion is suppressed. The only way `repl::dispatch`
+/// can observe a `NotLoaded`/`Poisoned` error about the REPL's own current session is if
+/// `resume <that id>` was the command that just produced this very error — `ReplState::
+/// set_session` only runs on a SUCCESSFUL `session/create`/`session/resume` (see session.rs),
+/// so the current session can equal the failing one only through that command itself, never
+/// through some other request failing incidentally. Printing `→ resume <id>` right under a
+/// `resume <id>` that just failed with exactly that error would tell the user to retry the
+/// command that just didn't work — worse than silence, not because it points at the wrong
+/// session (it doesn't) but because it is not new information.
 pub fn render_error(err: &RpcError, session: Option<&str>) -> String {
     let Some(data) = &err.data else {
         // Envelope-level failure (parse/invalid-request/method-not-found/invalid-params): no
@@ -409,11 +423,13 @@ pub fn render_error(err: &RpcError, session: Option<&str>) -> String {
                 SessionErrorKind::NotLoaded | SessionErrorKind::Poisoned
             ) {
                 // `err_session` — not `session` — names the id: see the parameter's doc
-                // comment above for why the precedence is inverted.
+                // comment above for why the precedence is inverted. `session` itself is
+                // consulted here only to suppress the suggestion when it names the same
+                // session as the error — see that same doc comment for why.
                 let id = err_session.as_str();
-                _ = session; // kept for signature stability; consulted only if `err_session`
-                // were ever absent, which `ErrorData::Session`'s type rules out.
-                out.push_str(&format!("   {ARROW}resume {id}\n"));
+                if session != Some(id) {
+                    out.push_str(&format!("   {ARROW}resume {id}\n"));
+                }
             }
             out
         }
@@ -691,6 +707,19 @@ mod tests {
         let out = render_error(&err, Some("s2"));
         assert!(out.contains("resume s1"), "{out}");
         assert!(!out.contains("s2"), "{out}");
+    }
+
+    /// Task 6: the `session` parameter's genuine use — see `render_error`'s doc comment. When
+    /// the REPL's current session IS the one the error is about, the only way to reach this
+    /// call is `resume <id>` having just failed with exactly this error, so the suggestion
+    /// would be advising a retry of the command that just failed.
+    #[test]
+    fn suggestion_suppressed_when_it_matches_the_current_session() {
+        let out = render_error(&not_loaded_error(), Some("s1"));
+        assert!(!out.contains('→'), "{out}");
+        assert!(!out.contains("resume"), "{out}");
+        // The rest of the error still renders — only the suggestion is suppressed.
+        assert!(out.contains("session/not_loaded"), "{out}");
     }
 
     #[test]

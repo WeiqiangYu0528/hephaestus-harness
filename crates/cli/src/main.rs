@@ -1,18 +1,185 @@
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
-//! REPL client and entrypoint (docs/design.md 3.7).
+//! Entrypoint: argv → `repl` | `serve` | `--help` (docs/design/cli-crate.md §2, §6).
 //!
-//! v1: dumb line-based REPL proving the client protocol, inline approvals.
-//! ratatui TUI comes later. Internal dependencies: server, protocol.
-//!
-//! Only this file may touch `std::io::stdin`/`stdout` (Global Constraint 10); every other
-//! module in this crate is generic over `BufRead`/`Write`.
+//! The whole topology in one place: opens the `SessionStore`, wires two `std::io::pipe()`
+//! pairs, spawns the server thread, connects a `Connection` to the other end, hands off to
+//! `hephaestus_cli::repl`. This is the ONLY file in the crate that touches
+//! `std::io::stdin`/`stdout` or calls `std::thread::spawn` (Global Constraint 7, 10) — every
+//! other module lives in `lib.rs` and is generic over `BufRead`/`Write`.
 
-mod command;
-mod connection;
-mod render;
-mod session;
+use std::io::BufReader;
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
 
-fn main() {
+use hephaestus_cli::command;
+use hephaestus_cli::connection::Connection;
+use hephaestus_cli::repl;
+use hephaestus_cli::session::{ReplState, SystemClock as ReplClock};
+use hephaestus_server::SystemClock as StoreClock;
+use hephaestus_server::{Server, SessionStore, serve, serve_stdio};
+
+/// Where `--db` points when the flag is omitted.
+const DEFAULT_DB: &str = "./hephaestus.db";
+
+fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    match args.first().map(String::as_str) {
+        Some("repl") => run_repl(&db_path(&args[1..])),
+        Some("serve") => run_serve(&db_path(&args[1..])),
+        Some("--help") | Some("-h") | None => {
+            print_help();
+            ExitCode::SUCCESS
+        }
+        Some(other) => {
+            eprintln!("unknown subcommand {other:?} (try `hephaestus --help`)");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// Reads `--db PATH` out of `args`, defaulting to `DEFAULT_DB`. No other flags exist, so a
+/// bare linear scan is the whole parser — the same "no `clap`" reasoning as `command::parse`
+/// (Global Constraint 6).
+fn db_path(args: &[String]) -> PathBuf {
+    let mut rest = args.iter();
+    while let Some(arg) = rest.next() {
+        if arg == "--db"
+            && let Some(path) = rest.next()
+        {
+            return PathBuf::from(path);
+        }
+    }
+    PathBuf::from(DEFAULT_DB)
+}
+
+fn print_help() {
     println!("hephaestus 0.1.0-dev — event-sourced agent harness (pre-1.0)");
+    println!();
+    println!("Usage:");
+    println!(
+        "  hephaestus repl [--db PATH]   spawn the server thread over std::io::pipe(), run the REPL"
+    );
+    println!("  hephaestus serve [--db PATH]  run the server on stdin/stdout, nothing else");
+    println!("  hephaestus --help             this text");
+    println!();
+    print!("{}", command::HELP);
+}
+
+/// Opens the store at `path`, printing and exiting on failure rather than propagating —
+/// `main` is the end of the line; there is no caller left to hand a `StoreError` to.
+fn open_store(path: &Path) -> Result<SessionStore, ExitCode> {
+    SessionStore::open(path, Box::new(StoreClock)).map_err(|e| {
+        eprintln!("failed to open {}: {e}", path.display());
+        ExitCode::FAILURE
+    })
+}
+
+/// `hephaestus serve [--db PATH]`: runs `serve_stdio` and nothing else — genuine
+/// out-of-process use, one real client per invocation (server spec §6.1).
+fn run_serve(db_path: &Path) -> ExitCode {
+    let store = match open_store(db_path) {
+        Ok(store) => store,
+        Err(code) => return code,
+    };
+    let mut server = Server::new(store);
+    match serve_stdio(&mut server) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("{e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// `hephaestus repl [--db PATH]`: the whole topology (docs/design/cli-crate.md §2).
+///
+/// 1. Opens the `SessionStore`.
+/// 2. Two `std::io::pipe()` pairs: A client→server, B server→client.
+/// 3. Spawns the server thread running `serve` over pipe A's read end / pipe B's write end.
+/// 4. Builds a `Connection` over pipe B's read end / pipe A's write end, hands off to
+///    `repl::handshake` then `repl::run` over `stdin()`/`stdout()`.
+/// 5. On `quit` or stdin EOF: drops the client's writer (pipe A's write end), which EOFs the
+///    server's reader and lets `serve` return; joins the thread.
+fn run_repl(db_path: &Path) -> ExitCode {
+    println!("hephaestus 0.1.0-dev — event-sourced agent harness (pre-1.0)");
+
+    let store = match open_store(db_path) {
+        Ok(store) => store,
+        Err(code) => return code,
+    };
+
+    let (a_read, a_write) = match std::io::pipe() {
+        Ok(pipe) => pipe,
+        Err(e) => {
+            eprintln!("failed to create pipe: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let (b_read, b_write) = match std::io::pipe() {
+        Ok(pipe) => pipe,
+        Err(e) => {
+            eprintln!("failed to create pipe: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    // The single `std::thread::spawn` in this crate (Global Constraint 7): the server, running
+    // exactly the `serve` loop it would run out of process, on the far end of both pipes.
+    let server_thread = std::thread::spawn(move || {
+        let mut server = Server::new(store);
+        serve(&mut server, BufReader::new(a_read), b_write)
+    });
+
+    let mut conn = Connection::new(BufReader::new(b_read), a_write);
+    let stdout = std::io::stdout();
+    let mut out = stdout.lock();
+
+    let capabilities = match repl::handshake(&mut conn, &mut out) {
+        Ok(capabilities) => capabilities,
+        Err(e) => {
+            eprintln!("handshake failed: {e}");
+            return shut_down(conn, server_thread, ExitCode::FAILURE);
+        }
+    };
+
+    let mut state = ReplState::new(capabilities);
+    let clock = ReplClock;
+    let stdin = std::io::stdin();
+    let result = repl::run(&mut conn, &mut state, &clock, stdin.lock(), &mut out);
+
+    let exit = match &result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("{e}");
+            ExitCode::FAILURE
+        }
+    };
+    shut_down(conn, server_thread, exit)
+}
+
+/// Drops the client's writer half (EOFs the server's reader, letting `serve` return), joins
+/// the server thread, and folds any failure on that side into `exit` without ever masking a
+/// `repl::run` failure that already set it to `ExitCode::FAILURE`.
+fn shut_down<R, W>(
+    conn: Connection<R, W>,
+    server_thread: std::thread::JoinHandle<Result<(), hephaestus_server::ServeError>>,
+    exit: ExitCode,
+) -> ExitCode
+where
+    R: std::io::BufRead,
+    W: std::io::Write,
+{
+    drop(conn);
+    match server_thread.join() {
+        Ok(Ok(())) => exit,
+        Ok(Err(e)) => {
+            eprintln!("server thread error: {e}");
+            ExitCode::FAILURE
+        }
+        Err(_) => {
+            eprintln!("server thread panicked");
+            ExitCode::FAILURE
+        }
+    }
 }

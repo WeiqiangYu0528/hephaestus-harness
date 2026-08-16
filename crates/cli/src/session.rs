@@ -11,7 +11,10 @@
 //! server's to own, and this module must not reach for any of the three outside its test
 //! module — see `mod tests` below, the one place all three earn their keep proving the batch
 //! both legal and minimal.
-#![allow(dead_code)]
+//!
+//! `repl.rs`/`main.rs` are real callers as of Task 6 (`ReplState`, `preamble_draft`,
+//! `say_drafts`, `next_turn_from`, `Clock`/`SystemClock`/`FixedClock` all wire up) — the
+//! blanket `#![allow(dead_code)]` that covered Tasks 2-5 is gone.
 
 use hephaestus_events::{
     ContentBlock, JournalEvent, Preamble, StepId, SurfaceEvent, SystemPrompt, Timestamp,

@@ -5,11 +5,12 @@
 //! `clap` (Global Constraint 6: an eleven-command `match` on `&str` is smaller than the
 //! dependency that would generate its help text).
 //!
-//! Pure string -> enum: no I/O, no `Connection` dependency. `main` does not call into this
-//! module yet — that wiring is a later task. Until then the public surface has no non-test
-//! caller, so `dead_code` is silenced deliberately rather than by accident; the inline tests are
-//! this task's proof that the parser works.
-#![allow(dead_code)]
+//! Pure string -> enum: no I/O, no `Connection` dependency.
+//!
+//! `repl::run` calls `parse` on every input line as of Task 6, and `main` prints `HELP`
+//! directly (`--help`) as well as through the `help` command — the blanket
+//! `#![allow(dead_code)]` that covered Tasks 2-5 (no caller yet) is gone; every item here is
+//! reachable.
 
 use std::fmt;
 

@@ -9,11 +9,8 @@
 //! `std::io::pipe()` pairs in `main` and scripted `Cursor`/`Vec<u8>` fixtures in tests — this
 //! module owns no process-level IO handle of its own; only `main` does.
 //!
-//! `main` does not call into this module yet — that wiring is Task 6
-//! (docs/plans/cli-crate-plan.md). Until then the public surface has no non-test caller, so
-//! `dead_code` is silenced deliberately rather than by accident; the inline tests are this
-//! task's proof that the surface works.
-#![allow(dead_code)]
+//! `repl.rs` is the real caller as of Task 6 — the blanket `#![allow(dead_code)]` that covered
+//! Tasks 2-5 (no caller yet) is gone; every public item here is reachable now.
 
 use std::io::{BufRead, Write};
 
