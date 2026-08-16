@@ -1512,6 +1512,128 @@ In `storage.rs`:
 
 ---
 
+## Task 7: `EventLog::get` — random access by `Seq`
+
+**Added after the crate merged**, as a prerequisite for the `server` crate (see
+docs/design/server-crate.md §9.1 and §10 Q5). Small and self-contained.
+
+**Files:** `crates/events/src/log.rs` (extend).
+
+### Goal
+
+Three server operations resolve a `Seq` to its event: `GetEventsBySeq` (provenance —
+`ContextNode::source`, `AssistantMessage::source_deltas`, `SteeringDrained::into`,
+`CompactionCompleted::shadow`), crash recovery's dispatch lookup, and any UI showing where a
+context node came from. Without this each is an O(n) scan, and resolving a list of *m* seqs is
+O(n·m) — for a lookup that is O(1), because `append` guarantees `events[i].seq == Seq(i)`.
+
+### API
+
+```rust
+impl EventLog {
+    /// The event at `seq`, or `None` if it is past the end.
+    ///
+    /// O(1): `append` mints `Seq`s densely from zero and `append_event` enforces contiguity,
+    /// so `seq` is an index. That contiguity is an invariant of this type, not an assumption
+    /// about callers — see `AppendError::SeqOutOfOrder`.
+    pub fn get(&self, seq: Seq) -> Option<&Event>;
+}
+```
+
+Implement as a bounds-checked index, **not** a scan or a binary search. Do not add a `HashMap`
+(Global Constraint 7) — there is nothing to index.
+
+### Tests (inline)
+
+1. `get_returns_the_event_at_that_seq` — build a 10-event log; for every `i`, `get(Seq(i))`
+   is `Some` and its `.seq` equals `Seq(i)`.
+2. `get_past_the_end_is_none` — `get(Seq(10))` and `get(Seq(9999))` on that log are `None`.
+3. `get_on_an_empty_log_is_none` — `EventLog::new(...).get(Seq(0))` is `None`.
+4. `get_agrees_with_events_slice` — for every `i`, `get(Seq(i)) == Some(&log.events()[i])`.
+   This is the assertion that pins the O(1) indexing to the contiguity invariant: if `Seq` ever
+   stopped being dense, this fails rather than silently returning the wrong event.
+5. `get_resolves_provenance` — project a log containing a shadow, take each
+   `ContextNode::source()`, and assert `get` returns an event whose body is a `SurfaceEvent`.
+
+### Acceptance criteria
+
+- O(1); no scan, no binary search, no new field on `EventLog`.
+- Test 4 present — it is what keeps the indexing honest.
+- `cargo test -p hephaestus-events` green; `python3 scripts/check_boundaries.py` green.
+
+---
+
+## Task 8: `Serialize` + `Deserialize` on `AppendError` and `LogViolation`
+
+**Added after the crate merged**, forced by the `server` crate's JSON-RPC ruling (see
+docs/design/server-crate.md §5.6 and §10 Q2/Q4). Prerequisite for server plan Task 1.
+
+**Files:** `crates/events/src/log.rs` (derive on `AppendError`),
+`crates/events/src/validate.rs` (derive on `LogViolation`).
+
+### Goal
+
+The client protocol is JSON-RPC 2.0, whose numeric `code` is only a coarse routing category.
+The full typed error rides in `error.data`, which is the entire reason that envelope costs us
+no taxonomy — and that requires both types to cross the wire. A client must be able to match on
+`AppendError::PreambleAlreadyPresent` instead of string-matching a `Display` message.
+
+`Deserialize` as well as `Serialize`: the REPL *decodes* these, it does not only encode them.
+
+### Change
+
+```rust
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+#[serde(tag = "error", rename_all = "snake_case")]
+pub enum AppendError { /* unchanged — 16 variants */ }
+
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+#[serde(tag = "violation", rename_all = "snake_case")]
+pub enum LogViolation { /* unchanged — 9 variants */ }
+```
+
+Internally tagged, matching the crate's convention. Distinct tag names (`"error"`,
+`"violation"`) so a value is self-describing when it appears nested in `ErrorData`.
+
+**Do not change any variant, field, or field name.** This task adds two derives and two serde
+attributes; if it touches anything else, it is out of scope. Every field type is already
+`Serialize + Deserialize` (`SurfaceKey`, `SurfaceRange`, `ToolCallId`, `Seq`, `StepId`,
+`SteerItemId`, `TurnId`), including `SurfaceRange`'s hand-written validating `Deserialize` —
+which now also guards these payloads, at no extra cost.
+
+**This freezes both shapes into the wire format.** Renaming a field is henceforth a protocol
+change, not a refactor. That is accepted at `SCHEMA_VERSION = 0` / `PROTOCOL_VERSION = 0` with
+no compatibility promises (docs/design.md 4.5); note it in a comment above each enum so the
+next person to reach for a rename knows what it costs.
+
+### Tests (inline)
+
+1. `append_errors_round_trip` — one value of **every** one of the 16 variants into a
+   `Vec<AppendError>`; serialize, deserialize, assert equality. Unit variants
+   (`PreambleAlreadyPresent`, `PreambleMissing`, `PreambleUnshadowable`, `WrongSession`) and
+   field-carrying ones (`ResultCoordinateMismatch`, `AppendIntoShadowedRange`,
+   `ReplaceAcrossOpenCall`) must all be covered.
+2. `log_violations_round_trip` — the same for all 9 `LogViolation` variants.
+3. `variant_tags_are_unique_and_snake_case` — for both enums, collect the `"error"` /
+   `"violation"` tag from each variant's JSON; assert all distinct, non-empty, and
+   `^[a-z][a-z0-9_]*$` (hand-rolled char check, no regex crate).
+4. `surface_range_validation_still_applies` — an `AppendError::RangeAlreadyShadowed` whose JSON
+   carries an inverted range (`from > through`) **fails** to deserialize. The Task 1 guard must
+   not be bypassable through this new door.
+5. `display_is_unchanged` — for three variants, assert `Display` output is byte-identical to
+   before this task (copy the expected strings from the existing `Display` tests). Adding a
+   serde tag must not perturb human-readable output.
+
+### Acceptance criteria
+
+- Exactly two derives and two `#[serde(tag = ...)]` attributes added; no variant, field, or
+  field name touched — `git diff` should be small enough to read at a glance.
+- No new dependency; `events` stays on `serde` + `serde_json` (Global Constraint 2).
+- Test 4 present — the new deserialization door does not bypass `SurfaceRange::new`.
+- `cargo test -p hephaestus-events` green; `python3 scripts/check_boundaries.py` green.
+
+---
+
 ## After Task 6
 
 The crate is complete for v1. Natural next steps, **not** part of this plan:
