@@ -76,7 +76,31 @@ mod tests {
             Timestamp(0),
             EventBody::Surface(SurfaceEvent::Preamble(Preamble {
                 system_prompt: SystemPrompt("you are a helpful agent".to_string()),
-                tools: vec![],
+                tools: vec![
+                    ToolSchemaSnapshot {
+                        name: "read".to_string(),
+                        description: "Reads a file".to_string(),
+                        input_schema: serde_json::json!({
+                            "type": "object",
+                            "properties": {
+                                "path": {"type": "string"}
+                            },
+                            "required": ["path"],
+                        }),
+                    },
+                    ToolSchemaSnapshot {
+                        name: "write".to_string(),
+                        description: "Writes a file".to_string(),
+                        input_schema: serde_json::json!({
+                            "type": "object",
+                            "properties": {
+                                "path": {"type": "string"},
+                                "content": {"type": "string"}
+                            },
+                            "required": ["path", "content"],
+                        }),
+                    },
+                ],
             })),
         )
         .unwrap();
@@ -163,5 +187,42 @@ mod tests {
         let json = serde_json::to_string(&view).unwrap();
         let round_tripped: ContextView = serde_json::from_str(&json).unwrap();
         assert_eq!(round_tripped, view);
+    }
+
+    /// `tools` had only ever been exercised empty, which proves nothing about the nested
+    /// `serde_json::Value` in `input_schema`. `sample_log`'s preamble carries two non-empty
+    /// schemas; assert both survive conversion and a JSON round-trip.
+    #[test]
+    fn context_view_carries_tools() {
+        let log = sample_log();
+        let context = project(&log);
+        let view = ContextView::from_model_context(&context);
+
+        assert_eq!(context.tools().len(), 2);
+        assert_eq!(view.tools.len(), 2);
+        assert_eq!(view.tools.as_slice(), context.tools());
+        for tool in &view.tools {
+            assert!(!tool.name.is_empty());
+            let schema = tool.input_schema.as_object().expect("object schema");
+            assert!(!schema.is_empty(), "input_schema should not be empty");
+        }
+
+        let json = serde_json::to_string(&view).unwrap();
+        let round_tripped: ContextView = serde_json::from_str(&json).unwrap();
+        assert_eq!(round_tripped.tools, view.tools);
+    }
+
+    /// Pins events Task 9's `#[serde(tag = "role", ...)]` shape from the consumer side: a
+    /// converted `ContextView`'s JSON must carry the `"role"` tag, not the default
+    /// externally-tagged PascalCase shape.
+    #[test]
+    fn node_bodies_use_the_role_tag() {
+        let log = sample_log();
+        let context = project(&log);
+        let view = ContextView::from_model_context(&context);
+
+        let json = serde_json::to_string(&view).unwrap();
+        assert!(json.contains(r#""role":"assistant""#), "{json}");
+        assert!(json.contains(r#""role":"tool_result""#), "{json}");
     }
 }

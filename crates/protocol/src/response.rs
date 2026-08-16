@@ -252,15 +252,47 @@ mod tests {
                 seq: Seq(9),
             },
         ];
-        for action in &actions {
+        let expected_tags = ["synthetic_result", "turn_interrupted"];
+        for (action, expected_tag) in actions.iter().zip(expected_tags) {
             let value = serde_json::to_value(action).unwrap();
-            assert!(
-                value.get("repair").and_then(|v| v.as_str()).is_some(),
-                "expected a `repair` tag in {value}"
+            assert_eq!(
+                value.get("repair").and_then(|v| v.as_str()),
+                Some(expected_tag),
+                "expected `repair`: {expected_tag:?} in {value}"
             );
         }
         let json = serde_json::to_string(&actions).unwrap();
         let round_tripped: Vec<RepairAction> = serde_json::from_str(&json).unwrap();
         assert_eq!(round_tripped, actions);
+    }
+
+    /// A round-trip test is satisfied by any self-consistent encoding — it would not catch a
+    /// rename of the `"type"` tag values. These are wire format (`docs/design/
+    /// server-crate.md` §5.5), so pin the literal strings.
+    #[test]
+    fn response_tag_values_are_pinned() {
+        let expected_tags = [
+            "initialized",
+            "session_created",
+            "session_resumed",
+            "sessions",
+            "session_closed",
+            "appended",
+            "events",
+            "context",
+            "subscribed",
+            "unsubscribed",
+            "exported",
+        ];
+        let variants = all_variants();
+        assert_eq!(variants.len(), expected_tags.len());
+        for (response, expected_tag) in variants.iter().zip(expected_tags) {
+            let value = serde_json::to_value(response).unwrap();
+            assert_eq!(
+                value.get("type").and_then(|v| v.as_str()),
+                Some(expected_tag),
+                "expected `type`: {expected_tag:?} in {value}"
+            );
+        }
     }
 }

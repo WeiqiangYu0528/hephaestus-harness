@@ -541,68 +541,32 @@ mod tests {
         assert_eq!(keys, vec!["at", "body"]);
     }
 
+    /// `None` for `initialize`, `session/list`, `session/create`, and `approval/respond` —
+    /// these structurally carry no `SessionId` (see the doc comment on `Request::session`).
+    /// `Some` for every other variant. This is exhaustive over `all_variants()` deliberately:
+    /// dispatch must not assume every request is session-bearing, and a partial spot-check
+    /// here would not catch a future variant landing with the wrong shape.
     #[test]
     fn session_accessor() {
-        assert_eq!(
-            Request::Initialize {
-                protocol_version: 0,
-                client: "c".to_string()
-            }
-            .session(),
-            None
-        );
-        assert_eq!(
-            Request::ListSessions {
-                limit: 1,
-                cwd: None
-            }
-            .session(),
-            None
-        );
-        // `session/create` and `approval/respond` structurally carry no `SessionId` — see the
-        // doc comment on `Request::session`.
-        assert_eq!(
-            Request::CreateSession {
-                cwd: "/repo".to_string(),
-                model: "claude".to_string(),
-                parent: None,
-                forked_from: None,
-            }
-            .session(),
-            None
-        );
-        assert_eq!(
-            Request::ApprovalResponse {
-                approval: ApprovalId(1),
-                decision: ApprovalDecision::AllowOnce,
-            }
-            .session(),
-            None
-        );
+        let sessionless: BTreeSet<&'static str> = [
+            "initialize",
+            "session/list",
+            "session/create",
+            "approval/respond",
+        ]
+        .into_iter()
+        .collect();
 
-        let session = SessionId::new("s1");
-        assert_eq!(
-            Request::ResumeSession {
-                session: session.clone()
+        for (request, method) in all_variants() {
+            if sessionless.contains(method) {
+                assert_eq!(request.session(), None, "{method} should be session-less");
+            } else {
+                assert!(
+                    request.session().is_some(),
+                    "{method} should carry a session"
+                );
             }
-            .session(),
-            Some(&session)
-        );
-        assert_eq!(
-            Request::CloseSession {
-                session: session.clone(),
-                reason: SessionEndReason::Closed,
-            }
-            .session(),
-            Some(&session)
-        );
-        assert_eq!(
-            Request::GetContext {
-                session: session.clone()
-            }
-            .session(),
-            Some(&session)
-        );
+        }
     }
 
     #[test]
