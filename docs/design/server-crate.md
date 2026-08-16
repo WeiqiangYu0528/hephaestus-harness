@@ -92,6 +92,9 @@ CREATE TABLE sessions (
   created_at          INTEGER NOT NULL,
   updated_at          INTEGER NOT NULL,
   next_seq            INTEGER NOT NULL,   -- denormalised; authoritative copy is MAX(seq)+1
+  last_turn           INTEGER,            -- highest TurnStarted ordinal; NULL = no turns yet
+  last_step_turn      INTEGER,            -- the two halves of the highest StepStarted's StepId
+  last_step_step      INTEGER,            --   (NULL together, never one without the other)
   parent_session      TEXT,               -- child-session link (design.md 2.9)
   parent_seq          INTEGER,
   forked_from_session TEXT,               -- fork lineage (design.md 4.4)
@@ -137,6 +140,18 @@ Notes that matter:
   metrics are read (§5.5).
 - `sessions.next_seq` is a cache. `MAX(seq) + 1` is the truth, and load asserts they agree —
   a cheap tripwire for a partially-applied write.
+- **`last_turn` / `last_step_*` are denormalised for the same reason, and it has to be
+  denormalisation rather than a query.** Both plausible alternatives fail:
+  *SQL over the indexed columns* cannot work, because `turn`/`step` are populated only for
+  **surface** events that occupy a `SurfaceKey::Node` — `TurnStarted` and `StepStarted` are
+  **journal** events, so their columns are `NULL`, and `MAX(turn)` would silently miss a turn
+  that was opened but not yet spoken into, handing the next client a turn ordinal already in
+  use. Reaching into `json_extract(body, '$.journal.turn')` instead would put event-vocabulary
+  knowledge into SQL — the same second-definition hazard that keeps the projection out of SQL
+  (§3). *Deriving from the loaded log* cannot work either, because `session/list` returns
+  summaries for sessions that are **not resident** — that is the whole point of `NotLoaded`.
+  So: maintained in the same `UPDATE` as `next_seq`, inside the same transaction, with the
+  same style of load-time tripwire (§2.4).
 
 ### 2.2 Two version gates, both fail-closed
 
@@ -213,6 +228,7 @@ resume   →  read sessions row  →  check schema_version == events::SCHEMA_VER
          →  SELECT ... FROM events WHERE session = ?1 ORDER BY seq
          →  row_to_event  →  EventLog::append_event   (all 16 checks, per row)
          →  assert next_seq == MAX(seq)+1
+         →  assert last_turn / last_step match the maxima seen during the walk
          →  validate(&log)  →  repair if needed (§4)
 ```
 
@@ -578,8 +594,11 @@ pub struct ApprovalPrompt { pub call: ToolCallId, pub summary: String, pub polic
 pub enum Response {
     Initialized { protocol_version: u32, server_version: String,
                   schema_version: u32, capabilities: Capabilities },
-    SessionCreated { session: SessionId, next_seq: Seq },
-    SessionResumed { session: SessionId, next_seq: Seq, repaired: Vec<RepairAction> },
+    /// Carries the whole summary rather than loose fields: a client that has just created or
+    /// resumed a session needs `last_turn` before it can append, and a second round trip to
+    /// learn it would reintroduce exactly the cost this field was added to remove.
+    SessionCreated { summary: SessionSummary },
+    SessionResumed { summary: SessionSummary, repaired: Vec<RepairAction> },
     Sessions { sessions: Vec<SessionSummary> },
     SessionClosed { session: SessionId },
     Appended { session: SessionId, seqs: Vec<Seq>, next_seq: Seq },
@@ -595,6 +614,15 @@ pub struct SessionSummary {
     pub id: SessionId, pub cwd: String, pub model: String,
     pub created_at: Timestamp, pub updated_at: Timestamp,
     pub next_seq: Seq, pub closed: bool,
+    /// Highest turn opened in this session; `None` before the first `TurnStarted`.
+    /// **This is what makes a session appendable without a scan.** Any client that appends
+    /// must know which turn ordinal comes next, and before this field existed the only way to
+    /// find out was to page every `turn_started` event — O(turns) round trips, reimplemented
+    /// by every client. `core` needs it as much as the REPL does.
+    pub last_turn: Option<TurnId>,
+    /// Highest step opened; `None` before the first `StepStarted`. Distinct from `last_turn`
+    /// because a turn can be open with no step in it yet.
+    pub last_step: Option<StepId>,
     pub parent: Option<ParentLink>, pub forked_from: Option<ParentLink>,
 }
 
@@ -885,8 +913,9 @@ The server inserts the `sessions` row, then appends `SessionStarted` as `Seq(0)`
 transaction — so a session and its first event are atomically present or atomically absent.
 
 ```
-S → {"jsonrpc":"2.0","id":2,"result":{"type":"session_created",
-     "session":"01JD…","next_seq":1}}
+S → {"jsonrpc":"2.0","id":2,"result":{"type":"session_created","summary":{
+     "id":"01JD…","cwd":"/w/hephaestus","model":"claude-opus-5","next_seq":1,
+     "closed":false,"last_turn":null,"last_step":null, …}}}
 ```
 
 The client now appends its own preamble. **The server cannot build one** — the system prompt
@@ -933,7 +962,9 @@ Server:
 1. `sessions.schema_version == events::SCHEMA_VERSION` → else `-32002` / `VersionMismatch`.
 2. `SELECT … ORDER BY seq` → `row_to_event` → `append_event` per row. All sixteen checks run;
    a lost row would fail here as `SeqOutOfOrder` naming the position.
-3. `next_seq == MAX(seq)+1` → else `-32005` / `Storage` (partially-applied write).
+3. `next_seq == MAX(seq)+1`, and `last_turn`/`last_step` match the maxima observed while
+   walking the rows → else `-32005` / `Storage` (partially-applied write). The walk is already
+   happening for `append_event`, so both tripwires are free.
 4. `validate(&log)` → `[UnansweredCall { step: (0,0), call: "toolu_2" },
    UnclosedTurn { turn: 0 }]`.
 5. Repair, reading the dispatch event for `toolu_2` to recover **slot 1** — guessing would trip
@@ -945,7 +976,9 @@ Server:
    serving a half-repaired session.
 
 ```
-S → {"jsonrpc":"2.0","id":1,"result":{"type":"session_resumed","next_seq":42,
+S → {"jsonrpc":"2.0","id":1,"result":{"type":"session_resumed",
+     "summary":{"id":"01JD…","next_seq":42,"last_turn":3,
+                "last_step":{"turn":3,"step":1}, …},
      "repaired":[{"repair":"synthetic_result","call":"toolu_2","seq":40},
                  {"repair":"turn_interrupted","turn":0,"seq":41}]}}
 ```
