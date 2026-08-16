@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+#![deny(missing_docs)]
 //! Event types and the closed-surface invariant.
 //!
 //! Foundation crate: the append-only session event log vocabulary. Only a small
@@ -5,3 +7,34 @@
 //! ("model-visible <=> logged" — see docs/design.md 3.1).
 //!
 //! Internal dependencies: NONE. Everything else depends on this crate.
+
+pub mod content;
+pub mod error;
+pub mod event;
+pub mod ids;
+pub mod journal;
+pub mod log;
+pub mod metrics;
+pub mod projection;
+pub mod storage;
+pub mod surface;
+pub mod surface_key;
+pub mod validate;
+
+pub use content::*;
+pub use error::*;
+pub use event::*;
+pub use ids::*;
+pub use journal::*;
+pub use log::*;
+pub use metrics::*;
+pub use projection::*;
+pub use storage::*;
+pub use surface::*;
+pub use surface_key::*;
+pub use validate::*;
+
+/// Bumped on ANY change to the event vocabulary. Pre-1.0 there are no migrations: a session
+/// header naming a different version is rejected outright (docs/design.md 4.5, "no
+/// compatibility promises"). Stored once per session by `server`, never per event.
+pub const SCHEMA_VERSION: u32 = 0;
