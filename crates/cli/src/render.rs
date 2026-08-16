@@ -431,12 +431,27 @@ pub fn render_events(events: &[Event]) -> String {
     events.iter().map(render_event).collect()
 }
 
-/// Renders a pushed `stream/event` or `approval/request` notification, prefixed with `NOTE`.
+/// Prefixes EVERY line of `text` with `NOTE` — not just its first. `render_event` renders a
+/// surface event as a header line plus an indented body line (§8, plan amendment f2101d1);
+/// prefixing only once, over the whole multi-line block, leaves every line past the first at
+/// column 0 and breaks §5.1's greppable-prefix rule (`grep '··'` on a piped transcript would
+/// then drop the surface content, keeping only the header). `text` is always this module's own
+/// `render_event`/literal output, so it always ends in `'\n'` and `.lines()` loses no content.
+fn prefix_every_line(text: &str) -> String {
+    let mut out = String::new();
+    for line in text.lines() {
+        out.push_str(NOTE);
+        out.push_str(line);
+        out.push('\n');
+    }
+    out
+}
+
+/// Renders a pushed `stream/event` or `approval/request` notification, prefixed with `NOTE` on
+/// every line (see `prefix_every_line`).
 pub fn render_notification(n: &Notification) -> String {
     match n {
-        Notification::Event { session: _, event } => {
-            format!("{NOTE}{}", render_event(event))
-        }
+        Notification::Event { session: _, event } => prefix_every_line(&render_event(event)),
         Notification::ApprovalRequest {
             approval,
             session: _,
@@ -976,6 +991,30 @@ mod tests {
         let out = render_notification(&event_notification());
         assert!(out.contains("seq 4"), "{out}");
         assert!(out.contains("user_message"), "{out}");
+    }
+
+    // Task 6 last-fix-batch, Fix 2 (RED against pre-fix code): `render_event` renders a surface
+    // event as a header line PLUS an indented body line carrying the actual content
+    // (`render_event`'s own doc comment, plan amendment f2101d1). `render_notification` used to
+    // prepend `NOTE` only to the whole `render_event` output as one `format!` — which prefixes
+    // just the FIRST line; the body line that follows starts at column 0, unprefixed. That
+    // breaks §5.1's greppable-prefix rule: `grep '··'` on a piped transcript would show the
+    // header but silently drop the surface content sitting right under it. Every line of a
+    // notification's rendered body must start with `NOTE`, not just its first.
+    #[test]
+    fn surface_notification_prefixes_every_line() {
+        let out = render_notification(&event_notification());
+        assert!(
+            out.lines().count() >= 2,
+            "a surface event notification must have a header line and a body line: {out:?}"
+        );
+        for line in out.lines() {
+            assert!(
+                line.starts_with(NOTE),
+                "every line of a surface-event notification must start with the NOTE prefix: \
+                 {line:?} in {out:?}"
+            );
+        }
     }
 
     #[test]

@@ -370,19 +370,21 @@ appended preamble (placeholder, 0 tools) — seq 1
 > watch
 >> {"jsonrpc":"2.0","id":3,"method":"stream/subscribe","params":{"session":"01JD8…","from_seq":0}}
 << {"jsonrpc":"2.0","method":"stream/event","params":{"session":"01JD8…","event":{"seq":0,…}}}
-·· seq 0  session_started
+·· seq 0  journal/session_started
 << {"jsonrpc":"2.0","method":"stream/event","params":{"session":"01JD8…","event":{"seq":1,…}}}
-·· seq 1  preamble
+·· seq 1  surface/preamble  tools 0
+··   system_prompt: "(placeholder: no system prompt before `core` — cli-crate.md §3)"
 << {"jsonrpc":"2.0","id":3,"result":{"type":"subscribed","from_seq":0}}
 watching 01JD8… from seq 0
 
 > say fix the failing test
 (pre-core: fabricating turn structure — cli-crate.md §3.2)
-·· seq 2  turn_started
-·· seq 3  step_started
-·· seq 4  user_message
-·· seq 5  step_ended
-·· seq 6  turn_ended
+·· seq 2  journal/turn_started
+·· seq 3  journal/step_started
+·· seq 4  surface/user_message  step (0,0) slot 0  origin human
+··   content: [text "fix the failing test"]
+·· seq 5  journal/step_ended
+·· seq 6  journal/turn_ended
 appended 5 events — seq 2..6
 ```
 

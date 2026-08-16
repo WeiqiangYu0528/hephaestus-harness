@@ -336,6 +336,16 @@ fn dispatch<W: Write, CR: BufRead, CW: Write>(
             // not a switch, so `unsubscribe_outgoing_if_switching` leaves it alone.
             unsubscribe_outgoing_if_switching(conn, state, output, Some(&session_id))?;
 
+            // Task 6 last-fix-batch, Fix 1: captured BEFORE the request goes out, because
+            // `set_session` below unconditionally resets `watching` to `false` (it has to — it
+            // is also the identity-switch path, where the old subscription genuinely does not
+            // apply to the new session). A self-resume is not an identity switch at all: the
+            // guard above already proved that by sending no `stream/unsubscribe`, which means
+            // the server-side subscription this client set up is still live. Without this,
+            // `set_session` would clear `watching` anyway, leaving the REPL unable to `unwatch`
+            // a subscription the server is still actively pushing notifications through.
+            let keep_watching = state.watching() && state.session() == Some(&session_id);
+
             let resp = send(
                 conn,
                 output,
@@ -350,6 +360,9 @@ fn dispatch<W: Write, CR: BufRead, CW: Write>(
             let session = summary.id.clone();
             let next_turn = session::next_turn_from(&summary);
             state.set_session(session.clone(), next_turn);
+            if keep_watching {
+                state.set_watching(true);
+            }
             match summary.last_turn {
                 Some(turn) => {
                     let _ = writeln!(
@@ -1222,6 +1235,47 @@ mod tests {
         assert!(result.is_ok(), "{result:?}");
         assert!(sink.text().is_empty(), "{}", sink.text());
         assert!(output.contains("not watching"), "{output}");
+    }
+
+    // Task 6 last-fix-batch, Fix 1 (RED against pre-fix code): resuming the session already
+    // being watched used to fall through `set_session`'s unconditional `watching = false` reset
+    // — `unsubscribe_outgoing_if_switching` correctly treats a self-resume as "not a switch" (no
+    // `stream/unsubscribe` goes out, the server-side subscription stays live), but `set_session`
+    // then clears the flag anyway, leaving the REPL believing it is not watching a session the
+    // server is still actively pushing `stream/event` notifications for — `unwatch` refuses
+    // locally ("not watching") with no way to ever tear the live subscription down. This drives
+    // the fix (reviewer-prescribed, caller-side): `Command::Resume` must capture whether the
+    // resumed session is the one already being watched BEFORE the request goes out, and restore
+    // `watching` after `set_session` when it does.
+    #[test]
+    fn resume_of_the_watched_session_keeps_watching() {
+        let mut state = state_with_session("s1");
+        state.set_watching(true);
+        let script = response_line(
+            1,
+            Outcome::Result(Response::SessionResumed {
+                summary: sample_summary("s1", None),
+                repaired: vec![],
+            }),
+        );
+        let (result, output, sink) = run_scripted(&mut state, &script, "resume s1\n");
+
+        assert!(result.is_ok(), "{result:?}");
+        let sent = sink.text();
+        assert!(
+            !sent.contains("stream/unsubscribe"),
+            "self-resume is not a switch — no unsubscribe must be sent: {sent}"
+        );
+        let lines: Vec<&str> = sent.lines().collect();
+        assert_eq!(
+            lines.len(),
+            1,
+            "only the session/resume request itself should be sent: {sent}"
+        );
+        assert!(
+            state.watching(),
+            "resuming the session already being watched must leave watching() true: {output}"
+        );
     }
 
     #[test]
