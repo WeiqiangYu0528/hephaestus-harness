@@ -404,7 +404,7 @@ Two things fall out for free, and both are load-bearing:
 | `events::ContentBlock` | Anthropic |
 |---|---|
 | `Text { text }` | `{"type":"text","text":…}`; an empty string is **dropped** (Anthropic rejects empty text blocks) |
-| `Thinking { text, signature: Some(sig) }` | `{"type":"thinking","thinking":…,"signature":sig}`, emitted **first** within its message |
+| `Thinking { text, signature: Some(sig) }` | `{"type":"thinking","thinking":…,"signature":sig}`, hoisted to the front of its **coalesced message** (not its node) — that is the unit Anthropic validates. Multiple hoisted blocks keep their encounter order, and the non-thinking blocks keep theirs. |
 | `Thinking { text, signature: None }` | **dropped and counted** — Anthropic rejects unsigned thinking. §10 Q2 is RULED: the drop is real, and it is measured. |
 
 A message whose blocks all dropped is itself dropped, and if that would leave two same-role
@@ -414,18 +414,53 @@ messages adjacent they coalesce, so the invariant survives.
 the log says is model-visible and what the wire carries is exactly the thing a research platform
 exists to observe; §10 Q2 records the ruling and §4.4 records where the count surfaces.
 
-**Cache breakpoints.** Anthropic allows four `cache_control` markers. v1 places **two**:
+**Cache breakpoints.** Anthropic allows four `cache_control` markers and caches in the fixed
+order **tools → system → messages**. v1 places **three**, each covering a differently-stable
+prefix:
 
-1. On the last entry of `tools` — covering system prompt + the whole tool catalog. This prefix
-   is frozen at session start (design.md 2.7), so after request 1 it hits every time, and a miss
-   here is a real finding rather than noise.
-2. On the last content block of the **last message that is not part of the current step** — the
-   rolling suffix breakpoint. Because history is append-only, that is exactly the content the
-   previous request already sent, so an unbroken session hits the full history.
+| # | Placement | Covers | Present when |
+|---|---|---|---|
+| 1 | last entry of `tools` | the tool catalog alone | the catalog is non-empty |
+| 2 | the `system` text block | tools + system prompt | a non-empty system prompt exists |
+| 3 | last content block of the last message **outside the current step** | tools + system + settled history | at least one message is outside the current step |
 
-Two, not four, because each breakpoint costs a cache write on the request that establishes it,
-and no third boundary in this design is stable enough to pay for itself. The remaining budget is
-recorded here so a future experiment knows it is available.
+So the count is **at most three, and determined**: three on a mature request, two on the first
+request of a session (no settled history yet), fewer when the catalog or the prompt is empty.
+"Exactly three" is not an assertion any test may make unconditionally — an earlier draft of this
+section said "two" while enumerating three placements, and a test written to the prose forced
+the fixture to drop its tools, which deleted coverage of the one configuration every real
+request has.
+
+Markers 1 and 2 are nested and both are kept deliberately. design.md 2.7 freezes the system
+prompt and the catalog together, so in a healthy session they never diverge and marker 1 costs
+one redundant cache write per session. It earns that by making the *unhealthy* session cheaper:
+`SystemPromptChanged` firing means a harness bug mutated the frozen prompt, and marker 1 means
+the catalog still hits while that bug is being found. The fourth slot stays free.
+
+**"Part of the current step" is defined on the coalesced message, not the node**: a message
+belongs to the highest `StepId` among the nodes that contributed to it. This matters because
+coalescing lets one message span a step boundary — a step's `Results` and the next step's
+`Prelude` are both wire-role `user` — and the loose reading would place the rolling breakpoint on
+a message that is still growing, which breaks the cache at that message on the very next request.
+Under this definition the breakpoint always lands on a message that is closed forever, which is
+what makes §5.5's prefix-extension check hold under ordinary append-only growth.
+
+**Two shapes Anthropic rejects, decided at the pure phase rather than paid for in a round trip:**
+
+- An **empty `messages` array** — `shape_anthropic` returns `Err(ProviderError { class:
+  InvalidRequest })` for a context with no nodes. Note the deliberate asymmetry with
+  `events::project`, which must be *total* so a broken session stays inspectable (events §6.1):
+  inspecting a broken log is useful, and building a request that cannot be valid is not.
+- An **empty system text block** — `SystemPrompt("")` omits `system` entirely, exactly as
+  `None` does, rather than emitting a block Anthropic will refuse.
+
+Hoisting *per message* rather than *per node* only differs when two `Assistant` nodes coalesce,
+which the v1 loop cannot currently produce (every step's assistant message is separated from the
+next by a `Results` slot or a `Prelude`). It is specified at the message level anyway, and
+tested, because the wire validates at the message level: leaving it per-node would make the
+correctness of the request depend on a property of `core`'s loop that nothing in this crate can
+check. The cost — thinking from a later node preceding text from an earlier one — is strictly
+better than the 400 the alternative earns.
 
 ### 4.2 `ModelContext` → OpenAI-compatible chat completions
 
@@ -449,6 +484,21 @@ nodes are still coalesced (fewer messages, same meaning) but `ToolResult` nodes 
 `content` for a `tool` message is a plain string: the node's `Text` blocks joined with `\n`.
 Non-text blocks in a tool result do not exist in v1 (events `ContentBlock` has no image variant;
 events §10 Q4).
+
+**Field names are pinned by test, because the obvious modern choice is the wrong one here.**
+The output-limit field is `max_tokens`, **not** `max_completion_tokens`: the latter is OpenAI's
+newer name and is required by their reasoning models, but it is unrecognized by most of the
+servers this dialect exists to reach (llama.cpp, vLLM, Ollama, LM Studio), which still take
+`max_tokens`. Stop sequences are `stop`, not Anthropic's `stop_sequences`. Both names carry a
+comment saying why, so a future "modernization" has to argue with the reason rather than guess
+at it. If a specific endpoint ever needs `max_completion_tokens`, that is a row in the quirks
+config (§10 Q3), not a change to the generic path.
+
+**An assistant message with tool calls and no text emits `"content": null`** — OpenAI's own
+documented shape, and what compatible servers were written against. It does not emit `""`, and a
+node contributing neither content nor tool calls produces no message at all. Some local servers
+reject one or another of these forms; that asymmetry is a known quirks-config candidate rather
+than something the generic path should try to guess.
 
 ### 4.3 The `tool_use_id` contract
 
@@ -510,15 +560,34 @@ impl ShapingDiagnostics {
 /// `attribute_cache_break` needs (§5.5). Component-wise, not one digest, because
 /// `CacheBreakReason` distinguishes `SystemPromptChanged` from `ToolCatalogChanged` and a
 /// single hash cannot.
+///
+/// **Every component digests the SHAPED BYTES, not the projected input.** That is what makes
+/// the instrument correct by construction rather than by keeping it in sync with the shaping
+/// rules: anything §4.1 drops (an unsigned thinking block, an empty text block) is absent from
+/// the digest because it was absent from the request, so a `Shadow` that rewrites only dropped
+/// content cannot be reported as a break the provider never saw.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct PrefixWitness {
+    /// `ProviderConfig::name`. Two endpoints serving the same model string — a proxy and the
+    /// direct API, two base URLs — have entirely separate caches, so a rotation between them
+    /// is guaranteed cold. Without this field the witness would answer "nothing changed" about
+    /// precisely the request that can never hit.
+    pub provider: String,
     pub model: String,
+    /// Digest of the shaped `system` value, or of the absence of one.
     pub system_digest: u64,
+    /// Digest of the shaped `tools` array, or of the absence of one.
     pub tools_digest: u64,
     pub params_digest: u64,
-    /// From `ModelContext::replace_generation()` — events built it for exactly this
-    /// (events §6: "lets `core` attribute a cache break to `HistoryRewritten`").
-    pub replace_generation: u32,
+    /// One digest per shaped wire message, **up to and including the rolling breakpoint** —
+    /// i.e. exactly the cacheable region. Messages after the breakpoint are not cached, so a
+    /// change there cannot break anything and must not be measured.
+    ///
+    /// A `Vec`, not a single hash, because the question is not "did history change?" (it changes
+    /// on every turn, by design) but "is the previously cached prefix still a prefix?".
+    /// `starts_with` answers that exactly; a scalar digest cannot distinguish ordinary
+    /// append-only growth from a rewrite, and would fire `HistoryRewritten` on every request.
+    pub message_digests: Vec<u64>,
 }
 
 impl PrefixWitness {
@@ -535,6 +604,23 @@ is a change detector compared against exactly one prior value, where a collision
 *attribution*, never a wrong answer. `std`'s `DefaultHasher` is explicitly rejected — its output
 is not stable across Rust releases, which would make a digest recorded in a log meaningless on
 the next toolchain.
+
+Two properties of the digest inputs are load-bearing, and both are easy to lose silently:
+
+- **Object key order comes from `serde_json::Map`, which is a `BTreeMap` — sorted, not insertion
+  ordered.** (An earlier draft of this section claimed the opposite.) Sorted is fine and is what
+  the tests pin. The hazard is `serde_json`'s `preserve_order` feature, which swaps the `Map` for
+  an `IndexMap`: because Cargo unifies features across the workspace, *any* crate enabling it
+  would silently change every digest in this crate without touching a line of our code. A test
+  builds one object with its keys inserted in reverse and asserts the serialized bytes are
+  sorted, so that unification is a red test rather than a mystery in the metrics.
+- **Digest inputs are built by destructuring, never by hand-listing fields.** `let
+  ToolSchemaSnapshot { name, description, input_schema } = tool;` makes a new field on an
+  `events` type — a type outside this crate's control — a compile error here. Hand-listing into
+  a `json!` literal compiles clean and silently stops digesting the new field, which blinds the
+  cache-break instrument to a real change while every test still passes. The same rule applies to
+  `RequestParams` and `ProviderConfig`. This is the only mechanism available: nothing else in the
+  workspace can tell us that an upstream vocabulary grew.
 
 ### 4.5 Where a shaping divergence surfaces
 
@@ -734,13 +820,36 @@ reason is the *earliest* cause rather than an arbitrary one:
 | 1 | `observed.hit` | `None` |
 | 2 | `observed.unreported` | `None` — an unmeasured cache is not a broken one |
 | 3 | `previous.is_none()` | `FirstRequest` |
-| 4 | `model` differs | `ModelChanged` |
+| 4 | `(provider, model)` differs | `ModelChanged` |
 | 5 | `system_digest` differs | `SystemPromptChanged` |
 | 6 | `tools_digest` differs | `ToolCatalogChanged` |
-| 7 | `replace_generation` differs | `HistoryRewritten` |
+| 7 | `!current.message_digests.starts_with(&previous.message_digests)` | `HistoryRewritten` |
 | 8 | `params_digest` differs | `ParamsChanged` |
 | 9 | `after_transport_retry` | `TransportRetry` |
 | 10 | otherwise | `TtlExpired` |
+
+**Row 7 is a prefix-extension check, not an equality check**, and that is the whole design. The
+previous request cached a specific sequence of message bytes; the cache survives if and only if
+that sequence is still a prefix of what we are about to send. Ordinary append-only growth
+extends it and passes. A compaction `Shadow` that rewrites message *k* fails at index *k* — and
+tells us where. A `Shadow` that rewrites only content §4.1 drops, or only content after the
+rolling breakpoint, changes no digest in the vector and correctly reports nothing: the provider
+never saw a different byte, so there is nothing to attribute.
+
+This is why `ModelContext::replace_generation()` is **not** a component of the witness. It counts
+every `Shadow` in the log regardless of whether that shadow reached the wire, so using it here
+would fire `HistoryRewritten` for rewrites the cache never noticed, sending a reader hunting a
+compaction bug that does not exist. A change detector that reports changes nobody made is as
+useless as one that misses changes — and the shaped bytes are available, so the proxy is not
+needed. If `HistoryRewritten` ever fires with no `Shadow` in the log, that is a harness bug in
+the shaping rules, and the log already holds the `Shadow` events to check against.
+
+Row 4 keys on the **pair**, because events' `CacheBreakReason` has no `ProviderChanged` variant
+and a provider switch is, from the cache's point of view, a switch to a different instance of
+the model. The log makes this unambiguous in practice: a rotation is accompanied by
+`RecoveryApplied { Rotate }`, so a reader who sees `ModelChanged` beside it knows which of the
+two changed. If rotations become common enough that this reads wrong, `ProviderChanged` earns a
+place in `events`; one variant for a rare event does not.
 
 Rule 10 is the residual: nothing we control changed and the request still missed, which for
 Anthropic's five-minute default TTL is by far the likeliest explanation. It is the honest
