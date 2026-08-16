@@ -18,9 +18,14 @@ pub fn fnv1a_64(bytes: &[u8]) -> u64 {
     hash
 }
 
-/// Byte-deterministic digest of a JSON value. Serializes with `serde_json::to_vec`, which
-/// preserves `Map` insertion order for our `Value`s because we build them ourselves and never
-/// enable `preserve_order`'s alternative. Objects we digest are built in fixed field order.
+/// Byte-deterministic digest of a JSON value.
+///
+/// `serde_json::Map` is a `BTreeMap`, so object keys serialize **sorted**, not in insertion
+/// order — which is what the tests pin. The hazard is `serde_json`'s `preserve_order` feature:
+/// it swaps the `Map` for an `IndexMap`, and because Cargo unifies features across the
+/// workspace, ANY crate enabling it would silently change every digest here without touching a
+/// line of this code. `digest_json_key_order_is_sorted` exists so that unification is a red
+/// test rather than a mystery in the metrics.
 pub fn digest_json(value: &serde_json::Value) -> u64 {
     let bytes = serde_json::to_vec(value).unwrap_or_default();
     fnv1a_64(&bytes)
@@ -50,5 +55,19 @@ mod tests {
         let a = serde_json::json!({"a": 1});
         let b = serde_json::json!({"a": 2});
         assert_ne!(digest_json(&a), digest_json(&b));
+    }
+
+    /// `serde_json::Map` is a `BTreeMap`: keys serialize sorted, regardless of insertion
+    /// order. Builds one object inserting `"z"` before `"a"` and asserts the serialized bytes
+    /// come out sorted — a red test the day any workspace crate enables `preserve_order`
+    /// (spec §4.4).
+    #[test]
+    fn digest_json_key_order_is_sorted() {
+        let mut map = serde_json::Map::new();
+        map.insert("z".to_string(), serde_json::json!(1));
+        map.insert("a".to_string(), serde_json::json!(2));
+        let value = serde_json::Value::Object(map);
+        let bytes = serde_json::to_vec(&value).unwrap();
+        assert_eq!(bytes, br#"{"a":2,"z":1}"#);
     }
 }

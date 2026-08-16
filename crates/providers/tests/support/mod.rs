@@ -7,9 +7,10 @@
 #![allow(dead_code)]
 
 use hephaestus_events::{
-    AssistantMessage, ContentBlock, ErrorClass, EventBody, EventLog, JournalEvent, ModelContext,
-    Preamble, SessionId, StepId, StopReason, SurfaceEvent, SystemPrompt, Timestamp, ToolCallId,
-    ToolCallRef, ToolOutcome, ToolResult, ToolSchemaSnapshot, UserMessage, UserOrigin, project,
+    AssistantMessage, ContentBlock, ErrorClass, EventBody, EventLog, JournalEvent, Lane,
+    ModelContext, Preamble, SessionId, Shadow, ShadowCause, ShadowOp, ShadowReplacement, StepId,
+    StopReason, SurfaceEvent, SurfaceKey, SystemPrompt, Timestamp, ToolCallId, ToolCallRef,
+    ToolOutcome, ToolResult, ToolSchemaSnapshot, UserMessage, UserOrigin, project,
 };
 
 /// A tiny append helper: mints a fresh, monotonically increasing `Timestamp` per call so
@@ -110,11 +111,14 @@ pub fn ctx_preamble_only(prompt: &str, tools: &[&str]) -> ModelContext {
     log.finish()
 }
 
-/// A context with a preamble whose tool schemas are supplied verbatim — for tests that need
-/// to hold a tool's name fixed while varying its description (or any other field).
+/// A context with a preamble whose tool schemas are supplied verbatim, plus one trailing
+/// `UserMessage` (so shaping succeeds) — for tests that need to hold a tool's name fixed while
+/// varying its description (or any other field).
 pub fn ctx_preamble_with_tools(prompt: &str, tools: Vec<ToolSchemaSnapshot>) -> ModelContext {
+    let step = StepId::new(0, 0);
     let mut log = Log::new();
     log.push(preamble(prompt, tools));
+    log.push(user_message(step, 0, UserOrigin::Human, "hi"));
     log.finish()
 }
 
@@ -312,6 +316,140 @@ pub fn ctx_user_message_with_empty_text() -> ModelContext {
     log.finish()
 }
 
+/// A context with a preamble (system prompt + `tools`) and a single trailing `UserMessage` —
+/// the minimal NON-EMPTY context. For tests that need to assert on `system`/`tools` shaping
+/// without the "no nodes" `InvalidRequest` path or multi-message coalescing getting in the way.
+pub fn ctx_preamble_with_message(prompt: &str, tools: &[&str], text: &str) -> ModelContext {
+    let step = StepId::new(0, 0);
+    let mut log = Log::new();
+    log.push(preamble(
+        prompt,
+        tools.iter().map(|t| tool_schema(t)).collect(),
+    ));
+    log.push(user_message(step, 0, UserOrigin::Human, text));
+    log.finish()
+}
+
+/// A preamble whose system prompt is the EMPTY STRING, plus a trailing node — for asserting
+/// that `SystemPrompt("")` omits `system` exactly as `None` does (spec §4.1–§4.2).
+pub fn ctx_empty_system_prompt_with_message(text: &str) -> ModelContext {
+    let step = StepId::new(0, 0);
+    let mut log = Log::new();
+    log.push(preamble("", vec![]));
+    log.push(user_message(step, 0, UserOrigin::Human, text));
+    log.finish()
+}
+
+/// Like `ctx_results_then_next_step_prelude`, but with a NON-EMPTY tool catalog — the
+/// configuration every real request has: tool catalog, system prompt, and settled history all
+/// present at once, so all three `cache_control` markers are exercised together.
+pub fn ctx_tools_then_next_step_prelude() -> ModelContext {
+    let step0 = StepId::new(0, 0);
+    let step1 = StepId::new(0, 1);
+    let read = ToolCallId::new("toolu_read");
+    let bash = ToolCallId::new("toolu_bash");
+
+    let mut log = Log::new();
+    log.push(preamble(
+        "you are a coding agent",
+        vec![tool_schema("read"), tool_schema("bash")],
+    ));
+    log.push(user_message(
+        step0,
+        0,
+        UserOrigin::Human,
+        "fix the failing test",
+    ));
+    log.push(EventBody::Surface(SurfaceEvent::AssistantMessage(
+        AssistantMessage {
+            step: step0,
+            content: vec![ContentBlock::text("let me check")],
+            calls: vec![
+                ToolCallRef {
+                    id: read.clone(),
+                    slot: 0,
+                    name: "read".to_string(),
+                    args: serde_json::json!({"path": "test.rs"}),
+                },
+                ToolCallRef {
+                    id: bash.clone(),
+                    slot: 1,
+                    name: "bash".to_string(),
+                    args: serde_json::json!({"cmd": "cargo test"}),
+                },
+            ],
+            stop_reason: StopReason::ToolUse,
+            source_deltas: vec![],
+        },
+    )));
+    log.push(dispatched(
+        read.clone(),
+        step0,
+        0,
+        "read",
+        serde_json::json!({"path": "test.rs"}),
+    ));
+    log.push(dispatched(
+        bash.clone(),
+        step0,
+        1,
+        "bash",
+        serde_json::json!({"cmd": "cargo test"}),
+    ));
+    log.push(tool_result_ok(read, step0, 0, "fn test() { ... }"));
+    log.push(tool_result_ok(bash, step0, 1, "test failed: assertion"));
+    log.push(user_message(
+        step1,
+        0,
+        UserOrigin::FollowUp,
+        "continue please",
+    ));
+    log.finish()
+}
+
+/// Two adjacent `Assistant` nodes (consecutive steps, nothing between them) — unreachable from
+/// `core`'s v1 loop, but coalescing still applies structurally, and the wire validates thinking
+/// hoisting at the MESSAGE level. Each node carries a thinking block and a text block, in an
+/// order chosen so a test asserting the hoisted order is exercising the reorder rather than
+/// merely preserving input order.
+pub fn ctx_two_adjacent_assistants_with_thinking() -> ModelContext {
+    let step0 = StepId::new(0, 0);
+    let step1 = StepId::new(0, 1);
+    let mut log = Log::new();
+    log.push(preamble("you are a coding agent", vec![]));
+    log.push(EventBody::Surface(SurfaceEvent::AssistantMessage(
+        AssistantMessage {
+            step: step0,
+            content: vec![
+                ContentBlock::Thinking {
+                    text: "reasoning a".to_string(),
+                    signature: Some("sig-a".to_string()),
+                },
+                ContentBlock::text("answer a"),
+            ],
+            calls: vec![],
+            stop_reason: StopReason::EndTurn,
+            source_deltas: vec![],
+        },
+    )));
+    log.push(EventBody::Surface(SurfaceEvent::AssistantMessage(
+        AssistantMessage {
+            step: step1,
+            content: vec![
+                ContentBlock::text("answer b"),
+                ContentBlock::Thinking {
+                    text: "reasoning b".to_string(),
+                    signature: Some("sig-b".to_string()),
+                },
+            ],
+            calls: vec![],
+            stop_reason: StopReason::EndTurn,
+            source_deltas: vec![],
+        },
+    )));
+    log.finish()
+}
+
 /// A single tool call whose result failed — for asserting the error flag / `"Error: "` prefix.
 pub fn ctx_with_error_result() -> ModelContext {
     let step = StepId::new(0, 0);
@@ -344,5 +482,153 @@ pub fn ctx_with_error_result() -> ModelContext {
         serde_json::json!({"cmd": "cargo test"}),
     ));
     log.push(tool_result_failed(call, step, 0, "command exited 1"));
+    log.finish()
+}
+
+/// A single assistant turn that issues a tool call and produces NO text — for asserting
+/// OpenAI's `"content": null` shape (never `""`) on a tool-call-only assistant message.
+pub fn ctx_tool_call_only_assistant() -> ModelContext {
+    let step = StepId::new(0, 0);
+    let call = ToolCallId::new("call_only");
+    let mut log = Log::new();
+    log.push(preamble(
+        "you are a coding agent",
+        vec![tool_schema("bash")],
+    ));
+    log.push(user_message(step, 0, UserOrigin::Human, "run the tests"));
+    log.push(EventBody::Surface(SurfaceEvent::AssistantMessage(
+        AssistantMessage {
+            step,
+            content: vec![],
+            calls: vec![ToolCallRef {
+                id: call.clone(),
+                slot: 0,
+                name: "bash".to_string(),
+                args: serde_json::json!({"cmd": "cargo test"}),
+            }],
+            stop_reason: StopReason::ToolUse,
+            source_deltas: vec![],
+        },
+    )));
+    log.push(dispatched(
+        call.clone(),
+        step,
+        0,
+        "bash",
+        serde_json::json!({"cmd": "cargo test"}),
+    ));
+    log.push(tool_result_ok(call, step, 0, "ok"));
+    log.finish()
+}
+
+/// Appends `turns` complete step-turns to `log`: each is a `UserMessage` (plain text) followed
+/// by an `AssistantMessage` (plain text, no tool calls). Turn `i` occupies step `(0, i)`.
+fn push_n_turns(log: &mut Log, turns: u32) {
+    for i in 0..turns {
+        let step = StepId::new(0, i);
+        log.push(user_message(
+            step,
+            0,
+            UserOrigin::Human,
+            &format!("turn {i}"),
+        ));
+        log.push(EventBody::Surface(SurfaceEvent::AssistantMessage(
+            AssistantMessage {
+                step,
+                content: vec![ContentBlock::text(format!("reply {i}"))],
+                calls: vec![],
+                stop_reason: StopReason::EndTurn,
+                source_deltas: vec![],
+            },
+        )));
+    }
+}
+
+/// A context with `turns` complete step-turns (see `push_n_turns`). The exact turn shape
+/// doesn't matter for the witness `message_digests` tests that use this — only that there is
+/// settled history to grow, rewrite, or leave untouched.
+pub fn ctx_n_turns(turns: u32) -> ModelContext {
+    let mut log = Log::new();
+    log.push(preamble("you are a coding agent", vec![]));
+    push_n_turns(&mut log, turns);
+    log.finish()
+}
+
+/// `ctx_n_turns(turns)`, but step 0's `UserMessage` is superseded by a `Shadow` with
+/// DIFFERENT VISIBLE text — a genuine compaction-style rewrite. Used by
+/// `witness_message_digests_diverge_under_compaction`: shaping this diverges from
+/// `ctx_n_turns(turns)` at the message index step 0 occupies.
+pub fn ctx_n_turns_with_step_0_rewritten(turns: u32) -> ModelContext {
+    let mut log = Log::new();
+    log.push(preamble("you are a coding agent", vec![]));
+    push_n_turns(&mut log, turns);
+    log.push(EventBody::Surface(SurfaceEvent::Shadow(Shadow {
+        op: ShadowOp::Supersede {
+            target: SurfaceKey::node(StepId::new(0, 0), Lane::Prelude, 0),
+        },
+        replacement: ShadowReplacement::User {
+            content: vec![ContentBlock::text("a summary replacing turn 0 entirely")],
+        },
+        cause: ShadowCause::Summary {
+            model: "claude-x".to_string(),
+            tokens_before: 100,
+            tokens_after: 10,
+        },
+    })));
+    log.finish()
+}
+
+/// `ctx_n_turns(turns)`, but step 0's `UserMessage` is superseded by a `Shadow` whose
+/// replacement content is BYTE-DIFFERENT from the original only in an extra unsigned
+/// `Thinking` block — content that Anthropic shaping drops regardless of whether it is present.
+/// Used by `dropped_content_does_not_move_a_digest`: shaping this and `ctx_n_turns(turns)` must
+/// produce byte-identical `message_digests`.
+pub fn ctx_n_turns_with_dropped_content_shadow(turns: u32) -> ModelContext {
+    let mut log = Log::new();
+    log.push(preamble("you are a coding agent", vec![]));
+    push_n_turns(&mut log, turns);
+    log.push(EventBody::Surface(SurfaceEvent::Shadow(Shadow {
+        op: ShadowOp::Supersede {
+            target: SurfaceKey::node(StepId::new(0, 0), Lane::Prelude, 0),
+        },
+        replacement: ShadowReplacement::User {
+            content: vec![
+                ContentBlock::Thinking {
+                    text: "an unsigned thought nobody sees".to_string(),
+                    signature: None,
+                },
+                ContentBlock::text("turn 0"),
+            ],
+        },
+        cause: ShadowCause::Pruning { nodes_pruned: 1 },
+    })));
+    log.finish()
+}
+
+/// `ctx_n_turns(turns)`, but the LAST turn's assistant reply text differs — a change confined
+/// to the current (highest) step. Used by `witness_excludes_post_breakpoint_messages`: shaping
+/// this and `ctx_n_turns(turns)` must produce identical `message_digests`, because the current
+/// step never enters the cacheable region.
+pub fn ctx_n_turns_with_current_step_changed(turns: u32) -> ModelContext {
+    assert!(turns > 0, "need at least one turn to change");
+    let mut log = Log::new();
+    log.push(preamble("you are a coding agent", vec![]));
+    push_n_turns(&mut log, turns - 1);
+    let step = StepId::new(0, turns - 1);
+    log.push(user_message(
+        step,
+        0,
+        UserOrigin::Human,
+        &format!("turn {}", turns - 1),
+    ));
+    log.push(EventBody::Surface(SurfaceEvent::AssistantMessage(
+        AssistantMessage {
+            step,
+            content: vec![ContentBlock::text("a completely different reply")],
+            calls: vec![],
+            stop_reason: StopReason::EndTurn,
+            source_deltas: vec![],
+        },
+    )));
     log.finish()
 }

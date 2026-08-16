@@ -2,7 +2,7 @@
 
 mod support;
 
-use hephaestus_events::CacheBreakReason;
+use hephaestus_events::{CacheBreakReason, ErrorClass};
 use hephaestus_providers::{
     CacheObservation, ProviderConfig, RequestParams, attribute_cache_break, digest_json, fnv1a_64,
     shape_anthropic, shape_openai,
@@ -34,7 +34,7 @@ fn config() -> ProviderConfig {
 
 #[test]
 fn anthropic_preamble_shape() {
-    let ctx = ctx_preamble_only("be helpful", &["read", "write"]);
+    let ctx = ctx_preamble_with_message("be helpful", &["read", "write"], "hi");
     let shaped = shape_anthropic(&ctx, &params(), &config()).unwrap();
 
     let system = shaped.body["system"].as_array().unwrap();
@@ -51,17 +51,17 @@ fn anthropic_preamble_shape() {
 
 #[test]
 fn anthropic_empty_catalog_omits_tools() {
-    let ctx = ctx_preamble_only("be helpful", &[]);
+    let ctx = ctx_preamble_with_message("be helpful", &[], "hi");
     let shaped = shape_anthropic(&ctx, &params(), &config()).unwrap();
     assert!(shaped.body.get("tools").is_none());
 }
 
-#[test]
-fn anthropic_no_preamble_omits_system() {
-    let ctx = ctx_empty();
-    let shaped = shape_anthropic(&ctx, &params(), &config()).unwrap();
-    assert!(shaped.body.get("system").is_none());
-}
+// `anthropic_no_preamble_omits_system` (the old test 3) no longer has a reachable fixture:
+// `EventLog::append` rejects any non-`Preamble` surface event before a `Preamble`
+// (`PreambleMissing`), and `Preamble` always carries a `SystemPrompt` (never optional), so
+// "no preamble, but at least one node" is structurally unreachable — `ctx.system_prompt() ==
+// None` implies `ctx.nodes().is_empty()`, which is exactly `anthropic_empty_context_is_invalid_request`
+// below. That test is what subsumes this one under the amended "no nodes" rule.
 
 #[test]
 fn anthropic_coalesces_tool_results_into_one_user_message() {
@@ -164,7 +164,9 @@ fn anthropic_error_result_sets_is_error() {
 }
 
 #[test]
-fn anthropic_rolling_breakpoint_is_before_current_step() {
+fn anthropic_breakpoints_empty_catalog() {
+    // The existing tool-less fixture, kept for PLACEMENT: two markers (system + rolling), and
+    // the rolling one is not on a message of the highest step.
     let ctx = ctx_results_then_next_step_prelude();
     let shaped = shape_anthropic(&ctx, &params(), &config()).unwrap();
     let body = serde_json::to_string(&shaped.body).unwrap();
@@ -174,24 +176,150 @@ fn anthropic_rolling_breakpoint_is_before_current_step() {
         "expected exactly two cache_control markers in {body}"
     );
 
-    // The highest step (0,1) holds only the trailing prelude message's text block; the
-    // second breakpoint must not land there.
+    // The highest step holds only the trailing coalesced message (results + next-step
+    // prelude); it belongs wholly to the current step and must carry no marker at all.
     let messages = shaped.body["messages"].as_array().unwrap();
     let last = messages.last().unwrap();
     let blocks = last["content"].as_array().unwrap();
-    let final_text_block = blocks.last().unwrap();
     assert!(
-        final_text_block.get("cache_control").is_none(),
-        "breakpoint must not land on the highest step's own content: {final_text_block}"
+        blocks.iter().all(|b| b.get("cache_control").is_none()),
+        "the coalesced message belongs to the current step: {last}"
     );
-    // It must land on one of the two tool_result blocks (from the prior step).
-    let has_breakpoint_on_result = blocks[..blocks.len() - 1]
-        .iter()
-        .any(|b| b.get("cache_control").is_some());
+    // It lands on the prior (assistant) message instead.
+    let assistant = &messages[1];
+    assert_eq!(assistant["role"], "assistant");
+    let assistant_blocks = assistant["content"].as_array().unwrap();
     assert!(
-        has_breakpoint_on_result,
-        "expected the second breakpoint on a prior-step block"
+        assistant_blocks.last().unwrap().get("cache_control").is_some(),
+        "expected the rolling breakpoint on the prior assistant message: {assistant}"
     );
+}
+
+#[test]
+fn anthropic_breakpoints_with_tools() {
+    // The configuration every real request has: tool catalog, system prompt, and settled
+    // history all present at once — all three cache_control markers.
+    let ctx = ctx_tools_then_next_step_prelude();
+    let shaped = shape_anthropic(&ctx, &params(), &config()).unwrap();
+    let body = serde_json::to_string(&shaped.body).unwrap();
+    let marker_count = body.matches("cache_control").count();
+    assert_eq!(
+        marker_count, 3,
+        "expected exactly three cache_control markers in {body}"
+    );
+
+    let tools = shaped.body["tools"].as_array().unwrap();
+    assert!(
+        tools[0].get("cache_control").is_none(),
+        "no marker on any tool entry but the last: {tools:?}"
+    );
+    assert_eq!(tools.last().unwrap()["cache_control"]["type"], "ephemeral");
+    assert_eq!(shaped.body["system"][0]["cache_control"]["type"], "ephemeral");
+}
+
+#[test]
+fn anthropic_no_rolling_breakpoint_on_first_request() {
+    // Every node in the opening turn is in the highest (only) step, so there is no settled
+    // history yet and no rolling marker — with tools present, and without.
+    let with_tools = ctx_two_tool_turn();
+    let shaped = shape_anthropic(&with_tools, &params(), &config()).unwrap();
+    let body = serde_json::to_string(&shaped.body).unwrap();
+    assert_eq!(
+        body.matches("cache_control").count(),
+        2,
+        "tools + system, no rolling marker: {body}"
+    );
+    assert!(shaped.witness.message_digests.is_empty());
+
+    let without_tools = ctx_preamble_with_message("be helpful", &[], "hi");
+    let shaped = shape_anthropic(&without_tools, &params(), &config()).unwrap();
+    let body = serde_json::to_string(&shaped.body).unwrap();
+    assert_eq!(
+        body.matches("cache_control").count(),
+        1,
+        "system only, no rolling marker: {body}"
+    );
+    assert!(shaped.witness.message_digests.is_empty());
+}
+
+#[test]
+fn anthropic_breakpoint_message_spans_steps() {
+    // A step's `Results` coalesce with the next step's `Prelude`: the rolling marker lands on
+    // the PRIOR assistant message, not on the coalesced one, because the coalesced message
+    // belongs to the current (later) step.
+    let ctx = ctx_results_then_next_step_prelude();
+    let shaped = shape_anthropic(&ctx, &params(), &config()).unwrap();
+    let messages = shaped.body["messages"].as_array().unwrap();
+
+    let coalesced = messages.last().unwrap();
+    let coalesced_blocks = coalesced["content"].as_array().unwrap();
+    assert_eq!(coalesced_blocks.len(), 3);
+    assert!(
+        coalesced_blocks
+            .iter()
+            .all(|b| b.get("cache_control").is_none()),
+        "no block of the current-step message may carry the marker: {coalesced}"
+    );
+
+    let prior_assistant = &messages[1];
+    assert_eq!(prior_assistant["role"], "assistant");
+    let prior_blocks = prior_assistant["content"].as_array().unwrap();
+    assert!(prior_blocks.last().unwrap().get("cache_control").is_some());
+}
+
+#[test]
+fn anthropic_empty_context_is_invalid_request() {
+    let ctx = ctx_empty();
+    let err = shape_anthropic(&ctx, &params(), &config()).unwrap_err();
+    assert_eq!(err.class, ErrorClass::InvalidRequest);
+}
+
+#[test]
+fn anthropic_empty_system_string_omits_system() {
+    let ctx = ctx_empty_system_prompt_with_message("hi");
+    let shaped = shape_anthropic(&ctx, &params(), &config()).unwrap();
+    assert!(shaped.body.get("system").is_none());
+}
+
+#[test]
+fn preamble_only_context_does_not_panic() {
+    // A preamble with no nodes at all: `InvalidRequest`, not a panic, in both dialects.
+    let ctx = ctx_preamble_only("be helpful", &["read"]);
+
+    let anthropic_err = shape_anthropic(&ctx, &params(), &config()).unwrap_err();
+    assert_eq!(anthropic_err.class, ErrorClass::InvalidRequest);
+
+    let openai_err = shape_openai(&ctx, &params(), &config()).unwrap_err();
+    assert_eq!(openai_err.class, ErrorClass::InvalidRequest);
+}
+
+#[test]
+fn anthropic_sets_stream_true() {
+    let ctx = ctx_two_tool_turn();
+    let shaped = shape_anthropic(&ctx, &params(), &config()).unwrap();
+    assert_eq!(shaped.body["stream"], true);
+}
+
+#[test]
+fn anthropic_thinking_hoisted_per_coalesced_message() {
+    // Two adjacent `Assistant` nodes coalesce into one message with both thinking blocks
+    // first, in encounter order — the wire validates hoisting at the message level, not the
+    // node level.
+    let ctx = ctx_two_adjacent_assistants_with_thinking();
+    let shaped = shape_anthropic(&ctx, &params(), &config()).unwrap();
+    let messages = shaped.body["messages"].as_array().unwrap();
+    assert_eq!(messages.len(), 1, "two adjacent Assistant nodes must coalesce");
+
+    let blocks = messages[0]["content"].as_array().unwrap();
+    assert_eq!(blocks.len(), 4);
+    assert_eq!(blocks[0]["type"], "thinking");
+    assert_eq!(blocks[0]["signature"], "sig-a");
+    assert_eq!(blocks[1]["type"], "thinking");
+    assert_eq!(blocks[1]["signature"], "sig-b");
+    assert_eq!(blocks[2]["type"], "text");
+    assert_eq!(blocks[2]["text"], "answer a");
+    assert_eq!(blocks[3]["type"], "text");
+    assert_eq!(blocks[3]["text"], "answer b");
 }
 
 // ---------------------------------------------------------------------------------------
@@ -255,10 +383,43 @@ fn openai_drops_all_thinking() {
 
 #[test]
 fn openai_sets_stream_options_include_usage() {
-    let ctx = ctx_preamble_only("be helpful", &[]);
+    let ctx = ctx_two_tool_turn();
     let shaped = shape_openai(&ctx, &params(), &config()).unwrap();
     assert_eq!(shaped.body["stream"], true);
     assert_eq!(shaped.body["stream_options"]["include_usage"], true);
+}
+
+#[test]
+fn openai_field_names_are_max_tokens_and_stop() {
+    let ctx = ctx_two_tool_turn();
+    let mut params_with_stop = params();
+    params_with_stop.stop_sequences = vec!["STOP".to_string()];
+    let shaped = shape_openai(&ctx, &params_with_stop, &config()).unwrap();
+
+    assert!(shaped.body.get("max_tokens").is_some());
+    assert!(shaped.body.get("stop").is_some());
+    assert!(
+        shaped.body.get("max_completion_tokens").is_none(),
+        "OpenAI's newer field name must not appear"
+    );
+    assert!(
+        shaped.body.get("stop_sequences").is_none(),
+        "Anthropic's field name must not leak into the OpenAI dialect"
+    );
+}
+
+#[test]
+fn openai_tool_only_assistant_content_is_null() {
+    let ctx = ctx_tool_call_only_assistant();
+    let shaped = shape_openai(&ctx, &params(), &config()).unwrap();
+    let messages = shaped.body["messages"].as_array().unwrap();
+    let assistant = messages.iter().find(|m| m["role"] == "assistant").unwrap();
+    assert!(
+        assistant["content"].is_null(),
+        "expected null, got {}",
+        assistant["content"]
+    );
+    assert!(assistant.get("tool_calls").is_some());
 }
 
 // ---------------------------------------------------------------------------------------
@@ -266,23 +427,28 @@ fn openai_sets_stream_options_include_usage() {
 // ---------------------------------------------------------------------------------------
 
 #[test]
-fn tool_use_id_round_trips_verbatim() {
+fn tool_use_id_round_trips_at_specific_json_paths() {
     let ctx = ctx_two_tool_turn();
 
-    for shaped in [
-        shape_anthropic(&ctx, &params(), &config()).unwrap(),
-        shape_openai(&ctx, &params(), &config()).unwrap(),
-    ] {
-        let body = serde_json::to_string(&shaped.body).unwrap();
-        assert!(
-            body.contains("toolu_01ABCdef"),
-            "missing anthropic-shaped id in {body}"
-        );
-        assert!(
-            body.contains("call_xyz"),
-            "missing openai-shaped id in {body}"
-        );
-    }
+    let anthropic = shape_anthropic(&ctx, &params(), &config()).unwrap();
+    let messages = anthropic.body["messages"].as_array().unwrap();
+    let assistant_blocks = messages[1]["content"].as_array().unwrap();
+    let result_blocks = messages[2]["content"].as_array().unwrap();
+    assert_eq!(assistant_blocks[1]["id"], "toolu_01ABCdef");
+    assert_eq!(result_blocks[0]["tool_use_id"], "toolu_01ABCdef");
+    assert_eq!(assistant_blocks[2]["id"], "call_xyz");
+    assert_eq!(result_blocks[1]["tool_use_id"], "call_xyz");
+
+    let openai = shape_openai(&ctx, &params(), &config()).unwrap();
+    let messages = openai.body["messages"].as_array().unwrap();
+    let assistant = messages.iter().find(|m| m["role"] == "assistant").unwrap();
+    let tool_calls = assistant["tool_calls"].as_array().unwrap();
+    assert_eq!(tool_calls[0]["id"], "toolu_01ABCdef");
+    assert_eq!(tool_calls[1]["id"], "call_xyz");
+    let tool_messages: Vec<&serde_json::Value> =
+        messages.iter().filter(|m| m["role"] == "tool").collect();
+    assert_eq!(tool_messages[0]["tool_call_id"], "toolu_01ABCdef");
+    assert_eq!(tool_messages[1]["tool_call_id"], "call_xyz");
 }
 
 // ---------------------------------------------------------------------------------------
@@ -291,8 +457,8 @@ fn tool_use_id_round_trips_verbatim() {
 
 #[test]
 fn witness_is_stable_across_identical_contexts() {
-    let ctx_a = ctx_preamble_only("be helpful", &["read", "write"]);
-    let ctx_b = ctx_preamble_only("be helpful", &["read", "write"]);
+    let ctx_a = ctx_preamble_with_message("be helpful", &["read", "write"], "hi");
+    let ctx_b = ctx_preamble_with_message("be helpful", &["read", "write"], "hi");
 
     let shaped_a = shape_anthropic(&ctx_a, &params(), &config()).unwrap();
     let shaped_b = shape_anthropic(&ctx_b, &params(), &config()).unwrap();
@@ -306,19 +472,20 @@ fn witness_is_stable_across_identical_contexts() {
 
 #[test]
 fn witness_changes_component_wise() {
-    let base = ctx_preamble_only("be helpful", &["read"]);
+    let base = ctx_preamble_with_message("be helpful", &["read"], "hi");
     let base_witness = shape_anthropic(&base, &params(), &config())
         .unwrap()
         .witness;
 
     // Only the system prompt differs.
-    let different_prompt = ctx_preamble_only("be very helpful", &["read"]);
+    let different_prompt = ctx_preamble_with_message("be very helpful", &["read"], "hi");
     let prompt_witness = shape_anthropic(&different_prompt, &params(), &config())
         .unwrap()
         .witness;
     assert_ne!(prompt_witness.system_digest, base_witness.system_digest);
     assert_eq!(prompt_witness.tools_digest, base_witness.tools_digest);
     assert_eq!(prompt_witness.params_digest, base_witness.params_digest);
+    assert_eq!(prompt_witness.provider, base_witness.provider);
 
     // Only a tool's description differs; the name stays the same.
     let different_tool_description = ctx_preamble_with_tools(
@@ -345,6 +512,126 @@ fn witness_changes_component_wise() {
     assert_ne!(params_witness.params_digest, base_witness.params_digest);
     assert_eq!(params_witness.system_digest, base_witness.system_digest);
     assert_eq!(params_witness.tools_digest, base_witness.tools_digest);
+
+    // Only `ProviderConfig::name` differs.
+    let mut other_provider = config();
+    other_provider.name = "a-different-provider".to_string();
+    let provider_witness = shape_anthropic(&base, &params(), &other_provider)
+        .unwrap()
+        .witness;
+    assert_ne!(provider_witness.provider, base_witness.provider);
+    assert_eq!(provider_witness.system_digest, base_witness.system_digest);
+    assert_eq!(provider_witness.tools_digest, base_witness.tools_digest);
+    assert_eq!(provider_witness.params_digest, base_witness.params_digest);
+    assert_eq!(
+        provider_witness.message_digests,
+        base_witness.message_digests
+    );
+}
+
+#[test]
+fn witness_message_digests_extend_under_growth() {
+    // Shape a context, append a turn, reshape: the earlier `message_digests` must be a
+    // `starts_with` prefix of the later one. The false-positive regression test.
+    let before = shape_anthropic(&ctx_n_turns(2), &params(), &config())
+        .unwrap()
+        .witness;
+    let after = shape_anthropic(&ctx_n_turns(3), &params(), &config())
+        .unwrap()
+        .witness;
+
+    assert!(!before.message_digests.is_empty());
+    assert!(
+        after
+            .message_digests
+            .starts_with(&before.message_digests),
+        "growth must extend the digest vector, not change its prefix: \
+         before={:?} after={:?}",
+        before.message_digests,
+        after.message_digests
+    );
+    assert_eq!(
+        attribute_cache_break(
+            Some(&before),
+            &after,
+            CacheObservation {
+                hit: false,
+                unreported: false
+            },
+            false
+        ),
+        Some(CacheBreakReason::TtlExpired),
+        "ordinary growth must never be reported as HistoryRewritten"
+    );
+}
+
+#[test]
+fn witness_message_digests_diverge_under_compaction() {
+    // A `Shadow` rewriting an early step's visible content breaks the prefix relation at that
+    // index. The true positive.
+    let before = shape_anthropic(&ctx_n_turns(3), &params(), &config())
+        .unwrap()
+        .witness;
+    let after = shape_anthropic(
+        &ctx_n_turns_with_step_0_rewritten(3),
+        &params(),
+        &config(),
+    )
+    .unwrap()
+    .witness;
+
+    assert_ne!(before.message_digests[0], after.message_digests[0]);
+    assert!(!after.message_digests.starts_with(&before.message_digests));
+    assert_eq!(
+        attribute_cache_break(
+            Some(&before),
+            &after,
+            CacheObservation {
+                hit: false,
+                unreported: false
+            },
+            false
+        ),
+        Some(CacheBreakReason::HistoryRewritten)
+    );
+}
+
+#[test]
+fn dropped_content_does_not_move_a_digest() {
+    // A `Shadow` whose only effect is a content-shaping drop (an unsigned thinking block)
+    // leaves every digest byte-identical: the shaped bytes never changed. The finding that
+    // forced the redesign.
+    let plain = shape_anthropic(&ctx_n_turns(3), &params(), &config())
+        .unwrap()
+        .witness;
+    let shadowed = shape_anthropic(
+        &ctx_n_turns_with_dropped_content_shadow(3),
+        &params(),
+        &config(),
+    )
+    .unwrap()
+    .witness;
+
+    assert_eq!(plain.message_digests, shadowed.message_digests);
+    assert_eq!(plain, shadowed);
+}
+
+#[test]
+fn witness_excludes_post_breakpoint_messages() {
+    // A change confined to the current (highest) step moves no digest in the vector, because
+    // the current step is never part of the cacheable region.
+    let base = shape_anthropic(&ctx_n_turns(2), &params(), &config())
+        .unwrap()
+        .witness;
+    let changed = shape_anthropic(
+        &ctx_n_turns_with_current_step_changed(2),
+        &params(),
+        &config(),
+    )
+    .unwrap()
+    .witness;
+
+    assert_eq!(base.message_digests, changed.message_digests);
 }
 
 #[test]
@@ -357,30 +644,44 @@ fn fnv1a_golden_vectors() {
     assert_eq!(digest_json(&value), fnv1a_64(b"null"));
 }
 
+/// `serde_json::Map` is a `BTreeMap`: keys serialize sorted, not in insertion order. Fails
+/// loudly if any workspace crate ever enables `serde_json/preserve_order`.
+#[test]
+fn digest_json_key_order_is_sorted() {
+    let mut map = serde_json::Map::new();
+    map.insert("z".to_string(), serde_json::json!(1));
+    map.insert("a".to_string(), serde_json::json!(2));
+    let value = serde_json::Value::Object(map);
+    let bytes = serde_json::to_vec(&value).unwrap();
+    assert_eq!(bytes, br#"{"a":2,"z":1}"#);
+}
+
 #[test]
 fn attribute_cache_break_table() {
     use hephaestus_providers::PrefixWitness;
 
     fn witness(
+        provider: &str,
         model: &str,
         system: u64,
         tools: u64,
         params: u64,
-        generation: u32,
+        messages: &[u64],
     ) -> PrefixWitness {
         PrefixWitness {
+            provider: provider.to_string(),
             model: model.to_string(),
             system_digest: system,
             tools_digest: tools,
             params_digest: params,
-            replace_generation: generation,
+            message_digests: messages.to_vec(),
         }
     }
 
-    let base = witness("m", 1, 1, 1, 0);
+    let base = witness("p", "m", 1, 1, 1, &[1]);
 
     // Row 1: a hit wins even when every digest differs.
-    let all_different = witness("other", 9, 9, 9, 9);
+    let all_different = witness("q", "other", 9, 9, 9, &[9]);
     assert_eq!(
         attribute_cache_break(
             Some(&base),
@@ -423,7 +724,7 @@ fn attribute_cache_break_table() {
     );
 
     // Row 4: model changed.
-    let model_changed = witness("different", 1, 1, 1, 0);
+    let model_changed = witness("p", "different", 1, 1, 1, &[1]);
     assert_eq!(
         attribute_cache_break(
             Some(&base),
@@ -437,8 +738,24 @@ fn attribute_cache_break_table() {
         Some(CacheBreakReason::ModelChanged)
     );
 
+    // Row 4, the false-negative regression: a `provider` change ALONE (identical model)
+    // reaches `ModelChanged` rather than falling through to `TtlExpired`.
+    let provider_changed = witness("different-provider", "m", 1, 1, 1, &[1]);
+    assert_eq!(
+        attribute_cache_break(
+            Some(&base),
+            &provider_changed,
+            CacheObservation {
+                hit: false,
+                unreported: false
+            },
+            false
+        ),
+        Some(CacheBreakReason::ModelChanged)
+    );
+
     // Row 5: system prompt changed.
-    let system_changed = witness("m", 2, 1, 1, 0);
+    let system_changed = witness("p", "m", 2, 1, 1, &[1]);
     assert_eq!(
         attribute_cache_break(
             Some(&base),
@@ -453,7 +770,7 @@ fn attribute_cache_break_table() {
     );
 
     // Row 6: tool catalog changed.
-    let tools_changed = witness("m", 1, 2, 1, 0);
+    let tools_changed = witness("p", "m", 1, 2, 1, &[1]);
     assert_eq!(
         attribute_cache_break(
             Some(&base),
@@ -467,8 +784,8 @@ fn attribute_cache_break_table() {
         Some(CacheBreakReason::ToolCatalogChanged)
     );
 
-    // Row 7: history rewritten.
-    let history_rewritten = witness("m", 1, 1, 1, 1);
+    // Row 7: history rewritten — the cached prefix is no longer a prefix.
+    let history_rewritten = witness("p", "m", 1, 1, 1, &[99]);
     assert_eq!(
         attribute_cache_break(
             Some(&base),
@@ -483,7 +800,7 @@ fn attribute_cache_break_table() {
     );
 
     // Row 8: params changed.
-    let params_changed = witness("m", 1, 1, 2, 0);
+    let params_changed = witness("p", "m", 1, 1, 2, &[1]);
     assert_eq!(
         attribute_cache_break(
             Some(&base),

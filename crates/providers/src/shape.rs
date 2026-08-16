@@ -1,6 +1,9 @@
 //! `ModelContext` → wire request body, for both dialects (spec §4.1–§4.2).
 
-use hephaestus_events::{ContentBlock, ModelContext, NodeBody, StepId};
+use hephaestus_events::{
+    ContentBlock, ContextNode, ErrorClass, ModelContext, NodeBody, StepId, SystemPrompt,
+    ToolSchemaSnapshot,
+};
 use serde_json::{Value, json};
 
 use crate::digest::digest_json;
@@ -60,63 +63,186 @@ impl ShapingDiagnostics {
     }
 }
 
-/// Builds the `PrefixWitness` for a request. Shared by both dialects so the witness stays
-/// dialect-independent: two requests carrying the same context and params fingerprint
-/// identically regardless of which wire shape carried them.
-fn build_witness(ctx: &ModelContext, params: &RequestParams) -> PrefixWitness {
-    let system_value = match ctx.system_prompt() {
-        Some(prompt) => json!(prompt.0),
-        None => Value::Null,
-    };
-    let tools_value = Value::Array(
-        ctx.tools()
-            .iter()
-            .map(|tool| {
-                json!({
-                    "name": tool.name,
-                    "description": tool.description,
-                    "input_schema": tool.input_schema,
-                })
-            })
-            .collect(),
-    );
-    let params_value = json!({
-        "max_output_tokens": params.max_output_tokens,
-        "temperature": params.temperature,
-        "top_p": params.top_p,
-        "stop_sequences": params.stop_sequences,
-    });
+/// The `StepId` a node belongs to, or `None` for a `Preamble`-keyed node. `project()` never
+/// actually puts a `Preamble`-keyed node into `ctx.nodes()` (the preamble becomes
+/// `ModelContext::system_prompt()`/`tools()` instead), but this crate does not get to assume
+/// that from the outside: `ContextNode` is a public `events` type and nothing here should
+/// panic if that ever changes. Shared by both dialects' message walk AND the breakpoint
+/// computation, so the two cannot disagree about what a stepless node means (spec §4.1).
+fn node_step(node: &ContextNode) -> Option<StepId> {
+    node.key().step()
+}
 
-    PrefixWitness {
-        model: params.model.clone(),
-        system_digest: digest_json(&system_value),
-        tools_digest: digest_json(&tools_value),
-        params_digest: digest_json(&params_value),
-        replace_generation: ctx.replace_generation(),
+/// Builds an `InvalidRequest` error for a context this crate cannot turn into a valid request.
+fn invalid_request(config: &ProviderConfig, message: impl Into<String>) -> ProviderError {
+    ProviderError {
+        class: ErrorClass::InvalidRequest,
+        provider: config.name.clone(),
+        message: message.into(),
+        status: None,
+        retry_after_ms: None,
     }
 }
 
-/// Maps `content` into Anthropic content-block JSON, dropping empty text and unsigned
-/// thinking (counted), and placing any signed thinking block first — Anthropic requires
-/// thinking to lead a message's content.
+/// Digest input for the tool catalog, destructured field by field so a field `events` adds to
+/// `ToolSchemaSnapshot` — a type outside this crate's control — is a compile error here rather
+/// than a silently-undigested field (spec §4.4).
+fn tools_digest_value(tools: &[ToolSchemaSnapshot]) -> Value {
+    Value::Array(
+        tools
+            .iter()
+            .map(|tool| {
+                let ToolSchemaSnapshot {
+                    name,
+                    description,
+                    input_schema,
+                } = tool;
+                json!({
+                    "name": name,
+                    "description": description,
+                    "input_schema": input_schema,
+                })
+            })
+            .collect(),
+    )
+}
+
+/// Digest input for everything in `RequestParams` except `model`, which has its own witness
+/// field. Destructured so a field added to `RequestParams` is a compile error here (spec §4.4).
+fn params_digest_value(params: &RequestParams) -> Value {
+    let RequestParams {
+        model: _model,
+        max_output_tokens,
+        temperature,
+        top_p,
+        stop_sequences,
+    } = params;
+    json!({
+        "max_output_tokens": max_output_tokens,
+        "temperature": temperature,
+        "top_p": top_p,
+        "stop_sequences": stop_sequences,
+    })
+}
+
+/// `PrefixWitness::provider`, destructured from `ProviderConfig` so a field added there is a
+/// decision this crate has to make, not a silent no-op (spec §4.4).
+fn provider_name(config: &ProviderConfig) -> String {
+    let ProviderConfig {
+        name,
+        base_url: _base_url,
+        api_key: _api_key,
+        extra_headers: _extra_headers,
+    } = config;
+    name.clone()
+}
+
+/// Digest input for the system prompt: the shaped text, or the absence of one. `None` and
+/// `Some(SystemPrompt(""))` digest IDENTICALLY — both omit `system` on the wire, in both
+/// dialects (spec §4.1).
+fn system_digest_value(system_prompt: Option<&SystemPrompt>) -> Value {
+    match system_prompt {
+        Some(prompt) => json!(prompt.0),
+        None => Value::Null,
+    }
+}
+
+/// `ctx.system_prompt()`, filtered to `None` for an empty string too — the one place both
+/// dialects agree an empty preamble and no preamble at all shape identically (spec §4.1–§4.2).
+fn effective_system_prompt(ctx: &ModelContext) -> Option<&SystemPrompt> {
+    ctx.system_prompt().filter(|prompt| !prompt.0.is_empty())
+}
+
+/// One shaped wire message, generic across dialects: its digest input — the message's content,
+/// deliberately WITHOUT any `cache_control` marker, which is an artifact of THIS request's
+/// rolling breakpoint position and would otherwise make an unchanged message's digest move
+/// under ordinary history growth — and the highest `StepId` among the nodes that contributed
+/// to it.
+struct DigestableMessage {
+    digest_input: Value,
+    max_step: StepId,
+}
+
+/// Index of the last message strictly outside `highest_step` — the rolling breakpoint, at
+/// message granularity. `None` when every message belongs to `highest_step` (the first request
+/// of a session: no settled history yet).
+///
+/// "Outside the current step" is defined on the message, not the block: a message belongs to
+/// the highest `StepId` among the nodes that contributed to it, so a message spanning a step
+/// boundary (a step's `Results` coalescing with the next step's `Prelude`) belongs wholly to
+/// the later step and is never a breakpoint candidate (spec §4.1).
+fn rolling_breakpoint_index(messages: &[DigestableMessage], highest_step: StepId) -> Option<usize> {
+    messages
+        .iter()
+        .rposition(|message| message.max_step < highest_step)
+}
+
+/// `PrefixWitness::message_digests`: one digest per message up to and including the rolling
+/// breakpoint — exactly the cacheable region. Empty when there is no settled history yet.
+fn message_digests(messages: &[DigestableMessage], highest_step: Option<StepId>) -> Vec<u64> {
+    let Some(highest_step) = highest_step else {
+        return Vec::new();
+    };
+    match rolling_breakpoint_index(messages, highest_step) {
+        Some(idx) => messages[..=idx]
+            .iter()
+            .map(|message| digest_json(&message.digest_input))
+            .collect(),
+        None => Vec::new(),
+    }
+}
+
+/// Builds the `PrefixWitness` for a request. `system`/`tools`/`params` are dialect-independent
+/// (the shaped text is the same regardless of wire wrapping); `message_digests` is supplied by
+/// the caller because it IS dialect-specific — the two dialects coalesce nodes into messages
+/// differently, and shaping drops differ (Anthropic drops only unsigned thinking; OpenAI drops
+/// all thinking).
+fn build_witness(
+    ctx: &ModelContext,
+    params: &RequestParams,
+    config: &ProviderConfig,
+    message_digests: Vec<u64>,
+) -> PrefixWitness {
+    PrefixWitness {
+        provider: provider_name(config),
+        model: params.model.clone(),
+        system_digest: digest_json(&system_digest_value(effective_system_prompt(ctx))),
+        tools_digest: digest_json(&tools_digest_value(ctx.tools())),
+        params_digest: digest_json(&params_digest_value(params)),
+        message_digests,
+    }
+}
+
+/// Reorders `blocks` so every `{"type":"thinking"}` block leads, in encounter order, followed
+/// by the rest, in encounter order. Applied once per finished COALESCED message, not per
+/// contributing node — that is the unit Anthropic validates (spec §4.1).
+fn hoist_thinking(blocks: Vec<Value>) -> Vec<Value> {
+    let (thinking, rest): (Vec<Value>, Vec<Value>) = blocks
+        .into_iter()
+        .partition(|block| block.get("type").and_then(Value::as_str) == Some("thinking"));
+    thinking.into_iter().chain(rest).collect()
+}
+
+/// Maps `content` into Anthropic content-block JSON, in ENCOUNTER order — dropping empty text
+/// and unsigned thinking (counted). Thinking is not hoisted here; hoisting happens once per
+/// finished coalesced message (`hoist_thinking`).
 fn anthropic_content_blocks(
     content: &[ContentBlock],
     diagnostics: &mut ShapingDiagnostics,
 ) -> Vec<Value> {
-    let mut thinking = Vec::new();
-    let mut rest = Vec::new();
+    let mut blocks = Vec::new();
     for block in content {
         match block {
             ContentBlock::Text { text } => {
                 if !text.is_empty() {
-                    rest.push(json!({"type": "text", "text": text}));
+                    blocks.push(json!({"type": "text", "text": text}));
                 }
             }
             ContentBlock::Thinking {
                 text,
                 signature: Some(signature),
             } => {
-                thinking.push(json!({
+                blocks.push(json!({
                     "type": "thinking",
                     "thinking": text,
                     "signature": signature,
@@ -129,8 +255,7 @@ fn anthropic_content_blocks(
             }
         }
     }
-    thinking.extend(rest);
-    thinking
+    blocks
 }
 
 /// One node's wire role and the blocks it contributes, Anthropic dialect.
@@ -170,24 +295,31 @@ fn anthropic_node_blocks(
 }
 
 /// One coalesced Anthropic message under construction: its wire role, its content blocks in
-/// order, and the originating `StepId` of each block (parallel to `blocks`), needed to place
-/// the rolling breakpoint at block granularity.
+/// order, and the highest `StepId` among the nodes that contributed to it (spec §4.1).
 struct WorkingMessage {
     role: &'static str,
     blocks: Vec<Value>,
-    steps: Vec<StepId>,
+    max_step: StepId,
 }
 
 /// `ModelContext` → Anthropic Messages request body (spec §4.1).
 pub fn shape_anthropic(
     ctx: &ModelContext,
     params: &RequestParams,
-    _config: &ProviderConfig,
+    config: &ProviderConfig,
 ) -> Result<ShapedRequest, ProviderError> {
+    if ctx.nodes().is_empty() {
+        return Err(invalid_request(
+            config,
+            "context has no nodes; an empty `messages` array is not a valid request",
+        ));
+    }
+
     let mut diagnostics = ShapingDiagnostics::default();
     let mut body = serde_json::Map::new();
 
-    if let Some(prompt) = ctx.system_prompt() {
+    let system_prompt = effective_system_prompt(ctx);
+    if let Some(prompt) = system_prompt {
         body.insert(
             "system".to_string(),
             json!([{
@@ -203,10 +335,15 @@ pub fn shape_anthropic(
             .tools()
             .iter()
             .map(|tool| {
+                let ToolSchemaSnapshot {
+                    name,
+                    description,
+                    input_schema,
+                } = tool;
                 json!({
-                    "name": tool.name,
-                    "description": tool.description,
-                    "input_schema": tool.input_schema,
+                    "name": name,
+                    "description": description,
+                    "input_schema": input_schema,
                 })
             })
             .collect();
@@ -218,56 +355,58 @@ pub fn shape_anthropic(
         body.insert("tools".to_string(), Value::Array(tools));
     }
 
+    // Coalesce nodes into messages, encounter order, no per-node thinking hoist yet.
     let mut messages: Vec<WorkingMessage> = Vec::new();
     for node in ctx.nodes() {
-        let step = node
-            .key()
-            .step()
-            .expect("context nodes always carry a step");
+        let Some(step) = node_step(node) else {
+            continue;
+        };
         let (role, blocks) = anthropic_node_blocks(node.body(), &mut diagnostics);
         if blocks.is_empty() {
             // A message whose blocks all dropped is itself dropped; the coalescing rule is
             // re-applied naturally since we never pushed a message for it.
             continue;
         }
-        let steps = vec![step; blocks.len()];
         if let Some(last) = messages.last_mut()
             && last.role == role
         {
             last.blocks.extend(blocks);
-            last.steps.extend(steps);
+            last.max_step = last.max_step.max(step);
             continue;
         }
         messages.push(WorkingMessage {
             role,
             blocks,
-            steps,
+            max_step: step,
         });
     }
 
-    // The rolling suffix breakpoint: the last content block whose originating node is not
-    // part of the highest `StepId` present in `ctx.nodes()`.
-    let highest_step = ctx
-        .nodes()
+    // Hoist thinking to the front of each finished coalesced message.
+    for message in &mut messages {
+        message.blocks = hoist_thinking(std::mem::take(&mut message.blocks));
+    }
+
+    // The rolling suffix breakpoint, at message granularity: the last message outside the
+    // highest step present. Digested BEFORE any cache_control marker is written, so the digest
+    // reflects only model-visible content, never this request's own instrumentation.
+    let highest_step = messages.iter().map(|message| message.max_step).max();
+    let digestable: Vec<DigestableMessage> = messages
         .iter()
-        .filter_map(|node| node.key().step())
-        .max();
-    if let Some(highest_step) = highest_step {
-        let mut target: Option<(usize, usize)> = None;
-        for (message_index, message) in messages.iter().enumerate() {
-            for (block_index, step) in message.steps.iter().enumerate() {
-                if *step != highest_step {
-                    target = Some((message_index, block_index));
-                }
-            }
-        }
-        if let Some((message_index, block_index)) = target {
-            let block = &mut messages[message_index].blocks[block_index];
-            block
-                .as_object_mut()
-                .expect("content blocks are objects")
-                .insert("cache_control".to_string(), json!({"type": "ephemeral"}));
-        }
+        .map(|message| DigestableMessage {
+            digest_input: json!({"role": message.role, "content": message.blocks}),
+            max_step: message.max_step,
+        })
+        .collect();
+    let msg_digests = message_digests(&digestable, highest_step);
+
+    if let Some(highest_step) = highest_step
+        && let Some(idx) = rolling_breakpoint_index(&digestable, highest_step)
+        && let Some(last_block) = messages[idx].blocks.last_mut()
+    {
+        last_block
+            .as_object_mut()
+            .expect("content blocks are objects")
+            .insert("cache_control".to_string(), json!({"type": "ephemeral"}));
     }
 
     let messages_json: Vec<Value> = messages
@@ -291,7 +430,7 @@ pub fn shape_anthropic(
 
     Ok(ShapedRequest {
         body: Value::Object(body),
-        witness: build_witness(ctx, params),
+        witness: build_witness(ctx, params, config, msg_digests),
         diagnostics,
     })
 }
@@ -319,44 +458,73 @@ fn openai_join_text(content: &[ContentBlock], diagnostics: &mut ShapingDiagnosti
 pub fn shape_openai(
     ctx: &ModelContext,
     params: &RequestParams,
-    _config: &ProviderConfig,
+    config: &ProviderConfig,
 ) -> Result<ShapedRequest, ProviderError> {
-    let mut diagnostics = ShapingDiagnostics::default();
-    let mut messages: Vec<Value> = Vec::new();
+    if ctx.nodes().is_empty() {
+        return Err(invalid_request(
+            config,
+            "context has no nodes; an empty `messages` array is not a valid request",
+        ));
+    }
 
-    if let Some(prompt) = ctx.system_prompt() {
-        messages.push(json!({"role": "system", "content": prompt.0}));
+    let mut diagnostics = ShapingDiagnostics::default();
+
+    // `(message, Some(max_step))` for every history entry; `(system, None)` for the leading
+    // system message, which is not part of the cacheable history and never enters
+    // `message_digests`.
+    let mut entries: Vec<(Value, Option<StepId>)> = Vec::new();
+
+    let system_prompt = effective_system_prompt(ctx);
+    if let Some(prompt) = system_prompt {
+        entries.push((json!({"role": "system", "content": prompt.0}), None));
     }
 
     for node in ctx.nodes() {
+        let Some(step) = node_step(node) else {
+            continue;
+        };
         match node.body() {
             NodeBody::User { content } => {
                 let text = openai_join_text(content, &mut diagnostics);
-                let coalesced = messages
-                    .last_mut()
-                    .is_some_and(|last| last.get("role").and_then(Value::as_str) == Some("user"));
-                if coalesced {
-                    let last = messages.last_mut().expect("checked above");
-                    let existing = last
-                        .get("content")
-                        .and_then(Value::as_str)
-                        .unwrap_or_default()
-                        .to_string();
-                    let merged = match (existing.is_empty(), text.is_empty()) {
-                        (true, _) => text,
-                        (false, true) => existing,
-                        (false, false) => format!("{existing}\n{text}"),
-                    };
-                    last["content"] = json!(merged);
+                let coalesce = entries
+                    .last()
+                    .is_some_and(|(value, _)| value.get("role").and_then(Value::as_str) == Some("user"));
+                if coalesce {
+                    if let Some((last_value, last_step)) = entries.last_mut() {
+                        let existing = last_value
+                            .get("content")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .to_string();
+                        let merged = match (existing.is_empty(), text.is_empty()) {
+                            (true, _) => text,
+                            (false, true) => existing,
+                            (false, false) => format!("{existing}\n{text}"),
+                        };
+                        last_value["content"] = json!(merged);
+                        *last_step = Some(last_step.map_or(step, |s: StepId| s.max(step)));
+                    }
                 } else {
-                    messages.push(json!({"role": "user", "content": text}));
+                    entries.push((json!({"role": "user", "content": text}), Some(step)));
                 }
             }
             NodeBody::Assistant { content, calls } => {
                 let text = openai_join_text(content, &mut diagnostics);
+                if text.is_empty() && calls.is_empty() {
+                    // Neither content nor tool calls survived: this node contributes no
+                    // message at all (spec §4.2).
+                    continue;
+                }
                 let mut message = serde_json::Map::new();
                 message.insert("role".to_string(), json!("assistant"));
-                message.insert("content".to_string(), json!(text));
+                // Tool calls with no text: `"content": null`, OpenAI's documented shape.
+                // Never `""`.
+                let content_value = if text.is_empty() {
+                    Value::Null
+                } else {
+                    json!(text)
+                };
+                message.insert("content".to_string(), content_value);
                 if !calls.is_empty() {
                     let tool_calls: Vec<Value> = calls
                         .iter()
@@ -374,7 +542,7 @@ pub fn shape_openai(
                         .collect();
                     message.insert("tool_calls".to_string(), Value::Array(tool_calls));
                 }
-                messages.push(Value::Object(message));
+                entries.push((Value::Object(message), Some(step)));
             }
             NodeBody::ToolResult {
                 call,
@@ -385,14 +553,31 @@ pub fn shape_openai(
                 if *is_error {
                     text = format!("Error: {text}");
                 }
-                messages.push(json!({
-                    "role": "tool",
-                    "tool_call_id": call.as_str(),
-                    "content": text,
-                }));
+                entries.push((
+                    json!({
+                        "role": "tool",
+                        "tool_call_id": call.as_str(),
+                        "content": text,
+                    }),
+                    Some(step),
+                ));
             }
         }
     }
+
+    let digestable: Vec<DigestableMessage> = entries
+        .iter()
+        .filter_map(|(value, step)| {
+            step.map(|step| DigestableMessage {
+                digest_input: value.clone(),
+                max_step: step,
+            })
+        })
+        .collect();
+    let highest_step = digestable.iter().map(|message| message.max_step).max();
+    let msg_digests = message_digests(&digestable, highest_step);
+
+    let messages: Vec<Value> = entries.into_iter().map(|(value, _)| value).collect();
 
     let mut body = serde_json::Map::new();
     body.insert("model".to_string(), json!(params.model));
@@ -416,6 +601,9 @@ pub fn shape_openai(
         body.insert("tools".to_string(), Value::Array(tools));
     }
 
+    // `max_tokens`, not `max_completion_tokens`: the latter is OpenAI's newer name (required by
+    // their reasoning models) but is unrecognized by the servers this dialect exists to reach —
+    // llama.cpp, vLLM, Ollama, LM Studio — which still take `max_tokens` (spec §4.2).
     body.insert("max_tokens".to_string(), json!(params.max_output_tokens));
     if let Some(temperature) = params.temperature {
         body.insert("temperature".to_string(), json!(temperature));
@@ -423,6 +611,7 @@ pub fn shape_openai(
     if let Some(top_p) = params.top_p {
         body.insert("top_p".to_string(), json!(top_p));
     }
+    // `stop`, not Anthropic's `stop_sequences` — same reasoning as `max_tokens` above.
     if !params.stop_sequences.is_empty() {
         body.insert("stop".to_string(), json!(params.stop_sequences));
     }
@@ -431,7 +620,7 @@ pub fn shape_openai(
 
     Ok(ShapedRequest {
         body: Value::Object(body),
-        witness: build_witness(ctx, params),
+        witness: build_witness(ctx, params, config, msg_digests),
         diagnostics,
     })
 }
