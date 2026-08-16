@@ -34,11 +34,20 @@ Spec: [docs/design/cli-crate.md](../design/cli-crate.md). Upstream:
 
 6. **`cli` depends on `hephaestus-server`, `hephaestus-protocol`, and `hephaestus-events`.**
    The third is added deliberately in Task 5, ALLOWED map edited in the same change per
-   AGENTS.md — see that task for the reasoning. Beyond those three: no
+   AGENTS.md — see that task for the reasoning. **Plus `serde_json`**: forced by this plan's
+   own `ClientError::BadMessage { source: serde_json::Error }` and by `Connection` serializing
+   a `ClientMessage` to a line. It is named here because an earlier draft of this constraint
+   said "and nothing else", which the code it mandates could not satisfy — a constraint the
+   plan itself violates gets fixed, not reinterpreted. `serde` (the derive crate) is **not**
+   needed; those impls live in `protocol`.
+
+   Beyond those four: no
    `rustyline` (spec §5.4 — the REPL is a throwaway ratatui replaces; `rlwrap hephaestus repl`
    gets a user history and editing for free), no `clap` (an eleven-command `match` on `&str`),
    no colour crate and **no raw ANSI** (spec §5.1 — prefixes carry structure). If a task feels
-   like it needs one, stop and report.
+   like it needs one, stop and report — an unlisted dependency is a plan defect to raise, never
+   a constraint to reinterpret. `check_boundaries.py` cannot police this today: it filters on
+   the `hephaestus-` prefix and so sees no external crate at all. Task 6 closes that gap.
 7. **No async runtime, no channels, no client-side reader thread** (spec §2.1). The single
    `std::thread::spawn` in the crate is the *server* thread in `main.rs`.
 8. `std::io::pipe()` is stable on the workspace toolchain (verified) — use it, do not add
@@ -239,6 +248,20 @@ pub enum ClientError {
     BadMessage { line: String, source: serde_json::Error },
     /// A response arrived carrying an id we never sent.
     UnexpectedId { got: RequestId },
+    /// A response arrived with NO id — the server could not attribute a line to a request.
+    /// Three server paths emit these (a non-UTF-8 line, a `parse_error` whose id could not be
+    /// recovered, and dispatch's refusal of a client notification), and `raw` makes provoking
+    /// one a first-class user action.
+    ///
+    /// The carried `RpcError` rides along so the user sees the actual `-32700`/`-32600` text
+    /// instead of a bare "something went wrong". An earlier draft of this plan called the
+    /// branch unreachable and `continue`d on it — which, against an idle server, blocks in
+    /// `read_line` forever. It was the one anomaly that HUNG rather than errored, which is the
+    /// worst failure mode available.
+    Undirected { error: RpcError },
+    /// The connection's framing is no longer trustworthy; every later call refuses immediately
+    /// rather than reading a stale frame. See `Connection::desynchronized`.
+    Desynchronized,
 }
 
 impl std::fmt::Display for ClientError {}
@@ -264,13 +287,45 @@ impl<R: BufRead, W: Write> Connection<R, W> {
         on_notification: &mut dyn FnMut(&Notification, &mut dyn Write),
     ) -> Result<Result<Response, RpcError>, ClientError>;
 
-    /// Writes a line exactly as given (the `raw` command). Reads one message and returns it
-    /// undecoded-as-a-pair, since a hand-written line may carry any id or none.
+    /// Writes a line exactly as given (the `raw` command).
+    ///
+    /// REVISED from an earlier draft of this plan, which specified a single read. That was a
+    /// design error and it caused a real defect: `raw log/append` on a subscribed session is
+    /// answered by N notifications and THEN the response, so a single read left frames
+    /// buffered, and the next `request` picked up a stale one — `UnexpectedId`, then a
+    /// permanent cascade.
+    ///
+    /// The fix is to correlate exactly as `request` does, using the id recovered from the
+    /// line the user typed:
+    ///   * an `id` is recoverable  → read until the `Response` bearing it, passing every
+    ///     `Notification` to `on_notification` (so `raw` on a subscribed session now shows
+    ///     the events, which is also just better);
+    ///   * no `id` is recoverable → read EXACTLY ONE frame. The server emits exactly one
+    ///     undirected error for a line it cannot attribute, so this is not a guess.
+    /// Neither branch can desynchronize the stream.
     pub fn send_raw(
         &mut self,
         line: &str,
         trace_out: &mut dyn Write,
+        on_notification: &mut dyn FnMut(&Notification, &mut dyn Write),
     ) -> Result<ServerMessage, ClientError>;
+
+    /// `true` once any path has left the framing untrustworthy. Modelled on the server's own
+    /// poisoning (server spec §2.3): when state is unknowable, refuse loudly and require a
+    /// fresh connection rather than guessing.
+    ///
+    /// Set by: `Undirected` during `request` (with one outstanding request the likeliest cause
+    /// is a stale frame), and `BadMessage` mid-request (an undecodable line could have been
+    /// either a response or a notification, so the correlation state is unknown).
+    ///
+    /// NOT set by `send_raw`'s undirected answer — that path is synchronized by construction:
+    /// one line in, one frame out.
+    ///
+    /// Draining "until quiescent" was considered and rejected: the protocol has no frame-count
+    /// header and no end-of-answer marker, so quiescence is only detectable by a read timeout —
+    /// a magic constant with no motivating incident (AGENTS.md), wrong under load, and slow by
+    /// construction.
+    pub fn desynchronized(&self) -> bool;
 
     /// Reads up to `n` notifications, blocking. Returns early on EOF. Backs the `wait`
     /// command (spec §2.1) — the only way to observe a subscription while idle, given that
@@ -308,12 +363,32 @@ swallowing it would hide it.
 10. `wait_notifications_returns_on_eof` — asking for 5 from a script of 2 returns `Ok(2)`.
 11. `send_raw_writes_verbatim` — a hand-written line with odd spacing is written byte-identical
     plus `\n`; this is what makes `raw` a conformance tool rather than a re-encoder.
+12. `undirected_response_is_returned_not_skipped` — **drive a real id-less frame**: script
+    `{"jsonrpc":"2.0","id":null,"error":{"code":-32700,…}}` as the answer to a `request`.
+    Assert `Err(ClientError::Undirected { error })` carrying the `-32700`, that the call
+    RETURNS (a test that hangs here is the bug reproducing), and that `desynchronized()` is
+    then true.
+13. `send_raw_correlates_a_multi_frame_answer` — **the desync regression test.** Script
+    `[notification, notification, response(id=99)]` as the answer to a raw line carrying
+    `"id":99`. Assert both notifications reached the callback, the response came back, and
+    `desynchronized()` is **false**. Then issue a normal `request` on the same connection and
+    assert it correlates correctly — proving nothing was left buffered.
+14. `send_raw_without_an_id_reads_one_frame` — a malformed raw line answered by one undirected
+    error returns it as `Ok(ServerMessage)`, and `desynchronized()` stays false.
+15. `desynchronized_connection_refuses` — after test 12, both `request` and `send_raw` return
+    `Err(ClientError::Desynchronized)` immediately, without writing anything to the sink.
+16. `bad_message_desynchronizes` — an undecodable line mid-request yields `BadMessage` and
+    sets the flag.
 
 ### Acceptance criteria
 
 - No `stdin`/`stdout` reference in `connection.rs`.
 - `request` never returns `Ok(Ok(_))` without having drained every notification that preceded
   the response — test 4 is the guard.
+- **No `continue` on an id-less response anywhere.** Every branch of the read loop either
+  returns or consumes a frame it can account for; none may loop on a frame it cannot place.
+- `from_utf8_lossy` appears nowhere. A non-UTF-8 line is an error, matching the transport's own
+  documented rule — lossy decoding would silently mangle a frame and then fail to explain why.
 - `cargo test -p hephaestus-cli` green; `python3 scripts/check_boundaries.py` green.
 
 ---
@@ -677,6 +752,11 @@ Command dispatch rules:
 - Commands needing a session with none set print a local error and send nothing.
 - A `ClientError` ends the loop; an `RpcError` renders and continues. Losing the pipe is fatal;
   being told "no" is not.
+- **One refinement:** `ClientError::Undirected` renders its carried `RpcError` and **continues**.
+  The stream is still synchronized when it arrives (one line in, one frame out), so ending the
+  session would punish a user who merely typed a malformed `raw` line. `Desynchronized`,
+  however, is fatal: once framing is untrustworthy the only honest move is a fresh connection,
+  and v1 has one connection per process.
 
 ### Tests
 
@@ -715,6 +795,14 @@ In `crates/cli/tests/end_to_end.rs` — **real `Server`, real `std::io::pipe()`,
 
 ### Acceptance criteria
 
+- **`scripts/check_boundaries.py` gains a per-crate external-dependency allowlist.** The script
+  filters on the `hephaestus-` prefix, so today it cannot see `rustyline`, `clap`, or a colour
+  crate appearing in a manifest — Constraint 6's design decisions are pure convention, and the
+  Task 2 review showed conventions get reinterpreted under pressure. Add an `EXTERNAL` map
+  beside `ALLOWED` (`cli` → `{serde_json}`, `events` → `{serde, serde_json}`,
+  `server` → `{serde, serde_json, rusqlite}`, …) and fail on anything unlisted. Task 6 is the
+  right moment because `cli`'s dependency set is final here. This mechanizes what is currently
+  a promise.
 - **The crate-level `#![allow(dead_code)]` is removed.** It was scaffolding for Tasks 2–5,
   when nothing had wired `main` yet; leaving it would silently hide real dead code from here
   on. Anything still unused at this point gets one of three treatments, deliberately: wired up,

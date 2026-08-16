@@ -220,6 +220,13 @@ version — every branch of §6.3's classification table is reachable by hand.
 That makes the REPL a usable conformance tool rather than merely a demo, which is the strongest
 form of "proves the protocol".
 
+`raw` correlates the same way a normal command does: if the typed line carries an `id`, the
+client reads until the response bearing it, printing any notifications that arrive first — so
+`raw log/append` on a subscribed session shows its events like any other append. If no `id` is
+recoverable, the server answers with exactly one unattributed error and the client reads
+exactly one frame. Both branches leave the stream synchronized, which matters because a
+half-read answer would strand frames in the buffer and mis-correlate every command after it.
+
 ---
 
 ## 5. Rendering
