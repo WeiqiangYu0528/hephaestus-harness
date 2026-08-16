@@ -306,20 +306,32 @@ impl Tool for Grep {
         let advice = "[narrow with path or glob, or use mode=\"files\"]";
 
         if mode == "files" {
-            // `files` mode never recorded a count, only "this file has at least one match" —
-            // reporting a fabricated match count would be worse than reporting none, so this
-            // branch summarizes file names only, not counts.
+            // `files` mode never recorded a per-file count, only "this file has at least one
+            // match" — reporting a fabricated match count would be worse than reporting none.
+            // But `execute`'s own footer line (`[{total} matches in {n} files]`) DOES carry the
+            // real total; eviction used to throw it away along with every other `[`-prefixed
+            // line, understating the result as "N files" with no match count at all. Recover it
+            // when the footer is present and parses (Task 4 review M1) — never fabricate when
+            // it is absent or malformed.
             let files: Vec<String> = full
                 .lines()
                 .filter(|l| !l.starts_with('['))
                 .map(str::to_string)
                 .collect();
-            let notice = format!(
-                "[{} files — too large to show; full output saved to {} (~{})]",
-                files.len(),
-                evicted.path,
-                human_tokens(evicted.tokens)
-            );
+            let notice = match parse_files_mode_footer(full) {
+                Some((total, nfiles)) => format!(
+                    "[{total} matches in {nfiles} files — too large to show; full output \
+                     saved to {} ({})]",
+                    evicted.path,
+                    human_tokens(evicted.tokens)
+                ),
+                None => format!(
+                    "[{} files — too large to show; full output saved to {} ({})]",
+                    files.len(),
+                    evicted.path,
+                    human_tokens(evicted.tokens)
+                ),
+            };
             return clamp_evicted(&notice, &files, advice, budget);
         }
 
@@ -337,7 +349,7 @@ impl Tool for Grep {
         let nfiles = counts.len();
         let notice = format!(
             "[{total} matches in {nfiles} files — too large to show; full output saved to {} \
-             (~{})]",
+             ({})]",
             evicted.path,
             human_tokens(evicted.tokens)
         );
@@ -461,20 +473,57 @@ fn human_tokens(n: u64) -> String {
     }
 }
 
+/// Locates the leftmost `:<digits>:` or `-<digits>-` run in `line` — whichever starts first —
+/// and returns `(start, is_colon)` where `start` is the byte index of the opening `:`/`-`.
+/// `is_colon` distinguishes a match line's `path:N:text` separator from a context line's
+/// `path-N-text` one (spec §8.5, GNU grep's own convention).
+///
+/// This exists because the naive version (`match_line_path`'s old body: "first colon, then a
+/// digit run, then another colon") accepted any `X:<digits>:` shape wherever it first occurred
+/// in the line — so a context line whose TEXT happens to contain a timestamp, e.g.
+/// `a.txt-1-2026-08-17 12:30:45 INFO boot`, has its `12:30:45` mistaken for a `path:N:`
+/// separator and tallies a phantom file (Task 4 review I2). Scanning for whichever separator
+/// shape — colon or dash — occurs FIRST fixes that: a genuine context line's `-N-` always
+/// precedes any colon that might appear later in its free-form text, because the walker never
+/// puts a `-<digits>-` run inside a match line before the `:<digits>:` that starts it.
+///
+/// Residual limitation (documented, not silently wrong): if `path` itself contains a
+/// `:<digits>:`-shaped substring — e.g. a real match line for a file named
+/// `notes:1:draft.txt` — that substring is indistinguishable from the genuine `:<line>:`
+/// separator that follows it, because GNU grep's format has no escaping. The leftmost one
+/// wins, truncating the path. Ordinary colon-containing paths without that exact shape (no
+/// digit run flanked by two colons) are unaffected, since the leftmost `:<digits>:` found is
+/// still the real separator; see the two `colon_containing_path_*` tests.
+fn find_separator(line: &str) -> Option<(usize, bool)> {
+    let bytes = line.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b':' || b == b'-' {
+            let mut j = i + 1;
+            while j < bytes.len() && bytes[j].is_ascii_digit() {
+                j += 1;
+            }
+            let had_digits = j > i + 1;
+            if had_digits && j < bytes.len() && bytes[j] == b {
+                return Some((i, b == b':'));
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
 /// If `line` has content mode's match-line shape `path:N:text`, returns `path`. Context lines
 /// (`path-N-text`), `--` separators, and bracket notes all return `None`. Used only by
 /// `evicted_body`, which has no filesystem access and must recover per-file counts by reading
 /// the body a previous call already produced.
 fn match_line_path(line: &str) -> Option<&str> {
-    let colon = line.find(':')?;
-    let (path, rest) = line.split_at(colon);
-    let rest = &rest[1..];
-    let digit_end = rest.find(':')?;
-    let (digits, _) = rest.split_at(digit_end);
-    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+    let (start, is_colon) = find_separator(line)?;
+    if !is_colon {
         return None;
     }
-    Some(path)
+    Some(&line[..start])
 }
 
 /// Tallies content-mode match lines (`path:N:text`) by path, ignoring context lines, `--`
@@ -510,11 +559,45 @@ fn parse_count_lines(full: &str) -> Vec<(String, u64)> {
         .collect()
 }
 
+/// Recovers `(total_matches, num_files)` from `execute`'s own files-mode footer line
+/// (`[{total} matches in {n} files]`, spec §8.5) if `full`'s last bracketed line has exactly
+/// that shape. `evicted_body`'s files-mode branch used to filter out every `[`-prefixed line —
+/// including this one — and fall back to reporting only the file count, discarding the real
+/// match total it had already computed (Task 4 review M1). Returns `None`, never a guess, when
+/// the footer is missing or does not parse — the honest-degradation rule that governs every
+/// other eviction note in this file.
+fn parse_files_mode_footer(full: &str) -> Option<(u64, usize)> {
+    let footer = full.lines().rev().find(|l| l.starts_with('['))?;
+    let inner = footer.strip_prefix('[')?.strip_suffix(']')?;
+    let mut parts = inner.split_whitespace();
+    let total: u64 = parts.next()?.parse().ok()?;
+    if parts.next()? != "matches" {
+        return None;
+    }
+    if parts.next()? != "in" {
+        return None;
+    }
+    let nfiles: usize = parts.next()?.parse().ok()?;
+    if parts.next()? != "files" {
+        return None;
+    }
+    if parts.next().is_some() {
+        return None;
+    }
+    Some((total, nfiles))
+}
+
 /// Assembles `notice`, as many `lines` as fit under `budget.max_bytes`, an omission marker if
-/// any were dropped, and `advice` — with `notice` and `advice` always present regardless of
-/// the budget, because losing either is worse than a few extra bytes: `notice` is the only
-/// place `evicted.path` and `evicted.tokens` appear, and `advice` is the only actionable
-/// instruction in the whole preview.
+/// any were dropped, and `advice`.
+///
+/// `notice` and `advice` are always present regardless of the budget — losing either is worse
+/// than a few extra bytes: `notice` is the only place `evicted.path` and `evicted.tokens`
+/// appear, and `advice` is the only actionable instruction in the whole preview. Per spec §7's
+/// amended eviction-budget contract, that is the ONLY exemption: everything else — the kept
+/// per-file lines and the omission marker itself — is variable content that must fit inside
+/// `budget.max_bytes` alongside `notice` and `advice`, so at a pathological budget (e.g.
+/// `max_bytes: 0`) the result is exactly `notice` + `advice` and nothing else (Task 4 review
+/// I3).
 fn clamp_evicted(notice: &str, lines: &[String], advice: &str, budget: PreviewBudget) -> String {
     let reserved = notice.len() + 1 + advice.len() + 1;
     let available = budget.max_bytes.saturating_sub(reserved);
@@ -536,8 +619,16 @@ fn clamp_evicted(notice: &str, lines: &[String], advice: &str, budget: PreviewBu
         // reserving a guessed amount of headroom up front.
         loop {
             let marker = format!("… {omitted} more files");
-            if used + marker.len() < available || kept.is_empty() {
+            if used + marker.len() < available {
                 kept.push(marker);
+                break;
+            }
+            if kept.is_empty() {
+                // Even the marker alone does not fit `available`. The old code forced it in
+                // anyway once `kept` was empty, which is exactly the overshoot spec §7's
+                // amendment forbids for variable content (measured: 185 bytes of marker text
+                // past a `max_bytes: 0` budget). The marker is dropped instead — `notice` and
+                // `advice` alone are still an honest, non-fabricating preview.
                 break;
             }
             let last = kept.pop().expect("kept is non-empty, checked above");
@@ -934,7 +1025,18 @@ mod tests {
         let expected_total: usize = (0..500).map(|i| (i % 5) + 1).sum();
         assert!(body.starts_with(&format!("[{expected_total} matches in 500 files")));
         assert!(body.contains(&evicted.path));
-        assert!(body.contains("91k tokens"));
+        // Tightened (Task 4 review I1): `human_tokens` already prepends `~`, so a format
+        // string that wraps it in another `(~{})` produces `(~~91k tokens)`. A bare substring
+        // check for "91k tokens" cannot catch the doubled tilde; this pins the exact
+        // parenthesized form spec §11.4 requires.
+        assert!(
+            body.contains("(~91k tokens)"),
+            "expected a single tilde before the token count, got: {body}"
+        );
+        assert!(
+            !body.contains("~~"),
+            "double tilde in eviction notice: {body}"
+        );
         assert!(body.ends_with("[narrow with path or glob, or use mode=\"files\"]"));
         assert!(body.len() <= budget.max_bytes);
         // Busiest files first, strictly: whatever fits within the clamp is non-increasing by
@@ -985,7 +1087,9 @@ mod tests {
 
     #[test]
     fn evicted_body_on_files_mode_output_lists_names_without_fabricating_counts() {
-        let full = "a.txt\nb.txt\nc.txt\n[3 matches in 3 files]";
+        // No footer line at all — the honest-degradation path (Task 4 review M1): with no
+        // total to recover, the notice must not claim a match count it never had.
+        let full = "a.txt\nb.txt\nc.txt";
         let evicted = Eviction {
             path: ".hephaestus/out/def.txt".to_string(),
             bytes: 100,
@@ -1006,11 +1110,220 @@ mod tests {
 
         assert!(body.starts_with("[3 files"));
         assert!(
+            !body.contains("matches"),
+            "no footer to recover a total from: {body}"
+        );
+        assert!(
             !body.contains(": "),
             "files mode has no counts to report: {body}"
         );
         assert!(body.contains("a.txt"));
         assert!(body.ends_with("[narrow with path or glob, or use mode=\"files\"]"));
+    }
+
+    #[test]
+    fn evicted_body_on_files_mode_recovers_the_real_total_from_the_footer() {
+        // `execute` recorded 7 matches across 3 files; eviction used to filter out the footer
+        // that carries that total along with every other `[`-prefixed line, understating the
+        // result as "3 files" with no match count at all (Task 4 review M1). total != nfiles
+        // here specifically so a fix that merely echoed `files.len()` back cannot pass.
+        let full = "a.txt\nb.txt\nc.txt\n[7 matches in 3 files]";
+        let evicted = Eviction {
+            path: ".hephaestus/out/def.txt".to_string(),
+            bytes: 100,
+            tokens: 50,
+        };
+        let budget = PreviewBudget {
+            head_lines: 0,
+            tail_lines: 0,
+            max_bytes: 500,
+        };
+
+        let body = Grep.evicted_body(
+            &serde_json::json!({ "pattern": "x", "mode": "files" }),
+            full,
+            &evicted,
+            budget,
+        );
+
+        assert!(body.starts_with("[7 matches in 3 files"));
+        assert!(body.contains("(~50 tokens)"), "single tilde only: {body}");
+        assert!(
+            !body.contains("~~"),
+            "double tilde in eviction notice: {body}"
+        );
+        assert!(
+            !body.contains(": "),
+            "the per-file listing itself still carries no counts: {body}"
+        );
+        assert!(body.contains("a.txt"));
+        assert!(body.ends_with("[narrow with path or glob, or use mode=\"files\"]"));
+    }
+
+    #[test]
+    fn evicted_body_on_files_mode_does_not_fabricate_a_total_from_an_unparseable_footer() {
+        // A bracket line that is present but does not match the exact
+        // `[{total} matches in {n} files]` shape must not be mistaken for the footer — the
+        // honest-degradation rule (never guess) applies to malformed footers too, not just
+        // absent ones.
+        let full = "a.txt\nb.txt\n[weird note]";
+        let evicted = Eviction {
+            path: ".hephaestus/out/def.txt".to_string(),
+            bytes: 100,
+            tokens: 50,
+        };
+        let budget = PreviewBudget {
+            head_lines: 0,
+            tail_lines: 0,
+            max_bytes: 500,
+        };
+
+        let body = Grep.evicted_body(
+            &serde_json::json!({ "pattern": "x", "mode": "files" }),
+            full,
+            &evicted,
+            budget,
+        );
+
+        assert!(
+            body.starts_with("[2 files"),
+            "falls back to the file count: {body}"
+        );
+        assert!(!body.contains("matches"));
+    }
+
+    // ---- evicted_body content-line discriminator (Task 4 review I2) ----
+
+    #[test]
+    fn evicted_body_context_probe_does_not_tally_a_phantom_file_from_timestamp_context_line() {
+        // The reviewer's exact probe: a context line whose free-form TEXT happens to contain
+        // a `12:30:45`-shaped timestamp, immediately followed by the real match line. Before
+        // the leftmost-separator fix, `match_line_path` found the first `X:digits:` shape
+        // ANYWHERE in the line — including inside the timestamp — and tallied a phantom file
+        // named something like "a.txt-1-2026-08-17 12".
+        let dir = TempDir::new("grep-eviction-timestamp-context");
+        dir.write("a.txt", "2026-08-17 12:30:45 INFO boot\nneedle\n");
+        let local = crate::ops::local::LocalFsOperations;
+        let context = ctx(dir.path(), &local);
+        let full = Grep
+            .execute(
+                &context,
+                serde_json::json!({ "pattern": "needle", "context": 1 }),
+            )
+            .unwrap();
+        assert_eq!(
+            full,
+            "a.txt-1-2026-08-17 12:30:45 INFO boot\na.txt:2:needle"
+        );
+
+        let evicted = Eviction {
+            path: ".hephaestus/out/aa.txt".to_string(),
+            bytes: 100,
+            tokens: 10,
+        };
+        let budget = PreviewBudget {
+            head_lines: 0,
+            tail_lines: 0,
+            max_bytes: 500,
+        };
+
+        let body = Grep.evicted_body(
+            &serde_json::json!({ "pattern": "needle", "context": 1 }),
+            &full,
+            &evicted,
+            budget,
+        );
+
+        let expected_notice = format!(
+            "[1 matches in 1 files — too large to show; full output saved to {} ({})]",
+            evicted.path,
+            human_tokens(evicted.tokens)
+        );
+        assert_eq!(
+            body,
+            format!(
+                "{expected_notice}\na.txt: 1\n[narrow with path or glob, or use mode=\"files\"]"
+            ),
+            "exactly one file, one match — no phantom entry from the timestamp text"
+        );
+    }
+
+    #[test]
+    fn colon_containing_path_without_a_digit_colon_shape_parses_correctly() {
+        // Paths may legally contain colons on Unix. The leftmost-separator discriminator only
+        // breaks when a colon-digit-colon shape appears inside the path text itself (see the
+        // residual-limitation test below), which "weird:path.txt" does not: its lone colon is
+        // followed by a non-digit, so it is never mistaken for a `:N:` separator.
+        let full = "weird:path.txt:5:content\nweird:path.txt:9:more";
+        let tally = parse_content_lines(full);
+        assert_eq!(tally, vec![("weird:path.txt".to_string(), 2)]);
+    }
+
+    #[test]
+    fn colon_digit_colon_shape_inside_a_path_is_a_documented_residual_limitation() {
+        // GNU grep's `path:line:text` format has no escaping (spec §8.5). When `path` itself
+        // contains a `:<digits>:`-shaped substring — e.g. a file literally named
+        // "notes:1:draft.txt" — the leftmost-separator heuristic that fixes the timestamp-
+        // context phantom above cannot distinguish that substring from the genuine `:<line>:`
+        // separator that follows it, and truncates the path to "notes" instead of the true
+        // "notes:1:draft.txt". This is a bounded, documented residual of a genuinely ambiguous
+        // grammar (see `find_separator`'s doc comment) — not a phantom-by-default failure like
+        // the bug above, since ordinary colon-containing paths without this exact shape are
+        // handled correctly (previous test).
+        let full = "notes:1:draft.txt:5:some text";
+        let tally = parse_content_lines(full);
+        assert_eq!(
+            tally,
+            vec![("notes".to_string(), 1)],
+            "documents the residual truncation rather than asserting correctness"
+        );
+    }
+
+    // ---- pathological eviction budget (Task 4 review I3) ----
+
+    #[test]
+    fn pathological_budget_keeps_only_notice_and_advice_shedding_all_variable_content() {
+        // Spec §7's amended eviction-budget contract: `evicted_body`'s override may exceed
+        // `max_bytes` only by the length of its mandatory notice and advice lines. Everything
+        // variable — per-file lines AND the omission marker that used to be force-included
+        // even when it didn't fit — must be shed instead.
+        let full = "a.txt:1:x\nb.txt:1:y\nc.txt:1:z\n[3 matches in 3 files]";
+        let evicted = Eviction {
+            path: ".hephaestus/out/tiny.txt".to_string(),
+            bytes: 42,
+            tokens: 5,
+        };
+
+        for max_bytes in [0usize, 10usize] {
+            let budget = PreviewBudget {
+                head_lines: 0,
+                tail_lines: 0,
+                max_bytes,
+            };
+            let body = Grep.evicted_body(
+                &serde_json::json!({ "pattern": "x" }),
+                full,
+                &evicted,
+                budget,
+            );
+            let expected_notice = format!(
+                "[3 matches in 3 files — too large to show; full output saved to {} ({})]",
+                evicted.path,
+                human_tokens(evicted.tokens)
+            );
+            let expected =
+                format!("{expected_notice}\n[narrow with path or glob, or use mode=\"files\"]");
+            assert_eq!(
+                body, expected,
+                "at max_bytes={max_bytes}, body must be exactly notice+advice with all \
+                 variable content (per-file lines and the omission marker) shed"
+            );
+            assert!(!body.contains("a.txt") && !body.contains("b.txt") && !body.contains("c.txt"));
+            assert!(
+                !body.contains("more files"),
+                "even the omission marker is shed: {body}"
+            );
+        }
     }
 
     // ---- seam path guarantee (Task 3's pattern) ----
