@@ -45,6 +45,13 @@ except by existing.
 7. **There is no way to obtain the argv without the label.** `ConfinedCommand` exposes
    `into_parts() -> (Vec<String>, Enforcement)` and no accessor returning the argv alone. Adding
    one — even "just for tests" — defeats the crate's reason to exist (spec §5.3).
+7a. **The rule binds every path to a spawnable argv, not just `ConfinedCommand`'s accessors.**
+   A free function that builds an argv is the same hole with a different name, so
+   `seatbelt_argv` is `pub(crate)` and is **not** re-exported (spec §5.3). The test for a new
+   public item is not "is it harmful in isolation" but "can a caller reach a spawnable argv
+   through it without an `Enforcement` in the same expression". `seatbelt_profile` passes that
+   test — a profile is an inert `String`, and rendering one for a policy without confining
+   anything is a legitimate thing for `core` to want (config introspection, design.md 4.1).
 8. **No path is ever interpolated into profile text.** Writable roots reach `sandbox-exec`
    exclusively as `-D KEY=value`. There is no escaping function in this crate, and adding one
    means the design was violated somewhere upstream of it (spec §4.3).
@@ -78,6 +85,11 @@ except by existing.
     (Task 4 tests 3, 3b, 5, 6) — but a gated test must have a counterpart asserting the other
     platform's behaviour, never a silent skip. Profile generation is **not** gated at all — it
     is a pure string function and its tests run everywhere (spec §8).
+
+    **This constraint stands unamended**, and a `cfg_attr(not(target_os = "macos"), allow(…))`
+    was declined rather than sanctioned as a third site (spec §5.6). Recorded because the
+    dead-code problem it would have solved is real and the next person to hit it will reach for
+    exactly that: the fix is to give the item an unconditional consumer, not to gate the lint.
 15. **Every task ends green on:**
     ```bash
     cargo test -p hephaestus-sandbox
@@ -306,6 +318,14 @@ pub enum Backend {
 impl Backend {
     /// Stable identifier for logs and labels: `"macos-seatbelt"`.
     pub fn id(self) -> &'static str;
+
+    /// This backend's known enforcement gaps, independent of any invocation — askable
+    /// without confining anything. Distinct from `Enforcement::caveats()`, which reports
+    /// what a *particular* invocation had (empty for `Full` and `Unenforced`).
+    ///
+    /// **A backend may report `Full` only when this is empty** (spec §5.6). Added in Task 5
+    /// Step 0; it is also what gives `MACOS_SEATBELT_CAVEATS` a consumer on every platform.
+    pub fn caveats(self) -> &'static [Caveat];
 }
 
 /// A known, reproducible gap in a backend's enforcement of the policy as written.
@@ -481,11 +501,23 @@ pub const RUNNER_ERROR_PREFIX: &str = "sandbox-exec: ";
 pub fn seatbelt_profile(policy: &SandboxPolicy) -> String;
 
 /// The full argv to spawn: `sandbox-exec -p <profile> -D … -- <command…>`.
-pub fn seatbelt_argv(command: &[String], policy: &SandboxPolicy) -> Vec<String>;
+///
+/// **`pub(crate)`, and not re-exported** — corrected post-implementation, see below.
+pub(crate) fn seatbelt_argv(command: &[String], policy: &SandboxPolicy) -> Vec<String>;
 
 /// `"WRITABLE_ROOT_0"`, `"WRITABLE_ROOT_1"`, …
 pub(crate) fn writable_root_param(index: usize) -> String;
 ```
+
+> **Correction (post-implementation).** This sketch originally made `seatbelt_argv` `pub`, and
+> it shipped that way and was re-exported from `lib.rs`. That was a plan defect, not an
+> implementation one: it hands any `core` author a spawnable argv with no `Enforcement` in the
+> expression, which is exactly what Global Constraint 7 and spec §5.3 exist to prevent — and
+> because the function is not platform-gated, it yields a `/usr/bin/sandbox-exec …` argv on
+> Linux for a binary that is not there. Nothing in this plan needs it public: Task 5 uses
+> `confine` + `into_parts`. **Task 5 Step 0 narrows it to `pub(crate)` and drops it from the
+> re-export.** `seatbelt_profile`, `SANDBOX_EXEC`, and `RUNNER_ERROR_PREFIX` stay public —
+> a profile is inert and the two constants are what `core` needs to classify denials (§4.5).
 
 ### The exact output
 
@@ -729,8 +761,9 @@ Inline in `lib.rs`.
 6. `non_macos_argv_is_the_command_unchanged` (`cfg(not(target_os = "macos"))`) —
    `argv == command` exactly, and `profile().is_none()`.
 7. `confine_is_pure` — calling `confine` twice with the same inputs yields equal
-   `ConfinedCommand`s, and neither creates a file (assert the temp directory's entry count is
-   unchanged). Pins Global Constraints 3 and 4.
+   `ConfinedCommand`s, and neither creates a file. Pins Global Constraints 3 and 4.
+   **Revised in Task 5 Step 0 item 3**: the entry-count assertion is near-vacuous and watches
+   shared state; it is replaced by two parallel-safe assertions over the crate's own output.
 8. `there_is_no_argv_accessor` — not a runtime test: a comment in the test module plus an
    acceptance-criteria grep. Recorded so the reviewer checks it deliberately.
 
@@ -747,11 +780,15 @@ Inline in `lib.rs`.
 - `label()` is `format!("{enforcement}; {clause}")` on an enforced label and `enforcement`'s
   `Display` verbatim on an unenforced one. No `find`/`replace`/`insert_str` against `Display`'s
   output anywhere — the append rule is checkable by reading the one function.
-- **`#[allow(dead_code)]` is removed from `MACOS_SEATBELT_CAVEATS` in `honesty.rs`**, along
-  with the sentence in its doc comment naming Task 4 as the removal point. `confine`'s macOS
-  arm is the runtime consumer the attribute was waiting for, so leaving it would from here on
-  silently suppress a real dead-code signal — the same reasoning that retired `cli`'s
-  crate-level `allow` at the end of its plan.
+- ~~**`#[allow(dead_code)]` is removed from `MACOS_SEATBELT_CAVEATS`**~~ — **withdrawn; this
+  criterion was wrong.** Deleting the attribute here breaks non-macOS builds outright: the
+  constant's only non-test consumer is inside `confine`'s macOS arm, so with that arm compiled
+  out `cargo clippy --all-targets -- -D warnings` fails with `constant MACOS_SEATBELT_CAVEATS
+  is never used` (reproduced on a gate-flipped copy). `cargo test` masks it on every platform,
+  because the `#[cfg(test)]` consumers count as uses — which is why Task 4 could pass its own
+  gate with the criterion unmet. **Task 5 Step 0 resolves it properly**, by giving the constant
+  an unconditional consumer (`Backend::caveats()`) rather than a louder suppression; spec §5.6
+  has the ruling and the two rejected alternatives. Task 4 leaves the attribute in place.
 - Tests 1, 3b present and passing. 3b is what stops the label claiming a confinement that a
   non-macOS host never performed.
 - `cargo test -p hephaestus-sandbox` green; `python3 scripts/check_boundaries.py` green.
@@ -760,11 +797,84 @@ Inline in `lib.rs`.
 
 ## Task 5: Real enforcement, and the deferred-backend record
 
-**Files:** `crates/sandbox/tests/seatbelt_enforcement.rs` (new),
-`docs/experiments/README.md` (edit: the Linux sandboxing row), `README.md` (edit: the
-`sandbox` row).
+**Files:** `crates/sandbox/tests/seatbelt_enforcement.rs` (new), `crates/sandbox/src/honesty.rs`,
+`crates/sandbox/src/seatbelt.rs`, `crates/sandbox/src/lib.rs`, `crates/sandbox/src/policy.rs`
+(Step 0 only), `docs/experiments/README.md` (edit: the Linux sandboxing row), `README.md`
+(edit: the `sandbox` row).
 
 **Depends on:** Tasks 1–4.
+
+### Step 0 — six corrections carried over from the Task 3 and Task 4 reviews
+
+Do these first, in one commit, before writing the enforcement suite. Items 1 and 2 are
+**plan defects** found by the Task 4 review, not implementation slips; both were verified
+broken rather than argued.
+
+**1. `Backend::caveats()`, replacing the withdrawn `dead_code` criterion** (spec §5.6).
+Task 4's acceptance criteria told the implementer to delete `#[allow(dead_code)]` from
+`MACOS_SEATBELT_CAVEATS`. Doing so breaks non-macOS builds — the constant's only non-test
+consumer is inside the macOS arm, so with that arm compiled out
+`cargo clippy --all-targets -- -D warnings` fails with `constant MACOS_SEATBELT_CAVEATS is
+never used`. Add instead:
+
+```rust
+impl Backend {
+    /// This backend's known enforcement gaps, independent of any invocation.
+    /// Distinct from `Enforcement::caveats()`, which reports what a *particular* invocation
+    /// had. **A backend may report `Full` only when this is empty** (spec §5.2, §5.6).
+    pub fn caveats(self) -> &'static [Caveat] {
+        match self {
+            Backend::MacosSeatbelt => MACOS_SEATBELT_CAVEATS,
+        }
+    }
+}
+```
+
+…then change `confine`'s macOS arm to `caveats: Backend::MacosSeatbelt.caveats()` and **delete
+`#[allow(dead_code)]`** along with the sentence naming Task 4 as its removal point. The public
+method is compiled on every platform, so the constant now has an unconditional consumer: no
+`cfg`, no `allow`, Global Constraint 14 untouched. Verified on a gate-flipped copy — clippy
+clean with `-D warnings` both with the Seatbelt arm in and out, all tests passing.
+
+**2. `seatbelt_argv` becomes `pub(crate)`** and comes out of `lib.rs`'s `pub use` (Global
+Constraint 7a, spec §5.3). It currently hands any `core` author a spawnable argv with no
+`Enforcement` in the expression — and, being ungated, a `/usr/bin/sandbox-exec …` argv on Linux
+for a binary that is not there. `seatbelt_profile`, `SANDBOX_EXEC`, and `RUNNER_ERROR_PREFIX`
+stay public and stay re-exported.
+
+**3. Strengthen `confine_is_pure`** (Task 4 test 7). Its filesystem assertion — an unchanged
+entry count in a directory — is near-vacuous *and* races other tests if it ever watches a shared
+directory. The realistic violation is an implementation that writes the profile to a temp file
+and passes `-f <path>`. Replace with two positive assertions over the crate's **own output**,
+which observe no shared state and are therefore parallel-safe by construction:
+
+- the profile text appears **verbatim as an argv element** — this is what `-p` means, and a
+  `-f` implementation could not satisfy it;
+- **no argv element names an existing filesystem path** other than `SANDBOX_EXEC` itself and
+  the `-D WRITABLE_ROOT_n=` root values.
+
+**4. An ungated guard test for the unenforced-label rule.** Today only test 3b pins "no policy
+clause when `!is_enforced()`", and 3b is `cfg`'d out on macOS — so a macOS developer can delete
+the guard in `label()` and watch the suite stay green. Add an **ungated** test that constructs a
+`ConfinedCommand` directly in-module (the unit tests share `lib.rs`'s module, so the private
+fields are reachable) with `Enforcement::Unenforced` **and a non-zero `writable_root_count`**,
+then asserts `label()` contains no `"confined to"`. The non-zero count is the whole point: with
+zero, the test passes even if the guard is gone.
+
+**5. One `#[cfg(test)] mod test_support` for the temp-directory helper.** Three copies now exist
+(`policy.rs`, `seatbelt.rs`, `lib.rs`); three is the threshold. **The integration test in 5a
+cannot use it** — integration tests link the lib as an external crate and cannot see
+`#[cfg(test)]` items — so `seatbelt_enforcement.rs` carries its own copy, and that fourth copy
+is correct rather than an oversight. Say so in a comment there, or the next reader will "fix" it
+by making the helper public, which would ship test scaffolding in the crate's API.
+
+**6. Fold the two corrected items into the doc comments**, not just the code: `seatbelt_argv`'s
+comment says why it is `pub(crate)` (a reader who widens it back is undoing Global Constraint
+7a), and `MACOS_SEATBELT_CAVEATS`'s says why `Backend::caveats()` is its consumer.
+
+**Step 0 gate:** `cargo test -p hephaestus-sandbox` still 31/31, plus
+`cargo clippy --all-targets -- -D warnings` clean — the latter is the check that Task 4's gate
+did not have and would have caught item 1.
 
 ### Goal
 
@@ -846,6 +956,18 @@ labels" to name the seam and the posture, so the layout table does not overstate
 - No test touches the network, sleeps, binds a port, or shares a directory with another test.
 - `docs/experiments/README.md`'s Linux row states a hypothesis with a measurement, naming the
   Task 5 suite as the instrument.
+- **Step 0 landed, all six items.** Specifically checkable:
+  - `grep -n 'allow(dead_code)' crates/sandbox/src/` returns nothing, and
+    `Backend::caveats()` is the constant's consumer.
+  - `grep -n 'seatbelt_argv' crates/sandbox/src/lib.rs` shows the call in `confine` but **not**
+    in the `pub use` line.
+  - The ungated unenforced-guard test (item 4) uses a **non-zero** `writable_root_count` — with
+    zero it passes against a deleted guard and pins nothing.
+  - Exactly one `#[cfg(test)] mod test_support` in `src/`; `tests/seatbelt_enforcement.rs` has
+    its own helper with a comment saying why it cannot share.
+- **`cargo clippy --all-targets -- -D warnings` is clean** — the gate Task 4 lacked. Run it on
+  a gate-flipped copy too if touching anything the macOS arm consumes; `cargo test` alone masks
+  dead-code failures on every platform because `#[cfg(test)]` consumers count as uses.
 - `cargo test -p hephaestus-sandbox` green; `python3 scripts/check_boundaries.py` green;
   `EXTERNAL["sandbox"]` and `ALLOWED["sandbox"]` both still empty sets.
 

@@ -485,6 +485,16 @@ pub enum Enforcement {
 #[non_exhaustive]
 pub enum Backend { MacosSeatbelt }
 
+impl Backend {
+    /// Stable identifier for logs and labels: `"macos-seatbelt"`.
+    pub fn id(self) -> &'static str;
+
+    /// This backend's known enforcement gaps, independent of any invocation — askable
+    /// without confining anything. **A backend may report `Full` only when this is empty**
+    /// (§5.6).
+    pub fn caveats(self) -> &'static [Caveat];
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Caveat { HardLinkTraversal }
@@ -538,9 +548,25 @@ overclaimed:
    `ConfinedCommand` like any other, carrying `Unenforced { UnsupportedPlatform { os } }`. There
    is no `Option`, no `cfg`-gated absent function, and no build failure — so a caller cannot
    route around the label by pattern-matching a `None` (§2, §6).
-2. **The argv cannot be obtained without the label.** `into_parts` is the only consuming
-   accessor and returns the pair. Discarding the label requires writing `let (argv, _) =` — a
-   visible, greppable act, and `Enforcement` is `#[must_use]` so even that reads as a decision.
+2. **The argv cannot be obtained without the label — by *any* public route.** `into_parts` is
+   the only consuming accessor and returns the pair. Discarding the label requires writing
+   `let (argv, _) =` — a visible, greppable act, and `Enforcement` is `#[must_use]` so even
+   that reads as a decision.
+
+   > **Ruling: the guarantee is about reachability, not about `ConfinedCommand`'s accessor
+   > list. `seatbelt_argv` is `pub(crate)` and is not re-exported.**
+
+   A free function returning a spawnable argv is the same hole under a different name: a
+   `core` author calling `seatbelt_argv(&cmd, &policy)` obtains something spawnable with no
+   `Enforcement` anywhere in the expression, and — because that function is not
+   platform-gated — obtains a `/usr/bin/sandbox-exec …` argv on Linux, naming a binary that
+   does not exist. The rule for any future public item is therefore *"can a caller reach a
+   spawnable argv through it without an `Enforcement` in the same expression?"*, not "is it
+   harmful in isolation".
+
+   `seatbelt_profile` stays public and passes that test: a profile is an inert `String`,
+   nothing spawns it, and rendering one for a policy without confining a command is a
+   legitimate thing for `core` to want (config introspection, design.md 4.1).
 3. **`ConfinedCommand` is `#[must_use]`**, so calling `confine` and dropping the result warns.
 
 What this does **not** do is prevent `core` from spawning the original command. It cannot: this
@@ -648,6 +674,46 @@ enforcement claim*, so a label in a log is evidence that this crate produced it.
 
 The rule generalizes for future backends: **a variant that asserts something about enforcement
 is minted only by this crate; a variant that disclaims enforcement is anyone's to build.**
+
+### 5.6 The caveat set belongs to the backend, not to the platform arm — **[verified]**
+
+> **Ruling: the macOS caveat set is reached through `Backend::caveats()`, a public method
+> compiled on every platform. `confine`'s macOS arm calls it rather than naming the constant.**
+
+This started as a lint problem and turned out to be a design one. The constant's only non-test
+consumer sat *inside* the `cfg(target_os = "macos")` arm, so off macOS it is genuinely dead:
+
+```
+$ cargo clippy --all-targets -- -D warnings          # with the Seatbelt arm compiled out
+error: constant `MACOS_SEATBELT_CAVEATS` is never used
+```
+
+`cargo test` hides this on every platform, because the `#[cfg(test)]` consumers count as uses —
+so the failure only appears in a lint-clean CI build on a non-macOS host. Two obvious fixes were
+rejected:
+
+| Option | Verdict |
+|---|---|
+| `#[cfg_attr(not(target_os = "macos"), allow(dead_code))]` | **Rejected.** Spends a platform-gating exception on what is really a lint workaround, and leaves the underlying oddity — a fact about a backend that only exists on that backend's platform — in place. |
+| Move the constant inside the macOS arm's module | **Rejected, and it is the worse of the two.** Off macOS the crate could then no longer *say* what the Seatbelt backend's gaps are. In a crate whose product is honest description, making a known limitation invisible on the platforms that cannot enforce it is precisely backwards. |
+| **`pub fn Backend::caveats()`** | **Chosen.** |
+
+A backend's known gaps are a property of the backend, documented and true whether or not the
+current host can run it — the same way this document describes Seatbelt on a machine that is
+not running it. Making that a public method gives the constant an unconditional consumer (no
+`cfg`, no `allow`), and buys a genuinely useful question that was previously unaskable: *what
+are this backend's known gaps?*, answerable without spawning anything or building a policy.
+
+It also turns §5.2's ruling into a checkable invariant rather than a paragraph:
+
+> **A backend may report `Full` only when `Backend::caveats()` is empty.**
+
+Verified on a gate-flipped copy of the crate: clippy is clean with `-D warnings` both with the
+Seatbelt arm compiled in and compiled out, and all tests pass unchanged.
+
+`Backend::caveats()` and `Enforcement::caveats()` coexist and answer different questions — *what
+gaps does this backend have* versus *what gaps did this invocation have* (the latter is empty
+for `Full` and `Unenforced`). Both are useful; the doc comment on each names the other.
 
 ---
 
