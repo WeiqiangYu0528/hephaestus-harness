@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, params, params_from_iter, types::Value};
 
 use hephaestus_events::{
     AppendError, Event, EventBody, EventLog, EventRow, JournalEvent, LogViolation, ModelContext,
@@ -498,12 +498,14 @@ impl SessionStore {
     }
 
     /// Appends a batch. Order (spec §2.3):
-    ///   1. `EventLog::append` per draft, against a *clone* of the live log — all sixteen
-    ///      checks, minting each `Seq`. A rejection returns `StoreError::Append` and discards
-    ///      the clone: the live log, and disk, are untouched, and no SQL has run.
-    ///   2. Once every draft in the batch validates, the clone becomes the live log and ONE
-    ///      transaction inserts every row (`Event::to_row`) and updates
-    ///      `sessions.next_seq`/`updated_at`.
+    ///   1. `EventLog::append` per draft — all sixteen checks, minting each `Seq`. A
+    ///      rejection returns `StoreError::Append`: the live log, and disk, are untouched,
+    ///      and no SQL has run. For a single-draft batch this validates straight against the
+    ///      live log (see the comment at the split below); for two or more drafts it
+    ///      validates against a *clone* first and only swaps the clone in once the whole
+    ///      batch passes.
+    ///   2. Once every draft in the batch validates, ONE transaction inserts every row
+    ///      (`Event::to_row`) and updates `sessions.next_seq`/`updated_at`.
     ///   3. Commit. On failure the live log is now ahead of disk (step 2 already happened
     ///      in-memory) with no un-append API to undo it: the session is marked poisoned and
     ///      `StoreError::Poisoned` is returned. Disk stays authoritative; `load` reloads and
@@ -525,22 +527,45 @@ impl SessionStore {
             return Err(StoreError::SessionClosed(session.clone()));
         }
 
-        // Validate the whole batch against a scratch clone first, so a rejection partway
-        // through leaves the live log — and therefore disk — completely untouched (Global
-        // Constraint 2: no path but `append`/`append_event` ever builds an `EventLog`, and
-        // cloning an already-checked log isn't a second construction path).
-        let mut trial = loaded.log.clone();
-        let mut seqs = Vec::with_capacity(drafts.len());
-        for draft in drafts {
-            let seq = trial
-                .append(draft.at, draft.body.clone())
-                .map_err(StoreError::Append)?;
-            seqs.push(seq);
+        // Fix 3: an empty batch is a true no-op. Falling through to the code below would
+        // still open a transaction, still bump `updated_at` (reordering `list_sessions` for
+        // nothing done), and — if that pointless write happened to fail — would poison a
+        // session that was never actually ahead of disk. Bail out before any of that.
+        if drafts.is_empty() {
+            return Ok(Vec::new());
         }
 
-        // Every draft validated: the batch is now committed to the live log. From this point
-        // a SQL failure is the ahead-of-disk case, not a "nothing happened" rejection.
-        loaded.log = trial;
+        // Fix 2: `EventLog::append` guarantees `self` is unchanged on `Err` (its own doc
+        // comment, crates/events/src/log.rs). For a single draft that guarantee already IS
+        // the atomicity a scratch-clone trial exists to provide: a rejection leaves
+        // `loaded.log` — and disk — untouched with nothing to roll back, so appending
+        // straight to the live log is correct and skips an O(n) clone of the whole log for
+        // the overwhelmingly common one-draft call. Only two-or-more-draft batches need the
+        // clone: appending draft 2 straight to the live log after draft 1 already succeeded
+        // would leave the live log holding draft 1 alone if draft 2 is then rejected — a
+        // partially-applied batch — which only validating against a clone first avoids.
+        let seqs = if let [draft] = drafts {
+            let seq = loaded
+                .log
+                .append(draft.at, draft.body.clone())
+                .map_err(StoreError::Append)?;
+            vec![seq]
+        } else {
+            let mut trial = loaded.log.clone();
+            let mut seqs = Vec::with_capacity(drafts.len());
+            for draft in drafts {
+                let seq = trial
+                    .append(draft.at, draft.body.clone())
+                    .map_err(StoreError::Append)?;
+                seqs.push(seq);
+            }
+            loaded.log = trial;
+            seqs
+        };
+
+        // Every draft validated and is now committed to the live log (directly, or via the
+        // clone swap above). From this point a SQL failure is the ahead-of-disk case, not a
+        // "nothing happened" rejection.
         let next_seq = loaded.log.next_seq();
         let now_ms = self.clock.now_ms();
 
@@ -582,7 +607,20 @@ impl SessionStore {
                 other => StoreError::Sqlite(other),
             })?;
 
-        let found_schema_version = schema_version as u32;
+        // Fix 4: `schema_version as u32` is a fail-open cast in a fail-closed gate — a stored
+        // value like `4294967296` (one past `u32::MAX`) wraps to `0`, which happens to equal
+        // `hephaestus_events::SCHEMA_VERSION` and would silently PASS this gate. `try_from`
+        // makes "does not fit in `u32`" its own rejection instead of a bit-truncated alias.
+        let found_schema_version = match u32::try_from(schema_version) {
+            Ok(version) => version,
+            Err(_) => {
+                return Err(StoreError::EventSchemaVersion {
+                    session: session.clone(),
+                    found: u32::MAX,
+                    expected: hephaestus_events::SCHEMA_VERSION,
+                });
+            }
+        };
         if found_schema_version != hephaestus_events::SCHEMA_VERSION {
             return Err(StoreError::EventSchemaVersion {
                 session: session.clone(),
@@ -643,9 +681,24 @@ impl SessionStore {
         Ok(&loaded.log)
     }
 
-    /// Page events, optionally filtered by `Event::kind()`, starting at `from` and in `Seq`
-    /// order, from the in-memory log (already fully validated on `load`/`append` — this reads
-    /// it, it does not reconstruct it, so it does not itself need to revisit Q10).
+    /// Pages events, optionally filtered by `Event::kind()`, starting at `from` and in `Seq`
+    /// order — a SQL query against the `events` table, not a scan of the in-memory log
+    /// (Fix 1 / Q10 review). `events_kind` is `(session, kind, seq)`: a `kind`-filtered read
+    /// is exactly the query it exists to serve, and reading it through an in-memory filter
+    /// instead orphaned it. Global Constraint 6 does not forbid this — it forbids
+    /// reimplementing the *projection* in SQL (`events::project` stays the only place that
+    /// decides what the model sees); its own text says SQL "reconstitutes the log and answers
+    /// filtered queries", which is precisely this method.
+    ///
+    /// Deliberately does NOT require `session` to be in `self.open`: a session that is on
+    /// disk but not loaded by this process CAN be answered — that is the design (spec §2.1:
+    /// "`events_kind` serves `GetEvents { kinds: [...] }`"; plan: "served by `events_kind`").
+    /// A genuinely absent session (no `sessions` row at all) is still `UnknownSession`.
+    ///
+    /// Deliberately does NOT poison-gate, unlike every other accessor here (`loaded()`). The
+    /// poison flag exists because the in-memory log can run ahead of disk after a failed
+    /// commit (spec §2.3 point 3 / Q3) — but this method reads disk directly, and disk is
+    /// never ahead of itself. There is nothing here for the poison flag to protect against.
     pub fn get_events(
         &self,
         session: &SessionId,
@@ -653,16 +706,61 @@ impl SessionStore {
         limit: u32,
         kinds: Option<&[String]>,
     ) -> Result<Vec<Event>, StoreError> {
-        let loaded = self.loaded(session)?;
-        Ok(loaded
-            .log
-            .events()
-            .iter()
-            .filter(|event| event.seq >= from)
-            .filter(|event| kinds.is_none_or(|kinds| kinds.iter().any(|k| k == event.kind())))
-            .take(limit as usize)
-            .cloned()
-            .collect())
+        let exists: bool = self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sessions WHERE id = ?1)",
+            params![session.as_str()],
+            |row| row.get(0),
+        )?;
+        if !exists {
+            return Err(StoreError::UnknownSession(session.clone()));
+        }
+
+        // `Some(&[])` matches the prior in-memory-filter semantics: an explicit empty kind
+        // list matches nothing, so there is no query worth running.
+        if let Some(kinds) = kinds
+            && kinds.is_empty()
+        {
+            return Ok(Vec::new());
+        }
+
+        let mut values: Vec<Value> = vec![
+            Value::Text(session.as_str().to_string()),
+            Value::Integer(from.0 as i64),
+        ];
+        let mut sql =
+            String::from("SELECT seq, at, body FROM events WHERE session = ?1 AND seq >= ?2");
+        if let Some(kinds) = kinds {
+            // The `kind IN (...)` probe against a fixed `session` is what `events_kind`
+            // exists to serve.
+            let start = values.len() + 1;
+            let placeholders: Vec<String> =
+                (0..kinds.len()).map(|i| format!("?{}", start + i)).collect();
+            sql.push_str(&format!(" AND kind IN ({})", placeholders.join(", ")));
+            values.extend(kinds.iter().map(|k| Value::Text(k.clone())));
+        }
+        let limit_placeholder = values.len() + 1;
+        sql.push_str(&format!(" ORDER BY seq LIMIT ?{limit_placeholder}"));
+        values.push(Value::Integer(i64::from(limit)));
+
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map(params_from_iter(values), |row| {
+            let seq: i64 = row.get(0)?;
+            let at: i64 = row.get(1)?;
+            let body: String = row.get(2)?;
+            Ok((seq as u64, at as u64, body))
+        })?;
+
+        let mut events = Vec::new();
+        for row in rows {
+            let (seq, at, body_json) = row?;
+            events.push(hephaestus_events::row_to_event(
+                seq,
+                session.as_str(),
+                at,
+                &body_json,
+            )?);
+        }
+        Ok(events)
     }
 
     /// Resolves specific seqs against the loaded log — provenance, `source_deltas`,
@@ -670,6 +768,12 @@ impl SessionStore {
     /// omitted rather than erred: every caller in this design derives `seqs` from provenance
     /// already read out of the same log, so a miss here would be a caller bug, not a
     /// user-facing condition this task's `StoreError` vocabulary has a variant for.
+    ///
+    /// Fix 6 (contract, not a bug here): because a miss is silently dropped rather than
+    /// erred, the caller — the dispatch layer — MUST diff the `seqs` it requested against the
+    /// events actually returned and surface any miss itself. This silent-drop behavior is a
+    /// deliberate, adjudicated contract of *this* layer, not an oversight for a future
+    /// `StoreError` variant to duplicate.
     pub fn get_events_by_seq(
         &self,
         session: &SessionId,
@@ -1355,6 +1459,35 @@ mod tests {
         store.append(&session, &[preamble_draft(4)]).unwrap();
     }
 
+    /// Fix 3: an empty batch is a true no-op — no transaction, no `updated_at` bump. Uses two
+    /// `SessionStore`s over the same file with different clocks (1_000 then 5_000) so a bump
+    /// would be visible: `FixedClock` doesn't advance on its own, so a single-store test with
+    /// one fixed `now_ms` couldn't distinguish "updated_at bumped" from "nothing happened".
+    #[test]
+    fn append_with_empty_batch_is_a_no_op() {
+        let path = temp_db_path();
+        let session = {
+            let mut store = SessionStore::open(&path, Box::new(FixedClock::new(1_000))).unwrap();
+            let (session, _) = store.create_session("/repo", "claude", None, None).unwrap();
+            session
+        };
+
+        let mut store = SessionStore::open(&path, Box::new(FixedClock::new(5_000))).unwrap();
+        store.load(&session).unwrap();
+        let before = store.session_summary(&session).unwrap();
+
+        let seqs = store.append(&session, &[]).unwrap();
+        assert_eq!(seqs, Vec::<Seq>::new());
+
+        let after = store.session_summary(&session).unwrap();
+        assert_eq!(
+            after.updated_at, before.updated_at,
+            "an empty batch must not bump `updated_at` (clock now reads 5_000; it must stay \
+             at 1_000, the value from `create_session`) — nothing happened"
+        );
+        assert_eq!(after.next_seq, before.next_seq);
+    }
+
     #[test]
     fn append_rejections_surface_the_variant() {
         let mut store = open_memory_store(1_000);
@@ -1485,9 +1618,88 @@ mod tests {
         }
     }
 
+    /// Fix 1: `get_events` is now a SQL query over the `events` table (using `events_kind`
+    /// for the kind filter), not an in-memory scan of `loaded.log.events()` — so it must
+    /// answer identically whether or not this process happens to have the session loaded.
+    /// Fix 4: `schema_version as u32` on the stored `i64` fails open — `4294967296 as u32`
+    /// wraps to `0`, which equals `hephaestus_events::SCHEMA_VERSION` and would wrongly pass
+    /// the gate. `u32::try_from` must reject it instead.
     #[test]
-    fn get_events_filters_by_kind() {
+    fn load_rejects_an_out_of_range_stored_schema_version() {
+        let path = temp_db_path();
+        let session = {
+            let mut store = SessionStore::open(&path, Box::new(FixedClock::new(1_000))).unwrap();
+            let (session, _) = store.create_session("/repo", "claude", None, None).unwrap();
+            store
+                .conn
+                .execute(
+                    "UPDATE sessions SET schema_version = 4294967296 WHERE id = ?1",
+                    params![session.as_str()],
+                )
+                .unwrap();
+            session
+        };
+
+        let mut store = SessionStore::open(&path, Box::new(FixedClock::new(2_000))).unwrap();
+        let err = store.load(&session).unwrap_err();
+        match err {
+            StoreError::EventSchemaVersion {
+                session: s,
+                expected,
+                ..
+            } => {
+                assert_eq!(s, session);
+                assert_eq!(expected, hephaestus_events::SCHEMA_VERSION);
+            }
+            other => panic!("expected EventSchemaVersion, got {other:?}"),
+        }
+    }
+
+    /// Fix 5: `close_session`'s poison branch (store.rs, on commit failure) had no coverage.
+    #[test]
+    fn close_session_poisoning_requires_reload() {
         let mut store = open_memory_store(1_000);
+        let (session, _) = store.create_session("/repo", "claude", None, None).unwrap();
+
+        // Same technique as `poisoning_requires_reload`: `query_only` makes the commit inside
+        // `close_session` fail.
+        store.conn.execute_batch("PRAGMA query_only = ON;").unwrap();
+
+        let err = store
+            .close_session(&session, SessionEndReason::Closed)
+            .unwrap_err();
+        match err {
+            StoreError::Poisoned(id) => assert_eq!(id, session),
+            other => panic!("expected Poisoned, got {other:?}"),
+        }
+
+        // Sticky, per Global Constraint 5: every further op against this session refuses too.
+        assert!(matches!(
+            store
+                .close_session(&session, SessionEndReason::Closed)
+                .unwrap_err(),
+            StoreError::Poisoned(_)
+        ));
+        assert!(matches!(
+            store.log(&session).unwrap_err(),
+            StoreError::Poisoned(_)
+        ));
+
+        // And a reload clears it, same as every other poisoned session.
+        store
+            .conn
+            .execute_batch("PRAGMA query_only = OFF;")
+            .unwrap();
+        store.load(&session).unwrap();
+        store
+            .close_session(&session, SessionEndReason::Closed)
+            .unwrap();
+    }
+
+    #[test]
+    fn get_events_filters_by_kind_via_sql_including_not_loaded_session() {
+        let path = temp_db_path();
+        let mut store = SessionStore::open(&path, Box::new(FixedClock::new(1_000))).unwrap();
         let (session, _) = store.create_session("/repo", "claude", None, None).unwrap();
 
         store
@@ -1511,6 +1723,99 @@ mod tests {
             "seq order, metrics only"
         );
         assert!(metrics.iter().all(|e| e.kind() == "metric"));
+        drop(store);
+
+        // The not-loaded-session case: a fresh store over the same file that never calls
+        // `load` for this session. Spec: a session on disk but not loaded CAN be answered —
+        // that is the point of serving this from SQL instead of `self.open`.
+        let fresh_store = SessionStore::open(&path, Box::new(FixedClock::new(2_000))).unwrap();
+        let via_disk = fresh_store
+            .get_events(&session, Seq(0), 100, Some(&["metric".to_string()]))
+            .unwrap();
+        assert_eq!(
+            via_disk, metrics,
+            "an unloaded session must be answered identically from disk"
+        );
+    }
+
+    /// Fix 1: events strictly before `from` are excluded.
+    #[test]
+    fn get_events_respects_from() {
+        let mut store = open_memory_store(1_000);
+        let (session, _) = store.create_session("/repo", "claude", None, None).unwrap();
+        store
+            .append(
+                &session,
+                &[
+                    preamble_draft(1),
+                    step_started_draft(2, StepId::new(0, 0)),
+                    user_message_draft(3, StepId::new(0, 0), 0),
+                ],
+            )
+            .unwrap();
+
+        let events = store.get_events(&session, Seq(2), 100, None).unwrap();
+        assert_eq!(
+            events.iter().map(|e| e.seq).collect::<Vec<_>>(),
+            vec![Seq(2), Seq(3)],
+            "events before `from` must be excluded"
+        );
+    }
+
+    /// Fix 1: `limit` actually truncates a longer result, not just caps an already-short one.
+    #[test]
+    fn get_events_limit_truncates() {
+        let mut store = open_memory_store(1_000);
+        let (session, _) = store.create_session("/repo", "claude", None, None).unwrap();
+        store
+            .append(
+                &session,
+                &[
+                    preamble_draft(1),
+                    step_started_draft(2, StepId::new(0, 0)),
+                    user_message_draft(3, StepId::new(0, 0), 0),
+                ],
+            )
+            .unwrap();
+
+        let events = store.get_events(&session, Seq(0), 2, None).unwrap();
+        assert_eq!(
+            events.iter().map(|e| e.seq).collect::<Vec<_>>(),
+            vec![Seq(0), Seq(1)],
+            "limit must truncate a 4-event result down to 2"
+        );
+    }
+
+    /// Fix 1: a genuinely absent session (no `sessions` row at all) is still `UnknownSession`
+    /// — only the "on disk but not loaded" case changed.
+    #[test]
+    fn get_events_unknown_session_still_errors() {
+        let store = open_memory_store(0);
+        let missing = SessionId::new("missing");
+        let err = store.get_events(&missing, Seq(0), 10, None).unwrap_err();
+        match err {
+            StoreError::UnknownSession(id) => assert_eq!(id, missing),
+            other => panic!("expected UnknownSession, got {other:?}"),
+        }
+    }
+
+    /// Fix 1: `get_events` reads disk directly, and disk is never ahead of itself — so unlike
+    /// every other accessor here (`loaded()`), a poisoned in-memory log does not block it.
+    #[test]
+    fn get_events_is_not_poison_gated() {
+        let mut store = open_memory_store(1_000);
+        let (session, _) = store.create_session("/repo", "claude", None, None).unwrap();
+
+        store.conn.execute_batch("PRAGMA query_only = ON;").unwrap();
+        let err = store.append(&session, &[preamble_draft(1)]).unwrap_err();
+        assert!(matches!(err, StoreError::Poisoned(_)));
+
+        let events = store.get_events(&session, Seq(0), 10, None).unwrap();
+        assert_eq!(
+            events.len(),
+            1,
+            "only `session_started`; the poisoned append never committed"
+        );
     }
 
     #[test]
