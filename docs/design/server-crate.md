@@ -598,8 +598,9 @@ pub struct RpcError {
 | `-32005` | **Storage** | SQLite, JSON, or IO failure |
 | `-32006` | **Subscription** | not subscribed |
 | `-32007` | **Approval** | unknown approval id |
+| `-32008` | **Not found** | the session exists; the thing asked for inside it does not |
 
-Eight application categories, chosen so that **each implies a different client action** — give
+Nine application categories, chosen so that **each implies a different client action** — give
 up on a feature, reload a session, fix params, show a rejection, report a broken disk. One code
 per error variant would be a numeric re-encoding of the type system and would need a spec bump
 per variant; the typed value belongs in `data`, which is what `data` is for.
@@ -620,6 +621,13 @@ pub enum ErrorData {
     Storage { detail: String, io_kind: Option<String> },
     Subscription { session: SessionId },
     Approval { approval: ApprovalId },
+    /// `log/eventsBySeq` naming seqs the log does not hold — carries the MISSING subset, not
+    /// the requested one. Deliberately **not** `-32602`: those params decoded perfectly, the
+    /// seqs are simply absent, and claiming a decode failure is the same category error as
+    /// answering `-32601` for an unserved method (§5.2). Deliberately **not** `-32001`
+    /// either: that category is session *lifecycle* (unknown / closed / poisoned), and folding
+    /// a lookup miss into it would dilute the one thing a client routes on.
+    UnknownSeq { session: SessionId, seqs: Vec<Seq> },
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
@@ -731,11 +739,26 @@ Because the dispatch thread owns both the store and the subscription set, the fi
 not locking:
 
 1. Record the subscription and snapshot `next_seq`.
-2. Emit historical events `[from_seq, snapshot)` from SQLite.
+2. Emit historical events `[from_seq, snapshot)` from SQLite. If `from_seq > snapshot` the
+   historical range is **empty**, not inverted — never emit events below `from_seq`.
 3. Live events (all with `seq >= snapshot`) flow from the append path as `stream/event`
    notifications.
 
 Since only the dispatch thread appends, nothing can interleave between 1 and 2.
+
+**The streaming contract, stated once so it cannot be read narrowly:** *the notifications a
+subscriber receives are exactly the events appended to that session while it was subscribed —
+regardless of which method caused the append.* `log/append` is not privileged.
+`session/close` appends a `SessionEnded`, and `session/resume` appends repairs; both mint real
+seqs and both must notify. A subscriber that misses them ends up with a hole in its view while
+believing it is current up to `next_seq`, which is worse than an obvious gap.
+
+This is not tidiness. The event stream exists so a UI can watch a turn *run*, and when `core`
+lands, turn events will not come from `log/append` either — they will be appended by the loop
+inside the server. Exempting server-side appends now would set a precedent that the very first
+thing `core` does would violate. Mechanically: every `SessionStore` method that appends returns
+the seqs it minted, and dispatch fans them out through the one notification path, ordered
+before the response as always.
 
 ---
 

@@ -227,6 +227,8 @@ pub mod codes {
     pub const STORAGE: i32 = -32005;
     pub const SUBSCRIPTION: i32 = -32006;
     pub const APPROVAL: i32 = -32007;
+    /// The session exists; the thing asked for inside it does not.
+    pub const NOT_FOUND: i32 = -32008;
 }
 
 #[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
@@ -244,6 +246,10 @@ pub enum ErrorData {
     Storage { detail: String, io_kind: Option<String> },
     Subscription { session: SessionId },
     Approval { approval: ApprovalId },
+    /// `log/eventsBySeq` naming seqs the log does not hold — carries the MISSING subset.
+    /// NOT `-32602`: those params decoded fine. NOT `-32001`: that category is session
+    /// lifecycle, and folding a lookup miss into it dilutes what a client routes on.
+    UnknownSeq { session: SessionId, seqs: Vec<Seq> },
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
@@ -266,6 +272,7 @@ impl ErrorData {
     ///   Storage                            => STORAGE
     ///   Subscription                       => SUBSCRIPTION
     ///   Approval                           => APPROVAL
+    ///   UnknownSeq                         => NOT_FOUND
     pub fn code(&self) -> i32;
 }
 
@@ -312,7 +319,12 @@ In `rpc.rs`:
 
 In `error.rs`:
 8. `code_mapping_is_stable` — assert the exact integer for every `ErrorData` variant against
-   the table in spec §5.6. These numbers are wire format; this test is what freezes them.
+   the table in spec §5.6, **including `UnknownSeq → -32008`**. These numbers are wire format;
+   this test is what freezes them.
+8b. `unknown_seq_is_not_invalid_params` — assert `ErrorData::UnknownSeq{..}.code()` is
+   `-32008` and explicitly `!= codes::INVALID_PARAMS`, with a comment: the params decoded
+   fine, the seqs are simply absent. Same shape of mistake as `-32601` for an unserved method,
+   pointed the other way.
 9. `codes_are_in_the_reserved_server_range` — every application code is within
    `-32099..=-32000`, as JSON-RPC 2.0 requires for implementation-defined server errors.
 10. `from_data_never_disagrees_with_code` — for one value of each `ErrorData` variant,
@@ -536,6 +548,9 @@ In `view.rs`:
     `ToolSchemaSnapshot`s with real `input_schema` JSON objects; assert both survive conversion
     and round-trip. `tools` has only ever been exercised empty, which proves nothing about the
     nested `serde_json::Value`.
+12b. `error_data_tags_are_pinned` — assert the literal `"kind"` value for every `ErrorData`
+    variant, `"unknown_seq"` included, and that `UnknownSeq` round-trips with a non-empty
+    `seqs` vector (the missing subset must survive as typed data, not prose).
 13. `node_bodies_use_the_role_tag` — assert a converted `ContextView`'s JSON contains
     `"role":"assistant"` and `"role":"tool_result"`, pinning events Task 9's shape from the
     consumer side too.
@@ -1033,9 +1048,19 @@ Dispatch rules:
 - **Subscription ordering** (spec §6.2): on `Subscribe`, record the subscription and snapshot
   `next_seq` first, then emit historical events `[from_seq, snapshot)`, then let live appends
   flow. Because only this thread appends, nothing interleaves.
-- On a successful `log/append` to a watched session, the `stream/event` notifications are
-  ordered **before** the `appended` response in the returned `Vec`, so a subscriber never sees
-  a response citing a `Seq` it has not been shown.
+- **Every append notifies, not just `log/append`.** The contract (spec §6.2) is that a
+  subscriber receives exactly the events appended while subscribed, regardless of which method
+  caused them. `session/close` appends a `SessionEnded` and `session/resume` appends repairs;
+  both mint real seqs and both MUST push `stream/event` notifications. Route all three through
+  one notification helper — do not special-case `log/append`. When `core` lands, turn events
+  will arrive this way too, so a `log/append`-only stream would break on day one.
+- Notifications are ordered **before** the response in the returned `Vec`, so a subscriber
+  never sees a response citing a `Seq` it has not been shown.
+- `log/eventsBySeq` diffs requested against returned and, when any seq is absent, answers
+  `-32008` with `ErrorData::UnknownSeq { session, seqs }` carrying the **missing subset**.
+  Never `-32602` — the params decoded fine.
+- On `stream/subscribe`, if `from_seq > snapshot` the historical range is **empty**. Do not
+  emit events below `from_seq`.
 
 `StoreError → ErrorData` mapping (exhaustive, no `_` arm):
 
@@ -1082,12 +1107,38 @@ Dispatch rules:
     `-32001`, `Session { state: Unknown }`.
 11. `resume_reports_repairs` — a session with an unanswered call; `session/resume` →
     `SessionResumed` whose `repaired` lists the synthetic result.
+12. `events_by_seq_reports_missing_seqs` — **the mandated diff path, currently untested.**
+    Request a mix of present and absent seqs; assert `-32008`,
+    `ErrorData::UnknownSeq { seqs }` listing **exactly** the absent ones (not the requested
+    set, not all of them), and that the code is **not** `-32602`. Then the all-present case
+    returns `Events` normally.
+13. `events_filters_by_kind_through_dispatch` — pin the residency split: `log/events` with
+    `kinds: Some(["metric"])` returns only metric events, proving dispatch forwards the filter
+    to the store rather than reading everything and filtering in memory.
+14. `second_initialize_is_a_bad_frame` — a second `initialize` on the same connection →
+    `-32600` with `ErrorData::BadFrame`.
+15. `two_subscriptions_are_isolated` — subscribe to sessions A and B; an append to A pushes
+    exactly one notification naming A and none naming B; unsubscribing A leaves B streaming.
+16. `subscribe_from_beyond_the_end_emits_nothing` — `from_seq` greater than `next_seq` emits
+    **no** historical notifications (not the whole log, not an inverted range), then streams
+    subsequent appends normally.
+17. `close_and_resume_notify_subscribers` — **the streaming-completeness test.** Subscribe,
+    then (a) `session/close` pushes a `stream/event` for the `SessionEnded` before the
+    `session_closed` response; and (b) on a session needing repair, `session/resume` pushes one
+    notification per repaired event before the `session_resumed` response. Assert the seqs in
+    the notifications match those in `repaired`.
 
 ### Acceptance criteria
 
 - `handle` performs no IO and spawns no thread.
 - The `StoreError → ErrorData` match is exhaustive with no `_` arm, and every code comes from
   `ErrorData::code()` — grep for a literal `-320` outside `error.rs` returns nothing.
+- Every dispatch error carries `data: Some(..)`. Grep for `data: None` outside the three
+  envelope-level constructors (`parse_error`, `invalid_request`, `method_not_found`) returns
+  nothing — a dispatch error without a typed value defeats the Q2 ruling.
+- Exactly one notification helper; `log/append`, `session/close`, and `session/resume` all use
+  it. Tests 15 and 17 are the guards.
+- Any placeholder string uses a named constant, not a bare `"<unknown>"` literal.
 - Test 8 is table-driven off `not_yet_served`, not a hand-written list.
 - `cargo test -p hephaestus-server` green; `python3 scripts/check_boundaries.py` green.
 
@@ -1157,6 +1208,12 @@ pub enum ServeError { Io(std::io::Error) }
 - `transport.rs` contains no `SessionStore`, no `EventLog`, and no `Request` matching — if it
   does, logic has leaked out of Task 6. It may construct `-32700`/`-32600`/`-32601` envelope
   errors, and nothing else.
+- **`log/export` writes a client-supplied path, and `serve_stdio` is what makes that
+  acceptable.** Add a comment on `serve_stdio` recording the coupling: the writable-path
+  request is safe only because the transport is a local pipe to a process the operator started
+  (design.md 1.3, author-only). If a future transport listens on anything but a unix socket
+  with filesystem permissions, `log/export` must become a streamed response first — spec §10
+  Q7. This is a documented precondition of the transport, not of the export method.
 - Test 4 present (the U+2028 escape, spec §10 Q6).
 - `cargo test -p hephaestus-server` green; `python3 scripts/check_boundaries.py` green.
 
