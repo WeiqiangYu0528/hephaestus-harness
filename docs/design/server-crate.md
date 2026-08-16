@@ -237,28 +237,82 @@ worklist.**
 
 ```
 validate(&log) → Err(violations)
-  for each LogViolation::UnansweredCall { step, call }:
-      find the ToolCallDispatched/ToolCallSkipped event for `call`  → its (step, slot)
-      append ToolResult { call, step, slot,
-                          outcome: Synthetic { Aborted, "Interrupted by process exit." } }
-  for each LogViolation::UnclosedTurn { turn }:
+
+  pass 1 — for each LogViolation::UnansweredCall { step, call }:
+      (a) call WAS dispatched or skipped  → read that event's exact (step, slot)
+      (b) call was DECLARED but never dispatched → take (step, slot) from the
+          AssistantMessage's own `calls[i]`, and first append
+              ToolCallSkipped { call, step, slot, reason: Aborted }
+      then, in both cases:
+          append ToolResult { call, step, slot,
+                              outcome: Synthetic { Aborted, "Interrupted by process exit." } }
+
+  pass 2 — for each LogViolation::UnclosedTurn { turn }:
       append TurnEnded { turn, reason: Interrupted }
 ```
 
-Two details the events design forces:
+### 4.1 The two crash windows
 
-- The synthetic result must carry the **dispatch's exact `(step, slot)`**, or
-  `AppendError::ResultCoordinateMismatch` rejects it. Recovery therefore reads the dispatch
-  event, it does not guess from the violation (`UnansweredCall` carries `step` but not `slot`).
+Case (a) is the obvious one: a tool was running when the process died.
+
+Case (b) is the **commoner** one, and an earlier draft of this spec missed it entirely. The gap
+between appending an `AssistantMessage` and appending its `ToolCallDispatched` events is not
+microseconds — the approval flow sits inside it (`ApprovalRequested` → *wait for a human* →
+`ApprovalDecided` → `ToolCallDispatched`). "Crashed, or was killed, while an approval prompt sat
+unanswered" is therefore a routine way for this process to die, and it lands squarely in case
+(b). Without a repair for it, `validate()` reports `UnansweredCall` forever, `repair` returns
+`Err`, and `resume` returns `StoreError::Recovery` permanently: the session is dead with no
+path back. That is data loss dressed up as caution.
+
+The repair involves **no guessing**. The `AssistantMessage` is the authoritative declaration of
+a call's coordinate — `calls[i].slot == i` is an append-time invariant (`SlotNotDense`) and the
+step is the message's own — so `(step, slot)` is *derived* from the same source `validate()`
+itself reads. And the vocabulary was built for this: `ToolCallSkipped` means "the call was never
+dispatched", which is exactly what happened, and `SyntheticReason::Aborted` is documented in
+`events` as "the session was aborted **before the call could run**". The repair path simply was
+not wired to vocabulary that already anticipated it.
+
+Auto-healing does not hide anything from the operator, either: every repair is reported in
+`SessionResumed.repaired`, so a UI can say *"this call never started; I marked it aborted."*
+The alternative surfaces nothing and recovers nothing.
+
+### 4.2 Rules the events design forces
+
+- The synthetic result must carry the **exact `(step, slot)`** its dispatch (case a) or its
+  declaration (case b) names, or `AppendError::ResultCoordinateMismatch` rejects it.
+  `UnansweredCall` carries `step` but not `slot`, so recovery always reads the coordinate from
+  an event rather than reconstructing it.
+- Synthetic results are appended **before** any `TurnEnded`, so a turn closes over a log whose
+  calls are already answered.
 - `TurnEndReason::Interrupted` is emitted **only here**. No loop path produces it, so its
   presence in a log is unambiguous evidence of a process death — which is exactly why the
   variant exists.
+- **Any append rejected during repair becomes residue, never a panic.** Repair runs against a
+  log it did not build and must treat every `AppendError` as "this violation could not be
+  fixed". Two real cases: a duplicate `ToolCallDispatched` (a legal sequence) where the
+  coordinate lookup and the open-call set disagree, and a `Replace` range covering a
+  *declared-but-undispatched* call — `ReplaceAcrossOpenCall` guards dispatched calls only, so
+  compaction can legally shadow a case-(b) call's step and the repair's append then hits
+  `AppendIntoShadowedRange`. Neither is a crash; both are residue.
+
+### 4.3 What a failed repair leaves behind
+
+`repair` takes `&mut EventLog` and appends as it goes, so **on `Err` the log may already have
+been mutated**. Its contract is therefore: *on error, discard the log and reload from disk.*
+There is one way that matters beyond tidiness — if a dispatch's coordinate diverges from the
+`AssistantMessage`'s declaration (`validate` reports `SlotMismatch`), pass 1's append is
+permanent and wrong for any caller that keeps the log.
+
+`resume` is immune because it repairs a **clone** and swaps it in only on success, so a failed
+recovery leaves the store's live log untouched. A `StoreError::Recovery` therefore leaves the
+session **loaded, unpoisoned, and writable** — deliberately. Poisoning means "in-memory is
+ahead of disk, reload to converge", which would be a lie here: disk is fine, the log is simply
+structurally invalid, and reloading changes nothing. The honest signal is the typed violation
+list.
 
 Repairs are appended through the normal path, so they are themselves invariant-checked, and a
 `validate()` re-run after repair must return `Ok(())`. If it does not, the session is refused
 with the remaining violations rather than served half-repaired.
-
----
 
 ## 5. The protocol
 
@@ -505,7 +559,12 @@ pub struct SessionSummary {
 #[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
 #[serde(tag = "repair", rename_all = "snake_case")]
 pub enum RepairAction {
+    /// Case (a): the call was dispatched and never answered — one append.
     SyntheticResult { call: ToolCallId, seq: Seq },
+    /// Case (b): the call was declared by an `AssistantMessage` and never dispatched — two
+    /// appends. Kept distinct from `SyntheticResult` because the operator-visible difference
+    /// is real: "the tool ran and we lost the result" versus "the tool never started".
+    UndispatchedCall { call: ToolCallId, skip_seq: Seq, result_seq: Seq },
     TurnInterrupted { turn: TurnId, seq: Seq },
 }
 ```

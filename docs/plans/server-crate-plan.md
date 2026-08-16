@@ -522,8 +522,9 @@ In `response.rs`:
    `"session_closed"`, `"appended"`, `"events"`, `"context"`, `"subscribed"`,
    `"unsubscribed"`, `"exported"`). These are wire format; a round-trip test passes under any
    self-consistent encoding and would not catch a rename.
-9. `repair_actions_round_trip` — both variants, with the literal `"repair"` values
-   `"synthetic_result"` and `"turn_interrupted"` asserted.
+9. `repair_actions_round_trip` — **all three** variants, with the literal `"repair"` values
+   `"synthetic_result"`, `"undispatched_call"` and `"turn_interrupted"` asserted. The third
+   covers the declared-but-never-dispatched crash window (server spec §4.1).
 
 In `view.rs`:
 10. `context_view_mirrors_the_projection` — build a small `EventLog` (preamble, user message,
@@ -826,71 +827,154 @@ In `crates/server/tests/load_budget.rs`:
 
 ### Goal
 
-Turn `validate()`'s violation list into a repair worklist. Recovery appends, never truncates.
+Turn `validate()`'s violation list into a repair worklist. Recovery appends, never truncates,
+and never guesses a coordinate.
 
 ### API
 
 ```rust
 /// Repairs a loaded log in place by APPENDING. Never truncates, never rewrites.
 ///
-/// For each `LogViolation::UnansweredCall { step, call }`: find that call's
-/// `ToolCallDispatched`/`ToolCallSkipped` event to recover its EXACT `(step, slot)` — guessing
-/// trips `AppendError::ResultCoordinateMismatch` — and append
-/// `ToolResult { call, step, slot, outcome: Synthetic { Aborted, .. } }`.
+/// PASS 1 — for each `LogViolation::UnansweredCall { step, call }`:
+///   (a) the call HAS a `ToolCallDispatched`/`ToolCallSkipped` event → use that event's exact
+///       `(step, slot)`;
+///   (b) the call was DECLARED by an `AssistantMessage` but never dispatched → take
+///       `(step, slot)` from that message's own `calls[i]` and first append
+///       `ToolCallSkipped { call, step, slot, reason: Aborted }`, which opens the call at its
+///       declared coordinate.
+///   Then in both cases append
+///   `ToolResult { call, step, slot, outcome: Synthetic { Aborted, .. } }`.
 ///
-/// For each `LogViolation::UnclosedTurn { turn }`: append
-/// `TurnEnded { turn, reason: Interrupted }`. That reason is emitted ONLY here; no loop path
-/// produces it, so its presence in a log is unambiguous evidence of a process death.
+/// PASS 2 — for each `LogViolation::UnclosedTurn { turn }`: append
+/// `TurnEnded { turn, reason: Interrupted }`. That reason is emitted ONLY here.
 ///
-/// Re-runs `validate` afterwards and returns `Err` with the residue rather than reporting a
-/// half-repaired session.
+/// Pass 1 runs entirely before pass 2 so a turn closes over a log whose calls are answered.
+///
+/// # On error, the log may already be mutated
+/// `repair` appends as it goes. On `Err` the caller MUST discard this log and reload from
+/// disk — do not keep repairing or serving it. This matters beyond tidiness: if a dispatch's
+/// coordinate diverges from the `AssistantMessage`'s declaration (`validate` reports
+/// `SlotMismatch`), pass 1's append is permanent and wrong. `SessionStore::resume` is immune
+/// because it repairs a clone.
+///
+/// # Append rejections are residue, never panics
+/// This function repairs a log it did not build. EVERY `AppendError` is caught and the
+/// corresponding violation is carried into the residue. Do NOT `unwrap`/`expect` on an
+/// append. Two real cases: duplicate `ToolCallDispatched` events (a legal sequence) where the
+/// coordinate lookup and the open-call set disagree, and a `Replace` range covering a
+/// declared-but-undispatched call, where the repair's append hits `AppendIntoShadowedRange`.
 pub fn repair(
     log: &mut EventLog,
     now: Timestamp,
 ) -> Result<Vec<RepairAction>, Vec<LogViolation>>;
 
-/// Locates the dispatch event for `call` and returns its `(StepId, u16)`.
+/// The dispatch/skip event's coordinate for `call`, if one exists (case a).
 fn dispatch_coordinate(log: &EventLog, call: &ToolCallId) -> Option<(StepId, u16)>;
 
+/// The coordinate an `AssistantMessage` DECLARES for `call` (case b). Authoritative: the
+/// assistant message is where `calls[i].slot == i` is an append-time invariant, and it is the
+/// same source `validate()` reads, so this is derivation, not guesswork.
+fn declared_coordinate(log: &EventLog, call: &ToolCallId) -> Option<(StepId, u16)>;
+
 impl SessionStore {
-    /// `load` + `repair`, persisting any repairs through the normal `append` path so they are
+    /// `load` + `repair`, persisting repairs through the normal `append` path so they are
     /// themselves invariant-checked.
+    ///
+    /// Repairs a CLONE and swaps it in only on success, so a failed recovery leaves the live
+    /// log untouched. Returns early with no repair work when `validate` is already `Ok`.
+    ///
+    /// # State after `StoreError::Recovery`
+    /// The session is left **loaded, unpoisoned, and writable** — deliberate. Poisoning means
+    /// "in-memory is ahead of disk, reload to converge", which would be a lie here: disk is
+    /// fine and the log is simply structurally invalid. The honest signal is the typed
+    /// violation list.
+    ///
+    /// Refuses a closed session (`StoreError::SessionClosed`) like every other mutation path:
+    /// appending past a `SessionEnded` is indefensible, and `close_session` does not call
+    /// `validate`, so closed-but-invalid sessions are real.
     pub fn resume(&mut self, session: &SessionId)
         -> Result<(Seq, Vec<RepairAction>), StoreError>;
 }
 ```
 
-Order matters: append synthetic results **before** `TurnEnded`, so the turn closes over a log
-whose calls are already answered.
+`RepairAction` gains a third variant in `protocol` (spec §5.5) — update Task 2's
+`repair_actions_round_trip` accordingly:
 
-### Tests (inline in `recovery.rs`)
+```rust
+pub enum RepairAction {
+    SyntheticResult { call: ToolCallId, seq: Seq },
+    /// Case (b): declared, never dispatched — two appends.
+    UndispatchedCall { call: ToolCallId, skip_seq: Seq, result_seq: Seq },
+    TurnInterrupted { turn: TurnId, seq: Seq },
+}
+```
 
-1. `clean_log_needs_no_repair` — a well-formed session (the spec §8.1 shape) returns an empty
-   `Vec<RepairAction>` and appends nothing.
-2. `unanswered_call_gets_a_synthetic_result` — dispatch a call at `(0,0)` slot 1 and never
-   answer it; `repair` appends a `ToolResult` with **step `(0,0)` and slot 1**, outcome
-   `Synthetic { Aborted, .. }`; `validate` then returns `Ok(())`.
-3. `repair_uses_the_dispatch_slot_not_a_guess` — dispatch at slot **2** (not 0), with the
-   assistant message declaring three calls. Assert the synthetic result carries slot 2. Then
-   assert directly that appending a result at slot 0 instead would fail with
-   `ResultCoordinateMismatch` — proving the lookup is necessary, not incidental.
-4. `unclosed_turn_is_interrupted` — `TurnEnded { reason: Interrupted }` appended, and it is the
-   only place in the whole crate that constructs that variant (grep assertion in review).
-5. `results_are_appended_before_turn_end` — with both violations present, assert the synthetic
-   result's `Seq` is lower than the `TurnEnded`'s.
-6. `repair_is_idempotent` — running `repair` twice appends nothing the second time.
-7. `unrepairable_log_reports_residue` — a log with a violation `repair` cannot fix (an
-   `OrphanResult`) returns `Err` listing it, and the store's `resume` maps it to
-   `StoreError::Recovery`.
-8. `resume_persists_repairs` — after `resume`, a fresh `SessionStore` over the same file loads
-   a log that already contains the repairs and validates clean.
+### Tests (inline in `recovery.rs` unless noted)
+
+1. `clean_log_needs_no_repair` — a well-formed session **shaped exactly like spec §8.1**
+   (session_started, preamble, turn_started, step_started, user_message, assistant_message with
+   one call, dispatch, result, step_ended, turn_ended) returns an empty `Vec<RepairAction>` and
+   appends nothing. Build this as a shared `fn clean_session()` fixture and reuse it below —
+   the other tests should differ from a *valid* baseline by exactly one defect.
+2. `unanswered_call_gets_a_synthetic_result` — case (a): dispatch a call at `(0,0)` slot 1 and
+   never answer it; `repair` appends a `ToolResult` with **step `(0,0)`, slot 1**, outcome
+   `Synthetic { Aborted, .. }`, reported as `RepairAction::SyntheticResult`; `validate` then
+   returns `Ok(())`.
+3. `repair_uses_the_dispatch_slot_not_a_guess` — dispatch at slot **2** with the assistant
+   message declaring three calls; assert the synthetic result carries slot 2. Then assert that
+   appending a result at slot 0 instead fails with `ResultCoordinateMismatch` — proving the
+   lookup is necessary, not incidental.
+4. `undispatched_call_is_skipped_then_answered` — **case (b), the ruling's test.** Append an
+   `AssistantMessage` declaring one call at slot 0 and then *nothing else* (the
+   assistant→dispatch crash window). `repair` appends **two** events in order —
+   `ToolCallSkipped { step, slot: 0, reason: Aborted }` then the `Synthetic { Aborted }`
+   result — reports one `RepairAction::UndispatchedCall { skip_seq, result_seq }` with
+   `skip_seq < result_seq`, and `validate` then returns `Ok(())` (clearing both
+   `UnansweredCall` **and** `SkippedWithoutSyntheticResult`).
+5. `undispatched_repair_uses_the_declared_slot` — the assistant message declares three calls
+   and the crash lands before any dispatch; assert each synthetic result carries the slot its
+   `calls[i]` declared (0, 1, 2), not a positional guess.
+6. `multiple_unanswered_calls_in_one_step` — an assistant message with three calls where call 0
+   is answered, call 1 is dispatched-unanswered (case a), and call 2 is undispatched (case b).
+   Assert all three slots end up filled, the two repairs are reported with the right variants,
+   and `validate` is `Ok(())`. This is the mixed case the single-defect tests cannot reach.
+7. `unclosed_turn_is_interrupted` — `TurnEnded { reason: Interrupted }` appended, and it is the
+   only place in the crate that constructs that variant (grep assertion in review).
+8. `results_are_appended_before_turn_end` — with both a case-(a) violation and an unclosed
+   turn, assert the synthetic result's `Seq` is lower than the `TurnEnded`'s.
+9. `repair_is_idempotent` — running `repair` twice appends nothing the second time.
+10. `append_rejection_becomes_residue_not_a_panic` — construct the duplicate-`ToolCallDispatched`
+    divergence (two dispatch events for one call at different coordinates) and assert `repair`
+    returns `Err` carrying the unfixed `UnansweredCall` **and does not panic**. There must be no
+    `unwrap`/`expect` on an append anywhere in `recovery.rs`.
+11. `unrepairable_log_reports_residue` — a violation `repair` cannot fix (an `OrphanResult`)
+    returns `Err` listing it; `resume` maps it to `StoreError::Recovery`.
+
+In `store.rs`:
+12. `resume_persists_repairs` — after `resume`, a fresh `SessionStore` over the same file loads
+    a log that already contains the repairs and validates clean. **Assert the durable content**,
+    not just the count: the reloaded log's repaired `ToolResult` carries
+    `Synthetic { Aborted, .. }` at the expected `(step, slot)`.
+13. `resume_leaves_the_live_log_untouched_on_residue` — resume a session whose log has an
+    `OrphanResult`; assert `StoreError::Recovery`, **and** that `store.log(&s)?.len()` is
+    unchanged from before the call — the clone absorbed the partial repair.
+14. `resume_after_recovery_error_is_not_poisoned` — following test 13, the session still
+    answers `log`/`get_events` and is not `Poisoned`.
+15. `resume_refuses_a_closed_session` — `close_session`, then `resume` →
+    `StoreError::SessionClosed`, and no event was appended.
+16. `resume_on_a_valid_log_returns_early` — a clean session resumes with an empty repair list
+    and appends nothing (assert `next_seq` unchanged).
 
 ### Acceptance criteria
 
 - `repair` only appends; grep `recovery.rs` for any truncation or mutation of `log.events()`.
+- **No `unwrap`/`expect` on any append in `recovery.rs`** — test 10 is the guard.
 - `TurnEndReason::Interrupted` is constructed in exactly one place in the crate.
-- Test 3 present — it is what proves the dispatch lookup is load-bearing.
-- `cargo test -p hephaestus-server` green; `python3 scripts/check_boundaries.py` green.
+- Tests 3, 4, 5 present — 3 proves the dispatch lookup is load-bearing, 4 and 5 prove the
+  declared-coordinate repair is derivation rather than guesswork.
+- `resume` refuses closed sessions and repairs a clone.
+- `cargo test -p hephaestus-server` green; `cargo test -p hephaestus-protocol` green (the
+  `RepairAction` variant); `python3 scripts/check_boundaries.py` green.
 
 ---
 
