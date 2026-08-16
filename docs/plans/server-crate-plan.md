@@ -112,6 +112,7 @@ pub const PROTOCOL_VERSION: u32 = 0;
 pub struct JsonRpcVersion;
 
 impl JsonRpcVersion { pub const AS_STR: &'static str = "2.0"; }
+impl Serialize for JsonRpcVersion { /* emits the literal "2.0" */ }
 impl<'de> Deserialize<'de> for JsonRpcVersion { /* rejects anything but "2.0" */ }
 
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Serialize, Deserialize)]

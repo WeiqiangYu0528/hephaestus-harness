@@ -279,6 +279,7 @@ answered in §5.6: `code` is a **coarse routing category**, and the full typed v
 #[derive(Clone, Copy, PartialEq, Eq, Debug)] // Serialize is hand-written: derived unit-struct Serialize emits null, not "2.0"
 pub struct JsonRpcVersion;
 
+impl Serialize for JsonRpcVersion { /* emits the literal "2.0" */ }
 impl<'de> Deserialize<'de> for JsonRpcVersion { /* accepts only "2.0" */ }
 
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Serialize, Deserialize)]
