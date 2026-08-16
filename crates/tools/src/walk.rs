@@ -104,9 +104,10 @@ pub struct WalkResult {
     pub unreadable: Vec<(PathBuf, io::Error)>,
 }
 
-/// A glob compiled to a regex over the relative path (spec §8.6). `**/` -> `(?:[^/]+/)*`,
-/// `*` -> `[^/]*`, `?` -> `[^/]`, `[a-z]` passed through, everything else escaped. `*` does
-/// not match a leading dot. No brace expansion.
+/// A glob compiled to a regex over the relative path (spec §8.6). `**/` -> `(?:[^/]+/)*`, a
+/// trailing `/**` -> `(?:/[^/]+)+`, a bare `**` -> `.*`, `*` -> `[^/]*`, `?` -> `[^/]`,
+/// `[a-z]` passed through, everything else escaped. `*` does not match a leading dot; `**` in
+/// any position does — it is a segment operator, not a name matcher. No brace expansion.
 #[derive(Debug)]
 pub struct GlobMatcher {
     re: regex::Regex,
@@ -122,6 +123,16 @@ impl GlobMatcher {
             ));
         }
 
+        // Bare "**": the whole pattern is the segment operator alone. Per the spec's amended
+        // translation table (§8.6), it matches every relative path the walker yields — `**` is
+        // a segment operator, not a name matcher, so (like `**/`) it carries no opinion about a
+        // leading dot either.
+        if pattern == "**" {
+            return regex::Regex::new("^.*$")
+                .map(|re| GlobMatcher { re })
+                .map_err(|e| format!("invalid glob pattern {pattern:?}: {e}"));
+        }
+
         let chars: Vec<char> = pattern.chars().collect();
         let mut re_src = String::from("^");
         let mut i = 0;
@@ -131,6 +142,22 @@ impl GlobMatcher {
         let mut at_segment_start = true;
 
         while i < chars.len() {
+            // Trailing "/**": the pattern ends with this three-char suffix. Consumed as a unit
+            // — including the `/` — so the literal prefix before it (e.g. "src") cannot
+            // accidentally prefix-match something unrelated like "srcx". Per the spec's amended
+            // translation table this is "one or more path segments", following `**/`'s own
+            // dotfile precedent: segments matched by `[^/]+` are not excluded for a leading dot.
+            if chars[i] == '/'
+                && chars.get(i + 1) == Some(&'*')
+                && chars.get(i + 2) == Some(&'*')
+                && i + 3 == chars.len()
+            {
+                re_src.push_str("(?:/[^/]+)+");
+                i += 3;
+                at_segment_start = false;
+                continue;
+            }
+
             match chars[i] {
                 '*' if chars.get(i + 1) == Some(&'*') && chars.get(i + 2) == Some(&'/') => {
                     re_src.push_str("(?:[^/]+/)*");
@@ -244,6 +271,39 @@ mod tests {
     }
 
     #[test]
+    fn trailing_double_star_matches_nested_files_under_the_prefix() {
+        // Task 3 review finding I2: `Glob::description` promises "`**` matches zero or more
+        // path segments" for `**` in any position, but only the three-char `**/` sequence had
+        // segment semantics — `src/**` degraded to two single `*` translations and silently
+        // missed nested files. Pinned per the amended spec §8.6 translation table.
+        let m = GlobMatcher::compile("src/**").unwrap();
+        assert!(m.is_match("src/a.rs"));
+        assert!(m.is_match("src/a/b.rs"));
+        assert!(!m.is_match("srcx/a.rs"));
+    }
+
+    #[test]
+    fn bare_double_star_matches_every_relative_path() {
+        // The other half of I2: a pattern that is exactly `**`, with no other characters,
+        // matches every relative path the walker yields — top-level or nested.
+        let m = GlobMatcher::compile("**").unwrap();
+        assert!(m.is_match("a.rs"));
+        assert!(m.is_match("src/a/b.rs"));
+    }
+
+    #[test]
+    fn trailing_and_bare_double_star_traverse_hidden_paths() {
+        // Dotfile decision (spec §8.6 amendment): both new forms follow `**/`'s existing
+        // precedent, not `*`'s — `**` is a segment operator, not a name matcher, so it carries
+        // no opinion about a segment's leading character.
+        let trailing = GlobMatcher::compile("src/**").unwrap();
+        assert!(trailing.is_match("src/.hidden/a.rs"));
+
+        let bare = GlobMatcher::compile("**").unwrap();
+        assert!(bare.is_match(".hidden"));
+    }
+
+    #[test]
     fn regex_metacharacters_in_a_literal_segment_are_escaped() {
         let m = GlobMatcher::compile("a+b.rs").unwrap();
         assert!(m.is_match("a+b.rs"));
@@ -317,6 +377,45 @@ mod tests {
             .recv_timeout(std::time::Duration::from_secs(5))
             .expect("walking a symlink cycle should terminate, not hang");
         assert_eq!(files, vec![PathBuf::from("a/inside.txt")]);
+    }
+
+    #[test]
+    fn symlink_to_a_regular_file_is_included_in_results() {
+        // Pins the deliberate policy (spec §5, walk's `FileKind::Symlink` arm): a symlink
+        // whose target is a file is stat'd and included exactly like a real file. Without this
+        // test the entire `FileKind::Symlink` arm could be deleted and the suite would stay
+        // green (Task 3 review finding I1).
+        let dir = TempDir::new("walk-symlink-to-file");
+        let target = dir.write("real.txt", "x");
+        std::os::unix::fs::symlink(&target, dir.path().join("link.txt")).unwrap();
+        let local = crate::ops::local::LocalFsOperations;
+
+        let result = Walker::new(&local, dir.path()).files();
+
+        assert!(result.unreadable.is_empty());
+        assert_eq!(
+            result.files,
+            vec![PathBuf::from("link.txt"), PathBuf::from("real.txt")]
+        );
+    }
+
+    #[test]
+    fn dangling_symlink_is_skipped_and_unreadable_stays_empty() {
+        // The other half of the same policy: a symlink whose target does not exist is silently
+        // skipped — it is not a file to include, and it did not fail to read a *directory*, so
+        // it has no place in `unreadable` either (Task 3 review finding I1).
+        let dir = TempDir::new("walk-dangling-symlink");
+        std::os::unix::fs::symlink(
+            dir.path().join("missing.txt"),
+            dir.path().join("dangling.txt"),
+        )
+        .unwrap();
+        let local = crate::ops::local::LocalFsOperations;
+
+        let result = Walker::new(&local, dir.path()).files();
+
+        assert!(result.files.is_empty());
+        assert!(result.unreadable.is_empty());
     }
 
     #[test]
