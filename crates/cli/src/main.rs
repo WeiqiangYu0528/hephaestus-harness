@@ -8,6 +8,7 @@
 //! Only this file may touch `std::io::stdin`/`stdout` (Global Constraint 10); every other
 //! module in this crate is generic over `BufRead`/`Write`.
 
+mod command;
 mod connection;
 
 fn main() {
