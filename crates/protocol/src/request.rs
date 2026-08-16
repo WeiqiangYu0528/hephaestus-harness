@@ -1,21 +1,613 @@
-//! `Request`: the client -> server method vocabulary. TODO(task-2): replace the single
-//! placeholder variant below with the full set (docs/design/server-crate.md §5.3).
+//! `Request`: the client -> server method vocabulary (docs/design/server-crate.md §5.3).
+//!
+//! Adjacently tagged (`tag = "method", content = "params"`) per Global Constraint 14's
+//! documented exception — this is literally JSON-RPC's shape. Each variant's `#[serde(rename)]`
+//! IS the method name: there is deliberately no separate string table to drift, and `method()`
+//! below exists precisely so a change to one without the other is caught by
+//! `method_names_match_the_spec_table`.
 
 use serde::{Deserialize, Serialize};
 
+use hephaestus_events::{
+    ApprovalDecision, CompactionStrategy, ContentBlock, DrainMode, EventBody, ParentLink, Seq,
+    SessionEndReason, SessionId, SteerChannel, SurfaceRange, Timestamp,
+};
+
+use crate::rpc::{ApprovalId, Capability};
+
 /// Client → server request payload, flattened into `ClientMessage`.
-///
-/// TODO(task-2): this placeholder exists only so `protocol` compiles with a working envelope
-/// (`ClientMessage`, `ServerMessage`, ...) before the real method vocabulary lands. Task 2
-/// replaces this enum wholesale with the methods in docs/design/server-crate.md §5.3.
-///
-/// Adjacently tagged (`tag = "method", content = "params"`) per Global Constraint 14's
-/// documented exception — this is literally JSON-RPC's shape. The placeholder variant is a
-/// struct (not unit) so it still emits a `params` key, matching the real variants.
 #[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
 #[serde(tag = "method", content = "params")]
 pub enum Request {
-    /// TODO(task-2): stand-in for the real request methods.
-    #[serde(rename = "placeholder")]
-    Placeholder {},
+    /// The handshake: negotiates the protocol version and identifies the client.
+    #[serde(rename = "initialize")]
+    Initialize {
+        /// The `PROTOCOL_VERSION` the client was built against.
+        protocol_version: u32,
+        /// A human-readable client identifier.
+        client: String,
+    },
+
+    /// Starts a brand-new session.
+    #[serde(rename = "session/create")]
+    CreateSession {
+        /// The working directory the session runs in.
+        cwd: String,
+        /// The model the session starts with.
+        model: String,
+        /// Child-session link (docs/design.md 2.9), if this session was spawned from another.
+        parent: Option<ParentLink>,
+        /// Set when this session begins as a fork of another, rather than a fresh spawn.
+        forked_from: Option<ParentLink>,
+    },
+    /// Reopens an existing session's log.
+    #[serde(rename = "session/resume")]
+    ResumeSession {
+        /// The session to resume.
+        session: SessionId,
+    },
+    /// Lists known sessions.
+    #[serde(rename = "session/list")]
+    ListSessions {
+        /// The maximum number of sessions to return.
+        limit: u32,
+        /// Restricts the listing to sessions with this working directory.
+        cwd: Option<String>,
+    },
+    /// Closes a session.
+    #[serde(rename = "session/close")]
+    CloseSession {
+        /// The session to close.
+        session: SessionId,
+        /// Why the session is being closed.
+        reason: SessionEndReason,
+    },
+
+    /// Appends one or more events to a session's log.
+    #[serde(rename = "log/append")]
+    Append {
+        /// The session to append to.
+        session: SessionId,
+        /// The events to append, in order.
+        events: Vec<EventDraft>,
+    },
+    /// Reads a contiguous range of a session's log.
+    #[serde(rename = "log/events")]
+    GetEvents {
+        /// The session to read from.
+        session: SessionId,
+        /// The first `Seq` to return.
+        from_seq: Seq,
+        /// The maximum number of events to return.
+        limit: u32,
+        /// Restricts the result to these event kinds, when given.
+        kinds: Option<Vec<String>>,
+    },
+    /// Reads specific events by `Seq`.
+    #[serde(rename = "log/eventsBySeq")]
+    GetEventsBySeq {
+        /// The session to read from.
+        session: SessionId,
+        /// The `Seq`s to fetch.
+        seqs: Vec<Seq>,
+    },
+    /// Reads the model-visible projection of a session's log.
+    #[serde(rename = "log/context")]
+    GetContext {
+        /// The session to project.
+        session: SessionId,
+    },
+    /// Exports a session's log as JSONL.
+    #[serde(rename = "log/export")]
+    ExportJsonl {
+        /// The session to export.
+        session: SessionId,
+        /// Where to write the export.
+        path: String,
+    },
+
+    /// Subscribes to a session's live event stream.
+    #[serde(rename = "stream/subscribe")]
+    Subscribe {
+        /// The session to subscribe to.
+        session: SessionId,
+        /// Replay events from this `Seq` onward before switching to live delivery.
+        from_seq: Seq,
+    },
+    /// Unsubscribes from a session's live event stream.
+    #[serde(rename = "stream/unsubscribe")]
+    Unsubscribe {
+        /// The session to unsubscribe from.
+        session: SessionId,
+    },
+
+    // ---- seams: real methods, `-32000 NotYetServed` until `core` lands (spec §7) ----
+    /// Submits a new turn.
+    #[serde(rename = "turn/submit")]
+    SubmitTurn {
+        /// The session the turn belongs to.
+        session: SessionId,
+        /// The user content that starts the turn.
+        content: Vec<ContentBlock>,
+    },
+    /// Steers a running turn, or queues a follow-up.
+    #[serde(rename = "turn/steer")]
+    Steer {
+        /// The session being steered.
+        session: SessionId,
+        /// Which channel the content arrives on.
+        channel: SteerChannel,
+        /// How the content should be drained onto the surface.
+        drain: DrainMode,
+        /// The steering content.
+        content: Vec<ContentBlock>,
+    },
+    /// Interrupts a running turn.
+    #[serde(rename = "turn/interrupt")]
+    Interrupt {
+        /// The session to interrupt.
+        session: SessionId,
+    },
+    /// Compacts a range of a session's history.
+    #[serde(rename = "turn/compact")]
+    Compact {
+        /// The session to compact.
+        session: SessionId,
+        /// The steps to compact.
+        range: SurfaceRange,
+        /// The compaction strategy to use.
+        strategy: CompactionStrategy,
+    },
+    /// Responds to a pending approval request.
+    #[serde(rename = "approval/respond")]
+    ApprovalResponse {
+        /// The approval being answered.
+        approval: ApprovalId,
+        /// The decision made.
+        decision: ApprovalDecision,
+    },
+}
+
+/// An event minus the fields the single writer owns. A client cannot express a `Seq` — the
+/// protocol-level restatement of "the writer mints every `Seq`" (Global Constraint 3).
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+pub struct EventDraft {
+    /// When this event happened, supplied by the caller.
+    pub at: Timestamp,
+    /// The event's payload.
+    pub body: EventBody,
+}
+
+impl Request {
+    /// `None` for `initialize`, which needs no capability. Exhaustive, no `_` arm.
+    pub fn capability(&self) -> Option<Capability> {
+        match self {
+            Request::Initialize { .. } => None,
+            Request::CreateSession { .. }
+            | Request::ResumeSession { .. }
+            | Request::ListSessions { .. }
+            | Request::CloseSession { .. } => Some(Capability::Sessions),
+            Request::Append { .. } => Some(Capability::Append),
+            Request::GetEvents { .. } | Request::GetEventsBySeq { .. } => {
+                Some(Capability::EventStream)
+            }
+            Request::GetContext { .. } => Some(Capability::Projection),
+            Request::ExportJsonl { .. } => Some(Capability::Export),
+            Request::Subscribe { .. } | Request::Unsubscribe { .. } => {
+                Some(Capability::EventStream)
+            }
+            Request::SubmitTurn { .. } => Some(Capability::TurnExecution),
+            Request::Steer { .. } | Request::Interrupt { .. } => Some(Capability::Steering),
+            Request::Compact { .. } => Some(Capability::Compaction),
+            Request::ApprovalResponse { .. } => Some(Capability::Approvals),
+        }
+    }
+
+    /// The session this request is scoped to, when it names one.
+    ///
+    /// `None` for `initialize` and `session/list`, which are session-agnostic — AND for
+    /// `session/create` and `approval/respond`, which structurally carry no `SessionId`:
+    /// `session/create` mints a brand-new session (the id first exists in the response,
+    /// `Response::SessionCreated`), and `approval/respond` is keyed by `ApprovalId`, whose
+    /// session-scoping the server resolves server-side. Exhaustive, no `_` arm.
+    pub fn session(&self) -> Option<&SessionId> {
+        match self {
+            Request::Initialize { .. } => None,
+            Request::CreateSession { .. } => None,
+            Request::ResumeSession { session } => Some(session),
+            Request::ListSessions { .. } => None,
+            Request::CloseSession { session, .. } => Some(session),
+            Request::Append { session, .. } => Some(session),
+            Request::GetEvents { session, .. } => Some(session),
+            Request::GetEventsBySeq { session, .. } => Some(session),
+            Request::GetContext { session } => Some(session),
+            Request::ExportJsonl { session, .. } => Some(session),
+            Request::Subscribe { session, .. } => Some(session),
+            Request::Unsubscribe { session } => Some(session),
+            Request::SubmitTurn { session, .. } => Some(session),
+            Request::Steer { session, .. } => Some(session),
+            Request::Interrupt { session } => Some(session),
+            Request::Compact { session, .. } => Some(session),
+            Request::ApprovalResponse { .. } => None,
+        }
+    }
+
+    /// The method string, matching the serde rename exactly.
+    pub fn method(&self) -> &'static str {
+        match self {
+            Request::Initialize { .. } => "initialize",
+            Request::CreateSession { .. } => "session/create",
+            Request::ResumeSession { .. } => "session/resume",
+            Request::ListSessions { .. } => "session/list",
+            Request::CloseSession { .. } => "session/close",
+            Request::Append { .. } => "log/append",
+            Request::GetEvents { .. } => "log/events",
+            Request::GetEventsBySeq { .. } => "log/eventsBySeq",
+            Request::GetContext { .. } => "log/context",
+            Request::ExportJsonl { .. } => "log/export",
+            Request::Subscribe { .. } => "stream/subscribe",
+            Request::Unsubscribe { .. } => "stream/unsubscribe",
+            Request::SubmitTurn { .. } => "turn/submit",
+            Request::Steer { .. } => "turn/steer",
+            Request::Interrupt { .. } => "turn/interrupt",
+            Request::Compact { .. } => "turn/compact",
+            Request::ApprovalResponse { .. } => "approval/respond",
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+
+    use hephaestus_events::{JournalEvent, StepId};
+
+    use super::*;
+
+    /// One value of every `Request` variant, in declaration order, paired with the exact
+    /// method string the spec table (docs/design/server-crate.md §5.3) assigns it.
+    fn all_variants() -> Vec<(Request, &'static str)> {
+        vec![
+            (
+                Request::Initialize {
+                    protocol_version: 0,
+                    client: "test-client".to_string(),
+                },
+                "initialize",
+            ),
+            (
+                Request::CreateSession {
+                    cwd: "/repo".to_string(),
+                    model: "claude".to_string(),
+                    parent: Some(ParentLink {
+                        session: SessionId::new("parent-session"),
+                        at: Seq(3),
+                    }),
+                    forked_from: None,
+                },
+                "session/create",
+            ),
+            (
+                Request::ResumeSession {
+                    session: SessionId::new("s1"),
+                },
+                "session/resume",
+            ),
+            (
+                Request::ListSessions {
+                    limit: 10,
+                    cwd: Some("/repo".to_string()),
+                },
+                "session/list",
+            ),
+            (
+                Request::CloseSession {
+                    session: SessionId::new("s1"),
+                    reason: SessionEndReason::Closed,
+                },
+                "session/close",
+            ),
+            (
+                Request::Append {
+                    session: SessionId::new("s1"),
+                    events: vec![EventDraft {
+                        at: Timestamp(1),
+                        body: EventBody::Journal(JournalEvent::SessionEnded {
+                            reason: SessionEndReason::Closed,
+                        }),
+                    }],
+                },
+                "log/append",
+            ),
+            (
+                Request::GetEvents {
+                    session: SessionId::new("s1"),
+                    from_seq: Seq(0),
+                    limit: 50,
+                    kinds: Some(vec!["preamble".to_string()]),
+                },
+                "log/events",
+            ),
+            (
+                Request::GetEventsBySeq {
+                    session: SessionId::new("s1"),
+                    seqs: vec![Seq(0), Seq(1)],
+                },
+                "log/eventsBySeq",
+            ),
+            (
+                Request::GetContext {
+                    session: SessionId::new("s1"),
+                },
+                "log/context",
+            ),
+            (
+                Request::ExportJsonl {
+                    session: SessionId::new("s1"),
+                    path: "/tmp/out.jsonl".to_string(),
+                },
+                "log/export",
+            ),
+            (
+                Request::Subscribe {
+                    session: SessionId::new("s1"),
+                    from_seq: Seq(0),
+                },
+                "stream/subscribe",
+            ),
+            (
+                Request::Unsubscribe {
+                    session: SessionId::new("s1"),
+                },
+                "stream/unsubscribe",
+            ),
+            (
+                Request::SubmitTurn {
+                    session: SessionId::new("s1"),
+                    content: vec![ContentBlock::text("hi")],
+                },
+                "turn/submit",
+            ),
+            (
+                Request::Steer {
+                    session: SessionId::new("s1"),
+                    channel: SteerChannel::Steer,
+                    drain: DrainMode::All,
+                    content: vec![ContentBlock::text("hold on")],
+                },
+                "turn/steer",
+            ),
+            (
+                Request::Interrupt {
+                    session: SessionId::new("s1"),
+                },
+                "turn/interrupt",
+            ),
+            (
+                Request::Compact {
+                    session: SessionId::new("s1"),
+                    range: SurfaceRange::new(StepId::new(0, 0), StepId::new(0, 3)).unwrap(),
+                    strategy: CompactionStrategy::Summarize,
+                },
+                "turn/compact",
+            ),
+            (
+                Request::ApprovalResponse {
+                    approval: ApprovalId(1),
+                    decision: ApprovalDecision::AllowOnce,
+                },
+                "approval/respond",
+            ),
+        ]
+    }
+
+    #[test]
+    fn every_request_variant_round_trips() {
+        let variants = all_variants();
+        assert_eq!(variants.len(), 17, "Request has 17 variants");
+        let requests: Vec<Request> = variants.into_iter().map(|(r, _)| r).collect();
+        let json = serde_json::to_string(&requests).unwrap();
+        let round_tripped: Vec<Request> = serde_json::from_str(&json).unwrap();
+        assert_eq!(round_tripped, requests);
+    }
+
+    #[test]
+    fn method_names_match_the_spec_table() {
+        for (request, expected_method) in all_variants() {
+            assert_eq!(request.method(), expected_method);
+
+            // `method()` must agree with the serde rename, not just with our own expectation
+            // above — serialize and read the `"method"` field back out.
+            let value = serde_json::to_value(&request).unwrap();
+            let wire_method = value
+                .get("method")
+                .and_then(|v| v.as_str())
+                .expect("Request JSON carries a `method` field");
+            assert_eq!(wire_method, expected_method);
+            assert_eq!(wire_method, request.method());
+        }
+    }
+
+    #[test]
+    fn method_names_are_unique() {
+        let methods: Vec<&'static str> = all_variants()
+            .into_iter()
+            .map(|(r, _)| r.method())
+            .collect();
+        let unique: BTreeSet<&'static str> = methods.iter().copied().collect();
+        assert_eq!(unique.len(), methods.len(), "duplicate method() string");
+    }
+
+    #[test]
+    fn capability_mapping_is_total() {
+        assert_eq!(
+            Request::Initialize {
+                protocol_version: 0,
+                client: "c".to_string()
+            }
+            .capability(),
+            None
+        );
+        assert_eq!(
+            Request::SubmitTurn {
+                session: SessionId::new("s1"),
+                content: vec![]
+            }
+            .capability(),
+            Some(Capability::TurnExecution)
+        );
+        assert_eq!(
+            Request::Steer {
+                session: SessionId::new("s1"),
+                channel: SteerChannel::Steer,
+                drain: DrainMode::All,
+                content: vec![],
+            }
+            .capability(),
+            Some(Capability::Steering)
+        );
+        assert_eq!(
+            Request::Interrupt {
+                session: SessionId::new("s1")
+            }
+            .capability(),
+            Some(Capability::Steering)
+        );
+        assert_eq!(
+            Request::Compact {
+                session: SessionId::new("s1"),
+                range: SurfaceRange::new(StepId::new(0, 0), StepId::new(0, 0)).unwrap(),
+                strategy: CompactionStrategy::Prune,
+            }
+            .capability(),
+            Some(Capability::Compaction)
+        );
+        assert_eq!(
+            Request::ApprovalResponse {
+                approval: ApprovalId(1),
+                decision: ApprovalDecision::AllowOnce,
+            }
+            .capability(),
+            Some(Capability::Approvals)
+        );
+
+        // Every other method lands in the served set (docs/design/server-crate.md §5.3):
+        // `Sessions`, `Append`, `EventStream`, `Projection`, `Export`.
+        let served: BTreeSet<Capability> = [
+            Capability::Sessions,
+            Capability::Append,
+            Capability::EventStream,
+            Capability::Projection,
+            Capability::Export,
+        ]
+        .into_iter()
+        .collect();
+        for (request, method) in all_variants() {
+            let is_not_yet_served = matches!(
+                method,
+                "turn/submit"
+                    | "turn/steer"
+                    | "turn/interrupt"
+                    | "turn/compact"
+                    | "approval/respond"
+            );
+            if method == "initialize" {
+                assert_eq!(request.capability(), None);
+            } else if !is_not_yet_served {
+                assert!(
+                    served.contains(&request.capability().unwrap()),
+                    "{method} did not map into the served capability set"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn event_draft_has_no_seq_field() {
+        let draft = EventDraft {
+            at: Timestamp(1),
+            body: EventBody::Journal(JournalEvent::SessionEnded {
+                reason: SessionEndReason::Closed,
+            }),
+        };
+        let value = serde_json::to_value(&draft).unwrap();
+        let mut keys: Vec<&str> = value
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        keys.sort();
+        assert_eq!(keys, vec!["at", "body"]);
+    }
+
+    #[test]
+    fn session_accessor() {
+        assert_eq!(
+            Request::Initialize {
+                protocol_version: 0,
+                client: "c".to_string()
+            }
+            .session(),
+            None
+        );
+        assert_eq!(
+            Request::ListSessions {
+                limit: 1,
+                cwd: None
+            }
+            .session(),
+            None
+        );
+        // `session/create` and `approval/respond` structurally carry no `SessionId` — see the
+        // doc comment on `Request::session`.
+        assert_eq!(
+            Request::CreateSession {
+                cwd: "/repo".to_string(),
+                model: "claude".to_string(),
+                parent: None,
+                forked_from: None,
+            }
+            .session(),
+            None
+        );
+        assert_eq!(
+            Request::ApprovalResponse {
+                approval: ApprovalId(1),
+                decision: ApprovalDecision::AllowOnce,
+            }
+            .session(),
+            None
+        );
+
+        let session = SessionId::new("s1");
+        assert_eq!(
+            Request::ResumeSession {
+                session: session.clone()
+            }
+            .session(),
+            Some(&session)
+        );
+        assert_eq!(
+            Request::CloseSession {
+                session: session.clone(),
+                reason: SessionEndReason::Closed,
+            }
+            .session(),
+            Some(&session)
+        );
+        assert_eq!(
+            Request::GetContext {
+                session: session.clone()
+            }
+            .session(),
+            Some(&session)
+        );
+    }
+
+    #[test]
+    fn unknown_method_fails_to_deserialize() {
+        let json = r#"{"method":"nope","params":{}}"#;
+        assert!(serde_json::from_str::<Request>(json).is_err());
+    }
 }

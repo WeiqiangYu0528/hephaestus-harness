@@ -1,16 +1,266 @@
-//! `Response`: the server's success payloads. TODO(task-2): replace the single placeholder
-//! variant below with the full set (docs/design/server-crate.md §5.5).
+//! `Response`: the server's success payloads (docs/design/server-crate.md §5.5).
 
 use serde::{Deserialize, Serialize};
 
+use hephaestus_events::{Event, ParentLink, Seq, SessionId, Timestamp, ToolCallId, TurnId};
+
+use crate::rpc::Capabilities;
+use crate::view::ContextView;
+
 /// Server → client success payload, nested under `Outcome::Result`.
 ///
-/// TODO(task-2): this placeholder exists only so `protocol` compiles with a working envelope
-/// before the real response vocabulary lands. Task 2 replaces this enum wholesale with the
-/// variants in docs/design/server-crate.md §5.5.
+/// Internally tagged (`tag = "type"`) per Global Constraint 14 — an "alternative of one
+/// concept" enum, unlike `Request`/`Notification`'s JSON-RPC method/params shape.
 #[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
 pub enum Response {
-    /// TODO(task-2): stand-in for the real response variants.
-    #[serde(rename = "placeholder")]
-    Placeholder,
+    /// Answers `initialize`.
+    Initialized {
+        /// The protocol version this build serves.
+        protocol_version: u32,
+        /// This build's version string.
+        server_version: String,
+        /// The on-disk event schema version this build writes.
+        schema_version: u32,
+        /// What this build serves.
+        capabilities: Capabilities,
+    },
+    /// Answers `session/create`.
+    SessionCreated {
+        /// The newly created session.
+        session: SessionId,
+        /// The `Seq` the next append will mint.
+        next_seq: Seq,
+    },
+    /// Answers `session/resume`.
+    SessionResumed {
+        /// The resumed session.
+        session: SessionId,
+        /// The `Seq` the next append will mint.
+        next_seq: Seq,
+        /// What crash recovery appended while reopening this session.
+        repaired: Vec<RepairAction>,
+    },
+    /// Answers `session/list`.
+    Sessions {
+        /// The matching sessions.
+        sessions: Vec<SessionSummary>,
+    },
+    /// Answers `session/close`.
+    SessionClosed {
+        /// The closed session.
+        session: SessionId,
+    },
+    /// Answers `log/append`.
+    Appended {
+        /// The session appended to.
+        session: SessionId,
+        /// The `Seq`s minted for the appended events, in order.
+        seqs: Vec<Seq>,
+        /// The `Seq` the next append will mint.
+        next_seq: Seq,
+    },
+    /// Answers `log/events` and `log/eventsBySeq`.
+    Events {
+        /// The events returned.
+        events: Vec<Event>,
+        /// The `Seq` the next append will mint.
+        next_seq: Seq,
+    },
+    /// Answers `log/context`.
+    Context {
+        /// The model-visible projection.
+        context: ContextView,
+    },
+    /// Answers `stream/subscribe`.
+    Subscribed {
+        /// The session subscribed to.
+        session: SessionId,
+        /// Replay begins from this `Seq`.
+        from_seq: Seq,
+    },
+    /// Answers `stream/unsubscribe`.
+    Unsubscribed {
+        /// The session unsubscribed from.
+        session: SessionId,
+    },
+    /// Answers `log/export`.
+    Exported {
+        /// Where the export was written.
+        path: String,
+        /// The number of events exported.
+        events: u64,
+    },
+}
+
+/// A summary of one session, as returned by `session/list`.
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+pub struct SessionSummary {
+    /// The session's id.
+    pub id: SessionId,
+    /// The working directory the session runs in.
+    pub cwd: String,
+    /// The model the session started with.
+    pub model: String,
+    /// When the session was created.
+    pub created_at: Timestamp,
+    /// When the session was last appended to.
+    pub updated_at: Timestamp,
+    /// The `Seq` the next append will mint.
+    pub next_seq: Seq,
+    /// Whether the session is closed.
+    pub closed: bool,
+    /// Child-session link (docs/design.md 2.9), if this session was spawned from another.
+    pub parent: Option<ParentLink>,
+    /// Set when this session began as a fork of another, rather than a fresh spawn.
+    pub forked_from: Option<ParentLink>,
+}
+
+/// What crash recovery appended, so a UI can report what it healed (spec §4).
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+#[serde(tag = "repair", rename_all = "snake_case")]
+pub enum RepairAction {
+    /// A synthetic `ToolResult` was appended for a call that never answered.
+    SyntheticResult {
+        /// The call that was answered synthetically.
+        call: ToolCallId,
+        /// The `Seq` of the synthetic result.
+        seq: Seq,
+    },
+    /// A `TurnEnded { reason: Interrupted }` was appended for a turn the process died mid-way
+    /// through.
+    TurnInterrupted {
+        /// The turn that was marked interrupted.
+        turn: TurnId,
+        /// The `Seq` of the `TurnEnded` event.
+        seq: Seq,
+    },
+}
+
+#[cfg(test)]
+mod tests {
+    use hephaestus_events::{EventBody, JournalEvent, SessionEndReason};
+
+    use super::*;
+    use crate::rpc::Capabilities;
+
+    fn sample_event() -> Event {
+        Event {
+            seq: Seq(0),
+            session: SessionId::new("s1"),
+            at: Timestamp(0),
+            body: EventBody::Journal(JournalEvent::SessionEnded {
+                reason: SessionEndReason::Closed,
+            }),
+        }
+    }
+
+    fn sample_context() -> ContextView {
+        ContextView {
+            system_prompt: None,
+            tools: vec![],
+            nodes: vec![],
+            replace_generation: 0,
+        }
+    }
+
+    fn sample_session_summary() -> SessionSummary {
+        SessionSummary {
+            id: SessionId::new("s1"),
+            cwd: "/repo".to_string(),
+            model: "claude".to_string(),
+            created_at: Timestamp(0),
+            updated_at: Timestamp(1),
+            next_seq: Seq(2),
+            closed: false,
+            parent: None,
+            forked_from: None,
+        }
+    }
+
+    /// One value of every `Response` variant, in declaration order.
+    fn all_variants() -> Vec<Response> {
+        vec![
+            Response::Initialized {
+                protocol_version: 0,
+                server_version: "0.1.0".to_string(),
+                schema_version: 0,
+                capabilities: Capabilities::v1_without_loop(),
+            },
+            Response::SessionCreated {
+                session: SessionId::new("s1"),
+                next_seq: Seq(0),
+            },
+            Response::SessionResumed {
+                session: SessionId::new("s1"),
+                next_seq: Seq(5),
+                repaired: vec![RepairAction::TurnInterrupted {
+                    turn: TurnId(0),
+                    seq: Seq(4),
+                }],
+            },
+            Response::Sessions {
+                sessions: vec![sample_session_summary()],
+            },
+            Response::SessionClosed {
+                session: SessionId::new("s1"),
+            },
+            Response::Appended {
+                session: SessionId::new("s1"),
+                seqs: vec![Seq(0), Seq(1)],
+                next_seq: Seq(2),
+            },
+            Response::Events {
+                events: vec![sample_event()],
+                next_seq: Seq(1),
+            },
+            Response::Context {
+                context: sample_context(),
+            },
+            Response::Subscribed {
+                session: SessionId::new("s1"),
+                from_seq: Seq(0),
+            },
+            Response::Unsubscribed {
+                session: SessionId::new("s1"),
+            },
+            Response::Exported {
+                path: "/tmp/out.jsonl".to_string(),
+                events: 10,
+            },
+        ]
+    }
+
+    #[test]
+    fn every_response_variant_round_trips() {
+        let variants = all_variants();
+        assert_eq!(variants.len(), 11, "Response has 11 variants");
+        let json = serde_json::to_string(&variants).unwrap();
+        let round_tripped: Vec<Response> = serde_json::from_str(&json).unwrap();
+        assert_eq!(round_tripped, variants);
+    }
+
+    #[test]
+    fn repair_actions_round_trip() {
+        let actions = vec![
+            RepairAction::SyntheticResult {
+                call: ToolCallId::new("t1"),
+                seq: Seq(3),
+            },
+            RepairAction::TurnInterrupted {
+                turn: TurnId(2),
+                seq: Seq(9),
+            },
+        ];
+        for action in &actions {
+            let value = serde_json::to_value(action).unwrap();
+            assert!(
+                value.get("repair").and_then(|v| v.as_str()).is_some(),
+                "expected a `repair` tag in {value}"
+            );
+        }
+        let json = serde_json::to_string(&actions).unwrap();
+        let round_tripped: Vec<RepairAction> = serde_json::from_str(&json).unwrap();
+        assert_eq!(round_tripped, actions);
+    }
 }

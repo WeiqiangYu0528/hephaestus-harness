@@ -11,11 +11,13 @@ pub mod error;
 pub mod request;
 pub mod response;
 pub mod rpc;
+pub mod view;
 
 pub use error::*;
 pub use request::*;
 pub use response::*;
 pub use rpc::*;
+pub use view::*;
 
 /// Bumped on ANY change to the protocol vocabulary. Pre-1.0 there are no migrations and no
 /// N-1 window: a client at a different version is refused (docs/design.md 4.5).

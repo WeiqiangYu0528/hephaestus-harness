@@ -265,30 +265,34 @@ mod tests {
     fn envelope_rejects_wrong_jsonrpc_version() {
         // ClientMessage: `jsonrpc` flattened alongside `Request` via `#[serde(flatten)]`.
         assert!(serde_json::from_str::<ClientMessage>(
-            r#"{"jsonrpc":"1.0","id":1,"method":"placeholder","params":{}}"#
+            r#"{"jsonrpc":"1.0","id":1,"method":"initialize","params":{"protocol_version":0,"client":"c"}}"#
         )
         .is_err());
         assert!(serde_json::from_str::<ClientMessage>(
-            r#"{"jsonrpc":"2","id":1,"method":"placeholder","params":{}}"#
+            r#"{"jsonrpc":"2","id":1,"method":"initialize","params":{"protocol_version":0,"client":"c"}}"#
         )
         .is_err());
         assert!(serde_json::from_str::<ClientMessage>(
-            r#"{"jsonrpc":"2.0","id":1,"method":"placeholder","params":{}}"#
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocol_version":0,"client":"c"}}"#
         )
         .is_ok());
 
         // ServerMessage: `jsonrpc` decoded through untagged buffering + flatten on the
-        // `JsonRpcResponse` arm. `Response::Placeholder` is a unit variant under serde's
-        // default externally-tagged representation, so it serializes as the bare string
-        // `"placeholder"`, giving `"result":"placeholder"` once flattened.
-        assert!(serde_json::from_str::<ServerMessage>(
-            r#"{"jsonrpc":"1.0","id":1,"result":"placeholder"}"#
-        )
-        .is_err());
-        assert!(serde_json::from_str::<ServerMessage>(
-            r#"{"jsonrpc":"2.0","id":1,"result":"placeholder"}"#
-        )
-        .is_ok());
+        // `JsonRpcResponse` arm. `Response` is internally tagged (`tag = "type"`), so
+        // `Response::Unsubscribed` serializes as `{"type":"unsubscribed","session":"s1"}`,
+        // giving `"result":{"type":"unsubscribed","session":"s1"}` once flattened.
+        assert!(
+            serde_json::from_str::<ServerMessage>(
+                r#"{"jsonrpc":"1.0","id":1,"result":{"type":"unsubscribed","session":"s1"}}"#
+            )
+            .is_err()
+        );
+        assert!(
+            serde_json::from_str::<ServerMessage>(
+                r#"{"jsonrpc":"2.0","id":1,"result":{"type":"unsubscribed","session":"s1"}}"#
+            )
+            .is_ok()
+        );
     }
 
     #[test]
@@ -296,7 +300,10 @@ mod tests {
         let msg = ClientMessage {
             jsonrpc: JsonRpcVersion,
             id: Some(RequestId::Number(1)),
-            request: Request::Placeholder {},
+            request: Request::Initialize {
+                protocol_version: 0,
+                client: "c".to_string(),
+            },
         };
         let json = serde_json::to_string(&msg).unwrap();
         let value: serde_json::Value = serde_json::from_str(&json).unwrap();

@@ -9,6 +9,8 @@
 
 use std::collections::BTreeMap;
 
+use serde::{Deserialize, Serialize};
+
 use crate::content::{ContentBlock, SystemPrompt, ToolSchemaSnapshot};
 use crate::ids::{Seq, ToolCallId};
 use crate::log::EventLog;
@@ -36,7 +38,12 @@ pub struct ContextNode {
 }
 
 /// The content of a [`ContextNode`], by role.
-#[derive(Clone, PartialEq, Debug)]
+///
+/// `Serialize + Deserialize` so `protocol`'s `ContextView` (the wire projection DTO,
+/// docs/design/server-crate.md §5.7) can reuse this type verbatim instead of mirroring it.
+/// This does not reopen the closed-surface invariant: that invariant is about `ModelContext`
+/// having no public constructor and no `Deserialize`, not about the shape of one node's body.
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
 pub enum NodeBody {
     /// A message attributed to the human, or synthesized on their behalf.
     User {
