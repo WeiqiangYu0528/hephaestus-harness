@@ -545,26 +545,58 @@ execution — is `core`'s to keep, and is written into its brief in §7.
 ### 5.4 The one-line label
 
 `ConfinedCommand::label()` produces the string `core` logs and, following codex's rule that
-denials go back to the model, may surface to the agent. It splices the policy's root count into
-`Display for Enforcement` — the count is a *policy* fact, so `Enforcement` does not carry it
-(a future backend would have to remember to populate a field about something it does not know):
+denials go back to the model, may surface to the agent. It is built in two pieces, because the
+writable-root count is a *policy* fact and `Enforcement` deliberately does not carry it — a
+future backend would otherwise have to remember to populate a field about something it does
+not know:
+
+`Display for Enforcement` renders everything the label knows that is not a policy fact, in a
+fixed order — `<level> (<backend id or os>): reads unrestricted; network uncontrolled` followed
+by each caveat reason, or by the `Unenforced` reason:
 
 ```
-partial (macos-seatbelt): file writes confined to 2 roots; reads unrestricted; network
-uncontrolled; hard links out of a writable root are not blocked
+partial (macos-seatbelt): reads unrestricted; network uncontrolled; hard links out of a
+writable root are not blocked
+```
+```
+unenforced (linux): reads unrestricted; network uncontrolled; no sandbox backend is
+implemented for this platform; the command ran with the full authority of the invoking user
 ```
 
+> **Ruling: the vocabulary clause appears in every rendered line, `unenforced` included.**
+> A label that drops it exactly where nothing is enforced is the one place the reader most
+> needs it, and it is what the reader gets by default on every non-macOS host. This is the
+> resolution of a contradiction in an earlier draft of this section, which stated the
+> every-line rule in prose and then printed an `unenforced` example without the clause.
+
+`label()` then appends the policy clause:
+
 ```
-unenforced (linux): no sandbox backend is implemented for this platform; the command ran
-with the full authority of the invoking user
+partial (macos-seatbelt): reads unrestricted; network uncontrolled; hard links out of a
+writable root are not blocked; file writes confined to 2 roots
 ```
 
-Both clauses that are *not* enforcement facts — reads and network — appear in every line,
-including the `unenforced` one, so a reader who never opens this document still learns the
-vocabulary's shape from the label itself. `Caveat::reason()` and `Unenforced::reason()` supply
-the clauses; `Display for Enforcement` composes everything it actually knows, and `label()`
-adds the root count (`all file writes denied` when there are none — "confined to 0 roots"
-reads like a bug).
+> **Ruling: `label()` *appends* to `Display`; it never splices into the middle of it. And it
+> appends the policy clause only when `is_enforced()`.**
+
+Two consequences, both deliberate:
+
+- **Append, not splice.** An earlier draft put the root count directly after the colon, which
+  would make `label()` depend on `Display`'s internal punctuation to find the insertion point
+  — coupling that breaks silently the day a clause is added. `Display` stays the single
+  composer and `label()` adds one clause to the end of its output.
+- **No policy clause on an `unenforced` line.** The count describes what the policy *asked
+  for*, and on an unenforced line nothing was confined — `unenforced (…); file writes confined
+  to 2 roots` would be a contradiction in one sentence. The reason clause ("the command ran
+  with the full authority of the invoking user") is already the complete and accurate
+  statement, so nothing is appended to it.
+
+For an enforced policy with no roots the clause is `all file writes denied`, not "confined to
+0 roots", which reads like a bug. `Caveat::reason()` and `Unenforced::reason()` supply the
+individual clauses; the `reads unrestricted; network uncontrolled` text is a single hard-coded
+constant, correct because `Reads` and `Network` each have exactly one variant — when either
+gains a second, the compiler will *not* catch this string, so `markers_are_fixed` is the
+tripwire that must be updated alongside it.
 
 ---
 
@@ -734,8 +766,8 @@ The temp root is `/private/var/folders/…`, canonicalized: `std::env::temp_dir(
 **The label** (`confined.label()`):
 
 ```
-partial (macos-seatbelt): file writes confined to 2 roots; reads unrestricted; network
-uncontrolled; hard links out of a writable root are not blocked
+partial (macos-seatbelt): reads unrestricted; network uncontrolled; hard links out of a
+writable root are not blocked; file writes confined to 2 roots
 ```
 
 **What the confined command can and cannot do**, concretely:
@@ -759,9 +791,14 @@ the type system.
 On Linux the same call returns `argv == command` and:
 
 ```
-unenforced (linux): no sandbox backend is implemented for this platform; the command ran
-with the full authority of the invoking user
+unenforced (linux): reads unrestricted; network uncontrolled; no sandbox backend is
+implemented for this platform; the command ran with the full authority of the invoking user
 ```
+
+Note what this line does *not* say: there is no `file writes confined to 2 roots` clause, because
+on this platform nothing was confined and the policy's request is not a description of what
+happened (§5.4). The vocabulary clause stays, because a host where the sandbox does nothing is
+the host where a reader most needs to be told what the vocabulary never covered anyway.
 
 ---
 

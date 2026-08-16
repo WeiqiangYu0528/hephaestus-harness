@@ -63,10 +63,12 @@ except by existing.
 12. **Crate-level lints in `lib.rs`:** `#![forbid(unsafe_code)]` and `#![deny(missing_docs)]`.
 13. **Rust edition 2024**, `cargo fmt` default style. Deterministic output everywhere: no
     `HashMap`/`HashSet` anywhere near profile or argv generation — roots are a sorted `Vec`.
-14. **Platform gating is `cfg(target_os = "macos")` and appears in exactly two places**: the
-    backend arm in `lib.rs` (Task 4) and the `#![cfg(...)]` at the top of the Task 5 test file.
-    Profile generation is **not** gated — it is a pure string function and its tests run
-    everywhere (spec §8).
+14. **Platform gating is `cfg(target_os = "macos")` and appears in exactly two places in
+    non-test code**: the backend arm in `lib.rs` (Task 4) and the `#![cfg(...)]` at the top of
+    the Task 5 test file. Tests asserting a platform-specific *outcome* carry their own gate
+    (Task 4 tests 3, 3b, 5, 6) — but a gated test must have a counterpart asserting the other
+    platform's behaviour, never a silent skip. Profile generation is **not** gated at all — it
+    is a pure string function and its tests run everywhere (spec §8).
 15. **Every task ends green on:**
     ```bash
     cargo test -p hephaestus-sandbox
@@ -327,16 +329,16 @@ pub(crate) const MACOS_SEATBELT_CAVEATS: &[Caveat] = &[Caveat::HardLinkTraversal
 `Display for Enforcement` composes, in this fixed order:
 
 ```
-<level> (<backend id or os>): <policy clause>; reads unrestricted; network uncontrolled[; <caveat reason>…]
+<level> (<backend id or os>): reads unrestricted; network uncontrolled[; <caveat reason>…|; <unenforced reason>]
 ```
 
-`<policy clause>` is **not** available to `Display` — `Enforcement` does not carry the root
-count. So the clause is supplied by the caller. Two options were weighed; take the second:
+The **policy clause** (the writable-root count) is deliberately *not* here — `Enforcement` does
+not carry it. Two options were weighed; take the second:
 
 | Option | Verdict |
 |---|---|
 | Give `Enforcement` a `writable_root_count: usize` | **Rejected.** It is a policy fact, not an enforcement fact, and putting it here means every future backend must remember to populate it correctly or the label lies about something it does not know. |
-| **`Display` omits the root count; `ConfinedCommand` (Task 4) composes the full line** | **Chosen.** `Display for Enforcement` renders everything it actually knows, and Task 4 adds `ConfinedCommand::label()` which splices the count in from the policy it was built with. |
+| **`Display` omits the root count; `ConfinedCommand::label()` (Task 4) appends it** | **Chosen.** `Display for Enforcement` renders everything it actually knows and stays the single composer; Task 4 appends one clause to the *end* of its output. Task 4 must not splice into the middle of it — that would couple `label()` to `Display`'s internal punctuation, which breaks silently the day a clause is added. |
 
 So `Display for Enforcement` produces exactly:
 
@@ -344,7 +346,7 @@ So `Display for Enforcement` produces exactly:
 partial (macos-seatbelt): reads unrestricted; network uncontrolled; hard links out of a writable root are not blocked
 ```
 ```
-unenforced (linux): no sandbox backend is implemented for this platform; the command ran with the full authority of the invoking user
+unenforced (linux): reads unrestricted; network uncontrolled; no sandbox backend is implemented for this platform; the command ran with the full authority of the invoking user
 ```
 
 `reads unrestricted; network uncontrolled` appears in **every** line including `unenforced`,
@@ -352,6 +354,13 @@ so a reader who never opens the spec still learns the vocabulary's shape from th
 §5.4). It is a hard-coded clause, correct because `Reads` and `Network` each have one variant;
 when either gains a second, the compiler will not catch this string — so the clause carries a
 comment saying so, and `markers_are_fixed` (Task 1 test 7) is the tripwire.
+
+> **Amendment (post-implementation).** An earlier draft of this section printed the
+> `unenforced` example *without* the vocabulary clause, contradicting both the prose rule above
+> and Test 3 below. The implementer resolved it in favour of prose + Test 3 and was right: an
+> unenforced label is the one that most needs to state what was never covered, and it is what
+> every non-macOS host gets by default. The example above is now the shipped string. Spec §5.4
+> and §9 carry the same correction.
 
 ### Tests
 
@@ -584,12 +593,20 @@ impl ConfinedCommand {
     /// `core` can log the exact text that was enforced.
     pub fn profile(&self) -> Option<&str>;
 
-    /// The full one-line honesty label, splicing the policy's root count into
-    /// `Display for Enforcement` (Task 2). This is the string `core` logs and may return to
-    /// the model on a denial, following codex's rule that denials go to the model.
+    /// The full one-line honesty label: `Display for Enforcement` (Task 2) with the policy's
+    /// root count **appended**. This is the string `core` logs and may return to the model on
+    /// a denial, following codex's rule that denials go to the model.
     ///
-    /// e.g. `partial (macos-seatbelt): file writes confined to 2 roots; reads unrestricted;
-    /// network uncontrolled; hard links out of a writable root are not blocked`
+    /// e.g. `partial (macos-seatbelt): reads unrestricted; network uncontrolled; hard links
+    /// out of a writable root are not blocked; file writes confined to 2 roots`
+    ///
+    /// Two rules, both load-bearing (spec §5.4):
+    /// - **Append, never splice.** `format!("{enforcement}; {clause}")`. Inserting the clause
+    ///   after the colon would couple this method to `Display`'s internal punctuation.
+    /// - **Nothing is appended when `!enforcement.is_enforced()`.** The count describes what
+    ///   the policy *asked for*; on an unenforced line nothing was confined, so
+    ///   `unenforced (…); file writes confined to 2 roots` would contradict itself inside one
+    ///   sentence. `Display`'s reason clause is already the complete statement.
     pub fn label(&self) -> String;
 }
 ```
@@ -629,8 +646,12 @@ impl ConfinedCommand {
 }
 ```
 
-`label()` renders `file writes confined to N root{s}` — or, for `N == 0`, `all file writes
-denied`, since "confined to 0 roots" reads like a bug.
+`label()` appends `file writes confined to N root{s}` — or, for `N == 0`, `all file writes
+denied`, since "confined to 0 roots" reads like a bug. It appends **nothing** when the
+enforcement is `Unenforced`, so the non-macOS branch above produces a label ending at
+`…the full authority of the invoking user`. `writable_root_count` is still stored on that
+branch: it costs nothing, and a future Linux backend flips the same struct to an enforced
+variant without changing how it was built.
 
 ### Tests
 
@@ -643,8 +664,15 @@ Inline in `lib.rs`.
    `"reads unrestricted"` and `"network uncontrolled"`, ungated. On macOS it additionally
    contains `"hard links"`; on other platforms `"no sandbox backend is implemented"`. Written
    as one test with a `cfg`-selected expectation, so neither platform silently skips it.
-3. `label_names_the_root_count` — two roots → `"confined to 2 roots"`; one root →
-   `"1 root"` (singular); `read_only()` → `"all file writes denied"`.
+3. `label_names_the_root_count` (`cfg(target_os = "macos")`) — two roots → the label **ends
+   with** `"; file writes confined to 2 roots"`; one root → `"1 root"` (singular);
+   `read_only()` → `"all file writes denied"`. Gated because off macOS there is no policy
+   clause at all, which is test 3b's job rather than a `cfg`-selected expectation inside this
+   one — the two tests assert opposite things and should not share a body.
+3b. `unenforced_label_has_no_policy_clause` (`cfg(not(target_os = "macos"))`) — for a policy
+   with two real roots, `label()` does **not** contain `"confined to"` and ends with
+   `"the full authority of the invoking user"`. The label must not claim a confinement that
+   did not happen (spec §5.4).
 4. `into_parts_yields_both` — destructure and assert both halves are usable.
 5. `macos_argv_is_the_seatbelt_invocation` (`cfg(target_os = "macos")`) — `argv[0] ==
    SANDBOX_EXEC` and the original command appears as the tail after `--`.
@@ -662,10 +690,15 @@ Inline in `lib.rs`.
 - `ConfinedCommand` has no public accessor returning the argv without the enforcement —
   `grep -n 'pub fn' crates/sandbox/src/lib.rs` shows only `into_parts`, `enforcement`,
   `profile`, `label`.
-- Exactly one `cfg(target_os = "macos")` in `src/`, in this file.
+- Exactly one `cfg(target_os = "macos")` in `src/` **outside `#[cfg(test)]`**, in the `confine`
+  branch. Tests 3, 3b, 5, and 6 are each platform-specific by nature and carry their own gate.
 - No file named `landlock.rs`, `bwrap.rs`, or `linux.rs`; no `todo!()`/`unimplemented!()` in
   `src/` (Global Constraint 6).
-- Test 1 present and passing.
+- `label()` is `format!("{enforcement}; {clause}")` on an enforced label and `enforcement`'s
+  `Display` verbatim on an unenforced one. No `find`/`replace`/`insert_str` against `Display`'s
+  output anywhere — the append rule is checkable by reading the one function.
+- Tests 1, 3b present and passing. 3b is what stops the label claiming a confinement that a
+  non-macOS host never performed.
 - `cargo test -p hephaestus-sandbox` green; `python3 scripts/check_boundaries.py` green.
 
 ---
