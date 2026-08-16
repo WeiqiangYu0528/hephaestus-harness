@@ -15,12 +15,17 @@ use crate::surface_key::SurfaceKey;
 /// Column-shaped view of one [`Event`] for the SQLite layer in `server`:
 /// ```sql
 /// CREATE TABLE events(
-///   seq INTEGER PRIMARY KEY, session TEXT NOT NULL, at INTEGER NOT NULL,
+///   session TEXT NOT NULL, seq INTEGER NOT NULL, at INTEGER NOT NULL,
 ///   kind TEXT NOT NULL, surface INTEGER NOT NULL,
 ///   turn INTEGER, step INTEGER, lane INTEGER, slot INTEGER,
-///   body TEXT NOT NULL);
+///   body TEXT NOT NULL,
+///   PRIMARY KEY (session, seq));
 /// CREATE INDEX events_surface ON events(session, surface, turn, step, lane, slot);
 /// ```
+/// The key is the COMPOSITE `(session, seq)`, not `seq` alone (spec §2.1): `Seq` is minted
+/// per-session by each session's own `EventLog` (Global Constraint 3), so `Seq(0)` recurs once
+/// per session — a bare `seq INTEGER PRIMARY KEY` would collide across every session but the
+/// first.
 /// `turn`/`step`/`lane`/`slot` exist so `ORDER BY` reproduces `SurfaceKey` order in SQL
 /// without parsing JSON, and are populated only when this event occupies a
 /// `SurfaceKey::Node` — `None` for `Preamble` and for every journal event, since neither

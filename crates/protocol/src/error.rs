@@ -140,6 +140,11 @@ pub enum SessionErrorKind {
     Closed,
     /// The session's in-memory state was poisoned by a prior panic.
     Poisoned,
+    /// Session EXISTS on disk but is not resident in memory. Distinct from `Unknown` because
+    /// the client actions differ absolutely: "call `session/resume`, then retry" vs "stop
+    /// asking". Conflating them pushes clients into speculative resumes — and `session/resume`
+    /// runs crash recovery, so a client auto-retrying a READ would mutate the log.
+    NotLoaded,
 }
 
 /// Which version disagreed, named by `ErrorData::VersionMismatch`.
@@ -497,6 +502,31 @@ mod tests {
         };
         assert_eq!(data.code(), -32008);
         assert_ne!(data.code(), codes::INVALID_PARAMS);
+    }
+
+    /// Every `SessionErrorKind` variant serializes to a distinct snake_case string and back,
+    /// `"not_loaded"` included.
+    #[test]
+    fn session_error_kinds_round_trip() {
+        let kinds = [
+            (SessionErrorKind::Unknown, "unknown"),
+            (SessionErrorKind::Exists, "exists"),
+            (SessionErrorKind::Closed, "closed"),
+            (SessionErrorKind::Poisoned, "poisoned"),
+            (SessionErrorKind::NotLoaded, "not_loaded"),
+        ];
+
+        let mut seen_strings = std::collections::BTreeSet::new();
+        for (kind, expected) in kinds {
+            let json = serde_json::to_string(&kind).unwrap();
+            assert_eq!(json, format!("\"{expected}\""));
+            let round_tripped: SessionErrorKind = serde_json::from_str(&json).unwrap();
+            assert_eq!(round_tripped, kind);
+            assert!(
+                seen_strings.insert(expected),
+                "duplicate wire string: {expected}"
+            );
+        }
     }
 
     /// Pins the literal `"kind"` tag for every `ErrorData` variant — the wire-format

@@ -67,11 +67,17 @@ use hephaestus_protocol::RepairAction;
 /// append it constructs is guaranteed to be accepted. EVERY `AppendError` is caught, the
 /// corresponding violation is left unrepaired, and repair continues with the remaining
 /// violations; the final `validate` call reports whatever is still broken. Do NOT
-/// `unwrap`/`expect` on an append in this function. Two real cases: duplicate
+/// `unwrap`/`expect` on an append in this function. The realistic case is duplicate
 /// `ToolCallDispatched` events for one call (a legal sequence — see the module docs) where
-/// the coordinate this function reads and the log's own open-call bookkeeping disagree, and a
-/// `Replace` shadow range covering a declared-but-undispatched call, where the repair's
-/// `ToolCallSkipped` append hits `AppendIntoShadowedRange`.
+/// the coordinate this function reads and the log's own open-call bookkeeping disagree.
+///
+/// Be precise about WHICH append can fail: `AppendIntoShadowedRange` is checked for **surface
+/// events only** (events plan Task 4, check 7b), and `ToolCallSkipped` is a **journal** event,
+/// so case (b)'s first append (the skip) can never hit it. The append that gets rejected is
+/// the **`ToolResult`** — and by then the skip is already durable, so the residue `validate`
+/// reports is `SkippedWithoutSyntheticResult`, not `UnansweredCall`. See
+/// docs/design/server-crate.md §4.2a for the compaction sub-case this describes, which is
+/// unreachable until `turn/compact` is served.
 pub fn repair(log: &mut EventLog, now: Timestamp) -> Result<Vec<RepairAction>, Vec<LogViolation>> {
     let violations = match validate(log) {
         Ok(()) => return Ok(Vec::new()),

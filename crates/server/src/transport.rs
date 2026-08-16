@@ -2,14 +2,17 @@
 //!
 //! Everything interesting already happened in `dispatch::Server::handle` — this module reads
 //! LF-delimited JSON-RPC lines, feeds them to `handle`, and writes the results back
-//! LF-delimited. It contains no `SessionStore`, no `EventLog`, and no `Request` matching: it
-//! may only construct the three envelope-level errors (`-32700`/`-32600`/`-32601`) that arise
-//! from a line failing to parse before it ever becomes a `ClientMessage`.
+//! LF-delimited. It contains no `SessionStore`, no `EventLog`, and no matching on `Request`'s
+//! variants or on serde's `Display` text: it may only construct the four envelope-level errors
+//! (`-32700`/`-32600`/`-32601`/`-32602`) that arise from a line failing to parse before it ever
+//! becomes a `ClientMessage`, classifying structurally via `Request::is_known_method` (spec
+//! §6.3).
 
 use std::io::{BufRead, Write};
 
 use hephaestus_protocol::{
-    ClientMessage, JsonRpcResponse, JsonRpcVersion, Outcome, RequestId, RpcError, ServerMessage,
+    ClientMessage, JsonRpcResponse, JsonRpcVersion, Outcome, Request, RequestId, RpcError,
+    ServerMessage,
 };
 
 use crate::dispatch::Server;
@@ -50,26 +53,25 @@ impl std::error::Error for ServeError {
 /// instead of a fatal error: one bad line must not kill the session. Only an IO failure ends
 /// the loop early.
 ///
-/// **Precondition this single-threaded loop introduces, deviating from design.md §6.1's
-/// reader/writer-thread architecture:** design.md §6.1 puts a reader thread and a writer thread
-/// on either side of the dispatch thread specifically so a subscription push cannot deadlock
-/// behind a half-read request. Collapsing all three into one `read -> handle -> write` loop is
-/// sound only while both of the following hold:
+/// **Precondition this single-threaded loop introduces, deviating from server-crate.md §6.1's
+/// reader/writer-thread architecture:** server-crate.md §6.1 puts a reader thread and a writer
+/// thread on either side of the dispatch thread specifically so a subscription push cannot
+/// deadlock behind a half-read request. Collapsing all three into one `read -> handle -> write`
+/// loop is sound only while both of the following hold:
 ///
 /// 1. `handle` is non-blocking — it returns after doing in-memory work, never waiting on
 ///    another message to arrive. If a future `core` integration lands a blocking turn loop
-///    inside `handle` (running a whole agent turn synchronously), `session/turn/interrupt` sent
-///    by the client cannot be read — let alone dispatched — until that turn finishes, because
-///    this loop is still blocked inside the very `handle` call the interrupt is meant to
-///    preempt.
+///    inside `handle` (running a whole agent turn synchronously), `turn/interrupt` sent by the
+///    client cannot be read — let alone dispatched — until that turn finishes, because this
+///    loop is still blocked inside the very `handle` call the interrupt is meant to preempt.
 /// 2. Every notification this process emits originates from a client request. A client that
 ///    pipelines many requests before reading any responses can deadlock: once this loop's
 ///    writes and the client's writes both fill their OS pipe buffers, this loop is blocked
 ///    writing a response the client isn't reading, and the client is blocked writing a request
 ///    this loop isn't reading — neither side can make progress.
 ///
-/// The moment either precondition breaks, the fix is the reader/writer-thread split design.md
-/// §6.1 already specifies, not a workaround bolted onto this loop.
+/// The moment either precondition breaks, the fix is the reader/writer-thread split
+/// server-crate.md §6.1 already specifies, not a workaround bolted onto this loop.
 pub fn serve<R: BufRead, W: Write>(
     server: &mut Server,
     mut input: R,
@@ -82,14 +84,27 @@ pub fn serve<R: BufRead, W: Write>(
         // UTF-8 and returns `Err(InvalidData)` otherwise, which would propagate through this
         // function's `?` and kill the whole session over one mangled line — the exact "one bad
         // line must not kill the session" invariant this module documents. Reading raw bytes
-        // and lossily converting keeps the stream recoverable: the mangled line fails JSON
-        // parsing below (a normal `-32700`) and the next line still reads fine.
+        // and validating them ourselves (strictly, spec §6.3 — never `from_utf8_lossy`, which
+        // would silently substitute replacement characters and let a mangled line masquerade
+        // as valid text) keeps the stream recoverable: a non-UTF-8 line answers a normal
+        // `-32700` right here and the next line still reads fine.
         let bytes_read = input.read_until(b'\n', &mut buf).map_err(ServeError::Io)?;
         if bytes_read == 0 {
             return Ok(());
         }
-        let lossy = String::from_utf8_lossy(&buf);
-        let text = lossy.trim_end_matches(['\n', '\r']);
+        let text = match std::str::from_utf8(&buf) {
+            Ok(text) => text,
+            Err(_) => {
+                let frame = ServerMessage::Response(JsonRpcResponse {
+                    jsonrpc: JsonRpcVersion,
+                    id: None,
+                    outcome: Outcome::Error(RpcError::parse_error("line is not valid UTF-8")),
+                });
+                write_message(&mut output, &frame).map_err(ServeError::Io)?;
+                continue;
+            }
+        };
+        let text = text.trim_end_matches(['\n', '\r']);
         if text.trim().is_empty() {
             // NDJSON convention: a blank line carries no frame and is not a protocol error —
             // skip it silently rather than answering a spurious `-32700`.
@@ -156,9 +171,19 @@ pub fn write_message<W: Write>(w: &mut W, msg: &ServerMessage) -> std::io::Resul
     w.flush()
 }
 
-/// Parses one NDJSON line. A malformed line becomes a `-32700` parse-error response (or
-/// `-32600` if it is JSON but not a valid envelope), NOT a fatal error: one bad line must not
-/// kill a session. Recovers `id` when possible so the client can correlate.
+/// Parses one NDJSON line. A malformed line NEVER kills the session; it becomes an error
+/// response. Recovers `id` when possible so the client can correlate.
+///
+/// Classification is STRUCTURAL — never matches on serde's `Display` text (spec §6.3):
+///   not valid UTF-8 (checked in [`serve`], before a `&str` even exists), or not
+///     valid JSON                                      => `-32700`
+///   valid JSON with no `method` string, INCLUDING a
+///     JSON array (a batch, rejected per spec §5.1)     => `-32600`
+///   `method` present, `!Request::is_known_method`      => `-32601`
+///   `method` known, full decode fails                  => `-32602`
+/// Implemented by decoding to `serde_json::Value` first and reading `.get("method")`. Without
+/// this split `-32602` is unreachable: every bad-params case on a known method used to be
+/// misfiled as `-32600`/`-32601` by matching on serde's error text.
 pub fn read_message(line: &str) -> Result<ClientMessage, RpcError> {
     parse_line(line).1
 }
@@ -177,31 +202,29 @@ fn parse_line(line: &str) -> (Option<RequestId>, Result<ClientMessage, RpcError>
         .cloned()
         .and_then(|v| serde_json::from_value::<RequestId>(v).ok());
 
-    match serde_json::from_value::<ClientMessage>(value.clone()) {
-        Ok(msg) => (id, Ok(msg)),
-        Err(e) => {
-            let text = e.to_string();
-            // An adjacently-tagged enum's derived `Deserialize` reports an unrecognized tag
-            // value via `serde::de::Error::unknown_variant`, which `serde_json` renders as
-            // "unknown variant `...`, expected one of ...". That is JSON-RPC's actual
-            // `-32601 MethodNotFound` ONLY when the quoted variant is the `method` string
-            // itself. `Request`'s params also carry nested enums (`SessionEndReason`,
-            // `EventBody`, `ApprovalDecision`, ...), so a perfectly valid method with a bad
-            // *nested* value (e.g. `session/close` with `"reason":"bogus_reason"`) trips the
-            // exact same "unknown variant" message — misclassifying that as MethodNotFound
-            // would tell the client a real method doesn't exist. Comparing the quoted variant
-            // against `method` (read from the raw JSON `Value`, not from `Request` — no
-            // `Request` matching leaks into this module) distinguishes the two: everything
-            // else is `-32600 InvalidRequest`.
-            let method = value.get("method").and_then(|m| m.as_str());
-            let err = match method {
-                Some(method) if text.contains(&format!("unknown variant `{method}`")) => {
-                    RpcError::method_not_found(method)
-                }
-                _ => RpcError::invalid_request(text),
-            };
-            (id, Err(err))
+    // `Value::get("method")` returns `None` uniformly for an object with no `method` key AND
+    // for a top-level JSON array (a batch) — arrays only index by position, never by a string
+    // key — so both land in the same `-32600` arm without a separate array check.
+    let method = match value.get("method").and_then(|m| m.as_str()) {
+        Some(method) => method,
+        None => {
+            return (
+                id,
+                Err(RpcError::invalid_request(
+                    "envelope carries no `method` string: either a malformed shape or a JSON \
+                     array (this protocol version accepts no batches, spec §5.1)",
+                )),
+            );
         }
+    };
+
+    if !Request::is_known_method(method) {
+        return (id, Err(RpcError::method_not_found(method)));
+    }
+
+    match serde_json::from_value::<ClientMessage>(value) {
+        Ok(msg) => (id, Ok(msg)),
+        Err(e) => (id, Err(RpcError::invalid_params(e.to_string()))),
     }
 }
 
@@ -455,13 +478,18 @@ mod tests {
         }
     }
 
-    /// FIX 1 (reviewer, reproduced live): `Request` carries nested enums (`SessionEndReason`,
-    /// `EventBody`, `ApprovalDecision`, ...), so a bad *nested* value also trips serde's
-    /// "unknown variant" message — but the method name itself (`session/close`) is perfectly
-    /// valid. Only the method-name case is really `-32601`; a bad nested value is a malformed
-    /// request, `-32600`.
+    /// Amendment 71cfefe / spec §6.3: expectation DELIBERATELY changed from `-32600` to
+    /// `-32602`. `Request` carries nested enums (`SessionEndReason`, `EventBody`,
+    /// `ApprovalDecision`, ...), so a bad *nested* value fails to decode — but the method name
+    /// itself (`session/close`) is perfectly valid, and structural classification (spec §6.3)
+    /// runs `Request::is_known_method` on the method BEFORE ever attempting the full decode:
+    /// a known method whose decode then fails is `-32602 InvalidParams` by definition, not
+    /// `-32600`. The prior implementation matched on serde's `Display` text (`"unknown variant
+    /// ..."`) to catch exactly this case as `-32600`; that string-matching is gone, and with it
+    /// the special-cased answer — this is the SAME bad-nested-enum input as before, now
+    /// answering the code the structural rule actually produces.
     #[test]
-    fn bad_nested_enum_value_is_invalid_request_not_method_not_found() {
+    fn bad_nested_enum_value_is_invalid_params_not_method_not_found() {
         let mut server = test_server();
         let mut input = String::new();
         input.push_str(
@@ -479,10 +507,11 @@ mod tests {
         match &resp.outcome {
             Outcome::Error(e) => assert_eq!(
                 e.code,
-                hephaestus_protocol::codes::INVALID_REQUEST,
-                "a bad *nested* enum value must not be misreported as MethodNotFound"
+                hephaestus_protocol::codes::INVALID_PARAMS,
+                "a known method whose nested params fail to decode is InvalidParams, not \
+                 MethodNotFound and not (as before this amendment) InvalidRequest"
             ),
-            other => panic!("expected an invalid-request error, got {other:?}"),
+            other => panic!("expected an invalid-params error, got {other:?}"),
         }
     }
 
@@ -743,5 +772,78 @@ mod tests {
     fn read_message_reports_parse_error_for_non_json() {
         let err = read_message("not json").unwrap_err();
         assert_eq!(err.code, hephaestus_protocol::codes::PARSE_ERROR);
+    }
+
+    /// Amendment 71cfefe, test `classification_is_structural` (spec §6.3): table-driven over
+    /// every classification outcome, decided by structure alone — never by matching serde's
+    /// `Display` text. The last case (`-32602`, a known method whose params fail to decode) is
+    /// the load-bearing one: against the pre-amendment code it was UNREACHABLE — every
+    /// bad-params case on a known method got misfiled as `-32600` because the only way that
+    /// code told "unknown method" from "bad nested value" apart was string-matching serde's
+    /// "unknown variant ..." message, and a *type* mismatch (`"cwd":42`) never produces that
+    /// message at all, so it fell through to the generic `-32600` arm.
+    #[test]
+    fn classification_is_structural() {
+        struct Case {
+            label: &'static str,
+            line: &'static [u8],
+            expected_code: i32,
+        }
+
+        let cases = [
+            Case {
+                label: "non-UTF-8 bytes",
+                line: b"\xff\xfe not valid utf-8 \xff\n",
+                expected_code: hephaestus_protocol::codes::PARSE_ERROR,
+            },
+            Case {
+                label: "syntactically invalid JSON",
+                line: b"{oops\n",
+                expected_code: hephaestus_protocol::codes::PARSE_ERROR,
+            },
+            Case {
+                label: "valid JSON object, no `method` field",
+                line: b"{\"jsonrpc\":\"2.0\",\"id\":1}\n",
+                expected_code: hephaestus_protocol::codes::INVALID_REQUEST,
+            },
+            Case {
+                label: "valid JSON array (a batch, rejected per spec §5.1)",
+                line: b"[{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}},\
+                        {\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"initialize\",\"params\":{}}]\n",
+                expected_code: hephaestus_protocol::codes::INVALID_REQUEST,
+            },
+            Case {
+                label: "method present but not in Request::METHODS",
+                line: b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"nope\",\"params\":{}}\n",
+                expected_code: hephaestus_protocol::codes::METHOD_NOT_FOUND,
+            },
+            Case {
+                label: "known method, params fail to decode — previously unreachable",
+                line: b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"session/create\",\
+                        \"params\":{\"cwd\":42}}\n",
+                expected_code: hephaestus_protocol::codes::INVALID_PARAMS,
+            },
+        ];
+
+        for case in cases {
+            let mut server = test_server();
+            let mut output = Vec::new();
+            serve(&mut server, Cursor::new(case.line.to_vec()), &mut output).unwrap();
+            let messages = parse_output(&output);
+            assert_eq!(
+                messages.len(),
+                1,
+                "case {:?}: expected exactly one frame",
+                case.label
+            );
+            match &response_of(&messages[0]).outcome {
+                Outcome::Error(e) => assert_eq!(
+                    e.code, case.expected_code,
+                    "case {:?}: wrong code (got message {:?})",
+                    case.label, e.message
+                ),
+                other => panic!("case {:?}: expected an error, got {other:?}", case.label),
+            }
+        }
     }
 }

@@ -147,8 +147,15 @@ impl EventLog {
     /// O(1): `append` mints `Seq`s densely from zero and `append_event` enforces contiguity,
     /// so `seq` is an index. That contiguity is an invariant of this type, not an assumption
     /// about callers — see `AppendError::SeqOutOfOrder`.
+    ///
+    /// Converts via `usize::try_from(seq.0).ok()`, not `as usize`: on a 32-bit target a `u64`
+    /// seq past `usize::MAX` would silently truncate under `as`, and a truncated value can
+    /// land back IN BOUNDS — returning the wrong event instead of `None`. `try_from` makes
+    /// "does not fit in `usize`" its own `None`, not a bit-truncated alias for some other seq.
     pub fn get(&self, seq: Seq) -> Option<&Event> {
-        self.events.get(seq.0 as usize)
+        usize::try_from(seq.0)
+            .ok()
+            .and_then(|index| self.events.get(index))
     }
 
     /// Runs every check `append`/`append_event` share, without mutating any index.
@@ -1353,6 +1360,19 @@ mod tests {
         }
         assert_eq!(log.get(Seq(10)), None);
         assert_eq!(log.get(Seq(9999)), None);
+    }
+
+    /// `events-crate-plan.md`'s `usize::try_from` amendment: a `Seq` beyond what `usize` can
+    /// hold must answer `None`, not panic and not (on a 32-bit target, where `as usize` would
+    /// truncate `u64::MAX` down to a small, potentially IN-BOUNDS value) a wrong event.
+    #[test]
+    fn get_rejects_a_seq_beyond_usize() {
+        let mut log = EventLog::new(SessionId::new("s1"));
+        for i in 0..10u32 {
+            log.append(Timestamp(i as u64), journal_step_started(0, i))
+                .unwrap();
+        }
+        assert_eq!(log.get(Seq(u64::MAX)), None);
     }
 
     #[test]

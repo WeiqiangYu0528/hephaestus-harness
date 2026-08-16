@@ -254,6 +254,38 @@ impl Request {
             Request::ApprovalResponse { .. } => "approval/respond",
         }
     }
+
+    /// Every method name this protocol version defines, in declaration order.
+    /// Hand-maintained and pinned by a census test (`methods_census`) — serde exposes no
+    /// variant list, and `method()` needs a value, so there is nothing to derive from. Same
+    /// discipline as `SurfaceEvent::NAMES` in `events`.
+    pub const METHODS: &'static [&'static str] = &[
+        "initialize",
+        "session/create",
+        "session/resume",
+        "session/list",
+        "session/close",
+        "log/append",
+        "log/events",
+        "log/eventsBySeq",
+        "log/context",
+        "log/export",
+        "stream/subscribe",
+        "stream/unsubscribe",
+        "turn/submit",
+        "turn/steer",
+        "turn/interrupt",
+        "turn/compact",
+        "approval/respond",
+    ];
+
+    /// Membership in [`Request::METHODS`]. Transport uses this to tell `-32601` (no such
+    /// method) from `-32602` (known method, bad params) STRUCTURALLY, instead of matching
+    /// serde's `Display` text — which is not a stable interface, and whose use left `-32602`
+    /// unreachable.
+    pub fn is_known_method(method: &str) -> bool {
+        Request::METHODS.contains(&method)
+    }
 }
 
 #[cfg(test)]
@@ -573,5 +605,43 @@ mod tests {
     fn unknown_method_fails_to_deserialize() {
         let json = r#"{"method":"nope","params":{}}"#;
         assert!(serde_json::from_str::<Request>(json).is_err());
+    }
+
+    /// Collect `method()` from one value of every variant and assert the set equals
+    /// `Request::METHODS` exactly (both directions: no missing entry, no stale one). Adding a
+    /// method without listing it fails here, which is the only thing keeping `is_known_method`
+    /// honest.
+    #[test]
+    fn methods_census() {
+        let from_variants: BTreeSet<&'static str> = all_variants()
+            .into_iter()
+            .map(|(r, _)| r.method())
+            .collect();
+        let from_const: BTreeSet<&'static str> = Request::METHODS.iter().copied().collect();
+        assert_eq!(
+            from_variants, from_const,
+            "Request::METHODS must agree with method() exactly, both directions"
+        );
+        assert_eq!(
+            Request::METHODS.len(),
+            from_const.len(),
+            "Request::METHODS must contain no duplicates"
+        );
+    }
+
+    #[test]
+    fn is_known_method_matches_the_census() {
+        for method in Request::METHODS {
+            assert!(
+                Request::is_known_method(method),
+                "{method} is in METHODS but is_known_method rejected it"
+            );
+        }
+        for bogus in ["nope", "", "Session/Create", "log/events "] {
+            assert!(
+                !Request::is_known_method(bogus),
+                "{bogus:?} must not be a known method"
+            );
+        }
     }
 }

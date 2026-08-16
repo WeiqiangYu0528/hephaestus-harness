@@ -78,7 +78,17 @@ struct LoadedSession {
     /// further operation against this session is refused until `load` reloads from disk —
     /// which is authoritative and always converges — and installs a fresh, unpoisoned
     /// `LoadedSession`.
-    poisoned: bool,
+    ///
+    /// Carries the `Display` text of the `StoreError` that triggered the poisoning — NOT the
+    /// error itself: `StoreError` cannot be `Clone` (it wraps `rusqlite::Error` /
+    /// `serde_json::Error` / `std::io::Error`, none of which are), so there is no way to keep
+    /// the original around AND hand a fully independent one back to every subsequent refused
+    /// call. The `Display` text is the only thing anything downstream actually reads — an
+    /// operator's log line, or `RpcError.message` — so it alone survives here; the one place
+    /// the true typed error is preserved (for `Error::source()`) is the single `Err` return at
+    /// the moment of poisoning itself, built directly from the real `StoreError` before it is
+    /// ever summarized into this field. See `SessionStore::already_poisoned`.
+    poison: Option<String>,
 }
 
 /// Owns the connection. NOT `Clone`, NOT `Sync`; every mutation takes `&mut self`. Single
@@ -123,7 +133,18 @@ pub enum StoreError {
     /// The session is closed and cannot accept further mutation.
     SessionClosed(SessionId),
     /// In-memory log is ahead of disk after a failed commit; reload required (spec §2.3).
-    Poisoned(SessionId),
+    /// CARRIES THE CAUSE: without it the failure loop is invisible and unbreakable — the
+    /// client resumes (which succeeds, since disk *reads* are fine), appends, poisons again,
+    /// and nothing anywhere records that the disk is full. `Error::source()` returns it.
+    Poisoned {
+        /// The session whose in-memory log ran ahead of disk.
+        session: SessionId,
+        /// The failure that triggered the poisoning.
+        cause: Box<StoreError>,
+    },
+    /// Session exists on disk but is not resident in memory. NOT `UnknownSession` — see
+    /// spec §5.3's residency table.
+    NotLoaded(SessionId),
     /// `sessions.next_seq` disagreed with `MAX(seq)+1` — a partially applied write.
     Inconsistent {
         /// The session whose counters disagreed.
@@ -163,9 +184,17 @@ impl std::fmt::Display for StoreError {
             StoreError::UnknownSession(session) => write!(f, "unknown session {session:?}"),
             StoreError::SessionExists(session) => write!(f, "session {session:?} already exists"),
             StoreError::SessionClosed(session) => write!(f, "session {session:?} is closed"),
-            StoreError::Poisoned(session) => {
-                write!(f, "session {session:?} is poisoned; a resume is required")
+            StoreError::Poisoned { session, cause } => {
+                write!(
+                    f,
+                    "session {session:?} is poisoned; a resume is required: {cause}"
+                )
             }
+            StoreError::NotLoaded(session) => write!(
+                f,
+                "session {session:?} exists but is not loaded in this process; call \
+                 `session/resume` or otherwise load it first"
+            ),
             StoreError::Inconsistent {
                 session,
                 next_seq,
@@ -194,6 +223,7 @@ impl std::error::Error for StoreError {
             StoreError::Json(e) => Some(e),
             StoreError::Append(e) => Some(e),
             StoreError::Io(e) => Some(e),
+            StoreError::Poisoned { cause, .. } => Some(cause.as_ref()),
             _ => None,
         }
     }
@@ -314,6 +344,22 @@ fn commit_batch(
     Ok(())
 }
 
+/// Builds the `StoreError::Poisoned` returned for a session already marked poisoned by an
+/// earlier failed commit (spec §2.3 point 3 / Q3) — as opposed to the moment of poisoning
+/// itself, where the real `StoreError` is captured directly (see the three `commit_batch`
+/// call sites in `SessionStore::close_session`/`append`/`resume`). `detail` is that original
+/// failure's `Display` text, stashed in `LoadedSession::poison`; it is re-wrapped here as an
+/// `io::Error` purely as a vessel — `StoreError::Io` is the nearest existing variant with a
+/// message-carrying `source()` — never matched on for its `Io`-ness. Nothing downstream reads
+/// the cause's discriminant: `map_store_error` only inspects the OUTER `Poisoned` variant, and
+/// the cause exists solely so `Display`/`Error::source()` can surface the original text.
+fn already_poisoned(session: &SessionId, detail: &str) -> StoreError {
+    StoreError::Poisoned {
+        session: session.clone(),
+        cause: Box::new(StoreError::Io(std::io::Error::other(detail.to_string()))),
+    }
+}
+
 impl SessionStore {
     /// Opens or creates the database at `path` (`:memory:` accepted for tests — SQLite
     /// treats that literal path specially, so no branching is needed here).
@@ -399,7 +445,7 @@ impl SessionStore {
             LoadedSession {
                 log,
                 closed: false,
-                poisoned: false,
+                poison: None,
             },
         );
         Ok((session_id, next_seq))
@@ -456,13 +502,13 @@ impl SessionStore {
         session: &SessionId,
         reason: SessionEndReason,
     ) -> Result<Seq, StoreError> {
-        let loaded = self
-            .open
-            .get_mut(session)
-            .ok_or_else(|| StoreError::UnknownSession(session.clone()))?;
+        if !self.open.contains_key(session) {
+            return Err(self.residency_error(session)?);
+        }
+        let loaded = self.open.get_mut(session).expect("just checked contains_key");
 
-        if loaded.poisoned {
-            return Err(StoreError::Poisoned(session.clone()));
+        if let Some(detail) = &loaded.poison {
+            return Err(already_poisoned(session, detail));
         }
         if loaded.closed {
             return Err(StoreError::SessionClosed(session.clone()));
@@ -494,9 +540,12 @@ impl SessionStore {
                 loaded.closed = true;
                 Ok(seq)
             }
-            Err(_) => {
-                loaded.poisoned = true;
-                Err(StoreError::Poisoned(session.clone()))
+            Err(e) => {
+                loaded.poison = Some(e.to_string());
+                Err(StoreError::Poisoned {
+                    session: session.clone(),
+                    cause: Box::new(e),
+                })
             }
         }
     }
@@ -519,13 +568,13 @@ impl SessionStore {
         session: &SessionId,
         drafts: &[EventDraft],
     ) -> Result<Vec<Seq>, StoreError> {
-        let loaded = self
-            .open
-            .get_mut(session)
-            .ok_or_else(|| StoreError::UnknownSession(session.clone()))?;
+        if !self.open.contains_key(session) {
+            return Err(self.residency_error(session)?);
+        }
+        let loaded = self.open.get_mut(session).expect("just checked contains_key");
 
-        if loaded.poisoned {
-            return Err(StoreError::Poisoned(session.clone()));
+        if let Some(detail) = &loaded.poison {
+            return Err(already_poisoned(session, detail));
         }
         if loaded.closed {
             return Err(StoreError::SessionClosed(session.clone()));
@@ -583,9 +632,12 @@ impl SessionStore {
             None,
         ) {
             Ok(()) => Ok(seqs),
-            Err(_) => {
-                loaded.poisoned = true;
-                Err(StoreError::Poisoned(session.clone()))
+            Err(e) => {
+                loaded.poison = Some(e.to_string());
+                Err(StoreError::Poisoned {
+                    session: session.clone(),
+                    cause: Box::new(e),
+                })
             }
         }
     }
@@ -672,7 +724,7 @@ impl SessionStore {
             LoadedSession {
                 log,
                 closed: closed_at.is_some(),
-                poisoned: false,
+                poison: None,
             },
         );
 
@@ -754,9 +806,12 @@ impl SessionStore {
             None,
         ) {
             Ok(()) => Ok((next_seq, actions)),
-            Err(_) => {
-                loaded.poisoned = true;
-                Err(StoreError::Poisoned(session.clone()))
+            Err(e) => {
+                loaded.poison = Some(e.to_string());
+                Err(StoreError::Poisoned {
+                    session: session.clone(),
+                    cause: Box::new(e),
+                })
             }
         }
     }
@@ -891,18 +946,37 @@ impl SessionStore {
         Ok(loaded.log.len() as u64)
     }
 
-    /// Shared lookup behind every read-only session accessor: unknown session, then poisoned
-    /// (Global Constraint 5 — a store whose in-memory state may be ahead of disk refuses
-    /// further use, reads included, until `load` reloads and converges).
+    /// Shared lookup behind every read-only session accessor that needs the session loaded:
+    /// the residency split (spec §5.3 — `NotLoaded` vs. genuinely-absent `UnknownSession`),
+    /// then poisoned (Global Constraint 5 — a store whose in-memory state may be ahead of disk
+    /// refuses further use, reads included, until `load` reloads and converges).
     fn loaded(&self, session: &SessionId) -> Result<&LoadedSession, StoreError> {
-        let loaded = self
-            .open
-            .get(session)
-            .ok_or_else(|| StoreError::UnknownSession(session.clone()))?;
-        if loaded.poisoned {
-            return Err(StoreError::Poisoned(session.clone()));
+        let loaded = match self.open.get(session) {
+            Some(loaded) => loaded,
+            None => return Err(self.residency_error(session)?),
+        };
+        if let Some(detail) = &loaded.poison {
+            return Err(already_poisoned(session, detail));
         }
         Ok(loaded)
+    }
+
+    /// Distinguishes a session that is on disk but not resident (`NotLoaded`) from one that
+    /// genuinely does not exist (`UnknownSession`) — the residency split spec §5.3 requires.
+    /// `Unknown` would be a lie about a session `session/list` might just have returned, and
+    /// would push a client into a speculative `session/resume` — which runs crash recovery, so
+    /// a client auto-retrying a READ on `Unknown` would mutate the log it is trying to read.
+    fn residency_error(&self, session: &SessionId) -> Result<StoreError, StoreError> {
+        let exists: bool = self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sessions WHERE id = ?1)",
+            params![session.as_str()],
+            |row| row.get(0),
+        )?;
+        Ok(if exists {
+            StoreError::NotLoaded(session.clone())
+        } else {
+            StoreError::UnknownSession(session.clone())
+        })
     }
 }
 
@@ -1551,6 +1625,64 @@ mod tests {
         store.append(&session, &[preamble_draft(4)]).unwrap();
     }
 
+    /// Final fix batch: `append_batch_is_atomic` above exercises the MULTI-draft (clone-trial)
+    /// path — this test is its single-draft twin, exercising the fast path that appends
+    /// straight to the live log (see `SessionStore::append`'s own doc comment on why a
+    /// single-draft batch skips the clone). A batch of exactly ONE invalid draft must: surface
+    /// the rejection, leave `next_seq` unchanged both in-memory and on disk, and NOT poison the
+    /// session — `EventLog::append`'s own "on any error, `self` is unchanged" guarantee is
+    /// nothing to poison over, unlike a real ahead-of-disk commit failure.
+    #[test]
+    fn single_draft_rejection_does_not_poison() {
+        let path = temp_db_path();
+        let mut store = SessionStore::open(&path, Box::new(FixedClock::new(1_000))).unwrap();
+        let (session, _) = store.create_session("/repo", "claude", None, None).unwrap();
+        store.append(&session, &[preamble_draft(1)]).unwrap();
+
+        let before_next_seq = store.log(&session).unwrap().next_seq();
+        let persisted_before: i64 = store
+            .conn
+            .query_row(
+                "SELECT next_seq FROM sessions WHERE id = ?1",
+                params![session.as_str()],
+                |row| row.get(0),
+            )
+            .unwrap();
+
+        // A second `Preamble`, alone in its own batch — the single-draft fast path.
+        let err = store
+            .append(&session, &[preamble_draft(2)])
+            .unwrap_err();
+        match err {
+            StoreError::Append(AppendError::PreambleAlreadyPresent) => {}
+            other => panic!("expected Append(PreambleAlreadyPresent), got {other:?}"),
+        }
+
+        assert_eq!(
+            store.log(&session).unwrap().next_seq(),
+            before_next_seq,
+            "in-memory next_seq must be unchanged by a rejected single-draft append"
+        );
+        let persisted_after: i64 = store
+            .conn
+            .query_row(
+                "SELECT next_seq FROM sessions WHERE id = ?1",
+                params![session.as_str()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            persisted_after, persisted_before,
+            "persisted next_seq must be unchanged by a rejected single-draft append"
+        );
+
+        // Not poisoned: an ordinary read still succeeds, and so does a good append.
+        store.log(&session).unwrap();
+        store
+            .append(&session, &[step_started_draft(3, StepId::new(0, 0))])
+            .unwrap();
+    }
+
     /// Fix 3: an empty batch is a true no-op — no transaction, no `updated_at` bump. Uses two
     /// `SessionStore`s over the same file with different clocks (1_000 then 5_000) so a bump
     /// would be visible: `FixedClock` doesn't advance on its own, so a single-store test with
@@ -1761,7 +1893,7 @@ mod tests {
             .close_session(&session, SessionEndReason::Closed)
             .unwrap_err();
         match err {
-            StoreError::Poisoned(id) => assert_eq!(id, session),
+            StoreError::Poisoned { session: s, .. } => assert_eq!(s, session),
             other => panic!("expected Poisoned, got {other:?}"),
         }
 
@@ -1770,11 +1902,11 @@ mod tests {
             store
                 .close_session(&session, SessionEndReason::Closed)
                 .unwrap_err(),
-            StoreError::Poisoned(_)
+            StoreError::Poisoned { .. }
         ));
         assert!(matches!(
             store.log(&session).unwrap_err(),
-            StoreError::Poisoned(_)
+            StoreError::Poisoned { .. }
         ));
 
         // And a reload clears it, same as every other poisoned session.
@@ -1900,7 +2032,7 @@ mod tests {
 
         store.conn.execute_batch("PRAGMA query_only = ON;").unwrap();
         let err = store.append(&session, &[preamble_draft(1)]).unwrap_err();
-        assert!(matches!(err, StoreError::Poisoned(_)));
+        assert!(matches!(err, StoreError::Poisoned { .. }));
 
         let events = store.get_events(&session, Seq(0), 10, None).unwrap();
         assert_eq!(
@@ -2000,7 +2132,7 @@ mod tests {
 
         let err = store.append(&session, &[preamble_draft(1)]).unwrap_err();
         match err {
-            StoreError::Poisoned(id) => assert_eq!(id, session),
+            StoreError::Poisoned { session: s, .. } => assert_eq!(s, session),
             other => panic!("expected Poisoned, got {other:?}"),
         }
 
@@ -2008,11 +2140,11 @@ mod tests {
         // refuses until a reload, per Global Constraint 5.
         assert!(matches!(
             store.log(&session).unwrap_err(),
-            StoreError::Poisoned(_)
+            StoreError::Poisoned { .. }
         ));
         assert!(matches!(
             store.append(&session, &[preamble_draft(2)]).unwrap_err(),
-            StoreError::Poisoned(_)
+            StoreError::Poisoned { .. }
         ));
 
         // `load` reloads from disk — still just the original `session_started` row, since the

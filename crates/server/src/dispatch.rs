@@ -143,7 +143,7 @@ impl Server {
                 Ok((session, next_seq)) => {
                     vec![ok(Some(id), Response::SessionCreated { session, next_seq })]
                 }
-                Err(e) => vec![error_data(Some(id), map_store_error(e, None))],
+                Err(e) => vec![store_error(Some(id), e, None)],
             },
 
             Request::ResumeSession { session } => match self.store.resume(&session) {
@@ -164,13 +164,13 @@ impl Server {
                     ));
                     out
                 }
-                Err(e) => vec![error_data(Some(id), map_store_error(e, Some(&session)))],
+                Err(e) => vec![store_error(Some(id), e, Some(&session))],
             },
 
             Request::ListSessions { limit, cwd } => {
                 match self.store.list_sessions(limit, cwd.as_deref()) {
                     Ok(sessions) => vec![ok(Some(id), Response::Sessions { sessions })],
-                    Err(e) => vec![error_data(Some(id), map_store_error(e, None))],
+                    Err(e) => vec![store_error(Some(id), e, None)],
                 }
             }
 
@@ -183,7 +183,7 @@ impl Server {
                         out.push(ok(Some(id), Response::SessionClosed { session }));
                         out
                     }
-                    Err(e) => vec![error_data(Some(id), map_store_error(e, Some(&session)))],
+                    Err(e) => vec![store_error(Some(id), e, Some(&session))],
                 }
             }
 
@@ -207,13 +207,13 @@ impl Server {
                         context: ContextView::from_model_context(&ctx),
                     },
                 )],
-                Err(e) => vec![error_data(Some(id), map_store_error(e, Some(&session)))],
+                Err(e) => vec![store_error(Some(id), e, Some(&session))],
             },
 
             Request::ExportJsonl { session, path } => {
                 match self.store.export_jsonl(&session, Path::new(&path)) {
                     Ok(events) => vec![ok(Some(id), Response::Exported { path, events })],
-                    Err(e) => vec![error_data(Some(id), map_store_error(e, Some(&session)))],
+                    Err(e) => vec![store_error(Some(id), e, Some(&session))],
                 }
             }
 
@@ -243,7 +243,7 @@ impl Server {
     ) -> Vec<ServerMessage> {
         let seqs = match self.store.append(&session, &events) {
             Ok(seqs) => seqs,
-            Err(e) => return vec![error_data(Some(id), map_store_error(e, Some(&session)))],
+            Err(e) => return vec![store_error(Some(id), e, Some(&session))],
         };
 
         let mut out = self.notify_subscribers(&session, &seqs);
@@ -309,11 +309,11 @@ impl Server {
             .get_events(&session, from_seq, limit, kinds.as_deref())
         {
             Ok(events) => events,
-            Err(e) => return vec![error_data(Some(id), map_store_error(e, Some(&session)))],
+            Err(e) => return vec![store_error(Some(id), e, Some(&session))],
         };
         let next_seq = match self.store.session_summary(&session) {
             Ok(summary) => summary.next_seq,
-            Err(e) => return vec![error_data(Some(id), map_store_error(e, Some(&session)))],
+            Err(e) => return vec![store_error(Some(id), e, Some(&session))],
         };
         vec![ok(Some(id), Response::Events { events, next_seq })]
     }
@@ -333,7 +333,7 @@ impl Server {
     ) -> Vec<ServerMessage> {
         let events = match self.store.get_events_by_seq(&session, &seqs) {
             Ok(events) => events,
-            Err(e) => return vec![error_data(Some(id), map_store_error(e, Some(&session)))],
+            Err(e) => return vec![store_error(Some(id), e, Some(&session))],
         };
 
         let found: BTreeSet<Seq> = events.iter().map(|event| event.seq).collect();
@@ -354,7 +354,7 @@ impl Server {
 
         let next_seq = match self.store.log(&session) {
             Ok(log) => log.next_seq(),
-            Err(e) => return vec![error_data(Some(id), map_store_error(e, Some(&session)))],
+            Err(e) => return vec![store_error(Some(id), e, Some(&session))],
         };
         vec![ok(Some(id), Response::Events { events, next_seq })]
     }
@@ -378,7 +378,7 @@ impl Server {
     ) -> Vec<ServerMessage> {
         let summary = match self.store.session_summary(&session) {
             Ok(summary) => summary,
-            Err(e) => return vec![error_data(Some(id), map_store_error(e, Some(&session)))],
+            Err(e) => return vec![store_error(Some(id), e, Some(&session))],
         };
         let snapshot = summary.next_seq;
 
@@ -386,7 +386,7 @@ impl Server {
             let limit = u32::try_from(snapshot.0 - from_seq.0).unwrap_or(u32::MAX);
             match self.store.get_events(&session, from_seq, limit, None) {
                 Ok(events) => events,
-                Err(e) => return vec![error_data(Some(id), map_store_error(e, Some(&session)))],
+                Err(e) => return vec![store_error(Some(id), e, Some(&session))],
             }
         } else {
             Vec::new()
@@ -451,6 +451,23 @@ fn ok(id: Option<RequestId>, response: Response) -> ServerMessage {
 /// comes from `data.code()` via `RpcError::from_data` — never chosen at the call site.
 fn error_data(id: Option<RequestId>, data: ErrorData) -> ServerMessage {
     let message = describe(&data);
+    ServerMessage::Response(JsonRpcResponse {
+        jsonrpc: JsonRpcVersion,
+        id,
+        outcome: Outcome::Error(RpcError::from_data(data, message)),
+    })
+}
+
+/// Builds a `ServerMessage::Response` from a `StoreError`, folding the store error's own
+/// `Display` text into `RpcError.message` instead of the generic per-`ErrorData` text
+/// `describe` produces. This is what gets a poisoned session's captured cause onto the wire:
+/// `StoreError::Poisoned`'s own `Display` already folds its `cause` in (silence was the bug,
+/// not the re-poisoning — docs/design/server-crate.md §2.3). `describe` still backs every
+/// dispatch-layer error that never originates from a `StoreError` (`NotInitialized`,
+/// `BadFrame`, `NotYetServed`, ...), via `error_data` below.
+fn store_error(id: Option<RequestId>, err: StoreError, session: Option<&SessionId>) -> ServerMessage {
+    let message = err.to_string();
+    let data = map_store_error(err, session);
     ServerMessage::Response(JsonRpcResponse {
         jsonrpc: JsonRpcVersion,
         id,
@@ -535,9 +552,13 @@ fn map_store_error(err: StoreError, session: Option<&SessionId>) -> ErrorData {
             session,
             state: SessionErrorKind::Closed,
         },
-        StoreError::Poisoned(session) => ErrorData::Session {
+        StoreError::Poisoned { session, .. } => ErrorData::Session {
             session,
             state: SessionErrorKind::Poisoned,
+        },
+        StoreError::NotLoaded(session) => ErrorData::Session {
+            session,
+            state: SessionErrorKind::NotLoaded,
         },
         StoreError::DbSchemaVersion { found, expected } => ErrorData::VersionMismatch {
             which: VersionKind::DbSchema,
@@ -1733,5 +1754,175 @@ mod tests {
             ServerMessage::Notification(_) => {}
             other => panic!("expected a notification first, got {other:?}"),
         }
+    }
+
+    /// Amendment 71cfefe, test `reads_on_an_unloaded_session_say_not_loaded`: pins spec §5.3's
+    /// residency table. Create a session, then reopen the same on-disk database in a fresh
+    /// `SessionStore`/`Server` (nothing resident) — `log/context`, `log/eventsBySeq`,
+    /// `log/append`, and `log/export` must each answer `-32001`/`SessionErrorKind::NotLoaded`,
+    /// NOT `Unknown`: `Unknown` would be a lie about a session `session/list` can still see,
+    /// and would push a client into a speculative `session/resume` — which runs crash
+    /// recovery, so a client auto-retrying a READ on `Unknown` would mutate the log it is
+    /// trying to read. `session/list` and `log/events` are unaffected by residency and must
+    /// still succeed unloaded. After `session/resume`, all four must succeed too.
+    ///
+    /// TDD: against the pre-amendment code (no `StoreError::NotLoaded`; `SessionStore::loaded`
+    /// answers `UnknownSession` for a session that is on disk but not resident), this test
+    /// fails RED: every one of the four reads answers `SessionErrorKind::Unknown` instead of
+    /// `NotLoaded`.
+    #[test]
+    fn reads_on_an_unloaded_session_say_not_loaded() {
+        let path = temp_db_path();
+        let session = {
+            let mut server =
+                Server::new(SessionStore::open(&path, Box::new(FixedClock::new(1_000))).unwrap());
+            server.handle(initialize(1));
+            let session = expect_session_created(&mut server, 2);
+            server.handle(msg(
+                3,
+                Request::Append {
+                    session: session.clone(),
+                    events: vec![preamble_draft(1)],
+                },
+            ));
+            session
+            // `server` (and its `SessionStore`) drop here — the session is on disk but not
+            // loaded by any process.
+        };
+
+        let mut server =
+            Server::new(SessionStore::open(&path, Box::new(FixedClock::new(2_000))).unwrap());
+        server.handle(initialize(1));
+
+        let not_loaded = ErrorData::Session {
+            session: session.clone(),
+            state: SessionErrorKind::NotLoaded,
+        };
+
+        let export_path = std::env::temp_dir().join(format!(
+            "hephaestus-dispatch-notloaded-{}-{}.jsonl",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let export_path_str = export_path.to_string_lossy().to_string();
+
+        let context_out = server.handle(msg(
+            2,
+            Request::GetContext {
+                session: session.clone(),
+            },
+        ));
+        assert_eq!(expect_error(&context_out), not_loaded, "log/context");
+
+        let by_seq_out = server.handle(msg(
+            3,
+            Request::GetEventsBySeq {
+                session: session.clone(),
+                seqs: vec![Seq(0)],
+            },
+        ));
+        assert_eq!(expect_error(&by_seq_out), not_loaded, "log/eventsBySeq");
+
+        let append_out = server.handle(msg(
+            4,
+            Request::Append {
+                session: session.clone(),
+                events: vec![metric_draft(9)],
+            },
+        ));
+        assert_eq!(expect_error(&append_out), not_loaded, "log/append");
+
+        let export_out = server.handle(msg(
+            5,
+            Request::ExportJsonl {
+                session: session.clone(),
+                path: export_path_str.clone(),
+            },
+        ));
+        assert_eq!(expect_error(&export_out), not_loaded, "log/export");
+
+        // Unaffected by residency: still served straight from SQL.
+        let list_out = server.handle(msg(
+            6,
+            Request::ListSessions {
+                limit: 10,
+                cwd: None,
+            },
+        ));
+        match expect_result(&list_out) {
+            Response::Sessions { sessions } => {
+                assert!(sessions.iter().any(|s| s.id == session))
+            }
+            other => panic!("expected Sessions, got {other:?}"),
+        }
+        let events_out = server.handle(msg(
+            7,
+            Request::GetEvents {
+                session: session.clone(),
+                from_seq: Seq(0),
+                limit: 100,
+                kinds: None,
+            },
+        ));
+        assert!(matches!(expect_result(&events_out), Response::Events { .. }));
+
+        // After `session/resume`, all four succeed.
+        let resume_out = server.handle(msg(
+            8,
+            Request::ResumeSession {
+                session: session.clone(),
+            },
+        ));
+        assert!(matches!(
+            expect_result(&resume_out),
+            Response::SessionResumed { .. }
+        ));
+
+        let context_out = server.handle(msg(
+            9,
+            Request::GetContext {
+                session: session.clone(),
+            },
+        ));
+        assert!(matches!(
+            expect_result(&context_out),
+            Response::Context { .. }
+        ));
+
+        let by_seq_out = server.handle(msg(
+            10,
+            Request::GetEventsBySeq {
+                session: session.clone(),
+                seqs: vec![Seq(0)],
+            },
+        ));
+        assert!(matches!(expect_result(&by_seq_out), Response::Events { .. }));
+
+        let append_out = server.handle(msg(
+            11,
+            Request::Append {
+                session: session.clone(),
+                events: vec![metric_draft(10)],
+            },
+        ));
+        assert!(matches!(
+            expect_result(&append_out),
+            Response::Appended { .. }
+        ));
+
+        let export_out = server.handle(msg(
+            12,
+            Request::ExportJsonl {
+                session: session.clone(),
+                path: export_path_str,
+            },
+        ));
+        assert!(matches!(
+            expect_result(&export_out),
+            Response::Exported { .. }
+        ));
     }
 }
