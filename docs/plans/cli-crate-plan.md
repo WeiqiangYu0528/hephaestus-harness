@@ -33,7 +33,7 @@ Spec: [docs/design/cli-crate.md](../design/cli-crate.md). Upstream:
 ### Dependencies — the answer is no
 
 6. **`cli` depends on `hephaestus-server`, `hephaestus-protocol`, and `hephaestus-events`.**
-   The third is added deliberately in Task 5, ALLOWED map edited in the same change per
+   The third is added deliberately in **Task 4**, ALLOWED map edited in the same change per
    AGENTS.md — see that task for the reasoning. **Plus `serde_json`**: forced by this plan's
    own `ClientError::BadMessage { source: serde_json::Error }` and by `Connection` serializing
    a `ClientMessage` to a line. It is named here because an earlier draft of this constraint
@@ -492,9 +492,38 @@ Defaults: `new` → cwd `"."`, model `"none"`; `log` → from `0`, limit `50`, n
 
 ## Task 4: Rendering
 
-**Files:** `crates/cli/src/render.rs` (new).
+**Files:** `crates/cli/src/render.rs` (new), `crates/cli/Cargo.toml`,
+`scripts/check_boundaries.py`.
 
 **Depends on:** Task 2.
+
+### Step 0: `cli` gains a direct dependency on `events`
+
+Add `hephaestus-events.workspace = true` to `crates/cli/Cargo.toml` **and** `"events"` to
+`ALLOWED["cli"]` in `scripts/check_boundaries.py`, in this same change (AGENTS.md: internal
+dependencies are added deliberately, never discovered).
+
+**This moved here from Task 5, because Task 4 is where the first consumer actually is** — an
+earlier draft of this plan deferred it and then specified signatures Task 4 could not compile.
+Rendering a `ContextView` means matching on `NodeBody`'s variants and printing a `SurfaceKey`,
+both `events` types; `render_event` takes an `Event` outright.
+
+Why this rather than rendering structurally from `serde_json::Value` (which is what a
+contradictory brief forced on the first attempt): a structural renderer hard-codes wire field
+names as strings, so it silently depends on `NodeBody`'s `"role"` tag and breaks quietly if that
+tag ever changes. This project has already refused that exact hazard once, in so many words —
+`json_extract(body, '$.journal.turn')` was rejected for the server's `last_turn` because it
+"would put event-vocabulary knowledge into SQL — the second-definition hazard". A renderer
+inspecting `"role"` and `"content"` by string is the same hazard in a different language, and
+typed matching gets a compile error instead of a silent blank.
+
+Reasoning for the dependency itself (`protocol`'s API names 22 `events` types; a "curated"
+re-export is a glob in disguise; the edge is downward, acyclic, and already exists transitively
+through `server`) is unchanged — it simply lands one task earlier.
+
+**Discipline rule, since the map cannot express it:** `cli` uses `events` for the *vocabulary*.
+It must **not** use `EventLog`, `project`, or `validate` in non-test code; the server owns the
+log and the projection.
 
 ### Goal
 
@@ -562,11 +591,25 @@ pub fn render_error(err: &RpcError, session: Option<&str>) -> String;
    contains no `\x1b`. Cheap standing guard against someone adding colour later.
 10. `repairs_render_both_variants` — `SyntheticResult` and `UndispatchedCall` both render,
     with `UndispatchedCall` showing both seqs (it is two appends, spec §4.1).
+11. `events_render_typed` — the two functions the first attempt could not compile. Render one
+    surface `Event` (a `UserMessage`) and one journal `Event` (a `TurnStarted`); assert each
+    line carries the seq and the event kind, and that `render_events` over a slice emits one
+    line per event in seq order. Match on the typed body — a test that inspects rendered JSON
+    would pass against the structural implementation this task exists to replace.
+12. `empty_event_slice_renders_nothing_alarming` — `render_events(&[])` is empty or a single
+    "no events" line, never a panic or a stray header.
 
 ### Acceptance criteria
 
 - Every function is pure: takes references, returns `String`, does no IO.
 - `render_error`'s `ErrorData` match is exhaustive with no `_` arm.
+- **Rendering is typed throughout: no `serde_json::Value` inspection and no wire field name
+  appears as a string literal in `render.rs`.** Grep for `"role"`, `"content"`, `"key"` and
+  find nothing — a rename in `events` must be a compile error here, not a blank line at
+  runtime.
+- `ALLOWED["cli"]` and `crates/cli/Cargo.toml` are edited in this same change, and
+  `check_boundaries.py` passes.
+- `EventLog`, `project`, and `validate` appear only inside `#[cfg(test)]`, if at all.
 - Tests 4 and 9 present — both are negative assertions guarding decisions that would otherwise
   erode silently.
 - `cargo test -p hephaestus-cli` green; `python3 scripts/check_boundaries.py` green.
@@ -575,19 +618,17 @@ pub fn render_error(err: &RpcError, session: Option<&str>) -> String;
 
 ## Task 5: Session state and the minimal legal append
 
-**Files:** `crates/cli/src/session.rs` (new), `crates/cli/Cargo.toml`,
-`scripts/check_boundaries.py`.
+**Files:** `crates/cli/src/session.rs` (new).
 
 **Depends on:** Tasks 2–4.
 
-### Step 0: `cli` gains a direct dependency on `events`
+### The `events` dependency
 
-Add `hephaestus-events.workspace = true` to `crates/cli/Cargo.toml` **and** `"events"` to
-`ALLOWED["cli"]` in `scripts/check_boundaries.py`, in this same change (AGENTS.md: internal
-dependencies are added deliberately, never discovered).
+Already present: it landed in **Task 4 Step 0**, where the first consumer turned out to be.
+Nothing to add here. The reasoning is recorded there and summarised below because it is worth
+knowing while writing this task's drafts.
 
-Why this and not a re-export from `protocol`: the framing that "the REPL needs five id types"
-does not survive contact with the code. `protocol`'s public signatures name **22** distinct
+The framing that "the REPL needs five id types" does not survive contact with the code. `protocol`'s public signatures name **22** distinct
 `events` types — `EventBody`, `JournalEvent`, `SurfaceEvent`, `Preamble`, `NodeBody`,
 `AppendError`, `LogViolation`, `SurfaceKey`, and the rest — because `EventDraft` embeds an
 `EventBody`, `Response::Events` embeds an `Event`, and `ErrorData` embeds the whole error
@@ -673,7 +714,7 @@ pub struct FixedClock { /* private */ }
    discriminants and that the `UserMessage` carries `step: (turn,0)`, `slot: 0`,
    `origin: Human`, and the text.
 2. `say_drafts_append_and_validate_clean` — **the load-bearing test.** Build an `EventLog`
-   directly (via the Step 0 dependency), append
+   directly (via the Task 4 Step 0 dependency), append
    `SessionStarted`, the preamble draft, then two consecutive `say_drafts` batches, and assert
    every append succeeds **and `validate(&log)` returns `Ok(())`**. Two batches, not one:
    a single `say` passes even without `TurnEnded`, so only the second turn proves the closing
@@ -696,8 +737,6 @@ pub struct FixedClock { /* private */ }
 - `say_drafts` returns exactly five drafts; test 2 proves the batch is legal and test 3 proves
   it is minimal.
 - No `Seq` anywhere in this file.
-- `ALLOWED["cli"]` and `crates/cli/Cargo.toml` are edited in this same change, and
-  `check_boundaries.py` passes.
 - **`EventLog`, `project`, and `validate` appear only inside `#[cfg(test)]`** — grep
   `crates/cli/src` for each outside a test module and find nothing.
 - `cargo test -p hephaestus-cli` green; `python3 scripts/check_boundaries.py` green.
