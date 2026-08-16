@@ -60,7 +60,6 @@ impl<R: BufRead> Iterator for SseReader<R> {
 
         let mut event: Option<String> = None;
         let mut data_lines: Vec<String> = Vec::new();
-        let mut has_content = false;
 
         loop {
             let mut raw = Vec::new();
@@ -76,9 +75,12 @@ impl<R: BufRead> Iterator for SseReader<R> {
             };
 
             if n == 0 {
-                // True EOF.
+                // True EOF. A frame counts as "in progress" only once it has accumulated a
+                // `data:` line — fields-only content (`id:`, `retry:`, a bare `event:`) carries
+                // nothing a downstream normalizer could lose, so ending there is a clean end,
+                // not a truncation. Matches the `data_lines.is_empty()` gating below.
                 self.done = true;
-                if has_content {
+                if !data_lines.is_empty() {
                     return Some(Err(SseError::Truncated {
                         partial: data_lines.join("\n"),
                     }));
@@ -105,9 +107,20 @@ impl<R: BufRead> Iterator for SseReader<R> {
             };
 
             if line.is_empty() {
-                // Blank line: end of frame.
-                if !has_content {
-                    // An empty frame yields nothing, not an empty frame.
+                // Blank line: end of frame. Only a frame that accumulated a `data:` line is
+                // dispatched — the WHATWG SSE processing model's "dispatch the event" step:
+                // a blank line with an empty data buffer dispatches nothing, but the event-type
+                // buffer resets regardless, so a fields-only frame's `event:` (see below) never
+                // leaks into the next dispatched frame.
+                //
+                // This is also the Task 4 review carry: a fields-only frame (`id:` only,
+                // `retry:` only, or `event:` with no `data:`) used to fall through to `return
+                // Some(Ok(SseFrame { data: "", .. }))` here, and the normalizer's ingest of `""`
+                // failed JSON parsing and killed the stream. Unreachable on Anthropic's wire, but
+                // OpenAI-compatible proxies emit exactly this shape as `id:`-bearing keepalives
+                // and bare-`event:` heartbeats.
+                if data_lines.is_empty() {
+                    event = None;
                     continue;
                 }
                 return Some(Ok(SseFrame {
@@ -120,8 +133,6 @@ impl<R: BufRead> Iterator for SseReader<R> {
                 // Comment line: ignored.
                 continue;
             }
-
-            has_content = true;
 
             let (field, raw_value) = match line.find(':') {
                 Some(idx) => (&line[..idx], &line[idx + 1..]),
@@ -254,6 +265,39 @@ mod tests {
             }))
         );
         assert_eq!(reader.next(), None);
+        assert_eq!(reader.next(), None);
+    }
+
+    #[test]
+    fn fields_only_frame_is_ignored() {
+        // Task 4 review carry: `id:`-only, `retry:`-only, and a bare `event:` with no `data:`
+        // are all "fields-only" frames — no `data:` line, so nothing for a normalizer to lose.
+        // OpenAI-compatible proxies emit exactly these as keepalives/heartbeats.
+        assert_eq!(frames(b"id: 42\n\n"), vec![]);
+        assert_eq!(frames(b"retry: 3000\n\n"), vec![]);
+        assert_eq!(frames(b"event: ping\n\n"), vec![]);
+    }
+
+    #[test]
+    fn fields_only_frame_does_not_leak_its_event_name_into_the_next_frame() {
+        // The event-type buffer resets at every blank line (WHATWG's dispatch procedure), not
+        // only at a dispatch — otherwise a skipped fields-only frame's `event:` would wrongly
+        // attach to whatever real frame follows it.
+        let out = frames(b"event: ping\n\ndata: real\n\n");
+        assert_eq!(
+            out,
+            vec![Ok(SseFrame {
+                event: None,
+                data: "real".to_string()
+            })]
+        );
+    }
+
+    #[test]
+    fn bare_id_at_eof_is_a_clean_end_not_truncated() {
+        // Also part of the Task 4 review carry: an `id:`-only line right before EOF (no blank
+        // line, no `data:`) used to read as `Truncated { partial: "" }`.
+        let mut reader = SseReader::new(BufReader::new(&b"id: 42\n"[..]));
         assert_eq!(reader.next(), None);
     }
 

@@ -176,6 +176,30 @@ fn ping_and_unknown_events_emit_nothing() {
 }
 
 // ---------------------------------------------------------------------------------------
+// 3b. A fields-only SSE frame (keepalive) is ignored (Task 4 review carry, fixed in sse.rs).
+// ---------------------------------------------------------------------------------------
+
+#[test]
+fn fields_only_sse_frame_is_ignored() {
+    let bytes = fixture("anthropic/two_tools.sse");
+    let baseline = normalize(&bytes);
+
+    // An `id:`-bearing keepalive with no `data:` line — unreachable on Anthropic's real wire,
+    // but the framer must tolerate it identically in both dialects (spec §5.1's "id:/retry: are
+    // ignored", extended to the whole-frame case).
+    let keepalive = "id: heartbeat-1\n\n";
+    let insert_at = {
+        let text = String::from_utf8(bytes.clone()).unwrap();
+        text.find("\n\n").unwrap() + 2
+    };
+    let mut modified = bytes.clone();
+    modified.splice(insert_at..insert_at, keepalive.bytes());
+
+    let with_keepalive = normalize(&modified);
+    assert_eq!(with_keepalive, baseline);
+}
+
+// ---------------------------------------------------------------------------------------
 // 4. An unknown content-block type is a hard error (spec §5.2's second asymmetry).
 // ---------------------------------------------------------------------------------------
 
