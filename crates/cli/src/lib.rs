@@ -1,0 +1,19 @@
+#![forbid(unsafe_code)]
+#![deny(missing_docs)]
+//! Library surface for `hephaestus-cli` (docs/design/cli-crate.md §6).
+//!
+//! Every module the REPL is built from lives here, generic over `BufRead`/`Write` (Global
+//! Constraint 10) so it can be driven from real `std::io::pipe()` pairs (`main.rs`) or from a
+//! scripted string (this crate's own `#[cfg(test)]` modules, and `tests/end_to_end.rs`, which
+//! needs this crate compiled as a library to reach `repl::run`/`repl::handshake` directly
+//! rather than shelling out to the built binary).
+//!
+//! `main.rs` is a thin driver over this crate: argv parsing, the pipe pair, the server thread,
+//! and `std::io::stdin`/`stdout` — the one place in the crate that touches any of those
+//! (Global Constraint 7, 10).
+
+pub mod command;
+pub mod connection;
+pub mod render;
+pub mod repl;
+pub mod session;

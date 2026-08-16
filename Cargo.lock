@@ -64,8 +64,10 @@ dependencies = [
 name = "hephaestus-cli"
 version = "0.1.0"
 dependencies = [
+ "hephaestus-events",
  "hephaestus-protocol",
  "hephaestus-server",
+ "serde_json",
 ]
 
 [[package]]

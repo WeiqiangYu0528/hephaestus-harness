@@ -10,7 +10,7 @@ use rusqlite::{Connection, params, params_from_iter, types::Value};
 
 use hephaestus_events::{
     AppendError, Event, EventBody, EventLog, EventRow, JournalEvent, LogViolation, ModelContext,
-    ParentLink, Seq, SessionEndReason, SessionId, Timestamp,
+    ParentLink, Seq, SessionEndReason, SessionId, StepId, Timestamp, TurnId,
 };
 use hephaestus_protocol::{EventDraft, RepairAction, SessionSummary};
 
@@ -89,6 +89,15 @@ struct LoadedSession {
     /// the moment of poisoning itself, built directly from the real `StoreError` before it is
     /// ever summarized into this field. See `SessionStore::already_poisoned`.
     poison: Option<String>,
+    /// Highest turn opened, mirrored into `sessions.last_turn` on every commit (Task 1a).
+    /// Initialized from `create_session` (`None` — only `SessionStarted` exists) or from the
+    /// maxima observed while `load` walks the log through `append_event`; advanced by `append`
+    /// from the `TurnStarted` drafts in a batch. `close_session`/`resume` never change it —
+    /// neither appends a `TurnStarted`.
+    last_turn: Option<TurnId>,
+    /// Highest step opened, mirrored into `sessions.last_step_turn`/`last_step_step`. Same
+    /// lifecycle as `last_turn`, driven by `StepStarted` instead.
+    last_step: Option<StepId>,
 }
 
 /// Owns the connection. NOT `Clone`, NOT `Sync`; every mutation takes `&mut self`. Single
@@ -145,14 +154,18 @@ pub enum StoreError {
     /// Session exists on disk but is not resident in memory. NOT `UnknownSession` — see
     /// spec §5.3's residency table.
     NotLoaded(SessionId),
-    /// `sessions.next_seq` disagreed with `MAX(seq)+1` — a partially applied write.
+    /// A denormalized cache column disagreed with the value it caches, or a half-written pair
+    /// was found — a partially applied write. Covers `sessions.next_seq` vs `MAX(seq)+1`
+    /// drift, `last_turn`/`last_step_*` drift against the maxima observed while `load` walks
+    /// the log, and a half-written lineage (`parent_session`/`parent_seq`,
+    /// `forked_from_session`/`forked_from_seq`) or `last_step_turn`/`last_step_step` pair —
+    /// never a fabricated default for the missing half.
     Inconsistent {
-        /// The session whose counters disagreed.
+        /// The session whose row disagreed.
         session: SessionId,
-        /// The cached `next_seq` column.
-        next_seq: u64,
-        /// `MAX(seq) + 1` over that session's events, or `None` if it has none.
-        max_seq: Option<u64>,
+        /// What disagreed, human-readable (e.g. "next_seq 99 disagrees with MAX(seq)+1 =
+        /// Some(1)", or "parent_session is set but parent_seq is NULL").
+        detail: String,
     },
     /// An event was rejected by one of `EventLog`'s append invariants.
     Append(AppendError),
@@ -195,14 +208,9 @@ impl std::fmt::Display for StoreError {
                 "session {session:?} exists but is not loaded in this process; call \
                  `session/resume` or otherwise load it first"
             ),
-            StoreError::Inconsistent {
-                session,
-                next_seq,
-                max_seq,
-            } => write!(
-                f,
-                "{session:?}: next_seq {next_seq} disagrees with MAX(seq)+1 = {max_seq:?}"
-            ),
+            StoreError::Inconsistent { session, detail } => {
+                write!(f, "{session:?}: {detail}")
+            }
             StoreError::Append(e) => write!(f, "append rejected: {e}"),
             StoreError::Recovery(violations) => {
                 write!(
@@ -242,39 +250,150 @@ impl From<serde_json::Error> for StoreError {
 }
 
 /// Column list shared by `list_sessions` and `session_summary`, kept in one place so the
-/// two queries and `row_to_summary` cannot drift apart.
+/// two queries and `read_summary_row` cannot drift apart.
 const SESSION_COLUMNS: &str = "id, cwd, model, created_at, updated_at, next_seq, closed_at, \
-                                parent_session, parent_seq, forked_from_session, forked_from_seq";
+                                parent_session, parent_seq, forked_from_session, forked_from_seq, \
+                                last_turn, last_step_turn, last_step_step";
 
-fn row_to_summary(row: &rusqlite::Row<'_>) -> rusqlite::Result<SessionSummary> {
-    let id: String = row.get(0)?;
-    let cwd: String = row.get(1)?;
-    let model: String = row.get(2)?;
-    let created_at: i64 = row.get(3)?;
-    let updated_at: i64 = row.get(4)?;
-    let next_seq: i64 = row.get(5)?;
-    let closed_at: Option<i64> = row.get(6)?;
-    let parent_session: Option<String> = row.get(7)?;
-    let parent_seq: Option<i64> = row.get(8)?;
-    let forked_from_session: Option<String> = row.get(9)?;
-    let forked_from_seq: Option<i64> = row.get(10)?;
+/// Raw columns read straight off one `sessions` row, before the lineage/`last_step` pairing
+/// invariant is checked. Kept separate from `SessionSummary` because that check can fail with a
+/// `StoreError`, and rusqlite's row-mapping closures (`query_row`/`query_map`) must return
+/// `rusqlite::Result`, not an arbitrary error type.
+struct RawSummaryRow {
+    id: String,
+    cwd: String,
+    model: String,
+    created_at: i64,
+    updated_at: i64,
+    next_seq: i64,
+    closed_at: Option<i64>,
+    parent_session: Option<String>,
+    parent_seq: Option<i64>,
+    forked_from_session: Option<String>,
+    forked_from_seq: Option<i64>,
+    last_turn: Option<i64>,
+    last_step_turn: Option<i64>,
+    last_step_step: Option<i64>,
+}
+
+fn read_summary_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RawSummaryRow> {
+    Ok(RawSummaryRow {
+        id: row.get(0)?,
+        cwd: row.get(1)?,
+        model: row.get(2)?,
+        created_at: row.get(3)?,
+        updated_at: row.get(4)?,
+        next_seq: row.get(5)?,
+        closed_at: row.get(6)?,
+        parent_session: row.get(7)?,
+        parent_seq: row.get(8)?,
+        forked_from_session: row.get(9)?,
+        forked_from_seq: row.get(10)?,
+        last_turn: row.get(11)?,
+        last_step_turn: row.get(12)?,
+        last_step_step: row.get(13)?,
+    })
+}
+
+/// Fix 2: casts a stored `i64` column to `u32`, converting an out-of-range value into
+/// `StoreError::Inconsistent` naming the offending column instead of the fail-open `as u32`
+/// truncation this replaces (e.g. a stored `4294967296` wrapping to `0`). Same treatment
+/// `load` already gives `schema_version` (this file, `load`, "Fix 4") — `last_turn`,
+/// `last_step_turn`, and `last_step_step` are the three sites that were still truncating: a
+/// truncated `last_turn` would make `load`'s drift tripwire silently AGREE on corrupt data
+/// (both sides read the same wrapped `0`), and a truncated ordinal read through
+/// `session_summary`/`list_sessions` reaches the wire — the colliding-ordinal failure this
+/// denormalized-column mechanism exists to prevent.
+fn checked_u32(session: &SessionId, column: &str, value: i64) -> Result<u32, StoreError> {
+    u32::try_from(value).map_err(|_| StoreError::Inconsistent {
+        session: session.clone(),
+        detail: format!("{column} does not fit in u32: {value}"),
+    })
+}
+
+/// Requires a lineage-style pair to be NULL together or present together. The ledger note this
+/// task fixes: `parent_session`/`parent_seq` (or `forked_from_session`/`forked_from_seq`) is a
+/// pair, and fabricating `Seq(0)` when only the session half is present silently papers over a
+/// half-written row — this returns `StoreError::Inconsistent` instead.
+fn paired_lineage(
+    session: &SessionId,
+    field: &str,
+    session_half: Option<String>,
+    seq_half: Option<i64>,
+) -> Result<Option<ParentLink>, StoreError> {
+    match (session_half, seq_half) {
+        (None, None) => Ok(None),
+        (Some(linked_session), Some(seq)) => Ok(Some(ParentLink {
+            session: SessionId::new(linked_session),
+            at: Seq(seq as u64),
+        })),
+        (session_half, seq_half) => Err(StoreError::Inconsistent {
+            session: session.clone(),
+            detail: format!(
+                "{field} is a half-written pair: session={session_half:?}, seq={seq_half:?}"
+            ),
+        }),
+    }
+}
+
+/// Same rule as `paired_lineage`, applied to the `last_step_turn`/`last_step_step` pair (Task
+/// 1a): `NULL` together (no step opened yet) or present together, never half-written.
+fn paired_last_step(
+    session: &SessionId,
+    last_step_turn: Option<i64>,
+    last_step_step: Option<i64>,
+) -> Result<Option<StepId>, StoreError> {
+    match (last_step_turn, last_step_step) {
+        (None, None) => Ok(None),
+        (Some(turn), Some(step)) => {
+            let turn = checked_u32(session, "last_step_turn", turn)?;
+            let step = checked_u32(session, "last_step_step", step)?;
+            Ok(Some(StepId::new(turn, step)))
+        }
+        (turn, step) => Err(StoreError::Inconsistent {
+            session: session.clone(),
+            detail: format!(
+                "last_step_turn/last_step_step is a half-written pair: turn={turn:?}, step={step:?}"
+            ),
+        }),
+    }
+}
+
+/// Validates the lineage/`last_step` pairing invariants on a raw row and builds the
+/// `SessionSummary` those checks guard.
+fn finish_summary(raw: RawSummaryRow) -> Result<SessionSummary, StoreError> {
+    let session = SessionId::new(raw.id);
+    let parent = paired_lineage(
+        &session,
+        "parent_session/parent_seq",
+        raw.parent_session,
+        raw.parent_seq,
+    )?;
+    let forked_from = paired_lineage(
+        &session,
+        "forked_from_session/forked_from_seq",
+        raw.forked_from_session,
+        raw.forked_from_seq,
+    )?;
+    let last_step = paired_last_step(&session, raw.last_step_turn, raw.last_step_step)?;
+    let last_turn = raw
+        .last_turn
+        .map(|t| checked_u32(&session, "last_turn", t))
+        .transpose()?
+        .map(TurnId);
 
     Ok(SessionSummary {
-        id: SessionId::new(id),
-        cwd,
-        model,
-        created_at: Timestamp(created_at as u64),
-        updated_at: Timestamp(updated_at as u64),
-        next_seq: Seq(next_seq as u64),
-        closed: closed_at.is_some(),
-        parent: parent_session.map(|session| ParentLink {
-            session: SessionId::new(session),
-            at: Seq(parent_seq.unwrap_or(0) as u64),
-        }),
-        forked_from: forked_from_session.map(|session| ParentLink {
-            session: SessionId::new(session),
-            at: Seq(forked_from_seq.unwrap_or(0) as u64),
-        }),
+        id: session,
+        cwd: raw.cwd,
+        model: raw.model,
+        created_at: Timestamp(raw.created_at as u64),
+        updated_at: Timestamp(raw.updated_at as u64),
+        next_seq: Seq(raw.next_seq as u64),
+        closed: raw.closed_at.is_some(),
+        parent,
+        forked_from,
+        last_turn,
+        last_step,
     })
 }
 
@@ -300,12 +419,24 @@ fn insert_event_row(conn: &Connection, row: &EventRow<'_>) -> Result<(), StoreEr
     Ok(())
 }
 
+/// The `sessions` row fields `commit_batch` writes alongside inserting new event rows —
+/// bundled into one struct so `commit_batch` takes a sane number of arguments (Task 1a added
+/// `last_turn`/`last_step` to what used to be just `next_seq`/`updated_at`/`closed_at`).
+struct SessionUpdate<'a> {
+    session: &'a SessionId,
+    now_ms: u64,
+    next_seq: Seq,
+    last_turn: Option<TurnId>,
+    last_step: Option<StepId>,
+    closed_at: Option<u64>,
+}
+
 /// Persists the events at `seqs` — already appended to `log` — inside one transaction:
-/// `INSERT` each row, then `UPDATE sessions.next_seq`/`updated_at` (and `closed_at`, when
-/// given). A free function, not a `SessionStore` method: it borrows only `conn`, so a caller
-/// already holding a `&mut LoadedSession` borrowed out of `self.open` (a disjoint field) can
-/// call it without the borrow checker treating that as a second borrow of all of `self` (the
-/// problem an `&mut self` method here would create).
+/// `INSERT` each row, then `UPDATE sessions.next_seq`/`updated_at`/`last_turn`/`last_step_*`
+/// (and `closed_at`, when given). A free function, not a `SessionStore` method: it borrows only
+/// `conn`, so a caller already holding a `&mut LoadedSession` borrowed out of `self.open` (a
+/// disjoint field) can call it without the borrow checker treating that as a second borrow of
+/// all of `self` (the problem an `&mut self` method here would create).
 ///
 /// Returning `Err` here is exactly the moment `self` is *ahead of disk*: the caller must have
 /// already applied the mutation to `log` before calling this, so a failure here is the
@@ -314,10 +445,7 @@ fn commit_batch(
     conn: &mut Connection,
     log: &EventLog,
     seqs: &[Seq],
-    session: &SessionId,
-    now_ms: u64,
-    next_seq: Seq,
-    closed_at: Option<u64>,
+    update: &SessionUpdate<'_>,
 ) -> Result<(), StoreError> {
     let tx = conn.transaction()?;
     for &seq in seqs {
@@ -325,19 +453,42 @@ fn commit_batch(
         let row = event.to_row()?;
         insert_event_row(&tx, &row)?;
     }
+    let SessionUpdate {
+        session,
+        now_ms,
+        next_seq,
+        last_turn,
+        last_step,
+        closed_at,
+    } = *update;
+    let last_turn = last_turn.map(|t| t.0 as i64);
+    let last_step_turn = last_step.map(|s| s.turn.0 as i64);
+    let last_step_step = last_step.map(|s| s.step as i64);
     match closed_at {
         Some(closed_at) => tx.execute(
-            "UPDATE sessions SET next_seq = ?1, updated_at = ?2, closed_at = ?3 WHERE id = ?4",
+            "UPDATE sessions SET next_seq = ?1, updated_at = ?2, closed_at = ?3, \
+             last_turn = ?4, last_step_turn = ?5, last_step_step = ?6 WHERE id = ?7",
             params![
                 next_seq.0 as i64,
                 now_ms as i64,
                 closed_at as i64,
+                last_turn,
+                last_step_turn,
+                last_step_step,
                 session.as_str(),
             ],
         )?,
         None => tx.execute(
-            "UPDATE sessions SET next_seq = ?1, updated_at = ?2 WHERE id = ?3",
-            params![next_seq.0 as i64, now_ms as i64, session.as_str()],
+            "UPDATE sessions SET next_seq = ?1, updated_at = ?2, last_turn = ?3, \
+             last_step_turn = ?4, last_step_step = ?5 WHERE id = ?6",
+            params![
+                next_seq.0 as i64,
+                now_ms as i64,
+                last_turn,
+                last_step_turn,
+                last_step_step,
+                session.as_str(),
+            ],
         )?,
     };
     tx.commit()?;
@@ -446,6 +597,8 @@ impl SessionStore {
                 log,
                 closed: false,
                 poison: None,
+                last_turn: None,
+                last_step: None,
             },
         );
         Ok((session_id, next_seq))
@@ -463,16 +616,16 @@ impl SessionStore {
                 let mut stmt = self.conn.prepare(&format!(
                     "SELECT {SESSION_COLUMNS} FROM sessions WHERE cwd = ?1 ORDER BY id DESC LIMIT ?2"
                 ))?;
-                for row in stmt.query_map(params![cwd, limit], row_to_summary)? {
-                    summaries.push(row?);
+                for row in stmt.query_map(params![cwd, limit], read_summary_row)? {
+                    summaries.push(finish_summary(row?)?);
                 }
             }
             None => {
                 let mut stmt = self.conn.prepare(&format!(
                     "SELECT {SESSION_COLUMNS} FROM sessions ORDER BY id DESC LIMIT ?1"
                 ))?;
-                for row in stmt.query_map(params![limit], row_to_summary)? {
-                    summaries.push(row?);
+                for row in stmt.query_map(params![limit], read_summary_row)? {
+                    summaries.push(finish_summary(row?)?);
                 }
             }
         }
@@ -481,16 +634,18 @@ impl SessionStore {
 
     /// Reads one session's summary row.
     pub fn session_summary(&self, session: &SessionId) -> Result<SessionSummary, StoreError> {
-        self.conn
+        let raw = self
+            .conn
             .query_row(
                 &format!("SELECT {SESSION_COLUMNS} FROM sessions WHERE id = ?1"),
                 params![session.as_str()],
-                row_to_summary,
+                read_summary_row,
             )
             .map_err(|e| match e {
                 rusqlite::Error::QueryReturnedNoRows => StoreError::UnknownSession(session.clone()),
                 other => StoreError::Sqlite(other),
-            })
+            })?;
+        finish_summary(raw)
     }
 
     /// Marks a session closed and appends `SessionEnded` recording why. Returns the `Seq` it
@@ -505,7 +660,10 @@ impl SessionStore {
         if !self.open.contains_key(session) {
             return Err(self.residency_error(session)?);
         }
-        let loaded = self.open.get_mut(session).expect("just checked contains_key");
+        let loaded = self
+            .open
+            .get_mut(session)
+            .expect("just checked contains_key");
 
         if let Some(detail) = &loaded.poison {
             return Err(already_poisoned(session, detail));
@@ -531,10 +689,14 @@ impl SessionStore {
             &mut self.conn,
             &loaded.log,
             &[seq],
-            session,
-            now_ms,
-            next_seq,
-            Some(now_ms),
+            &SessionUpdate {
+                session,
+                now_ms,
+                next_seq,
+                last_turn: loaded.last_turn,
+                last_step: loaded.last_step,
+                closed_at: Some(now_ms),
+            },
         ) {
             Ok(()) => {
                 loaded.closed = true;
@@ -571,7 +733,10 @@ impl SessionStore {
         if !self.open.contains_key(session) {
             return Err(self.residency_error(session)?);
         }
-        let loaded = self.open.get_mut(session).expect("just checked contains_key");
+        let loaded = self
+            .open
+            .get_mut(session)
+            .expect("just checked contains_key");
 
         if let Some(detail) = &loaded.poison {
             return Err(already_poisoned(session, detail));
@@ -622,16 +787,43 @@ impl SessionStore {
         let next_seq = loaded.log.next_seq();
         let now_ms = self.clock.now_ms();
 
+        // Task 1a: `last_turn`/`last_step` advance from the `TurnStarted`/`StepStarted`
+        // drafts in THIS batch — never derived via `MAX(events.turn)`, which would miss a
+        // turn/step opened by a journal event (see `schema::DDL`'s doc comment). `.max()`
+        // rather than a plain overwrite so an out-of-order batch (which `validate()` would
+        // reject anyway) can never regress the cached high-water mark.
+        let mut last_turn = loaded.last_turn;
+        let mut last_step = loaded.last_step;
+        for draft in drafts {
+            match &draft.body {
+                EventBody::Journal(JournalEvent::TurnStarted { turn, .. }) => {
+                    last_turn = Some(last_turn.map_or(*turn, |t| t.max(*turn)));
+                }
+                EventBody::Journal(JournalEvent::StepStarted { step }) => {
+                    last_step = Some(last_step.map_or(*step, |s| s.max(*step)));
+                }
+                _ => {}
+            }
+        }
+
         match commit_batch(
             &mut self.conn,
             &loaded.log,
             &seqs,
-            session,
-            now_ms,
-            next_seq,
-            None,
+            &SessionUpdate {
+                session,
+                now_ms,
+                next_seq,
+                last_turn,
+                last_step,
+                closed_at: None,
+            },
         ) {
-            Ok(()) => Ok(seqs),
+            Ok(()) => {
+                loaded.last_turn = last_turn;
+                loaded.last_step = last_step;
+                Ok(seqs)
+            }
             Err(e) => {
                 loaded.poison = Some(e.to_string());
                 Err(StoreError::Poisoned {
@@ -651,12 +843,29 @@ impl SessionStore {
     /// it — and initializes `closed` from `closed_at IS NOT NULL`, so a session closed by a
     /// prior process cannot be double-closed after resume.
     pub fn load(&mut self, session: &SessionId) -> Result<&EventLog, StoreError> {
-        let (schema_version, closed_at, cached_next_seq): (i64, Option<i64>, i64) = self
+        let (
+            schema_version,
+            closed_at,
+            cached_next_seq,
+            cached_last_turn_raw,
+            cached_last_step_turn_raw,
+            cached_last_step_step_raw,
+        ): (i64, Option<i64>, i64, Option<i64>, Option<i64>, Option<i64>) = self
             .conn
             .query_row(
-                "SELECT schema_version, closed_at, next_seq FROM sessions WHERE id = ?1",
+                "SELECT schema_version, closed_at, next_seq, last_turn, last_step_turn, \
+                 last_step_step FROM sessions WHERE id = ?1",
                 params![session.as_str()],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                        row.get(5)?,
+                    ))
+                },
             )
             .map_err(|e| match e {
                 rusqlite::Error::QueryReturnedNoRows => StoreError::UnknownSession(session.clone()),
@@ -685,7 +894,30 @@ impl SessionStore {
             });
         }
 
+        // Task 1a: validate the cached `last_step_turn`/`last_step_step` pair up front — the
+        // same half-written-pair rule `finish_summary` applies to `sessions` rows read through
+        // `session_summary`/`list_sessions`, applied here to the raw columns `load` reads
+        // directly.
+        // Fix 2: `checked_u32` (not `as u32`) — an out-of-range cached `last_turn` must reject,
+        // not wrap to a value that could spuriously AGREE with `observed_last_turn` below.
+        let cached_last_turn: Option<TurnId> = cached_last_turn_raw
+            .map(|t| checked_u32(session, "last_turn", t))
+            .transpose()?
+            .map(TurnId);
+        let cached_last_step: Option<StepId> = paired_last_step(
+            session,
+            cached_last_step_turn_raw,
+            cached_last_step_step_raw,
+        )?;
+
         let mut log = EventLog::new(session.clone());
+        // Task 1a: the maxima observed while walking rows through `append_event` below — free,
+        // since the walk already happens for the Q10 replay check. `MAX(events.turn)` cannot
+        // serve this in SQL: `TurnStarted`/`StepStarted` are journal events, so `events.turn`/
+        // `events.step` are NULL on the very rows that open a turn/step (schema::DDL's doc
+        // comment; `turn_opened_without_a_surface_event_still_counts` pins this).
+        let mut observed_last_turn: Option<TurnId> = None;
+        let mut observed_last_step: Option<StepId> = None;
         {
             let mut stmt = self
                 .conn
@@ -699,6 +931,17 @@ impl SessionStore {
             for row in rows {
                 let (seq, at, body_json) = row?;
                 let event = hephaestus_events::row_to_event(seq, session.as_str(), at, &body_json)?;
+                match &event.body {
+                    EventBody::Journal(JournalEvent::TurnStarted { turn, .. }) => {
+                        observed_last_turn =
+                            Some(observed_last_turn.map_or(*turn, |t| t.max(*turn)));
+                    }
+                    EventBody::Journal(JournalEvent::StepStarted { step }) => {
+                        observed_last_step =
+                            Some(observed_last_step.map_or(*step, |s| s.max(*step)));
+                    }
+                    _ => {}
+                }
                 // The Q10 ruling: every persisted row re-enters through `append_event`,
                 // inheriting all sixteen checks. A lost or duplicated row surfaces here as
                 // `AppendError::SeqOutOfOrder`, naming the exact position — not silently.
@@ -710,12 +953,32 @@ impl SessionStore {
         if observed_next_seq != cached_next_seq as u64 {
             return Err(StoreError::Inconsistent {
                 session: session.clone(),
-                next_seq: cached_next_seq as u64,
-                max_seq: if log.is_empty() {
-                    None
-                } else {
-                    Some(observed_next_seq)
-                },
+                detail: format!(
+                    "next_seq {cached_next_seq} disagrees with MAX(seq)+1 = {:?}",
+                    if log.is_empty() {
+                        None
+                    } else {
+                        Some(observed_next_seq)
+                    }
+                ),
+            });
+        }
+        if observed_last_turn != cached_last_turn {
+            return Err(StoreError::Inconsistent {
+                session: session.clone(),
+                detail: format!(
+                    "last_turn {cached_last_turn:?} disagrees with the highest TurnStarted \
+                     observed while loading, {observed_last_turn:?}"
+                ),
+            });
+        }
+        if observed_last_step != cached_last_step {
+            return Err(StoreError::Inconsistent {
+                session: session.clone(),
+                detail: format!(
+                    "last_step {cached_last_step:?} disagrees with the highest StepStarted \
+                     observed while loading, {observed_last_step:?}"
+                ),
             });
         }
 
@@ -725,6 +988,8 @@ impl SessionStore {
                 log,
                 closed: closed_at.is_some(),
                 poison: None,
+                last_turn: observed_last_turn,
+                last_step: observed_last_step,
             },
         );
 
@@ -800,10 +1065,14 @@ impl SessionStore {
             &mut self.conn,
             &loaded.log,
             &seqs,
-            session,
-            now_ms,
-            next_seq,
-            None,
+            &SessionUpdate {
+                session,
+                now_ms,
+                next_seq,
+                last_turn: loaded.last_turn,
+                last_step: loaded.last_step,
+                closed_at: None,
+            },
         ) {
             Ok(()) => Ok((next_seq, actions)),
             Err(e) => {
@@ -981,13 +1250,57 @@ impl SessionStore {
 }
 
 #[cfg(test)]
-mod tests {
-    use std::path::PathBuf;
+impl SessionStore {
+    /// Test-only escape hatch: the raw connection, so a cross-module test (`dispatch`'s
+    /// `poisoned_error_carries_the_cause_on_the_wire`) can force a commit to fail via `PRAGMA
+    /// query_only = ON` — the same technique `store::tests::close_session_poisoning_requires_reload`
+    /// uses in-module.
+    pub(crate) fn conn_for_test(&self) -> &Connection {
+        &self.conn
+    }
+}
 
+/// Minimal `tempfile`-free tempdir: a process- and call-unique directory under
+/// `std::env::temp_dir()`. No `tempfile` dependency — this crate's dependency list is fixed by
+/// the plan (Global Constraint 9).
+///
+/// Unique via `std::process::id()` PLUS a monotonic per-process `AtomicU64` counter PLUS a
+/// wall-clock nanosecond timestamp — all three, not any one alone. The counter alone handles
+/// two calls in the same process landing in the same nanosecond (observed as a real flake under
+/// a parallel `cargo test` run: two tests racing to create a tempdir at the same instant
+/// collided on the same path) — but it resets to `0` every process, so it does nothing against
+/// a *different* process reusing a recycled PID and finding a stale directory an earlier,
+/// unrelated run left behind at the same `hephaestus-server-test-<pid>-0` path (`create_dir_all`
+/// on an existing directory succeeds silently, so this was a real, if rare, collision — not
+/// hypothetical). The nanosecond component closes that: two processes reusing the same PID
+/// still need the same nanosecond to collide, which the counter's per-process guarantee cannot
+/// provide on its own. `pub(crate)` so every module's tests share one definition (`store`,
+/// `dispatch`) instead of drifting ad-hoc copies.
+#[cfg(test)]
+pub(crate) fn temp_db_path() -> std::path::PathBuf {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let counter = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("system clock is set before the Unix epoch")
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!(
+        "hephaestus-server-test-{}-{}-{}",
+        std::process::id(),
+        nanos,
+        counter
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    dir.join("session.db")
+}
+
+#[cfg(test)]
+mod tests {
     use hephaestus_events::{
         AssistantMessage, ContentBlock, Lane, LatencyPhase, MetricSample, Preamble, StepId,
         StopReason, SurfaceEvent, SurfaceKey, SystemPrompt, ToolCallId, ToolCallRef, ToolOutcome,
-        ToolResult, UserMessage, UserOrigin,
+        ToolResult, TurnId, TurnTrigger, UserMessage, UserOrigin,
     };
 
     use super::*;
@@ -996,21 +1309,8 @@ mod tests {
         SessionStore::open(Path::new(":memory:"), Box::new(FixedClock::new(start_ms))).unwrap()
     }
 
-    /// Minimal `tempfile`-free tempdir: a process- and call-unique directory under
-    /// `std::env::temp_dir()`. No `tempfile` dependency — this crate's dependency list is
-    /// fixed by the plan (Global Constraint 9).
-    fn temp_db_path() -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "hephaestus-server-test-{}-{}",
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        dir.join("session.db")
-    }
+    // `temp_db_path` (process id + an atomic counter, not wall-clock nanoseconds — see its
+    // definition above `mod tests`) is brought in via `use super::*;`.
 
     // ---- `EventDraft` builders shared by the append/load tests below ----
 
@@ -1021,6 +1321,16 @@ mod tests {
                 system_prompt: SystemPrompt("you are a helpful agent".to_string()),
                 tools: vec![],
             })),
+        }
+    }
+
+    fn turn_started_draft(at: u64, turn: u32) -> EventDraft {
+        EventDraft {
+            at: Timestamp(at),
+            body: EventBody::Journal(JournalEvent::TurnStarted {
+                turn: TurnId(turn),
+                trigger: TurnTrigger::UserInput,
+            }),
         }
     }
 
@@ -1276,6 +1586,215 @@ mod tests {
         let summary = store.session_summary(&session).unwrap();
         assert_eq!(summary.parent, Some(parent));
         assert_eq!(summary.forked_from, Some(forked_from));
+    }
+
+    /// Task 1a test 1: fresh session, no turn or step opened yet.
+    #[test]
+    fn new_session_has_no_last_turn() {
+        let mut store = open_memory_store(1_000);
+        let (session, _) = store.create_session("/repo", "claude", None, None).unwrap();
+
+        let summary = store.session_summary(&session).unwrap();
+        assert_eq!(summary.last_turn, None);
+        assert_eq!(summary.last_step, None);
+    }
+
+    /// Task 1a test 2: a five-event `say`-shaped batch advances `last_turn`/`last_step`;
+    /// a second batch advances them again.
+    #[test]
+    fn append_advances_last_turn_and_step() {
+        let mut store = open_memory_store(1_000);
+        let (session, _) = store.create_session("/repo", "claude", None, None).unwrap();
+
+        store
+            .append(
+                &session,
+                &[
+                    preamble_draft(1),
+                    turn_started_draft(2, 0),
+                    step_started_draft(3, StepId::new(0, 0)),
+                    user_message_draft(4, StepId::new(0, 0), 0),
+                    assistant_message_draft(5, StepId::new(0, 0), vec![]),
+                ],
+            )
+            .unwrap();
+
+        let summary = store.session_summary(&session).unwrap();
+        assert_eq!(summary.last_turn, Some(TurnId(0)));
+        assert_eq!(summary.last_step, Some(StepId::new(0, 0)));
+
+        store
+            .append(
+                &session,
+                &[
+                    turn_started_draft(6, 1),
+                    step_started_draft(7, StepId::new(1, 0)),
+                    user_message_draft(8, StepId::new(1, 0), 0),
+                    assistant_message_draft(9, StepId::new(1, 0), vec![]),
+                ],
+            )
+            .unwrap();
+
+        let summary = store.session_summary(&session).unwrap();
+        assert_eq!(summary.last_turn, Some(TurnId(1)));
+        assert_eq!(summary.last_step, Some(StepId::new(1, 0)));
+    }
+
+    /// Task 1a test 3: `last_turn`/`last_step` survive a reload into a fresh `SessionStore`,
+    /// answered by `session/list` WITHOUT loading the session — the case in-memory derivation
+    /// could never serve.
+    #[test]
+    fn last_turn_survives_reload() {
+        let path = temp_db_path();
+        let session = {
+            let mut store = SessionStore::open(&path, Box::new(FixedClock::new(1_000))).unwrap();
+            let (session, _) = store.create_session("/repo", "claude", None, None).unwrap();
+            store
+                .append(
+                    &session,
+                    &[
+                        preamble_draft(1),
+                        turn_started_draft(2, 0),
+                        step_started_draft(3, StepId::new(0, 0)),
+                        user_message_draft(4, StepId::new(0, 0), 0),
+                        assistant_message_draft(5, StepId::new(0, 0), vec![]),
+                    ],
+                )
+                .unwrap();
+            session
+            // `store` drops here — nothing resident in a fresh process.
+        };
+
+        let fresh_store = SessionStore::open(&path, Box::new(FixedClock::new(2_000))).unwrap();
+        let sessions = fresh_store.list_sessions(10, None).unwrap();
+        let summary = sessions
+            .iter()
+            .find(|s| s.id == session)
+            .expect("session must appear in the unloaded listing");
+        assert_eq!(summary.last_turn, Some(TurnId(0)));
+        assert_eq!(summary.last_step, Some(StepId::new(0, 0)));
+    }
+
+    /// Task 1a test 4: a corrupted `sessions.last_turn` is detected on `load`.
+    #[test]
+    fn load_detects_last_turn_drift() {
+        let path = temp_db_path();
+        let session = {
+            let mut store = SessionStore::open(&path, Box::new(FixedClock::new(1_000))).unwrap();
+            let (session, _) = store.create_session("/repo", "claude", None, None).unwrap();
+            store
+                .append(&session, &[preamble_draft(1), turn_started_draft(2, 0)])
+                .unwrap();
+            store
+                .conn
+                .execute(
+                    "UPDATE sessions SET last_turn = 99 WHERE id = ?1",
+                    params![session.as_str()],
+                )
+                .unwrap();
+            session
+        };
+
+        let mut store = SessionStore::open(&path, Box::new(FixedClock::new(2_000))).unwrap();
+        let err = store.load(&session).unwrap_err();
+        match err {
+            StoreError::Inconsistent { session: s, detail } => {
+                assert_eq!(s, session);
+                assert!(
+                    detail.contains("last_turn"),
+                    "expected a last_turn mismatch in {detail:?}"
+                );
+            }
+            other => panic!("expected Inconsistent, got {other:?}"),
+        }
+    }
+
+    /// Task 1a test 5 — THE test that proves SQL derivation (`MAX(events.turn)`) would have
+    /// been wrong: `TurnStarted { turn: 7 }` appended alone, with no surface event to carry
+    /// `turn` into the `events` table's indexed column (`events.turn` is populated only for
+    /// surface rows — `schema::DDL`'s doc comment). A `MAX(events.turn)` implementation would
+    /// see turn 6 (or nothing) here and hand the next client an ordinal already in use.
+    #[test]
+    fn turn_opened_without_a_surface_event_still_counts() {
+        let mut store = open_memory_store(1_000);
+        let (session, _) = store.create_session("/repo", "claude", None, None).unwrap();
+
+        // Fold-in: the fixture is a single `TurnStarted { turn: 7 }` — nothing else. No surface
+        // event ever appends, so `events.turn` is NULL on every row in this session (per
+        // `schema::DDL`'s doc comment, that column is populated only for surface rows). A
+        // `MAX(events.turn)` implementation would see NULL here, not 6 — there is no turn 6, or
+        // any other turn, anywhere in this session's log.
+        store.append(&session, &[turn_started_draft(1, 7)]).unwrap();
+
+        let summary = store.session_summary(&session).unwrap();
+        assert_eq!(
+            summary.last_turn,
+            Some(TurnId(7)),
+            "a TurnStarted with no surface event must still advance last_turn"
+        );
+
+        // Reload confirms the denormalized column, not just the in-memory path, carries it.
+        let path = temp_db_path();
+        {
+            let mut disk_store =
+                SessionStore::open(&path, Box::new(FixedClock::new(1_000))).unwrap();
+            let (disk_session, _) = disk_store
+                .create_session("/repo", "claude", None, None)
+                .unwrap();
+            disk_store
+                .append(&disk_session, &[turn_started_draft(1, 7)])
+                .unwrap();
+            let mut fresh = SessionStore::open(&path, Box::new(FixedClock::new(2_000))).unwrap();
+            fresh.load(&disk_session).unwrap();
+            let summary = fresh.session_summary(&disk_session).unwrap();
+            assert_eq!(summary.last_turn, Some(TurnId(7)));
+        }
+    }
+
+    /// Task 1a test 6: a half-written lineage pair, and a half-written `last_step_*` pair, are
+    /// both rejected as `Inconsistent` rather than fabricating `Seq(0)`/a default `StepId`.
+    #[test]
+    fn half_written_lineage_is_rejected() {
+        let mut store = open_memory_store(1_000);
+        let (session, _) = store.create_session("/repo", "claude", None, None).unwrap();
+
+        store
+            .conn
+            .execute(
+                "UPDATE sessions SET parent_session = 'p1', parent_seq = NULL WHERE id = ?1",
+                params![session.as_str()],
+            )
+            .unwrap();
+        match store.session_summary(&session).unwrap_err() {
+            StoreError::Inconsistent { session: s, detail } => {
+                assert_eq!(s, session);
+                assert!(
+                    detail.contains("parent_session"),
+                    "expected a parent_session/parent_seq mismatch in {detail:?}"
+                );
+            }
+            other => panic!("expected Inconsistent, got {other:?}"),
+        }
+
+        // Repair the lineage pair, then half-write `last_step_turn`/`last_step_step` instead.
+        store
+            .conn
+            .execute(
+                "UPDATE sessions SET parent_session = NULL, parent_seq = NULL, \
+                 last_step_turn = 3, last_step_step = NULL WHERE id = ?1",
+                params![session.as_str()],
+            )
+            .unwrap();
+        match store.session_summary(&session).unwrap_err() {
+            StoreError::Inconsistent { session: s, detail } => {
+                assert_eq!(s, session);
+                assert!(
+                    detail.contains("last_step"),
+                    "expected a last_step_turn/last_step_step mismatch in {detail:?}"
+                );
+            }
+            other => panic!("expected Inconsistent, got {other:?}"),
+        }
     }
 
     #[test]
@@ -1650,9 +2169,7 @@ mod tests {
             .unwrap();
 
         // A second `Preamble`, alone in its own batch — the single-draft fast path.
-        let err = store
-            .append(&session, &[preamble_draft(2)])
-            .unwrap_err();
+        let err = store.append(&session, &[preamble_draft(2)]).unwrap_err();
         match err {
             StoreError::Append(AppendError::PreambleAlreadyPresent) => {}
             other => panic!("expected Append(PreambleAlreadyPresent), got {other:?}"),
@@ -1828,15 +2345,17 @@ mod tests {
         let mut store = SessionStore::open(&path, Box::new(FixedClock::new(2_000))).unwrap();
         let err = store.load(&session).unwrap_err();
         match err {
-            StoreError::Inconsistent {
-                session: s,
-                next_seq,
-                max_seq,
-            } => {
+            StoreError::Inconsistent { session: s, detail } => {
                 assert_eq!(s, session);
-                assert_eq!(next_seq, 99);
+                assert!(
+                    detail.contains("99"),
+                    "expected the cached 99 in {detail:?}"
+                );
                 // One event on disk (`session_started`, seq 0) => MAX(seq)+1 == 1.
-                assert_eq!(max_seq, Some(1));
+                assert!(
+                    detail.contains("Some(1)"),
+                    "expected MAX(seq)+1 == 1 in {detail:?}"
+                );
             }
             other => panic!("expected Inconsistent, got {other:?}"),
         }
@@ -1876,6 +2395,103 @@ mod tests {
                 assert_eq!(expected, hephaestus_events::SCHEMA_VERSION);
             }
             other => panic!("expected EventSchemaVersion, got {other:?}"),
+        }
+    }
+
+    /// Fix 2: `raw.last_turn.map(|t| TurnId(t as u32))` (`finish_summary`) and
+    /// `cached_last_turn_raw.map(|t| TurnId(t as u32))` (`load`) were fail-open casts in
+    /// fail-closed machinery — a stored `4294967296` (one past `u32::MAX`) wraps to `0`. In
+    /// `load` that would make the drift tripwire silently AGREE (`cached_last_turn` and
+    /// `observed_last_turn` both read `0`); in `session_summary`/`list_sessions` the truncated
+    /// `0` would reach the wire — exactly the colliding-ordinal failure this denormalized
+    /// column exists to prevent. `checked_u32` (`u32::try_from`) must reject it in both places
+    /// instead of truncating.
+    #[test]
+    fn out_of_range_stored_last_turn_is_rejected_not_truncated() {
+        let path = temp_db_path();
+        let session = {
+            let mut store = SessionStore::open(&path, Box::new(FixedClock::new(1_000))).unwrap();
+            let (session, _) = store.create_session("/repo", "claude", None, None).unwrap();
+            store
+                .conn
+                .execute(
+                    "UPDATE sessions SET last_turn = 4294967296 WHERE id = ?1",
+                    params![session.as_str()],
+                )
+                .unwrap();
+            session
+        };
+
+        // `session_summary` reads the raw column directly — no `load` involved.
+        let store = SessionStore::open(&path, Box::new(FixedClock::new(2_000))).unwrap();
+        match store.session_summary(&session).unwrap_err() {
+            StoreError::Inconsistent { session: s, detail } => {
+                assert_eq!(s, session);
+                assert!(
+                    detail.contains("last_turn") && detail.contains("4294967296"),
+                    "expected a last_turn/4294967296 detail in {detail:?}"
+                );
+            }
+            other => panic!("expected Inconsistent, got {other:?}"),
+        }
+
+        // `load` must reject it too — not silently truncate to `0` and let the drift tripwire
+        // agree with a corrupt `observed_last_turn` of `None`.
+        let mut store = SessionStore::open(&path, Box::new(FixedClock::new(3_000))).unwrap();
+        match store.load(&session).unwrap_err() {
+            StoreError::Inconsistent { session: s, detail } => {
+                assert_eq!(s, session);
+                assert!(
+                    detail.contains("last_turn"),
+                    "expected a last_turn detail in {detail:?}"
+                );
+            }
+            other => panic!("expected Inconsistent, got {other:?}"),
+        }
+    }
+
+    /// Fix 2: same fail-open cast, on `paired_last_step`'s `StepId::new(turn as u32, step as
+    /// u32)` — covers both the `last_step_turn` and `last_step_step` halves, exercised through
+    /// both `session_summary` (`finish_summary`) and `load` (the cached-pair validation).
+    #[test]
+    fn out_of_range_stored_last_step_is_rejected_not_truncated() {
+        let path = temp_db_path();
+        let session = {
+            let mut store = SessionStore::open(&path, Box::new(FixedClock::new(1_000))).unwrap();
+            let (session, _) = store.create_session("/repo", "claude", None, None).unwrap();
+            store
+                .conn
+                .execute(
+                    "UPDATE sessions SET last_step_turn = 0, last_step_step = 4294967296 \
+                     WHERE id = ?1",
+                    params![session.as_str()],
+                )
+                .unwrap();
+            session
+        };
+
+        let store = SessionStore::open(&path, Box::new(FixedClock::new(2_000))).unwrap();
+        match store.session_summary(&session).unwrap_err() {
+            StoreError::Inconsistent { session: s, detail } => {
+                assert_eq!(s, session);
+                assert!(
+                    detail.contains("last_step_step") && detail.contains("4294967296"),
+                    "expected a last_step_step/4294967296 detail in {detail:?}"
+                );
+            }
+            other => panic!("expected Inconsistent, got {other:?}"),
+        }
+
+        let mut store = SessionStore::open(&path, Box::new(FixedClock::new(3_000))).unwrap();
+        match store.load(&session).unwrap_err() {
+            StoreError::Inconsistent { session: s, detail } => {
+                assert_eq!(s, session);
+                assert!(
+                    detail.contains("last_step_step"),
+                    "expected a last_step_step detail in {detail:?}"
+                );
+            }
+            other => panic!("expected Inconsistent, got {other:?}"),
         }
     }
 

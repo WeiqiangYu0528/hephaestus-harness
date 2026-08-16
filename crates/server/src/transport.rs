@@ -174,16 +174,30 @@ pub fn write_message<W: Write>(w: &mut W, msg: &ServerMessage) -> std::io::Resul
 /// Parses one NDJSON line. A malformed line NEVER kills the session; it becomes an error
 /// response. Recovers `id` when possible so the client can correlate.
 ///
-/// Classification is STRUCTURAL — never matches on serde's `Display` text (spec §6.3):
+/// Classification is STRUCTURAL — never matches on serde's `Display` text (spec §6.3, amended
+/// per the Task 1 ruling below):
 ///   not valid UTF-8 (checked in [`serve`], before a `&str` even exists), or not
 ///     valid JSON                                      => `-32700`
 ///   valid JSON with no `method` string, INCLUDING a
 ///     JSON array (a batch, rejected per spec §5.1)     => `-32600`
+///   `jsonrpc` absent or not `"2.0"`                     => `-32600`
 ///   `method` present, `!Request::is_known_method`      => `-32601`
 ///   `method` known, full decode fails                  => `-32602`
-/// Implemented by decoding to `serde_json::Value` first and reading `.get("method")`. Without
-/// this split `-32602` is unreachable: every bad-params case on a known method used to be
-/// misfiled as `-32600`/`-32601` by matching on serde's error text.
+/// Implemented by decoding to `serde_json::Value` first and reading `.get("method")`/
+/// `.get("jsonrpc")`. Without the `method` split `-32602` is unreachable: every bad-params
+/// case on a known method used to be misfiled as `-32600`/`-32601` by matching on serde's
+/// error text.
+///
+/// **The `jsonrpc` ruling (spec §5.6 vs §6.3, amended):** §6.3's structural table used to route
+/// a bad envelope version straight to the known-method check, so `{"jsonrpc":"1.0", "id":1,
+/// "method":"session/create", "params":{...}}` fell through to the full decode and failed on
+/// `JsonRpcVersion` — answering `-32602` even though the params were fine and the *envelope
+/// version* was wrong. `jsonrpc` is now probed structurally BEFORE the known-method check: the
+/// version field is the outermost contract, and a line that fails it is not speaking this
+/// protocol at all, so classifying it by the quality of its `params` was incoherent. The
+/// no-`method` check stays first regardless — a batch (a JSON array) has no `jsonrpc` field
+/// either, so both orderings land on `-32600` for a batch; this is purely about which text the
+/// client reads.
 pub fn read_message(line: &str) -> Result<ClientMessage, RpcError> {
     parse_line(line).1
 }
@@ -217,6 +231,19 @@ fn parse_line(line: &str) -> (Option<RequestId>, Result<ClientMessage, RpcError>
             );
         }
     };
+
+    // The Task 1 ruling: probe `jsonrpc` structurally, BEFORE the known-method check below. A
+    // missing or non-`"2.0"` version is `-32600` — the version field is the outermost
+    // contract, and a line that fails it is not speaking this protocol at all, so it must not
+    // be classified by the quality of its `params` (which is what letting it fall through to
+    // the known-method check, then the full decode, used to do).
+    let jsonrpc_is_2_0 = matches!(value.get("jsonrpc").and_then(|v| v.as_str()), Some("2.0"));
+    if !jsonrpc_is_2_0 {
+        return (
+            id,
+            Err(RpcError::invalid_request("envelope is not JSON-RPC 2.0")),
+        );
+    }
 
     if !Request::is_known_method(method) {
         return (id, Err(RpcError::method_not_found(method)));
@@ -321,7 +348,7 @@ mod tests {
             other => panic!("expected Initialized, got {other:?}"),
         }
         let session = match &response_of(&messages[1]).outcome {
-            Outcome::Result(Response::SessionCreated { session, .. }) => session.clone(),
+            Outcome::Result(Response::SessionCreated { summary }) => summary.id.clone(),
             other => panic!("expected SessionCreated, got {other:?}"),
         };
 
@@ -371,7 +398,7 @@ mod tests {
         let mut output = Vec::new();
         serve(&mut server, Cursor::new(input.into_bytes()), &mut output).unwrap();
         let session = match &response_of(&parse_output(&output)[1]).outcome {
-            Outcome::Result(Response::SessionCreated { session, .. }) => session.clone(),
+            Outcome::Result(Response::SessionCreated { summary }) => summary.id.clone(),
             other => panic!("expected SessionCreated, got {other:?}"),
         };
 
@@ -813,6 +840,17 @@ mod tests {
                 expected_code: hephaestus_protocol::codes::INVALID_REQUEST,
             },
             Case {
+                label: "jsonrpc present but not \"2.0\" (Task 1b)",
+                line: b"{\"jsonrpc\":\"1.0\",\"id\":1,\"method\":\"session/list\",\
+                        \"params\":{\"limit\":10,\"cwd\":null}}\n",
+                expected_code: hephaestus_protocol::codes::INVALID_REQUEST,
+            },
+            Case {
+                label: "jsonrpc field absent (Task 1b)",
+                line: b"{\"id\":1,\"method\":\"session/list\",\"params\":{\"limit\":10,\"cwd\":null}}\n",
+                expected_code: hephaestus_protocol::codes::INVALID_REQUEST,
+            },
+            Case {
                 label: "method present but not in Request::METHODS",
                 line: b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"nope\",\"params\":{}}\n",
                 expected_code: hephaestus_protocol::codes::METHOD_NOT_FOUND,
@@ -844,6 +882,84 @@ mod tests {
                 ),
                 other => panic!("case {:?}: expected an error, got {other:?}", case.label),
             }
+        }
+    }
+
+    /// Task 1b test 1: a well-formed, known-method line whose `jsonrpc` is `"1.0"` answers
+    /// `-32600`, NOT `-32602`. Against the pre-ruling code this line reached the full decode
+    /// (method known, params fine) and failed only on `JsonRpcVersion`, answering `-32602` even
+    /// though the params were never the problem — the envelope version was.
+    #[test]
+    fn bad_jsonrpc_version_is_invalid_request() {
+        let mut server = test_server();
+        let mut input = String::new();
+        input.push_str(
+            "{\"jsonrpc\":\"1.0\",\"id\":1,\"method\":\"session/list\",\
+             \"params\":{\"limit\":10,\"cwd\":null}}\n",
+        );
+
+        let mut output = Vec::new();
+        serve(&mut server, Cursor::new(input.into_bytes()), &mut output).unwrap();
+
+        let messages = parse_output(&output);
+        assert_eq!(messages.len(), 1);
+        match &response_of(&messages[0]).outcome {
+            Outcome::Error(e) => {
+                assert_eq!(e.code, hephaestus_protocol::codes::INVALID_REQUEST);
+                assert_ne!(
+                    e.code,
+                    hephaestus_protocol::codes::INVALID_PARAMS,
+                    "must not fall through to the full decode and fail on JsonRpcVersion"
+                );
+            }
+            other => panic!("expected an invalid-request error, got {other:?}"),
+        }
+    }
+
+    /// Task 1b test 2: the same line with the `jsonrpc` key removed entirely answers `-32600`.
+    #[test]
+    fn missing_jsonrpc_is_invalid_request() {
+        let mut server = test_server();
+        let mut input = String::new();
+        input.push_str(
+            "{\"id\":1,\"method\":\"session/list\",\"params\":{\"limit\":10,\"cwd\":null}}\n",
+        );
+
+        let mut output = Vec::new();
+        serve(&mut server, Cursor::new(input.into_bytes()), &mut output).unwrap();
+
+        let messages = parse_output(&output);
+        assert_eq!(messages.len(), 1);
+        match &response_of(&messages[0]).outcome {
+            Outcome::Error(e) => assert_eq!(e.code, hephaestus_protocol::codes::INVALID_REQUEST),
+            other => panic!("expected an invalid-request error, got {other:?}"),
+        }
+    }
+
+    /// Task 1b test 3: the version probe precedes the known-method lookup — a line that is
+    /// simultaneously bad-version AND unknown-method answers `-32600`, not `-32601`. A line
+    /// that isn't even JSON-RPC 2.0 is rejected before this build ever asks what it wanted.
+    #[test]
+    fn version_probe_precedes_method_lookup() {
+        let mut server = test_server();
+        let mut input = String::new();
+        input.push_str("{\"jsonrpc\":\"1.0\",\"method\":\"nope\"}\n");
+
+        let mut output = Vec::new();
+        serve(&mut server, Cursor::new(input.into_bytes()), &mut output).unwrap();
+
+        let messages = parse_output(&output);
+        assert_eq!(messages.len(), 1);
+        match &response_of(&messages[0]).outcome {
+            Outcome::Error(e) => {
+                assert_eq!(e.code, hephaestus_protocol::codes::INVALID_REQUEST);
+                assert_ne!(
+                    e.code,
+                    hephaestus_protocol::codes::METHOD_NOT_FOUND,
+                    "the version probe must run before the known-method check"
+                );
+            }
+            other => panic!("expected an invalid-request error, got {other:?}"),
         }
     }
 }

@@ -140,28 +140,47 @@ impl Server {
                 parent,
                 forked_from,
             } => match self.store.create_session(&cwd, &model, parent, forked_from) {
-                Ok((session, next_seq)) => {
-                    vec![ok(Some(id), Response::SessionCreated { session, next_seq })]
+                Ok((session, _next_seq)) => {
+                    // Task 1a: carry the WHOLE summary (not just `session`/`next_seq`) so a
+                    // client that just created a session has `last_turn` in hand before it
+                    // needs to append — a second round trip to learn it would reintroduce
+                    // exactly the cost this field removes. Reading it back is a server-internal
+                    // SQL query, not a client round trip, but it is NOT infallible: a
+                    // half-written row (Fix 1 — see `ResumeSession` below) is exactly the kind
+                    // of corruption `session_summary`'s pairing checks exist to catch, so this
+                    // goes through the ordinary `store_error` path like every other fallible
+                    // store call rather than `.expect`ing it away.
+                    match self.store.session_summary(&session) {
+                        Ok(summary) => vec![ok(Some(id), Response::SessionCreated { summary })],
+                        Err(e) => vec![store_error(Some(id), e, Some(&session))],
+                    }
                 }
                 Err(e) => vec![store_error(Some(id), e, None)],
             },
 
             Request::ResumeSession { session } => match self.store.resume(&session) {
-                Ok((next_seq, repaired)) => {
+                Ok((_next_seq, repaired)) => {
                     // Every repair mints real seqs (crash-recovery events actually appended to
                     // the log), so a watching subscriber must see them — same streaming
                     // contract `log/append` honors (spec amendment 39f6d6e).
                     let repaired_seqs: Vec<Seq> =
                         repaired.iter().flat_map(repair_action_seqs).collect();
                     let mut out = self.notify_subscribers(&session, &repaired_seqs);
-                    out.push(ok(
-                        Some(id),
-                        Response::SessionResumed {
-                            session,
-                            next_seq,
-                            repaired,
-                        },
-                    ));
+                    // Fix 1: this used to `.expect(...)`, reasoning the summary "cannot
+                    // plausibly fail" right after `resume` succeeded. That reasoning was wrong:
+                    // `load` (which `resume` calls first) never reads `parent_session`/
+                    // `parent_seq`, so a session with a half-written lineage row loads and
+                    // repairs cleanly — only `session_summary`'s lineage-pairing check catches
+                    // it, and it is designed to return `StoreError::Inconsistent`, not panic
+                    // the single-writer server. The repair notifications above already reflect
+                    // real, committed work, so they are kept in `out` even if the summary read
+                    // that follows fails.
+                    match self.store.session_summary(&session) {
+                        Ok(summary) => {
+                            out.push(ok(Some(id), Response::SessionResumed { summary, repaired }));
+                        }
+                        Err(e) => out.push(store_error(Some(id), e, Some(&session))),
+                    }
                     out
                 }
                 Err(e) => vec![store_error(Some(id), e, Some(&session))],
@@ -465,7 +484,11 @@ fn error_data(id: Option<RequestId>, data: ErrorData) -> ServerMessage {
 /// not the re-poisoning — docs/design/server-crate.md §2.3). `describe` still backs every
 /// dispatch-layer error that never originates from a `StoreError` (`NotInitialized`,
 /// `BadFrame`, `NotYetServed`, ...), via `error_data` below.
-fn store_error(id: Option<RequestId>, err: StoreError, session: Option<&SessionId>) -> ServerMessage {
+fn store_error(
+    id: Option<RequestId>,
+    err: StoreError,
+    session: Option<&SessionId>,
+) -> ServerMessage {
     let message = err.to_string();
     let data = map_store_error(err, session);
     ServerMessage::Response(JsonRpcResponse {
@@ -675,7 +698,7 @@ mod tests {
     fn expect_session_created(server: &mut Server, id: u64) -> SessionId {
         let out = server.handle(msg(id, create_session_request()));
         match expect_result(&out) {
-            Response::SessionCreated { session, .. } => session,
+            Response::SessionCreated { summary } => summary.id,
             other => panic!("expected SessionCreated, got {other:?}"),
         }
     }
@@ -1289,12 +1312,8 @@ mod tests {
             },
         ));
         match expect_result(&out) {
-            Response::SessionResumed {
-                session: s,
-                repaired,
-                ..
-            } => {
-                assert_eq!(s, session);
+            Response::SessionResumed { summary, repaired } => {
+                assert_eq!(summary.id, session);
                 assert_eq!(repaired.len(), 1);
                 match &repaired[0] {
                     RepairAction::SyntheticResult { call, .. } => {
@@ -1307,22 +1326,72 @@ mod tests {
         }
     }
 
-    /// Minimal `tempfile`-free tempdir, mirroring `store::tests::temp_db_path` — needed here
-    /// only by `events_filters_by_kind_through_dispatch`, which must exercise a *fresh*
-    /// `SessionStore` over the same on-disk file to prove the residency split at the dispatch
-    /// layer (an in-memory `:memory:` store can never be "not loaded" by a second connection).
-    fn temp_db_path() -> std::path::PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "hephaestus-dispatch-test-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
+    /// Fix 1: a half-written lineage row (`parent_session` set, `parent_seq` NULL) used to
+    /// panic the single-writer server on `session/resume` — `load` never reads
+    /// `parent_session`/`parent_seq`, so the session loads and repairs fine, and only the
+    /// `.expect(...)` on the follow-up `session_summary` call blew up on the
+    /// `StoreError::Inconsistent` that check is designed to return. Must now come back as a
+    /// typed `-32005`/`Storage` error instead.
+    #[test]
+    fn resume_with_half_written_lineage_is_a_typed_error_not_a_panic() {
+        let mut server = test_server();
+        server.handle(initialize(1));
+        let session = expect_session_created(&mut server, 2);
+
+        // A structurally valid log — `resume`'s `repair` must find nothing to fix, so `resume`
+        // itself returns `Ok` and the failure this test targets comes from the follow-up
+        // `session_summary` call, not from recovery.
+        server.handle(msg(
+            3,
+            Request::Append {
+                session: session.clone(),
+                events: vec![preamble_draft(1)],
+            },
         ));
-        std::fs::create_dir_all(&dir).unwrap();
-        dir.join("session.db")
+
+        server
+            .store
+            .conn_for_test()
+            .execute(
+                "UPDATE sessions SET parent_session = 'x', parent_seq = NULL WHERE id = ?1",
+                rusqlite::params![session.as_str()],
+            )
+            .unwrap();
+
+        let out = server.handle(msg(
+            4,
+            Request::ResumeSession {
+                session: session.clone(),
+            },
+        ));
+
+        match &only_response(&out).outcome {
+            Outcome::Error(e) => {
+                assert_eq!(
+                    e.code, -32005,
+                    "expected the Storage/-32005 category, got {e:?}"
+                );
+                match &e.data {
+                    Some(ErrorData::Storage { detail, .. }) => {
+                        assert!(
+                            detail.contains("parent_session"),
+                            "expected a parent_session detail in {detail:?}"
+                        );
+                    }
+                    other => panic!("expected Storage error data, got {other:?}"),
+                }
+            }
+            other => panic!("expected an error (not a panic), got {other:?}"),
+        }
     }
+
+    // `temp_db_path` — process id + an atomic counter, unique per call even under a parallel
+    // `cargo test` run — is shared from `store::tests`; needed here by
+    // `events_filters_by_kind_through_dispatch` and
+    // `reads_on_an_unloaded_session_say_not_loaded`, each of which must exercise a *fresh*
+    // `SessionStore` over the same on-disk file (an in-memory `:memory:` store can never be
+    // "not loaded" by a second connection).
+    use crate::store::temp_db_path;
 
     /// Fix batch (plan amendment 39f6d6e), test `events_by_seq_reports_missing_seqs`: a mix of
     /// present and absent seqs answers `-32008`/`ErrorData::UnknownSeq` naming EXACTLY the
@@ -1867,7 +1936,10 @@ mod tests {
                 kinds: None,
             },
         ));
-        assert!(matches!(expect_result(&events_out), Response::Events { .. }));
+        assert!(matches!(
+            expect_result(&events_out),
+            Response::Events { .. }
+        ));
 
         // After `session/resume`, all four succeed.
         let resume_out = server.handle(msg(
@@ -1899,7 +1971,10 @@ mod tests {
                 seqs: vec![Seq(0)],
             },
         ));
-        assert!(matches!(expect_result(&by_seq_out), Response::Events { .. }));
+        assert!(matches!(
+            expect_result(&by_seq_out),
+            Response::Events { .. }
+        ));
 
         let append_out = server.handle(msg(
             11,
@@ -1924,5 +1999,53 @@ mod tests {
             expect_result(&export_out),
             Response::Exported { .. }
         ));
+    }
+
+    /// Task 1b test 5 — the queued gap: `StoreError::Poisoned`'s `Display` folds the cause in
+    /// (`store::store_error` uses `err.to_string()`, not a generic per-variant message), but
+    /// nothing pinned that the WIRE `RpcError.message` actually carries it, until now. Poisons
+    /// a session with the same `PRAGMA query_only = ON` technique
+    /// `store::tests::close_session_poisoning_requires_reload` uses in-module, then asserts the
+    /// resulting message contains the underlying rusqlite cause text and `data` is
+    /// `Session { state: Poisoned }`.
+    #[test]
+    fn poisoned_error_carries_the_cause_on_the_wire() {
+        let mut server = test_server();
+        server.handle(initialize(1));
+        let session = expect_session_created(&mut server, 2);
+
+        server
+            .store
+            .conn_for_test()
+            .execute_batch("PRAGMA query_only = ON;")
+            .unwrap();
+
+        let out = server.handle(msg(
+            3,
+            Request::Append {
+                session: session.clone(),
+                events: vec![preamble_draft(1)],
+            },
+        ));
+
+        match &only_response(&out).outcome {
+            Outcome::Error(e) => {
+                assert_eq!(e.code, -32001);
+                assert_eq!(
+                    e.data,
+                    Some(ErrorData::Session {
+                        session: session.clone(),
+                        state: SessionErrorKind::Poisoned,
+                    })
+                );
+                assert!(
+                    e.message.contains("sqlite error:"),
+                    "expected the underlying rusqlite cause text folded into the wire message, \
+                     got: {}",
+                    e.message
+                );
+            }
+            other => panic!("expected an error, got {other:?}"),
+        }
     }
 }
