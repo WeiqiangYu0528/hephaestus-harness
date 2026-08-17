@@ -3,4 +3,62 @@
 //! Tools own their prompt snippets and renderers. Oversized output is evicted
 //! to a file and shadowed from the model surface (3.4).
 //!
-//! Internal dependencies: events.
+//! This crate holds no policy: containment, approval, sandboxing, and eviction thresholds
+//! are `core`'s (docs/design.md 2.5, 3.4; docs/design/tools-crate.md §1, §6). Every tool is a
+//! stateless function of `(args, ToolContext, world)`, reached only through the
+//! `FsOperations` / `ExecOperations` seam (`ops`) — no `std::fs`, `std::process::Command`, or
+//! `std::env::current_dir` appears outside `ops::local` (and `testutil`, which builds test
+//! fixtures directly).
+//!
+//! v1 targets Unix only: mode preservation in `ops::local` and the eventual `/bin/bash`
+//! executor both assume a Unix host (Global Constraint 15); there is no `cfg(windows)`
+//! fallback.
+//!
+//! Internal dependencies: `hephaestus-events` only.
+//!
+//! ## The three seams `core` implements against
+//!
+//! Everything else in this crate's public surface — the tools, [`catalog()`], [`find()`] —
+//! exists to make these three seams reachable. A reviewer of `core`'s tool-dispatch code
+//! should be able to point at each of the three below and name which one it is exercising.
+//!
+//! 1. **[`outcome()`] is the one mapping from a tool's `Result<String, ToolFailure>` into
+//!    `events`' [`hephaestus_events::ToolOutcome`] vocabulary.** `core` calls it exactly once
+//!    per tool call, immediately after `execute()` returns, and appends the result as step 1 of
+//!    the eviction sequence below — it must not re-derive this mapping by hand.
+//! 2. **The seven-step eviction sequence (tools-crate.md §7) is `core`'s to run, using
+//!    [`Eviction`], [`PreviewBudget`], and [`Tool::evicted_body`]:** append the full outcome
+//!    first (`events` §3.1), measure the body against `core`'s threshold, and only past it
+//!    write the full body out, count its tokens, build the preview via `evicted_body`, and
+//!    append a `Shadow { op: Supersede, .. }` over the original node. This crate supplies the
+//!    three eviction facts and the per-tool preview; the threshold, the eviction directory, the
+//!    token count, and the `Supersede` append are `core`'s.
+//! 3. **[`resolve()`] is the basis of any containment check, never a check by itself.** It
+//!    resolves an argument against `cwd` and normalizes `.`/`..` lexically — no filesystem
+//!    access, no symlink following, no verdict. `core` is the one crate that compares the
+//!    result against its sandbox roots (tools-crate.md §6); every path a tool opens is
+//!    `resolve(ctx.cwd, <path argument>)` or, for `grep`/`glob`, a path reached by recursing
+//!    beneath it — the property this crate's `no_tool_touches_a_path_it_was_not_given` test
+//!    pins for all six at once.
+
+#![forbid(unsafe_code)]
+#![deny(missing_docs)]
+
+mod catalog;
+pub mod ops;
+pub mod path;
+pub mod preview;
+mod schema;
+pub mod tool;
+mod tools;
+mod walk;
+
+#[cfg(test)]
+mod testutil;
+
+pub use catalog::{catalog, find, prompt_section, snapshots};
+pub use ops::local::{LocalExecOperations, LocalFsOperations};
+pub use ops::{ExecOperations, FsOperations};
+pub use path::{display_path, resolve};
+pub use preview::{Eviction, PreviewBudget};
+pub use tool::{ResultView, Tool, ToolContext, ToolFailure, outcome, view};
