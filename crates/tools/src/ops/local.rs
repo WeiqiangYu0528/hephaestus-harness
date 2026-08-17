@@ -182,6 +182,14 @@ impl LocalExecOperations {
 /// just once at EOF) so the timeout path can *snapshot* it without ever calling `join`.
 type SharedBuf = Arc<Mutex<Vec<u8>>>;
 
+/// How often the two non-blocking poll loops below (`run`'s own `try_wait` loop and
+/// `wait_for_drains_until`'s `is_finished` loop) re-check for progress. This is polling
+/// granularity, not policy (R2): shrinking it burns more CPU spinning between checks, growing it
+/// adds up to that much latency to an already-finished check — 5ms is a reasonable balance and
+/// carries no other significance, so both loops share one constant rather than each hand-rolling
+/// the same literal.
+const POLL_INTERVAL: Duration = Duration::from_millis(5);
+
 /// Spawns a thread that copies `pipe` into `buf` in small chunks, appending after every
 /// successful read rather than accumulating locally and publishing once at EOF. That
 /// incremental append is what makes a snapshot meaningful before the thread has finished: at
@@ -236,7 +244,7 @@ fn wait_for_drains_until(
         if (stdout.is_finished() && stderr.is_finished()) || Instant::now() >= deadline {
             break;
         }
-        thread::sleep(Duration::from_millis(5));
+        thread::sleep(POLL_INTERVAL);
     }
     // Joining an already-finished thread does not block — it just reaps it. A thread that is
     // still running at this point is left detached, exactly as on the pre-existing timeout path
@@ -361,7 +369,7 @@ impl ExecOperations for LocalExecOperations {
             if Instant::now() >= deadline {
                 break None;
             }
-            thread::sleep(Duration::from_millis(5));
+            thread::sleep(POLL_INTERVAL);
         };
 
         // Only the timeout path needs to touch the child again: kill and reap ONLY the
@@ -670,9 +678,13 @@ mod tests {
 
         assert_eq!(out.status, ExecStatus::TimedOut);
         assert_eq!(out.stdout, "started\n");
+        // NEW (T1 review): raised from <1s to <3s — this is a "distinguish from the 5s the
+        // orphan would otherwise hold the pipes for" proof, not a precise 200ms-deadline check,
+        // so it can afford more headroom against load-induced scheduling delay while the gap to
+        // 5s stays sharp.
         assert!(
-            elapsed < Duration::from_secs(1),
-            "run() must return well under a second even with an orphaned pipe-holder, took \
+            elapsed < Duration::from_secs(3),
+            "run() must return well clear of the orphan's 5s lifetime even under load, took \
              {elapsed:?}"
         );
     }
@@ -700,10 +712,11 @@ mod tests {
 
         assert_eq!(out.status, ExecStatus::TimedOut);
         assert_eq!(out.stdout, "started\n");
+        // NEW (T1 review): same headroom rationale as the orphan-pipe test above — <1s → <3s.
         assert!(
-            elapsed < Duration::from_secs(1),
-            "run() must return well under a second even when the last statement was forked, \
-             took {elapsed:?}"
+            elapsed < Duration::from_secs(3),
+            "run() must return well clear of the forked descendant's 5s lifetime even under \
+             load, took {elapsed:?}"
         );
     }
 
@@ -738,10 +751,11 @@ mod tests {
 
         assert_eq!(out.status, ExecStatus::Exited { code: 0 });
         assert_eq!(out.stdout, "done\n");
+        // NEW (T1 review): same headroom rationale — <1s → <3s.
         assert!(
-            elapsed < Duration::from_secs(1),
-            "run() must return well under a second even when the child exited but a \
-             backgrounded descendant still holds the pipes, took {elapsed:?}"
+            elapsed < Duration::from_secs(3),
+            "run() must return well clear of the orphan's 5s lifetime even when the child \
+             exited but a backgrounded descendant still holds the pipes, took {elapsed:?}"
         );
     }
 

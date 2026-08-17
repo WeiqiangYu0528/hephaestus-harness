@@ -97,9 +97,10 @@ pub trait Tool: Send + Sync {
     /// big it is, what it would have cost — plus the budget and, when `execute` recorded one,
     /// the `eviction_hint` it produced; the tool supplies the preview and the "how to get the
     /// rest" instruction, because only the tool knows what a useful fragment of its own output
-    /// looks like. `hint` is `None` for tools that never write one, and for a result logged
-    /// before this field existed — an override MUST degrade to a reasonable preview in that
-    /// case, never panic. Default: head/tail lines, hint-blind (§7).
+    /// looks like. `hint` is `None` for tools that never write one, for a tool that does but
+    /// had a bug on this particular call, or as a defensive fallback against a hint some other
+    /// bug corrupted — an override MUST degrade to a reasonable preview in any of those cases,
+    /// never panic. Default: head/tail lines, hint-blind (§7).
     fn evicted_body(
         &self,
         args: &serde_json::Value,

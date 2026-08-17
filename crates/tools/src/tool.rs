@@ -31,9 +31,12 @@ pub trait Tool: Send + Sync {
     /// Model-facing replacement body when `core` evicts this result (design.md 3.4).
     ///
     /// `hint` is whatever `execute` recorded in `ToolOutput::eviction_hint` for this call —
-    /// `None` when the tool never writes one (most tools), or when the log predates this
-    /// field. An override must degrade to a reasonable preview when `hint` is `None`, never
-    /// panic (tools spec §7).
+    /// `None` when the tool never writes one (most tools), when a tool that does had a bug on
+    /// this particular call, or as a defensive fallback if some other bug ever corrupts the
+    /// hint beyond this tool's own encoding (hints never reach the log directly — `outcome()`
+    /// discards them before the model ever sees a result — so `None` cannot mean "logged before
+    /// this field existed"). An override must degrade to a reasonable preview when `hint` is
+    /// `None`, never panic (tools spec §7).
     fn evicted_body(
         &self,
         _args: &serde_json::Value,

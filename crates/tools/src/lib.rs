@@ -25,7 +25,7 @@
 //! 1. **[`outcome()`] is the one mapping from a tool's `Result<ToolOutput, ToolFailure>` into
 //!    `events`' [`hephaestus_events::ToolOutcome`] vocabulary.** `core` calls it exactly once
 //!    per tool call, immediately after `execute()` returns — reading `eviction_hint` off the
-//!    `Result` first, since `outcome()` keeps only `body` — and appends the result as step 1 of
+//!    `Result` first, since `outcome()` keeps only `body` — and appends the result as step 2 of
 //!    the eviction sequence below; it must not re-derive this mapping by hand.
 //! 2. **The seven-step eviction sequence (tools-crate.md §7) is `core`'s to run, using
 //!    [`Eviction`], [`PreviewBudget`], and [`Tool::evicted_body`]:** append the full outcome
