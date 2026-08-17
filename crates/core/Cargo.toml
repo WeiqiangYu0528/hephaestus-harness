@@ -12,3 +12,5 @@ hephaestus-tools.workspace = true
 hephaestus-sandbox.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+tree-sitter = "0.26"
+tree-sitter-bash = "0.25"

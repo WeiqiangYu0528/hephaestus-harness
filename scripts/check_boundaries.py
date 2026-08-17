@@ -37,7 +37,7 @@ EXTERNAL: dict[str, set[str]] = {
     "providers": {"serde", "serde_json", "ureq"},
     "tools": {"serde", "serde_json", "regex"},
     "sandbox": set(),
-    "core": {"serde", "serde_json"},
+    "core": {"serde", "serde_json", "tree-sitter", "tree-sitter-bash"},
     "server": {"serde", "serde_json", "rusqlite"},
     "cli": {"serde_json"},
 }

@@ -15,12 +15,18 @@
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
+pub mod bash;
 pub mod config;
+pub mod policy;
 pub mod prompt;
+pub mod sandboxed;
 pub mod session;
 pub mod sink;
 
+pub use bash::programs_invoked;
 pub use config::SessionConfig;
+pub use policy::{AllowlistPolicy, Policy, PolicyDecision};
 pub use prompt::{HARNESS_IDENTITY, assemble_system_prompt, read_project_instructions};
+pub use sandboxed::{SandboxedExec, is_runner_failure};
 pub use session::author_preamble;
 pub use sink::{Clock, EventSink, FixedClock, MemorySink, SinkError, StorageFailure, SystemClock};
