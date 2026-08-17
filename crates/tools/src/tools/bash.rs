@@ -74,11 +74,17 @@ impl Tool for Bash {
             .map_err(|e| ToolFailure::failed(format!("bash: {e}")))?;
 
         if outcome.status == ExecStatus::TimedOut {
-            return Err(ToolFailure::timed_out(format!(
-                "command exceeded the {} limit; partial output follows\n{}",
-                format_limit(ctx.exec_timeout),
-                partial_output(&outcome)
-            )));
+            let limit = format_limit(ctx.exec_timeout);
+            let partial = partial_output(&outcome);
+            // R4: a command that times out before printing anything must not dangle a
+            // "partial output follows" line with nothing after it — say plainly that there was
+            // no output instead of leaving a trailing, contentless newline.
+            let message = if partial.is_empty() {
+                format!("command exceeded the {limit} limit; no output before the timeout")
+            } else {
+                format!("command exceeded the {limit} limit; partial output follows\n{partial}")
+            };
+            return Err(ToolFailure::timed_out(message));
         }
 
         Ok(ToolOutput::plain(assemble_body(&outcome)))
@@ -381,9 +387,42 @@ mod tests {
         assert_eq!(err.class(), hephaestus_events::ErrorClass::Timeout);
         assert!(err.message().contains("200ms"));
         assert!(err.message().contains("started"));
+        // NEW (T1 review): this test's own point is `elapsed`, and the underlying operation is a
+        // 200ms timeout distinguished from a 5s sleep — same headroom-vs-load rationale as the
+        // `ops::local` tests above, <1s → <3s.
         assert!(
-            elapsed < Duration::from_secs(1),
-            "timeout should return well under a second, took {elapsed:?}"
+            elapsed < Duration::from_secs(3),
+            "timeout should return well clear of the 5s sleep even under load, took {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn timeout_with_no_output_at_all_does_not_leave_a_dangling_follows_line() {
+        // R4: `partial output follows\n{partial}` dangles a trailing newline with nothing after
+        // it when the command produced no output at all before the deadline — a bare `sleep 5`
+        // with no `printf` first.
+        const TEST_TIMEOUT: Duration = Duration::from_millis(200);
+
+        let dir = TempDir::new("bash-timeout-no-output");
+        let fs = LocalFsOperations;
+        let exec = exec();
+        let ctx = bash_ctx(dir.path(), &fs, &exec, TEST_TIMEOUT);
+
+        let err = Bash
+            .execute(&ctx, serde_json::json!({ "command": "sleep 5" }))
+            .unwrap_err();
+
+        assert_eq!(err.class(), hephaestus_events::ErrorClass::Timeout);
+        assert!(err.message().contains("200ms"));
+        assert!(
+            !err.message().ends_with("follows\n"),
+            "must not dangle an empty 'partial output follows' section: {:?}",
+            err.message()
+        );
+        assert!(
+            err.message().contains("no output before the timeout"),
+            "must say plainly that there was no output: {:?}",
+            err.message()
         );
     }
 
@@ -410,10 +449,11 @@ mod tests {
         let elapsed = started.elapsed();
 
         assert_eq!(err.class(), hephaestus_events::ErrorClass::Timeout);
+        // NEW (T1 review): same headroom-vs-load rationale as above, <1s → <3s.
         assert!(
-            elapsed < Duration::from_secs(1),
-            "timeout should return well under a second even with a backgrounded descendant, \
-             took {elapsed:?}"
+            elapsed < Duration::from_secs(3),
+            "timeout should return well clear of the 5s sleep even with a backgrounded \
+             descendant, under load, took {elapsed:?}"
         );
     }
 
@@ -448,6 +488,18 @@ mod tests {
         // streams). Each stream is exactly 20000 * 100 bytes = 2,000,000 bytes (99-char line +
         // '\n'), so the whole body's size and shape pins that nothing was capped or dropped.
         //
+        // R3: `stdout_part.len() + 1` is a DERIVED constant — it depends on exactly how
+        // `split_once` and `append_section` divide up the separator, and that division has
+        // flipped twice already. Assert the whole body's length directly first, computed from
+        // first principles (2,000,000 bytes of stdout, the `[stderr]` header, 2,000,000 bytes of
+        // stderr — see the paragraph below for why the header contributes exactly 9 bytes here)
+        // and independent of how the split below carves it up.
+        assert_eq!(
+            out.len(),
+            4_000_009,
+            "total body length: 2_000_000 (stdout) + 9 (\"[stderr]\\n\") + 2_000_000 (stderr)"
+        );
+
         // `append_section` (review finding M1) adds a `\n` separator only when the preceding
         // section does not already end in one — stdout already ends in its own trailing `\n`
         // here, so no second one is added, and the boundary is a SINGLE `\n` immediately

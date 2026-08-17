@@ -84,10 +84,15 @@ impl Tool for Glob {
         // Match against the walker-root-relative path (what `GlobMatcher` compiles the pattern
         // against, spec §8.6) but render results `display_path`-relative to `cwd` — spec §8's
         // normative "paths are display_path" convention, which every other tool follows and
-        // glob's own no-match note (`display_root`, below) already does. `root.join(rel)`
-        // shares the same prefix for every match, so mapping to `display_path` after matching
-        // and before sorting cannot change the relative order between two results — it can only
-        // prepend the same string to both.
+        // glob's own no-match note (`display_root`, below) already does. `display_path` does
+        // NOT always prepend the same string to every match: when `root` is an ancestor of
+        // `cwd` (a `path` argument that climbs above `cwd`, e.g. `../..`), a match still under
+        // `cwd` renders relative while a sibling match outside `cwd` renders absolute, which can
+        // reorder a pair of paths relative to their walker-root-relative order (a leading `!`
+        // sorts before a leading `/`, for instance). Sorting is still correct regardless,
+        // because `sort()` below runs on the mapped `display_path` strings themselves, AFTER
+        // this map — the result is "sorted by displayed path" by construction, not by an order
+        // this map happens to preserve.
         let mut matches: Vec<String> = result
             .files
             .iter()
@@ -354,6 +359,44 @@ mod tests {
         assert_eq!(
             recording.recorded_calls(),
             vec![("read_dir", expected_root)]
+        );
+    }
+
+    #[test]
+    fn root_above_cwd_sorts_by_displayed_path_not_walker_relative_path() {
+        // Closure finding: the comment above `matches.sort()` used to claim mapping to
+        // `display_path` "cannot change the relative order... only prepend the same string to
+        // both" — over-broad, because when `path` climbs above `cwd` (root is an ancestor of
+        // cwd), one match can render relative (still under `cwd`) while another renders
+        // absolute (outside `cwd`), which is NOT a uniform prepend. This fixture nests `cwd`
+        // two levels under the walk root and picks a filename (`!urgent.txt`) whose leading
+        // byte (`!`, 0x21) sorts before the leading `/` (0x2F) of an absolute display path —
+        // walker-root-relative order would put "outer/x.txt" (starts `o`) before
+        // "work/inner/!urgent.txt" (starts `w`), but the DISPLAYED order is reversed: the
+        // relative "!urgent.txt" sorts before the absolute path to "outer/x.txt". Correctness
+        // survives because `sort()` runs on the mapped strings, not because the map preserves
+        // order.
+        let dir = TempDir::new("glob-root-above-cwd");
+        let outer = dir.write("outer/x.txt", "");
+        dir.write("work/inner/!urgent.txt", "");
+        let local = crate::ops::local::LocalFsOperations;
+        let cwd = dir.path().join("work/inner");
+        let context = ctx(&cwd, &local);
+
+        let out = Glob
+            .execute(
+                &context,
+                serde_json::json!({ "pattern": "**/*.txt", "path": "../.." }),
+            )
+            .unwrap()
+            .body;
+
+        let expected_outer_display = outer.display().to_string();
+        assert_eq!(
+            out,
+            format!("!urgent.txt\n{expected_outer_display}\n[2 matches]"),
+            "the relative match must sort before the absolute one, matching displayed-path \
+             order rather than walker-root-relative order"
         );
     }
 

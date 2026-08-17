@@ -267,7 +267,12 @@ impl Tool for Grep {
         let num_files = hits.len();
 
         let mut body = if total_matches == 0 {
-            format!("[no matches for \"{}\" under {display_root}]", args.pattern)
+            // Debug-formatted rather than manually quoted (M4): a pattern containing a literal
+            // `\n` interpolated raw would break the crate's one-line-note convention (spec §8).
+            // `{:?}` on a `&str` escapes `\n` (and any other control character) to two visible
+            // characters instead of a real line break, and happens to reproduce the previous
+            // manual `"..."` quoting exactly for the common case.
+            format!("[no matches for {:?} under {display_root}]", args.pattern)
         } else {
             match mode {
                 Mode::Content => hits
@@ -332,9 +337,13 @@ impl Tool for Grep {
         // strictly weaker "N files, no counts" the old text parse was limited to.
         let advice = "[narrow with path or glob, or use mode=\"files\"]";
 
-        let Some(mut counts) = hint.and_then(parse_hint) else {
-            // No hint: a log entry from before this change, or a hint some other bug corrupted
-            // beyond this tool's own encoding. Either way, this is the one place `evicted_body`
+        let Some(mut counts) = hint.and_then(parse_hint).filter(|c| !c.is_empty()) else {
+            // No hint (a tool bug that skipped recording one, a non-hint-writing code path, or
+            // defensive degradation against a hint some other bug corrupted beyond this tool's
+            // own encoding), OR an empty one: `[]` parses to `Some(vec![])`, and rendering that
+            // as a per-file listing would produce "[0 matches in 0 files — too large to show;
+            // ...]" — a self-contradiction, since an empty result cannot simultaneously be too
+            // large to show (NEW, T1 review). Either way, this is the one place `evicted_body`
             // may still fall back to reading `full` — degrading to head/tail rather than
             // panicking (tools spec §7).
             return crate::preview::head_tail(full, evicted, budget);
@@ -345,7 +354,13 @@ impl Tool for Grep {
         // (143, then 98, then 71 — strictly descending).
         counts.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
 
-        let total: u64 = counts.iter().map(|(_, c)| c).sum();
+        // `saturating_add`, not a plain `.sum()` (NEW, T1 review): a hostile hint whose counts
+        // sum past `u64::MAX` must not panic — this is the one function whose contract is
+        // degrade-never-panic (tools spec §7), and `Sum` for integers panics on overflow under
+        // the overflow checks `cargo test` always builds with.
+        let total: u64 = counts
+            .iter()
+            .fold(0u64, |acc, (_, c)| acc.saturating_add(*c));
         let nfiles = counts.len();
         let notice = format!(
             "[{total} matches in {nfiles} files — too large to show; full output saved to {} \
@@ -379,7 +394,14 @@ impl Tool for Grep {
                     first_bracket_note(body)
                         .unwrap_or_else(|| format!("{} lines", body.lines().count()))
                 } else {
-                    format!("{} lines", body.lines().count())
+                    // M6: exclude trailing `[skipped N ... files]`-shaped notes from the count —
+                    // otherwise 3 match lines plus one note line reported "4 lines" instead of
+                    // the 3 matches actually shown.
+                    let lines = body
+                        .lines()
+                        .filter(|line| !(line.starts_with('[') && line.ends_with(']')))
+                        .count();
+                    format!("{lines} lines")
                 }
             }
             ResultView::Failed { message, .. } => message.to_string(),
@@ -1254,6 +1276,115 @@ mod tests {
             body.starts_with("[output too large:"),
             "must fall back to the default head/tail preview: {body}"
         );
+    }
+
+    // ---- hint hardening (T1 review, core Task 1's fresh code) ----
+
+    #[test]
+    fn evicted_body_sums_counts_with_saturation_not_panic() {
+        // NEW (T1 review): a hostile hint whose per-file counts sum past `u64::MAX` must not
+        // panic — this is the one function whose contract is degrade-never-panic (tools spec
+        // §7), and a plain `.sum()` overflows (and panics, under the overflow checks `cargo
+        // test` always builds with) the moment two entries add up past `u64::MAX`.
+        let hint = serde_json::json!([
+            { "path": "a.txt", "matches": u64::MAX },
+            { "path": "b.txt", "matches": u64::MAX },
+        ]);
+        let evicted = Eviction {
+            path: ".hephaestus/out/x.txt".to_string(),
+            bytes: 100,
+            tokens: 10,
+        };
+        let budget = PreviewBudget {
+            head_lines: 0,
+            tail_lines: 0,
+            max_bytes: 500,
+        };
+
+        let body = Grep.evicted_body(
+            &serde_json::json!({ "pattern": "x" }),
+            "",
+            Some(&hint),
+            &evicted,
+            budget,
+        );
+
+        assert!(
+            body.starts_with(&format!("[{} matches in 2 files", u64::MAX)),
+            "the total must saturate at u64::MAX rather than panicking or silently wrapping: \
+             {body}"
+        );
+    }
+
+    #[test]
+    fn evicted_body_with_an_empty_hint_falls_through_to_head_tail_not_a_self_contradiction() {
+        // NEW (T1 review): `[]` parses to `Some(vec![])`, and the old code rendered
+        // "[0 matches in 0 files — too large to show; ...]" — self-contradictory, since an
+        // empty result cannot simultaneously be too large to show. An empty hint must degrade
+        // the same way a missing one does.
+        let hint = serde_json::json!([]);
+        let full = "a.txt:1:needle\nb.txt:1:needle";
+        let evicted = Eviction {
+            path: ".hephaestus/out/x.txt".to_string(),
+            bytes: 100,
+            tokens: 10,
+        };
+        let budget = PreviewBudget {
+            head_lines: 1,
+            tail_lines: 1,
+            max_bytes: 500,
+        };
+
+        let body = Grep.evicted_body(
+            &serde_json::json!({ "pattern": "needle" }),
+            full,
+            Some(&hint),
+            &evicted,
+            budget,
+        );
+
+        assert!(
+            body.starts_with("[output too large:"),
+            "an empty hint must degrade to the default head/tail preview, not claim 0 matches \
+             in 0 files: {body}"
+        );
+        assert!(!body.contains("0 matches in 0 files"));
+    }
+
+    #[test]
+    fn no_matches_note_escapes_a_newline_in_the_pattern() {
+        // M4: a pattern containing a literal `\n` interpolated raw into the note broke the
+        // crate's one-line-note convention (spec §8; `first_bracket_note` assumes a note is
+        // exactly one line). Debug-formatting the pattern escapes `\n` to the two characters
+        // `\` `n` rather than a real line break, and happens to reproduce the previous manual
+        // quoting exactly for the common case (`{:?}` on a `&str` already wraps it in `"`).
+        let dir = TempDir::new("grep-pattern-with-newline-in-note");
+        dir.write("a.txt", "nothing relevant\n");
+        let local = crate::ops::local::LocalFsOperations;
+        let context = ctx(dir.path(), &local);
+
+        let out = Grep
+            .execute(&context, serde_json::json!({ "pattern": "foo\nbar" }))
+            .unwrap()
+            .body;
+
+        assert_eq!(
+            out.lines().count(),
+            1,
+            "the note must stay one line: {out:?}"
+        );
+        assert_eq!(out, "[no matches for \"foo\\nbar\" under .]");
+    }
+
+    #[test]
+    fn content_mode_line_count_excludes_trailing_bracket_notes() {
+        // M6: `render_result`'s content-mode branch counted every line of `body`, including
+        // trailing `[skipped N ... files]` notes, so 3 match lines plus one note line reported
+        // "4 lines" instead of the 3 matches actually shown.
+        let ok = ResultView::Ok {
+            body: "a.txt:1:x\na.txt:2:y\na.txt:3:z\n[skipped 1 binary files]",
+        };
+        assert_eq!(Grep.render_result(&serde_json::json!({}), ok), "3 lines");
     }
 
     // ---- pathological eviction budget (Task 4 review I3) ----
