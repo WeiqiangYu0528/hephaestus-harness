@@ -196,10 +196,10 @@ Global Constraint 11 is enforced by being readable in one place.
 /// puts every turn event through the same transaction and subscriber fan-out as a client's
 /// `log/append` (server spec §6.2).
 pub trait EventSink {
-    fn append(&mut self, at: Timestamp, body: EventBody) -> Result<Seq, AppendError>;
-    fn append_batch(&mut self, drafts: &[(Timestamp, EventBody)]) -> Result<Vec<Seq>, AppendError>;
+    fn append(&mut self, at: Timestamp, body: EventBody) -> Result<Seq, SinkError>;
+    fn append_batch(&mut self, drafts: &[(Timestamp, EventBody)]) -> Result<Vec<Seq>, SinkError>;
     /// Re-projected from the durable log, never cached by `core`.
-    fn context(&self) -> Result<ModelContext, AppendError>;
+    fn context(&self) -> Result<ModelContext, SinkError>;
 }
 
 /// Test double: an in-memory `EventLog` behind the same trait. Lives in `src/`, not `tests/`,
@@ -284,7 +284,7 @@ pub struct SessionConfig {
 1. `memory_sink_appends_and_projects` — append a preamble and a user message; `context()`
    reflects both.
 2. `memory_sink_surfaces_append_errors` — a second `Preamble` returns
-   `AppendError::PreambleAlreadyPresent` through the trait.
+   `SinkError::Invariant(AppendError::PreambleAlreadyPresent)` through the trait.
 3. `append_batch_is_all_or_nothing` — a batch whose third draft is invalid leaves the log
    unchanged and returns `Err`.
 4. `fixed_clock_is_deterministic` — two reads without `advance` return the same `Timestamp`.
@@ -339,7 +339,7 @@ pub fn author_preamble(
     clock: &dyn Clock,
     prompt: SystemPrompt,
     tools: &[Box<dyn Tool>],
-) -> Result<Seq, AppendError>;
+) -> Result<Seq, SinkError>;
 ```
 
 ### Tests
@@ -354,7 +354,7 @@ pub fn author_preamble(
    that backgrounding with `&` consumes the full timeout. This is carry-forward 9 and the only
    fix available short of process groups.
 5. `preamble_is_authored_once` — a second `author_preamble` returns
-   `AppendError::PreambleAlreadyPresent`, and the log still holds exactly one.
+   `SinkError::Invariant(AppendError::PreambleAlreadyPresent)`, and the log still holds exactly one.
 6. `preamble_carries_the_catalog` — the appended `Preamble.tools` equals
    `tools::snapshots(&catalog())`.
 7. `prompt_is_byte_stable` — assembling twice from identical inputs produces identical bytes.
@@ -502,7 +502,7 @@ pub fn record_result(
     call: &ToolCallRef,
     step: StepId,
     result: Result<ToolOutput, ToolFailure>,
-) -> Result<Seq, AppendError>;
+) -> Result<Seq, SinkError>;
 
 /// Rough token estimate. There is no tokenizer in the workspace and adding one for a preview
 /// notice would be the largest dependency here; bytes/4 is the standard approximation and the
@@ -671,7 +671,7 @@ pub fn void_batch(
     clock: &dyn Clock,
     step: StepId,
     calls: &[ToolCallRef],
-) -> Result<Vec<Seq>, AppendError>;
+) -> Result<Vec<Seq>, SinkError>;
 ```
 
 The v1 ladder (spec §8.1): `RateLimit`/`Overloaded`/`Timeout`/`Transport` → `Retry` while
@@ -731,15 +731,15 @@ impl SteeringQueues {
     pub fn enqueue(
         &mut self, sink: &mut dyn EventSink, clock: &dyn Clock,
         channel: SteerChannel, content: Vec<ContentBlock>,
-    ) -> Result<SteerItemId, AppendError>;
+    ) -> Result<SteerItemId, SinkError>;
 
     /// Drained at the next tool-batch boundary, into the next step's prelude.
     pub fn drain_steer(
         &mut self, sink: &mut dyn EventSink, clock: &dyn Clock, step: StepId,
-    ) -> Result<Vec<Seq>, AppendError>;
+    ) -> Result<Vec<Seq>, SinkError>;
 
     /// Drained only when the agent would otherwise stop; reopens the turn.
-    pub fn drain_follow_up(&mut self, /* … */) -> Result<Vec<Seq>, AppendError>;
+    pub fn drain_follow_up(&mut self, /* … */) -> Result<Vec<Seq>, SinkError>;
 
     pub fn has_pending_steer(&self) -> bool;
     pub fn has_pending_follow_up(&self) -> bool;
@@ -753,7 +753,7 @@ impl SteeringQueues {
 /// pairing poisons both.
 pub fn skip_unstarted(
     sink: &mut dyn EventSink, clock: &dyn Clock, step: StepId, unstarted: &[ToolCallRef],
-) -> Result<Vec<Seq>, AppendError>;
+) -> Result<Vec<Seq>, SinkError>;
 ```
 
 ### Tests
