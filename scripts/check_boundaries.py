@@ -34,7 +34,7 @@ ALLOWED: dict[str, set[str]] = {
 EXTERNAL: dict[str, set[str]] = {
     "events": {"serde", "serde_json"},
     "protocol": {"serde", "serde_json"},
-    "providers": {"serde", "serde_json"},
+    "providers": {"serde", "serde_json", "ureq"},
     "tools": {"serde", "serde_json"},
     "sandbox": set(),
     "core": {"serde", "serde_json"},
