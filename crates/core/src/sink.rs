@@ -13,22 +13,84 @@ use hephaestus_events::{
 /// `log/append` (server spec §6.2).
 pub trait EventSink {
     /// Mints the `Seq` and persists. Mirrors `SessionStore::append` for one draft.
-    fn append(&mut self, at: Timestamp, body: EventBody) -> Result<Seq, AppendError>;
+    fn append(&mut self, at: Timestamp, body: EventBody) -> Result<Seq, SinkError>;
 
-    /// One transaction, one notification burst. Used wherever the log would otherwise be
-    /// briefly inconsistent — the five-event turn frame, a batch of synthetic results. On any
-    /// error the log is left exactly as it was: no prefix of `drafts` is partially applied.
-    fn append_batch(&mut self, drafts: &[(Timestamp, EventBody)]) -> Result<Vec<Seq>, AppendError>;
+    /// One transaction. Used wherever the log would otherwise be briefly inconsistent —
+    /// the turn frame, a batch of synthetic results.
+    ///
+    /// ALL OR NOTHING: on `SinkError::Invariant` the log is left exactly as it was, with no
+    /// prefix of drafts partially applied. The one exception is
+    /// `SinkError::Storage { kind: Poisoned }`, where the in-memory log may be ahead of disk
+    /// — that is what poisoning means. `core` must not continue the turn in that case; the
+    /// session has to be reloaded to converge.
+    fn append_batch(&mut self, drafts: &[(Timestamp, EventBody)]) -> Result<Vec<Seq>, SinkError>;
 
     /// The projection `providers::Provider::shape` consumes. Re-projected from the durable
     /// log every call — `core` must never cache a context across appends.
-    fn context(&self) -> Result<ModelContext, AppendError>;
+    fn context(&self) -> Result<ModelContext, SinkError>;
+}
+
+/// Why not `AppendError`: that type is exclusively a vocabulary of log-invariant violations,
+/// and the sink crosses a disk. The two failures want different responses and a shared
+/// variant would lie about which happened.
+#[derive(Clone, PartialEq, Debug)]
+pub enum SinkError {
+    /// `core` built an illegal event — a `core` BUG. Never retryable: the same append fails
+    /// identically. Fail the turn loudly and diagnosably.
+    Invariant(AppendError),
+    /// The store could not persist. Environmental and terminal, and — decisively — it means
+    /// `core` cannot append ANYTHING, including an event describing the failure. So a storage
+    /// failure is never logged and never enters the recovery ladder (§8.1): it is propagated
+    /// to `server`, which still has a working protocol channel to report it on. Retrying a
+    /// model call because the disk is full would spend money on a result that cannot be
+    /// stored.
+    Storage {
+        /// Which of the two ways the store can fail.
+        kind: StorageFailure,
+        /// Human-readable detail for diagnostics — not matched on.
+        detail: String,
+    },
+}
+
+impl std::fmt::Display for SinkError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            SinkError::Invariant(err) => write!(f, "invariant violation: {err}"),
+            SinkError::Storage { kind, detail } => {
+                write!(f, "storage failure ({kind:?}): {detail}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for SinkError {}
+
+impl From<AppendError> for SinkError {
+    fn from(err: AppendError) -> Self {
+        SinkError::Invariant(err)
+    }
+}
+
+/// Carried instead of `server`'s `StoreError` because `core` cannot name it — the dependency
+/// runs `server -> core`. Two variants, because they imply different operator actions.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum StorageFailure {
+    /// The in-memory log is ahead of disk after a failed commit. Reloading the session
+    /// converges it (server spec §2.3).
+    Poisoned,
+    /// The store could not be read or written at all — disk full, IO error, a closed or
+    /// unloaded session.
+    Unavailable,
 }
 
 /// Test double: an in-memory [`EventLog`] behind the same trait `server` implements over
 /// `SessionStore`. Lives in `src/`, not `tests/`, because every later task's tests need it.
 pub struct MemorySink {
     log: EventLog,
+    // `RefCell`, not a plain field: `context` takes `&self` (spec §3.1 — `core` may re-project
+    // without a mutable borrow), but the seam is one-shot regardless of which of the three
+    // methods consumes it, so the take has to work under a shared reference too.
+    fail_next: std::cell::RefCell<Option<SinkError>>,
 }
 
 impl MemorySink {
@@ -36,6 +98,7 @@ impl MemorySink {
     pub fn new(session: SessionId) -> Self {
         Self {
             log: EventLog::new(session),
+            fail_next: std::cell::RefCell::new(None),
         }
     }
 
@@ -43,14 +106,27 @@ impl MemorySink {
     pub fn log(&self) -> &EventLog {
         &self.log
     }
+
+    /// Makes the next `append`/`append_batch`/`context` fail with `err` instead of touching the
+    /// log. `MemorySink` has no disk, so this is the only way to exercise `SinkError::Storage`
+    /// before Task 10 wires a real store — Task 7's abort-without-logging path needs it.
+    pub fn fail_next_with(&mut self, err: SinkError) {
+        *self.fail_next.get_mut() = Some(err);
+    }
 }
 
 impl EventSink for MemorySink {
-    fn append(&mut self, at: Timestamp, body: EventBody) -> Result<Seq, AppendError> {
-        self.log.append(at, body)
+    fn append(&mut self, at: Timestamp, body: EventBody) -> Result<Seq, SinkError> {
+        if let Some(err) = self.fail_next.get_mut().take() {
+            return Err(err);
+        }
+        Ok(self.log.append(at, body)?)
     }
 
-    fn append_batch(&mut self, drafts: &[(Timestamp, EventBody)]) -> Result<Vec<Seq>, AppendError> {
+    fn append_batch(&mut self, drafts: &[(Timestamp, EventBody)]) -> Result<Vec<Seq>, SinkError> {
+        if let Some(err) = self.fail_next.get_mut().take() {
+            return Err(err);
+        }
         // All-or-nothing: apply every draft to a trial clone first, and only replace the real
         // log if every draft in the batch succeeded. `EventLog::append` itself leaves the log
         // untouched on a single failure, but that guarantee is per-call — without the trial
@@ -66,7 +142,10 @@ impl EventSink for MemorySink {
         Ok(seqs)
     }
 
-    fn context(&self) -> Result<ModelContext, AppendError> {
+    fn context(&self) -> Result<ModelContext, SinkError> {
+        if let Some(err) = self.fail_next.borrow_mut().take() {
+            return Err(err);
+        }
         Ok(project(&self.log))
     }
 }
@@ -157,7 +236,10 @@ mod tests {
         let mut sink = MemorySink::new(SessionId::new("s1"));
         sink.append(Timestamp(0), preamble_body()).unwrap();
         let err = sink.append(Timestamp(1), preamble_body()).unwrap_err();
-        assert_eq!(err, AppendError::PreambleAlreadyPresent);
+        assert_eq!(
+            err,
+            SinkError::Invariant(AppendError::PreambleAlreadyPresent)
+        );
     }
 
     #[test]
@@ -176,9 +258,48 @@ mod tests {
         let before_next_seq = sink.log().next_seq();
 
         let err = sink.append_batch(&drafts).unwrap_err();
-        assert!(matches!(err, AppendError::KeyOccupied { .. }));
+        assert!(matches!(
+            err,
+            SinkError::Invariant(AppendError::KeyOccupied { .. })
+        ));
         assert_eq!(sink.log().len(), before_len);
         assert_eq!(sink.log().next_seq(), before_next_seq);
+    }
+
+    #[test]
+    fn storage_failure_is_distinct_from_invariant() {
+        let mut sink = MemorySink::new(SessionId::new("s1"));
+        sink.append(Timestamp(0), preamble_body()).unwrap();
+
+        let before_len = sink.log().len();
+        let before_next_seq = sink.log().next_seq();
+
+        sink.fail_next_with(SinkError::Storage {
+            kind: StorageFailure::Poisoned,
+            detail: "commit failed after write".to_string(),
+        });
+        let err = sink
+            .append(Timestamp(1), user_message_body(StepId::new(0, 0), 0))
+            .unwrap_err();
+        assert_eq!(
+            err,
+            SinkError::Storage {
+                kind: StorageFailure::Poisoned,
+                detail: "commit failed after write".to_string(),
+            }
+        );
+        assert!(!matches!(err, SinkError::Invariant(_)));
+
+        // The failed call must not have touched the log.
+        assert_eq!(sink.log().len(), before_len);
+        assert_eq!(sink.log().next_seq(), before_next_seq);
+
+        // One-shot: the seam is consumed, so the next call succeeds normally.
+        let seq = sink
+            .append(Timestamp(1), user_message_body(StepId::new(0, 0), 0))
+            .unwrap();
+        assert_eq!(sink.log().len(), before_len + 1);
+        assert_eq!(seq, before_next_seq);
     }
 
     #[test]
