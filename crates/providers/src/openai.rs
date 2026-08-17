@@ -1,10 +1,10 @@
 //! The generic OpenAI-compatible chat-completions `Provider` (spec §5.3, Task 6 endpoint/header
 //! table).
 
-use hephaestus_events::{ErrorClass, ModelContext};
+use hephaestus_events::ModelContext;
 
 use crate::normalize::OpenAiNormalizer;
-use crate::provider::{Provider, ProviderStream};
+use crate::provider::{Provider, ProviderStream, serialize_body};
 use crate::shape::shape_openai;
 use crate::transport::Transport;
 use crate::{ProviderConfig, ProviderError, RequestParams, ShapedRequest};
@@ -66,18 +66,4 @@ impl<T: Transport> Provider for OpenAiProvider<T> {
             request.witness.model.clone(),
         )))
     }
-}
-
-/// Serializes the shaped body for the wire. `ShapedRequest::body` is built exclusively by
-/// `shape_anthropic`/`shape_openai` from well-formed JSON values, so this is not expected to
-/// fail in practice; it still returns a classified error rather than panicking, because a
-/// serialization defect here is `Internal`, not a reason to crash `core`'s loop.
-fn serialize_body(body: &serde_json::Value, provider: &str) -> Result<Vec<u8>, ProviderError> {
-    serde_json::to_vec(body).map_err(|err| ProviderError {
-        class: ErrorClass::Internal,
-        provider: provider.to_string(),
-        message: format!("failed to serialize shaped request body: {err}"),
-        status: None,
-        retry_after_ms: None,
-    })
 }

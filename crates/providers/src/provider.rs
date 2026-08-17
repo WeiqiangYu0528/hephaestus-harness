@@ -1,7 +1,7 @@
 //! The trait `core` holds: two pure/impure phases over a closed-surface context (design.md 1.6).
 
 use crate::{ProviderError, ProviderEvent, RequestParams, ShapedRequest};
-use hephaestus_events::ModelContext;
+use hephaestus_events::{ErrorClass, ModelContext};
 
 /// A normalized provider stream. Boxed so `Provider` stays object-safe: `core` holds
 /// `Vec<Box<dyn Provider>>` for `Recovery::Rotate` / `FallBack` (design.md 4.3).
@@ -42,4 +42,22 @@ pub fn into_terminal_stream<'a>(
         Ok(stream) => stream,
         Err(err) => Box::new(std::iter::once(Err(err))),
     }
+}
+
+/// Serializes a shaped body for the wire. Shared by both dialects (T6.2 dedup — this was
+/// identical, verbatim, in `anthropic.rs` and `openai.rs`). `ShapedRequest::body` is built
+/// exclusively by `shape_anthropic`/`shape_openai` from well-formed JSON values, so this is not
+/// expected to fail in practice; it still returns a classified error rather than panicking,
+/// because a serialization defect here is `Internal`, not a reason to crash `core`'s loop.
+pub(crate) fn serialize_body(
+    body: &serde_json::Value,
+    provider: &str,
+) -> Result<Vec<u8>, ProviderError> {
+    serde_json::to_vec(body).map_err(|err| ProviderError {
+        class: ErrorClass::Internal,
+        provider: provider.to_string(),
+        message: format!("failed to serialize shaped request body: {err}"),
+        status: None,
+        retry_after_ms: None,
+    })
 }
