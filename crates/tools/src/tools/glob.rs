@@ -4,7 +4,7 @@ use serde::Deserialize;
 
 use crate::path::{display_path, resolve};
 use crate::schema;
-use crate::tool::{ResultView, Tool, ToolContext, ToolFailure};
+use crate::tool::{ResultView, Tool, ToolContext, ToolFailure, ToolOutput};
 use crate::walk::{GlobMatcher, Walker};
 
 /// `glob` (spec §8.6): file paths matching a pattern, lexicographically sorted.
@@ -59,7 +59,7 @@ impl Tool for Glob {
         &self,
         ctx: &ToolContext<'_>,
         args: serde_json::Value,
-    ) -> Result<String, ToolFailure> {
+    ) -> Result<ToolOutput, ToolFailure> {
         let args: Args = serde_json::from_value(args)
             .map_err(|e| ToolFailure::invalid_args(format!("glob: {e}")))?;
 
@@ -104,7 +104,7 @@ impl Tool for Glob {
                     "\n[skipped {unreadable_dirs} unreadable directories]"
                 ));
             }
-            return Ok(body);
+            return Ok(ToolOutput::plain(body));
         }
 
         let mut out = matches.join("\n");
@@ -114,7 +114,7 @@ impl Tool for Glob {
                 "\n[skipped {unreadable_dirs} unreadable directories]"
             ));
         }
-        Ok(out)
+        Ok(ToolOutput::plain(out))
     }
 
     fn render_call(&self, args: &serde_json::Value) -> String {
@@ -164,7 +164,8 @@ mod tests {
 
         let out = Glob
             .execute(&context, serde_json::json!({ "pattern": "src/**/*.rs" }))
-            .unwrap();
+            .unwrap()
+            .body;
 
         assert_eq!(out, "src/a.rs\nsrc/sub/b.rs\n[2 matches]");
     }
@@ -178,7 +179,8 @@ mod tests {
 
         let out = Glob
             .execute(&context, serde_json::json!({ "pattern": "*.rs" }))
-            .unwrap();
+            .unwrap()
+            .body;
 
         assert_eq!(out, "[no files match *.rs under .]");
     }
@@ -192,7 +194,8 @@ mod tests {
 
         let out = Glob
             .execute(&context, serde_json::json!({ "pattern": "*" }))
-            .unwrap();
+            .unwrap()
+            .body;
 
         // "src" the directory does not appear, even though it matches `*` lexically — only
         // "src/a.rs" the file does, and it does not match `*` (it crosses a `/`), so this
@@ -213,7 +216,8 @@ mod tests {
                 &context,
                 serde_json::json!({ "pattern": "*.rs", "path": "src" }),
             )
-            .unwrap();
+            .unwrap()
+            .body;
 
         // Spec §8's normative "paths are display_path, cwd-relative" convention — a model that
         // feeds this result to `read` needs "src/a.rs", not the walker-root-relative "a.rs"
@@ -294,7 +298,8 @@ mod tests {
 
         let out = Glob
             .execute(&context, serde_json::json!({ "pattern": "**/*.rs" }))
-            .unwrap();
+            .unwrap()
+            .body;
 
         assert_eq!(
             out,
@@ -320,7 +325,8 @@ mod tests {
 
         let out = Glob
             .execute(&context, serde_json::json!({ "pattern": "**/*.rs" }))
-            .unwrap();
+            .unwrap()
+            .body;
 
         assert_eq!(
             out,

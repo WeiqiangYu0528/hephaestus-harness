@@ -26,13 +26,19 @@ pub trait Tool: Send + Sync {
         &self,
         ctx: &ToolContext<'_>,
         args: serde_json::Value,
-    ) -> Result<String, ToolFailure>;
+    ) -> Result<ToolOutput, ToolFailure>;
 
     /// Model-facing replacement body when `core` evicts this result (design.md 3.4).
+    ///
+    /// `hint` is whatever `execute` recorded in `ToolOutput::eviction_hint` for this call —
+    /// `None` when the tool never writes one (most tools), or when the log predates this
+    /// field. An override must degrade to a reasonable preview when `hint` is `None`, never
+    /// panic (tools spec §7).
     fn evicted_body(
         &self,
         _args: &serde_json::Value,
         full: &str,
+        _hint: Option<&serde_json::Value>,
         evicted: &Eviction,
         budget: PreviewBudget,
     ) -> String {
@@ -43,6 +49,31 @@ pub trait Tool: Send + Sync {
     fn render_call(&self, args: &serde_json::Value) -> String;
     /// One to three lines describing the outcome, for a human. Same rules.
     fn render_result(&self, args: &serde_json::Value, result: ResultView<'_>) -> String;
+}
+
+/// What a tool produces. `body` is the full model-facing text, never truncated (design.md 3.4).
+///
+/// `eviction_hint` is whatever the tool needs to build a good preview WITHOUT re-deriving it
+/// from `body`. Its schema is PRIVATE to the tool that writes it: the same tool is the only
+/// reader, so there is no shared grammar to become ambiguous, and `serde_json::Value` encodes
+/// any path byte-exactly. `None` for tools whose preview is head/tail (tools spec §7, core
+/// spec §7's ruling on tools §12 Q5).
+#[derive(Clone, PartialEq, Debug)]
+pub struct ToolOutput {
+    /// The full model-facing text.
+    pub body: String,
+    /// The writing tool's own private structure for building an eviction preview, if any.
+    pub eviction_hint: Option<serde_json::Value>,
+}
+
+impl ToolOutput {
+    /// The common case: a body with no hint.
+    pub fn plain(body: impl Into<String>) -> Self {
+        ToolOutput {
+            body: body.into(),
+            eviction_hint: None,
+        }
+    }
 }
 
 /// Everything a tool may touch.
@@ -105,11 +136,14 @@ impl ToolFailure {
 }
 
 /// The one mapping from a tool's return value into the event vocabulary, so `core` does not
-/// re-derive it. This crate still never appends anything.
-pub fn outcome(result: Result<String, ToolFailure>) -> ToolOutcome {
+/// re-derive it. `Ok(output)` keeps only `output.body`; the hint is `core`'s, not the model's,
+/// and never reaches the model or the log through this function — `core` must read
+/// `eviction_hint` off the `Result` itself, before calling this, if it wants it for the
+/// eviction sequence (tools spec §7 step 1). This crate still never appends anything.
+pub fn outcome(result: Result<ToolOutput, ToolFailure>) -> ToolOutcome {
     match result {
-        Ok(body) => ToolOutcome::Ok {
-            content: vec![ContentBlock::text(body)],
+        Ok(output) => ToolOutcome::Ok {
+            content: vec![ContentBlock::text(output.body)],
         },
         Err(failure) => ToolOutcome::Failed {
             class: failure.class,
@@ -180,10 +214,34 @@ mod tests {
 
     #[test]
     fn outcome_ok_wraps_one_text_block() {
-        let out = outcome(Ok("x".to_string()));
+        let out = outcome(Ok(ToolOutput::plain("x")));
         match out {
             ToolOutcome::Ok { content } => {
                 assert_eq!(content, vec![ContentBlock::text("x")]);
+            }
+            other => panic!("expected Ok, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn tool_output_plain_has_no_hint() {
+        assert!(ToolOutput::plain("x").eviction_hint.is_none());
+    }
+
+    #[test]
+    fn outcome_discards_the_hint() {
+        let output = ToolOutput {
+            body: "x".to_string(),
+            eviction_hint: Some(serde_json::json!({"anything": "at all"})),
+        };
+        let out = outcome(Ok(output));
+        match out {
+            ToolOutcome::Ok { content } => {
+                assert_eq!(
+                    content,
+                    vec![ContentBlock::text("x")],
+                    "the hint must never reach the model"
+                );
             }
             other => panic!("expected Ok, got {other:?}"),
         }
@@ -216,7 +274,7 @@ mod tests {
 
     #[test]
     fn view_ok_extracts_body() {
-        let out = outcome(Ok("hello".to_string()));
+        let out = outcome(Ok(ToolOutput::plain("hello")));
         match view(&out) {
             ResultView::Ok { body } => assert_eq!(body, "hello"),
             _ => panic!("expected Ok view"),

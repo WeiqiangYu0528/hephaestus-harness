@@ -10,7 +10,7 @@ use serde::Deserialize;
 
 use crate::ops::{EnvSpec, ExecRequest, ExecStatus};
 use crate::schema;
-use crate::tool::{ResultView, Tool, ToolContext, ToolFailure};
+use crate::tool::{ResultView, Tool, ToolContext, ToolFailure, ToolOutput};
 
 /// `bash` (spec §8.4).
 pub struct Bash;
@@ -54,7 +54,7 @@ impl Tool for Bash {
         &self,
         ctx: &ToolContext<'_>,
         args: serde_json::Value,
-    ) -> Result<String, ToolFailure> {
+    ) -> Result<ToolOutput, ToolFailure> {
         let args: Args = serde_json::from_value(args)
             .map_err(|e| ToolFailure::invalid_args(format!("bash: {e}")))?;
 
@@ -81,7 +81,7 @@ impl Tool for Bash {
             )));
         }
 
-        Ok(assemble_body(&outcome))
+        Ok(ToolOutput::plain(assemble_body(&outcome)))
     }
 
     fn render_call(&self, args: &serde_json::Value) -> String {
@@ -236,7 +236,8 @@ mod tests {
 
         let out = Bash
             .execute(&ctx, serde_json::json!({ "command": "printf 'a\\nb\\n'" }))
-            .unwrap();
+            .unwrap()
+            .body;
 
         assert_eq!(out, "a\nb\n");
     }
@@ -250,7 +251,8 @@ mod tests {
 
         let out = Bash
             .execute(&ctx, serde_json::json!({ "command": "printf 'e\\n' >&2" }))
-            .unwrap();
+            .unwrap()
+            .body;
 
         assert_eq!(out, "[stderr]\ne\n");
     }
@@ -267,7 +269,8 @@ mod tests {
 
         let out = Bash
             .execute(&ctx, serde_json::json!({ "command": "exit 3" }))
-            .unwrap();
+            .unwrap()
+            .body;
 
         assert_eq!(out, "[exit 3]");
     }
@@ -292,7 +295,8 @@ mod tests {
                 &ctx,
                 serde_json::json!({ "command": "printf 'o\\n'; printf 'e\\n' >&2; exit 7" }),
             )
-            .unwrap();
+            .unwrap()
+            .body;
 
         assert_eq!(out, "o\n[stderr]\ne\n[exit 7]");
     }
@@ -306,7 +310,8 @@ mod tests {
 
         let out = Bash
             .execute(&ctx, serde_json::json!({ "command": "true" }))
-            .unwrap();
+            .unwrap()
+            .body;
 
         assert_eq!(out, "[no output; exit 0]");
     }
@@ -320,7 +325,8 @@ mod tests {
 
         let out = Bash
             .execute(&ctx, serde_json::json!({ "command": "pwd" }))
-            .unwrap();
+            .unwrap()
+            .body;
 
         // Canonicalized, not `dir.path()` verbatim — see the matching comment on
         // `ops::local::tests::run_honors_cwd_via_current_dir_not_a_process_global` for why:
@@ -343,7 +349,8 @@ mod tests {
 
         let out = Bash
             .execute(&ctx, serde_json::json!({ "command": "kill -9 $$" }))
-            .unwrap();
+            .unwrap()
+            .body;
 
         assert_eq!(out, "[killed by signal 9]");
     }
@@ -434,7 +441,8 @@ mod tests {
 
         let out = Bash
             .execute(&ctx, serde_json::json!({ "command": command }))
-            .unwrap();
+            .unwrap()
+            .body;
 
         // Body = stdout + "[stderr]\n" + stderr (no status line: exit 0 with output on both
         // streams). Each stream is exactly 20000 * 100 bytes = 2,000,000 bytes (99-char line +
@@ -489,7 +497,8 @@ mod tests {
 
         let out = Bash
             .execute(&ctx, serde_json::json!({ "command": "printf '\\377'" }))
-            .unwrap();
+            .unwrap()
+            .body;
 
         assert!(
             out.contains('\u{FFFD}'),

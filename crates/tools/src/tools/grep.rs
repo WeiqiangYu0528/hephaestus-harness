@@ -11,7 +11,7 @@ use crate::ops::FileKind;
 use crate::path::{display_path, resolve};
 use crate::preview::{Eviction, PreviewBudget};
 use crate::schema;
-use crate::tool::{ResultView, Tool, ToolContext, ToolFailure};
+use crate::tool::{ResultView, Tool, ToolContext, ToolFailure, ToolOutput};
 use crate::walk::{BINARY_SNIFF_BYTES, GlobMatcher, Walker, looks_binary};
 
 /// `grep` (spec §8.5): line-oriented regex search over a tree.
@@ -118,7 +118,7 @@ impl Tool for Grep {
         &self,
         ctx: &ToolContext<'_>,
         args: serde_json::Value,
-    ) -> Result<String, ToolFailure> {
+    ) -> Result<ToolOutput, ToolFailure> {
         let args: Args = serde_json::from_value(args)
             .map_err(|e| ToolFailure::invalid_args(format!("grep: {e}")))?;
 
@@ -251,6 +251,18 @@ impl Tool for Grep {
             });
         }
 
+        // Carries exact per-file match counts through the eviction seam (core spec §7's ruling
+        // on tools §12 Q5) instead of leaving `evicted_body` to recover them by parsing `body`
+        // back — `hits` already has them, computed identically regardless of `mode`, so the
+        // hint is the same shape whichever of the three output shapes below `body` ends up
+        // taking. This is `execute`'s only use of `hint`; `outcome()` discards it before the
+        // model ever sees it (tool.rs).
+        let hint = serde_json::Value::Array(
+            hits.iter()
+                .map(|h| serde_json::json!({ "path": h.display, "matches": h.match_idx.len() }))
+                .collect(),
+        );
+
         let total_matches: usize = hits.iter().map(|h| h.match_idx.len()).sum();
         let num_files = hits.len();
 
@@ -294,65 +306,40 @@ impl Tool for Grep {
             ));
         }
 
-        Ok(body)
+        Ok(ToolOutput {
+            body,
+            eviction_hint: Some(hint),
+        })
     }
 
     fn evicted_body(
         &self,
-        args: &serde_json::Value,
+        _args: &serde_json::Value,
         full: &str,
+        hint: Option<&serde_json::Value>,
         evicted: &Eviction,
         budget: PreviewBudget,
     ) -> String {
         // Unlike `read`, the raw match list exists nowhere else once this preview replaces it
         // (spec §7), so the preview has to be a *lossless summary*, not a truncated excerpt —
         // per-file counts rather than a head/tail of the match list, which would describe two
-        // directories out of four hundred (§11.4's own phrasing). The trait signature hands
-        // this method `full: &str` and `args`, not a `ToolContext` — it cannot re-run the
-        // search — so the per-file counts are recovered by parsing `full`, and `args["mode"]`
-        // says which of the three output shapes it is in.
-        let mode = args
-            .get("mode")
-            .and_then(|v| v.as_str())
-            .unwrap_or("content");
+        // directories out of four hundred (§11.4's own phrasing). `execute` already computed
+        // exactly this — `hits: Vec<FileHit>` — and carried it here through `hint` (core spec
+        // §7's ruling on tools §12 Q5); `full` is never read. Mode-independent, and therefore
+        // no longer dispatches on `args["mode"]` at all: `execute` builds `hint` identically
+        // regardless of which of the three output shapes `body` took, so `files` mode now gets
+        // the same exact counts `content`/`count` mode always did, rather than the honest but
+        // strictly weaker "N files, no counts" the old text parse was limited to.
         let advice = "[narrow with path or glob, or use mode=\"files\"]";
 
-        if mode == "files" {
-            // `files` mode never recorded a per-file count, only "this file has at least one
-            // match" — reporting a fabricated match count would be worse than reporting none.
-            // But `execute`'s own footer line (`[{total} matches in {n} files]`) DOES carry the
-            // real total; eviction used to throw it away along with every other `[`-prefixed
-            // line, understating the result as "N files" with no match count at all. Recover it
-            // when the footer is present and parses (Task 4 review M1) — never fabricate when
-            // it is absent or malformed.
-            let files: Vec<String> = full
-                .lines()
-                .filter(|l| !l.starts_with('['))
-                .map(str::to_string)
-                .collect();
-            let notice = match parse_files_mode_footer(full) {
-                Some((total, nfiles)) => format!(
-                    "[{total} matches in {nfiles} files — too large to show; full output \
-                     saved to {} ({})]",
-                    evicted.path,
-                    human_tokens(evicted.tokens)
-                ),
-                None => format!(
-                    "[{} files — too large to show; full output saved to {} ({})]",
-                    files.len(),
-                    evicted.path,
-                    human_tokens(evicted.tokens)
-                ),
-            };
-            return clamp_evicted(&notice, &files, advice, budget);
-        }
-
-        let mut counts: Vec<(String, u64)> = if mode == "count" {
-            parse_count_lines(full)
-        } else {
-            let context_gt_zero = args.get("context").and_then(|v| v.as_u64()).unwrap_or(0) > 0;
-            parse_content_lines(full, context_gt_zero)
+        let Some(mut counts) = hint.and_then(parse_hint) else {
+            // No hint: a log entry from before this change, or a hint some other bug corrupted
+            // beyond this tool's own encoding. Either way, this is the one place `evicted_body`
+            // may still fall back to reading `full` — degrading to head/tail rather than
+            // panicking (tools spec §7).
+            return crate::preview::head_tail(full, evicted, budget);
         };
+
         // Busiest files first: the file with the most matches is the most useful one to see
         // while deciding how to narrow, and it is what §11.4's worked example itself shows
         // (143, then 98, then 71 — strictly descending).
@@ -486,192 +473,26 @@ fn human_tokens(n: u64) -> String {
     }
 }
 
-/// The plain `path:N:text` extractor: first colon in `line`, a digit run, a second colon —
-/// with NO awareness of the `-N-` context-line shape at all. Match lines (`content_blocks`,
-/// spec §8.5), `path` and `text` may contain almost anything; this takes the FIRST colon,
-/// which is correct whenever `path` itself has no earlier colon (see
-/// `colon_digit_colon_shape_inside_a_path_is_a_documented_residual_limitation` for the case
-/// where it does).
+/// Reads back `execute`'s own `[{"path": ..., "matches": N}, ...]` hint encoding (core spec
+/// §7's ruling on tools §12 Q5). Private to this tool: `execute` is the only writer,
+/// `evicted_body` is the only reader, and there is no shared grammar to be ambiguous about —
+/// this replaces the whole `path:line:text` text-parsing classifier that used to live here
+/// (R1, R3, and the base `notes:1:draft.txt` residual, all deleted with it).
 ///
-/// Deliberately naive about hyphens: a real match line's own path can contain a
-/// hyphen-digit-hyphen run (a date-named file, `2026-08-17.log`) that looks exactly like a
-/// context line's `-N-` separator. Treating any such run as disqualifying — round 1's I2 fix —
-/// silently dropped every match in a date-named file (Task 4 review round 2, C1: a worse class
-/// of bug than the overcount it replaced, since it fires at the DEFAULT `context: 0` with no
-/// context lines involved at all). This function never looks at hyphens, so it cannot make
-/// that mistake; callers decide when hyphens matter (see `parse_content_lines`).
-fn naive_colon_path(line: &str) -> Option<&str> {
-    // Scans for the leftmost VALID `:<digits>:` occurrence — not just whether the very first
-    // colon in the line happens to be one. A path containing an early colon that isn't itself
-    // followed by digits (`weird:path.txt:5:content`, whose first colon precedes "path.txt")
-    // must fall through to the next colon rather than give up entirely.
-    let bytes = line.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b':' {
-            let mut j = i + 1;
-            while j < bytes.len() && bytes[j].is_ascii_digit() {
-                j += 1;
-            }
-            if j > i + 1 && j < bytes.len() && bytes[j] == b':' {
-                return Some(&line[..i]);
-            }
-        }
-        i += 1;
+/// `None` when `hint` is not this exact shape — not `Some` with some entries dropped. A
+/// malformed hint (wrong top-level shape, or one entry missing a field) means the log holds
+/// something this tool did not write, so the honest response is the same "I don't have
+/// structure for this" fallback `evicted_body` already takes for a wholly absent hint, not a
+/// partially-fabricated count list built from whatever happened to parse.
+fn parse_hint(hint: &serde_json::Value) -> Option<Vec<(String, u64)>> {
+    let arr = hint.as_array()?;
+    let mut out = Vec::with_capacity(arr.len());
+    for entry in arr {
+        let path = entry.get("path")?.as_str()?.to_string();
+        let matches = entry.get("matches")?.as_u64()?;
+        out.push((path, matches));
     }
-    None
-}
-
-/// True if `line` contains a `-<digits>-` run ANYWHERE whose prefix (the text before that run's
-/// opening `-`) is a path already confirmed real by some OTHER line's `naive_colon_path` — i.e.
-/// a genuine match line for that file exists elsewhere in the body, which only a CONTEXT line
-/// belonging to that same file would be prefixed with. Checks every such run in `line`, not
-/// just the leftmost, because a context line can contain more than one hyphen-digit-hyphen
-/// shape (its own `path-N-` prefix, plus perhaps a date inside its free-form text) and the
-/// genuine one is not always leftmost — e.g. a context line for a date-named file itself,
-/// `2026-08-17.log-9-...`, has an earlier, spurious `-08-` inside its own path before the real
-/// `-9-` separator.
-fn has_established_dash_prefix(line: &str, established: &std::collections::HashSet<&str>) -> bool {
-    let bytes = line.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'-' {
-            let mut j = i + 1;
-            while j < bytes.len() && bytes[j].is_ascii_digit() {
-                j += 1;
-            }
-            if j > i + 1 && j < bytes.len() && bytes[j] == b'-' && established.contains(&line[..i])
-            {
-                return true;
-            }
-        }
-        i += 1;
-    }
-    false
-}
-
-/// Tallies content-mode match lines (`path:N:text`) by path, ignoring context lines, `--`
-/// separators, and bracket notes.
-///
-/// `context_gt_zero` mirrors the call's own `context` argument (spec §8.5).
-///
-/// At `context: 0` (the default, and the common case), `content_blocks` never emits a context
-/// line or a `--` separator — EVERY non-bracket line unambiguously IS a match line — so this
-/// uses `naive_colon_path` directly and never consults the `-<digits>-` shape at all (Task 4
-/// review round 2, C1's binding constraint). Consulting it here would misclassify a match line
-/// whose own path contains a hyphen-digit-hyphen run (a date-named file) as a phantom context
-/// line, which is exactly the round-2 regression.
-///
-/// At `context > 0`, both context and match lines are possible, and EITHER can carry a
-/// misleading shape: a context line's free-form text can contain a colon-digit-colon-shaped
-/// timestamp (round 1's I2 phantom), and a match line's own path can contain a
-/// hyphen-digit-hyphen-shaped date (round 2's C1 regression). Neither the colon-only rule nor
-/// the hyphen-aware rule alone is safe, so this uses a two-pass classifier:
-///
-/// 1. Pass one collects `naive_colon_path`'s candidate for every non-bracket, non-`--` line
-///    into `established` — including any phantom candidate from a context line's embedded
-///    timestamp, since at this point nothing is confirmed yet, only candidates are gathered.
-/// 2. Pass two accepts a line's naive candidate as a genuine match UNLESS the line ALSO
-///    contains a `-<digits>-` run whose prefix is itself in `established`. This veto is sound
-///    only under a precondition it does not itself check: that no OTHER established file's
-///    path is a `-<digits>-`-prefixed substring of THIS line. The precondition fails for a
-///    match line whose own path extends an established one that way — a match line for
-///    `notes-1-draft.md` is wrongly vetoed as a phantom context line whenever `notes` is
-///    itself an established match elsewhere in the body. This is a documented residual
-///    (context > 0 only; the `context: 0` path above never consults this veto at all), not a
-///    fact about `content_blocks`'s output in general.
-///
-/// This resolves both mandatory probes: the timestamp context line `a.txt-1-2026-08-17
-/// 12:30:45 INFO boot` is vetoed by its `-1-` prefix ("a.txt") being established from the real
-/// match line `a.txt:2:needle`; the date-named match line `2026-08-17.log:5:boom` has no
-/// `-<digits>-` prefix that is itself established (its only such run, `-08-`, has prefix
-/// "2026", which is not a real path), so it is accepted via the naive colon path.
-fn parse_content_lines(full: &str, context_gt_zero: bool) -> Vec<(String, u64)> {
-    let body_lines = || {
-        full.lines()
-            .filter(|line| *line != "--" && !line.starts_with('['))
-    };
-
-    let matches: Vec<&str> = if context_gt_zero {
-        let established: std::collections::HashSet<&str> =
-            body_lines().filter_map(naive_colon_path).collect();
-        body_lines()
-            .filter_map(|line| {
-                let candidate = naive_colon_path(line)?;
-                if has_established_dash_prefix(line, &established) {
-                    None
-                } else {
-                    Some(candidate)
-                }
-            })
-            .collect()
-    } else {
-        body_lines().filter_map(naive_colon_path).collect()
-    };
-
-    let mut tally: Vec<(String, u64)> = Vec::new();
-    for path in matches {
-        match tally.iter_mut().find(|(p, _)| p == path) {
-            Some(entry) => entry.1 += 1,
-            None => tally.push((path.to_string(), 1)),
-        }
-    }
-    tally
-}
-
-/// Parses count-mode's own `path:N` lines directly — no ambiguity to resolve, unlike content
-/// mode's `path:N:text`, since count mode's whole remainder after the path is the digit count.
-fn parse_count_lines(full: &str) -> Vec<(String, u64)> {
-    full.lines()
-        .filter(|l| !l.starts_with('['))
-        .filter_map(|line| {
-            let colon = line.rfind(':')?;
-            let (path, rest) = line.split_at(colon);
-            let n: u64 = rest[1..].parse().ok()?;
-            Some((path.to_string(), n))
-        })
-        .collect()
-}
-
-/// Recovers `(total_matches, num_files)` from `execute`'s own files-mode footer line
-/// (`[{total} matches in {n} files]`, spec §8.5) by finding the ONE bracketed line in `full`
-/// that parses against that exact grammar. `evicted_body`'s files-mode branch used to filter
-/// out every `[`-prefixed line — including this one — and fall back to reporting only the file
-/// count, discarding the real match total it had already computed (Task 4 review M1). Returns
-/// `None`, never a guess, when no bracketed line parses — the honest-degradation rule that
-/// governs every other eviction note in this file.
-///
-/// Scans every bracketed line rather than assuming the footer is the last one (Task 4 review
-/// I4): `execute` appends `[skipped N binary files]` / `[skipped N unreadable files]` AFTER the
-/// footer when either applies, so `.rev().find(...)` picked the skip note instead — which never
-/// parses as the footer grammar (its first token is "skipped", not a number) and silently fell
-/// back to under-reporting exactly when something was skipped. Skip notes are harmless to scan
-/// past since only the genuine footer's shape ever parses successfully.
-fn parse_files_mode_footer(full: &str) -> Option<(u64, usize)> {
-    full.lines()
-        .filter(|l| l.starts_with('[') && l.ends_with(']'))
-        .find_map(parse_footer_shape)
-}
-
-/// The footer grammar itself: `[{total} matches in {n} files]`, token for token.
-fn parse_footer_shape(line: &str) -> Option<(u64, usize)> {
-    let inner = line.strip_prefix('[')?.strip_suffix(']')?;
-    let mut parts = inner.split_whitespace();
-    let total: u64 = parts.next()?.parse().ok()?;
-    if parts.next()? != "matches" {
-        return None;
-    }
-    if parts.next()? != "in" {
-        return None;
-    }
-    let nfiles: usize = parts.next()?.parse().ok()?;
-    if parts.next()? != "files" {
-        return None;
-    }
-    if parts.next().is_some() {
-        return None;
-    }
-    Some((total, nfiles))
+    Some(out)
 }
 
 /// Assembles `notice`, as many `lines` as fit under `budget.max_bytes`, an omission marker if
@@ -748,7 +569,8 @@ mod tests {
 
         let out = Grep
             .execute(&context, serde_json::json!({ "pattern": "two" }))
-            .unwrap();
+            .unwrap()
+            .body;
 
         // Walker order is a per-level-sorted DFS (spec §8.5's own determinism clause), which
         // for this flat two-file fixture is exactly path-then-line order — pinned here rather
@@ -772,7 +594,8 @@ mod tests {
                 &context,
                 serde_json::json!({ "pattern": "MATCH", "context": 2 }),
             )
-            .unwrap();
+            .unwrap()
+            .body;
 
         assert_eq!(
             out,
@@ -801,7 +624,8 @@ mod tests {
                 &context,
                 serde_json::json!({ "pattern": "MATCH", "context": 1 }),
             )
-            .unwrap();
+            .unwrap()
+            .body;
 
         assert!(
             !out.contains("--"),
@@ -829,7 +653,8 @@ mod tests {
                 &context,
                 serde_json::json!({ "pattern": "hit", "mode": "files" }),
             )
-            .unwrap();
+            .unwrap()
+            .body;
 
         assert_eq!(out, "a.txt\nb.txt\n[3 matches in 2 files]");
     }
@@ -847,7 +672,8 @@ mod tests {
                 &context,
                 serde_json::json!({ "pattern": "hit", "mode": "count" }),
             )
-            .unwrap();
+            .unwrap()
+            .body;
 
         assert_eq!(out, "a.txt:3\nb.txt:1\n[4 matches in 2 files]");
     }
@@ -863,7 +689,8 @@ mod tests {
 
         let sensitive = Grep
             .execute(&context, serde_json::json!({ "pattern": "hello" }))
-            .unwrap();
+            .unwrap()
+            .body;
         assert!(sensitive.starts_with("[no matches"));
 
         let insensitive = Grep
@@ -871,7 +698,8 @@ mod tests {
                 &context,
                 serde_json::json!({ "pattern": "hello", "case_insensitive": true }),
             )
-            .unwrap();
+            .unwrap()
+            .body;
         assert_eq!(insensitive, "a.txt:1:HELLO world");
     }
 
@@ -888,7 +716,8 @@ mod tests {
                 &context,
                 serde_json::json!({ "pattern": "needle", "glob": "*.rs" }),
             )
-            .unwrap();
+            .unwrap()
+            .body;
 
         assert_eq!(out, "a.rs:1:needle");
     }
@@ -906,7 +735,8 @@ mod tests {
                 &context,
                 serde_json::json!({ "pattern": "needle", "path": "src" }),
             )
-            .unwrap();
+            .unwrap()
+            .body;
 
         assert_eq!(out, "src/a.rs:1:needle");
     }
@@ -924,7 +754,8 @@ mod tests {
                 &context,
                 serde_json::json!({ "pattern": "needle", "path": "a.txt" }),
             )
-            .unwrap();
+            .unwrap()
+            .body;
 
         assert_eq!(out, "a.txt:1:needle here");
     }
@@ -939,7 +770,8 @@ mod tests {
 
         let out = Grep
             .execute(&context, serde_json::json!({ "pattern": "needle" }))
-            .unwrap();
+            .unwrap()
+            .body;
 
         assert_eq!(out, "src/main.rs:1:needle");
     }
@@ -956,7 +788,8 @@ mod tests {
 
         let out = Grep
             .execute(&context, serde_json::json!({ "pattern": "needle" }))
-            .unwrap();
+            .unwrap()
+            .body;
 
         assert_eq!(out, "a.txt:1:needle\n[skipped 1 binary files]");
     }
@@ -970,7 +803,8 @@ mod tests {
 
         let out = Grep
             .execute(&context, serde_json::json!({ "pattern": "TODO" }))
-            .unwrap();
+            .unwrap()
+            .body;
 
         assert_eq!(out, "[no matches for \"TODO\" under .]");
         assert!(!out.is_empty());
@@ -997,7 +831,8 @@ mod tests {
 
         let out = Grep
             .execute(&context, serde_json::json!({ "pattern": "needle" }))
-            .unwrap();
+            .unwrap()
+            .body;
 
         assert_eq!(
             out,
@@ -1005,29 +840,11 @@ mod tests {
         );
     }
 
-    #[test]
-    fn unreadable_subdirectory_note_survives_evicted_body_parsing() {
-        // The new note is bracketed like every other skip note, so it must be inert to both
-        // eviction parsers: `parse_files_mode_footer`'s grammar filter (only the exact
-        // `[{total} matches in {n} files]` shape parses; everything else, including this note,
-        // is scanned past) and `parse_content_lines`/`parse_count_lines`'s
-        // `!line.starts_with('[')` content-mode filters.
-        let full = "a.txt\nb.txt\n[3 matches in 2 files]\n[skipped 1 unreadable directories]";
-        assert_eq!(parse_files_mode_footer(full), Some((3, 2)));
-
-        let full_count =
-            "a.txt:3\nb.txt:1\n[4 matches in 2 files]\n[skipped 1 unreadable directories]";
-        assert_eq!(
-            parse_count_lines(full_count),
-            vec![("a.txt".to_string(), 3), ("b.txt".to_string(), 1)]
-        );
-
-        let full_content = "a.txt:1:needle\nb.txt:1:needle\n[skipped 1 unreadable directories]";
-        assert_eq!(
-            parse_content_lines(full_content, false),
-            vec![("a.txt".to_string(), 1), ("b.txt".to_string(), 1)]
-        );
-    }
+    // The old `unreadable_subdirectory_note_survives_evicted_body_parsing` pinned that this
+    // bracketed note was inert to the two-pass text classifier. That classifier is gone, and
+    // `grep_evicted_body_does_not_parse_body` (below) proves something strictly stronger:
+    // `evicted_body` no longer reads `full` at all once a hint is present, so no note embedded
+    // in `body` — this one included — can affect it.
 
     #[test]
     fn unreadable_file_mid_walk_does_not_abort_the_search() {
@@ -1040,7 +857,8 @@ mod tests {
 
         let out = Grep
             .execute(&context, serde_json::json!({ "pattern": "needle" }))
-            .unwrap();
+            .unwrap()
+            .body;
 
         assert_eq!(out, "b.txt:1:needle too\n[skipped 1 unreadable files]");
     }
@@ -1069,7 +887,8 @@ mod tests {
 
         let out = Grep
             .execute(&context, serde_json::json!({ "pattern": "needle" }))
-            .unwrap();
+            .unwrap()
+            .body;
 
         assert_eq!(
             out, "a.bin:1:needle line\na.bin:3:needle again",
@@ -1140,9 +959,10 @@ mod tests {
         }
         let local = crate::ops::local::LocalFsOperations;
         let context = ctx(dir.path(), &local);
-        let full = Grep
+        let output = Grep
             .execute(&context, serde_json::json!({ "pattern": "needle" }))
             .unwrap();
+        let hint = output.eviction_hint.clone();
 
         let evicted = Eviction {
             path: ".hephaestus/out/deadbeef.txt".to_string(),
@@ -1157,7 +977,8 @@ mod tests {
 
         let body = Grep.evicted_body(
             &serde_json::json!({ "pattern": "needle" }),
-            &full,
+            &output.body,
+            hint.as_ref(),
             &evicted,
             budget,
         );
@@ -1200,8 +1021,16 @@ mod tests {
     }
 
     #[test]
-    fn evicted_body_on_count_mode_output_reuses_its_own_counts() {
-        let full = "a.txt:3\nb.txt:7\nc.txt:1\n[11 matches in 3 files]";
+    fn evicted_body_renders_counts_directly_from_the_hint() {
+        // No `full` text at all — an empty string, deliberately — to pin that `evicted_body`
+        // is driven entirely by `hint` (core spec §7's ruling on tools §12 Q5). `args` carries
+        // no `mode` either: the hint is the same shape regardless of which of the three output
+        // shapes `execute`'s `body` took, so `evicted_body` no longer branches on mode at all.
+        let hint = serde_json::json!([
+            { "path": "a.txt", "matches": 3 },
+            { "path": "b.txt", "matches": 7 },
+            { "path": "c.txt", "matches": 1 },
+        ]);
         let evicted = Eviction {
             path: ".hephaestus/out/abc.txt".to_string(),
             bytes: 100,
@@ -1214,8 +1043,9 @@ mod tests {
         };
 
         let body = Grep.evicted_body(
-            &serde_json::json!({ "pattern": "x", "mode": "count" }),
-            full,
+            &serde_json::json!({ "pattern": "x" }),
+            "",
+            Some(&hint),
             &evicted,
             budget,
         );
@@ -1226,149 +1056,30 @@ mod tests {
     }
 
     #[test]
-    fn evicted_body_on_files_mode_output_lists_names_without_fabricating_counts() {
-        // No footer line at all — the honest-degradation path (Task 4 review M1): with no
-        // total to recover, the notice must not claim a match count it never had.
-        let full = "a.txt\nb.txt\nc.txt";
-        let evicted = Eviction {
-            path: ".hephaestus/out/def.txt".to_string(),
-            bytes: 100,
-            tokens: 50,
-        };
-        let budget = PreviewBudget {
-            head_lines: 0,
-            tail_lines: 0,
-            max_bytes: 500,
-        };
-
-        let body = Grep.evicted_body(
-            &serde_json::json!({ "pattern": "x", "mode": "files" }),
-            full,
-            &evicted,
-            budget,
-        );
-
-        assert!(body.starts_with("[3 files"));
-        assert!(
-            !body.contains("matches"),
-            "no footer to recover a total from: {body}"
-        );
-        assert!(
-            !body.contains(": "),
-            "files mode has no counts to report: {body}"
-        );
-        assert!(body.contains("a.txt"));
-        assert!(body.ends_with("[narrow with path or glob, or use mode=\"files\"]"));
-    }
-
-    #[test]
-    fn evicted_body_on_files_mode_recovers_the_real_total_from_the_footer() {
-        // `execute` recorded 7 matches across 3 files; eviction used to filter out the footer
-        // that carries that total along with every other `[`-prefixed line, understating the
-        // result as "3 files" with no match count at all (Task 4 review M1). total != nfiles
-        // here specifically so a fix that merely echoed `files.len()` back cannot pass.
-        let full = "a.txt\nb.txt\nc.txt\n[7 matches in 3 files]";
-        let evicted = Eviction {
-            path: ".hephaestus/out/def.txt".to_string(),
-            bytes: 100,
-            tokens: 50,
-        };
-        let budget = PreviewBudget {
-            head_lines: 0,
-            tail_lines: 0,
-            max_bytes: 500,
-        };
-
-        let body = Grep.evicted_body(
-            &serde_json::json!({ "pattern": "x", "mode": "files" }),
-            full,
-            &evicted,
-            budget,
-        );
-
-        assert!(body.starts_with("[7 matches in 3 files"));
-        assert!(body.contains("(~50 tokens)"), "single tilde only: {body}");
-        assert!(
-            !body.contains("~~"),
-            "double tilde in eviction notice: {body}"
-        );
-        assert!(
-            !body.contains(": "),
-            "the per-file listing itself still carries no counts: {body}"
-        );
-        assert!(body.contains("a.txt"));
-        assert!(body.ends_with("[narrow with path or glob, or use mode=\"files\"]"));
-    }
-
-    #[test]
-    fn evicted_body_on_files_mode_does_not_fabricate_a_total_from_an_unparseable_footer() {
-        // A bracket line that is present but does not match the exact
-        // `[{total} matches in {n} files]` shape must not be mistaken for the footer — the
-        // honest-degradation rule (never guess) applies to malformed footers too, not just
-        // absent ones.
-        let full = "a.txt\nb.txt\n[weird note]";
-        let evicted = Eviction {
-            path: ".hephaestus/out/def.txt".to_string(),
-            bytes: 100,
-            tokens: 50,
-        };
-        let budget = PreviewBudget {
-            head_lines: 0,
-            tail_lines: 0,
-            max_bytes: 500,
-        };
-
-        let body = Grep.evicted_body(
-            &serde_json::json!({ "pattern": "x", "mode": "files" }),
-            full,
-            &evicted,
-            budget,
-        );
-
-        assert!(
-            body.starts_with("[2 files"),
-            "falls back to the file count: {body}"
-        );
-        assert!(!body.contains("matches"));
-    }
-
-    #[test]
-    fn parse_files_mode_footer_finds_the_footer_even_when_a_skip_note_follows_it() {
-        // Task 4 review round 2, I4: `execute` appends `[skipped N binary files]` AFTER the
-        // `[T matches in M files]` footer whenever anything was skipped, but the old
-        // `parse_files_mode_footer` took the LAST bracket line — the skip note, not the footer
-        // — so recovery silently failed exactly when something was skipped. Fixed by scanning
-        // every bracket line for the one that parses as the footer's exact grammar, regardless
-        // of position.
-        let full = "a.txt\nb.txt\n[3 matches in 2 files]\n[skipped 1 binary files]";
-        assert_eq!(
-            parse_files_mode_footer(full),
-            Some((3, 2)),
-            "the footer must be found even with a skip note after it"
-        );
-    }
-
-    #[test]
-    fn evicted_body_on_files_mode_recovers_the_total_past_a_trailing_binary_skip_note() {
-        // I4's end-to-end case, built from a real `execute()` run: a binary file mixed in
-        // triggers a `[skipped 1 binary files]` note AFTER the real footer, and the total must
-        // still be recovered rather than silently falling back to the file count.
-        let dir = TempDir::new("grep-eviction-files-skip-note");
+    fn evicted_body_on_files_mode_output_now_gets_the_same_exact_counts_as_every_other_mode() {
+        // Before this change, `files` mode's eviction preview deliberately withheld per-file
+        // counts because the old text parse had none to recover for it (it only ever recorded
+        // "this file has at least one match"). `execute` builds `hits: Vec<FileHit>` — and
+        // therefore `hint` — identically no matter which `mode` produced `body`, so `files`
+        // mode is no longer a special case at all: it gets the same exact counts `content`/
+        // `count` mode always did.
+        let dir = TempDir::new("grep-eviction-files-mode-exact-counts");
         dir.write("a.txt", "needle\nneedle again\n");
         dir.write("b.txt", "needle\n");
         dir.write("c.bin", "needle\0binary");
         let local = crate::ops::local::LocalFsOperations;
         let context = ctx(dir.path(), &local);
-        let full = Grep
+        let output = Grep
             .execute(
                 &context,
                 serde_json::json!({ "pattern": "needle", "mode": "files" }),
             )
             .unwrap();
         assert_eq!(
-            full,
+            output.body,
             "a.txt\nb.txt\n[3 matches in 2 files]\n[skipped 1 binary files]"
         );
+        let hint = output.eviction_hint.clone();
 
         let evicted = Eviction {
             path: ".hephaestus/out/x.txt".to_string(),
@@ -1382,160 +1093,166 @@ mod tests {
         };
         let body = Grep.evicted_body(
             &serde_json::json!({ "pattern": "needle", "mode": "files" }),
-            &full,
+            &output.body,
+            hint.as_ref(),
             &evicted,
             budget,
         );
 
         assert!(
             body.starts_with("[3 matches in 2 files"),
-            "recovered despite the trailing skip note: {body}"
+            "the trailing skip note must not interfere: {body}"
         );
+        assert!(body.contains("a.txt: 2"), "exact per-file count: {body}");
+        assert!(body.contains("b.txt: 1"), "exact per-file count: {body}");
     }
 
-    // ---- evicted_body content-line discriminator (Task 4 review I2, round 2 C1) ----
+    // ---- the eviction seam: exact structure, not a re-parsed grammar ----
+    //
+    // core spec §7 rules exit (a) on tools §12 Q5: `execute` carries `hits: Vec<FileHit>`
+    // through the seam as `eviction_hint` instead of `evicted_body` recovering it by parsing
+    // `body` back. The whole two-pass classifier this section used to pin (`naive_colon_path`,
+    // `has_established_dash_prefix`, `parse_content_lines`, `parse_count_lines`,
+    // `parse_files_mode_footer`) — and every one of its documented residual families (R1, R3,
+    // the base `notes:1:draft.txt` case) — is deleted along with the parse it existed to patch.
+    // The tests below replace it: a hint-blind body-blindness proof, a no-hint degradation
+    // proof, and a round-trip over the exact paths the old parser got wrong.
 
     #[test]
-    fn evicted_body_does_not_tally_a_phantom_file_from_a_timestamp_context_line_at_context_2() {
-        // Round 1's I2 probe, rebuilt at context:2 (the reviewer's mandated combo) with a
-        // richer fixture so the timestamp line is genuinely a CONTEXT line surrounded by real
-        // content, not the whole file. A context line's free-form TEXT happens to contain a
-        // `12:30:45`-shaped timestamp; the naive colon-only rule alone would mistake it for a
-        // match line's `:N:` separator and tally a phantom file.
-        let dir = TempDir::new("grep-eviction-timestamp-context");
-        dir.write(
-            "a.txt",
-            "line0 filler\n2026-08-17 12:30:45 INFO boot\nneedle\nline3 filler\n",
-        );
+    fn grep_hint_round_trips_pathological_paths() {
+        // The ruling's proof. `notes:1:draft.txt` is the base case: a path containing a literal
+        // `:<digits>:` run, which the old `path:line:text` parser truncated to "notes" because
+        // it could not distinguish that substring from the genuine `:<line>:` separator that
+        // followed it. `other-3-x` is the R1 family: a hyphen-digit-hyphen-shaped path that,
+        // once another file's genuine match established "other" as a real path, could be
+        // vetoed and dropped entirely by the old classifier's established-prefix rule (tools
+        // spec §12 Q5's own example is exactly this shape). Both get EXACT counts now, because
+        // `evicted_body` reads `hits` back from `hint` rather than re-deriving it from text.
+        let dir = TempDir::new("grep-hint-pathological-paths");
+        dir.write("notes:1:draft.txt", "needle\nneedle again\n");
+        dir.write("other", "line0\nneedle here\nline2\n");
+        dir.write("other-3-x", "aaa\nneedle too\nccc\n");
         let local = crate::ops::local::LocalFsOperations;
         let context = ctx(dir.path(), &local);
-        let full = Grep
+
+        // context: 1 is what puts the old classifier's established-prefix veto (R1) in play at
+        // all — at context: 0 it was never consulted. The hint is unaffected either way: it is
+        // built from `hits`, which never depended on `context`.
+        let output = Grep
             .execute(
                 &context,
-                serde_json::json!({ "pattern": "needle", "context": 2 }),
+                serde_json::json!({ "pattern": "needle", "context": 1 }),
             )
             .unwrap();
+
+        let hint = output
+            .eviction_hint
+            .clone()
+            .expect("grep always records a hint, even for a small result");
+        let mut counts = parse_hint(&hint).expect("grep's own hint must parse");
+        counts.sort();
         assert_eq!(
-            full,
-            "a.txt-1-line0 filler\n\
-             a.txt-2-2026-08-17 12:30:45 INFO boot\n\
-             a.txt:3:needle\n\
-             a.txt-4-line3 filler"
+            counts,
+            vec![
+                ("notes:1:draft.txt".to_string(), 2),
+                ("other".to_string(), 1),
+                ("other-3-x".to_string(), 1),
+            ],
+            "exact per-file counts for both pathological paths"
         );
 
         let evicted = Eviction {
-            path: ".hephaestus/out/aa.txt".to_string(),
+            path: ".hephaestus/out/x.txt".to_string(),
             bytes: 100,
             tokens: 10,
         };
         let budget = PreviewBudget {
             head_lines: 0,
             tail_lines: 0,
-            max_bytes: 500,
+            max_bytes: 2000,
         };
-
         let body = Grep.evicted_body(
-            &serde_json::json!({ "pattern": "needle", "context": 2 }),
-            &full,
+            &serde_json::json!({ "pattern": "needle", "context": 1 }),
+            &output.body,
+            Some(&hint),
             &evicted,
             budget,
         );
-
-        let expected_notice = format!(
-            "[1 matches in 1 files — too large to show; full output saved to {} ({})]",
-            evicted.path,
-            human_tokens(evicted.tokens)
+        assert!(
+            body.contains("notes:1:draft.txt: 2"),
+            "the base case's exact count must survive to the rendered preview: {body}"
         );
-        assert_eq!(
-            body,
-            format!(
-                "{expected_notice}\na.txt: 1\n[narrow with path or glob, or use mode=\"files\"]"
-            ),
-            "exactly one file, one match — no phantom entry from the timestamp text"
+        assert!(
+            body.contains("other-3-x: 1"),
+            "the R1-family path's exact count must survive to the rendered preview: {body}"
         );
     }
 
     #[test]
-    fn evicted_body_does_not_drop_date_named_match_lines_at_the_default_context_zero() {
-        // Task 4 review round 2, C1's critical regression, built from a real `execute()` run.
-        // At the default `context: 0` there are no context lines and no `--` separators at all
-        // (spec §8.5) — every non-bracket line unambiguously IS a match line — so a match
-        // line's own hyphen-digit-hyphen-shaped path (a date-named file) must never be treated
-        // as a competing context-line separator. Two date-named files, so a fix that merely
-        // stops dropping the first one but merges both into a phantom cannot pass either.
-        let dir = TempDir::new("grep-eviction-date-named-file");
-        dir.write("2026-08-17.log", "boom\nboom again\n");
-        dir.write("2026-08-18.log", "boom\n");
+    fn grep_evicted_body_does_not_parse_body() {
+        // The strongest available assertion that the parse is gone: swap `full` for garbage
+        // text and confirm the rendered preview is byte-identical. If `evicted_body` still read
+        // `full` in any way, this would fail.
+        let dir = TempDir::new("grep-evicted-body-is-body-blind");
+        dir.write("a.txt", "needle\nneedle again\n");
+        dir.write("b.txt", "needle\n");
         let local = crate::ops::local::LocalFsOperations;
         let context = ctx(dir.path(), &local);
-        let full = Grep
-            .execute(&context, serde_json::json!({ "pattern": "boom" }))
+        let output = Grep
+            .execute(&context, serde_json::json!({ "pattern": "needle" }))
             .unwrap();
-        assert_eq!(
-            full,
-            "2026-08-17.log:1:boom\n2026-08-17.log:2:boom again\n2026-08-18.log:1:boom"
-        );
+        let hint = output.eviction_hint.clone();
 
         let evicted = Eviction {
-            path: ".hephaestus/out/dates.txt".to_string(),
+            path: ".hephaestus/out/x.txt".to_string(),
             bytes: 100,
-            tokens: 12,
+            tokens: 10,
         };
         let budget = PreviewBudget {
             head_lines: 0,
             tail_lines: 0,
+            max_bytes: 2000,
+        };
+        let args = serde_json::json!({ "pattern": "needle" });
+
+        let from_real_body =
+            Grep.evicted_body(&args, &output.body, hint.as_ref(), &evicted, budget);
+        let from_garbage = Grep.evicted_body(&args, "garbage", hint.as_ref(), &evicted, budget);
+
+        assert_eq!(
+            from_real_body, from_garbage,
+            "evicted_body must produce identical output regardless of `full` once a hint is \
+             present"
+        );
+    }
+
+    #[test]
+    fn grep_evicted_body_without_a_hint_degrades() {
+        // `hint: None` — a result logged before this change existed — must fall back to the
+        // default head/tail preview rather than panic (tools spec §7).
+        let full = "a.txt:1:needle\nb.txt:1:needle";
+        let evicted = Eviction {
+            path: ".hephaestus/out/x.txt".to_string(),
+            bytes: 100,
+            tokens: 10,
+        };
+        let budget = PreviewBudget {
+            head_lines: 1,
+            tail_lines: 1,
             max_bytes: 500,
         };
 
         let body = Grep.evicted_body(
-            &serde_json::json!({ "pattern": "boom" }),
-            &full,
+            &serde_json::json!({ "pattern": "needle" }),
+            full,
+            None,
             &evicted,
             budget,
         );
 
-        let expected_notice = format!(
-            "[3 matches in 2 files — too large to show; full output saved to {} ({})]",
-            evicted.path,
-            human_tokens(evicted.tokens)
-        );
-        assert_eq!(
-            body,
-            format!(
-                "{expected_notice}\n2026-08-17.log: 2\n2026-08-18.log: 1\n\
-                 [narrow with path or glob, or use mode=\"files\"]"
-            ),
-            "neither date-named file's matches may be dropped or merged: {body}"
-        );
-    }
-
-    #[test]
-    fn colon_containing_path_without_a_digit_colon_shape_parses_correctly_at_context_0() {
-        // Paths may legally contain colons on Unix. `naive_colon_path` only breaks when a
-        // colon-digit-colon shape appears inside the path text itself (see the
-        // residual-limitation test below), which "weird:path.txt" does not: its lone colon is
-        // followed by a non-digit, so it is never mistaken for a `:N:` separator.
-        let full = "weird:path.txt:5:content\nweird:path.txt:9:more";
-        let tally = parse_content_lines(full, false);
-        assert_eq!(tally, vec![("weird:path.txt".to_string(), 2)]);
-    }
-
-    #[test]
-    fn colon_digit_colon_shape_inside_a_path_is_a_documented_residual_limitation() {
-        // GNU grep's `path:line:text` format has no escaping (spec §8.5). When `path` itself
-        // contains a `:<digits>:`-shaped substring — e.g. a file literally named
-        // "notes:1:draft.txt" — `naive_colon_path` cannot distinguish that substring from the
-        // genuine `:<line>:` separator that follows it, and truncates the path to "notes"
-        // instead of the true "notes:1:draft.txt". This is a bounded, documented residual of a
-        // genuinely ambiguous grammar — not a phantom-by-default failure like the C1/I2 bugs
-        // fixed elsewhere in this file, since ordinary colon-containing paths without this
-        // exact shape are handled correctly (previous test).
-        let full = "notes:1:draft.txt:5:some text";
-        let tally = parse_content_lines(full, false);
-        assert_eq!(
-            tally,
-            vec![("notes".to_string(), 1)],
-            "documents the residual truncation rather than asserting correctness"
+        assert!(
+            body.starts_with("[output too large:"),
+            "must fall back to the default head/tail preview: {body}"
         );
     }
 
@@ -1547,7 +1264,11 @@ mod tests {
         // `max_bytes` only by the length of its mandatory notice and advice lines. Everything
         // variable — per-file lines AND the omission marker that used to be force-included
         // even when it didn't fit — must be shed instead.
-        let full = "a.txt:1:x\nb.txt:1:y\nc.txt:1:z\n[3 matches in 3 files]";
+        let hint = serde_json::json!([
+            { "path": "a.txt", "matches": 1 },
+            { "path": "b.txt", "matches": 1 },
+            { "path": "c.txt", "matches": 1 },
+        ]);
         let evicted = Eviction {
             path: ".hephaestus/out/tiny.txt".to_string(),
             bytes: 42,
@@ -1562,7 +1283,8 @@ mod tests {
             };
             let body = Grep.evicted_body(
                 &serde_json::json!({ "pattern": "x" }),
-                full,
+                "",
+                Some(&hint),
                 &evicted,
                 budget,
             );

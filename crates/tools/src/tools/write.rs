@@ -5,7 +5,7 @@ use serde::Deserialize;
 use crate::path::{display_path, resolve};
 use crate::preview::human_bytes;
 use crate::schema;
-use crate::tool::{ResultView, Tool, ToolContext, ToolFailure};
+use crate::tool::{ResultView, Tool, ToolContext, ToolFailure, ToolOutput};
 
 /// `write` (spec §8.2): create or replace a whole file.
 pub struct Write;
@@ -58,7 +58,7 @@ impl Tool for Write {
         &self,
         ctx: &ToolContext<'_>,
         args: serde_json::Value,
-    ) -> Result<String, ToolFailure> {
+    ) -> Result<ToolOutput, ToolFailure> {
         let args: Args = serde_json::from_value(args)
             .map_err(|e| ToolFailure::invalid_args(format!("write: {e}")))?;
 
@@ -90,13 +90,13 @@ impl Tool for Write {
             .map_err(|e| ToolFailure::failed(format!("{display}: {e}")))?;
 
         let new_lines = count_lines(&args.content);
-        Ok(match previous_lines {
+        Ok(ToolOutput::plain(match previous_lines {
             Some(old) => format!("[overwrote {display}: was {old} lines, now {new_lines}]"),
             None => format!(
                 "[wrote {display}: {new_lines} lines, {}]",
                 human_bytes(args.content.len() as u64)
             ),
-        })
+        }))
     }
 
     fn render_call(&self, args: &serde_json::Value) -> String {
@@ -152,7 +152,8 @@ mod tests {
                 &context,
                 serde_json::json!({ "path": "a.rs", "content": "one\ntwo\nthree" }),
             )
-            .unwrap();
+            .unwrap()
+            .body;
 
         assert_eq!(out, "[wrote a.rs: 3 lines, 13 bytes]");
         assert_eq!(
@@ -181,7 +182,8 @@ mod tests {
                 &context,
                 serde_json::json!({ "path": "a.rs", "content": new_content }),
             )
-            .unwrap();
+            .unwrap()
+            .body;
 
         assert_eq!(out, "[overwrote a.rs: was 30 lines, now 3]");
     }
@@ -233,7 +235,8 @@ mod tests {
                 &context,
                 serde_json::json!({ "path": "a.txt", "content": "" }),
             )
-            .unwrap();
+            .unwrap()
+            .body;
 
         assert_eq!(out, "[wrote a.txt: 0 lines, 0 bytes]");
     }
