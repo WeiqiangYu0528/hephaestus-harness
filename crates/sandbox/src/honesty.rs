@@ -318,6 +318,24 @@ mod tests {
         );
     }
 
+    /// `Backend::caveats()`'s own doc states the invariant: "a backend may report `Full` only
+    /// when this is empty" (spec §5.2, §5.6). Tested directly against the accessor, for every
+    /// `Backend` variant that exists today. `no_backend_reports_full` (lib.rs) pins the
+    /// consequence — nothing constructs `Full` — but that test never reads `Backend::caveats()`;
+    /// this one checks the premise the consequence rests on: `MacosSeatbelt`'s caveat list is
+    /// non-empty, so `Full { backend: MacosSeatbelt }` would violate the invariant if anything
+    /// ever constructed it, which is exactly why nothing does.
+    #[test]
+    fn full_is_only_legitimate_when_backend_caveats_is_empty() {
+        let backend = Backend::MacosSeatbelt;
+        assert!(
+            !backend.caveats().is_empty(),
+            "{backend:?} has an empty caveat list, so nothing blocks it from legitimately \
+             reporting Full — if this starts failing, `no_backend_reports_full` (lib.rs) \
+             needs a matching update, not just this test"
+        );
+    }
+
     #[test]
     fn enforcement_is_copy_and_eq() {
         let a = Enforcement::Partial {

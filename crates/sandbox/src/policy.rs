@@ -259,6 +259,33 @@ mod tests {
         );
     }
 
+    /// Dedup's nesting check is component-wise (`starts_with` on `Path`, not on the string),
+    /// so a sibling whose name is merely a string-prefix of another root's name must survive:
+    /// `/a` does not absorb `/ab`, even though `"/ab".starts_with("/a")` as a string. A policy
+    /// built from both keeps both roots.
+    #[test]
+    fn sibling_prefix_root_is_not_dropped() {
+        let tmp = TempDir::new("sibling-prefix");
+        let a = tmp.path().join("a");
+        let ab = tmp.path().join("ab");
+        std::fs::create_dir(&a).unwrap();
+        std::fs::create_dir(&ab).unwrap();
+
+        let policy = SandboxPolicy::new([a.clone(), ab.clone()]).unwrap();
+        let roots: Vec<&Path> = policy
+            .writable_roots()
+            .iter()
+            .map(WritableRoot::as_path)
+            .collect();
+        assert_eq!(
+            roots,
+            vec![
+                std::fs::canonicalize(&a).unwrap(),
+                std::fs::canonicalize(&ab).unwrap(),
+            ]
+        );
+    }
+
     #[test]
     fn read_only_has_no_roots() {
         assert!(SandboxPolicy::read_only().writable_roots().is_empty());
