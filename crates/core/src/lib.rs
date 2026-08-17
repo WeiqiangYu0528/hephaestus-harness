@@ -16,7 +16,11 @@
 #![deny(missing_docs)]
 
 pub mod config;
+pub mod prompt;
+pub mod session;
 pub mod sink;
 
 pub use config::SessionConfig;
+pub use prompt::{HARNESS_IDENTITY, assemble_system_prompt, read_project_instructions};
+pub use session::author_preamble;
 pub use sink::{Clock, EventSink, FixedClock, MemorySink, SystemClock};
