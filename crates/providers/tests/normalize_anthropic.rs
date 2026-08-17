@@ -3,9 +3,9 @@
 mod support;
 
 use hephaestus_events::{ContentBlock, Delta, ErrorClass, StopReason, ToolCallId, ToolCallRef};
+use hephaestus_providers::normalize::AnthropicNormalizer;
 use hephaestus_providers::{
-    AnthropicNormalizer, BatchInvalidation, BlockKind, CacheObservation, ProviderError,
-    ProviderEvent, Usage,
+    BatchInvalidation, BlockKind, CacheObservation, ProviderError, ProviderEvent, Usage,
 };
 use support::{fixture, normalize_at_all_chunk_sizes};
 
@@ -544,5 +544,116 @@ fn empty_and_keepalive_only_200_are_transport_errors() {
             "keepalive-only body: {keepalive_events:?}"
         ),
         other => panic!("keepalive-only body: expected exactly one Err(Transport), got {other:?}"),
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// T4.3 closure: three behaviors the review verified by reading the code (`json.is_empty()`,
+// `map_wire_stop_reason`'s fallback arm, and the plain cache-miss shape) but no fixture or
+// inline test ever exercised. One test each.
+// ---------------------------------------------------------------------------------------
+
+/// A `tool_use` block that opens and closes with NOT ONE `input_json_delta` — the tool takes
+/// no arguments, so the server never sends a delta at all. `content_block_stop`'s
+/// `json.is_empty()` branch must substitute `"{}"` rather than fail to parse an empty string.
+#[test]
+fn tool_use_with_no_deltas_parses_as_empty_object() {
+    let bytes = format!(
+        "{}{}{}",
+        frame(
+            "message_start",
+            r#"{"type":"message_start","message":{"model":"claude-x","usage":{"input_tokens":1}}}"#,
+        ),
+        frame(
+            "content_block_start",
+            r#"{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"toolu_noargs","name":"ping","input":{}}}"#,
+        ),
+        frame(
+            "content_block_stop",
+            r#"{"type":"content_block_stop","index":0}"#,
+        ),
+    )
+    .into_bytes();
+
+    let events = normalize(&bytes);
+    let parsed = events
+        .iter()
+        .find_map(|e| match e {
+            Ok(ProviderEvent::ToolCallParsed { call, .. }) => Some(call.clone()),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("expected a ToolCallParsed: {events:?}"));
+
+    assert_eq!(parsed.args, serde_json::json!({}));
+}
+
+/// `map_wire_stop_reason`'s fallback arm (spec §5.4): `pause_turn` (server-side tools, never
+/// requested in v1), any other string the table does not name, and a `null`/absent
+/// `stop_reason` all map to `StopReason::Error` alike — none of the three had a test.
+#[test]
+fn unrecognized_stop_reasons_map_to_error() {
+    let message_delta = |stop_reason: &str| {
+        frame(
+            "message_delta",
+            &format!(
+                r#"{{"type":"message_delta","delta":{{"stop_reason":{stop_reason},"stop_sequence":null}},"usage":{{"output_tokens":1}}}}"#
+            ),
+        )
+    };
+
+    // `stop_reason` present but unrecognized by the table.
+    let cases: [(&str, String); 3] = [
+        (
+            "pause_turn (server-side tools)",
+            "\"pause_turn\"".to_string(),
+        ),
+        (
+            "an arbitrary unknown string",
+            "\"safety_review\"".to_string(),
+        ),
+        ("stop_reason: null", "null".to_string()),
+    ];
+
+    for (label, stop_reason_json) in cases {
+        let bytes = format!(
+            "{}{}{}",
+            frame(
+                "message_start",
+                r#"{"type":"message_start","message":{"model":"claude-x","usage":{"input_tokens":1}}}"#,
+            ),
+            message_delta(&stop_reason_json),
+            frame("message_stop", r#"{"type":"message_stop"}"#),
+        )
+        .into_bytes();
+        let events = normalize(&bytes);
+
+        match events.last().unwrap() {
+            Ok(ProviderEvent::Finished { stop_reason, .. }) => {
+                assert_eq!(*stop_reason, StopReason::Error, "case: {label}")
+            }
+            other => panic!("case: {label}: expected Finished(Error), got {other:?}"),
+        }
+    }
+}
+
+/// The plain cache-miss shape: `cache_read_input_tokens == 0` and no error at all — distinct
+/// from `cache_hit_observation`'s `hit: true` case. Anthropic always reports usage on
+/// `message_start`, so a miss is `unreported: false`, never the OpenAI-style `unreported: true`.
+#[test]
+fn cache_miss_observation() {
+    let bytes = fixture("anthropic/text_only.sse");
+    let events = normalize(&bytes);
+
+    match events.last().unwrap() {
+        Ok(ProviderEvent::Finished { cache, .. }) => {
+            assert_eq!(
+                *cache,
+                CacheObservation {
+                    hit: false,
+                    unreported: false
+                }
+            );
+        }
+        other => panic!("expected Finished, got {other:?}"),
     }
 }

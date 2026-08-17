@@ -5,9 +5,9 @@
 mod support;
 
 use hephaestus_events::{ContentBlock, Delta, ErrorClass, StopReason, ToolCallId, ToolCallRef};
+use hephaestus_providers::normalize::OpenAiNormalizer;
 use hephaestus_providers::{
-    BatchInvalidation, BlockKind, CacheObservation, OpenAiNormalizer, ProviderError, ProviderEvent,
-    Usage,
+    BatchInvalidation, BlockKind, CacheObservation, ProviderError, ProviderEvent, Usage,
 };
 use support::{fixture, normalize_at_all_chunk_sizes};
 
@@ -457,6 +457,56 @@ fn blocks_are_synthesized_text_zero_tools_from_one() {
         })
         .collect();
     assert_eq!(tool_blocks, vec![1, 2], "tool calls must start at block 1");
+}
+
+// ---------------------------------------------------------------------------------------
+// T5.5 closure: block numbering when thinking AND tools both appear in the same stream.
+// `next_block` is one running `1..` counter shared by reasoning and tool calls (rule 1), so
+// test 11 above (tools alone, starting at block 1) only pins the number when nothing else
+// claims the counter first. This is the combination: with a reasoning block opened before any
+// tool call, the tool call must start at block 2, not block 1.
+// ---------------------------------------------------------------------------------------
+
+#[test]
+fn reasoning_then_tool_call_share_the_running_counter() {
+    let bytes = format!(
+        "{}{}{}{}{}",
+        frame(r#"{"model":"test-model","choices":[{"delta":{"role":"assistant"}}]}"#),
+        frame(r#"{"choices":[{"delta":{"reasoning_content":"thinking first"}}]}"#),
+        frame(
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","function":{"name":"read","arguments":""}}]}}]}"#
+        ),
+        frame(
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"{}"}}]}}]}"#
+        ),
+        frame(
+            r#"{"choices":[{"delta":{},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":1,"completion_tokens":1}}"#
+        ),
+    )
+    .into_bytes();
+
+    let events = normalize(&bytes);
+
+    assert!(
+        events.iter().any(|e| matches!(
+            e,
+            Ok(ProviderEvent::BlockStarted {
+                block: 1,
+                kind: BlockKind::Thinking
+            })
+        )),
+        "reasoning must claim block 1: {events:?}"
+    );
+    assert!(
+        events.iter().any(|e| matches!(
+            e,
+            Ok(ProviderEvent::BlockStarted {
+                block: 2,
+                kind: BlockKind::ToolUse { .. }
+            })
+        )),
+        "tool call must start at block 2, after reasoning claimed block 1: {events:?}"
+    );
 }
 
 // ---------------------------------------------------------------------------------------

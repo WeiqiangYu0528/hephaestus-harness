@@ -1,9 +1,9 @@
 //! The Anthropic Messages `Provider` (spec §5.2, Task 6 endpoint/header table).
 
-use hephaestus_events::{ErrorClass, ModelContext};
+use hephaestus_events::ModelContext;
 
 use crate::normalize::AnthropicNormalizer;
-use crate::provider::{Provider, ProviderStream};
+use crate::provider::{Provider, ProviderStream, serialize_body};
 use crate::shape::shape_anthropic;
 use crate::transport::Transport;
 use crate::{ProviderConfig, ProviderError, RequestParams, ShapedRequest};
@@ -58,24 +58,15 @@ impl<T: Transport> Provider for AnthropicProvider<T> {
             .transport
             .post_sse(&url, &headers, &body, &self.config.name)?;
 
+        // `request.witness.model` — the cache instrument's own record of the model this
+        // request shaped for — doubles as `fallback_model` here: it is the exact value
+        // `shape_anthropic` put in the wire body, so it is what `message_start.model`
+        // should equal on a healthy response, and the correct value to report if that field
+        // is ever absent (a malformed or truncated `message_start`).
         Ok(Box::new(AnthropicNormalizer::new(
             reader,
             self.config.name.clone(),
             request.witness.model.clone(),
         )))
     }
-}
-
-/// Serializes the shaped body for the wire. `ShapedRequest::body` is built exclusively by
-/// `shape_anthropic`/`shape_openai` from well-formed JSON values, so this is not expected to
-/// fail in practice; it still returns a classified error rather than panicking, because a
-/// serialization defect here is `Internal`, not a reason to crash `core`'s loop.
-fn serialize_body(body: &serde_json::Value, provider: &str) -> Result<Vec<u8>, ProviderError> {
-    serde_json::to_vec(body).map_err(|err| ProviderError {
-        class: ErrorClass::Internal,
-        provider: provider.to_string(),
-        message: format!("failed to serialize shaped request body: {err}"),
-        status: None,
-        retry_after_ms: None,
-    })
 }

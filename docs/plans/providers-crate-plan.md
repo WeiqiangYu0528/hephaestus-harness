@@ -488,8 +488,12 @@ Constraint 6).
   `EXTERNAL["providers"]` names `ureq`, **in the same commit**.
 - `grep -rn "ureq" crates/providers/src/ | grep -v "^crates/providers/src/transport.rs"` is
   empty.
-- `grep -rn "timeout_global\|timeout_recv_body" crates/providers/src/` is empty, with the
-  rationale comment present in `UreqTransport::new`.
+- The only occurrences of `timeout_global`/`timeout_recv_body` anywhere in
+  `crates/providers/src/` are inside the rationale comment in `UreqTransport::new` that
+  explains their deliberate absence — that comment necessarily names both strings, so the
+  grep below is never literally empty; the criterion is that it has NO hit outside that one
+  doc comment: `grep -rn "timeout_global\|timeout_recv_body" crates/providers/src/` returns
+  only lines from `UreqTransport::new`'s doc comment, never a call site.
 - No `Default` impl for `TransportConfig`; no numeric literal in `transport.rs` other than HTTP
   status codes.
 - `cargo test -p hephaestus-providers` green; `python3 scripts/check_boundaries.py` green.
@@ -871,8 +875,11 @@ Each builds an `EventLog`, appends through `EventLog::append`, and returns
   field on it.
 - **`grep -rn "replace_generation" crates/providers/src/` is empty.** It is not a witness
   component; using it would fire `HistoryRewritten` for rewrites the cache never saw.
-- **`ProviderConfig` is consumed, not ignored:** `grep -rn "_config" crates/providers/src/` is
-  empty, and `PrefixWitness::provider` is populated from `config.name`.
+- **`ProviderConfig` is consumed, not ignored:** `grep -rn "_config: &ProviderConfig"
+  crates/providers/src/` is empty (that pattern is specifically an unused, underscore-prefixed
+  parameter typed `&ProviderConfig`; a bare `grep -rn "_config"` also matches incidental
+  variable names like `transport.rs`'s `ureq_config` and is not the criterion), and
+  `PrefixWitness::provider` is populated from `config.name`.
 - **Every digest input is destructured**, not hand-listed:
   `grep -n "ToolSchemaSnapshot {" crates/providers/src/digest.rs` (or `shape.rs`) shows a
   destructuring binding, and no `json!` literal in the digest path names those fields by hand.
@@ -1131,9 +1138,13 @@ Plus, shared with Task 4: the `StopReason` override chain (spec §5.4), `ToolBat
 13. `block_started_agrees_with_tool_call_parsed` — mirrors Task 4 test 13.
 14. `truncated_stream_is_transport_error` — mirrors Task 4 test 10. A truncated stream must not
     be swallowed by tolerance rule 3; this is the test that keeps Q3's risk bounded.
-15. `http_error_body_instead_of_sse_is_classified` — some servers answer 400 with a JSON body
-    and `content-type: application/json`; the normalizer must yield `Err` rather than
-    `Truncated`.
+15. `http_error_body_instead_of_sse_is_classified` — a non-2xx HTTP status never reaches this
+    layer at all: `transport.rs`'s `post_sse` classifies it and returns `Err` before any body
+    gets here. What this test covers instead is a 200 response whose stream body carries an
+    error shape: some OpenAI-compatible proxies negotiate `content-type: text/event-stream`
+    and then fail before ever picking an `event:` name, so the error rides in as a bare
+    `data:` frame whose JSON has a top-level, non-null `"error"` key and no `event:` label at
+    all — the normalizer must yield `Err` rather than `Truncated`.
 
 All fixture tests go through `normalize_at_all_chunk_sizes`.
 

@@ -16,10 +16,15 @@ use crate::digest::fnv1a_64;
 /// dropped content cannot be reported as a break the provider never saw (spec §4.4).
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct PrefixWitness {
-    /// `ProviderConfig::name`. Two endpoints serving the same model string — a proxy and the
-    /// direct API, two base URLs — have entirely separate caches, so a rotation between them
-    /// is guaranteed cold. Without this field the witness would answer "nothing changed" about
-    /// precisely the request that can never hit.
+    /// `ProviderConfig::name` — not `base_url`. The invariant this relies on: `name` selects
+    /// the endpoint, so two `ProviderConfig`s with different names are different caches, and a
+    /// rotation between them is guaranteed cold. Without this field the witness would answer
+    /// "nothing changed" about precisely the request that can never hit.
+    ///
+    /// This is an unstated uniqueness assumption, not an enforced one: two `ProviderConfig`s
+    /// that share a `name` but differ in `base_url` — a proxy and the direct API configured
+    /// under the same name, say — fingerprint identically here even though their caches are
+    /// entirely separate. Callers are expected to give distinct endpoints distinct names.
     pub provider: String,
     /// The model requested.
     pub model: String,

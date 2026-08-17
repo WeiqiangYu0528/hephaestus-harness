@@ -272,6 +272,39 @@ mod tests {
         handle.join().expect("handler thread");
     }
 
+    /// T2.5: the `Timeout` arm of `transport_error` was untested. A listener that accepts and
+    /// drains the request but never writes a response byte, paired with a short
+    /// `response_timeout_ms`, exercises `timeout_recv_response` deterministically — no
+    /// load-dependent wall-clock race like the streaming test above needs.
+    #[test]
+    fn loopback_no_response_is_classified_as_timeout() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().unwrap();
+
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            drain_request(&mut stream);
+            // Never write a response. Hold the connection open well past the client's
+            // response timeout so the client, not this thread, is what gives up.
+            std::thread::sleep(Duration::from_millis(300));
+        });
+
+        let transport = UreqTransport::new(TransportConfig {
+            connect_timeout_ms: 2_000,
+            response_timeout_ms: 50,
+        });
+        let url = format!("http://{addr}/v1/messages");
+        let err = match transport.post_sse(&url, &[], b"{}", "test") {
+            Ok(_) => panic!("a response that never arrives must time out"),
+            Err(err) => err,
+        };
+
+        assert_eq!(err.class, ErrorClass::Timeout);
+        assert_eq!(err.status, None);
+
+        handle.join().expect("handler thread");
+    }
+
     #[test]
     fn loopback_connection_refused_is_transport() {
         // Bind to get a free port, then drop the listener so nothing is listening on it.
