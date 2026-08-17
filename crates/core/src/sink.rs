@@ -1,0 +1,193 @@
+//! The only way `core` writes (core spec §3.1). `server` implements [`EventSink`] over
+//! `SessionStore`, which is what puts every turn event through the same transaction and
+//! subscriber fan-out as a client's `log/append` (server spec §6.2). `core` holds no
+//! `EventLog` of its own and mints no `Seq` — every append, and every read of the
+//! model-visible context, goes through this trait.
+
+use hephaestus_events::{
+    AppendError, EventBody, EventLog, ModelContext, Seq, SessionId, Timestamp, project,
+};
+
+/// The only way `core` writes. `server` implements this over `SessionStore`, which is what
+/// puts every turn event through the same transaction and subscriber fan-out as a client's
+/// `log/append` (server spec §6.2).
+pub trait EventSink {
+    /// Mints the `Seq` and persists. Mirrors `SessionStore::append` for one draft.
+    fn append(&mut self, at: Timestamp, body: EventBody) -> Result<Seq, AppendError>;
+
+    /// One transaction, one notification burst. Used wherever the log would otherwise be
+    /// briefly inconsistent — the five-event turn frame, a batch of synthetic results. On any
+    /// error the log is left exactly as it was: no prefix of `drafts` is partially applied.
+    fn append_batch(&mut self, drafts: &[(Timestamp, EventBody)]) -> Result<Vec<Seq>, AppendError>;
+
+    /// The projection `providers::Provider::shape` consumes. Re-projected from the durable
+    /// log every call — `core` must never cache a context across appends.
+    fn context(&self) -> Result<ModelContext, AppendError>;
+}
+
+/// Test double: an in-memory [`EventLog`] behind the same trait `server` implements over
+/// `SessionStore`. Lives in `src/`, not `tests/`, because every later task's tests need it.
+pub struct MemorySink {
+    log: EventLog,
+}
+
+impl MemorySink {
+    /// Starts an empty log for `session`.
+    pub fn new(session: SessionId) -> Self {
+        Self {
+            log: EventLog::new(session),
+        }
+    }
+
+    /// Borrows the underlying log for inspection. `MemorySink` is the only writer to it.
+    pub fn log(&self) -> &EventLog {
+        &self.log
+    }
+}
+
+impl EventSink for MemorySink {
+    fn append(&mut self, at: Timestamp, body: EventBody) -> Result<Seq, AppendError> {
+        self.log.append(at, body)
+    }
+
+    fn append_batch(&mut self, drafts: &[(Timestamp, EventBody)]) -> Result<Vec<Seq>, AppendError> {
+        // All-or-nothing: apply every draft to a trial clone first, and only replace the real
+        // log if every draft in the batch succeeded. `EventLog::append` itself leaves the log
+        // untouched on a single failure, but that guarantee is per-call — without the trial
+        // clone, drafts 1 and 2 of a three-draft batch would already be durable by the time
+        // draft 3 is rejected.
+        let mut trial = self.log.clone();
+        let mut seqs = Vec::with_capacity(drafts.len());
+        for (at, body) in drafts {
+            let seq = trial.append(*at, body.clone())?;
+            seqs.push(seq);
+        }
+        self.log = trial;
+        Ok(seqs)
+    }
+
+    fn context(&self) -> Result<ModelContext, AppendError> {
+        Ok(project(&self.log))
+    }
+}
+
+/// Injected so every timestamp in a test is chosen, not observed.
+pub trait Clock: Send + Sync {
+    /// The current time, per this clock's source.
+    fn now(&self) -> Timestamp;
+}
+
+/// Reads the wall clock. The only place in `core` allowed to call `SystemTime::now()`.
+pub struct SystemClock;
+
+impl Clock for SystemClock {
+    fn now(&self) -> Timestamp {
+        let millis = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("system clock is before the Unix epoch")
+            .as_millis();
+        Timestamp(u64::try_from(millis).unwrap_or(u64::MAX))
+    }
+}
+
+/// A clock that only moves when told to. Every timestamp in a test is chosen, not observed.
+pub struct FixedClock {
+    now_ms: std::sync::atomic::AtomicU64,
+}
+
+impl FixedClock {
+    /// Starts the clock at `start_ms`.
+    pub fn new(start_ms: u64) -> Self {
+        Self {
+            now_ms: std::sync::atomic::AtomicU64::new(start_ms),
+        }
+    }
+
+    /// Advances the clock by `ms`. Takes `&self` — interior mutability — because most callers
+    /// hold only `&dyn Clock`, and this is the seam that still lets a test move time forward.
+    pub fn advance(&self, ms: u64) {
+        self.now_ms
+            .fetch_add(ms, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+impl Clock for FixedClock {
+    fn now(&self) -> Timestamp {
+        Timestamp(self.now_ms.load(std::sync::atomic::Ordering::SeqCst))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hephaestus_events::{
+        ContentBlock, Preamble, StepId, SurfaceEvent, SystemPrompt, UserMessage, UserOrigin,
+    };
+
+    fn preamble_body() -> EventBody {
+        EventBody::Surface(SurfaceEvent::Preamble(Preamble {
+            system_prompt: SystemPrompt("you are a helpful agent".to_string()),
+            tools: vec![],
+        }))
+    }
+
+    fn user_message_body(step: StepId, slot: u16) -> EventBody {
+        EventBody::Surface(SurfaceEvent::UserMessage(UserMessage {
+            step,
+            slot,
+            origin: UserOrigin::Human,
+            content: vec![ContentBlock::text("hi")],
+        }))
+    }
+
+    #[test]
+    fn memory_sink_appends_and_projects() {
+        let mut sink = MemorySink::new(SessionId::new("s1"));
+        sink.append(Timestamp(0), preamble_body()).unwrap();
+        sink.append(Timestamp(1), user_message_body(StepId::new(0, 0), 0))
+            .unwrap();
+
+        let context = sink.context().unwrap();
+        assert!(context.system_prompt().is_some());
+        assert_eq!(context.nodes().len(), 1);
+    }
+
+    #[test]
+    fn memory_sink_surfaces_append_errors() {
+        let mut sink = MemorySink::new(SessionId::new("s1"));
+        sink.append(Timestamp(0), preamble_body()).unwrap();
+        let err = sink.append(Timestamp(1), preamble_body()).unwrap_err();
+        assert_eq!(err, AppendError::PreambleAlreadyPresent);
+    }
+
+    #[test]
+    fn append_batch_is_all_or_nothing() {
+        let mut sink = MemorySink::new(SessionId::new("s1"));
+        sink.append(Timestamp(0), preamble_body()).unwrap();
+
+        // Draft 3 collides with draft 1's key: the whole batch must be rejected, and drafts 1
+        // and 2 must not have been applied either.
+        let drafts = vec![
+            (Timestamp(1), user_message_body(StepId::new(0, 0), 0)),
+            (Timestamp(2), user_message_body(StepId::new(0, 1), 0)),
+            (Timestamp(3), user_message_body(StepId::new(0, 0), 0)),
+        ];
+        let before_len = sink.log().len();
+        let before_next_seq = sink.log().next_seq();
+
+        let err = sink.append_batch(&drafts).unwrap_err();
+        assert!(matches!(err, AppendError::KeyOccupied { .. }));
+        assert_eq!(sink.log().len(), before_len);
+        assert_eq!(sink.log().next_seq(), before_next_seq);
+    }
+
+    #[test]
+    fn fixed_clock_is_deterministic() {
+        let clock = FixedClock::new(1_000);
+        assert_eq!(clock.now(), clock.now());
+        assert_eq!(clock.now(), Timestamp(1_000));
+
+        clock.advance(500);
+        assert_eq!(clock.now(), Timestamp(1_500));
+    }
+}
