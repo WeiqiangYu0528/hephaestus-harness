@@ -385,10 +385,17 @@ the path passed as a `-D` value:
 
 The only string literals in a generated profile are the compile-time `/dev` constants in §4.1.
 That is a property worth a test of its own: **the generated profile is byte-identical for every
-policy with the same number of roots**, whatever those roots are. Task 2 pins it.
+policy with the same number of roots**, whatever those roots are. Task 3 pins it.
 
-A path containing a NUL cannot exist, and a path that is not valid UTF-8 cannot be a `String`
-in the argv this crate returns — §10 Q3.
+A path containing a NUL cannot exist. A writable root that is not valid UTF-8 is **not** rejected
+by construction here — `seatbelt_argv` (§4.4) builds its `-D` value with `Path::display()`, which
+is lossy rather than fallible, silently substituting replacement characters for invalid bytes.
+The guarantee is measured, not structural: on APFS, the filesystem this crate is developed and
+tested against, `mkdir` on a name containing invalid UTF-8 fails with `EILSEQ`, so no such root
+can exist to canonicalize, and `SandboxPolicy::new` rejects an unresolvable root with
+`RootUnresolvable` — before `display()` is ever reached (§3.1). On an exotic mount that did permit
+such a name, the mangled `-D` value fails closed: a `subpath` filter built from a corrupted path
+matches nothing, so writes are denied rather than granted — see §10 Q3.
 
 **Fail-closed on a missing param — [measured].** If the profile references
 `(param "WRITABLE_ROOT_0")` and no `-D` supplies it, `sandbox-exec` exits 65 with `invalid data
@@ -436,7 +443,16 @@ blocked it" from "the sandbox itself broke". The measured signatures:
 |---|---|---|
 | Policy denial | the *child's* message, ending `Operation not permitted` (EPERM) | the child's own |
 | Bad profile / missing param | `sandbox-exec: …` on the first line | 65 |
-| No command supplied | `Usage: sandbox-exec [options] command [args]` | non-zero |
+| No command supplied | `Usage: sandbox-exec [options] command [args]`, **no `RUNNER_ERROR_PREFIX`** | 64, measured |
+
+**`RUNNER_ERROR_PREFIX` does not cover the last row.** It is `sandbox-exec`'s own diagnostic
+prefix for the exit-65 case, and the exit-64 usage message never carries it — `core`'s classifier
+cannot treat "starts with the prefix" as the complete test for "the runner broke, not the policy".
+An empty `command` reaching this crate is a caller bug in `core` (§4.4's argv builder never omits
+`--`, but an empty vec after it produces exactly this), fail-closed rather than a leak, so the
+consequence of missing the classification is a confusing denial-shaped failure, not an
+unsandboxed run — but it is still worth `core` checking exit 64 as its own signature rather than
+assuming the prefix.
 
 **This crate does not classify anything**, because classification requires the child's output
 and this crate never spawns. It exports the facts `core` needs to do it — the `sandbox-exec:`
@@ -770,7 +786,10 @@ Written down here so `core`'s brief inherits them instead of rediscovering them:
   the writable-root list is expressive enough.
 - **Classify denials, and return them to the model.** §4.5 has the signatures. Codex's
   `OnRequest` posture — do not re-prompt to run unsandboxed, hand the denial to the model —
-  is the behavior design.md 2.5's policy seam should default to.
+  is the behavior design.md 2.5's policy seam should default to. **`RUNNER_ERROR_PREFIX` alone is
+  not a complete classifier**: it identifies the exit-65 bad-profile/missing-param case, but the
+  exit-64 no-command case carries no prefix at all (§4.5) — `core` needs exit-64 as its own check,
+  not an assumption that every runner failure is prefixed.
 - **Escalation does not call `confine`** (§2.1).
 
 ---
@@ -935,11 +954,20 @@ want a not-yet-created output directory writable, the extension is a variant on 
 sibling — canonicalize the longest existing ancestor, then append the remainder lexically after
 rejecting `.`/`..` components. Deliberately not built on speculation.
 
-**Q3 — Non-UTF-8 paths are unrepresentable.** The seam takes and returns `Vec<String>`, so a
-root or a command argument that is not valid UTF-8 cannot pass through. `OsString` would be more
-correct and would infect the whole seam, including `core`'s event serialization, where a
-non-UTF-8 path is a problem anyway (design.md 3.1 stores JSON). Flagged rather than solved; the
-practical exposure is a repository checked out under a path with invalid bytes.
+**Q3 — Non-UTF-8 paths are unrepresentable for command arguments; roots are not the same claim.**
+The seam takes and returns `Vec<String>`, so a command argument that is not valid UTF-8 genuinely
+cannot pass through — it would have to already be a `String` to arrive here at all. A writable
+root is different: it reaches `Path::display()` in `seatbelt_argv` (§4.3, §4.4), which is lossy,
+not fallible, so a non-UTF-8 root does not fail to become a `String` — it silently becomes a
+mangled one. The guarantee against that is measured rather than structural: on APFS, the
+filesystem this crate is developed and tested against, `mkdir` on a non-UTF-8 name fails with
+`EILSEQ`, so no such root can exist to canonicalize, and `SandboxPolicy::new` rejects an
+unresolvable root with `RootUnresolvable` before `display()` runs. On a filesystem that does
+permit such a name, the mangled `-D` value fails closed — a corrupted `subpath` filter matches
+nothing, so the result is a spurious denial, not a leak. `OsString` would be more correct and
+would infect the whole seam, including `core`'s event serialization, where a non-UTF-8 path is a
+problem anyway (design.md 3.1 stores JSON). Flagged rather than solved; the practical exposure is
+a repository checked out under a path with invalid bytes.
 
 **Q4 — Should `read_only()` be reachable at all in v1?**
 It is the natural policy for a `read`/`grep`/`glob` tool call, and it costs nothing here. But

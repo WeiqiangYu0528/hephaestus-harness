@@ -327,6 +327,30 @@ mod tests {
         }
     }
 
+    /// Test 8, macOS only. `ConfinedCommand::profile()` is exactly the `-p` argv element —
+    /// asserted directly, rather than only inferred from `confine_is_pure`'s "profile text
+    /// appears somewhere in argv" check (test 7) plus the argv shape pinned in `seatbelt.rs`.
+    /// This is the identity itself: the same `String` `profile()` returns is the one at
+    /// `argv[2]`.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn profile_accessor_is_the_argv_p_element() {
+        let tmp = TempDir::new("profile-identity");
+        let policy = SandboxPolicy::new([tmp.path().to_path_buf()]).unwrap();
+        let command = vec!["/bin/echo".to_string(), "hi".to_string()];
+
+        let confined = confine(&command, &policy);
+        let profile = confined
+            .profile()
+            .expect("macOS confine yields a profile")
+            .to_string();
+        let (argv, _) = confined.into_parts();
+
+        assert_eq!(argv[0], SANDBOX_EXEC);
+        assert_eq!(argv[1], "-p");
+        assert_eq!(argv[2], profile);
+    }
+
     /// Item 4 (Step 0): an **ungated** guard for the unenforced-label rule. Test 3b above
     /// (`unenforced_label_has_no_policy_clause`) covers the same rule but is `cfg`'d to
     /// non-macOS only, so a macOS developer can delete the guard in `label()` and the suite

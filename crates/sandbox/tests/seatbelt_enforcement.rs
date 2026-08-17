@@ -125,6 +125,11 @@ fn read_only_denies_every_write() {
     let output = spawn_confined(&sh(&format!("echo x > {}", target.display())), &policy);
 
     assert!(!output.status.success());
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("Operation not permitted"),
+        "stderr was: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
     assert!(!target.exists());
 }
 
@@ -170,6 +175,11 @@ fn symlink_out_of_root_is_denied() {
     let output = spawn_confined(&sh(&format!("echo BAD > {}", link.display())), &policy);
 
     assert!(!output.status.success());
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("Operation not permitted"),
+        "stderr was: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
     assert_eq!(std::fs::read_to_string(&real_target).unwrap(), "ORIGINAL\n");
 }
 
@@ -242,10 +252,7 @@ fn stdout_reaches_the_parent() {
     let output = spawn_confined(&sh("echo STDOUT_MARKER"), &policy);
 
     assert!(output.status.success());
-    assert_eq!(
-        String::from_utf8_lossy(&output.stdout),
-        "STDOUT_MARKER\n"
-    );
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "STDOUT_MARKER\n");
 }
 
 /// Test 10. Ties the suite's findings to the label the user actually sees: `enforcement()` is
