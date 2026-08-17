@@ -1,0 +1,594 @@
+# `core` — Design Spec
+
+The agent loop. The last major component, and the only crate that is allowed to *decide*
+anything: every other crate is a vocabulary, a seam, or a mechanism, and `core` is the policy
+that drives them.
+
+Binding parent decisions: [docs/design.md](../design.md) 1.5 (own loop, written from scratch —
+"the loop/steering/recovery machinery *is* the learning payload"), 2.3 (overlapped execution),
+2.4 (steer/follow-up with paired synthetic results), 2.5 (one `ToolOrchestrator` choke point
+with swappable policy), 2.7 (frozen system prompt; cache-prefix stability as an invariant with
+break instrumentation), 3.4 (oversized-output eviction), 3.5 (parsed-bash allowlist), 4.3
+(central error/retry taxonomy; every constant cites its incident).
+
+Builds on all seven merged crates. Their invariants are preconditions here, not suggestions.
+Contestable points: [§13 Open questions](#13-open-questions).
+
+Status: spec, pre-implementation. Plan: [docs/plans/core-crate-plan.md](../plans/core-crate-plan.md).
+
+---
+
+## 1. Scope — and what v1 deliberately omits
+
+`core` v1 owns: the turn/step state machine, overlapped tool dispatch, the tool orchestrator
+(approve → sandbox → run → escalate) with the parsed-bash allowlist as its v1 policy, the
+error/recovery taxonomy with real budgets, the eviction sequence, cache-break instrumentation,
+metrics-as-events, system-prompt assembly, and the two steering channels.
+
+**Not in v1, deliberately, each a separate pipeline after this one:**
+
+| Omitted | Why | design.md |
+|---|---|---|
+| Compaction wiring | The `Shadow` mechanism, `SurfaceRange` legality, and `ReplaceAcrossOpenCall` all exist and are tested; what is missing is a *cut-point chooser*, which is a policy experiment needing measurement. v1 ships pruning-only per 3.2 and even that waits. | v1 item 9 |
+| Replay runner | Needs a stable loop to replay *against*. Building it concurrently would measure a moving target. | v1 item 8 |
+| Subagents, skills, memory, MCP, todo tool, TUI | Deferred experiments with written hypotheses. | docs/experiments |
+
+Two consequences worth stating so they are not mistaken for oversights: **`Capability::Compaction`
+stays `not_yet_served`** after this crate lands, and `core` appends no `Shadow` event except the
+eviction `Supersede` of §7 — which is the same mechanism but a different decision.
+
+---
+
+## 2. Concurrency: threads, scoped, no runtime
+
+> **Ruling: `std::thread::scope` per tool batch. No async runtime, anywhere.**
+
+This is settled by facts on the ground rather than taste. `providers` transports over **`ureq`
+(blocking)**, and `Provider::stream` hands back
+`Box<dyn Iterator<Item = Result<ProviderEvent, ProviderError>> + 'a>` — a blocking, pull-based
+iterator whose cancellation mechanism is `drop`. There is **zero async in the workspace** today.
+Introducing `tokio` here would make it the largest dependency in the project, force `providers`
+to be rewritten or wrapped, and buy nothing: the loop's concurrency requirement is "run N child
+processes and file reads while one blocking iterator is being drained", which is exactly what
+threads are for.
+
+The enabling detail is that **`tools`' seams are already `Send + Sync`**
+(`FsOperations: Send + Sync`, `ExecOperations: Send + Sync`), so a scoped thread can borrow
+`&dyn FsOperations` from the step's stack frame without `Arc` or `'static` gymnastics:
+
+```
+main thread                          scoped tool threads
+───────────                          ───────────────────
+drain ProviderStream  ── spawn ──▶   tool.execute(&ctx, args)   (blocking)
+  ToolCallParsed ─────────┘
+  …more stream…                      …
+  Finished                           ── mpsc ──▶ results
+join scope ◀──────────────────────────────────────┘
+```
+
+One thread per in-flight tool call, bounded by the batch size the model produced. No pool, no
+work-stealing: a batch is a handful of calls, and a pool would add a tuning constant with no
+incident to size it (§9).
+
+---
+
+## 3. Seams — what `core` owns versus receives
+
+`core` sits below `server` in the dependency graph (`server → core`), so it cannot call the
+server. Everything it needs from above arrives as a trait it defines and `server` implements.
+
+### 3.1 `EventSink` — the only way `core` writes
+
+```rust
+/// Appending is `server`'s to perform: it owns the single writer, the SQLite transaction, and
+/// the subscriber fan-out. `core` decides WHAT to append and never how it is stored.
+pub trait EventSink {
+    /// Mints the `Seq` and persists. Mirrors `SessionStore::append` for one draft.
+    fn append(&mut self, at: Timestamp, body: EventBody) -> Result<Seq, AppendError>;
+
+    /// One transaction, one notification burst. Used wherever the log would otherwise be
+    /// briefly inconsistent — the five-event turn frame, a batch of synthetic results.
+    fn append_batch(&mut self, drafts: &[(Timestamp, EventBody)]) -> Result<Vec<Seq>, AppendError>;
+
+    /// The projection `providers::Provider::shape` consumes. `server` computes it from the
+    /// log it just wrote, so `core` cannot desynchronize its view from the durable truth.
+    fn context(&self) -> Result<ModelContext, AppendError>;
+}
+```
+
+Three properties this buys, none of them achievable if `core` held an `EventLog` directly:
+
+- Every `core` append is **persisted and streamed to subscribers** through the same path as a
+  client's `log/append`. That is the streaming contract from server spec §6.2 — *"a subscriber
+  receives exactly the events appended while subscribed, regardless of which method caused
+  them"* — which was written with this moment in mind: turn events do not come from
+  `log/append`, and a `log/append`-only stream would have broken the day this crate landed.
+- `core` cannot bypass the sixteen append invariants, because it has no other writer.
+- `context()` re-projects from the durable log rather than from a `core`-side cache, so the
+  model's view and the stored truth cannot drift.
+
+### 3.2 The other three seams
+
+| Seam | Shape | Supplied by |
+|---|---|---|
+| Providers | `Vec<Box<dyn Provider>>`, indexed; rotation picks a different index | `server`/config |
+| Tool operations | `&dyn FsOperations`, `&dyn ExecOperations` | `tools::ops::local` for fs; `core` **wraps** exec (§6.3) — where the sandbox enters |
+| Approval | `trait Approver { fn request(&mut self, prompt: ApprovalPrompt) -> ApprovalDecision; }` | `server` (dispatch pushes `approval/request`, blocks on the client's `approval/respond`) |
+
+**The dispatch seam is a compile-time hole, not a runtime injection point.** `Server` owns
+`store`, `subs`, `handshaken`, `capabilities` — there is no field, trait object, or hook for
+`core` today, and the five seam methods sit behind an `unreachable!` that the capability gate
+guarantees. Plugging `core` in is therefore three deliberate edits, not a registration call:
+add `hephaestus-core` back to `crates/server/Cargo.toml` (its `lib.rs` doc already says
+"`hephaestus-core` returns once turn execution lands"), move the capabilities out of
+`not_yet_served`, and replace the `unreachable!` arms with real dispatch that notifies
+subscribers **before** returning the response.
+
+**Provider rotation has a borrow shape worth naming.** `stream<'a>(&'a self, …)` ties the
+stream's lifetime to the provider, so `core` holds `&providers[i]` for the duration of a
+stream. Rotation is therefore only legal *after* the stream terminates — which is exactly when
+it happens, since a rotation is a response to a terminal `Err`. Hold an index, re-borrow per
+attempt; never try to swap providers mid-stream.
+
+---
+
+## 4. The turn/step state machine
+
+Vocabulary is `events`': a **step** is one model request plus the tools it calls; a **turn** is
+zero or more steps, opening before its first input is claimed and closing once nothing is owed.
+
+```
+turn/submit ──▶ TurnStarted { turn, trigger }
+                  │
+                  ├─▶ StepStarted { step: (turn, k) }
+                  │     prelude: drain steer queue → UserMessage(s)
+                  │     RequestStarted { prefix_digest, params_digest }
+                  │     ── stream ── StreamDelta* ── ToolCallParsed* (speculative starts)
+                  │     AssistantMessage { calls, stop_reason, source_deltas }
+                  │     ToolCallDispatched* (buffered until now — §5)
+                  │     approve → sandbox → run → evict → ToolResult*
+                  │     StepEnded
+                  │
+                  ├─▶ more steps while stop_reason == ToolUse
+                  │
+                  └─▶ follow-up queue non-empty? → reopen with another step
+                      else TurnEnded { turn, reason }
+```
+
+The inner loop runs while the last assistant message stopped for `ToolUse`; the outer loop
+re-enters when `follow_up` drained non-empty — pi's two-level shape, chosen in design.md 2.4.
+
+`TurnEndReason` mapping is exhaustive and boring on purpose: `EndTurn`/`StopSequence` →
+`Completed`; `MaxTokens` without tool calls → `Completed` (the model simply ran out of room);
+step budget exhausted → `MaxSteps`; abort → `Aborted`; a terminal unrecovered error → `Error`.
+`Interrupted` is never emitted here — it belongs to crash recovery alone (server spec §4.2),
+and `core` emitting it would destroy the one signal that unambiguously means "the process
+died".
+
+---
+
+## 5. Overlapped dispatch, and the ordering rule that constrains it
+
+design.md 2.3 wants tool calls dispatched *as they finish parsing*. `events` causal rule 4 says
+`ToolCallDispatched` must follow the `AssistantMessage` that declares the call. Both hold,
+because **execution start and log append are separate acts**:
+
+| Moment | What happens |
+|---|---|
+| `ProviderEvent::ToolCallParsed` | start the tool (if speculation-safe, §5.1); buffer a pending `ToolCallDispatched` |
+| `ProviderEvent::Finished` | append `AssistantMessage` built from the `ToolCallParsed` calls **and nothing else** |
+| immediately after | flush the buffered `ToolCallDispatched` events, in slot order |
+| `ProviderEvent::ToolBatchInvalidated` | cancel every started tool; discard the buffer; §8.3 |
+
+The buffer is small (one batch) and lives on the step's stack. This is the whole of
+carry-forward 5, and it is why the events spec's rule 4 was worth arguing about: the log stays
+causally sound while the wall clock still overlaps.
+
+### 5.1 Speculation safety — a rule the carry-forwards did not ask for
+
+Starting a tool before its `AssistantMessage` lands means starting it before we know the
+message is valid. If the stream then ends at a length stop, `ToolBatchInvalidated` voids the
+batch — and a speculatively-started **`write`, `edit`, or `bash` has already had its side
+effect**, while the log will say the call was never dispatched. That is both a real mutation
+the model never learned about and a false statement in the transcript.
+
+> **Ruling: speculate only on side-effect-free tools.** `read`, `grep`, `glob` start on
+> `ToolCallParsed`. `write`, `edit`, `bash` start after `AssistantMessage` lands.
+
+This keeps 2.3's intent — the tools that benefit most from a head start are exactly the ones
+that scan the filesystem, and `bash`'s own runtime dwarfs the few hundred milliseconds of
+overlap it would gain — while making `TruncatedBatch` invalidation *harmless* rather than
+merely *logged*. The classification is `core`'s policy (2.5), held as an explicit set rather
+than a name-matching heuristic, and §13 Q2 records the case for pushing it into `tools` as a
+`Tool::side_effect_free()` declaration instead.
+
+---
+
+## 6. The `ToolOrchestrator`
+
+design.md 2.5's single choke point. Every tool call passes through it; there is no other path
+from a parsed call to a running process.
+
+```
+        ┌── policy.decide(call) ────────────────────────────────┐
+        │   Allow            → run                              │
+call ──▶│   Ask              → Approver::request → Allow | Deny  │──▶ sandbox ──▶ run ──▶ evict
+        │   Deny{reason}     → ToolResult Synthetic{Denied}     │
+        └───────────────────────────────────────────────────────┘
+```
+
+### 6.1 The policy seam
+
+```rust
+/// Swappable per design.md 2.5. v1 ships `AllowlistPolicy`; the deferred experiments
+/// (blast-radius classifier, reviewer model) are alternative impls, not forks of the loop.
+pub trait Policy {
+    fn decide(&self, call: &ToolCallRef, cwd: &Path) -> PolicyDecision;
+}
+
+pub enum PolicyDecision {
+    Allow,
+    Ask { summary: String },
+    Deny { reason: String },
+}
+```
+
+`Deny` never reaches the model as a tool failure — it becomes
+`ToolOutcome::Synthetic { reason: Denied, .. }`, because the tool did not run. That distinction
+is `tools`' own: `ToolFailure` can only be built with the three constructors for things that
+happen *inside* a tool, and `SandboxDenied`/`ApprovalDenied`/every `Synthetic` reason are
+documented there as belonging to `core`.
+
+### 6.2 The parsed-bash allowlist (design.md 3.5)
+
+`bash` is the only tool whose arguments are a language. The v1 policy parses with
+**`tree-sitter-bash`** and matches allowlist rules against the parsed form — never the raw
+string, because "claude-code's changelog is a graveyard of string-matching bypasses".
+
+Concretely: walk the parse tree, collect every command node, and decide on the *set* of
+programs invoked. `git status && rm -rf /` yields two decisions, not one opaque string — the
+opencode technique. A command that fails to parse is `Ask`, never `Allow`: an unparseable
+command is precisely the case where a string matcher would have been fooled.
+
+The v1 allowlist is small and read-mostly (`ls`, `cat`, `rg`, `git status|diff|log`, `cargo
+check|test|build`…), everything else `Ask`. It is a starting point for the permission-policy
+experiments, not a claim to completeness.
+
+### 6.3 Sandbox composition
+
+`tools` already ships `LocalFsOperations` and `LocalExecOperations`, so `core` implements
+neither from scratch. What it adds is **confinement**, as a decorator:
+
+```rust
+/// Wraps `LocalExecOperations`. `confine()` rewrites the argv; the inner ops runs it.
+/// This is the only place a tool's child process acquires a sandbox, which is what makes
+/// design.md 2.5's "one choke point" true of processes and not just of policy.
+pub struct SandboxedExec { inner: LocalExecOperations, policy: SandboxPolicy }
+impl ExecOperations for SandboxedExec { /* confine → into_parts → inner.run */ }
+```
+
+The decorator shape matters: `bash` reaches `ExecOperations` through `ToolContext` at call
+time, so a tool cannot obtain an unconfined runner even by accident — there is no unwrapped
+`LocalExecOperations` anywhere in a session's object graph.
+
+`core` builds the `SandboxPolicy` and is the only crate that can, because `SandboxPolicy::new`
+takes owned `PathBuf`s and canonicalizes them:
+
+```rust
+SandboxPolicy::new([session_cwd.to_path_buf(), std::env::temp_dir()])
+```
+
+**Workspace cwd plus `TMPDIR` at minimum.** `TMPDIR` is not a convenience: build tools,
+compilers, and test harnesses write there constantly, and a sandbox that denies it turns
+`cargo test` into a confusing failure rather than a policy decision. Canonicalization matters
+here — on macOS `/tmp` resolves to `/private/tmp`, and `SandboxPolicy::new` handles it.
+
+Two honesty properties `core` inherits and must not launder:
+
+- **`Enforcement` cannot be forged.** `Full` and `Partial` are variant-level
+  `#[non_exhaustive]`, so `core` literally cannot construct a claim that something was
+  sandboxed. It can only receive one from `confine()` and record it. `Unenforced` *is*
+  constructible, deliberately, so `core` can exercise its unenforced path on a dev machine.
+- **`ConfinedCommand` has no argv-only accessor.** `into_parts()` hands back
+  `(Vec<String>, Enforcement)` together, so the label cannot be dropped on the floor. `core`
+  records it on the `ToolCallDispatched` event and in `ErrorSource::Sandbox { label }`.
+
+A `sandbox-exec` runner failure is distinguished from a policy denial by
+`RUNNER_ERROR_PREFIX` on stderr plus exit 65. **The prefix check is known-incomplete**: the
+sandbox lane recorded that it misses the exit-64 usage signature. `core` therefore treats
+*either* exit 64 or 65 with the prefix as a runner failure, and §13 Q4 records the residue.
+
+---
+
+## 7. The eviction sequence, and the §12 Q5 ruling
+
+`tools` spec §7 specifies seven steps for `core` to run; they are reproduced in the plan
+verbatim. The load-bearing ordering facts: the full `ToolResult` is appended **before** the
+size check (3.4 requires the full output in the log — eviction is a projection concern, not a
+storage one), and the `Shadow` replacement carries neither `call` nor an error flag because the
+projection inherits both from the node it supersedes, so an oversized *failing* build still
+reads as an error.
+
+### The ruling on tools §12 Q5
+
+> **Exit (a): carry structure through the seam.** `Tool::execute` returns
+> `ToolOutput { body: String, eviction_hint: Option<serde_json::Value> }`, and
+> `Tool::evicted_body` receives the hint.
+
+`grep` currently recovers per-file match counts by **parsing its own rendered output** — a
+grammar that is ambiguous once a path contains a colon-digits-colon run, with three documented
+residual families (R1, R3, and the base `notes:1:draft.txt` case) that three review rounds
+hardened but could not eliminate. The defect class only closes by removing the parse.
+
+Of the two exits the tools lane recorded, (b) — derive the preview from count mode's
+`path:N` rendering — still parses text, just a less ambiguous grammar, and would require
+re-running the search on the eviction path. Exit (a) removes parsing entirely: `execute`
+already computed `Vec<FileHit>`; it serializes what it has, and the same tool deserializes it.
+Because the producer and consumer are the same tool, the encoding is *private* — there is no
+shared grammar to get ambiguous, and `serde_json::Value` handles any path byte-exactly.
+
+Why the return type rather than the alternatives considered: a `RefCell` slot on `ToolContext`
+would work and is a smaller diff, but it is a side channel whose failure modes (a stale hint
+from a previous call, a tool forgetting to clear it) are exactly the class this project keeps
+ruling against. The trait stays object-safe either way, so object-safety does not force the
+side channel; only diff size argued for it, and that is not a design argument.
+
+This is a `tools` amendment, landing as this plan's Task 1 — the same prerequisite shape as
+cli's Task 1 (server fixes) and events' Tasks 7–10.
+
+---
+
+## 8. Errors, recovery, and the three provider anomalies
+
+### 8.1 The taxonomy
+
+`providers::classify` produces an `ErrorClass`; `core` maps class → `Recovery` and is the only
+crate that may. `ProviderError::into_harness_error(recovery)` *requires* the recovery argument
+and there is deliberately no `From` impl — so an error cannot be logged until `core` has
+decided what it did about it.
+
+| `ErrorClass` | v1 `Recovery` | Note |
+|---|---|---|
+| `RateLimit`, `Overloaded`, `Timeout`, `Transport` | `Retry` → `Rotate` → `FallBack` → `Abort` | ladder, budget below |
+| `Auth` | `Rotate` (a different credential may work), then `Abort` | never retried in place |
+| `ContextOverflow` | `Compress` — **unavailable in v1** (no compaction), so `Abort` with a message naming the reason | §1 |
+| `InvalidRequest`, `ProviderRefusal` | `Abort` | retrying a malformed request just spends money |
+| `ToolFailure`, `SandboxDenied`, `ApprovalDenied` | not provider errors; they become tool results | §6 |
+| `Internal` | `Abort` | |
+
+`ContextOverflow → Abort` is an honest v1 admission rather than a design choice: the recovery
+that belongs there is compaction, compaction is deferred, and pretending otherwise would mean
+silently dropping history. The error message says so.
+
+### 8.2 Budgets, and the AGENTS.md rule with no incidents yet
+
+AGENTS.md: *"every retry budget or timeout constant carries a comment naming the concrete
+failure that motivated it. No unexplained magic numbers."* This project has shipped nothing, so
+it has no incidents. The rule still binds, and the honest reading is:
+
+> **Every constant cites either a measured local observation or a named peer harness's
+> documented default, with a file reference. A constant with neither provenance is a defect.**
+
+| Constant | Value | Provenance |
+|---|---|---|
+| `MAX_ATTEMPTS_PER_STEP` | 3 | pi's agent-level retry default (`AgentSession._prepareRetry`, 3 retries); dsh uses 2, opencode 5 — the middle of three independent choices |
+| `RETRY_BASE_DELAY` | 2 s, ×2, jitter | pi and opencode both chose 2 s base with exponential backoff |
+| `RETRY_MAX_DELAY` | 30 s | opencode's cap for header-less backoff |
+| `EXEC_TIMEOUT` | 120 s | **measured locally**: the tools lane found `cmd &` consumes the *full* budget before reporting `Exited{0}` (203 ms observed at a 200 ms budget), so this constant directly sizes that worst case — see §13 Q3 |
+| `MAX_STEPS_PER_TURN` | 50 | no provenance; a stop-the-bleeding bound, flagged as such |
+
+A provider-supplied `retry_after_ms` **always wins** over the computed backoff — it is data,
+not a tuned constant. Honoring it is why `retry_after_ms` exists in `providers`.
+
+### 8.3 `ToolBatchInvalidated` → `TruncatedBatch`
+
+Carry-forward 1, and the reason `SyntheticReason::TruncatedBatch` shipped in events. On
+`ProviderEvent::ToolBatchInvalidated { reason: LengthStop }`:
+
+1. Cancel every speculatively-started tool (drop the scope; all of them are side-effect-free by
+   §5.1, so cancellation is clean).
+2. Append the `AssistantMessage` — it still happened, with `stop_reason: MaxTokens` and its
+   declared `calls`.
+3. For **every** declared call, append `ToolCallSkipped { reason: TruncatedBatch }` then
+   `ToolResult { outcome: Synthetic { TruncatedBatch, .. } }` at its declared slot.
+4. The provider contract guarantees exactly one `Finished` follows, so the step closes
+   normally.
+
+Naming the *batch* rather than the arguments is what makes step 3 honest for the calls whose
+arguments were complete — the reasoning recorded in events §3.1.
+
+### 8.4 The empty-200 divergence
+
+> **Ruling: normalize to `ErrorClass::Transport`, and retry it on the transport ladder.**
+
+Providers spec §9.6 item 7: an empty or keepalive-only 200 surfaces as `Err(Transport)` on
+Anthropic but as `Ok(Finished { EndTurn, usage: None, cache.unreported })` on OpenAI. `core`
+must handle "the model said nothing, politely".
+
+Detection is dialect-independent: a `Finished` whose message produced **zero content blocks and
+zero tool calls**. `core` converts that observation into the same `Transport` classification
+Anthropic already reports, so the retry policy is written once and behaves identically across
+dialects — which is the whole point of normalizing at the consumer rather than teaching one
+dialect to lie. dsh's precedent is an explicit `EMPTY_RESPONSE` retry class; §13 Q1 records the
+case for adding one to `ErrorClass` rather than reusing `Transport`.
+
+### 8.5 `ShapedRequest::diagnostics`
+
+Carry-forward 2. `shape()` may silently drop thinking blocks (unsigned, or unsupported by the
+dialect). `ShapingDiagnostics::detail()` returns `None` when clean, so the call site is:
+
+```rust
+if let Some(detail) = shaped.diagnostics.detail() {
+    sink.append(now, journal(RecoveryApplied { recovery: Recovery::FallBack, detail }))?;
+}
+```
+
+`FallBack` because the request went out in a reduced form rather than failing — the model got a
+degraded prefix, and a session where that happened silently would be one where cache-break
+attribution and transcript fidelity both quietly lie.
+
+---
+
+## 9. Cache instrumentation and metrics
+
+Carry-forward 4, and the operational half of design.md 2.7's invariant.
+
+`core` holds `Option<PrefixWitness>` in session state across requests. Per request:
+
+```rust
+let shaped = provider.shape(&ctx, &params)?;                       // carries the new witness
+// … stream …
+let reason = attribute_cache_break(
+    previous_witness.as_ref(), &shaped.witness, observed, after_transport_retry,
+);
+sink.append(now, journal(Metric { sample: CachePrefix {
+    hit: observed.hit, prefix_digest: shaped.witness.prefix_digest(), break_reason: reason,
+}}))?;
+previous_witness = Some(shaped.witness);
+```
+
+`after_transport_retry` is **`core`'s fact and nobody else's** — the wire cannot know it. It is
+true when this attempt follows a transport-class retry of the same logical request, and getting
+it wrong misattributes a genuine `TtlExpired` to a retry or vice versa.
+
+Other metrics: `Tokens` from `Finished { usage }` — and **when `usage` is `None`, emit nothing
+rather than zeros**, because a zeroed token count is indistinguishable from a free request in
+any later analysis. `Latency` for `TimeToFirstToken`, `Request`, `ToolExecution`, `TurnTotal`.
+
+---
+
+## 10. The system prompt and the `Preamble`
+
+design.md 2.7: minimal, layered, **frozen at session start**; all dynamic content enters as
+append-only user messages.
+
+`core` authors exactly one `Preamble` per session, at session start, carrying the assembled
+system prompt and `tools::snapshots()`. Its unshadowability is structural (events §2.1 note 3),
+and the append checks make a second one impossible, so "frozen" is enforced rather than
+promised.
+
+Layers, in order: harness identity → project instructions (`AGENTS.md`, then `CLAUDE.md`
+fallback, per 3.8) → `tools::prompt_section()`. Project instructions are read **once** at
+session start, into the preamble. That is a deliberate simplification of the pi/dsh precedent
+(which re-injects on change as user messages) and is recorded as §13 Q5.
+
+One line of the prompt is owed to the tools lane: **guidance steering the model away from bare
+`cmd &`**, which consumes the full `EXEC_TIMEOUT` before reporting success (carry-forward 9).
+Prompt guidance is the cheap fix; the expensive one is process groups, which the lane measured
+as out of reach.
+
+**`cli` stops fabricating a `Preamble` the day this lands** — my own carry-forward from the cli
+pass, now due (cli spec §9).
+
+---
+
+## 11. Steering
+
+design.md 2.4, pi's two channels. Both queues live in `core`; `server` enqueues from
+`turn/steer`.
+
+| Channel | Drained | Becomes |
+|---|---|---|
+| `steer` | at the next tool-batch boundary, before the next model request | `UserMessage { origin: Steer }` in the next step's prelude |
+| `follow_up` | only when the agent would otherwise stop | reopens the turn with a new step |
+
+Drain modes `All` and `OneAtATime` (default), per 2.4.
+
+**The rule that makes steering safe**: when a steer message arrives mid-batch, every
+*unstarted* call in that batch is skipped, and every skipped call gets
+`ToolCallSkipped { SteeredAway }` plus a paired
+`ToolResult { Synthetic { SteeredAway, "Skipped due to a queued user message." } }` at its
+declared slot. Started calls run to completion. This is openclaw's rule and the events spec's
+§9.2 worked example — the transcript stays structurally paired, so the provider accepts it and
+the prefix cache survives.
+
+`SteeringEnqueued` carries the content durably (so a crash between enqueue and drain loses
+nothing) and `SteeringDrained { into }` links it to the `UserMessage` it became.
+
+---
+
+## 12. Worked example — one turn, two tools, a steer, an eviction
+
+Operator submits "fix the failing test". The model calls `read` (slot 0) and `bash` (slot 1);
+`bash` needs approval, produces 3.1 MB, and a steer lands while it runs.
+
+| Seq | Event | Note |
+|---|---|---|
+| 12 | `TurnStarted { turn 0, UserInput }` | |
+| 13 | `StepStarted { (0,0) }` | opens before anything carrying its `StepId` |
+| 14 | `UserMessage { (0,0)/Prelude/0, Human }` | |
+| 15 | `RequestStarted { prefix_digest "a1…" }` | |
+| 16 | `Metric { CachePrefix { hit: false, FirstRequest } }` | first request of the session |
+| 17–29 | `StreamDelta` ×13 | durable, never dropped |
+| — | *(`ToolCallParsed` read@0 → **started**; bash@1 → held, mutating)* | §5.1 |
+| 30 | `AssistantMessage { calls: [read#0, bash#1], ToolUse, source_deltas: 17..=29 }` | |
+| 31 | `ToolCallDispatched { read, slot 0 }` | flushed buffer, slot order |
+| 32 | `ToolCallDispatched { bash, slot 1 }` | bash starts **now** |
+| 33 | `ApprovalRequested { bash, "cargo test" }` | |
+| 34 | `ApprovalDecided { bash, AllowOnce }` | |
+| 35 | `ToolResult { read, slot 0, Ok }` | finished first; surface key `(0,0)/Results/0` |
+| 36 | `SteeringEnqueued { s1, Steer, OneAtATime }` | arrives mid-batch; nothing to skip — both calls started |
+| 37 | `ToolResult { bash, slot 1, Ok { 3.1 MB } }` | **full body**, per 3.4 |
+| 38 | `Shadow { Supersede { (0,0)/Results/1 }, ToolResult { preview }, OversizedOutput }` | §7 steps 3–7 |
+| 39 | `Metric { Tokens { … } }` | |
+| 40 | `StepEnded { (0,0) }` | |
+| 41 | `StepStarted { (0,1) }` | |
+| 42 | `UserMessage { (0,1)/Prelude/0, Steer }` | the drained steer |
+| 43 | `SteeringDrained { s1, into: 42 }` | |
+
+Three things to read off it. The results appear in **model order** despite `read` finishing
+first, because surface keys come from slots, not arrival. The 3.1 MB body is in the log at seq
+37 and invisible to the model from seq 38 — storage and projection genuinely separated. And the
+steer became an ordinary user message in the *next* step's prelude, so the model sees a clean
+transcript with no mid-batch interruption.
+
+Had the stream ended at a length stop instead of `ToolUse`, seqs 31–38 would be replaced by
+`ToolCallSkipped { TruncatedBatch }` + `ToolResult { Synthetic { TruncatedBatch } }` for both
+slots — and because `read` was the only speculatively-started call, nothing would have been
+mutated on the way (§5.1).
+
+---
+
+## 13. Open questions
+
+**Q1 — Should `ErrorClass` gain `EmptyResponse`?**
+§8.4 normalizes the empty-200 to `Transport`, which makes the retry ladder dialect-independent
+without a schema bump. dsh models it as its own class and retries it on the same budget, which
+is more precise for later analysis ("how often did the model return nothing?" is a real
+question a replay runner would ask, and `Transport` buries it). Adding it is a
+`SCHEMA_VERSION` bump — cheap now, and this is the last comfortable moment before logs
+accumulate.
+
+**Q2 — Speculation safety: `core` policy or a `Tool` declaration?**
+§5.1 holds the side-effect-free set in `core`, which is defensible (2.5 makes `core` the policy
+owner) but means adding a seventh tool requires remembering to classify it — a silent-default
+failure. A `Tool::side_effect_free() -> bool` declaration would make it the tool author's
+decision and impossible to forget, mirroring dsh's `isConcurrencySafe` opt-in. I kept it in
+`core` for v1 to avoid a second `tools` amendment in the same pass as §7's, not because it is
+the better home.
+
+**Q3 — `EXEC_TIMEOUT` is sized by a pathology, not a workload.**
+120 s is chosen so a backgrounded `cmd &` fails in bounded time, since the tools lane measured
+that it consumes the entire budget. But that means the constant is set by the *worst* case
+rather than by what a legitimate `cargo test` needs, and a slow test suite hitting 120 s is
+indistinguishable from a hung daemon. Process groups would fix it properly; the lane recorded
+them as out of reach.
+
+**Q4 — The `sandbox-exec` runner-failure signature is incomplete.**
+`RUNNER_ERROR_PREFIX` + exit 65 misses the exit-64 usage signature (sandbox lane). §6.3 widens
+`core`'s check to 64-or-65, but that is a guess at a shape nobody has enumerated — a
+mis-detected runner failure reads as a policy denial, which is the wrong story to tell a model
+and a user.
+
+**Q5 — Project instructions are read once, at session start.**
+Simplest thing that satisfies 2.7 and 3.8, and it makes the preamble genuinely frozen. But an
+`AGENTS.md` edited mid-session is invisible until a new session, where pi and dsh both re-inject
+on change as user messages (dsh even re-arms when compaction shadows the injection). The
+append-only-user-message mechanism exists and would work; this is a deliberate v1 omission, not
+an oversight.
+
+**Q6 — `MAX_STEPS_PER_TURN = 50` has no provenance.**
+Every other constant in §8.2 cites a measured observation or a named peer default. This one is
+a bound invented to stop an infinite tool loop, and it is flagged rather than dressed up. The
+principled replacement is a loop *detector* (dsh's repeated-identical-action intervention,
+openclaw's `ToolLoopIntervention`) rather than a step ceiling.
