@@ -920,7 +920,9 @@ Notes that are easy to get wrong and so are stated:
   confined to one function with its patterns listed.
 - `retry_after_ms` is read from `retry-after` (seconds) or `retry-after-ms`, converted, and
   passed through untouched — events §4.1: "Provider-supplied `retry-after`, verbatim. Data, not
-  a tuned constant."
+  a tuned constant." When both headers are present, `retry-after-ms` wins regardless of header
+  order — it is the more precise unit and the one Anthropic actually sends; an unparseable
+  value in either header is skipped, never aborting the scan.
 - The response body of a non-2xx **must be read** before classifying, which is why the transport
   is configured with `http_status_as_error(false)` (§6).
 - `Internal` for a parse failure is deliberate. The bytes arrived intact; *we* could not
