@@ -23,7 +23,7 @@ pub mod sandboxed;
 pub mod session;
 pub mod sink;
 
-pub use bash::programs_invoked;
+pub use bash::{Command, commands_invoked};
 pub use config::SessionConfig;
 pub use policy::{AllowlistPolicy, Policy, PolicyDecision};
 pub use prompt::{HARNESS_IDENTITY, assemble_system_prompt, read_project_instructions};

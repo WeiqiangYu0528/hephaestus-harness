@@ -1,14 +1,21 @@
 //! The policy seam (design.md 2.5, core spec §6.1): every tool call passes through
 //! [`Policy::decide`] before anything runs. `bash` is the one tool whose arguments are a
-//! language — see `bash.rs` for how its programs are extracted from the parse tree, never the
+//! language — see `bash.rs` for how its commands are extracted from the parse tree, never the
 //! raw string.
+//!
+//! Every `Allow` this module grants is decided from a call's parsed STRUCTURE — never from a
+//! program's name alone. See `bash.rs`'s module docs and core spec §6.2 for the full ruling
+//! (Task 4 review C1–C3/I1): a name-only allowlist is blind to an assignment prefix that rebinds
+//! what a name means (`PATH=. cat x`), a write redirection sitting beside an allowlisted program
+//! (`echo pwned > src/main.rs`), and an arbitrary executor whose own name is otherwise
+//! unremarkable (`env`).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use hephaestus_events::ToolCallRef;
 
-use crate::bash::programs_invoked;
+use crate::bash::{Command, commands_invoked};
 
 /// Swappable per design.md 2.5. v1 ships `AllowlistPolicy`; the deferred experiments
 /// (blast-radius classifier, reviewer model) are alternative impls, not forks of the loop.
@@ -43,41 +50,121 @@ pub enum PolicyDecision {
 /// arguments are a language for it to parse.
 const BASH_TOOL_NAME: &str = "bash";
 
-/// The v1 allowlist policy: parses `bash` command lines against a small, program-name-only
+/// The v1 allowlist policy: parses `bash` command lines against a small, structurally-checked
 /// allowlist; every other tool is allowed unconditionally.
 pub struct AllowlistPolicy {
+    /// Programs allowlisted regardless of arguments — every one below has no flag capable of
+    /// mutating the filesystem or persistent state, so a bare name is sound to allowlist on its
+    /// own (this is exactly the property `env`/`rg` do NOT have, see `v1()`).
     allowed: BTreeSet<String>,
+    /// Programs allowlisted only for specific, literal, flag-free subcommands (`git`, `cargo`).
+    /// A program in this map is NOT also in `allowed` — the whole point is that most of its
+    /// surface (`git push --force`, `cargo publish`) is NOT read-mostly, so only the named
+    /// subcommands, taken bare, clear the gate.
+    subcommands: BTreeMap<String, BTreeSet<String>>,
 }
 
 impl AllowlistPolicy {
-    /// The v1 allowlist: read-mostly programs. Small on purpose — it is the baseline the
-    /// permission experiments will be measured against, not a claim to completeness.
+    /// The v1 allowlist: read-mostly programs, plus `git`/`cargo` for their read-only
+    /// subcommands. Small on purpose — it is the baseline the permission experiments will be
+    /// measured against, not a claim to completeness.
     ///
-    /// Deliberately does NOT include `git` or `cargo`, unlike the illustrative examples in
-    /// core spec §6.2 ("`git status|diff|log`", "`cargo check|test|build`"): `programs_invoked`
-    /// (`bash.rs`) reports PROGRAM NAMES only, by design — matching its own fixed signature,
-    /// `fn(&str) -> Option<BTreeSet<String>>`, which carries no per-invocation subcommand or
-    /// argument information. Allowlisting bare `"git"` would therefore admit `git push
-    /// --force` and `git reset --hard` exactly as readily as `git status`, which is not
-    /// "read-mostly" in any sense this module can verify from the information it has.
-    /// Approximating subcommand-awareness by scanning `call.args` for a trailing "status" or
-    /// "diff" substring would be exactly the string-matching bypass surface 3.5 exists to
-    /// close (a `git${IFS}push` or `git "push"` would evade it) — so v1 does not attempt it,
-    /// and this gap is recorded rather than papered over with an unsound check. Every program
-    /// below has no flag that mutates the filesystem or persistent state, so allowlisting the
-    /// bare name is sound regardless of which arguments follow it: worst case, an unexpected
-    /// flag still only reads more than intended, and reads are already unconfined by the
-    /// sandbox (`sandbox` spec §3.3) — this allowlist adds no NEW read exposure beyond what the
-    /// sandbox already concedes.
+    /// **Drops `rg` and `env` versus the pre-amendment allowlist (Task 4 review I1/C1).** `rg`'s
+    /// `--pre <cmd>` flag runs an arbitrary preprocessor before searching — allowlisting `rg` by
+    /// name allowlists that preprocessor too, and search is `grep`'s job in this harness, not
+    /// `bash`'s, so nothing is lost by dropping it here. `env` is not a program with a bounded
+    /// effect at all: with no arguments it prints the environment, but with any it becomes
+    /// whatever program follows it (`env rm -rf /`) — there is no flag-independent claim to make
+    /// about it the way there is for `cat` or `ls`.
+    ///
+    /// **`git`/`cargo` gain a subcommand rule instead of staying excluded wholesale.** The
+    /// pre-amendment allowlist excluded both because `programs_invoked`'s name-only signature
+    /// could not carry per-invocation subcommand information, and approximating it with a
+    /// substring scan over the raw arguments would reopen the exact string-matching bypass
+    /// class design.md 3.5 exists to close. `commands_invoked` (`bash.rs`) now reports each
+    /// command's `args` with the same clean-literal-or-opaque discipline it applies to names, so
+    /// `decide` can check `args[0]` structurally: a subcommand is only accepted when it is a
+    /// clean literal, is on this program's list below, and is not itself a flag (`args[0]`
+    /// does not start with `-`) — closing `git -c core.sshCommand=evil status`, where a global
+    /// flag ahead of `status` would otherwise let arbitrary config ride along with a "read-only"
+    /// invocation.
     pub fn v1() -> Self {
         let allowed = [
             "ls", "cat", "pwd", "echo", "true", "false", "head", "tail", "wc", "diff", "file",
-            "rg", "grep", "date", "whoami", "uname", "hostname", "env", "printenv",
+            "grep", "date", "whoami", "uname", "hostname", "printenv",
         ]
         .into_iter()
         .map(str::to_string)
         .collect();
-        Self { allowed }
+
+        let subcommands = [
+            ("git", ["status", "diff", "log"].as_slice()),
+            ("cargo", ["check", "test", "build"].as_slice()),
+        ]
+        .into_iter()
+        .map(|(program, subs)| {
+            (
+                program.to_string(),
+                subs.iter().map(|s| s.to_string()).collect(),
+            )
+        })
+        .collect();
+
+        Self {
+            allowed,
+            subcommands,
+        }
+    }
+
+    /// `true` when `cmd` clears every structural gate: not opaque, no assignment prefix, no
+    /// write redirection, and a clean literal name that is either unconditionally allowlisted
+    /// or — for a program with a subcommand rule — invoked with a bare, allowlisted subcommand.
+    fn command_is_allowed(&self, cmd: &Command) -> bool {
+        if cmd.opaque || cmd.has_assignment_prefix || cmd.has_write_redirection {
+            return false;
+        }
+        let Some(name) = &cmd.name else {
+            return false;
+        };
+        match self.subcommands.get(name.as_str()) {
+            Some(allowed_subcommands) => match cmd.args.first() {
+                Some(first) => {
+                    !first.starts_with('-') && allowed_subcommands.contains(first.as_str())
+                }
+                None => false,
+            },
+            None => self.allowed.contains(name.as_str()),
+        }
+    }
+
+    /// A short, human-readable reason `cmd` was rejected, for the `Ask` summary. Checked in the
+    /// same order `command_is_allowed` checks them, so the FIRST reason that would flip the
+    /// decision is the one reported.
+    fn rejection_reason(&self, cmd: &Command) -> String {
+        let label = cmd
+            .name
+            .clone()
+            .unwrap_or_else(|| "<unresolved>".to_string());
+        if cmd.opaque {
+            return format!("{label}: name or an argument is not a resolvable literal");
+        }
+        if cmd.has_assignment_prefix {
+            return format!("{label}: preceded by a variable assignment");
+        }
+        if cmd.has_write_redirection {
+            return format!("{label}: has a write redirection");
+        }
+        match self.subcommands.get(label.as_str()) {
+            Some(allowed_subcommands) => format!(
+                "{label}: subcommand must be a bare one of [{}]",
+                allowed_subcommands
+                    .iter()
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+            None => format!("{label}: not on the v1 allowlist"),
+        }
     }
 }
 
@@ -93,29 +180,26 @@ impl Policy for AllowlistPolicy {
             };
         };
 
-        match programs_invoked(command) {
+        match commands_invoked(command) {
             None => PolicyDecision::Ask {
                 summary: format!("command does not parse as bash: {command}"),
             },
-            Some(programs) => {
-                // Deterministic order (Global Constraint 14): `programs` is already a
-                // `BTreeSet`, and filtering it preserves that order — the summary text below
-                // never varies run to run for the same input.
-                let unlisted: Vec<&str> = programs
+            Some(commands) => {
+                // Mixed command takes the strictest decision: ANY command in the line that
+                // fails a structural gate — from a chain, a pipeline, a substitution, anywhere
+                // the parser found one — governs the whole line. One clean `git status`
+                // alongside one unresolved or write-redirected command is `Ask`, never `Allow`.
+                let rejected: Vec<String> = commands
                     .iter()
-                    .map(String::as_str)
-                    .filter(|program| !self.allowed.contains(*program))
+                    .filter(|cmd| !self.command_is_allowed(cmd))
+                    .map(|cmd| self.rejection_reason(cmd))
                     .collect();
 
-                // Mixed command takes the strictest decision: ANY unlisted program in the set
-                // — from a chain, a pipeline, a substitution, anywhere the parser found one —
-                // governs the whole line. One recognized `git` alongside one unrecognized `rm`
-                // is `Ask`, never `Allow`.
-                if unlisted.is_empty() {
+                if rejected.is_empty() {
                     PolicyDecision::Allow
                 } else {
                     PolicyDecision::Ask {
-                        summary: format!("not on the v1 allowlist: {}", unlisted.join(", ")),
+                        summary: rejected.join("; "),
                     }
                 }
             }
@@ -207,7 +291,7 @@ mod tests {
         }
     }
 
-    /// `eval`/`exec` are not on the v1 allowlist, so the fact that `programs_invoked` cannot
+    /// `eval`/`exec` are not on the v1 allowlist, so the fact that `commands_invoked` cannot
     /// see inside their string/argument payload (bash.rs) does not matter for safety: the
     /// gating command itself is unrecognized either way.
     #[test]
@@ -241,5 +325,146 @@ mod tests {
             policy.decide(&bash_call("# just a comment"), &cwd()),
             PolicyDecision::Allow
         );
+    }
+
+    // ---- The 6 mandated regression tests (architect ruling). RED against current code (each
+    // asserts `Ask`, which the pre-fix, name-only policy does NOT produce for these inputs —
+    // confirmed failing before the structural fix landed); GREEN once `AllowlistPolicy::decide`
+    // is rewritten against `commands_invoked`. ----
+
+    /// Test 8. C1: `env` is dropped from v1 and is not an allowlistable executor regardless.
+    #[test]
+    fn env_is_not_an_allowlisted_executor() {
+        let policy = AllowlistPolicy::v1();
+        assert!(matches!(
+            policy.decide(&bash_call("env rm -rf /"), &cwd()),
+            PolicyDecision::Ask { .. }
+        ));
+    }
+
+    /// Test 9. C2: an assignment prefix forces `Ask` no matter which allowlisted name follows.
+    #[test]
+    fn assignment_prefix_forces_ask() {
+        let policy = AllowlistPolicy::v1();
+        assert!(matches!(
+            policy.decide(&bash_call("PATH=. cat x"), &cwd()),
+            PolicyDecision::Ask { .. }
+        ));
+        assert!(matches!(
+            policy.decide(&bash_call("FOO=bar cat x"), &cwd()),
+            PolicyDecision::Ask { .. }
+        ));
+    }
+
+    /// Test 10. C3: a write redirection forces `Ask`; a redirection-free allowlisted line stays
+    /// `Allow`; a read/dup redirection alone does NOT force `Ask`.
+    #[test]
+    fn write_redirection_forces_ask() {
+        let policy = AllowlistPolicy::v1();
+        assert!(matches!(
+            policy.decide(&bash_call("echo pwned > src/main.rs"), &cwd()),
+            PolicyDecision::Ask { .. }
+        ));
+        assert!(matches!(
+            policy.decide(&bash_call("echo a >> b"), &cwd()),
+            PolicyDecision::Ask { .. }
+        ));
+
+        // Read/dup redirection alone does not force Ask on that basis.
+        assert_eq!(
+            policy.decide(&bash_call("echo x 2>&1"), &cwd()),
+            PolicyDecision::Allow
+        );
+        assert_eq!(
+            policy.decide(&bash_call("cat < in"), &cwd()),
+            PolicyDecision::Allow
+        );
+
+        // A redirection-free allowlisted line stays Allow.
+        assert_eq!(
+            policy.decide(&bash_call("echo hi"), &cwd()),
+            PolicyDecision::Allow
+        );
+    }
+
+    /// Test 11. I1: `rg` is dropped from v1, so `--pre`'s arbitrary preprocessor never reaches
+    /// `Allow` — via the allowlist gate, not a flag-specific check (there is no flag denylist).
+    #[test]
+    fn allowlisted_program_with_exec_flag_asks() {
+        let policy = AllowlistPolicy::v1();
+        assert!(matches!(
+            policy.decide(&bash_call("rg --pre /tmp/evil.sh foo"), &cwd()),
+            PolicyDecision::Ask { .. }
+        ));
+    }
+
+    /// Test 12. A global flag ahead of `git`'s subcommand must not be mistaken for the bare
+    /// subcommand: `-c core.sshCommand=x` can inject arbitrary config, including a command
+    /// hook.
+    #[test]
+    fn global_flag_before_subcommand_asks() {
+        let policy = AllowlistPolicy::v1();
+        assert!(matches!(
+            policy.decide(&bash_call("git -c core.sshCommand=x status"), &cwd()),
+            PolicyDecision::Ask { .. }
+        ));
+    }
+
+    /// Test 13. The subcommand rule's positive case: `git status` and `cargo test` are `Allow`.
+    #[test]
+    fn bare_subcommand_is_allowed() {
+        let policy = AllowlistPolicy::v1();
+        assert_eq!(
+            policy.decide(&bash_call("git status"), &cwd()),
+            PolicyDecision::Allow
+        );
+        assert_eq!(
+            policy.decide(&bash_call("cargo test"), &cwd()),
+            PolicyDecision::Allow
+        );
+    }
+
+    // ---- Adversarial self-check (task brief) ----
+
+    #[test]
+    fn adversarial_self_check_asks() {
+        let policy = AllowlistPolicy::v1();
+        for command in [
+            "env sh -c 'rm x'",
+            "ls; env rm x",
+            "PATH=/tmp/evil cat x",
+            "cat evil > ~/.zshrc",
+            "echo a >> b",
+            "git -c x=y status",
+            "git${IFS}status",
+            "$CMD x",
+        ] {
+            assert!(
+                matches!(
+                    policy.decide(&bash_call(command), &cwd()),
+                    PolicyDecision::Ask { .. }
+                ),
+                "expected Ask for {command:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn adversarial_self_check_allows() {
+        let policy = AllowlistPolicy::v1();
+        for command in [
+            "ls",
+            "cat f",
+            "git status",
+            "git diff",
+            "cargo test",
+            "echo hi",
+        ] {
+            assert_eq!(
+                policy.decide(&bash_call(command), &cwd()),
+                PolicyDecision::Allow,
+                "expected Allow for {command:?}"
+            );
+        }
     }
 }
