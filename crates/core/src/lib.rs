@@ -17,6 +17,7 @@
 
 pub mod bash;
 pub mod config;
+pub mod eviction;
 pub mod policy;
 pub mod prompt;
 pub mod sandboxed;
@@ -25,6 +26,7 @@ pub mod sink;
 
 pub use bash::programs_invoked;
 pub use config::SessionConfig;
+pub use eviction::{estimate_tokens, record_result};
 pub use policy::{AllowlistPolicy, Policy, PolicyDecision};
 pub use prompt::{HARNESS_IDENTITY, assemble_system_prompt, read_project_instructions};
 pub use sandboxed::{SandboxedExec, is_runner_failure};
