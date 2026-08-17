@@ -80,29 +80,75 @@ server. Everything it needs from above arrives as a trait it defines and `server
 ### 3.1 `EventSink` — the only way `core` writes
 
 ```rust
-/// Appending is `server`'s to perform: it owns the single writer, the SQLite transaction, and
-/// the subscriber fan-out. `core` decides WHAT to append and never how it is stored.
+/// Appending is `server`'s to perform: it owns the single writer and the SQLite transaction.
+/// `core` decides WHAT to append and never how it is stored.
 pub trait EventSink {
-    /// Mints the `Seq` and persists. Mirrors `SessionStore::append` for one draft.
-    fn append(&mut self, at: Timestamp, body: EventBody) -> Result<Seq, AppendError>;
+    /// Mints the `Seq` and persists.
+    fn append(&mut self, at: Timestamp, body: EventBody) -> Result<Seq, SinkError>;
 
-    /// One transaction, one notification burst. Used wherever the log would otherwise be
-    /// briefly inconsistent — the five-event turn frame, a batch of synthetic results.
-    fn append_batch(&mut self, drafts: &[(Timestamp, EventBody)]) -> Result<Vec<Seq>, AppendError>;
+    /// One transaction. Used wherever the log would otherwise be briefly inconsistent —
+    /// the turn frame, a batch of synthetic results.
+    ///
+    /// ALL OR NOTHING: on `SinkError::Invariant` the log is left exactly as it was, with no
+    /// prefix of drafts partially applied. The one exception is
+    /// `SinkError::Storage { kind: Poisoned }`, where the in-memory log may be ahead of disk
+    /// — that is what poisoning means. `core` must not continue the turn in that case; the
+    /// session has to be reloaded to converge.
+    fn append_batch(&mut self, drafts: &[(Timestamp, EventBody)]) -> Result<Vec<Seq>, SinkError>;
 
     /// The projection `providers::Provider::shape` consumes. `server` computes it from the
     /// log it just wrote, so `core` cannot desynchronize its view from the durable truth.
-    fn context(&self) -> Result<ModelContext, AppendError>;
+    fn context(&self) -> Result<ModelContext, SinkError>;
+}
+
+/// Why not `AppendError`: that type is exclusively a vocabulary of log-invariant violations,
+/// and the sink crosses a disk. The two failures want different responses and a shared
+/// variant would lie about which happened.
+#[derive(Clone, PartialEq, Debug)]
+pub enum SinkError {
+    /// `core` built an illegal event — a `core` BUG. Never retryable: the same append fails
+    /// identically. Fail the turn loudly and diagnosably.
+    Invariant(AppendError),
+    /// The store could not persist. Environmental and terminal, and — decisively — it means
+    /// `core` cannot append ANYTHING, including an event describing the failure. So a storage
+    /// failure is never logged and never enters the recovery ladder (§8.1): it is propagated
+    /// to `server`, which still has a working protocol channel to report it on. Retrying a
+    /// model call because the disk is full would spend money on a result that cannot be
+    /// stored.
+    Storage { kind: StorageFailure, detail: String },
+}
+
+/// Carried instead of `server`'s `StoreError` because `core` cannot name it — the dependency
+/// runs `server -> core`. Two variants, because they imply different operator actions.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum StorageFailure {
+    /// The in-memory log is ahead of disk after a failed commit. Reloading the session
+    /// converges it (server spec §2.3).
+    Poisoned,
+    /// The store could not be read or written at all — disk full, IO error, a closed or
+    /// unloaded session.
+    Unavailable,
 }
 ```
 
 Three properties this buys, none of them achievable if `core` held an `EventLog` directly:
 
-- Every `core` append is **persisted and streamed to subscribers** through the same path as a
-  client's `log/append`. That is the streaming contract from server spec §6.2 — *"a subscriber
-  receives exactly the events appended while subscribed, regardless of which method caused
-  them"* — which was written with this moment in mind: turn events do not come from
-  `log/append`, and a `log/append`-only stream would have broken the day this crate landed.
+- Every `core` append is **persisted, and recorded for the subscriber fan-out**, through the
+  same store as a client's `log/append`. The fan-out itself is not the sink's: `SessionStore`
+  provides the transaction, and `Server::notify_subscribers` builds the outbound messages.
+  The server-side adapter therefore **accumulates** what it appended, and `dispatch` drains
+  that buffer after the turn and emits it **before** the response — preserving the ordering
+  the streaming contract actually requires (server spec §6.2), namely that a subscriber never
+  sees a response citing a `Seq` it has not been shown.
+
+  The honest cost: turn notifications arrive in one burst when the turn ends, not as it runs.
+  That is not a choice made here — `Server::handle` returns `Vec<ServerMessage>` and does not
+  return until the turn completes, so nothing reaches the transport mid-turn wherever the
+  buffer lives. Fixing it means passing an outbound closure into `handle`
+  (`out: &mut dyn FnMut(ServerMessage)`), which preserves the purity that made the protocol
+  testable without a socket. v1's only client cannot use mid-turn streaming anyway — the REPL
+  is blocked reading a response, the limitation already recorded as cli spec §10 Q3 — so one
+  redesign fixes both, in the TUI phase.
 - `core` cannot bypass the sixteen append invariants, because it has no other writer.
 - `context()` re-projects from the durable log rather than from a `core`-side cache, so the
   model's view and the stored truth cannot drift.
@@ -355,6 +401,7 @@ decided what it did about it.
 | `InvalidRequest`, `ProviderRefusal` | `Abort` | retrying a malformed request just spends money |
 | `ToolFailure`, `SandboxDenied`, `ApprovalDenied` | not provider errors; they become tool results | §6 |
 | `Internal` | `Abort` | |
+| `SinkError::Storage` | **not in the ladder** — abort the turn, propagate to `server`. Core cannot log it (§3.1), and retrying a model call because the disk is full spends money on an unstorable result. | |
 
 `ContextOverflow → Abort` is an honest v1 admission rather than a design choice: the recovery
 that belongs there is compaction, compaction is deferred, and pretending otherwise would mean

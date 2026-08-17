@@ -19,9 +19,10 @@ rules: [AGENTS.md](../../AGENTS.md).
 
 1. **`core` never calls `server`.** The dependency runs `server → core`. Everything from above
    arrives as a trait `core` defines and `server` implements (spec §3.1).
-2. **Every append goes through `EventSink`.** `core` holds no `EventLog`, opens no database,
-   and mints no `Seq`. This is what keeps the sixteen append invariants and the subscriber
-   fan-out on one path.
+2. **Every append goes through `EventSink`,** which returns `SinkError`, not `AppendError`.
+   `core` holds no `EventLog`, opens no database, and mints no `Seq`. `SinkError::Invariant`
+   means `core` built an illegal event — a bug, never retryable. `SinkError::Storage` is
+   terminal and **must not be logged or retried**: core cannot append anything at that point.
 3. **Model-visible ⟺ logged.** The only `ModelContext` `core` ever sees comes from
    `EventSink::context()`. Never cache a context across appends.
 4. **Cache-prefix stability.** Exactly one `Preamble` per session, authored at session start.
@@ -856,12 +857,19 @@ plus a capability list, both of which must be edited deliberately.
 2. Move `TurnExecution`, `Steering`, and `Approvals` from `not_yet_served` into `served` in
    `Capabilities::v1_without_loop()`. **`Compaction` stays unserved** (spec §1).
 3. Replace the `SubmitTurn`/`Steer`/`Interrupt`/`ApprovalResponse` arms of `route`'s
-   `unreachable!` with real dispatch, following `dispatch_append`'s shape: mutate through
-   `self.store`, then `notify_subscribers` **before** pushing the response, so a subscriber
-   never sees a response citing a `Seq` it has not been shown.
-4. Implement `core::EventSink` for the store-backed adapter, converting
-   `(Timestamp, EventBody)` → `EventDraft`.
-5. **`cli` stops fabricating a `Preamble`** — `core` owns the system prompt now. Delete the
+   `unreachable!` with real dispatch. Turn events reach subscribers by **draining the
+   adapter's buffer** after `run_turn` and emitting those notifications **before** the
+   response — same ordering rule as `dispatch_append`.
+4. Implement `core::EventSink` for a store-backed adapter that (a) converts
+   `(Timestamp, EventBody)` → `EventDraft`, (b) maps `StoreError` → `SinkError`:
+   `Poisoned` → `Storage { kind: Poisoned, .. }`; `Sqlite`/`Json`/`Io`/`Inconsistent`/
+   `SessionClosed`/`NotLoaded`/`UnknownSession`/both schema-version variants →
+   `Storage { kind: Unavailable, .. }`; and (c) records each appended `Seq` for the drain in
+   item 3. `detail` carries the `StoreError`'s `Display` so the operator sees the cause.
+5. Map `TurnError` carrying `SinkError::Storage` to `-32005` / `ErrorData::Storage` — and
+   `kind: Poisoned` to `-32001` / `Session { state: Poisoned }`, which is why the two are
+   distinct variants rather than one string.
+6. **`cli` stops fabricating a `Preamble`** — `core` owns the system prompt now. Delete the
    fabrication and its notice; `new` issues one protocol call again (cli spec §9).
 
 ### Tests
@@ -881,6 +889,10 @@ plus a capability list, both of which must be edited deliberately.
 7. `end_to_end_repl_turn` — through the real pipes: `new`, `say`, and assert the REPL's `say`
    took the `turn/submit` branch (capability-driven, cli spec §3.3) rather than fabricating a
    five-event batch. **This is the capability branch written in the cli pass finally firing.**
+8. `storage_failure_aborts_the_turn_without_logging` — force the store to fail mid-turn;
+   assert the response is `-32005` (or `-32001` for a poisoned session), that **no**
+   `ErrorOccurred` event was appended describing it (core cannot write at that point), and
+   that the partial turn left on disk still passes `validate()`.
 
 ### Acceptance criteria
 
