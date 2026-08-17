@@ -56,6 +56,10 @@ impl<T: Transport> Provider for OpenAiProvider<T> {
             .transport
             .post_sse(&url, &headers, &body, &self.config.name)?;
 
+        // `request.witness.model` — the cache instrument's own record of the model this
+        // request shaped for — doubles as `fallback_model` here: it is the exact value
+        // `shape_openai` put in the wire body, so it is the correct model name to report
+        // when a chunk omits `model` entirely, which routine OpenAI-compatible servers do.
         Ok(Box::new(OpenAiNormalizer::new(
             reader,
             self.config.name.clone(),

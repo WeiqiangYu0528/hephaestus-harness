@@ -58,6 +58,11 @@ impl<T: Transport> Provider for AnthropicProvider<T> {
             .transport
             .post_sse(&url, &headers, &body, &self.config.name)?;
 
+        // `request.witness.model` — the cache instrument's own record of the model this
+        // request shaped for — doubles as `fallback_model` here: it is the exact value
+        // `shape_anthropic` put in the wire body, so it is what `message_start.model`
+        // should equal on a healthy response, and the correct value to report if that field
+        // is ever absent (a malformed or truncated `message_start`).
         Ok(Box::new(AnthropicNormalizer::new(
             reader,
             self.config.name.clone(),

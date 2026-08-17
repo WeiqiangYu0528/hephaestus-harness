@@ -568,10 +568,15 @@ impl ShapingDiagnostics {
 /// content cannot be reported as a break the provider never saw.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct PrefixWitness {
-    /// `ProviderConfig::name`. Two endpoints serving the same model string — a proxy and the
-    /// direct API, two base URLs — have entirely separate caches, so a rotation between them
-    /// is guaranteed cold. Without this field the witness would answer "nothing changed" about
-    /// precisely the request that can never hit.
+    /// `ProviderConfig::name` — not `base_url`. The invariant this relies on: `name` selects
+    /// the endpoint, so two `ProviderConfig`s with different names are different caches, and a
+    /// rotation between them is guaranteed cold. Without this field the witness would answer
+    /// "nothing changed" about precisely the request that can never hit.
+    ///
+    /// This is an unstated uniqueness assumption, not an enforced one: two `ProviderConfig`s
+    /// that share a `name` but differ in `base_url` — a proxy and the direct API configured
+    /// under the same name, say — fingerprint identically here even though their caches are
+    /// entirely separate. Callers are expected to give distinct endpoints distinct names.
     pub provider: String,
     pub model: String,
     /// Digest of the shaped `system` value, or of the absence of one.
@@ -580,8 +585,13 @@ pub struct PrefixWitness {
     pub tools_digest: u64,
     pub params_digest: u64,
     /// One digest per shaped wire message, **up to and including the rolling breakpoint** —
-    /// i.e. exactly the cacheable region. Messages after the breakpoint are not cached, so a
-    /// change there cannot break anything and must not be measured.
+    /// i.e. exactly Anthropic's cacheable region: its `cache_control` markers make everything
+    /// after the last one provably outside the cache, so a change there cannot break anything
+    /// and must not be measured. This is exact for Anthropic and an approximation for
+    /// OpenAI-compatible dialects, which cache implicitly across the whole prompt rather than
+    /// at explicit markers — a rewrite confined to the current-step (post-breakpoint) message
+    /// can break that dialect's real cache without changing any digest here, and shows up
+    /// under-reported as row 10's `TtlExpired` residual rather than attributed to the rewrite.
     ///
     /// A `Vec`, not a single hash, because the question is not "did history change?" (it changes
     /// on every turn, by design) but "is the previously cached prefix still a prefix?".
@@ -847,8 +857,13 @@ previous request cached a specific sequence of message bytes; the cache survives
 that sequence is still a prefix of what we are about to send. Ordinary append-only growth
 extends it and passes. A compaction `Shadow` that rewrites message *k* fails at index *k* — and
 tells us where. A `Shadow` that rewrites only content §4.1 drops, or only content after the
-rolling breakpoint, changes no digest in the vector and correctly reports nothing: the provider
-never saw a different byte, so there is nothing to attribute.
+rolling breakpoint, changes no digest in the vector and correctly reports nothing. On Anthropic
+this is exact: its `cache_control` markers make the post-breakpoint region provably outside the
+cache, so the provider never saw a different byte and there is nothing to attribute. On an
+OpenAI-compatible dialect, whose caching is implicit across the whole prompt rather than pinned
+to explicit markers, the same rewrite *can* break the real cache; this witness still reports
+nothing for it, which surfaces as an under-reported `TtlExpired` (row 10) rather than a wrong
+attribution — an accepted approximation of that dialect's opacity, not a defect in row 7.
 
 This is why `ModelContext::replace_generation()` is **not** a component of the witness. It counts
 every `Shadow` in the log regardless of whether that shadow reached the wire, so using it here

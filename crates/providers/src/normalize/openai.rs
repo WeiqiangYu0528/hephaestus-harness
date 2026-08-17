@@ -141,9 +141,15 @@ impl<R: std::io::BufRead> OpenAiNormalizer<R> {
     /// `delta.role` at all still starts its event sequence with `MessageStarted`, synthesized
     /// immediately before whatever content arrives first. Also called (redundantly, but
     /// harmlessly, since it is idempotent) from the `delta.role`-present path in
-    /// `ingest_chunk`, which keeps that path's behaviour byte-identical to before this method
-    /// existed: it still fires on the first chunk carrying `role`, using THAT chunk's model,
-    /// even if that chunk carries no content of its own.
+    /// `ingest_chunk`: it still fires on the first chunk carrying `role`, using THAT chunk's
+    /// model, even if that chunk carries no content of its own.
+    ///
+    /// That keeps behaviour byte-identical to before this method existed **only for streams
+    /// where `role` arrives on or before the first content-bearing event** — the only shape
+    /// the pre-fix code handled. When `role` arrives AFTER the first content (a stream this
+    /// method's idempotency newly tolerates), the content-triggered call wins instead and
+    /// `MessageStarted` fires earlier than the pre-fix code would have — a deliberate behavior
+    /// change (spec §5.3, branch review I1), not a byte-identical replay of the old path.
     ///
     /// Never called when nothing at all arrives (an empty or keepalive-only 200, spec §9.6):
     /// there is no content-emitting entry point to call it from, so `finalize` reports a bare
