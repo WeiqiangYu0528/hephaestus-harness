@@ -81,6 +81,11 @@ impl SandboxPolicy {
 
 /// A canonical, absolute directory under which writes are permitted.
 ///
+/// `new` accepts any path `std::fs::canonicalize` resolves, not only directories — a regular
+/// file is accepted too, and measured to grant exactly that file: Seatbelt's `subpath` filter on
+/// a file path matches only the file itself, so this is not a leak into its containing
+/// directory.
+///
 /// Constructible only through [`SandboxPolicy::new`], so a value of this type is a promise
 /// that canonicalization happened.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
