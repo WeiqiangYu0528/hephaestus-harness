@@ -85,21 +85,26 @@ pub trait Tool: Send + Sync {
 
     /// Run. Blocking, by design (design.md 2.3: `core` owns overlap and scheduling).
     ///
-    /// Returns the FULL model-facing body — never truncated, never capped (design.md 3.4).
-    /// `Err` is reserved for "the tool could not do the job"; a command that runs and exits
-    /// non-zero, a grep with no matches, and a read of an empty file are all `Ok` (§8).
+    /// `ToolOutput::body` is the FULL model-facing text — never truncated, never capped
+    /// (design.md 3.4). `Err` is reserved for "the tool could not do the job"; a command that
+    /// runs and exits non-zero, a grep with no matches, and a read of an empty file are all
+    /// `Ok` (§8).
     fn execute(&self, ctx: &ToolContext<'_>, args: serde_json::Value)
-        -> Result<String, ToolFailure>;
+        -> Result<ToolOutput, ToolFailure>;
 
     /// The model-facing replacement body when `core` decides this result is too large
-    /// (design.md 3.4). `core` supplies the facts it owns — where the full output went, how
-    /// big it is, what it would have cost — and the budget; the tool supplies the preview and
-    /// the "how to get the rest" instruction, because only the tool knows what a useful
-    /// fragment of its own output looks like. Default: head/tail lines (§7).
+    /// (design.md 3.4, §7). `core` supplies the facts it owns — where the full output went, how
+    /// big it is, what it would have cost — plus the budget and, when `execute` recorded one,
+    /// the `eviction_hint` it produced; the tool supplies the preview and the "how to get the
+    /// rest" instruction, because only the tool knows what a useful fragment of its own output
+    /// looks like. `hint` is `None` for tools that never write one, and for a result logged
+    /// before this field existed — an override MUST degrade to a reasonable preview in that
+    /// case, never panic. Default: head/tail lines, hint-blind (§7).
     fn evicted_body(
         &self,
         args: &serde_json::Value,
         full: &str,
+        hint: Option<&serde_json::Value>,
         evicted: &Eviction,
         budget: PreviewBudget,
     ) -> String {
@@ -118,6 +123,23 @@ pub trait Tool: Send + Sync {
 ```
 
 Object-safe on purpose: `core` holds `Vec<Box<dyn Tool>>` and dispatches by name.
+
+```rust
+/// What `execute` produces. `body` is the full model-facing text, never truncated (design.md
+/// 3.4). `eviction_hint` is whatever the tool needs to build a good preview WITHOUT
+/// re-deriving it from `body` — its schema is PRIVATE to the tool that writes it, since the
+/// same tool is the only reader (§7's ruling). `None` for a tool whose preview is head/tail.
+#[derive(Clone, PartialEq, Debug)]
+pub struct ToolOutput {
+    pub body: String,
+    pub eviction_hint: Option<serde_json::Value>,
+}
+
+impl ToolOutput {
+    /// The common case: a body with no hint.
+    pub fn plain(body: impl Into<String>) -> Self;
+}
+```
 
 ```rust
 /// Everything a tool is allowed to touch. Borrowed, not owned: tools are stateless.
@@ -149,8 +171,11 @@ impl ToolFailure {
 }
 
 /// The single mapping from a tool's return value to the event vocabulary, so `core` does not
-/// re-derive it. `tools` still never *appends* anything (§1).
-pub fn outcome(result: Result<String, ToolFailure>) -> ToolOutcome;
+/// re-derive it. `Ok` keeps only `body` — the hint is `core`'s, not the model's, and never
+/// reaches the log through this function; `core` must read `eviction_hint` off the `Result`
+/// itself, before calling this, if it wants it for the eviction sequence (§7). `tools` still
+/// never *appends* anything (§1).
+pub fn outcome(result: Result<ToolOutput, ToolFailure>) -> ToolOutcome;
 ```
 
 `SandboxDenied`, `ApprovalDenied`, and every `Synthetic` reason are deliberately unreachable
@@ -446,13 +471,18 @@ The sequence `core` runs, which this seam exists to make writable without re-rea
 
 | # | `core` does | Using |
 |---|---|---|
-| 1 | `let outcome = tools::outcome(tool.execute(&ctx, args.clone()));` | §2 |
+| 1 | `let result = tool.execute(&ctx, args.clone()); let hint = result.as_ref().ok().and_then(\|o\| o.eviction_hint.clone()); let outcome = tools::outcome(result);` | §2 |
 | 2 | append `Surface ToolResult { call, step, slot, outcome }` → node key `K` | events §3.1 |
 | 3 | measure the body (`Ok`'s joined text, or `Failed`'s `message`); if under threshold, stop | core's threshold |
 | 4 | write the full body to the eviction directory → `path`, `bytes` | core's directory policy |
 | 5 | count tokens → `tokens` | provider tokenizer |
-| 6 | `let body = tool.evicted_body(&args, &full, &Eviction { path, bytes, tokens }, budget);` | §2 |
+| 6 | `let body = tool.evicted_body(&args, &full, hint.as_ref(), &Eviction { path, bytes, tokens }, budget);` | §2 |
 | 7 | append `Surface Shadow { op: Supersede { target: K }, replacement: ToolResult { content: vec![ContentBlock::text(body)] }, cause: OversizedOutput { path, bytes, tokens } }` | events §9.4 |
+
+Step 1 reads `eviction_hint` off the `Result` **before** it is handed to `outcome()`, because
+`outcome()` keeps only `body` (§2) — the hint must never reach the model or the log, so this is
+the one and only place `core` may look at it. `hint` then rides untouched through steps 2–5 to
+be handed to `evicted_body` at step 6.
 
 Three things this ordering gets right, all of them enforced next door rather than here:
 
@@ -1078,6 +1108,14 @@ design rather than decided here: (a) carry structure through the seam — change
 only the rendered text, which is `core`'s contract to redesign (§7); or (b) derive the preview
 from count mode's own `path:N` rendering via `parse_count_lines`, already ambiguity-free (its
 whole remainder after the path is the digit count, nothing else to collide with), rather than
-parsing content mode's richer and genuinely ambiguous grammar. Recorded rather than fixed here —
-the parser is correct enough to ship and the residuals are narrow and documented, but the defect
-class only goes away by picking one of these two exits.
+parsing content mode's richer and genuinely ambiguous grammar.
+
+**Ruling: exit (a) taken.** `core` spec §7 rules this; see that spec for the reasoning, not
+repeated here. `Tool::execute` returns `ToolOutput { body, eviction_hint }` (§2); `grep`
+serializes its `Vec<FileHit>` into the hint and `evicted_body` (§7) reads it back instead of
+parsing `full`. The two-pass classifier this question described — `naive_colon_path`,
+`has_established_dash_prefix`, `parse_content_lines`, and every residual family they carried
+(R1, R3, the base `notes:1:draft.txt` case) — is deleted along with the parse it existed to
+patch; the defect class closes because there is no longer a shared grammar to be ambiguous about
+in the first place. Landed as core-crate-plan.md Task 1, the same prerequisite shape as `cli`'s
+Task 1 and `events`' Tasks 7–10.
