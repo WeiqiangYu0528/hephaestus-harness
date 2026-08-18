@@ -27,17 +27,23 @@
 //! moving this classification into a `Tool::side_effect_free()` declaration instead of holding
 //! it here.
 //!
-//! ## A necessary deviation from the plan's literal `run_step` signature
+//! ## The `run_step` signature — amended twice, now comprehensive
 //!
-//! The plan (`docs/plans/core-crate-plan.md` Task 6) gives `run_step`'s signature as
-//! `(sink, clock, provider, witness, after_transport_retry, step, cfg)` — with no way to reach
-//! a tool's `execute`. That cannot honor the ordering rule above: starting `read` "as it
-//! parses" and starting `write` "after the message lands" both require *actually invoking a
-//! tool*, which needs the tool catalog and its `ToolContext` (fs/exec/cwd/timeout). Tests 4 and
-//! 5 — the two halves of the speculation rule — are unsatisfiable without them. This is raised,
-//! not silently reinterpreted: `run_step` below adds `tools: &'a [Box<dyn Tool>]` and
-//! `tool_ctx: &'a ToolContext<'a>` after the plan's six parameters, and the discrepancy is
-//! called out in the Task 6 report for the architect to rule on.
+//! Task 6's plan gave `run_step`'s signature as `(sink, clock, provider, witness,
+//! after_transport_retry, step, cfg)` — with no way to reach a tool's `execute`. That could
+//! not honor the ordering rule above: starting `read` "as it parses" and starting `write`
+//! "after the message lands" both require *actually invoking a tool*, which needs the tool
+//! catalog and its `ToolContext` (fs/exec/cwd/timeout). Task 6 raised this rather than silently
+//! reinterpreting the plan, appending `tools: &'a [Box<dyn Tool>]` and
+//! `tool_ctx: &'a ToolContext<'a>` after the plan's six parameters.
+//!
+//! Task 6.5 closes the second hole the Task 6 review found — nothing called `Policy::decide`
+//! in this path, so every call ran unapproved — by adding `policy: &dyn Policy` and
+//! `approver: &mut dyn Approver`. The plan's Task 6.5 section amends the signature
+//! comprehensively, placing both pairs together right after `provider`:
+//! `(sink, clock, provider, tools, tool_ctx, policy, approver, witness, after_transport_retry,
+//! step, cfg)` — the order `run_step` below actually has, superseding Task 6's append-at-the-
+//! end placement.
 
 use std::collections::BTreeSet;
 use std::thread;
@@ -52,9 +58,12 @@ use hephaestus_providers::{
 };
 use hephaestus_tools::{Tool, ToolContext, ToolFailure, find};
 
+use crate::approver::Approver;
 use crate::config::SessionConfig;
 use crate::dispatch::{self, RunningCall, UnknownTool};
 use crate::eviction::record_result;
+use crate::orchestrator::{self, GateOutcome};
+use crate::policy::{Policy, PolicyDecision};
 use crate::sink::{Clock, EventSink, SinkError};
 
 /// `read`, `grep`, `glob`: the side-effect-free three that may start on `ToolCallParsed`,
@@ -107,12 +116,14 @@ pub fn run_step<'a>(
     sink: &mut dyn EventSink,
     clock: &dyn Clock,
     provider: &dyn Provider,
+    tools: &'a [Box<dyn Tool>],
+    tool_ctx: &'a ToolContext<'a>,
+    policy: &dyn Policy,
+    approver: &mut dyn Approver,
     witness: &mut Option<PrefixWitness>,
     after_transport_retry: bool,
     step: StepId,
     cfg: &SessionConfig,
-    tools: &'a [Box<dyn Tool>],
-    tool_ctx: &'a ToolContext<'a>,
 ) -> Result<StepOutcome, StepError> {
     let ctx = sink.context().map_err(StepError::Sink)?;
     let shaped = provider
@@ -184,12 +195,20 @@ pub fn run_step<'a>(
                     message_content.push(content);
                 }
                 ProviderEvent::ToolCallParsed { call, .. } => {
-                    // Speculate now, only for the side-effect-free three, and only while the
-                    // batch is still live. Execution starting is entirely separate from the
+                    // Speculate now, only for the side-effect-free three, only while the batch
+                    // is still live, and only if the gate ALREADY allows it outright (core spec
+                    // §5.1: speculate iff side-effect-free AND policy-allows). This is a bare
+                    // `policy.decide` — never the full gate — because `Ask` would mean
+                    // consulting a potentially-blocking `Approver` mid-stream, and a mid-stream
+                    // `Deny` must not silently skip past. Either non-`Allow` decision instead
+                    // defers this call to the post-`AssistantMessage` batch below, where the
+                    // full gate runs; `decide` is pure, so re-deciding it there is redundant,
+                    // never unsafe. Execution starting is entirely separate from the
                     // `ToolCallDispatched` log entry, which is buffered (as `calls`) and only
                     // flushed once the `AssistantMessage` has landed, below.
                     if !invalidated
                         && speculation_safe(&call.name)
+                        && matches!(policy.decide(&call, tool_ctx.cwd), PolicyDecision::Allow)
                         && let Some(tool) = find(tools, &call.name)
                     {
                         started_ids.insert(call.id.clone());
@@ -277,11 +296,39 @@ pub fn run_step<'a>(
                 .map_err(StepError::Sink)?;
 
                 if !started_ids.contains(&call.id) {
-                    match find(tools, &call.name) {
-                        Some(tool) => {
-                            running.push(dispatch::start_call(scope, tool, tool_ctx, call.clone()));
+                    // Every call not already speculatively running passes the FULL gate —
+                    // policy, and (on `Ask`) the `Approver` — exactly once, before it may reach
+                    // `tool.execute` (Global Constraint 18). A speculatively-started call skips
+                    // this entirely: it was already gated (`Allow`, and only ever `Allow` —
+                    // speculation never starts on `Ask`/`Deny`) above, so re-gating it here
+                    // would be redundant at best and, for a call that could never have been an
+                    // `Ask` in the first place, a bug if it silently were.
+                    match orchestrator::gate(
+                        sink,
+                        clock,
+                        policy,
+                        approver,
+                        tool_ctx.cwd,
+                        call,
+                        step,
+                    )
+                    .map_err(StepError::Sink)?
+                    {
+                        GateOutcome::Denied => {
+                            // `orchestrator::gate` already appended the paired
+                            // `Synthetic` `ToolResult` for this call; nothing more to do.
                         }
-                        None => unresolved.push(call.clone()),
+                        GateOutcome::Proceed => match find(tools, &call.name) {
+                            Some(tool) => {
+                                running.push(dispatch::start_call(
+                                    scope,
+                                    tool,
+                                    tool_ctx,
+                                    call.clone(),
+                                ));
+                            }
+                            None => unresolved.push(call.clone()),
+                        },
                     }
                 }
             }
@@ -393,14 +440,20 @@ mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::mpsc;
     use std::sync::{Arc, Mutex};
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
-    use hephaestus_events::{AppendError, Delta, ModelContext, Preamble, SessionId, SystemPrompt};
+    use hephaestus_events::{
+        AppendError, Delta, ModelContext, Preamble, SessionId, SyntheticReason, SystemPrompt,
+        ToolOutcome,
+    };
     use hephaestus_providers::{
-        BlockKind, ProviderStream, RequestParams, ShapedRequest, ShapingDiagnostics,
+        BatchInvalidation, BlockKind, ProviderStream, RequestParams, ShapedRequest,
+        ShapingDiagnostics,
     };
     use hephaestus_tools::{ResultView, ToolOutput};
 
+    use crate::approver::RecordingApprover;
+    use crate::policy::AllowlistPolicy;
     use crate::sink::{FixedClock, MemorySink};
 
     // ---- fixtures ----
@@ -463,13 +516,15 @@ mod tests {
     }
 
     /// A stub `Tool` recording every invocation's start time (via `clock_source`, shared with
-    /// the test so its readings are comparable to the log's own `Timestamp`s) and, once
-    /// started, optionally signalling a channel — the deterministic hook tests 4/5 use instead
-    /// of a real-time race.
+    /// the test so its readings are comparable to the log's own `Timestamp`s), the WALL-CLOCK
+    /// `Instant` it actually started at (for tests that need a real ordering proof rather than
+    /// a logical one — see `InstantRecordingSink`), and, once started, optionally signalling a
+    /// channel — the deterministic hook tests 4/5 use instead of a real-time race.
     struct RecordingTool {
         name: &'static str,
         clock_source: Arc<AtomicU64>,
         started_at_ms: Arc<Mutex<Vec<u64>>>,
+        started_at_instant: Arc<Mutex<Vec<Instant>>>,
         signal: Option<mpsc::Sender<()>>,
     }
 
@@ -493,6 +548,7 @@ mod tests {
         ) -> Result<ToolOutput, ToolFailure> {
             let now = self.clock_source.load(Ordering::SeqCst);
             self.started_at_ms.lock().unwrap().push(now);
+            self.started_at_instant.lock().unwrap().push(Instant::now());
             if let Some(tx) = &self.signal {
                 let _ = tx.send(());
             }
@@ -503,6 +559,43 @@ mod tests {
         }
         fn render_result(&self, _args: &serde_json::Value, _result: ResultView<'_>) -> String {
             "stub result".to_string()
+        }
+    }
+
+    /// A thin `EventSink` decorator recording the WALL-CLOCK `Instant` the first
+    /// `AssistantMessage` lands, alongside delegating every append/context call to `inner`
+    /// unchanged. Used only by `write_does_not_start_before_the_message_lands` to compare a
+    /// REAL timestamp against a tool's own real start time — proving the causal fact, not the
+    /// tautological `!speculation_safe("write")` the pre-strengthening version of that test
+    /// asserted.
+    struct InstantRecordingSink<'a> {
+        inner: &'a mut MemorySink,
+        assistant_message_at: Arc<Mutex<Option<Instant>>>,
+    }
+
+    impl EventSink for InstantRecordingSink<'_> {
+        fn append(&mut self, at: Timestamp, body: EventBody) -> Result<Seq, SinkError> {
+            let is_assistant_message =
+                matches!(&body, EventBody::Surface(SurfaceEvent::AssistantMessage(_)));
+            let seq = self.inner.append(at, body)?;
+            if is_assistant_message {
+                let mut slot = self.assistant_message_at.lock().unwrap();
+                if slot.is_none() {
+                    *slot = Some(Instant::now());
+                }
+            }
+            Ok(seq)
+        }
+
+        fn append_batch(
+            &mut self,
+            drafts: &[(Timestamp, EventBody)],
+        ) -> Result<Vec<Seq>, SinkError> {
+            self.inner.append_batch(drafts)
+        }
+
+        fn context(&self) -> Result<hephaestus_events::ModelContext, SinkError> {
+            self.inner.context()
         }
     }
 
@@ -639,6 +732,8 @@ mod tests {
         let exec = hephaestus_tools::LocalExecOperations::new().unwrap();
         let ctx = tool_context(&dir, &fs, &exec);
         let cfg = session_config(&dir);
+        let policy = AllowlistPolicy::v1();
+        let mut approver = RecordingApprover::new(hephaestus_events::ApprovalDecision::AllowOnce);
         let tools = hephaestus_tools::catalog();
 
         let call = tool_call("t1", 0, "read");
@@ -656,7 +751,17 @@ mod tests {
         let provider = ScriptedProvider::new(witness(&[]), events);
 
         let outcome = run_step(
-            &mut sink, &clock, &provider, &mut w, false, step, &cfg, &tools, &ctx,
+            &mut sink,
+            &clock,
+            &provider,
+            &tools,
+            &ctx,
+            &policy,
+            &mut approver,
+            &mut w,
+            false,
+            step,
+            &cfg,
         )
         .unwrap();
 
@@ -682,6 +787,8 @@ mod tests {
         let exec = hephaestus_tools::LocalExecOperations::new().unwrap();
         let ctx = tool_context(&dir, &fs, &exec);
         let cfg = session_config(&dir);
+        let policy = AllowlistPolicy::v1();
+        let mut approver = RecordingApprover::new(hephaestus_events::ApprovalDecision::AllowOnce);
         let tools = hephaestus_tools::catalog();
 
         // Parsed out of slot order: slot 1 ("read") arrives before slot 0 ("read").
@@ -695,7 +802,17 @@ mod tests {
         let provider = ScriptedProvider::new(witness(&[]), events);
 
         run_step(
-            &mut sink, &clock, &provider, &mut w, false, step, &cfg, &tools, &ctx,
+            &mut sink,
+            &clock,
+            &provider,
+            &tools,
+            &ctx,
+            &policy,
+            &mut approver,
+            &mut w,
+            false,
+            step,
+            &cfg,
         )
         .unwrap();
 
@@ -764,6 +881,8 @@ mod tests {
         let exec = hephaestus_tools::LocalExecOperations::new().unwrap();
         let ctx = tool_context(&dir, &fs, &exec);
         let cfg = session_config(&dir);
+        let policy = AllowlistPolicy::v1();
+        let mut approver = RecordingApprover::new(hephaestus_events::ApprovalDecision::AllowOnce);
 
         let (tx, rx) = mpsc::channel();
         let started: Arc<Mutex<Vec<u64>>> = Arc::new(Mutex::new(Vec::new()));
@@ -771,6 +890,7 @@ mod tests {
             name: "read",
             clock_source: Arc::new(AtomicU64::new(0)),
             started_at_ms: started.clone(),
+            started_at_instant: Arc::new(Mutex::new(Vec::new())),
             signal: Some(tx),
         };
         let tools: Vec<Box<dyn Tool>> = vec![Box::new(recording)];
@@ -785,7 +905,17 @@ mod tests {
         let provider = ScriptedProvider::new(witness(&[]), events).with_finished_gate(rx);
 
         let outcome = run_step(
-            &mut sink, &clock, &provider, &mut w, false, step, &cfg, &tools, &ctx,
+            &mut sink,
+            &clock,
+            &provider,
+            &tools,
+            &ctx,
+            &policy,
+            &mut approver,
+            &mut w,
+            false,
+            step,
+            &cfg,
         )
         .unwrap();
 
@@ -797,7 +927,7 @@ mod tests {
         );
     }
 
-    // ---- 5: write_does_not_start_before_the_message_lands ----
+    // ---- 5: write_does_not_start_before_the_message_lands (STRENGTHENED, folded from Task 6) ----
 
     #[test]
     fn write_does_not_start_before_the_message_lands() {
@@ -812,13 +942,15 @@ mod tests {
         let exec = hephaestus_tools::LocalExecOperations::new().unwrap();
         let ctx = tool_context(&dir, &fs, &exec);
         let cfg = session_config(&dir);
+        let policy = AllowlistPolicy::v1();
+        let mut approver = RecordingApprover::new(hephaestus_events::ApprovalDecision::AllowOnce);
 
-        let clock_source = Arc::new(AtomicU64::new(1));
-        let started: Arc<Mutex<Vec<u64>>> = Arc::new(Mutex::new(Vec::new()));
+        let started_instants: Arc<Mutex<Vec<Instant>>> = Arc::new(Mutex::new(Vec::new()));
         let recording = RecordingTool {
             name: "write",
-            clock_source: clock_source.clone(),
-            started_at_ms: started.clone(),
+            clock_source: Arc::new(AtomicU64::new(1)),
+            started_at_ms: Arc::new(Mutex::new(Vec::new())),
+            started_at_instant: started_instants.clone(),
             signal: None,
         };
         let tools: Vec<Box<dyn Tool>> = vec![Box::new(recording)];
@@ -830,30 +962,46 @@ mod tests {
         ];
         let provider = ScriptedProvider::new(witness(&[]), events);
 
-        // Bump the shared clock right before the AssistantMessage would land is not directly
-        // observable from here, so instead assert the causal fact: `write` is never in
-        // `speculation_safe`, so `run_step`'s own control flow cannot spawn it until AFTER the
-        // `AssistantMessage` append statement has already executed. Prove it never even ran
-        // during the loop that precedes that append by checking it did not run until the
-        // function returns having appended the message.
+        // STRENGTHENED (folded from Task 6 per the Task 6.5 brief): assert the REAL
+        // wall-clock ordering, not the tautological `!speculation_safe("write")` the earlier
+        // version of this test checked. `InstantRecordingSink` records the real `Instant` the
+        // `AssistantMessage` append returns; `RecordingTool` records the real `Instant` its own
+        // `execute` actually started. If `write` had ever started before the message landed —
+        // e.g. a future edit accidentally added it to `speculation_safe` — its recorded instant
+        // would precede the message's, and this assertion would catch it; the pre-strengthening
+        // version, which only checked `!speculation_safe("write")` against the constant
+        // function itself, could never have caught that.
+        let assistant_message_at: Arc<Mutex<Option<Instant>>> = Arc::new(Mutex::new(None));
+        let mut instrumented_sink = InstantRecordingSink {
+            inner: &mut sink,
+            assistant_message_at: assistant_message_at.clone(),
+        };
+
         run_step(
-            &mut sink, &clock, &provider, &mut w, false, step, &cfg, &tools, &ctx,
+            &mut instrumented_sink,
+            &clock,
+            &provider,
+            &tools,
+            &ctx,
+            &policy,
+            &mut approver,
+            &mut w,
+            false,
+            step,
+            &cfg,
         )
         .unwrap();
 
-        let assistant_present = sink.log().events().iter().any(|e| {
-            matches!(
-                &e.body,
-                EventBody::Surface(SurfaceEvent::AssistantMessage(_))
-            )
-        });
-        assert!(assistant_present, "the AssistantMessage must have landed");
-        assert_eq!(
-            started.lock().unwrap().len(),
-            1,
-            "write must have run exactly once, and only after the message landed \
-             (speculation_safe(\"write\") == false, so run_step never spawns it during the \
-             ToolCallParsed handling)"
+        let landed_at = assistant_message_at
+            .lock()
+            .unwrap()
+            .expect("the AssistantMessage must have landed");
+        let instants = started_instants.lock().unwrap();
+        assert_eq!(instants.len(), 1, "write must have run exactly once");
+        assert!(
+            instants[0] >= landed_at,
+            "write started at {:?}, before the AssistantMessage landed at {landed_at:?}",
+            instants[0],
         );
         assert!(!speculation_safe("write"));
     }
@@ -873,6 +1021,8 @@ mod tests {
         let exec = hephaestus_tools::LocalExecOperations::new().unwrap();
         let ctx = tool_context(&dir, &fs, &exec);
         let cfg = session_config(&dir);
+        let policy = AllowlistPolicy::v1();
+        let mut approver = RecordingApprover::new(hephaestus_events::ApprovalDecision::AllowOnce);
         let tools = hephaestus_tools::catalog();
 
         let mut events: Vec<Result<ProviderEvent, ProviderError>> = Vec::new();
@@ -883,7 +1033,17 @@ mod tests {
         let provider = ScriptedProvider::new(witness(&[]), events);
 
         run_step(
-            &mut sink, &clock, &provider, &mut w, false, step, &cfg, &tools, &ctx,
+            &mut sink,
+            &clock,
+            &provider,
+            &tools,
+            &ctx,
+            &policy,
+            &mut approver,
+            &mut w,
+            false,
+            step,
+            &cfg,
         )
         .unwrap();
 
@@ -927,13 +1087,25 @@ mod tests {
         let exec = hephaestus_tools::LocalExecOperations::new().unwrap();
         let ctx = tool_context(&dir, &fs, &exec);
         let cfg = session_config(&dir);
+        let policy = AllowlistPolicy::v1();
+        let mut approver = RecordingApprover::new(hephaestus_events::ApprovalDecision::AllowOnce);
         let tools = hephaestus_tools::catalog();
 
         let events = vec![Ok(finished(StopReason::EndTurn, None, false))];
         let provider = ScriptedProvider::new(witness(&[]), events);
 
         run_step(
-            &mut sink, &clock, &provider, &mut w, false, step, &cfg, &tools, &ctx,
+            &mut sink,
+            &clock,
+            &provider,
+            &tools,
+            &ctx,
+            &policy,
+            &mut approver,
+            &mut w,
+            false,
+            step,
+            &cfg,
         )
         .unwrap();
 
@@ -969,6 +1141,8 @@ mod tests {
         let exec = hephaestus_tools::LocalExecOperations::new().unwrap();
         let ctx = tool_context(&dir, &fs, &exec);
         let cfg = session_config(&dir);
+        let policy = AllowlistPolicy::v1();
+        let mut approver = RecordingApprover::new(hephaestus_events::ApprovalDecision::AllowOnce);
         let tools = hephaestus_tools::catalog();
 
         // Identical prefix, and the provider reports a hit.
@@ -976,7 +1150,17 @@ mod tests {
         let provider = ScriptedProvider::new(witness(&[]), events);
 
         run_step(
-            &mut sink, &clock, &provider, &mut w, false, step, &cfg, &tools, &ctx,
+            &mut sink,
+            &clock,
+            &provider,
+            &tools,
+            &ctx,
+            &policy,
+            &mut approver,
+            &mut w,
+            false,
+            step,
+            &cfg,
         )
         .unwrap();
 
@@ -1009,6 +1193,8 @@ mod tests {
         let exec = hephaestus_tools::LocalExecOperations::new().unwrap();
         let ctx = tool_context(&dir, &fs, &exec);
         let cfg = session_config(&dir);
+        let policy = AllowlistPolicy::v1();
+        let mut approver = RecordingApprover::new(hephaestus_events::ApprovalDecision::AllowOnce);
         let tools = hephaestus_tools::catalog();
 
         // Identical prefix, no hit, but this attempt follows a transport retry.
@@ -1016,7 +1202,17 @@ mod tests {
         let provider = ScriptedProvider::new(witness(&[]), events);
 
         run_step(
-            &mut sink, &clock, &provider, &mut w, true, step, &cfg, &tools, &ctx,
+            &mut sink,
+            &clock,
+            &provider,
+            &tools,
+            &ctx,
+            &policy,
+            &mut approver,
+            &mut w,
+            true,
+            step,
+            &cfg,
         )
         .unwrap();
 
@@ -1052,13 +1248,25 @@ mod tests {
         let exec = hephaestus_tools::LocalExecOperations::new().unwrap();
         let ctx = tool_context(&dir, &fs, &exec);
         let cfg = session_config(&dir);
+        let policy = AllowlistPolicy::v1();
+        let mut approver = RecordingApprover::new(hephaestus_events::ApprovalDecision::AllowOnce);
         let tools = hephaestus_tools::catalog();
 
         let events = vec![Ok(finished(StopReason::EndTurn, None, false))];
         let provider = ScriptedProvider::new(witness(&[]), events);
 
         let outcome = run_step(
-            &mut sink, &clock, &provider, &mut w, false, step, &cfg, &tools, &ctx,
+            &mut sink,
+            &clock,
+            &provider,
+            &tools,
+            &ctx,
+            &policy,
+            &mut approver,
+            &mut w,
+            false,
+            step,
+            &cfg,
         )
         .unwrap();
         assert_eq!(outcome.usage, None);
@@ -1094,6 +1302,8 @@ mod tests {
         let exec = hephaestus_tools::LocalExecOperations::new().unwrap();
         let ctx = tool_context(&dir, &fs, &exec);
         let cfg = session_config(&dir);
+        let policy = AllowlistPolicy::v1();
+        let mut approver = RecordingApprover::new(hephaestus_events::ApprovalDecision::AllowOnce);
         let tools = hephaestus_tools::catalog();
 
         let diagnostics = ShapingDiagnostics {
@@ -1105,7 +1315,17 @@ mod tests {
         let provider = ScriptedProvider::new(witness(&[]), events).with_diagnostics(diagnostics);
 
         run_step(
-            &mut sink, &clock, &provider, &mut w, false, step, &cfg, &tools, &ctx,
+            &mut sink,
+            &clock,
+            &provider,
+            &tools,
+            &ctx,
+            &policy,
+            &mut approver,
+            &mut w,
+            false,
+            step,
+            &cfg,
         )
         .unwrap();
 
@@ -1139,6 +1359,8 @@ mod tests {
         let exec = hephaestus_tools::LocalExecOperations::new().unwrap();
         let ctx = tool_context(&dir, &fs, &exec);
         let cfg = session_config(&dir);
+        let policy = AllowlistPolicy::v1();
+        let mut approver = RecordingApprover::new(hephaestus_events::ApprovalDecision::AllowOnce);
         let tools = hephaestus_tools::catalog();
 
         let call0 = tool_call("t0", 0, "read");
@@ -1151,7 +1373,17 @@ mod tests {
         let provider = ScriptedProvider::new(witness(&[]), events);
 
         run_step(
-            &mut sink, &clock, &provider, &mut w, false, step, &cfg, &tools, &ctx,
+            &mut sink,
+            &clock,
+            &provider,
+            &tools,
+            &ctx,
+            &policy,
+            &mut approver,
+            &mut w,
+            false,
+            step,
+            &cfg,
         )
         .unwrap();
 
@@ -1159,6 +1391,580 @@ mod tests {
         // `run_step` built `calls` in encounter order instead of slot order, the `.unwrap()`
         // above would already have panicked.
         assert_eq!(hephaestus_events::validate(sink.log()), Ok(()));
+    }
+
+    // ==== Task 6.5: the orchestrator gate and the Approver ====
+    //
+    // `orchestrator.rs`'s own test module covers `gate()` in isolation (every
+    // `PolicyDecision` x `ApprovalDecision` combination, including `TimedOut`/`Cancelled`,
+    // which the plan's seven tests below don't otherwise exercise end to end). These seven
+    // prove the seam wired INTO `run_step`: the speculative gate at `ToolCallParsed` time and
+    // the full gate in the post-`AssistantMessage` batch.
+
+    /// A `Policy` test double returning a fixed decision for every call, regardless of name or
+    /// args. `AllowlistPolicy` can only ever `Deny` nothing and `Ask` for `bash` — these tests
+    /// need a policy that denies/asks about an arbitrary (non-bash) tool too.
+    struct FixedPolicy(PolicyDecision);
+
+    impl Policy for FixedPolicy {
+        fn decide(&self, _call: &ToolCallRef, _cwd: &Path) -> PolicyDecision {
+            self.0.clone()
+        }
+    }
+
+    fn tool_result_outcome(sink: &MemorySink) -> ToolOutcome {
+        sink.log()
+            .events()
+            .iter()
+            .find_map(|e| match &e.body {
+                EventBody::Surface(SurfaceEvent::ToolResult(r)) => Some(r.outcome.clone()),
+                _ => None,
+            })
+            .expect("exactly one ToolResult must have been appended")
+    }
+
+    fn approval_requested_present(sink: &MemorySink) -> bool {
+        sink.log().events().iter().any(|e| {
+            matches!(
+                &e.body,
+                EventBody::Journal(JournalEvent::ApprovalRequested { .. })
+            )
+        })
+    }
+
+    // ---- 1: denied_bash_never_runs_and_pairs_synthetic ----
+
+    #[test]
+    fn denied_bash_never_runs_and_pairs_synthetic() {
+        let step = StepId::new(0, 0);
+        let mut sink = sink_with_preamble_and_step(step);
+        let clock = FixedClock::new(0);
+        let mut w = None;
+
+        let dir = std::env::temp_dir().join("hephaestus-core-step-test-deny-bash");
+        std::fs::create_dir_all(&dir).unwrap();
+        let fs = hephaestus_tools::LocalFsOperations;
+        let exec = hephaestus_tools::LocalExecOperations::new().unwrap();
+        let ctx = tool_context(&dir, &fs, &exec);
+        let cfg = session_config(&dir);
+
+        let policy = FixedPolicy(PolicyDecision::Deny {
+            reason: "bash is denied for this test".to_string(),
+        });
+        let mut approver = RecordingApprover::new(hephaestus_events::ApprovalDecision::AllowOnce);
+
+        let started: Arc<Mutex<Vec<u64>>> = Arc::new(Mutex::new(Vec::new()));
+        let recording = RecordingTool {
+            name: "bash",
+            clock_source: Arc::new(AtomicU64::new(0)),
+            started_at_ms: started.clone(),
+            started_at_instant: Arc::new(Mutex::new(Vec::new())),
+            signal: None,
+        };
+        let tools: Vec<Box<dyn Tool>> = vec![Box::new(recording)];
+
+        let call = tool_call("t1", 0, "bash");
+        let events = vec![
+            tool_call_parsed(0, call.clone()),
+            Ok(finished(StopReason::ToolUse, None, false)),
+        ];
+        let provider = ScriptedProvider::new(witness(&[]), events);
+
+        run_step(
+            &mut sink,
+            &clock,
+            &provider,
+            &tools,
+            &ctx,
+            &policy,
+            &mut approver,
+            &mut w,
+            false,
+            step,
+            &cfg,
+        )
+        .unwrap();
+
+        assert_eq!(started.lock().unwrap().len(), 0, "bash must never execute");
+        assert!(
+            approver.prompts.is_empty(),
+            "a Deny never asks the approver"
+        );
+        assert!(
+            !approval_requested_present(&sink),
+            "a policy Deny never appends ApprovalRequested"
+        );
+        assert_eq!(
+            tool_result_outcome(&sink),
+            ToolOutcome::Synthetic {
+                reason: SyntheticReason::Denied,
+                message: "bash is denied for this test".to_string(),
+            }
+        );
+        assert_eq!(hephaestus_events::validate(sink.log()), Ok(()));
+    }
+
+    // ---- 2: ask_approved_runs ----
+
+    #[test]
+    fn ask_approved_runs() {
+        let step = StepId::new(0, 0);
+        let mut sink = sink_with_preamble_and_step(step);
+        let clock = FixedClock::new(0);
+        let mut w = None;
+
+        let dir = std::env::temp_dir().join("hephaestus-core-step-test-ask-approved");
+        std::fs::create_dir_all(&dir).unwrap();
+        let fs = hephaestus_tools::LocalFsOperations;
+        let exec = hephaestus_tools::LocalExecOperations::new().unwrap();
+        let ctx = tool_context(&dir, &fs, &exec);
+        let cfg = session_config(&dir);
+
+        let policy = FixedPolicy(PolicyDecision::Ask {
+            summary: "needs a human look".to_string(),
+        });
+        let mut approver = RecordingApprover::new(hephaestus_events::ApprovalDecision::AllowOnce);
+
+        let started: Arc<Mutex<Vec<u64>>> = Arc::new(Mutex::new(Vec::new()));
+        let recording = RecordingTool {
+            name: "read",
+            clock_source: Arc::new(AtomicU64::new(0)),
+            started_at_ms: started.clone(),
+            started_at_instant: Arc::new(Mutex::new(Vec::new())),
+            signal: None,
+        };
+        let tools: Vec<Box<dyn Tool>> = vec![Box::new(recording)];
+
+        let call = tool_call("t1", 0, "read");
+        let events = vec![
+            tool_call_parsed(0, call.clone()),
+            Ok(finished(StopReason::ToolUse, None, false)),
+        ];
+        let provider = ScriptedProvider::new(witness(&[]), events);
+
+        run_step(
+            &mut sink,
+            &clock,
+            &provider,
+            &tools,
+            &ctx,
+            &policy,
+            &mut approver,
+            &mut w,
+            false,
+            step,
+            &cfg,
+        )
+        .unwrap();
+
+        assert_eq!(
+            started.lock().unwrap().len(),
+            1,
+            "the approved read must run"
+        );
+        assert_eq!(approver.prompts.len(), 1);
+        assert_eq!(approver.prompts[0].call, call);
+
+        let order: Vec<&str> = sink
+            .log()
+            .events()
+            .iter()
+            .filter_map(|e| match &e.body {
+                EventBody::Journal(JournalEvent::ApprovalRequested { .. }) => Some("requested"),
+                EventBody::Journal(JournalEvent::ApprovalDecided { .. }) => Some("decided"),
+                EventBody::Surface(SurfaceEvent::ToolResult(_)) => Some("result"),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            order,
+            vec!["requested", "decided", "result"],
+            "ApprovalRequested then ApprovalDecided then the tool runs"
+        );
+        assert!(
+            matches!(tool_result_outcome(&sink), ToolOutcome::Ok { .. }),
+            "the tool ran, so its result is Ok, not Synthetic"
+        );
+        assert_eq!(hephaestus_events::validate(sink.log()), Ok(()));
+    }
+
+    // ---- 3: ask_denied_pairs_synthetic ----
+
+    #[test]
+    fn ask_denied_pairs_synthetic() {
+        let step = StepId::new(0, 0);
+        let mut sink = sink_with_preamble_and_step(step);
+        let clock = FixedClock::new(0);
+        let mut w = None;
+
+        let dir = std::env::temp_dir().join("hephaestus-core-step-test-ask-denied");
+        std::fs::create_dir_all(&dir).unwrap();
+        let fs = hephaestus_tools::LocalFsOperations;
+        let exec = hephaestus_tools::LocalExecOperations::new().unwrap();
+        let ctx = tool_context(&dir, &fs, &exec);
+        let cfg = session_config(&dir);
+
+        let policy = FixedPolicy(PolicyDecision::Ask {
+            summary: "needs a human look".to_string(),
+        });
+        let mut approver = RecordingApprover::new(hephaestus_events::ApprovalDecision::Deny);
+
+        let started: Arc<Mutex<Vec<u64>>> = Arc::new(Mutex::new(Vec::new()));
+        let recording = RecordingTool {
+            name: "read",
+            clock_source: Arc::new(AtomicU64::new(0)),
+            started_at_ms: started.clone(),
+            started_at_instant: Arc::new(Mutex::new(Vec::new())),
+            signal: None,
+        };
+        let tools: Vec<Box<dyn Tool>> = vec![Box::new(recording)];
+
+        let call = tool_call("t1", 0, "read");
+        let events = vec![
+            tool_call_parsed(0, call.clone()),
+            Ok(finished(StopReason::ToolUse, None, false)),
+        ];
+        let provider = ScriptedProvider::new(witness(&[]), events);
+
+        run_step(
+            &mut sink,
+            &clock,
+            &provider,
+            &tools,
+            &ctx,
+            &policy,
+            &mut approver,
+            &mut w,
+            false,
+            step,
+            &cfg,
+        )
+        .unwrap();
+
+        assert_eq!(
+            started.lock().unwrap().len(),
+            0,
+            "a denied read must never run"
+        );
+        assert!(
+            approval_requested_present(&sink),
+            "ApprovalRequested must be present — the human WAS asked"
+        );
+        assert_eq!(approver.prompts.len(), 1);
+        assert!(matches!(
+            tool_result_outcome(&sink),
+            ToolOutcome::Synthetic {
+                reason: SyntheticReason::Denied,
+                ..
+            }
+        ));
+        assert_eq!(hephaestus_events::validate(sink.log()), Ok(()));
+    }
+
+    // ---- 4: speculative_read_is_gated ----
+
+    #[test]
+    fn speculative_read_is_gated() {
+        let step = StepId::new(0, 0);
+        let mut sink = sink_with_preamble_and_step(step);
+        let clock = FixedClock::new(0);
+        let mut w = None;
+
+        let dir = std::env::temp_dir().join("hephaestus-core-step-test-spec-gated");
+        std::fs::create_dir_all(&dir).unwrap();
+        let fs = hephaestus_tools::LocalFsOperations;
+        let exec = hephaestus_tools::LocalExecOperations::new().unwrap();
+        let ctx = tool_context(&dir, &fs, &exec);
+        let cfg = session_config(&dir);
+
+        // A Deny-EVERYTHING policy, including reads — which `AllowlistPolicy` could never
+        // produce (it only ever inspects `bash`). Proves the speculation gate itself: `read`
+        // is speculation-safe, but must NOT start on `ToolCallParsed` once the gate would deny
+        // it (core spec §5.1).
+        let policy = FixedPolicy(PolicyDecision::Deny {
+            reason: "reads are denied for this test".to_string(),
+        });
+        let mut approver = RecordingApprover::new(hephaestus_events::ApprovalDecision::AllowOnce);
+
+        let started: Arc<Mutex<Vec<u64>>> = Arc::new(Mutex::new(Vec::new()));
+        let recording = RecordingTool {
+            name: "read",
+            clock_source: Arc::new(AtomicU64::new(0)),
+            started_at_ms: started.clone(),
+            started_at_instant: Arc::new(Mutex::new(Vec::new())),
+            signal: None,
+        };
+        let tools: Vec<Box<dyn Tool>> = vec![Box::new(recording)];
+
+        let call = tool_call("t1", 0, "read");
+        let events = vec![
+            tool_call_parsed(0, call.clone()),
+            Ok(finished(StopReason::ToolUse, None, false)),
+        ];
+        let provider = ScriptedProvider::new(witness(&[]), events);
+
+        run_step(
+            &mut sink,
+            &clock,
+            &provider,
+            &tools,
+            &ctx,
+            &policy,
+            &mut approver,
+            &mut w,
+            false,
+            step,
+            &cfg,
+        )
+        .unwrap();
+
+        assert_eq!(
+            started.lock().unwrap().len(),
+            0,
+            "the speculation-safe read must NOT run once the gate denies it"
+        );
+        assert!(approver.prompts.is_empty(), "a Deny never asks");
+        assert_eq!(
+            tool_result_outcome(&sink),
+            ToolOutcome::Synthetic {
+                reason: SyntheticReason::Denied,
+                message: "reads are denied for this test".to_string(),
+            }
+        );
+        assert_eq!(hephaestus_events::validate(sink.log()), Ok(()));
+    }
+
+    // ---- 5: allow_all_policy_runs_the_batch ----
+
+    #[test]
+    fn allow_all_policy_runs_the_batch() {
+        let step = StepId::new(0, 0);
+        let mut sink = sink_with_preamble_and_step(step);
+        let clock = FixedClock::new(0);
+        let mut w = None;
+
+        let dir = std::env::temp_dir().join("hephaestus-core-step-test-allow-all");
+        std::fs::create_dir_all(&dir).unwrap();
+        let fs = hephaestus_tools::LocalFsOperations;
+        let exec = hephaestus_tools::LocalExecOperations::new().unwrap();
+        let ctx = tool_context(&dir, &fs, &exec);
+        let cfg = session_config(&dir);
+
+        // The REAL v1 policy — regression against over-gating: core spec §6 says only `bash`
+        // ever consults the allowlist, so read/write/edit/grep/glob must all still run.
+        let policy = AllowlistPolicy::v1();
+        let mut approver = RecordingApprover::new(hephaestus_events::ApprovalDecision::AllowOnce);
+
+        let names: [&str; 5] = ["read", "write", "edit", "grep", "glob"];
+        let mut tools: Vec<Box<dyn Tool>> = Vec::new();
+        let mut calls: Vec<ToolCallRef> = Vec::new();
+        let mut starts: Vec<Arc<Mutex<Vec<u64>>>> = Vec::new();
+        for (slot, raw_name) in names.iter().enumerate() {
+            let name: &'static str = raw_name;
+            let started = Arc::new(Mutex::new(Vec::new()));
+            tools.push(Box::new(RecordingTool {
+                name,
+                clock_source: Arc::new(AtomicU64::new(0)),
+                started_at_ms: started.clone(),
+                started_at_instant: Arc::new(Mutex::new(Vec::new())),
+                signal: None,
+            }));
+            calls.push(tool_call(&format!("t{slot}"), slot as u16, name));
+            starts.push(started);
+        }
+
+        let mut events: Vec<Result<ProviderEvent, ProviderError>> = calls
+            .iter()
+            .enumerate()
+            .map(|(i, call)| tool_call_parsed(i as u32, call.clone()))
+            .collect();
+        events.push(Ok(finished(StopReason::ToolUse, None, false)));
+        let provider = ScriptedProvider::new(witness(&[]), events);
+
+        let outcome = run_step(
+            &mut sink,
+            &clock,
+            &provider,
+            &tools,
+            &ctx,
+            &policy,
+            &mut approver,
+            &mut w,
+            false,
+            step,
+            &cfg,
+        )
+        .unwrap();
+
+        assert_eq!(outcome.calls.len(), 5);
+        for (name, started) in names.iter().zip(starts.iter()) {
+            assert_eq!(
+                started.lock().unwrap().len(),
+                1,
+                "{name} must run exactly once under the v1 policy"
+            );
+        }
+
+        let any_denied = sink.log().events().iter().any(|e| {
+            matches!(
+                &e.body,
+                EventBody::Surface(SurfaceEvent::ToolResult(r))
+                    if matches!(
+                        r.outcome,
+                        ToolOutcome::Synthetic { reason: SyntheticReason::Denied, .. }
+                    )
+            )
+        });
+        assert!(
+            !any_denied,
+            "none of these five tools should ever be gated away"
+        );
+        assert_eq!(hephaestus_events::validate(sink.log()), Ok(()));
+    }
+
+    // ---- 6: tool_batch_invalidated_lands_message_and_skips_batch ----
+
+    #[test]
+    fn tool_batch_invalidated_lands_message_and_skips_batch() {
+        let step = StepId::new(0, 0);
+        let mut sink = sink_with_preamble_and_step(step);
+        let clock = FixedClock::new(0);
+        let mut w = None;
+
+        let dir = std::env::temp_dir().join("hephaestus-core-step-test-invalidated");
+        std::fs::create_dir_all(&dir).unwrap();
+        let fs = hephaestus_tools::LocalFsOperations;
+        let exec = hephaestus_tools::LocalExecOperations::new().unwrap();
+        let ctx = tool_context(&dir, &fs, &exec);
+        let cfg = session_config(&dir);
+
+        /// Counts every `decide` call so the test can prove the deferred, gate-carrying batch
+        /// path never runs at all once invalidated: only the speculative check at
+        /// `ToolCallParsed` time (for the one speculation-safe `read`) may call `decide` here.
+        struct CountingAllowPolicy(Arc<Mutex<u32>>);
+        impl Policy for CountingAllowPolicy {
+            fn decide(&self, _call: &ToolCallRef, _cwd: &Path) -> PolicyDecision {
+                *self.0.lock().unwrap() += 1;
+                PolicyDecision::Allow
+            }
+        }
+
+        let decide_calls: Arc<Mutex<u32>> = Arc::new(Mutex::new(0));
+        let policy = CountingAllowPolicy(decide_calls.clone());
+        let mut approver = RecordingApprover::new(hephaestus_events::ApprovalDecision::AllowOnce);
+
+        let read_started: Arc<Mutex<Vec<u64>>> = Arc::new(Mutex::new(Vec::new()));
+        let read_tool = RecordingTool {
+            name: "read",
+            clock_source: Arc::new(AtomicU64::new(0)),
+            started_at_ms: read_started.clone(),
+            started_at_instant: Arc::new(Mutex::new(Vec::new())),
+            signal: None,
+        };
+        let write_tool = RecordingTool {
+            name: "write",
+            clock_source: Arc::new(AtomicU64::new(0)),
+            started_at_ms: Arc::new(Mutex::new(Vec::new())),
+            started_at_instant: Arc::new(Mutex::new(Vec::new())),
+            signal: None,
+        };
+        let tools: Vec<Box<dyn Tool>> = vec![Box::new(read_tool), Box::new(write_tool)];
+
+        let call_read = tool_call("t0", 0, "read");
+        let call_write = tool_call("t1", 1, "write");
+        let events = vec![
+            tool_call_parsed(0, call_read.clone()),
+            tool_call_parsed(1, call_write.clone()),
+            Ok(ProviderEvent::ToolBatchInvalidated {
+                reason: BatchInvalidation::LengthStop,
+            }),
+            Ok(finished(StopReason::MaxTokens, None, false)),
+        ];
+        let provider = ScriptedProvider::new(witness(&[]), events);
+
+        let outcome = run_step(
+            &mut sink,
+            &clock,
+            &provider,
+            &tools,
+            &ctx,
+            &policy,
+            &mut approver,
+            &mut w,
+            false,
+            step,
+            &cfg,
+        )
+        .unwrap();
+
+        assert_eq!(outcome.stop_reason, StopReason::MaxTokens);
+        assert_eq!(
+            outcome.calls,
+            vec![call_read.clone(), call_write.clone()],
+            "the declared calls still come back — this is the seam void_batch (Task 7) reads"
+        );
+
+        let message = sink
+            .log()
+            .events()
+            .iter()
+            .find_map(|e| match &e.body {
+                EventBody::Surface(SurfaceEvent::AssistantMessage(m)) => Some(m.clone()),
+                _ => None,
+            })
+            .expect("the AssistantMessage must still land (core spec §8.3 step 2)");
+        assert_eq!(message.stop_reason, StopReason::MaxTokens);
+        assert_eq!(message.calls, vec![call_read, call_write]);
+
+        let dispatched = sink.log().events().iter().any(|e| {
+            matches!(
+                &e.body,
+                EventBody::Journal(JournalEvent::ToolCallDispatched { .. })
+            )
+        });
+        assert!(
+            !dispatched,
+            "the batch must not run at all once invalidated"
+        );
+        assert!(
+            sink.log()
+                .events()
+                .iter()
+                .all(|e| !matches!(&e.body, EventBody::Surface(SurfaceEvent::ToolResult(_)))),
+            "no ToolResult — Task 7's void_batch is what pairs these, not this task"
+        );
+        assert!(
+            !approval_requested_present(&sink),
+            "the gate is never consulted for a voided batch"
+        );
+        assert_eq!(
+            *decide_calls.lock().unwrap(),
+            1,
+            "decide runs once, for the speculative read check, before the invalidation is even \
+             known — never again for the (never-run) deferred batch"
+        );
+        assert!(approver.prompts.is_empty());
+
+        // `validate()` is NOT clean here, by design: the two declared calls have no
+        // `ToolResult` yet — pairing a voided batch's calls with `Synthetic { TruncatedBatch }`
+        // is Task 7's `void_batch`, not this task's (module doc, and the plan's Task 6.5
+        // acceptance criteria). Asserting the log's exact, expected shape — precisely these two
+        // `UnansweredCall`s and nothing else — is the honest version of "clean" for this path:
+        // no unexpected violation (an orphan result, a slot mismatch, a stray dispatch) snuck
+        // in alongside the one gap this task deliberately leaves for Task 7 to close.
+        assert_eq!(
+            hephaestus_events::validate(sink.log()),
+            Err(vec![
+                hephaestus_events::LogViolation::UnansweredCall {
+                    step,
+                    call: ToolCallId::new("t0"),
+                },
+                hephaestus_events::LogViolation::UnansweredCall {
+                    step,
+                    call: ToolCallId::new("t1"),
+                },
+            ])
+        );
     }
 
     // A dummy use so `AppendError` stays imported for future negative-path tests without

@@ -15,10 +15,12 @@
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
+pub mod approver;
 pub mod bash;
 pub mod config;
 pub mod dispatch;
 pub mod eviction;
+pub mod orchestrator;
 pub mod policy;
 pub mod prompt;
 pub mod sandboxed;
@@ -26,9 +28,11 @@ pub mod session;
 pub mod sink;
 pub mod step;
 
+pub use approver::{ApprovalDecision, ApprovalPrompt, Approver, RecordingApprover};
 pub use bash::{Command, commands_invoked};
 pub use config::SessionConfig;
 pub use eviction::{estimate_tokens, record_result};
+pub use orchestrator::{GateOutcome, gate};
 pub use policy::{AllowlistPolicy, Policy, PolicyDecision};
 pub use prompt::{HARNESS_IDENTITY, assemble_system_prompt, read_project_instructions};
 pub use sandboxed::{SandboxedExec, is_runner_failure};
