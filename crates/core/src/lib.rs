@@ -17,12 +17,14 @@
 
 pub mod bash;
 pub mod config;
+pub mod dispatch;
 pub mod eviction;
 pub mod policy;
 pub mod prompt;
 pub mod sandboxed;
 pub mod session;
 pub mod sink;
+pub mod step;
 
 pub use bash::{Command, commands_invoked};
 pub use config::SessionConfig;
@@ -32,3 +34,4 @@ pub use prompt::{HARNESS_IDENTITY, assemble_system_prompt, read_project_instruct
 pub use sandboxed::{SandboxedExec, is_runner_failure};
 pub use session::author_preamble;
 pub use sink::{Clock, EventSink, FixedClock, MemorySink, SinkError, StorageFailure, SystemClock};
+pub use step::{StepError, StepOutcome, run_step, speculation_safe};

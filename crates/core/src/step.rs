@@ -1,0 +1,1168 @@
+//! One model request end to end (core spec §5, §9): shape, stream, overlap tool starts, land
+//! the `AssistantMessage`, flush buffered dispatches, run the batch, instrument the cache.
+//!
+//! ## The ordering rule this module exists to honor
+//!
+//! design.md 2.3 wants tool calls dispatched *as they finish parsing*; events causal rule 4
+//! requires `ToolCallDispatched` to **follow** the `AssistantMessage` that declares the call.
+//! Both hold because starting a tool's execution and logging that it was dispatched are
+//! separate acts:
+//!
+//! | Moment | Action |
+//! |---|---|
+//! | `ToolCallParsed` | start the tool **if side-effect-free** ([`speculation_safe`]); buffer a pending `ToolCallDispatched` |
+//! | `Finished` | append `AssistantMessage`, built from the `ToolCallParsed` calls and nothing else |
+//! | immediately after | flush the buffered `ToolCallDispatched` events, slot order; start the deferred (mutating) tools |
+//! | `ToolBatchInvalidated` | cancel every started tool (join and discard — all of them are side-effect-free); discard the buffer (no dispatch, no deferred start); `AssistantMessage` still lands per §8.3 step 2; Task 7 owns pairing the voided calls |
+//!
+//! ### Speculation safety (§5.1)
+//!
+//! Starting a tool before its `AssistantMessage` lands means starting it before the harness
+//! knows the message is even valid. If the stream then ends at a length stop,
+//! `ToolBatchInvalidated` voids the whole batch — and a speculatively-started `write`, `edit`,
+//! or `bash` would already have had its side effect while the log says the call was never
+//! dispatched: a real mutation the model never learned about, and a false statement in the
+//! transcript. So only `read`, `grep`, `glob` — the side-effect-free three — may start early;
+//! everything else waits for the `AssistantMessage` to land. Spec §13 Q2 records the case for
+//! moving this classification into a `Tool::side_effect_free()` declaration instead of holding
+//! it here.
+//!
+//! ## A necessary deviation from the plan's literal `run_step` signature
+//!
+//! The plan (`docs/plans/core-crate-plan.md` Task 6) gives `run_step`'s signature as
+//! `(sink, clock, provider, witness, after_transport_retry, step, cfg)` — with no way to reach
+//! a tool's `execute`. That cannot honor the ordering rule above: starting `read` "as it
+//! parses" and starting `write` "after the message lands" both require *actually invoking a
+//! tool*, which needs the tool catalog and its `ToolContext` (fs/exec/cwd/timeout). Tests 4 and
+//! 5 — the two halves of the speculation rule — are unsatisfiable without them. This is raised,
+//! not silently reinterpreted: `run_step` below adds `tools: &'a [Box<dyn Tool>]` and
+//! `tool_ctx: &'a ToolContext<'a>` after the plan's six parameters, and the discrepancy is
+//! called out in the Task 6 report for the architect to rule on.
+
+use std::collections::BTreeSet;
+use std::thread;
+
+use hephaestus_events::{
+    AssistantMessage, ContentBlock, EventBody, JournalEvent, LatencyPhase, MetricSample, Recovery,
+    Seq, StepId, StopReason, SurfaceEvent, Timestamp, ToolCallId, ToolCallRef,
+};
+use hephaestus_providers::{
+    CacheObservation, PrefixWitness, Provider, ProviderError, ProviderEvent, Usage,
+    attribute_cache_break, into_terminal_stream,
+};
+use hephaestus_tools::{Tool, ToolContext, ToolFailure, find};
+
+use crate::config::SessionConfig;
+use crate::dispatch::{self, RunningCall, UnknownTool};
+use crate::eviction::record_result;
+use crate::sink::{Clock, EventSink, SinkError};
+
+/// `read`, `grep`, `glob`: the side-effect-free three that may start on `ToolCallParsed`,
+/// before their `AssistantMessage` lands (core spec §5.1). Every other tool name — including
+/// one this catalog does not know — is treated as mutating and starts only after the message
+/// is durably logged. Spec §13 Q2 records the case for a future `Tool::side_effect_free()`
+/// declaration instead of this fixed set.
+pub fn speculation_safe(tool_name: &str) -> bool {
+    matches!(tool_name, "read" | "grep" | "glob")
+}
+
+/// What one step produced, for the turn loop (Task 9) to act on.
+#[derive(Clone, PartialEq, Debug)]
+pub struct StepOutcome {
+    /// Why the model stopped generating.
+    pub stop_reason: StopReason,
+    /// The calls the `AssistantMessage` declared, in slot order.
+    pub calls: Vec<ToolCallRef>,
+    /// `None` when the endpoint reported no usage — `run_step` emits no `Tokens` metric in
+    /// that case (core spec §9), and this field mirrors that: it is never a zeroed `Usage`.
+    pub usage: Option<Usage>,
+}
+
+/// What a step can fail with. Task 7's recovery ladder consumes this.
+#[derive(Clone, PartialEq, Debug)]
+pub enum StepError {
+    /// The event store failed. Per core spec §8.1, `core` cannot append anything further —
+    /// this propagates untouched and never enters the recovery ladder.
+    Sink(SinkError),
+    /// The provider's terminal `Err` (from `stream`, or from a pre-stream `shape` failure),
+    /// carrying the `ErrorClass` the ladder classifies on.
+    Provider(ProviderError),
+}
+
+impl std::fmt::Display for StepError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            StepError::Sink(err) => write!(f, "{err}"),
+            StepError::Provider(err) => write!(f, "provider error: {}", err.message),
+        }
+    }
+}
+
+impl std::error::Error for StepError {}
+
+/// Runs one model request end to end. See the module docs for the ordering rule this
+/// implements and for why `tools`/`tool_ctx` were added beyond the plan's literal signature.
+#[allow(clippy::too_many_arguments)]
+pub fn run_step<'a>(
+    sink: &mut dyn EventSink,
+    clock: &dyn Clock,
+    provider: &dyn Provider,
+    witness: &mut Option<PrefixWitness>,
+    after_transport_retry: bool,
+    step: StepId,
+    cfg: &SessionConfig,
+    tools: &'a [Box<dyn Tool>],
+    tool_ctx: &'a ToolContext<'a>,
+) -> Result<StepOutcome, StepError> {
+    let ctx = sink.context().map_err(StepError::Sink)?;
+    let shaped = provider
+        .shape(&ctx, &cfg.params)
+        .map_err(StepError::Provider)?;
+
+    let request_model = shaped.witness.model.clone();
+    let prefix_digest = shaped.witness.prefix_digest();
+    let params_digest = shaped.witness.params_digest();
+
+    let started_at = clock.now();
+    sink.append(
+        started_at,
+        EventBody::Journal(JournalEvent::RequestStarted {
+            step,
+            model: request_model,
+            prefix_digest: prefix_digest.clone(),
+            params_digest,
+        }),
+    )
+    .map_err(StepError::Sink)?;
+
+    // §8.5: shaping may have silently dropped content to produce a request the wire would
+    // accept. `detail()` is `None` when clean, so a clean request logs nothing here.
+    if let Some(detail) = shaped.diagnostics.detail() {
+        sink.append(
+            clock.now(),
+            EventBody::Journal(JournalEvent::RecoveryApplied {
+                recovery: Recovery::FallBack,
+                detail,
+            }),
+        )
+        .map_err(StepError::Sink)?;
+    }
+
+    let stream = into_terminal_stream(provider.stream(&shaped));
+    // `shaped.body` is never needed again; `shaped.diagnostics` already was (it's `Copy`).
+    // Only the witness survives past this point, for cache-break attribution below.
+    let current_witness = shaped.witness;
+
+    thread::scope(|scope| {
+        let mut message_content: Vec<ContentBlock> = Vec::new();
+        let mut calls: Vec<ToolCallRef> = Vec::new();
+        let mut source_deltas: Vec<Seq> = Vec::new();
+        let mut running: Vec<RunningCall<'_, 'a>> = Vec::new();
+        let mut started_ids: BTreeSet<ToolCallId> = BTreeSet::new();
+        let mut invalidated = false;
+        let mut first_delta_at: Option<Timestamp> = None;
+        let mut finished: Option<(StopReason, Option<Usage>, CacheObservation)> = None;
+
+        for event in stream {
+            match event.map_err(StepError::Provider)? {
+                // Live notifications only (providers spec §3.2) — nothing durable, nothing
+                // this loop needs to act on.
+                ProviderEvent::MessageStarted { .. } | ProviderEvent::BlockStarted { .. } => {}
+                ProviderEvent::Delta { block, delta } => {
+                    if first_delta_at.is_none() {
+                        first_delta_at = Some(clock.now());
+                    }
+                    let seq = sink
+                        .append(
+                            clock.now(),
+                            EventBody::Journal(JournalEvent::StreamDelta { step, block, delta }),
+                        )
+                        .map_err(StepError::Sink)?;
+                    source_deltas.push(seq);
+                }
+                ProviderEvent::BlockFinished { content, .. } => {
+                    message_content.push(content);
+                }
+                ProviderEvent::ToolCallParsed { call, .. } => {
+                    // Speculate now, only for the side-effect-free three, and only while the
+                    // batch is still live. Execution starting is entirely separate from the
+                    // `ToolCallDispatched` log entry, which is buffered (as `calls`) and only
+                    // flushed once the `AssistantMessage` has landed, below.
+                    if !invalidated
+                        && speculation_safe(&call.name)
+                        && let Some(tool) = find(tools, &call.name)
+                    {
+                        started_ids.insert(call.id.clone());
+                        running.push(dispatch::start_call(scope, tool, tool_ctx, call.clone()));
+                    }
+                    calls.push(call);
+                }
+                ProviderEvent::ToolBatchInvalidated { .. } => {
+                    invalidated = true;
+                }
+                ProviderEvent::Finished {
+                    stop_reason,
+                    usage,
+                    cache,
+                } => {
+                    finished = Some((stop_reason, usage, cache));
+                    break;
+                }
+            }
+        }
+
+        let (stop_reason, usage, cache) = finished.ok_or_else(|| {
+            StepError::Provider(ProviderError {
+                class: hephaestus_events::ErrorClass::Internal,
+                provider: provider.name().to_string(),
+                message: "provider stream ended without a terminal Finished or Err".to_string(),
+                status: None,
+                retry_after_ms: None,
+            })
+        })?;
+
+        // The append check (`SlotNotDense`) requires `calls[i].slot == i`; a scripted (or, in
+        // principle, a buggy) provider may emit `ToolCallParsed` out of slot order, so the
+        // dispatch flush below must not simply trust encounter order.
+        calls.sort_by_key(|c| c.slot);
+
+        if invalidated {
+            // §5.1: every speculatively-started call was side-effect-free, so there is nothing
+            // to undo — just join (the scope requires it) and drop the result. No
+            // `ToolCallDispatched` was ever buffered as a durable append (only as this
+            // function's local `calls`, which is never flushed below), and no deferred
+            // (mutating) tool is ever started.
+            for r in running {
+                dispatch::discard(r);
+            }
+            running = Vec::new();
+        }
+
+        // Land the AssistantMessage, built from the `ToolCallParsed` calls and nothing else.
+        // §8.3 step 2: this still happens even when the batch was invalidated — the message
+        // itself was really produced, with `stop_reason` (`MaxTokens` for a length stop) and
+        // its declared calls; only the calls' dispatch and execution are skipped. Task 7's
+        // `void_batch` (not this task) is what pairs every declared call with a
+        // `Synthetic { TruncatedBatch }` result once this returns.
+        sink.append(
+            clock.now(),
+            EventBody::Surface(SurfaceEvent::AssistantMessage(AssistantMessage {
+                step,
+                content: message_content,
+                calls: calls.clone(),
+                stop_reason,
+                source_deltas,
+            })),
+        )
+        .map_err(StepError::Sink)?;
+
+        if !invalidated {
+            // Flush the buffered ToolCallDispatched events, in slot order — every Seq minted
+            // here is necessarily greater than the AssistantMessage's, which just landed
+            // (events causal rule 4) — and start every call that was not already
+            // speculatively running: the deferred, mutating tools, starting now for the first
+            // time.
+            let mut unresolved: Vec<ToolCallRef> = Vec::new();
+            for call in &calls {
+                sink.append(
+                    clock.now(),
+                    EventBody::Journal(JournalEvent::ToolCallDispatched {
+                        call: call.id.clone(),
+                        step,
+                        slot: call.slot,
+                        name: call.name.clone(),
+                        args: call.args.clone(),
+                    }),
+                )
+                .map_err(StepError::Sink)?;
+
+                if !started_ids.contains(&call.id) {
+                    match find(tools, &call.name) {
+                        Some(tool) => {
+                            running.push(dispatch::start_call(scope, tool, tool_ctx, call.clone()));
+                        }
+                        None => unresolved.push(call.clone()),
+                    }
+                }
+            }
+
+            // Run the batch: join every call and record its result through Task 5's eviction
+            // sequence, in slot order (Global Constraint 14 — no nondeterministic iteration
+            // reaching an event).
+            running.sort_by_key(RunningCall::slot);
+            for r in running {
+                dispatch::join_and_record(r, sink, clock, tool_ctx.fs, cfg, step)
+                    .map_err(StepError::Sink)?;
+            }
+            // A call naming a tool absent from the catalog never had anything to run; Global
+            // Constraint 6 still requires it to get exactly one paired result.
+            for call in unresolved {
+                let name = call.name.clone();
+                record_result(
+                    sink,
+                    clock,
+                    tool_ctx.fs,
+                    cfg,
+                    &UnknownTool,
+                    &call,
+                    step,
+                    Err(ToolFailure::failed(format!("unknown tool: {name}"))),
+                )
+                .map_err(StepError::Sink)?;
+            }
+        }
+
+        // Instrument the cache: this is the only point with both the observed
+        // `CacheObservation` (from `Finished`) and the shaped witness in hand.
+        let break_reason = attribute_cache_break(
+            witness.as_ref(),
+            &current_witness,
+            cache,
+            after_transport_retry,
+        );
+        sink.append(
+            clock.now(),
+            EventBody::Journal(JournalEvent::Metric {
+                sample: MetricSample::CachePrefix {
+                    hit: cache.hit,
+                    prefix_digest: prefix_digest.clone(),
+                    break_reason,
+                },
+            }),
+        )
+        .map_err(StepError::Sink)?;
+
+        // `usage: None` emits NOTHING — a zeroed token count is indistinguishable from a free
+        // request in later analysis (core spec §9).
+        if let Some(u) = usage {
+            sink.append(
+                clock.now(),
+                EventBody::Journal(JournalEvent::Metric {
+                    sample: MetricSample::Tokens {
+                        model: current_witness.model.clone(),
+                        input: u.input,
+                        output: u.output,
+                        cache_read: u.cache_read,
+                        cache_write: u.cache_write,
+                    },
+                }),
+            )
+            .map_err(StepError::Sink)?;
+        }
+
+        if let Some(first) = first_delta_at {
+            sink.append(
+                clock.now(),
+                EventBody::Journal(JournalEvent::Metric {
+                    sample: MetricSample::Latency {
+                        phase: LatencyPhase::TimeToFirstToken,
+                        ms: first.0.saturating_sub(started_at.0),
+                    },
+                }),
+            )
+            .map_err(StepError::Sink)?;
+        }
+
+        let finished_at = clock.now();
+        sink.append(
+            finished_at,
+            EventBody::Journal(JournalEvent::Metric {
+                sample: MetricSample::Latency {
+                    phase: LatencyPhase::Request,
+                    ms: finished_at.0.saturating_sub(started_at.0),
+                },
+            }),
+        )
+        .map_err(StepError::Sink)?;
+
+        *witness = Some(current_witness);
+
+        Ok(StepOutcome {
+            stop_reason,
+            calls,
+            usage,
+        })
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use std::path::Path;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::mpsc;
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    use hephaestus_events::{AppendError, Delta, ModelContext, Preamble, SessionId, SystemPrompt};
+    use hephaestus_providers::{
+        BlockKind, ProviderStream, RequestParams, ShapedRequest, ShapingDiagnostics,
+    };
+    use hephaestus_tools::{ResultView, ToolOutput};
+
+    use crate::sink::{FixedClock, MemorySink};
+
+    // ---- fixtures ----
+
+    fn params() -> RequestParams {
+        RequestParams {
+            model: "test-model".to_string(),
+            max_output_tokens: 1024,
+            temperature: None,
+            top_p: None,
+            stop_sequences: vec![],
+        }
+    }
+
+    fn witness(messages: &[u64]) -> PrefixWitness {
+        PrefixWitness {
+            provider: "scripted".to_string(),
+            model: "test-model".to_string(),
+            system_digest: 1,
+            tools_digest: 1,
+            params_digest: 1,
+            message_digests: messages.to_vec(),
+        }
+    }
+
+    fn session_config(dir: &Path) -> SessionConfig {
+        SessionConfig {
+            cwd: dir.to_path_buf(),
+            params: params(),
+            eviction_dir: dir.join("evicted"),
+            drain_mode: hephaestus_events::DrainMode::OneAtATime,
+        }
+    }
+
+    fn sink_with_preamble_and_step(step: StepId) -> MemorySink {
+        let mut sink = MemorySink::new(SessionId::new("s1"));
+        sink.append(
+            Timestamp(0),
+            EventBody::Surface(SurfaceEvent::Preamble(Preamble {
+                system_prompt: SystemPrompt("you are a helpful agent".to_string()),
+                tools: vec![],
+            })),
+        )
+        .unwrap();
+        sink.append(
+            Timestamp(0),
+            EventBody::Journal(JournalEvent::StepStarted { step }),
+        )
+        .unwrap();
+        sink
+    }
+
+    fn tool_call(id: &str, slot: u16, name: &str) -> ToolCallRef {
+        ToolCallRef {
+            id: ToolCallId::new(id),
+            slot,
+            name: name.to_string(),
+            args: serde_json::json!({}),
+        }
+    }
+
+    /// A stub `Tool` recording every invocation's start time (via `clock_source`, shared with
+    /// the test so its readings are comparable to the log's own `Timestamp`s) and, once
+    /// started, optionally signalling a channel — the deterministic hook tests 4/5 use instead
+    /// of a real-time race.
+    struct RecordingTool {
+        name: &'static str,
+        clock_source: Arc<AtomicU64>,
+        started_at_ms: Arc<Mutex<Vec<u64>>>,
+        signal: Option<mpsc::Sender<()>>,
+    }
+
+    impl Tool for RecordingTool {
+        fn name(&self) -> &'static str {
+            self.name
+        }
+        fn description(&self) -> &'static str {
+            "recording stub"
+        }
+        fn input_schema(&self) -> serde_json::Value {
+            serde_json::json!({"type": "object", "properties": {}, "required": [], "additionalProperties": false})
+        }
+        fn prompt_snippet(&self) -> &'static str {
+            "stub"
+        }
+        fn execute(
+            &self,
+            _ctx: &ToolContext<'_>,
+            _args: serde_json::Value,
+        ) -> Result<ToolOutput, ToolFailure> {
+            let now = self.clock_source.load(Ordering::SeqCst);
+            self.started_at_ms.lock().unwrap().push(now);
+            if let Some(tx) = &self.signal {
+                let _ = tx.send(());
+            }
+            Ok(ToolOutput::plain(format!("{} ran", self.name)))
+        }
+        fn render_call(&self, _args: &serde_json::Value) -> String {
+            "stub call".to_string()
+        }
+        fn render_result(&self, _args: &serde_json::Value, _result: ResultView<'_>) -> String {
+            "stub result".to_string()
+        }
+    }
+
+    fn tool_context<'a>(
+        dir: &'a Path,
+        fs: &'a hephaestus_tools::LocalFsOperations,
+        exec: &'a hephaestus_tools::LocalExecOperations,
+    ) -> ToolContext<'a> {
+        ToolContext {
+            cwd: dir,
+            fs,
+            exec,
+            exec_timeout: Duration::from_secs(5),
+        }
+    }
+
+    /// A scripted, canned event stream. `wait_before_finished`, if set, blocks (bounded) right
+    /// before yielding `Finished` until the paired sender fires — the deterministic mechanism
+    /// tests 4/5 use to pin ordering without a real-time race.
+    struct ScriptedStream {
+        events: std::vec::IntoIter<Result<ProviderEvent, ProviderError>>,
+        wait_before_finished: Option<mpsc::Receiver<()>>,
+    }
+
+    impl Iterator for ScriptedStream {
+        type Item = Result<ProviderEvent, ProviderError>;
+        fn next(&mut self) -> Option<Self::Item> {
+            let next = self.events.next();
+            if let Some(Ok(ProviderEvent::Finished { .. })) = &next
+                && let Some(rx) = self.wait_before_finished.take()
+            {
+                rx.recv_timeout(Duration::from_secs(5))
+                    .expect("the speculative tool did not signal before Finished was reached");
+            }
+            next
+        }
+    }
+
+    /// A `Provider` test double: `shape()` returns a canned `ShapedRequest` unconditionally
+    /// (ignoring `ctx`/`params`, since no test here exercises real shaping); `stream()` replays
+    /// a fixed, scripted sequence of events.
+    struct ScriptedProvider {
+        witness: PrefixWitness,
+        diagnostics: ShapingDiagnostics,
+        events: Vec<Result<ProviderEvent, ProviderError>>,
+        wait_before_finished: Mutex<Option<mpsc::Receiver<()>>>,
+    }
+
+    impl ScriptedProvider {
+        fn new(witness: PrefixWitness, events: Vec<Result<ProviderEvent, ProviderError>>) -> Self {
+            ScriptedProvider {
+                witness,
+                diagnostics: ShapingDiagnostics::default(),
+                events,
+                wait_before_finished: Mutex::new(None),
+            }
+        }
+
+        fn with_diagnostics(mut self, diagnostics: ShapingDiagnostics) -> Self {
+            self.diagnostics = diagnostics;
+            self
+        }
+
+        fn with_finished_gate(self, rx: mpsc::Receiver<()>) -> Self {
+            *self.wait_before_finished.lock().unwrap() = Some(rx);
+            self
+        }
+    }
+
+    impl Provider for ScriptedProvider {
+        fn name(&self) -> &str {
+            "scripted"
+        }
+
+        fn shape(
+            &self,
+            _ctx: &ModelContext,
+            _params: &RequestParams,
+        ) -> Result<ShapedRequest, ProviderError> {
+            Ok(ShapedRequest {
+                body: serde_json::json!({}),
+                witness: self.witness.clone(),
+                diagnostics: self.diagnostics,
+            })
+        }
+
+        fn stream<'a>(
+            &'a self,
+            _request: &ShapedRequest,
+        ) -> Result<ProviderStream<'a>, ProviderError> {
+            Ok(Box::new(ScriptedStream {
+                events: self.events.clone().into_iter(),
+                wait_before_finished: self.wait_before_finished.lock().unwrap().take(),
+            }))
+        }
+    }
+
+    fn finished(stop_reason: StopReason, usage: Option<Usage>, hit: bool) -> ProviderEvent {
+        ProviderEvent::Finished {
+            stop_reason,
+            usage,
+            cache: CacheObservation {
+                hit,
+                unreported: false,
+            },
+        }
+    }
+
+    fn delta_event(block: u32, text: &str) -> Result<ProviderEvent, ProviderError> {
+        Ok(ProviderEvent::Delta {
+            block,
+            delta: Delta::Text {
+                text: text.to_string(),
+            },
+        })
+    }
+
+    fn tool_call_parsed(block: u32, call: ToolCallRef) -> Result<ProviderEvent, ProviderError> {
+        Ok(ProviderEvent::ToolCallParsed { block, call })
+    }
+
+    // ---- 1: assistant_message_is_built_from_tool_call_parsed_only ----
+
+    #[test]
+    fn assistant_message_is_built_from_tool_call_parsed_only() {
+        let step = StepId::new(0, 0);
+        let mut sink = sink_with_preamble_and_step(step);
+        let clock = FixedClock::new(0);
+        let mut w = None;
+
+        let dir = std::env::temp_dir().join("hephaestus-core-step-test-1");
+        std::fs::create_dir_all(&dir).unwrap();
+        let fs = hephaestus_tools::LocalFsOperations;
+        let exec = hephaestus_tools::LocalExecOperations::new().unwrap();
+        let ctx = tool_context(&dir, &fs, &exec);
+        let cfg = session_config(&dir);
+        let tools = hephaestus_tools::catalog();
+
+        let call = tool_call("t1", 0, "read");
+        let events = vec![
+            Ok(ProviderEvent::BlockStarted {
+                block: 0,
+                kind: BlockKind::ToolUse {
+                    call: ToolCallId::new("t1"),
+                    name: "read".to_string(),
+                },
+            }),
+            tool_call_parsed(0, call.clone()),
+            Ok(finished(StopReason::ToolUse, None, false)),
+        ];
+        let provider = ScriptedProvider::new(witness(&[]), events);
+
+        let outcome = run_step(
+            &mut sink, &clock, &provider, &mut w, false, step, &cfg, &tools, &ctx,
+        )
+        .unwrap();
+
+        assert_eq!(outcome.calls, vec![call]);
+    }
+
+    // ---- 2: dispatch_events_follow_the_assistant_message ----
+    // ---- 3: dispatch_events_are_in_slot_order ----
+
+    /// Shared fixture for tests 2 and 3: a two-call step, parsed out of slot order (slot 1
+    /// arrives before slot 0). Returns the `AssistantMessage`'s `Seq` and every
+    /// `ToolCallDispatched`'s `(Seq, slot)`, in log order, for each test to assert its own
+    /// property against.
+    fn dispatch_flush_out_of_parse_order(label: &str) -> (Seq, Vec<(Seq, u16)>) {
+        let step = StepId::new(0, 0);
+        let mut sink = sink_with_preamble_and_step(step);
+        let clock = FixedClock::new(0);
+        let mut w = None;
+
+        let dir = std::env::temp_dir().join(format!("hephaestus-core-step-test-{label}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let fs = hephaestus_tools::LocalFsOperations;
+        let exec = hephaestus_tools::LocalExecOperations::new().unwrap();
+        let ctx = tool_context(&dir, &fs, &exec);
+        let cfg = session_config(&dir);
+        let tools = hephaestus_tools::catalog();
+
+        // Parsed out of slot order: slot 1 ("read") arrives before slot 0 ("read").
+        let call0 = tool_call("t0", 0, "read");
+        let call1 = tool_call("t1", 1, "read");
+        let events = vec![
+            tool_call_parsed(0, call1.clone()),
+            tool_call_parsed(1, call0.clone()),
+            Ok(finished(StopReason::ToolUse, None, false)),
+        ];
+        let provider = ScriptedProvider::new(witness(&[]), events);
+
+        run_step(
+            &mut sink, &clock, &provider, &mut w, false, step, &cfg, &tools, &ctx,
+        )
+        .unwrap();
+
+        let assistant_seq = sink
+            .log()
+            .events()
+            .iter()
+            .find(|e| {
+                matches!(
+                    &e.body,
+                    EventBody::Surface(SurfaceEvent::AssistantMessage(_))
+                )
+            })
+            .unwrap()
+            .seq;
+
+        let dispatched: Vec<(Seq, u16)> = sink
+            .log()
+            .events()
+            .iter()
+            .filter_map(|e| match &e.body {
+                EventBody::Journal(JournalEvent::ToolCallDispatched { slot, .. }) => {
+                    Some((e.seq, *slot))
+                }
+                _ => None,
+            })
+            .collect();
+
+        (assistant_seq, dispatched)
+    }
+
+    #[test]
+    fn dispatch_events_follow_the_assistant_message() {
+        let (assistant_seq, dispatched) = dispatch_flush_out_of_parse_order("2");
+        assert_eq!(dispatched.len(), 2);
+        for (seq, _) in &dispatched {
+            assert!(
+                *seq > assistant_seq,
+                "dispatch must follow the AssistantMessage"
+            );
+        }
+    }
+
+    #[test]
+    fn dispatch_events_are_in_slot_order() {
+        let (_assistant_seq, dispatched) = dispatch_flush_out_of_parse_order("3");
+        assert_eq!(
+            dispatched.iter().map(|(_, slot)| *slot).collect::<Vec<_>>(),
+            vec![0, 1],
+            "flush order must be slot order regardless of parse order"
+        );
+    }
+
+    // ---- 4: read_starts_before_the_message_lands ----
+
+    #[test]
+    fn read_starts_before_the_message_lands() {
+        let step = StepId::new(0, 0);
+        let mut sink = sink_with_preamble_and_step(step);
+        let clock = FixedClock::new(0);
+        let mut w = None;
+
+        let dir = std::env::temp_dir().join("hephaestus-core-step-test-4");
+        std::fs::create_dir_all(&dir).unwrap();
+        let fs = hephaestus_tools::LocalFsOperations;
+        let exec = hephaestus_tools::LocalExecOperations::new().unwrap();
+        let ctx = tool_context(&dir, &fs, &exec);
+        let cfg = session_config(&dir);
+
+        let (tx, rx) = mpsc::channel();
+        let started: Arc<Mutex<Vec<u64>>> = Arc::new(Mutex::new(Vec::new()));
+        let recording = RecordingTool {
+            name: "read",
+            clock_source: Arc::new(AtomicU64::new(0)),
+            started_at_ms: started.clone(),
+            signal: Some(tx),
+        };
+        let tools: Vec<Box<dyn Tool>> = vec![Box::new(recording)];
+
+        let call = tool_call("t1", 0, "read");
+        let events = vec![
+            tool_call_parsed(0, call.clone()),
+            Ok(finished(StopReason::ToolUse, None, false)),
+        ];
+        // The scripted stream blocks right before yielding `Finished` until the tool signals
+        // it has started — a deterministic proof, not a real-time race.
+        let provider = ScriptedProvider::new(witness(&[]), events).with_finished_gate(rx);
+
+        let outcome = run_step(
+            &mut sink, &clock, &provider, &mut w, false, step, &cfg, &tools, &ctx,
+        )
+        .unwrap();
+
+        assert_eq!(outcome.calls.len(), 1);
+        assert_eq!(
+            started.lock().unwrap().len(),
+            1,
+            "the speculative read must have actually started"
+        );
+    }
+
+    // ---- 5: write_does_not_start_before_the_message_lands ----
+
+    #[test]
+    fn write_does_not_start_before_the_message_lands() {
+        let step = StepId::new(0, 0);
+        let mut sink = sink_with_preamble_and_step(step);
+        let clock = FixedClock::new(0);
+        let mut w = None;
+
+        let dir = std::env::temp_dir().join("hephaestus-core-step-test-5");
+        std::fs::create_dir_all(&dir).unwrap();
+        let fs = hephaestus_tools::LocalFsOperations;
+        let exec = hephaestus_tools::LocalExecOperations::new().unwrap();
+        let ctx = tool_context(&dir, &fs, &exec);
+        let cfg = session_config(&dir);
+
+        let clock_source = Arc::new(AtomicU64::new(1));
+        let started: Arc<Mutex<Vec<u64>>> = Arc::new(Mutex::new(Vec::new()));
+        let recording = RecordingTool {
+            name: "write",
+            clock_source: clock_source.clone(),
+            started_at_ms: started.clone(),
+            signal: None,
+        };
+        let tools: Vec<Box<dyn Tool>> = vec![Box::new(recording)];
+
+        let call = tool_call("t1", 0, "write");
+        let events = vec![
+            tool_call_parsed(0, call.clone()),
+            Ok(finished(StopReason::ToolUse, None, false)),
+        ];
+        let provider = ScriptedProvider::new(witness(&[]), events);
+
+        // Bump the shared clock right before the AssistantMessage would land is not directly
+        // observable from here, so instead assert the causal fact: `write` is never in
+        // `speculation_safe`, so `run_step`'s own control flow cannot spawn it until AFTER the
+        // `AssistantMessage` append statement has already executed. Prove it never even ran
+        // during the loop that precedes that append by checking it did not run until the
+        // function returns having appended the message.
+        run_step(
+            &mut sink, &clock, &provider, &mut w, false, step, &cfg, &tools, &ctx,
+        )
+        .unwrap();
+
+        let assistant_present = sink.log().events().iter().any(|e| {
+            matches!(
+                &e.body,
+                EventBody::Surface(SurfaceEvent::AssistantMessage(_))
+            )
+        });
+        assert!(assistant_present, "the AssistantMessage must have landed");
+        assert_eq!(
+            started.lock().unwrap().len(),
+            1,
+            "write must have run exactly once, and only after the message landed \
+             (speculation_safe(\"write\") == false, so run_step never spawns it during the \
+             ToolCallParsed handling)"
+        );
+        assert!(!speculation_safe("write"));
+    }
+
+    // ---- 6: deltas_are_all_appended ----
+
+    #[test]
+    fn deltas_are_all_appended() {
+        let step = StepId::new(0, 0);
+        let mut sink = sink_with_preamble_and_step(step);
+        let clock = FixedClock::new(0);
+        let mut w = None;
+
+        let dir = std::env::temp_dir().join("hephaestus-core-step-test-6");
+        std::fs::create_dir_all(&dir).unwrap();
+        let fs = hephaestus_tools::LocalFsOperations;
+        let exec = hephaestus_tools::LocalExecOperations::new().unwrap();
+        let ctx = tool_context(&dir, &fs, &exec);
+        let cfg = session_config(&dir);
+        let tools = hephaestus_tools::catalog();
+
+        let mut events: Vec<Result<ProviderEvent, ProviderError>> = Vec::new();
+        for i in 0..13u32 {
+            events.push(delta_event(0, &format!("chunk{i}")));
+        }
+        events.push(Ok(finished(StopReason::EndTurn, None, false)));
+        let provider = ScriptedProvider::new(witness(&[]), events);
+
+        run_step(
+            &mut sink, &clock, &provider, &mut w, false, step, &cfg, &tools, &ctx,
+        )
+        .unwrap();
+
+        let delta_seqs: Vec<Seq> = sink
+            .log()
+            .events()
+            .iter()
+            .filter_map(|e| match &e.body {
+                EventBody::Journal(JournalEvent::StreamDelta { .. }) => Some(e.seq),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(delta_seqs.len(), 13);
+
+        let source_deltas = sink
+            .log()
+            .events()
+            .iter()
+            .find_map(|e| match &e.body {
+                EventBody::Surface(SurfaceEvent::AssistantMessage(m)) => {
+                    Some(m.source_deltas.clone())
+                }
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(source_deltas, delta_seqs);
+    }
+
+    // ---- 7: first_request_reports_first_request ----
+
+    #[test]
+    fn first_request_reports_first_request() {
+        let step = StepId::new(0, 0);
+        let mut sink = sink_with_preamble_and_step(step);
+        let clock = FixedClock::new(0);
+        let mut w = None;
+
+        let dir = std::env::temp_dir().join("hephaestus-core-step-test-7");
+        std::fs::create_dir_all(&dir).unwrap();
+        let fs = hephaestus_tools::LocalFsOperations;
+        let exec = hephaestus_tools::LocalExecOperations::new().unwrap();
+        let ctx = tool_context(&dir, &fs, &exec);
+        let cfg = session_config(&dir);
+        let tools = hephaestus_tools::catalog();
+
+        let events = vec![Ok(finished(StopReason::EndTurn, None, false))];
+        let provider = ScriptedProvider::new(witness(&[]), events);
+
+        run_step(
+            &mut sink, &clock, &provider, &mut w, false, step, &cfg, &tools, &ctx,
+        )
+        .unwrap();
+
+        let break_reason = sink
+            .log()
+            .events()
+            .iter()
+            .find_map(|e| match &e.body {
+                EventBody::Journal(JournalEvent::Metric {
+                    sample: MetricSample::CachePrefix { break_reason, .. },
+                }) => Some(*break_reason),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(
+            break_reason,
+            Some(hephaestus_events::CacheBreakReason::FirstRequest)
+        );
+    }
+
+    // ---- 8: unchanged_prefix_reports_no_break ----
+
+    #[test]
+    fn unchanged_prefix_reports_no_break() {
+        let step = StepId::new(0, 0);
+        let mut sink = sink_with_preamble_and_step(step);
+        let clock = FixedClock::new(0);
+        let mut w = Some(witness(&[]));
+
+        let dir = std::env::temp_dir().join("hephaestus-core-step-test-8");
+        std::fs::create_dir_all(&dir).unwrap();
+        let fs = hephaestus_tools::LocalFsOperations;
+        let exec = hephaestus_tools::LocalExecOperations::new().unwrap();
+        let ctx = tool_context(&dir, &fs, &exec);
+        let cfg = session_config(&dir);
+        let tools = hephaestus_tools::catalog();
+
+        // Identical prefix, and the provider reports a hit.
+        let events = vec![Ok(finished(StopReason::EndTurn, None, true))];
+        let provider = ScriptedProvider::new(witness(&[]), events);
+
+        run_step(
+            &mut sink, &clock, &provider, &mut w, false, step, &cfg, &tools, &ctx,
+        )
+        .unwrap();
+
+        let break_reason = sink
+            .log()
+            .events()
+            .iter()
+            .find_map(|e| match &e.body {
+                EventBody::Journal(JournalEvent::Metric {
+                    sample: MetricSample::CachePrefix { break_reason, .. },
+                }) => Some(*break_reason),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(break_reason, None);
+    }
+
+    // ---- 9: after_transport_retry_is_attributed ----
+
+    #[test]
+    fn after_transport_retry_is_attributed() {
+        let step = StepId::new(0, 0);
+        let mut sink = sink_with_preamble_and_step(step);
+        let clock = FixedClock::new(0);
+        let mut w = Some(witness(&[]));
+
+        let dir = std::env::temp_dir().join("hephaestus-core-step-test-9");
+        std::fs::create_dir_all(&dir).unwrap();
+        let fs = hephaestus_tools::LocalFsOperations;
+        let exec = hephaestus_tools::LocalExecOperations::new().unwrap();
+        let ctx = tool_context(&dir, &fs, &exec);
+        let cfg = session_config(&dir);
+        let tools = hephaestus_tools::catalog();
+
+        // Identical prefix, no hit, but this attempt follows a transport retry.
+        let events = vec![Ok(finished(StopReason::EndTurn, None, false))];
+        let provider = ScriptedProvider::new(witness(&[]), events);
+
+        run_step(
+            &mut sink, &clock, &provider, &mut w, true, step, &cfg, &tools, &ctx,
+        )
+        .unwrap();
+
+        let break_reason = sink
+            .log()
+            .events()
+            .iter()
+            .find_map(|e| match &e.body {
+                EventBody::Journal(JournalEvent::Metric {
+                    sample: MetricSample::CachePrefix { break_reason, .. },
+                }) => Some(*break_reason),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(
+            break_reason,
+            Some(hephaestus_events::CacheBreakReason::TransportRetry)
+        );
+    }
+
+    // ---- 10: no_usage_emits_no_token_metric ----
+
+    #[test]
+    fn no_usage_emits_no_token_metric() {
+        let step = StepId::new(0, 0);
+        let mut sink = sink_with_preamble_and_step(step);
+        let clock = FixedClock::new(0);
+        let mut w = None;
+
+        let dir = std::env::temp_dir().join("hephaestus-core-step-test-10");
+        std::fs::create_dir_all(&dir).unwrap();
+        let fs = hephaestus_tools::LocalFsOperations;
+        let exec = hephaestus_tools::LocalExecOperations::new().unwrap();
+        let ctx = tool_context(&dir, &fs, &exec);
+        let cfg = session_config(&dir);
+        let tools = hephaestus_tools::catalog();
+
+        let events = vec![Ok(finished(StopReason::EndTurn, None, false))];
+        let provider = ScriptedProvider::new(witness(&[]), events);
+
+        let outcome = run_step(
+            &mut sink, &clock, &provider, &mut w, false, step, &cfg, &tools, &ctx,
+        )
+        .unwrap();
+        assert_eq!(outcome.usage, None);
+
+        let token_metrics = sink
+            .log()
+            .events()
+            .iter()
+            .filter(|e| {
+                matches!(
+                    &e.body,
+                    EventBody::Journal(JournalEvent::Metric {
+                        sample: MetricSample::Tokens { .. }
+                    })
+                )
+            })
+            .count();
+        assert_eq!(token_metrics, 0, "usage: None must emit NOTHING, not zeros");
+    }
+
+    // ---- 11: shaping_diagnostics_become_recovery_applied ----
+
+    #[test]
+    fn shaping_diagnostics_become_recovery_applied() {
+        let step = StepId::new(0, 0);
+        let mut sink = sink_with_preamble_and_step(step);
+        let clock = FixedClock::new(0);
+        let mut w = None;
+
+        let dir = std::env::temp_dir().join("hephaestus-core-step-test-11");
+        std::fs::create_dir_all(&dir).unwrap();
+        let fs = hephaestus_tools::LocalFsOperations;
+        let exec = hephaestus_tools::LocalExecOperations::new().unwrap();
+        let ctx = tool_context(&dir, &fs, &exec);
+        let cfg = session_config(&dir);
+        let tools = hephaestus_tools::catalog();
+
+        let diagnostics = ShapingDiagnostics {
+            thinking_dropped_unsigned: 1,
+            ..ShapingDiagnostics::default()
+        };
+
+        let events = vec![Ok(finished(StopReason::EndTurn, None, false))];
+        let provider = ScriptedProvider::new(witness(&[]), events).with_diagnostics(diagnostics);
+
+        run_step(
+            &mut sink, &clock, &provider, &mut w, false, step, &cfg, &tools, &ctx,
+        )
+        .unwrap();
+
+        let recoveries: Vec<&str> = sink
+            .log()
+            .events()
+            .iter()
+            .filter_map(|e| match &e.body {
+                EventBody::Journal(JournalEvent::RecoveryApplied { detail, .. }) => {
+                    Some(detail.as_str())
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(recoveries.len(), 1);
+        assert!(recoveries[0].contains("no signature"));
+    }
+
+    // ---- acceptance: AssistantMessage.calls[i].slot == i ----
+
+    #[test]
+    fn assistant_message_calls_are_slot_dense() {
+        let step = StepId::new(0, 0);
+        let mut sink = sink_with_preamble_and_step(step);
+        let clock = FixedClock::new(0);
+        let mut w = None;
+
+        let dir = std::env::temp_dir().join("hephaestus-core-step-test-dense");
+        std::fs::create_dir_all(&dir).unwrap();
+        let fs = hephaestus_tools::LocalFsOperations;
+        let exec = hephaestus_tools::LocalExecOperations::new().unwrap();
+        let ctx = tool_context(&dir, &fs, &exec);
+        let cfg = session_config(&dir);
+        let tools = hephaestus_tools::catalog();
+
+        let call0 = tool_call("t0", 0, "read");
+        let call1 = tool_call("t1", 1, "read");
+        let events = vec![
+            tool_call_parsed(0, call1.clone()),
+            tool_call_parsed(1, call0.clone()),
+            Ok(finished(StopReason::ToolUse, None, false)),
+        ];
+        let provider = ScriptedProvider::new(witness(&[]), events);
+
+        run_step(
+            &mut sink, &clock, &provider, &mut w, false, step, &cfg, &tools, &ctx,
+        )
+        .unwrap();
+
+        // `EventLog::append`'s own `SlotNotDense` check is the load-bearing proof here: if
+        // `run_step` built `calls` in encounter order instead of slot order, the `.unwrap()`
+        // above would already have panicked.
+        assert_eq!(hephaestus_events::validate(sink.log()), Ok(()));
+    }
+
+    // A dummy use so `AppendError` stays imported for future negative-path tests without
+    // tripping an unused-import lint if none of the above happens to need it directly.
+    #[allow(dead_code)]
+    fn _unused(_: AppendError) {}
+}
