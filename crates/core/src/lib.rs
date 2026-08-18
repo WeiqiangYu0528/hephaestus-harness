@@ -23,6 +23,7 @@ pub mod eviction;
 pub mod orchestrator;
 pub mod policy;
 pub mod prompt;
+pub mod recovery;
 pub mod sandboxed;
 pub mod session;
 pub mod sink;
@@ -35,6 +36,9 @@ pub use eviction::{estimate_tokens, record_result};
 pub use orchestrator::{GateOutcome, gate};
 pub use policy::{AllowlistPolicy, Policy, PolicyDecision};
 pub use prompt::{HARNESS_IDENTITY, assemble_system_prompt, read_project_instructions};
+pub use recovery::{
+    CONTEXT_OVERFLOW_ABORT_DETAIL, backoff, is_empty_response, recovery_for, void_batch,
+};
 pub use sandboxed::{SandboxedExec, is_runner_failure};
 pub use session::author_preamble;
 pub use sink::{Clock, EventSink, FixedClock, MemorySink, SinkError, StorageFailure, SystemClock};
