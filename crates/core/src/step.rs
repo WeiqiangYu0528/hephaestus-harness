@@ -85,6 +85,20 @@ pub struct StepOutcome {
     /// `None` when the endpoint reported no usage — `run_step` emits no `Tokens` metric in
     /// that case (core spec §9), and this field mirrors that: it is never a zeroed `Usage`.
     pub usage: Option<Usage>,
+    /// Whether `ProviderEvent::ToolBatchInvalidated` fired for this step (core spec §8.3).
+    ///
+    /// Added by Task 9 (turn loop), which found a real gap integrating this struct: `calls`
+    /// still comes back non-empty on an invalidated batch (the `AssistantMessage` still
+    /// declared them — see this module's own `tool_batch_invalidated_lands_message_and_skips_batch`
+    /// test), and `stop_reason` alone (`MaxTokens` with non-empty `calls`) is not a SAFE signal
+    /// for a caller to distinguish "the batch was voided, call `void_batch`" from "the batch ran
+    /// normally and every call already has a real `ToolResult`" — treating the latter as the
+    /// former would call `void_batch` on already-answered calls and hit
+    /// `AppendError::DuplicateResult`. `run_step` already tracks this fact internally (the
+    /// `invalidated` local in the loop below); this field is that fact, exposed. A caller must
+    /// call [`crate::recovery::void_batch`] when this is `true` and must NOT when it is `false`
+    /// — Global Constraint 6 (paired results) depends on getting this exactly right.
+    pub batch_invalidated: bool,
 }
 
 /// What a step can fail with. Task 7's recovery ladder consumes this.
@@ -428,6 +442,7 @@ pub fn run_step<'a>(
             stop_reason,
             calls,
             usage,
+            batch_invalidated: invalidated,
         })
     })
 }
@@ -766,6 +781,10 @@ mod tests {
         .unwrap();
 
         assert_eq!(outcome.calls, vec![call]);
+        assert!(
+            !outcome.batch_invalidated,
+            "a normal ToolUse batch was never invalidated"
+        );
     }
 
     // ---- 2: dispatch_events_follow_the_assistant_message ----
@@ -1902,6 +1921,10 @@ mod tests {
             outcome.calls,
             vec![call_read.clone(), call_write.clone()],
             "the declared calls still come back — this is the seam void_batch (Task 7) reads"
+        );
+        assert!(
+            outcome.batch_invalidated,
+            "the turn loop (Task 9) reads this flag to know it must call void_batch here"
         );
 
         let message = sink

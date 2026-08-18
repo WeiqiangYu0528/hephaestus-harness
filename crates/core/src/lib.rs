@@ -29,6 +29,7 @@ pub mod session;
 pub mod sink;
 pub mod steering;
 pub mod step;
+pub mod turn;
 
 pub use approver::{ApprovalDecision, ApprovalPrompt, Approver, RecordingApprover};
 pub use bash::{Command, commands_invoked};
@@ -45,3 +46,4 @@ pub use session::author_preamble;
 pub use sink::{Clock, EventSink, FixedClock, MemorySink, SinkError, StorageFailure, SystemClock};
 pub use steering::{STEERED_AWAY_MESSAGE, SteeringQueues, skip_unstarted};
 pub use step::{StepError, StepOutcome, run_step, speculation_safe};
+pub use turn::{Agent, TurnError};
