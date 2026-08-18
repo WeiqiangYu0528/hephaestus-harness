@@ -538,6 +538,11 @@ decided what it did about it.
 that belongs there is compaction, compaction is deferred, and pretending otherwise would mean
 silently dropping history. The error message says so.
 
+The attempt counter is **monotonic across the whole step**: a `Rotate` or `FallBack` advances
+to the next rung, it never resets the count. Resetting makes `Abort` unreachable and loops a
+persistent transient or `Auth` error forever — which is also why a faithful ladder test could
+not terminate until the reset was removed.
+
 ### 8.2 Budgets, and the AGENTS.md rule with no incidents yet
 
 AGENTS.md: *"every retry budget or timeout constant carries a comment naming the concrete
@@ -583,12 +588,19 @@ Providers spec §9.6 item 7: an empty or keepalive-only 200 surfaces as `Err(Tra
 Anthropic but as `Ok(Finished { EndTurn, usage: None, cache.unreported })` on OpenAI. `core`
 must handle "the model said nothing, politely".
 
-Detection is dialect-independent: a `Finished` whose message produced **zero content blocks and
-zero tool calls**. `core` converts that observation into the same `Transport` classification
-Anthropic already reports, so the retry policy is written once and behaves identically across
-dialects — which is the whole point of normalizing at the consumer rather than teaching one
-dialect to lie. dsh's precedent is an explicit `EMPTY_RESPONSE` retry class; §13 Q1 records the
-case for adding one to `ErrorClass` rather than reusing `Transport`.
+Detection is dialect-independent and happens **inside `run_step`'s `Finished` handling**: a
+`Finished` whose message produced zero content blocks and zero tool calls is not returned as
+`StepOutcome { EndTurn }` but raised as `StepError::Provider` carrying a `core`-synthesized
+`ErrorClass::Transport`. Past that raise the OpenAI empty-200 and the Anthropic
+`Err(Transport)` are the **same code path** — the §8.1 ladder retries both, against the same
+`MAX_ATTEMPTS_PER_STEP` budget, because an empty response is a transient. This is the
+normalization done at the consumer, so no dialect is taught to lie and `turn.rs` gains no
+second retry-decision site. `is_empty_response` is that check and has no other caller. A
+genuinely terminal empty response is therefore retried and then aborts with a clear error —
+the honest outcome for a model that repeatedly says nothing, and the accepted cost of not
+silently succeeding on a broken transport. dsh's precedent is an explicit `EMPTY_RESPONSE`
+retry class; §13 Q1 records the case for adding one to `ErrorClass` rather than reusing
+`Transport`.
 
 ### 8.5 `ShapedRequest::diagnostics`
 
