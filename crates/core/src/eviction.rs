@@ -11,20 +11,24 @@
 use std::path::{Path, PathBuf};
 
 use hephaestus_events::{
-    ContentBlock, EventBody, Lane, Seq, Shadow, ShadowCause, ShadowOp, ShadowReplacement, StepId,
-    SurfaceEvent, SurfaceKey, ToolCallId, ToolCallRef, ToolOutcome, ToolResult,
+    ContentBlock, EventBody, JournalEvent, Lane, Recovery, Seq, Shadow, ShadowCause, ShadowOp,
+    ShadowReplacement, StepId, SurfaceEvent, SurfaceKey, ToolCallRef, ToolOutcome, ToolResult,
 };
 use hephaestus_tools::{Eviction, FsOperations, Tool, ToolFailure, ToolOutput, outcome};
 
 use crate::config::{EVICTION_THRESHOLD_BYTES, PREVIEW_BUDGET, SessionConfig};
-use crate::sink::{Clock, EventSink, SinkError, StorageFailure};
+use crate::sink::{Clock, EventSink, SinkError};
 
 /// Runs tools spec §7's seven steps for one tool call's result.
 ///
 /// `result` is what `tool.execute(&ctx, call.args.clone())` already produced — this function
 /// does not call `execute` itself, only `evicted_body` if eviction happens (step 6). Returns the
 /// `Seq` of whichever event was appended last: the `ToolResult` (step 2) when the body is under
-/// [`EVICTION_THRESHOLD_BYTES`], or the `Shadow` (step 7) when it was evicted.
+/// [`EVICTION_THRESHOLD_BYTES`], the `Shadow` (step 7) when it was evicted, or — degraded —
+/// the step-2 `Seq` again when the body was oversized but the side-car preview file at step 4
+/// could not be written (design §7's amendment: that write is non-fatal, since the full result
+/// is already durable in the log by step 2; the degradation is logged as
+/// `RecoveryApplied { FallBack }`, never as a `SinkError`).
 // The eight parameters are the plan's own signature (core-crate-plan.md Task 5), reproducing
 // tools spec §7 verbatim: each is a distinct seam (sink, clock, fs) or fact (cfg, tool, call,
 // step, result) the sequence needs, not an accretion to trim.
@@ -78,28 +82,37 @@ pub fn record_result(
 
     // Step 4: write the full body to the eviction directory.
     //
-    // `FsOperations` reports failures as `io::Error`, not `SinkError` — there is no variant of
-    // this function's own error type that names "the store persisted fine but the eviction
-    // directory could not be written." `StorageFailure::Unavailable` is reused for it: both
-    // describe the same shape of problem from `core`'s side (an environmental write failure this
-    // function cannot recover from), and inventing a third `SinkError` variant for a single
-    // extra write path was judged not worth a new type. `detail` carries the `io::Error`'s
-    // `Display` so the operator sees the real cause.
+    // This write is NON-FATAL (design §7's amendment). `FsOperations` reports failures as
+    // `io::Error`, not `SinkError` — and by the time this runs the full `ToolResult` is already
+    // durably appended (step 2, above), so the event store — and the turn — is healthy. The
+    // side-car preview file lives at `SessionConfig::eviction_dir`, which may sit on a different
+    // volume than the database; its failure means only that the preview optimization cannot run.
+    // So an `io::Error` here is caught, steps 5-7 are skipped (no `Shadow` is appended, so
+    // nothing ever references the missing file), the degradation is logged as
+    // `RecoveryApplied { FallBack, detail }` (§8.5's shape) naming the eviction directory and
+    // the `io::Error`, and the step-2 `Seq` is returned as `Ok` — the full body still projects
+    // inline for the rest of the turn. Only the EVENT-store appends in this function
+    // (`sink.append`, both here and at steps 2/7) may still produce `SinkError`.
     let bytes = full.len() as u64;
-    let path = eviction_path(&cfg.eviction_dir, step, &call.id);
-    fs.create_dir_all(&cfg.eviction_dir)
-        .map_err(|err| SinkError::Storage {
-            kind: StorageFailure::Unavailable,
-            detail: format!(
-                "could not create eviction directory {}: {err}",
-                cfg.eviction_dir.display()
-            ),
-        })?;
-    fs.write_file_atomic(&path, full.as_bytes())
-        .map_err(|err| SinkError::Storage {
-            kind: StorageFailure::Unavailable,
-            detail: format!("could not write eviction file {}: {err}", path.display()),
-        })?;
+    let path = eviction_path(&cfg.eviction_dir, step, call.slot);
+    let write_result = fs
+        .create_dir_all(&cfg.eviction_dir)
+        .and_then(|()| fs.write_file_atomic(&path, full.as_bytes()));
+    if let Err(err) = write_result {
+        let detail = format!(
+            "eviction preview write to {} failed: {err}",
+            cfg.eviction_dir.display()
+        );
+        return sink
+            .append(
+                clock.now(),
+                EventBody::Journal(JournalEvent::RecoveryApplied {
+                    recovery: Recovery::FallBack,
+                    detail,
+                }),
+            )
+            .map(|_| seq);
+    }
     let path_string = path.display().to_string();
 
     // Step 5: count tokens. Advisory only — see `estimate_tokens`'s own doc.
@@ -157,21 +170,19 @@ fn joined_text(content: &[ContentBlock]) -> String {
         .join("")
 }
 
-/// Deterministic per (step, call): `(turn, step, call id)` names exactly one coordinate on the
-/// surface, so repeated reads of the same eviction agree on where the file lives.
-fn eviction_path(dir: &Path, step: StepId, call: &ToolCallId) -> PathBuf {
-    dir.join(format!(
-        "{}-{}-{}.txt",
-        step.turn.0,
-        step.step,
-        call.as_str()
-    ))
+/// Deterministic per (step, slot): `(turn, step, slot)` is the result's own coordinate on the
+/// surface (the same triple `SurfaceKey::node` uses, minus the lane), so repeated reads of the
+/// same eviction agree on where the file lives. Harness-controlled, unlike `call.id` — which is
+/// a provider-supplied opaque token this function never validates — so nothing here parses or
+/// otherwise depends on untrusted input to build a filesystem path.
+fn eviction_path(dir: &Path, step: StepId, slot: u16) -> PathBuf {
+    dir.join(format!("{}-{}-{}.txt", step.turn.0, step.step, slot))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use hephaestus_events::{AppendError, NodeBody, SessionId, Timestamp};
+    use hephaestus_events::{AppendError, NodeBody, SessionId, Timestamp, ToolCallId};
     use hephaestus_providers::RequestParams;
     use hephaestus_tools::{ResultView, ToolContext};
 
@@ -237,6 +248,32 @@ mod tests {
         }
         fn render_result(&self, _args: &serde_json::Value, _result: ResultView<'_>) -> String {
             String::new()
+        }
+    }
+
+    /// `FsOperations` that fails `create_dir_all` and `write_file_atomic` with an injected
+    /// `io::Error`, so step 4's write path can be exercised without touching a real filesystem
+    /// at all. Mirrors `MemorySink::fail_next_with`'s "seam only a test can reach" shape;
+    /// `hephaestus_tools::testutil::FailingFs` is `pub(crate)` to that crate and unreachable
+    /// from here, same reason this module's `TempDir` above re-derives rather than reuses that
+    /// crate's own copy.
+    struct FailingFs;
+
+    impl FsOperations for FailingFs {
+        fn read_file(&self, _path: &Path) -> std::io::Result<Vec<u8>> {
+            unreachable!("record_result never reads a file")
+        }
+        fn write_file_atomic(&self, _path: &Path, _bytes: &[u8]) -> std::io::Result<()> {
+            Err(std::io::Error::other("injected failure: write_file_atomic"))
+        }
+        fn create_dir_all(&self, _path: &Path) -> std::io::Result<()> {
+            Err(std::io::Error::other("injected failure: create_dir_all"))
+        }
+        fn stat(&self, _path: &Path) -> std::io::Result<hephaestus_tools::ops::FileMeta> {
+            unreachable!("record_result never stats a file")
+        }
+        fn read_dir(&self, _path: &Path) -> std::io::Result<Vec<hephaestus_tools::ops::DirEntry>> {
+            unreachable!("record_result never reads a directory")
         }
     }
 
@@ -650,5 +687,133 @@ mod tests {
             !body.starts_with("[output too large:"),
             "grep must not have fallen back to the default head/tail preview: {body}"
         );
+    }
+
+    // ---- 9: eviction_file_failure_degrades_not_aborts ----
+
+    #[test]
+    fn eviction_file_failure_degrades_not_aborts() {
+        let mut sink = sink_with_preamble();
+        let clock = FixedClock::new(0);
+        let fs = FailingFs;
+        let eviction_dir = PathBuf::from("/injected/eviction-dir");
+        let cfg = session_config(Path::new("/injected/cwd"), &eviction_dir);
+        let call = call_ref("t1", 0, "stub");
+        let step = StepId::new(0, 0);
+        let full_body = oversized(b'z');
+        // `validate(sink.log())` is asserted below, so — unlike this module's other tests —
+        // the fixture must be a genuinely well-formed log, not just enough to satisfy
+        // `record_result`'s own append preconditions: a `StepStarted` opening `step`, and an
+        // `AssistantMessage` declaring `call` (so the eventual `ToolResult` is not an
+        // `OrphanResult`).
+        sink.append(
+            clock.now(),
+            EventBody::Journal(hephaestus_events::JournalEvent::StepStarted { step }),
+        )
+        .unwrap();
+        sink.append(
+            clock.now(),
+            EventBody::Surface(SurfaceEvent::AssistantMessage(
+                hephaestus_events::AssistantMessage {
+                    step,
+                    content: vec![],
+                    calls: vec![call.clone()],
+                    stop_reason: hephaestus_events::StopReason::ToolUse,
+                    source_deltas: vec![],
+                },
+            )),
+        )
+        .unwrap();
+        dispatch(&mut sink, &clock, &call, step);
+
+        let seq = record_result(
+            &mut sink,
+            &clock,
+            &fs,
+            &cfg,
+            &StubTool,
+            &call,
+            step,
+            Ok(ToolOutput::plain(full_body.clone())),
+        )
+        .expect(
+            "a side-car write failure must DEGRADE, not abort — Ok, not Err (design §7's \
+             amendment)",
+        );
+
+        assert_eq!(
+            sink.log().len(),
+            6,
+            "Preamble, StepStarted, AssistantMessage, the dispatch, the ToolResult, then \
+             RecoveryApplied — no Shadow"
+        );
+
+        let tool_result_event = &sink.log().events()[4];
+        assert_eq!(
+            seq, tool_result_event.seq,
+            "record_result must return the step-2 Seq, not a later one"
+        );
+        match &tool_result_event.body {
+            EventBody::Surface(SurfaceEvent::ToolResult(r)) => match &r.outcome {
+                ToolOutcome::Ok { content } => {
+                    assert_eq!(
+                        content,
+                        &vec![ContentBlock::text(full_body.clone())],
+                        "the log must hold the FULL body — step 2 already made it durable \
+                         before step 4's write ever failed"
+                    );
+                }
+                other => panic!("expected Ok, got {other:?}"),
+            },
+            other => panic!("expected ToolResult, got {other:?}"),
+        }
+
+        match &sink.log().events()[5].body {
+            EventBody::Journal(JournalEvent::RecoveryApplied { recovery, detail }) => {
+                assert_eq!(*recovery, Recovery::FallBack);
+                assert!(
+                    detail.contains(&eviction_dir.display().to_string()),
+                    "detail must name the eviction directory: {detail}"
+                );
+                assert!(
+                    detail.contains("injected failure"),
+                    "detail must carry the io::Error's Display: {detail}"
+                );
+            }
+            other => panic!("expected exactly one RecoveryApplied, got {other:?}"),
+        }
+        assert!(
+            !sink
+                .log()
+                .events()
+                .iter()
+                .any(|e| matches!(&e.body, EventBody::Surface(SurfaceEvent::Shadow(_)))),
+            "no Shadow must be appended — nothing may ever reference the missing file"
+        );
+
+        assert_eq!(hephaestus_events::validate(sink.log()), Ok(()));
+
+        let context = sink.context().unwrap();
+        let key = SurfaceKey::node(step, Lane::Results, 0);
+        let node = context
+            .nodes()
+            .iter()
+            .find(|n| n.key() == key)
+            .expect("the result must still occupy its coordinate");
+        assert!(
+            !node.shadowed(),
+            "with no Shadow appended, the node must not read as shadowed"
+        );
+        match node.body() {
+            NodeBody::ToolResult { content, .. } => {
+                assert_eq!(
+                    content,
+                    &vec![ContentBlock::text(full_body)],
+                    "the projected node must carry the FULL body inline — the preview \
+                     optimization never ran, so there is nothing else to project"
+                );
+            }
+            other => panic!("expected a ToolResult node, got {other:?}"),
+        }
     }
 }
