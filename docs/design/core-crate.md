@@ -109,12 +109,13 @@ pub enum SinkError {
     /// `core` built an illegal event — a `core` BUG. Never retryable: the same append fails
     /// identically. Fail the turn loudly and diagnosably.
     Invariant(AppendError),
-    /// The store could not persist. Environmental and terminal, and — decisively — it means
-    /// `core` cannot append ANYTHING, including an event describing the failure. So a storage
-    /// failure is never logged and never enters the recovery ladder (§8.1): it is propagated
-    /// to `server`, which still has a working protocol channel to report it on. Retrying a
-    /// model call because the disk is full would spend money on a result that cannot be
-    /// stored.
+    /// The store could not persist. Environmental and terminal — and this is the EVENT store;
+    /// the eviction side-car file (§7) fails separately and is never a `SinkError`. And —
+    /// decisively — it means `core` cannot append ANYTHING, including an event describing the
+    /// failure. So a storage failure is never logged and never enters the recovery ladder
+    /// (§8.1): it is propagated to `server`, which still has a working protocol channel to
+    /// report it on. Retrying a model call because the disk is full would spend money on a
+    /// result that cannot be stored.
     Storage { kind: StorageFailure, detail: String },
 }
 
@@ -354,6 +355,25 @@ size check (3.4 requires the full output in the log — eviction is a projection
 storage one), and the `Shadow` replacement carries neither `call` nor an error flag because the
 projection inherits both from the node it supersedes, so an oversized *failing* build still
 reads as an error.
+
+> **Step 4's write is non-fatal, and this is the one place the distinction matters.** Steps 2
+> and 7 append to the event store; a failure there is a genuine `SinkError::Storage` (§8.1) —
+> the log is compromised, abort. Step 4 writes a side-car preview file to
+> `SessionConfig::eviction_dir`, which may sit on a different volume than the database. Its
+> failure means only that the preview optimization cannot run — and by step 2 the **full result
+> is already durably in the log** (3.4). So `record_result` catches an `io::Error` from steps
+> 4–6, skips steps 5–7 (no `Shadow` is appended, so nothing ever references the missing file),
+> and returns the step-2 `Seq`; the full body projects inline for the rest of the turn. With no
+> compaction in v1 (§1) that is the same body that would have sat on disk anyway — the model
+> just sees more of it. Aborting a turn whose result is already safe, because a side-car on a
+> full volume could not be written, would be the tail wagging the dog.
+>
+> The degradation is **logged, never silent**: `core` appends
+> `RecoveryApplied { recovery: FallBack, detail }`, `detail` naming the eviction directory and
+> the `io::Error` — the shape §8.5 uses for a reduced request. An eviction-file failure is
+> therefore **never a `SinkError`**; `SinkError` from `record_result` means the event store
+> failed and nothing else, which keeps §8.1's "core cannot append anything" premise true
+> wherever that error appears.
 
 ### The ruling on tools §12 Q5
 
@@ -639,3 +659,9 @@ Every other constant in §8.2 cites a measured observation or a named peer defau
 a bound invented to stop an infinite tool loop, and it is flagged rather than dressed up. The
 principled replacement is a loop *detector* (dsh's repeated-identical-action intervention,
 openclaw's `ToolLoopIntervention`) rather than a step ceiling.
+
+**Q7 — Eviction-skip is logged as `RecoveryApplied { FallBack }`.**
+`FallBack` is the least-wrong of the five recoveries for "kept the result inline because the
+side-car write failed," but it is a stretch — the result went out *larger*, not reduced. A
+dedicated observability event (or a `MetricSample` variant) would read honestly. Not worth a
+`SCHEMA_VERSION` bump in v1; recorded so the reuse is a decision, not drift.

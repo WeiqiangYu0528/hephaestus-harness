@@ -510,6 +510,12 @@ pub fn record_result(
 pub fn estimate_tokens(body: &str) -> u64;
 ```
 
+`record_result`'s doc (design §7's amendment): step 4's write is non-fatal. An `io::Error` from
+steps 4–6 (the side-car eviction-file write) is caught, steps 5–7 are skipped — no `Shadow` is
+appended — and the degradation is logged as `RecoveryApplied { recovery: FallBack, detail }`,
+`detail` naming the eviction directory and the `io::Error`; the turn continues, returning the
+step-2 `Seq`. Only steps 2 and 7 — the event-store appends — may still produce `SinkError`.
+
 ### Tests
 
 1. `small_result_is_not_evicted` — one append, no `Shadow`.
@@ -528,6 +534,13 @@ pub fn estimate_tokens(body: &str) -> u64;
 7. `eviction_writes_the_file` — the path in the notice exists and holds the full body.
 8. `grep_uses_its_hint` — an oversized grep result whose hint is present renders per-file
    counts, not head/tail. This is Task 1's payoff observed from `core`.
+9. `eviction_file_failure_degrades_not_aborts` — a `FailingFs` that errors on
+   `write_file_atomic` (or `create_dir_all`). Assert `record_result` returns **`Ok`**, not
+   `Err`; the log holds the full `ToolResult` from step 2 (assert the whole body is present);
+   **no `Shadow`/`Supersede` was appended**; exactly one `RecoveryApplied { FallBack, detail }`
+   whose `detail` names the eviction directory and the io error; `validate(sink.log())` is
+   `Ok(())`; and the projected node at the result's key carries the **full body inline** with
+   `shadowed() == false`.
 
 ### Acceptance criteria
 
