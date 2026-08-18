@@ -27,6 +27,7 @@ pub mod recovery;
 pub mod sandboxed;
 pub mod session;
 pub mod sink;
+pub mod steering;
 pub mod step;
 
 pub use approver::{ApprovalDecision, ApprovalPrompt, Approver, RecordingApprover};
@@ -42,4 +43,5 @@ pub use recovery::{
 pub use sandboxed::{SandboxedExec, is_runner_failure};
 pub use session::author_preamble;
 pub use sink::{Clock, EventSink, FixedClock, MemorySink, SinkError, StorageFailure, SystemClock};
+pub use steering::{STEERED_AWAY_MESSAGE, SteeringQueues, skip_unstarted};
 pub use step::{StepError, StepOutcome, run_step, speculation_safe};
