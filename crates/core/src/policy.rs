@@ -88,10 +88,25 @@ impl AllowlistPolicy {
     /// does not start with `-`) — closing `git -c core.sshCommand=evil status`, where a global
     /// flag ahead of `status` would otherwise let arbitrary config ride along with a "read-only"
     /// invocation.
+    ///
+    /// **Drops `hostname`, `date`, and `file` versus the round-1 allowlist (round-2 adversarial
+    /// review HIGH finding).** `allowed`'s whole soundness argument is that a bare name can be
+    /// trusted with NO argument scrutiny — `decide` never inspects a plain `allowed` program's
+    /// flags or positionals the way it inspects a subcommand program's `args[0]`. That argument
+    /// is false for a program with even one state-mutating flag or positional, and all three
+    /// have one: `hostname NAME` sets the system hostname from a bare positional (no flag at
+    /// all); `date -s STRING` / `date --set=STRING` sets the system clock; `file -C`/`--compile`
+    /// writes a compiled `.mgc` magic file to disk. None of these fits the git/cargo subcommand
+    /// shape either (they are FLAGS or bare positionals, not a first-word subcommand), so the
+    /// only sound fix is removal — re-adding any of the three would need either argument
+    /// scrutiny this allowlist deliberately doesn't do, or a demonstrated absence of any
+    /// mutating form, which none of the three has. Every remaining program below was re-audited
+    /// against the same question ("can this mutate state or execute code via ANY flag or bare
+    /// positional, with no redirection?") and found to have no such form.
     pub fn v1() -> Self {
         let allowed = [
-            "ls", "cat", "pwd", "echo", "true", "false", "head", "tail", "wc", "diff", "file",
-            "grep", "date", "whoami", "uname", "hostname", "printenv",
+            "ls", "cat", "pwd", "echo", "true", "false", "head", "tail", "wc", "diff", "grep",
+            "whoami", "uname", "printenv",
         ]
         .into_iter()
         .map(str::to_string)
@@ -460,6 +475,162 @@ mod tests {
             "cargo test",
             "echo hi",
         ] {
+            assert_eq!(
+                policy.decide(&bash_call(command), &cwd()),
+                PolicyDecision::Allow,
+                "expected Allow for {command:?}"
+            );
+        }
+    }
+
+    // ---- Round-2 adversarial review findings (reviewed by EXECUTING decide()) ----
+
+    /// CRITICAL 1: `n>&word` is bash's documented synonym for `>word 2>&1` — a truncating write
+    /// — whenever `word` is not a digit sequence (or `-`). The reviewer proved this executes:
+    /// `echo pwned >& src/main.rs` truncated a real file to "pwned" while `decide()` returned
+    /// `Allow`. All four forms below must `Ask`.
+    #[test]
+    fn dup_operator_with_a_file_operand_forces_ask() {
+        let policy = AllowlistPolicy::v1();
+        for command in [
+            "echo pwned >& src/main.rs",
+            "echo pwned >&f",
+            "cat a >&out",
+            "echo x 1>& out",
+        ] {
+            assert!(
+                matches!(
+                    policy.decide(&bash_call(command), &cwd()),
+                    PolicyDecision::Ask { .. }
+                ),
+                "expected Ask for {command:?}"
+            );
+        }
+    }
+
+    /// The benign `>&` forms (a numeric fd dup, or the close-fd form) must stay `Allow` — the
+    /// fix must not turn EVERY `>&` into a blanket `Ask`.
+    #[test]
+    fn dup_operator_with_an_fd_operand_stays_allowed() {
+        let policy = AllowlistPolicy::v1();
+        for command in ["echo x >&2", "echo x >& 3", "echo x >&-"] {
+            assert_eq!(
+                policy.decide(&bash_call(command), &cwd()),
+                PolicyDecision::Allow,
+                "expected Allow for {command:?}"
+            );
+        }
+    }
+
+    /// HIGH 2: an allowlisted program's own flags/positional arguments get zero structural
+    /// scrutiny (by design — the allowlist is for programs with NO such flag). `hostname` (sets
+    /// the system hostname from a bare positional), `date -s`/`--set=` (sets the system clock),
+    /// and `file -C`/`--compile` (writes a compiled magic file) each violate that invariant, so
+    /// none of the three may remain in `v1()`'s allowlist.
+    #[test]
+    fn state_mutating_allowlist_candidates_are_not_allowlisted() {
+        let policy = AllowlistPolicy::v1();
+        for command in [
+            "hostname evil",
+            "date -s 2020-01-01",
+            "date --set=2020-01-01",
+            "file -C -m magic.mgc",
+        ] {
+            assert!(
+                matches!(
+                    policy.decide(&bash_call(command), &cwd()),
+                    PolicyDecision::Ask { .. }
+                ),
+                "expected Ask for {command:?}"
+            );
+        }
+    }
+
+    /// The reviewer's full combined probe set (round 1 + round 2), re-run by EXECUTING the real
+    /// `decide()` — not read from the code — as the coordinator required before this fix could
+    /// be considered closed. Every finding from both review rounds (C1–C3, I1, the round-2
+    /// `>&FILE` write and the `hostname`/`date`/`file` allowlist audit) plus the parser-evasion,
+    /// subcommand, and assignment cases are covered together, in one place, so a future change
+    /// that reopens any one of them fails a single obviously-named test.
+    #[test]
+    fn full_adversarial_probe_set_is_correct_by_execution() {
+        let policy = AllowlistPolicy::v1();
+
+        let must_ask = [
+            // C1 / round-2 state-mutator audit.
+            "env rm -rf /",
+            "env sh -c 'rm x'",
+            "ls; env rm x",
+            "hostname evil",
+            "date -s 2020-01-01",
+            "date --set=2020-01-01",
+            "file -C -m magic.mgc",
+            // C2: assignment prefix.
+            "PATH=. cat x",
+            "FOO=bar cat x",
+            "PATH=/tmp/evil cat x",
+            // C3: write redirection, unconditional operators.
+            "echo pwned > src/main.rs",
+            "echo a >> b",
+            "echo a &> b",
+            "echo a &>> b",
+            "echo a >| b",
+            "cat evil > ~/.zshrc",
+            // C3 round 2: `>&` with a non-numeric (filename) operand.
+            "echo pwned >& src/main.rs",
+            "echo pwned >&f",
+            "cat a >&out",
+            "echo x 1>& out",
+            // I1: rg dropped, so --pre never reaches Allow.
+            "rg --pre /tmp/evil.sh foo",
+            // Subcommand rule: a global flag ahead of the subcommand.
+            "git -c core.sshCommand=x status",
+            "git -c x=y status",
+            // Parser-evasion (design.md 3.5): none of these resolve to a clean, allowlisted
+            // name/subcommand.
+            r#"g\it status"#,
+            "git${IFS}status",
+            r#""rm" -rf /"#,
+            "echo hi; rm -rf /",
+            "$CMD x",
+            // Mixed line: one allowlisted command alongside one that must Ask governs the whole
+            // line.
+            "cat f && hostname evil",
+            "git status && rm -rf /",
+        ];
+        for command in must_ask {
+            assert!(
+                matches!(
+                    policy.decide(&bash_call(command), &cwd()),
+                    PolicyDecision::Ask { .. }
+                ),
+                "expected Ask for {command:?}, got {:?}",
+                policy.decide(&bash_call(command), &cwd())
+            );
+        }
+
+        let must_allow = [
+            // Bare allowlisted programs.
+            "ls",
+            "cat f",
+            "echo hi",
+            // Subcommand rule, positive case.
+            "git status",
+            "git diff",
+            "cargo test",
+            // Declaration-only line: zero commands invoked.
+            "export PATH=/x",
+            // Benign redirection: read/dup forms never force Ask on that basis.
+            "echo x 2>&1",
+            "cat < in",
+            "echo a <& 3",
+            "cat <<< foo",
+            // Benign `>&` forms (round 2): a numeric fd operand, or the close-fd form.
+            "echo x >&2",
+            "echo x >& 3",
+            "echo x >&-",
+        ];
+        for command in must_allow {
             assert_eq!(
                 policy.decide(&bash_call(command), &cwd()),
                 PolicyDecision::Allow,

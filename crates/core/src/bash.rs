@@ -92,19 +92,30 @@
 //! `LD_PRELOAD`, or a variable the allowlisted program itself special-cases) — treadmill
 //! reasoning design.md 3.5 forbids for names applies identically to variables.
 //!
-//! Write redirection (`>`, `>>`, `&>`, `&>>`, `>|`) is read from the `file_redirect` node(s) the
-//! grammar attaches either directly to a `command` (a redirect written before the command name,
-//! `> file echo hi`) or to an enclosing `redirected_statement` that WRAPS the command (the
-//! ordinary trailing form, `echo hi > file`, where the redirect is a sibling of `command`, not a
-//! child of it). `has_write_redirection` climbs every ancestor of the `command` node looking for
-//! such a `redirected_statement`, which means a command nested inside a `pipeline`, `list`
-//! (`&&`/`||`/`;`), `negated_command`, or any other construct the redirect's body wraps is also
-//! marked — even where real bash's redirect scoping would only apply the redirect to ONE stage
-//! of a pipeline or ONE arm of a list. This is a deliberate over-approximation, not a bug: it
-//! can only turn an `Allow` into an unnecessary `Ask` (a command that does not actually write
-//! still gets flagged because a sibling in the same statement does), never the reverse. A
-//! read/dup form (`<`, `<&`, `>&`, `2>&1`, `<<<`) is a distinct token kind the grammar never
-//! confuses with a write form, so it is excluded structurally, not by pattern-matching bytes.
+//! Write redirection (`>`, `>>`, `&>`, `&>>`, `>|`, and — conditionally — `>&`) is read from the
+//! `file_redirect` node(s) the grammar attaches either directly to a `command` (a redirect
+//! written before the command name, `> file echo hi`) or to an enclosing `redirected_statement`
+//! that WRAPS the command (the ordinary trailing form, `echo hi > file`, where the redirect is a
+//! sibling of `command`, not a child of it). `has_write_redirection` climbs every ancestor of the
+//! `command` node looking for such a `redirected_statement`, which means a command nested inside
+//! a `pipeline`, `list` (`&&`/`||`/`;`), `negated_command`, or any other construct the redirect's
+//! body wraps is also marked — even where real bash's redirect scoping would only apply the
+//! redirect to ONE stage of a pipeline or ONE arm of a list. This is a deliberate
+//! over-approximation, not a bug: it can only turn an `Allow` into an unnecessary `Ask` (a
+//! command that does not actually write still gets flagged because a sibling in the same
+//! statement does), never the reverse.
+//!
+//! `>&` is NOT a read/dup form the way `<`, `<&`, and `<<<` are — **round 2 of the adversarial
+//! review found and proved this**: `n>&word` is bash's documented synonym for `n>word 2>&1`
+//! whenever `word` is not a digit sequence, which is a TRUNCATING WRITE (`echo pwned >&
+//! src/main.rs` truncates `src/main.rs` to `"pwned"`, confirmed against a real `bash`). Only
+//! `n>&digits` (duplicate an existing fd) and `n>&-` (close a fd, no operand at all) are benign.
+//! The grammar's `destination` field child is the disambiguator — a `number` node is the fd
+//! case, anything else is a filename — so this, too, is a structural read (`file_redirect_is_
+//! write`/`operand_forces_write`), never a scan of the operand's bytes. `<`, `<&`, `2>&1`
+//! (read-direction — a `2>&1`'s `>&` still has a `number` operand, so it correctly resolves
+//! non-write), and `<<<` remain excluded unconditionally: bash gives none of them a
+//! write-to-file interpretation under any operand.
 
 use tree_sitter::Node;
 
@@ -124,9 +135,10 @@ pub struct Command {
     /// A `NAME=value` assignment (one or more) in this command's own parse-tree node, preceding
     /// the command name — `PATH=. cat x`. Always `false` for a command with no such prefix.
     pub has_assignment_prefix: bool,
-    /// A write redirection (`>`, `>>`, `&>`, `&>>`, `>|`) reachable from this command, whether
-    /// attached directly or through an enclosing `redirected_statement`. Never set by a
-    /// read/dup redirection (`<`, `<&`, `>&`, `2>&1`, `<<<`).
+    /// A write redirection (`>`, `>>`, `&>`, `&>>`, `>|`, or `>&FILE` — see module docs) reachable
+    /// from this command, whether attached directly or through an enclosing
+    /// `redirected_statement`. Never set by a read/dup redirection (`<`, `<&`, `<<<`, or `>&`
+    /// with a numeric fd operand such as `2>&1`, or the close-fd form `>&-`).
     pub has_write_redirection: bool,
     /// `true` when the name, or any argument, failed to resolve to a clean literal. An opaque
     /// command can never be `Allow` — `policy.rs` enforces that unconditionally.
@@ -228,9 +240,22 @@ fn build_command(node: Node, source: &str) -> Command {
     }
 }
 
-/// Write-redirection operators. `>&`/`<&`/`<`/`<&-`/`>&-` are deliberately excluded — they
-/// duplicate or read a file descriptor, never truncate or append a file (module docs).
+/// Write-redirection operators that are **unconditionally** a write, regardless of the operand:
+/// truncate (`>`), append (`>>`), redirect-both-to-file (`&>`, `&>>`), and force-overwrite past
+/// `noclobber` (`>|`). `<`/`<&`/`<&-`/`>&-` are excluded — they read or duplicate/close a file
+/// descriptor, never write a file, under ANY operand (module docs).
 const WRITE_REDIRECT_OPS: [&str; 5] = [">", ">>", "&>", "&>>", ">|"];
+
+/// `>&` is **conditionally** a write, and is handled separately from [`WRITE_REDIRECT_OPS`]:
+/// bash defines `n>&word` as a file-descriptor duplication ONLY when `word` expands to a digit
+/// sequence (or `-`, the close-fd form, which carries no `destination` child at all) — for any
+/// other `word`, `n>&word` is documented as equivalent to `n>word 2>&1`, a TRUNCATING WRITE to a
+/// file named `word` (independently confirmed against a real `bash`: `echo pwned >& f` truncates
+/// `f` to `"pwned"`; `echo x >&2` and `echo x >&-` touch no file). The grammar's own
+/// `destination` field child disambiguates: a `number` node is the fd-dup case; a `word`,
+/// `string`, `concatenation`, or any other non-`number` literal is a filename — see
+/// [`operand_forces_write`].
+const CONDITIONAL_WRITE_OP: &str = ">&";
 
 /// `true` when `node` (a `command`) carries a write redirection, directly or through any
 /// enclosing `redirected_statement`. See the module doc comment for the deliberate
@@ -250,8 +275,9 @@ fn has_write_redirection(node: Node) -> bool {
 }
 
 /// `true` when any of `node`'s `redirect`-field children is a `file_redirect` whose operator
-/// token is a write form. `herestring_redirect` (`<<<`) is never a write and is skipped by
-/// construction (its own operator is a fixed token the grammar never labels `file_redirect`).
+/// (and, for `>&`, operand) makes it a write. `herestring_redirect` (`<<<`) is never a write and
+/// is skipped by construction (its own operator is a fixed token the grammar never labels
+/// `file_redirect`).
 fn node_has_write_redirect_field(node: Node) -> bool {
     let mut cursor = node.walk();
     node.children_by_field_name("redirect", &mut cursor)
@@ -259,13 +285,34 @@ fn node_has_write_redirect_field(node: Node) -> bool {
 }
 
 /// A `file_redirect` node's operator is an unnamed (anonymous) token child whose OWN kind is
-/// its literal text (`">"`, `">>"`, `"&>"`, …) — reading it is a node-kind comparison, not a
-/// string scan of the source bytes.
+/// its literal text (`">"`, `">>"`, `"&>"`, `">&"`, …) — reading it is a node-kind comparison,
+/// not a string scan of the source bytes. `>&` additionally requires inspecting the operand (see
+/// [`CONDITIONAL_WRITE_OP`]).
 fn file_redirect_is_write(file_redirect: Node) -> bool {
     let mut cursor = file_redirect.walk();
-    file_redirect
+    let has_unconditional_write_operator = file_redirect
         .children(&mut cursor)
-        .any(|child| WRITE_REDIRECT_OPS.contains(&child.kind()))
+        .any(|child| WRITE_REDIRECT_OPS.contains(&child.kind()));
+    if has_unconditional_write_operator {
+        return true;
+    }
+
+    let mut op_cursor = file_redirect.walk();
+    let has_dup_operator = file_redirect
+        .children(&mut op_cursor)
+        .any(|child| child.kind() == CONDITIONAL_WRITE_OP);
+    has_dup_operator && operand_forces_write(file_redirect)
+}
+
+/// `true` when `file_redirect`'s `destination` field holds an operand that is NOT a plain `number`
+/// node — i.e. a filename rather than a file-descriptor digit. An empty `destination` (the
+/// close-fd form, `>&-`, which the grammar gives no destination child at all) correctly yields
+/// `false` here (`Iterator::any` over an empty iterator is `false`).
+fn operand_forces_write(file_redirect: Node) -> bool {
+    let mut cursor = file_redirect.walk();
+    file_redirect
+        .children_by_field_name("destination", &mut cursor)
+        .any(|destination| destination.kind() != "number")
 }
 
 /// `name_node` is a `command_name` node, which always wraps exactly one child (the grammar
@@ -554,6 +601,39 @@ mod tests {
             assert!(
                 !found[0].has_write_redirection,
                 "expected NO write redirect (read/dup): {line}"
+            );
+        }
+    }
+
+    /// Reviewer finding (adversarial security review, round 2): `n>&word` is bash's documented
+    /// synonym for `>word 2>&1` — a TRUNCATING WRITE — whenever `word` is NOT a digit sequence
+    /// (or `-`, the close-fd form). The grammar's own `destination` field child tells us which:
+    /// a `number` node is the (benign) fd-dup case; anything else — a `word`, `string`,
+    /// `concatenation`, an expansion, or no destination child at all is handled separately below
+    /// — is a filename. `file_redirect_is_write` must key on the OPERAND, not just the operator
+    /// token, for `>&` specifically.
+    #[test]
+    fn dup_operator_with_a_file_operand_is_a_write() {
+        for line in [
+            "echo pwned >& src/main.rs",
+            "echo pwned >&f",
+            "cat a >&out",
+            "echo x 1>& out",
+        ] {
+            let found = commands_invoked(line).unwrap();
+            assert!(
+                found[0].has_write_redirection,
+                "expected write redirect (>&FILE): {line}"
+            );
+        }
+
+        // The benign forms must stay non-write: a numeric fd operand (dup), or the close-fd
+        // form (`>&-`, no operand at all).
+        for line in ["echo x >&2", "echo x >& 3", "echo x >&-"] {
+            let found = commands_invoked(line).unwrap();
+            assert!(
+                !found[0].has_write_redirection,
+                "expected NO write redirect (fd dup/close): {line}"
             );
         }
     }
