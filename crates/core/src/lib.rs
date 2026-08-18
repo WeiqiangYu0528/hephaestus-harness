@@ -44,6 +44,6 @@ pub use recovery::{
 pub use sandboxed::{SandboxedExec, is_runner_failure};
 pub use session::author_preamble;
 pub use sink::{Clock, EventSink, FixedClock, MemorySink, SinkError, StorageFailure, SystemClock};
-pub use steering::{STEERED_AWAY_MESSAGE, SteeringQueues, skip_unstarted};
+pub use steering::{STEERED_AWAY_MESSAGE, SteeringQueues};
 pub use step::{StepError, StepOutcome, run_step, speculation_safe};
 pub use turn::{Agent, TurnError};

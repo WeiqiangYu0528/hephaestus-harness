@@ -328,9 +328,11 @@ impl<'a> Agent<'a> {
     /// until it either succeeds, or the ladder decides `Recovery::Abort`. `StepError::Sink`
     /// propagates immediately, untouched — spec §8.1: a `SinkError` never enters this ladder.
     ///
-    /// `attempt` is 1-indexed and resets to 1 on every `Rotate` (a fresh provider/credential
-    /// gets its own attempt budget); `after_transport_retry` is `core`'s own fact (§9) that the
-    /// wire cannot supply, true only immediately after a `Retry` whose failure classified as
+    /// `attempt` is 1-indexed and MONOTONIC across the whole step (spec §8.1, amended): a
+    /// `Rotate` or `FallBack` advances it to the next rung, it never resets — a linear climb of
+    /// `Retry` x[`crate::config::MAX_ATTEMPTS_PER_STEP`] -> `Rotate` -> `FallBack` -> `Abort`
+    /// that always terminates. `after_transport_retry` is `core`'s own fact (§9) that the wire
+    /// cannot supply, true only immediately after a `Retry` whose failure classified as
     /// `ErrorClass::Transport`.
     fn run_step_with_recovery(&mut self, step: StepId) -> Result<StepAttempt, TurnError> {
         debug_assert!(
@@ -388,7 +390,7 @@ impl<'a> Agent<'a> {
                         delay_ms: duration_ms(delay),
                         error: harness_error,
                     }))?;
-                    std::thread::sleep(delay);
+                    self.clock.sleep(delay);
                     after_transport_retry = class == ErrorClass::Transport;
                     attempt += 1;
                 }
@@ -401,7 +403,14 @@ impl<'a> Agent<'a> {
                         ),
                     }))?;
                     self.provider_index = (self.provider_index + 1) % self.providers.len();
-                    attempt = 1;
+                    // §8.1 (amended): the attempt counter is MONOTONIC across the whole step —
+                    // `Rotate` advances to the next rung, it does NOT reset. Resetting to 1
+                    // here made `FallBack`/`Abort` unreachable: a persistent transient error
+                    // would climb Retry x3 -> Rotate -> reset -> Retry x3 -> Rotate -> ...
+                    // forever, and `ErrorClass::Auth` (whose ladder is `Rotate` once then
+                    // `Abort`) would rotate through every configured provider in an infinite
+                    // loop instead of aborting after one rotation.
+                    attempt += 1;
                     after_transport_retry = false;
                 }
                 Recovery::FallBack => {
@@ -447,7 +456,9 @@ mod tests {
 
     use std::collections::VecDeque;
     use std::path::{Path, PathBuf};
-    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::sync::mpsc;
+    use std::sync::{Arc, Mutex};
 
     use hephaestus_events::{
         ApprovalDecision, ModelContext, Preamble, SessionId, SystemPrompt, Timestamp, ToolCallId,
@@ -546,6 +557,18 @@ mod tests {
         })
     }
 
+    /// A `BlockFinished` carrying one plain text block. Every script below that ends a step
+    /// with a legitimate `StopReason::EndTurn` (as opposed to exercising the anomaly itself)
+    /// pairs this ahead of `finished(StopReason::EndTurn, ..)`, so §8.4's empty-response
+    /// normalization — a `Finished` with zero content blocks and zero calls — does not mistake
+    /// an ordinary "the model said something and stopped" completion for the anomaly.
+    fn content_finished_event() -> Result<ProviderEvent, ProviderError> {
+        Ok(ProviderEvent::BlockFinished {
+            block: 0,
+            content: ContentBlock::text("done"),
+        })
+    }
+
     fn tool_call(id: &str, slot: u16, name: &str) -> ToolCallRef {
         ToolCallRef {
             id: ToolCallId::new(id),
@@ -586,6 +609,59 @@ mod tests {
             _args: serde_json::Value,
         ) -> Result<ToolOutput, ToolFailure> {
             Ok(ToolOutput::plain(self.body.clone()))
+        }
+        fn render_call(&self, _args: &serde_json::Value) -> String {
+            "stub call".to_string()
+        }
+        fn render_result(&self, _args: &serde_json::Value, _result: ResultView<'_>) -> String {
+            "stub result".to_string()
+        }
+    }
+
+    /// A `NoOpTool` variant that can be gated on a channel, deterministically forcing one
+    /// call's REAL wall-clock completion to happen before another's — the mechanism test 7
+    /// (`worked_example_matches_the_spec`) uses to prove the surface key comes from a call's
+    /// declared slot, not from whichever call's underlying execution actually finishes first.
+    /// Mirrors the `signal`/`wait_before_finished` channel discipline `step.rs`'s own test
+    /// module already uses for its deterministic hook tests, rather than racing on real time.
+    struct GatedTool {
+        name: &'static str,
+        body: String,
+        /// If set, `execute` blocks (bounded) on this before returning.
+        wait_for: Option<Mutex<mpsc::Receiver<()>>>,
+        /// If set, `execute` sends on this right before returning.
+        signal: Option<mpsc::Sender<()>>,
+    }
+
+    impl Tool for GatedTool {
+        fn name(&self) -> &'static str {
+            self.name
+        }
+        fn description(&self) -> &'static str {
+            "gated test stub"
+        }
+        fn input_schema(&self) -> serde_json::Value {
+            serde_json::json!({"type": "object", "properties": {}, "required": [], "additionalProperties": false})
+        }
+        fn prompt_snippet(&self) -> &'static str {
+            "stub"
+        }
+        fn execute(
+            &self,
+            _ctx: &ToolContext<'_>,
+            _args: serde_json::Value,
+        ) -> Result<ToolOutput, ToolFailure> {
+            if let Some(rx) = &self.wait_for {
+                rx.lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(5))
+                    .expect("the paired tool did not signal before this one unblocked");
+            }
+            let out = ToolOutput::plain(self.body.clone());
+            if let Some(tx) = &self.signal {
+                let _ = tx.send(());
+            }
+            Ok(out)
         }
         fn render_call(&self, _args: &serde_json::Value) -> String {
             "stub call".to_string()
@@ -717,7 +793,10 @@ mod tests {
         let tools: Vec<Box<dyn Tool>> = vec![];
         let provider: Box<dyn Provider> = Box::new(SequencedProvider::new(
             witness(),
-            vec![vec![finished(StopReason::EndTurn, true)]],
+            vec![vec![
+                content_finished_event(),
+                finished(StopReason::EndTurn, true),
+            ]],
         ));
         let policy: Box<dyn Policy> = Box::new(AllowlistPolicy::v1());
         let approver: Box<dyn Approver> =
@@ -800,7 +879,10 @@ mod tests {
                 tool_call_parsed(0, call),
                 finished(StopReason::ToolUse, false),
             ],
-            vec![finished(StopReason::EndTurn, true)],
+            vec![
+                content_finished_event(),
+                finished(StopReason::EndTurn, true),
+            ],
         ];
         let provider: Box<dyn Provider> = Box::new(SequencedProvider::new(witness(), scripts));
         let policy: Box<dyn Policy> = Box::new(AllowlistPolicy::v1());
@@ -855,8 +937,14 @@ mod tests {
                 tool_call_parsed(0, call),
                 finished(StopReason::ToolUse, false),
             ],
-            vec![finished(StopReason::EndTurn, true)],
-            vec![finished(StopReason::EndTurn, true)],
+            vec![
+                content_finished_event(),
+                finished(StopReason::EndTurn, true),
+            ],
+            vec![
+                content_finished_event(),
+                finished(StopReason::EndTurn, true),
+            ],
         ];
         let provider: Box<dyn Provider> = Box::new(SequencedProvider::new(witness(), scripts));
         let policy: Box<dyn Policy> = Box::new(AllowlistPolicy::v1());
@@ -995,7 +1083,10 @@ mod tests {
         let tools: Vec<Box<dyn Tool>> = vec![];
         let provider: Box<dyn Provider> = Box::new(SequencedProvider::new(
             witness(),
-            vec![vec![finished(StopReason::EndTurn, true)]],
+            vec![vec![
+                content_finished_event(),
+                finished(StopReason::EndTurn, true),
+            ]],
         ));
         let policy: Box<dyn Policy> = Box::new(AllowlistPolicy::v1());
         let approver: Box<dyn Approver> =
@@ -1030,8 +1121,9 @@ mod tests {
     //
     // core spec §12: `read` (slot 0) + `bash` (slot 1); `bash` needs approval and produces an
     // oversized (evicted) result; a steer arrives during the batch; `read`'s result lands at
-    // slot 0 even though `bash` finished first (it doesn't, here, but the assertion holds
-    // regardless — see the comment at the slot-order assertion below for why). Step (0,1) then
+    // slot 0 even though `bash` GENUINELY finishes first — `read`'s `GatedTool` fixture blocks
+    // on a channel until `bash`'s own execution signals completion, so this is a proven fact
+    // about the run, not an artifact of two NoOp-instant tools racing to a tie. Step (0,1) then
     // drains the steer and the model says it is done.
 
     #[test]
@@ -1042,14 +1134,22 @@ mod tests {
         let cfg = session_config(&dir);
 
         let big_body = "x".repeat(60_000); // over EVICTION_THRESHOLD_BYTES (50_000)
+        // `read` blocks until `bash` signals it has actually finished executing — forcing
+        // bash's real completion to happen strictly before read's, so the slot-0-despite-
+        // later-arrival property below is proven, not assumed.
+        let (bash_done_tx, bash_done_rx) = mpsc::channel();
         let tools: Vec<Box<dyn Tool>> = vec![
-            Box::new(NoOpTool {
+            Box::new(GatedTool {
                 name: "read",
                 body: "the failing test's contents".to_string(),
+                wait_for: Some(Mutex::new(bash_done_rx)),
+                signal: None,
             }),
-            Box::new(NoOpTool {
+            Box::new(GatedTool {
                 name: "bash",
                 body: big_body,
+                wait_for: None,
+                signal: Some(bash_done_tx),
             }),
         ];
 
@@ -1061,7 +1161,10 @@ mod tests {
                 tool_call_parsed(1, call_bash.clone()),
                 finished(StopReason::ToolUse, false),
             ],
-            vec![finished(StopReason::EndTurn, true)],
+            vec![
+                content_finished_event(),
+                finished(StopReason::EndTurn, true),
+            ],
         ];
         let provider: Box<dyn Provider> = Box::new(SequencedProvider::new(witness(), scripts));
 
@@ -1132,9 +1235,29 @@ mod tests {
             .count();
         assert_eq!(approval_requested, 1, "only bash needed approval");
 
+        // ApprovalDecided (not just Requested) landed for bash, strictly before bash's own
+        // ToolResult — approval precedes execution even under overlap (core spec §6/§12).
+        let approval_decided_seq = sink
+            .log()
+            .events()
+            .iter()
+            .find(|e| {
+                matches!(
+                    &e.body,
+                    EventBody::Journal(JournalEvent::ApprovalDecided { call, .. })
+                        if *call == ToolCallId::new("bash1")
+                )
+            })
+            .map(|e| e.seq)
+            .expect("ApprovalDecided must have landed for bash");
+
         // read's result occupies slot 0, bash's occupies slot 1 — declared-slot order, which is
-        // what the surface key is keyed on, not real completion order (core spec §12's point).
-        let mut results: Vec<(u16, ToolCallId)> = sink
+        // what the surface key is keyed on. Taken in LOG (append) order, NOT sorted by slot:
+        // `read`'s `GatedTool` fixture blocks until `bash`'s own execution signals completion
+        // (see the tool setup above), so bash's real work genuinely finishes first, in wall-
+        // clock time — and the log still places read's result ahead of bash's, proving the
+        // surface key comes from declared slot, not arrival order (core spec §12's point).
+        let results: Vec<(u16, ToolCallId)> = sink
             .log()
             .events()
             .iter()
@@ -1143,10 +1266,28 @@ mod tests {
                 _ => None,
             })
             .collect();
-        results.sort_by_key(|(slot, _)| *slot);
         assert_eq!(
             results,
-            vec![(0, ToolCallId::new("read1")), (1, ToolCallId::new("bash1")),]
+            vec![(0, ToolCallId::new("read1")), (1, ToolCallId::new("bash1")),],
+            "read (slot 0) must be recorded before bash (slot 1) in the log, even though \
+             bash's underlying execution finished first"
+        );
+
+        let bash_result_seq = sink
+            .log()
+            .events()
+            .iter()
+            .find(|e| {
+                matches!(
+                    &e.body,
+                    EventBody::Surface(SurfaceEvent::ToolResult(r)) if r.call == ToolCallId::new("bash1")
+                )
+            })
+            .map(|e| e.seq)
+            .expect("bash's ToolResult must have landed");
+        assert!(
+            approval_decided_seq < bash_result_seq,
+            "bash's approval must be decided before its result lands"
         );
 
         // bash's oversized result was evicted: a Shadow{Supersede} exists, and the model-facing
@@ -1202,7 +1343,10 @@ mod tests {
         let tools: Vec<Box<dyn Tool>> = vec![];
         let provider: Box<dyn Provider> = Box::new(SequencedProvider::new(
             witness(),
-            vec![vec![finished(StopReason::EndTurn, true)]],
+            vec![vec![
+                content_finished_event(),
+                finished(StopReason::EndTurn, true),
+            ]],
         ));
         let policy: Box<dyn Policy> = Box::new(AllowlistPolicy::v1());
         let approver: Box<dyn Approver> =
@@ -1257,7 +1401,10 @@ mod tests {
                 }),
                 finished(StopReason::MaxTokens, false),
             ],
-            vec![finished(StopReason::EndTurn, true)],
+            vec![
+                content_finished_event(),
+                finished(StopReason::EndTurn, true),
+            ],
         ];
         let provider: Box<dyn Provider> = Box::new(SequencedProvider::new(witness(), scripts));
         let policy: Box<dyn Policy> = Box::new(AllowlistPolicy::v1());
@@ -1358,6 +1505,230 @@ mod tests {
             )
         });
         assert!(request_failed, "the failure must be logged");
+
+        assert_turn_validates_clean(&sink);
+    }
+
+    // ---- ladder termination (the Task 9 review's CRITICAL finding, now fixed) ----
+    //
+    // `run_step_with_recovery` used to reset `attempt = 1` on every `Recovery::Rotate`
+    // (turn.rs, pre-fix), which made `FallBack`/`Abort` UNREACHABLE for a persistent failure:
+    // a=1,2,3 Retry -> a=4 Rotate -> reset a=1 -> a=1,2,3 Retry -> a=4 Rotate -> ... forever,
+    // burning a real `thread::sleep` backoff (2s/4s/8s) and a real provider call on every lap.
+    // `ErrorClass::Auth` was worse still: `recovery_for(Auth, 1) == Rotate` unconditionally, so
+    // it rotated through the configured providers forever instead of the spec's "Rotate once,
+    // then Abort". §8.1 (amended) makes the attempt counter MONOTONIC — `Rotate`/`FallBack`
+    // advance to the next rung, never reset — so both ladders now terminate. These tests prove
+    // it by an exact call count, routed through [`Clock::sleep`] (item 4's testability seam) so
+    // no real backoff delay is paid — the fix is proven fast, not just eventually.
+
+    /// A `Provider` test double that fails EVERY `stream()` call with the same fixed
+    /// `ErrorClass`, counting how many times it was tried. The ladder-termination tests below
+    /// assert this count is exactly what the amended §8.1 ladder predicts — proof the loop
+    /// terminates at all (a non-terminating ladder would never let `run_turn` return, and the
+    /// test would hang rather than merely fail).
+    struct PersistentErrorProvider {
+        class: ErrorClass,
+        name: &'static str,
+        calls: Arc<AtomicU32>,
+    }
+
+    impl Provider for PersistentErrorProvider {
+        fn name(&self) -> &str {
+            self.name
+        }
+        fn shape(
+            &self,
+            _ctx: &ModelContext,
+            _params: &RequestParams,
+        ) -> Result<ShapedRequest, ProviderError> {
+            Ok(ShapedRequest {
+                body: serde_json::json!({}),
+                witness: witness(),
+                diagnostics: ShapingDiagnostics::default(),
+            })
+        }
+        fn stream<'a>(
+            &'a self,
+            _request: &ShapedRequest,
+        ) -> Result<ProviderStream<'a>, ProviderError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Err(ProviderError {
+                class: self.class,
+                provider: self.name.to_string(),
+                message: "persistent failure (test double)".to_string(),
+                status: None,
+                retry_after_ms: None,
+            })
+        }
+    }
+
+    // ---- 11: persistent_transient_error_ladder_terminates ----
+
+    #[test]
+    fn persistent_transient_error_ladder_terminates() {
+        let mut sink = sink_with_preamble();
+        let clock = FixedClock::new(0);
+        let dir = temp_dir("ladder-transient");
+        let cfg = session_config(&dir);
+        let tools: Vec<Box<dyn Tool>> = vec![];
+
+        let calls_a = Arc::new(AtomicU32::new(0));
+        let calls_b = Arc::new(AtomicU32::new(0));
+        let provider_a: Box<dyn Provider> = Box::new(PersistentErrorProvider {
+            class: ErrorClass::Transport,
+            name: "provider-a",
+            calls: calls_a.clone(),
+        });
+        let provider_b: Box<dyn Provider> = Box::new(PersistentErrorProvider {
+            class: ErrorClass::Transport,
+            name: "provider-b",
+            calls: calls_b.clone(),
+        });
+        let policy: Box<dyn Policy> = Box::new(AllowlistPolicy::v1());
+        let approver: Box<dyn Approver> =
+            Box::new(RecordingApprover::new(ApprovalDecision::AllowOnce));
+
+        let mut agent = Agent::new(
+            &mut sink,
+            &clock,
+            vec![provider_a, provider_b],
+            tools,
+            policy,
+            approver,
+            cfg,
+        )
+        .unwrap();
+
+        let started = std::time::Instant::now();
+        let reason = agent
+            .run_turn(
+                TurnId(0),
+                TurnTrigger::UserInput,
+                vec![ContentBlock::text("go")],
+            )
+            .unwrap();
+        let elapsed = started.elapsed();
+
+        assert_eq!(reason, TurnEndReason::Aborted);
+        assert_eq!(turn_ended_reason(&sink), TurnEndReason::Aborted);
+
+        // The ladder: a=1,2,3 Retry (provider-a, MAX_ATTEMPTS_PER_STEP=3), a=4 Rotate ->
+        // provider-b (one last call on provider-a first, at a=4, before the recovery is
+        // decided), a=5 FallBack (still provider-b), a=6 Abort (no further call). Exactly 4
+        // calls on provider-a, 2 on provider-b, 6 total — never more, proving the ladder
+        // terminates rather than looping.
+        assert_eq!(
+            calls_a.load(Ordering::SeqCst),
+            4,
+            "provider-a: attempts 1-4"
+        );
+        assert_eq!(
+            calls_b.load(Ordering::SeqCst),
+            2,
+            "provider-b: attempts 5-6"
+        );
+
+        // Every backoff delay (attempts 1-5 each schedule one) went through `Clock::sleep`,
+        // which for `FixedClock` only advances virtual time — no real wait. A non-terminating
+        // pre-fix ladder would never reach this line at all; a terminating-but-still-real-sleep
+        // ladder would take seconds (2+4+8+16+30s of real backoff). Comfortably bounding wall
+        // time here is a cheap extra proof the `Clock::sleep` seam (item 4) is actually wired.
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "the ladder must terminate fast — FixedClock::sleep must not really sleep: {elapsed:?}"
+        );
+
+        let request_failed_count = sink
+            .log()
+            .events()
+            .iter()
+            .filter(|e| {
+                matches!(
+                    &e.body,
+                    EventBody::Journal(JournalEvent::RequestFailed { .. })
+                )
+            })
+            .count();
+        assert_eq!(request_failed_count, 6, "one RequestFailed per attempt");
+
+        assert_turn_validates_clean(&sink);
+    }
+
+    // ---- 12: persistent_auth_error_rotates_once_then_aborts ----
+
+    #[test]
+    fn persistent_auth_error_rotates_once_then_aborts() {
+        let mut sink = sink_with_preamble();
+        let clock = FixedClock::new(0);
+        let dir = temp_dir("ladder-auth");
+        let cfg = session_config(&dir);
+        let tools: Vec<Box<dyn Tool>> = vec![];
+
+        let calls_a = Arc::new(AtomicU32::new(0));
+        let calls_b = Arc::new(AtomicU32::new(0));
+        let provider_a: Box<dyn Provider> = Box::new(PersistentErrorProvider {
+            class: ErrorClass::Auth,
+            name: "provider-a",
+            calls: calls_a.clone(),
+        });
+        let provider_b: Box<dyn Provider> = Box::new(PersistentErrorProvider {
+            class: ErrorClass::Auth,
+            name: "provider-b",
+            calls: calls_b.clone(),
+        });
+        let policy: Box<dyn Policy> = Box::new(AllowlistPolicy::v1());
+        let approver: Box<dyn Approver> =
+            Box::new(RecordingApprover::new(ApprovalDecision::AllowOnce));
+
+        let mut agent = Agent::new(
+            &mut sink,
+            &clock,
+            vec![provider_a, provider_b],
+            tools,
+            policy,
+            approver,
+            cfg,
+        )
+        .unwrap();
+
+        let started = std::time::Instant::now();
+        let reason = agent
+            .run_turn(
+                TurnId(0),
+                TurnTrigger::UserInput,
+                vec![ContentBlock::text("go")],
+            )
+            .unwrap();
+        let elapsed = started.elapsed();
+
+        assert_eq!(reason, TurnEndReason::Aborted);
+        assert_eq!(turn_ended_reason(&sink), TurnEndReason::Aborted);
+
+        // §8.1: Auth is "Rotate once, then Abort" — never retried in place. a=1: provider-a
+        // fails, recovery_for(Auth, 1) == Rotate, provider_index advances to provider-b, a=2.
+        // a=2: provider-b fails, recovery_for(Auth, 2) == Abort. Exactly ONE call on each
+        // provider — proof `provider_index` genuinely advanced exactly once, rather than
+        // rotating through the configured providers forever (the pre-fix bug: `recovery_for`
+        // returns `Rotate` unconditionally at attempt 1 for `Auth`, and the old reset made
+        // every subsequent attempt land back at attempt 1 too).
+        assert_eq!(
+            calls_a.load(Ordering::SeqCst),
+            1,
+            "provider-a tried exactly once"
+        );
+        assert_eq!(
+            calls_b.load(Ordering::SeqCst),
+            1,
+            "provider-b tried exactly once"
+        );
+
+        // Auth never retries in place, so this ladder pays no backoff delay at all — it should
+        // be near-instant even with a real `SystemClock`, let alone `FixedClock`.
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "Auth's ladder has no Retry rung, so this must be near-instant: {elapsed:?}"
+        );
 
         assert_turn_validates_clean(&sink);
     }

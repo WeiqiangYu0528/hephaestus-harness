@@ -4,6 +4,8 @@
 //! `EventLog` of its own and mints no `Seq` — every append, and every read of the
 //! model-visible context, goes through this trait.
 
+use std::time::Duration;
+
 use hephaestus_events::{
     AppendError, EventBody, EventLog, ModelContext, Seq, SessionId, Timestamp, project,
 };
@@ -154,6 +156,13 @@ impl EventSink for MemorySink {
 pub trait Clock: Send + Sync {
     /// The current time, per this clock's source.
     fn now(&self) -> Timestamp;
+
+    /// Waits `d` before returning. The backoff seam (core spec §8.2): `turn.rs`'s recovery
+    /// ladder routes every `Retry` delay through here rather than calling
+    /// `std::thread::sleep` directly, so a test can make the ladder climb — Retry×3 → Rotate →
+    /// FallBack → Abort — without actually waiting out real `2s`/`4s`/`8s` backoffs.
+    /// [`SystemClock`] sleeps for real; [`FixedClock`] only advances its virtual time.
+    fn sleep(&self, d: Duration);
 }
 
 /// Reads the wall clock. The only place in `core` allowed to call `SystemTime::now()`.
@@ -166,6 +175,10 @@ impl Clock for SystemClock {
             .expect("system clock is before the Unix epoch")
             .as_millis();
         Timestamp(u64::try_from(millis).unwrap_or(u64::MAX))
+    }
+
+    fn sleep(&self, d: Duration) {
+        std::thread::sleep(d);
     }
 }
 
@@ -193,6 +206,13 @@ impl FixedClock {
 impl Clock for FixedClock {
     fn now(&self) -> Timestamp {
         Timestamp(self.now_ms.load(std::sync::atomic::Ordering::SeqCst))
+    }
+
+    /// No real sleep — advances the virtual clock by `d` and returns immediately, so a ladder
+    /// test that climbs through real backoff delays (2s/4s/8s.../30s, §8.2) runs instantly.
+    fn sleep(&self, d: Duration) {
+        let ms = u64::try_from(d.as_millis()).unwrap_or(u64::MAX);
+        self.advance(ms);
     }
 }
 

@@ -64,6 +64,7 @@ use crate::dispatch::{self, RunningCall, UnknownTool};
 use crate::eviction::record_result;
 use crate::orchestrator::{self, GateOutcome};
 use crate::policy::{Policy, PolicyDecision};
+use crate::recovery;
 use crate::sink::{Clock, EventSink, SinkError};
 
 /// `read`, `grep`, `glob`: the side-effect-free three that may start on `ToolCallParsed`,
@@ -238,6 +239,27 @@ pub fn run_step<'a>(
                     usage,
                     cache,
                 } => {
+                    // §8.4 (amended): an empty/keepalive-only 200 — zero content blocks, zero
+                    // tool calls, `StopReason::EndTurn` — is "the model said nothing, politely"
+                    // on OpenAI's dialect (Anthropic already reports this as `Err(Transport)`,
+                    // which never reaches this arm at all). Normalizing it HERE, inside the
+                    // `Finished` handler and before it can become a `StepOutcome`, means both
+                    // dialects are the SAME code path from this point on: the same
+                    // `ErrorClass::Transport`, retried on the same §8.1 ladder against the same
+                    // `MAX_ATTEMPTS_PER_STEP` budget as a real transport hiccup — no second
+                    // retry-decision site in `turn.rs`, no dialect taught to lie.
+                    // `is_empty_response` has no other caller.
+                    if recovery::is_empty_response(&message_content, &calls, stop_reason) {
+                        return Err(StepError::Provider(ProviderError {
+                            class: hephaestus_events::ErrorClass::Transport,
+                            provider: provider.name().to_string(),
+                            message: "empty response (no content, no tool calls) — normalized \
+                                      per core §8.4"
+                                .to_string(),
+                            status: Some(200),
+                            retry_after_ms: None,
+                        }));
+                    }
                     finished = Some((stop_reason, usage, cache));
                     break;
                 }
@@ -719,6 +741,18 @@ mod tests {
         }
     }
 
+    /// A `BlockFinished` carrying one plain text block. Every script below that ends a step
+    /// with a legitimate `StopReason::EndTurn` (as opposed to exercising the anomaly itself)
+    /// pairs this ahead of `finished(StopReason::EndTurn, ..)`, so §8.4's empty-response
+    /// normalization — a `Finished` with zero content blocks and zero calls — does not mistake
+    /// an ordinary "the model said something and stopped" completion for the anomaly.
+    fn content_finished_event() -> Result<ProviderEvent, ProviderError> {
+        Ok(ProviderEvent::BlockFinished {
+            block: 0,
+            content: ContentBlock::text("done"),
+        })
+    }
+
     fn delta_event(block: u32, text: &str) -> Result<ProviderEvent, ProviderError> {
         Ok(ProviderEvent::Delta {
             block,
@@ -1048,6 +1082,7 @@ mod tests {
         for i in 0..13u32 {
             events.push(delta_event(0, &format!("chunk{i}")));
         }
+        events.push(content_finished_event());
         events.push(Ok(finished(StopReason::EndTurn, None, false)));
         let provider = ScriptedProvider::new(witness(&[]), events);
 
@@ -1110,7 +1145,10 @@ mod tests {
         let mut approver = RecordingApprover::new(hephaestus_events::ApprovalDecision::AllowOnce);
         let tools = hephaestus_tools::catalog();
 
-        let events = vec![Ok(finished(StopReason::EndTurn, None, false))];
+        let events = vec![
+            content_finished_event(),
+            Ok(finished(StopReason::EndTurn, None, false)),
+        ];
         let provider = ScriptedProvider::new(witness(&[]), events);
 
         run_step(
@@ -1165,7 +1203,10 @@ mod tests {
         let tools = hephaestus_tools::catalog();
 
         // Identical prefix, and the provider reports a hit.
-        let events = vec![Ok(finished(StopReason::EndTurn, None, true))];
+        let events = vec![
+            content_finished_event(),
+            Ok(finished(StopReason::EndTurn, None, true)),
+        ];
         let provider = ScriptedProvider::new(witness(&[]), events);
 
         run_step(
@@ -1217,7 +1258,10 @@ mod tests {
         let tools = hephaestus_tools::catalog();
 
         // Identical prefix, no hit, but this attempt follows a transport retry.
-        let events = vec![Ok(finished(StopReason::EndTurn, None, false))];
+        let events = vec![
+            content_finished_event(),
+            Ok(finished(StopReason::EndTurn, None, false)),
+        ];
         let provider = ScriptedProvider::new(witness(&[]), events);
 
         run_step(
@@ -1271,7 +1315,10 @@ mod tests {
         let mut approver = RecordingApprover::new(hephaestus_events::ApprovalDecision::AllowOnce);
         let tools = hephaestus_tools::catalog();
 
-        let events = vec![Ok(finished(StopReason::EndTurn, None, false))];
+        let events = vec![
+            content_finished_event(),
+            Ok(finished(StopReason::EndTurn, None, false)),
+        ];
         let provider = ScriptedProvider::new(witness(&[]), events);
 
         let outcome = run_step(
@@ -1330,7 +1377,10 @@ mod tests {
             ..ShapingDiagnostics::default()
         };
 
-        let events = vec![Ok(finished(StopReason::EndTurn, None, false))];
+        let events = vec![
+            content_finished_event(),
+            Ok(finished(StopReason::EndTurn, None, false)),
+        ];
         let provider = ScriptedProvider::new(witness(&[]), events).with_diagnostics(diagnostics);
 
         run_step(

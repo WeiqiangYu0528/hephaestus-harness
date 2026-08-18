@@ -211,7 +211,17 @@ fn drain_queue(
 /// Started calls are never passed here: the caller (the turn loop, Task 9) tracks which calls in
 /// the batch have already begun and excludes them, since appending a synthetic for a started call
 /// would collide with its eventual real result (`AppendError::DuplicateResult`).
-pub fn skip_unstarted(
+///
+/// No v1 live caller BY DESIGN. v1's `run_step` runs a batch in one blocking call, so no steer
+/// arrives mid-batch from the turn loop's vantage — between-step draining
+/// ([`SteeringQueues::drain_steer`]) is the wired path. Provisioned, with its paired-result
+/// contract (events §9.2) tested, for the concurrent-steering redesign; `pub(crate)` because
+/// that redesign is also inside `core`.
+// No v1 caller reaches this outside its own `#[cfg(test)]` module (by design, per the doc
+// above), so a plain (non-test) build sees it as unused — `dead_code` would otherwise fire on
+// deliberately-provisioned, already-tested code rather than a real defect.
+#[allow(dead_code)]
+pub(crate) fn skip_unstarted(
     sink: &mut dyn EventSink,
     clock: &dyn Clock,
     step: StepId,
