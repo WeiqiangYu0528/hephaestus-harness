@@ -382,6 +382,11 @@ design.md 2.5's single choke point and 3.5's parsed-bash allowlist. **Add `tree-
 
 ### API
 
+**AMENDED (Task 4 review C1–C3/I1, landed as Task 4.5): `programs_invoked`'s name-only
+signature is replaced by `commands_invoked`, which carries the structural facts a name set
+discards.** See docs/design/core-crate.md §6.2 for the full ruling; the API block below is the
+amended, current signature — `programs_invoked` no longer exists.
+
 ```rust
 /// Swappable per design.md 2.5. v1 ships `AllowlistPolicy`; the deferred experiments
 /// (blast-radius classifier, reviewer model) are alternative impls, not forks of the loop.
@@ -398,18 +403,45 @@ pub enum PolicyDecision {
 
 pub struct AllowlistPolicy { /* private */ }
 impl AllowlistPolicy {
-    /// The v1 allowlist: read-mostly programs. Small on purpose — it is the baseline the
-    /// permission experiments will be measured against, not a claim to completeness.
+    /// The v1 allowlist: read-mostly programs, plus a git/cargo subcommand rule. Small on
+    /// purpose — it is the baseline the permission experiments will be measured against, not a
+    /// claim to completeness. Drops `rg` (I1: `--pre` executes an arbitrary preprocessor) and
+    /// `env` (C1: an arbitrary executor, not a program with a bounded effect) versus the
+    /// pre-amendment allowlist.
     pub fn v1() -> Self;
 }
 
-/// Every program a bash command line invokes, from the PARSE TREE, never the raw string
+#[derive(Clone, PartialEq, Debug)]
+pub struct Command {
+    /// `None` when the name is not a clean literal (an expansion, a substitution, a
+    /// concatenation) — the same resolution discipline already applied to names in the original
+    /// `programs_invoked`, now load-bearing for the `Allow` decision itself.
+    pub name: Option<String>,
+    /// Every argument, resolved with that same discipline. A non-literal argument forces
+    /// `opaque` on the whole command.
+    pub args: Vec<String>,
+    /// A `NAME=value` assignment prefix in this command's own parse-tree node (C2:
+    /// `PATH=. cat x` rebinds what `cat` means before it runs).
+    pub has_assignment_prefix: bool,
+    /// A write redirection (`>`, `>>`, `&>`, `&>>`, `>|`, or `>&FILE`) reachable from this
+    /// command (C3: `echo pwned > src/main.rs` mutates the workspace through an allowlisted
+    /// program; round-2 review: `echo pwned >& src/main.rs` does too — `>&` is a write whenever
+    /// its operand is not a digit sequence). Never set by `<`, `<&`, `<<<`, or `>&` with a
+    /// numeric fd operand (`2>&1`) or no operand (`>&-`).
+    pub has_write_redirection: bool,
+    /// The name, an argument, or anything else about this command failed to resolve as a clean
+    /// literal. An opaque command can never be `Allow`.
+    pub opaque: bool,
+}
+
+/// Every command a bash command line invokes, from the PARSE TREE, never the raw string
 /// (design.md 3.5: "claude-code's changelog is a graveyard of string-matching bypasses").
-/// `git status && rm -rf /` yields two programs, not one opaque string.
+/// `git status && rm -rf /` yields two commands, not one opaque string. Supersedes
+/// `programs_invoked` (Task 4 review C1–C3/I1).
 ///
 /// `None` when the command does not parse. An unparseable command is `Ask`, never `Allow` —
 /// it is precisely the case a string matcher would have been fooled by.
-pub fn programs_invoked(command: &str) -> Option<BTreeSet<String>>;
+pub fn commands_invoked(command: &str) -> Option<Vec<Command>>;
 
 /// Wraps `LocalExecOperations` with confinement. The ONLY place a tool's child acquires a
 /// sandbox, which is what makes "one choke point" true of processes and not merely of policy.
@@ -451,6 +483,55 @@ In `policy.rs`:
    `Deny`), never `Allow`: one unlisted program in a chain governs the whole line.
 6. `unparseable_command_asks` — never `Allow`.
 7. `non_bash_tools_are_allowed` — `read`/`grep`/`glob` do not consult the bash grammar.
+
+**AMENDED (Task 4 review C1–C3/I1, landed as Task 4.5): 6 additional regression tests,
+mandated by the architect ruling.** Each demonstrated `Allow` against the pre-amendment,
+name-only policy (RED) and must `Ask` against the structural one (GREEN):
+
+8. `env_is_not_an_allowlisted_executor` — `env rm -rf /` → `Ask` (C1: `env` dropped from v1;
+   even if it were present, an arbitrary executor cannot be allowlisted by name).
+9. `assignment_prefix_forces_ask` — `PATH=. cat x` and `FOO=bar cat x` → `Ask` (C2: a leading
+   assignment forces `Ask` regardless of which allowlisted name follows it).
+10. `write_redirection_forces_ask` — `echo pwned > src/main.rs` → `Ask` (C3); AND a
+    redirection-free allowlisted line stays `Allow`; AND a read/dup redirection
+    (`echo x 2>&1`, `cmd < in`) does **not** force `Ask` on that basis alone.
+11. `allowlisted_program_with_exec_flag_asks` — `rg --pre /tmp/evil.sh foo` → `Ask` (I1: `rg`
+    is dropped from v1, so this asks on that basis; the test's point is that the line never
+    reaches `Allow`).
+12. `global_flag_before_subcommand_asks` — `git -c core.sshCommand=x status` → `Ask`: a flag
+    preceding the subcommand is not a bare `status` invocation, and the subcommand rule must
+    not be foolable by a global flag injected ahead of it.
+13. `bare_subcommand_is_allowed` — `git status`, `cargo test` → `Allow`: the subcommand rule's
+    positive case, proving the git/cargo exclusion from the original v1 allowlist is resolved
+    soundly rather than left as a permanent scope gap.
+
+Also re-verify C1/C2/C3 end-to-end: asserting `decide() == Ask` for all three is sufficient
+(the sandbox already confines what executes; the point of this amendment is that none of the
+three reaches `Allow` any longer).
+
+**AMENDED AGAIN (round 2 of the adversarial review, 2026-08-18): 4 more regression tests, and 3
+programs dropped from `v1()`'s `allowed` set.** Round 2 reviewed the Task 4.5 fix by EXECUTING
+`decide()` (and, independently, real `bash`) rather than reading the code, and found two more
+holes in the same C1/C3 classes the fix was mandated to close:
+
+14. `dup_operator_with_a_file_operand_forces_ask` — `echo pwned >& src/main.rs`, `echo pwned
+    >&f`, `cat a >&out`, `echo x 1>& out` → `Ask` (C3 reopened: `>&` with a non-numeric operand
+    is a documented bash synonym for `>FILE 2>&1`, a truncating write, which the round-1 fix
+    missed by keying only on the operator token). The reviewer proved this by execution:
+    `echo pwned >& src/main.rs` against a real `bash` truncated a real `src/main.rs` to
+    `"pwned"` while `decide()` returned `Allow`.
+15. `dup_operator_with_an_fd_operand_stays_allowed` — `echo x >&2`, `echo x >& 3`, `echo x >&-`
+    stay `Allow`: the fix must key on the `destination` field's `number`-vs-not distinction, not
+    turn every `>&` into a blanket `Ask`.
+16. `state_mutating_allowlist_candidates_are_not_allowlisted` — `hostname evil`, `date -s
+    2020-01-01`, `date --set=2020-01-01`, `file -C -m magic.mgc` → `Ask` (C1 class: an
+    allowlisted program's own bare positional or flag mutates state, with zero redirection
+    needed — `hostname`, `date`, and `file` are dropped from `v1()`'s `allowed` set).
+
+`v1()`'s `allowed` set shrinks from 17 to 14: `ls`, `cat`, `pwd`, `echo`, `true`, `false`,
+`head`, `tail`, `wc`, `diff`, `grep`, `whoami`, `uname`, `printenv`. Every remaining entry was
+re-audited against "can this mutate state or execute code via ANY flag or bare positional, with
+no redirection?" and found to have no such form.
 
 In `sandboxed.rs`:
 8. `exec_is_confined` — the argv actually run begins with `SANDBOX_EXEC` on macOS; on other

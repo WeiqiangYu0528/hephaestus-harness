@@ -24,7 +24,7 @@ pub mod sandboxed;
 pub mod session;
 pub mod sink;
 
-pub use bash::programs_invoked;
+pub use bash::{Command, commands_invoked};
 pub use config::SessionConfig;
 pub use eviction::{estimate_tokens, record_result};
 pub use policy::{AllowlistPolicy, Policy, PolicyDecision};

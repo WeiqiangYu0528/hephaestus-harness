@@ -286,20 +286,112 @@ is `tools`' own: `ToolFailure` can only be built with the three constructors for
 happen *inside* a tool, and `SandboxDenied`/`ApprovalDenied`/every `Synthetic` reason are
 documented there as belonging to `core`.
 
-### 6.2 The parsed-bash allowlist (design.md 3.5)
+Every `Allow` this seam grants is decided from a call's parsed **structure**, never from its
+name or raw string form alone — §6.2 is where that discipline is load-bearing for `bash`, the
+one tool whose arguments are themselves a language.
 
-`bash` is the only tool whose arguments are a language. The v1 policy parses with
-**`tree-sitter-bash`** and matches allowlist rules against the parsed form — never the raw
-string, because "claude-code's changelog is a graveyard of string-matching bypasses".
+### 6.2 The parsed-bash allowlist (design.md 3.5) — allowlist over structure, not names
 
-Concretely: walk the parse tree, collect every command node, and decide on the *set* of
-programs invoked. `git status && rm -rf /` yields two decisions, not one opaque string — the
-opencode technique. A command that fails to parse is `Ask`, never `Allow`: an unparseable
-command is precisely the case where a string matcher would have been fooled.
+**Amended by the Task 4 review (2026-08-17): a name-only allowlist is a name-set wearing a
+parse tree's clothes.** The first implementation of this section allowlisted `bash` calls by
+collecting the *set of program names* a command line invokes and checking each against a fixed
+list. Task 4's review found three CRITICAL bypasses that a name-only check cannot see, because
+each hides in parse-tree structure the name set deliberately discards: `env rm -rf /`
+(`env` is an arbitrary executor, not a program with a bounded effect — allowlisting its *name*
+allowlists everything it might run); `PATH=. cat x` (a leading assignment rebinds what `cat`
+*means* before it runs, so allowlisting the name `cat` says nothing about which binary
+executes); and `echo pwned > src/main.rs` (a write redirection is a shell construct sitting
+beside the command, invisible to a check that only ever looks at the command's name). A fourth
+finding, `rg --pre /tmp/evil.sh foo`, showed the same hole in the v1 allowlist's own
+illustrative membership: `rg` executes an arbitrary preprocessor via `--pre`, so even a program
+this section names explicitly is unsound to allowlist by name alone.
 
-The v1 allowlist is small and read-mostly (`ls`, `cat`, `rg`, `git status|diff|log`, `cargo
-check|test|build`…), everything else `Ask`. It is a starting point for the permission-policy
-experiments, not a claim to completeness.
+The fix is **not** a denylist of dangerous names or dangerous flags layered on top — design.md
+3.5 exists precisely because a blocklist is a treadmill (today's `rm`, tomorrow's `env`, the day
+after's next arbitrary executor no one has thought of yet). The fix is to make the allowlist
+check the same structural facts a human reviewer would: what does this command line assign, what
+does it redirect, and what, exactly, unambiguously, does it name.
+
+Concretely, the parse walk now yields one `Command` per `command` node, not one bare name:
+
+```rust
+pub struct Command {
+    /// `None` when the command name is not a clean literal (an expansion, a substitution, a
+    /// concatenation) — the same resolution discipline §6.2's original text already applied to
+    /// names, now load-bearing for the decision itself rather than merely descriptive.
+    pub name: Option<String>,
+    /// Every argument, resolved with that same discipline. An argument that does not resolve to
+    /// a clean literal forces `opaque` on the whole command — a subcommand rule (below) cannot
+    /// trust an argument it cannot read.
+    pub args: Vec<String>,
+    /// A `NAME=value` (or several) preceding the command name in the same parse-tree `command`
+    /// node — structurally what `PATH=. cat x` is, not a name to pattern-match for.
+    pub has_assignment_prefix: bool,
+    /// A `>`, `>>`, `&>`, `&>>`, `>|` redirection, OR a `>&FILE` form (bash's documented synonym
+    /// for `>FILE 2>&1` whenever the operand is not a digit sequence — see below), reachable
+    /// from this command. Never set by `<`, `<&`, `<<<`, or `>&` with a numeric fd operand
+    /// (`2>&1`) or no operand at all (`>&-`): those move bytes into the process, or duplicate/
+    /// close a descriptor, never write a file.
+    pub has_write_redirection: bool,
+    /// The name, an argument, or anything else about this command failed to resolve as a clean
+    /// literal. An opaque command can never be `Allow`, by construction.
+    pub opaque: bool,
+}
+
+/// Every command a bash line invokes, from the PARSE TREE, never the raw string. Supersedes the
+/// name-only `programs_invoked` this section originally specified.
+pub fn commands_invoked(command: &str) -> Option<Vec<Command>>;
+```
+
+`AllowlistPolicy::decide` allows a line only when **every** `Command` in it clears all five
+gates: not opaque, no assignment prefix, no write redirection, a clean literal name that is on
+the allowlist, and — for a program with a subcommand rule (`git`, `cargo`) — a first argument
+that is itself a literal, on that program's allowed-subcommand list, and not itself a flag (so
+`git -c core.sshCommand=evil status` cannot slip a global flag in ahead of the subcommand and
+still read as `git status`). Any command that fails any gate forces `Ask` for the **whole**
+line, matching the existing mixed-command rule. This is a strictly narrower relation than the
+old name-only check on every input: nothing that used to `Ask` starts `Allow`-ing, and every
+sound `Allow` (`ls`, `cat f`, `git status`, `cargo test`) still holds.
+
+`AllowlistPolicy::v1()` **drops `rg` and `env`** from the allowlist: `rg` because `--pre`
+executes an arbitrary preprocessor (finding I1, and search is the `grep` tool's job, not
+`bash`'s, so losing `rg` from the allowlist costs nothing `grep` doesn't already cover); `env`
+because it is not a program with a bounded effect at all — it is a general-purpose executor,
+and no set of structural checks on *its* argument list closes that hole without reimplementing
+`env`'s own argument grammar. `git` and `cargo` gain the subcommand rule described above
+(`status`/`diff`/`log` and `check`/`test`/`build` respectively) rather than staying excluded
+wholesale, which resolves the git/cargo scope gap the Task 4 review flagged: the block was
+never that subcommand awareness was impossible, only that `programs_invoked`'s name-only
+signature couldn't carry it.
+
+The rest of §6.2's original claim stands unchanged: a command that fails to parse is `Ask`,
+never `Allow`, and the v1 allowlist remains small and read-mostly — a starting point for the
+permission-policy experiments, not a claim to completeness.
+
+**Amended again by round 2 of the adversarial review (2026-08-18): `>&` is conditionally a write,
+and three allowlisted programs had unaudited state-mutating forms.** Round 1 above stated `>&`
+was a read/dup form alongside `<`/`<&`/`2>&1` — that was wrong, and round 2's review proved it by
+execution: `echo pwned >& src/main.rs` truncated a real `src/main.rs` to `"pwned"` while
+`decide()` returned `Allow`, because `file_redirect_is_write` keyed on the operator token alone.
+bash defines `n>&word` as a synonym for `n>word 2>&1` whenever `word` is not a digit sequence (or
+`-`) — a real, TRUNCATING write — and only degrades to a benign fd-duplication when `word` *is*
+a bare digit sequence (`2>&1`) or absent entirely (`>&-`). The parse tree already carries this
+distinction on the `file_redirect`'s `destination` field child (a `number` node for the fd case,
+anything else for a filename), so the fix is structural, not a new string check: `>&`'s
+operand kind, not just its operator token, now gates `has_write_redirection`.
+
+The same review round found `hostname`, `date`, and `file` — three programs round 1's v1
+allowlist carried forward unaudited from the original, pre-structural allowlist — each have a
+state-mutating form the allowlist's own soundness argument requires NOT to exist: `hostname NAME`
+sets the system hostname from a bare positional (no flag needed at all); `date -s`/`--set=` sets
+the system clock; `file -C`/`--compile` writes a compiled `.mgc` magic file. `allowed`-list
+membership carries zero argument scrutiny by design (that scrutiny is what the subcommand rule
+above exists for, and none of these three fits that shape — they're flags or bare positionals,
+not a first-word subcommand), so a program belongs in `allowed` only when NO flag or positional
+gives it a mutating or code-executing form — exactly Task 4 review C1's test, now applied
+retroactively to the whole list rather than only to the two findings that prompted it. All three
+are dropped; every remaining program in `v1()`'s `allowed` set was re-audited against that same
+question and found to have no such form.
 
 ### 6.3 Sandbox composition
 
