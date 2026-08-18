@@ -77,6 +77,11 @@ rules: [AGENTS.md](../../AGENTS.md).
     ```
 17. **Do not implement outside the task's listed files.** If a task needs a type from a later
     task, that is a plan defect — report it rather than inventing the type.
+18. **Every tool execution passes the policy gate exactly once.** No call reaches
+    `tool.execute` without a `policy.decide` that returned `Allow` (directly, or via an `Ask`
+    the `Approver` approved). A `Deny` never executes and always produces a paired
+    `Synthetic{Denied}`. This is design.md 2.5's choke point; a path around it is a defect
+    even if confined by the sandbox.
 
 ---
 
@@ -727,11 +732,115 @@ Instrumentation, in the same function because it is per-request:
 
 ---
 
+## Task 6.5: The orchestrator gate and the `Approver`
+
+**Files:** `crates/core/src/dispatch.rs`, `crates/core/src/orchestrator.rs`,
+`crates/core/src/approver.rs`, `crates/core/src/step.rs`.
+
+**Depends on:** Tasks 4, 6.
+
+### Goal — close the plan defect the Task 6 review found
+
+Task 4 built `Policy::decide` and `SandboxedExec`, but nothing calls `decide` in the dispatch
+path, and `run_step` runs the whole batch internally with no policy/approver parameter — so
+spec §6's orchestrator (approve → sandbox → run) is never assembled and every declared call
+runs unapproved (sandbox-confined, but the Ask flow bypassed). This task wires the gate. It is
+security-critical and gets its own adversarial review, like Task 4.
+
+### The gate
+
+`run_step` gains two parameters (amended once, comprehensively, alongside Task 6's `tools`/
+`tool_ctx`):
+
+```rust
+pub fn run_step(
+    sink: &mut dyn EventSink,
+    clock: &dyn Clock,
+    provider: &dyn Provider,
+    tools: &[Box<dyn Tool>],
+    tool_ctx: &ToolContext<'_>,
+    policy: &dyn Policy,                // the gate
+    approver: &mut dyn Approver,        // the Ask consult
+    witness: &mut Option<PrefixWitness>,
+    after_transport_retry: bool,
+    step: StepId,
+    cfg: &SessionConfig,
+) -> Result<StepOutcome, StepError>;
+```
+
+Per call, before any child process:
+
+```
+policy.decide(call, cwd)
+  Allow            → sandbox → run → ToolResult
+  Ask{summary}     → ApprovalRequested → approver.request → ApprovalDecided
+                       AllowOnce|AllowAlways → run
+                       Deny        → ToolResult Synthetic{Denied}
+                       TimedOut    → ToolResult Synthetic{ApprovalTimeout}
+                       Cancelled   → ToolResult Synthetic{Aborted}
+  Deny{reason}     → ToolResult Synthetic{Denied}   (no ApprovalRequested — nothing was asked)
+```
+
+**Speculation is gated (spec §5.1):** a `speculation_safe` tool starts on `ToolCallParsed`
+**only if `policy.decide` returns `Allow`**; `Ask`/`Deny` defer it to the batch. `decide` is
+pure, so a deferred call re-decided at batch time is harmless; a started call is marked and
+never re-gated. On `ToolBatchInvalidated` no batch runs, so the gate is not consulted;
+speculative Allow'd tools are cancelled by dropping the scope.
+
+`AllowAlways` does **not** persist a rule in v1 — it runs this call, identically to `AllowOnce`.
+Do not build a rule store; that is a deferred stateful-policy experiment.
+
+### The Approver
+
+```rust
+pub trait Approver {
+    fn request(&mut self, prompt: ApprovalPrompt) -> ApprovalDecision;
+}
+```
+
+`core` defines and consults it and owns the `ApprovalRequested`/`ApprovalDecided` events and the
+decision→outcome mapping. A `RecordingApprover` test double (canned decision, records prompts)
+lives in `src/` for this and later tasks. Task 10 owns the server-side `impl Approver` that
+pushes `approval/request` and blocks on `approval/respond`.
+
+### Tests
+
+1. `denied_bash_never_runs_and_pairs_synthetic` — a policy denying `bash` → the call never
+   reaches `execute`, a `Synthetic{Denied}` `ToolResult` is paired at its slot, no
+   `ApprovalRequested`.
+2. `ask_approved_runs` — an `Ask` policy + a `RecordingApprover` returning `AllowOnce` →
+   `ApprovalRequested` then `ApprovalDecided` then the tool runs.
+3. `ask_denied_pairs_synthetic` — `Ask` + `Deny` decision → `Synthetic{Denied}`, both approval
+   events present.
+4. `speculative_read_is_gated` — a `Deny`-everything policy → the speculated `read` does **not**
+   run and becomes `Synthetic{Denied}`. Proves the speculation gate.
+5. `allow_all_policy_runs_the_batch` — v1's `Allow` tools (read/write/edit/grep/glob) still run
+   under the real v1 policy; regression against over-gating.
+6. **(folded from Task 6)** `write_does_not_start_before_the_message_lands` — strengthened:
+   instrument the write tool to record its start timestamp, assert it is **after** the
+   `AssistantMessage` append (an observation, not `!speculation_safe("write")`).
+7. **(folded from Task 6)** `tool_batch_invalidated_lands_message_and_skips_batch` — on
+   `ToolBatchInvalidated`, speculative tools are cancelled, the `AssistantMessage` lands with
+   `stop_reason: MaxTokens` and its declared `calls`, the batch does **not** run, and
+   `StepOutcome { stop_reason: MaxTokens, calls: <non-empty> }` is returned. That non-empty
+   `calls` is the seam the turn loop reads to call Task 7's `void_batch` (empty calls +
+   `MaxTokens` = `Completed`).
+
+### Acceptance criteria
+
+- `grep` `dispatch`/`step`: no `tool.execute` is reachable without a preceding `policy.decide`
+  (Global Constraint 18).
+- The v1 policy is `bash` → parsed allowlist; `read`/`grep`/`glob`/`write`/`edit` → `Allow`.
+- `validate()` clean after every gated path (Deny, Ask-approved, Ask-denied, invalidated).
+- `cargo test -p hephaestus-core` green; boundaries green.
+
+---
+
 ## Task 7: Recovery — the ladder, the budgets, and the three anomalies
 
 **Files:** `crates/core/src/recovery.rs`.
 
-**Depends on:** Tasks 2, 6.
+**Depends on:** Tasks 2, 6, 6.5.
 
 ### Goal
 
@@ -809,7 +918,7 @@ dropping history. `InvalidRequest`/`ProviderRefusal`/`Internal` → `Abort`.
 
 **Files:** `crates/core/src/steering.rs`.
 
-**Depends on:** Tasks 2, 6.
+**Depends on:** Tasks 2, 6, 6.5.
 
 ### Goal
 
@@ -881,7 +990,7 @@ pub fn skip_unstarted(
 
 **Files:** `crates/core/src/turn.rs`.
 
-**Depends on:** Tasks 3, 5, 6, 7, 8.
+**Depends on:** Tasks 3, 5, 6, 6.5, 7, 8.
 
 ### Goal
 

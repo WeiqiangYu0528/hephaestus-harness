@@ -249,6 +249,12 @@ merely *logged*. The classification is `core`'s policy (2.5), held as an explici
 than a name-matching heuristic, and §13 Q2 records the case for pushing it into `tools` as a
 `Tool::side_effect_free()` declaration instead.
 
+Speculation is gated. A side-effect-free tool starts on `ToolCallParsed` **only if
+`policy.decide` returns `Allow`**; `Ask`/`Deny` defer the call to the post-`AssistantMessage`
+batch. So the full rule is *speculate iff side-effect-free **and** policy-allows*, which keeps
+a swapped-in policy's `Deny` on a read from being silently bypassed and never blocks the
+stream drain on a human approval.
+
 ---
 
 ## 6. The `ToolOrchestrator`
@@ -263,6 +269,19 @@ call ──▶│   Ask              → Approver::request → Allow | Deny  │
         │   Deny{reason}     → ToolResult Synthetic{Denied}     │
         └───────────────────────────────────────────────────────┘
 ```
+
+The gate runs inside `run_step`, per call, before any child process — it is a separate act
+from `SandboxedExec`, which only *confines* a call it is already told to run. v1's policy is
+`bash` → the parsed allowlist (§6.2); `read`/`grep`/`glob`/`write`/`edit` → `Allow`. That is
+deliberate, not a gap: `bash` is the sole arbitrary-execution vector, the destructive shell
+cases are caught by §6.2's redirection/allowlist rules, and a `write` tool confined to cwd is
+the coding agent's purpose. Per-write gating is the blast-radius experiment.
+
+`Ask` consults the `Approver` and appends `ApprovalRequested` then `ApprovalDecided`;
+`AllowOnce`/`AllowAlways` run, `Deny`/`TimedOut`/`Cancelled` become
+`Synthetic{Denied|ApprovalTimeout|Aborted}`. A policy `Deny` appends the `Synthetic{Denied}`
+result directly, with no `ApprovalRequested` — nothing was asked. `AllowAlways` does not
+persist a rule in v1; a rule store is a deferred stateful-policy experiment.
 
 ### 6.1 The policy seam
 
