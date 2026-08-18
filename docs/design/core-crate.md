@@ -326,9 +326,11 @@ pub struct Command {
     /// A `NAME=value` (or several) preceding the command name in the same parse-tree `command`
     /// node — structurally what `PATH=. cat x` is, not a name to pattern-match for.
     pub has_assignment_prefix: bool,
-    /// A `>`, `>>`, `&>`, `&>>`, or `>|` redirection reachable from this command — never a
-    /// read/dup form (`<`, `<&`, `>&`, `2>&1`): those move bytes into the process, not out of it
-    /// onto the filesystem.
+    /// A `>`, `>>`, `&>`, `&>>`, `>|` redirection, OR a `>&FILE` form (bash's documented synonym
+    /// for `>FILE 2>&1` whenever the operand is not a digit sequence — see below), reachable
+    /// from this command. Never set by `<`, `<&`, `<<<`, or `>&` with a numeric fd operand
+    /// (`2>&1`) or no operand at all (`>&-`): those move bytes into the process, or duplicate/
+    /// close a descriptor, never write a file.
     pub has_write_redirection: bool,
     /// The name, an argument, or anything else about this command failed to resolve as a clean
     /// literal. An opaque command can never be `Allow`, by construction.
@@ -364,6 +366,31 @@ signature couldn't carry it.
 The rest of §6.2's original claim stands unchanged: a command that fails to parse is `Ask`,
 never `Allow`, and the v1 allowlist remains small and read-mostly — a starting point for the
 permission-policy experiments, not a claim to completeness.
+
+**Amended again by round 2 of the adversarial review (2026-08-18): `>&` is conditionally a write,
+and three allowlisted programs had unaudited state-mutating forms.** Round 1 above stated `>&`
+was a read/dup form alongside `<`/`<&`/`2>&1` — that was wrong, and round 2's review proved it by
+execution: `echo pwned >& src/main.rs` truncated a real `src/main.rs` to `"pwned"` while
+`decide()` returned `Allow`, because `file_redirect_is_write` keyed on the operator token alone.
+bash defines `n>&word` as a synonym for `n>word 2>&1` whenever `word` is not a digit sequence (or
+`-`) — a real, TRUNCATING write — and only degrades to a benign fd-duplication when `word` *is*
+a bare digit sequence (`2>&1`) or absent entirely (`>&-`). The parse tree already carries this
+distinction on the `file_redirect`'s `destination` field child (a `number` node for the fd case,
+anything else for a filename), so the fix is structural, not a new string check: `>&`'s
+operand kind, not just its operator token, now gates `has_write_redirection`.
+
+The same review round found `hostname`, `date`, and `file` — three programs round 1's v1
+allowlist carried forward unaudited from the original, pre-structural allowlist — each have a
+state-mutating form the allowlist's own soundness argument requires NOT to exist: `hostname NAME`
+sets the system hostname from a bare positional (no flag needed at all); `date -s`/`--set=` sets
+the system clock; `file -C`/`--compile` writes a compiled `.mgc` magic file. `allowed`-list
+membership carries zero argument scrutiny by design (that scrutiny is what the subcommand rule
+above exists for, and none of these three fits that shape — they're flags or bare positionals,
+not a first-word subcommand), so a program belongs in `allowed` only when NO flag or positional
+gives it a mutating or code-executing form — exactly Task 4 review C1's test, now applied
+retroactively to the whole list rather than only to the two findings that prompted it. All three
+are dropped; every remaining program in `v1()`'s `allowed` set was re-audited against that same
+question and found to have no such form.
 
 ### 6.3 Sandbox composition
 

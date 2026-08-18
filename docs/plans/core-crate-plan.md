@@ -423,9 +423,11 @@ pub struct Command {
     /// A `NAME=value` assignment prefix in this command's own parse-tree node (C2:
     /// `PATH=. cat x` rebinds what `cat` means before it runs).
     pub has_assignment_prefix: bool,
-    /// A write redirection (`>`, `>>`, `&>`, `&>>`, `>|`) reachable from this command (C3:
-    /// `echo pwned > src/main.rs` mutates the workspace through an allowlisted program). Never
-    /// set by a read/dup redirection (`<`, `<&`, `>&`, `2>&1`).
+    /// A write redirection (`>`, `>>`, `&>`, `&>>`, `>|`, or `>&FILE`) reachable from this
+    /// command (C3: `echo pwned > src/main.rs` mutates the workspace through an allowlisted
+    /// program; round-2 review: `echo pwned >& src/main.rs` does too — `>&` is a write whenever
+    /// its operand is not a digit sequence). Never set by `<`, `<&`, `<<<`, or `>&` with a
+    /// numeric fd operand (`2>&1`) or no operand (`>&-`).
     pub has_write_redirection: bool,
     /// The name, an argument, or anything else about this command failed to resolve as a clean
     /// literal. An opaque command can never be `Allow`.
@@ -506,6 +508,30 @@ name-only policy (RED) and must `Ask` against the structural one (GREEN):
 Also re-verify C1/C2/C3 end-to-end: asserting `decide() == Ask` for all three is sufficient
 (the sandbox already confines what executes; the point of this amendment is that none of the
 three reaches `Allow` any longer).
+
+**AMENDED AGAIN (round 2 of the adversarial review, 2026-08-18): 4 more regression tests, and 3
+programs dropped from `v1()`'s `allowed` set.** Round 2 reviewed the Task 4.5 fix by EXECUTING
+`decide()` (and, independently, real `bash`) rather than reading the code, and found two more
+holes in the same C1/C3 classes the fix was mandated to close:
+
+14. `dup_operator_with_a_file_operand_forces_ask` — `echo pwned >& src/main.rs`, `echo pwned
+    >&f`, `cat a >&out`, `echo x 1>& out` → `Ask` (C3 reopened: `>&` with a non-numeric operand
+    is a documented bash synonym for `>FILE 2>&1`, a truncating write, which the round-1 fix
+    missed by keying only on the operator token). The reviewer proved this by execution:
+    `echo pwned >& src/main.rs` against a real `bash` truncated a real `src/main.rs` to
+    `"pwned"` while `decide()` returned `Allow`.
+15. `dup_operator_with_an_fd_operand_stays_allowed` — `echo x >&2`, `echo x >& 3`, `echo x >&-`
+    stay `Allow`: the fix must key on the `destination` field's `number`-vs-not distinction, not
+    turn every `>&` into a blanket `Ask`.
+16. `state_mutating_allowlist_candidates_are_not_allowlisted` — `hostname evil`, `date -s
+    2020-01-01`, `date --set=2020-01-01`, `file -C -m magic.mgc` → `Ask` (C1 class: an
+    allowlisted program's own bare positional or flag mutates state, with zero redirection
+    needed — `hostname`, `date`, and `file` are dropped from `v1()`'s `allowed` set).
+
+`v1()`'s `allowed` set shrinks from 17 to 14: `ls`, `cat`, `pwd`, `echo`, `true`, `false`,
+`head`, `tail`, `wc`, `diff`, `grep`, `whoami`, `uname`, `printenv`. Every remaining entry was
+re-audited against "can this mutate state or execute code via ANY flag or bare positional, with
+no redirection?" and found to have no such form.
 
 In `sandboxed.rs`:
 8. `exec_is_confined` — the argv actually run begins with `SANDBOX_EXEC` on macOS; on other
