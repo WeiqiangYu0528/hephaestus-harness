@@ -354,18 +354,18 @@ mod tests {
 
         // Now append against the freshly created session, over a second `serve` call against
         // the same `Server` — `handle` is stateful across calls, `serve` just drives it.
+        // `session/create` already appended the session's one real `Preamble` (Task 10), so
+        // this append is a `StepStarted` instead — any other legal event proves the same
+        // round-trip property without colliding on `AppendError::PreambleAlreadyPresent`.
         let append_line = line(
             3,
             Request::Append {
                 session,
                 events: vec![hephaestus_protocol::EventDraft {
                     at: Timestamp(1),
-                    body: EventBody::Surface(SurfaceEvent::Preamble(hephaestus_events::Preamble {
-                        system_prompt: hephaestus_events::SystemPrompt(
-                            "you are helpful".to_string(),
-                        ),
-                        tools: vec![],
-                    })),
+                    body: EventBody::Journal(hephaestus_events::JournalEvent::StepStarted {
+                        step: StepId::new(0, 0),
+                    }),
                 }],
             },
         );

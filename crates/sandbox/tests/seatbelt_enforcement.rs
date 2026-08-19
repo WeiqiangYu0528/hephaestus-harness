@@ -242,10 +242,7 @@ fn stdout_reaches_the_parent() {
     let output = spawn_confined(&sh("echo STDOUT_MARKER"), &policy);
 
     assert!(output.status.success());
-    assert_eq!(
-        String::from_utf8_lossy(&output.stdout),
-        "STDOUT_MARKER\n"
-    );
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "STDOUT_MARKER\n");
 }
 
 /// Test 10. Ties the suite's findings to the label the user actually sees: `enforcement()` is

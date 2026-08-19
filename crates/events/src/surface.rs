@@ -803,7 +803,11 @@ mod tests {
         let mut sorted = tags.to_vec();
         sorted.sort_unstable();
         sorted.dedup();
-        assert_eq!(sorted.len(), tags.len(), "duplicate tag found among {tags:?}");
+        assert_eq!(
+            sorted.len(),
+            tags.len(),
+            "duplicate tag found among {tags:?}"
+        );
         for t in tags {
             let mut chars = t.chars();
             let first = chars.next().unwrap();

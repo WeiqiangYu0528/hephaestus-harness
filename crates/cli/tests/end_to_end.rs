@@ -16,13 +16,15 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use hephaestus_cli::connection::{ClientError, Connection};
 use hephaestus_cli::repl;
-use hephaestus_cli::session::{Clock, FixedClock, ReplState, preamble_draft};
+use hephaestus_cli::session::{Clock, FixedClock, ReplState};
 use hephaestus_events::{
-    ContentBlock, EventBody, JournalEvent, SessionId, StepId, StopReason, SurfaceEvent, Timestamp,
-    ToolCallId, ToolCallRef, TurnId, TurnTrigger, UserMessage, UserOrigin,
+    ContentBlock, EventBody, JournalEvent, Preamble, SessionId, StepId, StopReason, SurfaceEvent,
+    SystemPrompt, Timestamp, ToolCallId, ToolCallRef, TurnId, TurnTrigger, UserMessage, UserOrigin,
 };
 use hephaestus_protocol::EventDraft;
-use hephaestus_server::{Server, SessionStore, SystemClock, serve};
+use hephaestus_server::{
+    CoreSystemClock, EchoIngredients, Server, SessionStore, SystemClock, serve,
+};
 
 /// A real server, on a real pipe pair, at a real (temp-file) database — the exact shape
 /// `main.rs`'s `run_repl` builds.
@@ -38,7 +40,12 @@ fn start_server(db_path: &Path) -> Harness {
     let (b_read, b_write) = std::io::pipe().expect("pipe B (server -> client)");
 
     let server_thread = std::thread::spawn(move || {
-        let mut server = Server::new(store);
+        // Task 10: `turn/submit` is now `served` and does something real — `EchoIngredients`
+        // is the seam that lets these tests exercise a genuine turn round trip without this
+        // (boundary-restricted) crate depending on `hephaestus-core`/`providers`/`tools`
+        // directly (see `hephaestus_server::EchoIngredients`'s doc).
+        let mut server =
+            Server::with_ingredients(store, Box::new(EchoIngredients), Box::new(CoreSystemClock));
         serve(&mut server, BufReader::new(a_read), b_write)
     });
 
@@ -122,8 +129,13 @@ fn full_session_over_real_pipes() {
     let mut state = ReplState::new(capabilities);
     let clock = FixedClock::new(1_700_000_000_000);
 
+    // Task 10: `turn/submit` now runs a real `core::Agent` turn against `EchoIngredients`, and
+    // `Agent::new` builds a real sandbox root from `cwd` — it must be an existing, absolute
+    // directory (`hephaestus_sandbox::SandboxPolicy::new`'s `RootUnresolvable`), unlike the
+    // pre-Task-10 fabricated path where `cwd` was never touched.
     let script = format!(
-        "new /w/hephaestus claude-opus-5\nsay fix the failing test\ncontext\nseq 4\nexport {}\nquit\n",
+        "new {} claude-opus-5\nsay fix the failing test\ncontext\nseq 4\nexport {}\nquit\n",
+        std::env::temp_dir().display(),
         export_path.display()
     );
     let result = run_step(&mut harness, &mut state, &clock, &script, &mut output);
@@ -155,9 +167,13 @@ fn full_session_over_real_pipes() {
     let _ = std::fs::remove_file(&export_path);
 }
 
-/// Test 11 (brief): `watch` then `say` — the `··` notification lines for the five appended
-/// events must appear in the output BEFORE the `appended` line. Pins the server's streaming
-/// contract (server spec §6.2) from the client side.
+/// Test 11 (brief): `watch` then `say` — the `··` notification lines for the turn's appended
+/// events must appear in the output BEFORE the `turn submitted` response line. Pins the
+/// server's streaming contract (server spec §6.2) from the client side, through a REAL
+/// `turn/submit` (Task 10) rather than the pre-`core` fabricated `log/append`: the exact event
+/// count is `core`'s to decide (`TurnStarted`/`StepStarted`/`UserMessage`/`AssistantMessage`/
+/// `StepEnded`/`TurnEnded`/a latency `Metric`, at minimum), so this asserts the ORDERING
+/// property rather than a hardcoded seq range.
 #[test]
 fn subscription_notifications_arrive_before_the_response() {
     let db_path = unique_temp_path("notif-order", "db");
@@ -168,36 +184,29 @@ fn subscription_notifications_arrive_before_the_response() {
     let mut state = ReplState::new(capabilities);
     let clock = FixedClock::new(1_700_000_000_000);
 
-    let script = "new /w/proj none\nwatch\nsay fix the failing test\nquit\n";
-    let result = run_step(&mut harness, &mut state, &clock, script, &mut output);
+    let script = format!(
+        "new {} none\nwatch\nsay fix the failing test\nquit\n",
+        std::env::temp_dir().display()
+    );
+    let result = run_step(&mut harness, &mut state, &clock, &script, &mut output);
     assert!(result.is_ok(), "{result:?}");
 
     let text = String::from_utf8(output).unwrap();
-    let appended_at = text
-        .find("appended 5 events")
-        .unwrap_or_else(|| panic!("missing 'appended 5 events' line: {text}"));
-    let last_notification_at = text
-        .rmatch_indices("·· ")
-        .next()
-        .map(|(i, _)| i)
-        .unwrap_or_else(|| panic!("missing any '··' notification line: {text}"));
+    let submitted_at = text
+        .find("turn submitted")
+        .unwrap_or_else(|| panic!("missing 'turn submitted' line: {text}"));
+    let notification_positions: Vec<usize> = text.match_indices("·· ").map(|(i, _)| i).collect();
     assert!(
-        last_notification_at < appended_at,
-        "the last notification (at {last_notification_at}) must precede the response \
-         (at {appended_at}): {text}"
+        notification_positions.len() >= 2,
+        "expected at least the turn's own events to stream (beyond the subscribe replay): {text}"
     );
-    // All five surface/journal notifications from this `say` (seq 2..6) precede the response —
-    // not just the last one. (The subscribe itself replays seq 0/1 too — `session_started` and
-    // `preamble`, predating `watch` — so the total notification count before this point is 7,
-    // not 5; only the five new ones from THIS `say` are asserted here.)
-    for seq in 2..=6 {
-        let marker = format!("·· seq {seq}");
-        let at = text
-            .find(&marker)
-            .unwrap_or_else(|| panic!("missing {marker:?}: {text}"));
+    // Every `··` notification — the subscribe's historical replay AND the turn's own live
+    // events alike — must precede the response that reports the turn as submitted: a
+    // subscriber must never see a response citing a `Seq` it has not been shown yet.
+    for &at in &notification_positions {
         assert!(
-            at < appended_at,
-            "{marker:?} must precede the response: {text}"
+            at < submitted_at,
+            "a '··' notification at {at} must precede 'turn submitted' at {submitted_at}: {text}"
         );
     }
 
@@ -234,7 +243,8 @@ fn resume_reports_repairs_end_to_end() {
 }
 
 /// Builds, via a second `SessionStore` on `db_path`: `SessionStarted` + `Preamble` (through
-/// `create_session`/`preamble_draft`, exactly as `new` would), a `TurnStarted`/`StepStarted`, a
+/// `create_session` plus a raw `log/append` of a `Preamble`, standing in for what
+/// `session/create` appends server-side since Task 10), a `TurnStarted`/`StepStarted`, a
 /// `UserMessage`, then an `AssistantMessage` that DECLARES a tool call and stops there — no
 /// `ToolCallDispatched`/`ToolCallSkipped`, no `ToolResult`. `validate()` reports this as
 /// `LogViolation::UnansweredCall` regardless of whether the turn/step ever closes (unlike
@@ -250,7 +260,16 @@ fn seed_undispatched_call(db_path: &Path) -> SessionId {
         .create_session("/w/proj", "none", None, None)
         .expect("create session");
     store
-        .append(&session, &[preamble_draft(Timestamp(1))])
+        .append(
+            &session,
+            &[EventDraft {
+                at: Timestamp(1),
+                body: EventBody::Surface(SurfaceEvent::Preamble(Preamble {
+                    system_prompt: SystemPrompt("you are a helpful agent".to_string()),
+                    tools: Vec::new(),
+                })),
+            }],
+        )
         .expect("append preamble");
 
     let step = StepId::new(0, 0);
@@ -299,9 +318,50 @@ fn seed_undispatched_call(db_path: &Path) -> SessionId {
     session
 }
 
-/// Test 13 (brief): `raw` reaching a not-yet-served seam. `turn/submit`, sent by hand with a
-/// real session id and a real id, prints `-32000 not_yet_served` and the loop continues — the
-/// next command still runs.
+/// Plan test 7: `new`, `say`, over the real pipe topology — asserting the REPL's `say` took
+/// the `turn/submit` branch (capability-driven, cli spec §3.3) rather than fabricating a
+/// five-event batch. This is the capability branch written in the cli pass (`say_uses_
+/// turn_submit_when_served`, tested against a scripted `Connection`) finally firing against a
+/// REAL `Server` with `TurnExecution` served (Task 10).
+#[test]
+fn end_to_end_repl_turn() {
+    let db_path = unique_temp_path("repl-turn", "db");
+    let mut harness = start_server(&db_path);
+    let mut output: Vec<u8> = Vec::new();
+
+    let capabilities = repl::handshake(&mut harness.conn, &mut output).expect("handshake");
+    assert!(
+        capabilities.serves(hephaestus_protocol::Capability::TurnExecution),
+        "the real server must advertise TurnExecution as served"
+    );
+    let mut state = ReplState::new(capabilities);
+    let clock = FixedClock::new(1_700_000_000_000);
+
+    let script = format!(
+        "new {} claude-opus-5\nsay fix the failing test\nquit\n",
+        std::env::temp_dir().display()
+    );
+    let result = run_step(&mut harness, &mut state, &clock, &script, &mut output);
+    assert!(result.is_ok(), "{result:?}");
+
+    let text = String::from_utf8(output).unwrap();
+    assert!(
+        text.contains("turn submitted"),
+        "expected the turn/submit branch to fire: {text}"
+    );
+    assert!(
+        !text.contains("pre-core: fabricating turn structure"),
+        "must not fall back to the fabrication branch once TurnExecution is served: {text}"
+    );
+
+    shut_down_and_assert_clean(harness);
+    remove_db(&db_path);
+}
+
+/// Test 13 (brief): `raw` reaching a not-yet-served seam. `turn/steer` (Task 10 moved
+/// `TurnExecution` into `served`, but `Steering` stays `not_yet_served` — see
+/// `Capabilities::v1_without_loop`'s doc), sent by hand with a real session id and a real id,
+/// prints `-32000 not_yet_served` and the loop continues — the next command still runs.
 #[test]
 fn raw_reaches_a_not_yet_served_seam() {
     let db_path = unique_temp_path("raw-not-yet-served", "db");
@@ -326,7 +386,7 @@ fn raw_reaches_a_not_yet_served_seam() {
         .to_string();
 
     let raw = format!(
-        "raw {{\"jsonrpc\":\"2.0\",\"id\":999,\"method\":\"turn/submit\",\"params\":{{\"session\":\"{session}\",\"content\":[]}}}}\n"
+        "raw {{\"jsonrpc\":\"2.0\",\"id\":999,\"method\":\"turn/steer\",\"params\":{{\"session\":\"{session}\",\"channel\":\"steer\",\"drain\":\"all\",\"content\":[]}}}}\n"
     );
     let mut script = raw;
     script.push_str("context\nquit\n");

@@ -290,27 +290,11 @@ fn dispatch<W: Write, CR: BufRead, CW: Write>(
             let session = summary.id.clone();
             state.set_session(session.clone(), session::next_turn_from(&summary));
             let _ = writeln!(output, "session {} created", session.as_str());
-
-            // The two-call sequence the plan mandates: `session/create`, then the placeholder
-            // preamble as its own `log/append` — the preamble is a real logged event, not
-            // local fiction (Global Constraint 4), so it needs a request of its own.
-            let draft = session::preamble_draft(Timestamp(clock.now_ms()));
-            let appended = send(
-                conn,
-                output,
-                Some(session.as_str()),
-                Request::Append {
-                    session: session.clone(),
-                    events: vec![draft],
-                },
-            )?;
-            if let Some(Response::Appended { seqs, .. }) = appended {
-                let seq = seqs.first().map(|s| s.0).unwrap_or_default();
-                let _ = writeln!(
-                    output,
-                    "appended preamble (placeholder, 0 tools) — seq {seq}"
-                );
-            }
+            // Task 10 (core-crate-plan.md): `core` owns the system prompt and tool catalog now
+            // (cli-crate.md §9) — `session/create` itself appends the real `Preamble`
+            // server-side, so `new` is a single protocol call again. The REPL used to send a
+            // second `log/append` here with a placeholder; that fabrication, and this comment's
+            // predecessor explaining it, are retired.
         }
 
         Command::Sessions => {
@@ -825,6 +809,24 @@ mod tests {
         ReplState::new(Capabilities::v1_without_loop())
     }
 
+    /// A `Capabilities` that does NOT serve `TurnExecution` — Task 10 moved it into
+    /// `Capabilities::v1_without_loop()`'s `served` list, so `v1_state()` no longer exercises
+    /// `say`'s fabrication branch. That branch is not dead code (cli-crate.md §3.3: a client
+    /// that has not yet upgraded, or a build that genuinely doesn't serve the capability, still
+    /// needs it), so this fixture keeps it under test.
+    fn pre_core_state() -> ReplState {
+        ReplState::new(Capabilities {
+            served: vec![Capability::Sessions],
+            not_yet_served: vec![Capability::TurnExecution],
+        })
+    }
+
+    fn state_with_session_pre_core(id: &str) -> ReplState {
+        let mut state = pre_core_state();
+        state.set_session(SessionId::new(id), 0);
+        state
+    }
+
     fn state_with_session(id: &str) -> ReplState {
         let mut state = v1_state();
         state.set_session(SessionId::new(id), 0);
@@ -962,7 +964,7 @@ mod tests {
     // drafts, and the output contains the pre-core notice.
     #[test]
     fn say_fabricates_when_not_served() {
-        let mut state = state_with_session("s1");
+        let mut state = state_with_session_pre_core("s1");
         let script = response_line(
             1,
             Outcome::Result(Response::Appended {
@@ -998,7 +1000,7 @@ mod tests {
     // (Global Constraint 3) — the fix must make it reuse turn 0 instead.
     #[test]
     fn failed_say_does_not_burn_a_turn_ordinal() {
-        let mut state = state_with_session("s1");
+        let mut state = state_with_session_pre_core("s1");
         let error = RpcError::from_data(
             ErrorData::NotYetServed {
                 capability: Capability::TurnExecution,
@@ -1095,33 +1097,32 @@ mod tests {
     // --- A few more, exercising paths the brief's 9 don't already cover ---------------------
 
     #[test]
-    fn new_creates_then_appends_the_preamble() {
+    fn cli_new_issues_one_call() {
         let mut state = v1_state();
-        let mut script = String::new();
-        script.push_str(&response_line(
+        let script = response_line(
             1,
             Outcome::Result(Response::SessionCreated {
                 summary: sample_summary("s1", None),
             }),
-        ));
-        script.push_str(&response_line(
-            2,
-            Outcome::Result(Response::Appended {
-                session: SessionId::new("s1"),
-                seqs: vec![Seq(1)],
-                next_seq: Seq(2),
-            }),
-        ));
+        );
         let (result, output, sink) = run_scripted(&mut state, &script, "new /w none\n");
 
         assert!(result.is_ok(), "{result:?}");
         let sent = sink.text();
         assert!(sent.contains("\"method\":\"session/create\""), "{sent}");
-        assert!(sent.contains("\"method\":\"log/append\""), "{sent}");
+        assert!(
+            !sent.contains("log/append"),
+            "core owns the preamble now — `new` must issue exactly one protocol call: {sent}"
+        );
+        assert_eq!(
+            sent.lines().filter(|l| !l.is_empty()).count(),
+            1,
+            "expected exactly one request sent: {sent}"
+        );
         assert!(output.contains("session s1 created"), "{output}");
         assert!(
-            output.contains("appended preamble (placeholder, 0 tools) — seq 1"),
-            "{output}"
+            !output.contains("Preamble") && !output.contains("preamble"),
+            "the REPL must not print anything about a client-fabricated preamble: {output}"
         );
         assert_eq!(state.session().map(SessionId::as_str), Some("s1"));
     }
@@ -1198,20 +1199,12 @@ mod tests {
                 summary: sample_summary("s2", None),
             }),
         ));
-        script.push_str(&response_line(
-            3,
-            Outcome::Result(Response::Appended {
-                session: SessionId::new("s2"),
-                seqs: vec![Seq(1)],
-                next_seq: Seq(2),
-            }),
-        ));
         let (result, output, sink) = run_scripted(&mut state, &script, "new /w none\n");
 
         assert!(result.is_ok(), "{result:?}");
         let sent = sink.text();
         let lines: Vec<&str> = sent.lines().collect();
-        assert_eq!(lines.len(), 3, "{sent}");
+        assert_eq!(lines.len(), 2, "{sent}");
         assert!(
             lines[0].contains("stream/unsubscribe") && lines[0].contains("\"s1\""),
             "the OUTGOING session (s1) must be unsubscribed first, before session/create: {sent}"

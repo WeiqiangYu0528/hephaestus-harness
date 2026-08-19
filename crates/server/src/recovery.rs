@@ -91,8 +91,7 @@ pub fn repair(log: &mut EventLog, now: Timestamp) -> Result<Vec<RepairAction>, V
         if let LogViolation::UnansweredCall { call, .. } = violation {
             if let Some((step, slot)) = dispatch_coordinate(log, call) {
                 // Case (a): the call was dispatched (or skipped) at a known coordinate.
-                if let Ok(seq) = log.append(now, synthetic_result_body(call.clone(), step, slot))
-                {
+                if let Ok(seq) = log.append(now, synthetic_result_body(call.clone(), step, slot)) {
                     actions.push(RepairAction::SyntheticResult {
                         call: call.clone(),
                         seq,
@@ -479,7 +478,10 @@ mod tests {
             let skip = log.get(skip_seq).unwrap();
             match &skip.body {
                 EventBody::Journal(JournalEvent::ToolCallSkipped { slot, .. }) => {
-                    assert_eq!(*slot, expected_slot, "{id} skip must carry its declared slot");
+                    assert_eq!(
+                        *slot, expected_slot,
+                        "{id} skip must carry its declared slot"
+                    );
                 }
                 other => panic!("expected ToolCallSkipped, got {other:?}"),
             }

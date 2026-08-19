@@ -32,9 +32,20 @@ pub mod step;
 pub mod turn;
 
 pub use approver::{ApprovalDecision, ApprovalPrompt, Approver, RecordingApprover};
+// Re-exported so a caller building an `Agent` (Task 10: `server`, per core spec §3.2's
+// "Providers"/"Tool operations" seams — "supplied by server/config") never needs its own direct
+// dependency on `providers`/`tools`: `crates/server` (and `crates/cli`) are only allowed to
+// depend on `core`/`protocol`/`events` (`scripts/check_boundaries.py`'s `ALLOWED` map), yet
+// `Agent::new`'s signature is spelled in terms of these exact types. `core` is the one crate
+// already permitted to depend on both, so it is the one crate that can honestly re-export them.
 pub use bash::{Command, commands_invoked};
 pub use config::SessionConfig;
 pub use eviction::{estimate_tokens, record_result};
+pub use hephaestus_providers::{
+    CacheObservation, PrefixWitness, Provider, ProviderError, ProviderEvent, ProviderStream,
+    RequestParams, ShapedRequest, ShapingDiagnostics, Usage,
+};
+pub use hephaestus_tools::{FsOperations, LocalFsOperations, Tool, catalog};
 pub use orchestrator::{GateOutcome, gate};
 pub use policy::{AllowlistPolicy, Policy, PolicyDecision};
 pub use prompt::{HARNESS_IDENTITY, assemble_system_prompt, read_project_instructions};

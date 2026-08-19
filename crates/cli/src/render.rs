@@ -1061,14 +1061,20 @@ mod tests {
     fn events_render_typed() {
         let surface_line = render_event(&surface_event());
         assert!(surface_line.contains("seq 4"), "{surface_line}");
-        assert!(surface_line.contains("surface/user_message"), "{surface_line}");
+        assert!(
+            surface_line.contains("surface/user_message"),
+            "{surface_line}"
+        );
         assert!(surface_line.contains("step (0,0)"), "{surface_line}");
         assert!(surface_line.contains("slot 0"), "{surface_line}");
         assert!(surface_line.contains("origin human"), "{surface_line}");
 
         let journal_line = render_event(&journal_event());
         assert!(journal_line.contains("seq 5"), "{journal_line}");
-        assert!(journal_line.contains("journal/turn_started"), "{journal_line}");
+        assert!(
+            journal_line.contains("journal/turn_started"),
+            "{journal_line}"
+        );
 
         // Surface events now render header + body (two lines); journal events stay one line.
         let both = render_events(&[surface_event(), journal_event()]);
