@@ -31,7 +31,9 @@ pub mod steering;
 pub mod step;
 pub mod turn;
 
-pub use approver::{ApprovalDecision, ApprovalPrompt, Approver, RecordingApprover};
+pub use approver::{
+    ApprovalDecision, ApprovalPrompt, Approver, DenyingApprover, RecordingApprover,
+};
 // Re-exported so a caller building an `Agent` (Task 10: `server`, per core spec §3.2's
 // "Providers"/"Tool operations" seams — "supplied by server/config") never needs its own direct
 // dependency on `providers`/`tools`: `crates/server` (and `crates/cli`) are only allowed to

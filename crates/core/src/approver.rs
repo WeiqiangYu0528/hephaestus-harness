@@ -43,6 +43,22 @@ pub trait Approver {
     fn request(&mut self, prompt: ApprovalPrompt) -> ApprovalDecision;
 }
 
+/// v1's served-path approver (core spec §3.2/§6, amendment 98514da): every `Ask` denies
+/// without blocking, because interactive approval needs the transport split (core spec §1) —
+/// `Server::handle` is synchronous, so nothing can read a client's `approval/respond` while a
+/// turn is running (§1). Fail-safe — an un-approvable command is denied, never prompted, never
+/// run. This is `server`'s production default for `turn/submit` (`EchoIngredients`); it is
+/// replaced by the interactive, transport-backed approver once `Approvals` is served in the
+/// TUI phase.
+pub struct DenyingApprover;
+
+impl Approver for DenyingApprover {
+    /// Always `Deny`, unconditionally and synchronously — no blocking, no transport, no state.
+    fn request(&mut self, _prompt: ApprovalPrompt) -> ApprovalDecision {
+        ApprovalDecision::Deny
+    }
+}
+
 /// Test double: returns a canned decision for every call and records every prompt it was
 /// asked, in order. Lives in `src/`, not `tests/`, mirroring `sink::MemorySink`'s precedent —
 /// this task's own tests need it, and so will every later task that exercises the gate.
@@ -80,6 +96,18 @@ mod tests {
             slot: 0,
             name: "bash".to_string(),
             args: serde_json::json!({}),
+        }
+    }
+
+    #[test]
+    fn denying_approver_denies_every_request_without_blocking() {
+        let mut approver = DenyingApprover;
+        for _ in 0..3 {
+            let decision = approver.request(ApprovalPrompt {
+                call: call(),
+                summary: "anything".to_string(),
+            });
+            assert_eq!(decision, ApprovalDecision::Deny);
         }
     }
 

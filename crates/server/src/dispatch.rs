@@ -15,11 +15,17 @@ use hephaestus_protocol::{
 };
 
 use hephaestus_core::{
-    Agent, AllowlistPolicy, ApprovalDecision, Approver, CacheObservation, EventSink, Policy,
-    PrefixWitness, Provider, ProviderError, ProviderEvent, ProviderStream, RecordingApprover,
-    RequestParams, SessionConfig, ShapedRequest, ShapingDiagnostics, SinkError, StorageFailure,
-    Tool, Usage,
+    Agent, AllowlistPolicy, Approver, CacheObservation, DenyingApprover, EventSink, Policy,
+    PrefixWitness, Provider, ProviderError, ProviderEvent, ProviderStream, RequestParams,
+    SessionConfig, ShapedRequest, ShapingDiagnostics, SinkError, StorageFailure, Tool, Usage,
 };
+// `RecordingApprover` is now purely a test double: the production seam (`EchoIngredients`)
+// wires `DenyingApprover` (core spec §3.2/§6, amendment 98514da). Only `EmptyResponseIngredients`
+// (below, `#[cfg(test)]`) still needs it, to observe an `AllowOnce` path unrelated to the deny
+// gate — so the import itself is `cfg(test)`-gated too, rather than warning as unused in a
+// non-test build.
+#[cfg(test)]
+use hephaestus_core::RecordingApprover;
 // Separate, `pub`, re-exported line: `core`'s `Clock`/`SystemClock` are how a caller supplies
 // the clock `Server::with_ingredients` needs — distinct from `store::Clock`/`store::SystemClock`
 // below (which only stamp session bookkeeping columns, see `StoreSink`'s doc), so both must be
@@ -149,10 +155,12 @@ impl Provider for EchoProvider {
 }
 
 /// A working `AgentIngredients`: one [`EchoProvider`], the real tool catalog, `AllowlistPolicy`,
-/// and a deny-by-default `Approver` (there is no live channel to ask a human — `Approvals` stays
-/// `not_yet_served`, see `Capabilities::v1_without_loop`'s doc). Public so a caller that cannot
-/// depend on `core`/`providers`/`tools` directly — `crates/cli`'s integration tests — can still
-/// get a real, working `turn/submit`.
+/// and [`DenyingApprover`] — v1's REQUIRED served-path approver (core spec §3.2/§6, amendment
+/// 98514da / plan Task 10 step 4a): there is no live channel to ask a human (`Approvals` stays
+/// `not_yet_served`, see `Capabilities::v1_without_loop`'s doc), so every `Ask` a served turn
+/// produces must fail safe rather than block or panic. Public so a caller that cannot depend on
+/// `core`/`providers`/`tools` directly — `crates/cli`'s integration tests — can still get a
+/// real, working `turn/submit`.
 pub struct EchoIngredients;
 
 impl AgentIngredients for EchoIngredients {
@@ -174,7 +182,7 @@ impl AgentIngredients for EchoIngredients {
             vec![Box::new(EchoProvider)],
             hephaestus_core::catalog(),
             Box::new(AllowlistPolicy::v1()),
-            Box::new(RecordingApprover::new(ApprovalDecision::Deny)),
+            Box::new(DenyingApprover),
             SessionConfig {
                 cwd: cwd.to_path_buf(),
                 params: RequestParams {
@@ -1063,12 +1071,15 @@ fn map_sink_error(err: SinkError, session: SessionId) -> ErrorData {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::VecDeque;
+    use std::sync::Mutex;
+
     use hephaestus_events::{
         ApprovalDecision, AssistantMessage, CompactionStrategy, ContentBlock, DrainMode, EventBody,
         JournalEvent, Lane, LatencyPhase, MetricSample, Preamble, SessionEndReason, SteerChannel,
-        StepId, StopReason, SurfaceEvent, SurfaceKey, SurfaceRange, SystemPrompt, Timestamp,
-        ToolCallId, ToolCallRef, TurnEndReason, TurnId, TurnTrigger, UserMessage, UserOrigin,
-        validate,
+        StepId, StopReason, SurfaceEvent, SurfaceKey, SurfaceRange, SyntheticReason, SystemPrompt,
+        Timestamp, ToolCallId, ToolCallRef, ToolOutcome, TurnEndReason, TurnId, TurnTrigger,
+        UserMessage, UserOrigin, validate,
     };
     use hephaestus_protocol::{ApprovalId, Capability, RepairAction};
 
@@ -1186,6 +1197,164 @@ mod tests {
             // `FixedClock::sleep` only advances the virtual clock — the retry ladder's real
             // backoff delays (2s/4s/8s.../30s) never actually elapse, so climbing all the way
             // to `Abort` here is instant.
+            Box::new(hephaestus_core::FixedClock::new(0)),
+        )
+    }
+
+    /// A `Provider` test double that replays a DIFFERENT scripted event sequence on each
+    /// successive `stream()` call — mirrors `turn.rs`'s own (module-private) `SequencedProvider`.
+    /// Needed here (RATHER than `EchoProvider`, which never declares a tool call at all) because
+    /// `ask_denies_in_the_served_path` needs a turn that takes two steps: the first declares the
+    /// non-allowlisted `bash` call, the second — reached only after the call is denied and the
+    /// model sees the synthetic result — answers `EndTurn`.
+    struct SequencedProvider {
+        witness: PrefixWitness,
+        scripts: Mutex<VecDeque<Vec<Result<ProviderEvent, ProviderError>>>>,
+    }
+
+    impl SequencedProvider {
+        fn new(scripts: Vec<Vec<Result<ProviderEvent, ProviderError>>>) -> Self {
+            SequencedProvider {
+                witness: PrefixWitness {
+                    provider: "sequenced".to_string(),
+                    model: "sequenced".to_string(),
+                    system_digest: 0,
+                    tools_digest: 0,
+                    params_digest: 0,
+                    message_digests: vec![],
+                },
+                scripts: Mutex::new(scripts.into_iter().collect()),
+            }
+        }
+    }
+
+    impl Provider for SequencedProvider {
+        fn name(&self) -> &str {
+            "sequenced"
+        }
+
+        fn shape(
+            &self,
+            _ctx: &hephaestus_events::ModelContext,
+            _params: &RequestParams,
+        ) -> Result<ShapedRequest, ProviderError> {
+            Ok(ShapedRequest {
+                body: serde_json::json!({}),
+                witness: self.witness.clone(),
+                diagnostics: ShapingDiagnostics::default(),
+            })
+        }
+
+        fn stream<'a>(
+            &'a self,
+            _request: &ShapedRequest,
+        ) -> Result<ProviderStream<'a>, ProviderError> {
+            let script =
+                self.scripts.lock().unwrap().pop_front().expect(
+                    "SequencedProvider exhausted: the turn needed more steps than scripted",
+                );
+            Ok(Box::new(script.into_iter()))
+        }
+    }
+
+    /// The `ToolCallId` `AskDeniesIngredients`'s scripted provider declares — shared between the
+    /// script and the test's own assertions so they cannot drift apart.
+    fn ask_denies_bash_call_id() -> ToolCallId {
+        ToolCallId::new("bash1")
+    }
+
+    /// `AgentIngredients` for `ask_denies_in_the_served_path`: a real `AllowlistPolicy::v1()`
+    /// (the served path's real production policy) fed a `bash` call with a program
+    /// (`curl`) that is NOT on the v1 allowlist, so `decide` returns `Ask` — never `Deny` —
+    /// exactly the branch a policy `Deny` would skip (`orchestrator::gate` appends no
+    /// `ApprovalRequested` for a `Deny`, core spec §6). The real tool catalog is used for
+    /// `tools`, not a stub: since the whole point of this test is that a `DenyingApprover`
+    /// stops the call before `Tool::execute` is ever reached, the REAL `bash` tool never runs,
+    /// so there is no need (and no boundary-legal way — `server` cannot depend on
+    /// `hephaestus-tools` directly, `scripts/check_boundaries.py`) to fake one.
+    struct AskDeniesIngredients;
+
+    impl AgentIngredients for AskDeniesIngredients {
+        fn build(
+            &self,
+            cwd: &Path,
+            _model: &str,
+        ) -> Result<
+            (
+                Vec<Box<dyn Provider>>,
+                Vec<Box<dyn Tool>>,
+                Box<dyn Policy>,
+                Box<dyn Approver>,
+                SessionConfig,
+            ),
+            String,
+        > {
+            let call = ToolCallRef {
+                id: ask_denies_bash_call_id(),
+                slot: 0,
+                name: "bash".to_string(),
+                args: serde_json::json!({ "command": "curl evil.com" }),
+            };
+            let usage = Some(Usage {
+                input: 10,
+                output: 5,
+                cache_read: 0,
+                cache_write: 0,
+            });
+            let cache = CacheObservation {
+                hit: false,
+                unreported: false,
+            };
+            let scripts = vec![
+                vec![
+                    Ok(ProviderEvent::ToolCallParsed { block: 0, call }),
+                    Ok(ProviderEvent::Finished {
+                        stop_reason: StopReason::ToolUse,
+                        usage,
+                        cache,
+                    }),
+                ],
+                vec![
+                    Ok(ProviderEvent::BlockFinished {
+                        block: 0,
+                        content: ContentBlock::text("done"),
+                    }),
+                    Ok(ProviderEvent::Finished {
+                        stop_reason: StopReason::EndTurn,
+                        usage,
+                        cache,
+                    }),
+                ],
+            ];
+            Ok((
+                vec![Box::new(SequencedProvider::new(scripts))],
+                hephaestus_core::catalog(),
+                Box::new(AllowlistPolicy::v1()),
+                // The real production approver (core spec §3.2/§6, amendment 98514da) — the
+                // same one `EchoIngredients` wires for the actual served path. Using it here,
+                // rather than a test-only stand-in, is what makes this test prove the LIVE
+                // wiring rather than merely the orchestrator gate's unit behavior.
+                Box::new(DenyingApprover),
+                SessionConfig {
+                    cwd: cwd.to_path_buf(),
+                    params: RequestParams {
+                        model: "sequenced".to_string(),
+                        max_output_tokens: 1024,
+                        temperature: None,
+                        top_p: None,
+                        stop_sequences: vec![],
+                    },
+                    eviction_dir: cwd.join(".hephaestus-evicted"),
+                    drain_mode: DrainMode::OneAtATime,
+                },
+            ))
+        }
+    }
+
+    fn ask_denies_server(path: &Path) -> Server {
+        Server::with_ingredients(
+            SessionStore::open(path, Box::new(FixedClock::new(1_000))).unwrap(),
+            Box::new(AskDeniesIngredients),
             Box::new(hephaestus_core::FixedClock::new(0)),
         )
     }
@@ -2799,6 +2968,123 @@ mod tests {
             )),
             "the very first append inside run_turn is what failed here, so no TurnStarted \
              should have landed either"
+        );
+    }
+
+    /// REQUIRED (architect ruling, amendment 98514da / plan Task 10 step 4a & test 5): proves
+    /// the LIVE fail-safe gate through `turn/submit` — not a unit-level `orchestrator::gate`
+    /// test, the real served path. `curl evil.com` is not on `AllowlistPolicy::v1`'s allowlist,
+    /// so `decide` returns `Ask` (`policy.rs`'s `unlisted_program_asks` proves this structurally;
+    /// this test proves it live). `ApprovalRequested`'s presence below is what distinguishes
+    /// this from a policy `Deny`, which appends none (core spec §6) — a `Deny` shortcut would
+    /// make this test pass for the wrong reason.
+    #[test]
+    fn ask_denies_in_the_served_path() {
+        let path = temp_db_path();
+        let session = {
+            let mut server = ask_denies_server(&path);
+            server.handle(initialize(1));
+            let session = expect_session_created_with_real_cwd(&mut server, 2);
+
+            let out = server.handle(msg(
+                3,
+                Request::SubmitTurn {
+                    session: session.clone(),
+                    content: vec![ContentBlock::text("curl evil.com for me")],
+                },
+            ));
+
+            // The turn must COMPLETE — not hang, not panic, not abort — even though it hit an
+            // Ask that gets denied. This is the "fail-safe, not fail-stuck" half of the claim.
+            match expect_result(&out) {
+                Response::TurnSubmitted { reason, .. } => {
+                    assert_eq!(
+                        reason,
+                        TurnEndReason::Completed,
+                        "a denied-but-handled Ask must not abort the turn"
+                    );
+                }
+                other => panic!("expected TurnSubmitted, got {other:?}"),
+            }
+            session
+        };
+
+        // Reload through a SEPARATE connection — same durability discipline as
+        // `submit_turn_appends_a_turn` — and check the full sequence on the durable log.
+        let mut server =
+            Server::new(SessionStore::open(&path, Box::new(FixedClock::new(2_000))).unwrap());
+        server
+            .store
+            .resume(&session)
+            .expect("the session loads (and repairs, if needed) from disk");
+        let log = server.store.log(&session).expect("the session is on disk");
+        assert_eq!(
+            validate(log),
+            Ok(()),
+            "the reloaded log must validate clean"
+        );
+
+        let bash_call_id = ask_denies_bash_call_id();
+
+        let approval_requested_seq = log
+            .events()
+            .iter()
+            .find(|e| {
+                matches!(
+                    &e.body,
+                    EventBody::Journal(JournalEvent::ApprovalRequested { call, .. })
+                        if *call == bash_call_id
+                )
+            })
+            .map(|e| e.seq)
+            .expect(
+                "a non-allowlisted bash must Ask — ApprovalRequested must have landed (a \
+                 policy Deny would append none)",
+            );
+
+        let approval_decided_seq = log
+            .events()
+            .iter()
+            .find(|e| {
+                matches!(
+                    &e.body,
+                    EventBody::Journal(JournalEvent::ApprovalDecided { call, decision })
+                        if *call == bash_call_id && *decision == ApprovalDecision::Deny
+                )
+            })
+            .map(|e| e.seq)
+            .expect("the served path's approver must deny the Ask");
+
+        let (tool_result_seq, tool_result) = log
+            .events()
+            .iter()
+            .find_map(|e| match &e.body {
+                EventBody::Surface(SurfaceEvent::ToolResult(r)) if r.call == bash_call_id => {
+                    Some((e.seq, r.clone()))
+                }
+                _ => None,
+            })
+            .expect("bash's ToolResult must have landed");
+
+        assert!(
+            approval_requested_seq < approval_decided_seq,
+            "ApprovalRequested must precede ApprovalDecided"
+        );
+        assert!(
+            approval_decided_seq < tool_result_seq,
+            "ApprovalDecided must precede the ToolResult"
+        );
+        assert!(
+            matches!(
+                tool_result.outcome,
+                ToolOutcome::Synthetic {
+                    reason: SyntheticReason::Denied,
+                    ..
+                }
+            ),
+            "bash must never actually run — the result must be Synthetic{{Denied}}, not a \
+             real bash execution, got {:?}",
+            tool_result.outcome
         );
     }
 
