@@ -234,8 +234,11 @@ fn live_openai_compatible_one_turn() {
     };
     let provider = OpenAiProvider::new(config, live_transport());
     let ctx = one_tool_ctx();
+    // `HEPH_OPENAI_MODEL` because servers differ: llama.cpp ignores the model name entirely,
+    // while Ollama and LM Studio require the exact tag they have loaded.
+    let model = std::env::var("HEPH_OPENAI_MODEL").unwrap_or_else(|_| "local-model".to_string());
     let params = RequestParams {
-        model: "local-model".to_string(),
+        model,
         max_output_tokens: 256,
         temperature: None,
         top_p: None,

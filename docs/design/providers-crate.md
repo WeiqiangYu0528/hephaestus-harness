@@ -779,6 +779,26 @@ Tolerance rules, each fixture-tested against a recorded transcript from a server
    `cache_write` is always 0.** No OpenAI-compatible endpoint exposes a cache-write count, and
    inventing one would corrupt the metric the whole of design.md 2.7 rests on.
 6. **Trailing `[DONE]` is optional**, and anything after it is ignored.
+7. **`delta.reasoning` (Ollama) is an alias for `delta.reasoning_content`.** Verified empirically
+   against a real Ollama `qwen3.8:27b-mlx` (2026-08-19 live probe): Ollama streams the model's
+   reasoning under the shorter field name `reasoning`, not the DeepSeek/vLLM `reasoning_content`
+   this dialect already modeled. Before the alias, `WireDelta`'s decode simply never named
+   `reasoning`, so serde's no-`deny_unknown_fields` posture (Global Constraint 12) did exactly
+   what it is supposed to do for a field we do not read — silently ignore it — except this field
+   *is* content-bearing, so "silently ignore" meant "silently discard the model's chain of
+   thought" (27 reasoning chunks lost in the probe). `#[serde(default, alias = "reasoning")]` on
+   the same `reasoning_content` field is additive: either spelling decodes into it, so this is a
+   pure widening, not a behavior change for servers already using `reasoning_content`.
+
+   This rule also motivated `WireDelta`'s `#[serde(flatten)] unknown: BTreeMap<String, Value>`
+   field (`wire/openai.rs`): the bug above is exactly the failure mode "a content-bearing field
+   arrives under a name we did not declare, and nothing observes the gap" — rule 7 fixes the one
+   instance found by hand; `unknown` is the general tripwire so the *next* one is a red test
+   instead of a live data-loss incident discovered by inspecting model output. It changes nothing
+   about production decoding (`normalize/openai.rs::ingest_chunk` ignores the field via an
+   `unknown: _` destructure) and is read only by this crate's own fixture-coverage test. See §10
+   Q4 for why the stream-side version of this diagnostic — surfacing it live, not just in tests —
+   is deferred rather than built now.
 
 Rule 3 is the one that carries risk, and §10 Q3 is about exactly it.
 
@@ -1185,9 +1205,10 @@ Recorded rather than discovered later.
 
 ## 10. Open questions
 
-Genuinely contestable choices, flagged rather than silently decided. All three were raised at
-design review and all three are now **RULED**; the original reasoning is kept so the rulings can
-be re-examined rather than merely obeyed.
+Genuinely contestable choices, flagged rather than silently decided. Q1–Q3 were raised at design
+review; Q4 was raised during the provider-wiring plan's Task 1 (the `reasoning`-alias data-loss
+fix). All four are now **RULED**; the original reasoning is kept so the rulings can be
+re-examined rather than merely obeyed.
 
 **Q1 — `SyntheticReason` has no variant for a truncated tool batch, and this crate cannot add
 one. → RULED: routed to the `events` owner; `events` shipped `SyntheticReason::TruncatedBatch`.**
@@ -1253,3 +1274,54 @@ are recorded as part of the ruling so neither is rediscovered later:
   ships: *a small per-endpoint quirks table removes more misdiagnosed turns than the blanket
   tolerance rules do, measured by truncated-turn rate across the local servers actually in
   use.* Until then, tolerance is the v1 answer and §9.6 is its honest cost.
+
+**Q4 — Should the unknown-delta-field tripwire be a live diagnostic, or a test-only one? → RULED:
+test-only for v1; the live diagnostic is deferred.**
+The `reasoning`/`reasoning_content` bug this task fixes (§5.3 rule 7) was found only because
+someone read a live transcript by hand and noticed reasoning chunks missing — the crate itself
+gave no signal. `WireDelta`'s new `#[serde(flatten)] unknown: BTreeMap<String, Value>` field
+closes that gap for *this instance*, but raises the general question by construction: now that
+every unrecognized `delta` field is captured at decode time, should the normalizer also emit
+something live when `unknown` is non-empty on a real stream — not just in
+`known_openai_fixtures_leave_no_unknown_delta_fields`'s offline fixture sweep — so the *next*
+"a server renamed a field and we silently dropped it" bug surfaces from a running session instead
+of from an operator's suspicion?
+
+Three positions:
+
+(a) **test-only** — `unknown` exists purely so a fixture test can assert it is empty; nothing
+observes it on a live stream;
+(b) **a stream-side diagnostic event** — `OpenAiNormalizer` notices a non-empty `unknown` map and
+surfaces it, live, the same way `ShapingDiagnostics`/`RecoveryApplied` surfaces a shaping
+divergence (§4.5);
+(c) **log and ignore** — write to stderr or a debug log outside the event stream, no `core`
+involvement.
+
+**(a) is ruled for v1.** (b) is the honest long-term answer — it is the same "report, don't
+silently repair" instinct §4.5/Q2 already ruled for shaping divergences, and an unrecognized
+*output* field arriving mid-stream is exactly as reportable as a *dropped* one. But it does not
+fit through this crate's existing seam: `ProviderEvent` has no variant for "the wire sent
+something I don't understand but decoded anyway" (unlike `ShapingDiagnostics`, which rides
+`ShapedRequest`, already a per-request value `core` inspects before any events go anywhere), so
+building it means either overloading an existing variant dishonestly or minting a new one — an
+`events` `SCHEMA_VERSION` bump, the same class of change Q1's `SyntheticReason::TruncatedBatch`
+needed, and one this crate cannot make unilaterally. It also needs a data-driven heuristic this
+task cannot write from a single incident: emitting a live diagnostic on *every* non-empty
+`unknown` map would fire on every OpenAI-proper response carrying a genuinely uninteresting
+bookkeeping field this crate never bothered to name (`system_fingerprint`, say), which is noise,
+not signal — the fixture tripwire can afford to be strict because it runs against a small,
+curated, already-vetted set of transcripts, but a live diagnostic needs to distinguish "a field we
+should have modeled" from "a field we deliberately never will," and that distinction does not
+exist yet. (c) was rejected because it repeats exactly the failure this task fixes: a signal that
+only a human reading logs by hand ever sees is the same shape of silent loss as the bug itself,
+just moved one layer down.
+
+(a) is not a retreat from (b) — it is the same drop-and-measure instinct as Q2, sized to what one
+task can actually ship: `unknown` captures the data unconditionally (nothing is silently lost at
+decode time anymore, live or offline), and the fixture sweep is real, permanent regression
+coverage, not a placeholder. What is deferred is only the *live* surfacing, and it is deferred
+because it needs two things this task does not have: the `events` schema bump for a place to put
+it, and — per design.md 1.7 — a hypothesis about which unknown fields are worth reporting, formed
+from evidence about which servers send which bookkeeping cruft. That evidence starts accumulating
+the moment `HEPH_LIVE_PROVIDER_TESTS=1` runs against real endpoints; until then, this is
+speculation dressed as an event.

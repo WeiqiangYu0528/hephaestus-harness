@@ -440,6 +440,9 @@ impl<R: std::io::BufRead> OpenAiNormalizer<R> {
                 content,
                 reasoning_content,
                 tool_calls,
+                // The unknown-field tripwire (`wire/openai.rs`'s module doc): read only in that
+                // module's own tests, never here — production behavior is unchanged.
+                unknown: _,
             } = delta;
 
             // spec §5.3's guarantee: fires on the first chunk carrying `role`, using THAT

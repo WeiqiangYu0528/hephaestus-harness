@@ -399,6 +399,58 @@ fn reasoning_content_becomes_thinking_delta() {
 }
 
 // ---------------------------------------------------------------------------------------
+// 9b. Tolerance rule 7: `delta.reasoning` (Ollama) also becomes `Delta::Thinking` — the alias
+// is additive, not a replacement for `reasoning_content` (test 9 above stays green unmodified).
+// ---------------------------------------------------------------------------------------
+
+#[test]
+fn reasoning_alias_becomes_thinking_delta() {
+    let bytes = fixture("openai/reasoning_alias.sse");
+    let events = normalize(&bytes);
+
+    let thinking_deltas: Vec<String> = events
+        .iter()
+        .filter_map(|e| match e {
+            Ok(ProviderEvent::Delta {
+                block: 1,
+                delta: Delta::Thinking { text },
+            }) => Some(text.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        thinking_deltas,
+        vec![
+            "Let me think about this.".to_string(),
+            " The tests should pass now.".to_string(),
+        ]
+    );
+
+    let thinking_block = events
+        .iter()
+        .find_map(|e| match e {
+            Ok(ProviderEvent::BlockFinished { block: 1, content }) => Some(content.clone()),
+            _ => None,
+        })
+        .expect("thinking block (block 1) should finish");
+    assert_eq!(
+        thinking_block,
+        ContentBlock::Thinking {
+            text: "Let me think about this. The tests should pass now.".to_string(),
+            signature: None,
+        }
+    );
+
+    assert!(events.iter().any(|e| matches!(
+        e,
+        Ok(ProviderEvent::BlockStarted {
+            block: 0,
+            kind: BlockKind::Text
+        })
+    )));
+}
+
+// ---------------------------------------------------------------------------------------
 // 10. Tolerance rule 6: trailing `[DONE]` is optional, and anything after it is ignored.
 // ---------------------------------------------------------------------------------------
 
