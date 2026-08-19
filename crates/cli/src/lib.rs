@@ -13,6 +13,7 @@
 //! (Global Constraint 7, 10).
 
 pub mod command;
+pub mod config;
 pub mod connection;
 pub mod render;
 pub mod repl;

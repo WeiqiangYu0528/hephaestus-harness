@@ -14,3 +14,4 @@ hephaestus-server.workspace = true
 hephaestus-protocol.workspace = true
 hephaestus-events.workspace = true
 serde_json.workspace = true
+toml.workspace = true

@@ -39,7 +39,7 @@ EXTERNAL: dict[str, set[str]] = {
     "sandbox": set(),
     "core": {"serde", "serde_json", "tree-sitter", "tree-sitter-bash"},
     "server": {"serde", "serde_json", "rusqlite"},
-    "cli": {"serde_json"},
+    "cli": {"serde_json", "toml"},
 }
 
 PREFIX = "hephaestus-"
