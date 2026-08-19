@@ -217,6 +217,14 @@ fn drain_queue(
 /// ([`SteeringQueues::drain_steer`]) is the wired path. Provisioned, with its paired-result
 /// contract (events §9.2) tested, for the concurrent-steering redesign; `pub(crate)` because
 /// that redesign is also inside `core`.
+///
+/// Appended via [`EventSink::append_batch`] in ONE call, not one `append` per event, for the
+/// same reason [`crate::recovery::void_batch`] does: a mid-loop `SinkError::Invariant` on a
+/// per-item append would leave a DURABLE partial pairing that fails `validate()` (a Global
+/// Constraint 6 violation persisted by a `core` bug). `append_batch` is all-or-nothing on
+/// `Invariant` and applies drafts to its trial clone in slice order, so building this call's
+/// skip immediately before this call's result and handing the whole `Vec` over in one call
+/// preserves the same skip-before-result ordering the old per-item loop produced.
 // No v1 caller reaches this outside its own `#[cfg(test)]` module (by design, per the doc
 // above), so a plain (non-test) build sees it as unused — `dead_code` would otherwise fire on
 // deliberately-provisioned, already-tested code rather than a real defect.
@@ -227,9 +235,9 @@ pub(crate) fn skip_unstarted(
     step: StepId,
     unstarted: &[ToolCallRef],
 ) -> Result<Vec<Seq>, SinkError> {
-    let mut seqs = Vec::with_capacity(unstarted.len() * 2);
+    let mut drafts = Vec::with_capacity(unstarted.len() * 2);
     for call in unstarted {
-        let skip_seq = sink.append(
+        drafts.push((
             clock.now(),
             EventBody::Journal(JournalEvent::ToolCallSkipped {
                 call: call.id.clone(),
@@ -237,10 +245,8 @@ pub(crate) fn skip_unstarted(
                 slot: call.slot,
                 reason: SyntheticReason::SteeredAway,
             }),
-        )?;
-        seqs.push(skip_seq);
-
-        let result_seq = sink.append(
+        ));
+        drafts.push((
             clock.now(),
             EventBody::Surface(SurfaceEvent::ToolResult(ToolResult {
                 call: call.id.clone(),
@@ -251,10 +257,9 @@ pub(crate) fn skip_unstarted(
                     message: STEERED_AWAY_MESSAGE.to_string(),
                 },
             })),
-        )?;
-        seqs.push(result_seq);
+        ));
     }
-    Ok(seqs)
+    sink.append_batch(&drafts)
 }
 
 #[cfg(test)]
@@ -262,8 +267,8 @@ mod tests {
     use super::*;
 
     use hephaestus_events::{
-        AssistantMessage, Lane, Preamble, SessionId, StopReason, SurfaceKey, SystemPrompt,
-        Timestamp, ToolCallId, validate,
+        AppendError, AssistantMessage, Lane, Preamble, SessionId, StopReason, SurfaceKey,
+        SystemPrompt, Timestamp, ToolCallId, validate,
     };
 
     use crate::sink::{FixedClock, MemorySink};
@@ -394,6 +399,49 @@ mod tests {
             SurfaceKey::node(next_step, Lane::Prelude, 0),
             "must land at (turn, k+1)/Prelude/0"
         );
+    }
+
+    // ---- 2b: steer_drain_is_validate_clean ----
+
+    #[test]
+    fn steer_drain_is_validate_clean() {
+        // The skip paths (`skip_unstarted`'s own tests) already assert `validate()` after
+        // appending; the drain paths did not. Hardening against a future regression, especially
+        // now that both drain and skip go through `append_batch`/`append` on the same sink.
+        let mut sink = sink_with_preamble();
+        let clock = FixedClock::new(0);
+        let mut queues = SteeringQueues::new(DrainMode::All);
+        queues
+            .enqueue(
+                &mut sink,
+                &clock,
+                SteerChannel::Steer,
+                vec![ContentBlock::text("check the fixtures first")],
+            )
+            .unwrap();
+        queues
+            .enqueue(
+                &mut sink,
+                &clock,
+                SteerChannel::Steer,
+                vec![ContentBlock::text("and the second one too")],
+            )
+            .unwrap();
+
+        let next_step = StepId::new(0, 1);
+        sink.append(
+            Timestamp(0),
+            EventBody::Journal(JournalEvent::StepStarted { step: next_step }),
+        )
+        .unwrap();
+        let seqs = queues.drain_steer(&mut sink, &clock, next_step).unwrap();
+        assert_eq!(
+            seqs.len(),
+            4,
+            "two drained items x (UserMessage + SteeringDrained)"
+        );
+
+        assert_eq!(validate(sink.log()), Ok(()));
     }
 
     // ---- 3: drained_items_are_linked ----
@@ -714,5 +762,74 @@ mod tests {
         ));
 
         assert_eq!(validate(sink.log()), Ok(()));
+    }
+
+    // ---- 10: skip_unstarted_failure_is_atomic ----
+
+    #[test]
+    fn skip_unstarted_failure_is_atomic() {
+        // `t1` is already answered for real before `skip_unstarted` runs — a hostile
+        // precondition (this never happens on the real steer path, where `unstarted` excludes
+        // started calls) engineered only to make the SECOND call's draft fail, so drafts before
+        // it in the batch (`t0`'s skip AND result) have already succeeded against the trial
+        // clone by the time the failure lands. If `skip_unstarted` still appended per-item,
+        // `t0`'s skip+result would already be durable at that point; via `append_batch` they
+        // must not be.
+        let step = StepId::new(0, 0);
+        let unstarted = vec![call_ref("t0", 0, "read"), call_ref("t1", 1, "bash")];
+        let mut sink = sink_with_declared_calls(step, &unstarted);
+        let clock = FixedClock::new(0);
+
+        sink.append(
+            Timestamp(0),
+            EventBody::Journal(JournalEvent::ToolCallDispatched {
+                call: ToolCallId::new("t1"),
+                step,
+                slot: 1,
+                name: "bash".to_string(),
+                args: serde_json::json!({}),
+            }),
+        )
+        .unwrap();
+        sink.append(
+            Timestamp(0),
+            EventBody::Surface(SurfaceEvent::ToolResult(ToolResult {
+                call: ToolCallId::new("t1"),
+                step,
+                slot: 1,
+                outcome: ToolOutcome::Ok {
+                    content: vec![ContentBlock::text("already answered")],
+                },
+            })),
+        )
+        .unwrap();
+
+        let before_len = sink.log().len();
+        let before_next_seq = sink.log().next_seq();
+
+        let err = skip_unstarted(&mut sink, &clock, step, &unstarted).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                SinkError::Invariant(AppendError::DuplicateResult { .. })
+            ),
+            "expected t1's already-real result to collide: {err:?}"
+        );
+
+        // Nothing from the batch leaked, including `t0`'s skip+result, which — inside
+        // `append_batch`'s trial clone — succeeded before `t1`'s draft failed.
+        assert_eq!(sink.log().len(), before_len);
+        assert_eq!(sink.log().next_seq(), before_next_seq);
+        let skipped_t0 = sink.log().events().iter().any(|e| {
+            matches!(
+                &e.body,
+                EventBody::Journal(JournalEvent::ToolCallSkipped { call, .. })
+                    if *call == ToolCallId::new("t0")
+            )
+        });
+        assert!(
+            !skipped_t0,
+            "t0's ToolCallSkipped must not be durable when a LATER draft in the same batch fails"
+        );
     }
 }

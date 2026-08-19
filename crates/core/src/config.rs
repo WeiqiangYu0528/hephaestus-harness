@@ -12,7 +12,11 @@ use hephaestus_events::DrainMode;
 use hephaestus_providers::RequestParams;
 use hephaestus_tools::preview::PreviewBudget;
 
-/// Model-request attempts per step before the recovery ladder gives up.
+/// The number of RETRIES the recovery ladder allows against the same provider before it
+/// `Rotate`s — 3 retries AFTER the initial attempt, so up to 4 same-provider attempts total
+/// (`recovery_for`'s `attempt <= MAX_ATTEMPTS_PER_STEP` cadence returns `Retry` for attempts
+/// 1-3 and only rotates at attempt 4). The name matches pi's own "3 retries" provenance below,
+/// not the total-attempts count — read literally as "3 attempts" it is an off-by-one trap.
 ///
 /// PROVENANCE: pi's agent-level retry default (`AgentSession._prepareRetry`, 3 retries). dsh
 /// chose 2, opencode 5; this is the middle of three independent choices. No local incident

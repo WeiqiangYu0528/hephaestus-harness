@@ -88,6 +88,16 @@ pub fn recovery_for(class: ErrorClass, attempt: u32) -> Recovery {
             Recovery::Abort
         }
         ErrorClass::ToolFailure | ErrorClass::SandboxDenied | ErrorClass::ApprovalDenied => {
+            // Nothing in `core` calls `recovery_for` with one of these today (they become
+            // tool results, never a `HarnessError` this ladder acts on — see the doc above).
+            // Loud in dev/tests so a future miswiring that DOES route one here is caught
+            // immediately; graceful (`Abort`, the least-wrong answer) in release rather than
+            // panicking a real turn over what would then be a diagnosability nicety, not a
+            // correctness one.
+            debug_assert!(
+                false,
+                "recovery_for received a non-provider ErrorClass: {class:?}"
+            );
             Recovery::Abort
         }
     }
@@ -152,15 +162,25 @@ pub fn is_empty_response(
 /// both guarantee); this function does not re-sort, so the returned `Seq`s land in the same
 /// per-call order: this call's skip, then this call's result, then the next call's skip, and so
 /// on.
+///
+/// Appended via [`EventSink::append_batch`] in ONE call, not one `append` per event: a mid-loop
+/// `SinkError::Invariant` on a per-item append would leave a DURABLE partial pairing — some
+/// calls skipped-and-paired, a later one with only its `ToolCallSkipped` and no `ToolResult` —
+/// which fails `validate()` (a Global Constraint 6 violation persisted by a bug in `core`
+/// itself). `append_batch` is all-or-nothing on `Invariant` (spec §3.1/§8.1), and it applies
+/// drafts to its trial clone in slice order, so building this exact interleaving — this call's
+/// skip immediately before this call's result — and handing it over as one `Vec` preserves the
+/// same ordering the old per-item loop produced (a `ToolCallSkipped` opens the call via
+/// `Effect::OpenCall`, so its `ToolResult` is never an `OrphanResult`).
 pub fn void_batch(
     sink: &mut dyn EventSink,
     clock: &dyn Clock,
     step: StepId,
     calls: &[ToolCallRef],
 ) -> Result<Vec<Seq>, SinkError> {
-    let mut seqs = Vec::with_capacity(calls.len() * 2);
+    let mut drafts = Vec::with_capacity(calls.len() * 2);
     for call in calls {
-        let skip_seq = sink.append(
+        drafts.push((
             clock.now(),
             EventBody::Journal(JournalEvent::ToolCallSkipped {
                 call: call.id.clone(),
@@ -168,10 +188,8 @@ pub fn void_batch(
                 slot: call.slot,
                 reason: SyntheticReason::TruncatedBatch,
             }),
-        )?;
-        seqs.push(skip_seq);
-
-        let result_seq = sink.append(
+        ));
+        drafts.push((
             clock.now(),
             EventBody::Surface(SurfaceEvent::ToolResult(ToolResult {
                 call: call.id.clone(),
@@ -182,10 +200,9 @@ pub fn void_batch(
                     message: "batch discarded: length stop".to_string(),
                 },
             })),
-        )?;
-        seqs.push(result_seq);
+        ));
     }
-    Ok(seqs)
+    sink.append_batch(&drafts)
 }
 
 #[cfg(test)]
@@ -193,7 +210,7 @@ mod tests {
     use super::*;
 
     use hephaestus_events::{
-        AssistantMessage, Preamble, SessionId, SystemPrompt, Timestamp, ToolCallId,
+        AppendError, AssistantMessage, Preamble, SessionId, SystemPrompt, Timestamp, ToolCallId,
     };
     use hephaestus_providers::ProviderError;
 
@@ -491,6 +508,74 @@ mod tests {
         );
     }
 
+    // ---- 9b: void_batch_failure_is_atomic ----
+
+    #[test]
+    fn void_batch_failure_is_atomic() {
+        // `t1` is already answered for real before `void_batch` runs — a hostile precondition
+        // (this never happens on the real call path) engineered only to make the SECOND call's
+        // draft fail, so drafts before it in the batch (`t0`'s skip AND result) have already
+        // succeeded against the trial clone by the time the failure lands. If `void_batch` still
+        // appended per-item, `t0`'s skip+result would already be durable at that point; via
+        // `append_batch` they must not be.
+        let step = StepId::new(0, 0);
+        let calls = vec![call_ref("t0", 0, "read"), call_ref("t1", 1, "bash")];
+        let mut sink = sink_with_declared_calls(step, &calls);
+        let clock = FixedClock::new(0);
+
+        sink.append(
+            Timestamp(0),
+            EventBody::Journal(JournalEvent::ToolCallDispatched {
+                call: ToolCallId::new("t1"),
+                step,
+                slot: 1,
+                name: "bash".to_string(),
+                args: serde_json::json!({}),
+            }),
+        )
+        .unwrap();
+        sink.append(
+            Timestamp(0),
+            EventBody::Surface(SurfaceEvent::ToolResult(ToolResult {
+                call: ToolCallId::new("t1"),
+                step,
+                slot: 1,
+                outcome: ToolOutcome::Ok {
+                    content: vec![ContentBlock::text("already answered")],
+                },
+            })),
+        )
+        .unwrap();
+
+        let before_len = sink.log().len();
+        let before_next_seq = sink.log().next_seq();
+
+        let err = void_batch(&mut sink, &clock, step, &calls).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                SinkError::Invariant(AppendError::DuplicateResult { .. })
+            ),
+            "expected t1's already-real result to collide: {err:?}"
+        );
+
+        // Nothing from the batch leaked, including `t0`'s skip+result, which — inside
+        // `append_batch`'s trial clone — succeeded before `t1`'s draft failed.
+        assert_eq!(sink.log().len(), before_len);
+        assert_eq!(sink.log().next_seq(), before_next_seq);
+        let skipped_t0 = sink.log().events().iter().any(|e| {
+            matches!(
+                &e.body,
+                EventBody::Journal(JournalEvent::ToolCallSkipped { call, .. })
+                    if *call == ToolCallId::new("t0")
+            )
+        });
+        assert!(
+            !skipped_t0,
+            "t0's ToolCallSkipped must not be durable when a LATER draft in the same batch fails"
+        );
+    }
+
     // ---- 10: errors_are_logged_with_their_recovery ----
 
     #[test]
@@ -537,6 +622,36 @@ mod tests {
             })
             .collect();
         assert_eq!(logged_recoveries, vec![Recovery::Retry, Recovery::Retry]);
+    }
+
+    // ---- 11: tool_class_errors_are_loud_in_debug_graceful_in_release ----
+
+    #[test]
+    fn tool_class_errors_are_loud_in_debug_graceful_in_release() {
+        // Nothing in `core` is expected to call `recovery_for` with one of these three
+        // (spec §8.1: they become tool results, never a `HarnessError` this ladder acts on).
+        // The `debug_assert` makes a future miswiring loud under `cargo test`/dev builds;
+        // release must still fall through to `Abort` rather than panicking a real turn.
+        let tool_classes = [
+            ErrorClass::ToolFailure,
+            ErrorClass::SandboxDenied,
+            ErrorClass::ApprovalDenied,
+        ];
+        for class in tool_classes {
+            let result = std::panic::catch_unwind(|| recovery_for(class, 1));
+            if cfg!(debug_assertions) {
+                assert!(
+                    result.is_err(),
+                    "{class:?} must trip the debug_assert in a debug build"
+                );
+            } else {
+                assert_eq!(
+                    result.unwrap(),
+                    Recovery::Abort,
+                    "{class:?} must still return the least-wrong answer in release"
+                );
+            }
+        }
     }
 
     // ---- acceptance: no `_` arm on ErrorClass (documented, checked by inspection) ----
