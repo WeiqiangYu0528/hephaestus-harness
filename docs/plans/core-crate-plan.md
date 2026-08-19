@@ -1057,12 +1057,18 @@ plus a capability list, both of which must be edited deliberately.
 
 1. Add `hephaestus-core` back to `crates/server/Cargo.toml` — its `lib.rs` doc already says
    "`hephaestus-core` returns once turn execution lands".
-2. Move `TurnExecution`, `Steering`, and `Approvals` from `not_yet_served` into `served` in
-   `Capabilities::v1_without_loop()`. **`Compaction` stays unserved** (spec §1).
+2. Move **`TurnExecution`** into `served`. **`Steering`, `Approvals`, and `Compaction` STAY
+   `not_yet_served`** — Steering/Approvals because interactive mid-turn messaging deadlocks
+   the synchronous `Server::handle` (spec §1; fixed by the TUI-phase transport split),
+   Compaction because it is out of scope (spec §1). A deliberate, forced deviation from the
+   original step 2 — do not fake it.
 3. Replace the `SubmitTurn`/`Steer`/`Interrupt`/`ApprovalResponse` arms of `route`'s
    `unreachable!` with real dispatch. Turn events reach subscribers by **draining the
    adapter's buffer** after `run_turn` and emitting those notifications **before** the
    response — same ordering rule as `dispatch_append`.
+4a. Supply a **`DenyingApprover`** as the `&mut dyn Approver` for the served turn path (spec
+    §6). REQUIRED, not optional: `TurnExecution` is served and will hit `Ask`s, and every one
+    must deny without blocking so a non-allowlisted `bash` fails safe instead of deadlocking.
 4. Implement `core::EventSink` for a store-backed adapter that (a) converts
    `(Timestamp, EventBody)` → `EventDraft`, (b) maps `StoreError` → `SinkError`:
    `Poisoned` → `Storage { kind: Poisoned, .. }`; `Sqlite`/`Json`/`Io`/`Inconsistent`/
@@ -1084,9 +1090,12 @@ plus a capability list, both of which must be edited deliberately.
 3. `turn_events_reach_subscribers` — subscribe, then `turn/submit`; assert `stream/event`
    notifications for every appended event arrive **before** the response. This is the streaming
    contract, and turn events are the case it was written for.
-4. `steer_enqueues_mid_turn` — `turn/steer` during a turn produces a `SteeringEnqueued`.
-5. `approval_round_trip` — a tool needing approval pushes `approval/request` and blocks until
-   `approval/respond`; assert `ApprovalRequested` and `ApprovalDecided` both land.
+4. `steer_enqueues_mid_turn` and 5. `approval_round_trip` (interactive) are **deferred to the
+   transport-split phase** — both require reading a client message while a turn runs, which the
+   synchronous transport cannot do (spec §1). **Add, and require, `ask_denies_in_the_served_
+   path`**: a non-allowlisted `bash` through `turn/submit` produces `ApprovalRequested →
+   ApprovalDecided{Deny} → Synthetic{Denied}`, the command does **not** run, and the turn
+   completes. This is the live security behavior and must be tested, not deferred.
 6. `cli_new_issues_one_call` — `new` no longer appends a preamble; assert exactly one protocol
    call and no `Preamble` in the log until a turn runs.
 7. `end_to_end_repl_turn` — through the real pipes: `new`, `say`, and assert the REPL's `say`

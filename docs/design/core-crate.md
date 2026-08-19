@@ -37,6 +37,17 @@ Two consequences worth stating so they are not mistaken for oversights: **`Capab
 stays `not_yet_served`** after this crate lands, and `core` appends no `Shadow` event except the
 eviction `Supersede` of §7 — which is the same mechanism but a different decision.
 
+**Two built subsystems ship un-wired to the live transport in v1: mid-turn Steering and
+interactive Approvals.** `Server::handle` is synchronous — it runs a turn to completion
+before returning, and the NDJSON transport reads the next client message only afterward
+(server §6.1). A mid-turn `turn/steer` or an `approval/respond` therefore cannot reach a
+running turn: the transport thread is inside `handle → run_turn`, not reading the socket.
+This is a deadlock, not a patchable bug — the fix is the reader/writer-thread transport split
+the design scheduled for the TUI phase (server §6.1, cli §10 Q3). So `TurnExecution` is
+served; **`Steering` and `Approvals` stay `not_yet_served`** alongside `Compaction`. Task
+6.5's `Approver` gate, the steering queues, and `skip_unstarted` are complete and tested —
+only their live wiring waits.
+
 ---
 
 ## 2. Concurrency: threads, scoped, no runtime
@@ -160,7 +171,7 @@ Three properties this buys, none of them achievable if `core` held an `EventLog`
 |---|---|---|
 | Providers | `Vec<Box<dyn Provider>>`, indexed; rotation picks a different index | `server`/config |
 | Tool operations | `&dyn FsOperations`, `&dyn ExecOperations` | `tools::ops::local` for fs; `core` **wraps** exec (§6.3) — where the sandbox enters |
-| Approval | `trait Approver { fn request(&mut self, prompt: ApprovalPrompt) -> ApprovalDecision; }` | `server` (dispatch pushes `approval/request`, blocks on the client's `approval/respond`) |
+| Approval | `trait Approver { fn request(&mut self, prompt: ApprovalPrompt) -> ApprovalDecision; }` | **v1: `DenyingApprover`** — every `Ask` denies without blocking, because interactive approval needs the transport split (§1). TUI phase: a server-side push that blocks on `approval/respond`. Core defines the trait and the consult; only the impl is swapped. |
 
 **The dispatch seam is a compile-time hole, not a runtime injection point.** `Server` owns
 `store`, `subs`, `handshaken`, `capabilities` — there is no field, trait object, or hook for
@@ -282,6 +293,14 @@ the coding agent's purpose. Per-write gating is the blast-radius experiment.
 `Synthetic{Denied|ApprovalTimeout|Aborted}`. A policy `Deny` appends the `Synthetic{Denied}`
 result directly, with no `ApprovalRequested` — nothing was asked. `AllowAlways` does not
 persist a rule in v1; a rule store is a deferred stateful-policy experiment.
+
+**v1's served path uses a `DenyingApprover`.** Interactive approval needs the transport split
+(§1), so the live server supplies an approver whose `request` returns `Deny` without
+blocking. v1's policy `Ask`s for non-allowlisted or unparseable `bash` — common — and each
+becomes `ApprovalRequested → ApprovalDecided{Deny} → Synthetic{Denied}`, the command never
+running. This is **fail-safe and strengthens GC18**: nothing unapproved runs, and an
+un-approvable command is denied rather than prompted. The interactive approver replaces it
+when Approvals is served; the gate is fully live now.
 
 ### 6.1 The policy seam
 
@@ -694,6 +713,11 @@ the prefix cache survives.
 
 `SteeringEnqueued` carries the content durably (so a crash between enqueue and drain loses
 nothing) and `SteeringDrained { into }` links it to the `UserMessage` it became.
+
+Both queues and `skip_unstarted` are built and tested, but v1 does not wire mid-turn steering
+to the live transport — a `turn/steer` arriving during a synchronous `handle` cannot be read
+until the turn ends (§1). Draining within a turn `core` drives works; live mid-turn steer is
+TUI-phase, and `Steering` stays `not_yet_served`.
 
 ---
 
