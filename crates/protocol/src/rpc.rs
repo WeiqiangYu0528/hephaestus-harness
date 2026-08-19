@@ -201,8 +201,24 @@ pub enum Capability {
 }
 
 impl Capabilities {
-    /// Exactly the split in docs/design/server-crate.md §5.3: five methods served, four not
-    /// yet.
+    /// The split as of core-crate-plan.md Task 10: `TurnExecution` moves to `served` —
+    /// `turn/submit` now runs a real turn end to end. `Steering`, `Approvals`, and `Compaction`
+    /// stay `not_yet_served`.
+    ///
+    /// Task 10's plan text called for moving `Steering` and `Approvals` here too. Both were
+    /// held back — RAISED, not silently done, see `.superpowers/sdd/core-task-10-report.md`:
+    /// `Server::handle` is a synchronous call that returns `Vec<ServerMessage>` only once the
+    /// whole turn is over (core-crate.md §3.1's buffered-drain fan-out — notifications, turn
+    /// events included, are held back and flushed only after `run_turn` returns). A client
+    /// cannot answer `approval/request` before it has been shown the notification, and it
+    /// cannot be shown the notification before the turn — which is waiting on that very answer
+    /// — finishes. `turn/steer` mid-turn has the identical shape: the only live `core::Agent`
+    /// exists on the stack inside the one `handle()` call already running the turn, so a
+    /// second, concurrent `handle()` call has nothing in-memory to enqueue into. Both are
+    /// genuine deadlocks under the current transport (server-crate.md's `transport.rs` module
+    /// doc already flags exactly this precondition), not something a local workaround in this
+    /// task can fix — the fix is the reader/writer-thread split server-crate.md §6.1
+    /// specifies, which is out of a "server wiring" task's scope.
     pub fn v1_without_loop() -> Self {
         Capabilities {
             served: vec![
@@ -211,9 +227,9 @@ impl Capabilities {
                 Capability::EventStream,
                 Capability::Projection,
                 Capability::Export,
+                Capability::TurnExecution,
             ],
             not_yet_served: vec![
-                Capability::TurnExecution,
                 Capability::Steering,
                 Capability::Approvals,
                 Capability::Compaction,
@@ -386,12 +402,12 @@ mod tests {
                 Capability::EventStream,
                 Capability::Projection,
                 Capability::Export,
+                Capability::TurnExecution,
             ]
         );
         assert_eq!(
             caps.not_yet_served,
             vec![
-                Capability::TurnExecution,
                 Capability::Steering,
                 Capability::Approvals,
                 Capability::Compaction,
@@ -425,7 +441,17 @@ mod tests {
     fn serves_predicate() {
         let caps = Capabilities::v1_without_loop();
         assert!(caps.serves(Capability::Sessions));
-        assert!(!caps.serves(Capability::TurnExecution));
+        assert!(caps.serves(Capability::TurnExecution));
+        assert!(!caps.serves(Capability::Steering));
+    }
+
+    /// Task 10 acceptance criterion: `Compaction` remains `not_yet_served` even though
+    /// `TurnExecution` moved.
+    #[test]
+    fn turn_execution_is_served_but_compaction_is_not() {
+        let caps = Capabilities::v1_without_loop();
+        assert!(caps.serves(Capability::TurnExecution));
+        assert!(!caps.serves(Capability::Compaction));
     }
 
     // Keeps the `codes` import honest for this module's use of `RpcError::invalid_request`.

@@ -13,7 +13,7 @@ use serde::Deserialize;
 
 use crate::path::{display_path, resolve};
 use crate::schema;
-use crate::tool::{ResultView, Tool, ToolContext, ToolFailure};
+use crate::tool::{ResultView, Tool, ToolContext, ToolFailure, ToolOutput};
 
 /// `edit` (spec §8.3): exact-match replacement, unique unless `replace_all`.
 pub struct Edit;
@@ -92,7 +92,7 @@ impl Tool for Edit {
         &self,
         ctx: &ToolContext<'_>,
         args: serde_json::Value,
-    ) -> Result<String, ToolFailure> {
+    ) -> Result<ToolOutput, ToolFailure> {
         let args: Args = serde_json::from_value(args)
             .map_err(|e| ToolFailure::invalid_args(format!("edit: {e}")))?;
         let replace_all = args.replace_all.unwrap_or(false);
@@ -163,10 +163,10 @@ impl Tool for Edit {
             ctx.fs
                 .write_file_atomic(&resolved, &new_raw)
                 .map_err(|e| ToolFailure::failed(format!("{display}: {e}")))?;
-            return Ok(format!(
+            return Ok(ToolOutput::plain(format!(
                 "[edited {display}: {} replacements at lines {lines}]",
                 positions.len()
-            ));
+            )));
         }
 
         // Exactly one match, whichever way we got here.
@@ -186,7 +186,7 @@ impl Tool for Edit {
         // note above.
         let rendered = String::from_utf8_lossy(&new_raw);
         let region = render_changed_region(&rendered, start_line, &args.new_string);
-        Ok(format!("{note}\n{region}"))
+        Ok(ToolOutput::plain(format!("{note}\n{region}")))
     }
 
     fn render_call(&self, args: &serde_json::Value) -> String {
@@ -428,7 +428,8 @@ mod tests {
                     "new_string": "    trimmed.len().saturating_sub(1)"
                 }),
             )
-            .unwrap();
+            .unwrap()
+            .body;
 
         let lines: Vec<&str> = out.lines().collect();
         assert_eq!(lines[0], "[edited lib.rs: 1 replacement at line 42]");
@@ -458,7 +459,8 @@ mod tests {
                     "new_string": "TWO\nTHREE\nEXTRA"
                 }),
             )
-            .unwrap();
+            .unwrap()
+            .body;
 
         assert!(out.starts_with("[edited a.txt: 1 replacement at line 2]"));
     }
@@ -518,7 +520,8 @@ mod tests {
                     "replace_all": true
                 }),
             )
-            .unwrap();
+            .unwrap()
+            .body;
 
         assert_eq!(out, "[edited a.txt: 3 replacements at lines 1, 2, 3]");
         assert_eq!(
@@ -543,7 +546,7 @@ mod tests {
                 &context,
                 serde_json::json!({ "path": "a.txt", "old_string": "OLD", "new_string": new_string }),
             )
-            .unwrap();
+            .unwrap().body;
 
         assert!(out.ends_with("[… 5 more changed lines]"));
     }
@@ -869,7 +872,8 @@ mod tests {
                     "new_string": "new text"
                 }),
             )
-            .unwrap();
+            .unwrap()
+            .body;
         assert!(out.starts_with("[edited a.bin"));
 
         let on_disk = local.read_file(&path).unwrap();

@@ -22,10 +22,11 @@
 //! exists to make these three seams reachable. A reviewer of `core`'s tool-dispatch code
 //! should be able to point at each of the three below and name which one it is exercising.
 //!
-//! 1. **[`outcome()`] is the one mapping from a tool's `Result<String, ToolFailure>` into
+//! 1. **[`outcome()`] is the one mapping from a tool's `Result<ToolOutput, ToolFailure>` into
 //!    `events`' [`hephaestus_events::ToolOutcome`] vocabulary.** `core` calls it exactly once
-//!    per tool call, immediately after `execute()` returns, and appends the result as step 1 of
-//!    the eviction sequence below — it must not re-derive this mapping by hand.
+//!    per tool call, immediately after `execute()` returns — reading `eviction_hint` off the
+//!    `Result` first, since `outcome()` keeps only `body` — and appends the result as step 2 of
+//!    the eviction sequence below; it must not re-derive this mapping by hand.
 //! 2. **The seven-step eviction sequence (tools-crate.md §7) is `core`'s to run, using
 //!    [`Eviction`], [`PreviewBudget`], and [`Tool::evicted_body`]:** append the full outcome
 //!    first (`events` §3.1), measure the body against `core`'s threshold, and only past it
@@ -61,4 +62,4 @@ pub use ops::local::{LocalExecOperations, LocalFsOperations};
 pub use ops::{ExecOperations, FsOperations};
 pub use path::{display_path, resolve};
 pub use preview::{Eviction, PreviewBudget};
-pub use tool::{ResultView, Tool, ToolContext, ToolFailure, outcome, view};
+pub use tool::{ResultView, Tool, ToolContext, ToolFailure, ToolOutput, outcome, view};

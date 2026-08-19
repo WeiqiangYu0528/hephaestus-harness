@@ -169,8 +169,12 @@ impl EventLog {
     /// Journal events carry no log-relative invariant except opening a call.
     fn validate_journal(journal_event: &JournalEvent) -> Effect {
         match journal_event {
-            JournalEvent::ToolCallDispatched { call, step, slot, .. }
-            | JournalEvent::ToolCallSkipped { call, step, slot, .. } => Effect::OpenCall {
+            JournalEvent::ToolCallDispatched {
+                call, step, slot, ..
+            }
+            | JournalEvent::ToolCallSkipped {
+                call, step, slot, ..
+            } => Effect::OpenCall {
                 call: call.clone(),
                 step: *step,
                 slot: *slot,
@@ -219,12 +223,12 @@ impl EventLog {
                         call: result.call.clone(),
                     });
                 }
-                let &(dispatch_step, dispatch_slot) =
-                    self.open_calls
-                        .get(&result.call)
-                        .ok_or_else(|| AppendError::UnknownCall {
-                            call: result.call.clone(),
-                        })?;
+                let &(dispatch_step, dispatch_slot) = self
+                    .open_calls
+                    .get(&result.call)
+                    .ok_or_else(|| AppendError::UnknownCall {
+                        call: result.call.clone(),
+                    })?;
                 // The result must land at the coordinate its dispatch declared. Left
                 // unchecked this is a second route to an unanswerable call: a `Replace`
                 // legally covers the *claimed* step while the call was dispatched

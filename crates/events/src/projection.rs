@@ -711,7 +711,12 @@ mod tests {
             is_error: true,
         };
         let value = serde_json::to_value(&body).unwrap();
-        let mut keys: Vec<&str> = value.as_object().unwrap().keys().map(String::as_str).collect();
+        let mut keys: Vec<&str> = value
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
         keys.sort();
         assert_eq!(keys, vec!["call", "content", "is_error", "role"]);
     }

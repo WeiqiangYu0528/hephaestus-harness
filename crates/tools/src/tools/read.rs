@@ -5,7 +5,7 @@ use serde::Deserialize;
 use crate::ops::FileKind;
 use crate::path::{display_path, resolve};
 use crate::schema;
-use crate::tool::{ResultView, Tool, ToolContext, ToolFailure};
+use crate::tool::{ResultView, Tool, ToolContext, ToolFailure, ToolOutput};
 use crate::walk::{BINARY_SNIFF_BYTES, looks_binary};
 
 /// `read` (spec §8.1): line-numbered paging over a text file.
@@ -66,7 +66,7 @@ impl Tool for Read {
         &self,
         ctx: &ToolContext<'_>,
         args: serde_json::Value,
-    ) -> Result<String, ToolFailure> {
+    ) -> Result<ToolOutput, ToolFailure> {
         let args: Args = serde_json::from_value(args)
             .map_err(|e| ToolFailure::invalid_args(format!("read: {e}")))?;
 
@@ -114,7 +114,7 @@ impl Tool for Read {
             .map_err(|e| map_fs_err(&display, &e))?;
 
         if raw.is_empty() {
-            return Ok(format!("[file is empty: {display}]"));
+            return Ok(ToolOutput::plain(format!("[file is empty: {display}]")));
         }
 
         let sniff_len = raw.len().min(BINARY_SNIFF_BYTES);
@@ -131,9 +131,9 @@ impl Tool for Read {
         let total = lines.len();
 
         if (offset as usize) > total {
-            return Ok(format!(
+            return Ok(ToolOutput::plain(format!(
                 "[file has {total} lines; offset {offset} is past the end]"
-            ));
+            )));
         }
 
         let start = offset as usize - 1;
@@ -157,13 +157,14 @@ impl Tool for Read {
             sections.push("[file uses CRLF line endings]".to_string());
         }
 
-        Ok(sections.join("\n"))
+        Ok(ToolOutput::plain(sections.join("\n")))
     }
 
     fn evicted_body(
         &self,
         args: &serde_json::Value,
         _full: &str,
+        _hint: Option<&serde_json::Value>,
         _evicted: &crate::preview::Eviction,
         _budget: crate::preview::PreviewBudget,
     ) -> String {
@@ -262,7 +263,8 @@ mod tests {
 
         let out = Read
             .execute(&context, args(serde_json::json!({ "path": "a.txt" })))
-            .unwrap();
+            .unwrap()
+            .body;
 
         assert_eq!(out, "     1\tone\n     2\ttwo\n     3\tthree");
     }
@@ -279,7 +281,8 @@ mod tests {
                 &context,
                 args(serde_json::json!({ "path": "a.txt", "offset": 2, "limit": 1 })),
             )
-            .unwrap();
+            .unwrap()
+            .body;
 
         assert_eq!(
             out,
@@ -299,7 +302,8 @@ mod tests {
                 &context,
                 args(serde_json::json!({ "path": "a.txt", "limit": 3 })),
             )
-            .unwrap();
+            .unwrap()
+            .body;
 
         assert!(out.ends_with("[showing lines 1-3 of 5; call read with offset=4 for more]"));
     }
@@ -313,7 +317,8 @@ mod tests {
 
         let out = Read
             .execute(&context, args(serde_json::json!({ "path": "a.txt" })))
-            .unwrap();
+            .unwrap()
+            .body;
 
         assert_eq!(out, "[file is empty: a.txt]");
     }
@@ -330,7 +335,8 @@ mod tests {
                 &context,
                 args(serde_json::json!({ "path": "a.txt", "offset": 500 })),
             )
-            .unwrap();
+            .unwrap()
+            .body;
 
         assert_eq!(out, "[file has 3 lines; offset 500 is past the end]");
     }
@@ -371,7 +377,8 @@ mod tests {
 
         let out = Read
             .execute(&context, args(serde_json::json!({ "path": "a.txt" })))
-            .unwrap();
+            .unwrap()
+            .body;
 
         assert!(!out.contains('\r'));
         assert!(out.ends_with("[file uses CRLF line endings]"));
@@ -572,6 +579,7 @@ mod tests {
         let body = Read.evicted_body(
             &serde_json::json!({ "path": "src/lib.rs", "offset": 1, "limit": 2000 }),
             "irrelevant full body",
+            None,
             &evicted,
             budget,
         );

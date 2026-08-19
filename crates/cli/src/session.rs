@@ -2,8 +2,8 @@
 //!
 //! This is the task the whole crate is really about: the REPL is the first client that has to
 //! satisfy all sixteen append checks and the whole-log legality pass without a loop behind it
-//! (Global Constraint 3). `ReplState` is what the REPL remembers between commands;
-//! `preamble_draft` and `say_drafts` are the draft builders that make every append legal.
+//! (Global Constraint 3). `ReplState` is what the REPL remembers between commands; `say_drafts`
+//! is the draft builder that makes the pre-`core` fabricated append legal.
 //!
 //! **Discipline rule (plan Task 5, "the events dependency"):** this module uses
 //! `hephaestus-events` for *vocabulary* only — constructing drafts and test fixtures. The
@@ -12,22 +12,23 @@
 //! module — see `mod tests` below, the one place all three earn their keep proving the batch
 //! both legal and minimal.
 //!
-//! `repl.rs`/`main.rs` are real callers as of Task 6 (`ReplState`, `preamble_draft`,
-//! `say_drafts`, `next_turn_from`, `Clock`/`SystemClock`/`FixedClock` all wire up) — the
-//! blanket `#![allow(dead_code)]` that covered Tasks 2-5 is gone.
+//! `repl.rs`/`main.rs` are real callers as of Task 6 (`ReplState`, `say_drafts`,
+//! `next_turn_from`, `Clock`/`SystemClock`/`FixedClock` all wire up) — the blanket
+//! `#![allow(dead_code)]` that covered Tasks 2-5 is gone.
+//!
+//! **Task 10 (core-crate-plan.md):** `preamble_draft`/`PLACEHOLDER_SYSTEM_PROMPT`, the
+//! placeholder this module used to fabricate for `new`, are RETIRED — deleted, not merely
+//! unused — per cli-crate.md §9: "`new` stops fabricating a `Preamble`." `core` owns the
+//! system prompt and tool catalog now, and `session/create` itself appends the real one
+//! server-side (`hephaestus_core::session::author_preamble`), so `new` is a single protocol
+//! call again (see `crates/server/src/dispatch.rs`'s `finish_create_session`).
 
 use hephaestus_events::{
-    ContentBlock, JournalEvent, Preamble, StepId, SurfaceEvent, SystemPrompt, Timestamp,
-    TurnEndReason, TurnId, TurnTrigger, UserMessage, UserOrigin,
+    ContentBlock, JournalEvent, StepId, SurfaceEvent, Timestamp, TurnEndReason, TurnId,
+    TurnTrigger, UserMessage, UserOrigin,
 };
 use hephaestus_events::{EventBody, SessionId};
 use hephaestus_protocol::{Capabilities, EventDraft, SessionSummary};
-
-/// The placeholder system prompt a pre-`core` session appends (docs/design/cli-crate.md §3.1).
-/// Not a stub standing in for something real — the session genuinely has no system prompt yet,
-/// and this says so out loud rather than fabricating one silently.
-pub const PLACEHOLDER_SYSTEM_PROMPT: &str =
-    "(placeholder: no system prompt before `core` — cli-crate.md §3)";
 
 /// What the REPL knows between commands: which session is current, what this build can do, and
 /// which turn ordinal `say` opens next.
@@ -112,19 +113,6 @@ impl ReplState {
         let turn = self.next_turn;
         self.next_turn += 1;
         turn
-    }
-}
-
-/// The placeholder preamble a pre-`core` session needs before any other surface event
-/// (docs/design/cli-crate.md §3.1). `tools` is empty because there genuinely is no tool
-/// catalog yet — not a stub.
-pub fn preamble_draft(at: Timestamp) -> EventDraft {
-    EventDraft {
-        at,
-        body: EventBody::Surface(SurfaceEvent::Preamble(Preamble {
-            system_prompt: SystemPrompt(PLACEHOLDER_SYSTEM_PROMPT.to_string()),
-            tools: Vec::new(),
-        })),
     }
 }
 
@@ -232,7 +220,9 @@ impl Clock for FixedClock {
 
 #[cfg(test)]
 mod tests {
-    use hephaestus_events::{AppendError, EventLog, LogViolation, ParentLink, validate};
+    use hephaestus_events::{
+        AppendError, EventLog, LogViolation, ParentLink, Preamble, SystemPrompt, validate,
+    };
 
     use super::*;
 
@@ -254,9 +244,14 @@ mod tests {
             }),
         )
         .expect("SessionStarted always appends onto an empty log");
-        let preamble = preamble_draft(Timestamp(1));
-        log.append(preamble.at, preamble.body)
-            .expect("the first surface event may be a Preamble");
+        log.append(
+            Timestamp(1),
+            EventBody::Surface(SurfaceEvent::Preamble(Preamble {
+                system_prompt: SystemPrompt("you are a helpful agent".to_string()),
+                tools: Vec::new(),
+            })),
+        )
+        .expect("the first surface event may be a Preamble");
         log
     }
 
@@ -369,22 +364,6 @@ mod tests {
             }),
             "expected UnopenedStep((0,0)) in {violations:?}"
         );
-    }
-
-    // Test 5 (brief): the preamble draft is a `Preamble` with no tools.
-    #[test]
-    fn preamble_draft_is_a_surface_preamble_with_no_tools() {
-        let draft = preamble_draft(Timestamp(7));
-        match draft.body {
-            EventBody::Surface(SurfaceEvent::Preamble(preamble)) => {
-                assert_eq!(
-                    preamble.system_prompt,
-                    SystemPrompt(PLACEHOLDER_SYSTEM_PROMPT.to_string())
-                );
-                assert!(preamble.tools.is_empty());
-            }
-            other => panic!("expected Preamble, got {other:?}"),
-        }
     }
 
     // Test 6 (brief): appending `say_drafts` before the preamble fails with

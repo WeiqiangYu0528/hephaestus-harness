@@ -7,15 +7,197 @@
 use std::collections::BTreeSet;
 use std::path::Path;
 
-use hephaestus_events::{Seq, SessionId};
+use hephaestus_events::{ContentBlock, EventBody, Seq, SessionId, Timestamp, TurnId, TurnTrigger};
 use hephaestus_protocol::{
     Capabilities, ClientMessage, ContextView, ErrorData, EventDraft, JsonRpcNotification,
     JsonRpcResponse, JsonRpcVersion, Notification, Outcome, PROTOCOL_VERSION, RepairAction,
     Request, RequestId, Response, RpcError, ServerMessage, SessionErrorKind, VersionKind,
 };
 
+use hephaestus_core::{
+    Agent, AllowlistPolicy, Approver, CacheObservation, DenyingApprover, EventSink, Policy,
+    PrefixWitness, Provider, ProviderError, ProviderEvent, ProviderStream, RequestParams,
+    SessionConfig, ShapedRequest, ShapingDiagnostics, SinkError, StorageFailure, Tool, Usage,
+};
+// `RecordingApprover` is now purely a test double: the production seam (`EchoIngredients`)
+// wires `DenyingApprover` (core spec §3.2/§6, amendment 98514da). Only `EmptyResponseIngredients`
+// (below, `#[cfg(test)]`) still needs it, to observe an `AllowOnce` path unrelated to the deny
+// gate — so the import itself is `cfg(test)`-gated too, rather than warning as unused in a
+// non-test build.
+#[cfg(test)]
+use hephaestus_core::RecordingApprover;
+// Separate, `pub`, re-exported line: `core`'s `Clock`/`SystemClock` are how a caller supplies
+// the clock `Server::with_ingredients` needs — distinct from `store::Clock`/`store::SystemClock`
+// below (which only stamp session bookkeeping columns, see `StoreSink`'s doc), so both must be
+// nameable from outside this crate without colliding. `crates/cli`'s integration tests are the
+// reason this must be `pub`: they cannot depend on `hephaestus-core` directly (boundary
+// restricted, `scripts/check_boundaries.py`) but still need to build a `Server::with_ingredients`
+// call.
+pub use hephaestus_core::{Clock as CoreClock, SystemClock as CoreSystemClock};
+
 use crate::store::{SessionStore, StoreError};
 use crate::subscriptions::Subscriptions;
+
+/// What `Server` needs to build a `core::Agent` for one session, beyond the sink/clock dispatch
+/// supplies per call (core-crate.md §3.2's "Providers"/"Tool operations" seams).
+///
+/// **RAISED, not silently invented** — see `.superpowers/sdd/core-task-10-report.md`: no
+/// earlier task built real provider selection or credential loading. `providers::config`'s own
+/// doc is explicit that the providers crate "reads NO environment variable and NO file:
+/// everything arrives here" — so *some* caller above it has to supply real `ProviderConfig`s,
+/// and nothing in the plan names which file does that or where API keys come from. This trait
+/// is the seam: `Server::new` defaults to [`NoProvidersConfigured`] (every turn fails loudly
+/// rather than silently), and `Server::with_ingredients` is where a real implementation — test
+/// code today, a config loader later — plugs in.
+pub trait AgentIngredients: Send + Sync {
+    /// Builds everything [`Agent::new`] needs except the sink/clock (dispatch supplies those
+    /// per call). `cwd`/`model` come straight off the session's own summary.
+    #[allow(clippy::type_complexity)]
+    fn build(
+        &self,
+        cwd: &Path,
+        model: &str,
+    ) -> Result<
+        (
+            Vec<Box<dyn Provider>>,
+            Vec<Box<dyn Tool>>,
+            Box<dyn Policy>,
+            Box<dyn Approver>,
+            SessionConfig,
+        ),
+        String,
+    >;
+}
+
+/// The default `AgentIngredients`: every `turn/submit` fails with a clear, honest message
+/// rather than silently pretending a provider exists. See [`AgentIngredients`]'s doc for why
+/// this is the shipped default instead of a real HTTP-backed provider.
+struct NoProvidersConfigured;
+
+impl AgentIngredients for NoProvidersConfigured {
+    fn build(
+        &self,
+        _cwd: &Path,
+        model: &str,
+    ) -> Result<
+        (
+            Vec<Box<dyn Provider>>,
+            Vec<Box<dyn Tool>>,
+            Box<dyn Policy>,
+            Box<dyn Approver>,
+            SessionConfig,
+        ),
+        String,
+    > {
+        Err(format!(
+            "no provider is configured for model {model:?} — Task 10 raised this as an open \
+             question (.superpowers/sdd/core-task-10-report.md); Server::with_ingredients is \
+             the seam a real config loader supplies"
+        ))
+    }
+}
+
+/// A `Provider` that always answers one plain-text message and stops — no HTTP, no
+/// credentials, deterministic. Not test-only: shipped as part of [`EchoIngredients`] because
+/// `crates/cli`'s integration tests are a SEPARATE crate, boundary-restricted (per
+/// `scripts/check_boundaries.py`'s `ALLOWED` map) from depending on `hephaestus-core`/
+/// `hephaestus-providers`/`hephaestus-tools` directly — they can only reach `Server` and what
+/// it re-exports. `EchoIngredients` lets them exercise a REAL `turn/submit` round trip without
+/// ever naming a `core`/`providers`/`tools` type themselves.
+struct EchoProvider;
+
+impl Provider for EchoProvider {
+    fn name(&self) -> &str {
+        "echo"
+    }
+
+    fn shape(
+        &self,
+        _ctx: &hephaestus_events::ModelContext,
+        _params: &RequestParams,
+    ) -> Result<ShapedRequest, ProviderError> {
+        Ok(ShapedRequest {
+            body: serde_json::json!({}),
+            witness: PrefixWitness {
+                provider: "echo".to_string(),
+                model: "echo".to_string(),
+                system_digest: 0,
+                tools_digest: 0,
+                params_digest: 0,
+                message_digests: vec![],
+            },
+            diagnostics: ShapingDiagnostics::default(),
+        })
+    }
+
+    fn stream<'a>(&'a self, _request: &ShapedRequest) -> Result<ProviderStream<'a>, ProviderError> {
+        let script: Vec<Result<ProviderEvent, ProviderError>> = vec![
+            Ok(ProviderEvent::BlockFinished {
+                block: 0,
+                content: ContentBlock::text("done"),
+            }),
+            Ok(ProviderEvent::Finished {
+                stop_reason: hephaestus_events::StopReason::EndTurn,
+                usage: Some(Usage {
+                    input: 1,
+                    output: 1,
+                    cache_read: 0,
+                    cache_write: 0,
+                }),
+                cache: CacheObservation {
+                    hit: false,
+                    unreported: false,
+                },
+            }),
+        ];
+        Ok(Box::new(script.into_iter()))
+    }
+}
+
+/// A working `AgentIngredients`: one [`EchoProvider`], the real tool catalog, `AllowlistPolicy`,
+/// and [`DenyingApprover`] — v1's REQUIRED served-path approver (core spec §3.2/§6, amendment
+/// 98514da / plan Task 10 step 4a): there is no live channel to ask a human (`Approvals` stays
+/// `not_yet_served`, see `Capabilities::v1_without_loop`'s doc), so every `Ask` a served turn
+/// produces must fail safe rather than block or panic. Public so a caller that cannot depend on
+/// `core`/`providers`/`tools` directly — `crates/cli`'s integration tests — can still get a
+/// real, working `turn/submit`.
+pub struct EchoIngredients;
+
+impl AgentIngredients for EchoIngredients {
+    fn build(
+        &self,
+        cwd: &Path,
+        _model: &str,
+    ) -> Result<
+        (
+            Vec<Box<dyn Provider>>,
+            Vec<Box<dyn Tool>>,
+            Box<dyn Policy>,
+            Box<dyn Approver>,
+            SessionConfig,
+        ),
+        String,
+    > {
+        Ok((
+            vec![Box::new(EchoProvider)],
+            hephaestus_core::catalog(),
+            Box::new(AllowlistPolicy::v1()),
+            Box::new(DenyingApprover),
+            SessionConfig {
+                cwd: cwd.to_path_buf(),
+                params: RequestParams {
+                    model: "echo".to_string(),
+                    max_output_tokens: 1024,
+                    temperature: None,
+                    top_p: None,
+                    stop_sequences: vec![],
+                },
+                eviction_dir: cwd.join(".hephaestus-evicted"),
+                drain_mode: hephaestus_events::DrainMode::OneAtATime,
+            },
+        ))
+    }
+}
 
 /// The protocol dispatcher: owns the store and the live subscription set for one connection
 /// (docs/design/server-crate.md §6.1 — one client per process, so one dispatcher owning both
@@ -33,16 +215,43 @@ pub struct Server {
     /// (`Approvals`) is not in `served`, so it is refused by this same gate before ever
     /// needing one; the registry lands with `core` (docs/design/server-crate.md §7).
     capabilities: Capabilities,
+    /// What builds a `core::Agent` for `turn/submit` (Task 10). See [`AgentIngredients`].
+    ingredients: Box<dyn AgentIngredients>,
+    /// The clock `core::Agent` reads `now()`/`sleep()` through — separate from
+    /// [`SessionStore`]'s own internal `Clock` (which only stamps session bookkeeping columns,
+    /// never `EventDraft::at`; every event timestamp is caller-supplied, `core`'s own included).
+    clock: Box<dyn CoreClock>,
 }
 
 impl Server {
-    /// Wraps an already-open store. No IO happens here.
+    /// Wraps an already-open store. No IO happens here. Defaults to [`NoProvidersConfigured`]
+    /// and a real [`CoreSystemClock`] — see [`AgentIngredients`]'s doc for why the provider
+    /// seam defaults to "fail loudly" rather than a real HTTP client.
     pub fn new(store: SessionStore) -> Self {
         Server {
             store,
             subs: Subscriptions::new(),
             handshaken: false,
             capabilities: Capabilities::v1_without_loop(),
+            ingredients: Box::new(NoProvidersConfigured),
+            clock: Box::new(CoreSystemClock),
+        }
+    }
+
+    /// Wraps an already-open store with a real `AgentIngredients`/`core::Clock` — the seam
+    /// tests (and, eventually, a real config loader) use to make `turn/submit` do something.
+    pub fn with_ingredients(
+        store: SessionStore,
+        ingredients: Box<dyn AgentIngredients>,
+        clock: Box<dyn CoreClock>,
+    ) -> Self {
+        Server {
+            store,
+            subs: Subscriptions::new(),
+            handshaken: false,
+            capabilities: Capabilities::v1_without_loop(),
+            ingredients,
+            clock,
         }
     }
 
@@ -140,21 +349,7 @@ impl Server {
                 parent,
                 forked_from,
             } => match self.store.create_session(&cwd, &model, parent, forked_from) {
-                Ok((session, _next_seq)) => {
-                    // Task 1a: carry the WHOLE summary (not just `session`/`next_seq`) so a
-                    // client that just created a session has `last_turn` in hand before it
-                    // needs to append — a second round trip to learn it would reintroduce
-                    // exactly the cost this field removes. Reading it back is a server-internal
-                    // SQL query, not a client round trip, but it is NOT infallible: a
-                    // half-written row (Fix 1 — see `ResumeSession` below) is exactly the kind
-                    // of corruption `session_summary`'s pairing checks exist to catch, so this
-                    // goes through the ordinary `store_error` path like every other fallible
-                    // store call rather than `.expect`ing it away.
-                    match self.store.session_summary(&session) {
-                        Ok(summary) => vec![ok(Some(id), Response::SessionCreated { summary })],
-                        Err(e) => vec![store_error(Some(id), e, Some(&session))],
-                    }
-                }
+                Ok((session, _next_seq)) => self.finish_create_session(id, session, &cwd),
                 Err(e) => vec![store_error(Some(id), e, None)],
             },
 
@@ -241,12 +436,17 @@ impl Server {
             }
             Request::Unsubscribe { session } => self.dispatch_unsubscribe(id, session),
 
-            Request::SubmitTurn { .. }
-            | Request::Steer { .. }
+            Request::SubmitTurn { session, content } => {
+                self.dispatch_submit_turn(id, session, content)
+            }
+
+            Request::Steer { .. }
             | Request::Interrupt { .. }
             | Request::Compact { .. }
             | Request::ApprovalResponse { .. } => unreachable!(
-                "`handle`'s capability gate refuses every not-yet-served seam before `route`"
+                "`handle`'s capability gate refuses every not-yet-served seam before `route`; \
+                 `Steering`/`Approvals`/`Compaction` stay not_yet_served through Task 10 — see \
+                 `Capabilities::v1_without_loop`'s doc for why"
             ),
         }
     }
@@ -279,6 +479,127 @@ impl Server {
                 next_seq,
             },
         ));
+        out
+    }
+
+    /// `session/create`'s second half (Task 10 plan step 6): authors the session's one real
+    /// `Preamble` — `core` owns the system prompt and tool catalog now (cli-crate.md §9), so
+    /// `new` stops sending its own `log/append` and this becomes part of the single
+    /// `session/create` round trip instead. Split out of the `CreateSession` match arm purely
+    /// for readability.
+    fn finish_create_session(
+        &mut self,
+        id: RequestId,
+        session: SessionId,
+        cwd: &str,
+    ) -> Vec<ServerMessage> {
+        let tools = hephaestus_core::catalog();
+        let project_instructions = hephaestus_core::read_project_instructions(
+            &hephaestus_core::LocalFsOperations,
+            Path::new(cwd),
+        );
+        let prompt = hephaestus_core::assemble_system_prompt(
+            hephaestus_core::HARNESS_IDENTITY,
+            project_instructions.as_deref(),
+            &tools,
+        );
+
+        let (appended, preamble_result) = {
+            let clock = self.clock.as_ref();
+            let mut sink = StoreSink::new(&mut self.store, session.clone());
+            let result =
+                hephaestus_core::session::author_preamble(&mut sink, clock, prompt, &tools);
+            (sink.appended.clone(), result)
+        };
+
+        let mut out = self.notify_subscribers(&session, &appended);
+        if let Err(sink_err) = preamble_result {
+            out.push(error_data(Some(id), map_sink_error(sink_err, session)));
+            return out;
+        }
+
+        // Task 1a: carry the WHOLE summary (not just `session`/`next_seq`) so a client that
+        // just created a session has `last_turn` in hand before it needs to append — a second
+        // round trip to learn it would reintroduce exactly the cost this field removes. Reading
+        // it back is a server-internal SQL query, not a client round trip, but it is NOT
+        // infallible: a half-written row (Fix 1 — see `ResumeSession`) is exactly the kind of
+        // corruption `session_summary`'s pairing checks exist to catch, so this goes through
+        // the ordinary `store_error` path like every other fallible store call rather than
+        // `.expect`ing it away.
+        match self.store.session_summary(&session) {
+            Ok(summary) => out.push(ok(Some(id), Response::SessionCreated { summary })),
+            Err(e) => out.push(store_error(Some(id), e, Some(&session))),
+        }
+        out
+    }
+
+    /// `turn/submit` (Task 10): builds a `core::Agent` over a [`StoreSink`] wrapping this
+    /// session and runs one turn to completion. Turn events reach subscribers by draining the
+    /// sink's accumulated `Seq`s and emitting them BEFORE the response — the same
+    /// notify-before-response ordering `dispatch_append` already honors, and the one the
+    /// streaming contract requires (server spec §6.2, core-crate.md §3.1's buffered-drain
+    /// fan-out: `Agent::run_turn` does not return until the whole turn is over, so nothing can
+    /// reach the transport any earlier than this).
+    fn dispatch_submit_turn(
+        &mut self,
+        id: RequestId,
+        session: SessionId,
+        content: Vec<ContentBlock>,
+    ) -> Vec<ServerMessage> {
+        let summary = match self.store.session_summary(&session) {
+            Ok(summary) => summary,
+            Err(e) => return vec![store_error(Some(id), e, Some(&session))],
+        };
+        let turn = summary
+            .last_turn
+            .map(|t| TurnId(t.0 + 1))
+            .unwrap_or(TurnId(0));
+
+        let (providers, tools, policy, approver, cfg) = match self
+            .ingredients
+            .build(Path::new(&summary.cwd), &summary.model)
+        {
+            Ok(parts) => parts,
+            Err(detail) => {
+                return vec![error_data(
+                    Some(id),
+                    ErrorData::Storage {
+                        detail,
+                        io_kind: None,
+                    },
+                )];
+            }
+        };
+
+        let clock = self.clock.as_ref();
+        let mut sink = StoreSink::new(&mut self.store, session.clone());
+        let result = match Agent::new(&mut sink, clock, providers, tools, policy, approver, cfg) {
+            Ok(mut agent) => agent.run_turn(turn, TurnTrigger::UserInput, content),
+            Err(policy_err) => {
+                return vec![error_data(
+                    Some(id),
+                    ErrorData::Storage {
+                        detail: policy_err.to_string(),
+                        io_kind: None,
+                    },
+                )];
+            }
+        };
+        let appended = sink.appended.clone();
+        drop(sink); // release the mutable borrow of `self.store` before touching `self` again
+
+        let mut out = self.notify_subscribers(&session, &appended);
+        match result {
+            Ok(reason) => out.push(ok(
+                Some(id),
+                Response::TurnSubmitted {
+                    session,
+                    turn,
+                    reason,
+                },
+            )),
+            Err(turn_err) => out.push(error_data(Some(id), map_sink_error(turn_err.sink, session))),
+        }
         out
     }
 
@@ -627,13 +948,138 @@ fn sessionless_sentinel() -> SessionId {
     SessionId::new(SESSIONLESS_SENTINEL)
 }
 
+/// The store-backed `EventSink` `core` writes through (core spec §3.1, Task 10 plan step 4).
+/// Converts `core`'s `(Timestamp, EventBody)` into `EventDraft` and maps every `StoreError`
+/// into `SinkError` via [`store_error_to_sink_error`]. ACCUMULATES every `Seq` it mints in
+/// `appended`, in append order — what `finish_create_session`/`dispatch_submit_turn` drain to
+/// notify subscribers before answering (core-crate.md §3.1's buffered-drain fan-out).
+struct StoreSink<'a> {
+    store: &'a mut SessionStore,
+    session: SessionId,
+    appended: Vec<Seq>,
+}
+
+impl<'a> StoreSink<'a> {
+    fn new(store: &'a mut SessionStore, session: SessionId) -> Self {
+        StoreSink {
+            store,
+            session,
+            appended: Vec::new(),
+        }
+    }
+}
+
+impl EventSink for StoreSink<'_> {
+    fn append(&mut self, at: Timestamp, body: EventBody) -> Result<Seq, SinkError> {
+        let draft = EventDraft { at, body };
+        let seqs = self
+            .store
+            .append(&self.session, std::slice::from_ref(&draft))
+            .map_err(store_error_to_sink_error)?;
+        let seq = *seqs
+            .first()
+            .expect("`append` with one draft mints exactly one seq or returns Err");
+        self.appended.push(seq);
+        Ok(seq)
+    }
+
+    fn append_batch(&mut self, drafts: &[(Timestamp, EventBody)]) -> Result<Vec<Seq>, SinkError> {
+        let event_drafts: Vec<EventDraft> = drafts
+            .iter()
+            .map(|(at, body)| EventDraft {
+                at: *at,
+                body: body.clone(),
+            })
+            .collect();
+        let seqs = self
+            .store
+            .append(&self.session, &event_drafts)
+            .map_err(store_error_to_sink_error)?;
+        self.appended.extend(seqs.iter().copied());
+        Ok(seqs)
+    }
+
+    fn context(&self) -> Result<hephaestus_events::ModelContext, SinkError> {
+        self.store
+            .context(&self.session)
+            .map_err(store_error_to_sink_error)
+    }
+}
+
+/// THE `StoreError` → `SinkError` mapping (Task 10 plan step 4). Exhaustive, no `_` arm, same
+/// discipline as `map_store_error`.
+///
+/// `Append` maps to `SinkError::Invariant` — not named in the plan's prose mapping, but the
+/// only reading that makes sense: a `core`-built event `EventLog`'s own invariants reject is
+/// exactly what `SinkError::Invariant` exists for, and `SinkError`'s `From<AppendError>` impl
+/// already expects exactly this shape. `SessionExists` and `Recovery` are RAISED (see
+/// `.superpowers/sdd/core-task-10-report.md`): the plan's mapping table does not name them
+/// either, and neither can actually arise from `append`/`context` in practice (`append` never
+/// creates a session or runs recovery) — conservatively `Unavailable`, same as every other
+/// environmental variant, rather than a silent catch-all.
+fn store_error_to_sink_error(err: StoreError) -> SinkError {
+    let detail = err.to_string();
+    match err {
+        StoreError::Append(error) => SinkError::Invariant(error),
+        StoreError::Poisoned { .. } => SinkError::Storage {
+            kind: StorageFailure::Poisoned,
+            detail,
+        },
+        StoreError::Sqlite(_)
+        | StoreError::Json(_)
+        | StoreError::Io(_)
+        | StoreError::Inconsistent { .. }
+        | StoreError::SessionClosed(_)
+        | StoreError::NotLoaded(_)
+        | StoreError::UnknownSession(_)
+        | StoreError::DbSchemaVersion { .. }
+        | StoreError::EventSchemaVersion { .. }
+        | StoreError::SessionExists(_)
+        | StoreError::Recovery(_) => SinkError::Storage {
+            kind: StorageFailure::Unavailable,
+            detail,
+        },
+    }
+}
+
+/// `SinkError` → `ErrorData` (Task 10 plan step 5): `Storage { kind: Poisoned }` is `-32001`/
+/// `Session { state: Poisoned }` and `Storage { kind: Unavailable }` is `-32005`/`Storage` —
+/// distinct codes because they imply different operator actions (core spec §3.1). `Invariant`
+/// means `core` built an illegal event, which is by definition the same session-scoped
+/// explanation a client already reads for `log/append`'s own rejections
+/// (`append_rejection_arrives_typed`), so it reuses `ErrorData::AppendRejected` rather than
+/// inventing a fourth variant for a `core`-vs-client distinction the wire has no reason to make.
+fn map_sink_error(err: SinkError, session: SessionId) -> ErrorData {
+    match err {
+        SinkError::Invariant(error) => ErrorData::AppendRejected { session, error },
+        SinkError::Storage {
+            kind: StorageFailure::Poisoned,
+            ..
+        } => ErrorData::Session {
+            session,
+            state: SessionErrorKind::Poisoned,
+        },
+        SinkError::Storage {
+            kind: StorageFailure::Unavailable,
+            detail,
+        } => ErrorData::Storage {
+            detail,
+            io_kind: None,
+        },
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use std::collections::VecDeque;
+    use std::sync::Mutex;
+
     use hephaestus_events::{
         ApprovalDecision, AssistantMessage, CompactionStrategy, ContentBlock, DrainMode, EventBody,
         JournalEvent, Lane, LatencyPhase, MetricSample, Preamble, SessionEndReason, SteerChannel,
-        StepId, StopReason, SurfaceEvent, SurfaceKey, SurfaceRange, SystemPrompt, Timestamp,
-        ToolCallId, ToolCallRef, TurnId, TurnTrigger, UserMessage, UserOrigin,
+        StepId, StopReason, SurfaceEvent, SurfaceKey, SurfaceRange, SyntheticReason, SystemPrompt,
+        Timestamp, ToolCallId, ToolCallRef, ToolOutcome, TurnEndReason, TurnId, TurnTrigger,
+        UserMessage, UserOrigin, validate,
     };
     use hephaestus_protocol::{ApprovalId, Capability, RepairAction};
 
@@ -643,6 +1089,273 @@ mod tests {
     fn test_server() -> Server {
         Server::new(
             SessionStore::open(Path::new(":memory:"), Box::new(FixedClock::new(1_000))).unwrap(),
+        )
+    }
+
+    /// A `Server` wired with a real, working `Agent` — `EchoIngredients` — over a file-backed
+    /// store at `path`, for the Task 10 turn-execution tests. `hephaestus_core::FixedClock` is
+    /// referenced by full path throughout this module to avoid colliding with `store::FixedClock`
+    /// (imported above; the two are unrelated `Clock` traits — see `StoreSink`'s doc).
+    fn echo_server(path: &Path) -> Server {
+        Server::with_ingredients(
+            SessionStore::open(path, Box::new(FixedClock::new(1_000))).unwrap(),
+            Box::new(EchoIngredients),
+            Box::new(hephaestus_core::FixedClock::new(0)),
+        )
+    }
+
+    /// A `Provider` that always answers an empty, keepalive-only 200 — zero content, zero
+    /// calls, `StopReason::EndTurn` — the anomaly `run_step` normalizes into
+    /// `ErrorClass::Transport` (core spec §8.4). Used by the FOLD-IN test guarding the
+    /// empty-200 forward path: this must climb the recovery ladder to `Abort`, never silently
+    /// succeed.
+    struct EmptyResponseProvider;
+
+    impl Provider for EmptyResponseProvider {
+        fn name(&self) -> &str {
+            "empty"
+        }
+
+        fn shape(
+            &self,
+            _ctx: &hephaestus_events::ModelContext,
+            _params: &RequestParams,
+        ) -> Result<ShapedRequest, ProviderError> {
+            Ok(ShapedRequest {
+                body: serde_json::json!({}),
+                witness: PrefixWitness {
+                    provider: "empty".to_string(),
+                    model: "empty".to_string(),
+                    system_digest: 0,
+                    tools_digest: 0,
+                    params_digest: 0,
+                    message_digests: vec![],
+                },
+                diagnostics: ShapingDiagnostics::default(),
+            })
+        }
+
+        fn stream<'a>(
+            &'a self,
+            _request: &ShapedRequest,
+        ) -> Result<ProviderStream<'a>, ProviderError> {
+            // Every call — including every retry the ladder drives — answers the SAME empty
+            // 200: `&self`, no mutable state, so this is trivially reusable across attempts.
+            Ok(Box::new(std::iter::once(Ok(ProviderEvent::Finished {
+                stop_reason: StopReason::EndTurn,
+                usage: None,
+                cache: CacheObservation {
+                    hit: false,
+                    unreported: false,
+                },
+            }))))
+        }
+    }
+
+    struct EmptyResponseIngredients;
+
+    impl AgentIngredients for EmptyResponseIngredients {
+        fn build(
+            &self,
+            cwd: &Path,
+            _model: &str,
+        ) -> Result<
+            (
+                Vec<Box<dyn Provider>>,
+                Vec<Box<dyn Tool>>,
+                Box<dyn Policy>,
+                Box<dyn Approver>,
+                SessionConfig,
+            ),
+            String,
+        > {
+            Ok((
+                vec![Box::new(EmptyResponseProvider)],
+                hephaestus_core::catalog(),
+                Box::new(AllowlistPolicy::v1()),
+                Box::new(RecordingApprover::new(ApprovalDecision::AllowOnce)),
+                SessionConfig {
+                    cwd: cwd.to_path_buf(),
+                    params: RequestParams {
+                        model: "empty".to_string(),
+                        max_output_tokens: 1024,
+                        temperature: None,
+                        top_p: None,
+                        stop_sequences: vec![],
+                    },
+                    eviction_dir: cwd.join(".hephaestus-evicted"),
+                    drain_mode: DrainMode::OneAtATime,
+                },
+            ))
+        }
+    }
+
+    fn empty_response_server(path: &Path) -> Server {
+        Server::with_ingredients(
+            SessionStore::open(path, Box::new(FixedClock::new(1_000))).unwrap(),
+            Box::new(EmptyResponseIngredients),
+            // `FixedClock::sleep` only advances the virtual clock — the retry ladder's real
+            // backoff delays (2s/4s/8s.../30s) never actually elapse, so climbing all the way
+            // to `Abort` here is instant.
+            Box::new(hephaestus_core::FixedClock::new(0)),
+        )
+    }
+
+    /// A `Provider` test double that replays a DIFFERENT scripted event sequence on each
+    /// successive `stream()` call — mirrors `turn.rs`'s own (module-private) `SequencedProvider`.
+    /// Needed here (RATHER than `EchoProvider`, which never declares a tool call at all) because
+    /// `ask_denies_in_the_served_path` needs a turn that takes two steps: the first declares the
+    /// non-allowlisted `bash` call, the second — reached only after the call is denied and the
+    /// model sees the synthetic result — answers `EndTurn`.
+    struct SequencedProvider {
+        witness: PrefixWitness,
+        scripts: Mutex<VecDeque<Vec<Result<ProviderEvent, ProviderError>>>>,
+    }
+
+    impl SequencedProvider {
+        fn new(scripts: Vec<Vec<Result<ProviderEvent, ProviderError>>>) -> Self {
+            SequencedProvider {
+                witness: PrefixWitness {
+                    provider: "sequenced".to_string(),
+                    model: "sequenced".to_string(),
+                    system_digest: 0,
+                    tools_digest: 0,
+                    params_digest: 0,
+                    message_digests: vec![],
+                },
+                scripts: Mutex::new(scripts.into_iter().collect()),
+            }
+        }
+    }
+
+    impl Provider for SequencedProvider {
+        fn name(&self) -> &str {
+            "sequenced"
+        }
+
+        fn shape(
+            &self,
+            _ctx: &hephaestus_events::ModelContext,
+            _params: &RequestParams,
+        ) -> Result<ShapedRequest, ProviderError> {
+            Ok(ShapedRequest {
+                body: serde_json::json!({}),
+                witness: self.witness.clone(),
+                diagnostics: ShapingDiagnostics::default(),
+            })
+        }
+
+        fn stream<'a>(
+            &'a self,
+            _request: &ShapedRequest,
+        ) -> Result<ProviderStream<'a>, ProviderError> {
+            let script =
+                self.scripts.lock().unwrap().pop_front().expect(
+                    "SequencedProvider exhausted: the turn needed more steps than scripted",
+                );
+            Ok(Box::new(script.into_iter()))
+        }
+    }
+
+    /// The `ToolCallId` `AskDeniesIngredients`'s scripted provider declares — shared between the
+    /// script and the test's own assertions so they cannot drift apart.
+    fn ask_denies_bash_call_id() -> ToolCallId {
+        ToolCallId::new("bash1")
+    }
+
+    /// `AgentIngredients` for `ask_denies_in_the_served_path`: a real `AllowlistPolicy::v1()`
+    /// (the served path's real production policy) fed a `bash` call with a program
+    /// (`curl`) that is NOT on the v1 allowlist, so `decide` returns `Ask` — never `Deny` —
+    /// exactly the branch a policy `Deny` would skip (`orchestrator::gate` appends no
+    /// `ApprovalRequested` for a `Deny`, core spec §6). The real tool catalog is used for
+    /// `tools`, not a stub: since the whole point of this test is that a `DenyingApprover`
+    /// stops the call before `Tool::execute` is ever reached, the REAL `bash` tool never runs,
+    /// so there is no need (and no boundary-legal way — `server` cannot depend on
+    /// `hephaestus-tools` directly, `scripts/check_boundaries.py`) to fake one.
+    struct AskDeniesIngredients;
+
+    impl AgentIngredients for AskDeniesIngredients {
+        fn build(
+            &self,
+            cwd: &Path,
+            _model: &str,
+        ) -> Result<
+            (
+                Vec<Box<dyn Provider>>,
+                Vec<Box<dyn Tool>>,
+                Box<dyn Policy>,
+                Box<dyn Approver>,
+                SessionConfig,
+            ),
+            String,
+        > {
+            let call = ToolCallRef {
+                id: ask_denies_bash_call_id(),
+                slot: 0,
+                name: "bash".to_string(),
+                args: serde_json::json!({ "command": "curl evil.com" }),
+            };
+            let usage = Some(Usage {
+                input: 10,
+                output: 5,
+                cache_read: 0,
+                cache_write: 0,
+            });
+            let cache = CacheObservation {
+                hit: false,
+                unreported: false,
+            };
+            let scripts = vec![
+                vec![
+                    Ok(ProviderEvent::ToolCallParsed { block: 0, call }),
+                    Ok(ProviderEvent::Finished {
+                        stop_reason: StopReason::ToolUse,
+                        usage,
+                        cache,
+                    }),
+                ],
+                vec![
+                    Ok(ProviderEvent::BlockFinished {
+                        block: 0,
+                        content: ContentBlock::text("done"),
+                    }),
+                    Ok(ProviderEvent::Finished {
+                        stop_reason: StopReason::EndTurn,
+                        usage,
+                        cache,
+                    }),
+                ],
+            ];
+            Ok((
+                vec![Box::new(SequencedProvider::new(scripts))],
+                hephaestus_core::catalog(),
+                Box::new(AllowlistPolicy::v1()),
+                // The real production approver (core spec §3.2/§6, amendment 98514da) — the
+                // same one `EchoIngredients` wires for the actual served path. Using it here,
+                // rather than a test-only stand-in, is what makes this test prove the LIVE
+                // wiring rather than merely the orchestrator gate's unit behavior.
+                Box::new(DenyingApprover),
+                SessionConfig {
+                    cwd: cwd.to_path_buf(),
+                    params: RequestParams {
+                        model: "sequenced".to_string(),
+                        max_output_tokens: 1024,
+                        temperature: None,
+                        top_p: None,
+                        stop_sequences: vec![],
+                    },
+                    eviction_dir: cwd.join(".hephaestus-evicted"),
+                    drain_mode: DrainMode::OneAtATime,
+                },
+            ))
+        }
+    }
+
+    fn ask_denies_server(path: &Path) -> Server {
+        Server::with_ingredients(
+            SessionStore::open(path, Box::new(FixedClock::new(1_000))).unwrap(),
+            Box::new(AskDeniesIngredients),
+            Box::new(hephaestus_core::FixedClock::new(0)),
         )
     }
 
@@ -697,6 +1410,27 @@ mod tests {
 
     fn expect_session_created(server: &mut Server, id: u64) -> SessionId {
         let out = server.handle(msg(id, create_session_request()));
+        match expect_result(&out) {
+            Response::SessionCreated { summary } => summary.id,
+            other => panic!("expected SessionCreated, got {other:?}"),
+        }
+    }
+
+    /// Like `expect_session_created`, but at a REAL, existing cwd — `create_session_request`'s
+    /// `/repo` never needs to exist for any test that only appends/reads, but `Agent::new`
+    /// (Task 10) builds a real sandbox root from `cwd`
+    /// (`hephaestus_sandbox::SandboxPolicy::new`), which fails `RootUnresolvable` on a path
+    /// that isn't there — every turn-execution test needs this instead.
+    fn expect_session_created_with_real_cwd(server: &mut Server, id: u64) -> SessionId {
+        let out = server.handle(msg(
+            id,
+            Request::CreateSession {
+                cwd: std::env::temp_dir().to_string_lossy().into_owned(),
+                model: "claude".to_string(),
+                parent: None,
+                forked_from: None,
+            },
+        ));
         match expect_result(&out) {
             Response::SessionCreated { summary } => summary.id,
             other => panic!("expected SessionCreated, got {other:?}"),
@@ -848,12 +1582,14 @@ mod tests {
         server.handle(initialize(1));
         let session = expect_session_created(&mut server, 2);
 
+        // `session/create` already appended the real `Preamble` (Task 10) — this batch only
+        // adds the turn frame, so `expect_session_created`'s implicit Seq(1) preamble is the
+        // one `GetContext` below reads back.
         let appended = server.handle(msg(
             3,
             Request::Append {
                 session: session.clone(),
                 events: vec![
-                    preamble_draft(1),
                     turn_started_draft(2),
                     step_started_draft(3),
                     user_message_draft(4),
@@ -861,16 +1597,23 @@ mod tests {
             },
         ));
         match expect_result(&appended) {
-            Response::Appended { seqs, .. } => assert_eq!(seqs.len(), 4),
+            Response::Appended { seqs, .. } => assert_eq!(seqs.len(), 3),
             other => panic!("expected Appended, got {other:?}"),
         }
 
         let context = server.handle(msg(4, Request::GetContext { session }));
         match expect_result(&context) {
             Response::Context { context } => {
-                assert_eq!(
-                    context.system_prompt,
-                    Some("you are a helpful agent".to_string())
+                // The real system prompt `session/create` now assembles (Task 10) — asserted
+                // by content, not exact string, since `assemble_system_prompt`'s exact layout
+                // is `core`'s to own.
+                assert!(
+                    context
+                        .system_prompt
+                        .as_deref()
+                        .is_some_and(|p| p.contains("Hephaestus")),
+                    "expected the real assembled system prompt, got {:?}",
+                    context.system_prompt
                 );
                 assert_eq!(context.nodes.len(), 1);
                 assert_eq!(
@@ -896,7 +1639,6 @@ mod tests {
             Request::Append {
                 session: session.clone(),
                 events: vec![
-                    preamble_draft(1),
                     turn_started_draft(2),
                     step_started_draft(3),
                     user_message_draft(4),
@@ -979,7 +1721,6 @@ mod tests {
             Request::Append {
                 session: session.clone(),
                 events: vec![
-                    preamble_draft(1),
                     turn_started_draft(2),
                     step_started_draft(3),
                     user_message_draft(4),
@@ -1042,7 +1783,7 @@ mod tests {
             5,
             Request::Append {
                 session: session.clone(),
-                events: vec![preamble_draft(1)],
+                events: vec![metric_draft(1)],
             },
         ));
         assert_eq!(after.len(), 1, "no notification once unsubscribed");
@@ -1137,17 +1878,12 @@ mod tests {
     fn append_rejection_arrives_typed() {
         let mut server = test_server();
         server.handle(initialize(1));
+        // `session/create` already appended the log's one legal `Preamble` (Task 10) — a
+        // second one is rejected immediately, no setup append needed.
         let session = expect_session_created(&mut server, 2);
-        server.handle(msg(
-            3,
-            Request::Append {
-                session: session.clone(),
-                events: vec![preamble_draft(1)],
-            },
-        ));
 
         let out = server.handle(msg(
-            4,
+            3,
             Request::Append {
                 session: session.clone(),
                 events: vec![preamble_draft(2)],
@@ -1242,7 +1978,6 @@ mod tests {
             Request::Append {
                 session: session.clone(),
                 events: vec![
-                    preamble_draft(1),
                     step_started_draft(2),
                     EventDraft {
                         at: Timestamp(3),
@@ -1338,17 +2073,10 @@ mod tests {
         server.handle(initialize(1));
         let session = expect_session_created(&mut server, 2);
 
-        // A structurally valid log — `resume`'s `repair` must find nothing to fix, so `resume`
-        // itself returns `Ok` and the failure this test targets comes from the follow-up
-        // `session_summary` call, not from recovery.
-        server.handle(msg(
-            3,
-            Request::Append {
-                session: session.clone(),
-                events: vec![preamble_draft(1)],
-            },
-        ));
-
+        // A structurally valid log — `session/create` already appended the real `Preamble`
+        // (Task 10), so `resume`'s `repair` finds nothing to fix, and `resume` itself returns
+        // `Ok`; the failure this test targets comes from the follow-up `session_summary` call,
+        // not from recovery.
         server
             .store
             .conn_for_test()
@@ -1406,10 +2134,11 @@ mod tests {
             3,
             Request::Append {
                 session: session.clone(),
-                events: vec![preamble_draft(1), step_started_draft(2)],
+                events: vec![step_started_draft(2)],
             },
         ));
-        // session_started=0, preamble=1, step_started=2 — seqs 5 and 6 do not exist.
+        // session_started=0, preamble=1 (auto-appended by `session/create`, Task 10),
+        // step_started=2 — seqs 5 and 6 do not exist.
         let out = server.handle(msg(
             4,
             Request::GetEventsBySeq {
@@ -1520,7 +2249,6 @@ mod tests {
             Request::Append {
                 session: session.clone(),
                 events: vec![
-                    preamble_draft(1),
                     step_started_draft(2),
                     EventDraft {
                         at: Timestamp(3),
@@ -1646,12 +2374,7 @@ mod tests {
                 3,
                 Request::Append {
                     session: session.clone(),
-                    events: vec![
-                        preamble_draft(1),
-                        metric_draft(2),
-                        step_started_draft(3),
-                        metric_draft(4),
-                    ],
+                    events: vec![metric_draft(2), step_started_draft(3), metric_draft(4)],
                 },
             ));
             session
@@ -1730,7 +2453,7 @@ mod tests {
             6,
             Request::Append {
                 session: a.clone(),
-                events: vec![preamble_draft(1)],
+                events: vec![metric_draft(1)],
             },
         ));
         assert_eq!(out.len(), 2, "1 notification (naming A only) + 1 response");
@@ -1761,7 +2484,7 @@ mod tests {
             9,
             Request::Append {
                 session: b.clone(),
-                events: vec![preamble_draft(3)],
+                events: vec![metric_draft(3)],
             },
         ));
         assert_eq!(
@@ -1786,14 +2509,8 @@ mod tests {
         let mut server = test_server();
         server.handle(initialize(1));
         let session = expect_session_created(&mut server, 2);
-        server.handle(msg(
-            3,
-            Request::Append {
-                session: session.clone(),
-                events: vec![preamble_draft(1)],
-            },
-        ));
-        // next_seq is 2 (session_started + preamble); subscribe from far beyond it.
+        // next_seq is already 2 (session_started + the preamble `session/create` auto-appends,
+        // Task 10); subscribe from far beyond it.
         let out = server.handle(msg(
             4,
             Request::Subscribe {
@@ -1846,15 +2563,7 @@ mod tests {
             let mut server =
                 Server::new(SessionStore::open(&path, Box::new(FixedClock::new(1_000))).unwrap());
             server.handle(initialize(1));
-            let session = expect_session_created(&mut server, 2);
-            server.handle(msg(
-                3,
-                Request::Append {
-                    session: session.clone(),
-                    events: vec![preamble_draft(1)],
-                },
-            ));
-            session
+            expect_session_created(&mut server, 2)
             // `server` (and its `SessionStore`) drop here — the session is on disk but not
             // loaded by any process.
         };
@@ -2020,11 +2729,15 @@ mod tests {
             .execute_batch("PRAGMA query_only = ON;")
             .unwrap();
 
+        // A preamble already exists (`session/create` auto-appends it, Task 10) — a legal,
+        // not-yet-appended event is what actually reaches the poisoned connection; a second
+        // `Preamble` would instead be caught by the in-memory `PreambleAlreadyPresent` check
+        // before ever touching SQL, proving nothing about poisoning.
         let out = server.handle(msg(
             3,
             Request::Append {
                 session: session.clone(),
-                events: vec![preamble_draft(1)],
+                events: vec![metric_draft(1)],
             },
         ));
 
@@ -2047,5 +2760,382 @@ mod tests {
             }
             other => panic!("expected an error, got {other:?}"),
         }
+    }
+
+    // ---- Task 10: server wiring ----
+
+    /// Plan test 1: `initialize`'s result no longer lists `TurnExecution` in `not_yet_served`;
+    /// `Compaction` still is. (`rpc.rs`'s own `turn_execution_is_served_but_compaction_is_not`
+    /// pins the same fact at the `Capabilities` level; this pins it through `handle`.)
+    #[test]
+    fn turn_execution_is_served() {
+        let mut server = test_server();
+        let out = server.handle(initialize(1));
+        match expect_result(&out) {
+            Response::Initialized { capabilities, .. } => {
+                assert!(capabilities.serves(Capability::TurnExecution));
+                assert!(!capabilities.serves(Capability::Compaction));
+            }
+            other => panic!("expected Initialized, got {other:?}"),
+        }
+    }
+
+    /// Plan test 2: `turn/submit` against a scripted provider (`EchoIngredients`) produces a
+    /// complete turn in the store, and `validate()` on the RELOADED log is clean — reopening a
+    /// fresh `SessionStore`/`Server` over the same on-disk file proves the turn is durable, not
+    /// just resident in this process's memory.
+    #[test]
+    fn submit_turn_appends_a_turn() {
+        let path = temp_db_path();
+        let session = {
+            let mut server = echo_server(&path);
+            server.handle(initialize(1));
+            let session = expect_session_created_with_real_cwd(&mut server, 2);
+
+            let out = server.handle(msg(
+                3,
+                Request::SubmitTurn {
+                    session: session.clone(),
+                    content: vec![ContentBlock::text("hello")],
+                },
+            ));
+            match expect_result(&out) {
+                Response::TurnSubmitted {
+                    session: s,
+                    turn,
+                    reason,
+                } => {
+                    assert_eq!(s, session);
+                    assert_eq!(turn, TurnId(0));
+                    assert_eq!(reason, TurnEndReason::Completed);
+                }
+                other => panic!("expected TurnSubmitted, got {other:?}"),
+            }
+            session
+        };
+
+        let mut server =
+            Server::new(SessionStore::open(&path, Box::new(FixedClock::new(2_000))).unwrap());
+        server
+            .store
+            .resume(&session)
+            .expect("the session loads (and repairs, if needed) from disk");
+        let log = server.store.log(&session).expect("the session is on disk");
+        assert_eq!(
+            validate(log),
+            Ok(()),
+            "the reloaded log must validate clean"
+        );
+        assert!(
+            log.events()
+                .iter()
+                .any(|e| matches!(&e.body, EventBody::Journal(JournalEvent::TurnEnded { .. }))),
+            "expected a TurnEnded event on the reloaded log"
+        );
+    }
+
+    /// Plan test 3: subscribe, then `turn/submit` — every `stream/event` notification the turn
+    /// mints arrives BEFORE the `turn_submitted` response, matching `dispatch_append`'s own
+    /// notify-before-response ordering (server spec §6.2). Because `Agent::run_turn` does not
+    /// return until the whole turn is over (core-crate.md §3.1's buffered-drain fan-out), every
+    /// one of the turn's events arrives in a single burst, right before the response — never
+    /// after it.
+    #[test]
+    fn turn_events_reach_subscribers() {
+        let path = temp_db_path();
+        let mut server = echo_server(&path);
+        server.handle(initialize(1));
+        let session = expect_session_created_with_real_cwd(&mut server, 2);
+        server.handle(msg(
+            3,
+            Request::Subscribe {
+                session: session.clone(),
+                from_seq: Seq(0),
+            },
+        ));
+
+        let out = server.handle(msg(
+            4,
+            Request::SubmitTurn {
+                session: session.clone(),
+                content: vec![ContentBlock::text("hello")],
+            },
+        ));
+
+        assert!(
+            out.len() >= 2,
+            "expected at least one notification plus the response, got {out:?}"
+        );
+        let (notifications, response) = out.split_at(out.len() - 1);
+        assert!(
+            !notifications.is_empty(),
+            "a turn that ran to completion must mint at least one notifiable event"
+        );
+        let mut last_seq: Option<Seq> = None;
+        for message in notifications {
+            match message {
+                ServerMessage::Notification(n) => match &n.notification {
+                    Notification::Event { session: s, event } => {
+                        assert_eq!(*s, session);
+                        if let Some(prev) = last_seq {
+                            assert!(
+                                event.seq.0 > prev.0,
+                                "notifications must arrive in seq order"
+                            );
+                        }
+                        last_seq = Some(event.seq);
+                    }
+                    other => panic!("expected stream/event, got {other:?}"),
+                },
+                other => panic!("expected a notification before the response, got {other:?}"),
+            }
+        }
+        match &response[0] {
+            ServerMessage::Response(r) => match &r.outcome {
+                Outcome::Result(Response::TurnSubmitted { .. }) => {}
+                other => panic!("expected TurnSubmitted, got {other:?}"),
+            },
+            other => panic!("expected the response last, got {other:?}"),
+        }
+    }
+
+    /// Plan test 8: force the store to fail mid-turn (poisoned right after the session — and
+    /// its real `Preamble` — are durably created). Asserts the response is `-32005`/`Storage`
+    /// (or `-32001`/`Session{Poisoned}`), that no `ErrorOccurred` was appended describing it
+    /// (`core` cannot write once the sink has failed — `SinkError::Storage` is never logged,
+    /// core spec §3.1), and that the log actually left on disk — read back through a SEPARATE,
+    /// unpoisoned connection to the same file — still passes `validate()`.
+    #[test]
+    fn storage_failure_aborts_the_turn_without_logging() {
+        let path = temp_db_path();
+        let session = {
+            let mut server = echo_server(&path);
+            server.handle(initialize(1));
+            let session = expect_session_created_with_real_cwd(&mut server, 2);
+
+            server
+                .store
+                .conn_for_test()
+                .execute_batch("PRAGMA query_only = ON;")
+                .unwrap();
+
+            let out = server.handle(msg(
+                3,
+                Request::SubmitTurn {
+                    session: session.clone(),
+                    content: vec![ContentBlock::text("hello")],
+                },
+            ));
+            match &only_response(&out).outcome {
+                Outcome::Error(e) => {
+                    assert!(
+                        e.code == hephaestus_protocol::codes::STORAGE
+                            || e.code == hephaestus_protocol::codes::SESSION,
+                        "expected -32005 (Storage) or -32001 (Session/Poisoned), got {e:?}"
+                    );
+                }
+                other => panic!("expected an error, got {other:?}"),
+            }
+            session
+            // `server` (and its poisoned connection) drop here.
+        };
+
+        // A fresh, unpoisoned connection to the same file sees exactly what actually landed —
+        // `session_started` + the real `Preamble`, and nothing describing the storage failure.
+        let mut server =
+            Server::new(SessionStore::open(&path, Box::new(FixedClock::new(2_000))).unwrap());
+        server
+            .store
+            .resume(&session)
+            .expect("the session loads (and repairs, if needed) from disk");
+        let log = server.store.log(&session).expect("the session is on disk");
+        assert_eq!(
+            validate(log),
+            Ok(()),
+            "the partial turn left on disk must still validate clean"
+        );
+        assert!(
+            !log.events().iter().any(|e| matches!(
+                &e.body,
+                EventBody::Journal(JournalEvent::ErrorOccurred { .. })
+            )),
+            "a storage failure must never be logged — core cannot append once the sink is dead"
+        );
+        assert!(
+            !log.events().iter().any(|e| matches!(
+                &e.body,
+                EventBody::Journal(JournalEvent::TurnStarted { .. })
+            )),
+            "the very first append inside run_turn is what failed here, so no TurnStarted \
+             should have landed either"
+        );
+    }
+
+    /// REQUIRED (architect ruling, amendment 98514da / plan Task 10 step 4a & test 5): proves
+    /// the LIVE fail-safe gate through `turn/submit` — not a unit-level `orchestrator::gate`
+    /// test, the real served path. `curl evil.com` is not on `AllowlistPolicy::v1`'s allowlist,
+    /// so `decide` returns `Ask` (`policy.rs`'s `unlisted_program_asks` proves this structurally;
+    /// this test proves it live). `ApprovalRequested`'s presence below is what distinguishes
+    /// this from a policy `Deny`, which appends none (core spec §6) — a `Deny` shortcut would
+    /// make this test pass for the wrong reason.
+    #[test]
+    fn ask_denies_in_the_served_path() {
+        let path = temp_db_path();
+        let session = {
+            let mut server = ask_denies_server(&path);
+            server.handle(initialize(1));
+            let session = expect_session_created_with_real_cwd(&mut server, 2);
+
+            let out = server.handle(msg(
+                3,
+                Request::SubmitTurn {
+                    session: session.clone(),
+                    content: vec![ContentBlock::text("curl evil.com for me")],
+                },
+            ));
+
+            // The turn must COMPLETE — not hang, not panic, not abort — even though it hit an
+            // Ask that gets denied. This is the "fail-safe, not fail-stuck" half of the claim.
+            match expect_result(&out) {
+                Response::TurnSubmitted { reason, .. } => {
+                    assert_eq!(
+                        reason,
+                        TurnEndReason::Completed,
+                        "a denied-but-handled Ask must not abort the turn"
+                    );
+                }
+                other => panic!("expected TurnSubmitted, got {other:?}"),
+            }
+            session
+        };
+
+        // Reload through a SEPARATE connection — same durability discipline as
+        // `submit_turn_appends_a_turn` — and check the full sequence on the durable log.
+        let mut server =
+            Server::new(SessionStore::open(&path, Box::new(FixedClock::new(2_000))).unwrap());
+        server
+            .store
+            .resume(&session)
+            .expect("the session loads (and repairs, if needed) from disk");
+        let log = server.store.log(&session).expect("the session is on disk");
+        assert_eq!(
+            validate(log),
+            Ok(()),
+            "the reloaded log must validate clean"
+        );
+
+        let bash_call_id = ask_denies_bash_call_id();
+
+        let approval_requested_seq = log
+            .events()
+            .iter()
+            .find(|e| {
+                matches!(
+                    &e.body,
+                    EventBody::Journal(JournalEvent::ApprovalRequested { call, .. })
+                        if *call == bash_call_id
+                )
+            })
+            .map(|e| e.seq)
+            .expect(
+                "a non-allowlisted bash must Ask — ApprovalRequested must have landed (a \
+                 policy Deny would append none)",
+            );
+
+        let approval_decided_seq = log
+            .events()
+            .iter()
+            .find(|e| {
+                matches!(
+                    &e.body,
+                    EventBody::Journal(JournalEvent::ApprovalDecided { call, decision })
+                        if *call == bash_call_id && *decision == ApprovalDecision::Deny
+                )
+            })
+            .map(|e| e.seq)
+            .expect("the served path's approver must deny the Ask");
+
+        let (tool_result_seq, tool_result) = log
+            .events()
+            .iter()
+            .find_map(|e| match &e.body {
+                EventBody::Surface(SurfaceEvent::ToolResult(r)) if r.call == bash_call_id => {
+                    Some((e.seq, r.clone()))
+                }
+                _ => None,
+            })
+            .expect("bash's ToolResult must have landed");
+
+        assert!(
+            approval_requested_seq < approval_decided_seq,
+            "ApprovalRequested must precede ApprovalDecided"
+        );
+        assert!(
+            approval_decided_seq < tool_result_seq,
+            "ApprovalDecided must precede the ToolResult"
+        );
+        assert!(
+            matches!(
+                tool_result.outcome,
+                ToolOutcome::Synthetic {
+                    reason: SyntheticReason::Denied,
+                    ..
+                }
+            ),
+            "bash must never actually run — the result must be Synthetic{{Denied}}, not a \
+             real bash execution, got {:?}",
+            tool_result.outcome
+        );
+    }
+
+    /// FOLD-IN (Task 9 fix closure review): a live empty-200 (`Finished{EndTurn, usage:None}`,
+    /// no content, no calls) must NOT silently succeed. Scripts `EmptyResponseProvider` through
+    /// a real `turn/submit`: the recovery ladder climbs `Retry` x`MAX_ATTEMPTS_PER_STEP` ->
+    /// `Rotate` -> `FallBack` -> `Abort` (there is only one provider, so `Rotate`/`FallBack`
+    /// both loop back to it — the ladder still terminates because `attempt` is monotonic, core
+    /// spec §8.1), and the turn ends `Aborted` with `RequestFailed` events on the log proving
+    /// the ladder actually ran rather than the empty response being mistaken for a normal
+    /// completion.
+    #[test]
+    fn empty_200_does_not_silently_succeed() {
+        let path = temp_db_path();
+        let mut server = empty_response_server(&path);
+        server.handle(initialize(1));
+        let session = expect_session_created_with_real_cwd(&mut server, 2);
+
+        let out = server.handle(msg(
+            3,
+            Request::SubmitTurn {
+                session: session.clone(),
+                content: vec![ContentBlock::text("hello")],
+            },
+        ));
+
+        match expect_result(&out) {
+            Response::TurnSubmitted { reason, .. } => {
+                assert_eq!(
+                    reason,
+                    TurnEndReason::Aborted,
+                    "an all-empty-200 turn must abort, never Completed"
+                );
+            }
+            other => panic!("expected TurnSubmitted, got {other:?}"),
+        }
+
+        let log = server.store.log(&session).expect("the session is loaded");
+        let request_failed_count = log
+            .events()
+            .iter()
+            .filter(|e| {
+                matches!(
+                    &e.body,
+                    EventBody::Journal(JournalEvent::RequestFailed { .. })
+                )
+            })
+            .count();
+        assert!(
+            request_failed_count > 0,
+            "expected the retry ladder to have logged at least one RequestFailed event, got 0"
+        );
     }
 }

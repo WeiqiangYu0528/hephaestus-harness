@@ -135,6 +135,71 @@ mod tests {
         }
     }
 
+    // ---- every_tool_returns_tool_output (core-crate-plan.md Task 1, test 5) ----
+
+    #[test]
+    fn every_tool_returns_tool_output() {
+        // Mostly a build-level assertion — `Tool::execute` returning `Result<ToolOutput,
+        // ToolFailure>` is what this whole crate compiling against `catalog()` already proves —
+        // but one smoke call per tool actually constructs a `ToolOutput` and inspects its
+        // `body`, rather than only type-checking the signature.
+        let dir = TempDir::new("catalog-every-tool-returns-tool-output");
+        dir.write("existing.txt", "hello\n");
+        let local = crate::ops::local::LocalFsOperations;
+        let exec =
+            crate::ops::local::LocalExecOperations::new().expect("bash must exist for this test");
+        let context = crate::tool::ToolContext {
+            cwd: dir.path(),
+            fs: &local,
+            exec: &exec,
+            exec_timeout: std::time::Duration::from_secs(5),
+        };
+
+        let read = Read
+            .execute(&context, serde_json::json!({ "path": "existing.txt" }))
+            .unwrap();
+        assert!(!read.body.is_empty());
+
+        let write = Write
+            .execute(
+                &context,
+                serde_json::json!({ "path": "new.txt", "content": "x" }),
+            )
+            .unwrap();
+        assert!(!write.body.is_empty());
+
+        let edit = Edit
+            .execute(
+                &context,
+                serde_json::json!({
+                    "path": "existing.txt",
+                    "old_string": "hello",
+                    "new_string": "goodbye"
+                }),
+            )
+            .unwrap();
+        assert!(!edit.body.is_empty());
+
+        let bash = Bash
+            .execute(&context, serde_json::json!({ "command": "true" }))
+            .unwrap();
+        assert!(!bash.body.is_empty());
+
+        let grep = Grep
+            .execute(&context, serde_json::json!({ "pattern": "goodbye" }))
+            .unwrap();
+        assert!(!grep.body.is_empty());
+        assert!(
+            grep.eviction_hint.is_some(),
+            "grep always records a hint, even for a small result"
+        );
+
+        let glob = Glob
+            .execute(&context, serde_json::json!({ "pattern": "*.txt" }))
+            .unwrap();
+        assert!(!glob.body.is_empty());
+    }
+
     // ---- 2: schemas_are_stable ----
 
     #[test]

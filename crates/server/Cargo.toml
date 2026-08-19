@@ -8,6 +8,7 @@ repository.workspace = true
 [dependencies]
 hephaestus-protocol.workspace = true
 hephaestus-events.workspace = true
+hephaestus-core.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 # `bundled` vendors SQLite: identical builds on macOS and Linux CI, and a version new enough
