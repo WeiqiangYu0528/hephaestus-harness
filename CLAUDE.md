@@ -33,12 +33,14 @@ Running the binary:
 ```bash
 cargo run -p hephaestus-cli -- repl [--db PATH] [--config PATH]   # REPL + in-process server over pipes
 cargo run -p hephaestus-cli -- serve [--db PATH] [--config PATH]  # NDJSON JSON-RPC on stdin/stdout
-cargo run -p hephaestus-cli -- tui [--db PATH]                    # ratatui client + in-process server over pipes
+cargo run -p hephaestus-cli -- tui [--db PATH] [--config PATH] [--continue]  # ratatui client + in-process server over pipes
 ```
 
 `--db` defaults to `./hephaestus.db`, `--config` to `./hephaestus.toml` (if present).
 `HEPH_OPENAI_BASE_URL` / `HEPH_OPENAI_MODEL` / `HEPH_OPENAI_API_KEY` overlay the file
-(env > file > default). Without either, the server starts with no provider configured.
+(env > file > default — the default `[provider]` profile only). Without either, the server
+starts with no provider configured. Named `[models.<name>]` tables in `hephaestus.toml` define
+the `/model` roster; a session's model is fixed at creation — `/model` starts a new session.
 The REPL has no line editing by design — run it under `rlwrap` for history.
 
 ## Architecture

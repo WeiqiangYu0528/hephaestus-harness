@@ -22,7 +22,8 @@ use hephaestus_cli::repl;
 use hephaestus_cli::session::{ReplState, SystemClock as ReplClock};
 use hephaestus_server::SystemClock as StoreClock;
 use hephaestus_server::{
-    AgentConfig, CoreSystemClock, LiveIngredients, Server, SessionStore, serve, serve_stdio,
+    AgentConfig, CoreSystemClock, Dialect, LiveIngredients, ProviderProfile, Server, SessionStore,
+    serve, serve_stdio,
 };
 
 /// Where `--db` points when the flag is omitted.
@@ -32,7 +33,11 @@ fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
         Some("repl") => run_repl(&db_path(&args[1..]), config_path(&args[1..])),
-        Some("tui") => run_tui(&db_path(&args[1..]), continue_flag(&args[1..])),
+        Some("tui") => run_tui(
+            &db_path(&args[1..]),
+            config_path(&args[1..]),
+            continue_flag(&args[1..]),
+        ),
         Some("serve") => run_serve(&db_path(&args[1..]), config_path(&args[1..])),
         Some("--help") | Some("-h") | None => {
             print_help();
@@ -90,8 +95,9 @@ fn print_help() {
         "  hephaestus repl [--db PATH] [--config PATH]   spawn the server thread over \
          std::io::pipe(), run the REPL"
     );
+    println!("  hephaestus tui [--db PATH] [--config PATH] [--continue]");
     println!(
-        "  hephaestus tui [--db PATH] [--continue]       run the ratatui client, same topology"
+        "                                                run the ratatui client, same topology"
     );
     println!(
         "                                                (--continue resumes the latest open \
@@ -258,18 +264,31 @@ fn run_repl(db_path: &Path, config_flag: Option<PathBuf>) -> ExitCode {
     shut_down(conn, server_thread, exit)
 }
 
-/// `hephaestus tui [--db PATH] [--continue]`: the `repl` topology verbatim (tui-crate.md
-/// §7) — same store, same two pipes, same server thread — with `hephaestus_tui::run` in
-/// the REPL's seat. `--continue` is passed through as `RunOptions` (tui-crate.md §5 (v2)).
+/// `hephaestus tui [--db PATH] [--config PATH] [--continue]`: the `repl` topology verbatim
+/// (tui-crate.md §7) — same store, same config loading, same two pipes, same server thread —
+/// with `hephaestus_tui::run` in the REPL's seat. `--continue` and the model roster
+/// ([`model_roster`]) are passed through as `RunOptions` (tui-crate.md §5 (v2), §5.8).
 /// The TUI performs its own handshake, owns the terminal (raw mode + alternate screen),
 /// and on return has already restored the terminal and dropped the write half — which EOFs
 /// the server's reader exactly as `shut_down` does — so all that is left here is joining
 /// the server thread.
-fn run_tui(db_path: &Path, continue_session: bool) -> ExitCode {
+///
+/// Ordering matters: `load_config` runs BEFORE `hephaestus_tui::run` takes the terminal, so
+/// its stderr hints ("no provider configured", a parse error) print onto a normal screen,
+/// not into raw mode / the alternate screen.
+fn run_tui(db_path: &Path, config_flag: Option<PathBuf>, continue_session: bool) -> ExitCode {
     let store = match open_store(db_path) {
         Ok(store) => store,
         Err(code) => return code,
     };
+
+    let cfg = match load_config(config_flag.as_deref()) {
+        Ok(cfg) => cfg,
+        Err(code) => return code,
+    };
+    // Resolve the roster from a borrow BEFORE `cfg` moves into the server thread below —
+    // the config is needed twice (server + roster), but only as plain data.
+    let models = model_roster(cfg.as_ref());
 
     let (a_read, a_write) = match std::io::pipe() {
         Ok(pipe) => pipe,
@@ -287,16 +306,21 @@ fn run_tui(db_path: &Path, continue_session: bool) -> ExitCode {
     };
 
     // The crate's one server thread (Global Constraint 7; the TUI's own two threads —
-    // reader and input — are spawned inside `hephaestus_tui::run`, tui-crate.md §3).
+    // reader and input — are spawned inside `hephaestus_tui::run`, tui-crate.md §3). `cfg`
+    // moves in already-loaded, exactly as in `run_repl`; `server_for` builds the real
+    // `LiveIngredients` from it (provider-wiring plan Task 4).
     let server_thread = std::thread::spawn(move || {
-        let mut server = Server::new(store);
+        let mut server = server_for(store, cfg);
         serve(&mut server, BufReader::new(a_read), b_write)
     });
 
     let exit = match hephaestus_tui::run(
         BufReader::new(b_read),
         a_write,
-        hephaestus_tui::RunOptions { continue_session },
+        hephaestus_tui::RunOptions {
+            continue_session,
+            models,
+        },
     ) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
@@ -305,6 +329,48 @@ fn run_tui(db_path: &Path, continue_session: bool) -> ExitCode {
         }
     };
     join_server(server_thread, exit)
+}
+
+/// Builds the TUI's model roster from the loaded config (tui-crate.md §5.8): the TUI never
+/// opens `hephaestus.toml` itself — it speaks only the wire — so this binary resolves the
+/// roster once at startup and passes it in as plain data. Empty when no provider is
+/// configured (the status bar then says `no provider`). Otherwise the FIRST entry is the
+/// DEFAULT `[provider]` profile, named by its own model tag (the natural `/model` argument
+/// for it — `core::resolve_profile` rule 1 accepts the default's tag); then each
+/// `[models.<name>]` entry in `BTreeMap` order (deterministic — workspace rule), named by
+/// its key (rule 2).
+fn model_roster(cfg: Option<&AgentConfig>) -> Vec<hephaestus_tui::ModelChoice> {
+    let Some(cfg) = cfg else {
+        return Vec::new();
+    };
+    let mut roster = vec![hephaestus_tui::ModelChoice {
+        name: cfg.provider.model.clone(),
+        model_tag: cfg.provider.model.clone(),
+        endpoint: endpoint_label(&cfg.provider),
+    }];
+    for (name, profile) in &cfg.models {
+        roster.push(hephaestus_tui::ModelChoice {
+            name: name.clone(),
+            model_tag: profile.model.clone(),
+            endpoint: endpoint_label(profile),
+        });
+    }
+    roster
+}
+
+/// The short human endpoint label a `ModelChoice` carries: `"{dialect} · {host}"`, e.g.
+/// `"openai · 127.0.0.1:11434"` — the dialect word plus `base_url` with its scheme stripped
+/// (a plain `split_once("://")`; the label is cosmetic, so no url crate — tui-crate.md §5.8).
+fn endpoint_label(profile: &ProviderProfile) -> String {
+    let dialect = match profile.dialect {
+        Dialect::Openai => "openai",
+        Dialect::Anthropic => "anthropic",
+    };
+    let host = profile
+        .base_url
+        .split_once("://")
+        .map_or(profile.base_url.as_str(), |(_, host)| host);
+    format!("{dialect} · {host}")
 }
 
 /// Drops the client's writer half (EOFs the server's reader, letting `serve` return), joins
@@ -371,5 +437,62 @@ mod tests {
     fn config_flag_with_no_value_is_none() {
         let args: Vec<String> = vec!["--config".to_string()];
         assert_eq!(config_path(&args), None);
+    }
+
+    /// A config with one named profile, built as a struct literal (mirrors
+    /// `server::dispatch::tests::openai_agent_config` — no need to name a TOML string here).
+    fn roster_config() -> AgentConfig {
+        let default = ProviderProfile {
+            dialect: hephaestus_server::Dialect::Openai,
+            base_url: "http://127.0.0.1:11434".to_string(),
+            model: "qwen3.8:27b-mlx".to_string(),
+            api_key: String::new(),
+            max_output_tokens: 4_096,
+            temperature: None,
+            top_p: None,
+            stop_sequences: vec![],
+        };
+        let gpt = ProviderProfile {
+            dialect: hephaestus_server::Dialect::Anthropic,
+            base_url: "https://api.example.com".to_string(),
+            model: "gpt-5.2".to_string(),
+            ..default.clone()
+        };
+        AgentConfig {
+            provider: default,
+            models: [("gpt".to_string(), gpt)].into_iter().collect(),
+            timeouts: hephaestus_server::Timeouts::default(),
+        }
+    }
+
+    /// No config → empty roster (the TUI's status bar shows `no provider`, tui-crate.md §5.7).
+    #[test]
+    fn model_roster_empty_without_config() {
+        assert!(model_roster(None).is_empty());
+    }
+
+    /// Roster shape (tui-crate.md §5.8): default profile FIRST, named by its own model tag;
+    /// then each `[models.<name>]` entry in `BTreeMap` order, named by its key.
+    #[test]
+    fn model_roster_default_first_then_named() {
+        let cfg = roster_config();
+        let roster = model_roster(Some(&cfg));
+
+        assert_eq!(roster.len(), 2);
+        assert_eq!(roster[0].name, "qwen3.8:27b-mlx");
+        assert_eq!(roster[0].model_tag, "qwen3.8:27b-mlx");
+        assert_eq!(roster[0].endpoint, "openai · 127.0.0.1:11434");
+        assert_eq!(roster[1].name, "gpt");
+        assert_eq!(roster[1].model_tag, "gpt-5.2");
+        assert_eq!(roster[1].endpoint, "anthropic · api.example.com");
+    }
+
+    /// `endpoint_label` leaves a scheme-less `base_url` intact — `split_once` finding no
+    /// `"://"` falls back to the whole string, never an empty host.
+    #[test]
+    fn endpoint_label_without_scheme_keeps_whole_url() {
+        let mut profile = roster_config().provider;
+        profile.base_url = "127.0.0.1:11434".to_string();
+        assert_eq!(endpoint_label(&profile), "openai · 127.0.0.1:11434");
     }
 }

@@ -28,9 +28,18 @@ use crate::{Provider, RequestParams, Tool, catalog};
 /// doc in the `providers` crate).
 #[derive(Clone, Debug, Deserialize)]
 pub struct AgentConfig {
-    /// The endpoint this session talks to.
+    /// The DEFAULT endpoint: what a session whose model string is `""`/`"none"` (or the
+    /// profile's own tag) talks to. A single-`[provider]` TOML parses exactly as before —
+    /// `models` below defaults to empty.
     pub provider: ProviderProfile,
-    /// Transport-level timeouts for that endpoint.
+    /// Named alternative profiles — `[models.<name>]` tables keyed by a short user-chosen
+    /// name, selectable per session via the session's model string (provider-wiring spec §3
+    /// (amended 2026-08-21), [`resolve_profile`]). `BTreeMap`, not `HashMap`: the roster is
+    /// rendered to users and scanned for tag matches, so iteration order must be
+    /// deterministic (workspace determinism rule, design.md).
+    #[serde(default)]
+    pub models: std::collections::BTreeMap<String, ProviderProfile>,
+    /// Transport-level timeouts, shared by every profile.
     #[serde(default)]
     pub timeouts: Timeouts,
 }
@@ -120,9 +129,44 @@ fn default_max_output_tokens() -> u32 {
     4_096
 }
 
-/// Builds the per-turn agent parts from `cfg`, for a session rooted at `cwd`. `_model` is the
-/// session summary's model string; v1 sends `cfg.provider.model` on the wire (the endpoint's
-/// real tag) and treats the session model as an advisory label (provider-wiring spec §3.6).
+/// Resolves a session's `model` string to the [`ProviderProfile`] that serves it
+/// (provider-wiring spec §3 (amended 2026-08-21)). Rules, in order:
+///
+/// 1. `""`, `"none"`, or the default profile's own `model` tag → the default `[provider]`
+///    profile (back-compat: every existing session created with model `"none"` under the
+///    v1 advisory-label rule keeps working);
+/// 2. a key in `cfg.models` → that named profile;
+/// 3. some named profile's `model` tag → that profile (`cfg.models` scanned in `BTreeMap`
+///    key order, first match wins — the default's tag was already claimed by rule 1);
+/// 4. anything else → `Err` naming the request and listing every configured choice
+///    (keys AND tags). The string travels to the client verbatim as the `-32005` error
+///    detail, so it must be actionable, not just "unknown model".
+pub fn resolve_profile<'a>(
+    cfg: &'a AgentConfig,
+    model: &str,
+) -> Result<&'a ProviderProfile, String> {
+    if model.is_empty() || model == "none" || model == cfg.provider.model {
+        return Ok(&cfg.provider);
+    }
+    if let Some(profile) = cfg.models.get(model) {
+        return Ok(profile);
+    }
+    if let Some(profile) = cfg.models.values().find(|p| p.model == model) {
+        return Ok(profile);
+    }
+    let mut choices = format!("none (default: {})", cfg.provider.model);
+    for (name, profile) in &cfg.models {
+        choices.push_str(&format!(", {name} ({})", profile.model));
+    }
+    Err(format!("unknown model {model:?} — configured: {choices}"))
+}
+
+/// Builds the per-turn agent parts from `cfg`, for a session rooted at `cwd`. `model` is the
+/// session summary's model string, resolved honestly to a profile by [`resolve_profile`]
+/// (provider-wiring spec §3 (amended 2026-08-21) — supersedes v1's §3.6 advisory-label rule,
+/// which sent `cfg.provider.model` on the wire no matter what the session said). The chosen
+/// profile drives BOTH the `ProviderConfig` (dialect/base_url/api_key) and the
+/// `RequestParams` (model tag, max_output_tokens, temperature, top_p, stop_sequences).
 ///
 /// This is `EchoIngredients::build`'s body (`crates/server/src/dispatch.rs`) with
 /// `EchoProvider` swapped for a real dialect provider and the hardcoded params read from
@@ -132,7 +176,7 @@ fn default_max_output_tokens() -> u32 {
 pub fn build_agent_parts(
     cfg: &AgentConfig,
     cwd: &Path,
-    _model: &str,
+    model: &str,
 ) -> Result<
     (
         Vec<Box<dyn Provider>>,
@@ -143,21 +187,22 @@ pub fn build_agent_parts(
     ),
     String,
 > {
+    let profile = resolve_profile(cfg, model)?;
     let provider_cfg = ProviderConfig {
-        name: match cfg.provider.dialect {
+        name: match profile.dialect {
             Dialect::Openai => "openai",
             Dialect::Anthropic => "anthropic",
         }
         .to_string(),
-        base_url: cfg.provider.base_url.clone(),
-        api_key: cfg.provider.api_key.clone(),
+        base_url: profile.base_url.clone(),
+        api_key: profile.api_key.clone(),
         extra_headers: vec![],
     };
     let transport = UreqTransport::new(TransportConfig {
         connect_timeout_ms: cfg.timeouts.connect_ms,
         response_timeout_ms: cfg.timeouts.response_ms,
     });
-    let provider: Box<dyn Provider> = match cfg.provider.dialect {
+    let provider: Box<dyn Provider> = match profile.dialect {
         Dialect::Openai => Box::new(OpenAiProvider::new(provider_cfg, transport)),
         Dialect::Anthropic => Box::new(AnthropicProvider::new(provider_cfg, transport)),
     };
@@ -169,11 +214,11 @@ pub fn build_agent_parts(
         SessionConfig {
             cwd: cwd.to_path_buf(),
             params: RequestParams {
-                model: cfg.provider.model.clone(),
-                max_output_tokens: cfg.provider.max_output_tokens,
-                temperature: cfg.provider.temperature,
-                top_p: cfg.provider.top_p,
-                stop_sequences: cfg.provider.stop_sequences.clone(),
+                model: profile.model.clone(),
+                max_output_tokens: profile.max_output_tokens,
+                temperature: profile.temperature,
+                top_p: profile.top_p,
+                stop_sequences: profile.stop_sequences.clone(),
             },
             eviction_dir: cwd.join(".hephaestus-evicted"),
             drain_mode: DrainMode::OneAtATime,
@@ -191,12 +236,24 @@ mod tests {
         )
     }
 
+    /// A config with one named alternative (`[models.gpt]`, anthropic dialect so profile
+    /// selection is visible in `Provider::name()` too) alongside the openai default.
+    fn json_with_models() -> &'static str {
+        r#"{
+            "provider":{"dialect":"openai","base_url":"http://127.0.0.1:11434","model":"test-model"},
+            "models":{
+                "gpt":{"dialect":"anthropic","base_url":"https://api.example.com","model":"gpt-5.2","max_output_tokens":1024}
+            }
+        }"#
+    }
+
     #[test]
     fn build_agent_parts_openai_constructs_provider() {
         let cfg: AgentConfig = serde_json::from_str(&base_json("openai")).unwrap();
         let cwd = Path::new("/tmp/some-session");
+        // `"none"` is what an existing session summary carries (resolution rule 1, back-compat).
         let (providers, _tools, _policy, _approver, session) =
-            build_agent_parts(&cfg, cwd, "ignored-summary-label").unwrap();
+            build_agent_parts(&cfg, cwd, "none").unwrap();
 
         assert_eq!(providers.len(), 1);
         assert_eq!(providers[0].name(), "openai");
@@ -210,10 +267,101 @@ mod tests {
         let cfg: AgentConfig = serde_json::from_str(&base_json("anthropic")).unwrap();
         let cwd = Path::new("/tmp/some-session");
         let (providers, _tools, _policy, _approver, _session) =
-            build_agent_parts(&cfg, cwd, "ignored-summary-label").unwrap();
+            build_agent_parts(&cfg, cwd, "none").unwrap();
 
         assert_eq!(providers.len(), 1);
         assert_eq!(providers[0].name(), "anthropic");
+    }
+
+    /// Resolution rule 1's three spellings of "the default profile" (spec §3 (amended
+    /// 2026-08-21)): empty, the `"none"` back-compat label, and the default's own tag.
+    #[test]
+    fn resolve_profile_default_via_empty_none_and_tag() {
+        let cfg: AgentConfig = serde_json::from_str(json_with_models()).unwrap();
+        for model in ["", "none", "test-model"] {
+            let profile = resolve_profile(&cfg, model).unwrap();
+            assert_eq!(profile.model, "test-model", "for request {model:?}");
+            assert_eq!(profile.dialect, Dialect::Openai, "for request {model:?}");
+        }
+    }
+
+    /// Resolution rule 2: a `models` key selects that named profile.
+    #[test]
+    fn resolve_profile_by_named_key() {
+        let cfg: AgentConfig = serde_json::from_str(json_with_models()).unwrap();
+        let profile = resolve_profile(&cfg, "gpt").unwrap();
+        assert_eq!(profile.model, "gpt-5.2");
+        assert_eq!(profile.dialect, Dialect::Anthropic);
+    }
+
+    /// Resolution rule 3: a named profile's `model` TAG also selects it.
+    #[test]
+    fn resolve_profile_by_named_tag() {
+        let cfg: AgentConfig = serde_json::from_str(json_with_models()).unwrap();
+        let profile = resolve_profile(&cfg, "gpt-5.2").unwrap();
+        assert_eq!(profile.base_url, "https://api.example.com");
+    }
+
+    /// Resolution rule 4: the error names the request and lists every choice (keys AND
+    /// tags) — this string IS the client-visible `-32005` detail, so it must be actionable.
+    #[test]
+    fn resolve_profile_unknown_lists_choices() {
+        let cfg: AgentConfig = serde_json::from_str(json_with_models()).unwrap();
+        let err = resolve_profile(&cfg, "sonnet").unwrap_err();
+        assert_eq!(
+            err,
+            "unknown model \"sonnet\" — configured: none (default: test-model), gpt (gpt-5.2)"
+        );
+    }
+
+    /// `#[serde(default)]` on `models`: a single-`[provider]` TOML — the exact v1 file shape —
+    /// still parses, and every rule-1 spelling still resolves to the default profile.
+    #[test]
+    fn toml_without_models_parses_and_resolves() {
+        let cfg: AgentConfig = toml::from_str(
+            "[provider]\n\
+             dialect = \"openai\"\n\
+             base_url = \"http://127.0.0.1:11434\"\n\
+             model = \"test-model\"\n",
+        )
+        .unwrap();
+        assert!(cfg.models.is_empty());
+        assert_eq!(resolve_profile(&cfg, "none").unwrap().model, "test-model");
+        // And an unknown request still fails honestly, listing only the default.
+        let err = resolve_profile(&cfg, "gpt").unwrap_err();
+        assert_eq!(
+            err,
+            "unknown model \"gpt\" — configured: none (default: test-model)"
+        );
+    }
+
+    /// The whole point of the amendment: a named profile drives the wire params, not just a
+    /// label — `RequestParams.model` is the NAMED profile's tag and the provider speaks the
+    /// named profile's dialect (mirrors `build_agent_parts_openai_constructs_provider`).
+    #[test]
+    fn build_agent_parts_named_profile_drives_params() {
+        let cfg: AgentConfig = serde_json::from_str(json_with_models()).unwrap();
+        let cwd = Path::new("/tmp/some-session");
+        let (providers, _tools, _policy, _approver, session) =
+            build_agent_parts(&cfg, cwd, "gpt").unwrap();
+
+        assert_eq!(providers.len(), 1);
+        assert_eq!(providers[0].name(), "anthropic");
+        assert_eq!(session.params.model, "gpt-5.2");
+        assert_eq!(session.params.max_output_tokens, 1024);
+    }
+
+    /// An unknown session model surfaces `resolve_profile`'s error through
+    /// `build_agent_parts` unchanged (the server maps it to `-32005` verbatim).
+    #[test]
+    fn build_agent_parts_unknown_model_is_err() {
+        let cfg: AgentConfig = serde_json::from_str(&base_json("openai")).unwrap();
+        // `match`, not `unwrap_err` — the Ok tuple holds `dyn` parts with no `Debug` impl.
+        let err = match build_agent_parts(&cfg, Path::new("/tmp/x"), "nope") {
+            Ok(_) => panic!("an unknown model must not build"),
+            Err(err) => err,
+        };
+        assert!(err.contains("unknown model \"nope\""), "got: {err}");
     }
 
     #[test]

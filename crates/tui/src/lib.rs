@@ -42,14 +42,34 @@ use crate::app_event::AppEvent;
 use crate::client::{Client, TuiError};
 use crate::input::{CrosstermInput, InputSource};
 
+/// One selectable model, as the binary learned it from the config file (tui-crate.md §5.8):
+/// the TUI itself never opens `hephaestus.toml` — it speaks only the wire (spec §2.1) — so
+/// `cli` resolves the roster once at startup and passes it in as plain data.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct ModelChoice {
+    /// The selection key: what `/model <name>` matches and what `session/create` sends as
+    /// the session's `model` string — the profile's name in the config file (the default
+    /// profile's key is its model tag).
+    pub name: String,
+    /// The exact model tag the endpoint is sent (shown in the picker for disambiguation).
+    pub model_tag: String,
+    /// A short human label for the endpoint, e.g. `"openai · 127.0.0.1:11434"`.
+    pub endpoint: String,
+}
+
 /// What the binary tells [`run`] about how to enter (spec §5 (v2)) — an options struct so
 /// the next flag extends a field rather than a signature.
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+#[derive(Clone, PartialEq, Eq, Debug, Default)]
 pub struct RunOptions {
     /// `--continue`: instead of creating a fresh session, resume the most recent open
     /// session whose cwd matches the process cwd (falling back to create when none
     /// matches) — spec §5 (v2).
     pub continue_session: bool,
+    /// The models this build can actually serve, in config order, default first — empty
+    /// when no provider is configured (the status bar then says `no provider`,
+    /// spec §5.7). Entry `session/create` uses the first entry's `name`, `/model` picks
+    /// among the rest (tui-crate.md §5.8).
+    pub models: Vec<ModelChoice>,
 }
 
 /// What one loop pass decided: keep going, or tear the machine down. Returned by [`step`]
@@ -176,9 +196,15 @@ pub fn run<R: BufRead + Send + 'static, W: Write>(
         .display()
         .to_string();
 
+    let RunOptions {
+        continue_session,
+        models,
+    } = options;
     let mut client = Client::new(writer);
     let connected = client.handshake(&mut reader)?;
-    let mut app = App::new(client, connected, Box::new(SystemClock), cwd);
+    // The roster rides into the app as plain data (tui-crate.md §5.8): the TUI never
+    // opens the config file (spec §2.1) — `cli` resolved it and `RunOptions` carried it.
+    let mut app = App::new(client, connected, Box::new(SystemClock), cwd, models);
 
     let mut terminal = setup_terminal()?;
 
@@ -186,7 +212,7 @@ pub fn run<R: BufRead + Send + 'static, W: Write>(
     let reader_thread = app_event::spawn_reader(reader, tx.clone());
     Box::new(CrosstermInput).start(tx);
 
-    let effects = app.entry(options.continue_session);
+    let effects = app.entry(continue_session);
     // `entry` never emits Quit; the returned control is Continue by construction.
     perform_effects(&mut app, effects);
 
@@ -265,6 +291,7 @@ mod tests {
             connected(),
             Box::new(FixedClock),
             "/w".to_string(),
+            Vec::new(),
         )
     }
 

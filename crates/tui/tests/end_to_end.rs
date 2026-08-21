@@ -130,6 +130,10 @@ fn start_with(db_path: &Path, continue_session: bool) -> Harness {
         connected,
         Box::new(hephaestus_tui::app::SystemClock),
         harness_cwd(),
+        // No roster, as `hephaestus tui` runs without a config file: entry creates with
+        // the "none" placeholder, and the status bar reads `no provider` (tui-crate.md
+        // §5.8 — the roster paths are pinned by the layer-1 suites).
+        Vec::new(),
     );
 
     let (tx, rx) = mpsc::channel();
@@ -652,7 +656,11 @@ impl Clock for FixedClock {
 /// flow, `session/list` behind `/sessions` (and `--continue`), `session/resume` +
 /// `stream/unsubscribe` behind the overlay's switch chain (and `--continue`),
 /// `session/close` behind the overlay's `c`, `log/events`/`log/eventsBySeq` behind
-/// `/log`/`/seq`, `log/append` on the fallback say arm.
+/// `/log`/`/seq`, `log/append` on the fallback say arm. `/model` (tui-crate.md §5.8) adds
+/// NO protocol method: a model switch rides the same
+/// `stream/unsubscribe` → `session/create` → `stream/subscribe` chain as `/new` (a
+/// session's model is fixed at its start, so a switch IS a new session), and the picker
+/// itself is local `RunOptions` data — so the set equality below needs no new entry.
 #[test]
 fn coverage_checklist_every_repl_method_is_reachable_from_a_tui_code_path() {
     let mut reached: BTreeSet<String> = BTreeSet::new();
@@ -733,6 +741,7 @@ fn coverage_checklist_every_repl_method_is_reachable_from_a_tui_code_path() {
         connected(Capabilities::v1_without_loop()),
         Box::new(FixedClock),
         "/w".to_string(),
+        Vec::new(),
     );
 
     // session/create + stream/subscribe — the chat-first entry (spec §5 (v2)), exactly
@@ -883,6 +892,7 @@ fn coverage_checklist_every_repl_method_is_reachable_from_a_tui_code_path() {
         }),
         Box::new(FixedClock),
         "/w".to_string(),
+        Vec::new(),
     );
     let effects = fallback.entry(false);
     perform_effects(&mut fallback, effects); // create, id 1 (already in `reached`)

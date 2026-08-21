@@ -10,6 +10,7 @@ use ratatui::Frame;
 
 use crate::app::App;
 
+pub mod model_picker;
 pub mod overlay;
 pub mod session;
 

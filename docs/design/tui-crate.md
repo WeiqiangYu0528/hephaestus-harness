@@ -378,8 +378,9 @@ Everything else mirrors a REPL verb, prefixed with `/` so plain text can be `say
 | Command | Protocol call | Notes |
 |---|---|---|
 | `/sessions` | `session/list` | the demoted picker as a modal overlay (§5.1) |
-| `/new` | `session/create` | fresh session in the process cwd, switch to it |
-| `/status` | — | capability roster (served / not yet), protocol + schema versions, server version — the facts the v1 status bar recited permanently (§5.4) |
+| `/new` | `session/create` | fresh session in the process cwd, switch to it — with the default (first) roster model (§5.8) |
+| `/model [name]` | `session/create` on switch | bare `/model` opens the picker overlay; `/model <name>` switches directly — a switch is a **new session** in the same cwd (§5.8) |
+| `/status` | — | capability roster (served / not yet), protocol + schema versions, server version — the facts the v1 status bar recited permanently (§5.4) — plus the model roster (§5.8) |
 | `/context` | `log/context` | renders `ContextView` as a block in the transcript |
 | `/log [from] [limit] [kind…]` | `log/events` | same grammar as the REPL's `log` |
 | `/seq <n> [n…]` | `log/eventsBySeq` | the provenance walk of cli spec §5.2, one keystroke closer |
@@ -405,6 +406,10 @@ one command away and printed complete by `/status`; claude-code treats the statu
 small, user-configurable strip, not a protocol dump (reports/claude-code.md §7). §4's honesty
 rule is not weakened by the move: unserved capabilities still gate affordances absolutely —
 what changed is that the bar no longer recites the roster at all times, it answers when asked.
+
+*Amended by §5.8 (2026-08-21):* the model segment shows the **roster name** of the active
+session's model (`gpt`, not `gpt-5.2`); `no provider` appears only when the model roster is
+empty.
 
 ### 5.5 Not in v2
 
@@ -491,6 +496,58 @@ user for the build's own default configuration, on their first keystroke.
 This is the `Enforcement::Unenforced` instinct applied to a UI: a predictable, legitimate
 state gets a label that tells the truth calmly, not a red banner that implies the user broke
 something. Every other `RpcError` keeps the cli spec §5.3 recovery-hint rendering unchanged.
+
+### 5.8 `/model` — the model picker (2026-08-21)
+
+The config side is provider-wiring spec §3.8: `hephaestus.toml` gains named `[models.<name>]`
+profiles beside the default `[provider]`, and `build_agent_parts` resolves the session's
+`model` string against them instead of ignoring it. This section is the TUI surface over that
+roster, part of the §5 v2 family. Four rulings:
+
+> **Ruling 1 — the roster reaches the TUI as plain data, upholding §2.1.** `cli` loads the
+> config once, builds `Vec<ModelChoice { name, model_tag, endpoint }>` (default profile first),
+> and passes it through `RunOptions.models` into `tui::run`. The TUI never opens
+> `hephaestus.toml`, exactly as it never opens a store — the types are defined in `tui`, filled
+> by `cli`, and the dependency answer of §2.1 does not change. The `hephaestus tui` line gains
+> `[--config PATH]`, the same flag `repl`/`serve` already take.
+
+> **Ruling 2 — `/model` is an overlay, `/model <name>` is direct.** Bare `/model` opens a modal
+> picker in the same overlay pattern as `/sessions` (§5.1), with the active session's model
+> marked; `↑`/`↓`/`Enter` select, `Esc` dismisses. `/model <name>` switches without the
+> dialog. An unknown name is a **local** error listing the roster — nothing is sent, the same
+> shape as an unknown `/verb` (§5.3). An empty roster renders §5.7's honest no-provider notice,
+> not an empty dialog.
+
+> **Ruling 3 — a model switch starts a NEW session in the same cwd, and says so.** A session's
+> model is fixed at `session/create`: one `Preamble` per session and cache-prefix stability are
+> CLAUDE.md invariants, and the model is part of what that prefix was built against. The switch
+> chain is the overlay-`Enter` chain of §5.1 with create in the middle —
+> `stream/unsubscribe` → `session/create { cwd, model: name }` → `stream/subscribe`,
+> sequential per §3.1 — and the new transcript opens with a notice naming the switch and the
+> fact that it is a new session. Entry (§5.1), `/new`, and the overlay's `n` create with the
+> **default** (first) roster entry.
+
+> **Ruling 4 — the status bar shows the roster name.** The §5.4 model segment becomes the
+> roster name of the active session's model; `no provider` appears only when the roster is
+> empty. `/status` lists the full roster (name, tag, endpoint) alongside the capability and
+> version facts it already prints.
+
+| Option | Verdict |
+|---|---|
+| Mid-session model mutation (switch inside the running session) | **Rejected.** The session's `Preamble` and cache prefix were built once, at create, against one model; switching under them means either rewriting history (never — the log is append-only) or appending a second `Preamble` (forbidden — exactly one per session, CLAUDE.md). Any "seamless" switch would be one of those two lies wearing a convenience. |
+| **New-session switch, announced** | **Chosen.** The event log stays honest — every event of a session was produced under that session's one model, and the stored `model` string is now a real selection key (provider-wiring §3.8), so replay means what it says. The cost is an explicit seam the user sees, which is the point. |
+
+Provenance: claude-code's `/model` command and its Shift-Tab-adjacent model surface
+(reports/claude-code.md §7), opencode's model-picker dialog — one of its `dialog-*` overlay
+family (reports/opencode.md §7), and pi's `/settings`-family selectors (reports/pi.md §7) all
+converge on picker-as-dialog, the same shape §5.1 chose for sessions. For the switch-is-loud
+half, codex's provenance-tracked Custom-vs-Model prompt handling is the citation: a change of
+what the model runs under must be explicit and attributed, never silent (reports/codex.md §4).
+
+One gap is recorded rather than papered over: a `serve`-driven **remote** client has no
+roster — `RunOptions.models` is in-process plumbing, and the protocol has no method that lists
+model profiles. Recorded as §12 Q6; today the remote client's `/model` roster is simply empty,
+which renders as the honest §5.7 state, not a fabricated list.
 
 ---
 
@@ -760,3 +817,12 @@ the protocol cannot answer, and the answer needs a ruling, not a method bolted o
 `c` close and no delete affordance, and the layer-2 suite exercised the full screen flow
 without wanting one. The gap stands as recorded; the ruling it needs is still an
 event-sourcing decision, not a UI one.
+
+**Q6 — Remote (`serve`-driven) clients have no model roster.** §5.8's roster travels as
+`RunOptions.models` — in-process data `cli` hands to `tui::run` — so a client on the far end of
+`hephaestus serve` cannot know which `[models.<name>]` profiles the server's config holds. The
+protocol answer would be a `models/list` method or an `initialize` extension carrying the
+roster; neither is proposed here, because the question of what a server advertises about its
+configuration belongs to a protocol ruling, not a UI spec — the same restraint as Q5. Until
+then a remote client's roster is honestly empty (§5.7), never fabricated. Second gap candidate
+under §11's measurement discipline.

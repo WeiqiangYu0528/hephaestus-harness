@@ -273,6 +273,7 @@ mod tests {
             },
             Box::new(FixedClock),
             "/w/hephaestus".to_string(),
+            Vec::new(),
         )
     }
 

@@ -2,7 +2,9 @@
 
 Executable by implementer subagents working test-first. Ten tasks in dependency order; each is
 self-contained given the Global Constraints plus that task's own text. The **v2 UX addendum**
-(Tasks 11–16, appended 2026-08-21) follows the same rules: spec §5 is its ruling.
+(Tasks 11–16, appended 2026-08-21) follows the same rules: spec §5 is its ruling. The
+**`/model` addendum** (Tasks 17–21, same date) likewise: spec §5.8 and provider-wiring spec
+§3.8 are its ruling.
 
 Spec: [docs/design/tui-crate.md](../design/tui-crate.md). Upstream:
 [cli-crate.md](../design/cli-crate.md), [server-crate.md](../design/server-crate.md) (both
@@ -386,3 +388,96 @@ the same change.
 **Done:** `cargo test --workspace`, clippy, and `check_boundaries.py` green; no doc describes
 the v1 presentation as current behaviour; the experiments README's TUI row carries the v2
 sentence.
+
+---
+
+## `/model` addendum (2026-08-21)
+
+Spec §5.8 records the ruling; the config and resolution half is provider-wiring spec §3.8
+(`[models.<name>]` profiles; `build_agent_parts` stops ignoring the session's model — that
+work belongs to `core`/`cli`, not this plan). These five tasks are the TUI half, **executed
+with the same change that landed the ruling**, alongside the `core`/`cli` work. The Global
+Constraints apply unchanged — in particular Constraint 6's dependency answer does not move:
+the roster arrives as plain data across `run`'s signature (`RunOptions.models`), never as
+config access, and a task here that seems to need `tui` to read `hephaestus.toml` is a plan
+defect to raise. Task numbering continues from 16.
+
+## Task 17: Roster plumbing — `ModelChoice`, `RunOptions.models`, `--config` on the tui arm
+
+**Files:** `crates/tui/src/lib.rs`, `crates/cli/src/main.rs`.
+
+`ModelChoice { name, model_tag, endpoint }` and the `models: Vec<ModelChoice>` field are
+defined in `tui` (spec §5.8 Ruling 1) and filled by `cli`: the `tui` arm loads the config
+once via the existing `config::load`, builds the roster **default profile first**, then the
+`[models.<name>]` entries in `BTreeMap` (name) order, and passes it into `run`. The tui arm
+gains `--config PATH`, the twin of `repl`/`serve`'s flag; `print_help` says so. An absent or
+providerless config yields an empty roster — the §5.7 state, not an error.
+
+**Tests first:** (1) roster construction from a config with a default and two named profiles
+is default-first then name-ordered; (2) no config → empty roster, `run` still reachable; (3)
+`--config PATH` is parsed on the tui arm. **Done:** `tui` still links `protocol` + `events`
+alone; no `toml` anywhere in `crates/tui`.
+
+## Task 18: The `/model` picker and direct switch parse
+
+**Files:** `crates/tui/src/command.rs`, `crates/tui/src/screens/picker.rs` (or a sibling
+overlay module), `crates/tui/src/app.rs`.
+
+Spec §5.8 Ruling 2: bare `/model` opens a modal overlay in the `/sessions` pattern — roster
+rows, active session's model marked, `↑`/`↓`/`Enter`/`Esc`. `/model <name>` resolves against
+the roster directly. An unknown name is a **local** error block listing the roster (nothing
+sent — the unknown-`/verb` shape of Task 8); an empty roster renders the §5.7 notice instead
+of an empty dialog.
+
+**Tests first:** (1) parser — `/model`, `/model gpt`, `/model nope`; (2) snapshot — the
+overlay with three roster entries, active one marked; (3) unknown name emits no request and
+the error lists every roster name; (4) empty roster: `/model` yields the no-provider notice,
+no overlay. **Done:** the overlay is reachable only via `/model`; `Esc` leaves session and
+subscription untouched.
+
+## Task 19: The switch chain — new session, announced
+
+**Files:** `crates/tui/src/app.rs`, edits to the overlay module.
+
+Spec §5.8 Ruling 3: selecting a model (overlay `Enter` or `/model <name>`) emits
+`stream/unsubscribe` → `session/create { cwd, model: <roster name> }` → `stream/subscribe`,
+sequential (Constraint 2), in the same cwd — and the new transcript opens with a notice that
+this is a new session because a session's model is fixed at creation. Entry, `/new`, and the
+sessions overlay's `n` now create with the default (first) roster entry's name; an empty
+roster keeps creating with the existing no-provider model string.
+
+**Tests first:** (1) the switch emits exactly the three requests in order, nothing pipelined;
+(2) the notice block renders in the new session's transcript; (3) `/new` and entry create
+with the default roster name; (4) switching to the already-active model is a no-op notice,
+not a new session. **Done:** no code path mutates an existing session's model — grep for any
+write to the session summary's model outside create finds nothing.
+
+## Task 20: Status bar roster name and `/status` roster listing
+
+**Files:** `crates/tui/src/render.rs`, `crates/tui/src/command.rs`.
+
+Spec §5.8 Ruling 4 amending §5.4: the bar's model segment shows the roster **name** of the
+active session's model; `no provider` only when the roster is empty. `/status` appends the
+roster — name, tag, endpoint per row — to its capability/version output.
+
+**Tests first:** (1) snapshots — bar with a named model, bar with empty roster; (2) a session
+whose model string matches a profile's *tag* still renders the profile's name (the
+provider-wiring §3.8 resolution order, mirrored); (3) `/status` output covers every roster
+entry by set-equality, matching Task 14's discipline. **Done:** the bar still fits one line
+at 80 columns in every state.
+
+## Task 21: Test migration and documentation closure
+
+**Files:** `crates/tui/tests/end_to_end.rs`, layer-1 snapshot baselines, `CLAUDE.md`,
+`docs/design/tui-crate.md` (§12, if new gaps).
+
+Extend the layer-2 suite with a switch flow (create under the default, `/model` to a named
+profile, assert the new session's stored model string and the notice); keep the coverage
+checklist's set-equality green — `/model` adds **no new protocol method** (its chain is
+`unsubscribe`/`create`/`subscribe`, all already on the list), and the checklist is where that
+claim is proven. Re-baseline any snapshot the status-bar change touched. Confirm CLAUDE.md's
+tui line carries `[--config PATH] [--continue]` and the `[models.<name>]` sentence.
+
+**Done:** `cargo test --workspace`, clippy, and `check_boundaries.py` green; spec §12 Q6 (the
+remote-roster gap) is the only open item this addendum leaves, and it is recorded, not
+implied.

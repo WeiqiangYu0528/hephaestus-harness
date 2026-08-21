@@ -330,6 +330,10 @@ and the hardcoded params read from config. `UreqTransport`, `OpenAiProvider`, `A
 `ProviderConfig`, `TransportConfig` are named natively — **no new `core` re-exports**. Re-export
 `AgentConfig`, `ProviderProfile`, `Dialect`, `Timeouts`, `build_agent_parts` from `core`'s lib.
 
+*Amended by §3.8 (2026-08-21):* `AgentConfig` gains an optional
+`models: BTreeMap<String, ProviderProfile>` — the `[models.<name>]` tables — and
+`build_agent_parts` resolves the session's `model` against it instead of ignoring the argument.
+
 ### 3.4 `server` — `LiveIngredients`
 
 ```rust
@@ -360,7 +364,9 @@ New `crates/cli/src/config.rs`. Adds the **`toml`** external dependency (boundar
 - **Precedence:** `--config` selects the *file*; per *field*, **env overlay > file value > built-in
   default**. Value-level CLI flags are out of v1 (SMALL; no `clap`, GC6). Env overlays reuse the
   names `live.rs` already reads, for continuity: `HEPH_OPENAI_BASE_URL`, `HEPH_OPENAI_MODEL`,
-  `HEPH_OPENAI_API_KEY` (api_key belongs in the environment, not a checked-in file).
+  `HEPH_OPENAI_API_KEY` (api_key belongs in the environment, not a checked-in file). *Amended by
+  §3.8 (2026-08-21):* the overlay touches the **default profile only**, never a `[models.<name>]`
+  table.
 - **Loader signature:** `fn load(config_flag: Option<&Path>) -> Result<Option<AgentConfig>, String>`.
   Returns `Ok(None)` when no file exists **and** no env base_url is set — the honest "nothing
   configured" case. `Ok(Some(cfg))` when a file parsed or env supplied a base_url. `Err` only on a
@@ -407,6 +413,10 @@ the real Ollama tag); the session's model string is an advisory label. `build_ag
 visible without being built. (Documented, not hidden: a mismatch between what the user typed and
 what was sent would otherwise be a silent surprise.)
 
+*Superseded by §3.8 (2026-08-21):* the ignore rule is retired. The session's `model` string is now
+resolved against the config's profiles, and an unresolvable model is a hard error — the seam this
+paragraph kept visible is exactly where the resolution landed.
+
 ### 3.7 Boundary edit
 
 `EXTERNAL["cli"]` gains `"toml"` in `scripts/check_boundaries.py`, **in the same commit** that
@@ -415,6 +425,54 @@ a manifest's first new external dep and the map entry that permits it land toget
 only `toml` — the `Deserialize` impl lives on `core`'s `AgentConfig`, so `cli` does not derive and
 does not need `serde` directly. No other `ALLOWED`/`EXTERNAL` entry changes: `core` already
 depends on `providers`; `server` still depends only on `core`/`protocol`/`events`.
+
+### 3.8 Named model profiles, and the end of the ignored model — amendment, 2026-08-21
+
+*Why now: the TUI's `/model` feature (tui-crate.md §5.8) made §3.6's latent dishonesty
+user-visible. While nothing surfaced a session's model, "the session model is an advisory
+label" was a documented quirk; a picker that says "switched to gpt" while `build_agent_parts`
+silently sends the config's model is the exact silent surprise §3.6 promised to avoid. The
+honest record of the previous behavior: since Task 2 the argument was spelled `_model`, and a
+session created with model X silently ran the config's model Y.*
+
+**Config amendment.** `AgentConfig` keeps `[provider]` — the **default profile**; a
+single-`[provider]` file parses unchanged — and gains optional `[models.<name>]` tables, each a
+full `ProviderProfile` (dialect / base_url / model / api_key / params), held as
+`BTreeMap<String, ProviderProfile>` so roster order is deterministic (name order, default
+first). The `HEPH_OPENAI_*` env overlay (§3.5) touches the **default profile only** — an env
+var that silently rewrote every named profile would make a checked-in `[models.gpt]` base_url
+meaningless.
+
+```toml
+[provider]
+dialect = "openai"
+base_url = "http://127.0.0.1:11434"
+model = "qwen3.8:27b-mlx"
+
+[models.gpt]
+dialect = "openai"
+base_url = "https://api.openai.com"
+model = "gpt-5.2"
+api_key = "sk-…"
+```
+
+> **Ruling: `build_agent_parts` stops ignoring the session's model. Resolution, in order:
+> `""` / `"none"` / the default profile's own model tag → the default profile; a
+> `[models.<name>]` key → that profile; a profile's model tag → that profile; anything else →
+> a hard error naming the requested model and listing the configured choices (surfacing to
+> clients as the `-32005` detail). The session's stored `model` string thereby becomes the
+> selection key — meaningful, logged, replayable — not §3.6's advisory label.**
+
+The error arm is deliberate: a fuzzy fallback ("unknown model, using the default") would
+re-create the silent mismatch this amendment exists to remove, one layer up. §3.6's original
+text stands above as the record of the v1 rule it replaces.
+
+One consequence of the resolution order is a config row that can never win: a `[models.<name>]`
+key equal to the default profile's own model tag (or to the `"none"`/empty aliases) is shadowed
+by the first rule, permanently. The `cli` loader rejects such a file at load time — the same
+stop-hard treatment §3.5 gives a file that fails to parse — rather than shipping a silently
+dead roster entry (`check_unreachable_profiles`, checked after the env overlay because
+`HEPH_OPENAI_MODEL` can rewrite the default's tag into the collision).
 
 ---
 

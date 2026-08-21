@@ -21,11 +21,12 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span, Text};
 use ratatui::widgets::Paragraph;
 
-use crate::app::{App, Effect, LIST_LIMIT};
+use crate::app::{App, Effect, LIST_LIMIT, roster_index};
 use crate::chat::ChatLog;
 use crate::command::{self, Command};
 use crate::editor::{Editor, EditorAction};
 use crate::render;
+use crate::screens::model_picker::{self, ModelPickerState};
 use crate::screens::overlay::{self, OverlayState};
 use crate::transcript::{Block, BlockBody, Transcript};
 
@@ -52,6 +53,10 @@ pub struct SessionState {
     pub total_lines: usize,
     /// The `/sessions` overlay, when open (spec §5 (v2): the demoted picker as a modal).
     pub overlay: Option<OverlayState>,
+    /// The `/model` picker, when open (tui-crate.md §5.8) — the same modal shape as the
+    /// `/sessions` overlay. Mutually exclusive with it structurally: each is opened by a
+    /// slash command, and the composer is unreachable while either modal owns the keys.
+    pub model_picker: Option<ModelPickerState>,
 }
 
 /// Handle one key on the session screen: `Ctrl+C` quits from anywhere (spec §5 (v2)); an
@@ -69,6 +74,9 @@ pub fn handle_key<W: Write>(app: &mut App<W>, key: KeyEvent) -> Vec<Effect> {
     }
     if app.ui().overlay.is_some() {
         return overlay::handle_key(app, key);
+    }
+    if app.ui().model_picker.is_some() {
+        return model_picker::handle_key(app, key);
     }
     match key.code {
         KeyCode::Enter => submit(app),
@@ -173,6 +181,7 @@ fn dispatch_command<W: Write>(app: &mut App<W>, line: &str) -> Vec<Effect> {
             effects
         }
         Command::New => app.new_session(),
+        Command::Model { name } => model_command(app, name),
         Command::Status => {
             app.push_notice(status_text(app));
             Vec::new()
@@ -215,6 +224,7 @@ fn dispatch_command<W: Write>(app: &mut App<W>, line: &str) -> Vec<Effect> {
                 Command::Export { path } => Request::ExportJsonl { session, path },
                 Command::Sessions
                 | Command::New
+                | Command::Model { .. }
                 | Command::Status
                 | Command::Wire
                 | Command::Help
@@ -227,9 +237,58 @@ fn dispatch_command<W: Write>(app: &mut App<W>, line: &str) -> Vec<Effect> {
     }
 }
 
+/// `/model` (tui-crate.md §5.8): with no name, open the picker modal; with a name, switch
+/// directly — matched against the roster by name (exact), then model tag (exact). A model
+/// switch is a NEW session in the process cwd — a session's model is fixed at its start —
+/// via `App::switch_model`'s chain. An empty roster refuses honestly: there is nothing to
+/// pick, and the fix is configuration, not the TUI. An unknown name is a LOCAL notice
+/// listing the roster — nothing is sent on the wire.
+fn model_command<W: Write>(app: &mut App<W>, name: Option<String>) -> Vec<Effect> {
+    if app.models().is_empty() {
+        app.push_notice(
+            "no provider is configured, so there are no models to pick — add one to \
+             hephaestus.toml (or pass --config) (tui-crate.md §5.8)",
+        );
+        return Vec::new();
+    }
+    match name {
+        None => {
+            // Open on the active session's choice (Enter-without-moving is then the
+            // harmless "already on" notice); an unmatched or absent session opens on the
+            // default (first) row.
+            let selected = app
+                .session()
+                .and_then(|s| roster_index(app.models(), &s.model))
+                .unwrap_or(0);
+            app.ui_mut().model_picker = Some(ModelPickerState::new(selected));
+            Vec::new()
+        }
+        Some(name) => match roster_index(app.models(), &name) {
+            Some(index) => {
+                let choice = app.models()[index].clone();
+                app.switch_model(&choice)
+            }
+            None => {
+                let listed = app
+                    .models()
+                    .iter()
+                    .map(|m| format!("  {}  ·  {}  ·  {}", m.name, m.model_tag, m.endpoint))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                app.push_notice(format!(
+                    "unknown model {name:?} — nothing sent; the configured models are \
+                     (tui-crate.md §5.8):\n{listed}"
+                ));
+                Vec::new()
+            }
+        },
+    }
+}
+
 /// The `/status` text (spec §5 (v2)): the capability roster that left the status bar, the
 /// handshake's server-reported versions (the far end of the pipe may be any build), the
-/// full session id, and the cwd.
+/// full session id, the cwd, and the model roster with its default and active choices
+/// marked (tui-crate.md §5.8).
 fn status_text<W: Write>(app: &App<W>) -> String {
     let caps = app.capabilities();
     let (session_line, cwd_line) = match app.session() {
@@ -247,13 +306,52 @@ fn status_text<W: Write>(app: &App<W>) -> String {
          served    {}\n\
          not yet   {}\n\
          {session_line}\n\
-         {cwd_line}",
+         {cwd_line}\n\
+         {}",
         app.server_version(),
         app.protocol_version(),
         app.schema_version(),
         render::capability_list(&caps.served),
         render::capability_list(&caps.not_yet_served),
+        models_text(app),
     )
+}
+
+/// The `/status` models section (tui-crate.md §5.8): the roster, one `name · tag ·
+/// endpoint` row per choice, the default (first) and the active session's choice marked;
+/// an empty roster says so and points at the configuration.
+fn models_text<W: Write>(app: &App<W>) -> String {
+    if app.models().is_empty() {
+        return "models    (none configured — hephaestus.toml / --config)".to_string();
+    }
+    let active = app
+        .session()
+        .and_then(|s| roster_index(app.models(), &s.model));
+    let mut text = String::new();
+    for (index, choice) in app.models().iter().enumerate() {
+        let mut marks = Vec::new();
+        if index == 0 {
+            marks.push("default");
+        }
+        if active == Some(index) {
+            marks.push("active");
+        }
+        let marks = if marks.is_empty() {
+            String::new()
+        } else {
+            format!("  ({})", marks.join(", "))
+        };
+        let gutter = if index == 0 {
+            "models    "
+        } else {
+            "\n          "
+        };
+        text.push_str(&format!(
+            "{gutter}{}  ·  {}  ·  {}{marks}",
+            choice.name, choice.model_tag, choice.endpoint
+        ));
+    }
+    text
 }
 
 // ---------------------------------------------------------------------------------------
@@ -340,6 +438,9 @@ pub fn draw<W: Write>(frame: &mut Frame<'_>, app: &mut App<W>) {
         // The modal overlay owns the transcript area while open (spec §5 (v2)); the
         // composer and status bar stay visible beneath it.
         overlay::draw(frame, app, transcript_area);
+    } else if app.ui().model_picker.is_some() {
+        // The /model picker is the same modal shape (tui-crate.md §5.8).
+        model_picker::draw(frame, app, transcript_area);
     } else {
         let lines = if app.wire_trace() {
             transcript_lines(app.transcript(), current.as_deref())
@@ -383,10 +484,14 @@ pub fn draw<W: Write>(frame: &mut Frame<'_>, app: &mut App<W>) {
 
     // The v2 status bar (spec §5 (v2)): turn state · model (or "no provider") · short
     // session id · token totals · /help. The capability roster and versions moved to
-    // /status.
+    // /status. The model segment is the session's model RESOLVED against the roster
+    // (`App::model_display`, tui-crate.md §5.8): the roster name when it matches, the
+    // default's name for the "none" placeholder, and `no provider` only when the roster
+    // is empty.
+    let model_display = app.model_display();
     let status = render::status_line(
         &app.turn_status(),
-        app.session().map(|s| s.model.as_str()),
+        model_display.as_deref(),
         app.session().map(|s| &s.id),
         app.tokens().map(|t| (t.input, t.output)),
     );
@@ -434,8 +539,45 @@ mod tests {
             connected(capabilities),
             Box::new(FixedClock),
             "/w".to_string(),
+            Vec::new(),
         );
         app.set_session(summary());
+        app
+    }
+
+    /// The three-choice roster fixture (tui-crate.md §5.8), config order, default first.
+    fn roster() -> Vec<crate::ModelChoice> {
+        vec![
+            crate::ModelChoice {
+                name: "sonnet".to_string(),
+                model_tag: "claude-sonnet-4-5".to_string(),
+                endpoint: "anthropic · api.anthropic.com".to_string(),
+            },
+            crate::ModelChoice {
+                name: "haiku".to_string(),
+                model_tag: "claude-haiku-4-5".to_string(),
+                endpoint: "anthropic · api.anthropic.com".to_string(),
+            },
+            crate::ModelChoice {
+                name: "local".to_string(),
+                model_tag: "qwen3:8b".to_string(),
+                endpoint: "openai · 127.0.0.1:11434".to_string(),
+            },
+        ]
+    }
+
+    /// [`app`] with the [`roster`] installed and a session running `model`.
+    fn app_with_roster(model: &str) -> App<Vec<u8>> {
+        let mut app = App::new(
+            Client::new(Vec::new()),
+            connected(Capabilities::v1_without_loop()),
+            Box::new(FixedClock),
+            "/w".to_string(),
+            roster(),
+        );
+        let mut summary = summary();
+        summary.model = model.to_string();
+        app.set_session(summary);
         app
     }
 
@@ -879,6 +1021,169 @@ mod tests {
             ),
             "watching: unsubscribe first: {effects:?}"
         );
+    }
+
+    // tui-crate.md §5.8: with a roster, /new creates with the DEFAULT (first) choice's
+    // name — the same string entry uses (the overlay's `n` rides the same
+    // `App::new_session`).
+    #[test]
+    fn slash_new_creates_with_the_default_roster_model() {
+        let mut app = app_with_roster("none");
+        let effects = type_line(&mut app, "/new");
+        assert!(
+            matches!(
+                effects.as_slice(),
+                [Effect::Send(Request::CreateSession { cwd, model, .. })]
+                    if cwd == "/w" && model == "sonnet"
+            ),
+            "{effects:?}"
+        );
+    }
+
+    // /model with an EMPTY roster (tui-crate.md §5.8): the picker does not open; the
+    // honest notice points at the configuration. Nothing is sent.
+    #[test]
+    fn slash_model_with_empty_roster_is_a_local_notice_and_no_picker() {
+        let mut app = app();
+        let effects = type_line(&mut app, "/model");
+        assert!(effects.is_empty(), "nothing sent: {effects:?}");
+        assert!(app.ui().model_picker.is_none(), "the picker did not open");
+        let notice = match app.chat().last() {
+            Some(ChatItem::Notice(t)) => t.clone(),
+            other => panic!("expected the no-provider notice, got {other:?}"),
+        };
+        assert!(notice.contains("no provider is configured"), "{notice}");
+        assert!(notice.contains("hephaestus.toml"), "{notice}");
+        assert!(notice.contains("--config"), "{notice}");
+
+        // /model <name> against the empty roster: the same honest refusal.
+        let effects = type_line(&mut app, "/model sonnet");
+        assert!(effects.is_empty(), "nothing sent: {effects:?}");
+    }
+
+    // /model (no args) opens the picker modal on the ACTIVE row (tui-crate.md §5.8) —
+    // locally: the roster is RunOptions data, no request goes out.
+    #[test]
+    fn slash_model_opens_the_picker_on_the_active_row() {
+        let mut app = app_with_roster("haiku");
+        let effects = type_line(&mut app, "/model");
+        assert!(effects.is_empty(), "the picker is local: {effects:?}");
+        let picker = app.ui().model_picker.as_ref().expect("the picker opened");
+        assert_eq!(picker.selected(), 1, "opened on the active (haiku) row");
+    }
+
+    // /model <unknown> (tui-crate.md §5.8): a LOCAL error listing the roster — nothing
+    // on the wire.
+    #[test]
+    fn slash_model_unknown_name_lists_the_roster_locally() {
+        let mut app = app_with_roster("none");
+        let effects = type_line(&mut app, "/model gpt-oss");
+        assert!(effects.is_empty(), "nothing sent: {effects:?}");
+        let notice = match app.chat().last() {
+            Some(ChatItem::Notice(t)) => t.clone(),
+            other => panic!("expected the unknown-model notice, got {other:?}"),
+        };
+        assert!(notice.contains("unknown model \"gpt-oss\""), "{notice}");
+        for name in ["sonnet", "haiku", "local", "claude-sonnet-4-5", "qwen3:8b"] {
+            assert!(notice.contains(name), "the roster is listed: {notice}");
+        }
+    }
+
+    // /model <name> switches through the new-session chain (tui-crate.md §5.8): create
+    // with the picked model (not watching here, so no unsubscribe leg), then subscribe;
+    // matching by TAG works too.
+    #[test]
+    fn slash_model_with_a_name_switches_via_the_new_session_chain() {
+        let mut app = app_with_roster("none");
+        let effects = type_line(&mut app, "/model haiku");
+        assert!(
+            matches!(
+                effects.as_slice(),
+                [Effect::Send(Request::CreateSession { cwd, model, .. })]
+                    if cwd == "/w" && model == "haiku"
+            ),
+            "{effects:?}"
+        );
+
+        // By tag: /model qwen3:8b resolves to the "local" choice and creates with its NAME.
+        let mut app = app_with_roster("none");
+        let effects = type_line(&mut app, "/model qwen3:8b");
+        assert!(
+            matches!(
+                effects.as_slice(),
+                [Effect::Send(Request::CreateSession { model, .. })] if model == "local"
+            ),
+            "a tag match creates with the choice's NAME: {effects:?}"
+        );
+    }
+
+    // /model <current> (tui-crate.md §5.8): the local "already on" notice, no wire
+    // traffic — the session already runs that choice.
+    #[test]
+    fn slash_model_with_the_current_choice_is_already_on() {
+        let mut app = app_with_roster("sonnet");
+        let effects = type_line(&mut app, "/model sonnet");
+        assert!(effects.is_empty(), "no wire traffic: {effects:?}");
+        assert!(
+            matches!(
+                app.chat().last(),
+                Some(ChatItem::Notice(t)) if t.contains("already on sonnet")
+            ),
+            "{:?}",
+            app.chat().last()
+        );
+    }
+
+    // The status bar's model segment resolves against the roster (tui-crate.md §5.8): a
+    // "none"-model session with a roster shows the DEFAULT's name — `no provider` is
+    // reserved for the empty roster (pinned by
+    // `running_state_shows_spinner_and_elapsed_time_in_the_status_bar` above).
+    #[test]
+    fn status_bar_resolves_the_model_against_the_roster() {
+        let mut app = app_with_roster("none");
+        let rows = snapshot(&mut app, 80, 8);
+        let status = rows.last().expect("status row");
+        assert!(status.contains("sonnet"), "{status}");
+        assert!(!status.contains("no provider"), "{status}");
+
+        // A tag-model session shows the roster NAME.
+        let mut app = app_with_roster("claude-haiku-4-5");
+        let rows = snapshot(&mut app, 80, 8);
+        let status = rows.last().expect("status row");
+        assert!(status.contains("haiku"), "{status}");
+        assert!(!status.contains("claude-haiku-4-5"), "{status}");
+    }
+
+    // /status lists the roster with the default and active choices marked
+    // (tui-crate.md §5.8); an empty roster says so.
+    #[test]
+    fn slash_status_lists_the_roster_marking_default_and_active() {
+        let mut app = app_with_roster("haiku");
+        assert!(
+            type_line(&mut app, "/status").is_empty(),
+            "/status is local"
+        );
+        let rows = snapshot(&mut app, 100, 16);
+        let all = rows.join("\n");
+        assert!(all.contains("models"), "{all}");
+        let sonnet = rows
+            .iter()
+            .find(|r| r.contains("sonnet"))
+            .expect("sonnet row");
+        assert!(sonnet.contains("(default)"), "{sonnet}");
+        let haiku = rows
+            .iter()
+            .find(|r| r.contains("haiku"))
+            .expect("haiku row");
+        assert!(haiku.contains("(active)"), "{haiku}");
+        assert!(all.contains("qwen3:8b"), "tags listed: {all}");
+        assert!(all.contains("127.0.0.1:11434"), "endpoints listed: {all}");
+
+        let mut bare = self::app();
+        assert!(type_line(&mut bare, "/status").is_empty());
+        let rows = snapshot(&mut bare, 100, 16);
+        let all = rows.join("\n");
+        assert!(all.contains("(none configured"), "{all}");
     }
 
     // /status renders the roster, versions, session id, and cwd — locally (spec §5 (v2)).

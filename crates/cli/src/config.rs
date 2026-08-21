@@ -50,13 +50,44 @@ pub fn load(config_flag: Option<&Path>) -> Result<Option<AgentConfig>, String> {
     };
 
     overlay_env(&mut cfg);
+    if let Some(cfg) = &cfg {
+        check_unreachable_profiles(cfg)?;
+    }
 
     Ok(cfg)
 }
 
+/// Fails loud on a `[models.<name>]` key that resolution can never reach (provider-wiring
+/// spec §3.8): the resolution order tries the default profile's own tag (and the `"none"`
+/// alias) BEFORE named keys, so a key equal to either names a profile that neither `/model`
+/// nor a resumed session can ever select. A silently dead config row is the class of mistake
+/// this loader already stops hard on (a broken file, §3.5) — same treatment here. Checked
+/// AFTER the env overlay because `HEPH_OPENAI_MODEL` can rewrite the default's tag into the
+/// collision.
+fn check_unreachable_profiles(cfg: &AgentConfig) -> Result<(), String> {
+    for key in cfg.models.keys() {
+        if key == &cfg.provider.model || key == "none" || key.is_empty() {
+            return Err(format!(
+                "[models.{key}] is unreachable: \"{key}\" resolves to the default [provider] \
+                 profile first (provider-wiring spec §3.8) — rename the table or change the \
+                 default's model tag"
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Applies env > file precedence in place. An existing config (from a parsed file) gets its
 /// `base_url`/`model`/`api_key` overwritten by whichever of the three vars are set and
-/// non-empty. A missing config (no file) is synthesized from env alone via
+/// non-empty.
+///
+/// The overlay touches the DEFAULT profile (`cfg.provider`) ONLY — named `[models.*]`
+/// profiles come from the file verbatim (provider-wiring spec §3 (amended 2026-08-21)): the
+/// three vars are singular (`HEPH_OPENAI_BASE_URL`, not `HEPH_OPENAI_<NAME>_BASE_URL`), so
+/// spraying them across every named profile would silently point alternatives at the wrong
+/// endpoint; a named profile that needs a secret puts it in the file.
+///
+/// A missing config (no file) is synthesized from env alone via
 /// [`env_only_config`] if and only if `HEPH_OPENAI_BASE_URL` is set — env supplying only a
 /// model or a key with no base URL isn't enough to name an endpoint, so `cfg` stays `None` in
 /// that case.
@@ -115,6 +146,8 @@ fn env_only_config(
             top_p: None,
             stop_sequences: Vec::new(),
         },
+        // Env alone can only name ONE endpoint; named profiles exist only in a file.
+        models: std::collections::BTreeMap::new(),
         timeouts: Timeouts::default(),
     }
 }

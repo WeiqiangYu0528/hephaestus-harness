@@ -185,5 +185,8 @@ After Task 4, on the user's Ollama:
   `.hephaestus/` → flags) and **`--dump-config`** — v1 is a single resolved file + env overlay;
   `AgentConfig` already deriving `Deserialize` (and later `Serialize`) leaves the seam open.
 - **Model-routed provider selection** — `build_agent_parts` takes `model` but ignores it in v1
-  (single provider); the argument is the visible seam (spec §3.6).
+  (single provider); the argument is the visible seam (spec §3.6). *Executed 2026-08-21:* the
+  TUI's `/model` feature landed the resolution through exactly this seam — named
+  `[models.<name>]` profiles and the resolution order are spec §3.8; §3.6's ignore rule is
+  retired.
 - **The per-endpoint `quirks` config** — unchanged; still spec Q3's flagged follow-up.

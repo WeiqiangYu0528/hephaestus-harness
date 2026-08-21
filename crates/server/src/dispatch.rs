@@ -1159,6 +1159,7 @@ mod tests {
                 top_p: None,
                 stop_sequences: vec![],
             },
+            models: Default::default(),
             timeouts: Timeouts::default(),
         }
     }
@@ -1174,8 +1175,10 @@ mod tests {
         let ingredients = LiveIngredients::new(cfg);
         let cwd = std::env::temp_dir();
 
+        // `"none"`: the back-compat session-model label resolving to the default profile
+        // (provider-wiring spec §3 (amended 2026-08-21) — no longer an ignored string).
         let (providers, _tools, _policy, _approver, session) = ingredients
-            .build(&cwd, "ignored-summary-label")
+            .build(&cwd, "none")
             .expect("openai dialect constructs cleanly");
 
         assert_eq!(providers.len(), 1);

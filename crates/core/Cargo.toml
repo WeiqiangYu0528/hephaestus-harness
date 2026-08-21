@@ -14,3 +14,8 @@ serde.workspace = true
 serde_json.workspace = true
 tree-sitter = "0.26"
 tree-sitter-bash = "0.25"
+
+[dev-dependencies]
+# Test-only: proves the `[serde(default)]` `models` map parses from the real on-disk TOML
+# shape (provider-wiring spec §3 (amended 2026-08-21)) — the shipped crate still reads no file.
+toml.workspace = true

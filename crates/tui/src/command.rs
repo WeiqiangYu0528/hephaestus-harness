@@ -22,8 +22,17 @@ pub enum Command {
     /// `/new` — create a fresh session in the process cwd, no prompts (spec §5 (v2)).
     New,
     /// `/status` — capabilities served/not-yet, protocol/schema/server versions, session
-    /// id, cwd (spec §5 (v2): the roster that left the status bar lives here).
+    /// id, cwd, and the model roster (spec §5 (v2): the roster that left the status bar
+    /// lives here; tui-crate.md §5.8).
     Status,
+    /// `/model [name]` — with no name, open the model picker overlay; with a name, switch
+    /// directly (tui-crate.md §5.8). A switch starts a NEW session in the cwd: a session's
+    /// model is fixed at its start.
+    Model {
+        /// The choice to switch to — matched against the roster by name (exact), then
+        /// model tag (exact); `None` opens the picker.
+        name: Option<String>,
+    },
     /// `/context` — `log/context`; renders the `ContextView` as a transcript block.
     Context,
     /// `/log [from] [limit] [kind…]` — `log/events`, same grammar as the REPL's `log`.
@@ -117,6 +126,11 @@ pub fn parse(line: &str) -> Result<Command, ParseError> {
         "sessions" => Ok(Command::Sessions),
         "new" => Ok(Command::New),
         "status" => Ok(Command::Status),
+        "model" => Ok(Command::Model {
+            // The whole remainder is the name: config profile keys are free strings, and
+            // an exact match (tui-crate.md §5.8) needs the exact text as typed.
+            name: (!rest.is_empty()).then(|| rest.to_string()),
+        }),
         "context" => Ok(Command::Context),
         "log" => parse_log(rest),
         "seq" => parse_seq(rest),
@@ -193,7 +207,9 @@ keys
 commands
   /sessions              switch, create, or close sessions (overlay)
   /new                   start a fresh session in this directory
-  /status                capabilities, versions, session id, cwd
+  /model [name]          pick a model — a switch starts a NEW session
+                         (a session's model is fixed at its start)
+  /status                capabilities, versions, session id, cwd, models
   /context               show the model-visible context
   /log [from] [limit] [kind…]   fetch a page of raw events
   /seq <n> [n…]          fetch events by seq (provenance walk)
@@ -219,6 +235,21 @@ mod tests {
         assert_eq!(parse("/sessions"), Ok(Command::Sessions));
         assert_eq!(parse("/new"), Ok(Command::New));
         assert_eq!(parse("/status"), Ok(Command::Status));
+        // /model: no args opens the picker; a name is the exact-match switch — the whole
+        // remainder, as typed (tui-crate.md §5.8).
+        assert_eq!(parse("/model"), Ok(Command::Model { name: None }));
+        assert_eq!(
+            parse("/model sonnet"),
+            Ok(Command::Model {
+                name: Some("sonnet".to_string()),
+            })
+        );
+        assert_eq!(
+            parse("/model claude-sonnet-4-5"),
+            Ok(Command::Model {
+                name: Some("claude-sonnet-4-5".to_string()),
+            })
+        );
         assert_eq!(parse("/context"), Ok(Command::Context));
         assert_eq!(
             parse("/log"),
@@ -318,5 +349,8 @@ mod tests {
         assert!(HELP.contains("/new"));
         assert!(HELP.contains("/status"));
         assert!(HELP.contains("Ctrl+C"));
+        // /model, with its honesty note: a switch is a NEW session (tui-crate.md §5.8).
+        assert!(HELP.contains("/model"));
+        assert!(HELP.contains("fixed at its start"));
     }
 }

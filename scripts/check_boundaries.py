@@ -52,7 +52,10 @@ EXTERNAL: dict[str, set[str]] = {
     "providers": {"serde", "serde_json", "ureq"},
     "tools": {"serde", "serde_json", "regex"},
     "sandbox": set(),
-    "core": {"serde", "serde_json", "tree-sitter", "tree-sitter-bash"},
+    # toml is DEV-ONLY in core (ingredients tests parse the on-disk TOML shape directly,
+    # provider-wiring spec §3 (amended 2026-08-21)); this map covers dev-deps too, so it is
+    # named here — the config LOADER still lives in cli alone.
+    "core": {"serde", "serde_json", "tree-sitter", "tree-sitter-bash", "toml"},
     "server": {"serde", "serde_json", "rusqlite"},
     # toml added by provider-wiring Task 4 (config loader lives in cli alone).
     "cli": {"serde_json", "toml"},

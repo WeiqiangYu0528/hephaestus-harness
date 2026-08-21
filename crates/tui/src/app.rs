@@ -26,6 +26,7 @@ use hephaestus_protocol::{
     ServerMessage, SessionSummary,
 };
 
+use crate::ModelChoice;
 use crate::app_event::AppEvent;
 use crate::chat::{ChatItem, ChatLog};
 use crate::client::{Client, Connected, Pending, Routed};
@@ -138,9 +139,14 @@ pub enum PendingIntent {
     /// reply, resume this session, then chain [`PendingIntent::SubscribeCurrent`].
     ResumeTarget(SessionId),
     /// The new-session chain (spec §5 (v2)): after the in-flight `stream/unsubscribe`
-    /// reply, create a fresh session in the process cwd, then chain
-    /// [`PendingIntent::SubscribeCurrent`].
-    NewSession,
+    /// reply, create a fresh session in the process cwd with this model string, then chain
+    /// [`PendingIntent::SubscribeCurrent`]. `/new` carries the roster default; a `/model`
+    /// switch carries the picked choice's name (tui-crate.md §5.8 — a session's model is
+    /// fixed at its start, so a model switch IS a new session).
+    NewSession {
+        /// The `model` string for the chained `session/create`.
+        model: String,
+    },
 }
 
 /// Token totals accumulated from `Metric { Tokens { .. } }` journal events, for the status
@@ -176,6 +182,12 @@ pub struct App<W: Write> {
     /// entry creates the session here, `/new` creates here, and `--continue` matches
     /// against it. Injected rather than read from `std::env` so tests stay hermetic.
     cwd: String,
+    /// The model roster, in config order, default first — plain data from
+    /// [`crate::RunOptions`] (tui-crate.md §5.8: the TUI never opens `hephaestus.toml`;
+    /// `cli` resolves the roster once and passes it in). Empty when no provider is
+    /// configured. Entry and `/new` create with the first entry's name; `/model` picks
+    /// among all of them.
+    models: Vec<ModelChoice>,
     /// The one screen's UI state (spec §5 (v2): chat-first, no picker screen): editor,
     /// scroll, subscription bookkeeping, and the `/sessions` overlay.
     ui: SessionState,
@@ -204,6 +216,12 @@ pub struct App<W: Write> {
     /// [`PendingIntent::ContinueFromList`] is pending: the newest open session whose cwd
     /// matches [`App::cwd`], or `None` when the fallback create should run (spec §5 (v2)).
     continue_choice: Option<SessionId>,
+    /// `Some(name)` while a `/model` switch's create chain is in flight (tui-crate.md
+    /// §5.8): the picked choice's name, consumed by the `SessionCreated` arm to push the
+    /// model-switch notice into the NEW session's chat — `set_session` resets the chat, so
+    /// the notice cannot be pushed before the session is installed. Dropped when the chain
+    /// errors or the wire dies, exactly like [`App::pending_intent`].
+    model_switch: Option<String>,
     /// The `/wire` toggle (spec §5 (v2)): while on, the transcript area shows the RAW view
     /// (the append-only [`Transcript`]: v1 event lines + frame traces) instead of the chat
     /// projection. Lives here — not in screen state — because the incoming funnel
@@ -224,18 +242,22 @@ impl<W: Write> App<W> {
     /// Builds the app in its start state: empty session screen, no session, idle turn,
     /// empty transcript and chat. `connected` comes from `Client::handshake` (spec §3.2),
     /// which `run` performs before constructing the `App`; `cwd` is the canonicalized
-    /// process working directory `run` resolved (spec §5 (v2)). Tests build canned ones.
+    /// process working directory `run` resolved (spec §5 (v2)); `models` is the roster
+    /// `cli` resolved from the config file, passed through [`crate::RunOptions`]
+    /// (tui-crate.md §5.8). Tests build canned ones.
     pub fn new(
         client: Client<W>,
         connected: Connected,
         clock: Box<dyn Clock>,
         cwd: String,
+        models: Vec<ModelChoice>,
     ) -> Self {
         App {
             client,
             connected,
             clock,
             cwd,
+            models,
             ui: SessionState::default(),
             session: None,
             turn: TurnState::Idle,
@@ -244,6 +266,7 @@ impl<W: Write> App<W> {
             closed: false,
             pending_intent: None,
             continue_choice: None,
+            model_switch: None,
             wire_trace: false,
             transcript: Transcript::new(),
             chat: ChatLog::new(),
@@ -252,7 +275,8 @@ impl<W: Write> App<W> {
     }
 
     /// The chat-first entry flow (spec §5 (v2)), issued by `run` once, right after the
-    /// handshake: `session/create { cwd, model: "none" }` then — via the pending intent —
+    /// handshake: `session/create { cwd, model }` — `model` is the roster default
+    /// ([`App::default_model`], tui-crate.md §5.8) — then, via the pending intent,
     /// `stream/subscribe { from_seq: 0 }`. With `continue_session` the chain is
     /// `session/list` → resume the newest open cwd-matching session (or fall back to
     /// create) → subscribe, one request at a time (Global Constraint 2).
@@ -269,7 +293,7 @@ impl<W: Write> App<W> {
         } else {
             let effects = self.issue_request(Request::CreateSession {
                 cwd: self.cwd.clone(),
-                model: NO_MODEL.to_string(),
+                model: self.default_model(),
                 parent: None,
                 forked_from: None,
             });
@@ -319,6 +343,42 @@ impl<W: Write> App<W> {
     /// (spec §5 (v2)).
     pub fn cwd(&self) -> &str {
         &self.cwd
+    }
+
+    /// The model roster, config order, default first — empty when no provider is
+    /// configured (tui-crate.md §5.8).
+    pub fn models(&self) -> &[ModelChoice] {
+        &self.models
+    }
+
+    /// The `model` string a fresh session is created with (tui-crate.md §5.8): the roster
+    /// default (first entry)'s name, or the [`NO_MODEL`] placeholder when no provider is
+    /// configured — the pre-roster behavior, preserved for the empty case.
+    fn default_model(&self) -> String {
+        self.models
+            .first()
+            .map(|m| m.name.clone())
+            .unwrap_or_else(|| NO_MODEL.to_string())
+    }
+
+    /// The status bar's model segment (tui-crate.md §5.8), resolved against the roster:
+    /// the roster NAME when the active session's model string matches a choice's name or
+    /// tag; the default (first) choice's name for the `"none"` placeholder — that is what
+    /// the server will actually run per turn; the raw string when it matches nothing; and
+    /// the `"none"` placeholder (which `render::status_line` renders as `no provider`)
+    /// ONLY when the roster is empty. `None` before a session exists.
+    pub fn model_display(&self) -> Option<String> {
+        let summary = self.session.as_ref()?;
+        if self.models.is_empty() {
+            return Some(NO_MODEL.to_string());
+        }
+        if summary.model == NO_MODEL {
+            return self.models.first().map(|m| m.name.clone());
+        }
+        match roster_index(&self.models, &summary.model) {
+            Some(index) => Some(self.models[index].name.clone()),
+            None => Some(summary.model.clone()),
+        }
     }
 
     /// The current wall-clock instant, from the injected clock — the `/sessions` overlay's
@@ -462,6 +522,7 @@ impl<W: Write> App<W> {
         self.ui.subscribed = false;
         self.ui.scroll_top = None;
         self.ui.overlay = None;
+        self.ui.model_picker = None;
     }
 
     /// Switch to `target` (the `/sessions` overlay's Enter — spec §5 (v2)): unsubscribe the
@@ -491,23 +552,55 @@ impl<W: Write> App<W> {
     }
 
     /// Start a fresh session in the process cwd (`/new`, and the overlay's `n` —
-    /// spec §5 (v2)): unsubscribe the current session if watching, then create, then
-    /// subscribe — the same intent chain as [`App::switch_session`]. No prompts: the old
-    /// cwd/model create-prompt flow is retired (spec §5 (v2)).
+    /// spec §5 (v2)) with the roster default model (tui-crate.md §5.8): unsubscribe the
+    /// current session if watching, then create, then subscribe — the same intent chain as
+    /// [`App::switch_session`]. No prompts: the old cwd/model create-prompt flow is
+    /// retired (spec §5 (v2)).
     pub fn new_session(&mut self) -> Vec<Effect> {
+        self.create_session_chain(self.default_model())
+    }
+
+    /// Switch to `choice` (`/model <name>`, and the picker's Enter — tui-crate.md §5.8).
+    /// A session's model is FIXED at its start (the one-Preamble cache-prefix invariant),
+    /// so a model switch is a NEW session in the process cwd, via the same
+    /// unsubscribe-if-watching → `session/create { cwd, model }` → subscribe chain as
+    /// `/new`. Picking the choice the current session already runs is a local notice, no
+    /// wire traffic; while a request is in flight the chain's first request is refused
+    /// with the standard notice (spec §3.1) and nothing is stashed.
+    pub fn switch_model(&mut self, choice: &ModelChoice) -> Vec<Effect> {
+        if let Some(summary) = &self.session
+            && (summary.model == choice.name || summary.model == choice.model_tag)
+        {
+            self.push_notice(format!("already on {}", choice.name));
+            return Vec::new();
+        }
+        let effects = self.create_session_chain(choice.name.clone());
+        if !effects.is_empty() {
+            // Stashed only when the chain actually started: consumed by the
+            // `SessionCreated` arm to push the switch notice into the NEW chat.
+            self.model_switch = Some(choice.name.clone());
+        }
+        effects
+    }
+
+    /// The shared new-session chain (`/new`, the overlay's `n`, and `/model` switches —
+    /// spec §5 (v2); tui-crate.md §5.8): unsubscribe the current session if watching, then
+    /// `session/create { cwd, model }`, then subscribe — one request at a time via the
+    /// intent chain.
+    fn create_session_chain(&mut self, model: String) -> Vec<Effect> {
         match (self.ui.subscribed, self.session.as_ref()) {
             (true, Some(current)) => {
                 let session = current.id.clone();
                 let effects = self.issue_request(Request::Unsubscribe { session });
                 if !effects.is_empty() {
-                    self.pending_intent = Some(PendingIntent::NewSession);
+                    self.pending_intent = Some(PendingIntent::NewSession { model });
                 }
                 effects
             }
             _ => {
                 let effects = self.issue_request(Request::CreateSession {
                     cwd: self.cwd.clone(),
-                    model: NO_MODEL.to_string(),
+                    model,
                     parent: None,
                     forked_from: None,
                 });
@@ -555,6 +648,7 @@ impl<W: Write> App<W> {
                 self.queued_submit = None;
                 self.fallback_say = None;
                 self.pending_intent = None;
+                self.model_switch = None;
                 self.push_banner("server closed the connection");
                 Vec::new()
             }
@@ -819,6 +913,7 @@ impl<W: Write> App<W> {
         } else {
             self.pending_intent = None;
             self.continue_choice = None;
+            self.model_switch = None;
         }
         // The slot is free: dispatch the queued line (spec §3.1 — "queued and dispatched
         // when the slot frees"), whether the reply was a result or an error.
@@ -859,7 +954,7 @@ impl<W: Write> App<W> {
                     self.pending_intent = Some(PendingIntent::SubscribeCurrent);
                     Some(Request::CreateSession {
                         cwd: self.cwd.clone(),
-                        model: NO_MODEL.to_string(),
+                        model: self.default_model(),
                         parent: None,
                         forked_from: None,
                     })
@@ -869,11 +964,11 @@ impl<W: Write> App<W> {
                 self.pending_intent = Some(PendingIntent::SubscribeCurrent);
                 Some(Request::ResumeSession { session: id })
             }
-            PendingIntent::NewSession => {
+            PendingIntent::NewSession { model } => {
                 self.pending_intent = Some(PendingIntent::SubscribeCurrent);
                 Some(Request::CreateSession {
                     cwd: self.cwd.clone(),
-                    model: NO_MODEL.to_string(),
+                    model,
                     parent: None,
                     forked_from: None,
                 })
@@ -923,7 +1018,18 @@ impl<W: Write> App<W> {
                     ));
                 }
             }
-            Response::SessionCreated { summary } => self.set_session(summary),
+            Response::SessionCreated { summary } => {
+                self.set_session(summary);
+                if let Some(name) = self.model_switch.take() {
+                    // The `/model` switch notice, pushed into the NEW session's chat —
+                    // after `set_session` reset it (tui-crate.md §5.8). The old
+                    // transcript's copy would be lost with the switch anyway.
+                    self.push_notice(format!(
+                        "model {name} — new session (a session's model is fixed at its \
+                         start; tui-crate.md §5.8)"
+                    ));
+                }
+            }
             Response::SessionResumed { summary, repaired } => {
                 self.set_session(summary);
                 if !repaired.is_empty() {
@@ -1019,6 +1125,17 @@ impl<W: Write> App<W> {
     }
 }
 
+/// The roster position whose `name` — or, when no name matches, whose `model_tag` —
+/// exactly equals `model` (tui-crate.md §5.8). Names win over tags so a config that names
+/// one profile after another's tag still resolves by name. One matcher for every asker:
+/// `/model <name>`'s lookup, the picker's active-row mark, and `/status`'s active marker.
+pub fn roster_index(models: &[ModelChoice], model: &str) -> Option<usize> {
+    models
+        .iter()
+        .position(|m| m.name == model)
+        .or_else(|| models.iter().position(|m| m.model_tag == model))
+}
+
 /// Whether `error` is the no-provider rejection (spec §5 (v2)): `ErrorData::Storage` whose
 /// detail names the missing provider — the shape `dispatch_submit_turn` returns when its
 /// ingredients build fails under `NoProvidersConfigured`.
@@ -1108,6 +1225,39 @@ mod tests {
             connected(capabilities),
             Box::new(FixedClock(1_700_000_000_000)),
             "/w".to_string(),
+            Vec::new(),
+        )
+    }
+
+    /// A three-choice roster fixture (tui-crate.md §5.8), config order, default first.
+    fn roster() -> Vec<ModelChoice> {
+        vec![
+            ModelChoice {
+                name: "sonnet".to_string(),
+                model_tag: "claude-sonnet-4-5".to_string(),
+                endpoint: "anthropic · api.anthropic.com".to_string(),
+            },
+            ModelChoice {
+                name: "haiku".to_string(),
+                model_tag: "claude-haiku-4-5".to_string(),
+                endpoint: "anthropic · api.anthropic.com".to_string(),
+            },
+            ModelChoice {
+                name: "local".to_string(),
+                model_tag: "qwen3:8b".to_string(),
+                endpoint: "openai · 127.0.0.1:11434".to_string(),
+            },
+        ]
+    }
+
+    /// [`app`] with the [`roster`] installed.
+    fn app_with_roster() -> App<Vec<u8>> {
+        App::new(
+            Client::new(Vec::new()),
+            connected(Capabilities::v1_without_loop()),
+            Box::new(FixedClock(1_700_000_000_000)),
+            "/w".to_string(),
+            roster(),
         )
     }
 
@@ -1213,8 +1363,10 @@ mod tests {
     }
 
     // THE ENTRY FLOW (spec §5 (v2)): the first effect after the handshake is
-    // session/create in the process cwd with model "none", and the create reply chains
-    // stream/subscribe { from_seq: 0 }.
+    // session/create in the process cwd, and the create reply chains
+    // stream/subscribe { from_seq: 0 }. With an EMPTY roster the model is the "none"
+    // placeholder — the honest string for a build with no provider (tui-crate.md §5.8
+    // keeps the pre-roster behavior for that case).
     #[test]
     fn entry_creates_in_cwd_then_subscribes() {
         let mut app = app();
@@ -1243,6 +1395,42 @@ mod tests {
             "the create reply chains the subscribe: {effects:?}"
         );
         assert!(app.session().is_some(), "the session is installed");
+    }
+
+    // tui-crate.md §5.8: with a roster, entry creates with the DEFAULT (first) choice's
+    // NAME — the "none" placeholder is only for the no-provider build (the test above).
+    #[test]
+    fn entry_creates_with_the_default_roster_model() {
+        let mut app = app_with_roster();
+        let effects = app.entry(false);
+        assert!(
+            matches!(
+                effects.as_slice(),
+                [Effect::Send(Request::CreateSession { cwd, model, parent: None, forked_from: None })]
+                    if cwd == "/w" && model == "sonnet"
+            ),
+            "{effects:?}"
+        );
+    }
+
+    // tui-crate.md §5.8: the --continue fallback create also uses the roster default.
+    #[test]
+    fn continue_fallback_create_uses_the_default_roster_model() {
+        let mut app = app_with_roster();
+        let effects = app.entry(true);
+        perform(&mut app, &effects);
+        let effects = app.update(frame(json!({
+            "jsonrpc": "2.0", "id": 1,
+            "result": {"type": "sessions", "sessions": []}
+        })));
+        assert!(
+            matches!(
+                effects.as_slice(),
+                [Effect::Send(Request::CreateSession { cwd, model, .. })]
+                    if cwd == "/w" && model == "sonnet"
+            ),
+            "no match: fall back to create with the default model: {effects:?}"
+        );
     }
 
     // --continue: session/list first, then resume the newest OPEN session whose cwd
@@ -1749,6 +1937,186 @@ mod tests {
             ),
             "not subscribed: resume directly: {effects:?}"
         );
+    }
+
+    // THE MODEL-SWITCH CHAIN (tui-crate.md §5.8): a session's model is fixed at its
+    // start, so /model haiku is a NEW session — unsubscribe → session/create { cwd,
+    // model: "haiku" } → subscribe, one request at a time — and the switch notice lands
+    // in the NEW session's chat, after set_session installed (and reset) it.
+    #[test]
+    fn switch_model_chains_unsubscribe_create_subscribe_and_notices_in_the_new_chat() {
+        let mut app = app_with_roster();
+        app.set_session(summary(None)); // model "none"
+        app.ui_mut().subscribed = true;
+
+        let choice = app.models()[1].clone(); // haiku
+        let effects = app.switch_model(&choice);
+        assert!(
+            matches!(
+                effects.as_slice(),
+                [Effect::Send(Request::Unsubscribe { session })]
+                    if session == &SessionId::new("s1")
+            ),
+            "watching: unsubscribe first: {effects:?}"
+        );
+        perform(&mut app, &effects);
+
+        let effects = app.update(frame(json!({
+            "jsonrpc": "2.0", "id": 1,
+            "result": {"type": "unsubscribed", "session": "s1"}
+        })));
+        assert!(
+            matches!(
+                effects.as_slice(),
+                [Effect::Send(Request::CreateSession { cwd, model, parent: None, forked_from: None })]
+                    if cwd == "/w" && model == "haiku"
+            ),
+            "the chain creates with the PICKED model, not the default: {effects:?}"
+        );
+        perform(&mut app, &effects);
+
+        let effects = app.update(frame(json!({
+            "jsonrpc": "2.0", "id": 2,
+            "result": {"type": "session_created", "summary": {
+                "id": "s2", "cwd": "/w", "model": "haiku",
+                "created_at": 0, "updated_at": 0, "next_seq": 0, "closed": false,
+                "parent": null, "forked_from": null,
+                "last_turn": null, "last_step": null}}
+        })));
+        assert!(
+            matches!(
+                effects.as_slice(),
+                [Effect::Send(Request::Subscribe { session, from_seq: Seq(0) })]
+                    if session == &SessionId::new("s2")
+            ),
+            "the create reply chains the subscribe: {effects:?}"
+        );
+        assert_eq!(app.session().unwrap().id, SessionId::new("s2"));
+        // The notice is in the NEW chat (the old one is gone with the old session).
+        let notice = last_notice(&app);
+        assert!(notice.contains("model haiku"), "{notice}");
+        assert!(notice.contains("new session"), "{notice}");
+        assert!(
+            notice.contains("§5.8"),
+            "the notice cites the spec: {notice}"
+        );
+    }
+
+    // tui-crate.md §5.8: picking the choice the session already runs — by NAME or by
+    // TAG — is a local notice, nothing on the wire; not watching skips the unsubscribe.
+    #[test]
+    fn switch_model_edge_cases() {
+        // Already on, matched by name.
+        let mut app = app_with_roster();
+        let mut current = summary(None);
+        current.model = "sonnet".to_string();
+        app.set_session(current);
+        let choice = app.models()[0].clone();
+        assert!(app.switch_model(&choice).is_empty());
+        assert!(last_notice(&app).contains("already on sonnet"));
+
+        // Already on, matched by the model TAG (a resumed pre-roster session may hold it).
+        let mut app = app_with_roster();
+        let mut current = summary(None);
+        current.model = "claude-sonnet-4-5".to_string();
+        app.set_session(current);
+        let choice = app.models()[0].clone();
+        assert!(app.switch_model(&choice).is_empty());
+        assert!(last_notice(&app).contains("already on sonnet"));
+
+        // Not watching: create directly, with the picked model.
+        let mut app = app_with_roster();
+        app.set_session(summary(None));
+        let choice = app.models()[2].clone(); // local
+        let effects = app.switch_model(&choice);
+        assert!(
+            matches!(
+                effects.as_slice(),
+                [Effect::Send(Request::CreateSession { model, .. })] if model == "local"
+            ),
+            "{effects:?}"
+        );
+    }
+
+    // A /model switch while a request is in flight is refused with the standard notice
+    // (spec §3.1) — and nothing is stashed: the freed slot chains NO create.
+    #[test]
+    fn switch_model_while_in_flight_is_refused_and_stashes_nothing() {
+        let mut app = app_with_roster();
+        app.set_session(summary(None));
+        let effects = app.submit_line("go".to_string());
+        perform(&mut app, &effects); // turn/submit occupies the slot
+
+        let choice = app.models()[1].clone();
+        assert!(
+            app.switch_model(&choice).is_empty(),
+            "refused, nothing sent"
+        );
+        let notice = last_notice(&app);
+        assert!(notice.contains("turn/submit"), "{notice}");
+        assert!(notice.contains("§3.1"), "{notice}");
+
+        // The reply frees the slot: NO model-switch request follows.
+        let effects = app.update(turn_submitted(1, 0, "completed"));
+        assert!(effects.is_empty(), "no stashed chain fires: {effects:?}");
+    }
+
+    // The status bar's model resolution (tui-crate.md §5.8): roster name for a name or
+    // tag match, the default's name for the "none" placeholder, the raw string for an
+    // unmatched one, and the "none" placeholder (→ `no provider`) only when the roster
+    // is empty.
+    #[test]
+    fn model_display_resolves_against_the_roster() {
+        let mut app = app_with_roster();
+        assert_eq!(app.model_display(), None, "no session yet");
+
+        app.set_session(summary(None)); // model "none", roster present
+        assert_eq!(
+            app.model_display().as_deref(),
+            Some("sonnet"),
+            "the \"none\" placeholder displays the DEFAULT choice — what the server \
+             will actually run"
+        );
+
+        let mut tagged = summary(None);
+        tagged.model = "claude-haiku-4-5".to_string();
+        app.set_session(tagged);
+        assert_eq!(
+            app.model_display().as_deref(),
+            Some("haiku"),
+            "a tag match displays the roster NAME"
+        );
+
+        let mut unmatched = summary(None);
+        unmatched.model = "mystery".to_string();
+        app.set_session(unmatched);
+        assert_eq!(
+            app.model_display().as_deref(),
+            Some("mystery"),
+            "an unmatched string displays raw"
+        );
+
+        let mut bare = app_with(Capabilities::v1_without_loop());
+        bare.set_session(summary(None));
+        assert_eq!(
+            bare.model_display().as_deref(),
+            Some(NO_MODEL),
+            "an empty roster resolves to the placeholder — the ONLY `no provider` case"
+        );
+    }
+
+    // roster_index (tui-crate.md §5.8): names win over tags, tags match second, misses
+    // are None.
+    #[test]
+    fn roster_index_matches_name_first_then_tag() {
+        let models = roster();
+        assert_eq!(roster_index(&models, "haiku"), Some(1));
+        assert_eq!(roster_index(&models, "qwen3:8b"), Some(2));
+        assert_eq!(roster_index(&models, "gpt-oss"), None);
+        // A profile NAMED after another profile's tag resolves by name.
+        let mut shadowed = roster();
+        shadowed[2].name = "claude-haiku-4-5".to_string();
+        assert_eq!(roster_index(&shadowed, "claude-haiku-4-5"), Some(2));
     }
 
     // The set_session reset preserves the composer draft (spec §5 (v2)): chat-first entry

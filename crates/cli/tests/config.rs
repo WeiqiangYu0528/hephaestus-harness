@@ -163,6 +163,113 @@ fn env_overlays_file() {
     let _ = std::fs::remove_file(&path);
 }
 
+/// A `[models.<name>]` table parses into `AgentConfig::models` alongside the default
+/// `[provider]` (provider-wiring spec §3 (amended 2026-08-21)).
+#[test]
+fn load_parses_named_model_profiles() {
+    let _env = EnvGuard::acquire();
+    let path = write_temp_toml(
+        "named-models",
+        "[provider]\n\
+         dialect = \"openai\"\n\
+         base_url = \"http://127.0.0.1:11434\"\n\
+         model = \"qwen3.8:27b-mlx\"\n\
+         \n\
+         [models.gpt]\n\
+         dialect = \"openai\"\n\
+         base_url = \"https://api.openai.com\"\n\
+         model = \"gpt-5.2\"\n",
+    );
+
+    let cfg = config::load(Some(&path))
+        .expect("a well-formed file should load")
+        .expect("an existing, well-formed file should produce Some(cfg)");
+
+    assert_eq!(cfg.provider.model, "qwen3.8:27b-mlx");
+    assert_eq!(cfg.models.len(), 1);
+    let gpt = cfg
+        .models
+        .get("gpt")
+        .expect("[models.gpt] should be present");
+    assert_eq!(gpt.base_url, "https://api.openai.com");
+    assert_eq!(gpt.model, "gpt-5.2");
+
+    let _ = std::fs::remove_file(&path);
+}
+
+/// A `[models.<name>]` key that resolution can never reach — one equal to the default
+/// profile's own model tag — is a hard load error, not a silently dead config row
+/// (provider-wiring spec §3.8; same stop-hard treatment as a broken file, §3.5).
+#[test]
+fn load_rejects_a_models_key_shadowed_by_the_default_tag() {
+    let _env = EnvGuard::acquire();
+    let path = write_temp_toml(
+        "shadowed-models-key",
+        "[provider]\n\
+         dialect = \"openai\"\n\
+         base_url = \"http://127.0.0.1:11434\"\n\
+         model = \"qwen3.8:27b-mlx\"\n\
+         \n\
+         [models.\"qwen3.8:27b-mlx\"]\n\
+         dialect = \"openai\"\n\
+         base_url = \"https://elsewhere.example\"\n\
+         model = \"other-tag\"\n",
+    );
+
+    let err = config::load(Some(&path)).expect_err("a shadowed [models.*] key must fail loud");
+    assert!(
+        err.contains("unreachable") && err.contains("qwen3.8:27b-mlx"),
+        "the error should name the dead key and say why: {err}"
+    );
+
+    let _ = std::fs::remove_file(&path);
+}
+
+/// The `HEPH_OPENAI_*` overlay touches the DEFAULT profile only — named `[models.*]`
+/// profiles come from the file verbatim (`overlay_env`'s doc; provider-wiring spec §3
+/// (amended 2026-08-21)).
+#[test]
+fn env_overlays_default_profile_only() {
+    let env = EnvGuard::acquire();
+    let path = write_temp_toml(
+        "overlay-default-only",
+        "[provider]\n\
+         dialect = \"openai\"\n\
+         base_url = \"http://file-base-url:1111\"\n\
+         model = \"file-model\"\n\
+         \n\
+         [models.gpt]\n\
+         dialect = \"openai\"\n\
+         base_url = \"https://api.openai.com\"\n\
+         model = \"gpt-5.2\"\n\
+         api_key = \"file-key\"\n",
+    );
+    env.set(ENV_BASE_URL, "http://env-base-url:2222");
+    env.set(ENV_MODEL, "env-model");
+    env.set(ENV_API_KEY, "env-secret");
+
+    let cfg = config::load(Some(&path))
+        .expect("load should succeed")
+        .expect("file exists -- should be Some");
+
+    assert_eq!(cfg.provider.base_url, "http://env-base-url:2222");
+    assert_eq!(cfg.provider.model, "env-model");
+    assert_eq!(cfg.provider.api_key, "env-secret");
+
+    let gpt = cfg
+        .models
+        .get("gpt")
+        .expect("[models.gpt] should survive the overlay");
+    assert_eq!(
+        gpt.base_url, "https://api.openai.com",
+        "named base_url untouched by env"
+    );
+    assert_eq!(gpt.model, "gpt-5.2", "named model untouched by env");
+    assert_eq!(gpt.api_key, "file-key", "named api_key untouched by env");
+
+    let _ = std::fs::remove_file(&path);
+}
+
 #[test]
 fn malformed_config_is_error() {
     let _env = EnvGuard::acquire();
