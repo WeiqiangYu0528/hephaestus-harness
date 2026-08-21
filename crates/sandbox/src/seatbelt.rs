@@ -297,4 +297,41 @@ mod tests {
     fn sandbox_exec_path_is_absolute() {
         assert!(Path::new(SANDBOX_EXEC).is_absolute());
     }
+
+    /// Test 11. The argv half of §4.3's no-escaping property (test 3 above is the profile
+    /// half): a root whose path contains `"`, `(`, and `)` — characters that would need
+    /// escaping if they were ever spliced into SBPL text — appears **verbatim, unmodified** as
+    /// the `-D WRITABLE_ROOT_0=<path>` value, and nowhere in the profile text. There is no
+    /// escaping function because the path never enters the profile at all; this pins the argv
+    /// side of that claim directly, rather than only inferring it from the profile side.
+    #[test]
+    fn hostile_root_appears_verbatim_in_argv_not_spliced_into_profile() {
+        let tmp = TempDir::new("hostile-argv");
+        let hostile = tmp.path().join("we\"ird (dir)");
+        std::fs::create_dir(&hostile).unwrap();
+        let canonical = std::fs::canonicalize(&hostile).unwrap();
+        let policy = SandboxPolicy::new([hostile]).unwrap();
+        let command = vec!["/bin/echo".to_string()];
+
+        let argv = seatbelt_argv(&command, &policy);
+
+        assert_eq!(
+            argv,
+            vec![
+                SANDBOX_EXEC.to_string(),
+                "-p".to_string(),
+                seatbelt_profile(&policy),
+                "-D".to_string(),
+                format!("WRITABLE_ROOT_0={}", canonical.display()),
+                "--".to_string(),
+                "/bin/echo".to_string(),
+            ]
+        );
+
+        let profile = seatbelt_profile(&policy);
+        assert!(
+            !profile.contains(canonical.to_str().unwrap()),
+            "hostile root leaked into the profile text: {profile}"
+        );
+    }
 }

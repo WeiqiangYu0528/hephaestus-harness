@@ -81,6 +81,11 @@ impl SandboxPolicy {
 
 /// A canonical, absolute directory under which writes are permitted.
 ///
+/// `new` accepts any path `std::fs::canonicalize` resolves, not only directories — a regular
+/// file is accepted too, and measured to grant exactly that file: Seatbelt's `subpath` filter on
+/// a file path matches only the file itself, so this is not a leak into its containing
+/// directory.
+///
 /// Constructible only through [`SandboxPolicy::new`], so a value of this type is a promise
 /// that canonicalization happened.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -251,6 +256,33 @@ mod tests {
         assert_eq!(
             child_then_parent.writable_roots()[0].as_path(),
             canonical_parent.as_path()
+        );
+    }
+
+    /// Dedup's nesting check is component-wise (`starts_with` on `Path`, not on the string),
+    /// so a sibling whose name is merely a string-prefix of another root's name must survive:
+    /// `/a` does not absorb `/ab`, even though `"/ab".starts_with("/a")` as a string. A policy
+    /// built from both keeps both roots.
+    #[test]
+    fn sibling_prefix_root_is_not_dropped() {
+        let tmp = TempDir::new("sibling-prefix");
+        let a = tmp.path().join("a");
+        let ab = tmp.path().join("ab");
+        std::fs::create_dir(&a).unwrap();
+        std::fs::create_dir(&ab).unwrap();
+
+        let policy = SandboxPolicy::new([a.clone(), ab.clone()]).unwrap();
+        let roots: Vec<&Path> = policy
+            .writable_roots()
+            .iter()
+            .map(WritableRoot::as_path)
+            .collect();
+        assert_eq!(
+            roots,
+            vec![
+                std::fs::canonicalize(&a).unwrap(),
+                std::fs::canonicalize(&ab).unwrap(),
+            ]
         );
     }
 

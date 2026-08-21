@@ -15,8 +15,8 @@ use hephaestus_protocol::{
 };
 
 use hephaestus_core::{
-    Agent, AllowlistPolicy, Approver, CacheObservation, DenyingApprover, EventSink, Policy,
-    PrefixWitness, Provider, ProviderError, ProviderEvent, ProviderStream, RequestParams,
+    Agent, AgentConfig, AllowlistPolicy, Approver, CacheObservation, DenyingApprover, EventSink,
+    Policy, PrefixWitness, Provider, ProviderError, ProviderEvent, ProviderStream, RequestParams,
     SessionConfig, ShapedRequest, ShapingDiagnostics, SinkError, StorageFailure, Tool, Usage,
 };
 // `RecordingApprover` is now purely a test double: the production seam (`EchoIngredients`)
@@ -196,6 +196,45 @@ impl AgentIngredients for EchoIngredients {
                 drain_mode: hephaestus_events::DrainMode::OneAtATime,
             },
         ))
+    }
+}
+
+/// A real `AgentIngredients` backed by a dialect provider, built from an `AgentConfig`
+/// (provider-wiring spec §3.4, plan Task 3). Holds only the config; `build` delegates entirely
+/// to [`hephaestus_core::build_agent_parts`], which owns all dialect knowledge (spec §3.2/§3.3)
+/// — this struct is pure glue between `cli`'s config loader (Task 4) and `core`'s construction
+/// (Task 2). Public, and `AgentConfig` is re-exported alongside it from this crate's lib, so
+/// `cli` — which cannot depend on `hephaestus-core`/`hephaestus-providers` directly
+/// (boundary-restricted, `scripts/check_boundaries.py`) — can build a config and construct one
+/// without ever naming a `core` type of its own.
+pub struct LiveIngredients {
+    config: AgentConfig,
+}
+
+impl LiveIngredients {
+    /// Wraps `config`. No IO happens here — like `build_agent_parts` itself, construction is
+    /// lazy: nothing touches the network until a real turn calls `Provider::stream`.
+    pub fn new(config: AgentConfig) -> Self {
+        LiveIngredients { config }
+    }
+}
+
+impl AgentIngredients for LiveIngredients {
+    fn build(
+        &self,
+        cwd: &Path,
+        model: &str,
+    ) -> Result<
+        (
+            Vec<Box<dyn Provider>>,
+            Vec<Box<dyn Tool>>,
+            Box<dyn Policy>,
+            Box<dyn Approver>,
+            SessionConfig,
+        ),
+        String,
+    > {
+        hephaestus_core::build_agent_parts(&self.config, cwd, model)
     }
 }
 
@@ -1074,6 +1113,7 @@ mod tests {
     use std::collections::VecDeque;
     use std::sync::Mutex;
 
+    use hephaestus_core::{Dialect, ProviderProfile, Timeouts};
     use hephaestus_events::{
         ApprovalDecision, AssistantMessage, CompactionStrategy, ContentBlock, DrainMode, EventBody,
         JournalEvent, Lane, LatencyPhase, MetricSample, Preamble, SessionEndReason, SteerChannel,
@@ -1102,6 +1142,54 @@ mod tests {
             Box::new(EchoIngredients),
             Box::new(hephaestus_core::FixedClock::new(0)),
         )
+    }
+
+    /// A minimal openai `AgentConfig` for the `LiveIngredients` tests below — mirrors
+    /// `core::ingredients::tests::base_json`'s shape, built as a struct literal rather than
+    /// through `Deserialize` since this module has no need to name a TOML/JSON string.
+    fn openai_agent_config() -> AgentConfig {
+        AgentConfig {
+            provider: ProviderProfile {
+                dialect: Dialect::Openai,
+                base_url: "http://127.0.0.1:11434".to_string(),
+                model: "qwen3.8:27b-mlx".to_string(),
+                api_key: String::new(),
+                max_output_tokens: 4_096,
+                temperature: None,
+                top_p: None,
+                stop_sequences: vec![],
+            },
+            timeouts: Timeouts::default(),
+        }
+    }
+
+    /// Task 3, plan test 1: `LiveIngredients::new(openai_cfg)`, `build` called with a real temp
+    /// cwd, proves the `cli` -> `server` -> `core` construction path end to end OFFLINE —
+    /// `build` only constructs (`core::build_agent_parts`'s own doc: construction is lazy), so
+    /// `Provider::stream` is never called and no socket/network is touched here.
+    #[test]
+    fn live_ingredients_builds_openai_parts() {
+        let cfg = openai_agent_config();
+        let expected_model = cfg.provider.model.clone();
+        let ingredients = LiveIngredients::new(cfg);
+        let cwd = std::env::temp_dir();
+
+        let (providers, _tools, _policy, _approver, session) = ingredients
+            .build(&cwd, "ignored-summary-label")
+            .expect("openai dialect constructs cleanly");
+
+        assert_eq!(providers.len(), 1);
+        assert_eq!(providers[0].name(), "openai");
+        assert_eq!(session.cwd, cwd);
+        assert_eq!(session.params.model, expected_model);
+    }
+
+    /// Task 3, plan test 2: a type-level assertion that `LiveIngredients` satisfies
+    /// `Box<dyn AgentIngredients>` — compiles = passes, the same way `EchoIngredients` is boxed
+    /// (`echo_server` above / `Server::with_ingredients`'s own signature).
+    #[test]
+    fn live_ingredients_is_agent_ingredients() {
+        let _: Box<dyn AgentIngredients> = Box::new(LiveIngredients::new(openai_agent_config()));
     }
 
     /// A `Provider` that always answers an empty, keepalive-only 200 — zero content, zero

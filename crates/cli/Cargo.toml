@@ -17,3 +17,4 @@ hephaestus-events.workspace = true
 # stays in `tui` so this crate never names ratatui/crossterm itself.
 hephaestus-tui.workspace = true
 serde_json.workspace = true
+toml.workspace = true

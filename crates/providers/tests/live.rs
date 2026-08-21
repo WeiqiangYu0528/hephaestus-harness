@@ -20,7 +20,12 @@ use support::{assert_terminality, ctx_preamble_with_message};
 /// `return` on `None` — a missing key is not a test failure, and a silent skip is not a pass.
 ///
 /// Gate: `HEPH_LIVE_PROVIDER_TESTS=1` AND `env_key` is set and non-empty.
-fn live_config(env_key: &str) -> Option<ProviderConfig> {
+///
+/// Named for what it actually builds (T6.6): the returned `ProviderConfig` is shaped for the
+/// Anthropic endpoint specifically (`name`, `base_url`). `live_openai_config` below reuses this
+/// for its env-gating and credential plumbing, then overwrites both of those fields for its own
+/// endpoint — it does not get a config that is dialect-neutral by construction.
+fn live_anthropic_config(env_key: &str) -> Option<ProviderConfig> {
     match std::env::var("HEPH_LIVE_PROVIDER_TESTS") {
         Ok(value) if value == "1" => {}
         _ => {
@@ -55,10 +60,12 @@ fn live_config(env_key: &str) -> Option<ProviderConfig> {
     })
 }
 
-/// Like `live_config`, plus `HEPH_OPENAI_BASE_URL` for the endpoint (§10 Q3: the point of the
-/// generic dialect is that a local llama.cpp can be pointed at with two environment variables).
+/// Like `live_anthropic_config` — same gate, same env-var-presence plumbing — plus
+/// `HEPH_OPENAI_BASE_URL` for the endpoint (§10 Q3: the point of the generic dialect is that a
+/// local llama.cpp can be pointed at with two environment variables). Overwrites `name` and
+/// `base_url` on the borrowed config; see `live_anthropic_config`'s doc comment.
 fn live_openai_config() -> Option<ProviderConfig> {
-    let mut config = live_config("HEPH_OPENAI_API_KEY")?;
+    let mut config = live_anthropic_config("HEPH_OPENAI_API_KEY")?;
     match std::env::var("HEPH_OPENAI_BASE_URL") {
         Ok(url) if !url.is_empty() => {
             config.name = "live-openai-compatible".to_string();
@@ -138,7 +145,7 @@ fn asserts_one_tool_call_shape(
 #[test]
 #[ignore]
 fn live_anthropic_one_turn() {
-    let Some(config) = live_config("ANTHROPIC_API_KEY") else {
+    let Some(config) = live_anthropic_config("ANTHROPIC_API_KEY") else {
         return;
     };
     let provider = AnthropicProvider::new(config, live_transport());
@@ -164,7 +171,7 @@ fn live_anthropic_one_turn() {
 #[test]
 #[ignore]
 fn live_anthropic_cache_prefix_hits_on_second_request() {
-    let Some(config) = live_config("ANTHROPIC_API_KEY") else {
+    let Some(config) = live_anthropic_config("ANTHROPIC_API_KEY") else {
         return;
     };
     let provider = AnthropicProvider::new(config, live_transport());
@@ -227,8 +234,11 @@ fn live_openai_compatible_one_turn() {
     };
     let provider = OpenAiProvider::new(config, live_transport());
     let ctx = one_tool_ctx();
+    // `HEPH_OPENAI_MODEL` because servers differ: llama.cpp ignores the model name entirely,
+    // while Ollama and LM Studio require the exact tag they have loaded.
+    let model = std::env::var("HEPH_OPENAI_MODEL").unwrap_or_else(|_| "local-model".to_string());
     let params = RequestParams {
-        model: "local-model".to_string(),
+        model,
         max_output_tokens: 256,
         temperature: None,
         top_p: None,

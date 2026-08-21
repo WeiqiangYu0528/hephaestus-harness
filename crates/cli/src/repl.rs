@@ -268,6 +268,29 @@ fn dispatch<W: Write, CR: BufRead, CW: Write>(
         }
 
         Command::New { cwd, model } => {
+            // The server must not assume its own cwd equals the user's — only the CLI knows
+            // what directory the user actually ran `hephaestus` in, so `.` (and any other
+            // relative path) has to be resolved to absolute HERE, before it ever reaches the
+            // wire. `canonicalize` (not a hand-rolled `absolutize`) is deliberate: it resolves
+            // symlinks the same way `SandboxPolicy::new` does (crates/sandbox/src/policy.rs) —
+            // e.g. macOS's `/tmp` -> `/private/tmp` — so the cwd this logs in `session_started`
+            // (and that `resume` later depends on) matches the root the sandbox actually
+            // enforces against, rather than a path that merely looks absolute but still
+            // disagrees with the sandbox's own resolution. A path that fails to canonicalize
+            // (doesn't exist, no permission, etc.) can never be turned into a valid writable
+            // root either, so it is rejected here — clearly, and before any request goes out —
+            // rather than round-tripped to the server only to bounce back as a `-32005`.
+            let cwd = match std::fs::canonicalize(&cwd) {
+                Ok(absolute) => absolute.to_string_lossy().into_owned(),
+                Err(_) => {
+                    let _ = writeln!(
+                        output,
+                        "{ERR}cannot start session: no such directory: {cwd}"
+                    );
+                    return Ok(false);
+                }
+            };
+
             // Task 6 whole-branch review, Fix 2 step 3: a brand-new session can never coincide
             // with whatever is currently watched, so `incoming` is always `None` ("always
             // differs") — see `unsubscribe_outgoing_if_switching`'s doc.
@@ -697,6 +720,38 @@ mod tests {
         }
     }
 
+    /// A real, uniquely-named temp directory. `Command::New`'s cwd resolution now calls
+    /// `std::fs::canonicalize` on every incoming cwd (mirroring `SandboxPolicy::new`,
+    /// crates/sandbox/src/policy.rs) — so any test exercising a real `new` request needs a cwd
+    /// that actually exists on disk; a placeholder like `"/w"` no longer round-trips. Self-rolled
+    /// rather than a `tempfile` dev-dependency, same pattern `crates/core/src/eviction.rs`'s own
+    /// tests use: this crate has no dev-dependencies yet, and one directory with a unique name is
+    /// all any test here needs.
+    struct TempDir {
+        path: std::path::PathBuf,
+    }
+
+    impl TempDir {
+        fn new(label: &str) -> Self {
+            let pid = std::process::id();
+            static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!("hephaestus-cli-repl-{label}-{pid}-{n}"));
+            std::fs::create_dir_all(&path).expect("create test temp dir");
+            TempDir { path }
+        }
+
+        fn path(&self) -> &std::path::Path {
+            &self.path
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
+    }
+
     /// A `Write` that appends into a shared `Vec<u8>` and counts `flush()` calls via a shared
     /// `Cell` — same technique `crates/server/src/transport.rs`'s `SharedWriter` uses (Task 6
     /// Fix 2). `write()` alone already makes bytes visible in a plain `Vec` (it is not a
@@ -1099,13 +1154,18 @@ mod tests {
     #[test]
     fn cli_new_issues_one_call() {
         let mut state = v1_state();
+        // A real directory, not the old placeholder "/w": `new`'s cwd now round-trips through
+        // `std::fs::canonicalize` (matching the sandbox's own `SandboxPolicy::new`), which a
+        // path that doesn't exist on disk can never survive.
+        let dir = TempDir::new("issues-one-call");
         let script = response_line(
             1,
             Outcome::Result(Response::SessionCreated {
                 summary: sample_summary("s1", None),
             }),
         );
-        let (result, output, sink) = run_scripted(&mut state, &script, "new /w none\n");
+        let input = format!("new {} none\n", dir.path().display());
+        let (result, output, sink) = run_scripted(&mut state, &script, &input);
 
         assert!(result.is_ok(), "{result:?}");
         let sent = sink.text();
@@ -1125,6 +1185,101 @@ mod tests {
             "the REPL must not print anything about a client-fabricated preamble: {output}"
         );
         assert_eq!(state.session().map(SessionId::as_str), Some("s1"));
+    }
+
+    // pw-cwd-fix (RED against pre-fix code): a live REPL turn hit `-32005 storage: writable
+    // root is not an absolute path: .` from `new .` — `SandboxPolicy::new`
+    // (crates/sandbox/src/policy.rs) requires every writable root to be absolute BY DESIGN and
+    // rejects a relative one up front, so the literal "." the CLI used to send verbatim in
+    // `session/create` blew up the very first turn. Only the CLI knows what "." means (the
+    // directory the user actually ran `hephaestus` in) — the server must not assume its own cwd
+    // is the user's — so resolution has to happen here, before the request goes out.
+    #[test]
+    fn new_resolves_relative_cwd_to_absolute() {
+        let mut state = v1_state();
+        let script = response_line(
+            1,
+            Outcome::Result(Response::SessionCreated {
+                summary: sample_summary("s1", None),
+            }),
+        );
+        let (result, _output, sink) = run_scripted(&mut state, &script, "new . none\n");
+
+        assert!(result.is_ok(), "{result:?}");
+        let sent = sink.text();
+        let expected = std::fs::canonicalize(".")
+            .expect("the test process's own cwd must exist")
+            .to_string_lossy()
+            .into_owned();
+        assert!(
+            sent.contains(&format!("\"cwd\":\"{expected}\"")),
+            "expected the canonicalized absolute cwd {expected:?} in the outgoing request, got: \
+             {sent}"
+        );
+        assert!(
+            !sent.contains("\"cwd\":\".\""),
+            "the literal \".\" must never reach the wire — the sandbox rejects it outright: \
+             {sent}"
+        );
+    }
+
+    // Proves an already-absolute cwd still works (no regression) AND is canonicalized the same
+    // way `SandboxPolicy::new` canonicalizes it — e.g. symlink-resolved — so the cwd this logs
+    // in `session_started` (which `resume` later depends on) matches what the sandbox actually
+    // enforces against.
+    #[test]
+    fn new_absolute_cwd_is_canonicalized_not_mangled() {
+        let mut state = v1_state();
+        let dir = TempDir::new("absolute-cwd");
+        let script = response_line(
+            1,
+            Outcome::Result(Response::SessionCreated {
+                summary: sample_summary("s1", None),
+            }),
+        );
+        let input = format!("new {} none\n", dir.path().display());
+        let (result, _output, sink) = run_scripted(&mut state, &script, &input);
+
+        assert!(result.is_ok(), "{result:?}");
+        let sent = sink.text();
+        let expected = std::fs::canonicalize(dir.path())
+            .expect("temp dir must exist")
+            .to_string_lossy()
+            .into_owned();
+        assert!(
+            sent.contains(&format!("\"cwd\":\"{expected}\"")),
+            "an already-absolute cwd must still be canonicalized (e.g. symlink-resolved) the \
+             same way the sandbox resolves it: expected {expected:?}, got: {sent}"
+        );
+    }
+
+    // A cwd that doesn't exist can never become a valid writable root either — surfacing that
+    // early, with a clear message and no request sent, beats round-tripping to the server only
+    // to bounce back as a `-32005`. The REPL must stay alive: this is a local refusal, not a
+    // crash.
+    #[test]
+    fn new_nonexistent_cwd_is_a_clear_error() {
+        let mut state = v1_state();
+        let dir = TempDir::new("nonexistent-parent");
+        let missing = dir.path().join("does-not-exist");
+        let input = format!("new {} none\n", missing.display());
+        let (result, output, sink) = run_scripted(&mut state, "", &input);
+
+        assert!(result.is_ok(), "{result:?}");
+        assert!(
+            sink.text().is_empty(),
+            "no session/create should be sent for a cwd that doesn't exist: {}",
+            sink.text()
+        );
+        assert!(
+            output.contains("no such directory"),
+            "expected a clear error naming the missing directory: {output}"
+        );
+        assert!(
+            output.contains(&missing.display().to_string()),
+            "the error should name the actual missing path: {output}"
+        );
+        assert!(state.session().is_none());
     }
 
     #[test]
@@ -1186,6 +1341,8 @@ mod tests {
     fn switching_sessions_while_watching_unsubscribes_first() {
         let mut state = state_with_session("s1");
         state.set_watching(true);
+        // A real directory, not the old placeholder "/w" — see `cli_new_issues_one_call`.
+        let dir = TempDir::new("switching-sessions");
         let mut script = String::new();
         script.push_str(&response_line(
             1,
@@ -1199,7 +1356,8 @@ mod tests {
                 summary: sample_summary("s2", None),
             }),
         ));
-        let (result, output, sink) = run_scripted(&mut state, &script, "new /w none\n");
+        let input = format!("new {} none\n", dir.path().display());
+        let (result, output, sink) = run_scripted(&mut state, &script, &input);
 
         assert!(result.is_ok(), "{result:?}");
         let sent = sink.text();

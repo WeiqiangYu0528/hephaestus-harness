@@ -13,7 +13,9 @@ pub mod store;
 pub mod subscriptions;
 pub mod transport;
 
+pub use dispatch::LiveIngredients;
 pub use dispatch::*;
+pub use hephaestus_core::{AgentConfig, Dialect, ProviderProfile, Timeouts};
 pub use recovery::*;
 pub use schema::*;
 pub use store::*;

@@ -20,6 +20,7 @@ pub mod bash;
 pub mod config;
 pub mod dispatch;
 pub mod eviction;
+pub mod ingredients;
 pub mod orchestrator;
 pub mod policy;
 pub mod prompt;
@@ -48,6 +49,7 @@ pub use hephaestus_providers::{
     RequestParams, ShapedRequest, ShapingDiagnostics, Usage,
 };
 pub use hephaestus_tools::{FsOperations, LocalFsOperations, Tool, catalog};
+pub use ingredients::{AgentConfig, Dialect, ProviderProfile, Timeouts, build_agent_parts};
 pub use orchestrator::{GateOutcome, gate};
 pub use policy::{AllowlistPolicy, Policy, PolicyDecision};
 pub use prompt::{HARNESS_IDENTITY, assemble_system_prompt, read_project_instructions};

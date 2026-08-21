@@ -54,7 +54,8 @@ EXTERNAL: dict[str, set[str]] = {
     "sandbox": set(),
     "core": {"serde", "serde_json", "tree-sitter", "tree-sitter-bash"},
     "server": {"serde", "serde_json", "rusqlite"},
-    "cli": {"serde_json"},
+    # toml added by provider-wiring Task 4 (config loader lives in cli alone).
+    "cli": {"serde_json", "toml"},
     # tui is where the rendering stack lives so cli never carries it; crossterm is named
     # directly rather than reached via ratatui's re-export — tui-crate.md §2.1, §12 Q4.
     "tui": {"ratatui", "crossterm", "serde", "serde_json"},

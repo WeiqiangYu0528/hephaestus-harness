@@ -371,14 +371,12 @@ fn raw_reaches_a_not_yet_served_seam() {
     let mut state = ReplState::new(capabilities);
     let clock = FixedClock::new(1_700_000_000_000);
 
-    run_step(
-        &mut harness,
-        &mut state,
-        &clock,
-        "new /w/proj none\n",
-        &mut output,
-    )
-    .expect("new");
+    // pw-cwd-fix: the REPL now resolves `new`'s cwd via `std::fs::canonicalize` before sending
+    // `session/create` (crates/cli/src/repl.rs), so a placeholder like the old "/w/proj" (which
+    // doesn't exist on disk) no longer round-trips — same real-directory convention the other
+    // end-to-end tests here already use (see `full_session_over_real_pipes`).
+    let script = format!("new {} none\n", std::env::temp_dir().display());
+    run_step(&mut harness, &mut state, &clock, &script, &mut output).expect("new");
     let session = state
         .session()
         .expect("`new` sets the current session")

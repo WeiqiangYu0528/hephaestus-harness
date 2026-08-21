@@ -303,6 +303,59 @@ mod tests {
         assert_eq!(reader.next(), None);
     }
 
+    /// A `Read` that yields `data` byte-for-byte, then fails every subsequent read — for
+    /// exercising `SseError::Io`, whose other trigger (invalid UTF-8) doesn't need a custom
+    /// type but a genuine IO failure does.
+    struct FlakyReader {
+        data: Vec<u8>,
+        pos: usize,
+    }
+
+    impl std::io::Read for FlakyReader {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            if self.pos >= self.data.len() {
+                return Err(std::io::Error::other("simulated read failure"));
+            }
+            let n = buf.len().min(self.data.len() - self.pos);
+            buf[..n].copy_from_slice(&self.data[self.pos..self.pos + n]);
+            self.pos += n;
+            Ok(n)
+        }
+    }
+
+    /// T1.2: `SseError::Io`'s read-failure path (as opposed to the invalid-UTF-8 path, which
+    /// shares the same variant) had no test. One complete frame reads cleanly; the connection
+    /// then fails before the next frame's terminating blank line ever arrives. The `Io` error
+    /// must be the terminal item, and the reader must fuse — every `next()` after it is `None`,
+    /// never another attempt to read the now-failed stream.
+    #[test]
+    fn io_error_mid_stream_is_fused_after() {
+        let flaky = FlakyReader {
+            data: b"event: message_start\ndata: {\"a\":1}\n\n".to_vec(),
+            pos: 0,
+        };
+        let mut reader = SseReader::new(BufReader::new(flaky));
+
+        let first = reader.next();
+        assert_eq!(
+            first,
+            Some(Ok(SseFrame {
+                event: Some("message_start".to_string()),
+                data: "{\"a\":1}".to_string(),
+            }))
+        );
+
+        match reader.next() {
+            Some(Err(SseError::Io { message })) => {
+                assert!(!message.is_empty(), "message must describe the failure");
+            }
+            other => panic!("expected Some(Err(SseError::Io {{ .. }})), got {other:?}"),
+        }
+
+        assert_eq!(reader.next(), None, "must fuse after the Io error");
+        assert_eq!(reader.next(), None, "must stay fused");
+    }
+
     #[test]
     fn into_harness_error_carries_provider_source() {
         use crate::ProviderError;

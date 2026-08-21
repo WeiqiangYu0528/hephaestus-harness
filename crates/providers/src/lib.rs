@@ -29,9 +29,20 @@ pub use config::*;
 pub use digest::*;
 pub use error::*;
 pub use event::*;
-pub use normalize::*;
 pub use openai::*;
 pub use provider::*;
 pub use shape::*;
 pub use sse::*;
 pub use transport::*;
+
+// Deliberately NOT `pub use normalize::*;` (T6.7): `pub mod anthropic;` above (the Anthropic
+// `Provider`, this file's own module) and `normalize`'s nested `pub mod anthropic;` (the
+// Anthropic SSE normalizer) share the name `anthropic`. An explicit module declaration always
+// wins name resolution over a glob-imported one, so a glob re-export here could never make
+// `hephaestus_providers::anthropic::AnthropicNormalizer` resolve anyway — it would silently
+// stay shadowed by the Provider module, which is exactly the bug this note replaces. Reaching
+// `normalize`'s types through `hephaestus_providers::anthropic::` was never possible; the fix
+// is to stop implying otherwise. `AnthropicNormalizer`/`OpenAiNormalizer` are reached
+// unambiguously through the module `pub mod normalize;` already declares above:
+// `hephaestus_providers::normalize::AnthropicNormalizer` /
+// `hephaestus_providers::normalize::OpenAiNormalizer`.
