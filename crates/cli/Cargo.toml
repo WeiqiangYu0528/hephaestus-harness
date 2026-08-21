@@ -13,4 +13,7 @@ path = "src/main.rs"
 hephaestus-server.workspace = true
 hephaestus-protocol.workspace = true
 hephaestus-events.workspace = true
+# The `hephaestus tui` subcommand (shared binary) — tui-crate.md §2; the rendering stack
+# stays in `tui` so this crate never names ratatui/crossterm itself.
+hephaestus-tui.workspace = true
 serde_json.workspace = true

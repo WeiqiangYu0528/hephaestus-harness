@@ -1,0 +1,518 @@
+//! The `/sessions` overlay — the demoted picker (spec tui-crate.md §5 (v2)): a modal list
+//! over the session screen, humane rows instead of raw columns.
+//!
+//! Row shape: selection marker, relative time ("2h ago", from the summary's `updated_at`
+//! against the injected clock's now — UI-only arithmetic, spec §5 (v2)), turn count
+//! (`last_turn + 1`), the cwd's basename, and the short session id. Open sessions sort
+//! newest-first; closed sessions sit dimmed at the bottom. Keys: `↑`/`↓` select, `Enter`
+//! switches (unsubscribe-if-watching → resume → subscribe, via the intent chain in
+//! `app.rs`), `n` creates a fresh session in the process cwd, `c` closes the selected
+//! session (then refreshes the list), `Esc` closes the overlay. The v1 cwd/model
+//! create-prompt flow is DELETED (spec §5 (v2)).
+
+use std::io::Write;
+
+use crossterm::event::{KeyCode, KeyEvent, KeyEventKind};
+use hephaestus_events::SessionEndReason;
+use hephaestus_protocol::{Request, SessionSummary};
+use ratatui::Frame;
+use ratatui::layout::Rect;
+use ratatui::style::{Modifier, Style};
+use ratatui::text::{Line, Span, Text};
+use ratatui::widgets::Paragraph;
+
+use crate::app::{App, Effect, PendingIntent};
+use crate::render;
+
+/// The overlay's state: the listed sessions (already sorted for display) and the
+/// selection. Held as `Option<OverlayState>` inside the session screen's state — the
+/// overlay IS session-screen state, not a screen of its own (spec §5 (v2)).
+#[derive(Debug, Default)]
+pub struct OverlayState {
+    /// The rows, open sessions newest-first, closed sessions after (see [`sort_sessions`]).
+    sessions: Vec<SessionSummary>,
+    /// Index of the selected row (0 when the list is empty).
+    selected: usize,
+}
+
+impl OverlayState {
+    /// The displayed rows, in display order.
+    pub fn sessions(&self) -> &[SessionSummary] {
+        &self.sessions
+    }
+
+    /// The selected row's index.
+    pub fn selected(&self) -> usize {
+        self.selected
+    }
+}
+
+/// Display order (spec §5 (v2)): open sessions newest-first by `updated_at`, closed
+/// sessions after them (also newest-first), dimmed at the bottom. A stable sort so
+/// same-timestamp rows keep the server's order.
+fn sort_sessions(sessions: &mut [SessionSummary]) {
+    sessions.sort_by(|a, b| {
+        a.closed
+            .cmp(&b.closed)
+            .then(b.updated_at.0.cmp(&a.updated_at.0))
+    });
+}
+
+/// Install a `session/list` reply into the overlay (called from `app.rs`'s
+/// `Response::Sessions` arm — routing only). A reply arriving while the overlay is closed
+/// is dropped: there is no list on screen, and reopening re-issues the request.
+pub fn on_sessions<W: Write>(app: &mut App<W>, mut sessions: Vec<SessionSummary>) {
+    if let Some(overlay) = &mut app.ui_mut().overlay {
+        sort_sessions(&mut sessions);
+        overlay.selected = overlay.selected.min(sessions.len().saturating_sub(1));
+        overlay.sessions = sessions;
+    }
+}
+
+/// The selected row's session id, if the list has rows.
+fn selected_session<W: Write>(app: &App<W>) -> Option<hephaestus_events::SessionId> {
+    let overlay = app.ui().overlay.as_ref()?;
+    overlay.sessions.get(overlay.selected).map(|s| s.id.clone())
+}
+
+/// Handle one key while the overlay is open (spec §5 (v2)'s key set). Ctrl+C is handled
+/// upstream in `session::handle_key`; everything not in the overlay's vocabulary is a
+/// quiet no-op — the composer is NOT reachable under a modal.
+pub fn handle_key<W: Write>(app: &mut App<W>, key: KeyEvent) -> Vec<Effect> {
+    if key.kind == KeyEventKind::Release {
+        return Vec::new();
+    }
+    match key.code {
+        KeyCode::Esc => {
+            app.ui_mut().overlay = None;
+            Vec::new()
+        }
+        KeyCode::Up => {
+            if let Some(overlay) = &mut app.ui_mut().overlay {
+                overlay.selected = overlay.selected.saturating_sub(1);
+            }
+            Vec::new()
+        }
+        KeyCode::Down => {
+            if let Some(overlay) = &mut app.ui_mut().overlay
+                && overlay.selected + 1 < overlay.sessions.len()
+            {
+                overlay.selected += 1;
+            }
+            Vec::new()
+        }
+        KeyCode::Enter => {
+            let Some(target) = selected_session(app) else {
+                return Vec::new();
+            };
+            // Enter switches and the overlay's job is done either way — switching to the
+            // current session is `switch_session`'s quiet no-op.
+            app.ui_mut().overlay = None;
+            app.switch_session(target)
+        }
+        KeyCode::Char('n') => {
+            app.ui_mut().overlay = None;
+            app.new_session()
+        }
+        KeyCode::Char('c') => {
+            let Some(target) = selected_session(app) else {
+                return Vec::new();
+            };
+            // Close the selected session, then refresh the (still-open) overlay so the
+            // row moves to the dimmed closed tail (spec §5 (v2)). No `stream/unsubscribe`
+            // first, deliberately: a closed session can never append again, so a leftover
+            // server-side subscription is inert — and skipping it keeps this a two-step
+            // chain under the one-request rule (spec §3.1).
+            let effects = app.issue_request(Request::CloseSession {
+                session: target,
+                reason: SessionEndReason::Closed,
+            });
+            if !effects.is_empty() {
+                app.set_pending_intent(PendingIntent::RefreshSessions);
+            }
+            effects
+        }
+        _ => Vec::new(),
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// Row formatting (spec §5 (v2): humane labels)
+// ---------------------------------------------------------------------------------------
+
+/// Milliseconds per minute/hour/day — plain calendar arithmetic for the relative-time
+/// labels (spec §5 (v2): UI-only arithmetic over `Timestamp` ms vs the injected clock).
+const MINUTE_MS: u64 = 60 * 1000;
+/// See [`MINUTE_MS`].
+const HOUR_MS: u64 = 60 * MINUTE_MS;
+/// See [`MINUTE_MS`].
+const DAY_MS: u64 = 24 * HOUR_MS;
+
+/// `then` relative to `now`, humanely: "just now" under a minute, then "Nm ago",
+/// "Nh ago", "Nd ago" (spec §5 (v2)). A `then` in the future (clock skew between the
+/// store's clock and ours) reads "just now" rather than inventing negative time.
+pub fn relative_time(now_ms: u64, then_ms: u64) -> String {
+    let elapsed = now_ms.saturating_sub(then_ms);
+    if elapsed < MINUTE_MS {
+        "just now".to_string()
+    } else if elapsed < HOUR_MS {
+        format!("{}m ago", elapsed / MINUTE_MS)
+    } else if elapsed < DAY_MS {
+        format!("{}h ago", elapsed / HOUR_MS)
+    } else {
+        format!("{}d ago", elapsed / DAY_MS)
+    }
+}
+
+/// The cwd's basename — the humane stand-in for a full path in a narrow row
+/// (spec §5 (v2)); a cwd of `/` (no basename) shows as itself.
+fn cwd_basename(cwd: &str) -> &str {
+    cwd.trim_end_matches('/')
+        .rsplit('/')
+        .next()
+        .filter(|s| !s.is_empty())
+        .unwrap_or(cwd)
+}
+
+/// One overlay row's text: relative time, turn count, cwd basename, short id, and the
+/// closed marker (spec §5 (v2)).
+fn row_text(summary: &SessionSummary, now_ms: u64) -> String {
+    // `last_turn` is the highest COMPLETED ordinal; +1 turns it into a count — the same
+    // derivation as `cli::session::next_turn_from`.
+    let turns = summary.last_turn.map(|t| t.0 + 1).unwrap_or(0);
+    let short: String = summary
+        .id
+        .as_str()
+        .chars()
+        .take(render::SHORT_ID_CHARS)
+        .collect();
+    let closed = if summary.closed { "  (closed)" } else { "" };
+    format!(
+        "{:<10} {:>3} {}  {:<18} {short}{closed}",
+        relative_time(now_ms, summary.updated_at.0),
+        turns,
+        if turns == 1 { "turn " } else { "turns" },
+        cwd_basename(&summary.cwd),
+    )
+}
+
+/// Draw the overlay into `area` (the transcript area — the composer and status bar stay
+/// visible beneath the modal, spec §5 (v2)).
+pub fn draw<W: Write>(frame: &mut Frame<'_>, app: &App<W>, area: Rect) {
+    let dim = Style::new().add_modifier(Modifier::DIM);
+    let mut lines: Vec<Line<'static>> = vec![Line::from(Span::styled(
+        "sessions",
+        Style::new().add_modifier(Modifier::BOLD),
+    ))];
+    let now_ms = app.now_ms();
+    if let Some(overlay) = &app.ui().overlay {
+        if overlay.sessions.is_empty() {
+            lines.push(Line::from(Span::styled("  (no sessions yet)", dim)));
+        }
+        for (index, summary) in overlay.sessions.iter().enumerate() {
+            let marker = if index == overlay.selected {
+                "▸ "
+            } else {
+                "  "
+            };
+            let mut style = if index == overlay.selected {
+                Style::new().add_modifier(Modifier::BOLD)
+            } else {
+                Style::new()
+            };
+            if summary.closed {
+                // Closed sessions sit dimmed at the bottom (spec §5 (v2)).
+                style = style.add_modifier(Modifier::DIM);
+            }
+            lines.push(Line::from(Span::styled(
+                format!("{marker}{}", row_text(summary, now_ms)),
+                style,
+            )));
+        }
+        lines.push(Line::default());
+        lines.push(Line::from(Span::styled(
+            "  ↑/↓ select · Enter switch · n new · c close session · Esc close",
+            dim,
+        )));
+    }
+    frame.render_widget(Paragraph::new(Text::from(lines)), area);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crossterm::event::KeyModifiers;
+    use hephaestus_events::{Seq, SessionId};
+    use hephaestus_protocol::{Capabilities, ServerMessage};
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+    use serde_json::json;
+
+    use crate::app::Clock;
+    use crate::app_event::AppEvent;
+    use crate::client::{Client, Connected};
+
+    /// The fixed "now" every test measures relative time against.
+    const NOW_MS: u64 = 1_700_000_000_000;
+
+    struct FixedClock;
+    impl Clock for FixedClock {
+        fn now_ms(&self) -> u64 {
+            NOW_MS
+        }
+    }
+
+    fn app() -> App<Vec<u8>> {
+        App::new(
+            Client::new(Vec::new()),
+            Connected {
+                capabilities: Capabilities::v1_without_loop(),
+                protocol_version: 0,
+                schema_version: 1,
+                server_version: "test".to_string(),
+            },
+            Box::new(FixedClock),
+            "/w/hephaestus".to_string(),
+        )
+    }
+
+    fn perform(app: &mut App<Vec<u8>>, effects: &[Effect]) {
+        for effect in effects {
+            match effect {
+                Effect::Send(request) => {
+                    app.client_mut()
+                        .send(request.clone())
+                        .expect("update only emits Send while the slot is empty");
+                }
+                Effect::Quit => {}
+            }
+        }
+    }
+
+    fn frame_event(value: serde_json::Value) -> AppEvent {
+        AppEvent::Frame(serde_json::from_value::<ServerMessage>(value).expect("canned frame"))
+    }
+
+    fn key(code: KeyCode) -> AppEvent {
+        AppEvent::Key(KeyEvent::new(code, KeyModifiers::NONE))
+    }
+
+    fn summary_json(
+        id: &str,
+        cwd: &str,
+        updated_at: u64,
+        last_turn: Option<u32>,
+        closed: bool,
+    ) -> serde_json::Value {
+        json!({
+            "id": id, "cwd": cwd, "model": "none",
+            "created_at": 0, "updated_at": updated_at, "next_seq": 0, "closed": closed,
+            "parent": null, "forked_from": null,
+            "last_turn": last_turn, "last_step": null
+        })
+    }
+
+    /// An app with the overlay open and three canned sessions installed (list issued via
+    /// `/sessions` and answered).
+    fn app_with_overlay() -> App<Vec<u8>> {
+        let mut app = app();
+        let mut effects = Vec::new();
+        for c in "/sessions".chars() {
+            effects.extend(app.update(key(KeyCode::Char(c))));
+        }
+        effects.extend(app.update(key(KeyCode::Enter)));
+        assert!(
+            matches!(
+                effects.as_slice(),
+                [Effect::Send(Request::ListSessions { .. })]
+            ),
+            "{effects:?}"
+        );
+        perform(&mut app, &effects);
+        let effects = app.update(frame_event(json!({
+            "jsonrpc": "2.0", "id": 1,
+            "result": {"type": "sessions", "sessions": [
+                // Server order scrambled on purpose: closed first, oldest in the middle.
+                summary_json("01JB2CCCC", "/w/other", NOW_MS - 3 * DAY_MS, Some(7), true),
+                summary_json("01JC4BBBB", "/w/scratch", NOW_MS - 30 * MINUTE_MS, None, false),
+                summary_json("01JD8AAAA", "/w/hephaestus", NOW_MS - 2 * HOUR_MS, Some(2), false),
+            ]}
+        })));
+        assert!(effects.is_empty());
+        app
+    }
+
+    fn snapshot(app: &mut App<Vec<u8>>, width: u16, height: u16) -> Vec<String> {
+        let backend = TestBackend::new(width, height);
+        let mut terminal = Terminal::new(backend).expect("test terminal");
+        terminal
+            .draw(|frame| crate::screens::draw(frame, app))
+            .expect("draw");
+        let buffer = terminal.backend().buffer();
+        (0..buffer.area.height)
+            .map(|y| {
+                (0..buffer.area.width)
+                    .map(|x| buffer.cell((x, y)).expect("cell inside area").symbol())
+                    .collect::<String>()
+                    .trim_end()
+                    .to_string()
+            })
+            .collect()
+    }
+
+    // The humane-labels snapshot (spec §5 (v2)): relative times, turn counts, cwd
+    // basenames, short ids; open sessions newest-first, closed dimmed at the bottom.
+    #[test]
+    fn overlay_snapshot_shows_humane_rows_sorted_open_first() {
+        let mut app = app_with_overlay();
+        let rows = snapshot(&mut app, 70, 10);
+        let all = rows.join("\n");
+        assert!(all.contains("sessions"), "{all}");
+        // Humane labels, not raw columns.
+        assert!(all.contains("30m ago"), "{all}");
+        assert!(all.contains("2h ago"), "{all}");
+        assert!(all.contains("3d ago"), "{all}");
+        assert!(all.contains("scratch"), "cwd basename, not the path: {all}");
+        assert!(!all.contains("/w/scratch"), "{all}");
+        // Turn counts: last_turn + 1, else 0.
+        assert!(all.contains("0 turns"), "{all}");
+        assert!(all.contains("3 turns"), "{all}");
+        assert!(all.contains("8 turns"), "{all}");
+        // Short ids only.
+        assert!(all.contains("01JC4BBB"), "{all}");
+        assert!(!all.contains("01JC4BBBB"), "short id — 8 chars: {all}");
+        // Order: open newest-first, closed at the bottom.
+        let scratch = rows.iter().position(|r| r.contains("scratch")).unwrap();
+        let heph = rows.iter().position(|r| r.contains("hephaestus")).unwrap();
+        let closed = rows.iter().position(|r| r.contains("(closed)")).unwrap();
+        assert!(scratch < heph && heph < closed, "{all}");
+        // The key footer and exactly one selection marker.
+        assert!(all.contains("Enter switch"), "{all}");
+        assert_eq!(rows.iter().filter(|r| r.contains('▸')).count(), 1, "{all}");
+        // The raw "model none" column of v1 is gone.
+        assert!(!all.contains("none"), "{all}");
+    }
+
+    // Enter switches to the selected session: resume (not watching) then subscribe, and
+    // the overlay closes (spec §5 (v2)).
+    #[test]
+    fn enter_switches_to_the_selected_session_and_closes_the_overlay() {
+        let mut app = app_with_overlay();
+        let effects = app.update(key(KeyCode::Enter));
+        assert!(
+            matches!(
+                effects.as_slice(),
+                [Effect::Send(Request::ResumeSession { session })]
+                    if session == &SessionId::new("01JC4BBBB")
+            ),
+            "the top (newest open) row is selected by default: {effects:?}"
+        );
+        assert!(app.ui().overlay.is_none(), "the overlay closed");
+        perform(&mut app, &effects);
+        let effects = app.update(frame_event(json!({
+            "jsonrpc": "2.0", "id": 2,
+            "result": {"type": "session_resumed",
+                       "summary": summary_json("01JC4BBBB", "/w/scratch", NOW_MS, None, false),
+                       "repaired": []}
+        })));
+        assert!(
+            matches!(
+                effects.as_slice(),
+                [Effect::Send(Request::Subscribe { session, from_seq: Seq(0) })]
+                    if session == &SessionId::new("01JC4BBBB")
+            ),
+            "the resume reply chains the subscribe: {effects:?}"
+        );
+    }
+
+    // ↑/↓ move and clamp; Esc closes without sending anything.
+    #[test]
+    fn selection_moves_clamps_and_esc_closes() {
+        let mut app = app_with_overlay();
+        assert!(app.update(key(KeyCode::Up)).is_empty());
+        for _ in 0..5 {
+            assert!(app.update(key(KeyCode::Down)).is_empty());
+        }
+        let overlay = app.ui().overlay.as_ref().expect("open");
+        assert_eq!(overlay.selected(), 2, "clamped to the last row");
+        assert!(app.update(key(KeyCode::Esc)).is_empty());
+        assert!(app.ui().overlay.is_none(), "Esc closed the overlay");
+    }
+
+    // n creates a fresh session in the process cwd — no prompts (spec §5 (v2)).
+    #[test]
+    fn n_creates_in_the_process_cwd_without_prompts() {
+        let mut app = app_with_overlay();
+        let effects = app.update(key(KeyCode::Char('n')));
+        assert!(
+            matches!(
+                effects.as_slice(),
+                [Effect::Send(Request::CreateSession { cwd, model, parent: None, forked_from: None })]
+                    if cwd == "/w/hephaestus" && model == "none"
+            ),
+            "{effects:?}"
+        );
+        assert!(app.ui().overlay.is_none(), "the overlay closed");
+    }
+
+    // c closes the SELECTED session and then refreshes the list; the overlay stays open.
+    #[test]
+    fn c_closes_the_selected_session_then_refreshes_the_list() {
+        let mut app = app_with_overlay();
+        let effects = app.update(key(KeyCode::Char('c')));
+        assert!(
+            matches!(
+                effects.as_slice(),
+                [Effect::Send(Request::CloseSession { session, reason: SessionEndReason::Closed })]
+                    if session == &SessionId::new("01JC4BBBB")
+            ),
+            "{effects:?}"
+        );
+        assert!(app.ui().overlay.is_some(), "the overlay stays open");
+        perform(&mut app, &effects);
+        let effects = app.update(frame_event(json!({
+            "jsonrpc": "2.0", "id": 2,
+            "result": {"type": "session_closed", "session": "01JC4BBBB"}
+        })));
+        assert!(
+            matches!(
+                effects.as_slice(),
+                [Effect::Send(Request::ListSessions { .. })]
+            ),
+            "the close reply triggers the list refresh: {effects:?}"
+        );
+    }
+
+    // An empty overlay: every session key is a quiet no-op, never a panic.
+    #[test]
+    fn empty_overlay_keys_are_quiet_no_ops() {
+        let mut app = app();
+        app.ui_mut().overlay = Some(OverlayState::default());
+        assert!(app.update(key(KeyCode::Enter)).is_empty());
+        assert!(app.update(key(KeyCode::Char('c'))).is_empty());
+        assert!(app.update(key(KeyCode::Up)).is_empty());
+        assert!(app.update(key(KeyCode::Down)).is_empty());
+        // The modal owns the keyboard: typed characters do NOT reach the composer.
+        assert!(app.update(key(KeyCode::Char('x'))).is_empty());
+        assert_eq!(app.ui().editor.text(), "");
+    }
+
+    // The relative-time table (spec §5 (v2)), including the future-skew clamp.
+    #[test]
+    fn relative_time_table() {
+        assert_eq!(relative_time(NOW_MS, NOW_MS - 30_000), "just now");
+        assert_eq!(relative_time(NOW_MS, NOW_MS - 5 * MINUTE_MS), "5m ago");
+        assert_eq!(relative_time(NOW_MS, NOW_MS - 2 * HOUR_MS), "2h ago");
+        assert_eq!(relative_time(NOW_MS, NOW_MS - 3 * DAY_MS), "3d ago");
+        assert_eq!(relative_time(NOW_MS, NOW_MS + HOUR_MS), "just now");
+    }
+
+    // The cwd-basename helper: last component, tolerant of trailing slashes and `/`.
+    #[test]
+    fn cwd_basename_table() {
+        assert_eq!(cwd_basename("/w/hephaestus"), "hephaestus");
+        assert_eq!(cwd_basename("/w/hephaestus/"), "hephaestus");
+        assert_eq!(cwd_basename("/"), "/");
+        assert_eq!(cwd_basename("relative"), "relative");
+    }
+}

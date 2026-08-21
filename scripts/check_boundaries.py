@@ -19,7 +19,22 @@ ALLOWED: dict[str, set[str]] = {
     "sandbox": set(),
     "core": {"events", "providers", "tools", "sandbox"},
     "server": {"core", "protocol", "events"},
-    "cli": {"server", "protocol", "events"},
+    # tui speaks the wire only: protocol + events, never server — tui-crate.md §2.1.
+    "tui": {"protocol", "events"},
+    # cli gained tui for the `hephaestus tui` subcommand (shared binary) — tui-crate.md §2.
+    "cli": {"server", "protocol", "events", "tui"},
+}
+
+# Internal dependencies allowed in `[dev-dependencies]` ONLY, on top of `ALLOWED`.
+#
+# Dev-dependencies do not propagate to dependents, so a dev-only edge never links the extra
+# crate into the shipped artifact — but it is still an edge someone chose, so it is declared
+# here deliberately rather than exempted wholesale (the same discipline as both maps above).
+DEV_ALLOWED: dict[str, set[str]] = {
+    # tui's layer-2 end-to-end suite (tui-crate-plan.md Task 9; tui-crate.md §9) spawns a
+    # REAL `Server` thread over real pipes from `crates/tui/tests/`. The tui LIBRARY still
+    # speaks the wire alone: protocol + events (tui-crate.md §2.1).
+    "tui": {"server"},
 }
 
 # The single source of truth for allowed EXTERNAL (non-`hephaestus-`) dependencies.
@@ -40,6 +55,9 @@ EXTERNAL: dict[str, set[str]] = {
     "core": {"serde", "serde_json", "tree-sitter", "tree-sitter-bash"},
     "server": {"serde", "serde_json", "rusqlite"},
     "cli": {"serde_json"},
+    # tui is where the rendering stack lives so cli never carries it; crossterm is named
+    # directly rather than reached via ratatui's re-export — tui-crate.md §2.1, §12 Q4.
+    "tui": {"ratatui", "crossterm", "serde", "serde_json"},
 }
 
 PREFIX = "hephaestus-"
@@ -61,14 +79,26 @@ def main() -> int:
             continue
         with open(manifest, "rb") as f:
             data = tomllib.load(f)
-        all_deps: set[str] = set()
-        for section in ("dependencies", "dev-dependencies", "build-dependencies"):
-            all_deps |= set(data.get(section, {}))
+        # Regular and build dependencies link into the shipped artifact: `ALLOWED` only.
+        shipped_deps: set[str] = set()
+        for section in ("dependencies", "build-dependencies"):
+            shipped_deps |= set(data.get(section, {}))
+        # Dev-dependencies compile only the crate's own tests: `ALLOWED` plus `DEV_ALLOWED`.
+        dev_deps: set[str] = set(data.get("dev-dependencies", {}))
+        all_deps = shipped_deps | dev_deps
 
-        internal = {d.removeprefix(PREFIX) for d in all_deps if d.startswith(PREFIX)}
+        internal = {d.removeprefix(PREFIX) for d in shipped_deps if d.startswith(PREFIX)}
         illegal = internal - ALLOWED[crate]
         for dep in sorted(illegal):
             failures.append(f"{crate}: illegal dependency on {dep} (allowed: {sorted(ALLOWED[crate]) or 'none'})")
+
+        internal_dev = {d.removeprefix(PREFIX) for d in dev_deps if d.startswith(PREFIX)}
+        illegal_dev = internal_dev - ALLOWED[crate] - DEV_ALLOWED.get(crate, set())
+        for dep in sorted(illegal_dev):
+            allowed_dev = sorted(ALLOWED[crate] | DEV_ALLOWED.get(crate, set()))
+            failures.append(
+                f"{crate}: illegal dev-dependency on {dep} (allowed: {allowed_dev or 'none'})"
+            )
 
         external = {d for d in all_deps if not d.startswith(PREFIX)}
         illegal_external = external - EXTERNAL[crate]

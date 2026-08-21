@@ -1,0 +1,25 @@
+[package]
+name = "hephaestus-tui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+hephaestus-protocol.workspace = true
+hephaestus-events.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+# The ratatui phase design.md 3.7 deferred to; version pinned once here, and crossterm is
+# named directly at the version ratatui 0.29 pins rather than reached through the re-export
+# (tui-crate.md §12 Q4).
+ratatui = "0.29"
+crossterm = "0.28"
+
+[dev-dependencies]
+# Layer-2 end-to-end ONLY (tui-crate-plan.md Task 9; tui-crate.md §9): the integration-test
+# crate in `tests/` spawns a REAL `Server` thread over real `std::io::pipe()`s. The shipped
+# library still speaks the wire alone — protocol + events, never server (tui-crate.md §2.1) —
+# because dev-dependencies do not propagate to dependents; `scripts/check_boundaries.py`
+# records this exemption deliberately in its DEV_ALLOWED map.
+hephaestus-server.workspace = true

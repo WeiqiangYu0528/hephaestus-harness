@@ -1,2 +1,7 @@
 /target
 .superpowers/
+.codegraph/
+__pycache__/
+*.db
+*.db-wal
+*.db-shm

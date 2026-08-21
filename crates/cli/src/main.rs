@@ -1,12 +1,15 @@
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
-//! Entrypoint: argv → `repl` | `serve` | `--help` (docs/design/cli-crate.md §2, §6).
+//! Entrypoint: argv → `repl` | `tui` | `serve` | `--help` (docs/design/cli-crate.md §2, §6;
+//! tui-crate.md §7).
 //!
 //! The whole topology in one place: opens the `SessionStore`, wires two `std::io::pipe()`
-//! pairs, spawns the server thread, connects a `Connection` to the other end, hands off to
-//! `hephaestus_cli::repl`. This is the ONLY file in the crate that touches
+//! pairs, spawns the server thread, and hands the client ends to `hephaestus_cli::repl` (a
+//! `Connection`) or `hephaestus_tui::run` (the ratatui client — same store, same pipes, same
+//! server thread; tui-crate.md §7). This is the ONLY file in the crate that touches
 //! `std::io::stdin`/`stdout` or calls `std::thread::spawn` (Global Constraint 7, 10) — every
-//! other module lives in `lib.rs` and is generic over `BufRead`/`Write`.
+//! other module lives in `lib.rs` and is generic over `BufRead`/`Write` — and it never names
+//! a ratatui type beyond the `hephaestus_tui::run` call itself (tui-crate.md §7).
 
 use std::io::BufReader;
 use std::path::{Path, PathBuf};
@@ -26,6 +29,7 @@ fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
         Some("repl") => run_repl(&db_path(&args[1..])),
+        Some("tui") => run_tui(&db_path(&args[1..]), continue_flag(&args[1..])),
         Some("serve") => run_serve(&db_path(&args[1..])),
         Some("--help") | Some("-h") | None => {
             print_help();
@@ -53,12 +57,26 @@ fn db_path(args: &[String]) -> PathBuf {
     PathBuf::from(DEFAULT_DB)
 }
 
+/// Whether `--continue` was passed (tui only — tui-crate.md §5 (v2)): resume the most
+/// recent open session whose cwd matches, instead of creating a fresh one. Same bare-scan
+/// reasoning as [`db_path`].
+fn continue_flag(args: &[String]) -> bool {
+    args.iter().any(|arg| arg == "--continue")
+}
+
 fn print_help() {
     println!("hephaestus 0.1.0-dev — event-sourced agent harness (pre-1.0)");
     println!();
     println!("Usage:");
     println!(
         "  hephaestus repl [--db PATH]   spawn the server thread over std::io::pipe(), run the REPL"
+    );
+    println!("  hephaestus tui [--db PATH] [--continue]");
+    println!(
+        "                                spawn the server thread over std::io::pipe(), run the ratatui client"
+    );
+    println!(
+        "                                (--continue resumes the latest open session in this directory)"
     );
     println!("  hephaestus serve [--db PATH]  run the server on stdin/stdout, nothing else");
     println!("  hephaestus --help             this text");
@@ -158,6 +176,55 @@ fn run_repl(db_path: &Path) -> ExitCode {
     shut_down(conn, server_thread, exit)
 }
 
+/// `hephaestus tui [--db PATH] [--continue]`: the `repl` topology verbatim (tui-crate.md
+/// §7) — same store, same two pipes, same server thread — with `hephaestus_tui::run` in
+/// the REPL's seat. `--continue` is passed through as `RunOptions` (tui-crate.md §5 (v2)).
+/// The TUI performs its own handshake, owns the terminal (raw mode + alternate screen),
+/// and on return has already restored the terminal and dropped the write half — which EOFs
+/// the server's reader exactly as `shut_down` does — so all that is left here is joining
+/// the server thread.
+fn run_tui(db_path: &Path, continue_session: bool) -> ExitCode {
+    let store = match open_store(db_path) {
+        Ok(store) => store,
+        Err(code) => return code,
+    };
+
+    let (a_read, a_write) = match std::io::pipe() {
+        Ok(pipe) => pipe,
+        Err(e) => {
+            eprintln!("failed to create pipe: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let (b_read, b_write) = match std::io::pipe() {
+        Ok(pipe) => pipe,
+        Err(e) => {
+            eprintln!("failed to create pipe: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    // The crate's one server thread (Global Constraint 7; the TUI's own two threads —
+    // reader and input — are spawned inside `hephaestus_tui::run`, tui-crate.md §3).
+    let server_thread = std::thread::spawn(move || {
+        let mut server = Server::new(store);
+        serve(&mut server, BufReader::new(a_read), b_write)
+    });
+
+    let exit = match hephaestus_tui::run(
+        BufReader::new(b_read),
+        a_write,
+        hephaestus_tui::RunOptions { continue_session },
+    ) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("{e}");
+            ExitCode::FAILURE
+        }
+    };
+    join_server(server_thread, exit)
+}
+
 /// Drops the client's writer half (EOFs the server's reader, letting `serve` return), joins
 /// the server thread, and folds any failure on that side into `exit` without ever masking a
 /// `repl::run` failure that already set it to `ExitCode::FAILURE`.
@@ -171,6 +238,16 @@ where
     W: std::io::Write,
 {
     drop(conn);
+    join_server(server_thread, exit)
+}
+
+/// The join half of `shut_down`, shared with `run_tui` (whose write half is dropped inside
+/// `hephaestus_tui::run` rather than here): joins the server thread and folds any failure on
+/// that side into `exit` without masking a client failure that already set it.
+fn join_server(
+    server_thread: std::thread::JoinHandle<Result<(), hephaestus_server::ServeError>>,
+    exit: ExitCode,
+) -> ExitCode {
     match server_thread.join() {
         Ok(Ok(())) => exit,
         Ok(Err(e)) => {

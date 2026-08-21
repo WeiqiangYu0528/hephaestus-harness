@@ -1,0 +1,181 @@
+# CLAUDE.md
+
+This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
+
+Hephaestus is an event-sourced coding-agent harness in Rust, built solo as a learning and
+research platform. Pre-1.0: no compatibility promises, no migrations.
+
+**Every subsystem already has a decided design with written rationale.** Read
+[docs/design.md](docs/design.md) before any architectural change, and the crate's own spec in
+`docs/design/<crate>-crate.md` before changing that crate. Do not silently re-decide something
+the docs decided; if the design looks wrong, say so and amend the spec in the same change.
+
+## Commands
+
+```bash
+cargo test --workspace                    # the gate: everything must be green
+cargo test -p hephaestus-core             # one crate
+cargo test -p hephaestus-core turn::      # one module's inline tests (substring filter)
+cargo test -p hephaestus-events --test worked_examples   # one integration-test file
+cargo clippy --all-targets -- -D warnings
+python3 scripts/check_boundaries.py       # crate dependency graph — must pass
+```
+
+Live provider tests hit real endpoints. They are `#[ignore]`d **and** env-gated, and skip
+loudly (stderr) rather than failing when the gate is closed:
+
+```bash
+HEPH_LIVE_PROVIDER_TESTS=1 ANTHROPIC_API_KEY=... cargo test -p hephaestus-providers --test live -- --ignored
+```
+
+Running the binary:
+
+```bash
+cargo run -p hephaestus-cli -- repl [--db PATH] [--config PATH]   # REPL + in-process server over pipes
+cargo run -p hephaestus-cli -- serve [--db PATH] [--config PATH]  # NDJSON JSON-RPC on stdin/stdout
+cargo run -p hephaestus-cli -- tui [--db PATH]                    # ratatui client + in-process server over pipes
+```
+
+`--db` defaults to `./hephaestus.db`, `--config` to `./hephaestus.toml` (if present).
+`HEPH_OPENAI_BASE_URL` / `HEPH_OPENAI_MODEL` / `HEPH_OPENAI_API_KEY` overlay the file
+(env > file > default). Without either, the server starts with no provider configured.
+The REPL has no line editing by design — run it under `rlwrap` for history.
+
+## Architecture
+
+An append-only SQLite event log is the single source of truth; the model-visible context is a
+**projection** over it. Compaction, oversized-output eviction, forking, replay, and metrics are
+all the same mechanism — a different projection, or a different event, over the same log.
+
+### Crate graph (enforced by `scripts/check_boundaries.py`)
+
+| Crate | Role | May depend on |
+|---|---|---|
+| `events` | Event vocabulary, `EventLog`, projection, closed-surface invariant | — |
+| `protocol` | JSON-RPC client API (+ future MCP-compatible extension API) | events |
+| `providers` | Anthropic + OpenAI-compatible, normalized into event vocabulary | events |
+| `tools` | read / write / edit / bash / grep / glob | events |
+| `sandbox` | `confine(argv, policy) → argv' + Enforcement`; macOS Seatbelt, file writes only | — |
+| `core` | Turn/step loop, steering, orchestrator gate, recovery ladder | events, providers, tools, sandbox |
+| `server` | Owns the SQLite log (single writer), serves the protocol | core, protocol, events |
+| `tui` | ratatui client: chat-first transcript, session overlay, line editing | protocol, events |
+| `cli` | `hephaestus` binary: REPL + TUI clients | server, protocol, events, tui |
+
+The script pins internal (`ALLOWED`), external (`EXTERNAL`), and dev-only (`DEV_ALLOWED` —
+currently just `tui`'s test-only `server` edge) dependencies. Adding any dependency means
+editing that map deliberately in the same commit, or the check fails.
+
+### The closed surface (`crates/events`)
+
+Exactly **five** event bodies may put bytes in front of the model: `Preamble`, `UserMessage`,
+`AssistantMessage`, `ToolResult`, `Shadow`. Everything else is a `JournalEvent` — logged,
+never model-visible. Do not add a sixth surface variant; if a change seems to need one, stop
+and report.
+
+- `EventLog::append` mints every `Seq` and rejects structurally illegal appends (`AppendError`).
+  Loading a session re-runs every check against every persisted row — no trusted fast path
+  (`crates/server/tests/load_budget.rs` is the evidence that this is affordable).
+- Surface coordinates (`SurfaceKey` = lane + slot) are *derived* from typed identity via
+  `SurfaceEvent::op()`, never stored — `Shadow` is the one exception, where the operation is
+  the payload.
+- `Shadow` is how anything leaves the model's view: `Supersede` (one node, e.g. evicted tool
+  output) or `Replace` (a whole range, compaction). History is never mutated or deleted.
+- `ModelContext` has no public constructor and no `Deserialize` impl. `project()` is the only
+  way to obtain one — that is how "model-visible ⟺ logged" crosses the crate boundary.
+- `SCHEMA_VERSION` is bumped on *any* event-vocabulary change; `PROTOCOL_VERSION` likewise for
+  the protocol. Pre-1.0 there are no migrations — a mismatched session or client is rejected.
+
+### The loop (`crates/core`)
+
+`turn.rs` runs pi's two-level loop: the inner loop steps while `stop_reason == ToolUse`; the
+outer loop drains the follow-up queue and reopens the *same* turn rather than starting a new
+one. `step.rs` is one model request end to end.
+
+Two rules shape `step.rs` and are easy to break accidentally:
+
+- **Overlap vs. causal order.** Tools start as their calls finish parsing, but
+  `ToolCallDispatched` events are buffered and only flushed *after* the `AssistantMessage`
+  lands. Starting a tool and logging its dispatch are separate acts.
+- **Speculation safety.** Only the side-effect-free tools (`read`, `grep`, `glob`) may start
+  before the `AssistantMessage` lands. A voided batch (`ToolBatchInvalidated`) must never have
+  already mutated the world.
+
+Other `core` load-bearing pieces: `orchestrator.rs` is the single choke point — no
+`tool.execute` is reachable without a preceding `Policy::decide` returning `Allow` (directly or
+via an `Ask` the `Approver` resolved); `policy.rs`/`bash.rs` decide from the tree-sitter-bash
+**parse tree**, never raw strings; `recovery.rs` owns the `ErrorClass → Recovery` ladder and is
+the only place a recovery may be decided; `eviction.rs` implements the oversized-output
+sequence (append full outcome first, then `Supersede` with a preview).
+
+**Every call an `AssistantMessage` declares gets exactly one `ToolResult` at its declared
+slot** — ran, skipped, denied, or truncated. A batch ending otherwise is a defect, not a
+degraded case: broken transcripts poison the log and the cache.
+
+### Seams
+
+`core` defines traits; the layers above and below implement them. Respect the direction.
+
+- `EventSink` (`core::sink`) — `core`'s only way to write or read context. `core` holds no
+  `EventLog`, opens no database, mints no `Seq`. `server` implements it over `SessionStore`.
+- `Policy` + `Approver` (`core`) — v1 is `AllowlistPolicy`; the deferred permission experiments
+  are alternative impls, not forks of the loop.
+- `confine(argv, policy) -> ConfinedCommand` (`sandbox`) — total: an unsupported platform is
+  *reported* as `Enforcement::Unenforced`, never an `Err`, so no caller can route around the
+  honesty label. Never drop the `Enforcement`; never try to construct one.
+- `FsOperations` / `ExecOperations` (`tools::ops`) — the only place `std::fs` /
+  `std::process::Command` appear. Tools are stateless functions of `(args, ToolContext, world)`
+  and hold no policy.
+- `Provider` / `ProviderStream` (`providers`) — dialect-specific wire types stay in
+  `providers::wire`; `core::ingredients` is the one place a concrete dialect is named.
+- `Clock` (`core`, `server`) — timestamps are injected, never `SystemTime::now()` in logic.
+
+### Server and client
+
+`server::dispatch::Server::handle` is a pure `(state, frame) -> Vec<frames>` function: no IO,
+no threads, so the whole protocol is testable without a socket. `transport.rs` is only NDJSON
+framing. `SessionStore` is the single writer and the only holder of the `rusqlite::Connection`.
+
+Capabilities are advertised at `initialize` as served vs. `not_yet_served`. `Steering`,
+`Approvals`, and `Compaction` are **not yet served**: `handle` is synchronous and flushes
+notifications only after the turn returns, so a mid-turn approval or steer would deadlock. The
+fix is the reader/writer thread split in `docs/design/server-crate.md` §6.1 — don't work around
+it locally.
+
+## Invariants and conventions
+
+Binding — violating one is a defect even if tests pass. (`AGENTS.md` carries the same hard
+rules in short form.)
+
+- **Cache-prefix stability.** Exactly one `Preamble` per session, authored at session start.
+  Nothing rewrites history; dynamic content (project instructions, skills, memory) enters as
+  append-only user messages. Cache breaks are instrumented with a *reason*.
+- **Constants cite provenance.** Every retry budget, timeout, or threshold carries a comment
+  naming the concrete incident or the peer harness default it came from. "Seemed reasonable" is
+  not provenance. `core`'s live in one module so the rule is auditable by reading one file.
+- **No async runtime.** No `tokio`, `async-std`, or `futures`. `providers` (`ureq`) and `tools`
+  are blocking; overlap uses `std::thread::scope`, one thread per in-flight call.
+- **Determinism.** No `HashMap`/`HashSet` anywhere iteration order can reach an event, a
+  serialized value, or a rendered string. Use `Vec`/`BTreeMap`.
+- **Lints.** Every crate starts `#![forbid(unsafe_code)]` + `#![deny(missing_docs)]`.
+  Edition 2024, default `cargo fmt` style.
+- **Test-first**, tests inline as `#[cfg(test)] mod tests` unless a spec says otherwise
+  (worked examples and end-to-end suites live in `crates/*/tests/`).
+- **No wildcard match arms on `SurfaceEvent`** — adding a variant must be a compile error.
+- v1 is Unix-only (`tools` assumes a Unix host); there is no `cfg(windows)` fallback.
+- Deferred capabilities (subagents, MCP/extension protocol, skills, memory, todo tool,
+  Linux sandboxing, shadow-summary compaction) are **experiments**: each needs a hypothesis and
+  a measurement plan in [docs/experiments/README.md](docs/experiments/README.md) before any
+  implementation. TUI (implemented — docs/design/tui-crate.md) has graduated all the way out:
+  its hypothesis is confirmed — the end-to-end suite passed against unchanged `protocol` and
+  `server` crates — and the result is recorded in the experiments README (2026-08-21).
+
+## Where the docs are
+
+- [docs/design.md](docs/design.md) — the decision table for the whole system, with provenance
+  from deep-research reports on 10 existing harnesses. Section numbers (2.3, 3.1, …) are cited
+  throughout the code; keep those references intact.
+- `docs/design/<crate>-crate.md` — per-crate spec: the contract, the seams, the rulings.
+- `docs/plans/<crate>-crate-plan.md` — the task-by-task implementation plan, each opening with
+  binding **Global Constraints** for that crate. Code comments cite these ("Global Constraint
+  18", "Task 6.5"); when behavior changes, amend the spec/plan in the same commit rather than
+  leaving the citation stale.

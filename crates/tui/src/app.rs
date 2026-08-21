@@ -1,0 +1,1768 @@
+//! App state and the pure update loop (plan Task 4; spec tui-crate.md §7, §5 (v2)).
+//!
+//! `App::update` is a pure state transition — `(state, AppEvent) → Vec<Effect>`, no IO
+//! (plan Global Constraint 10). [`Effect`] names a request to send or a terminal action to
+//! take, and `lib.rs::run` is the only place effects meet IO: `run` performs
+//! [`Effect::Send`] by calling `Client::send` through [`App::client_mut`], immediately after
+//! each `update` call and before the next event is received, so the in-flight slot this
+//! module consults is always accurate at `update` entry (spec §3.1, §7).
+//!
+//! v2 (spec §5 (v2)) made the app **chat-first**: there is one screen — the session screen —
+//! and the entry flow lands in a session immediately ([`App::entry`]: `session/create` in
+//! the process cwd, then `stream/subscribe`, or the `--continue` list→resume→subscribe
+//! chain). Incoming events feed two models at once: the append-only [`Transcript`] (the
+//! `/wire` raw view) and the [`ChatLog`] projection (the chat view). Frames route through
+//! [`crate::client::Client::route`] — a pure classification over the single in-flight slot
+//! (spec §3.1) — so this module never touches the wire.
+
+use std::io::Write;
+
+use hephaestus_events::{
+    ContentBlock, Event, EventBody, JournalEvent, MetricSample, Seq, SessionId, StepId,
+    SurfaceEvent, Timestamp, TurnEndReason, TurnId, TurnTrigger, UserMessage, UserOrigin,
+};
+use hephaestus_protocol::{
+    Capabilities, Capability, ErrorData, EventDraft, Notification, Request, Response, RpcError,
+    ServerMessage, SessionSummary,
+};
+
+use crate::app_event::AppEvent;
+use crate::chat::{ChatItem, ChatLog};
+use crate::client::{Client, Connected, Pending, Routed};
+use crate::render::{TurnStatus, turn_end_reason_tag};
+use crate::screens;
+use crate::screens::session::SessionState;
+use crate::transcript::{Block, BlockBody, Transcript};
+
+/// One tick, in milliseconds: 250 ms, the ratatui starter template's default tick rate,
+/// chosen over something faster because the spinner is the only animation and 4 Hz is
+/// legible (spec §3.3; plan Global Constraint 5).
+///
+/// Defined once, here, because the tick is app state's unit of elapsed time
+/// ([`TurnState::Running`]'s `since_ticks`); `lib.rs::run` (plan Task 9) derives its
+/// `recv_timeout` duration from this same constant so the loop and the arithmetic can never
+/// disagree.
+pub const TICK_MS: u64 = 250;
+
+/// The model the chat-first entry creates sessions with: `"none"`, the REPL's own create
+/// default (cli command.rs) — the honest placeholder for a build with no provider
+/// configuration; the status bar renders it as `no provider` (spec §5 (v2)).
+pub const NO_MODEL: &str = "none";
+
+/// The `session/list` page size: 50, the REPL's session/list default (cli repl.rs
+/// `Sessions` arm), reused by the `/sessions` overlay and the `--continue` entry list.
+pub const LIST_LIMIT: u32 = 50;
+
+/// Injected time source. The fallback `say` arm (spec §5.2) stamps its `EventDraft`s with
+/// it, and the `/sessions` overlay derives its relative-time labels from it (spec §5 (v2) —
+/// UI-only arithmetic). Workspace invariant: timestamps are injected, never
+/// `SystemTime::now()` in logic — same seam as `cli::session::Clock` and the server's store
+/// clock.
+pub trait Clock {
+    /// Milliseconds since the Unix epoch.
+    fn now_ms(&self) -> u64;
+}
+
+/// The real clock, for `lib.rs::run` (plan Task 9). Tests inject a fixed clock instead.
+pub struct SystemClock;
+
+impl Clock for SystemClock {
+    fn now_ms(&self) -> u64 {
+        // A clock before 1970 yields 0 rather than a panic — same tolerance as the cli's
+        // SystemClock: a nonsense timestamp is survivable, a crashed UI is not.
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0)
+    }
+}
+
+/// Turn state (plan Task 4: `Idle | Running { turn, since }`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum TurnState {
+    /// No `turn/submit` outstanding.
+    Idle,
+    /// A `turn/submit` is on the wire: the server is synchronously running the turn and its
+    /// events will arrive as one burst when it completes (spec §4).
+    Running {
+        /// The ordinal being run — derived at submit time from the session summary's
+        /// `last_turn` (the same derivation as `cli::session::next_turn_from`), for display
+        /// only: the server mints the real ordinal and `TurnSubmitted.turn` is authoritative.
+        /// The TUI keeps no `next_turn` counter (plan Global Constraint 3).
+        turn: TurnId,
+        /// Ticks observed since the submit — plan Task 4's `since`, measured in ticks
+        /// because `update` is pure and owns no clock (Constraint 10). One tick is
+        /// [`TICK_MS`], so elapsed seconds are derived, not measured; while a turn runs no
+        /// frames arrive (spec §4's burst), so ticks flow at the full 4 Hz.
+        since_ticks: u64,
+    },
+}
+
+/// What `update` asks `run` to do — spec §7: "`Effect` names a request to send or a
+/// terminal action to take, and `run` is the only place effects meet IO" (plan Global
+/// Constraint 10). Repainting is not an effect: `run` redraws after every event.
+#[derive(Clone, PartialEq, Debug)]
+pub enum Effect {
+    /// Send this request on the wire: `run` calls `Client::send` (via [`App::client_mut`])
+    /// with it, immediately, before the next event is received. `update` emits at most one
+    /// per call and only while the in-flight slot is empty (spec §3.1), so the send cannot
+    /// be refused.
+    Send(Request),
+    /// Restore the terminal — raw mode off, alternate screen left — and exit the loop,
+    /// dropping the write half so the server unwinds (spec §3.3 teardown; §5.3 `/quit`,
+    /// spec §5 (v2)'s Ctrl+C).
+    Quit,
+}
+
+/// The follow-up step of a multi-step session flow, held as an INTENT rather than a built
+/// request because the next step may need data only the in-flight reply carries, and
+/// because effects are performed by `run` between updates, so "send B only after A's reply
+/// lands" must live in state (plan Task 6; Global Constraint 2: one request after the
+/// other, never pipelined). Intents CHAIN: consuming one may install the next (the v2
+/// unsubscribe → resume → subscribe walk — spec §5 (v2)).
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum PendingIntent {
+    /// When the in-flight reply lands Ok, subscribe to the then-current session with
+    /// `stream/subscribe { from_seq: 0 }` — the subscription is the transcript's only data
+    /// source (spec §5.1), for the create, resume, and `--continue` paths alike.
+    SubscribeCurrent,
+    /// When the in-flight reply lands Ok, refresh the `/sessions` overlay with
+    /// `session/list` (the close-session flow — spec §5 (v2)).
+    RefreshSessions,
+    /// The `--continue` entry chain (spec §5 (v2)): the in-flight `session/list` reply
+    /// stashes the newest open cwd-matching session ([`App::on_response`]'s `Sessions`
+    /// arm), and consuming this intent resumes it — or falls back to `session/create` —
+    /// then chains [`PendingIntent::SubscribeCurrent`].
+    ContinueFromList,
+    /// The switch-session chain (spec §5 (v2)): after the in-flight `stream/unsubscribe`
+    /// reply, resume this session, then chain [`PendingIntent::SubscribeCurrent`].
+    ResumeTarget(SessionId),
+    /// The new-session chain (spec §5 (v2)): after the in-flight `stream/unsubscribe`
+    /// reply, create a fresh session in the process cwd, then chain
+    /// [`PendingIntent::SubscribeCurrent`].
+    NewSession,
+}
+
+/// Token totals accumulated from `Metric { Tokens { .. } }` journal events, for the status
+/// bar's `12.3k in / 4.1k out` segment (spec §5 (v2)). `input` folds `cache_read` and
+/// `cache_write` in — cached tokens are still tokens the model consumed, just billed
+/// differently, and one honest "in" number beats three small ones on a one-line bar.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub struct TokenTotals {
+    /// Input tokens: prompt + cache reads + cache writes.
+    pub input: u64,
+    /// Output tokens.
+    pub output: u64,
+}
+
+/// The whole client-side state: the session screen's UI state, the current session, the
+/// turn state, the queued submit, the [`Client`] (which owns the single in-flight slot),
+/// the raw [`Transcript`] and the [`ChatLog`] projection (plan Task 4; spec §7, §5 (v2)).
+///
+/// Generic over `W` because the `Client` holds the transport's write half; tests use a
+/// `Vec<u8>`. `App` itself never writes — only `run`, performing [`Effect::Send`], does.
+pub struct App<W: Write> {
+    /// The transport edge: id minting, the in-flight slot, frame classification.
+    client: Client<W>,
+    /// The handshake's yield (spec §3.2): capabilities feed the say branch (spec §5.2) and
+    /// the affordance gate (spec §4, Constraint 4); the versions feed `/status`
+    /// (spec §5 (v2) — the SERVER's numbers, because the far end of the pipe may be any
+    /// build).
+    connected: Connected,
+    /// Time source (see [`Clock`]); injected, never read from the system inside `update`
+    /// logic paths that tests drive.
+    clock: Box<dyn Clock>,
+    /// The canonicalized process working directory, injected by `run` (spec §5 (v2)):
+    /// entry creates the session here, `/new` creates here, and `--continue` matches
+    /// against it. Injected rather than read from `std::env` so tests stay hermetic.
+    cwd: String,
+    /// The one screen's UI state (spec §5 (v2): chat-first, no picker screen): editor,
+    /// scroll, subscription bookkeeping, and the `/sessions` overlay.
+    ui: SessionState,
+    /// The current session's summary, as the server last reported it. `last_turn` is
+    /// updated only from server-confirmed data (a `TurnSubmitted` or fallback-say `Appended`
+    /// reply) — a mirror of the log, never a client-side counter (Constraint 3).
+    session: Option<SessionSummary>,
+    /// Turn state for the status bar (spec §5 (v2)).
+    turn: TurnState,
+    /// The queued-submit slot: at most ONE line waits while a request is in flight and is
+    /// dispatched when the slot frees (spec §3.1's ruling; plan Global Constraint 2).
+    queued_submit: Option<String>,
+    /// `Some(ordinal)` while a fallback say `log/append` is in flight: on the `Appended`
+    /// reply the summary's `last_turn` is set to this server-confirmed ordinal (the batch's
+    /// last draft is `TurnEnded { turn }`); on an error reply it is discarded — the same
+    /// rollback the REPL performs via `rewind_turn` (cli repl.rs `say` arm).
+    fallback_say: Option<TurnId>,
+    /// The terminal-error state (plan Task 4 test 4): set on [`AppEvent::ServerClosed`].
+    /// Once closed, nothing sends and input is refused with a notice — the wire is gone.
+    closed: bool,
+    /// The session-flow follow-up (plan Task 6): fired when the in-flight reply lands Ok,
+    /// dropped when it lands as an error (the chain's first step failed, so its second
+    /// step has nothing to stand on).
+    pending_intent: Option<PendingIntent>,
+    /// The `--continue` pick, stashed by the `Sessions` reply while
+    /// [`PendingIntent::ContinueFromList`] is pending: the newest open session whose cwd
+    /// matches [`App::cwd`], or `None` when the fallback create should run (spec §5 (v2)).
+    continue_choice: Option<SessionId>,
+    /// The `/wire` toggle (spec §5 (v2)): while on, the transcript area shows the RAW view
+    /// (the append-only [`Transcript`]: v1 event lines + frame traces) instead of the chat
+    /// projection. Lives here — not in screen state — because the incoming funnel
+    /// ([`App::update`]'s `Frame` arm) and the outgoing funnel (the effects `update`
+    /// returns) are both this struct's.
+    wire_trace: bool,
+    /// The append-only raw log (spec §6) — every wire event and trace line, the `/wire`
+    /// view's data.
+    transcript: Transcript,
+    /// The chat projection (spec §5 (v2)) — the default view's data.
+    chat: ChatLog,
+    /// Token totals from `Metric { Tokens }` events, `None` until the first sample
+    /// (spec §5 (v2): the status bar shows the segment only once tokens have been seen).
+    tokens: Option<TokenTotals>,
+}
+
+impl<W: Write> App<W> {
+    /// Builds the app in its start state: empty session screen, no session, idle turn,
+    /// empty transcript and chat. `connected` comes from `Client::handshake` (spec §3.2),
+    /// which `run` performs before constructing the `App`; `cwd` is the canonicalized
+    /// process working directory `run` resolved (spec §5 (v2)). Tests build canned ones.
+    pub fn new(
+        client: Client<W>,
+        connected: Connected,
+        clock: Box<dyn Clock>,
+        cwd: String,
+    ) -> Self {
+        App {
+            client,
+            connected,
+            clock,
+            cwd,
+            ui: SessionState::default(),
+            session: None,
+            turn: TurnState::Idle,
+            queued_submit: None,
+            fallback_say: None,
+            closed: false,
+            pending_intent: None,
+            continue_choice: None,
+            wire_trace: false,
+            transcript: Transcript::new(),
+            chat: ChatLog::new(),
+            tokens: None,
+        }
+    }
+
+    /// The chat-first entry flow (spec §5 (v2)), issued by `run` once, right after the
+    /// handshake: `session/create { cwd, model: "none" }` then — via the pending intent —
+    /// `stream/subscribe { from_seq: 0 }`. With `continue_session` the chain is
+    /// `session/list` → resume the newest open cwd-matching session (or fall back to
+    /// create) → subscribe, one request at a time (Global Constraint 2).
+    pub fn entry(&mut self, continue_session: bool) -> Vec<Effect> {
+        if continue_session {
+            let effects = self.issue_request(Request::ListSessions {
+                limit: LIST_LIMIT,
+                cwd: None,
+            });
+            if !effects.is_empty() {
+                self.pending_intent = Some(PendingIntent::ContinueFromList);
+            }
+            effects
+        } else {
+            let effects = self.issue_request(Request::CreateSession {
+                cwd: self.cwd.clone(),
+                model: NO_MODEL.to_string(),
+                parent: None,
+                forked_from: None,
+            });
+            if !effects.is_empty() {
+                self.pending_intent = Some(PendingIntent::SubscribeCurrent);
+            }
+            effects
+        }
+    }
+
+    /// The transport edge, read-only (in-flight inspection).
+    pub fn client(&self) -> &Client<W> {
+        &self.client
+    }
+
+    /// The transport edge, mutable — for `run` (and layer-1 tests standing in for it) to
+    /// perform [`Effect::Send`] via `Client::send`. `update` itself never calls `send`
+    /// (Constraint 10: only `run` touches the transport).
+    pub fn client_mut(&mut self) -> &mut Client<W> {
+        &mut self.client
+    }
+
+    /// Capabilities from the handshake (spec §3.2).
+    pub fn capabilities(&self) -> &Capabilities {
+        &self.connected.capabilities
+    }
+
+    /// The protocol version the SERVER reported at `initialize` — `/status`'s `protocol P`
+    /// (spec §5 (v2); pre-1.0, a mismatch is a rejection, and the number on screen is the
+    /// first thing a bug report needs).
+    pub fn protocol_version(&self) -> u32 {
+        self.connected.protocol_version
+    }
+
+    /// The event schema version the SERVER reported at `initialize` — `/status`'s
+    /// `schema S` (spec §5 (v2)).
+    pub fn schema_version(&self) -> u32 {
+        self.connected.schema_version
+    }
+
+    /// The server build's own version string, from the handshake (spec §3.2).
+    pub fn server_version(&self) -> &str {
+        &self.connected.server_version
+    }
+
+    /// The canonicalized process working directory the entry flow creates sessions in
+    /// (spec §5 (v2)).
+    pub fn cwd(&self) -> &str {
+        &self.cwd
+    }
+
+    /// The current wall-clock instant, from the injected clock — the `/sessions` overlay's
+    /// relative-time labels are computed against this at draw time (spec §5 (v2), UI-only
+    /// arithmetic).
+    pub fn now_ms(&self) -> u64 {
+        self.clock.now_ms()
+    }
+
+    /// The session screen's UI state.
+    pub fn ui(&self) -> &SessionState {
+        &self.ui
+    }
+
+    /// The session screen's UI state, mutable — the screen module owns its fields through
+    /// this.
+    pub fn ui_mut(&mut self) -> &mut SessionState {
+        &mut self.ui
+    }
+
+    /// The current session's summary, as the server last reported it.
+    pub fn session(&self) -> Option<&SessionSummary> {
+        self.session.as_ref()
+    }
+
+    /// Turn state.
+    pub fn turn(&self) -> TurnState {
+        self.turn
+    }
+
+    /// Turn state converted to the status bar's vocabulary (`render::status_line` input):
+    /// ticks become whole elapsed seconds via [`TICK_MS`], and the tick count doubles as the
+    /// spinner frame counter (`status_line` indexes modulo the frame set's length).
+    pub fn turn_status(&self) -> TurnStatus {
+        match self.turn {
+            TurnState::Idle => TurnStatus::Idle,
+            TurnState::Running { turn, since_ticks } => TurnStatus::Running {
+                turn,
+                elapsed_secs: since_ticks * TICK_MS / 1000,
+                spinner_frame: since_ticks as usize,
+            },
+        }
+    }
+
+    /// The queued-submit slot's content, if a line is waiting (spec §3.1).
+    pub fn queued_submit(&self) -> Option<&str> {
+        self.queued_submit.as_deref()
+    }
+
+    /// Whether the server closed the connection — the terminal-error state (plan Task 4
+    /// test 4). The banner is in the transcript; nothing sends any more.
+    pub fn is_closed(&self) -> bool {
+        self.closed
+    }
+
+    /// Queue `intent` to fire when the in-flight request's reply lands Ok (plan Task 6).
+    /// Callers set it in the same breath as the send whose reply it rides on; an error
+    /// reply drops it.
+    pub fn set_pending_intent(&mut self, intent: PendingIntent) {
+        self.pending_intent = Some(intent);
+    }
+
+    /// The queued session-flow follow-up, if any.
+    pub fn pending_intent(&self) -> Option<&PendingIntent> {
+        self.pending_intent.as_ref()
+    }
+
+    /// Whether the `/wire` raw view is on (spec §5 (v2)).
+    pub fn wire_trace(&self) -> bool {
+        self.wire_trace
+    }
+
+    /// Toggle the `/wire` raw view (spec §5 (v2)); returns the new state so the command can
+    /// say which way it flipped.
+    pub fn toggle_wire_trace(&mut self) -> bool {
+        self.wire_trace = !self.wire_trace;
+        self.wire_trace
+    }
+
+    /// The append-only raw transcript (spec §6) — the `/wire` view's data.
+    pub fn transcript(&self) -> &Transcript {
+        &self.transcript
+    }
+
+    /// The raw transcript, mutable — kept for the trace pushes and tests; append-only by
+    /// the `Transcript` API itself.
+    pub fn transcript_mut(&mut self) -> &mut Transcript {
+        &mut self.transcript
+    }
+
+    /// The chat projection (spec §5 (v2)) — the default view's data.
+    pub fn chat(&self) -> &ChatLog {
+        &self.chat
+    }
+
+    /// Token totals from `Metric { Tokens }` events, `None` until the first sample
+    /// (spec §5 (v2)).
+    pub fn tokens(&self) -> Option<TokenTotals> {
+        self.tokens
+    }
+
+    /// Push a notice into BOTH views (spec §5 (v2): the chat and `/wire` views are two
+    /// renderings of one conversation; local notices belong to both).
+    pub fn push_notice(&mut self, text: impl Into<String>) {
+        let text = text.into();
+        self.transcript.push(Block::notice(text.clone()));
+        self.chat.push(ChatItem::Notice(text));
+    }
+
+    /// Push an error banner into both views (transport failures, stray ids, the closed
+    /// connection).
+    pub fn push_banner(&mut self, text: impl Into<String>) {
+        let text = text.into();
+        self.transcript.push(Block::banner(text.clone()));
+        self.chat.push(ChatItem::Warning(text));
+    }
+
+    /// Push a server-typed RPC error into both views.
+    fn push_error(&mut self, error: RpcError) {
+        self.transcript.push(Block {
+            seq: None,
+            body: BlockBody::Error(error.clone()),
+        });
+        self.chat.push(ChatItem::Error(error));
+    }
+
+    /// Install `summary` as the current session: fresh transcript, chat, and token totals
+    /// (a *different* session's scrollback, refilled by the `stream/subscribe
+    /// { from_seq: 0 }` replay — spec §5.1), idle turn, empty queue, overlay closed. The
+    /// EDITOR is deliberately preserved (spec §5 (v2)): the chat-first entry means a user
+    /// may already be typing while `session/create` is in flight, and installing the reply
+    /// must not eat the draft.
+    pub fn set_session(&mut self, summary: SessionSummary) {
+        self.session = Some(summary);
+        self.turn = TurnState::Idle;
+        self.queued_submit = None;
+        self.fallback_say = None;
+        self.transcript = Transcript::new();
+        self.chat = ChatLog::new();
+        self.tokens = None;
+        self.ui.subscribed = false;
+        self.ui.scroll_top = None;
+        self.ui.overlay = None;
+    }
+
+    /// Switch to `target` (the `/sessions` overlay's Enter — spec §5 (v2)): unsubscribe the
+    /// current session if watching, then resume, then subscribe — one request at a time via
+    /// the intent chain. Switching to the session already current is a quiet no-op.
+    pub fn switch_session(&mut self, target: SessionId) -> Vec<Effect> {
+        if self.session.as_ref().is_some_and(|s| s.id == target) {
+            return Vec::new();
+        }
+        match (self.ui.subscribed, self.session.as_ref()) {
+            (true, Some(current)) => {
+                let session = current.id.clone();
+                let effects = self.issue_request(Request::Unsubscribe { session });
+                if !effects.is_empty() {
+                    self.pending_intent = Some(PendingIntent::ResumeTarget(target));
+                }
+                effects
+            }
+            _ => {
+                let effects = self.issue_request(Request::ResumeSession { session: target });
+                if !effects.is_empty() {
+                    self.pending_intent = Some(PendingIntent::SubscribeCurrent);
+                }
+                effects
+            }
+        }
+    }
+
+    /// Start a fresh session in the process cwd (`/new`, and the overlay's `n` —
+    /// spec §5 (v2)): unsubscribe the current session if watching, then create, then
+    /// subscribe — the same intent chain as [`App::switch_session`]. No prompts: the old
+    /// cwd/model create-prompt flow is retired (spec §5 (v2)).
+    pub fn new_session(&mut self) -> Vec<Effect> {
+        match (self.ui.subscribed, self.session.as_ref()) {
+            (true, Some(current)) => {
+                let session = current.id.clone();
+                let effects = self.issue_request(Request::Unsubscribe { session });
+                if !effects.is_empty() {
+                    self.pending_intent = Some(PendingIntent::NewSession);
+                }
+                effects
+            }
+            _ => {
+                let effects = self.issue_request(Request::CreateSession {
+                    cwd: self.cwd.clone(),
+                    model: NO_MODEL.to_string(),
+                    parent: None,
+                    forked_from: None,
+                });
+                if !effects.is_empty() {
+                    self.pending_intent = Some(PendingIntent::SubscribeCurrent);
+                }
+                effects
+            }
+        }
+    }
+
+    /// Pure state transition — `(state, AppEvent) → Vec<Effect>`, no IO (spec §7; plan
+    /// Global Constraint 10). Only `lib.rs::run` performs the returned effects.
+    pub fn update(&mut self, event: AppEvent) -> Vec<Effect> {
+        // `/wire` incoming half (spec §5 (v2)): while the raw view is on, every frame both
+        // directions is recorded as a dim trace line. This arm is the one funnel every
+        // incoming frame passes through; the outgoing half traces the effects this update
+        // returns, below.
+        if self.wire_trace
+            && let AppEvent::Frame(message) = &event
+        {
+            let line = serde_json::to_string(message)
+                .expect("a decoded ServerMessage always re-serializes");
+            self.transcript.push(Block {
+                seq: None,
+                body: BlockBody::Trace {
+                    outgoing: false,
+                    line,
+                },
+            });
+        }
+        let effects = match event {
+            AppEvent::Frame(message) => self.on_frame(message),
+            AppEvent::BadFrame { line, error } => {
+                // Never silently dropped (spec §3): the undecodable line is a banner.
+                self.push_banner(format!("bad frame: {error} — line: {line}"));
+                Vec::new()
+            }
+            AppEvent::ServerClosed => {
+                // The terminal-error state (plan Task 4 test 4): the wire is gone, so
+                // nothing can be in flight, running, queued, or intended any more. Idle,
+                // not a spinner over a dead connection.
+                self.closed = true;
+                self.turn = TurnState::Idle;
+                self.queued_submit = None;
+                self.fallback_say = None;
+                self.pending_intent = None;
+                self.push_banner("server closed the connection");
+                Vec::new()
+            }
+            AppEvent::Key(key) => {
+                // Key routing is the session screen's business — `app.rs` only routes.
+                // The no-affordance gate of spec §4 (plan Global Constraint 4) holds
+                // structurally: the screen module constructs no approval, steering, or
+                // compaction request for any key — plan Task 4 test 6 pins it.
+                screens::session::handle_key(self, key)
+            }
+            AppEvent::Resize(_, _) => {
+                // `run` redraws after every event; a resize needs no effect of its own.
+                Vec::new()
+            }
+            AppEvent::Tick => {
+                // The idle heartbeat drives the spinner and the elapsed display (spec §3.3);
+                // it does nothing while Idle (plan Task 4 test 5).
+                if let TurnState::Running { since_ticks, .. } = &mut self.turn {
+                    *since_ticks += 1;
+                }
+                Vec::new()
+            }
+        };
+        // `/wire` outgoing half. The trace shows the request as `{"method":…,"params":…}` —
+        // the id is minted by `Client::send` only when `run` performs the effect, after
+        // this pure function returns (Constraint 10), so the envelope cannot be shown here;
+        // incoming traces carry the full frame.
+        if self.wire_trace {
+            for effect in &effects {
+                if let Effect::Send(request) = effect {
+                    let line = serde_json::to_string(request)
+                        .expect("a Request built from valid values always serializes");
+                    self.transcript.push(Block {
+                        seq: None,
+                        body: BlockBody::Trace {
+                            outgoing: true,
+                            line,
+                        },
+                    });
+                }
+            }
+        }
+        effects
+    }
+
+    /// Plain-text input submitted from the composer (spec §5.2): builds `say` per the
+    /// capability branch, or queues the line while a request is in flight (spec §3.1 —
+    /// "an input submit is queued and dispatched when the slot frees").
+    pub fn submit_line(&mut self, text: String) -> Vec<Effect> {
+        if self.closed {
+            self.push_notice("the server connection is closed — input not sent");
+            return Vec::new();
+        }
+        if self.client.in_flight().is_some() {
+            if self.queued_submit.is_none() {
+                // Queued silently: spec §8 — "a second Enter queues it rather than
+                // sending"; the queued line shows in the status area, not the transcript.
+                self.queued_submit = Some(text);
+            } else {
+                // Spec §3.1 rules ONE queued line and is silent on a third submit. Ruling
+                // here: refuse with a notice rather than overwrite — silently losing
+                // either line would be dishonest.
+                self.push_notice(
+                    "a line is already queued — wait for the in-flight request \
+                     (one request at a time, tui-crate.md §3.1)",
+                );
+            }
+            return Vec::new();
+        }
+        self.send_say(text)
+    }
+
+    /// A protocol request issued by a slash command or a screen action. While a request is
+    /// in flight it is REFUSED with a notice — commands never queue, only input submits do
+    /// (spec §3.1).
+    pub fn issue_request(&mut self, request: Request) -> Vec<Effect> {
+        if self.closed {
+            self.push_notice(format!(
+                "the server connection is closed — {} not sent",
+                request.method()
+            ));
+            return Vec::new();
+        }
+        if let Some(pending) = self.client.in_flight() {
+            let notice = format!(
+                "{} refused: {} is still in flight (one request at a time, \
+                 tui-crate.md §3.1)",
+                request.method(),
+                pending.method
+            );
+            self.push_notice(notice);
+            return Vec::new();
+        }
+        vec![Effect::Send(request)]
+    }
+
+    /// Build the `say` for `text` on a free slot (spec §5.2's capability branch) and emit
+    /// the send effect. Callers guarantee the in-flight slot is empty.
+    fn send_say(&mut self, text: String) -> Vec<Effect> {
+        let Some(summary) = &mut self.session else {
+            self.push_notice("no session yet — still connecting");
+            return Vec::new();
+        };
+        let session = summary.id.clone();
+        // The ordinal, derived from the summary's `last_turn` at submit time — the same
+        // derivation as `cli::session::next_turn_from`, and never a client-side counter
+        // (plan Global Constraint 3). On the served path it is display-only; the server
+        // mints the real one.
+        let next = TurnId(summary.last_turn.map(|t| t.0 + 1).unwrap_or(0));
+        if self
+            .connected
+            .capabilities
+            .serves(Capability::TurnExecution)
+        {
+            self.turn = TurnState::Running {
+                turn: next,
+                since_ticks: 0,
+            };
+            vec![Effect::Send(Request::SubmitTurn {
+                session,
+                content: vec![ContentBlock::text(text)],
+            })]
+        } else {
+            // The fallback arm, kept from cli spec §3.2/§3.3 (spec §5.2): against an older
+            // server without TurnExecution, fabricate the same five-event batch and say so
+            // inline. No Running state: nothing is executing — the append returns when the
+            // log has it.
+            self.push_notice("(pre-core: fabricating turn structure — cli-crate.md §3.2)");
+            let events = say_drafts(next, Timestamp(self.clock.now_ms()), &text);
+            self.fallback_say = Some(next);
+            vec![Effect::Send(Request::Append { session, events })]
+        }
+    }
+
+    /// Route one decoded frame through the client's pure classifier (spec §3.1) and apply
+    /// its consequence to app state.
+    fn on_frame(&mut self, message: ServerMessage) -> Vec<Effect> {
+        match self.client.route(message) {
+            Routed::Notification(note) => {
+                self.on_notification(note);
+                Vec::new()
+            }
+            Routed::Reply { pending, outcome } => self.on_reply(pending, outcome),
+            Routed::Stray { response } => {
+                // Spec §3.1: a banner that names the stray id is the honest rendering of a
+                // server bug or a crossed wire — never a panic, never dropped.
+                self.push_banner(format!(
+                    "stray response id {:?} matches no outstanding request",
+                    response.id
+                ));
+                Vec::new()
+            }
+        }
+    }
+
+    /// One server notification. `update` handles a notification identically on either side
+    /// of a response (spec §3.1) — this is called from exactly one place for both shapes.
+    fn on_notification(&mut self, note: Notification) {
+        match note {
+            // `session` is deliberately unchecked: this client holds one connection and at
+            // most one server-side subscription, and the only session it could have stopped
+            // watching is one it closed — which can never append again (StoreError::
+            // SessionClosed). Revisit if the server ever multiplexes subscriptions.
+            Notification::Event { session: _, event } => {
+                // The one funnel every wire event passes through: the raw log gets its
+                // block (arrival order IS seq order by the server's no-gap/no-duplicate
+                // subscription contract, server spec §6.2), the status bar its token
+                // sample, and the chat its projection (spec §5 (v2)).
+                self.project_event(&event);
+                self.transcript.push(Block::event(event));
+            }
+            Notification::ApprovalRequest {
+                approval,
+                session: _,
+                request,
+            } => {
+                // Approvals is `not_yet_served` in every current build (spec §4), and no
+                // affordance may render while it is (plan Global Constraint 4) — the
+                // affordance itself is the work spec §10 defers to the server split. Until
+                // then, a notice is the honest rendering: the request is noted, and
+                // nothing pretends it can be answered.
+                self.push_notice(format!(
+                    "approval {} requested: {} — no approval affordance in this build \
+                     (tui-crate.md §4)",
+                    approval.0, request.summary
+                ));
+            }
+        }
+    }
+
+    /// Fold one wire event into the presentation models (spec §5 (v2)): accumulate
+    /// `Metric { Tokens }` into the status bar's totals, then project into the chat.
+    fn project_event(&mut self, event: &Event) {
+        if let EventBody::Journal(JournalEvent::Metric {
+            sample:
+                MetricSample::Tokens {
+                    model: _,
+                    input,
+                    output,
+                    cache_read,
+                    cache_write,
+                },
+        }) = &event.body
+        {
+            let totals = self.tokens.get_or_insert_with(TokenTotals::default);
+            // Cache reads/writes fold into "in" — see `TokenTotals`'s doc.
+            totals.input += input + cache_read + cache_write;
+            totals.output += output;
+        }
+        self.chat.push_event(event);
+    }
+
+    /// The in-flight request's answer. The slot is free again afterwards, so the
+    /// session-flow intent — and failing that, the queued submit — is dispatched here
+    /// (spec §3.1; plan Task 6).
+    fn on_reply(&mut self, pending: Pending, outcome: Result<Response, RpcError>) -> Vec<Effect> {
+        let succeeded = outcome.is_ok();
+        match outcome {
+            Ok(response) => self.on_response(response),
+            Err(error) => {
+                // A failed turn/submit ends the running state — the server answered, the
+                // turn is not running (its error is the answer).
+                if pending.method == "turn/submit" {
+                    self.turn = TurnState::Idle;
+                }
+                // A failed fallback say never happened server-side: discard the ordinal
+                // without mirroring it (the REPL's `rewind_turn` rollback, cli repl.rs).
+                if pending.method == "log/append" {
+                    self.fallback_say = None;
+                }
+                if pending.method == "turn/submit" && is_no_provider(&error) {
+                    // THE HONEST NO-PROVIDER NOTICE (spec §5 (v2)): the friendly line in
+                    // the chat view; the raw typed error stays in the /wire view. One
+                    // wording note against the spec's draft: the server rejects BEFORE any
+                    // append (`dispatch_submit_turn` fails the ingredients build first),
+                    // so the message was NOT logged — saying so would be a lie, and this
+                    // crate does not lie (spec §4's honesty rule).
+                    self.transcript.push(Block {
+                        seq: None,
+                        body: BlockBody::Error(error),
+                    });
+                    self.chat.push(ChatItem::Notice(
+                        "the turn could not run: no model provider is configured for this \
+                         build — the message was not logged; the session remains valid \
+                         (tui-crate.md §5 (v2))"
+                            .to_string(),
+                    ));
+                } else {
+                    self.push_error(error);
+                }
+            }
+        }
+        // Session-flow follow-up first (plan Task 6): "resume, then — only after the
+        // resume response — subscribe" (spec §8), same shape for every chained flow. The
+        // intent fires only on a successful reply; an errored first step leaves its second
+        // step unsent. A queued submit waits its own turn — the intent's reply frees the
+        // slot again and re-enters this function.
+        if succeeded {
+            if let Some(request) = self.take_intent_request() {
+                return vec![Effect::Send(request)];
+            }
+        } else {
+            self.pending_intent = None;
+            self.continue_choice = None;
+        }
+        // The slot is free: dispatch the queued line (spec §3.1 — "queued and dispatched
+        // when the slot frees"), whether the reply was a result or an error.
+        match self.queued_submit.take() {
+            Some(text) if !self.closed => self.send_say(text),
+            _ => Vec::new(),
+        }
+    }
+
+    /// Consume the pending intent into the concrete request it stands for, possibly
+    /// installing the chain's NEXT intent (spec §5 (v2)'s unsubscribe → resume → subscribe
+    /// and list → resume/create → subscribe walks). `SubscribeCurrent` needs a current
+    /// session — installed by the very reply that triggered the intent; if that session is
+    /// gone, the intent quietly dissolves.
+    fn take_intent_request(&mut self) -> Option<Request> {
+        match self.pending_intent.take()? {
+            PendingIntent::SubscribeCurrent => {
+                let summary = self.session.as_ref()?;
+                Some(Request::Subscribe {
+                    session: summary.id.clone(),
+                    // From the beginning of the log: scrollback for a resumed session and
+                    // live events for a running one are the same rendering path (spec §5.1).
+                    from_seq: Seq(0),
+                })
+            }
+            PendingIntent::RefreshSessions => Some(Request::ListSessions {
+                limit: LIST_LIMIT,
+                cwd: None,
+            }),
+            PendingIntent::ContinueFromList => match self.continue_choice.take() {
+                // The stash was computed by the `Sessions` arm; either way the chain ends
+                // in a subscribed session (spec §5 (v2)).
+                Some(id) => {
+                    self.pending_intent = Some(PendingIntent::SubscribeCurrent);
+                    Some(Request::ResumeSession { session: id })
+                }
+                None => {
+                    self.pending_intent = Some(PendingIntent::SubscribeCurrent);
+                    Some(Request::CreateSession {
+                        cwd: self.cwd.clone(),
+                        model: NO_MODEL.to_string(),
+                        parent: None,
+                        forked_from: None,
+                    })
+                }
+            },
+            PendingIntent::ResumeTarget(id) => {
+                self.pending_intent = Some(PendingIntent::SubscribeCurrent);
+                Some(Request::ResumeSession { session: id })
+            }
+            PendingIntent::NewSession => {
+                self.pending_intent = Some(PendingIntent::SubscribeCurrent);
+                Some(Request::CreateSession {
+                    cwd: self.cwd.clone(),
+                    model: NO_MODEL.to_string(),
+                    parent: None,
+                    forked_from: None,
+                })
+            }
+        }
+    }
+
+    /// One successful response. Variants a later flow consumes are matched by name and left
+    /// alone — a new `Response` variant is a compile error here, not a silent gap.
+    fn on_response(&mut self, response: Response) {
+        match response {
+            Response::TurnSubmitted {
+                session,
+                turn,
+                reason,
+            } => {
+                // Destructured, all three fields (spec §5.2; plan Task 4 test 1): `turn`
+                // closes the running state for exactly that turn, `reason` is surfaced,
+                // `session` guards the summary mirror below.
+                if let TurnState::Running { turn: expected, .. } = self.turn
+                    && expected != turn
+                {
+                    // The display ordinal was derived from a stale summary; the server's
+                    // is authoritative (Constraint 3). Say so rather than hide it.
+                    self.push_banner(format!(
+                        "turn ordinal skew: displayed {} but the server ran {}",
+                        expected.0, turn.0
+                    ));
+                }
+                self.turn = TurnState::Idle;
+                if let Some(summary) = &mut self.session
+                    && summary.id == session
+                {
+                    // Mirror the server-confirmed ordinal so the next derivation is
+                    // fresh — still no next_turn counter (Constraint 3).
+                    summary.last_turn = Some(turn);
+                }
+                if reason != TurnEndReason::Completed && !self.ui.subscribed {
+                    // A turn that ended by anything other than completion says so
+                    // (spec §5.2). When subscribed — the v2 normal state — the burst's own
+                    // `TurnEnded` journal event already projected the notice (spec §5
+                    // (v2)); repeating it here would double the line.
+                    self.push_notice(format!(
+                        "turn {} ended: {}",
+                        turn.0,
+                        turn_end_reason_tag(reason)
+                    ));
+                }
+            }
+            Response::SessionCreated { summary } => self.set_session(summary),
+            Response::SessionResumed { summary, repaired } => {
+                self.set_session(summary);
+                if !repaired.is_empty() {
+                    // A crash-recovered session announces its repair (spec §5.1).
+                    self.transcript.push(Block {
+                        seq: None,
+                        body: BlockBody::Repairs(repaired.clone()),
+                    });
+                    self.chat.push(ChatItem::Repairs(repaired));
+                }
+            }
+            Response::SessionClosed { session } => {
+                if self.session.as_ref().is_some_and(|s| s.id == session) {
+                    // The current session was closed out from under the chat (the overlay's
+                    // close on the selected-and-current row). There is no picker to fall
+                    // back to (spec §5 (v2)): stay on the screen, say so, and leave /new
+                    // and /sessions as the ways forward.
+                    self.session = None;
+                    self.turn = TurnState::Idle;
+                    self.queued_submit = None;
+                    self.ui.subscribed = false;
+                    self.push_notice(
+                        "session closed — /new starts another, /sessions lists the rest",
+                    );
+                }
+            }
+            Response::Appended { seqs, .. } => {
+                if let Some(turn) = self.fallback_say.take() {
+                    // The server accepted the five-draft say batch, whose last draft was
+                    // `TurnEnded { turn }`: the summary mirrors the confirmed state
+                    // (Constraint 3 — a derivation from server-accepted data, not a
+                    // counter). The notice mirrors the REPL's `appended N events` line.
+                    if let Some(summary) = &mut self.session {
+                        summary.last_turn = Some(turn);
+                    }
+                    let range = match (seqs.first(), seqs.last()) {
+                        (Some(first), Some(last)) => format!(" — seq {}..{}", first.0, last.0),
+                        _ => String::new(),
+                    };
+                    self.push_notice(format!("appended {} events{range}", seqs.len()));
+                }
+            }
+            Response::Context { context } => {
+                // `/context` renders the projection as a block in both views (spec §5.3).
+                self.transcript.push(Block {
+                    seq: None,
+                    body: BlockBody::Context(context.clone()),
+                });
+                self.chat.push(ChatItem::Context(context));
+            }
+            Response::Events { events, .. } => {
+                // `/log` and `/seq` results are inspector output: raw event lines in both
+                // views (spec §5 (v2) — `ChatItem::RawEvent` keeps the provenance walk
+                // usable without toggling `/wire`).
+                for event in events {
+                    self.chat.push(ChatItem::RawEvent(event.clone()));
+                    self.transcript.push(Block::event(event));
+                }
+            }
+            Response::Exported { path, events } => {
+                // `/export` answers with `exported N events` as a notice (spec §8).
+                self.push_notice(format!("exported {events} events to {path}"));
+            }
+            Response::Sessions { sessions } => {
+                if matches!(self.pending_intent, Some(PendingIntent::ContinueFromList)) {
+                    // The `--continue` entry pick (spec §5 (v2)): the newest open session
+                    // whose cwd matches the process cwd; `None` falls back to create when
+                    // the intent fires.
+                    self.continue_choice = sessions
+                        .iter()
+                        .filter(|s| !s.closed && s.cwd == self.cwd)
+                        .max_by_key(|s| s.updated_at.0)
+                        .map(|s| s.id.clone());
+                } else {
+                    // The `/sessions` overlay's rows (spec §5 (v2)); the overlay module
+                    // owns the sort and the selection.
+                    screens::overlay::on_sessions(self, sessions);
+                }
+            }
+            Response::Subscribed { .. } => {
+                // Subscription bookkeeping: Esc-while-running and the switch flows consult
+                // it (spec §5 (v2)).
+                self.ui.subscribed = true;
+            }
+            Response::Unsubscribed { .. } => {
+                self.ui.subscribed = false;
+            }
+            // `Initialized` cannot arrive here at all — the handshake runs before the loop
+            // exists (spec §3.2) and nothing re-sends `initialize` — so there is nothing to
+            // do that a stray-id banner would not already have done.
+            Response::Initialized { .. } => {}
+        }
+    }
+}
+
+/// Whether `error` is the no-provider rejection (spec §5 (v2)): `ErrorData::Storage` whose
+/// detail names the missing provider — the shape `dispatch_submit_turn` returns when its
+/// ingredients build fails under `NoProvidersConfigured`.
+fn is_no_provider(error: &RpcError) -> bool {
+    matches!(
+        &error.data,
+        Some(ErrorData::Storage { detail, .. }) if detail.contains("no provider")
+    )
+}
+
+/// The minimal legal five-draft `say` batch, all stamped with one `at` (cli spec §3.2; the
+/// exact shape of `cli::session::say_drafts`, reproduced because `tui` cannot depend on
+/// `cli` — spec §2.1). Order matters: dropping `StepStarted` is `UnopenedStep`, dropping
+/// `TurnEnded` fails the *next* say with `UnclosedTurn`.
+fn say_drafts(turn: TurnId, at: Timestamp, text: &str) -> Vec<EventDraft> {
+    let step = StepId::new(turn.0, 0);
+    vec![
+        EventDraft {
+            at,
+            body: EventBody::Journal(JournalEvent::TurnStarted {
+                turn,
+                trigger: TurnTrigger::UserInput,
+            }),
+        },
+        EventDraft {
+            at,
+            body: EventBody::Journal(JournalEvent::StepStarted { step }),
+        },
+        EventDraft {
+            at,
+            body: EventBody::Surface(SurfaceEvent::UserMessage(UserMessage {
+                step,
+                slot: 0,
+                origin: UserOrigin::Human,
+                content: vec![ContentBlock::text(text)],
+            })),
+        },
+        EventDraft {
+            at,
+            body: EventBody::Journal(JournalEvent::StepEnded { step }),
+        },
+        EventDraft {
+            at,
+            body: EventBody::Journal(JournalEvent::TurnEnded {
+                turn,
+                reason: TurnEndReason::Completed,
+            }),
+        },
+    ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use hephaestus_events::{Seq, SessionId, SurfaceEvent};
+    use serde_json::json;
+
+    /// A clock pinned to a fixed instant — timestamps are injected (workspace invariant).
+    struct FixedClock(u64);
+    impl Clock for FixedClock {
+        fn now_ms(&self) -> u64 {
+            self.0
+        }
+    }
+
+    /// A fresh app over an in-memory writer, capabilities as today's server advertises them
+    /// (`v1_without_loop`: TurnExecution served; Steering/Approvals/Compaction not yet).
+    fn app() -> App<Vec<u8>> {
+        app_with(Capabilities::v1_without_loop())
+    }
+
+    /// A canned handshake yield around `capabilities` — the versions today's in-process
+    /// server would report (protocol 0, schema 1).
+    fn connected(capabilities: Capabilities) -> Connected {
+        Connected {
+            capabilities,
+            protocol_version: 0,
+            schema_version: 1,
+            server_version: "test".to_string(),
+        }
+    }
+
+    fn app_with(capabilities: Capabilities) -> App<Vec<u8>> {
+        App::new(
+            Client::new(Vec::new()),
+            connected(capabilities),
+            Box::new(FixedClock(1_700_000_000_000)),
+            "/w".to_string(),
+        )
+    }
+
+    /// A session summary fixture (arbitrary values except `last_turn`).
+    fn summary(last_turn: Option<u32>) -> SessionSummary {
+        summary_in("s1", "/w", last_turn)
+    }
+
+    fn summary_in(id: &str, cwd: &str, last_turn: Option<u32>) -> SessionSummary {
+        SessionSummary {
+            id: SessionId::new(id),
+            cwd: cwd.to_string(),
+            model: NO_MODEL.to_string(),
+            created_at: Timestamp(0),
+            updated_at: Timestamp(0),
+            next_seq: Seq(0),
+            closed: false,
+            parent: None,
+            forked_from: None,
+            last_turn: last_turn.map(TurnId),
+            last_step: None,
+        }
+    }
+
+    /// Decodes a canned JSON value exactly as the reader thread would deliver it.
+    fn frame(value: serde_json::Value) -> AppEvent {
+        AppEvent::Frame(serde_json::from_value::<ServerMessage>(value).expect("canned frame"))
+    }
+
+    /// A canned `stream/event` notification carrying a `user_message` surface event at `seq`.
+    fn event_notification(seq: u64) -> AppEvent {
+        frame(json!({
+            "jsonrpc": "2.0",
+            "method": "stream/event",
+            "params": {
+                "session": "s1",
+                "event": {
+                    "seq": seq,
+                    "session": "s1",
+                    "at": 0,
+                    "body": {"surface": {"type": "user_message",
+                        "step": {"turn": 0, "step": 0}, "slot": 0, "origin": "human",
+                        "content": [{"type": "text", "text": "hi"}]}}
+                }
+            }
+        }))
+    }
+
+    /// A canned `turn_submitted` reply for request id `id`.
+    fn turn_submitted(id: u64, turn: u32, reason: &str) -> AppEvent {
+        frame(json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": {"type": "turn_submitted", "session": "s1", "turn": turn,
+                       "reason": reason}
+        }))
+    }
+
+    fn summary_json(id: &str, cwd: &str, updated_at: u64, closed: bool) -> serde_json::Value {
+        json!({
+            "id": id, "cwd": cwd, "model": "none",
+            "created_at": 0, "updated_at": updated_at, "next_seq": 0, "closed": closed,
+            "parent": null, "forked_from": null,
+            "last_turn": null, "last_step": null
+        })
+    }
+
+    /// Stands in for `run` (spec §7): performs each `Effect::Send` via `Client::send`, the
+    /// way `lib.rs::run` does immediately after every `update`.
+    fn perform(app: &mut App<Vec<u8>>, effects: &[Effect]) {
+        for effect in effects {
+            match effect {
+                Effect::Send(request) => {
+                    app.client_mut()
+                        .send(request.clone())
+                        .expect("update only emits Send while the slot is empty");
+                }
+                Effect::Quit => {}
+            }
+        }
+    }
+
+    /// The submitted text inside a single `Send(turn/submit)` effect, or a panic.
+    fn submitted_text(effects: &[Effect]) -> String {
+        match effects {
+            [Effect::Send(Request::SubmitTurn { session, content })] => {
+                assert_eq!(session, &SessionId::new("s1"));
+                match content.as_slice() {
+                    [ContentBlock::Text { text }] => text.clone(),
+                    other => panic!("expected one text block, got {other:?}"),
+                }
+            }
+            other => panic!("expected exactly one Send(turn/submit) effect, got {other:?}"),
+        }
+    }
+
+    /// The last chat item's notice text, or a panic.
+    fn last_notice(app: &App<Vec<u8>>) -> String {
+        match app.chat().last() {
+            Some(ChatItem::Notice(text)) => text.clone(),
+            other => panic!("expected a Notice item at the tail, got {other:?}"),
+        }
+    }
+
+    // THE ENTRY FLOW (spec §5 (v2)): the first effect after the handshake is
+    // session/create in the process cwd with model "none", and the create reply chains
+    // stream/subscribe { from_seq: 0 }.
+    #[test]
+    fn entry_creates_in_cwd_then_subscribes() {
+        let mut app = app();
+        let effects = app.entry(false);
+        assert!(
+            matches!(
+                effects.as_slice(),
+                [Effect::Send(Request::CreateSession { cwd, model, parent: None, forked_from: None })]
+                    if cwd == "/w" && model == NO_MODEL
+            ),
+            "{effects:?}"
+        );
+        perform(&mut app, &effects);
+
+        let effects = app.update(frame(json!({
+            "jsonrpc": "2.0", "id": 1,
+            "result": {"type": "session_created",
+                       "summary": summary_json("s1", "/w", 0, false)}
+        })));
+        assert!(
+            matches!(
+                effects.as_slice(),
+                [Effect::Send(Request::Subscribe { session, from_seq: Seq(0) })]
+                    if session == &SessionId::new("s1")
+            ),
+            "the create reply chains the subscribe: {effects:?}"
+        );
+        assert!(app.session().is_some(), "the session is installed");
+    }
+
+    // --continue: session/list first, then resume the newest OPEN session whose cwd
+    // matches, then subscribe (spec §5 (v2)).
+    #[test]
+    fn continue_lists_then_resumes_the_newest_matching_session_then_subscribes() {
+        let mut app = app();
+        let effects = app.entry(true);
+        assert!(
+            matches!(
+                effects.as_slice(),
+                [Effect::Send(Request::ListSessions {
+                    limit: LIST_LIMIT,
+                    cwd: None
+                })]
+            ),
+            "{effects:?}"
+        );
+        perform(&mut app, &effects);
+
+        // Newest matching open session is s2 (s3 is newer but closed; s4 newer but a
+        // different cwd; s1 older).
+        let effects = app.update(frame(json!({
+            "jsonrpc": "2.0", "id": 1,
+            "result": {"type": "sessions", "sessions": [
+                summary_json("s1", "/w", 100, false),
+                summary_json("s2", "/w", 200, false),
+                summary_json("s3", "/w", 300, true),
+                summary_json("s4", "/elsewhere", 400, false),
+            ]}
+        })));
+        assert!(
+            matches!(
+                effects.as_slice(),
+                [Effect::Send(Request::ResumeSession { session })]
+                    if session == &SessionId::new("s2")
+            ),
+            "the newest open cwd-matching session is resumed: {effects:?}"
+        );
+        perform(&mut app, &effects);
+
+        let effects = app.update(frame(json!({
+            "jsonrpc": "2.0", "id": 2,
+            "result": {"type": "session_resumed",
+                       "summary": summary_json("s2", "/w", 200, false), "repaired": []}
+        })));
+        assert!(
+            matches!(
+                effects.as_slice(),
+                [Effect::Send(Request::Subscribe { session, from_seq: Seq(0) })]
+                    if session == &SessionId::new("s2")
+            ),
+            "the resume reply chains the subscribe: {effects:?}"
+        );
+    }
+
+    // --continue with no matching session falls back to create (spec §5 (v2)).
+    #[test]
+    fn continue_with_no_match_falls_back_to_create() {
+        let mut app = app();
+        let effects = app.entry(true);
+        perform(&mut app, &effects);
+        let effects = app.update(frame(json!({
+            "jsonrpc": "2.0", "id": 1,
+            "result": {"type": "sessions", "sessions": [
+                summary_json("s3", "/w", 300, true),          // matching but closed
+                summary_json("s4", "/elsewhere", 400, false), // open but elsewhere
+            ]}
+        })));
+        assert!(
+            matches!(
+                effects.as_slice(),
+                [Effect::Send(Request::CreateSession { cwd, model, .. })]
+                    if cwd == "/w" && model == NO_MODEL
+            ),
+            "no match: fall back to create: {effects:?}"
+        );
+    }
+
+    // Plan Task 4 test (1): the submit effect moves state to Running, and the
+    // `TurnSubmitted { session, turn, reason }` response — destructured, all three fields —
+    // returns it to Idle for exactly that turn, surfacing `reason`.
+    #[test]
+    fn turn_submit_runs_and_the_destructured_reply_returns_idle_surfacing_reason() {
+        let mut app = app();
+        app.set_session(summary(Some(3)));
+
+        let effects = app.submit_line("fix the failing test".to_string());
+        assert_eq!(submitted_text(&effects), "fix the failing test");
+        // Display ordinal derived from the summary's last_turn at submit time — no
+        // next_turn counter (Constraint 3).
+        assert_eq!(
+            app.turn(),
+            TurnState::Running {
+                turn: TurnId(4),
+                since_ticks: 0
+            }
+        );
+        perform(&mut app, &effects);
+
+        // The server's answer for exactly that turn, ended by something other than
+        // completion — `reason` must surface (not subscribed here, so the response-side
+        // notice is the one honest line).
+        let effects = app.update(turn_submitted(1, 4, "aborted"));
+        assert!(effects.is_empty(), "nothing queued, nothing to send");
+        assert_eq!(app.turn(), TurnState::Idle);
+        let notice = last_notice(&app);
+        assert!(notice.contains("turn 4"), "notice names the turn: {notice}");
+        assert!(
+            notice.contains("aborted"),
+            "notice surfaces reason: {notice}"
+        );
+        // The summary mirrors the server-confirmed ordinal for the next derivation.
+        assert_eq!(app.session().unwrap().last_turn, Some(TurnId(4)));
+    }
+
+    // Plan Task 4 test (2): a `stream/event` notification appends exactly one raw block AND
+    // exactly one chat item (for a user message), in seq order.
+    #[test]
+    fn stream_event_notification_feeds_both_views_in_order() {
+        let mut app = app();
+        app.set_session(summary(None));
+        assert!(app.transcript().is_empty());
+        assert!(app.chat().is_empty());
+
+        assert!(app.update(event_notification(5)).is_empty());
+        assert_eq!(app.transcript().len(), 1, "one raw block per event");
+        assert_eq!(app.chat().len(), 1, "one chat item per user message");
+        assert!(app.update(event_notification(6)).is_empty());
+        assert_eq!(app.transcript().len(), 2);
+
+        let seqs: Vec<Option<Seq>> = app.transcript().blocks().iter().map(|b| b.seq).collect();
+        assert_eq!(seqs, vec![Some(Seq(5)), Some(Seq(6))], "seq order");
+        assert!(matches!(
+            &app.chat().items()[0],
+            ChatItem::User { text } if text == "hi"
+        ));
+    }
+
+    // Plan Task 4 test (3): a submit while a request is in flight produces no send effect,
+    // and the queued line is sent when the slot frees; a slash command in the same state
+    // yields the refusal notice (spec §3.1).
+    #[test]
+    fn submit_while_in_flight_queues_and_dispatches_when_the_slot_frees() {
+        let mut app = app();
+        app.set_session(summary(None));
+
+        let effects = app.submit_line("one".to_string());
+        assert_eq!(submitted_text(&effects), "one");
+        perform(&mut app, &effects);
+        assert!(app.client().in_flight().is_some());
+
+        // A second submit while turn 0 runs: queued, NOT sent (spec §3.1).
+        let effects = app.submit_line("two".to_string());
+        assert!(effects.is_empty(), "no send effect while in flight");
+        assert_eq!(app.queued_submit(), Some("two"));
+
+        // A slash command in the same state: refused with a notice, nothing sent, nothing
+        // queued (spec §3.1: commands refuse, they do not queue).
+        let effects = app.issue_request(Request::GetContext {
+            session: SessionId::new("s1"),
+        });
+        assert!(effects.is_empty(), "no send effect for the refused command");
+        let notice = last_notice(&app);
+        assert!(
+            notice.contains("turn/submit"),
+            "the refusal names what is in flight: {notice}"
+        );
+        assert_eq!(app.queued_submit(), Some("two"), "the queue is untouched");
+
+        // The reply frees the slot: the queued line goes out, as the next turn.
+        let effects = app.update(turn_submitted(1, 0, "completed"));
+        assert_eq!(submitted_text(&effects), "two");
+        assert_eq!(app.queued_submit(), None, "the slot is drained");
+        assert_eq!(
+            app.turn(),
+            TurnState::Running {
+                turn: TurnId(1),
+                since_ticks: 0
+            }
+        );
+    }
+
+    // Plan Task 4 test (4): `ServerClosed` moves to the terminal-error state, no panic.
+    #[test]
+    fn server_closed_moves_to_the_terminal_error_state_without_panic() {
+        let mut app = app();
+        app.set_session(summary(None));
+        let effects = app.submit_line("hello".to_string());
+        perform(&mut app, &effects);
+
+        let effects = app.update(AppEvent::ServerClosed);
+        assert!(effects.is_empty());
+        assert!(app.is_closed(), "the terminal-error state is entered");
+        assert!(
+            matches!(app.chat().last(), Some(ChatItem::Warning(_))),
+            "the closure is announced: {:?}",
+            app.chat().last()
+        );
+        assert_eq!(app.turn(), TurnState::Idle, "no spinner over a dead wire");
+
+        // Everything after is inert but harmless: no panic, no send effects.
+        assert!(app.update(AppEvent::Tick).is_empty());
+        assert!(app.submit_line("anyone there?".to_string()).is_empty());
+        assert!(
+            app.issue_request(Request::GetContext {
+                session: SessionId::new("s1"),
+            })
+            .is_empty()
+        );
+    }
+
+    // Plan Task 4 test (5): `Tick` while `Running` advances the spinner frame and does
+    // nothing while `Idle`.
+    #[test]
+    fn tick_advances_the_spinner_while_running_and_does_nothing_while_idle() {
+        let mut app = app();
+        app.set_session(summary(None));
+
+        // Idle: ticks change nothing.
+        assert!(app.update(AppEvent::Tick).is_empty());
+        assert_eq!(app.turn_status(), TurnStatus::Idle);
+
+        let effects = app.submit_line("go".to_string());
+        perform(&mut app, &effects);
+        for _ in 0..3 {
+            assert!(app.update(AppEvent::Tick).is_empty());
+        }
+        assert_eq!(
+            app.turn_status(),
+            TurnStatus::Running {
+                turn: TurnId(0),
+                // 3 ticks × 250 ms — not a whole second yet (TICK_MS provenance above).
+                elapsed_secs: 0,
+                spinner_frame: 3
+            }
+        );
+        assert!(app.update(AppEvent::Tick).is_empty());
+        assert_eq!(
+            app.turn_status(),
+            TurnStatus::Running {
+                turn: TurnId(0),
+                elapsed_secs: 1,
+                spinner_frame: 4
+            }
+        );
+    }
+
+    // Plan Task 4 test (6): capabilities with `Approvals` unserved produce no approval
+    // effect for any key (plan Global Constraint 4; spec §4 — no affordance may exist while
+    // the capability is `not_yet_served`).
+    #[test]
+    fn approvals_unserved_produces_no_approval_effect_for_any_key() {
+        let mut app = app(); // v1_without_loop: Approvals is not_yet_served
+        assert!(!app.capabilities().serves(Capability::Approvals));
+        app.set_session(summary(None));
+
+        let mut codes = vec![
+            KeyCode::Enter,
+            KeyCode::Esc,
+            KeyCode::Tab,
+            KeyCode::Up,
+            KeyCode::Down,
+            KeyCode::PageUp,
+            KeyCode::PageDown,
+            KeyCode::F(1),
+        ];
+        // Every printable ASCII character, with and without modifiers.
+        codes.extend((b' '..=b'~').map(|b| KeyCode::Char(b as char)));
+        for code in codes {
+            for modifiers in [
+                KeyModifiers::NONE,
+                KeyModifiers::CONTROL,
+                KeyModifiers::ALT,
+                KeyModifiers::SHIFT,
+            ] {
+                let effects = app.update(AppEvent::Key(KeyEvent::new(code, modifiers)));
+                assert!(
+                    !effects
+                        .iter()
+                        .any(|e| matches!(e, Effect::Send(Request::ApprovalResponse { .. }))),
+                    "no approval effect may exist for {code:?}+{modifiers:?} while \
+                     Approvals is unserved"
+                );
+            }
+        }
+    }
+
+    // Extra coverage for the fallback arm (cli spec §3.2/§3.3 preserved by spec §5.2): the
+    // five-draft batch, the inline pre-core notice, and the server-confirmed ordinal mirror.
+    #[test]
+    fn fallback_say_fabricates_the_five_draft_batch_and_mirrors_the_confirmed_ordinal() {
+        let mut app = app_with(Capabilities {
+            served: vec![Capability::Sessions, Capability::Append],
+            not_yet_served: vec![Capability::TurnExecution],
+        });
+        app.set_session(summary(None));
+
+        let effects = app.submit_line("hello".to_string());
+        let events = match effects.as_slice() {
+            [Effect::Send(Request::Append { session, events })] => {
+                assert_eq!(session, &SessionId::new("s1"));
+                events.clone()
+            }
+            other => panic!("expected one Send(log/append), got {other:?}"),
+        };
+        // The minimal legal append, exactly five drafts in order (cli session.rs
+        // `say_drafts`): TurnStarted, StepStarted, UserMessage, StepEnded, TurnEnded.
+        assert_eq!(events.len(), 5);
+        assert!(matches!(
+            events[0].body,
+            EventBody::Journal(JournalEvent::TurnStarted {
+                turn: TurnId(0),
+                trigger: TurnTrigger::UserInput
+            })
+        ));
+        assert!(matches!(
+            &events[2].body,
+            EventBody::Surface(SurfaceEvent::UserMessage(UserMessage {
+                slot: 0,
+                origin: UserOrigin::Human,
+                ..
+            }))
+        ));
+        assert!(matches!(
+            events[4].body,
+            EventBody::Journal(JournalEvent::TurnEnded {
+                turn: TurnId(0),
+                reason: TurnEndReason::Completed
+            })
+        ));
+        assert!(
+            events.iter().all(|d| d.at == Timestamp(1_700_000_000_000)),
+            "all five drafts stamped with the injected clock's one instant"
+        );
+        // The pre-core notice is inline (cli spec §3.2's wording preserved).
+        assert!(last_notice(&app).contains("pre-core"));
+        // No turn-running state in the fallback world: nothing is executing.
+        assert_eq!(app.turn(), TurnState::Idle);
+        perform(&mut app, &effects);
+
+        // The Appended reply confirms the batch: the summary mirrors the ordinal the
+        // server just accepted (its last draft was TurnEnded { turn: 0 }).
+        let effects = app.update(frame(json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "result": {"type": "appended", "session": "s1", "seqs": [1, 2, 3, 4, 5],
+                       "next_seq": 6}
+        })));
+        assert!(effects.is_empty());
+        assert_eq!(app.session().unwrap().last_turn, Some(TurnId(0)));
+        assert!(last_notice(&app).contains("appended 5 events"));
+    }
+
+    // THE HONEST NO-PROVIDER NOTICE (spec §5 (v2)): a turn/submit rejected with
+    // ErrorData::Storage naming the missing provider renders the friendly chat notice —
+    // and the raw typed error stays in the /wire transcript.
+    #[test]
+    fn no_provider_turn_rejection_renders_the_friendly_notice() {
+        let mut app = app();
+        app.set_session(summary(None));
+        let effects = app.submit_line("hello".to_string());
+        perform(&mut app, &effects);
+
+        let effects = app.update(frame(json!({
+            "jsonrpc": "2.0", "id": 1,
+            "error": {"code": -32005,
+                      "message": "storage failure",
+                      "data": {"kind": "storage",
+                               "detail": "no provider is configured for model \"none\" — …",
+                               "io_kind": null}}
+        })));
+        assert!(effects.is_empty());
+        assert_eq!(
+            app.turn(),
+            TurnState::Idle,
+            "the failed turn is not running"
+        );
+        let notice = last_notice(&app);
+        assert!(notice.contains("no model provider"), "{notice}");
+        assert!(notice.contains("session remains valid"), "{notice}");
+        // The raw error is preserved in the /wire view, not hidden.
+        assert!(
+            app.transcript()
+                .blocks()
+                .iter()
+                .any(|b| matches!(&b.body, BlockBody::Error(e) if e.code == -32005)),
+            "the typed error stays in the raw transcript"
+        );
+        // A storage error on any OTHER method still renders as a plain error.
+        let effects = app.issue_request(Request::GetContext {
+            session: SessionId::new("s1"),
+        });
+        perform(&mut app, &effects);
+        let effects = app.update(frame(json!({
+            "jsonrpc": "2.0", "id": 2,
+            "error": {"code": -32005, "message": "disk full",
+                      "data": {"kind": "storage", "detail": "disk full", "io_kind": null}}
+        })));
+        assert!(effects.is_empty());
+        assert!(matches!(app.chat().last(), Some(ChatItem::Error(_))));
+    }
+
+    // Metric { Tokens } events accumulate into the status-bar totals and stay OUT of the
+    // chat view (spec §5 (v2)).
+    #[test]
+    fn token_metrics_accumulate_and_do_not_render_in_chat() {
+        let mut app = app();
+        app.set_session(summary(None));
+        assert_eq!(app.tokens(), None, "no segment before the first sample");
+
+        for (input, output, cache_read) in [(1000u64, 200u64, 0u64), (2000, 300, 500)] {
+            let effects = app.update(frame(json!({
+                "jsonrpc": "2.0",
+                "method": "stream/event",
+                "params": {"session": "s1", "event": {
+                    "seq": 1, "session": "s1", "at": 0,
+                    "body": {"journal": {"type": "metric", "sample": {
+                        "metric": "tokens", "model": "none",
+                        "input": input, "output": output,
+                        "cache_read": cache_read, "cache_write": 0}}}
+                }}
+            })));
+            assert!(effects.is_empty());
+        }
+        assert_eq!(
+            app.tokens(),
+            Some(TokenTotals {
+                input: 3500,
+                output: 500
+            })
+        );
+        assert!(
+            app.chat().is_empty(),
+            "metrics never render as chat items: {:?}",
+            app.chat().items()
+        );
+        assert_eq!(app.transcript().len(), 2, "the raw view keeps them whole");
+    }
+
+    // The switch chain (spec §5 (v2)): unsubscribe → resume → subscribe, one request at a
+    // time, driven by the intent chain.
+    #[test]
+    fn switch_session_chains_unsubscribe_resume_subscribe() {
+        let mut app = app();
+        app.set_session(summary(None));
+        app.ui_mut().subscribed = true;
+
+        let effects = app.switch_session(SessionId::new("s2"));
+        assert!(
+            matches!(
+                effects.as_slice(),
+                [Effect::Send(Request::Unsubscribe { session })]
+                    if session == &SessionId::new("s1")
+            ),
+            "{effects:?}"
+        );
+        perform(&mut app, &effects);
+
+        let effects = app.update(frame(json!({
+            "jsonrpc": "2.0", "id": 1,
+            "result": {"type": "unsubscribed", "session": "s1"}
+        })));
+        assert!(
+            matches!(
+                effects.as_slice(),
+                [Effect::Send(Request::ResumeSession { session })]
+                    if session == &SessionId::new("s2")
+            ),
+            "{effects:?}"
+        );
+        perform(&mut app, &effects);
+
+        let effects = app.update(frame(json!({
+            "jsonrpc": "2.0", "id": 2,
+            "result": {"type": "session_resumed",
+                       "summary": summary_json("s2", "/w", 0, false), "repaired": []}
+        })));
+        assert!(
+            matches!(
+                effects.as_slice(),
+                [Effect::Send(Request::Subscribe { session, from_seq: Seq(0) })]
+                    if session == &SessionId::new("s2")
+            ),
+            "{effects:?}"
+        );
+        assert_eq!(app.session().unwrap().id, SessionId::new("s2"));
+    }
+
+    // Switching to the current session is a quiet no-op; switching while not subscribed
+    // skips the unsubscribe.
+    #[test]
+    fn switch_session_edge_cases() {
+        let mut app = app();
+        app.set_session(summary(None));
+        assert!(app.switch_session(SessionId::new("s1")).is_empty());
+
+        let effects = app.switch_session(SessionId::new("s2"));
+        assert!(
+            matches!(
+                effects.as_slice(),
+                [Effect::Send(Request::ResumeSession { session })]
+                    if session == &SessionId::new("s2")
+            ),
+            "not subscribed: resume directly: {effects:?}"
+        );
+    }
+
+    // The set_session reset preserves the composer draft (spec §5 (v2)): chat-first entry
+    // means the user may be typing while session/create is in flight.
+    #[test]
+    fn set_session_preserves_the_composer_draft() {
+        let mut app = app();
+        for c in "draft".chars() {
+            app.update(AppEvent::Key(KeyEvent::new(
+                KeyCode::Char(c),
+                KeyModifiers::NONE,
+            )));
+        }
+        app.set_session(summary(None));
+        assert_eq!(app.ui().editor.text(), "draft");
+    }
+}

@@ -1,0 +1,322 @@
+//! Slash-command grammar (plan Task 8; spec tui-crate.md §5.3).
+//!
+//! Everything that mirrors a REPL verb is prefixed with `/` so plain text can be `say`
+//! (spec §5.3). The parser is a `match` on `&str`, no `clap` — the same reasoning as cli
+//! spec §4: a seven-command match is smaller than the dependency that would generate its
+//! help text. `/log` and `/seq` keep the REPL's positional grammar verbatim
+//! (cli `command.rs::parse_log`/`parse_seq`), because "same grammar as the REPL's `log`"
+//! is the plan's wording, not a paraphrase.
+//!
+//! Deliberately **not** carried over (spec §5.3): `raw` (the REPL keeps the
+//! conformance-tool job), `wait` (obsolete under the reader thread), `watch`/`unwatch`
+//! (subsumed by the session screen's own subscription).
+
+use std::fmt;
+
+/// A parsed slash command (spec §5.3's table, extended by the v2 UX — spec §5 (v2)).
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum Command {
+    /// `/sessions` — open the sessions overlay over the chat (spec §5 (v2): the demoted
+    /// picker).
+    Sessions,
+    /// `/new` — create a fresh session in the process cwd, no prompts (spec §5 (v2)).
+    New,
+    /// `/status` — capabilities served/not-yet, protocol/schema/server versions, session
+    /// id, cwd (spec §5 (v2): the roster that left the status bar lives here).
+    Status,
+    /// `/context` — `log/context`; renders the `ContextView` as a transcript block.
+    Context,
+    /// `/log [from] [limit] [kind…]` — `log/events`, same grammar as the REPL's `log`.
+    Log {
+        /// Starting seq (inclusive); defaults to `0` (cli `command.rs` default).
+        from: u64,
+        /// Maximum number of events; defaults to `50` (cli `command.rs` default).
+        limit: u32,
+        /// Kind filters; empty means no filtering.
+        kinds: Vec<String>,
+    },
+    /// `/seq <n> [n…]` — `log/eventsBySeq`, the provenance walk of cli spec §5.2 one
+    /// keystroke closer.
+    Seq {
+        /// The seqs to fetch.
+        seqs: Vec<u64>,
+    },
+    /// `/export <path>` — `log/export`.
+    Export {
+        /// Destination path.
+        path: String,
+    },
+    /// `/wire` — toggle: every frame both directions rendered as dim lines in the
+    /// transcript (spec §5.3).
+    Wire,
+    /// `/help` — keys, commands, and the honesty notices (spec §5.3).
+    Help,
+    /// `/quit` — restore terminal, drop write half, exit (spec §5.3).
+    Quit,
+}
+
+/// Why a line failed to parse as a slash command. Rendered as a **local** error block —
+/// nothing is sent (plan Task 8 test 1).
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum ParseError {
+    /// A bare `/` with no verb behind it.
+    Bare,
+    /// The verb after `/` isn't a recognized command.
+    Unknown {
+        /// The unrecognized verb, as typed (without the slash).
+        verb: String,
+    },
+    /// A verb was given without a required argument.
+    MissingArgument {
+        /// The command that needed the argument.
+        verb: &'static str,
+        /// What was expected, for the error message.
+        expected: &'static str,
+    },
+    /// An argument that should have parsed as a number didn't.
+    BadNumber {
+        /// The command that needed the number.
+        verb: &'static str,
+        /// The token that failed to parse.
+        got: String,
+    },
+}
+
+impl fmt::Display for ParseError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ParseError::Bare => write!(f, "a bare `/` names no command (try /help)"),
+            ParseError::Unknown { verb } => {
+                write!(f, "unknown command /{verb} (try /help)")
+            }
+            ParseError::MissingArgument { verb, expected } => {
+                write!(f, "/{verb} needs {expected} (try /help)")
+            }
+            ParseError::BadNumber { verb, got } => {
+                write!(f, "/{verb}: {got:?} is not a number (try /help)")
+            }
+        }
+    }
+}
+
+/// Parse one input line that starts with `/` into a [`Command`].
+///
+/// The caller (the session screen) routes only `/`-prefixed lines here — plain text is
+/// `say` and never reaches this function (spec §5.3; plan Task 8's done criterion). A line
+/// without the prefix parses as [`ParseError::Unknown`] naming its first token, so a
+/// misrouted call is an error, never a silent success.
+pub fn parse(line: &str) -> Result<Command, ParseError> {
+    let trimmed = line.trim();
+    let stripped = trimmed.strip_prefix('/').unwrap_or(trimmed);
+    let (verb, rest) = match stripped.split_once(char::is_whitespace) {
+        Some((verb, rest)) => (verb, rest.trim()),
+        None => (stripped, ""),
+    };
+    match verb {
+        "" => Err(ParseError::Bare),
+        "sessions" => Ok(Command::Sessions),
+        "new" => Ok(Command::New),
+        "status" => Ok(Command::Status),
+        "context" => Ok(Command::Context),
+        "log" => parse_log(rest),
+        "seq" => parse_seq(rest),
+        "export" => match rest.split_whitespace().next() {
+            Some(path) => Ok(Command::Export {
+                path: path.to_string(),
+            }),
+            None => Err(ParseError::MissingArgument {
+                verb: "export",
+                expected: "a path",
+            }),
+        },
+        "wire" => Ok(Command::Wire),
+        "help" => Ok(Command::Help),
+        "quit" => Ok(Command::Quit),
+        other => Err(ParseError::Unknown {
+            verb: other.to_string(),
+        }),
+    }
+}
+
+/// `/log [from] [limit] [kind…]` — the REPL's positional grammar, defaults included
+/// (cli `command.rs::parse_log`: from 0, limit 50).
+fn parse_log(rest: &str) -> Result<Command, ParseError> {
+    let mut parts = rest.split_whitespace();
+    let from = match parts.next() {
+        Some(tok) => tok.parse::<u64>().map_err(|_| ParseError::BadNumber {
+            verb: "log",
+            got: tok.to_string(),
+        })?,
+        None => 0,
+    };
+    let limit = match parts.next() {
+        Some(tok) => tok.parse::<u32>().map_err(|_| ParseError::BadNumber {
+            verb: "log",
+            got: tok.to_string(),
+        })?,
+        None => 50,
+    };
+    let kinds = parts.map(str::to_string).collect();
+    Ok(Command::Log { from, limit, kinds })
+}
+
+/// `/seq <n> [n…]` — at least one seq, all numeric (cli `command.rs::parse_seq`).
+fn parse_seq(rest: &str) -> Result<Command, ParseError> {
+    let tokens: Vec<&str> = rest.split_whitespace().collect();
+    if tokens.is_empty() {
+        return Err(ParseError::MissingArgument {
+            verb: "seq",
+            expected: "one or more seq numbers",
+        });
+    }
+    let mut seqs = Vec::with_capacity(tokens.len());
+    for tok in tokens {
+        seqs.push(tok.parse::<u64>().map_err(|_| ParseError::BadNumber {
+            verb: "seq",
+            got: tok.to_string(),
+        })?);
+    }
+    Ok(Command::Seq { seqs })
+}
+
+/// The `/help` text (spec §5.3, reworded for the v2 UX — spec §5 (v2)): keys, commands,
+/// and the honesty notices — including the burst explanation of spec §4, which spec §10
+/// lists for retirement the day the server reader/writer split lands (it becomes a lie the
+/// moment it stops being true).
+pub const HELP: &str = "\
+keys
+  Enter        send the message (plain text runs a turn)
+  ↑ / ↓        input history (at a line boundary)
+  PgUp / PgDn  scroll the transcript
+  Esc          close the overlay, else clear the composer
+  Ctrl+C       quit
+commands
+  /sessions              switch, create, or close sessions (overlay)
+  /new                   start a fresh session in this directory
+  /status                capabilities, versions, session id, cwd
+  /context               show the model-visible context
+  /log [from] [limit] [kind…]   fetch a page of raw events
+  /seq <n> [n…]          fetch events by seq (provenance walk)
+  /export <path>         export the session log as JSONL
+  /wire                  toggle the raw wire view (frames + event lines)
+  /help                  this text
+  /quit                  exit
+honesty notices
+  a turn's events arrive as one burst after the turn completes; the spinner
+  and elapsed time are the whole story in between (tui-crate.md §4 — this
+  notice retires with the server reader/writer split, tui-crate.md §10)
+  steering, approvals, and compaction are not yet served: no affordance for
+  them exists anywhere in this build, and a mid-turn interrupt requires the
+  server reader/writer split (tui-crate.md §4)";
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Plan Task 8 test (1): the parser table — every command, an unknown `/verb`, a bare `/`.
+    #[test]
+    fn parser_table_covers_every_command() {
+        assert_eq!(parse("/sessions"), Ok(Command::Sessions));
+        assert_eq!(parse("/new"), Ok(Command::New));
+        assert_eq!(parse("/status"), Ok(Command::Status));
+        assert_eq!(parse("/context"), Ok(Command::Context));
+        assert_eq!(
+            parse("/log"),
+            Ok(Command::Log {
+                from: 0,
+                limit: 50,
+                kinds: vec![],
+            }),
+            "defaults mirror the REPL's log grammar (cli command.rs)"
+        );
+        assert_eq!(
+            parse("/log 5 10 user_message shadow"),
+            Ok(Command::Log {
+                from: 5,
+                limit: 10,
+                kinds: vec!["user_message".to_string(), "shadow".to_string()],
+            })
+        );
+        assert_eq!(parse("/seq 3 7"), Ok(Command::Seq { seqs: vec![3, 7] }));
+        assert_eq!(
+            parse("/export /tmp/s.jsonl"),
+            Ok(Command::Export {
+                path: "/tmp/s.jsonl".to_string(),
+            })
+        );
+        assert_eq!(parse("/wire"), Ok(Command::Wire));
+        assert_eq!(parse("/help"), Ok(Command::Help));
+        assert_eq!(parse("/quit"), Ok(Command::Quit));
+        // Leading/trailing whitespace is tolerated: the editor submits the line verbatim.
+        assert_eq!(parse("  /quit  "), Ok(Command::Quit));
+    }
+
+    #[test]
+    fn unknown_verb_and_bare_slash_are_local_errors() {
+        assert_eq!(
+            parse("/bogus"),
+            Err(ParseError::Unknown {
+                verb: "bogus".to_string(),
+            })
+        );
+        assert_eq!(parse("/"), Err(ParseError::Bare));
+    }
+
+    #[test]
+    fn missing_and_malformed_arguments_are_named() {
+        assert_eq!(
+            parse("/seq"),
+            Err(ParseError::MissingArgument {
+                verb: "seq",
+                expected: "one or more seq numbers",
+            })
+        );
+        assert_eq!(
+            parse("/seq x"),
+            Err(ParseError::BadNumber {
+                verb: "seq",
+                got: "x".to_string(),
+            })
+        );
+        assert_eq!(
+            parse("/export"),
+            Err(ParseError::MissingArgument {
+                verb: "export",
+                expected: "a path",
+            })
+        );
+        assert_eq!(
+            parse("/log x"),
+            Err(ParseError::BadNumber {
+                verb: "log",
+                got: "x".to_string(),
+            })
+        );
+    }
+
+    #[test]
+    fn parse_errors_render_a_usable_message() {
+        let text = ParseError::Unknown {
+            verb: "bogus".to_string(),
+        }
+        .to_string();
+        assert!(text.contains("bogus"), "{text}");
+        assert!(text.contains("/help"), "{text}");
+        let text = ParseError::Bare.to_string();
+        assert!(text.contains("/help"), "{text}");
+    }
+
+    #[test]
+    fn help_names_the_burst_the_unserved_capabilities_and_the_v2_commands() {
+        // Spec §10's retirement list: the burst explanation lives in /help and must exist
+        // (today) and retire (after the split).
+        assert!(HELP.contains("burst"));
+        assert!(HELP.contains("approvals"));
+        assert!(HELP.contains("/quit"));
+        // The v2 command set and keys (spec §5 (v2)).
+        assert!(HELP.contains("/sessions"));
+        assert!(HELP.contains("/new"));
+        assert!(HELP.contains("/status"));
+        assert!(HELP.contains("Ctrl+C"));
+    }
+}
