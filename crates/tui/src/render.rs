@@ -30,6 +30,7 @@ use hephaestus_protocol::{
 };
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
+use unicode_width::UnicodeWidthChar;
 
 use crate::chat::{ChatItem, EchoState, ToolCard, ToolCardState};
 
@@ -1125,6 +1126,217 @@ pub fn render_chat_item(item: &ChatItem, current_session: Option<&str>) -> Vec<L
 }
 
 // ---------------------------------------------------------------------------------------
+// Wrapping — the transcript wraps its own lines (tui-crate.md §5.6 (v2), amended
+// 2026-08-22)
+// ---------------------------------------------------------------------------------------
+
+/// Display width of one `char`, in terminal cells.
+///
+/// Control characters and zero-width joiners measure 0; CJK ideographs, full-width forms and
+/// most emoji measure 2. This is the ONE width function [`wrap_lines`] uses, for both its
+/// does-this-line-fit fast path and its where-does-it-break walk: a fast path that measured
+/// whole `&str`s (ratatui's `Span::width`, unicode-width's own `UnicodeWidthStr`) while the
+/// slow path summed characters could disagree about whether a line fits, and the two paths
+/// would wrap differently on the same input.
+fn char_width(c: char) -> usize {
+    UnicodeWidthChar::width(c).unwrap_or(0)
+}
+
+/// Display width of a whole [`Line`], as the sum of its spans' characters.
+fn line_width(line: &Line<'_>) -> usize {
+    line.spans
+        .iter()
+        .map(|span| span.content.chars().map(char_width).sum::<usize>())
+        .sum()
+}
+
+/// The leading indentation of a line, in spaces — the hanging indent a wrapped continuation
+/// row reproduces so a wrapped tool-output preview or thinking paragraph stays visually
+/// attached to its block (`chat_lines`' one-column gutter, tool cards' `"  │ "`, the user
+/// gutter's two-column continuation).
+///
+/// Only literal spaces count: the gutters this renderer emits are spaces, and treating a
+/// box-drawing glyph as indentation would repeat `│` down every continuation row as if the
+/// card had reopened.
+fn leading_indent(line: &Line<'_>) -> usize {
+    let mut indent = 0;
+    for span in &line.spans {
+        for c in span.content.chars() {
+            if c == ' ' {
+                indent += 1;
+            } else {
+                return indent;
+            }
+        }
+    }
+    indent
+}
+
+/// Rebuild a run of `(char, Style)` into the fewest spans that preserve every style.
+///
+/// Adjacent characters that came from the same span keep one span, so a wrapped row costs no
+/// more spans than the source row's styles require — the per-span styling (dim-italic
+/// thinking, the accent `❯` gutter, coloured status glyphs) survives the split by
+/// construction.
+fn spans_from_run(run: &[(char, Style)]) -> Vec<Span<'static>> {
+    let mut spans: Vec<Span<'static>> = Vec::new();
+    let mut current = String::new();
+    let mut current_style: Option<Style> = None;
+    for (c, style) in run {
+        match current_style {
+            Some(s) if s == *style => current.push(*c),
+            Some(s) => {
+                spans.push(Span::styled(std::mem::take(&mut current), s));
+                current.push(*c);
+                current_style = Some(*style);
+            }
+            None => {
+                current.push(*c);
+                current_style = Some(*style);
+            }
+        }
+    }
+    if let Some(s) = current_style {
+        spans.push(Span::styled(current, s));
+    }
+    spans
+}
+
+/// Wrap `lines` to `width` terminal cells, returning the rows as they will actually be
+/// displayed (tui-crate.md §5.6 (v2), amended 2026-08-22).
+///
+/// **Why the transcript wraps itself instead of asking `Paragraph::wrap`.** The session
+/// screen's scroll state is a line index: `SessionState::scroll_top` names the first visible
+/// line and `total_lines` bounds it, and `PageUp`/`PageDown` move by a viewport height of
+/// them. `Paragraph`'s own wrapping happens *inside* the widget, after that arithmetic has
+/// run, so the offset would count unwrapped lines while the screen showed wrapped ones — the
+/// window would drift further from the truth the longer the lines were. Wrapping here, before
+/// the scroll math, makes one row of this `Vec` one row on screen, and every count downstream
+/// honest. Without either, ratatui simply CLIPS at the viewport edge, which is the bug this
+/// function exists to fix: a long thinking paragraph ran off the right edge, unreadable.
+///
+/// The rules:
+///
+/// - Width is measured in **display cells**, not characters ([`char_width`]) — a CJK glyph
+///   takes two, so a line of Chinese wraps at half the character count.
+/// - Breaks prefer a **whitespace boundary**; the whitespace at the break is consumed rather
+///   than opening the next row. A single word longer than the available width is hard-split
+///   at a cell boundary rather than overflowing or being dropped.
+/// - The line's **leading indentation is reproduced** on continuation rows (a hanging
+///   indent). If that indent would claim half the width or more, it is dropped for this line
+///   rather than squeezing the text into a sliver.
+/// - Every row carries the source [`Line`]'s own `style` and alignment, and each character
+///   keeps the [`Style`] of the [`Span`] it came from.
+/// - `width` 0 or 1 returns the input untouched: there is no meaningful wrap into a
+///   zero-width viewport, and one cell cannot hold a two-cell glyph, so both guard against a
+///   non-terminating loop rather than inventing a layout.
+/// - **Empty lines survive as empty lines** — the blank-line rhythm between chat items is
+///   part of §5.6's message shape, and collapsing it would close the conversation up.
+///
+/// Cost: O(total characters) per call, and the session screen calls it **every draw** rather
+/// than caching, so a resize needs no invalidation — the next frame simply wraps to the new
+/// area (`AppEvent::Resize` already forces one). That is the honest trade: correctness under
+/// resize for a full re-wrap per frame. It is affordable at the sizes this transcript reaches
+/// — lines that already fit take the no-allocation fast path, and only over-wide lines are
+/// decomposed — but it is the first thing to cache if a very long transcript ever makes
+/// frames drop. jcode reached that point and pinned its whole render path to `opt-level = 3`
+/// with `str_width` dominating its frames (reports/jcode.md §7).
+pub fn wrap_lines(lines: Vec<Line<'static>>, width: u16) -> Vec<Line<'static>> {
+    // A viewport one cell wide (or none) has no wrap worth computing, and a two-cell glyph
+    // could never fit in it — returning the input keeps this total and non-looping.
+    if width < 2 {
+        return lines;
+    }
+    let width = width as usize;
+    let mut out: Vec<Line<'static>> = Vec::with_capacity(lines.len());
+    for line in lines {
+        // Fast path: it already fits (the overwhelming majority, including every empty
+        // line). No decomposition, no allocation, the source `Line` moves through untouched.
+        if line_width(&line) <= width {
+            out.push(line);
+            continue;
+        }
+        // The hanging indent, dropped when it would leave less than half the width for text.
+        let indent = leading_indent(&line);
+        let indent = if indent * 2 >= width { 0 } else { indent };
+        let continuation_width = width - indent;
+
+        // Decompose into `(char, Style)` once; the rows are rebuilt from slices of it.
+        let mut chars: Vec<(char, Style)> = Vec::new();
+        for span in &line.spans {
+            for c in span.content.chars() {
+                chars.push((c, span.style));
+            }
+        }
+
+        let style = line.style;
+        let alignment = line.alignment;
+        let mut push_row = |run: &[(char, Style)], first: bool| {
+            let mut spans: Vec<Span<'static>> = Vec::new();
+            if !first && indent > 0 {
+                spans.push(Span::raw(" ".repeat(indent)));
+            }
+            spans.extend(spans_from_run(run));
+            let mut row = Line::from(spans).style(style);
+            row.alignment = alignment;
+            out.push(row);
+        };
+
+        let mut start = 0; // first character of the row being built
+        let mut first = true;
+        while start < chars.len() {
+            let budget = if first { width } else { continuation_width };
+            let mut used = 0;
+            let mut end = start; // one past the last character that fits
+            // The last whitespace boundary inside this row: `(index of the whitespace run's
+            // start, index of the first character after it)`.
+            let mut break_at: Option<(usize, usize)> = None;
+            while end < chars.len() {
+                let (c, _) = chars[end];
+                let w = char_width(c);
+                // `end > start` guarantees progress: a glyph wider than the whole budget
+                // still occupies a row of its own rather than spinning here forever.
+                if used + w > budget && end > start {
+                    break;
+                }
+                if c.is_whitespace() {
+                    // Record the boundary at the START of this whitespace run, so the run is
+                    // consumed by the break rather than opening the next row.
+                    let run_start = match break_at {
+                        Some((s, e)) if e == end => s,
+                        _ => end,
+                    };
+                    break_at = Some((run_start, end + 1));
+                }
+                used += w;
+                end += 1;
+            }
+            if end >= chars.len() {
+                // The tail fits: last row.
+                push_row(&chars[start..end], first);
+                break;
+            }
+            match break_at {
+                // Break at the whitespace boundary, unless it is the row's very start (a row
+                // that begins with whitespace too wide to break inside) — then hard-split.
+                Some((run_start, next)) if run_start > start => {
+                    push_row(&chars[start..run_start], first);
+                    start = next;
+                }
+                // No break point in this row: a single word longer than the width. Hard-split
+                // at the cell boundary the budget ran out on.
+                _ => {
+                    push_row(&chars[start..end], first);
+                    start = end;
+                }
+            }
+            first = false;
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------------------
 // Status bar
 // ---------------------------------------------------------------------------------------
 
@@ -1412,6 +1624,199 @@ mod tests {
                     .to_string()
             })
             .collect()
+    }
+
+    // --- Wrapping (tui-crate.md §5.6 (v2), amended 2026-08-22) -------------------------
+    //
+    // The bug these pin: the transcript rendered `Paragraph::new(..).scroll(..)` with no
+    // wrap, so ratatui CLIPPED every line at the viewport edge and a long thinking
+    // paragraph ran off the right of the screen, unreadable past the first row.
+
+    /// The wrapped rows as plain strings — the shape most of these assertions want.
+    fn wrapped_text(lines: Vec<Line<'static>>, width: u16) -> Vec<String> {
+        wrap_lines(lines, width).iter().map(line_text).collect()
+    }
+
+    #[test]
+    fn a_long_line_wraps_to_the_expected_number_of_rows() {
+        // 10 words of 4 chars + 9 separating spaces = 49 cells, at width 20.
+        let text = "word word word word word word word word word word";
+        let rows = wrapped_text(vec![Line::from(text.to_string())], 20);
+        assert_eq!(
+            rows,
+            vec!["word word word word", "word word word word", "word word"]
+        );
+        // Every row fits the viewport — the property the scroll math now depends on.
+        for row in &rows {
+            assert!(row.chars().count() <= 20, "row overflows: {row:?}");
+        }
+    }
+
+    #[test]
+    fn wrapping_breaks_at_word_boundaries_when_one_exists() {
+        let rows = wrapped_text(vec![Line::from("alpha beta gamma".to_string())], 12);
+        // Not "alpha beta g" / "amma": the break takes the space, not the middle of a word.
+        assert_eq!(rows, vec!["alpha beta", "gamma"]);
+    }
+
+    #[test]
+    fn a_word_longer_than_the_width_hard_splits_rather_than_overflowing() {
+        let rows = wrapped_text(vec![Line::from("supercalifragilistic".to_string())], 8);
+        assert_eq!(rows, vec!["supercal", "ifragili", "stic"]);
+        // Nothing was dropped on the way.
+        assert_eq!(rows.concat(), "supercalifragilistic");
+    }
+
+    #[test]
+    fn wrapping_preserves_each_spans_style_across_the_split() {
+        let thinking = dim().add_modifier(Modifier::ITALIC);
+        let accent = Style::new().fg(ACCENT);
+        let line = Line::from(vec![
+            Span::styled("❯ ".to_string(), accent),
+            Span::styled(
+                "the user asked me to reason about this at length".to_string(),
+                thinking,
+            ),
+        ]);
+        let wrapped = wrap_lines(vec![line], 20);
+        assert!(wrapped.len() > 1, "the fixture must actually wrap");
+        // The gutter keeps the accent on row 0...
+        assert_eq!(wrapped[0].spans[0].style, accent);
+        // ...and every character of the body keeps the dim-italic thinking style, including
+        // on the continuation rows — the whole point of wrapping ourselves rather than
+        // re-rendering strings.
+        for (row, line) in wrapped.iter().enumerate() {
+            for span in &line.spans {
+                if span.content.trim().is_empty() {
+                    continue; // the reproduced indent is unstyled padding
+                }
+                let expected = if row == 0 && span.content.starts_with('❯') {
+                    accent
+                } else {
+                    thinking
+                };
+                assert_eq!(
+                    span.style, expected,
+                    "row {row} span {:?} lost its style",
+                    span.content
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn cjk_wraps_by_display_width_not_character_count() {
+        // Twelve ideographs = 24 cells. At width 12 that is two rows of six, NOT one row of
+        // twelve — the user's own locale writes this way, and character-count wrapping would
+        // have run half the text off the edge.
+        let text = "事件溯源编码代理框架的设计";
+        let chars: Vec<char> = text.chars().collect();
+        let rows = wrapped_text(vec![Line::from(text.to_string())], 12);
+        assert!(rows.len() >= 2, "CJK must wrap by width: {rows:?}");
+        assert_eq!(rows[0].chars().count(), 6, "six ideographs = 12 cells");
+        assert_eq!(rows.concat(), chars.iter().collect::<String>());
+    }
+
+    #[test]
+    fn the_leading_indent_is_reproduced_on_continuation_rows() {
+        // A tool-card preview shape: two columns of indent, then a long body.
+        let rows = wrapped_text(
+            vec![Line::from("  aaaa bbbb cccc dddd eeee".to_string())],
+            12,
+        );
+        assert_eq!(rows[0], "  aaaa bbbb");
+        for row in &rows[1..] {
+            assert!(
+                row.starts_with("  "),
+                "continuation row loses the hanging indent: {row:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_indent_claiming_half_the_width_is_dropped_rather_than_squeezing_the_text() {
+        // Six columns of indent in an eight-cell viewport would leave two cells per
+        // continuation row; the indent is abandoned instead.
+        let rows = wrapped_text(vec![Line::from("      abcdefghijkl".to_string())], 8);
+        assert!(rows.len() > 1);
+        assert!(
+            !rows[1].starts_with("      "),
+            "the sliver indent should have been dropped: {rows:?}"
+        );
+        for row in &rows {
+            assert!(row.chars().count() <= 8, "{rows:?}");
+        }
+    }
+
+    #[test]
+    fn a_width_of_zero_or_one_neither_panics_nor_loops() {
+        let fixture = || {
+            vec![
+                Line::from("a long line of text that cannot fit".to_string()),
+                Line::from("宽字符".to_string()),
+                Line::default(),
+            ]
+        };
+        for width in [0u16, 1] {
+            let rows = wrap_lines(fixture(), width);
+            assert_eq!(rows.len(), 3, "width {width} returns the input untouched");
+        }
+    }
+
+    #[test]
+    fn empty_lines_and_empty_spans_survive_as_empty_lines() {
+        // The blank-line rhythm between chat items (spec §5.6 (v2)) must not collapse.
+        let lines = vec![
+            Line::from("first".to_string()),
+            Line::default(),
+            Line::from(Span::raw(String::new())),
+            Line::from("second".to_string()),
+        ];
+        let rows = wrapped_text(lines, 10);
+        assert_eq!(rows, vec!["first", "", "", "second"]);
+    }
+
+    #[test]
+    fn lines_that_already_fit_pass_through_unchanged() {
+        let lines = vec![
+            Line::from(Span::styled("short".to_string(), dim())),
+            Line::from("also short".to_string()),
+        ];
+        let wrapped = wrap_lines(lines.clone(), 40);
+        assert_eq!(wrapped, lines, "the fast path must not rewrite anything");
+    }
+
+    // The exact bug, on a real terminal buffer: a long italic thinking paragraph whose TAIL
+    // is now on screen instead of clipped at the right edge.
+    #[test]
+    fn a_long_thinking_paragraph_shows_its_tail_instead_of_being_clipped() {
+        let thinking = "let me reconsider the scroll math before touching the viewport code";
+        let item = crate::chat::ChatItem::Assistant {
+            thinking: thinking.to_string(),
+            text: String::new(),
+        };
+        let lines = render_chat_item(&item, None);
+        assert_eq!(lines.len(), 1, "the renderer emits ONE unwrapped line");
+
+        // Unwrapped — the bug: one row, clipped, the tail unreachable.
+        let clipped = snapshot(lines.clone(), 30, 6);
+        assert!(
+            !clipped.concat().contains("viewport code"),
+            "precondition: unwrapped, the tail is clipped: {clipped:?}"
+        );
+
+        // Wrapped — the fix: every word is on screen.
+        let wrapped = snapshot(wrap_lines(lines, 30), 30, 6);
+        let visible = wrapped.join(" ");
+        for word in thinking.split_whitespace() {
+            assert!(
+                visible.contains(word),
+                "{word:?} is off screen: {wrapped:?}"
+            );
+        }
+        for row in &wrapped {
+            assert!(row.chars().count() <= 30, "{wrapped:?}");
+        }
     }
 
     // --- (1) Census -------------------------------------------------------------------

@@ -15,6 +15,24 @@ serde_json.workspace = true
 # (tui-crate.md §12 Q4).
 ratatui = "0.29"
 crossterm = "0.28"
+# Display-width measurement for the transcript's own line wrapping (`render::wrap_lines`,
+# tui-crate.md §5.6 (v2), amended 2026-08-22). Declared deliberately rather than slipped in:
+#   * WHY A DEPENDENCY AT ALL. Wrapping has to find a break POINT, which means walking the
+#     characters of a span and accumulating width as it goes. ratatui offers `Span::width()` /
+#     `Line::width()`, but they measure a whole `&str`; reaching a per-character width through
+#     them means minting a `Span` (and a `String`) per character — an allocation per glyph on
+#     every draw, in the exact `str_width` hot path jcode's TUI profiles call out as dominating
+#     its frames at 12 ms p50 / 21 ms p95 (reports/jcode.md §7). `UnicodeWidthChar::width` is a
+#     table lookup and allocates nothing.
+#   * WHY *THIS* CRATE. It is the crate ratatui itself measures with, so our width arithmetic
+#     and the renderer's agree by construction. jcode's ratatui TUI pins `unicode-width` in its
+#     render path for exactly this purpose (reports/jcode.md §7).
+#   * WHY IT COSTS NOTHING NEW. ratatui 0.29 already depends on unicode-width 0.2; `"0.2"`
+#     resolves to the same locked package rather than adding a tree.
+# It is NOT a substitute for ratatui's grapheme handling: `wrap_lines` sums per-`char` widths,
+# which is exact for CJK and combining marks and over-counts multi-`char` emoji ZWJ sequences
+# (they wrap early, never off-screen) — the honest trade documented on the function.
+unicode-width = "0.2"
 
 [dev-dependencies]
 # Layer-2 end-to-end ONLY (tui-crate-plan.md Task 9; tui-crate.md §9): the integration-test

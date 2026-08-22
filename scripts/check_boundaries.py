@@ -66,7 +66,14 @@ EXTERNAL: dict[str, set[str]] = {
     "cli": {"serde_json", "toml"},
     # tui is where the rendering stack lives so cli never carries it; crossterm is named
     # directly rather than reached via ratatui's re-export — tui-crate.md §2.1, §12 Q4.
-    "tui": {"ratatui", "crossterm", "serde", "serde_json"},
+    # unicode-width added 2026-08-22 for `render::wrap_lines` (tui-crate.md §5.6 (v2)): the
+    # transcript wraps its own lines so the scroll math counts DISPLAYED rows, and finding a
+    # break point needs a per-CHARACTER display width. ratatui's `Span::width()` measures whole
+    # strings, so reaching per-character width through it costs a `String` per glyph per draw —
+    # the `str_width` hot path jcode's ratatui TUI profiles (reports/jcode.md §7), which is also
+    # why jcode pins this same crate there. ratatui 0.29 already depends on unicode-width 0.2,
+    # so this adds no new tree — but it is still an edge someone chose, so it is named here.
+    "tui": {"ratatui", "crossterm", "serde", "serde_json", "unicode-width"},
 }
 
 PREFIX = "hephaestus-"

@@ -74,8 +74,16 @@ conformance tool is exactly that nothing sits between it and the wire.
 ### 2.1 Dependencies
 
 Internal: **`protocol` + `events`, nothing else.** External: **`ratatui`, `crossterm`,
-`serde`, `serde_json`.** Both maps in `scripts/check_boundaries.py` are edited in the same
-change as this spec, per AGENTS.md.
+`serde`, `serde_json`, `unicode-width`.** Both maps in `scripts/check_boundaries.py` are edited
+in the same change as this spec, per AGENTS.md.
+
+`unicode-width` was added 2026-08-22 for §5.6's `render::wrap_lines`. Finding a wrap point means
+accumulating width character by character; ratatui's `Span::width()`/`Line::width()` measure a
+whole `&str`, so reaching per-character width through them costs a `String` per glyph on every
+draw — the `str_width` hot path jcode's ratatui TUI profiles (reports/jcode.md §7), which is
+also why jcode pins this same crate in its render path. It is the crate ratatui itself measures
+with (ratatui 0.29 already depends on unicode-width 0.2, so the lockfile gains an edge, not a
+tree), which keeps our arithmetic and the renderer's in agreement by construction.
 
 `tui` does **not** depend on `server`, and the refusal is the design: the TUI never opens a
 store, never mints a `Seq`, and never sees a `rusqlite::Connection`. `tui::run` is generic over
@@ -469,7 +477,7 @@ The v1 deferral table stands, one row amended:
 | Deferred | Why |
 |---|---|
 | Mid-turn streaming | Blocked on the server split (§4). Not a TUI decision at all. *(Server side landed 2026-08-22 — §4's amendment; the streaming render is the client plan's.)* |
-| Approvals / steering UI | Blocked identically; capability-gated so it cannot ship half-true (§4). *(Server side landed 2026-08-22 — the gate now opens on handshake; the affordances remain deferred to the client plan.)* |
+| Approvals / steering UI | Blocked identically; capability-gated so it cannot ship half-true (§4). *(Server side landed 2026-08-22 — the gate now opens on handshake; the affordances remain deferred to the client plan.)* *(Landed and then FIXED the same day: the approval modal (`screens/approval.rs`) leads with the WHAT — the tool name and its arguments in full, wrapped and never truncated — and keeps the policy summary underneath as the WHY. Its first version showed only the policy's reason and a tool-call id, which a user correctly reported as not knowing what they were approving; the root cause was the wire prompt dropping `name`/`args` at the server seam. Full account in §10's second amendment and server-crate.md §6.4.5a.)* |
 | Mouse support | Keyboard covers everything v2 does; mouse capture also breaks terminal-native select-and-copy, a real cost for zero benefit today. |
 | Themes / configurable colours | One deliberate palette first. A theme system with one theme is scaffolding for a need that has not spoken (1.7). |
 | Split panes | One session on screen at a time, per design.md 4.4's linear ruling. Tree navigation is still the later TUI work 4.4 named — this crate is its prerequisite, not its delivery. |
@@ -521,6 +529,34 @@ field on every tool schema to power the same live activity display (reports/jcod
 | Per-event protocol trace (v1) | **Built, rejected on first real use (2026-08-21).** The vocabulary is for verifying the log, and the REPL already owns that job (cli spec §4.1). A person reading a conversation was handed the instrumentation. |
 | Chat projection only, raw view deleted | **Rejected.** The provenance walk (`/seq`, cli spec §5.2) and wire debugging are needs this repo exercises constantly. t3code keeps the raw payload under every canonical item precisely because the canonical model lags reality (reports/t3code.md §3); deleting our raw view would repeat that lesson in reverse. |
 | **Chat projection + `/wire` mode** | **Chosen.** The product surface reads as a conversation; the instrument survives as a mode. One event stream, two projections. |
+
+*Amended 2026-08-22 — the viewport wraps its own lines.* v2 shipped the transcript as
+`Paragraph::new(lines).scroll((top, 0))` with no wrap, so ratatui **clipped** every line at the
+viewport's right edge: a long thinking paragraph was readable only as far as the terminal was
+wide, with no way to reach the rest. Wrapping had been left off deliberately — the scroll state
+is a line *index* (`scroll_top` names the first visible line, `total_lines` bounds it, PgUp/PgDn
+move by a viewport height of them), and `Paragraph`'s own `.wrap(..)` happens *inside* the
+widget, after that arithmetic, so the offset would have counted unwrapped lines while the screen
+showed wrapped ones. Clipping was the wrong half of that trade to keep.
+
+> **Ruling: the session screen wraps the flattened lines itself — `render::wrap_lines(lines,
+> width)` — before the scroll math, so one element of the line vector is one row on screen and
+> every count downstream is honest.** Width is measured in **display cells**, not characters, so
+> a CJK glyph costs two and a line of ideographs wraps at half its character count; breaks
+> prefer whitespace, an over-long single word hard-splits at a cell boundary, per-span styling
+> survives the split, and a line's leading indentation is reproduced on its continuation rows
+> (dropped when it would claim half the width or more). This binds **both** views: the `/wire`
+> raw log shares the viewport path and is wrapped on the same terms.
+
+Two consequences worth naming. Wrapping runs at **draw time from the frame's own area, never
+cached** — a resize is then correct with no invalidation to get wrong, at the cost of one
+O(characters) pass per frame; lines that already fit take a no-allocation fast path, and caching
+is the first lever to pull if a very long transcript ever drops frames (jcode reached that point
+and pinned its whole ratatui render path to `opt-level = 3`, with `str_width` dominating its
+frames — reports/jcode.md §7). And the widget is now handed only the rows at or after
+`scroll_top` rather than a `Paragraph::scroll` offset, because that offset is a `u16` and
+wrapping multiplies the row count far enough that a narrow terminal could genuinely reach past
+it. `unicode-width` is a declared dependency of this crate for the measurement (§2.1).
 
 One distinction is load-bearing enough to state as its own rule: **the chat projection is
 presentation state.** The event log stays append-only server-side, always; updating a card's
@@ -810,6 +846,30 @@ out-of-scope list confirms.)* This crate is built so that day is a deletion, not
   a control; `App::on_notification` now refuses an unadvertised prompt with a banner and
   never queues it (`an_unadvertised_approval_request_is_refused_and_never_prompts`).
   `Compaction` stays gated, honestly, because the server still does not serve it.)*
+
+  *(Amended again 2026-08-22, from a user report with a screenshot: the modal that landed
+  above showed **the WHY and not the WHAT**. It read `tool call call_yo7r2z80`, then the
+  policy's reason text, then `policy tool-policy` and the key legend — and nothing anywhere
+  named the `curl -s --max-time 10 "https://wttr.in/Vancouver?format=j1"` that was about to
+  run. The root cause was upstream, in the wire prompt (server-crate.md §6.4.5a's amendment):
+  `name` and `args` were being dropped at the server seam, so this modal had nothing to show.
+  With those fields on the wire, `screens/approval.rs` now renders, in order: the tool-call id
+  (dim, a correlation handle and nothing more), the **tool name** in the accent, the
+  **arguments in full** indented beneath it, then the policy summary and policy label (both
+  dim), then the unchanged key legend on a row reserved at the bottom so it can never be the
+  thing pushed off screen. The arguments are rendered per tool — `bash` shows its whole
+  `command`, `read`/`write`/`edit` show their `path`, anything else (including a call whose
+  expected argument is missing) falls back to `serde_json::to_string_pretty` — and they are
+  **wrapped, never truncated**: a private greedy word-wrap in that module hard-splits tokens
+  wider than the modal rather than clipping them, because a `bash` line missing its tail is
+  the whole bug. The modal is now sized to its content instead of stretching over the
+  transcript. Tests: `the_modal_shows_the_whole_bash_command_wrapped_never_truncated` (asserts
+  the command's TAIL is on screen and that the wrapped fragments reassemble verbatim),
+  `a_very_long_command_still_ends_on_screen`, `a_file_tool_shows_its_path`,
+  `an_unknown_tool_falls_back_to_pretty_json`,
+  `a_malformed_bash_call_degrades_to_json_rather_than_to_nothing`, and
+  `wrap_never_drops_a_character`. `render.rs` is gaining a general wrapping helper; when it
+  lands, this module's private `wrap` should be retired in favour of it.)*
 - **Nothing about the transport, the threads, or correlation changes.** One request in flight
   (§3.1) remains sufficient after the split: the expensive thing — the turn — already runs
   without holding the UI, and every other request is cheap. What the split removes is the

@@ -498,6 +498,21 @@ pub fn draw<W: Write>(frame: &mut Frame<'_>, app: &mut App<W>) {
         } else {
             chat_lines(app, current.as_deref())
         };
+        // Wrap to the viewport's width BEFORE anything counts lines (tui-crate.md §5.6
+        // (v2), amended 2026-08-22). Without this, ratatui clips each line at the right
+        // edge and a long thinking paragraph is unreadable past its first row; with
+        // `Paragraph`'s own `.wrap(..)` instead, the widget would wrap *after* the
+        // arithmetic below, so `scroll_top`/`total_lines` — and therefore PgUp/PgDn and the
+        // pinned-to-bottom follow — would count unwrapped lines while the screen showed
+        // wrapped ones. Doing it here makes one element of `lines` one row on screen, and
+        // every count downstream honest. Both views go through this point, so the `/wire`
+        // raw log is wrapped on the same terms as the chat projection: clipping is just as
+        // wrong there.
+        //
+        // Re-wrapped every draw rather than cached: a resize (`AppEvent::Resize` forces a
+        // redraw) is then correct with no invalidation to get wrong, at the cost of one
+        // O(characters) pass per frame. See `wrap_lines`' doc for the honest accounting.
+        let mut lines = render::wrap_lines(lines, transcript_area.width);
         let total = lines.len();
         let height = transcript_area.height as usize;
         let max_top = total.saturating_sub(height);
@@ -510,10 +525,13 @@ pub fn draw<W: Write>(frame: &mut Frame<'_>, app: &mut App<W>) {
             None => max_top, // pinned: follow the tail
             Some(t) => t.min(max_top),
         };
-        frame.render_widget(
-            Paragraph::new(Text::from(lines)).scroll((top as u16, 0)),
-            transcript_area,
-        );
+        // Drop the scrolled-past rows instead of `Paragraph::scroll`: that offset is a
+        // `u16`, and wrapping multiplies the row count, so a long transcript in a narrow
+        // terminal could genuinely reach past 65_535 displayed rows and wrap the cast back
+        // to the top of the log. Splitting off costs nothing (the tail `Vec` is moved) and
+        // spares the widget the rows it would skip anyway.
+        let visible = lines.split_off(top);
+        frame.render_widget(Paragraph::new(Text::from(visible)), transcript_area);
     }
 
     // The composer (spec §5 (v2)): a rounded-border box around the input line with a "❯ "
@@ -1031,6 +1049,156 @@ mod tests {
             ratatui::layout::Position::new(1 + 2 + 4, 10 - 4 + 1),
             "the cursor sits inside the border, after the prompt and the draft"
         );
+    }
+
+    // --- Viewport wrapping (tui-crate.md §5.6 (v2), amended 2026-08-22) ---------------
+    //
+    // The bug: the transcript rendered with no wrap at all, so ratatui CLIPPED every line
+    // at the viewport's right edge — a long thinking paragraph was readable only up to the
+    // terminal width, and there was no way to reach the rest. `render::wrap_lines` now runs
+    // BEFORE the scroll math, so `total_lines` counts DISPLAYED rows.
+
+    /// A `stream/event` assistant message whose `thinking` is one long unbroken paragraph —
+    /// the shape from the bug report.
+    fn thinking_event(app: &mut App<Vec<u8>>, seq: u64, thinking: &str) {
+        let effects = app.update(frame_event(json!({
+            "jsonrpc": "2.0",
+            "method": "stream/event",
+            "params": {"session": "s1", "event": {
+                "seq": seq, "session": "s1", "at": 0,
+                "body": {"surface": {"type": "assistant_message",
+                    "step": {"turn": 0, "step": 0},
+                    "content": [{"type": "thinking", "text": thinking, "signature": null},
+                                {"type": "text", "text": "done"}],
+                    "calls": [], "stop_reason": "end_turn", "source_deltas": []}}
+            }}
+        })));
+        assert!(effects.is_empty());
+    }
+
+    // THE BUG, in the real viewport: a long thinking paragraph is readable to its last word
+    // instead of being cut off at the right edge.
+    #[test]
+    fn a_long_thinking_paragraph_is_wrapped_into_the_viewport_not_clipped() {
+        let mut app = app();
+        let thinking = "the scroll math counts lines so wrapping has to happen \
+                        before it rather than inside the paragraph widget";
+        thinking_event(&mut app, 4, thinking);
+        let rows = snapshot(&mut app, 40, 14);
+        let visible = rows.join(" ");
+        for word in thinking.split_whitespace() {
+            assert!(
+                visible.contains(word),
+                "{word:?} was clipped off the right edge: {rows:?}"
+            );
+        }
+        // Every row honestly fits: the viewport is 40 columns wide.
+        for row in &rows {
+            assert!(row.chars().count() <= 40, "{rows:?}");
+        }
+    }
+
+    // CJK by display width (the reporter's own locale): a full-width glyph is two cells, so
+    // a line of ideographs wraps at half the character count rather than running off screen.
+    #[test]
+    fn cjk_thinking_wraps_by_display_width_in_the_viewport() {
+        let mut app = app();
+        let thinking = "事件溯源的编码代理框架需要一个可以换行的会话视图";
+        thinking_event(&mut app, 4, thinking);
+        let rows = snapshot(&mut app, 20, 14);
+        let visible: String = rows.concat();
+        for c in thinking.chars() {
+            assert!(visible.contains(c), "{c:?} is off screen: {rows:?}");
+        }
+        assert!(
+            rows.iter().filter(|r| !r.is_empty()).count() > 2,
+            "24 ideographs = 48 cells must occupy several 20-cell rows: {rows:?}"
+        );
+    }
+
+    // The scroll math now operates on displayed rows: `total_lines` counts what wrapping
+    // produced, and one page is one screenful of those rows.
+    #[test]
+    fn paging_moves_by_displayed_rows_once_lines_wrap() {
+        let mut app = app();
+        // Six messages, each three times wider than the 30-column terminal.
+        for i in 0..6u64 {
+            user_event(&mut app, i, &format!("message {i} filler ").repeat(5));
+        }
+        // Height 10: transcript viewport is 6 rows.
+        let bottom = snapshot(&mut app, 30, 10);
+        assert_eq!(app.ui().viewport_height, 6);
+        let total = app.ui().total_lines;
+        assert!(
+            total > 6 * 2,
+            "wrapping must multiply the row count (6 items, 1 blank between): {total}"
+        );
+        for row in &bottom {
+            assert!(row.chars().count() <= 30, "{bottom:?}");
+        }
+
+        // PgUp detaches the window and moves it by exactly one viewport of DISPLAYED rows.
+        assert!(app.update(key(KeyCode::PageUp)).is_empty());
+        assert_eq!(app.ui().scroll_top, Some(total - 6 - 6));
+        let up_one = snapshot(&mut app, 30, 10);
+        assert_ne!(up_one[..6], bottom[..6], "the window actually moved");
+
+        // A second page up moves by another full viewport...
+        assert!(app.update(key(KeyCode::PageUp)).is_empty());
+        assert_eq!(app.ui().scroll_top, Some(total - 18));
+        // ...and paging back down twice re-pins to the tail, showing the same rows again.
+        assert!(app.update(key(KeyCode::PageDown)).is_empty());
+        assert!(app.update(key(KeyCode::PageDown)).is_empty());
+        assert_eq!(app.ui().scroll_top, None, "PgDn past the end re-pins");
+        assert_eq!(snapshot(&mut app, 30, 10), bottom);
+    }
+
+    // Wrapping is width-aware at DRAW time, not cached: the same state drawn into a
+    // narrower terminal wraps more, which is what makes `AppEvent::Resize` correct with no
+    // invalidation of its own.
+    #[test]
+    fn a_narrower_terminal_rewraps_the_same_transcript() {
+        let mut app = app();
+        thinking_event(
+            &mut app,
+            4,
+            "a paragraph long enough that the number of rows it occupies \
+             depends on how wide the terminal happens to be",
+        );
+        let wide = snapshot(&mut app, 60, 20);
+        let wide_total = app.ui().total_lines;
+        let narrow = snapshot(&mut app, 24, 20);
+        let narrow_total = app.ui().total_lines;
+        assert!(
+            narrow_total > wide_total,
+            "re-drawing narrower must re-wrap: {wide_total} → {narrow_total}"
+        );
+        for row in &narrow {
+            assert!(row.chars().count() <= 24, "{narrow:?}");
+        }
+        for row in &wide {
+            assert!(row.chars().count() <= 60, "{wide:?}");
+        }
+    }
+
+    // The `/wire` raw view shares the viewport path, so it is wrapped on the same terms —
+    // clipping a long frame trace is just as wrong as clipping a thinking paragraph.
+    #[test]
+    fn the_wire_view_wraps_too() {
+        let mut app = app();
+        let long = "a user message long enough that its raw event line, \
+                    which is far more verbose than the chat projection, cannot fit";
+        user_event(&mut app, 4, long);
+        assert!(type_line(&mut app, "/wire").is_empty(), "/wire is local");
+        let rows = snapshot(&mut app, 40, 20);
+        let visible = rows.join(" ");
+        assert!(
+            visible.contains("cannot fit"),
+            "the raw line's tail is clipped: {rows:?}"
+        );
+        for row in &rows {
+            assert!(row.chars().count() <= 40, "{rows:?}");
+        }
     }
 
     // /wire flips to the raw view (the v1 event lines) and back (spec §5 (v2)).
