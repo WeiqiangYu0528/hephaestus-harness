@@ -14,6 +14,10 @@ appended**, and `approval/respond`, `turn/steer`, and `turn/interrupt` work **mi
 which flips `Approvals` and `Steering` to `served` and retires the burst limitation
 tui-crate.md §4 documents.
 
+*(Status, 2026-08-22: **all eleven tasks landed** — Tasks 1–4 commit 4a24191, Tasks 5–8
+commit 0085ba1, Tasks 9–11 with this note. Spec §6.4 is marked implemented; deviations are
+recorded in each task's own amendments block below.)*
+
 Out of scope, explicitly (a separate client plan owns these): the TUI's streaming render, its
 approval prompt UI, its steer-from-composer affordance, and the tui-crate.md §10 retirements
 (the `/help` burst notice, the layer-2 burst test inversion). This plan ends at the wire; the
@@ -299,6 +303,23 @@ reachable by ordinary clients — re-run those tests through the public gate).
 **Done when:** green workspace including cli integration tests (which read capabilities off
 the handshake).
 
+*(Recorded amendments, 2026-08-22, as built:)*
+
+- *The construction site is `cli::server_for`, not `transport::serve`: as Tasks 5–8 landed,
+  the inbox lives inside `Server` (`with_controls`) and `serve` simply uses whichever shape
+  it is handed — so "serve constructs with controls" cashes out as `server_for` building
+  `Server::with_controls` for every subcommand and BOTH provider paths (`LiveIngredients`
+  when configured, `NoProvidersConfigured` — made `pub` for this — when not: the control
+  methods' idle answers are served honestly even on a build where no turn can start).*
+- *The "minus `Approvals`" staged set never existed on any commit: Tasks 9 and 10 landed in
+  one change, so `v1_with_controls` went to production whole — consistent with the Task 5
+  amendment that `with_controls` always advertised the full split.*
+- *`crates/cli/tests/end_to_end.rs`'s harness moved to the production `with_controls`
+  construction, and its test 13 (`raw` steer probe) re-pinned from `-32000 not_yet_served`
+  to spec §6.4.4's idle answer `-32008 no_active_turn` (renamed
+  `raw_control_frame_reaches_its_typed_idle_error`; Global Constraint 5 citation in the
+  test's doc).*
+
 ## Task 10: `ChannelApprover`, the `ApprovalId` registry, and the `Approvals` flip
 
 **Files:** `crates/server/src/controls.rs`, `crates/server/src/dispatch.rs`,
@@ -329,6 +350,33 @@ unmodified).
 **Done when:** green workspace; handshake advertises `Steering` + `Approvals` served,
 `Compaction` not.
 
+*(Recorded amendments, 2026-08-22, as built:)*
+
+- *The shared-inbox mechanics: `Agent` owns its approver as `Box<dyn Approver>` (`'static`),
+  so `ChannelApprover` cannot borrow the inbox `LiveControls` already holds. The inbox is
+  moved into a TURN-SCOPED `Rc<RefCell<_>>` share (`dispatch_submit_turn` takes it out of
+  `Server`, clones the `Rc` into both seams, and unwraps it back the moment the turn
+  returns). Single dispatch thread, dynamic borrows disjoint by construction (the approval
+  wait sits inside a step, the boundary poll between steps), nothing crosses a thread —
+  Global Constraint 6 intact.*
+- *The timeout injection seam is `Server::set_approval_timeout` (a documented test-only
+  method) rather than an inbox-constructor parameter — `with_controls`' signature and every
+  existing call site stay untouched; the production constant stands at its definition with
+  the openclaw provenance comment (`controls::APPROVAL_TIMEOUT`).*
+- *The wire prompt's `policy` label duplicates `core::orchestrator`'s private
+  `POLICY_LABEL` ("tool-policy") as a server-side const with a citing comment — exporting
+  the core const would exceed Global Constraint 9's core-change budget; the bash-`date`
+  test pins the two strings equal so the duplication cannot drift.*
+- *Consequence for the Task 7/8 rigs (Global Constraint 5 citations in-file): their `Ask`
+  now blocks in `ChannelApprover`, so `injecting_server`/`gated_controls_server` inject a
+  200 ms timeout (scenarios that never answer fail closed in milliseconds), and
+  `mid_turn_approval_respond_without_pending_is_refused` re-pinned its probe from
+  `ApprovalId(0)` — which Task 10 made a genuinely MATCHING respond — to a stale
+  `ApprovalId(7)`, per §6.4.5a's mismatch row.*
+- *During the approval wait, control frames are handled by the same `classify_mid_turn`
+  as the boundary poll (steers validated/buffered as latched `ControlEvent`s, interrupts
+  acked-and-latched), so §6.4.4's validation table has exactly one implementation.*
+
 ## Task 11: End-to-end suite and consistency sweep
 
 **Files:** `crates/server/tests/` (or `crates/cli/tests/`, matching where the existing
@@ -350,3 +398,17 @@ end-to-end suites live), doc touch-ups.
 **Done when:** `cargo test --workspace`, `cargo clippy --all-targets -- -D warnings`,
 `python3 scripts/check_boundaries.py` all green; every §6.4 ruling has at least one test that
 names it.
+
+*(Recorded amendments, 2026-08-22, as built: the suite is
+`crates/server/tests/streaming_e2e.rs` — the server-side e2e belongs to the crate whose
+contract it pins, and the cli e2e suite already covers the same topology at its own layer.
+Two tests: the full lifecycle (subscribe → mid-turn streaming → steer buffered through the
+approval wait → the §6.4.6 `bash date` round trip with the tool REALLY running → interrupted
+second turn with a strictly-increasing `ApprovalId` → deferred drain → clean EOF → zero-repair
+resume) and the disconnect-mid-approval-wait durability test. Doc sweep landed in the same
+change: spec §6.4 marked implemented, CLAUDE.md's capabilities paragraph rewritten (Task 9's
+duty), tui-crate.md §4, §5.2, and §5.5's deferral table amended where they claimed
+steering/approvals unreachable,
+`DenyingApprover`'s and `v1_without_loop`'s docs updated with the §6.4 pointers, and the tui
+coverage-checklist test's comment re-grounded (its set-equality assertion stays: the TUI
+still emits nothing beyond the REPL list until the client plan adds the affordances).)*

@@ -194,9 +194,11 @@ fn parse_seq(rest: &str) -> Result<Command, ParseError> {
 }
 
 /// The `/help` text (spec §5.3, reworded for the v2 UX — spec §5 (v2)): keys, commands,
-/// and the honesty notices — including the burst explanation of spec §4, which spec §10
-/// lists for retirement the day the server reader/writer split lands (it becomes a lie the
-/// moment it stops being true).
+/// and the honesty notices. Spec §10's retirement fired on 2026-08-22: the server's
+/// reader/writer split (server-crate.md §6.4) landed, so the burst notice is gone —
+/// events stream live — and steering/approvals are SERVED by the server. What remains
+/// honestly unbuilt is this client's affordances for them; that is what the notice now
+/// says, and it retires when the approval modal and Esc-interrupt land.
 pub const HELP: &str = "\
 keys
   Enter        send the message (plain text runs a turn)
@@ -218,12 +220,11 @@ commands
   /help                  this text
   /quit                  exit
 honesty notices
-  a turn's events arrive as one burst after the turn completes; the spinner
-  and elapsed time are the whole story in between (tui-crate.md §4 — this
-  notice retires with the server reader/writer split, tui-crate.md §10)
-  steering, approvals, and compaction are not yet served: no affordance for
-  them exists anywhere in this build, and a mid-turn interrupt requires the
-  server reader/writer split (tui-crate.md §4)";
+  the server serves steering and approvals (server-crate.md §6.4), but THIS
+  client has no affordance for either yet: a tool the policy wants to ask
+  about is auto-denied by the server's fail-safe, and Esc cannot interrupt a
+  running turn. Both land with the approval modal (tui-crate.md §10)
+  compaction is not served by the server at all (server-crate.md §4.2a)";
 
 #[cfg(test)]
 mod tests {
@@ -338,11 +339,19 @@ mod tests {
     }
 
     #[test]
-    fn help_names_the_burst_the_unserved_capabilities_and_the_v2_commands() {
-        // Spec §10's retirement list: the burst explanation lives in /help and must exist
-        // (today) and retire (after the split).
-        assert!(HELP.contains("burst"));
+    fn help_retires_the_burst_names_the_client_gap_and_lists_the_v2_commands() {
+        // Spec §10's retirement, FIRED 2026-08-22 (server-crate.md §6.4 landed): the burst
+        // explanation is a lie now that events stream at append time, so /help must NOT
+        // carry it — this assertion is the tripwire that keeps it retired.
+        assert!(
+            !HELP.contains("burst"),
+            "the burst notice must stay retired: {HELP}"
+        );
+        // What replaced it is the honest CLIENT-side gap: the server serves steering and
+        // approvals; this client has no affordance yet.
         assert!(HELP.contains("approvals"));
+        assert!(HELP.contains("no affordance"));
+        assert!(HELP.contains("auto-denied"));
         assert!(HELP.contains("/quit"));
         // The v2 command set and keys (spec §5 (v2)).
         assert!(HELP.contains("/sessions"));

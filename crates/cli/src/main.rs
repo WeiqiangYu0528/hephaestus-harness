@@ -22,8 +22,8 @@ use hephaestus_cli::repl;
 use hephaestus_cli::session::{ReplState, SystemClock as ReplClock};
 use hephaestus_server::SystemClock as StoreClock;
 use hephaestus_server::{
-    AgentConfig, CoreSystemClock, Dialect, LiveIngredients, ProviderProfile, Server, SessionStore,
-    serve, serve_stdio,
+    AgentConfig, CoreSystemClock, Dialect, LiveIngredients, NoProvidersConfigured, ProviderProfile,
+    Server, SessionStore, serve, serve_stdio,
 };
 
 /// Where `--db` points when the flag is omitted.
@@ -168,18 +168,21 @@ fn load_config(config_flag: Option<&Path>) -> Result<Option<AgentConfig>, ExitCo
     }
 }
 
-/// Builds the `Server` for `store`: a real `LiveIngredients` when `cfg` is `Some` (a provider
-/// was configured), otherwise `Server::new`'s `NoProvidersConfigured` default — the no-config
-/// case already handled (hint printed) by `load_config` before this is called.
+/// Builds the `Server` for `store` — ALWAYS with the control inbox (`Server::with_controls`,
+/// server spec §6.4.6's construction-decides rule; server-split-plan.md Task 9): every
+/// production server runs under `serve`'s reader/writer split, so every `hephaestus`
+/// subcommand (`serve`, `repl`, `tui`) honestly advertises `v1_with_controls` — `Steering`
+/// and `Approvals` served, `Compaction` not. The ingredients are a real `LiveIngredients`
+/// when `cfg` is `Some` (a provider was configured), otherwise `NoProvidersConfigured` — the
+/// no-config case already handled (hint printed) by `load_config` before this is called; on
+/// such a build every `turn/submit` fails loudly, while the control methods still answer
+/// their typed idle errors (`NoActiveTurn` / `-32007`) rather than a false `not_yet_served`.
 fn server_for(store: SessionStore, cfg: Option<AgentConfig>) -> Server {
-    match cfg {
-        Some(cfg) => Server::with_ingredients(
-            store,
-            Box::new(LiveIngredients::new(cfg)),
-            Box::new(CoreSystemClock),
-        ),
-        None => Server::new(store),
-    }
+    let ingredients: Box<dyn hephaestus_server::AgentIngredients> = match cfg {
+        Some(cfg) => Box::new(LiveIngredients::new(cfg)),
+        None => Box::new(NoProvidersConfigured),
+    };
+    Server::with_controls(store, ingredients, Box::new(CoreSystemClock))
 }
 
 /// Opens the store at `path`, printing and exiting on failure rather than propagating —

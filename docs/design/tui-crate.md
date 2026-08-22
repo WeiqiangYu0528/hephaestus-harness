@@ -274,6 +274,13 @@ looks like it streams but stutters in bursts — would spend the credibility thi
 honesty rules exist to protect (the same instinct as `Enforcement::Unenforced` in `sandbox`).
 §10 records exactly what changes when the split lands.
 
+*(Amended 2026-08-22: the split LANDED — server spec §6.4, server-split-plan.md Tasks 1–11.
+Production servers now stream at append time and advertise `Steering` and `Approvals`
+served, so this section's server-side premises are historical; the §4 capability gate opens
+on the handshake exactly as designed, and what remains is the client work §10 lists — the
+approval prompt, the steer affordance, the notice retirements — owned by the follow-up
+client plan.)*
+
 ---
 
 ## 5. The v2 UX ruling
@@ -353,6 +360,9 @@ rendered — a turn that ended by anything other than completion says so. The TU
 > up. While a turn is Running, a submit queues (§3.1's single-in-flight rule, unchanged), and
 > `Esc` renders the honest notice that mid-turn interrupt lands with the server reader/writer
 > split — steering is not yet served (§4), and no key pretends otherwise.**
+> *(Amended 2026-08-22: the server now serves `Steering` (§4's amendment) — wiring `Esc` to a
+> real `turn/interrupt` is the client plan's work; until it lands the notice stays honest
+> about the client, not the server.)*
 
 Scrollback keys are unchanged from v1: `PgUp`/`PgDn`, keyboard only.
 
@@ -417,8 +427,8 @@ The v1 deferral table stands, one row amended:
 
 | Deferred | Why |
 |---|---|
-| Mid-turn streaming | Blocked on the server split (§4). Not a TUI decision at all. |
-| Approvals / steering UI | Blocked identically; capability-gated so it cannot ship half-true (§4). |
+| Mid-turn streaming | Blocked on the server split (§4). Not a TUI decision at all. *(Server side landed 2026-08-22 — §4's amendment; the streaming render is the client plan's.)* |
+| Approvals / steering UI | Blocked identically; capability-gated so it cannot ship half-true (§4). *(Server side landed 2026-08-22 — the gate now opens on handshake; the affordances remain deferred to the client plan.)* |
 | Mouse support | Keyboard covers everything v2 does; mouse capture also breaks terminal-native select-and-copy, a real cost for zero benefit today. |
 | Themes / configurable colours | One deliberate palette first. A theme system with one theme is scaffolding for a need that has not spoken (1.7). |
 | Split panes | One session on screen at a time, per design.md 4.4's linear ruling. Tree navigation is still the later TUI work 4.4 named — this crate is its prerequisite, not its delivery. |

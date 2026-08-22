@@ -85,12 +85,15 @@ impl std::error::Error for ServeError {
 /// `Server` the loop drains a serve-local channel and every frame flows straight through
 /// `handle_emit`, exactly as before.
 ///
-/// The old module doc named two preconditions of the collapsed single loop. Their standing:
+/// The old single-loop module doc named two preconditions; both are HISTORICAL now — resolved
+/// by the split, recorded so their disappearance is legible:
 ///
-/// 1. ~~`handle` never blocks~~ — **resolved by the reader thread (Task 5)**: the loop can now
-///    read while dispatch blocks inside `handle_emit`, because reading happens on the reader
-///    thread and the frames queue in the channel. What consumes them mid-turn is the control
-///    inbox's boundary poll and (Task 10) the approval wait — the seams Tasks 6–8 wire.
+/// 1. ~~`handle` never blocks~~ — **resolved by the reader thread (Task 5)**: reading happens
+///    on the reader thread and frames queue in the channel while dispatch blocks inside
+///    `handle_emit`. What consumes them mid-turn is the control inbox's boundary poll
+///    (Tasks 6–8) and the approval wait (`ChannelApprover`, Task 10) — so `turn/steer`,
+///    `turn/interrupt`, and `approval/respond` make progress against a running turn instead
+///    of deadlocking, and production servers advertise them served (spec §6.4.6, Task 9).
 /// 2. ~~Every notification originates from a client request~~ — **resolved by the writer
 ///    thread**: emitted frames leave through the channel without waiting for the client to
 ///    read, so a client that pipelines requests before reading responses can no longer
@@ -465,6 +468,41 @@ mod tests {
         match msg {
             ServerMessage::Response(r) => r,
             ServerMessage::Notification(n) => panic!("expected a response, got {n:?}"),
+        }
+    }
+
+    /// Task 9 (spec §6.4.6, construction decides): a controls-bearing server served over the
+    /// REAL `serve` loop — the production shape `cli::server_for` builds for every
+    /// subcommand — advertises `v1_with_controls` at the handshake: `Steering` and
+    /// `Approvals` served, `Compaction` still not. The bare half of the pairing is every
+    /// other test in this module (`test_server` → `v1_without_loop`, unchanged).
+    #[test]
+    fn serve_with_controls_advertises_steering_and_approvals() {
+        let mut server = Server::with_controls(
+            SessionStore::open(Path::new(":memory:"), Box::new(FixedClock::new(1_000))).unwrap(),
+            Box::new(crate::dispatch::EchoIngredients),
+            Box::new(hephaestus_core::FixedClock::new(0)),
+        );
+        let mut output = Vec::new();
+        serve(
+            &mut server,
+            Cursor::new(initialize_line(1).into_bytes()),
+            &mut output,
+        )
+        .unwrap();
+
+        let messages = parse_output(&output);
+        match &response_of(&messages[0]).outcome {
+            Outcome::Result(Response::Initialized { capabilities, .. }) => {
+                assert_eq!(
+                    capabilities,
+                    &hephaestus_protocol::Capabilities::v1_with_controls()
+                );
+                assert!(capabilities.serves(hephaestus_protocol::Capability::Steering));
+                assert!(capabilities.serves(hephaestus_protocol::Capability::Approvals));
+                assert!(!capabilities.serves(hephaestus_protocol::Capability::Compaction));
+            }
+            other => panic!("expected Initialized, got {other:?}"),
         }
     }
 
@@ -1504,9 +1542,11 @@ mod tests {
 
     /// A two-step scripted provider whose FIRST act on every `stream()` call is to wait on a
     /// gate — the mechanism that keeps the turn open until the control frames under test are
-    /// provably in the inbox. Step 0 declares a non-allowlisted `bash` call (`Ask` →
-    /// `DenyingApprover` denies → synthetic result, `ToolUse` continues); step 1, when
-    /// reached, answers `EndTurn`. A turn that takes more steps than scripted panics loudly.
+    /// provably in the inbox. Step 0 declares a non-allowlisted `bash` call (`Ask` — since
+    /// Task 10 the wait is `ChannelApprover`'s, resolved by the scenario's own interrupt/
+    /// disconnect or by the rig's short injected timeout → synthetic deny, `ToolUse`
+    /// continues); step 1, when reached, answers `EndTurn`. A turn that takes more steps
+    /// than scripted panics loudly.
     struct GatedProvider {
         gate: Arc<dyn Fn() + Send + Sync>,
         scripts: Mutex<
@@ -1639,11 +1679,20 @@ mod tests {
     }
 
     fn gated_controls_server(path: &Path, gate: Arc<dyn Fn() + Send + Sync>) -> Server {
-        Server::with_controls(
+        let mut server = Server::with_controls(
             crate::store::SessionStore::open(path, Box::new(FixedClock::new(1_000))).unwrap(),
             Box::new(GatedControlIngredients { gate }),
             Box::new(hephaestus_core::FixedClock::new(0)),
-        )
+        );
+        // Task 10: the controls construction substitutes `ChannelApprover` for the
+        // ingredients' `DenyingApprover`, so this rig's mid-turn `Ask` (the non-allowlisted
+        // `bash` call) blocks awaiting `approval/respond`. The steer pipe test never answers
+        // it — this short injected timeout makes the wait fail closed (`TimedOut` →
+        // synthetic deny, spec §6.4.5a) in milliseconds, not the production 30-minute
+        // `APPROVAL_TIMEOUT`; the interrupt/disconnect pipe tests end the wait
+        // deterministically and never reach it.
+        server.set_approval_timeout(std::time::Duration::from_millis(200));
+        server
     }
 
     /// Runs the standard setup round over pipes — initialize + create at a real cwd — and

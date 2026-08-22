@@ -895,6 +895,15 @@ params-decode failure on a known method gets misfiled as an envelope error.
 
 Plan: [docs/plans/server-split-plan.md](../plans/server-split-plan.md).
 
+**Status: IMPLEMENTED, 2026-08-22** — all eleven plan tasks landed. The emit sink (§6.4.1),
+append-time flush (§6.4.2), the three threads (§6.4.3), the control inbox and its
+classification (§6.4.4), all three control paths — `ChannelApprover` with the single-entry
+`ApprovalId` registry and `APPROVAL_TIMEOUT`, mid-turn steering, the boundary-poll interrupt
+seam (§6.4.5) — and the construction-decided capability flip (§6.4.6) are live;
+`cli::server_for` constructs every production server with the inbox, so a real handshake
+advertises `Steering` + `Approvals` served. The worked `bash date` sequence below is pinned
+frame for frame by `crates/server/tests/streaming_e2e.rs`.
+
 Three live failures, all one root cause, motivate landing §6.1's split now
 (observed 2026-08-21/22 in the TUI):
 

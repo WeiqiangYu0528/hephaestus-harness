@@ -40,12 +40,17 @@ fn start_server(db_path: &Path) -> Harness {
     let (b_read, b_write) = std::io::pipe().expect("pipe B (server -> client)");
 
     let server_thread = std::thread::spawn(move || {
-        // Task 10: `turn/submit` is now `served` and does something real — `EchoIngredients`
-        // is the seam that lets these tests exercise a genuine turn round trip without this
-        // (boundary-restricted) crate depending on `hephaestus-core`/`providers`/`tools`
-        // directly (see `hephaestus_server::EchoIngredients`'s doc).
+        // Task 10 (core plan): `turn/submit` is `served` and does something real —
+        // `EchoIngredients` is the seam that lets these tests exercise a genuine turn round
+        // trip without this (boundary-restricted) crate depending on
+        // `hephaestus-core`/`providers`/`tools` directly (see
+        // `hephaestus_server::EchoIngredients`'s doc). Task 9 (server-split-plan): the
+        // production `server_for` now constructs `Server::with_controls` for every
+        // subcommand (spec §6.4.6's construction-decides rule), so this harness does too —
+        // the handshake these tests read advertises `v1_with_controls`, exactly as a real
+        // `hephaestus repl` does.
         let mut server =
-            Server::with_ingredients(store, Box::new(EchoIngredients), Box::new(CoreSystemClock));
+            Server::with_controls(store, Box::new(EchoIngredients), Box::new(CoreSystemClock));
         serve(&mut server, BufReader::new(a_read), b_write)
     });
 
@@ -358,12 +363,18 @@ fn end_to_end_repl_turn() {
     remove_db(&db_path);
 }
 
-/// Test 13 (brief): `raw` reaching a not-yet-served seam. `turn/steer` (Task 10 moved
-/// `TurnExecution` into `served`, but `Steering` stays `not_yet_served` — see
-/// `Capabilities::v1_without_loop`'s doc), sent by hand with a real session id and a real id,
-/// prints `-32000 not_yet_served` and the loop continues — the next command still runs.
+/// Test 13 (brief), EXPECTATION AMENDED by server-split-plan Task 9 (the
+/// `bad_nested_enum_value_...` precedent — spec §6.4.4/§6.4.6 re-ruled the behavior): as
+/// written, `turn/steer` by `raw` hit the capability gate (`-32000 not_yet_served`) because
+/// `Steering` was unserved. The harness now runs the production `with_controls` construction
+/// (Task 9), which SERVES `Steering` — so the same idle steer routes past the gate and
+/// answers spec §6.4.4's idle row instead: `-32008 no_active_turn`, typed, never an
+/// idempotent success. The seam still proven: a raw control frame reaches dispatch through
+/// the full stack, is answered with its typed error, and the loop continues. (The
+/// not-yet-served refusal itself remains covered at the dispatch layer, where bare servers
+/// still advertise `v1_without_loop`.)
 #[test]
-fn raw_reaches_a_not_yet_served_seam() {
+fn raw_control_frame_reaches_its_typed_idle_error() {
     let db_path = unique_temp_path("raw-not-yet-served", "db");
     let mut harness = start_server(&db_path);
     let mut output: Vec<u8> = Vec::new();
@@ -392,8 +403,8 @@ fn raw_reaches_a_not_yet_served_seam() {
     assert!(result.is_ok(), "{result:?}");
 
     let text = String::from_utf8(output).unwrap();
-    assert!(text.contains("-32000"), "{text}");
-    assert!(text.contains("not_yet_served"), "{text}");
+    assert!(text.contains("-32008"), "{text}");
+    assert!(text.contains("no_active_turn"), "{text}");
     // The loop continued: `context` after the raw probe still produced its own output.
     assert!(text.contains("replace_generation"), "{text}");
 

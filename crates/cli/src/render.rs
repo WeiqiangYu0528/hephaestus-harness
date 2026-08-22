@@ -601,8 +601,10 @@ pub fn render_error(err: &RpcError, session: Option<&str>) -> String {
                 .join(", ");
             format!("{ERR}{} unknown_seq\n   missing: {missing}\n", err.code)
         }
-        // Server-split protocol additions (server-crate.md §6.4.7): rendered in the plain
-        // code + kind + message shape — nothing generates them until the control paths land.
+        // Server-split protocol additions (server-crate.md §6.4.7), rendered in the plain
+        // code + kind + message shape. Live since the §6.4 split landed (2026-08-22): an
+        // idle `turn/steer`/`turn/interrupt` answers `no_active_turn`, a drain-mode
+        // mismatch `steer_rejected` (§6.4.4/§6.4.5b).
         ErrorData::NoActiveTurn { .. } => {
             format!("{ERR}{} no_active_turn\n   {}\n", err.code, err.message)
         }

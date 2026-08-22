@@ -1,30 +1,54 @@
 //! The control inbox: dispatch-side ownership of the reader thread's channel, the deferred
-//! queue for non-control frames, and (Tasks 7–8) the mid-turn control seam
-//! (docs/design/server-crate.md §6.4.3–§6.4.5; docs/plans/server-split-plan.md Tasks 5, 7, 8).
+//! queue for non-control frames, the mid-turn control seam (Tasks 7–8), and the
+//! channel-backed approval wait ([`ChannelApprover`], Task 10)
+//! (docs/design/server-crate.md §6.4.3–§6.4.5; docs/plans/server-split-plan.md Tasks 5, 7,
+//! 8, 10).
 //!
 //! The reader thread (`transport::serve`) is protocol-ignorant: it runs `parse_line` and sends
 //! [`Inbound`] frames down one channel — nothing else. Everything protocol-aware happens on
 //! the dispatch thread, in one place, so ordering between control and non-control frames is
 //! exactly pipe order (spec §6.4.4's chosen ruling over reader-side classification).
 //!
-//! While a turn runs, the turn's boundary poll ([`LiveControls`], the server-side
-//! `core::TurnControls`) pulls from this inbox: control frames (`turn/steer`,
-//! `turn/interrupt`, `approval/respond`) are acted on at the seam; every other frame is pushed
+//! While a turn runs, the turn's two natural blocking points pull from this inbox — the
+//! boundary poll ([`LiveControls`], the server-side `core::TurnControls`) and the approval
+//! wait ([`ChannelApprover`], spec §6.4.5a): control frames (`turn/steer`, `turn/interrupt`,
+//! `approval/respond`) are acted on at those seams; every other frame is pushed
 //! onto the deferred queue and served in arrival order after the turn returns. While idle,
 //! dispatch's loop pops the deferred queue, else blocks on `recv` — and an idle control frame
 //! flows through `Server::handle_emit` like any other request, answering the §6.4.4 validation
 //! table's idle rows there (`NoActiveTurn`, `-32007`).
 
+use std::cell::RefCell;
 use std::collections::VecDeque;
-use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
+use std::rc::Rc;
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
+use std::time::{Duration, Instant};
 
-use hephaestus_core::{ControlEvent, TurnControls};
-use hephaestus_events::{DrainMode, SessionId, SteerChannel, SteerItemId};
+use hephaestus_core::{ApprovalDecision, ApprovalPrompt, Approver, ControlEvent, TurnControls};
+use hephaestus_events::{DrainMode, SessionId, SteerChannel, SteerItemId, ToolCallId};
 use hephaestus_protocol::{
-    ClientMessage, ErrorData, JsonRpcVersion, Request, RequestId, Response, RpcError, ServerMessage,
+    ApprovalId, ApprovalPrompt as WireApprovalPrompt, ClientMessage, ErrorData, JsonRpcVersion,
+    Notification, Request, RequestId, Response, RpcError, ServerMessage,
 };
 
-use crate::dispatch::{error_data, ok};
+use crate::dispatch::{error_data, notification, ok};
+
+/// How long [`ChannelApprover`] blocks on the inbox for an `approval/respond` before failing
+/// closed as `ApprovalDecision::TimedOut` (spec §6.4.5a step 3). Provenance: openclaw's
+/// default exec-approval timeout — 30 minutes, failing closed on expiry
+/// (reports/openclaw.md §3, exec-approvals). **Rejected: codex Guardian's 90 s fail-closed
+/// window** (reports/codex.md §3) — that constant times out a *model* reviewer, not a human;
+/// a person who steps away mid-session would come back to a silently denied tool call.
+pub const APPROVAL_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+
+/// The wire `ApprovalPrompt::policy` label — the same fixed seam label `core`'s orchestrator
+/// stamps on the `ApprovalRequested` journal event (`POLICY_LABEL` in
+/// `crates/core/src/orchestrator.rs`, private to the gate; spec §6.4.6's worked example shows
+/// this exact string on the wire). `Policy` deliberately carries no `name()` accessor
+/// (design.md 2.5 makes `decide`'s return value the seam, not an identity string), so this
+/// names the SEAM, not the concrete `impl Policy` behind the trait object. The bash-`date`
+/// end-to-end test pins that this string and the journal event's `policy` field agree.
+const POLICY_LABEL: &str = "tool-policy";
 
 /// One unit of work from the reader thread (spec §6.4.3): a parsed frame, or one of the four
 /// envelope-level parse failures (`-32700`/`-32600`/`-32601`/`-32602`, spec §6.3) with
@@ -76,11 +100,25 @@ pub struct ControlInbox {
     /// boundary poll reports `Disconnected` so the turn aborts at that seam (§6.4.3's
     /// writer-death row).
     writer_dead: bool,
-    /// Mints `ApprovalId`s, strictly increasing per connection. Reserved by
-    /// server-split-plan.md Task 5 for Task 10's `ChannelApprover` (spec §6.4.5a's registry);
-    /// nothing consumes it until that task lands.
-    #[allow(dead_code)]
+    /// Mints `ApprovalId`s, strictly increasing per connection — consumed by
+    /// [`ControlInbox::request_approval`] (spec §6.4.5a step 1, server-split-plan.md Task 10).
     next_approval: u64,
+    /// The pending-approval registry spec §7 promised, landed per §6.4.5a: at most one entry
+    /// deep because approvals are serialized by construction — `Some` exactly while
+    /// [`ControlInbox::request_approval`] blocks in its wait loop. An `approval/respond`
+    /// naming anything else — idle, at a boundary, or mid-wait — is `-32007` (unknown/stale),
+    /// and a wrong id never burns the real pending request.
+    pending_approval: Option<(ApprovalId, ToolCallId)>,
+    /// How long an approval wait blocks before failing closed ([`APPROVAL_TIMEOUT`]).
+    /// Overridable ONLY as a test seam ([`crate::dispatch::Server::set_approval_timeout`]) —
+    /// the plan's timeout tests must not sleep 30 minutes; production constructions never
+    /// touch it.
+    approval_timeout: Duration,
+    /// Control events consumed during an approval wait (spec §6.4.5a step 4: a `turn/steer`
+    /// is buffered for the next boundary poll; an acked `turn/interrupt` latches) — drained
+    /// FIRST by [`ControlInbox::poll_turn`], before anything newly received, so pipe order
+    /// survives the wait.
+    latched: Vec<ControlEvent>,
     /// The running turn's context, `Some` exactly while `dispatch_submit_turn` is inside
     /// `Agent::run_turn` on a controls-bearing server.
     turn: Option<TurnContext>,
@@ -98,8 +136,18 @@ impl ControlInbox {
             writer: None,
             writer_dead: false,
             next_approval: 0,
+            pending_approval: None,
+            approval_timeout: APPROVAL_TIMEOUT,
+            latched: Vec::new(),
             turn: None,
         }
+    }
+
+    /// Overrides [`APPROVAL_TIMEOUT`] — a TEST seam only (server-split-plan.md Task 10: "inject
+    /// a short test timeout through the inbox constructor, never a 30-minute test"). No
+    /// production construction calls this; the constant, with its provenance, stands.
+    pub(crate) fn set_approval_timeout(&mut self, timeout: Duration) {
+        self.approval_timeout = timeout;
     }
 
     /// Installs a fresh inbound channel for one connection, returning the `Sender` the reader
@@ -162,6 +210,11 @@ impl ControlInbox {
     /// enqueue reported back — the request was accepted for enqueue but never became durable,
     /// so it is answered with a typed storage error rather than left dangling.
     pub(crate) fn end_turn(&mut self) {
+        // A latched event surviving the turn means the turn died (a `SinkError`) between the
+        // wait that latched it and the boundary poll that would have consumed it. An acked
+        // interrupt latch is moot once the turn is over; a latched steer's correlation entry
+        // is still in `pending_steers` and is answered typed just below.
+        self.latched.clear();
         if let Some(ctx) = self.turn.take() {
             for (id, _channel) in ctx.pending_steers {
                 self.send(error_data(
@@ -191,9 +244,11 @@ impl ControlInbox {
 
     /// The mid-turn half of spec §6.4.4's classification: drains everything the reader has
     /// sent so far (non-blocking), acting on control frames at this seam and deferring the
-    /// rest. Returns the `ControlEvent`s for `core`'s boundary poll, in pipe order.
+    /// rest. Returns the `ControlEvent`s for `core`'s boundary poll, in pipe order — events
+    /// latched during an approval wait ([`ControlInbox::request_approval`]) first, because
+    /// they arrived on the pipe before anything still sitting in the channel.
     fn poll_turn(&mut self) -> Vec<ControlEvent> {
-        let mut events = Vec::new();
+        let mut events: Vec<ControlEvent> = self.latched.drain(..).collect();
         loop {
             match self.rx.try_recv() {
                 Ok(inbound) => self.classify_mid_turn(inbound, &mut events),
@@ -289,10 +344,11 @@ impl ControlInbox {
                 }
             }
             Request::ApprovalResponse { approval, .. } => {
-                // No approval can be pending at a step boundary (the wait-loop registry is
-                // Task 10's `ChannelApprover`; until then — and between waits after it — the
-                // registry is empty), so this is §6.4.4's unknown-`ApprovalId` row: `-32007`,
-                // and nothing pending is burned.
+                // §6.4.4's unknown-`ApprovalId` row: `-32007`, and nothing pending is burned.
+                // A respond reaching THIS arm always names an unknown/stale id — at a step
+                // boundary the registry is empty (every `request_approval` exit clears it),
+                // and during a wait the matching id is intercepted by `consume_during_wait`
+                // before classification, so only mismatches fall through to here.
                 self.send(error_data(Some(id), ErrorData::Approval { approval }));
             }
             request => {
@@ -304,6 +360,133 @@ impl ControlInbox {
                     request,
                 }));
             }
+        }
+    }
+
+    /// Pops the FIFO steer-correlation entry and emits `Response::Steered` — called (through
+    /// [`LiveControls::steer_enqueued`]) once per delivered `Steer`, in poll order, after
+    /// `core`'s durable enqueue reported the minted id back (spec §6.4.5b: durability
+    /// precedes the ack).
+    fn steer_enqueued(&mut self, item: &SteerItemId) {
+        let ctx = self
+            .turn
+            .as_mut()
+            .expect("steer_enqueued is only called while a turn context is captured");
+        let (id, channel) = ctx.pending_steers.pop_front().expect(
+            "steer_enqueued is called once per delivered Steer, in poll order \
+             (core::TurnControls' contract)",
+        );
+        let session = ctx.session.clone();
+        self.send(ok(
+            Some(id),
+            Response::Steered {
+                session,
+                item: item.clone(),
+                channel,
+            },
+        ));
+    }
+
+    /// Spec §6.4.5a in full — the blocking approval wait behind [`ChannelApprover`]. Mints
+    /// the next `ApprovalId`, records the single-entry registry, pushes
+    /// `Notification::ApprovalRequest` down the writer channel (the gate's
+    /// `ApprovalRequested` journal event was appended — and therefore flushed as
+    /// `stream/event`, §6.4.2 — before `core` consulted the approver, so the wire order of
+    /// the worked example in §6.4.6 holds by construction), then blocks on the inbox with
+    /// deadline [`APPROVAL_TIMEOUT`]. Every exit clears the registry; every non-decision exit
+    /// fails closed (Global Constraint 1): timeout → `TimedOut`, interrupt/disconnect →
+    /// `Cancelled` — `core`'s gate maps both to a synthetic deny, so no path ever runs an
+    /// unapproved call.
+    fn request_approval(&mut self, prompt: ApprovalPrompt) -> ApprovalDecision {
+        let session = self
+            .turn
+            .as_ref()
+            .expect("the approver is only consulted while a turn context is captured")
+            .session
+            .clone();
+        let approval = ApprovalId(self.next_approval);
+        self.next_approval += 1;
+        self.pending_approval = Some((approval, prompt.call.id.clone()));
+        self.send(notification(Notification::ApprovalRequest {
+            approval,
+            session,
+            request: WireApprovalPrompt {
+                call: prompt.call.id,
+                summary: prompt.summary,
+                policy: POLICY_LABEL.to_string(),
+            },
+        }));
+
+        // A fixed deadline from the wait's start: mismatched responds, buffered steers, and
+        // deferred frames do NOT extend it (spec §6.4.5a — "blocks on the inbox with deadline
+        // `APPROVAL_TIMEOUT`").
+        let deadline = Instant::now() + self.approval_timeout;
+        let decision = loop {
+            if self.writer_dead {
+                // The client can no longer be shown the request (writer thread dead —
+                // spec §6.4.3's writer-death row): same disconnect path as reader EOF. The
+                // next boundary poll observes the latch and aborts the turn.
+                break ApprovalDecision::Cancelled;
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break ApprovalDecision::TimedOut;
+            }
+            match self.rx.recv_timeout(remaining) {
+                Ok(inbound) => {
+                    if let Some(decision) = self.consume_during_wait(inbound, approval) {
+                        break decision;
+                    }
+                }
+                Err(RecvTimeoutError::Timeout) => break ApprovalDecision::TimedOut,
+                // Reader EOF mid-wait: `Cancelled` here; the boundary poll's own `try_recv`
+                // re-observes the closed channel and surfaces `Disconnected`, aborting the
+                // turn at that seam (spec §6.4.3's disconnect row).
+                Err(RecvTimeoutError::Disconnected) => break ApprovalDecision::Cancelled,
+            }
+        };
+        self.pending_approval = None;
+        decision
+    }
+
+    /// One frame received while blocked in the approval wait (spec §6.4.5a step 4). A
+    /// matching `approval/respond` is intercepted here — registry cleared,
+    /// `Response::ApprovalRecorded` acked, decision returned; everything else flows through
+    /// [`ControlInbox::classify_mid_turn`] unchanged (mismatched respond → `-32007`, keep
+    /// waiting; steer → validated, acked-on-enqueue entry buffered, event latched for the
+    /// next boundary poll; interrupt → acked, latched, and the wait ends `Cancelled`;
+    /// non-control frames defer). Returns `Some` when the wait is over.
+    fn consume_during_wait(
+        &mut self,
+        inbound: Inbound,
+        pending: ApprovalId,
+    ) -> Option<ApprovalDecision> {
+        if let Inbound::Frame(msg) = &inbound
+            && let Some(id) = &msg.id
+            && let Request::ApprovalResponse { approval, decision } = &msg.request
+            && *approval == pending
+        {
+            let (id, decision) = (id.clone(), *decision);
+            self.pending_approval = None;
+            self.send(ok(
+                Some(id),
+                Response::ApprovalRecorded { approval: pending },
+            ));
+            return Some(decision);
+        }
+        let mut events = Vec::new();
+        self.classify_mid_turn(inbound, &mut events);
+        let ends_wait = events
+            .iter()
+            .any(|e| matches!(e, ControlEvent::Interrupt | ControlEvent::Disconnected));
+        self.latched.extend(events);
+        if ends_wait {
+            // The interrupt was acked and latched above; the gate denies this call as
+            // `Aborted` and the latched event ends the turn at the next boundary
+            // (spec §6.4.5a step 4).
+            Some(ApprovalDecision::Cancelled)
+        } else {
+            None
         }
     }
 }
@@ -318,35 +501,51 @@ impl Default for ControlInbox {
 /// the shared [`ControlInbox`]. Constructed by `dispatch_submit_turn` after
 /// [`ControlInbox::begin_turn`] captured the turn context, handed to `Agent::set_controls`,
 /// and dropped when the turn returns.
-pub(crate) struct LiveControls<'a> {
-    /// The shared inbox — mutably borrowed for the turn's duration, disjoint from the
-    /// `StoreSink`'s borrows of the store/subscriptions/emit sink.
-    pub(crate) inbox: &'a mut ControlInbox,
+///
+/// The inbox is shared for the turn's duration as `Rc<RefCell<_>>` (Task 10): the boundary
+/// poll (this type) and the approval wait ([`ChannelApprover`], which `Agent` owns as a
+/// `Box<dyn Approver>` and therefore cannot borrow) consume the SAME channel at the turn's
+/// two blocking seams, never concurrently — `Server` is single-threaded by type (§2.3), the
+/// `Rc` never crosses a thread, and `dispatch_submit_turn` unwraps it back into plain
+/// ownership the moment the turn returns.
+pub(crate) struct LiveControls {
+    /// The turn-scoped share of the inbox, disjoint by `RefCell` dynamic borrows from
+    /// [`ChannelApprover`]'s (the two seams never overlap: the gate's approval wait sits
+    /// strictly inside a step, the boundary poll strictly between steps).
+    pub(crate) inbox: Rc<RefCell<ControlInbox>>,
 }
 
-impl TurnControls for LiveControls<'_> {
+impl TurnControls for LiveControls {
     fn poll(&mut self) -> Vec<ControlEvent> {
-        self.inbox.poll_turn()
+        self.inbox.borrow_mut().poll_turn()
     }
 
     fn steer_enqueued(&mut self, item: &SteerItemId) {
-        let ctx = self
-            .inbox
-            .turn
-            .as_mut()
-            .expect("steer_enqueued is only called while a turn context is captured");
-        let (id, channel) = ctx.pending_steers.pop_front().expect(
-            "steer_enqueued is called once per delivered Steer, in poll order \
-             (core::TurnControls' contract)",
-        );
-        let session = ctx.session.clone();
-        self.inbox.send(ok(
-            Some(id),
-            Response::Steered {
-                session,
-                item: item.clone(),
-                channel,
-            },
-        ));
+        self.inbox.borrow_mut().steer_enqueued(item);
+    }
+}
+
+/// The channel-backed `core::Approver` (spec §6.4.5a, server-split-plan.md Task 10): the
+/// interactive approver `dispatch_submit_turn` substitutes for the ingredients-built one —
+/// ONLY on a controls-bearing server; a bare `Server`'s served path keeps `DenyingApprover`,
+/// fail-safe (Global Constraint 1). On every `Ask` the gate appends `ApprovalRequested`
+/// first (streamed at append time, §6.4.2), then this type mints the `ApprovalId`, pushes
+/// the `approval/request` notification, and blocks on the shared inbox until the client's
+/// `approval/respond`, a timeout ([`APPROVAL_TIMEOUT`]), an interrupt, or a disconnect —
+/// see [`ControlInbox::request_approval`] for the wait-loop rulings. It appends NO journal
+/// events of its own: `ApprovalRequested`/`ApprovalDecided` stay `core`'s
+/// (`orchestrator::gate`), exactly once each.
+pub(crate) struct ChannelApprover {
+    /// The turn-scoped share of the inbox — see [`LiveControls::inbox`] for the sharing
+    /// contract.
+    pub(crate) inbox: Rc<RefCell<ControlInbox>>,
+}
+
+impl Approver for ChannelApprover {
+    fn request(&mut self, prompt: ApprovalPrompt) -> ApprovalDecision {
+        // The borrow is held across the blocking wait: sound because the dispatch thread is
+        // the only accessor of the `RefCell` and it is *here* until the wait returns; the
+        // reader thread feeds the channel's `Sender`, never the inbox.
+        self.inbox.borrow_mut().request_approval(prompt)
     }
 }

@@ -43,13 +43,15 @@ pub trait Approver {
     fn request(&mut self, prompt: ApprovalPrompt) -> ApprovalDecision;
 }
 
-/// v1's served-path approver (core spec §3.2/§6, amendment 98514da): every `Ask` denies
-/// without blocking, because interactive approval needs the transport split (core spec §1) —
-/// `Server::handle` is synchronous, so nothing can read a client's `approval/respond` while a
-/// turn is running (§1). Fail-safe — an un-approvable command is denied, never prompted, never
-/// run. This is `server`'s production default for `turn/submit` (`EchoIngredients`); it is
-/// replaced by the interactive, transport-backed approver once `Approvals` is served in the
-/// TUI phase.
+/// The fail-safe default approver (core spec §3.2/§6, amendment 98514da): every `Ask` denies
+/// without blocking. Fail-safe — an un-approvable command is denied, never prompted, never
+/// run. This is the ingredients-built default on every served path
+/// (`EchoIngredients`/`build_agent_parts`), and it is exactly what a bare `Server` — no
+/// control inbox, `Approvals` honestly `not_yet_served` — runs turns with. On a
+/// controls-bearing server (server spec §6.4.5a, landed 2026-08-22) dispatch substitutes the
+/// interactive, transport-backed `ChannelApprover` (`hephaestus-server`'s `controls` module),
+/// which blocks on the client's `approval/respond`; this type remains the default underneath
+/// so no path without a live client channel can ever run an unapproved call.
 pub struct DenyingApprover;
 
 impl Approver for DenyingApprover {

@@ -7,8 +7,10 @@
 //! (spec §6.4.1) — while `transport::serve` passes a closure over its writer-thread channel
 //! so frames leave the process the moment they exist (spec §6.4.2/§6.4.3).
 
+use std::cell::RefCell;
 use std::collections::BTreeSet;
 use std::path::Path;
+use std::rc::Rc;
 
 use hephaestus_events::{ContentBlock, EventBody, Seq, SessionId, Timestamp, TurnId, TurnTrigger};
 use hephaestus_protocol::{
@@ -38,7 +40,7 @@ use hephaestus_core::RecordingApprover;
 // call.
 pub use hephaestus_core::{Clock as CoreClock, SystemClock as CoreSystemClock};
 
-use crate::controls::{ControlInbox, Inbound, LiveControls};
+use crate::controls::{ChannelApprover, ControlInbox, Inbound, LiveControls};
 use crate::store::{SessionStore, StoreError};
 use crate::subscriptions::Subscriptions;
 
@@ -76,7 +78,14 @@ pub trait AgentIngredients: Send + Sync {
 /// The default `AgentIngredients`: every `turn/submit` fails with a clear, honest message
 /// rather than silently pretending a provider exists. See [`AgentIngredients`]'s doc for why
 /// this is the shipped default instead of a real HTTP-backed provider.
-struct NoProvidersConfigured;
+///
+/// Public since server-split-plan.md Task 9: `cli`'s `server_for` constructs its no-provider
+/// server as `Server::with_controls(store, Box::new(NoProvidersConfigured), …)` so a real
+/// `hephaestus` process always advertises `v1_with_controls` — the control methods ARE served
+/// on such a build (idle `turn/steer`/`turn/interrupt` answer `NoActiveTurn`,
+/// `approval/respond` answers `-32007`; no turn can ever start to make them mid-turn), while
+/// every `turn/submit` still fails loudly here.
+pub struct NoProvidersConfigured;
 
 impl AgentIngredients for NoProvidersConfigured {
     fn build(
@@ -159,12 +168,14 @@ impl Provider for EchoProvider {
 }
 
 /// A working `AgentIngredients`: one [`EchoProvider`], the real tool catalog, `AllowlistPolicy`,
-/// and [`DenyingApprover`] — v1's REQUIRED served-path approver (core spec §3.2/§6, amendment
-/// 98514da / plan Task 10 step 4a): there is no live channel to ask a human (`Approvals` stays
-/// `not_yet_served`, see `Capabilities::v1_without_loop`'s doc), so every `Ask` a served turn
-/// produces must fail safe rather than block or panic. Public so a caller that cannot depend on
-/// `core`/`providers`/`tools` directly — `crates/cli`'s integration tests — can still get a
-/// real, working `turn/submit`.
+/// and [`DenyingApprover`] — the REQUIRED ingredients-built approver (core spec §3.2/§6,
+/// amendment 98514da / plan Task 10 step 4a): on a bare `Server` there is no live channel to
+/// ask a human, so every `Ask` a served turn produces must fail safe rather than block or
+/// panic. On a controls-bearing server (`Server::with_controls`, spec §6.4.5a)
+/// `dispatch_submit_turn` substitutes the interactive `ChannelApprover` for this one — the
+/// deny default stands everywhere an inbox does not exist. Public so a caller that cannot
+/// depend on `core`/`providers`/`tools` directly — `crates/cli`'s integration tests — can
+/// still get a real, working `turn/submit`.
 pub struct EchoIngredients;
 
 impl AgentIngredients for EchoIngredients {
@@ -252,11 +263,12 @@ pub struct Server {
     /// with `ErrorData::NotInitialized` until then, and a second `initialize` is refused with
     /// `ErrorData::BadFrame`.
     handshaken: bool,
-    /// The v1 capability split, computed once and advertised at `initialize`; every dispatch
-    /// after that consults it uniformly for `ErrorData::NotYetServed` (spec §7). The pending
-    /// `ApprovalId` registry itself is not part of this task — `approval/respond`'s capability
-    /// (`Approvals`) is not in `served`, so it is refused by this same gate before ever
-    /// needing one; the registry lands with `core` (docs/design/server-crate.md §7).
+    /// The capability split, decided at construction (spec §6.4.6) and advertised at
+    /// `initialize`; every dispatch after that consults it uniformly for
+    /// `ErrorData::NotYetServed` (spec §7). Bare constructions advertise `v1_without_loop`;
+    /// [`Server::with_controls`] advertises `v1_with_controls`, whose `Approvals` half is
+    /// backed by the pending-`ApprovalId` registry inside the inbox's `ChannelApprover` wait
+    /// (spec §6.4.5a).
     capabilities: Capabilities,
     /// What builds a `core::Agent` for `turn/submit` (Task 10). See [`AgentIngredients`].
     ingredients: Box<dyn AgentIngredients>,
@@ -309,10 +321,13 @@ impl Server {
     /// [`Server::with_ingredients`] plus a control inbox (server-split-plan.md Task 5's
     /// construction seam; spec §6.4.4/§6.4.6). Construction decides the advertisement: an
     /// inbox-bearing server advertises `Capabilities::v1_with_controls` — the `Steering` and
-    /// `Approvals` method families route instead of being refused by the capability gate.
-    /// Until Task 9 flips `serve` to construct with controls, only tests (and embedders that
-    /// wire the inbox deliberately) build this shape, so ordinary clients still see
-    /// `v1_without_loop` — the advertisement stays honest build-by-build.
+    /// `Approvals` method families route instead of being refused by the capability gate,
+    /// and `turn/submit` swaps the ingredients-built approver for the interactive
+    /// [`ChannelApprover`] (spec §6.4.5a). Since Tasks 9–10 this IS the production
+    /// construction: `cli`'s `server_for` builds every `serve`/`repl`/`tui` server this way,
+    /// while a bare [`Server::new`]/[`Server::with_ingredients`] (every pure-`handle` test,
+    /// and any embedder that drives `handle` without threads) keeps `v1_without_loop` and
+    /// `DenyingApprover` — the advertisement stays honest build-by-build.
     pub fn with_controls(
         store: SessionStore,
         ingredients: Box<dyn AgentIngredients>,
@@ -366,6 +381,21 @@ impl Server {
     /// OR the connection is over (reader EOF and nothing deferred).
     pub(crate) fn next_inbound(&mut self) -> Option<Inbound> {
         self.controls.as_mut()?.next_inbound()
+    }
+
+    /// Overrides the approval wait's `APPROVAL_TIMEOUT` (30 min, see
+    /// `crate::controls::APPROVAL_TIMEOUT`'s provenance comment) — a TEST seam only
+    /// (server-split-plan.md Task 10: "inject a short test timeout through the inbox
+    /// constructor, never a 30-minute test"). Returns `false` (and changes nothing) on a bare
+    /// `Server`, which has no inbox and no approval wait. No production path calls this.
+    pub fn set_approval_timeout(&mut self, timeout: std::time::Duration) -> bool {
+        match self.controls.as_mut() {
+            Some(inbox) => {
+                inbox.set_approval_timeout(timeout);
+                true
+            }
+            None => false,
+        }
     }
 
     /// Handles exactly one message, returning everything to send: the response (or error),
@@ -738,19 +768,36 @@ impl Server {
         // outcome is carried out of the block so the response/error below can use `emit`
         // again once the sink's borrows have ended.
         //
-        // The control seam (server-split-plan Task 7, spec §6.4.5): on an inbox-bearing
-        // server, the turn's context — session and the session's configured `DrainMode`, for
-        // §6.4.5b's drain ruling — is captured into the inbox before the turn, `LiveControls`
-        // is wired through `Agent::set_controls`, and the context is cleared after. The
-        // inbox borrow (`self.controls`) is disjoint from the sink's borrows
-        // (`self.store`/`self.subs`/`emit`), so mid-turn acks travel the inbox's own writer
-        // sender rather than a second borrow of `emit`. `live` is declared BEFORE the sink
-        // and agent so the agent (which holds `&mut` into both) drops first.
+        // The control seam (server-split-plan Tasks 7 and 10, spec §6.4.5): on an
+        // inbox-bearing server, the turn's context — session and the session's configured
+        // `DrainMode`, for §6.4.5b's drain ruling — is captured into the inbox before the
+        // turn, and the inbox is moved into a turn-scoped `Rc<RefCell<_>>` share consumed at
+        // the turn's two blocking seams: `LiveControls` (the boundary poll, wired through
+        // `Agent::set_controls`) and `ChannelApprover` (the approval wait, substituted below
+        // for the ingredients-built approver — §6.4.5a). The share is disjoint from the
+        // sink's borrows (`self.store`/`self.subs`/`emit`), so mid-turn acks travel the
+        // inbox's own writer sender rather than a second borrow of `emit`; it never crosses
+        // a thread, and it is unwrapped back into `self.controls` the moment the turn
+        // returns.
         let drain_mode = cfg.drain_mode;
+        let shared = self.controls.take().map(|mut inbox| {
+            inbox.begin_turn(session.clone(), drain_mode);
+            Rc::new(RefCell::new(inbox))
+        });
+        // The approver substitution (Task 10, Global Constraint 1): ONLY an inbox-bearing
+        // server has a live channel to ask a human over, so only there does the interactive
+        // `ChannelApprover` replace what the ingredients built. On a bare `Server` the
+        // ingredients' approver — `DenyingApprover` on every production path — stands:
+        // fail-safe, no "assume yes" branch anywhere.
+        let approver: Box<dyn Approver> = match shared.as_ref() {
+            Some(shared) => Box::new(ChannelApprover {
+                inbox: Rc::clone(shared),
+            }),
+            None => approver,
+        };
         let outcome = {
-            let mut live = self.controls.as_mut().map(|inbox| {
-                inbox.begin_turn(session.clone(), drain_mode);
-                LiveControls { inbox }
+            let mut live = shared.as_ref().map(|shared| LiveControls {
+                inbox: Rc::clone(shared),
             });
             let mut sink = StoreSink::new(&mut self.store, &self.subs, emit, session.clone());
             match Agent::new(&mut sink, clock, providers, tools, policy, approver, cfg) {
@@ -766,8 +813,19 @@ impl Server {
                 }),
             }
         };
-        if let Some(inbox) = self.controls.as_mut() {
+        if let Some(shared) = shared {
+            // Both turn-scoped clones (the agent's `ChannelApprover`, the `LiveControls`)
+            // died with the block above, so the unwrap is total; a failure here would be a
+            // leaked clone — a defect, not a runtime condition.
+            let mut inbox = match Rc::try_unwrap(shared) {
+                Ok(cell) => cell.into_inner(),
+                Err(_) => unreachable!(
+                    "every turn-scoped Rc clone of the control inbox is dropped before the \
+                     turn's outcome is reported"
+                ),
+            };
             inbox.end_turn();
+            self.controls = Some(inbox);
         }
 
         match outcome {
@@ -1028,7 +1086,7 @@ fn error_frame(id: Option<RequestId>, err: RpcError) -> ServerMessage {
 
 /// Builds a pushed `stream/event`-shaped `ServerMessage::Notification`. No `id` — nothing
 /// answers it.
-fn notification(notification: Notification) -> ServerMessage {
+pub(crate) fn notification(notification: Notification) -> ServerMessage {
     ServerMessage::Notification(JsonRpcNotification {
         jsonrpc: JsonRpcVersion,
         notification,
@@ -3648,8 +3706,9 @@ mod tests {
         frames: Mutex<Vec<ClientMessage>>,
     }
 
-    /// A two-step scripted provider (denied-`bash` `ToolUse`, then `EndTurn` — the
-    /// `AskDeniesIngredients` shape) that injects the shared [`Injection`]'s frames into the
+    /// A two-step scripted provider (a non-allowlisted `bash` `ToolUse` — `Ask`, resolved
+    /// since Task 10 by `ChannelApprover`'s wait via the injected frames or the rig's short
+    /// timeout — then `EndTurn`) that injects the shared [`Injection`]'s frames into the
     /// control inbox at the start of step 0's stream.
     struct InjectingProvider {
         injection: Arc<Injection>,
@@ -3710,9 +3769,14 @@ mod tests {
     }
 
     /// `AgentIngredients` wiring [`InjectingProvider`] with the served path's real policy and
-    /// approver — same shape as `AskDeniesIngredients`, plus the injection seam.
+    /// approver — same shape as `AskDeniesIngredients`, plus the injection seam. `command` is
+    /// the `bash` command step 0 declares — anything off `AllowlistPolicy::v1()`'s list
+    /// (`Ask`): the Task 7/8 rigs keep the never-run `"curl evil.com"`, the Task 10 approval
+    /// rigs use `"date"` (spec §6.4.6's worked example — harmless AND observable when the
+    /// approval path actually runs it).
     struct InjectingIngredients {
         injection: Arc<Injection>,
+        command: &'static str,
     }
 
     impl AgentIngredients for InjectingIngredients {
@@ -3734,7 +3798,7 @@ mod tests {
                 id: ask_denies_bash_call_id(),
                 slot: 0,
                 name: "bash".to_string(),
-                args: serde_json::json!({ "command": "curl evil.com" }),
+                args: serde_json::json!({ "command": self.command }),
             };
             let usage = Some(Usage {
                 input: 10,
@@ -3801,10 +3865,23 @@ mod tests {
         injection: &Arc<Injection>,
         frames_tx: &Sender<ServerMessage>,
     ) -> Server {
+        injecting_server_with_command(path, injection, frames_tx, "curl evil.com")
+    }
+
+    /// [`injecting_server`] with a chosen step-0 `bash` command — the Task 10 approval tests
+    /// script `"date"` (spec §6.4.6's worked bash-`date` example) so an `AllowOnce` can be
+    /// proven by the tool ACTUALLY running.
+    fn injecting_server_with_command(
+        path: &Path,
+        injection: &Arc<Injection>,
+        frames_tx: &Sender<ServerMessage>,
+        command: &'static str,
+    ) -> Server {
         let mut server = Server::with_controls(
             SessionStore::open(path, Box::new(FixedClock::new(1_000))).unwrap(),
             Box::new(InjectingIngredients {
                 injection: Arc::clone(injection),
+                command,
             }),
             Box::new(hephaestus_core::FixedClock::new(0)),
         );
@@ -3813,6 +3890,13 @@ mod tests {
             .expect("with_controls always has an inbox");
         *injection.tx.lock().unwrap() = Some(tx);
         server.attach_control_writer(frames_tx.clone());
+        // Task 10: a controls-bearing server substitutes `ChannelApprover` for the
+        // ingredients' `DenyingApprover`, so this rig's mid-turn `Ask` (the non-allowlisted
+        // `bash` call) now BLOCKS awaiting `approval/respond`. Scenarios that never answer it
+        // (the steer tests; the interrupt tests end the wait deterministically) rely on this
+        // short injected timeout to fail closed (`TimedOut` → synthetic deny, spec §6.4.5a)
+        // in milliseconds instead of the production 30-minute `APPROVAL_TIMEOUT`.
+        server.set_approval_timeout(std::time::Duration::from_millis(200));
         server
     }
 
@@ -3909,6 +3993,7 @@ mod tests {
                                 Response::TurnSubmitted { .. } => "turn_submitted",
                                 Response::Interrupted { .. } => "interrupted",
                                 Response::Steered { .. } => "steered",
+                                Response::ApprovalRecorded { .. } => "approval_recorded",
                                 Response::Sessions { .. } => "sessions",
                                 other => panic!("unexpected response in a turn window: {other:?}"),
                             };
@@ -3919,7 +4004,9 @@ mod tests {
                 }
                 ServerMessage::Notification(n) => match &n.notification {
                     Notification::Event { event, .. } => format!("event:{}", event.kind()),
-                    other => format!("notif:{other:?}"),
+                    Notification::ApprovalRequest { approval, .. } => {
+                        format!("notif:approval_request:{}", approval.0)
+                    }
                 },
             })
             .collect()
@@ -4133,8 +4220,17 @@ mod tests {
         assert_eq!(turn_submitted, Some(TurnEndReason::Completed));
     }
 
-    /// Task 7: a mid-turn `approval/respond` with no approval pending answers `-32007`
-    /// (spec §6.4.4's unknown-`ApprovalId` row) at the boundary poll; the turn continues.
+    /// Task 7: a mid-turn `approval/respond` naming an unknown `ApprovalId` answers `-32007`
+    /// (spec §6.4.4's unknown-`ApprovalId` row); the turn continues.
+    ///
+    /// EXPECTATION AMENDED with Task 10 (Global Constraint 5; spec §6.4.5a): as written for
+    /// Task 7 this frame named `ApprovalId(0)` — a safe stand-in while nothing minted ids.
+    /// `ChannelApprover` now mints exactly `ApprovalId(0)` for this rig's `Ask`, so that
+    /// frame became a MATCHING respond (whose allow path is
+    /// `approval_allow_once_runs_the_tool`'s subject). The unknown-id row this test pins
+    /// needs an id that stays unknown — the respond is consumed mid-wait now, answers
+    /// `-32007` without burning the real pending request, and the un-answered wait fails
+    /// closed through the rig's short timeout.
     #[test]
     fn mid_turn_approval_respond_without_pending_is_refused() {
         let path = temp_db_path();
@@ -4148,7 +4244,7 @@ mod tests {
         *injection.frames.lock().unwrap() = vec![msg(
             10,
             Request::ApprovalResponse {
-                approval: ApprovalId(0),
+                approval: ApprovalId(7),
                 decision: ApprovalDecision::AllowOnce,
             },
         )];
@@ -4511,5 +4607,420 @@ mod tests {
             refusal,
             ErrorData::NoActiveTurn { session: ref s } if *s == SessionId::new("someone-else")
         ));
+    }
+
+    // ---- server-split-plan Task 10: ChannelApprover, the ApprovalId registry ----
+
+    /// The standard Task 10 rig: a subscribed session on an [`injecting_server_with_command`]
+    /// scripting `bash date` (spec §6.4.6's worked example — `date` is deliberately OFF the
+    /// v1 allowlist, `policy.rs`'s round-2 drop, so the gate `Ask`s), with `frames` injected
+    /// into the inbox from inside step 0's stream — i.e. sitting in the channel before
+    /// `ChannelApprover`'s wait can possibly start. Returns the session and every frame
+    /// emitted for the whole `turn/submit`.
+    fn run_date_turn_with(
+        path: &Path,
+        frames: impl FnOnce(&SessionId) -> Vec<ClientMessage>,
+    ) -> (SessionId, Vec<ServerMessage>, Server) {
+        let injection: Arc<Injection> = Arc::default();
+        let (frames_tx, frames_rx) = std::sync::mpsc::channel::<ServerMessage>();
+        let mut server = injecting_server_with_command(path, &injection, &frames_tx, "date");
+
+        server.handle(initialize(1));
+        let session = expect_session_created_with_real_cwd(&mut server, 2);
+        server.handle(msg(
+            3,
+            Request::Subscribe {
+                session: session.clone(),
+                from_seq: Seq(0),
+            },
+        ));
+        *injection.frames.lock().unwrap() = frames(&session);
+
+        let emit_tx = frames_tx.clone();
+        server.handle_emit(
+            msg(
+                4,
+                Request::SubmitTurn {
+                    session: session.clone(),
+                    content: vec![ContentBlock::text("run date")],
+                },
+            ),
+            &mut |frame| emit_tx.send(frame).expect("collector alive"),
+        );
+
+        // `try_iter`, not `into_iter`: the inbox inside `server` still holds a writer
+        // sender clone, so the channel never closes while the server lives — and every send
+        // already happened synchronously before this line.
+        let frames: Vec<ServerMessage> = frames_rx.try_iter().collect();
+        (session, frames, server)
+    }
+
+    /// The single `ToolResult` outcome on `session`'s log, plus the `ApprovalDecided`
+    /// decision — the durable half every Task 10 scenario asserts on.
+    fn approval_log_facts(server: &Server, session: &SessionId) -> (ToolOutcome, ApprovalDecision) {
+        let log = server.store.log(session).expect("loaded");
+        assert_eq!(validate(log), Ok(()), "the log must validate");
+        let outcome = log
+            .events()
+            .iter()
+            .find_map(|e| match &e.body {
+                EventBody::Surface(SurfaceEvent::ToolResult(r)) => Some(r.outcome.clone()),
+                _ => None,
+            })
+            .expect("the declared call got its paired result");
+        let decision = log
+            .events()
+            .iter()
+            .find_map(|e| match &e.body {
+                EventBody::Journal(JournalEvent::ApprovalDecided { decision, .. }) => {
+                    Some(*decision)
+                }
+                _ => None,
+            })
+            .expect("the gate appended ApprovalDecided exactly once");
+        (outcome, decision)
+    }
+
+    /// Task 10, spec §6.4.6's worked `bash date` example (the direct-rig half; the pipe half
+    /// is `crates/server/tests/streaming_e2e.rs`): the gate's `ApprovalRequested` journal
+    /// event streams (append-time flush, §6.4.2) BEFORE the `approval/request` notification;
+    /// the injected `approval/respond { allow_once }` is consumed mid-wait —
+    /// `Response::ApprovalRecorded` ack, then `ApprovalDecided` on the stream — and the tool
+    /// ACTUALLY runs: a real, non-synthetic `ToolResult` (`date` executed), response last
+    /// (§6.2).
+    #[test]
+    fn approval_allow_once_runs_the_tool() {
+        let path = temp_db_path();
+        let (session, frames, server) = run_date_turn_with(&path, |_| {
+            vec![msg(
+                10,
+                Request::ApprovalResponse {
+                    approval: ApprovalId(0),
+                    decision: ApprovalDecision::AllowOnce,
+                },
+            )]
+        });
+
+        let labels = frame_labels(&frames);
+        let requested = label_position(&labels, "event:approval_requested");
+        let notified = label_position(&labels, "notif:approval_request:0");
+        let recorded = label_position(&labels, "resp:approval_recorded:10");
+        let decided = label_position(&labels, "event:approval_decided");
+        let result = label_position(&labels, "event:tool_result");
+        let submitted = label_position(&labels, "resp:turn_submitted:4");
+        assert!(
+            requested < notified,
+            "the durable ApprovalRequested precedes the notification (§6.4.5a): {labels:?}"
+        );
+        assert!(notified < recorded, "ack after the ask: {labels:?}");
+        assert!(
+            recorded < decided,
+            "ApprovalRecorded before ApprovalDecided (§6.4.6's frame order): {labels:?}"
+        );
+        assert!(decided < result, "decision before execution: {labels:?}");
+        assert!(result < submitted, "§6.2: response last: {labels:?}");
+
+        // The wire prompt and the journal event agree on the policy label (`POLICY_LABEL`,
+        // "tool-policy" — server::controls duplicates core::orchestrator's private const;
+        // this assertion is what keeps the duplication honest).
+        let wire_policy = frames
+            .iter()
+            .find_map(|m| match m {
+                ServerMessage::Notification(n) => match &n.notification {
+                    Notification::ApprovalRequest { request, .. } => Some(request.policy.clone()),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .expect("the approval/request notification was emitted");
+        let journal_policy = server
+            .store
+            .log(&session)
+            .expect("loaded")
+            .events()
+            .iter()
+            .find_map(|e| match &e.body {
+                EventBody::Journal(JournalEvent::ApprovalRequested { policy, .. }) => {
+                    Some(policy.clone())
+                }
+                _ => None,
+            })
+            .expect("ApprovalRequested on the log");
+        assert_eq!(wire_policy, journal_policy);
+        assert_eq!(wire_policy, "tool-policy");
+
+        let (outcome, decision) = approval_log_facts(&server, &session);
+        assert_eq!(decision, ApprovalDecision::AllowOnce);
+        match outcome {
+            ToolOutcome::Ok { content } => {
+                assert!(
+                    !content.is_empty(),
+                    "`date` ran and produced output — the approval licensed a REAL execution"
+                );
+            }
+            other => panic!("expected a real ToolResult (the tool ran), got {other:?}"),
+        }
+        let turn_submitted = frames.iter().find_map(|m| match m {
+            ServerMessage::Response(r) => match &r.outcome {
+                Outcome::Result(Response::TurnSubmitted { reason, .. }) => Some(*reason),
+                _ => None,
+            },
+            _ => None,
+        });
+        assert_eq!(turn_submitted, Some(TurnEndReason::Completed));
+    }
+
+    /// Task 10: a `deny` decision — `ApprovalRecorded` ack, `ApprovalDecided { deny }`, a
+    /// synthetic `Denied` result (the tool did NOT run), and the turn continues to
+    /// completion.
+    #[test]
+    fn approval_deny_synthesizes_a_denied_result() {
+        let path = temp_db_path();
+        let (session, frames, server) = run_date_turn_with(&path, |_| {
+            vec![msg(
+                10,
+                Request::ApprovalResponse {
+                    approval: ApprovalId(0),
+                    decision: ApprovalDecision::Deny,
+                },
+            )]
+        });
+
+        let labels = frame_labels(&frames);
+        let recorded = label_position(&labels, "resp:approval_recorded:10");
+        let submitted = label_position(&labels, "resp:turn_submitted:4");
+        assert!(recorded < submitted, "{labels:?}");
+
+        let (outcome, decision) = approval_log_facts(&server, &session);
+        assert_eq!(decision, ApprovalDecision::Deny);
+        assert!(
+            matches!(
+                outcome,
+                ToolOutcome::Synthetic {
+                    reason: SyntheticReason::Denied,
+                    ..
+                }
+            ),
+            "a denied call must not run: {outcome:?}"
+        );
+    }
+
+    /// Task 10, spec §6.4.5a step 3: no `approval/respond` before the deadline — the wait
+    /// fails CLOSED (`TimedOut` → synthetic `ApprovalTimeout` deny; Global Constraint 1) and
+    /// the turn completes. The deadline is the rig's injected test timeout
+    /// (`Server::set_approval_timeout`), never the production 30-minute `APPROVAL_TIMEOUT`.
+    #[test]
+    fn approval_timeout_fails_closed() {
+        let path = temp_db_path();
+        let (session, frames, server) = run_date_turn_with(&path, |_| vec![]);
+
+        let (outcome, decision) = approval_log_facts(&server, &session);
+        assert_eq!(decision, ApprovalDecision::TimedOut);
+        assert!(
+            matches!(
+                outcome,
+                ToolOutcome::Synthetic {
+                    reason: SyntheticReason::ApprovalTimeout,
+                    ..
+                }
+            ),
+            "an unanswered approval must fail closed: {outcome:?}"
+        );
+        let turn_submitted = frames.iter().find_map(|m| match m {
+            ServerMessage::Response(r) => match &r.outcome {
+                Outcome::Result(Response::TurnSubmitted { reason, .. }) => Some(*reason),
+                _ => None,
+            },
+            _ => None,
+        });
+        assert_eq!(turn_submitted, Some(TurnEndReason::Completed));
+    }
+
+    /// Task 10, spec §6.4.5a step 4: a respond naming the WRONG `ApprovalId` answers
+    /// `-32007` and does NOT burn the real pending request — the follow-up matching respond
+    /// still lands, and the tool still runs.
+    #[test]
+    fn wrong_approval_id_keeps_the_real_request_answerable() {
+        let path = temp_db_path();
+        let (session, frames, server) = run_date_turn_with(&path, |_| {
+            vec![
+                msg(
+                    10,
+                    Request::ApprovalResponse {
+                        approval: ApprovalId(99),
+                        decision: ApprovalDecision::AllowOnce,
+                    },
+                ),
+                msg(
+                    11,
+                    Request::ApprovalResponse {
+                        approval: ApprovalId(0),
+                        decision: ApprovalDecision::AllowOnce,
+                    },
+                ),
+            ]
+        });
+
+        let labels = frame_labels(&frames);
+        let refused = label_position(&labels, "err:-32007:10");
+        let recorded = label_position(&labels, "resp:approval_recorded:11");
+        assert!(
+            refused < recorded,
+            "the mismatch is refused while the wait continues: {labels:?}"
+        );
+
+        let (outcome, decision) = approval_log_facts(&server, &session);
+        assert_eq!(decision, ApprovalDecision::AllowOnce);
+        assert!(
+            matches!(outcome, ToolOutcome::Ok { .. }),
+            "the real request survived the wrong id: {outcome:?}"
+        );
+    }
+
+    /// Task 10, spec §6.4.5a step 4: `turn/interrupt` during the wait — acked
+    /// (`Response::Interrupted`), the wait returns `Cancelled` (gate denies the call as a
+    /// synthetic `Aborted`), and the latched interrupt ends the turn at the next boundary:
+    /// `TurnEnded { Aborted }`, response `reason: Aborted`, log valid.
+    #[test]
+    fn interrupt_during_approval_wait_cancels_and_aborts() {
+        let path = temp_db_path();
+        let (session, frames, server) = run_date_turn_with(&path, |session| {
+            vec![msg(
+                10,
+                Request::Interrupt {
+                    session: session.clone(),
+                },
+            )]
+        });
+
+        let labels = frame_labels(&frames);
+        let acked = label_position(&labels, "resp:interrupted:10");
+        let decided = label_position(&labels, "event:approval_decided");
+        let turn_ended = label_position(&labels, "event:turn_ended");
+        let submitted = label_position(&labels, "resp:turn_submitted:4");
+        assert!(
+            acked < decided,
+            "the interrupt is acked from inside the wait: {labels:?}"
+        );
+        assert!(decided < turn_ended, "{labels:?}");
+        assert!(turn_ended < submitted, "§6.2: response last: {labels:?}");
+
+        let (outcome, decision) = approval_log_facts(&server, &session);
+        assert_eq!(decision, ApprovalDecision::Cancelled);
+        assert!(
+            matches!(
+                outcome,
+                ToolOutcome::Synthetic {
+                    reason: SyntheticReason::Aborted,
+                    ..
+                }
+            ),
+            "a cancelled approval denies the call as Aborted: {outcome:?}"
+        );
+        let log = server.store.log(&session).expect("loaded");
+        let ended_reason = log
+            .events()
+            .iter()
+            .find_map(|e| match &e.body {
+                EventBody::Journal(JournalEvent::TurnEnded { reason, .. }) => Some(*reason),
+                _ => None,
+            })
+            .expect("TurnEnded appended durably");
+        // Global Constraint 9: an orderly live abort, NEVER the crash-recovery-only reason.
+        assert_eq!(ended_reason, TurnEndReason::Aborted);
+        let turn_submitted = frames.iter().find_map(|m| match m {
+            ServerMessage::Response(r) => match &r.outcome {
+                Outcome::Result(Response::TurnSubmitted { reason, .. }) => Some(*reason),
+                _ => None,
+            },
+            _ => None,
+        });
+        assert_eq!(turn_submitted, Some(TurnEndReason::Aborted));
+    }
+
+    /// Task 10, spec §6.4.5a step 4: a steer arriving during the approval wait is buffered
+    /// (validated and acked-on-enqueue exactly like a boundary steer) and enqueued at the
+    /// NEXT boundary — after the approved tool ran — then drains into step 1's prelude.
+    #[test]
+    fn steer_during_approval_wait_is_buffered_until_the_boundary() {
+        let path = temp_db_path();
+        let injection: Arc<Injection> = Arc::default();
+        let (frames_tx, frames_rx) = std::sync::mpsc::channel::<ServerMessage>();
+        let mut server = injecting_server_with_command(&path, &injection, &frames_tx, "date");
+
+        server.handle(initialize(1));
+        let session = expect_session_created_with_real_cwd(&mut server, 2);
+        server.handle(msg(
+            3,
+            Request::Subscribe {
+                session: session.clone(),
+                from_seq: Seq(0),
+            },
+        ));
+        *injection.frames.lock().unwrap() = vec![
+            msg(
+                10,
+                Request::Steer {
+                    session: session.clone(),
+                    channel: SteerChannel::Steer,
+                    drain: DrainMode::OneAtATime,
+                    content: vec![ContentBlock::text("steered mid-wait")],
+                },
+            ),
+            msg(
+                11,
+                Request::ApprovalResponse {
+                    approval: ApprovalId(0),
+                    decision: ApprovalDecision::AllowOnce,
+                },
+            ),
+        ];
+
+        let emit_tx = frames_tx.clone();
+        server.handle_emit(
+            msg(
+                4,
+                Request::SubmitTurn {
+                    session: session.clone(),
+                    content: vec![ContentBlock::text("run date")],
+                },
+            ),
+            &mut |frame| emit_tx.send(frame).expect("collector alive"),
+        );
+
+        let frames: Vec<ServerMessage> = frames_rx.try_iter().collect();
+        let labels = frame_labels(&frames);
+        // The steer is NOT acted on inside the wait: its durable enqueue (and therefore its
+        // `Steered` ack) lands at the boundary AFTER the approved tool ran.
+        let recorded = label_position(&labels, "resp:approval_recorded:11");
+        let result = label_position(&labels, "event:tool_result");
+        let enqueued = label_position(&labels, "event:steering_enqueued");
+        let steered = label_position(&labels, "resp:steered:10");
+        assert!(recorded < result, "{labels:?}");
+        assert!(
+            result < enqueued,
+            "the buffered steer waits for the boundary: {labels:?}"
+        );
+        assert!(
+            enqueued < steered,
+            "durability precedes the ack (§6.4.5b): {labels:?}"
+        );
+
+        // Drained into step 1's prelude of the SAME turn.
+        let log = server.store.log(&session).expect("loaded");
+        let steer_msg = log
+            .events()
+            .iter()
+            .find_map(|e| match &e.body {
+                EventBody::Surface(SurfaceEvent::UserMessage(um))
+                    if um.origin == hephaestus_events::UserOrigin::Steer =>
+                {
+                    Some(um.clone())
+                }
+                _ => None,
+            })
+            .expect("the steer drained into the turn");
+        assert_eq!(steer_msg.step, StepId::new(0, 1));
+        assert_eq!(validate(log), Ok(()));
     }
 }

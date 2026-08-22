@@ -219,6 +219,12 @@ impl Capabilities {
     /// doc already flags exactly this precondition), not something a local workaround in this
     /// task can fix — the fix is the reader/writer-thread split server-crate.md §6.1
     /// specifies, which is out of a "server wiring" task's scope.
+    ///
+    /// *(Amended 2026-08-22: that split landed as spec §6.4 — a `Server` constructed WITH
+    /// the control inbox advertises [`Capabilities::v1_with_controls`] instead. The deadlock
+    /// rationale above remains correct for exactly the servers that still advertise THIS
+    /// split: bare `Server::new`/`with_ingredients` builds, whose `handle` is still a
+    /// synchronous collector with no reader thread behind it.)*
     pub fn v1_without_loop() -> Self {
         Capabilities {
             served: vec![

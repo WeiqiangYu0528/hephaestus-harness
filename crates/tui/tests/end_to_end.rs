@@ -676,8 +676,11 @@ impl Clock for FixedClock {
 /// the `/sessions` overlay, the slash commands, the handshake) over canned frames,
 /// collecting `Request::method()` from the emitted `Effect::Send`s; asserting SET EQUALITY
 /// also pins that the TUI emits nothing beyond the REPL's list — no
-/// steering/approvals/compaction request exists while those capabilities are
-/// `not_yet_served` (spec §4; plan Global Constraint 4).
+/// steering/approvals/compaction request exists in any TUI code path (spec §4; plan Global
+/// Constraint 4). *(Amended 2026-08-22: the server now SERVES `Steering`/`Approvals` — the
+/// §6.4 split landed, tui spec §4's amendment — but this crate has not grown their
+/// affordances yet; the set equality stays exact until the follow-up client plan adds
+/// them, at which point this list gains their methods deliberately.)*
 ///
 /// The v2 routes (spec §5 (v2)): `session/create` + `stream/subscribe` live on the entry
 /// flow, `session/list` behind `/sessions` (and `--continue`), `session/resume` +
@@ -963,8 +966,9 @@ fn coverage_checklist_every_repl_method_is_reachable_from_a_tui_code_path() {
     assert_eq!(
         reached, repl_list,
         "every REPL method is reachable from a v2 TUI code path, and the TUI emits NOTHING \
-         beyond the REPL's list (no steering/approvals/compaction request while unserved — \
-         spec §4, §11.2)"
+         beyond the REPL's list (no steering/approvals/compaction affordance exists yet — \
+         the server serves Steering/Approvals since the §6.4 split, but their TUI paths are \
+         the client plan's work — spec §4 (amended), §11.2)"
     );
     // And the list is a subset of the protocol's own census, so a renamed method cannot
     // silently satisfy the checklist.
