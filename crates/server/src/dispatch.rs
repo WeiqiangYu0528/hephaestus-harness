@@ -1,8 +1,11 @@
-//! `Server::handle`: the protocol made real, as a pure function `(state, frame) -> frames`
-//! (docs/design/server-crate.md §6, docs/plans/server-crate-plan.md Task 6).
+//! `Server::handle_emit`: the protocol made real, as a pure function over an emit sink
+//! (docs/design/server-crate.md §6, §6.4.1; docs/plans/server-crate-plan.md Task 6).
 //!
 //! No IO, no threads: every `SessionStore`/`Subscriptions` mutation happens synchronously
-//! inside `handle`, which is what makes the entire protocol testable without a socket.
+//! inside `handle_emit`, which is what makes the entire protocol testable without a socket.
+//! `handle` remains as the `Vec` collector over it — the pure-function testing story
+//! (spec §6.4.1) — while `transport::serve` passes a closure over its writer-thread channel
+//! so frames leave the process the moment they exist (spec §6.4.2/§6.4.3).
 
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -295,8 +298,23 @@ impl Server {
     }
 
     /// Handles exactly one message, returning everything to send: the response (or error),
-    /// plus any pushed `stream/event` notifications. THE unit of test.
+    /// plus any pushed `stream/event` notifications. THE unit of test — and, since the §6.4
+    /// split (docs/design/server-crate.md §6.4.1), a three-line collector over
+    /// [`Server::handle_emit`]: its output order is byte-identical to what dispatch emitted,
+    /// so the pure-function testing story survives the emit sink unchanged.
     pub fn handle(&mut self, msg: ClientMessage) -> Vec<ServerMessage> {
+        let mut out = Vec::new();
+        self.handle_emit(msg, &mut |frame| out.push(frame));
+        out
+    }
+
+    /// Handles exactly one message, passing every frame the request produces —
+    /// notifications first, response last, exactly [`Server::handle`]'s `Vec` order — to
+    /// `emit` at the moment it exists (docs/design/server-crate.md §6.4.1). The sink is a
+    /// parameter, deliberately not a `Server` field: the signature IS the documentation that
+    /// this function pushes frames mid-call. Production passes a closure over the writer
+    /// channel's `Sender` (§6.4.3); tests pass a `Vec` collector.
+    pub fn handle_emit(&mut self, msg: ClientMessage, emit: &mut dyn FnMut(ServerMessage)) {
         let ClientMessage {
             jsonrpc: _,
             id,
@@ -306,31 +324,34 @@ impl Server {
         // v1 defines no client notifications: `id: None` is refused uniformly, before even
         // looking at the handshake state or the method.
         let Some(id) = id else {
-            return vec![error_frame(
+            emit(error_frame(
                 None,
                 RpcError::invalid_request(
                     "this protocol version defines no client notifications; every message \
                      must carry an id",
                 ),
-            )];
+            ));
+            return;
         };
 
         if !self.handshaken {
-            return match request {
+            match request {
                 Request::Initialize {
                     protocol_version, ..
-                } => self.initialize(id, protocol_version),
-                _ => vec![error_data(Some(id), ErrorData::NotInitialized)],
-            };
+                } => self.initialize(id, protocol_version, emit),
+                _ => emit(error_data(Some(id), ErrorData::NotInitialized)),
+            }
+            return;
         }
 
         if matches!(request, Request::Initialize { .. }) {
-            return vec![error_data(
+            emit(error_data(
                 Some(id),
                 ErrorData::BadFrame {
                     detail: "`initialize` was already completed on this connection".to_string(),
                 },
-            )];
+            ));
+            return;
         }
 
         // One uniform path for every seam (spec §7): the capability gate runs before routing,
@@ -340,26 +361,33 @@ impl Server {
         if let Some(capability) = request.capability()
             && !self.capabilities.serves(capability)
         {
-            return vec![error_data(Some(id), ErrorData::NotYetServed { capability })];
+            emit(error_data(Some(id), ErrorData::NotYetServed { capability }));
+            return;
         }
 
-        self.route(id, request)
+        self.route(id, request, emit);
     }
 
     /// Handles the handshake itself: version check, then flips `handshaken`.
-    fn initialize(&mut self, id: RequestId, protocol_version: u32) -> Vec<ServerMessage> {
+    fn initialize(
+        &mut self,
+        id: RequestId,
+        protocol_version: u32,
+        emit: &mut dyn FnMut(ServerMessage),
+    ) {
         if protocol_version != PROTOCOL_VERSION {
-            return vec![error_data(
+            emit(error_data(
                 Some(id),
                 ErrorData::VersionMismatch {
                     which: VersionKind::Protocol,
                     found: protocol_version,
                     expected: PROTOCOL_VERSION,
                 },
-            )];
+            ));
+            return;
         }
         self.handshaken = true;
-        vec![ok(
+        emit(ok(
             Some(id),
             Response::Initialized {
                 protocol_version: PROTOCOL_VERSION,
@@ -367,7 +395,7 @@ impl Server {
                 schema_version: hephaestus_events::SCHEMA_VERSION,
                 capabilities: self.capabilities.clone(),
             },
-        )]
+        ));
     }
 
     /// Routes every post-handshake, capability-cleared request. Does NOT match on
@@ -376,10 +404,10 @@ impl Server {
     /// `session/create`, `approval/respond`) are handled elsewhere: the first in
     /// `initialize`, the last never reaches here (gated by capability), and `session/list` /
     /// `session/create` are ordinary arms below that simply carry no `session`.
-    fn route(&mut self, id: RequestId, request: Request) -> Vec<ServerMessage> {
+    fn route(&mut self, id: RequestId, request: Request, emit: &mut dyn FnMut(ServerMessage)) {
         match request {
             Request::Initialize { .. } => {
-                unreachable!("`handle` answers every `initialize` before reaching `route`")
+                unreachable!("`handle_emit` answers every `initialize` before reaching `route`")
             }
 
             Request::CreateSession {
@@ -388,8 +416,8 @@ impl Server {
                 parent,
                 forked_from,
             } => match self.store.create_session(&cwd, &model, parent, forked_from) {
-                Ok((session, _next_seq)) => self.finish_create_session(id, session, &cwd),
-                Err(e) => vec![store_error(Some(id), e, None)],
+                Ok((session, _next_seq)) => self.finish_create_session(id, session, &cwd, emit),
+                Err(e) => emit(store_error(Some(id), e, None)),
             },
 
             Request::ResumeSession { session } => match self.store.resume(&session) {
@@ -399,7 +427,7 @@ impl Server {
                     // contract `log/append` honors (spec amendment 39f6d6e).
                     let repaired_seqs: Vec<Seq> =
                         repaired.iter().flat_map(repair_action_seqs).collect();
-                    let mut out = self.notify_subscribers(&session, &repaired_seqs);
+                    self.notify_subscribers(&session, &repaired_seqs, emit);
                     // Fix 1: this used to `.expect(...)`, reasoning the summary "cannot
                     // plausibly fail" right after `resume` succeeded. That reasoning was wrong:
                     // `load` (which `resume` calls first) never reads `parent_session`/
@@ -407,23 +435,22 @@ impl Server {
                     // repairs cleanly — only `session_summary`'s lineage-pairing check catches
                     // it, and it is designed to return `StoreError::Inconsistent`, not panic
                     // the single-writer server. The repair notifications above already reflect
-                    // real, committed work, so they are kept in `out` even if the summary read
+                    // real, committed work, so they stay emitted even if the summary read
                     // that follows fails.
                     match self.store.session_summary(&session) {
                         Ok(summary) => {
-                            out.push(ok(Some(id), Response::SessionResumed { summary, repaired }));
+                            emit(ok(Some(id), Response::SessionResumed { summary, repaired }));
                         }
-                        Err(e) => out.push(store_error(Some(id), e, Some(&session))),
+                        Err(e) => emit(store_error(Some(id), e, Some(&session))),
                     }
-                    out
                 }
-                Err(e) => vec![store_error(Some(id), e, Some(&session))],
+                Err(e) => emit(store_error(Some(id), e, Some(&session))),
             },
 
             Request::ListSessions { limit, cwd } => {
                 match self.store.list_sessions(limit, cwd.as_deref()) {
-                    Ok(sessions) => vec![ok(Some(id), Response::Sessions { sessions })],
-                    Err(e) => vec![store_error(Some(id), e, None)],
+                    Ok(sessions) => emit(ok(Some(id), Response::Sessions { sessions })),
+                    Err(e) => emit(store_error(Some(id), e, None)),
                 }
             }
 
@@ -432,51 +459,50 @@ impl Server {
                     Ok(seq) => {
                         // `close_session` appends `SessionEnded` — a real mint, so a watching
                         // subscriber must see it before the response (spec amendment 39f6d6e).
-                        let mut out = self.notify_subscribers(&session, &[seq]);
-                        out.push(ok(Some(id), Response::SessionClosed { session }));
-                        out
+                        self.notify_subscribers(&session, &[seq], emit);
+                        emit(ok(Some(id), Response::SessionClosed { session }));
                     }
-                    Err(e) => vec![store_error(Some(id), e, Some(&session))],
+                    Err(e) => emit(store_error(Some(id), e, Some(&session))),
                 }
             }
 
-            Request::Append { session, events } => self.dispatch_append(id, session, events),
+            Request::Append { session, events } => self.dispatch_append(id, session, events, emit),
 
             Request::GetEvents {
                 session,
                 from_seq,
                 limit,
                 kinds,
-            } => self.dispatch_get_events(id, session, from_seq, limit, kinds),
+            } => self.dispatch_get_events(id, session, from_seq, limit, kinds, emit),
 
             Request::GetEventsBySeq { session, seqs } => {
-                self.dispatch_get_events_by_seq(id, session, seqs)
+                self.dispatch_get_events_by_seq(id, session, seqs, emit)
             }
 
             Request::GetContext { session } => match self.store.context(&session) {
-                Ok(ctx) => vec![ok(
+                Ok(ctx) => emit(ok(
                     Some(id),
                     Response::Context {
                         context: ContextView::from_model_context(&ctx),
                     },
-                )],
-                Err(e) => vec![store_error(Some(id), e, Some(&session))],
+                )),
+                Err(e) => emit(store_error(Some(id), e, Some(&session))),
             },
 
             Request::ExportJsonl { session, path } => {
                 match self.store.export_jsonl(&session, Path::new(&path)) {
-                    Ok(events) => vec![ok(Some(id), Response::Exported { path, events })],
-                    Err(e) => vec![store_error(Some(id), e, Some(&session))],
+                    Ok(events) => emit(ok(Some(id), Response::Exported { path, events })),
+                    Err(e) => emit(store_error(Some(id), e, Some(&session))),
                 }
             }
 
             Request::Subscribe { session, from_seq } => {
-                self.dispatch_subscribe(id, session, from_seq)
+                self.dispatch_subscribe(id, session, from_seq, emit)
             }
-            Request::Unsubscribe { session } => self.dispatch_unsubscribe(id, session),
+            Request::Unsubscribe { session } => self.dispatch_unsubscribe(id, session, emit),
 
             Request::SubmitTurn { session, content } => {
-                self.dispatch_submit_turn(id, session, content)
+                self.dispatch_submit_turn(id, session, content, emit)
             }
 
             Request::Steer { .. }
@@ -498,19 +524,20 @@ impl Server {
         id: RequestId,
         session: SessionId,
         events: Vec<EventDraft>,
-    ) -> Vec<ServerMessage> {
+        emit: &mut dyn FnMut(ServerMessage),
+    ) {
         let seqs = match self.store.append(&session, &events) {
             Ok(seqs) => seqs,
-            Err(e) => return vec![store_error(Some(id), e, Some(&session))],
+            Err(e) => return emit(store_error(Some(id), e, Some(&session))),
         };
 
-        let mut out = self.notify_subscribers(&session, &seqs);
+        self.notify_subscribers(&session, &seqs, emit);
         let next_seq = self
             .store
             .log(&session)
             .expect("`append` just succeeded against this session, so it is loaded")
             .next_seq();
-        out.push(ok(
+        emit(ok(
             Some(id),
             Response::Appended {
                 session,
@@ -518,7 +545,6 @@ impl Server {
                 next_seq,
             },
         ));
-        out
     }
 
     /// `session/create`'s second half (Task 10 plan step 6): authors the session's one real
@@ -531,7 +557,8 @@ impl Server {
         id: RequestId,
         session: SessionId,
         cwd: &str,
-    ) -> Vec<ServerMessage> {
+        emit: &mut dyn FnMut(ServerMessage),
+    ) {
         let tools = hephaestus_core::catalog();
         let project_instructions = hephaestus_core::read_project_instructions(
             &hephaestus_core::LocalFsOperations,
@@ -543,18 +570,19 @@ impl Server {
             &tools,
         );
 
-        let (appended, preamble_result) = {
+        // The sink emits each appended event as a `stream/event` AT APPEND TIME
+        // (spec §6.4.2) — for a watched session the notification precedes the response
+        // exactly as the old post-call drain ordered it, and for the (usual) unwatched
+        // create it emits nothing, exactly as before.
+        let preamble_result = {
             let clock = self.clock.as_ref();
-            let mut sink = StoreSink::new(&mut self.store, session.clone());
-            let result =
-                hephaestus_core::session::author_preamble(&mut sink, clock, prompt, &tools);
-            (sink.appended.clone(), result)
+            let mut sink = StoreSink::new(&mut self.store, &self.subs, emit, session.clone());
+            hephaestus_core::session::author_preamble(&mut sink, clock, prompt, &tools)
         };
 
-        let mut out = self.notify_subscribers(&session, &appended);
         if let Err(sink_err) = preamble_result {
-            out.push(error_data(Some(id), map_sink_error(sink_err, session)));
-            return out;
+            emit(error_data(Some(id), map_sink_error(sink_err, session)));
+            return;
         }
 
         // Task 1a: carry the WHOLE summary (not just `session`/`next_seq`) so a client that
@@ -566,28 +594,28 @@ impl Server {
         // the ordinary `store_error` path like every other fallible store call rather than
         // `.expect`ing it away.
         match self.store.session_summary(&session) {
-            Ok(summary) => out.push(ok(Some(id), Response::SessionCreated { summary })),
-            Err(e) => out.push(store_error(Some(id), e, Some(&session))),
+            Ok(summary) => emit(ok(Some(id), Response::SessionCreated { summary })),
+            Err(e) => emit(store_error(Some(id), e, Some(&session))),
         }
-        out
     }
 
-    /// `turn/submit` (Task 10): builds a `core::Agent` over a [`StoreSink`] wrapping this
-    /// session and runs one turn to completion. Turn events reach subscribers by draining the
-    /// sink's accumulated `Seq`s and emitting them BEFORE the response — the same
-    /// notify-before-response ordering `dispatch_append` already honors, and the one the
-    /// streaming contract requires (server spec §6.2, core-crate.md §3.1's buffered-drain
-    /// fan-out: `Agent::run_turn` does not return until the whole turn is over, so nothing can
-    /// reach the transport any earlier than this).
+    /// `turn/submit` (Task 10; streaming per the §6.4 split): builds a `core::Agent` over a
+    /// [`StoreSink`] wrapping this session and runs one turn to completion. Turn events reach
+    /// subscribers AT APPEND TIME (spec §6.4.2): the sink emits each `stream/event` the
+    /// moment its append commits — mid-turn, in append order — so under `serve`'s writer
+    /// thread a watching client sees the turn *run*, and under `handle`'s collector the
+    /// output order is byte-identical to the old post-turn drain (notifications in seq order,
+    /// response last — §6.2's ordering, now held by construction).
     fn dispatch_submit_turn(
         &mut self,
         id: RequestId,
         session: SessionId,
         content: Vec<ContentBlock>,
-    ) -> Vec<ServerMessage> {
+        emit: &mut dyn FnMut(ServerMessage),
+    ) {
         let summary = match self.store.session_summary(&session) {
             Ok(summary) => summary,
-            Err(e) => return vec![store_error(Some(id), e, Some(&session))],
+            Err(e) => return emit(store_error(Some(id), e, Some(&session))),
         };
         let turn = summary
             .last_turn
@@ -600,36 +628,33 @@ impl Server {
         {
             Ok(parts) => parts,
             Err(detail) => {
-                return vec![error_data(
+                return emit(error_data(
                     Some(id),
                     ErrorData::Storage {
                         detail,
                         io_kind: None,
                     },
-                )];
+                ));
             }
         };
 
         let clock = self.clock.as_ref();
-        let mut sink = StoreSink::new(&mut self.store, session.clone());
-        let result = match Agent::new(&mut sink, clock, providers, tools, policy, approver, cfg) {
-            Ok(mut agent) => agent.run_turn(turn, TurnTrigger::UserInput, content),
-            Err(policy_err) => {
-                return vec![error_data(
-                    Some(id),
-                    ErrorData::Storage {
-                        detail: policy_err.to_string(),
-                        io_kind: None,
-                    },
-                )];
+        // The inner block scopes `sink` (and with it the reborrow of `emit`): the turn's
+        // outcome is carried out of the block so the response/error below can use `emit`
+        // again once the sink's borrows have ended.
+        let outcome = {
+            let mut sink = StoreSink::new(&mut self.store, &self.subs, emit, session.clone());
+            match Agent::new(&mut sink, clock, providers, tools, policy, approver, cfg) {
+                Ok(mut agent) => Ok(agent.run_turn(turn, TurnTrigger::UserInput, content)),
+                Err(policy_err) => Err(ErrorData::Storage {
+                    detail: policy_err.to_string(),
+                    io_kind: None,
+                }),
             }
         };
-        let appended = sink.appended.clone();
-        drop(sink); // release the mutable borrow of `self.store` before touching `self` again
 
-        let mut out = self.notify_subscribers(&session, &appended);
-        match result {
-            Ok(reason) => out.push(ok(
+        match outcome {
+            Ok(Ok(reason)) => emit(ok(
                 Some(id),
                 Response::TurnSubmitted {
                     session,
@@ -637,38 +662,43 @@ impl Server {
                     reason,
                 },
             )),
-            Err(turn_err) => out.push(error_data(Some(id), map_sink_error(turn_err.sink, session))),
+            Ok(Err(turn_err)) => emit(error_data(Some(id), map_sink_error(turn_err.sink, session))),
+            Err(data) => emit(error_data(Some(id), data)),
         }
-        out
     }
 
-    /// THE single notification fan-out helper (spec amendment 39f6d6e): builds `stream/event`
-    /// notifications for `seqs` just minted against `session`, if and only if `session` is
-    /// watched. Used by every path that mints real seqs — `log/append`, `session/close`, and
-    /// `session/resume` alike — so the streaming contract holds uniformly: a subscriber
-    /// receives exactly the events appended while subscribed, regardless of which method
-    /// caused the append. Returns an empty `Vec` for an empty `seqs` or an unwatched session,
-    /// without touching the store.
-    fn notify_subscribers(&self, session: &SessionId, seqs: &[Seq]) -> Vec<ServerMessage> {
+    /// THE notification fan-out helper for the non-turn paths (spec amendment 39f6d6e;
+    /// amended by §6.4.2): emits one `stream/event` per `Seq` just minted against `session`,
+    /// if and only if `session` is watched. Used by every non-sink path that mints real seqs
+    /// — `log/append`, `session/close`, and `session/resume`'s repairs — so the streaming
+    /// contract holds uniformly: a subscriber receives exactly the events appended while
+    /// subscribed, regardless of which method caused the append. The turn paths no longer
+    /// come through here: [`StoreSink`] performs the same check-and-emit at append-commit
+    /// time (spec §6.4.2). Emits nothing for an empty `seqs` or an unwatched session, without
+    /// touching the store.
+    fn notify_subscribers(
+        &self,
+        session: &SessionId,
+        seqs: &[Seq],
+        emit: &mut dyn FnMut(ServerMessage),
+    ) {
         if seqs.is_empty() || !self.subs.watches(session) {
-            return Vec::new();
+            return;
         }
         let log = self
             .store
             .log(session)
             .expect("caller just minted `seqs` against this session, so it is loaded");
-        seqs.iter()
-            .map(|&seq| {
-                let event = log
-                    .get(seq)
-                    .expect("seq was just minted by the caller above")
-                    .clone();
-                notification(Notification::Event {
-                    session: session.clone(),
-                    event,
-                })
-            })
-            .collect()
+        for &seq in seqs {
+            let event = log
+                .get(seq)
+                .expect("seq was just minted by the caller above")
+                .clone();
+            emit(notification(Notification::Event {
+                session: session.clone(),
+                event,
+            }));
+        }
     }
 
     /// `log/events`: SQL-served, so it answers even for a session this process has not loaded
@@ -682,19 +712,20 @@ impl Server {
         from_seq: Seq,
         limit: u32,
         kinds: Option<Vec<String>>,
-    ) -> Vec<ServerMessage> {
+        emit: &mut dyn FnMut(ServerMessage),
+    ) {
         let events = match self
             .store
             .get_events(&session, from_seq, limit, kinds.as_deref())
         {
             Ok(events) => events,
-            Err(e) => return vec![store_error(Some(id), e, Some(&session))],
+            Err(e) => return emit(store_error(Some(id), e, Some(&session))),
         };
         let next_seq = match self.store.session_summary(&session) {
             Ok(summary) => summary.next_seq,
-            Err(e) => return vec![store_error(Some(id), e, Some(&session))],
+            Err(e) => return emit(store_error(Some(id), e, Some(&session))),
         };
-        vec![ok(Some(id), Response::Events { events, next_seq })]
+        emit(ok(Some(id), Response::Events { events, next_seq }));
     }
 
     /// `log/eventsBySeq`: `SessionStore::get_events_by_seq` silently drops any `Seq` with
@@ -709,10 +740,11 @@ impl Server {
         id: RequestId,
         session: SessionId,
         seqs: Vec<Seq>,
-    ) -> Vec<ServerMessage> {
+        emit: &mut dyn FnMut(ServerMessage),
+    ) {
         let events = match self.store.get_events_by_seq(&session, &seqs) {
             Ok(events) => events,
-            Err(e) => return vec![store_error(Some(id), e, Some(&session))],
+            Err(e) => return emit(store_error(Some(id), e, Some(&session))),
         };
 
         let found: BTreeSet<Seq> = events.iter().map(|event| event.seq).collect();
@@ -722,20 +754,20 @@ impl Server {
             .filter(|seq| !found.contains(seq))
             .collect();
         if !missing.is_empty() {
-            return vec![error_data(
+            return emit(error_data(
                 Some(id),
                 ErrorData::UnknownSeq {
                     session,
                     seqs: missing,
                 },
-            )];
+            ));
         }
 
         let next_seq = match self.store.log(&session) {
             Ok(log) => log.next_seq(),
-            Err(e) => return vec![store_error(Some(id), e, Some(&session))],
+            Err(e) => return emit(store_error(Some(id), e, Some(&session))),
         };
-        vec![ok(Some(id), Response::Events { events, next_seq })]
+        emit(ok(Some(id), Response::Events { events, next_seq }));
     }
 
     /// `stream/subscribe` (spec §6.2): snapshot `next_seq`, read the historical range
@@ -754,10 +786,11 @@ impl Server {
         id: RequestId,
         session: SessionId,
         from_seq: Seq,
-    ) -> Vec<ServerMessage> {
+        emit: &mut dyn FnMut(ServerMessage),
+    ) {
         let summary = match self.store.session_summary(&session) {
             Ok(summary) => summary,
-            Err(e) => return vec![store_error(Some(id), e, Some(&session))],
+            Err(e) => return emit(store_error(Some(id), e, Some(&session))),
         };
         let snapshot = summary.next_seq;
 
@@ -765,7 +798,7 @@ impl Server {
             let limit = u32::try_from(snapshot.0 - from_seq.0).unwrap_or(u32::MAX);
             match self.store.get_events(&session, from_seq, limit, None) {
                 Ok(events) => events,
-                Err(e) => return vec![store_error(Some(id), e, Some(&session))],
+                Err(e) => return emit(store_error(Some(id), e, Some(&session))),
             }
         } else {
             Vec::new()
@@ -773,30 +806,34 @@ impl Server {
 
         self.subs.subscribe(session.clone(), from_seq);
 
-        let mut out = vec![ok(
+        emit(ok(
             Some(id),
             Response::Subscribed {
                 session: session.clone(),
                 from_seq,
             },
-        )];
+        ));
         for event in historical {
-            out.push(notification(Notification::Event {
+            emit(notification(Notification::Event {
                 session: session.clone(),
                 event,
             }));
         }
-        out
     }
 
     /// `stream/unsubscribe`. Unsubscribing a session never subscribed is refused with
     /// `ErrorData::Subscription` — it never touches the store, so this can never surface
     /// `Session { state: Unknown }` even for a session id that does not exist.
-    fn dispatch_unsubscribe(&mut self, id: RequestId, session: SessionId) -> Vec<ServerMessage> {
+    fn dispatch_unsubscribe(
+        &mut self,
+        id: RequestId,
+        session: SessionId,
+        emit: &mut dyn FnMut(ServerMessage),
+    ) {
         if self.subs.unsubscribe(&session) {
-            vec![ok(Some(id), Response::Unsubscribed { session })]
+            emit(ok(Some(id), Response::Unsubscribed { session }));
         } else {
-            vec![error_data(Some(id), ErrorData::Subscription { session })]
+            emit(error_data(Some(id), ErrorData::Subscription { session }));
         }
     }
 }
@@ -906,6 +943,20 @@ fn describe(data: &ErrorData) -> String {
         ErrorData::UnknownSeq { session, seqs } => {
             format!("session {session:?}: seq(s) not found: {seqs:?}")
         }
+        // Server-split-plan Task 1/2: `protocol`'s new control-frame refusals (spec §6.4.4,
+        // §6.4.5b). The exhaustive match forces these arms here even though no dispatch path
+        // returns either variant until the control inbox lands (Tasks 5–8).
+        ErrorData::NoActiveTurn { session } => {
+            format!("session {session:?}: no turn is running")
+        }
+        ErrorData::SteerRejected {
+            requested,
+            configured,
+            ..
+        } => format!(
+            "steer rejected: requested drain {requested:?}, but the running session is \
+             configured {configured:?}"
+        ),
     }
 }
 
@@ -987,23 +1038,64 @@ fn sessionless_sentinel() -> SessionId {
     SessionId::new(SESSIONLESS_SENTINEL)
 }
 
-/// The store-backed `EventSink` `core` writes through (core spec §3.1, Task 10 plan step 4).
-/// Converts `core`'s `(Timestamp, EventBody)` into `EventDraft` and maps every `StoreError`
-/// into `SinkError` via [`store_error_to_sink_error`]. ACCUMULATES every `Seq` it mints in
-/// `appended`, in append order — what `finish_create_session`/`dispatch_submit_turn` drain to
-/// notify subscribers before answering (core-crate.md §3.1's buffered-drain fan-out).
+/// The store-backed `EventSink` `core` writes through (core spec §3.1, Task 10 plan step 4;
+/// amended by server spec §6.4.2). Converts `core`'s `(Timestamp, EventBody)` into
+/// `EventDraft` and maps every `StoreError` into `SinkError` via
+/// [`store_error_to_sink_error`].
+///
+/// **Append-time flush (spec §6.4.2):** after each committed `SessionStore::append`, the sink
+/// immediately emits one `stream/event` per minted `Seq` if the session is watched — the same
+/// check `Server::notify_subscribers` performs for the non-turn paths, moved from
+/// after-the-turn to at-the-append. This is what makes a turn's events reach the writer
+/// channel MID-TURN, in append order (the burst inversion tui-crate.md §10 predicted), and it
+/// enforces §6.2's ordering by construction: appends happen before the response is built, so
+/// their notifications are emitted strictly before it. The borrows are a split borrow of
+/// `Server`'s fields (`&mut store`, `&subs`, plus the `emit` parameter) — no `RefCell`, no
+/// clone of the subscription set. The old post-turn `appended` accumulator/drain is deleted;
+/// nothing reads it any more.
 struct StoreSink<'a> {
     store: &'a mut SessionStore,
+    subs: &'a Subscriptions,
+    emit: &'a mut dyn FnMut(ServerMessage),
     session: SessionId,
-    appended: Vec<Seq>,
 }
 
 impl<'a> StoreSink<'a> {
-    fn new(store: &'a mut SessionStore, session: SessionId) -> Self {
+    fn new(
+        store: &'a mut SessionStore,
+        subs: &'a Subscriptions,
+        emit: &'a mut dyn FnMut(ServerMessage),
+        session: SessionId,
+    ) -> Self {
         StoreSink {
             store,
+            subs,
+            emit,
             session,
-            appended: Vec::new(),
+        }
+    }
+
+    /// The append-time half of the streaming contract (spec §6.4.2): emit one `stream/event`
+    /// per just-committed `Seq`, if and only if the session is watched. Reads the events back
+    /// off the loaded log — the same read `notify_subscribers` performs — so the frames carry
+    /// exactly what the log holds.
+    fn flush_appended(&mut self, seqs: &[Seq]) {
+        if seqs.is_empty() || !self.subs.watches(&self.session) {
+            return;
+        }
+        let log = self
+            .store
+            .log(&self.session)
+            .expect("the append against this session just committed, so it is loaded");
+        for &seq in seqs {
+            let event = log
+                .get(seq)
+                .expect("seq was just minted by the append above")
+                .clone();
+            (self.emit)(notification(Notification::Event {
+                session: self.session.clone(),
+                event,
+            }));
         }
     }
 }
@@ -1018,7 +1110,7 @@ impl EventSink for StoreSink<'_> {
         let seq = *seqs
             .first()
             .expect("`append` with one draft mints exactly one seq or returns Err");
-        self.appended.push(seq);
+        self.flush_appended(&seqs);
         Ok(seq)
     }
 
@@ -1034,7 +1126,7 @@ impl EventSink for StoreSink<'_> {
             .store
             .append(&self.session, &event_drafts)
             .map_err(store_error_to_sink_error)?;
-        self.appended.extend(seqs.iter().copied());
+        self.flush_appended(&seqs);
         Ok(seqs)
     }
 
@@ -2853,6 +2945,191 @@ mod tests {
         }
     }
 
+    // ---- Server-split-plan Task 2: the emit sink ----
+
+    /// Server-split-plan Task 2 (spec §6.4.1): `handle` and `handle_emit`-with-a-collector
+    /// produce IDENTICAL frame sequences for a representative request set — create /
+    /// subscribe / append / resume-with-repairs / submit-turn on `echo_server`. `handle` is
+    /// implemented as the collector, so this pins the equivalence against any future
+    /// special-casing in either path. Two servers over two stores with identical fixed
+    /// clocks: session-id minting (`{now_ms}-{counter}`) and every timestamp are
+    /// deterministic, so the two must not diverge by a byte.
+    #[test]
+    fn handle_and_handle_emit_produce_identical_frames() {
+        let path_a = temp_db_path();
+        let path_b = temp_db_path();
+        let mut via_handle = echo_server(&path_a);
+        let mut via_emit = echo_server(&path_b);
+
+        let crash_batch = || {
+            vec![
+                step_started_draft(2),
+                EventDraft {
+                    at: Timestamp(3),
+                    body: EventBody::Surface(SurfaceEvent::AssistantMessage(AssistantMessage {
+                        step: StepId::new(0, 0),
+                        content: vec![ContentBlock::text("on it")],
+                        calls: vec![
+                            ToolCallRef {
+                                id: ToolCallId::new("other"),
+                                slot: 0,
+                                name: "read".to_string(),
+                                args: serde_json::json!({}),
+                            },
+                            ToolCallRef {
+                                id: ToolCallId::new("t1"),
+                                slot: 1,
+                                name: "read".to_string(),
+                                args: serde_json::json!({}),
+                            },
+                        ],
+                        stop_reason: StopReason::ToolUse,
+                        source_deltas: vec![],
+                    })),
+                },
+                EventDraft {
+                    at: Timestamp(4),
+                    body: EventBody::Journal(JournalEvent::ToolCallDispatched {
+                        call: ToolCallId::new("other"),
+                        step: StepId::new(0, 0),
+                        slot: 0,
+                        name: "read".to_string(),
+                        args: serde_json::json!({}),
+                    }),
+                },
+                EventDraft {
+                    at: Timestamp(5),
+                    body: EventBody::Surface(SurfaceEvent::ToolResult(
+                        hephaestus_events::ToolResult {
+                            call: ToolCallId::new("other"),
+                            step: StepId::new(0, 0),
+                            slot: 0,
+                            outcome: hephaestus_events::ToolOutcome::Ok { content: vec![] },
+                        },
+                    )),
+                },
+                EventDraft {
+                    at: Timestamp(6),
+                    body: EventBody::Journal(JournalEvent::ToolCallDispatched {
+                        call: ToolCallId::new("t1"),
+                        step: StepId::new(0, 0),
+                        slot: 1,
+                        name: "read".to_string(),
+                        args: serde_json::json!({}),
+                    }),
+                },
+            ]
+        };
+
+        let real_cwd = std::env::temp_dir().to_string_lossy().into_owned();
+        // Session "a" (id 2): the turn path. Session "b" (id 5): the repair path — the same
+        // crash shape `resume_reports_repairs` uses, appended then resumed while subscribed.
+        // The session ids minted are deterministic, so both scripts can be written up front.
+        let scripted: Vec<Request> = vec![
+            Request::Initialize {
+                protocol_version: PROTOCOL_VERSION,
+                client: "test-client".to_string(),
+            },
+            Request::CreateSession {
+                cwd: real_cwd.clone(),
+                model: "claude".to_string(),
+                parent: None,
+                forked_from: None,
+            },
+        ];
+        let mut frames_a: Vec<Vec<ServerMessage>> = Vec::new();
+        let mut frames_b: Vec<Vec<ServerMessage>> = Vec::new();
+        let send_both = |a: &mut Server, b: &mut Server, id: u64, request: Request| {
+            let out_handle = a.handle(msg(id, request.clone()));
+            let mut out_emit = Vec::new();
+            b.handle_emit(msg(id, request), &mut |frame| out_emit.push(frame));
+            (out_handle, out_emit)
+        };
+        for (offset, request) in scripted.into_iter().enumerate() {
+            let (a, b) = send_both(&mut via_handle, &mut via_emit, 1 + offset as u64, request);
+            frames_a.push(a);
+            frames_b.push(b);
+        }
+        let session_a = match &frames_a[1][0] {
+            ServerMessage::Response(r) => match &r.outcome {
+                Outcome::Result(Response::SessionCreated { summary }) => summary.id.clone(),
+                other => panic!("expected SessionCreated, got {other:?}"),
+            },
+            other => panic!("expected a response, got {other:?}"),
+        };
+
+        let followups: Vec<Request> = vec![
+            Request::Subscribe {
+                session: session_a.clone(),
+                from_seq: Seq(0),
+            },
+            Request::Append {
+                session: session_a.clone(),
+                events: vec![metric_draft(2)],
+            },
+            Request::SubmitTurn {
+                session: session_a.clone(),
+                content: vec![ContentBlock::text("hello")],
+            },
+            // Session B: the repair scenario.
+            Request::CreateSession {
+                cwd: real_cwd,
+                model: "claude".to_string(),
+                parent: None,
+                forked_from: None,
+            },
+        ];
+        let mut next_id = 3u64;
+        let mut session_b_id = None;
+        for request in followups {
+            let (a, b) = send_both(&mut via_handle, &mut via_emit, next_id, request);
+            if let ServerMessage::Response(r) = &a[0]
+                && let Outcome::Result(Response::SessionCreated { summary }) = &r.outcome
+            {
+                session_b_id = Some(summary.id.clone());
+            }
+            frames_a.push(a);
+            frames_b.push(b);
+            next_id += 1;
+        }
+        let session_b = session_b_id.expect("session B was created");
+        for request in [
+            Request::Append {
+                session: session_b.clone(),
+                events: crash_batch(),
+            },
+            Request::Subscribe {
+                session: session_b.clone(),
+                from_seq: Seq(0),
+            },
+            Request::ResumeSession {
+                session: session_b.clone(),
+            },
+        ] {
+            let (a, b) = send_both(&mut via_handle, &mut via_emit, next_id, request);
+            frames_a.push(a);
+            frames_b.push(b);
+            next_id += 1;
+        }
+
+        assert_eq!(
+            frames_a, frames_b,
+            "handle and handle_emit-with-collector must produce identical frame sequences"
+        );
+        // The representative set actually exercised what it claims: a streamed turn and a
+        // streamed repair both produced notifications before their responses.
+        let turn_frames = &frames_a[4];
+        assert!(
+            turn_frames.len() >= 7,
+            "the echo turn streams its events before the response: {turn_frames:?}"
+        );
+        let resume_frames = frames_a.last().unwrap();
+        assert!(
+            matches!(&resume_frames[0], ServerMessage::Notification(_)),
+            "the repair notification precedes the resume response: {resume_frames:?}"
+        );
+    }
+
     // ---- Task 10: server wiring ----
 
     /// Plan test 1: `initialize`'s result no longer lists `TurnExecution` in `not_yet_served`;
@@ -2927,10 +3204,13 @@ mod tests {
 
     /// Plan test 3: subscribe, then `turn/submit` — every `stream/event` notification the turn
     /// mints arrives BEFORE the `turn_submitted` response, matching `dispatch_append`'s own
-    /// notify-before-response ordering (server spec §6.2). Because `Agent::run_turn` does not
-    /// return until the whole turn is over (core-crate.md §3.1's buffered-drain fan-out), every
-    /// one of the turn's events arrives in a single burst, right before the response — never
-    /// after it.
+    /// notify-before-response ordering (server spec §6.2). Since the §6.4 split (spec §6.4.2,
+    /// server-split-plan Task 4) the mechanism is append-time flush through [`StoreSink`]
+    /// rather than the old post-turn drain — `handle`'s collected `Vec` is byte-identical
+    /// either way (notifications in seq order, response last; Global Constraint 4), which is
+    /// exactly what this test keeps pinned. The mid-turn (wall-clock) half of the inversion
+    /// is proved over `serve` in
+    /// `transport::tests::turn_events_stream_mid_turn_before_the_response`.
     #[test]
     fn turn_events_reach_subscribers() {
         let path = temp_db_path();

@@ -1155,6 +1155,15 @@ impl<W: Write> App<W> {
             // exists (spec §3.2) and nothing re-sends `initialize` — so there is nothing to
             // do that a stray-id banner would not already have done.
             Response::Initialized { .. } => {}
+            // The §6.4 control-frame answers (server-crate.md §6.4.7): this client sends no
+            // `turn/steer`/`turn/interrupt`/`approval/respond` while the §4 capability gate
+            // holds, so none of these can arrive yet. Their affordances (approval prompt,
+            // steer-from-composer, Esc-interrupt) belong to the follow-up client plan
+            // (tui-crate.md §10) — matched by name so that plan's work starts at a compile
+            // error here, not a silent gap.
+            Response::Steered { .. }
+            | Response::Interrupted { .. }
+            | Response::ApprovalRecorded { .. } => {}
         }
     }
 }

@@ -601,6 +601,14 @@ pub fn render_error(err: &RpcError, session: Option<&str>) -> String {
                 .join(", ");
             format!("{ERR}{} unknown_seq\n   missing: {missing}\n", err.code)
         }
+        // Server-split protocol additions (server-crate.md §6.4.7): rendered in the plain
+        // code + kind + message shape — nothing generates them until the control paths land.
+        ErrorData::NoActiveTurn { .. } => {
+            format!("{ERR}{} no_active_turn\n   {}\n", err.code, err.message)
+        }
+        ErrorData::SteerRejected { .. } => {
+            format!("{ERR}{} steer_rejected\n   {}\n", err.code, err.message)
+        }
         ErrorData::AppendRejected { error, .. } => format!(
             "{ERR}{} append_rejected\n   {}\n   {error}\n",
             err.code,

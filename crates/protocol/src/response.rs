@@ -3,10 +3,11 @@
 use serde::{Deserialize, Serialize};
 
 use hephaestus_events::{
-    Event, ParentLink, Seq, SessionId, StepId, Timestamp, ToolCallId, TurnEndReason, TurnId,
+    Event, ParentLink, Seq, SessionId, SteerChannel, SteerItemId, StepId, Timestamp, ToolCallId,
+    TurnEndReason, TurnId,
 };
 
-use crate::rpc::Capabilities;
+use crate::rpc::{ApprovalId, Capabilities};
 use crate::view::ContextView;
 
 /// Server → client success payload, nested under `Outcome::Result`.
@@ -103,6 +104,32 @@ pub enum Response {
         turn: TurnId,
         /// How the turn ended.
         reason: TurnEndReason,
+    },
+    /// Answers `turn/steer` (docs/design/server-crate.md §6.4.7). Deliberately thin — the
+    /// durable evidence (`SteeringEnqueued`, then the drained `UserMessage`) travels on the
+    /// event stream, not in a second copy here; this only correlates the request with the
+    /// minted item.
+    Steered {
+        /// The session that was steered.
+        session: SessionId,
+        /// The steering item the server enqueued (minted by `core`'s durable enqueue path).
+        item: SteerItemId,
+        /// The channel the item was enqueued on.
+        channel: SteerChannel,
+    },
+    /// Answers `turn/interrupt` (docs/design/server-crate.md §6.4.7). Thin for the same
+    /// reason: the turn's actual close — `TurnEnded { reason: Aborted }` — is a stream event,
+    /// and `turn/submit`'s own response reports the aborted reason.
+    Interrupted {
+        /// The session whose running turn will abort at the next step boundary.
+        session: SessionId,
+    },
+    /// Answers `approval/respond` (docs/design/server-crate.md §6.4.7). Thin: the decision
+    /// itself lands durably as `ApprovalDecided` on the stream; this only acknowledges that
+    /// the response was matched to the pending request.
+    ApprovalRecorded {
+        /// The approval that was answered.
+        approval: ApprovalId,
     },
 }
 
@@ -262,13 +289,24 @@ mod tests {
                 turn: TurnId(0),
                 reason: TurnEndReason::Completed,
             },
+            Response::Steered {
+                session: SessionId::new("s1"),
+                item: SteerItemId::new("steer-0"),
+                channel: SteerChannel::Steer,
+            },
+            Response::Interrupted {
+                session: SessionId::new("s1"),
+            },
+            Response::ApprovalRecorded {
+                approval: ApprovalId(3),
+            },
         ]
     }
 
     #[test]
     fn every_response_variant_round_trips() {
         let variants = all_variants();
-        assert_eq!(variants.len(), 12, "Response has 12 variants");
+        assert_eq!(variants.len(), 15, "Response has 15 variants");
         let json = serde_json::to_string(&variants).unwrap();
         let round_tripped: Vec<Response> = serde_json::from_str(&json).unwrap();
         assert_eq!(round_tripped, variants);
@@ -323,6 +361,9 @@ mod tests {
             "unsubscribed",
             "exported",
             "turn_submitted",
+            "steered",
+            "interrupted",
+            "approval_recorded",
         ];
         let variants = all_variants();
         assert_eq!(variants.len(), expected_tags.len());
@@ -334,6 +375,47 @@ mod tests {
                 "expected `type`: {expected_tag:?} in {value}"
             );
         }
+    }
+
+    /// Server-split-plan Task 1: the three control-frame answer shapes (spec §6.4.7's delta
+    /// table), pinned field-by-field on the wire — tag AND member names — not just via the
+    /// self-consistent round trip above. These are dormant until the §6.4 dispatch paths land
+    /// (Tasks 7–10), so this test is the only thing holding their wire shape until then.
+    #[test]
+    fn control_response_wire_shapes_are_pinned() {
+        let steered = serde_json::to_value(Response::Steered {
+            session: SessionId::new("s1"),
+            item: SteerItemId::new("steer-0"),
+            channel: SteerChannel::Steer,
+        })
+        .unwrap();
+        assert_eq!(
+            steered,
+            serde_json::json!({
+                "type": "steered",
+                "session": "s1",
+                "item": "steer-0",
+                "channel": "steer",
+            })
+        );
+
+        let interrupted = serde_json::to_value(Response::Interrupted {
+            session: SessionId::new("s1"),
+        })
+        .unwrap();
+        assert_eq!(
+            interrupted,
+            serde_json::json!({ "type": "interrupted", "session": "s1" })
+        );
+
+        let recorded = serde_json::to_value(Response::ApprovalRecorded {
+            approval: ApprovalId(3),
+        })
+        .unwrap();
+        assert_eq!(
+            recorded,
+            serde_json::json!({ "type": "approval_recorded", "approval": 3 })
+        );
     }
 
     /// Test 7 (brief): `SessionSummary` serializes `last_turn`/`last_step` (both the `None`

@@ -1,14 +1,17 @@
-//! NDJSON transport: bytes in, bytes out (docs/design/server-crate.md §6, Task 7).
+//! NDJSON transport: bytes in, bytes out (docs/design/server-crate.md §6, Task 7; writer
+//! thread per §6.4.3, server-split-plan Task 3).
 //!
-//! Everything interesting already happened in `dispatch::Server::handle` — this module reads
-//! LF-delimited JSON-RPC lines, feeds them to `handle`, and writes the results back
-//! LF-delimited. It contains no `SessionStore`, no `EventLog`, and no matching on `Request`'s
-//! variants or on serde's `Display` text: it may only construct the four envelope-level errors
+//! Everything interesting already happened in `dispatch::Server::handle_emit` — this module
+//! reads LF-delimited JSON-RPC lines, feeds them to `handle_emit`, and forwards every emitted
+//! frame to a dedicated writer thread that writes them back LF-delimited. It contains no
+//! `SessionStore`, no `EventLog`, and no matching on `Request`'s variants or on serde's
+//! `Display` text: it may only construct the four envelope-level errors
 //! (`-32700`/`-32600`/`-32601`/`-32602`) that arise from a line failing to parse before it ever
 //! becomes a `ClientMessage`, classifying structurally via `Request::is_known_method` (spec
 //! §6.3).
 
 use std::io::{BufRead, Write};
+use std::sync::mpsc;
 
 use hephaestus_protocol::{
     ClientMessage, JsonRpcResponse, JsonRpcVersion, Outcome, Request, RequestId, RpcError,
@@ -46,88 +49,151 @@ impl std::error::Error for ServeError {
 }
 
 /// Reads NDJSON-framed JSON-RPC messages from `input`, dispatches each through `server`, and
-/// writes every resulting frame to `output`. Returns `Ok(())` when `input` reaches EOF — one
-/// client per call (spec §6.1, Q1); there is no reconnect or multiplexing here.
+/// forwards every resulting frame to a writer thread that writes it to `output` — one frame
+/// per line, flushed per frame. Returns `Ok(())` when `input` reaches EOF — one client per
+/// call (spec §6.1, Q1); there is no reconnect or multiplexing here.
 ///
-/// A line that fails to parse becomes an error frame written to `output` (see [`read_message`])
-/// instead of a fatal error: one bad line must not kill the session. Only an IO failure ends
-/// the loop early.
+/// A line that fails to parse becomes an error frame (see [`read_message`]) instead of a
+/// fatal error: one bad line must not kill the session. Only an IO failure ends the loop
+/// early.
 ///
-/// **Precondition this single-threaded loop introduces, deviating from server-crate.md §6.1's
-/// reader/writer-thread architecture:** server-crate.md §6.1 puts a reader thread and a writer
-/// thread on either side of the dispatch thread specifically so a subscription push cannot
-/// deadlock behind a half-read request. Collapsing all three into one `read -> handle -> write`
-/// loop is sound only while both of the following hold:
+/// **The §6.4.3 split, as far as this task takes it:** the writer thread owns `W` and drains
+/// an unbounded `std::sync::mpsc` channel through [`write_message`], exiting when the channel
+/// closes (dispatch done: no sentinel, no flag — the dropped `Sender` IS the shutdown signal,
+/// after every queued frame drains) or when a write fails (client hung up: `BrokenPipe`).
+/// Dispatch — this function's own thread — observes a dead writer as a failed `send` and
+/// stops reading cleanly; the writer's IO error is then surfaced as [`ServeError::Io`]
+/// exactly as the old inline write reported it (and `EPIPE` keeps its documented
+/// map-to-clean-exit guidance at the caller). The channel is deliberately UNBOUNDED
+/// (spec §6.4.3): a bounded channel full on a slow-reading client would block dispatch
+/// mid-turn, recreating the §6.1 deadlock one layer down; one local client (Q1) makes the
+/// memory bound acceptable. `std::thread::scope` keeps borrowed readers/writers usable, and
+/// `Server` itself never crosses a thread — dispatch runs right here on the caller's thread,
+/// so `SessionStore`'s single-writer-by-type property (§2.3) is untouched.
 ///
-/// 1. `handle` is non-blocking — it returns after doing in-memory work, never waiting on
-///    another message to arrive. If a future `core` integration lands a blocking turn loop
-///    inside `handle` (running a whole agent turn synchronously), `turn/interrupt` sent by the
-///    client cannot be read — let alone dispatched — until that turn finishes, because this
-///    loop is still blocked inside the very `handle` call the interrupt is meant to preempt.
-/// 2. Every notification this process emits originates from a client request. A client that
-///    pipelines many requests before reading any responses can deadlock: once this loop's
-///    writes and the client's writes both fill their OS pipe buffers, this loop is blocked
-///    writing a response the client isn't reading, and the client is blocked writing a request
-///    this loop isn't reading — neither side can make progress.
+/// The old module doc named two preconditions of the collapsed single loop. Their standing
+/// under this task:
 ///
-/// The moment either precondition breaks, the fix is the reader/writer-thread split
-/// server-crate.md §6.1 already specifies, not a workaround bolted onto this loop.
-pub fn serve<R: BufRead, W: Write>(
+/// 1. ~~`handle` never blocks~~ — **still a precondition, until server-split-plan Tasks 5/7**:
+///    the read half remains inline in this loop, so a `handle_emit` that blocks mid-turn
+///    (an approval wait) still cannot be preempted by a control frame the loop has not read
+///    yet. The reader thread (Task 5) and the control inbox (Task 7) are what retire it.
+/// 2. ~~Every notification originates from a client request~~ — **resolved by the writer
+///    thread**: emitted frames leave through the channel without waiting for the client to
+///    read, so a client that pipelines requests before reading responses can no longer
+///    deadlock this loop against a full OS pipe buffer, and mid-turn appends (spec §6.4.2)
+///    reach the wire while `handle_emit` is still running.
+///
+/// **Termination contract (spec §6.4.3):** the connection ends when the client closes its
+/// write end (EOF). A client that neither reads nor closes can leave `serve` blocked in the
+/// read — exactly as true of the old single loop blocked in `read_until`, so not a
+/// regression, but now a stated contract rather than an accident. Both in-repo clients close
+/// their pipe ends on exit, and stdio serving ends at process death.
+pub fn serve<R: BufRead + Send, W: Write + Send>(
     server: &mut Server,
     mut input: R,
-    mut output: W,
+    output: W,
 ) -> Result<(), ServeError> {
-    let mut buf: Vec<u8> = Vec::new();
-    loop {
-        buf.clear();
-        // `read_until` rather than `read_line`: `read_line` requires the bytes to be valid
-        // UTF-8 and returns `Err(InvalidData)` otherwise, which would propagate through this
-        // function's `?` and kill the whole session over one mangled line — the exact "one bad
-        // line must not kill the session" invariant this module documents. Reading raw bytes
-        // and validating them ourselves (strictly, spec §6.3 — never `from_utf8_lossy`, which
-        // would silently substitute replacement characters and let a mangled line masquerade
-        // as valid text) keeps the stream recoverable: a non-UTF-8 line answers a normal
-        // `-32700` right here and the next line still reads fine.
-        let bytes_read = input.read_until(b'\n', &mut buf).map_err(ServeError::Io)?;
-        if bytes_read == 0 {
-            return Ok(());
-        }
-        let text = match std::str::from_utf8(&buf) {
-            Ok(text) => text,
-            Err(_) => {
-                let frame = ServerMessage::Response(JsonRpcResponse {
-                    jsonrpc: JsonRpcVersion,
-                    id: None,
-                    outcome: Outcome::Error(RpcError::parse_error("line is not valid UTF-8")),
-                });
-                write_message(&mut output, &frame).map_err(ServeError::Io)?;
+    std::thread::scope(|scope| {
+        let (frame_tx, frame_rx) = mpsc::channel::<ServerMessage>();
+
+        // The writer thread: owns `W`, drains the channel, one `write_message` (flush
+        // included) per frame. Exits on channel close or the first write error, returning
+        // the error so `serve` can surface it after the read loop stops.
+        let writer = scope.spawn(move || -> Result<(), std::io::Error> {
+            let mut output = output;
+            while let Ok(frame) = frame_rx.recv() {
+                write_message(&mut output, &frame)?;
+            }
+            Ok(())
+        });
+
+        // The read/dispatch loop, on the caller's own thread — `Server` never crosses a
+        // thread boundary (spec §6.4.3). A failed `send` means the writer died (its own
+        // error is reported after the join below); stop reading cleanly per §6.4.3's
+        // disconnect row.
+        let mut buf: Vec<u8> = Vec::new();
+        let read_result: Result<(), ServeError> = loop {
+            buf.clear();
+            // `read_until` rather than `read_line`: `read_line` requires the bytes to be
+            // valid UTF-8 and returns `Err(InvalidData)` otherwise, which would propagate
+            // through this loop's break and kill the whole session over one mangled line —
+            // the exact "one bad line must not kill the session" invariant this module
+            // documents. Reading raw bytes and validating them ourselves (strictly, spec
+            // §6.3 — never `from_utf8_lossy`, which would silently substitute replacement
+            // characters and let a mangled line masquerade as valid text) keeps the stream
+            // recoverable: a non-UTF-8 line answers a normal `-32700` right here and the
+            // next line still reads fine.
+            let bytes_read = match input.read_until(b'\n', &mut buf) {
+                Ok(n) => n,
+                Err(e) => break Err(ServeError::Io(e)),
+            };
+            if bytes_read == 0 {
+                break Ok(());
+            }
+            let text = match std::str::from_utf8(&buf) {
+                Ok(text) => text,
+                Err(_) => {
+                    let frame = ServerMessage::Response(JsonRpcResponse {
+                        jsonrpc: JsonRpcVersion,
+                        id: None,
+                        outcome: Outcome::Error(RpcError::parse_error("line is not valid UTF-8")),
+                    });
+                    if frame_tx.send(frame).is_err() {
+                        break Ok(());
+                    }
+                    continue;
+                }
+            };
+            let text = text.trim_end_matches(['\n', '\r']);
+            if text.trim().is_empty() {
+                // NDJSON convention: a blank line carries no frame and is not a protocol
+                // error — skip it silently rather than answering a spurious `-32700`.
                 continue;
             }
-        };
-        let text = text.trim_end_matches(['\n', '\r']);
-        if text.trim().is_empty() {
-            // NDJSON convention: a blank line carries no frame and is not a protocol error —
-            // skip it silently rather than answering a spurious `-32700`.
-            continue;
-        }
 
-        let (id, parsed) = parse_line(text);
-        match parsed {
-            Ok(msg) => {
-                for frame in server.handle(msg) {
-                    write_message(&mut output, &frame).map_err(ServeError::Io)?;
+            let (id, parsed) = parse_line(text);
+            match parsed {
+                Ok(msg) => {
+                    // `emit` forwards to the writer channel THE MOMENT dispatch produces a
+                    // frame (spec §6.4.1/§6.4.2) — mid-`handle_emit`, mid-turn. A send
+                    // failure (writer dead) is remembered rather than unwound: dispatch must
+                    // run to completion so the turn closes durably (§6.4.3's disconnect
+                    // row), and only then does the loop stop.
+                    let mut writer_gone = false;
+                    server.handle_emit(msg, &mut |frame| {
+                        if frame_tx.send(frame).is_err() {
+                            writer_gone = true;
+                        }
+                    });
+                    if writer_gone {
+                        break Ok(());
+                    }
+                }
+                Err(err) => {
+                    let frame = ServerMessage::Response(JsonRpcResponse {
+                        jsonrpc: JsonRpcVersion,
+                        id,
+                        outcome: Outcome::Error(err),
+                    });
+                    if frame_tx.send(frame).is_err() {
+                        break Ok(());
+                    }
                 }
             }
-            Err(err) => {
-                let frame = ServerMessage::Response(JsonRpcResponse {
-                    jsonrpc: JsonRpcVersion,
-                    id,
-                    outcome: Outcome::Error(err),
-                });
-                write_message(&mut output, &frame).map_err(ServeError::Io)?;
-            }
-        }
-    }
+        };
+
+        // Dropping the sender is the writer's shutdown signal (spec §6.4.3): it drains every
+        // queued frame, then its `recv` errors and it exits.
+        drop(frame_tx);
+        let writer_result = writer.join().expect("the writer thread must not panic");
+
+        // A read error takes precedence (it ended the loop first); otherwise surface the
+        // writer's IO error — `BrokenPipe` keeps `ServeError::Io`'s documented
+        // map-to-clean-exit guidance at the caller.
+        read_result?;
+        writer_result.map_err(ServeError::Io)
+    })
 }
 
 /// Serves one client over the process's own stdin/stdout.
@@ -142,9 +208,15 @@ pub fn serve<R: BufRead, W: Write>(
 /// transport precondition and becomes a real vulnerability. This is a precondition of *this*
 /// function, not a property of `log/export` itself.
 pub fn serve_stdio(server: &mut Server) -> Result<(), ServeError> {
-    let stdin = std::io::stdin();
-    let stdout = std::io::stdout();
-    serve(server, stdin.lock(), stdout.lock())
+    // The OWNED handles, not `lock()`: `StdinLock`/`StdoutLock` hold thread-local guards and
+    // are not `Send`, and `serve`'s writer half now moves to the writer thread (spec §6.4.3).
+    // `Stdin`/`Stdout` lock per call instead — this is a single-client NDJSON stream, so the
+    // per-call locking costs nothing that matters here.
+    serve(
+        server,
+        std::io::BufReader::new(std::io::stdin()),
+        std::io::stdout(),
+    )
 }
 
 /// Writes one message as a single NDJSON line, then flushes.
@@ -257,10 +329,10 @@ fn parse_line(line: &str) -> (Option<RequestId>, Result<ClientMessage, RpcError>
 
 #[cfg(test)]
 mod tests {
-    use std::cell::{Cell, RefCell};
     use std::io::Cursor;
     use std::path::Path;
-    use std::rc::Rc;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::{Arc, Condvar, Mutex};
 
     use hephaestus_events::{
         ContentBlock, Event, EventBody, Seq, SessionId, StepId, SurfaceEvent, Timestamp,
@@ -677,37 +749,106 @@ mod tests {
         assert!(output.is_empty());
     }
 
-    /// A `Write` that appends into a `Rc<RefCell<Vec<u8>>>` shared with the test, so the test
-    /// can inspect what has actually landed in the sink mid-loop rather than only after `serve`
-    /// returns. Also counts `flush()` calls via a shared `Cell`: `write()` alone already makes
-    /// the bytes visible in `output` (it is a plain `Vec`, not a buffered OS pipe), so a test
-    /// that only checks `output` would stay green even if `write_message`'s `flush()` call were
-    /// deleted. The counter makes the flush itself, not just its incidental side effect,
-    /// observable.
-    struct SharedWriter(Rc<RefCell<Vec<u8>>>, Rc<Cell<usize>>);
+    /// The shared state behind [`SharedWriter`]/[`LineFeed`] — the server-split-plan Task 3
+    /// port of the old `Rc<RefCell<Vec<u8>>>`/`Cell` doubles, which could not cross into the
+    /// writer thread. `Mutex` + `Condvar` + atomics carry the same observations: what has
+    /// actually landed in the sink, and how many `flush()` calls ran. The flush counter
+    /// exists because `write()` alone already makes the bytes visible in the buffer (a plain
+    /// `Vec`, not a buffered OS pipe), so a test that only checks the buffer would stay green
+    /// even if `write_message`'s `flush()` call were deleted — the counter makes the flush
+    /// itself, not just its incidental side effect, observable.
+    struct SharedSink {
+        buf: Mutex<Vec<u8>>,
+        flushes: AtomicUsize,
+        /// Signaled by every `flush` so a waiter can block until a whole frame (write +
+        /// flush) has landed, instead of polling.
+        flushed: Condvar,
+    }
+
+    impl SharedSink {
+        fn new() -> Arc<Self> {
+            Arc::new(SharedSink {
+                buf: Mutex::new(Vec::new()),
+                flushes: AtomicUsize::new(0),
+                flushed: Condvar::new(),
+            })
+        }
+
+        fn contents(&self) -> Vec<u8> {
+            self.buf.lock().unwrap().clone()
+        }
+
+        /// Blocks until at least `n` flushed frames have landed — how a test observes the
+        /// WRITER THREAD's progress from another thread without racing it. Panics loudly
+        /// after 10 s rather than hanging the suite.
+        fn wait_for_flushes(&self, n: usize) {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            let mut buf = self.buf.lock().unwrap();
+            while self.flushes.load(Ordering::SeqCst) < n {
+                let remaining = deadline
+                    .checked_duration_since(std::time::Instant::now())
+                    .unwrap_or_else(|| {
+                        panic!(
+                            "timed out waiting for {n} flushed frame(s); got {} with {:?}",
+                            self.flushes.load(Ordering::SeqCst),
+                            String::from_utf8_lossy(&buf),
+                        )
+                    });
+                let (guard, _timeout) = self.flushed.wait_timeout(buf, remaining).unwrap();
+                buf = guard;
+            }
+        }
+
+        /// Blocks until the sink's contents contain `needle` — how the streaming-inversion
+        /// test's provider observes, FROM INSIDE the running turn, that an earlier frame has
+        /// already been written to `W`. Panics loudly after 10 s rather than hanging.
+        fn wait_for_substring(&self, needle: &str) {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            let mut buf = self.buf.lock().unwrap();
+            while !String::from_utf8_lossy(&buf).contains(needle) {
+                let remaining = deadline
+                    .checked_duration_since(std::time::Instant::now())
+                    .unwrap_or_else(|| {
+                        panic!(
+                            "timed out waiting for {needle:?} in the sink; contents: {:?}",
+                            String::from_utf8_lossy(&buf),
+                        )
+                    });
+                let (guard, _timeout) = self.flushed.wait_timeout(buf, remaining).unwrap();
+                buf = guard;
+            }
+        }
+    }
+
+    /// The `Write` half handed to `serve` — moved INTO the writer thread (hence `Arc`, not
+    /// `Rc`), appending into the shared sink and counting flushes.
+    struct SharedWriter(Arc<SharedSink>);
 
     impl Write for SharedWriter {
         fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-            self.0.borrow_mut().extend_from_slice(buf);
+            self.0.buf.lock().unwrap().extend_from_slice(buf);
             Ok(buf.len())
         }
         fn flush(&mut self) -> std::io::Result<()> {
-            self.1.set(self.1.get() + 1);
+            self.0.flushes.fetch_add(1, Ordering::SeqCst);
+            self.0.flushed.notify_all();
             Ok(())
         }
     }
 
-    /// A `BufRead` test double that serves one line per `fill_buf`/`consume` round trip (never
-    /// batching multiple lines into one `fill_buf`, unlike `BufReader` over a real `Read`), so
-    /// the test can assert what has already reached `output` in between two lines being
-    /// consumed by `serve`'s loop.
+    /// A `BufRead` test double that serves one line per `fill_buf`/`consume` round trip
+    /// (never batching multiple lines into one `fill_buf`, unlike `BufReader` over a real
+    /// `Read`), so the test can observe what has already reached the sink in between two
+    /// lines being consumed by `serve`'s loop. Under the writer thread the old mid-loop
+    /// *assertion* became a mid-loop *wait*: dispatch no longer performs the write itself, so
+    /// "line 1's frame lands before line 2 is dispatched" is now the writer thread's
+    /// per-frame flush behavior, observed by blocking here until it happens.
     struct LineFeed {
         lines: Vec<Vec<u8>>,
         pos: usize,
         offset: usize,
-        output: Rc<RefCell<Vec<u8>>>,
-        flush_count: Rc<Cell<usize>>,
-        checked_after_first: Rc<Cell<bool>>,
+        sink: Arc<SharedSink>,
+        checked_after_first: Arc<AtomicBool>,
     }
 
     impl std::io::Read for LineFeed {
@@ -718,16 +859,17 @@ mod tests {
 
     impl BufRead for LineFeed {
         fn fill_buf(&mut self) -> std::io::Result<&[u8]> {
-            if self.pos == 1 && !self.checked_after_first.get() {
+            if self.pos == 1 && !self.checked_after_first.load(Ordering::SeqCst) {
+                // The writer thread must flush message 1 as its own frame — without waiting
+                // for message 2, EOF, or the channel closing (spec §6.4.3: flush per frame,
+                // not per batch). `wait_for_flushes` panics after its deadline, so a writer
+                // that batches until shutdown fails this test loudly.
+                self.sink.wait_for_flushes(1);
                 assert!(
-                    !self.output.borrow().is_empty(),
-                    "message 1 must already be flushed to the sink before line 2 is read"
+                    !self.sink.contents().is_empty(),
+                    "message 1 must be in the sink once its flush is observed"
                 );
-                assert!(
-                    self.flush_count.get() >= 1,
-                    "write_message's flush() must have run before line 2 is read"
-                );
-                self.checked_after_first.set(true);
+                self.checked_after_first.store(true, Ordering::SeqCst);
             }
             if self.pos >= self.lines.len() {
                 return Ok(&[]);
@@ -750,14 +892,16 @@ mod tests {
         }
     }
 
-    /// Test 6 (brief): a message is fully written (and flushed) before the next line is even
-    /// read — not batched until `serve` as a whole returns.
+    /// Test 6 (brief; re-ruled by spec §6.4.3, server-split-plan Task 3): a message is fully
+    /// written and flushed by the WRITER THREAD without waiting for the next line, EOF, or
+    /// shutdown — per frame, not per batch. The reader double blocks before serving line 2
+    /// until frame 1's flush is observed, so a writer that batches hangs the wait and fails
+    /// its loud deadline.
     #[test]
     fn output_is_flushed_per_message() {
         let mut server = test_server();
-        let shared_output = Rc::new(RefCell::new(Vec::new()));
-        let flush_count = Rc::new(Cell::new(0));
-        let checked = Rc::new(Cell::new(false));
+        let sink = SharedSink::new();
+        let checked = Arc::new(AtomicBool::new(false));
 
         let reader = LineFeed {
             lines: vec![
@@ -766,21 +910,20 @@ mod tests {
             ],
             pos: 0,
             offset: 0,
-            output: Rc::clone(&shared_output),
-            flush_count: Rc::clone(&flush_count),
-            checked_after_first: Rc::clone(&checked),
+            sink: Arc::clone(&sink),
+            checked_after_first: Arc::clone(&checked),
         };
-        let writer = SharedWriter(Rc::clone(&shared_output), Rc::clone(&flush_count));
+        let writer = SharedWriter(Arc::clone(&sink));
 
         serve(&mut server, reader, writer).unwrap();
 
         assert!(
-            checked.get(),
-            "the mid-loop assertion in LineFeed::fill_buf never ran"
+            checked.load(Ordering::SeqCst),
+            "the mid-loop wait in LineFeed::fill_buf never ran"
         );
-        assert_eq!(parse_output(&shared_output.borrow()).len(), 2);
+        assert_eq!(parse_output(&sink.contents()).len(), 2);
         assert_eq!(
-            flush_count.get(),
+            sink.flushes.load(Ordering::SeqCst),
             2,
             "each of the 2 messages should have triggered its own flush"
         );
@@ -933,6 +1076,286 @@ mod tests {
         match &response_of(&messages[0]).outcome {
             Outcome::Error(e) => assert_eq!(e.code, hephaestus_protocol::codes::INVALID_REQUEST),
             other => panic!("expected an invalid-request error, got {other:?}"),
+        }
+    }
+
+    // ---- Server-split-plan Tasks 3 + 4: the streaming inversion ----
+
+    /// A scripted delta provider for [`turn_events_stream_mid_turn_before_the_response`]:
+    /// its `stream()` — called INSIDE `Agent::run_turn`, inside `handle_emit` — first BLOCKS
+    /// until the shared sink already holds the step-0 prelude `UserMessage` frame, then
+    /// yields two `Delta`s before finishing. The wait is the Task 3 proof (a frame emitted
+    /// while dispatch is still inside `handle_emit` reaches `W` before `handle_emit`
+    /// returns); the deltas are the Task 4 proof (spec §6.4.2: they land between
+    /// `TurnStarted` and `TurnEnded` on the wire, not after the turn).
+    struct BlockingDeltaProvider {
+        sink: Arc<SharedSink>,
+        saw_prelude_mid_turn: Arc<AtomicBool>,
+    }
+
+    impl hephaestus_core::Provider for BlockingDeltaProvider {
+        fn name(&self) -> &str {
+            "blocking-delta"
+        }
+
+        fn shape(
+            &self,
+            _ctx: &hephaestus_events::ModelContext,
+            _params: &hephaestus_core::RequestParams,
+        ) -> Result<hephaestus_core::ShapedRequest, hephaestus_core::ProviderError> {
+            Ok(hephaestus_core::ShapedRequest {
+                body: serde_json::json!({}),
+                witness: hephaestus_core::PrefixWitness {
+                    provider: "blocking-delta".to_string(),
+                    model: "blocking-delta".to_string(),
+                    system_digest: 0,
+                    tools_digest: 0,
+                    params_digest: 0,
+                    message_digests: vec![],
+                },
+                diagnostics: hephaestus_core::ShapingDiagnostics::default(),
+            })
+        }
+
+        fn stream<'a>(
+            &'a self,
+            _request: &hephaestus_core::ShapedRequest,
+        ) -> Result<hephaestus_core::ProviderStream<'a>, hephaestus_core::ProviderError> {
+            // The turn is running RIGHT NOW (this call sits inside `run_turn`, inside
+            // `handle_emit`), and the step-0 prelude echo must ALREADY be on the wire
+            // (spec §6.4.2's append-time flush + §6.4.3's writer thread). Under the old
+            // post-turn drain this wait would deadlock and hit its loud 10 s panic: nothing
+            // could reach `W` until the very turn blocked here returned.
+            self.sink.wait_for_substring("\"type\":\"user_message\"");
+            self.saw_prelude_mid_turn.store(true, Ordering::SeqCst);
+
+            let usage = Some(hephaestus_core::Usage {
+                input: 1,
+                output: 1,
+                cache_read: 0,
+                cache_write: 0,
+            });
+            let script: Vec<
+                Result<hephaestus_core::ProviderEvent, hephaestus_core::ProviderError>,
+            > = vec![
+                Ok(hephaestus_core::ProviderEvent::Delta {
+                    block: 0,
+                    delta: hephaestus_events::Delta::Text {
+                        text: "str".to_string(),
+                    },
+                }),
+                Ok(hephaestus_core::ProviderEvent::Delta {
+                    block: 0,
+                    delta: hephaestus_events::Delta::Text {
+                        text: "eam".to_string(),
+                    },
+                }),
+                Ok(hephaestus_core::ProviderEvent::BlockFinished {
+                    block: 0,
+                    content: ContentBlock::text("stream"),
+                }),
+                Ok(hephaestus_core::ProviderEvent::Finished {
+                    stop_reason: hephaestus_events::StopReason::EndTurn,
+                    usage,
+                    cache: hephaestus_core::CacheObservation {
+                        hit: false,
+                        unreported: false,
+                    },
+                }),
+            ];
+            Ok(Box::new(script.into_iter()))
+        }
+    }
+
+    /// `AgentIngredients` wiring [`BlockingDeltaProvider`] with the served path's real
+    /// policy/approver — the same shape as `EchoIngredients`, plus the shared sink.
+    struct StreamingIngredients {
+        sink: Arc<SharedSink>,
+        saw_prelude_mid_turn: Arc<AtomicBool>,
+    }
+
+    impl crate::dispatch::AgentIngredients for StreamingIngredients {
+        #[allow(clippy::type_complexity)]
+        fn build(
+            &self,
+            cwd: &Path,
+            _model: &str,
+        ) -> Result<
+            (
+                Vec<Box<dyn hephaestus_core::Provider>>,
+                Vec<Box<dyn hephaestus_core::Tool>>,
+                Box<dyn hephaestus_core::Policy>,
+                Box<dyn hephaestus_core::Approver>,
+                hephaestus_core::SessionConfig,
+            ),
+            String,
+        > {
+            Ok((
+                vec![Box::new(BlockingDeltaProvider {
+                    sink: Arc::clone(&self.sink),
+                    saw_prelude_mid_turn: Arc::clone(&self.saw_prelude_mid_turn),
+                })],
+                hephaestus_core::catalog(),
+                Box::new(hephaestus_core::AllowlistPolicy::v1()),
+                Box::new(hephaestus_core::DenyingApprover),
+                hephaestus_core::SessionConfig {
+                    cwd: cwd.to_path_buf(),
+                    params: hephaestus_core::RequestParams {
+                        model: "blocking-delta".to_string(),
+                        max_output_tokens: 1024,
+                        temperature: None,
+                        top_p: None,
+                        stop_sequences: vec![],
+                    },
+                    eviction_dir: cwd.join(".hephaestus-evicted"),
+                    drain_mode: hephaestus_events::DrainMode::OneAtATime,
+                },
+            ))
+        }
+    }
+
+    /// THE streaming inversion, server-side (server-split-plan Task 4's test-first demand;
+    /// Task 3's mid-`handle_emit` delivery proof rides on the provider's wait): with a
+    /// subscribed session, `turn/submit`'s events — the step-0 prelude `UserMessage`
+    /// included — are WRITTEN to `W` before the `TurnSubmitted` response, and the scripted
+    /// deltas land between `TurnStarted` and `TurnEnded`, not after the turn (spec §6.4.2,
+    /// §6.4.3). The provider blocks until the prelude is visible in the sink, so under the
+    /// old post-turn drain this test would fail by loud timeout, never by luck. Ordering of
+    /// `handle`'s collected `Vec` for the same input is pinned separately
+    /// (`dispatch::tests::handle_and_handle_emit_produce_identical_frames` and
+    /// `dispatch::tests::turn_events_reach_subscribers` — Global Constraint 4).
+    #[test]
+    fn turn_events_stream_mid_turn_before_the_response() {
+        let sink = SharedSink::new();
+        let saw_prelude = Arc::new(AtomicBool::new(false));
+        let store =
+            SessionStore::open(Path::new(":memory:"), Box::new(FixedClock::new(1_000))).unwrap();
+        let mut server = Server::with_ingredients(
+            store,
+            Box::new(StreamingIngredients {
+                sink: Arc::clone(&sink),
+                saw_prelude_mid_turn: Arc::clone(&saw_prelude),
+            }),
+            Box::new(hephaestus_core::FixedClock::new(0)),
+        );
+
+        // Round 1: handshake + create (a real cwd — `Agent::new` builds a sandbox root from
+        // it). The session id comes off the wire, exactly as a client would learn it.
+        let mut input = initialize_line(1);
+        input.push_str(&line(
+            2,
+            Request::CreateSession {
+                cwd: std::env::temp_dir().to_string_lossy().into_owned(),
+                model: "claude".to_string(),
+                parent: None,
+                forked_from: None,
+            },
+        ));
+        serve(
+            &mut server,
+            Cursor::new(input.into_bytes()),
+            SharedWriter(Arc::clone(&sink)),
+        )
+        .unwrap();
+        let setup_frames = parse_output(&sink.contents());
+        let session = match &response_of(&setup_frames[1]).outcome {
+            Outcome::Result(Response::SessionCreated { summary }) => summary.id.clone(),
+            other => panic!("expected SessionCreated, got {other:?}"),
+        };
+        let setup_count = setup_frames.len();
+
+        // Round 2: subscribe, then submit. The provider's wait inside the turn is what makes
+        // this fail loudly (not flakily) if streaming regresses to the post-turn burst.
+        let mut input = line(
+            3,
+            Request::Subscribe {
+                session: session.clone(),
+                from_seq: Seq(0),
+            },
+        );
+        input.push_str(&line(
+            4,
+            Request::SubmitTurn {
+                session: session.clone(),
+                content: vec![ContentBlock::text("stream please")],
+            },
+        ));
+        serve(
+            &mut server,
+            Cursor::new(input.into_bytes()),
+            SharedWriter(Arc::clone(&sink)),
+        )
+        .unwrap();
+
+        assert!(
+            saw_prelude.load(Ordering::SeqCst),
+            "the provider must have observed the prelude UserMessage on the wire MID-TURN"
+        );
+
+        let frames = &parse_output(&sink.contents())[setup_count..];
+        // Frame order: Subscribed response, historical replay, then the turn's live events,
+        // then TurnSubmitted LAST (§6.2 held by construction — one ordered channel).
+        let turn_submitted_at = frames
+            .iter()
+            .position(|m| {
+                matches!(
+                    m,
+                    ServerMessage::Response(r)
+                        if matches!(&r.outcome, Outcome::Result(Response::TurnSubmitted { .. }))
+                )
+            })
+            .expect("the TurnSubmitted response arrived");
+        assert_eq!(
+            turn_submitted_at,
+            frames.len() - 1,
+            "TurnSubmitted must be the LAST frame: {frames:?}"
+        );
+
+        let kind_positions = |kind: &str| -> Vec<usize> {
+            frames
+                .iter()
+                .enumerate()
+                .filter_map(|(at, m)| match m {
+                    ServerMessage::Notification(n) => match &n.notification {
+                        Notification::Event { event, .. } if event.kind() == kind => Some(at),
+                        _ => None,
+                    },
+                    ServerMessage::Response(_) => None,
+                })
+                .collect()
+        };
+        let turn_started = kind_positions("turn_started");
+        let user_messages = kind_positions("user_message");
+        let deltas = kind_positions("stream_delta");
+        let turn_ended = kind_positions("turn_ended");
+        assert_eq!(turn_started.len(), 1, "{frames:?}");
+        assert_eq!(turn_ended.len(), 1, "{frames:?}");
+        assert_eq!(deltas.len(), 2, "both scripted deltas streamed: {frames:?}");
+        assert!(
+            !user_messages.is_empty(),
+            "the step-0 prelude echo streamed: {frames:?}"
+        );
+        // Every turn event precedes the response; the deltas sit strictly between
+        // TurnStarted and TurnEnded — mid-turn, not an after-the-fact burst.
+        for &at in turn_started
+            .iter()
+            .chain(&user_messages)
+            .chain(&deltas)
+            .chain(&turn_ended)
+        {
+            assert!(at < turn_submitted_at, "{frames:?}");
+        }
+        for &at in &deltas {
+            assert!(
+                turn_started[0] < at && at < turn_ended[0],
+                "deltas arrive between TurnStarted and TurnEnded: {frames:?}"
+            );
+        }
+        for &at in &user_messages {
+            assert!(
+                turn_started[0] < at && at < turn_ended[0],
+                "the prelude echo arrives inside the turn: {frames:?}"
+            );
         }
     }
 

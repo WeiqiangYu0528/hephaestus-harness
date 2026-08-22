@@ -762,7 +762,11 @@ To **actively retire** on that day, recorded here so it lands in the server spli
 - The layer-2 test that asserts the burst *is* a burst (all turn events render only after the
   turn completes — the notifications still precede the `TurnSubmitted` response, per server
   spec §6.2) inverts into the streaming assertion (events render live, mid-turn). The test
-  file carries a comment naming this paragraph.
+  file carries a comment naming this paragraph. *(Done, 2026-08-22: inverted alongside
+  server-split-plan Task 4 — append-time flush made the quiescence half false, so the
+  inversion could not wait for the client plan; see
+  `turn_events_render_live_mid_turn_before_the_turn_submitted_response` in
+  `crates/tui/tests/end_to_end.rs`.)*
 
 ---
 

@@ -505,30 +505,31 @@ fn sessions_overlay_lists_humane_rows_and_esc_closes() {
 }
 
 // ---------------------------------------------------------------------------------------
-// (4) The burst assertion
+// (4) The streaming assertion (inverted from the burst assertion — spec §10)
 // ---------------------------------------------------------------------------------------
 
-/// THE BURST ASSERTION. Today the server's `handle` is synchronous and notifications flush
-/// only after the turn returns (spec §4): no frame can reach this client until the turn is
-/// over, so the chat items for a turn appear only after the turn completes — between
-/// submit and burst the chat gains only the submit's own LOCAL ECHO (presentation state,
-/// spec §5.6 (v2)), and the whole burst then arrives ahead of the `TurnSubmitted`
-/// response (server spec §6.2's notifications-first ordering), reconciling the echo in
-/// place.
-///
-/// Spec §10's "to actively retire" paragraph names THIS test: when the server reader/writer
-/// split lands, it inverts into the streaming assertion — chat items (and in-place card
-/// updates) rendering live, mid-turn — and the mid-turn-quiescence assertion below is the
-/// part that flips.
+/// THE STREAMING ASSERTION — the inversion tui-crate.md §10 predicted, landed by the server
+/// reader/writer split (server spec §6.4.2/§6.4.3, server-split-plan Task 4). This test used
+/// to be THE BURST ASSERTION: `handle` was synchronous, notifications flushed only after the
+/// turn returned, and the mid-turn assertion here pinned that between submit and burst the
+/// chat gained ONLY the submit's local echo. That quiescence claim is the part that flipped
+/// (spec §10's "to actively retire" paragraph names this test): the server now emits each
+/// turn event at append time through its writer thread, so the turn's `stream/event`s
+/// arrive — and render, in both views — live, WHILE the turn state is still `Running`,
+/// strictly before the `TurnSubmitted` response that closes it (server spec §6.2's
+/// response-last ordering is unchanged, now held by construction). The local echo itself is
+/// presentation state (spec §5.6 (v2)) and survives the inversion: it still appears at
+/// submit and is still reconciled in place by the streamed `UserMessage`.
 #[test]
-fn turn_chat_items_appear_only_after_the_turn_completes_as_one_burst() {
-    let db_path = unique_temp_path("burst", "db");
+fn turn_events_render_live_mid_turn_before_the_turn_submitted_response() {
+    let db_path = unique_temp_path("streaming", "db");
     let mut harness = start(&db_path);
     let chat_baseline = harness.app.chat().len();
     let raw_baseline = harness.app.transcript().len();
 
-    // Submit, and process ONLY the scripted keys (the frames are still on the wire): the
-    // submit goes out and the running state opens.
+    // Submit, and process ONLY the scripted keys: the submit goes out and the running state
+    // opens. The LOCAL ECHO (spec §5.6 (v2)) appears immediately — presentation state, not
+    // an event render, so it needs no server frame.
     harness.feed_line("run a turn");
     harness.pump_until("turn/submit on the wire", |app| {
         app.client().in_flight().map(|p| p.method) == Some("turn/submit")
@@ -536,13 +537,6 @@ fn turn_chat_items_appear_only_after_the_turn_completes_as_one_burst() {
     assert!(
         matches!(harness.app.turn(), TurnState::Running { .. }),
         "the running state opened at submit"
-    );
-    assert_eq!(
-        harness.app.chat().len(),
-        chat_baseline + 1,
-        "between submit and burst the TUI knows only 'a turn is running' (spec §4) — \
-         the ONE mid-turn item is the LOCAL ECHO of the submit itself (spec §5.6 (v2)): \
-         presentation state, not an event render"
     );
     assert!(
         matches!(
@@ -553,25 +547,43 @@ fn turn_chat_items_appear_only_after_the_turn_completes_as_one_burst() {
         harness.app.chat().last()
     );
 
-    // The burst: every one of the turn's `stream/event` notifications arrives — and feeds
+    // The stream: every one of the turn's `stream/event` notifications arrives — and feeds
     // both views — while the running state is still open, i.e. before the `TurnSubmitted`
-    // response that closes it.
+    // response that closes it. Chat/transcript growth is snapshotted at the LAST mid-turn
+    // moment so the render-live claim is proved against pre-response state, not against
+    // whatever the response's own handling might have added.
     let mut turn_events = 0usize;
+    let mut mid_turn_chat_len = harness.app.chat().len();
+    let mut mid_turn_confirmed_user = 0usize;
+    let mut mid_turn_assistant_done = 0usize;
     loop {
         let event = harness
             .rx
             .recv_timeout(Duration::from_secs(10))
-            .expect("the burst arrives once the turn completes");
+            .expect("the turn's events stream while it runs");
         let was_running = matches!(harness.app.turn(), TurnState::Running { .. });
         let is_stream_event = matches!(&event, AppEvent::Frame(ServerMessage::Notification(_)));
         harness.step_event(event);
         if is_stream_event {
             assert!(
                 was_running,
-                "every turn event arrives inside the burst, before the TurnSubmitted \
-                 response (server spec §6.2)"
+                "every turn event streams in while the turn is still running — before the \
+                 TurnSubmitted response (server spec §6.4.2; §6.2's response-last ordering)"
             );
             turn_events += 1;
+            // Snapshot what has rendered so far, STILL mid-turn.
+            mid_turn_chat_len = harness.app.chat().len();
+            let items = harness.app.chat().items();
+            mid_turn_confirmed_user = items
+                .iter()
+                .filter(
+                    |i| matches!(i, ChatItem::User { text, echo: EchoState::Confirmed } if text == "run a turn"),
+                )
+                .count();
+            mid_turn_assistant_done = items
+                .iter()
+                .filter(|i| matches!(i, ChatItem::Assistant { text, .. } if text == "done"))
+                .count();
         }
         if matches!(harness.app.turn(), TurnState::Idle) {
             break; // the destructured TurnSubmitted closed the running state (spec §5.2)
@@ -581,34 +593,32 @@ fn turn_chat_items_appear_only_after_the_turn_completes_as_one_burst() {
     // StepStarted, UserMessage, AssistantMessage, StepEnded, TurnEnded (+ a latency Metric).
     assert!(
         turn_events >= 6,
-        "the whole turn arrived as one burst, got {turn_events} events"
+        "the whole turn streamed, got {turn_events} events"
+    );
+    // THE INVERSION: the conversation rendered MID-TURN. Before the response closed the
+    // running state, the chat had already grown past the echo, the streamed `UserMessage`
+    // had already reconciled the pending echo in place (spec §5.6 (v2) — exactly one
+    // confirmed item, never a duplicate), and the assistant's text had already rendered.
+    assert!(
+        mid_turn_chat_len > chat_baseline + 1,
+        "chat items render live, mid-turn — not as a post-turn burst (server spec §6.4.2)"
+    );
+    assert_eq!(
+        mid_turn_confirmed_user, 1,
+        "the streamed UserMessage reconciled the echo while the turn was still running"
+    );
+    assert_eq!(
+        mid_turn_assistant_done, 1,
+        "the assistant's text rendered while the turn was still running"
     );
     assert_eq!(
         harness.app.transcript().len(),
         raw_baseline + turn_events,
-        "the raw view keeps one block per burst event, in seq order (spec §6)"
+        "the raw view keeps one block per streamed event, in seq order (spec §6)"
     );
     // The chat projection gained the CONVERSATION — the user and assistant items — while
     // the journal bookkeeping stayed hidden (spec §5 (v2)).
     let new_items = &harness.app.chat().items()[chat_baseline..];
-    // The burst's own UserMessage RECONCILED the pending echo in place (spec §5.6 (v2)):
-    // exactly one confirmed user item — never a duplicate under the echo.
-    assert_eq!(
-        new_items
-            .iter()
-            .filter(
-                |i| matches!(i, ChatItem::User { text, echo: EchoState::Confirmed } if text == "run a turn")
-            )
-            .count(),
-        1,
-        "{new_items:?}"
-    );
-    assert!(
-        new_items
-            .iter()
-            .any(|i| matches!(i, ChatItem::Assistant { text, .. } if text == "done")),
-        "{new_items:?}"
-    );
     assert!(
         new_items.len() < turn_events,
         "journal bookkeeping is hidden from the chat: {new_items:?}"

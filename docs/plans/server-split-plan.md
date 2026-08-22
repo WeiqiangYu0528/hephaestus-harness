@@ -18,6 +18,12 @@ Out of scope, explicitly (a separate client plan owns these): the TUI's streamin
 approval prompt UI, its steer-from-composer affordance, and the tui-crate.md §10 retirements
 (the `/help` burst notice, the layer-2 burst test inversion). This plan ends at the wire; the
 TUI's §4 capability gate opens on its own the moment the handshake advertises the flip.
+*(Recorded deviation, 2026-08-22, Task 4: the layer-2 burst test's INVERSION landed with this
+plan after all — `crates/tui/tests/end_to_end.rs` is a test file, not TUI src, and once
+append-time flush shipped, the test's burst-quiescence doc comments were lies Global
+Constraint 5 forbids leaving stale; its own doc comment had named this exact moment. The rest
+of the §10 retirements — the `/help` notice, the streaming render, the affordances — stay with
+the client plan as written.)*
 
 ---
 

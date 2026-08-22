@@ -3,7 +3,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use hephaestus_events::{AppendError, LogViolation, Seq, SessionId};
+use hephaestus_events::{AppendError, DrainMode, LogViolation, Seq, SessionId};
 
 use crate::rpc::{ApprovalId, Capability};
 
@@ -50,6 +50,10 @@ pub mod codes {
     pub const APPROVAL: i32 = -32007;
     /// The session exists; the thing asked for inside it does not.
     pub const NOT_FOUND: i32 = -32008;
+    /// A `turn/steer` was refused because its `drain` disagrees with the running session's
+    /// configured `DrainMode` (docs/design/server-crate.md §6.4.5b). A tenth category because
+    /// its client action — "fix the steer and resend" — matches none of the nine above.
+    pub const STEER_REJECTED: i32 = -32009;
 }
 
 /// The typed value behind `RpcError::data` — the full taxonomy the numeric `code` only
@@ -126,6 +130,25 @@ pub enum ErrorData {
         /// requested set.
         seqs: Vec<Seq>,
     },
+    /// `turn/steer` or `turn/interrupt` against a session with no turn running
+    /// (docs/design/server-crate.md §6.4.4). The `NOT_FOUND` charter fits — "the session
+    /// exists; the thing asked for inside it does not" — and idempotent success was rejected:
+    /// it would claim an effect that did not happen.
+    NoActiveTurn {
+        /// The session that has no running turn.
+        session: SessionId,
+    },
+    /// A `turn/steer` whose `drain` disagrees with the running session's configured
+    /// `DrainMode` (docs/design/server-crate.md §6.4.5b): refusal, not reinterpretation —
+    /// silently applying the configured mode would be dishonest about what was asked.
+    SteerRejected {
+        /// The session the steer named.
+        session: SessionId,
+        /// The `DrainMode` the steer asked for.
+        requested: DrainMode,
+        /// The `DrainMode` the running session was configured with.
+        configured: DrainMode,
+    },
 }
 
 /// What went wrong with a session, named by `ErrorData::Session`.
@@ -173,7 +196,8 @@ impl ErrorData {
             ErrorData::Storage { .. } => codes::STORAGE,
             ErrorData::Subscription { .. } => codes::SUBSCRIPTION,
             ErrorData::Approval { .. } => codes::APPROVAL,
-            ErrorData::UnknownSeq { .. } => codes::NOT_FOUND,
+            ErrorData::UnknownSeq { .. } | ErrorData::NoActiveTurn { .. } => codes::NOT_FOUND,
+            ErrorData::SteerRejected { .. } => codes::STEER_REJECTED,
         }
     }
 }
@@ -286,6 +310,14 @@ mod tests {
                 session: sample_session(),
                 seqs: vec![Seq(3)],
             },
+            ErrorData::NoActiveTurn {
+                session: sample_session(),
+            },
+            ErrorData::SteerRejected {
+                session: sample_session(),
+                requested: DrainMode::All,
+                configured: DrainMode::OneAtATime,
+            },
         ]
     }
 
@@ -371,6 +403,24 @@ mod tests {
             .code(),
             -32008
         );
+        // Server-split-plan Task 1 (spec §6.4.7's delta table): `NoActiveTurn` reuses the
+        // existing `NOT_FOUND` category; `SteerRejected` is the new tenth category.
+        assert_eq!(
+            ErrorData::NoActiveTurn {
+                session: sample_session(),
+            }
+            .code(),
+            -32008
+        );
+        assert_eq!(
+            ErrorData::SteerRejected {
+                session: sample_session(),
+                requested: DrainMode::All,
+                configured: DrainMode::OneAtATime,
+            }
+            .code(),
+            -32009
+        );
     }
 
     #[test]
@@ -385,6 +435,7 @@ mod tests {
             codes::SUBSCRIPTION,
             codes::APPROVAL,
             codes::NOT_FOUND,
+            codes::STEER_REJECTED,
         ];
         for code in application_codes {
             assert!(
@@ -603,6 +654,20 @@ mod tests {
                     seqs: vec![Seq(3)],
                 },
             ),
+            (
+                "no_active_turn",
+                ErrorData::NoActiveTurn {
+                    session: sample_session(),
+                },
+            ),
+            (
+                "steer_rejected",
+                ErrorData::SteerRejected {
+                    session: sample_session(),
+                    requested: DrainMode::All,
+                    configured: DrainMode::OneAtATime,
+                },
+            ),
         ];
 
         for (expected_tag, data) in &expected_tags {
@@ -631,5 +696,22 @@ mod tests {
             }
             other => panic!("wrong variant: {other:?}"),
         }
+
+        // Server-split-plan Task 1: `SteerRejected` must carry BOTH modes distinctly on the
+        // wire — the client's fix-and-resend action depends on seeing what it asked for AND
+        // what the session is configured with (spec §6.4.5b).
+        let rejected = ErrorData::SteerRejected {
+            session: sample_session(),
+            requested: DrainMode::All,
+            configured: DrainMode::OneAtATime,
+        };
+        let value = serde_json::to_value(&rejected).unwrap();
+        assert_eq!(value.get("requested").and_then(|v| v.as_str()), Some("all"));
+        assert_eq!(
+            value.get("configured").and_then(|v| v.as_str()),
+            Some("one_at_a_time")
+        );
+        let round_tripped: ErrorData = serde_json::from_str(&value.to_string()).unwrap();
+        assert_eq!(round_tripped, rejected);
     }
 }

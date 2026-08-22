@@ -662,6 +662,16 @@ pub fn render_error(error: &RpcError, current_session: Option<&str>) -> Vec<Line
                 detail(format!("missing: {missing}")),
             ]
         }
+        // Server-split protocol additions (server-crate.md §6.4.7): rendered in the plain
+        // code + kind + message shape — nothing generates them until the control paths land.
+        ErrorData::NoActiveTurn { .. } => vec![
+            header(error.code, "no_active_turn"),
+            detail(error.message.clone()),
+        ],
+        ErrorData::SteerRejected { .. } => vec![
+            header(error.code, "steer_rejected"),
+            detail(error.message.clone()),
+        ],
         ErrorData::AppendRejected { error: append, .. } => vec![
             header(error.code, "append_rejected"),
             detail(append_error_tag(append).to_string()),

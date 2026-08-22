@@ -237,6 +237,34 @@ impl Capabilities {
         }
     }
 
+    /// The split for a `Server` constructed with a control inbox under the §6.4
+    /// reader/writer split (docs/design/server-crate.md §6.4.6): `served` gains `Steering`
+    /// (the whole `turn/steer` + `turn/interrupt` method family) and `Approvals`.
+    /// `Compaction` stays `not_yet_served` — its blocker is spec §4.2a's
+    /// shadow-over-undispatched-call fix, entirely unrelated to threading, and flipping it
+    /// here would advertise a lie.
+    ///
+    /// Which split a `Server` advertises is decided by HOW IT WAS CONSTRUCTED (spec §6.4.6's
+    /// construction-decides rule): only a `Server` actually running under the split — built
+    /// with the control inbox by `serve` — advertises this; a bare `Server::new` keeps
+    /// [`Capabilities::v1_without_loop`], honestly, because its served-path approver is still
+    /// `DenyingApprover` and it has no channel to consume a mid-turn control frame.
+    pub fn v1_with_controls() -> Self {
+        Capabilities {
+            served: vec![
+                Capability::Sessions,
+                Capability::Append,
+                Capability::EventStream,
+                Capability::Projection,
+                Capability::Export,
+                Capability::TurnExecution,
+                Capability::Steering,
+                Capability::Approvals,
+            ],
+            not_yet_served: vec![Capability::Compaction],
+        }
+    }
+
     /// Whether this build serves `cap`.
     pub fn serves(&self, cap: Capability) -> bool {
         self.served.contains(&cap)
@@ -443,6 +471,38 @@ mod tests {
         assert!(caps.serves(Capability::Sessions));
         assert!(caps.serves(Capability::TurnExecution));
         assert!(!caps.serves(Capability::Steering));
+    }
+
+    /// Server-split-plan Task 1: `v1_with_controls` (spec §6.4.6) partitions the SAME
+    /// capability universe as `v1_without_loop` — disjoint and covering — with exactly
+    /// `Steering` and `Approvals` moved into `served` and `Compaction` left behind.
+    #[test]
+    fn v1_with_controls_partitions_the_same_universe() {
+        let with = Capabilities::v1_with_controls();
+        let without = Capabilities::v1_without_loop();
+
+        let universe = |caps: &Capabilities| -> BTreeSet<Capability> {
+            caps.served
+                .iter()
+                .chain(caps.not_yet_served.iter())
+                .copied()
+                .collect()
+        };
+        assert_eq!(
+            universe(&with),
+            universe(&without),
+            "both splits must partition the same capability universe"
+        );
+
+        let served: BTreeSet<Capability> = with.served.iter().copied().collect();
+        let not_yet: BTreeSet<Capability> = with.not_yet_served.iter().copied().collect();
+        assert!(served.is_disjoint(&not_yet));
+        assert_eq!(&served | &not_yet, universe(&without));
+
+        assert!(with.serves(Capability::Steering));
+        assert!(with.serves(Capability::Approvals));
+        assert!(!with.serves(Capability::Compaction));
+        assert_eq!(with.not_yet_served, vec![Capability::Compaction]);
     }
 
     /// Task 10 acceptance criterion: `Compaction` remains `not_yet_served` even though

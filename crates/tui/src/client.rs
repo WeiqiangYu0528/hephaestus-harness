@@ -585,9 +585,9 @@ mod tests {
 
     #[test]
     fn handshake_returns_capabilities_and_versions_and_writes_the_initialize_line() {
-        // Versions deliberately different from this build's own constants
-        // (`PROTOCOL_VERSION` is 0, `SCHEMA_VERSION` is 1): the returned numbers must be
-        // the SERVER's, straight from the reply (spec §3.2/§5.4 "from the handshake").
+        // Versions deliberately different from this build's own `PROTOCOL_VERSION`/
+        // `SCHEMA_VERSION` constants: the returned numbers must be the SERVER's, straight
+        // from the reply (spec §3.2/§5.4 "from the handshake").
         let reply = json!({
             "jsonrpc": "2.0",
             "id": 1,
