@@ -731,7 +731,10 @@ a pipe is a pipe.
 ## 10. What changes when the server reader/writer split lands
 
 server-crate.md §6.1's dispatch/writer split makes `handle` able to flush notifications while a
-turn runs. This crate is built so that day is a deletion, not a redesign:
+turn runs. *(2026-08-22: that split is now fully ruled as server-crate.md §6.4 and planned in
+[docs/plans/server-split-plan.md](../plans/server-split-plan.md) — server-side only; the
+client-side work and retirements below stay a separate client plan, as that plan's own
+out-of-scope list confirms.)* This crate is built so that day is a deletion, not a redesign:
 
 - **Streaming falls out.** The transcript already renders events as notifications arrive
   (§5.1); today they arrive in a burst, afterwards they arrive live. The rendering path does

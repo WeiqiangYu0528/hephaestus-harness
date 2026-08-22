@@ -13,7 +13,9 @@ not something this crate may relax. Contestable points are in
 [§10 Open questions](#10-open-questions).
 
 Status: spec, pre-implementation. Plan:
-[docs/plans/server-crate-plan.md](../plans/server-crate-plan.md).
+[docs/plans/server-crate-plan.md](../plans/server-crate-plan.md). The §6.4 reader/writer split
+(amendment, 2026-08-22) has its own plan:
+[docs/plans/server-split-plan.md](../plans/server-split-plan.md).
 
 ---
 
@@ -492,10 +494,15 @@ method is unknown and make capability negotiation a lie — hence the dedicated 
 | `log/context` | `Projection` | **yes** — projects the in-memory log | served |
 | `log/export` | `Export` | **yes** | served |
 | `stream/subscribe`, `stream/unsubscribe` | `EventStream` | no | served |
-| `turn/submit` | `TurnExecution` | **yes** | **not served** |
-| `turn/steer`, `turn/interrupt` | `Steering` | **yes** | **not served** |
-| `turn/compact` | `Compaction` | **yes** | **not served** |
-| `approval/respond` | `Approvals` | **yes** | **not served** |
+| `turn/submit` | `TurnExecution` | **yes** | served (core Task 10) |
+| `turn/steer`, `turn/interrupt` | `Steering` | **yes** | served under the §6.4 split (amended 2026-08-22) |
+| `turn/compact` | `Compaction` | **yes** | **not served** — blocked on §4.2a |
+| `approval/respond` | `Approvals` | **yes** | served under the §6.4 split (amended 2026-08-22) |
+
+*(Table amended 2026-08-22: the last four rows originally all read "not served". `turn/submit`
+flipped with core-crate-plan.md Task 10; `Steering` and `Approvals` flip with the §6.4
+reader/writer split — and only for a `Server` actually running under it, see §6.4.6.
+`Compaction` stays refused until the §4.2a shadow-over-undispatched-call fix lands.)*
 
 **Residency is a real precondition, and it must be visible.** A session on disk is not
 automatically in memory: only `session/resume` loads one. Methods marked "yes" answer `-32001`
@@ -820,6 +827,15 @@ impl Server {
 `handle` returning `Vec<ServerMessage>` (a response, plus any pushed notifications) is what
 makes the whole protocol testable without a socket, a thread, or a temp file.
 
+*(Amended 2026-08-22: the shipped v1 `transport.rs` collapsed this diagram into a single
+`read → handle → write` loop, sound only under two preconditions its own module doc names —
+`handle` never blocks, and every notification originates from a client request. Serving a real
+turn broke the first precondition, which is why `Steering` and `Approvals` stayed
+`not_yet_served` and why a turn's events reach the client as one burst after `TurnSubmitted`.
+§6.4 rules the split this section always specified, extended to mid-turn control frames. The
+`handle`-as-pure-function contract survives it: `handle` becomes a thin collector over
+`handle_emit`, see §6.4.1.)*
+
 ### 6.2 Subscriptions
 
 `Subscribe { session, from_seq }` must not drop or duplicate an event that lands mid-setup.
@@ -850,6 +866,14 @@ thing `core` does would violate. Mechanically: every `SessionStore` method that 
 the seqs it minted, and dispatch fans them out through the one notification path, ordered
 before the response as always.
 
+*(Amended 2026-08-22: under the §6.4 split this contract is enforced at **append time**, not by
+a post-hoc drain — the store-backed `EventSink` emits each `stream/event` the moment its append
+commits (§6.4.2), so a turn's events reach the wire mid-turn. The ordering half of the contract
+is unchanged and now holds by construction: every frame a request causes — its notifications
+and then its response — travels through one ordered channel to one writer thread, so a
+subscriber still never sees a response citing a `Seq` it has not been shown, and `subscribe`'s
+response-before-historical exception (§8.1) is likewise preserved verbatim.)*
+
 ### 6.3 Classifying a bad line
 
 Four outcomes, decided by structure alone — no matching on serde's `Display` output, which is
@@ -867,6 +891,283 @@ not a stable interface:
 `SurfaceEvent::NAMES` in `events`. Without this split, `-32602` is unreachable: every
 params-decode failure on a known method gets misfiled as an envelope error.
 
+### 6.4 The split, extended to control frames — amendment, 2026-08-22
+
+Plan: [docs/plans/server-split-plan.md](../plans/server-split-plan.md).
+
+Three live failures, all one root cause, motivate landing §6.1's split now
+(observed 2026-08-21/22 in the TUI):
+
+1. **No streaming.** A turn's events (`StreamDelta`, `ToolCallDispatched`, …) reach the client
+   as one burst after `TurnSubmitted`, because `Server::handle` buffers everything in its
+   return `Vec` and the single loop (`crates/server/src/transport.rs:75-131`) writes only after
+   `handle` returns.
+2. **The user's own message doesn't render until turn end.** Same mechanism: the prelude
+   `UserMessage` is appended at step 0 (`crates/core/src/turn.rs:270-276`) but its
+   `stream/event` sits in the buffer for the whole turn.
+3. **`bash date` was auto-denied.** Interactive approvals cannot be served over a blocking
+   loop, so the served path wires `DenyingApprover`
+   (`crates/core/src/approver.rs:53-60`, `EchoIngredients`/`build_agent_parts`) — fail-safe,
+   and correct until this amendment, but useless for a human at a TUI.
+
+This section rules the fix in five parts: the emit sink (§6.4.1), append-time flush (§6.4.2),
+the three threads and their shutdown semantics (§6.4.3), control-frame routing — the
+channel-backed approver, mid-turn steering, and the interrupt seam (§6.4.4–6.4.5) — and the
+capability flip (§6.4.6). §6.4.7 lists what does *not* change, and the additive protocol
+deltas, honestly.
+
+#### 6.4.1 The emit sink — `handle` grows an output channel, not a new shape
+
+| | Ruling |
+|---|---|
+| **Chosen** | `Server::handle_emit(&mut self, msg: ClientMessage, emit: &mut dyn FnMut(ServerMessage))`. Every frame the request produces — notifications first, response last, exactly today's `Vec` order — is passed to `emit` at the moment it exists. `handle(msg) -> Vec<ServerMessage>` **stays**, reimplemented as a three-line collector over `handle_emit` (`emit = |m| out.push(m)`), so the pure-function testing story and every existing dispatch test are untouched, byte for byte. |
+| **Rejected: `emit` as a `Server` field** (`Box<dyn FnMut>` / a stored `Sender`) | Entangles transport with dispatch at construction time; `Server::new` in tests would need a drainable stateful sink; and the effect becomes invisible in `handle`'s signature — the signature *is* the documentation that this function pushes frames mid-call. |
+| **Rejected: keep `Vec` return, flush from the loop** | That is the current code and the current bug: nothing can leave the process while `handle` is still executing `Agent::run_turn`. |
+
+The sink is a parameter, threaded by reference; production passes a closure over the
+writer-channel `Sender` (§6.4.3), tests pass a `Vec` collector.
+
+#### 6.4.2 Append-time flush — the streaming contract enforced structurally
+
+`StoreSink` (`crates/server/src/dispatch.rs:995-1046`, the server's `EventSink` impl) gains a
+borrow of `Subscriptions` and the emit sink. Its `append`/`append_batch`, after
+`SessionStore::append` commits, immediately emits one `stream/event` per minted seq if the
+session is watched — the same check `notify_subscribers` (`dispatch.rs:652-672`) performs
+today, moved from after-the-turn to at-the-append. The post-turn `sink.appended` drain is
+deleted; `notify_subscribers` itself converts to emit-based and keeps serving the non-turn
+paths (`log/append`, `session/close`, `session/resume` repairs) at their existing call sites.
+
+Consequences, stated so they cannot be missed:
+
+- `StreamDelta` (events `journal.rs:92`), `ToolCallDispatched`, `ApprovalRequested`, the step-0
+  prelude `UserMessage` — everything the loop appends — reaches the writer channel **mid-turn,
+  in append order**. This is the burst inversion tui-crate.md §10 predicted.
+- §6.2's ordering is *strengthened*, not renegotiated: notifications for a request's seqs are
+  emitted strictly before that request's response, because appends happen before the response
+  is built. The `subscribe` response-first exception is untouched (`dispatch_subscribe`,
+  `dispatch.rs:752-790`, already emits response-then-historical through the same path).
+- Borrowing is a split borrow of `Server`'s fields (`&mut store`, `&subs`, plus the `emit`
+  parameter) — no `RefCell`, no clone of the subscription set.
+
+#### 6.4.3 The three threads — channels, ownership, shutdown
+
+```
+            reader thread                    dispatch (the serve caller's thread)          writer thread
+ stdin ──▶  owns R: BufRead          ──mpsc─▶ owns Server (store + subs + control inbox) ──mpsc─▶ owns W: Write ──▶ stdout
+            parse_line only, no               handle_emit; runs turns; classifies                 write_message,
+            protocol knowledge                control frames (§6.4.4)                             one frame per line
+```
+
+- **Reader** owns the read half. It runs today's `parse_line` and *nothing else* — it sends
+  `Inbound::Frame(ClientMessage)` or `Inbound::Malformed { id, error }` (the four envelope
+  errors, §6.3) down one channel and never constructs any other frame. On EOF it drops its
+  `Sender` and exits.
+- **Dispatch** is the thread that called `serve` — `Server` never crosses a thread boundary,
+  so `SessionStore`'s single-writer-by-type property (§2.3) is untouched and `Server` needs no
+  `Send`. Its loop: pop the deferred queue (§6.4.4), else `recv`; `Malformed` becomes an error
+  frame; `Frame` goes through `handle_emit` with `emit` forwarding to the writer channel.
+- **Writer** owns the write half: `recv` → `write_message` (flush per frame, U+2028/29
+  escaping — unchanged) until its channel closes. A write error (client hung up:
+  `BrokenPipe`) exits the writer early; dispatch observes the next `send` failing and treats
+  it as a disconnect (below).
+
+**Channel types: `std::sync::mpsc::channel` (unbounded), both hops.** Rejected:
+`sync_channel` (bounded) for dispatch→writer — a full channel would block the dispatch thread
+mid-turn on a slow-reading client, recreating the §6.1 deadlock one layer down. Unbounded is
+safe here because v1 is one local client (Q1): the reader thread guarantees the client can
+never be blocked *writing* to us (transport.rs's old precondition 2 dissolves), and a client
+that stops reading costs memory in our process, not liveness. No `tokio`, no async — two
+threads, two channels, per CLAUDE.md's no-async-runtime invariant.
+
+**Shutdown and error paths, exhaustively:**
+
+| Event | Ruling |
+|---|---|
+| Reader EOF, dispatch idle | Reader's sender drops; dispatch drains what was already read, drops the writer sender; writer drains and exits; `serve` joins both and returns `Ok(())`. |
+| Reader EOF mid-turn (client disconnected) | The control inbox reports `Disconnected` (§6.4.4): a blocked approval wait returns `Cancelled`, and the turn **aborts at the next step boundary**, appending `TurnEnded { reason: Aborted }` durably. Already-read frames are then drained normally (a half-closed client may still be reading), then shutdown as above. **Rejected: finish the turn and discard** — spends a whole model turn plus tool executions for nobody, and a pending approval would sit until timeout. **Rejected: kill the turn non-cooperatively** — there is no safe way to kill a thread, and even the cooperative equivalent of "stop without closing the turn" would manufacture a crash-window log (§4.1) needing repair on resume when a clean `TurnEnded` was one append away. |
+| Writer write error (`BrokenPipe` etc.) | Writer exits. Dispatch's next emit `send` fails → same disconnect path as reader-EOF-mid-turn: abort at next seam, durable close, stop. `serve` maps `EPIPE` to a clean return per transport.rs's existing `ServeError::Io` guidance. |
+| Dispatch done | Drops the writer sender — the writer's `recv` `Err` is its shutdown signal, after draining every queued frame. No sentinel message, no flag. |
+
+`serve<R, W>` keeps its signature plus `R: BufRead + Send`, `W: Write + Send`, and uses
+`std::thread::scope` so borrowed readers/writers still work. **Termination contract,
+documented at `serve`:** the connection ends when the client closes its write end (EOF). A
+client that neither reads nor closes can leave `serve` blocked in the reader — exactly as true
+of the old single loop blocked in `read_until`, so this is not a regression, but it is now a
+stated contract rather than an accident. Both in-repo clients close their pipe ends on exit,
+and stdio serving ends at process death.
+
+#### 6.4.4 Control frames — classified by dispatch, consumed at the turn's seams
+
+While a turn runs, three methods must still make progress: `approval/respond`, `turn/steer`,
+`turn/interrupt` (the control frames). Everything else waits — one client, one dispatch
+thread, no concurrent turns (Q1 stands).
+
+| | Ruling |
+|---|---|
+| **Chosen: one inbound channel; dispatch-side classification; control consumed at the turn's seams** | The reader stays protocol-ignorant. Dispatch owns a `ControlInbox` (new `crates/server/src/controls.rs`): the inbound `Receiver`, a `VecDeque` of deferred non-control frames, a clone of the writer `Sender`, and the per-turn context (pending `ApprovalId`, the session's `DrainMode`). While a turn runs, the turn's two natural blocking points pull from the inbox — the approval wait (§6.4.5a) and the step-boundary poll (§6.4.5b–c). Control frames are acted on there; every other frame is deferred and served in arrival order after the turn. Ordering between control and non-control frames is thus exactly pipe order, observable in one place. |
+| **Rejected: reader-side classification onto three side channels + an atomic interrupt flag** | The reader gains protocol knowledge it otherwise doesn't need; ordering between a control frame and the non-control frame before it becomes a cross-channel race; the idle path forces dispatch to poll multiple channels with no `select` in `std::sync::mpsc`; and the atomic flag is redundant once the inbox exists — an `Interrupt` frame on the one channel wakes a blocked `recv_timeout` just as well. |
+| **Rejected: run the turn on its own thread, keep dispatch free** | Requires `SessionStore`/`Server` behind `Arc<Mutex<_>>` — the exact "single writer as a convention, not a type" regression §2.3 forbids — or a second store connection (two writers, §6.1 forbids). And it buys nothing: the turn's seams are precisely where control input is *consumable* anyway; between seams the loop is inside a provider stream or a tool, where a steer could not legally take effect regardless. Latency between seams is bounded by the provider/tool timeouts `core` already owns and is honest: an interrupt takes effect at the next step boundary, and a running `bash` completes (or hits `EXEC_TIMEOUT`) first. |
+
+**Validation, ruled per frame** (all typed, none silent):
+
+| Frame | Situation | Answer |
+|---|---|---|
+| `approval/respond` | no approval pending, or `ApprovalId` ≠ the pending one | `-32007` `ErrorData::Approval { approval }` (exists; the pending entry, if any, is kept — a wrong id must not burn the real request) |
+| `turn/steer` | no turn running in that session | `-32008` **`ErrorData::NoActiveTurn { session }`** (new variant; the category fits its charter — "the session exists; the thing asked for inside it does not") |
+| `turn/steer` | `drain` ≠ the running session's configured `DrainMode` | **refused**, new category `-32009` **`ErrorData::SteerRejected { session, requested, configured }`** — see the obstacle note in §6.4.5b |
+| `turn/interrupt` | no turn running | `-32008` `NoActiveTurn` — **rejected: idempotent success**, which would claim an effect that did not happen; the TUI's Esc handler treats the typed error as its no-op |
+| `turn/interrupt` | turn running, interrupt already pending | consumed; second ack emitted (latest-wins, idempotent while a turn is live) |
+
+#### 6.4.5 The three control paths through `core`'s existing seams
+
+**(a) Approvals — a channel-backed `Approver`, no `core` change.** `core::Approver`
+(`approver.rs:39-44`) is already blocking by contract, and `orchestrator::gate`
+(`orchestrator.rs:54-137`) already appends `ApprovalRequested` before consulting it, appends
+`ApprovalDecided` after, and maps all five `ApprovalDecision`s — including `TimedOut` (→
+synthetic `ApprovalTimeout` deny) and `Cancelled` (→ synthetic `Aborted` deny). The server
+supplies `ChannelApprover` (in `server::controls`), which on `request(prompt)`:
+
+1. Mints the next `ApprovalId` (the `next_approval` counter §6.1 reserved on `Server`;
+   strictly increasing per connection) and records `(ApprovalId, ToolCallId)` as the pending
+   registry entry — the registry §7 promised, at most one entry deep because approvals are
+   serialized by construction.
+2. Emits `Notification::ApprovalRequest { approval, session, request }` (wire shape already in
+   `rpc.rs:140-149`). Note the order on the wire: the gate's `ApprovalRequested` journal event
+   was appended — and therefore flushed as `stream/event` (§6.4.2) — *before* this
+   notification.
+3. Blocks on the inbox with deadline **`APPROVAL_TIMEOUT` = 30 minutes** — provenance:
+   openclaw's default exec-approval timeout, which fails closed on expiry
+   (reports/openclaw.md §3, exec-approvals). **Rejected: codex Guardian's 90 s fail-closed
+   window** (reports/codex.md §3) — that constant times out a *model* reviewer, not a human;
+   a person who steps away mid-session would come back to a silently denied tool call.
+   Timeout returns `ApprovalDecision::TimedOut` — the gate denies, so the fail-safe stance is
+   preserved: **no path ever runs an unapproved call**, and `DenyingApprover` remains the
+   default for any `Server` without a live inbox (§6.4.6).
+4. While blocked: a matching `approval/respond` clears the registry, emits
+   `Response::ApprovalRecorded { approval }` (new variant), and returns the decision; a
+   mismatched id answers `-32007` and keeps waiting; a `turn/steer` is buffered in the inbox
+   for the next boundary poll; a `turn/interrupt` or `Disconnected` emits its ack, latches in
+   the inbox, and returns `Cancelled` — the gate denies the call as `Aborted`, and the latched
+   interrupt ends the turn at the next boundary. Non-control frames defer as always.
+
+**(b) Steering — enqueue into the queues `core` already has.** `SteeringQueues`
+(`steering.rs:45-155`) and its durable `SteeringEnqueued`-then-drain contract exist and are
+tested; both drain sites are already wired in `run_turn` (`turn.rs:277-281`). What is missing
+is only a way for input to *reach* the queues mid-turn — the boundary poll (c) delivers each
+buffered steer to `core`, which enqueues via the existing path (durable before ack) and
+reports the minted `SteerItemId` back through `TurnControls::steer_enqueued`; the server then
+emits `Response::Steered { session, item, channel }` (new variant) correlated FIFO with the
+buffered `RequestId`s — order is preserved by construction, single thread, single queue.
+
+*Obstacle, recorded honestly:* `Request::Steer` carries a per-request `drain: DrainMode`
+(`request.rs:135-144`), but `SteeringQueues` fixes one `DrainMode` at construction from
+`SessionConfig` (`steering.rs:57`, `turn.rs:215`). v1 resolves the mismatch by **refusal, not
+reinterpretation**: dispatch captures `cfg.drain_mode` into the inbox when the turn's
+ingredients are built, and a steer whose `drain` differs answers `-32009 SteerRejected`
+naming both modes. Rejected: silently applying the configured mode (dishonest — the request
+asked for something else); honoring per-item drain modes (a `core` queue redesign with
+unclear mixed-mode semantics, far beyond this amendment's minimal-core-change budget). Both
+in-repo ingredients configure `OneAtATime`, and the TUI sends what §5.3's docs tell it to.
+
+**(c) Interrupt — the one genuine `core` change, named precisely.** `run_turn`'s loop has
+**no abort seam today** (verified: `turn.rs:262-313` — `StepAttempt::Aborted` arises only from
+the recovery ladder). The minimal change, in full:
+
+- New module `crates/core/src/controls.rs`:
+  `enum ControlEvent { Steer { channel: SteerChannel, content: Vec<ContentBlock> }, Interrupt, Disconnected }`;
+  `trait TurnControls { fn poll(&mut self) -> Vec<ControlEvent>; fn steer_enqueued(&mut self, item: &SteerItemId); }`
+  (poll is non-blocking, FIFO; `steer_enqueued` is called once per delivered `Steer`, in poll
+  order — the trait doc states the contract that an `Interrupt`/`Disconnected` returned from
+  `poll` **will** end the turn at this boundary, which is what licenses the server to ack it);
+  `struct NoControls` (empty poll) as the default.
+- `Agent` gains `controls: Option<&'a mut dyn TurnControls>` and
+  `pub fn set_controls(&mut self, …)` — `Agent::new`'s signature is untouched, so every
+  existing constructor call site compiles unchanged.
+- `run_turn` polls **at the top of each loop iteration, before `StepStarted`**
+  (`turn.rs:262`): steers → `SteeringQueues::enqueue` (durable, then `steer_enqueued`);
+  `Interrupt`/`Disconnected` → `reason = TurnEndReason::Aborted; break` — the turn closes with
+  the ordinary `TurnEnded` append, all calls already answered because the prior step
+  completed. **`TurnEndReason::Interrupted` is not used and must never be**: events
+  `journal.rs:375-377` reserves it for crash recovery, where its presence is unambiguous
+  evidence of process death (§4.2). A live interrupt is an *orderly* abort.
+
+Nothing else in `core` changes: not `Approver`, not `SteeringQueues`, not `orchestrator`, not
+`step.rs`.
+
+#### 6.4.6 The capability flip — advertised per construction, not per release
+
+`Capabilities` gains `v1_with_controls()`: `served` += `Steering` (which is the whole
+`turn/steer` + `turn/interrupt` method family, `request.rs:200-202`) and `Approvals`;
+`Compaction` stays `not_yet_served` — its blocker is §4.2a's shadow-over-undispatched-call
+fix, entirely unrelated to threading, and flipping it here would advertise a lie.
+
+**Which split a `Server` advertises is decided by how it was constructed.** `serve` builds the
+control inbox and constructs the `Server` with it → `v1_with_controls`. A `Server` built bare
+(`Server::new`/`with_ingredients` — every pure-`handle` test, and any embedder that drives
+`handle` without threads) has no inbox, keeps `DenyingApprover` as its served-path approver,
+and honestly advertises `v1_without_loop` exactly as today. This keeps the advertisement true
+build-by-build — the same honesty mechanism as `Enforcement::Unenforced` — and leaves every
+existing capability test green.
+
+**Worked example — the `bash date` scenario, replayed under the split** (the exact failure
+that motivated this amendment; client already initialized and subscribed):
+
+```
+C → {"jsonrpc":"2.0","id":7,"method":"turn/submit","params":{"session":"01JD…","content":[…"run date"…]}}
+S → stream/event  TurnStarted {turn:2}                                  ← mid-turn, immediately
+S → stream/event  StepStarted {step:(2,0)}
+S → stream/event  UserMessage {…"run date"…}                            ← fix for failure 2: echoes NOW
+S → stream/event  StreamDelta {…}  (× n, as the provider streams)       ← fix for failure 1
+S → stream/event  AssistantMessage {calls:[{id:"toolu_9",name:"bash",…}]}
+S → stream/event  ToolCallDispatched {call:"toolu_9"}                   ← step.rs appends before the gate
+S → stream/event  ApprovalRequested {call:"toolu_9",…}                  ← the gate's journal event
+S → {"jsonrpc":"2.0","method":"approval/request",
+     "params":{"approval":0,"session":"01JD…",
+               "request":{"call":"toolu_9","summary":"run `date`","policy":"tool-policy"}}}
+      … dispatch blocks in ChannelApprover; reader still reading …      ← fix for failure 3
+C → {"jsonrpc":"2.0","id":8,"method":"approval/respond",
+     "params":{"approval":0,"decision":"allow_once"}}
+S → {"jsonrpc":"2.0","id":8,"result":{"type":"approval_recorded","approval":0}}
+S → stream/event  ApprovalDecided {call:"toolu_9",decision:"allow_once"}
+S → stream/event  ToolResult {call:"toolu_9",…}                          ← date actually ran
+S → stream/event  StepEnded, TurnEnded {reason:"completed"}, Metric {…}
+S → {"jsonrpc":"2.0","id":7,"result":{"type":"turn_submitted","session":"01JD…",
+     "turn":2,"reason":"completed"}}                                     ← response LAST, §6.2 intact
+```
+
+#### 6.4.7 What does not change — and the additive protocol deltas, honestly
+
+Unchanged, verified against the code:
+
+- **Request and Notification wire shapes.** `turn/steer`, `turn/interrupt`,
+  `approval/respond` (`request.rs:133-168`) and `approval/request` (`rpc.rs:140-149`) ship
+  today, byte for byte.
+- **The closed surface** — no new `SurfaceEvent`, no events-crate change at all.
+- **`SessionStore` single-writer** — the store never leaves the dispatch thread; no lock, no
+  second connection.
+- **One client per process** (Q1), and the cli/tui topology: same pipes, same `serve` entry
+  points (`Send` bounds added); the TUI's reader thread already tolerates frames arriving at
+  any time.
+- **The pure-`handle` testing story** — `handle` remains, as the collector wrapper (§6.4.1).
+
+Additive deltas — real protocol changes, not smuggled:
+
+| Delta | Why |
+|---|---|
+| `Response::Steered { session, item: SteerItemId, channel }`, `Response::Interrupted { session }`, `Response::ApprovalRecorded { approval }` | The three methods had no answer shape (`response.rs:18-107` ends at `TurnSubmitted`) — same precedent as `TurnSubmitted`, which was added when `turn/submit` was first served. Each is deliberately thin: the durable evidence (`SteeringEnqueued`, `TurnEnded`, `ApprovalDecided`) travels on the stream, not in a second copy. |
+| `ErrorData::NoActiveTurn { session }` → existing `-32008` | §6.4.4's idle-steer/idle-interrupt ruling. |
+| `ErrorData::SteerRejected { session, requested, configured }` → new code `-32009` | §6.4.5b's drain-mode ruling; a tenth category because its client action ("fix the steer and resend") matches none of the nine. |
+| `Capabilities::v1_with_controls()` | §6.4.6. |
+| `PROTOCOL_VERSION` 0 → 1 | `protocol/src/lib.rs:24`'s own rule: "bumped on ANY change to the protocol vocabulary". (`TurnSubmitted` skipped this; the skip was wrong by the constant's own doc, and this amendment stops repeating it. Both clients compile against the same constant, so the bump costs nothing in-repo.) |
+
+Interrupt semantics, restated once for clients: an interrupt is honored at the **next step
+boundary** — a mid-flight provider stream or tool call completes first (`EXEC_TIMEOUT` bounds
+the worst case), the batch's results all land, and the turn closes as
+`TurnEnded { reason: Aborted }`. `turn/submit`'s own response then reports
+`reason: "aborted"`. Cheaper mid-step abort (killing the provider stream) is deliberately out
+of scope: it would require an abort seam inside `step.rs`'s overlap machinery, and the
+step-boundary version already makes Esc work.
+
 ---
 
 ## 7. Seams for `core`
@@ -877,18 +1178,21 @@ Every method needing the loop exists in protocol v0, is advertised in
 claim the method does not exist (§5.2). The point is that the REPL can be **built and shipped against the real protocol**
 before `core` exists, and lights up without a protocol change.
 
-| Request | Capability | What `core` will add |
-|---|---|---|
-| `turn/submit` | `TurnExecution` | run a turn, appending events through the same store |
-| `turn/steer`, `turn/interrupt` | `Steering` | enqueue on the two channels, drain at boundaries |
-| `turn/compact` | `Compaction` | choose a legal cut, append the `Shadow` |
-| `approval/respond` | `Approvals` | the pending-approval registry, empty until then |
+| Request | Capability | What `core` will add | Status (amended 2026-08-22) |
+|---|---|---|---|
+| `turn/submit` | `TurnExecution` | run a turn, appending events through the same store | served (core Task 10) |
+| `turn/steer`, `turn/interrupt` | `Steering` | enqueue on the two channels, drain at boundaries | served under the §6.4 split |
+| `turn/compact` | `Compaction` | choose a legal cut, append the `Shadow` | **not served** — blocked on §4.2a, not on threading |
+| `approval/respond` | `Approvals` | the pending-approval registry, empty until then | served under the §6.4 split |
 
 The approval flow's shape is fixed now so it cannot be redesigned under pressure later: the
 server pushes an `approval/request` notification, the client answers with an
 `approval/respond` request, and the server appends `ApprovalDecided`.
-In v1 the registry is always empty, so every response is `UnknownApproval` — honest, and the
-capability list says why.
+*(Amended 2026-08-22: that shape held unmodified — §6.4.5a implements it verbatim, and the
+"pending-approval registry" promised here landed as `ChannelApprover`'s single-entry registry
+keyed by `ApprovalId`. On a build without the §6.4 split's control inbox the registry is
+absent, `Approvals` is advertised `not_yet_served`, and `approval/respond` is refused by the
+capability gate exactly as this section originally specified.)*
 
 ---
 

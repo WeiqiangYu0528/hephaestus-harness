@@ -145,7 +145,9 @@ Capabilities are advertised at `initialize` as served vs. `not_yet_served`. `Ste
 `Approvals`, and `Compaction` are **not yet served**: `handle` is synchronous and flushes
 notifications only after the turn returns, so a mid-turn approval or steer would deadlock. The
 fix is the reader/writer thread split in `docs/design/server-crate.md` §6.1 — don't work around
-it locally.
+it locally. (The split is now fully designed as §6.4 of that spec and planned in
+`docs/plans/server-split-plan.md`; when it lands, this paragraph's "not yet served" claim for
+`Steering`/`Approvals` becomes false and must be rewritten in the same change — plan Task 9.)
 
 ## Invariants and conventions
 
