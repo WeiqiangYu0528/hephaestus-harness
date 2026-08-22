@@ -246,8 +246,9 @@ fn dispatch_command<W: Write>(app: &mut App<W>, line: &str) -> Vec<Effect> {
 fn model_command<W: Write>(app: &mut App<W>, name: Option<String>) -> Vec<Effect> {
     if app.models().is_empty() {
         app.push_notice(
-            "no provider is configured, so there are no models to pick — add one to \
-             hephaestus.toml (or pass --config) (tui-crate.md §5.8)",
+            "no models to pick: no provider was found — start Ollama, set ANTHROPIC_API_KEY / \
+             OPENAI_API_KEY, or write hephaestus.toml, then relaunch (provider-wiring §3.9; \
+             tui-crate.md §5.8)",
         );
         return Vec::new();
     }
@@ -1052,9 +1053,11 @@ mod tests {
             Some(ChatItem::Notice(t)) => t.clone(),
             other => panic!("expected the no-provider notice, got {other:?}"),
         };
-        assert!(notice.contains("no provider is configured"), "{notice}");
+        assert!(notice.contains("no provider was found"), "{notice}");
+        // The notice names all three discovery routes (provider-wiring §3.9).
+        assert!(notice.contains("start Ollama"), "{notice}");
         assert!(notice.contains("hephaestus.toml"), "{notice}");
-        assert!(notice.contains("--config"), "{notice}");
+        assert!(notice.contains("OPENAI_API_KEY"), "{notice}");
 
         // /model <name> against the empty roster: the same honest refusal.
         let effects = type_line(&mut app, "/model sonnet");
