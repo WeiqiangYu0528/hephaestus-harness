@@ -29,21 +29,59 @@ use hephaestus_server::{
 /// Where `--db` points when the flag is omitted.
 const DEFAULT_DB: &str = "./hephaestus.db";
 
+/// What argv asked this binary to do — split out of `main` so the dispatch RULES are
+/// testable without a terminal, a store, or a server thread (the flag scans below were
+/// already testable; the verb decision was not).
+#[derive(Clone, PartialEq, Eq, Debug)]
+enum Invocation {
+    /// The default: the ratatui coding agent.
+    Tui,
+    /// `repl` — the line-based protocol REPL.
+    Repl,
+    /// `serve` — the server on stdin/stdout.
+    Serve,
+    /// `--help` / `-h`.
+    Help,
+    /// A first argument that is neither a flag nor a known verb.
+    Unknown(String),
+}
+
+/// THE DEFAULT IS THE TUI (cli-crate.md §6, amended 2026-08-22). Bare `hephaestus`, and
+/// `hephaestus --continue`/`--db …`/`--config …` with no verb, run the ratatui client — the
+/// interactive client IS the product, and every peer harness launches straight into it
+/// rather than making the user name it (`claude`, `codex`; reports/claude-code.md §7,
+/// reports/codex.md §7). `tui` survives as an explicit alias so existing invocations and
+/// documentation keep working.
+///
+/// A first argument that is neither a flag nor a known verb stays an ERROR rather than
+/// falling through to the default: a typo'd `hephaestus serv` must not silently open a UI
+/// and leave the user wondering why their server never started.
+fn parse_invocation(args: &[String]) -> Invocation {
+    match args.first().map(String::as_str) {
+        None => Invocation::Tui,
+        Some("tui") => Invocation::Tui,
+        Some("repl") => Invocation::Repl,
+        Some("serve") => Invocation::Serve,
+        Some("--help") | Some("-h") => Invocation::Help,
+        Some(flag) if flag.starts_with('-') => Invocation::Tui,
+        Some(other) => Invocation::Unknown(other.to_string()),
+    }
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    match args.first().map(String::as_str) {
-        Some("repl") => run_repl(&db_path(&args[1..]), config_path(&args[1..])),
-        Some("tui") => run_tui(
-            &db_path(&args[1..]),
-            config_path(&args[1..]),
-            continue_flag(&args[1..]),
-        ),
-        Some("serve") => run_serve(&db_path(&args[1..]), config_path(&args[1..])),
-        Some("--help") | Some("-h") | None => {
+    // The flag scans read the WHOLE argv, verb included: they match on `--db`/`--config`
+    // literally, so a leading verb is inert to them and there is no slice offset to get
+    // wrong at each call site.
+    match parse_invocation(&args) {
+        Invocation::Tui => run_tui(&db_path(&args), config_path(&args), continue_flag(&args)),
+        Invocation::Repl => run_repl(&db_path(&args), config_path(&args)),
+        Invocation::Serve => run_serve(&db_path(&args), config_path(&args)),
+        Invocation::Help => {
             print_help();
             ExitCode::SUCCESS
         }
-        Some(other) => {
+        Invocation::Unknown(other) => {
             eprintln!("unknown subcommand {other:?} (try `hephaestus --help`)");
             ExitCode::FAILURE
         }
@@ -91,22 +129,25 @@ fn print_help() {
     println!("hephaestus 0.1.0-dev — event-sourced agent harness (pre-1.0)");
     println!();
     println!("Usage:");
+    println!("  hephaestus [--db PATH] [--config PATH] [--continue]");
     println!(
-        "  hephaestus repl [--db PATH] [--config PATH]   spawn the server thread over \
-         std::io::pipe(), run the REPL"
-    );
-    println!("  hephaestus tui [--db PATH] [--config PATH] [--continue]");
-    println!(
-        "                                                run the ratatui client, same topology"
+        "                                                the coding agent: chat in this \
+         directory (the default)"
     );
     println!(
         "                                                (--continue resumes the latest open \
-         session in this directory)"
+         session here)"
+    );
+    println!(
+        "  hephaestus repl [--db PATH] [--config PATH]   the line-based protocol REPL \
+         (a conformance tool)"
     );
     println!(
         "  hephaestus serve [--db PATH] [--config PATH]  run the server on stdin/stdout, nothing else"
     );
     println!("  hephaestus --help                              this text");
+    println!();
+    println!("`hephaestus tui` is an explicit alias for the default.");
     println!();
     println!(
         "--config PATH  TOML config for a live provider (default ./hephaestus.toml if present);"
@@ -524,5 +565,70 @@ mod tests {
         let mut profile = roster_config().provider;
         profile.base_url = "127.0.0.1:11434".to_string();
         assert_eq!(endpoint_label(&profile), "openai · 127.0.0.1:11434");
+    }
+
+    fn argv(parts: &[&str]) -> Vec<String> {
+        parts.iter().map(|s| s.to_string()).collect()
+    }
+
+    /// THE DEFAULT IS THE TUI (cli-crate.md §6, amended 2026-08-22): a bare invocation, and
+    /// a flags-only one, run the coding agent. Nobody should have to type a verb to use the
+    /// product — `claude` and `codex` do not ask for one either.
+    #[test]
+    fn a_bare_or_flags_only_invocation_runs_the_tui() {
+        assert_eq!(parse_invocation(&argv(&[])), Invocation::Tui);
+        assert_eq!(parse_invocation(&argv(&["--continue"])), Invocation::Tui);
+        assert_eq!(parse_invocation(&argv(&["--db", "x.db"])), Invocation::Tui);
+        assert_eq!(
+            parse_invocation(&argv(&["--config", "c.toml", "--continue"])),
+            Invocation::Tui
+        );
+        // The explicit alias keeps working — existing invocations and docs must not break.
+        assert_eq!(parse_invocation(&argv(&["tui"])), Invocation::Tui);
+        assert_eq!(
+            parse_invocation(&argv(&["tui", "--continue"])),
+            Invocation::Tui
+        );
+    }
+
+    /// The other verbs are untouched by the default, and `--help` still wins over it.
+    #[test]
+    fn the_verbs_and_help_still_dispatch() {
+        assert_eq!(parse_invocation(&argv(&["repl"])), Invocation::Repl);
+        assert_eq!(parse_invocation(&argv(&["serve"])), Invocation::Serve);
+        assert_eq!(parse_invocation(&argv(&["--help"])), Invocation::Help);
+        assert_eq!(parse_invocation(&argv(&["-h"])), Invocation::Help);
+    }
+
+    /// A typo'd verb must NOT fall through to the default: silently opening a UI when the
+    /// user asked for a server is the failure this arm exists to prevent.
+    #[test]
+    fn a_typoed_verb_is_an_error_not_the_default() {
+        assert_eq!(
+            parse_invocation(&argv(&["serv"])),
+            Invocation::Unknown("serv".to_string())
+        );
+        assert_eq!(
+            parse_invocation(&argv(&["chat", "--continue"])),
+            Invocation::Unknown("chat".to_string())
+        );
+    }
+
+    /// The flag scans read the whole argv, so a leading verb is inert to them — the
+    /// property that lets every call site pass `&args` with no slice offset.
+    #[test]
+    fn flag_scans_ignore_a_leading_verb() {
+        assert_eq!(
+            db_path(&argv(&["repl", "--db", "a.db"])),
+            PathBuf::from("a.db")
+        );
+        assert_eq!(db_path(&argv(&["--db", "b.db"])), PathBuf::from("b.db"));
+        assert_eq!(
+            config_path(&argv(&["serve", "--config", "c.toml"])),
+            Some(PathBuf::from("c.toml"))
+        );
+        assert!(continue_flag(&argv(&["--continue"])));
+        assert!(continue_flag(&argv(&["tui", "--continue"])));
+        assert!(!continue_flag(&argv(&["repl"])));
     }
 }

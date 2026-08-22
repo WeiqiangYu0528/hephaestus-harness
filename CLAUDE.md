@@ -31,10 +31,15 @@ HEPH_LIVE_PROVIDER_TESTS=1 ANTHROPIC_API_KEY=... cargo test -p hephaestus-provid
 Running the binary:
 
 ```bash
-cargo run -p hephaestus-cli -- repl [--db PATH] [--config PATH]   # REPL + in-process server over pipes
+cargo run -p hephaestus-cli -- [--db PATH] [--config PATH] [--continue]  # THE DEFAULT: the ratatui coding agent
+cargo run -p hephaestus-cli -- repl [--db PATH] [--config PATH]   # the line-based protocol REPL (conformance tool)
 cargo run -p hephaestus-cli -- serve [--db PATH] [--config PATH]  # NDJSON JSON-RPC on stdin/stdout
-cargo run -p hephaestus-cli -- tui [--db PATH] [--config PATH] [--continue]  # ratatui client + in-process server over pipes
 ```
+
+A bare `hephaestus` (or one carrying only flags) runs the TUI — the interactive client is the
+product, and no peer harness makes you name it (cli-crate.md §6, amended 2026-08-22). `tui`
+remains an explicit alias; a first argument that is neither a flag nor a known verb is still an
+error, so a typo'd `hephaestus serv` never silently opens a UI.
 
 `--db` defaults to `./hephaestus.db`. With no config at all, providers are discovered: a
 running Ollama at 127.0.0.1:11434, then `ANTHROPIC_API_KEY`, then `OPENAI_API_KEY` — models

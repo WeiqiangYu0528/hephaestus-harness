@@ -71,7 +71,17 @@ is for:
 
 - **`hephaestus repl [--db PATH]`** — spawns the server thread, talks over pipes. The default.
 - **`hephaestus serve [--db PATH]`** — runs `serve_stdio` and nothing else, so any process can
-  drive it over stdin/stdout. This is what makes design.md 2.2's headless research runs real
+  drive it over stdin/stdout.
+
+*Amended 2026-08-22 — the default verb.* When this spec was written the REPL was the only
+client, so requiring a verb cost nothing. It costs something now: `hephaestus` with no
+argument printed help, which made the actual product (`hephaestus tui`) something the user had
+to name every time. **A bare invocation — and one carrying only flags — now runs the TUI**;
+`repl` and `serve` are unchanged, `tui` survives as an explicit alias, and an unrecognised
+first argument is still an error rather than a silent fall-through to the UI. Provenance: no
+studied harness asks for the verb — `claude` launches into chat (reports/claude-code.md §7) and
+bare `codex` runs its TUI while `codex exec` is the headless one (reports/codex.md §7). The
+decision lives in `parse_invocation`, split out of `main` so the rules are unit-testable. This is what makes design.md 2.2's headless research runs real
   today, and it is how you get a genuinely out-of-process client (`hephaestus serve | …`)
   without the REPL managing a child.
 
@@ -313,7 +323,7 @@ search, and emacs bindings from a tool built for exactly this. That workaround i
 
 ```
 crates/cli/src/
-  main.rs          argv → `repl` | `serve` | `--help`; owns the pipes and the server thread
+  main.rs          argv → default (tui) | `repl` | `serve` | `--help`; owns the pipes and the server thread
   connection.rs    Connection<R, W>: id minting, send, correlate, notification pass-through
   command.rs       Command enum + parse(&str) -> Result<Command, ParseError>
   render.rs        ContextView / Event / RpcError → String
