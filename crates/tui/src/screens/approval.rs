@@ -145,3 +145,345 @@ pub fn draw<W: Write>(frame: &mut Frame<'_>, app: &App<W>, area: Rect) {
     )));
     frame.render_widget(Paragraph::new(Text::from(lines)), inner);
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crossterm::event::KeyModifiers;
+    use hephaestus_events::{Seq, SessionId, SyntheticReason, Timestamp, ToolCallId};
+    use hephaestus_protocol::{Capabilities, SessionSummary};
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+    use serde_json::json;
+
+    use crate::app::{Clock, TurnState};
+    use crate::app_event::AppEvent;
+    use crate::chat::ChatItem;
+    use crate::client::{Client, Connected};
+
+    struct FixedClock;
+    impl Clock for FixedClock {
+        fn now_ms(&self) -> u64 {
+            1_700_000_000_000
+        }
+    }
+
+    fn summary() -> SessionSummary {
+        SessionSummary {
+            id: SessionId::new("s1"),
+            cwd: "/w".to_string(),
+            model: "none".to_string(),
+            created_at: Timestamp(0),
+            updated_at: Timestamp(0),
+            next_seq: Seq(0),
+            closed: false,
+            parent: None,
+            forked_from: None,
+            last_turn: None,
+            last_step: None,
+        }
+    }
+
+    /// An app against a server that SERVES approvals (`v1_with_controls` — the split every
+    /// production server advertises, server-crate.md §6.4.6), with a `turn/submit` already
+    /// on the wire: the state every approval prompt actually arrives in.
+    fn app_mid_turn() -> App<Vec<u8>> {
+        let mut app = App::new(
+            Client::new(Vec::new()),
+            Connected {
+                capabilities: Capabilities::v1_with_controls(),
+                protocol_version: 1,
+                schema_version: 1,
+                server_version: "test".to_string(),
+            },
+            Box::new(FixedClock),
+            "/w".to_string(),
+            Vec::new(),
+        );
+        app.set_session(summary());
+        let effects = app.submit_line("run date".to_string());
+        for effect in &effects {
+            if let Effect::Send(request) = effect {
+                app.client_mut()
+                    .send(request.clone())
+                    .expect("the slot is empty");
+            }
+        }
+        assert!(matches!(app.turn(), TurnState::Running { .. }));
+        app
+    }
+
+    /// The `approval/request` notification of server-crate.md §6.4.6's worked `bash date`
+    /// sequence, byte for byte in shape.
+    fn approval_request(id: u64, call: &str, summary: &str) -> AppEvent {
+        AppEvent::Frame(
+            serde_json::from_value(json!({
+                "jsonrpc": "2.0",
+                "method": "approval/request",
+                "params": {
+                    "approval": id,
+                    "session": "s1",
+                    "request": {"call": call, "summary": summary, "policy": "tool-policy"}
+                }
+            }))
+            .expect("canned approval/request decodes"),
+        )
+    }
+
+    fn key(code: KeyCode) -> AppEvent {
+        AppEvent::Key(KeyEvent::new(code, KeyModifiers::NONE))
+    }
+
+    fn perform(app: &mut App<Vec<u8>>, effects: &[Effect]) {
+        for effect in effects {
+            match effect {
+                Effect::Send(request) => {
+                    app.client_mut().send(request.clone()).expect("slot empty");
+                }
+                Effect::SendControl(request) => {
+                    app.client_mut()
+                        .send_control(request.clone())
+                        .expect("never refused");
+                }
+                Effect::Quit => {}
+            }
+        }
+    }
+
+    fn snapshot(app: &mut App<Vec<u8>>, width: u16, height: u16) -> Vec<String> {
+        let backend = TestBackend::new(width, height);
+        let mut terminal = Terminal::new(backend).expect("test terminal");
+        terminal
+            .draw(|frame| crate::screens::draw(frame, app))
+            .expect("draw");
+        let buffer = terminal.backend().buffer();
+        (0..buffer.area.height)
+            .map(|y| {
+                (0..buffer.area.width)
+                    .map(|x| buffer.cell((x, y)).expect("cell inside area").symbol())
+                    .collect::<String>()
+                    .trim_end()
+                    .to_string()
+            })
+            .collect()
+    }
+
+    // The modal opens on the notification and shows the two facts a human decides with —
+    // the summary and the policy — plus the key legend.
+    #[test]
+    fn approval_request_opens_the_modal_showing_summary_policy_and_keys() {
+        let mut app = app_mid_turn();
+        assert!(
+            app.update(approval_request(0, "toolu_9", "run `date`"))
+                .is_empty()
+        );
+        assert_eq!(app.ui().approvals.len(), 1);
+
+        let lines = snapshot(&mut app, 62, 14);
+        let screen = lines.join("\n");
+        assert!(screen.contains("approval required"), "{screen}");
+        assert!(screen.contains("toolu_9"), "{screen}");
+        assert!(screen.contains("run `date`"), "{screen}");
+        assert!(screen.contains("policy"), "{screen}");
+        assert!(screen.contains("tool-policy"), "{screen}");
+        assert!(screen.contains("a allow once"), "{screen}");
+        assert!(screen.contains("A allow always"), "{screen}");
+        assert!(screen.contains("d/Esc deny"), "{screen}");
+        // The composer and the status bar stay visible beneath the modal.
+        assert!(screen.contains("turn 0"), "{screen}");
+    }
+
+    // EACH key sends its decision on the CONTROL path, WHILE `turn/submit` occupies the
+    // slot — the entire point of server-crate.md §6.4.5a. The main slot must be untouched
+    // and the frame must actually be on the wire.
+    #[test]
+    fn every_key_answers_on_the_control_path_without_touching_the_slot() {
+        for (code, expected, tag) in [
+            (
+                KeyCode::Char('a'),
+                ApprovalDecision::AllowOnce,
+                "allow_once",
+            ),
+            (
+                KeyCode::Char('A'),
+                ApprovalDecision::AllowAlways,
+                "allow_always",
+            ),
+            (KeyCode::Char('d'), ApprovalDecision::Deny, "deny"),
+            (KeyCode::Esc, ApprovalDecision::Deny, "deny"),
+        ] {
+            let mut app = app_mid_turn();
+            app.update(approval_request(0, "toolu_9", "run `date`"));
+            let effects = app.update(key(code));
+            assert_eq!(
+                effects,
+                vec![Effect::SendControl(Request::ApprovalResponse {
+                    approval: ApprovalId(0),
+                    decision: expected,
+                })],
+                "key {code:?}"
+            );
+            assert!(
+                app.ui().approvals.is_empty(),
+                "the answered prompt leaves the queue at keypress"
+            );
+            assert_eq!(
+                app.client().in_flight().map(|p| p.method),
+                Some("turn/submit"),
+                "the single in-flight slot is untouched by the answer"
+            );
+            perform(&mut app, &effects);
+            let wire = String::from_utf8(app.client().writer().clone()).expect("utf-8 wire");
+            assert!(
+                wire.contains(r#""method":"approval/respond""#) && wire.contains(tag),
+                "the frame must be on the wire: {wire}"
+            );
+            assert_eq!(app.client().control_in_flight(), 1);
+        }
+    }
+
+    // `ApprovalRecorded` closes the prompt (already closed at keypress) and names the
+    // decision in the chat — the reply itself carries only the id.
+    #[test]
+    fn approval_recorded_closes_the_modal_and_names_the_decision() {
+        let mut app = app_mid_turn();
+        app.update(approval_request(0, "toolu_9", "run `date`"));
+        let effects = app.update(key(KeyCode::Char('a')));
+        perform(&mut app, &effects);
+        app.update(AppEvent::Frame(
+            serde_json::from_value(json!({
+                "jsonrpc": "2.0", "id": 2,
+                "result": {"type": "approval_recorded", "approval": 0}
+            }))
+            .expect("canned approval_recorded"),
+        ));
+        assert!(app.ui().approvals.is_empty());
+        assert_eq!(app.client().control_in_flight(), 0);
+        assert!(
+            matches!(
+                app.chat().last(),
+                Some(ChatItem::Notice(t)) if t.contains("approval 0") && t.contains("allowed once")
+            ),
+            "{:?}",
+            app.chat().last()
+        );
+        // The turn is still running: the answer did not end it.
+        assert!(matches!(app.turn(), TurnState::Running { .. }));
+    }
+
+    // A SECOND request while one is open QUEUES and opens after the first is answered —
+    // the server serializes approvals today (§6.4.5a), but this client does not assume it.
+    #[test]
+    fn a_second_request_queues_and_opens_after_the_first_is_answered() {
+        let mut app = app_mid_turn();
+        app.update(approval_request(0, "toolu_9", "run `date`"));
+        app.update(approval_request(1, "toolu_10", "write `/etc/hosts`"));
+        assert_eq!(app.ui().approvals.len(), 2);
+
+        let screen = snapshot(&mut app, 62, 14).join("\n");
+        assert!(
+            screen.contains("run `date`"),
+            "the FIRST is on screen: {screen}"
+        );
+        assert!(screen.contains("+1 queued"), "{screen}");
+
+        let effects = app.update(key(KeyCode::Char('a')));
+        perform(&mut app, &effects);
+        assert_eq!(app.ui().approvals.len(), 1);
+        assert_eq!(app.ui().approvals[0].approval, ApprovalId(1));
+
+        let lines = snapshot(&mut app, 62, 14);
+        let screen = lines.join("\n");
+        assert!(screen.contains("write `/etc/hosts`"), "{screen}");
+        assert!(
+            !lines[0].contains("queued"),
+            "the last prompt names no queue in its title: {}",
+            lines[0]
+        );
+
+        // And its answer carries the SECOND id, on the control path, both outstanding.
+        let effects = app.update(key(KeyCode::Char('d')));
+        assert_eq!(
+            effects,
+            vec![Effect::SendControl(Request::ApprovalResponse {
+                approval: ApprovalId(1),
+                decision: ApprovalDecision::Deny,
+            })]
+        );
+        perform(&mut app, &effects);
+        assert_eq!(app.client().control_in_flight(), 2);
+    }
+
+    // While the modal is open it OWNS the keyboard: nothing reaches the composer, and no
+    // key outside the four-key vocabulary does anything at all.
+    #[test]
+    fn the_modal_owns_the_keyboard_while_it_is_open() {
+        let mut app = app_mid_turn();
+        app.update(approval_request(0, "toolu_9", "run `date`"));
+        for code in [
+            KeyCode::Char('x'),
+            KeyCode::Char('/'),
+            KeyCode::Enter,
+            KeyCode::Up,
+            KeyCode::PageUp,
+        ] {
+            assert!(app.update(key(code)).is_empty(), "{code:?} must do nothing");
+        }
+        assert_eq!(app.ui().editor.text(), "", "no key reached the composer");
+        assert_eq!(app.ui().approvals.len(), 1, "the prompt is still up");
+    }
+
+    // A tool call denied through the modal resolves through the EXISTING ToolResult path:
+    // the synthetic ⊘ card, rendered with its reason — no new rendering machinery.
+    #[test]
+    fn a_denied_call_resolves_through_the_existing_tool_result_path() {
+        let mut app = app_mid_turn();
+        app.update(approval_request(0, "toolu_9", "run `date`"));
+        let effects = app.update(key(KeyCode::Char('d')));
+        perform(&mut app, &effects);
+        // The assistant declared the call (the card exists), then its denied result lands.
+        app.update(AppEvent::Frame(
+            serde_json::from_value(json!({
+                "jsonrpc": "2.0", "method": "stream/event",
+                "params": {"session": "s1", "event": {
+                    "seq": 5, "session": "s1", "at": 0,
+                    "body": {"surface": {"type": "assistant_message",
+                        "step": {"turn": 0, "step": 0}, "content": [],
+                        "calls": [{"id": "toolu_9", "slot": 0, "name": "bash",
+                                   "args": {"command": "date"}}],
+                        "stop_reason": "tool_use", "source_deltas": []}}}}
+            }))
+            .expect("canned assistant_message"),
+        ));
+        app.update(AppEvent::Frame(
+            serde_json::from_value(json!({
+                "jsonrpc": "2.0", "method": "stream/event",
+                "params": {"session": "s1", "event": {
+                    "seq": 6, "session": "s1", "at": 0,
+                    "body": {"surface": {"type": "tool_result", "call": "toolu_9",
+                        "step": {"turn": 0, "step": 0}, "slot": 0,
+                        "outcome": {"status": "synthetic", "reason": "denied",
+                                    "message": "denied by the human"}}}}}
+            }))
+            .expect("canned tool_result"),
+        ));
+        let card = app
+            .chat()
+            .items()
+            .iter()
+            .find_map(|item| match item {
+                ChatItem::Tool(card) if card.call == ToolCallId::new("toolu_9") => Some(card),
+                _ => None,
+            })
+            .expect("the tool card exists");
+        assert!(
+            matches!(
+                &card.state,
+                crate::chat::ToolCardState::Skipped { reason, message }
+                    if *reason == SyntheticReason::Denied && message == "denied by the human"
+            ),
+            "the ⊘ synthetic card renders the reason, through the EXISTING path: {:?}",
+            card.state
+        );
+    }
+}

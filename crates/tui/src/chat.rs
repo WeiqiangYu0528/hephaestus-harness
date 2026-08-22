@@ -257,6 +257,29 @@ impl ChatLog {
         }
     }
 
+    /// Mark the oldest pending echo whose text is exactly `text` [`EchoState::Failed`],
+    /// returning whether one was found.
+    ///
+    /// Matched BY TEXT, the same discipline as [`ChatLog::confirm_or_push_user`], because
+    /// the caller — a refused `turn/steer` (server-crate.md §6.4.5b) — knows which line it
+    /// sent but not where its echo sits: a steer's echo is never the oldest pending one
+    /// (the running turn's own submit is older), so "oldest" would fail the wrong line.
+    pub fn fail_pending_echo_matching(&mut self, text: &str) -> bool {
+        let found = self.pending_echoes.iter().position(
+            |&index| matches!(&self.items[index], ChatItem::User { text: t, .. } if t == text),
+        );
+        match found {
+            Some(position) => {
+                let index = self.pending_echoes.remove(position);
+                if let ChatItem::User { echo, .. } = &mut self.items[index] {
+                    *echo = EchoState::Failed;
+                }
+                true
+            }
+            None => false,
+        }
+    }
+
     /// Mark EVERY pending echo [`EchoState::Failed`] — the `ServerClosed` path: the wire
     /// is gone, so neither the in-flight submit nor the queued line can ever confirm;
     /// leaving them pending would imply delivery (spec §5.6 (v2)'s honesty, applied to the

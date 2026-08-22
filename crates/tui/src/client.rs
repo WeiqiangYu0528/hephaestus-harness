@@ -470,6 +470,116 @@ mod tests {
         assert!(client.in_flight().is_some(), "the slot is still occupied");
     }
 
+    // THE CONTROL PATH (spec §3.1 narrowed, 2026-08-22; server-crate.md §6.4.3–§6.4.4):
+    // a control frame is never refused, and it never touches the slot — which is the whole
+    // point, because the slot is occupied by the very `turn/submit` it is answering.
+    #[test]
+    fn send_control_bypasses_the_occupied_slot_and_writes_its_frame() {
+        let mut client = Client::new(Vec::new());
+        client
+            .send(Request::SubmitTurn {
+                session: SessionId::new("s1"),
+                content: vec![hephaestus_events::ContentBlock::text("run date")],
+            })
+            .expect("the submit fills the empty slot");
+        let written = client.writer.len();
+
+        let id = client
+            .send_control(Request::ApprovalResponse {
+                approval: hephaestus_protocol::ApprovalId(0),
+                decision: hephaestus_events::ApprovalDecision::AllowOnce,
+            })
+            .expect("a control frame is never refused");
+        assert_eq!(id, RequestId::Number(2), "ids stay one sequence, shared");
+        assert!(
+            client.writer.len() > written,
+            "the control frame must actually reach the wire"
+        );
+        assert_eq!(
+            client.in_flight().map(|p| p.method),
+            Some("turn/submit"),
+            "the main slot is untouched"
+        );
+        assert_eq!(client.control_in_flight(), 1);
+
+        // And the ordinary discipline is unchanged: a NON-control send is still refused.
+        let err = client
+            .send(list_sessions())
+            .expect_err("non-control requests keep the single-slot discipline");
+        assert!(matches!(err, TuiError::RequestInFlight { .. }), "{err:?}");
+    }
+
+    // `route` matches the main slot OR the control list before falling to `Stray` — and a
+    // control answer that arrives WHILE the slot is occupied resolves to its own `Pending`,
+    // leaving the slot exactly as it was.
+    #[test]
+    fn route_resolves_a_control_answer_while_the_main_slot_is_occupied() {
+        let mut client = Client::new(Vec::new());
+        client
+            .send(Request::SubmitTurn {
+                session: SessionId::new("s1"),
+                content: vec![hephaestus_events::ContentBlock::text("run date")],
+            })
+            .expect("id 1: the submit");
+        client
+            .send_control(Request::Interrupt {
+                session: SessionId::new("s1"),
+            })
+            .expect("id 2: the interrupt");
+
+        // The control answer arrives FIRST (the interrupt is acked at the seam; the turn's
+        // own response comes after it aborts — server spec §6.4.5c).
+        let routed = client.route(frame(json!({
+            "jsonrpc": "2.0", "id": 2,
+            "result": {"type": "interrupted", "session": "s1"}
+        })));
+        match routed {
+            Routed::Reply { pending, outcome } => {
+                assert_eq!(pending.method, "turn/interrupt");
+                assert!(
+                    matches!(outcome, Ok(Response::Interrupted { .. })),
+                    "{outcome:?}"
+                );
+            }
+            other => panic!("a control answer must NOT be a stray: {other:?}"),
+        }
+        assert_eq!(client.control_in_flight(), 0);
+        assert_eq!(
+            client.in_flight().map(|p| p.method),
+            Some("turn/submit"),
+            "the slot survived its control detour"
+        );
+
+        // Then the turn's own answer, on the slot, as always.
+        let routed = client.route(frame(json!({
+            "jsonrpc": "2.0", "id": 1,
+            "result": {"type": "turn_submitted", "session": "s1", "turn": 0,
+                       "reason": "aborted"}
+        })));
+        assert!(matches!(routed, Routed::Reply { pending, .. } if pending.method == "turn/submit"),);
+        assert!(client.in_flight().is_none());
+    }
+
+    // An id belonging to NEITHER the slot nor the control list is still a stray, and both
+    // are left untouched — the narrowing did not soften the honesty rule.
+    #[test]
+    fn an_unknown_id_is_still_a_stray_with_both_registers_untouched() {
+        let mut client = Client::new(Vec::new());
+        client.send(list_sessions()).expect("id 1");
+        client
+            .send_control(Request::Interrupt {
+                session: SessionId::new("s1"),
+            })
+            .expect("id 2");
+        let routed = client.route(frame(json!({
+            "jsonrpc": "2.0", "id": 99,
+            "result": {"type": "interrupted", "session": "s1"}
+        })));
+        assert!(matches!(routed, Routed::Stray { .. }), "{routed:?}");
+        assert!(client.in_flight().is_some());
+        assert_eq!(client.control_in_flight(), 1);
+    }
+
     // Plan Task 2 test (2), shape one: notifications-then-response (`log/append` — server
     // spec §6.2 emits the resulting notifications first, the correlated response after).
     #[test]

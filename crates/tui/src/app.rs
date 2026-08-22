@@ -254,6 +254,13 @@ pub struct App<W: Write> {
     /// drained by id; at most one entry deep in practice (approvals are serialized by the
     /// server, spec §6.4.5a) but not assumed to be.
     answered_approvals: Vec<(ApprovalId, ApprovalDecision)>,
+    /// The text of every `turn/steer` still awaiting its answer, oldest first. Kept because
+    /// a REFUSED steer (`-32009 SteerRejected`, `-32008 NoActiveTurn`) must fail exactly
+    /// its own local echo, and `Response::Steered` carries no content to match on — while
+    /// the steer's echo is never the oldest pending one, since the running turn's own
+    /// submit is older. FIFO: the server answers control frames in arrival order
+    /// (server-crate.md §6.4.5b — "correlated FIFO with the buffered `RequestId`s").
+    steers_in_flight: Vec<String>,
 }
 
 impl<W: Write> App<W> {
@@ -290,6 +297,7 @@ impl<W: Write> App<W> {
             chat: ChatLog::new(),
             tokens: None,
             answered_approvals: Vec::new(),
+            steers_in_flight: Vec::new(),
         }
     }
 
@@ -676,6 +684,7 @@ impl<W: Write> App<W> {
                 // `Cancelled` (server spec §6.4.5a).
                 self.ui.approvals.clear();
                 self.answered_approvals.clear();
+                self.steers_in_flight.clear();
                 self.push_banner("server closed the connection");
                 Vec::new()
             }
@@ -815,6 +824,7 @@ impl<W: Write> App<W> {
         let session = summary.id.clone();
         // Echo BEFORE the send, the same order as `submit_line`'s idle path.
         self.chat.push_pending_echo(text.clone());
+        self.steers_in_flight.push(text.clone());
         vec![Effect::SendControl(Request::Steer {
             session,
             channel: SteerChannel::Steer,
@@ -992,11 +1002,14 @@ impl<W: Write> App<W> {
             match outcome {
                 Ok(response) => self.on_response(response),
                 Err(error) => {
-                    if pending.method == "turn/steer" {
+                    if pending.method == "turn/steer" && !self.steers_in_flight.is_empty() {
                         // The steer was refused (`-32009 SteerRejected` or `-32008
                         // NoActiveTurn`): its local echo will never confirm, so it is
                         // marked failed rather than left implying delivery (spec §5.6 (v2)).
-                        self.chat.fail_oldest_pending_echo();
+                        // Matched by TEXT — the oldest pending echo belongs to the running
+                        // turn's submit, not to this steer.
+                        let text = self.steers_in_flight.remove(0);
+                        self.chat.fail_pending_echo_matching(&text);
                     }
                     self.push_error(error);
                 }
@@ -1286,6 +1299,11 @@ impl<W: Write> App<W> {
                 item: _,
                 channel: _,
             } => {
+                if !self.steers_in_flight.is_empty() {
+                    // Accepted: the echo now waits for the drained `UserMessage` to
+                    // reconcile it, so this client stops tracking the text.
+                    self.steers_in_flight.remove(0);
+                }
                 // Nothing to say: the steer's local echo is already on screen and the
                 // server's drained `UserMessage { origin: Steer }` reconciles it
                 // (`ChatLog::confirm_or_push_user`). Announcing the `SteerItemId` here
@@ -2146,14 +2164,225 @@ mod tests {
             ] {
                 let effects = app.update(AppEvent::Key(KeyEvent::new(code, modifiers)));
                 assert!(
-                    !effects
-                        .iter()
-                        .any(|e| matches!(e, Effect::Send(Request::ApprovalResponse { .. }))),
+                    !effects.iter().any(|e| matches!(
+                        e,
+                        Effect::Send(Request::ApprovalResponse { .. })
+                            | Effect::SendControl(Request::ApprovalResponse { .. })
+                    )),
                     "no approval effect may exist for {code:?}+{modifiers:?} while \
                      Approvals is unserved"
                 );
+                // The affordance keys (a/A/d) are ORDINARY EDITOR KEYS with no prompt open
+                // — the modal is opened by the server, never by a keystroke. Same for the
+                // control path generally: nothing here may reach the wire off-slot.
+                assert!(
+                    !effects.iter().any(|e| matches!(e, Effect::SendControl(_))),
+                    "no control frame may exist for {code:?}+{modifiers:?} with no prompt \
+                     open and no turn running"
+                );
             }
         }
+    }
+
+    // ------------------------------------------------------------------------------
+    // MID-TURN STEERING (server-crate.md §6.4.5b; tui-crate.md §10's retirement)
+    // ------------------------------------------------------------------------------
+
+    /// An app against a steering/approving server (`v1_with_controls`) with a session
+    /// installed and a `turn/submit` already on the wire.
+    fn app_mid_turn() -> App<Vec<u8>> {
+        let mut app = app_with(Capabilities::v1_with_controls());
+        app.set_session(summary(None));
+        let effects = app.submit_line("run the tests".to_string());
+        perform(&mut app, &effects);
+        assert!(matches!(app.turn(), TurnState::Running { .. }));
+        app
+    }
+
+    /// A `stream/event` notification carrying a drained `UserMessage { origin: Steer }` —
+    /// what `core` appends when the boundary poll delivers a steer (server spec §6.4.5b).
+    fn steer_event(seq: u64, text: &str) -> AppEvent {
+        frame(json!({
+            "jsonrpc": "2.0",
+            "method": "stream/event",
+            "params": {"session": "s1", "event": {
+                "seq": seq, "session": "s1", "at": 0,
+                "body": {"surface": {"type": "user_message",
+                    "step": {"turn": 0, "step": 1}, "slot": 0, "origin": "steer",
+                    "content": [{"type": "text", "text": text}]}}
+            }}
+        }))
+    }
+
+    // Enter WHILE a turn runs is a real `turn/steer` on the control path — not the local
+    // queue it used to be — with `OneAtATime` (what `core`'s `SessionConfig` configures;
+    // the server refuses a mismatch rather than reinterpreting, §6.4.5b) and an immediate
+    // local echo.
+    #[test]
+    fn enter_while_running_steers_with_one_at_a_time_and_echoes_locally() {
+        use crate::chat::EchoState;
+        let mut app = app_mid_turn();
+        let before = user_items(&app).len();
+
+        let effects = app.submit_line("actually, only the tui crate".to_string());
+        assert_eq!(
+            effects,
+            vec![Effect::SendControl(Request::Steer {
+                session: SessionId::new("s1"),
+                channel: SteerChannel::Steer,
+                drain: DrainMode::OneAtATime,
+                content: vec![ContentBlock::text("actually, only the tui crate")],
+            })]
+        );
+        assert!(
+            app.queued_submit().is_none(),
+            "the local queue is NOT used for a mid-turn line any more"
+        );
+        assert_eq!(
+            user_items(&app),
+            vec![
+                ("run the tests".to_string(), EchoState::Pending),
+                (
+                    "actually, only the tui crate".to_string(),
+                    EchoState::Pending
+                ),
+            ],
+            "the steer echoes immediately, like any submit"
+        );
+        assert_eq!(user_items(&app).len(), before + 1);
+
+        perform(&mut app, &effects);
+        assert_eq!(
+            app.client().in_flight().map(|p| p.method),
+            Some("turn/submit"),
+            "the steer went off-slot"
+        );
+        let wire = String::from_utf8(app.client().writer().clone()).expect("utf-8 wire");
+        assert!(
+            wire.contains(r#""method":"turn/steer""#) && wire.contains("one_at_a_time"),
+            "{wire}"
+        );
+
+        // The `Steered` ack is deliberately silent, and the DRAINED `UserMessage
+        // { origin: Steer }` reconciles the echo rather than pushing an origin note.
+        app.update(frame(json!({
+            "jsonrpc": "2.0", "id": 2,
+            "result": {"type": "steered", "session": "s1", "item": "st1",
+                       "channel": "steer"}
+        })));
+        assert_eq!(app.client().control_in_flight(), 0);
+        app.update(steer_event(9, "actually, only the tui crate"));
+        assert_eq!(
+            user_items(&app),
+            vec![
+                ("run the tests".to_string(), EchoState::Pending),
+                (
+                    "actually, only the tui crate".to_string(),
+                    EchoState::Confirmed
+                ),
+            ],
+            "origin Steer reconciles the echo, exactly like origin Human"
+        );
+        assert!(
+            !app.chat()
+                .items()
+                .iter()
+                .any(|i| matches!(i, ChatItem::OriginNote { .. })),
+            "a steer is the human's own line, not a dim note about a mechanism"
+        );
+    }
+
+    // Against an OLD server (Steering `not_yet_served`) the local queue is unchanged: the
+    // affordance appears by handshake, and nothing pretends otherwise.
+    #[test]
+    fn enter_while_running_still_queues_against_a_server_that_does_not_steer() {
+        let mut app = app();
+        app.set_session(summary(None));
+        let effects = app.submit_line("run the tests".to_string());
+        perform(&mut app, &effects);
+        let effects = app.submit_line("and then lint".to_string());
+        assert!(effects.is_empty(), "{effects:?}");
+        assert_eq!(app.queued_submit(), Some("and then lint"));
+    }
+
+    // `-32009 SteerRejected` renders BOTH modes — the whole reason §6.4.5b refuses instead
+    // of reinterpreting — and the steer's echo is marked failed, never left implying
+    // delivery.
+    #[test]
+    fn steer_rejected_renders_both_drain_modes_and_fails_the_echo() {
+        use crate::chat::EchoState;
+        let mut app = app_mid_turn();
+        let effects = app.submit_line("steer me".to_string());
+        perform(&mut app, &effects);
+
+        let effects = app.update(frame(json!({
+            "jsonrpc": "2.0", "id": 2,
+            "error": {"code": -32009, "message": "steer drain mode mismatch",
+                      "data": {"kind": "steer_rejected", "session": "s1",
+                               "requested": "one_at_a_time", "configured": "all"}}
+        })));
+        assert!(
+            effects.is_empty(),
+            "a control reply never dispatches the slot's follow-ups: {effects:?}"
+        );
+        assert_eq!(
+            app.client().in_flight().map(|p| p.method),
+            Some("turn/submit"),
+            "and the slot is untouched by its error"
+        );
+        assert!(
+            user_items(&app)
+                .iter()
+                .any(|(t, e)| t == "steer me" && *e == EchoState::Failed),
+            "{:?}",
+            user_items(&app)
+        );
+
+        let rendered = match app.chat().last() {
+            Some(ChatItem::Error(error)) => crate::render::render_error(error, Some("s1"))
+                .iter()
+                .map(|l| {
+                    l.spans
+                        .iter()
+                        .map(|s| s.content.clone())
+                        .collect::<String>()
+                })
+                .collect::<Vec<_>>()
+                .join("\n"),
+            other => panic!("expected an Error item, got {other:?}"),
+        };
+        assert!(rendered.contains("steer_rejected"), "{rendered}");
+        assert!(rendered.contains("one_at_a_time"), "{rendered}");
+        assert!(rendered.contains("all"), "{rendered}");
+    }
+
+    // `-32008 NoActiveTurn` renders honestly as itself — the turn ended between the
+    // keystroke and the frame.
+    #[test]
+    fn no_active_turn_renders_honestly() {
+        let mut app = app_mid_turn();
+        let effects = app.interrupt_turn();
+        perform(&mut app, &effects);
+        app.update(frame(json!({
+            "jsonrpc": "2.0", "id": 2,
+            "error": {"code": -32008, "message": "no turn is running in session s1",
+                      "data": {"kind": "no_active_turn", "session": "s1"}}
+        })));
+        let rendered = match app.chat().last() {
+            Some(ChatItem::Error(error)) => crate::render::render_error(error, Some("s1"))
+                .iter()
+                .map(|l| {
+                    l.spans
+                        .iter()
+                        .map(|s| s.content.clone())
+                        .collect::<String>()
+                })
+                .collect::<Vec<_>>()
+                .join("\n"),
+            other => panic!("expected an Error item, got {other:?}"),
+        };
+        assert!(rendered.contains("no_active_turn"), "{rendered}");
+        assert!(rendered.contains("no turn is running"), "{rendered}");
     }
 
     // Extra coverage for the fallback arm (cli spec §3.2/§3.3 preserved by spec §5.2): the

@@ -536,12 +536,18 @@ pub fn draw<W: Write>(frame: &mut Frame<'_>, app: &mut App<W>) {
     let cursor = app.ui().editor.cursor();
     let mut spans = vec![Span::styled("❯ ", chrome)];
     if editor_text.is_empty() && app.queued_submit().is_none() {
-        // The placeholder (spec §5 (v2)) — dim, and honest about the queue while running.
+        // The placeholder (spec §5 (v2)) — dim, and honest about what Enter does RIGHT NOW.
+        // Against a steering server, mid-turn Enter is a real `turn/steer`
+        // (server-crate.md §6.4.5b), so the old "will be queued" line became a lie the day
+        // the affordance landed; against an older server the queue is still the truth.
+        let steers = app
+            .capabilities()
+            .serves(hephaestus_protocol::Capability::Steering);
         spans.push(Span::styled(
-            if running {
-                "turn running — input will be queued"
-            } else {
-                "Message hephaestus (Enter to send, /help)"
+            match (running, steers) {
+                (true, true) => "turn running — Enter steers it, Esc interrupts",
+                (true, false) => "turn running — input will be queued",
+                (false, _) => "Message hephaestus (Enter to send, /help)",
             },
             dim(),
         ));
