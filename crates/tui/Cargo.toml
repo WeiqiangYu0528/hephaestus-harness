@@ -23,3 +23,12 @@ crossterm = "0.28"
 # because dev-dependencies do not propagate to dependents; `scripts/check_boundaries.py`
 # records this exemption deliberately in its DEV_ALLOWED map.
 hephaestus-server.workspace = true
+# Layer-2 end-to-end ONLY, and ONLY to write an `AgentIngredients` impl: proving the approval
+# modal / Esc-interrupt / mid-turn steer against a REAL controls-bearing server needs a
+# SCRIPTED provider (`EchoIngredients` never issues a tool call, so no approval can arise),
+# and that trait's signature names `core`'s own types — `Provider`, `Tool`, `Policy`,
+# `Approver`, `SessionConfig` — none of which `hephaestus-server` re-exports. Same exemption
+# shape, and same reason, as the `hephaestus-server` line above: dev-dependencies do not
+# propagate, so the shipped library's protocol+events-only boundary is untouched, and
+# `scripts/check_boundaries.py`'s DEV_ALLOWED map records this deliberately.
+hephaestus-core.workspace = true

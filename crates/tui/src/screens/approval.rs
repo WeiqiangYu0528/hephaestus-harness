@@ -271,7 +271,6 @@ mod tests {
 
     // The modal opens on the notification and shows the two facts a human decides with —
     // the summary and the policy — plus the key legend.
-    #[test]
     /// THE §4 GATE ON THE INBOUND PATH (found in review, 2026-08-22; tui-crate.md §4).
     /// A server that never advertised `Approvals` has no business driving a modal over
     /// this transcript: a skewed, buggy, or hostile peer could otherwise pop a prompt and

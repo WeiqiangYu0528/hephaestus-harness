@@ -8,6 +8,12 @@
 //! thread, the crate's own [`step`]/[`run_loop`] seam — against a `Server` running `serve`
 //! on its own thread with `EchoIngredients`, so `turn/submit` is the REAL served turn path.
 //!
+//! Sections (1)–(6) run against a BARE `Server::with_ingredients` (`v1_without_loop`,
+//! `DenyingApprover`). Section (7) runs against the CONTROLS-BEARING `Server::with_controls`
+//! — the construction every production `hephaestus tui` uses (server-crate.md §6.4.6) — with
+//! a scripted provider, because that is the only server on which an approval, a steer, or an
+//! interrupt can exist at all. See its own header for why it is deterministic without a sleep.
+//!
 //! Determinism note: the reader thread delivers frames asynchronously, so the harness never
 //! races keys against replies blindly. Keys are fed through the crate's own `ScriptedInput`
 //! (synchronous delivery onto the one channel), and [`Harness::settle`] then drains the
@@ -15,24 +21,34 @@
 //! `run_loop` does on a timeout — until the app is idle and the wire quiet. Assertions are
 //! made on settled state, with loud deadlines instead of silent hangs.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, VecDeque};
 use std::io::{BufReader, Cursor};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-use hephaestus_events::Seq;
-use hephaestus_protocol::{Capabilities, Request, ServerMessage};
+use hephaestus_core::{
+    AllowlistPolicy, Approver, CacheObservation, DenyingApprover, Policy, PrefixWitness, Provider,
+    ProviderError, ProviderEvent, ProviderStream, RequestParams, SessionConfig, ShapedRequest,
+    ShapingDiagnostics, Tool, Usage,
+};
+use hephaestus_events::{
+    ApprovalDecision, ContentBlock, Delta, DrainMode, Event, EventBody, JournalEvent, ModelContext,
+    Seq, StopReason, SurfaceEvent, SyntheticReason, ToolCallId, ToolCallRef, ToolOutcome,
+    TurnEndReason, UserOrigin,
+};
+use hephaestus_protocol::{ApprovalId, Capabilities, Request, ServerMessage};
 use hephaestus_server::{
-    CoreSystemClock, EchoIngredients, Server, SessionStore, SystemClock, serve,
+    AgentIngredients, CoreSystemClock, EchoIngredients, Server, SessionStore, SystemClock, serve,
 };
 use hephaestus_tui::app::{App, Clock, Effect, TICK_MS, TurnState};
 use hephaestus_tui::app_event::{AppEvent, spawn_reader};
-use hephaestus_tui::chat::{ChatItem, EchoState};
+use hephaestus_tui::chat::{ChatItem, EchoState, ToolCardState};
 use hephaestus_tui::client::{Client, Connected};
 use hephaestus_tui::input::{InputSource, ScriptedInput};
+use hephaestus_tui::transcript::BlockBody;
 use hephaestus_tui::{LoopControl, perform_effects, run_loop, step};
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
@@ -102,11 +118,27 @@ struct Harness {
     server_thread: std::thread::JoinHandle<Result<(), hephaestus_server::ServeError>>,
 }
 
+/// Which server the harness starts behind the pipes.
+///
+/// The distinction is the whole subject of section (7) below: **construction decides the
+/// advertisement** (server-crate.md §6.4.6). A bare `Server::with_ingredients` advertises
+/// `v1_without_loop` and keeps `DenyingApprover`, so no approval can ever reach a client
+/// from it; the controls-bearing `Server::with_controls` — what `cli::server_for` builds for
+/// every real `hephaestus tui` — advertises `v1_with_controls`, substitutes `ChannelApprover`
+/// and runs the §6.4 reader/writer split.
+enum ServerUnder {
+    /// `Server::with_ingredients` + `EchoIngredients` — tests (1)–(5)'s server.
+    Echo,
+    /// `Server::with_controls` + [`QueueIngredients`] — section (7)'s server, one
+    /// [`TurnPlan`] per `turn/submit`.
+    Controls(Vec<TurnPlan>),
+}
+
 /// Assemble the machine in `run`'s own order (spec §7): server thread, blocking handshake
 /// before any client thread exists, reader thread, then the chat-first entry flow
 /// (spec §5 (v2)): `App::entry(continue_session)` — create-then-subscribe, or the
 /// `--continue` list→resume→subscribe chain — settled before returning.
-fn start_with(db_path: &Path, continue_session: bool) -> Harness {
+fn start_on(db_path: &Path, continue_session: bool, under: ServerUnder) -> Harness {
     let store =
         SessionStore::open(db_path, Box::new(SystemClock)).expect("open a fresh temp-file store");
     let (a_read, a_write) = std::io::pipe().expect("pipe A (client -> server)");
@@ -115,9 +147,20 @@ fn start_with(db_path: &Path, continue_session: bool) -> Harness {
     // `EchoIngredients` (its doc in `hephaestus_server::dispatch`): a real, deterministic
     // `turn/submit` round trip — `TurnExecution` is served — without credentials (it
     // ignores the session's model string, so the entry's "none" placeholder still runs).
+    // `QueueIngredients` is its controls-bearing counterpart (section (7)).
     let server_thread = std::thread::spawn(move || {
-        let mut server =
-            Server::with_ingredients(store, Box::new(EchoIngredients), Box::new(CoreSystemClock));
+        let mut server = match under {
+            ServerUnder::Echo => Server::with_ingredients(
+                store,
+                Box::new(EchoIngredients),
+                Box::new(CoreSystemClock),
+            ),
+            ServerUnder::Controls(turns) => Server::with_controls(
+                store,
+                Box::new(QueueIngredients::new(turns)),
+                Box::new(CoreSystemClock),
+            ),
+        };
         serve(&mut server, BufReader::new(a_read), b_write)
     });
 
@@ -159,9 +202,20 @@ fn start_with(db_path: &Path, continue_session: bool) -> Harness {
     harness
 }
 
+/// [`start_on`] against the `EchoIngredients` server, honouring `--continue`.
+fn start_with(db_path: &Path, continue_session: bool) -> Harness {
+    start_on(db_path, continue_session, ServerUnder::Echo)
+}
+
 /// [`start_with`] in the default (no `--continue`) shape.
 fn start(db_path: &Path) -> Harness {
     start_with(db_path, false)
+}
+
+/// [`start_on`] against the CONTROLS-BEARING server (section (7)), with one [`TurnPlan`]
+/// per `turn/submit` the test will make.
+fn start_controls(db_path: &Path, turns: Vec<TurnPlan>) -> Harness {
+    start_on(db_path, false, ServerUnder::Controls(turns))
 }
 
 impl Harness {
@@ -176,6 +230,39 @@ impl Harness {
         let mut keys = chars(text);
         keys.push(key(KeyCode::Enter));
         self.feed(keys);
+    }
+
+    /// Deliver `keys` and process channel events until the LAST of them has been stepped —
+    /// frames that interleave are stepped on the way, so the state the assertion after this
+    /// call inspects is exactly the state the keystrokes produced, with nothing later folded
+    /// in. Used by section (7), where the claim under test is what the client did *while*
+    /// a `turn/submit` was still outstanding.
+    fn press_keys(&mut self, keys: Vec<KeyEvent>) {
+        let expected = keys.len();
+        self.feed(keys);
+        let mut stepped = 0;
+        while stepped < expected {
+            let event = self
+                .rx
+                .recv_timeout(Duration::from_secs(10))
+                .expect("ScriptedInput delivers synchronously; the keys are already queued");
+            if matches!(event, AppEvent::Key(_)) {
+                stepped += 1;
+            }
+            self.step_event(event);
+        }
+    }
+
+    /// [`Harness::press_keys`] for a single key.
+    fn press(&mut self, code: KeyCode) {
+        self.press_keys(vec![key(code)]);
+    }
+
+    /// [`Harness::press_keys`] for a typed line: `text`, then Enter.
+    fn press_line(&mut self, text: &str) {
+        let mut keys = chars(text);
+        keys.push(key(KeyCode::Enter));
+        self.press_keys(keys);
     }
 
     /// One pass of the machine through the crate's own [`step`] (update → perform effects →
@@ -270,6 +357,48 @@ impl Harness {
                 _ => None,
             })
             .collect()
+    }
+
+    /// Every EVENT the subscription delivered, in seq order — the client's own raw view
+    /// (spec §6's transcript blocks). Section (7) asserts on these to prove what the SERVER
+    /// actually did (the tool ran; the turn closed `Aborted`; the steer drained as
+    /// `UserMessage { origin: Steer }`) from inside the client, over the real wire.
+    fn events(&self) -> Vec<Event> {
+        self.app
+            .transcript()
+            .blocks()
+            .iter()
+            .filter_map(|block| match &block.body {
+                BlockBody::Event(event) => Some(event.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Every `/wire` trace line recorded in one direction (spec §5.3's `/wire` toggle) —
+    /// the literal NDJSON that crossed the pipe, which is how test (A) asserts the two
+    /// control frames verbatim rather than by their effects alone.
+    fn wire_lines(&self, outgoing: bool) -> Vec<String> {
+        self.app
+            .transcript()
+            .blocks()
+            .iter()
+            .filter_map(|block| match &block.body {
+                BlockBody::Trace {
+                    outgoing: sent,
+                    line,
+                } if *sent == outgoing => Some(line.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The chat's tool card for `call`, if the assistant declared it.
+    fn tool_card(&self, call: &str) -> Option<hephaestus_tui::chat::ToolCard> {
+        self.app.chat().items().iter().find_map(|item| match item {
+            ChatItem::Tool(card) if card.call == ToolCallId::new(call) => Some(card.clone()),
+            _ => None,
+        })
     }
 }
 
@@ -675,12 +804,17 @@ impl Clock for FixedClock {
 /// reached by driving the actual path (the chat-first entry, keys through the screen and
 /// the `/sessions` overlay, the slash commands, the handshake) over canned frames,
 /// collecting `Request::method()` from the emitted `Effect::Send`s; asserting SET EQUALITY
-/// also pins that the TUI emits nothing beyond the REPL's list — no
-/// steering/approvals/compaction request exists in any TUI code path (spec §4; plan Global
-/// Constraint 4). *(Amended 2026-08-22: the server now SERVES `Steering`/`Approvals` — the
-/// §6.4 split landed, tui spec §4's amendment — but this crate has not grown their
-/// affordances yet; the set equality stays exact until the follow-up client plan adds
-/// them, at which point this list gains their methods deliberately.)*
+/// also pins that no SLOT-BOUND request beyond the REPL's list exists in a TUI code path
+/// (spec §4; plan Global Constraint 4).
+///
+/// *(Amended twice. 2026-08-22 (a): the server began SERVING `Steering`/`Approvals` — the
+/// §6.4 split landed, tui spec §4's amendment. 2026-08-22 (b): the client affordances landed
+/// too, so `approval/respond`, `turn/steer` and `turn/interrupt` DO now exist in TUI code
+/// paths — but every one of them is an `Effect::SendControl`, which by construction never
+/// touches the single in-flight slot this checklist measures (spec §3.1 narrowed;
+/// server-crate.md §6.4.4). They are therefore deliberately absent from the walk below and
+/// from its set, and are proven end to end — against a real controls-bearing server — by
+/// section (7) instead. `log/compact` is still emitted by no path at all.)*
 ///
 /// The v2 routes (spec §5 (v2)): `session/create` + `stream/subscribe` live on the entry
 /// flow, `session/list` behind `/sessions` (and `--continue`), `session/resume` +
@@ -965,10 +1099,11 @@ fn coverage_checklist_every_repl_method_is_reachable_from_a_tui_code_path() {
     .collect();
     assert_eq!(
         reached, repl_list,
-        "every REPL method is reachable from a v2 TUI code path, and the TUI emits NOTHING \
-         beyond the REPL's list (no steering/approvals/compaction affordance exists yet — \
-         the server serves Steering/Approvals since the §6.4 split, but their TUI paths are \
-         the client plan's work — spec §4 (amended), §11.2)"
+        "every REPL method is reachable from a v2 TUI code path, and the TUI puts NOTHING \
+         beyond the REPL's list on the single in-flight slot (the approval/steer/interrupt \
+         affordances ride `Effect::SendControl`, off the slot — section (7) proves them \
+         against a controls-bearing server; compaction still has no path at all — \
+         spec §4 (amended), §11.2)"
     );
     // And the list is a subset of the protocol's own census, so a renamed method cannot
     // silently satisfy the checklist.
@@ -978,4 +1113,812 @@ fn coverage_checklist_every_repl_method_is_reachable_from_a_tui_code_path() {
             "{method} is not a protocol method"
         );
     }
+}
+
+// ---------------------------------------------------------------------------------------
+// (7) The controls-bearing server: approvals, Esc-interrupt, mid-turn steering
+//     (server-crate.md §6.4.6; tui-crate.md §3.1 (narrowed 2026-08-22), §5 (v2))
+// ---------------------------------------------------------------------------------------
+//
+// WHY THIS SECTION EXISTS. Sections (1)–(5) run against a BARE `Server::with_ingredients`,
+// which advertises `v1_without_loop` and keeps `DenyingApprover` — and `EchoIngredients`
+// never issues a tool call, so no approval can arise there at all. The client affordances
+// this section covers (the approval modal, Esc-interrupt, mid-turn steer) therefore had
+// server-side proof (`crates/server/tests/streaming_e2e.rs`) and client-side unit proof
+// (`screens/approval.rs`, `screens/session.rs`, `app.rs`) with NOTHING joining them. These
+// tests join them: the real client machine (`step`/`run_loop` over a `TestBackend` with
+// `ScriptedInput`) against the CONTROLS-BEARING server every production build runs
+// (`Server::with_controls` — server-crate.md §6.4.6; `cli::server_for`).
+//
+// DETERMINISM, WITHOUT A SINGLE SLEEP. Two different guarantees carry the four tests:
+//
+//   * The approval tests (A, B) are gated by the SERVER: `ChannelApprover` blocks the turn
+//     inside the gate until the client answers (§6.4.5a), so nothing can arrive between the
+//     `approval/request` notification and the keypress — the test drives the exchange, not
+//     the clock.
+//   * The steering tests (C, D) are gated by the SCRIPTED PROVIDER: a control frame is only
+//     consumed at a boundary poll (`ControlInbox::poll_turn`, §6.4.4), and NOTHING on the
+//     wire is observable before that poll, so no test can know when a frame has reached the
+//     inbox. It does not need to. [`WhenExhausted::KeepPolling`] keeps the turn taking
+//     boundary polls until the frame lands, and every assertion is about the OUTCOME
+//     (aborted; drained-and-reconciled), which is the same whichever poll consumes it.
+//     `MAX_STEPS_PER_TURN` bounds the loop, so a frame that never lands fails as a loud
+//     assertion rather than hanging.
+
+/// One step's scripted provider events — what the fake provider yields for a single model
+/// request. Mirrors `crates/server/tests/streaming_e2e.rs`'s type of the same name: copied,
+/// not shared, because test code does not cross crate boundaries.
+type StepScript = Vec<Result<ProviderEvent, ProviderError>>;
+
+/// What [`ScriptedProvider`] does once its scripted steps run out.
+enum WhenExhausted {
+    /// Panic — the script was written to cover the whole turn (tests A and B, where the
+    /// server's own approval wait provides the synchronization).
+    Panic,
+    /// Keep the turn OPEN: improvise another `ToolUse` step, which `core`'s inner loop
+    /// answers with `continue` — i.e. with another BOUNDARY POLL — until the model context
+    /// mentions `end_when_context_mentions` (if any), at which point end the turn.
+    ///
+    /// This is the determinism argument of tests C and D, in one enum arm: the turn keeps
+    /// offering the server chances to consume the control frame the client sent, so the
+    /// test never has to guess when the reader thread delivered it.
+    KeepPolling {
+        /// Text whose appearance in the model context ends the turn — how test D waits for
+        /// its steer to actually drain (`Provider::shape` is the one method that sees the
+        /// context, so that is where the check happens).
+        end_when_context_mentions: Option<String>,
+    },
+}
+
+/// One `turn/submit`'s worth of provider behavior.
+struct TurnPlan {
+    /// The scripted steps, in order.
+    steps: Vec<StepScript>,
+    /// What happens after those steps.
+    when_exhausted: WhenExhausted,
+}
+
+impl TurnPlan {
+    /// A fully scripted turn: running out of steps is a defect in the test, not a case.
+    fn scripted(steps: Vec<StepScript>) -> Self {
+        TurnPlan {
+            steps,
+            when_exhausted: WhenExhausted::Panic,
+        }
+    }
+
+    /// A turn that stays open — one boundary poll after another — until `until` (if given)
+    /// shows up in the model context.
+    fn keep_polling(until: Option<&str>) -> Self {
+        TurnPlan {
+            steps: Vec::new(),
+            when_exhausted: WhenExhausted::KeepPolling {
+                end_when_context_mentions: until.map(str::to_string),
+            },
+        }
+    }
+}
+
+/// `true` when any node of the model context carries `needle`. Serializing `NodeBody` (the
+/// wire type `Response::Context` returns) keeps this one line instead of an exhaustive walk
+/// of every role's content shape.
+fn context_mentions(ctx: &ModelContext, needle: &str) -> bool {
+    ctx.nodes().iter().any(|node| {
+        serde_json::to_string(node.body())
+            .expect("NodeBody is the wire type `log/context` returns; it always serializes")
+            .contains(needle)
+    })
+}
+
+/// The usage/cache pair every scripted `Finished` carries — the numbers are irrelevant to
+/// these tests, but `ProviderEvent::Finished` requires them.
+fn usage() -> Option<Usage> {
+    Some(Usage {
+        input: 10,
+        output: 5,
+        cache_read: 0,
+        cache_write: 0,
+    })
+}
+
+/// See [`usage`].
+fn cache() -> CacheObservation {
+    CacheObservation {
+        hit: false,
+        unreported: false,
+    }
+}
+
+/// server-crate.md §6.4.6's worked example, as a provider script: step 0 streams a delta,
+/// then declares a NON-allowlisted `bash date` call (so `AllowlistPolicy::v1` genuinely
+/// `Ask`s — "date: not on the v1 allowlist"); step 1 closes the turn with `EndTurn`.
+fn date_turn_script(call_id: &str) -> Vec<StepScript> {
+    vec![
+        vec![
+            Ok(ProviderEvent::Delta {
+                block: 0,
+                delta: Delta::Text {
+                    text: "running date".to_string(),
+                },
+            }),
+            Ok(ProviderEvent::BlockFinished {
+                block: 0,
+                content: ContentBlock::text("running date"),
+            }),
+            Ok(ProviderEvent::ToolCallParsed {
+                block: 1,
+                call: ToolCallRef {
+                    id: ToolCallId::new(call_id),
+                    slot: 0,
+                    name: "bash".to_string(),
+                    args: json!({ "command": "date" }),
+                },
+            }),
+            Ok(ProviderEvent::Finished {
+                stop_reason: StopReason::ToolUse,
+                usage: usage(),
+                cache: cache(),
+            }),
+        ],
+        end_turn_script(),
+    ]
+}
+
+/// One improvised keep-the-turn-open step: an ALLOWLISTED `bash echo` call (so it runs
+/// without an approval — no modal steals the keyboard from tests C and D) and `ToolUse`, so
+/// `core`'s inner loop takes another boundary poll.
+fn poll_step(call_id: &str) -> StepScript {
+    vec![
+        Ok(ProviderEvent::BlockFinished {
+            block: 0,
+            content: ContentBlock::text("still working"),
+        }),
+        Ok(ProviderEvent::ToolCallParsed {
+            block: 1,
+            call: ToolCallRef {
+                id: ToolCallId::new(call_id),
+                slot: 0,
+                name: "bash".to_string(),
+                args: json!({ "command": "echo still-working" }),
+            },
+        }),
+        Ok(ProviderEvent::Finished {
+            stop_reason: StopReason::ToolUse,
+            usage: usage(),
+            cache: cache(),
+        }),
+    ]
+}
+
+/// The step that ends a turn: one assistant block, `EndTurn`.
+fn end_turn_script() -> StepScript {
+    vec![
+        Ok(ProviderEvent::BlockFinished {
+            block: 0,
+            content: ContentBlock::text("done"),
+        }),
+        Ok(ProviderEvent::Finished {
+            stop_reason: StopReason::EndTurn,
+            usage: usage(),
+            cache: cache(),
+        }),
+    ]
+}
+
+/// A per-turn scripted provider: each `stream()` call pops the next step's script, or falls
+/// back to [`TurnPlan::when_exhausted`].
+struct ScriptedProvider {
+    /// The scripted steps, popped front to back — one per model request.
+    steps: Mutex<VecDeque<StepScript>>,
+    /// What happens once `steps` runs dry.
+    when_exhausted: WhenExhausted,
+    /// Recorded by `shape` (the one method that sees the model context) for the very next
+    /// `stream` to read — `stream` gets only the shaped request.
+    context_mentions_needle: AtomicBool,
+    /// Mints a fresh `ToolCallId` per improvised step: a log may not carry one call id twice.
+    next_poll: AtomicU64,
+}
+
+impl Provider for ScriptedProvider {
+    fn name(&self) -> &str {
+        "scripted-tui-e2e"
+    }
+
+    fn shape(
+        &self,
+        ctx: &ModelContext,
+        _params: &RequestParams,
+    ) -> Result<ShapedRequest, ProviderError> {
+        if let WhenExhausted::KeepPolling {
+            end_when_context_mentions: Some(needle),
+        } = &self.when_exhausted
+        {
+            self.context_mentions_needle
+                .store(context_mentions(ctx, needle), Ordering::Relaxed);
+        }
+        Ok(ShapedRequest {
+            body: json!({}),
+            witness: PrefixWitness {
+                provider: "scripted-tui-e2e".to_string(),
+                model: "scripted-tui-e2e".to_string(),
+                system_digest: 0,
+                tools_digest: 0,
+                params_digest: 0,
+                message_digests: vec![],
+            },
+            diagnostics: ShapingDiagnostics::default(),
+        })
+    }
+
+    fn stream<'a>(&'a self, _request: &ShapedRequest) -> Result<ProviderStream<'a>, ProviderError> {
+        let scripted = self
+            .steps
+            .lock()
+            .expect("the script mutex is never poisoned")
+            .pop_front();
+        let script = match scripted {
+            Some(script) => script,
+            None => match &self.when_exhausted {
+                WhenExhausted::Panic => panic!(
+                    "ScriptedProvider exhausted: the turn took more steps than the plan scripted"
+                ),
+                WhenExhausted::KeepPolling { .. } => {
+                    if self.context_mentions_needle.load(Ordering::Relaxed) {
+                        end_turn_script()
+                    } else {
+                        poll_step(&format!(
+                            "poll-{}",
+                            self.next_poll.fetch_add(1, Ordering::Relaxed)
+                        ))
+                    }
+                }
+            },
+        };
+        Ok(Box::new(script.into_iter()))
+    }
+}
+
+/// `AgentIngredients` handing each `turn/submit` the next [`TurnPlan`] off a shared queue,
+/// with the served path's REAL policy (`AllowlistPolicy::v1` — `date` is off the allowlist,
+/// so a `bash date` step genuinely `Ask`s; `echo` is on it, so a `bash echo` step does not),
+/// the real catalog, and the ingredients-built `DenyingApprover` — which
+/// `dispatch_submit_turn` substitutes with `ChannelApprover` on this controls-bearing server
+/// (server-crate.md §6.4.5a; Global Constraint 1's fail-safe default stands underneath).
+///
+/// A copy of `crates/server/tests/streaming_e2e.rs`'s ingredients of the same name, for the
+/// same reason its own doc gives: test code does not cross crates.
+struct QueueIngredients {
+    /// The remaining plans, oldest first — one per `turn/submit`.
+    turns: Arc<Mutex<VecDeque<TurnPlan>>>,
+}
+
+impl QueueIngredients {
+    fn new(turns: Vec<TurnPlan>) -> Self {
+        QueueIngredients {
+            turns: Arc::new(Mutex::new(turns.into_iter().collect())),
+        }
+    }
+}
+
+impl AgentIngredients for QueueIngredients {
+    #[allow(clippy::type_complexity)]
+    fn build(
+        &self,
+        cwd: &Path,
+        _model: &str,
+    ) -> Result<
+        (
+            Vec<Box<dyn Provider>>,
+            Vec<Box<dyn Tool>>,
+            Box<dyn Policy>,
+            Box<dyn Approver>,
+            SessionConfig,
+        ),
+        String,
+    > {
+        let plan = self
+            .turns
+            .lock()
+            .expect("the plan mutex is never poisoned")
+            .pop_front()
+            .expect("QueueIngredients exhausted: more turns submitted than planned");
+        Ok((
+            vec![Box::new(ScriptedProvider {
+                steps: Mutex::new(plan.steps.into_iter().collect()),
+                when_exhausted: plan.when_exhausted,
+                context_mentions_needle: AtomicBool::new(false),
+                next_poll: AtomicU64::new(0),
+            })],
+            hephaestus_core::catalog(),
+            Box::new(AllowlistPolicy::v1()),
+            Box::new(DenyingApprover),
+            SessionConfig {
+                cwd: cwd.to_path_buf(),
+                params: RequestParams {
+                    model: "scripted-tui-e2e".to_string(),
+                    max_output_tokens: 1024,
+                    temperature: None,
+                    top_p: None,
+                    stop_sequences: vec![],
+                },
+                eviction_dir: cwd.join(".hephaestus-evicted"),
+                // What `App::send_steer` requests, and what the server refuses to
+                // reinterpret (§6.4.5b): the two must agree or test D's steer is rejected.
+                drain_mode: DrainMode::OneAtATime,
+            },
+        ))
+    }
+}
+
+/// **(A) The user's scenario, joined.** They asked for the time; the model reached for
+/// `bash date`; `AllowlistPolicy::v1` said `Ask`. Everything from there to the answer, in
+/// one exchange over one pair of real pipes:
+///
+/// * the server's `ChannelApprover` mints `ApprovalId(0)`, emits `approval/request` and
+///   **blocks the turn** (server-crate.md §6.4.5a; the worked sequence is §6.4.6);
+/// * the modal RENDERS on the `TestBackend`, carrying the two facts a human decides with —
+///   the call summary and the policy that asked (tui-crate.md §5 (v2));
+/// * `a` writes `approval/respond { allow_once }` on the CONTROL path *while `turn/submit`
+///   is still outstanding* — the single in-flight slot is occupied by the very request the
+///   server is blocked inside, so an answer that waited for the slot would wait forever
+///   (tui-crate.md §3.1, narrowed 2026-08-22);
+/// * `date` therefore ACTUALLY RUNS: a real `ToolResult { Ok }`, not the synthetic denial a
+///   `DenyingApprover` server would have produced, and the chat's card resolves to `✓`;
+/// * the turn completes.
+///
+/// `/wire` is on for the whole exchange so the two control frames are asserted VERBATIM —
+/// this is the seam sections (1)–(5) could not reach at all.
+#[test]
+fn approval_request_renders_and_allow_once_runs_the_tool_end_to_end() {
+    let db_path = unique_temp_path("approval-allow", "db");
+    let mut harness = start_controls(
+        &db_path,
+        vec![TurnPlan::scripted(date_turn_script("date1"))],
+    );
+
+    // Construction decided the advertisement (server-crate.md §6.4.6): this is the split
+    // every production `hephaestus tui` connects to, and the one the modal needs.
+    assert_eq!(
+        harness.app.capabilities(),
+        &Capabilities::v1_with_controls(),
+        "the controls-bearing server advertises Steering + Approvals as SERVED"
+    );
+
+    harness.feed_line("/wire");
+    harness.settle();
+    harness.feed_line("what time is it?");
+    harness.pump_until("the approval/request that blocks the turn", |app| {
+        !app.ui().approvals.is_empty()
+    });
+
+    // The server is provably still inside the gate: the turn's own response has not come
+    // back, so `turn/submit` still holds the single slot.
+    assert!(
+        matches!(harness.app.turn(), TurnState::Running { .. }),
+        "the turn is still running while the answer is owed"
+    );
+    assert_eq!(
+        harness.app.client().in_flight().map(|p| p.method),
+        Some("turn/submit"),
+        "the blocked turn's request still occupies the single in-flight slot (spec §3.1)"
+    );
+    let pending = harness
+        .app
+        .ui()
+        .approvals
+        .first()
+        .expect("one prompt is up");
+    assert_eq!(pending.approval, ApprovalId(0));
+    assert_eq!(pending.prompt.call, ToolCallId::new("date1"));
+    assert_eq!(
+        pending.prompt.summary, "date: not on the v1 allowlist",
+        "the REAL policy's reason, not a canned string"
+    );
+    assert_eq!(pending.prompt.policy, "tool-policy");
+
+    // THE MODAL RENDERS — over the raw view, ahead of everything else, with the summary and
+    // the policy both prominent (tui-crate.md §5 (v2); server spec §6.4.5a).
+    let screen = harness.snapshot().join("\n");
+    assert!(screen.contains("approval required"), "{screen}");
+    assert!(screen.contains("date1"), "{screen}");
+    assert!(screen.contains("date: not on the v1 allowlist"), "{screen}");
+    assert!(screen.contains("tool-policy"), "{screen}");
+    assert!(screen.contains("a allow once"), "{screen}");
+
+    // `a` — allow once. Asserted at the keypress, before any reply can be folded in.
+    harness.press(KeyCode::Char('a'));
+    assert_eq!(
+        harness.app.client().control_in_flight(),
+        1,
+        "the answer went out on the CONTROL path (server spec §6.4.4)"
+    );
+    assert_eq!(
+        harness.app.client().in_flight().map(|p| p.method),
+        Some("turn/submit"),
+        "…while `turn/submit` was STILL outstanding — the point of the control path"
+    );
+    assert!(
+        harness.app.ui().approvals.is_empty(),
+        "the answered prompt leaves the queue at the keypress"
+    );
+
+    harness.settle();
+
+    // The frames themselves, verbatim off the wire trace.
+    let sent = harness.wire_lines(true);
+    assert!(
+        sent.iter()
+            .any(|l| l.contains(r#""method":"approval/respond""#)
+                && l.contains("allow_once")
+                && l.contains(r#""approval":0"#)),
+        "the client wrote approval/respond{{AllowOnce}}: {sent:?}"
+    );
+    let received = harness.wire_lines(false);
+    assert!(
+        received
+            .iter()
+            .any(|l| l.contains(r#""type":"approval_recorded""#)),
+        "the server acked it: {received:?}"
+    );
+
+    // THE TOOL ACTUALLY RAN. A real `Ok` outcome with output — this is exactly what a bare
+    // `Server::with_ingredients` (DenyingApprover) could never produce.
+    let ran = harness.events().iter().any(|event| {
+        matches!(
+            &event.body,
+            EventBody::Surface(SurfaceEvent::ToolResult(result))
+                if result.call == ToolCallId::new("date1")
+                    && matches!(&result.outcome, ToolOutcome::Ok { content } if !content.is_empty())
+        )
+    });
+    assert!(
+        ran,
+        "`date` ran after allow_once — a non-synthetic ToolResult"
+    );
+    let decided = harness.events().iter().any(|event| {
+        matches!(
+            &event.body,
+            EventBody::Journal(JournalEvent::ApprovalDecided { decision, .. })
+                if *decision == ApprovalDecision::AllowOnce
+        )
+    });
+    assert!(decided, "the gate recorded the human's AllowOnce");
+
+    // …and the chat's card resolved to `✓`, with the notice naming the decision.
+    let card = harness.tool_card("date1").expect("the ✓ card exists");
+    assert!(
+        matches!(&card.state, ToolCardState::Ok { preview } if !preview.is_empty()),
+        "the card resolved Ok with output: {:?}",
+        card.state
+    );
+    assert!(
+        harness.app.chat().items().iter().any(|item| matches!(
+            item,
+            ChatItem::Notice(text) if text.contains("approval 0") && text.contains("allowed once")
+        )),
+        "the ApprovalRecorded notice names the decision: {:?}",
+        harness.app.chat().items()
+    );
+
+    // The turn completed — no turn note, and the assistant's closing text landed.
+    assert_eq!(harness.app.turn(), TurnState::Idle);
+    assert_eq!(harness.app.client().control_in_flight(), 0);
+    assert!(
+        !harness
+            .app
+            .chat()
+            .items()
+            .iter()
+            .any(|item| matches!(item, ChatItem::TurnNote { .. })),
+        "a completed turn is silent (spec §5 (v2))"
+    );
+    assert!(harness.chat_texts().iter().any(|t| t == "done"));
+
+    // Back to the chat view for the rendered proof: the green ✓ card, no ⊘.
+    harness.feed_line("/wire");
+    harness.settle();
+    let screen = harness.snapshot().join("\n");
+    assert!(screen.contains("✓ bash"), "the ✓ card renders: {screen}");
+    assert!(!screen.contains("⊘"), "nothing was skipped: {screen}");
+
+    shut_down_and_assert_clean(harness);
+    remove_db(&db_path);
+}
+
+/// **(B) The deny path.** The same `bash date` ask, answered `d`. The gate synthesizes the
+/// denial (`ToolOutcome::Synthetic { Denied }`, core's orchestrator — every declared call
+/// still gets exactly one result), and the chat resolves the card to `⊘` WITH the reason,
+/// through the existing `ToolResult` path and no new rendering machinery
+/// (tui-crate.md §5 (v2)). The turn still completes: a denial is an answer, not a failure.
+#[test]
+fn denying_the_approval_resolves_the_call_as_a_synthetic_denial() {
+    let db_path = unique_temp_path("approval-deny", "db");
+    let mut harness = start_controls(
+        &db_path,
+        vec![TurnPlan::scripted(date_turn_script("date1"))],
+    );
+
+    harness.feed_line("what time is it?");
+    harness.pump_until("the approval/request that blocks the turn", |app| {
+        !app.ui().approvals.is_empty()
+    });
+
+    harness.press(KeyCode::Char('d'));
+    assert_eq!(
+        harness.app.client().control_in_flight(),
+        1,
+        "the denial goes out on the control path too"
+    );
+    assert_eq!(
+        harness.app.client().in_flight().map(|p| p.method),
+        Some("turn/submit")
+    );
+
+    harness.settle();
+
+    let denied = harness.events().iter().any(|event| {
+        matches!(
+            &event.body,
+            EventBody::Surface(SurfaceEvent::ToolResult(result))
+                if result.call == ToolCallId::new("date1")
+                    && matches!(
+                        &result.outcome,
+                        ToolOutcome::Synthetic { reason: SyntheticReason::Denied, .. }
+                    )
+        )
+    });
+    assert!(
+        denied,
+        "the denied call got its synthetic result, not silence"
+    );
+    assert!(
+        harness.events().iter().any(|event| matches!(
+            &event.body,
+            EventBody::Journal(JournalEvent::ApprovalDecided { decision, .. })
+                if *decision == ApprovalDecision::Deny
+        )),
+        "the gate recorded the human's Deny"
+    );
+
+    let card = harness.tool_card("date1").expect("the ⊘ card exists");
+    assert!(
+        matches!(
+            &card.state,
+            ToolCardState::Skipped { reason: SyntheticReason::Denied, message }
+                if message.contains("denied by approver")
+                    && message.contains("not on the v1 allowlist")
+        ),
+        "the ⊘ card carries the gate's reason: {:?}",
+        card.state
+    );
+
+    let screen = harness.snapshot().join("\n");
+    assert!(screen.contains("⊘ bash"), "{screen}");
+    assert!(
+        screen.contains("skipped: denied by approver"),
+        "the reason renders under the card: {screen}"
+    );
+    assert!(
+        harness.app.chat().items().iter().any(|item| matches!(
+            item,
+            ChatItem::Notice(text) if text.contains("approval 0") && text.contains("denied")
+        )),
+        "{:?}",
+        harness.app.chat().items()
+    );
+    // A denial ends the CALL, not the turn: the model got its result and closed normally.
+    assert_eq!(harness.app.turn(), TurnState::Idle);
+    assert!(harness.chat_texts().iter().any(|t| t == "done"));
+
+    shut_down_and_assert_clean(harness);
+    remove_db(&db_path);
+}
+
+/// **(C) Esc interrupts a running turn.** With a turn genuinely running — the scripted
+/// provider keeps it open, one boundary poll after another, until the interrupt lands —
+/// Esc reaches `App::interrupt_turn` (composer empty, no modal: the §5 (v2) precedence),
+/// puts `turn/interrupt` on the CONTROL path, and the server answers `Response::Interrupted`
+/// from inside `poll_turn` (server-crate.md §6.4.5c). The turn then ends `Aborted` — the
+/// ORDERLY abort, never the crash-recovery-only `Interrupted` reason (core Global
+/// Constraint 9) — its `TurnEnded` streams in, and the chat renders the turn note.
+#[test]
+fn esc_interrupts_a_running_turn_which_ends_aborted() {
+    let db_path = unique_temp_path("interrupt", "db");
+    let mut harness = start_controls(&db_path, vec![TurnPlan::keep_polling(None)]);
+
+    harness.feed_line("keep going until I stop you");
+    harness.pump_until("turn/submit on the wire", |app| {
+        app.client().in_flight().map(|p| p.method) == Some("turn/submit")
+    });
+    assert!(matches!(harness.app.turn(), TurnState::Running { .. }));
+    assert_eq!(
+        harness.app.ui().editor.text(),
+        "",
+        "the composer is empty, so Esc reaches the TURN rather than clearing it"
+    );
+
+    harness.press(KeyCode::Esc);
+    assert_eq!(
+        harness.app.client().control_in_flight(),
+        1,
+        "`turn/interrupt` went out on the control path (server spec §6.4.5c)"
+    );
+    assert_eq!(
+        harness.app.client().in_flight().map(|p| p.method),
+        Some("turn/submit"),
+        "…off the single slot, which the running turn still holds"
+    );
+    assert!(
+        matches!(
+            harness.app.chat().last(),
+            Some(ChatItem::Notice(text)) if text.contains("interrupting")
+        ),
+        "the notice says interrupting, not interrupted — the abort lands at the next \
+         boundary: {:?}",
+        harness.app.chat().last()
+    );
+
+    harness.settle();
+
+    assert_eq!(
+        harness.app.client().control_in_flight(),
+        0,
+        "the control request was answered — `Response::Interrupted`"
+    );
+    assert!(
+        !harness
+            .app
+            .chat()
+            .items()
+            .iter()
+            .any(|item| matches!(item, ChatItem::Error(_))),
+        "…and answered with a RESULT, not a typed error: {:?}",
+        harness.app.chat().items()
+    );
+    let reasons: Vec<TurnEndReason> = harness
+        .events()
+        .iter()
+        .filter_map(|event| match &event.body {
+            EventBody::Journal(JournalEvent::TurnEnded { reason, .. }) => Some(*reason),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        reasons,
+        vec![TurnEndReason::Aborted],
+        "the live interrupt ends the turn Aborted (core Global Constraint 9)"
+    );
+    assert_eq!(harness.app.turn(), TurnState::Idle, "the turn closed");
+    assert!(
+        harness.app.chat().items().iter().any(|item| matches!(
+            item,
+            ChatItem::TurnNote {
+                reason: TurnEndReason::Aborted,
+                ..
+            }
+        )),
+        "the chat renders the turn note: {:?}",
+        harness.app.chat().items()
+    );
+    let screen = harness.snapshot().join("\n");
+    assert!(screen.contains("turn 0 ended: aborted"), "{screen}");
+
+    shut_down_and_assert_clean(harness);
+    remove_db(&db_path);
+}
+
+/// **(D) Mid-turn steering.** Enter while a turn runs is no longer a local queue: it is a
+/// real `turn/steer` on the CONTROL path with the configured `OneAtATime` drain mode
+/// (server-crate.md §6.4.5b — the server refuses a mismatch rather than reinterpreting it).
+/// The line echoes IMMEDIATELY as presentation state (tui-crate.md §5.6 (v2)), the server
+/// enqueues it durably and drains it into the next step's prelude, and the streamed
+/// `UserMessage { origin: Steer }` RECONCILES that echo in place — one user item in the
+/// chat, never two.
+#[test]
+fn enter_mid_turn_steers_the_running_turn_and_the_drain_reconciles_the_echo() {
+    const STEER: &str = "actually, give me UTC";
+    let db_path = unique_temp_path("steer", "db");
+    let mut harness = start_controls(&db_path, vec![TurnPlan::keep_polling(Some(STEER))]);
+
+    harness.feed_line("what time is it?");
+    harness.pump_until("turn/submit on the wire", |app| {
+        app.client().in_flight().map(|p| p.method) == Some("turn/submit")
+    });
+    assert!(matches!(harness.app.turn(), TurnState::Running { .. }));
+    let before = harness.app.chat().len();
+
+    harness.press_line(STEER);
+
+    // Asserted at the keypress: the control frame is out, the slot is untouched, and the
+    // echo is already on screen — pending, because no event has confirmed it yet.
+    assert_eq!(
+        harness.app.client().control_in_flight(),
+        1,
+        "`turn/steer` went out on the control path (server spec §6.4.5b)"
+    );
+    assert_eq!(
+        harness.app.client().in_flight().map(|p| p.method),
+        Some("turn/submit"),
+        "…off the single slot, which the running turn still holds"
+    );
+    assert!(
+        matches!(
+            harness.app.chat().last(),
+            Some(ChatItem::User { text, echo: EchoState::Pending }) if text == STEER
+        ),
+        "the local echo rendered immediately: {:?}",
+        harness.app.chat().last()
+    );
+    assert!(
+        harness
+            .snapshot()
+            .join("\n")
+            .contains(&format!("❯ {STEER}")),
+        "…and is on the screen"
+    );
+
+    harness.settle();
+
+    // The server drained it: a `UserMessage { origin: Steer }` in a LATER step of the SAME
+    // turn (the boundary drain, not a new turn).
+    let steered_step = harness.events().iter().find_map(|event| match &event.body {
+        EventBody::Surface(SurfaceEvent::UserMessage(message))
+            if message.origin == UserOrigin::Steer =>
+        {
+            Some(message.step)
+        }
+        _ => None,
+    });
+    let steered_step = steered_step.expect("the steer drained into the running turn");
+    assert_eq!(
+        steered_step.turn.0, 0,
+        "the SAME turn, reopened at a boundary"
+    );
+    assert!(
+        steered_step.step >= 1,
+        "…at a later step than the one it was typed during: {steered_step:?}"
+    );
+
+    // …and the drain RECONCILED the echo rather than duplicating it (spec §5.6 (v2)).
+    let items: Vec<&ChatItem> = harness
+        .app
+        .chat()
+        .items()
+        .iter()
+        .filter(|item| matches!(item, ChatItem::User { text, .. } if text == STEER))
+        .collect();
+    assert_eq!(
+        items.len(),
+        1,
+        "exactly ONE user item for the steer, not two: {:?}",
+        &harness.app.chat().items()[before..]
+    );
+    assert!(
+        matches!(
+            items[0],
+            ChatItem::User {
+                echo: EchoState::Confirmed,
+                ..
+            }
+        ),
+        "the streamed UserMessage confirmed the pending echo in place: {:?}",
+        items[0]
+    );
+
+    // The turn closed normally once the steer had landed, and nothing is left outstanding.
+    assert_eq!(harness.app.turn(), TurnState::Idle);
+    assert_eq!(harness.app.client().control_in_flight(), 0);
+    assert!(
+        !harness
+            .app
+            .chat()
+            .items()
+            .iter()
+            .any(|item| matches!(item, ChatItem::TurnNote { .. } | ChatItem::Error(_))),
+        "a steered turn completes normally: {:?}",
+        harness.app.chat().items()
+    );
+
+    shut_down_and_assert_clean(harness);
+    remove_db(&db_path);
 }

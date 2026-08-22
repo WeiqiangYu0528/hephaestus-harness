@@ -338,6 +338,7 @@ name = "hephaestus-tui"
 version = "0.1.0"
 dependencies = [
  "crossterm",
+ "hephaestus-core",
  "hephaestus-events",
  "hephaestus-protocol",
  "hephaestus-server",

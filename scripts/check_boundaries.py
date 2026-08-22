@@ -34,7 +34,12 @@ DEV_ALLOWED: dict[str, set[str]] = {
     # tui's layer-2 end-to-end suite (tui-crate-plan.md Task 9; tui-crate.md §9) spawns a
     # REAL `Server` thread over real pipes from `crates/tui/tests/`. The tui LIBRARY still
     # speaks the wire alone: protocol + events (tui-crate.md §2.1).
-    "tui": {"server"},
+    # `core` is dev-only for the SAME suite and for one reason: `AgentIngredients`'s
+    # signature names `core` types (`Provider`, `Tool`, `Policy`, `Approver`,
+    # `SessionConfig`) that `server` does not re-export, and the controls-bearing tests
+    # (approval modal, Esc-interrupt, mid-turn steer) need a scripted provider that issues a
+    # real `bash date` call — `EchoIngredients` never issues one.
+    "tui": {"server", "core"},
 }
 
 # The single source of truth for allowed EXTERNAL (non-`hephaestus-`) dependencies.
