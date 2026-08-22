@@ -200,6 +200,44 @@ The write half is owned by the main thread alone — requests are sent from exac
 id minting needs no lock. The reader thread never writes; the input thread touches neither
 half.
 
+*(Amended 2026-08-22 — the ruling above is NARROWED for **control frames**, and only for
+them.)* server-crate.md §6.4.3 dissolves the precondition this whole section rests on, in as
+many words: *"the reader thread guarantees the client can never be blocked **writing** to us
+(transport.rs's old precondition 2 dissolves)"*. And §6.4.4 rules what dispatch does with a
+frame that arrives while a turn runs: the three **control** methods — `approval/respond`,
+`turn/steer`, `turn/interrupt` — are consumed **mid-turn** at the turn's seams, and every
+other frame is deferred and served in arrival order after the turn.
+
+> **Ruling: control frames send off the slot; everything else keeps the single-slot
+> discipline.** `Client::send_control` writes a control request under the same id sequence
+> without touching `pending`, and records it in a small `Vec<(RequestId, Pending)>` of
+> outstanding control ids (a `Vec`, not a map: it is two or three entries deep). `route`
+> matches a response against the main slot **or** that list before classifying it `Stray`.
+
+Why this is not the pipelining the table above rejected:
+
+- **It cannot deadlock.** Pipelining deadlocks when *both* sides block on full pipe buffers.
+  After §6.4.3 the server's reader thread drains continuously, so this client can never block
+  writing to it; and a control frame is one short line, not a stream.
+- **It is the only thing that works.** An `approval/respond` that waited for the slot would
+  wait for the `turn/submit` occupying it — which is itself blocked inside the gate on that
+  approval (§6.4.5a). The deadlock argument, applied to control frames, *inverts*: the slot
+  discipline is what deadlocks, not the bypass. §6.4.6's worked `bash date` sequence is this
+  exchange, frame for frame; it is the exact failure (a policy that wanted to ASK, auto-denied)
+  that motivated the server split.
+- **The narrowing is minimal on purpose.** Ordinary requests still queue or refuse against the
+  slot, because §10's "nothing in this crate wants it" is still true of them: app state is
+  simpler for one outstanding answer, and the server *defers* a non-control frame mid-turn
+  anyway, so pipelining one would buy latency the UI cannot spend.
+- **Correlation is unchanged in kind.** Two registers, both exact-id matches, both leaving the
+  other untouched on a miss; a response matching neither is still the honest `Stray` banner.
+
+`App` carries the consequence in one place: `Effect::SendControl(Request)` is the effect
+`run` performs through `Client::send_control`, and a control reply returns from `on_reply`
+*before* the slot-freed bookkeeping (the intent chain, the queued submit) — that bookkeeping is
+the SLOT's, and firing it while `turn/submit` still occupies the slot would emit a send
+`Client::send` must refuse.
+
 ### 3.2 Handshake
 
 `run` performs `initialize` before spawning either thread — one request, one response, nothing
@@ -757,18 +795,33 @@ out-of-scope list confirms.)* This crate is built so that day is a deletion, not
   `Approvals`, the §4 gate opens on its own: the capability check is already written, and the
   work is the affordance itself — an approval prompt rendered from `approval/request`,
   answered with `approval/respond`. Same shape for `Steering` (`turn/steer` from the input line
-  mid-turn) and `Compaction`.
+  mid-turn) and `Compaction`. *(Done, 2026-08-22: the approval modal, Esc-interrupt, and
+  mid-turn steering all landed — `crates/tui/src/screens/approval.rs`, `session::escape`,
+  `App::submit_line`'s steering branch. The prediction held exactly: the gate opened on the
+  handshake — `Capabilities::v1_with_controls` — and no capability check needed rewriting.
+  `Compaction` stays gated, honestly, because the server still does not serve it.)*
 - **Nothing about the transport, the threads, or correlation changes.** One request in flight
   (§3.1) remains sufficient after the split: the expensive thing — the turn — already runs
   without holding the UI, and every other request is cheap. What the split removes is the
   deadlock precondition that made the discipline *mandatory* (transport.rs); loosening to
   pipelined requests would then be a possible ruling, but nothing in this crate wants it, and
-  it does not happen as a side effect.
+  it does not happen as a side effect. *(Amended 2026-08-22: half right. Ordinary requests
+  indeed did not want it and did not get it. But the three **control** frames turned out to
+  need the bypass not for latency but for liveness — an approval answer behind the slot waits
+  on the turn that is waiting on the approval. §3.1's dated amendment rules exactly that
+  narrowing, and nothing wider.)*
 
 To **actively retire** on that day, recorded here so it lands in the server split's brief:
 
 - The burst explanation in `/help` and any "events arrive after the turn completes" notice —
-  once false, each becomes a lie the day it stops being true.
+  once false, each becomes a lie the day it stops being true. *(Done, 2026-08-22, in two
+  stages. Stage one retired the burst notice when the server split landed and replaced it with
+  the honest CLIENT-side gap — "no affordance … auto-denied". Stage two, the same day, retired
+  THAT notice when the affordances landed, along with `session::escape`'s
+  "mid-turn interrupt requires the server reader/writer split" line and the composer
+  placeholder's "input will be queued" (false against a steering server). The tripwire test in
+  `command.rs` now asserts the retirement in the other direction — `HELP` must NOT contain
+  "no affordance" or "auto-denied" — and `/help` documents the keys instead.)*
 - The layer-2 test that asserts the burst *is* a burst (all turn events render only after the
   turn completes — the notifications still precede the `TurnSubmitted` response, per server
   spec §6.2) inverts into the streaming assertion (events render live, mid-turn). The test

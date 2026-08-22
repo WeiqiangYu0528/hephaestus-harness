@@ -2184,6 +2184,62 @@ mod tests {
         }
     }
 
+    // The interrupt's ACTUAL end, verified rather than assumed: `TurnEnded { Aborted }`
+    // streams in behind the ack (server-crate.md §6.4.5c — `Interrupted` is reserved for
+    // crash recovery and must never be used for a live interrupt) and the chat renders it
+    // through the EXISTING `TurnNote` path, with no new machinery and no double notice.
+    #[test]
+    fn an_interrupted_turn_ends_as_aborted_through_the_existing_turn_note_path() {
+        let mut app = app_with(Capabilities::v1_with_controls());
+        app.set_session(summary(None));
+        app.ui_mut().subscribed = true;
+        let effects = app.submit_line("run the tests".to_string());
+        perform(&mut app, &effects);
+        let effects = app.interrupt_turn();
+        perform(&mut app, &effects);
+        app.update(frame(json!({
+            "jsonrpc": "2.0", "id": 2,
+            "result": {"type": "interrupted", "session": "s1"}
+        })));
+
+        // The turn's own close, on the stream.
+        app.update(frame(json!({
+            "jsonrpc": "2.0", "method": "stream/event",
+            "params": {"session": "s1", "event": {
+                "seq": 9, "session": "s1", "at": 0,
+                "body": {"journal": {"type": "turn_ended", "turn": 0, "reason": "aborted"}}}}
+        })));
+        assert!(
+            app.chat().items().iter().any(|i| matches!(
+                i,
+                ChatItem::TurnNote { turn, reason }
+                    if *turn == TurnId(0) && *reason == TurnEndReason::Aborted
+            )),
+            "{:?}",
+            app.chat().items()
+        );
+
+        // And `turn/submit`'s own answer, reporting the aborted reason, adds NO second
+        // notice while subscribed — the stream already said it.
+        let notes = app
+            .chat()
+            .items()
+            .iter()
+            .filter(|i| matches!(i, ChatItem::TurnNote { .. }))
+            .count();
+        app.update(turn_submitted(1, 0, "aborted"));
+        assert_eq!(app.turn(), TurnState::Idle);
+        assert_eq!(
+            app.chat()
+                .items()
+                .iter()
+                .filter(|i| matches!(i, ChatItem::TurnNote { .. }))
+                .count(),
+            notes,
+            "the response must not double the stream's own turn note"
+        );
+    }
+
     // ------------------------------------------------------------------------------
     // MID-TURN STEERING (server-crate.md §6.4.5b; tui-crate.md §10's retirement)
     // ------------------------------------------------------------------------------
