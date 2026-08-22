@@ -7,15 +7,18 @@
 //! journal logs is bookkeeping and stays hidden from the chat view — the same move
 //! `ContextView` makes over the log, applied to presentation (spec §5 (v2)).
 //!
-//! One deliberate exception to append-only lives here: a [`ToolCard`] updates **in place**
-//! when its `ToolResult` arrives, matched by `ToolCallId`. That is presentation state, not
-//! log state — the log the projection reads is still append-only, exactly as a projection's
-//! `Shadow` handling is (spec §5 (v2)). The card index is a reverse `Vec` scan, never a
-//! `HashMap` (workspace invariant: no `HashMap` anywhere order can reach output).
+//! Deliberate exceptions to append-only live here: a [`ToolCard`] updates **in place**
+//! when its `ToolResult` arrives, matched by `ToolCallId`, and a [`ChatItem::Streaming`]
+//! item GROWS in place as `StreamDelta` journal events arrive (server spec §6.4.2 flushes
+//! them at append-commit time, mid-generation) and is replaced in place by its step's
+//! `AssistantMessage`. That is presentation state, not log state — the log the projection
+//! reads is still append-only, exactly as a projection's `Shadow` handling is
+//! (spec §5.6 (v2)). Both lookups are reverse `Vec` scans, never a `HashMap` (workspace
+//! invariant: no `HashMap` anywhere order can reach output).
 
 use hephaestus_events::{
-    ContentBlock, Event, EventBody, JournalEvent, ShadowCause, SurfaceEvent, SyntheticReason,
-    ToolCallId, TurnEndReason, TurnId, UserOrigin,
+    ContentBlock, Delta, Event, EventBody, JournalEvent, ShadowCause, StepId, SurfaceEvent,
+    SyntheticReason, ToolCallId, TurnEndReason, TurnId, UserOrigin,
 };
 use hephaestus_protocol::{ContextView, RepairAction, RpcError};
 
@@ -119,6 +122,22 @@ pub enum ChatItem {
         /// Joined `ContentBlock::Text` text ("" when none).
         text: String,
     },
+    /// An assistant response STILL STREAMING (spec §5.6 (v2): the chat projection is
+    /// presentation state, deterministically rebuildable from the stream — so an item may
+    /// grow in place as `StreamDelta` journal events arrive, exactly as a tool card
+    /// resolves in place). Created by the step's first delta (or pre-created empty by
+    /// `RequestStarted`, rendering as the "thinking…" shimmer) and REPLACED in place by the
+    /// step's `AssistantMessage` surface event — the deltas and the final message carry the
+    /// same content (server spec §6.4.2's append-commit flush), so the swap is seamless and
+    /// replay-from-0 folds to the identical final `ChatLog`.
+    Streaming {
+        /// The step whose model request is streaming — the delta-to-item match key.
+        step: StepId,
+        /// Accumulated `Delta::Thinking` text so far.
+        thinking: String,
+        /// Accumulated `Delta::Text` text so far.
+        text: String,
+    },
     /// A tool-call card, appended in the `AssistantMessage`'s declared order and updated in
     /// place by its `ToolResult` (spec §5 (v2)).
     Tool(ToolCard),
@@ -159,10 +178,12 @@ pub enum ChatItem {
 }
 
 /// The chat view's item list. Append-mostly: the in-place mutations are
-/// [`ChatLog::push_event`]'s tool-card resolution (see the module doc) and the local-echo
-/// reconciliation ([`EchoState`]) — both presentation state over an untouched log
-/// (spec §5.6 (v2)). Items are never removed or reordered, so the pending-echo indices
-/// stay valid for the log's whole life.
+/// [`ChatLog::push_event`]'s tool-card resolution (see the module doc), the local-echo
+/// reconciliation ([`EchoState`]), and the streaming item's growth and in-place
+/// resolution ([`ChatItem::Streaming`]) — all presentation state over an untouched log
+/// (spec §5.6 (v2)). Items are never reordered; the ONE removal is a [`ChatItem::Streaming`]
+/// item whose request failed or whose `AssistantMessage` carried no content
+/// ([`ChatLog::remove_streaming`]), which fixes up the pending-echo indices it shifts.
 #[derive(Clone, PartialEq, Debug, Default)]
 pub struct ChatLog {
     items: Vec<ChatItem>,
@@ -294,8 +315,23 @@ impl ChatLog {
                 SurfaceEvent::AssistantMessage(m) => {
                     let thinking = thinking_of(&m.content);
                     let text = text_of(&m.content);
+                    // RESOLVE the step's streaming item (spec §5.6 (v2)): the deltas and
+                    // the final message carry the same content (server spec §6.4.2), so
+                    // replacing in place is visually seamless — and replay-from-0 (which
+                    // folds the same deltas then the same message) lands on the identical
+                    // final ChatLog as live arrival.
+                    let streaming = self.find_streaming(m.step);
                     if !thinking.is_empty() || !text.is_empty() {
-                        self.push(ChatItem::Assistant { thinking, text });
+                        let item = ChatItem::Assistant { thinking, text };
+                        match streaming {
+                            Some(index) => self.items[index] = item,
+                            None => self.push(item),
+                        }
+                    } else if streaming.is_some() {
+                        // A call-only message never yields an empty Assistant item
+                        // (existing rule); a leftover streaming item (a bare shimmer, or
+                        // ignored ToolArgs deltas) would render as a stuck cursor.
+                        self.remove_streaming(m.step);
                     }
                     // One card per declared call, in declared order (spec §5 (v2)).
                     for call in &m.calls {
@@ -332,7 +368,34 @@ impl ChatLog {
                         error.message
                     )));
                 }
-                JournalEvent::RequestFailed { error, .. } => {
+                // STREAMING (spec §5.6 (v2) + server spec §6.4.2): the server flushes
+                // every event at append-commit time, so StreamDelta journal events arrive
+                // AS THE MODEL GENERATES — the one journal kind the chat view shows as
+                // content rather than hiding as bookkeeping. Each delta grows the step's
+                // streaming item in place; `ToolArgs` fragments stay hidden (the tool card
+                // appears when the `AssistantMessage` declares its calls).
+                JournalEvent::StreamDelta { step, delta, .. } => match delta {
+                    Delta::Text { text } => self.append_delta(*step, "", text),
+                    Delta::Thinking { text } => self.append_delta(*step, text, ""),
+                    Delta::ToolArgs { .. } => {}
+                },
+                // A request opening before any delta pre-creates the step's streaming item
+                // empty — rendered as the "thinking…" shimmer line (spec §5.6 (v2)).
+                JournalEvent::RequestStarted { step, .. } => {
+                    if self.find_streaming(*step).is_none() {
+                        self.push(ChatItem::Streaming {
+                            step: *step,
+                            thinking: String::new(),
+                            text: String::new(),
+                        });
+                    }
+                }
+                JournalEvent::RequestFailed { step, error } => {
+                    // The failed request's streaming item goes away whole — a retry
+                    // re-streams the response from its beginning, so keeping the partial
+                    // text would double it (spec §5.6 (v2)); the warning below is what
+                    // remains on screen.
+                    self.remove_streaming(*step);
                     self.push(ChatItem::Warning(format!(
                         "request failed: {}",
                         error.message
@@ -344,6 +407,51 @@ impl ChatLog {
                 // (spec §5 (v2)); it stays reachable whole through `/wire` and `/log`.
                 _ => {}
             },
+        }
+    }
+
+    /// The index of `step`'s streaming item, if one exists — a reverse `Vec` scan, exactly
+    /// like the tool-card lookup (no `HashMap`, workspace invariant). Reverse because the
+    /// live step's item is always nearest the tail.
+    fn find_streaming(&self, step: StepId) -> Option<usize> {
+        self.items
+            .iter()
+            .rposition(|item| matches!(item, ChatItem::Streaming { step: s, .. } if *s == step))
+    }
+
+    /// Append one delta's fragments to `step`'s streaming item, creating the item at the
+    /// tail on the step's first delta (spec §5.6 (v2): in-place growth is presentation
+    /// state, same as a tool card resolving).
+    fn append_delta(&mut self, step: StepId, thinking_fragment: &str, text_fragment: &str) {
+        let index = match self.find_streaming(step) {
+            Some(index) => index,
+            None => {
+                self.push(ChatItem::Streaming {
+                    step,
+                    thinking: String::new(),
+                    text: String::new(),
+                });
+                self.items.len() - 1
+            }
+        };
+        if let ChatItem::Streaming { thinking, text, .. } = &mut self.items[index] {
+            thinking.push_str(thinking_fragment);
+            text.push_str(text_fragment);
+        }
+    }
+
+    /// Remove `step`'s streaming item, if any — the ONE removal the chat log performs
+    /// (see the struct doc): a failed request's partial response, or a bare item whose
+    /// `AssistantMessage` carried no content. Pending-echo indices past the removed slot
+    /// shift down by one and are fixed up here, so the echo bookkeeping stays valid.
+    fn remove_streaming(&mut self, step: StepId) {
+        if let Some(index) = self.find_streaming(step) {
+            self.items.remove(index);
+            for echo_index in &mut self.pending_echoes {
+                if *echo_index > index {
+                    *echo_index -= 1;
+                }
+            }
         }
     }
 
@@ -987,5 +1095,313 @@ mod tests {
         assert_eq!(args_summary("glob", &json!({})), "");
         // A bash call missing its command falls to the JSON arm, never panics.
         assert_eq!(args_summary("bash", &json!({"cmd": "x"})), r#"{"cmd":"x"}"#);
+    }
+
+    // --- Streaming (spec §5.6 (v2) + server spec §6.4.2) --------------------------------
+
+    /// A canned `StreamDelta` journal event for `step`.
+    fn delta_event(step: StepId, delta: Delta) -> Event {
+        event(EventBody::Journal(JournalEvent::StreamDelta {
+            step,
+            block: 0,
+            delta,
+        }))
+    }
+
+    /// A canned `RequestStarted` journal event for `step`.
+    fn request_started(step: StepId) -> Event {
+        event(EventBody::Journal(JournalEvent::RequestStarted {
+            step,
+            model: "sonnet".to_string(),
+            prefix_digest: String::new(),
+            params_digest: String::new(),
+        }))
+    }
+
+    /// A canned `RequestFailed` journal event for `step`.
+    fn request_failed(step: StepId) -> Event {
+        event(EventBody::Journal(JournalEvent::RequestFailed {
+            step,
+            error: HarnessError {
+                class: ErrorClass::Overloaded,
+                recovery: Recovery::Retry,
+                message: "provider overloaded".to_string(),
+                retry_after_ms: None,
+                source: ErrorSource::Harness,
+            },
+        }))
+    }
+
+    /// A canned `AssistantMessage` at `step` with thinking + text and no calls.
+    fn assistant_at(step: StepId, thinking: &str, text: &str) -> Event {
+        let mut content = Vec::new();
+        if !thinking.is_empty() {
+            content.push(ContentBlock::Thinking {
+                text: thinking.to_string(),
+                signature: None,
+            });
+        }
+        if !text.is_empty() {
+            content.push(ContentBlock::text(text));
+        }
+        event(EventBody::Surface(SurfaceEvent::AssistantMessage(
+            AssistantMessage {
+                step,
+                content,
+                calls: vec![],
+                stop_reason: StopReason::EndTurn,
+                source_deltas: vec![],
+            },
+        )))
+    }
+
+    // The step's FIRST delta creates the streaming item; later deltas grow it in place,
+    // text and thinking each appending to their own accumulator, in arrival order.
+    #[test]
+    fn first_delta_creates_the_streaming_item_and_later_deltas_append_in_order() {
+        let step = StepId::new(0, 0);
+        let mut chat = ChatLog::new();
+        chat.push_event(&delta_event(
+            step,
+            Delta::Thinking {
+                text: "hmm ".into(),
+            },
+        ));
+        assert_eq!(
+            chat.items(),
+            &[ChatItem::Streaming {
+                step,
+                thinking: "hmm ".to_string(),
+                text: String::new(),
+            }],
+            "the first delta created the item"
+        );
+        chat.push_event(&delta_event(
+            step,
+            Delta::Thinking {
+                text: "a fixture".into(),
+            },
+        ));
+        chat.push_event(&delta_event(step, Delta::Text { text: "on ".into() }));
+        chat.push_event(&delta_event(step, Delta::Text { text: "it".into() }));
+        // ToolArgs fragments are hidden — the card appears with the AssistantMessage.
+        chat.push_event(&delta_event(
+            step,
+            Delta::ToolArgs {
+                call: ToolCallId::new("t1"),
+                json_fragment: "{\"comm".to_string(),
+            },
+        ));
+        assert_eq!(
+            chat.items(),
+            &[ChatItem::Streaming {
+                step,
+                thinking: "hmm a fixture".to_string(),
+                text: "on it".to_string(),
+            }],
+            "one item, grown in place, ToolArgs ignored"
+        );
+    }
+
+    // The step's AssistantMessage REPLACES the streaming item in place: index stable, no
+    // duplicate item — and the declared calls' cards append after it, as always.
+    #[test]
+    fn assistant_message_replaces_the_streaming_item_in_place() {
+        let step = StepId::new(0, 0);
+        let mut chat = ChatLog::new();
+        chat.push_event(&human_message("go"));
+        chat.push_event(&delta_event(
+            step,
+            Delta::Text {
+                text: "on it".into(),
+            },
+        ));
+        assert_eq!(chat.len(), 2);
+
+        chat.push_event(&event(EventBody::Surface(SurfaceEvent::AssistantMessage(
+            AssistantMessage {
+                step,
+                content: vec![ContentBlock::text("on it")],
+                calls: vec![call("t1", "bash", json!({"command": "cargo test"}))],
+                stop_reason: StopReason::ToolUse,
+                source_deltas: vec![],
+            },
+        ))));
+        assert_eq!(chat.len(), 3, "replaced in place + one card, no duplicate");
+        assert_eq!(
+            chat.items()[1],
+            ChatItem::Assistant {
+                thinking: String::new(),
+                text: "on it".to_string(),
+            },
+            "the streaming item's index now holds the event-backed Assistant item"
+        );
+        assert!(matches!(&chat.items()[2], ChatItem::Tool(_)));
+    }
+
+    // REPLAY EQUIVALENCE (spec §5.6 (v2): the projection is deterministically rebuildable):
+    // folding the deltas then the message lands on the identical final ChatLog as folding
+    // the message alone — live arrival and replay-from-0 agree.
+    #[test]
+    fn replay_of_deltas_plus_message_equals_message_only_in_final_state() {
+        let step = StepId::new(0, 0);
+        let message = event(EventBody::Surface(SurfaceEvent::AssistantMessage(
+            AssistantMessage {
+                step,
+                content: vec![
+                    ContentBlock::Thinking {
+                        text: "hmm a fixture".to_string(),
+                        signature: None,
+                    },
+                    ContentBlock::text("on it"),
+                ],
+                calls: vec![call("t1", "bash", json!({"command": "cargo test"}))],
+                stop_reason: StopReason::ToolUse,
+                source_deltas: vec![],
+            },
+        )));
+
+        let mut live = ChatLog::new();
+        live.push_event(&request_started(step));
+        live.push_event(&delta_event(
+            step,
+            Delta::Thinking {
+                text: "hmm ".into(),
+            },
+        ));
+        live.push_event(&delta_event(
+            step,
+            Delta::Thinking {
+                text: "a fixture".into(),
+            },
+        ));
+        live.push_event(&delta_event(step, Delta::Text { text: "on ".into() }));
+        live.push_event(&delta_event(step, Delta::Text { text: "it".into() }));
+        live.push_event(&message);
+
+        let mut replay = ChatLog::new();
+        replay.push_event(&message);
+
+        assert_eq!(live, replay, "deltas + message ≡ message-only, final state");
+    }
+
+    // A multi-step turn: two request cycles yield two items, each growing then resolving
+    // independently — the step id is the match key.
+    #[test]
+    fn multi_step_turn_streams_and_resolves_one_item_per_step() {
+        let step0 = StepId::new(0, 0);
+        let step1 = StepId::new(0, 1);
+        let mut chat = ChatLog::new();
+
+        chat.push_event(&request_started(step0));
+        chat.push_event(&delta_event(
+            step0,
+            Delta::Text {
+                text: "looking".into(),
+            },
+        ));
+        chat.push_event(&assistant_at(step0, "", "looking"));
+
+        chat.push_event(&request_started(step1));
+        chat.push_event(&delta_event(
+            step1,
+            Delta::Text {
+                text: "found ".into(),
+            },
+        ));
+        assert_eq!(
+            chat.items(),
+            &[
+                ChatItem::Assistant {
+                    thinking: String::new(),
+                    text: "looking".to_string(),
+                },
+                ChatItem::Streaming {
+                    step: step1,
+                    thinking: String::new(),
+                    text: "found ".to_string(),
+                },
+            ],
+            "step 0 resolved, step 1 streaming — matched by step"
+        );
+        chat.push_event(&delta_event(step1, Delta::Text { text: "it".into() }));
+        chat.push_event(&assistant_at(step1, "", "found it"));
+        assert_eq!(
+            chat.items(),
+            &[
+                ChatItem::Assistant {
+                    thinking: String::new(),
+                    text: "looking".to_string(),
+                },
+                ChatItem::Assistant {
+                    thinking: String::new(),
+                    text: "found it".to_string(),
+                },
+            ],
+            "two request cycles → two items, each resolved"
+        );
+    }
+
+    // RequestStarted pre-creates the empty shimmer item; RequestFailed clears it (the
+    // warning line remains) — and the removal fixes up a pending echo's index, so a later
+    // confirming event still reconciles the right item.
+    #[test]
+    fn request_failed_clears_a_bare_shimmer_item_and_echoes_survive() {
+        let step = StepId::new(0, 0);
+        let mut chat = ChatLog::new();
+        chat.push_event(&request_started(step));
+        assert_eq!(
+            chat.items(),
+            &[ChatItem::Streaming {
+                step,
+                thinking: String::new(),
+                text: String::new(),
+            }],
+            "RequestStarted pre-created the shimmer item"
+        );
+        // A queued submit echoes while the request runs: its index is AFTER the shimmer.
+        chat.push_pending_echo("queued line");
+
+        chat.push_event(&request_failed(step));
+        assert_eq!(
+            chat.items(),
+            &[
+                ChatItem::User {
+                    text: "queued line".to_string(),
+                    echo: EchoState::Pending,
+                },
+                ChatItem::Warning("request failed: provider overloaded".to_string()),
+            ],
+            "the shimmer is gone; the warning renders; the echo survived the shift"
+        );
+        // The echo's tracked index shifted with the removal: it still reconciles.
+        chat.push_event(&human_message("queued line"));
+        assert_eq!(
+            chat.items()[0],
+            ChatItem::User {
+                text: "queued line".to_string(),
+                echo: EchoState::Confirmed,
+            }
+        );
+    }
+
+    // A call-only AssistantMessage (no content) removes its leftover streaming item — the
+    // existing no-empty-Assistant-item rule, extended so no stuck cursor survives.
+    #[test]
+    fn call_only_message_removes_the_bare_streaming_item() {
+        let step = StepId::new(0, 0);
+        let mut chat = ChatLog::new();
+        chat.push_event(&request_started(step));
+        chat.push_event(&event(EventBody::Surface(SurfaceEvent::AssistantMessage(
+            AssistantMessage {
+                step,
+                content: vec![],
+                calls: vec![call("t1", "bash", json!({"command": "ls"}))],
+                stop_reason: StopReason::ToolUse,
+                source_deltas: vec![],
+            },
+        ))));
+        assert_eq!(chat.len(), 1, "the bare streaming item did not survive");
+        assert!(matches!(chat.items()[0], ChatItem::Tool(_)));
     }
 }

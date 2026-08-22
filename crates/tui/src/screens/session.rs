@@ -769,6 +769,57 @@ mod tests {
         );
     }
 
+    /// A canned `stream/event` StreamDelta text-fragment notification at `seq`.
+    fn delta_event(app: &mut App<Vec<u8>>, seq: u64, text: &str) {
+        let effects = app.update(frame_event(json!({
+            "jsonrpc": "2.0",
+            "method": "stream/event",
+            "params": {"session": "s1", "event": {
+                "seq": seq, "session": "s1", "at": 0,
+                "body": {"journal": {"type": "stream_delta",
+                    "step": {"turn": 0, "step": 0}, "block": 0,
+                    "delta": {"type": "text", "text": text}}}
+            }}
+        })));
+        assert!(effects.is_empty());
+    }
+
+    // Streaming (spec §5.6 (v2) + server spec §6.4.2): pinned to the bottom, the viewport
+    // follows ONE item growing line by line — the pin logic operates on line counts, so a
+    // growing item behaves like appended items — and scrolled up it does not jump.
+    #[test]
+    fn pinned_follows_a_growing_streaming_item_and_scrolled_up_does_not_jump() {
+        let mut app = app();
+        for i in 0..20 {
+            user_event(&mut app, i, &format!("line {i}"));
+        }
+        // One streaming item that grows a new line per delta.
+        delta_event(&mut app, 20, "delta 0");
+        for i in 1..8u64 {
+            delta_event(&mut app, 20 + i, &format!("\ndelta {i}"));
+        }
+        let rows = snapshot(&mut app, 40, 8);
+        assert!(
+            rows.iter().any(|r| r.contains("delta 7▌")),
+            "pinned: the growing item's tail (and its cursor) is visible: {rows:?}"
+        );
+
+        // Scroll up: the window detaches, and further growth does not move it.
+        assert!(app.update(key(KeyCode::PageUp)).is_empty());
+        let scrolled = snapshot(&mut app, 40, 8);
+        assert!(
+            !scrolled.iter().any(|r| r.contains("delta 7")),
+            "{scrolled:?}"
+        );
+        delta_event(&mut app, 28, "\ndelta 8");
+        let after = snapshot(&mut app, 40, 8);
+        assert_eq!(
+            scrolled[..6],
+            after[..6],
+            "scrolled up, a growing item does not jump the viewport"
+        );
+    }
+
     // Plan Task 7 test (3): `Running` shows spinner and elapsed time in the v2 status bar.
     #[test]
     fn running_state_shows_spinner_and_elapsed_time_in_the_status_bar() {

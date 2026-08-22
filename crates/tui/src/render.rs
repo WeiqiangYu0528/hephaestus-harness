@@ -1038,6 +1038,35 @@ pub fn render_chat_item(item: &ChatItem, current_session: Option<&str>) -> Vec<L
             lines.extend(render_markdown_lite(text));
             lines
         }
+        // A response still streaming (spec §5.6 (v2): the projection is presentation
+        // state, so this item grows in place as StreamDelta events arrive — server spec
+        // §6.4.2 flushes them at append-commit time). Rendered exactly like the final
+        // Assistant item — thinking dim/italic, text through markdown-lite (whose
+        // unterminated-fence handling makes a half-arrived code block safe) — plus a dim
+        // "▌" cursor so the growth reads as live typing. A still-empty item (pre-created
+        // by RequestStarted, no delta yet) renders as the "thinking…" shimmer line.
+        ChatItem::Streaming { thinking, text, .. } => {
+            let mut lines = Vec::new();
+            for l in thinking.lines() {
+                lines.push(Line::from(Span::styled(
+                    l.to_string(),
+                    dim().add_modifier(Modifier::ITALIC),
+                )));
+            }
+            if !text.is_empty() {
+                lines.extend(render_markdown_lite(text));
+            }
+            match lines.last_mut() {
+                // The shimmer: the first spinner frame, static (the status bar owns the
+                // animated one — spec §5 (v2)), plus the honest "thinking…" label.
+                None => lines.push(Line::from(Span::styled(
+                    format!("{} thinking…", SPINNER_FRAMES[0]),
+                    dim(),
+                ))),
+                Some(last) => last.spans.push(Span::styled("▌".to_string(), dim())),
+            }
+            lines
+        }
         ChatItem::Tool(card) => render_tool_card(card),
         // The item-only fallback line; the session screen renders the `Preamble`'s
         // projection as the full welcome header instead (`render_welcome`, spec §5 (v2)),
@@ -2082,5 +2111,99 @@ mod tests {
             None,
         ));
         assert_eq!(text, "turn 3 ended: aborted");
+    }
+
+    // --- Streaming items (spec §5.6 (v2) + server spec §6.4.2) ------------------------
+
+    /// A mid-stream fixture: thinking arrived whole, text has a HALF-ARRIVED fenced code
+    /// block (the fence opened, no close yet).
+    fn mid_stream_item() -> crate::chat::ChatItem {
+        crate::chat::ChatItem::Streaming {
+            step: StepId::new(0, 0),
+            thinking: "the test needs a fixture".to_string(),
+            text: "running:\n```sh\ncargo test".to_string(),
+        }
+    }
+
+    // The streaming item renders like the final Assistant item — thinking dim/italic,
+    // text through markdown-lite — and a half-open fence mid-stream renders as fence-open
+    // code lines, no panic; the dim "▌" cursor marks the live tail.
+    #[test]
+    fn streaming_item_renders_half_open_fence_with_cursor() {
+        let lines = render_chat_item(&mid_stream_item(), None);
+        assert_eq!(line_text(&lines[0]), "the test needs a fixture");
+        assert_eq!(
+            lines[0].spans[0].style.add_modifier,
+            Modifier::DIM | Modifier::ITALIC,
+            "thinking is dim/italic, as the final rendering does"
+        );
+        assert_eq!(line_text(&lines[1]), "running:");
+        assert_eq!(line_text(&lines[2]), "  ╭─ sh");
+        assert_eq!(
+            line_text(&lines[3]),
+            "  │ cargo test▌",
+            "the half-arrived code line renders behind the fence gutter, cursor at the tail"
+        );
+        let cursor = lines[3].spans.last().expect("cursor span");
+        assert_eq!(cursor.content.as_ref(), "▌");
+        assert_eq!(
+            cursor.style.add_modifier,
+            Modifier::DIM,
+            "the cursor is dim"
+        );
+    }
+
+    // The cursor exists only WHILE streaming: the resolved Assistant item (same content)
+    // renders without it.
+    #[test]
+    fn streaming_cursor_absent_from_the_resolved_assistant_item() {
+        let resolved = render_chat_item(
+            &crate::chat::ChatItem::Assistant {
+                thinking: "the test needs a fixture".to_string(),
+                text: "running:\n```sh\ncargo test".to_string(),
+            },
+            None,
+        );
+        assert!(
+            !block_text(&resolved).contains('▌'),
+            "no cursor after resolve: {resolved:?}"
+        );
+    }
+
+    // A still-empty streaming item (pre-created by RequestStarted, no delta yet) renders
+    // as the dim "thinking…" shimmer line (spec §5.6 (v2)).
+    #[test]
+    fn empty_streaming_item_renders_the_thinking_shimmer() {
+        let lines = render_chat_item(
+            &crate::chat::ChatItem::Streaming {
+                step: StepId::new(0, 0),
+                thinking: String::new(),
+                text: String::new(),
+            },
+            None,
+        );
+        assert_eq!(lines.len(), 1);
+        assert_eq!(
+            line_text(&lines[0]),
+            format!("{} thinking…", SPINNER_FRAMES[0])
+        );
+        assert_eq!(lines[0].spans[0].style.add_modifier, Modifier::DIM);
+    }
+
+    // TestBackend snapshot of a mid-stream state — the streaming item on an actual
+    // terminal buffer (plan's snapshot shape: text content, not per-cell styling).
+    #[test]
+    fn mid_stream_state_snapshot() {
+        let rows = snapshot(render_chat_item(&mid_stream_item(), None), 40, 5);
+        assert_eq!(
+            rows,
+            vec![
+                "the test needs a fixture",
+                "running:",
+                "  ╭─ sh",
+                "  │ cargo test▌",
+                "",
+            ]
+        );
     }
 }
