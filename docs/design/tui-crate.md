@@ -315,9 +315,12 @@ honesty rules exist to protect (the same instinct as `Enforcement::Unenforced` i
 *(Amended 2026-08-22: the split LANDED — server spec §6.4, server-split-plan.md Tasks 1–11.
 Production servers now stream at append time and advertise `Steering` and `Approvals`
 served, so this section's server-side premises are historical; the §4 capability gate opens
-on the handshake exactly as designed, and what remains is the client work §10 lists — the
-approval prompt, the steer affordance, the notice retirements — owned by the follow-up
-client plan.)*
+on the handshake exactly as designed. The client work §10 listed — the approval prompt, the
+steer affordance, the notice retirements — landed the same day; see §10's dated marks and
+§3.1's amendment. What survives this section unchanged is its RULE, not its examples: **a
+control is rendered only when its capability is served**, which is why Esc still refuses to
+interrupt a server advertising `Steering` as `not_yet_served`, and why `Compaction` still has
+no affordance.)*
 
 ---
 
