@@ -458,9 +458,17 @@ pub fn render_notification(n: &Notification) -> String {
             session: _,
             request,
         } => {
+            // The tool and its arguments come FIRST — the REPL is a conformance tool, but a
+            // human still reads this line, and a prompt that names only the policy's reason is
+            // the bug server-crate.md §6.4.5a's 2026-08-22 amendment fixed. `args` verbatim.
             format!(
-                "{NOTE}approval {}  {} (policy: {})\n",
-                approval.0, request.summary, request.policy,
+                "{NOTE}approval {}  {} {}\n{NOTE}  {} (policy: {})\n",
+                approval.0,
+                request.name,
+                serde_json::to_string(&request.args)
+                    .unwrap_or_else(|_| "<unrenderable args>".to_string()),
+                request.summary,
+                request.policy,
             )
         }
     }
@@ -876,6 +884,8 @@ mod tests {
             session: SessionId::new("s1"),
             request: ApprovalPrompt {
                 call: ToolCallId::new("t1"),
+                name: "bash".to_string(),
+                args: serde_json::json!({ "command": "echo hi" }),
                 summary: "do a thing".to_string(),
                 policy: "policy-x".to_string(),
             },

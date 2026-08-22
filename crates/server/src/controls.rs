@@ -412,6 +412,14 @@ impl ControlInbox {
             session,
             request: WireApprovalPrompt {
                 call: prompt.call.id,
+                // The WHAT, carried through unnarrowed (spec §6.4.5a, amended 2026-08-22).
+                // This used to stop at `call`, dropping the `name`/`args` `core`'s
+                // `ApprovalPrompt` already carried — so the client could only show a tool-call
+                // id and the policy's reason, and a human was asked to authorise a command
+                // nothing on screen named. Verbatim clone, no summarising: what is approved
+                // and what runs must be the same text.
+                name: prompt.call.name.clone(),
+                args: prompt.call.args.clone(),
                 summary: prompt.summary,
                 policy: POLICY_LABEL.to_string(),
             },
@@ -547,5 +555,119 @@ impl Approver for ChannelApprover {
         // the only accessor of the `RefCell` and it is *here* until the wait returns; the
         // reader thread feeds the channel's `Sender`, never the inbox.
         self.inbox.borrow_mut().request_approval(prompt)
+    }
+}
+#[cfg(test)]
+mod tests {
+    use hephaestus_events::ToolCallRef;
+
+    use super::*;
+
+    /// THE BUG, pinned (spec §6.4.5a, amended 2026-08-22). `core`'s `ApprovalPrompt` carries
+    /// the whole `ToolCallRef`; this seam used to narrow it down to `call.id` alone, so the
+    /// wire prompt named a tool-call id and a policy reason and nothing else — the user could
+    /// not see the command they were being asked to approve. The FULL command, tail included,
+    /// must reach the wire prompt verbatim.
+    #[test]
+    fn the_wire_prompt_carries_the_bash_command_in_full() {
+        let command = "curl -s --max-time 10 \"https://wttr.in/Vancouver?format=j1\"";
+
+        let mut inbox = ControlInbox::new();
+        let to_inbox = inbox.connect();
+        let (writer, frames) = mpsc::channel();
+        inbox.attach_writer(writer);
+        inbox.begin_turn(SessionId::new("s1"), DrainMode::OneAtATime);
+
+        // Pre-loaded so the wait returns on the answer, not on a timer: the notification is
+        // pushed before the block, so it is already in `frames` either way.
+        to_inbox
+            .send(Inbound::Frame(ClientMessage {
+                jsonrpc: JsonRpcVersion,
+                id: Some(RequestId::Number(9)),
+                request: Request::ApprovalResponse {
+                    approval: ApprovalId(0),
+                    decision: ApprovalDecision::AllowOnce,
+                },
+            }))
+            .expect("the inbox holds the receiver");
+
+        let decision = inbox.request_approval(ApprovalPrompt {
+            call: ToolCallRef {
+                id: ToolCallId::new("call_yo7r2z80"),
+                slot: 0,
+                name: "bash".to_string(),
+                args: serde_json::json!({ "command": command }),
+            },
+            summary: "curl: name or an argument is not a resolvable literal".to_string(),
+        });
+        assert_eq!(decision, ApprovalDecision::AllowOnce);
+
+        let prompt = frames
+            .try_iter()
+            .find_map(|frame| match frame {
+                ServerMessage::Notification(n) => match n.notification {
+                    Notification::ApprovalRequest { request, .. } => Some(request),
+                    _ => None,
+                },
+                ServerMessage::Response(_) => None,
+            })
+            .expect("the approval/request notification was pushed");
+
+        assert_eq!(prompt.call, ToolCallId::new("call_yo7r2z80"));
+        assert_eq!(prompt.name, "bash");
+        assert_eq!(
+            prompt.args,
+            serde_json::json!({ "command": command }),
+            "the arguments reach the client verbatim — this is what the human authorises"
+        );
+        assert_eq!(
+            prompt.summary, "curl: name or an argument is not a resolvable literal",
+            "the policy's reason is still the WHY"
+        );
+        assert_eq!(prompt.policy, POLICY_LABEL);
+    }
+
+    /// Not just `bash`: whatever tool the model named, the name and the arguments both cross
+    /// the seam unnarrowed, so a client can present any call honestly.
+    #[test]
+    fn a_non_bash_call_crosses_the_seam_with_its_arguments_too() {
+        let mut inbox = ControlInbox::new();
+        let to_inbox = inbox.connect();
+        let (writer, frames) = mpsc::channel();
+        inbox.attach_writer(writer);
+        inbox.begin_turn(SessionId::new("s1"), DrainMode::OneAtATime);
+        to_inbox
+            .send(Inbound::Frame(ClientMessage {
+                jsonrpc: JsonRpcVersion,
+                id: Some(RequestId::Number(1)),
+                request: Request::ApprovalResponse {
+                    approval: ApprovalId(0),
+                    decision: ApprovalDecision::Deny,
+                },
+            }))
+            .expect("the inbox holds the receiver");
+
+        inbox.request_approval(ApprovalPrompt {
+            call: ToolCallRef {
+                id: ToolCallId::new("call_2"),
+                slot: 1,
+                name: "write".to_string(),
+                args: serde_json::json!({ "path": "/etc/hosts", "content": "127.0.0.1 x" }),
+            },
+            summary: "write outside the workspace".to_string(),
+        });
+
+        let prompt = frames
+            .try_iter()
+            .find_map(|frame| match frame {
+                ServerMessage::Notification(n) => match n.notification {
+                    Notification::ApprovalRequest { request, .. } => Some(request),
+                    _ => None,
+                },
+                ServerMessage::Response(_) => None,
+            })
+            .expect("the approval/request notification was pushed");
+        assert_eq!(prompt.name, "write");
+        assert_eq!(prompt.args["path"], "/etc/hosts");
     }
 }

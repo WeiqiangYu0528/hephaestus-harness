@@ -1044,6 +1044,37 @@ supplies `ChannelApprover` (in `server::controls`), which on `request(prompt)`:
    `rpc.rs:140-149`). Note the order on the wire: the gate's `ApprovalRequested` journal event
    was appended — and therefore flushed as `stream/event` (§6.4.2) — *before* this
    notification.
+
+   *(Amended 2026-08-22 — **the wire prompt was dropping the arguments**, and a user hit it.
+   `core::ApprovalPrompt` carries the whole `ToolCallRef` (`{ id, slot, name, args }`), but the
+   wire `ApprovalPrompt` was only `{ call, summary, policy }`, and `ChannelApprover` narrowed
+   the core prompt to `call: prompt.call.id` — dropping `name` and `args` at this exact line.
+   The client therefore had nothing to render but a tool-call id and the policy's own reason
+   text, so a TUI modal for `curl -s --max-time 10 "https://wttr.in/Vancouver?format=j1"` read
+   `tool call call_yo7r2z80` / `curl: name or an argument is not a resolvable literal` and never
+   once named the command. The report was exactly right: "I don't know what I am approving
+   for." A permission prompt that cannot state what it is asking about is worse than none — it
+   trains a human to say yes to nothing in particular.*
+
+   *The wire `ApprovalPrompt` now carries **five** members:*
+
+   | field | what it is | why it is here |
+   |---|---|---|
+   | `call` | `ToolCallId` | the correlation handle `approval/respond` answers against — NOT something a human reads a command out of |
+   | `name` | the tool's name (`bash`, `write`, …) | the WHAT: tells a client which argument matters and how to present it |
+   | `args` | the call's arguments, **verbatim** `serde_json::Value` | the WHAT, and the thing actually being authorised. No summarising, no eliding, no truncating at this seam: what a human approves and what runs must be the same text |
+   | `summary` | the policy's `Ask { summary }` | the WHY — it explains the question, it does not answer "what would run" |
+   | `policy` | `POLICY_LABEL` | which seam asked |
+
+   *`ChannelApprover` fills `name`/`args` by cloning them off `prompt.call`; nothing else in
+   this step changes. `PROTOCOL_VERSION` went 1 → 2 for it — additive on the wire, but this
+   repo's rule is that ANY protocol-vocabulary change bumps, and a v1 client decoding a v2
+   prompt would be missing precisely the two fields that make a prompt safe to answer.
+   Tripwires: `approval_prompt_pins_name_and_verbatim_args_on_the_wire` and
+   `a_prompt_without_name_and_args_does_not_decode` (`protocol/src/rpc.rs`),
+   `the_wire_prompt_carries_the_bash_command_in_full` and
+   `a_non_bash_call_crosses_the_seam_with_its_arguments_too` (`server/src/controls.rs`). The
+   client half is tui-crate.md §10's amendment.)*
 3. Blocks on the inbox with deadline **`APPROVAL_TIMEOUT` = 30 minutes** — provenance:
    openclaw's default exec-approval timeout, which fails closed on expiry
    (reports/openclaw.md §3, exec-approvals). **Rejected: codex Guardian's 90 s fail-closed

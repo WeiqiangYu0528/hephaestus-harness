@@ -150,12 +150,31 @@ pub enum Notification {
 
 /// What is being asked, and why.
 ///
-/// Opaque strings: `protocol` must not know about tools, sandboxes, or policies.
+/// Opaque strings and one opaque `Value`: `protocol` must not know about tools, sandboxes, or
+/// policies. It only has to carry enough for a human to answer the question honestly.
+///
+/// **The WHAT and the WHY are different fields, and both are required.** Amended 2026-08-22
+/// (docs/design/server-crate.md §6.4.5a): this struct originally carried only `call` +
+/// `summary` + `policy`, so `server` dropped the tool name and arguments `core`'s
+/// `ApprovalPrompt` already had, and a client physically could not show what it was being
+/// asked to authorise — a user approving `curl …` saw only a tool-call id and the policy's
+/// reason text. An approval prompt that cannot name the command is worse than no prompt: it
+/// trains a human to say yes to nothing in particular.
 #[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
 pub struct ApprovalPrompt {
-    /// The call awaiting approval.
+    /// The call awaiting approval — the correlation handle `approval/respond` is answered
+    /// against, NOT something a human can read a command out of.
     pub call: ToolCallId,
-    /// A human-readable summary of what the call would do.
+    /// The tool's name as the model issued it (`bash`, `write`, …). Half of the WHAT: it tells
+    /// the client which argument actually matters and how to present it.
+    pub name: String,
+    /// The call's arguments, **verbatim** — byte for byte what would be executed if the human
+    /// says yes. The other half of the WHAT, and the thing actually being authorised. Servers
+    /// must not summarise, elide, or truncate here: what a human approves and what runs have
+    /// to be the same text.
+    pub args: serde_json::Value,
+    /// A human-readable summary of why the policy stopped this call — the WHY. Secondary to
+    /// `name`/`args`: it explains the question, it does not answer "what would run".
     pub summary: String,
     /// The policy that triggered the approval requirement.
     pub policy: String,
@@ -518,6 +537,62 @@ mod tests {
         let caps = Capabilities::v1_without_loop();
         assert!(caps.serves(Capability::TurnExecution));
         assert!(!caps.serves(Capability::Compaction));
+    }
+
+    /// PINNED WIRE SHAPE for `approval/request` (docs/design/server-crate.md §6.4.5a,
+    /// amended 2026-08-22). The prompt carries FIVE members, and `name`/`args` are two of
+    /// them: this test is the tripwire for the bug where the wire prompt was only
+    /// `call`/`summary`/`policy` and a human was asked to approve a command the client had
+    /// no way to display. `args` round-trips verbatim — no stringification, no truncation.
+    #[test]
+    fn approval_prompt_pins_name_and_verbatim_args_on_the_wire() {
+        let command = "curl -s --max-time 10 \"https://wttr.in/Vancouver?format=j1\"";
+        let note = JsonRpcNotification {
+            jsonrpc: JsonRpcVersion,
+            notification: Notification::ApprovalRequest {
+                approval: ApprovalId(7),
+                session: SessionId::new("s1"),
+                request: ApprovalPrompt {
+                    call: ToolCallId::new("call_yo7r2z80"),
+                    name: "bash".to_string(),
+                    args: serde_json::json!({ "command": command }),
+                    summary: "curl: name or an argument is not a resolvable literal".to_string(),
+                    policy: "tool-policy".to_string(),
+                },
+            },
+        };
+
+        let json = serde_json::to_string(&note).unwrap();
+        let value: serde_json::Value = serde_json::from_str(&json).unwrap();
+        let request = &value["params"]["request"];
+        let mut keys: Vec<&str> = request
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        keys.sort();
+        assert_eq!(keys, vec!["args", "call", "name", "policy", "summary"]);
+        assert_eq!(request["name"], "bash");
+        assert_eq!(
+            request["args"]["command"], command,
+            "the command must survive the wire byte for byte"
+        );
+
+        let round_tripped: JsonRpcNotification = serde_json::from_str(&json).unwrap();
+        assert_eq!(round_tripped, note);
+    }
+
+    /// A prompt missing `name`/`args` is REFUSED at decode rather than silently defaulting to
+    /// an empty command — the v1 shape must not decode as a v2 prompt with nothing in it.
+    #[test]
+    fn a_prompt_without_name_and_args_does_not_decode() {
+        assert!(
+            serde_json::from_str::<ApprovalPrompt>(
+                r#"{"call":"call_1","summary":"why","policy":"tool-policy"}"#
+            )
+            .is_err()
+        );
     }
 
     // Keeps the `codes` import honest for this module's use of `RpcError::invalid_request`.

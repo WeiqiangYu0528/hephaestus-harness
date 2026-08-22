@@ -27,4 +27,11 @@ pub use view::*;
 /// `Capabilities::v1_with_controls`. Additive, but this constant's own rule says ANY change
 /// bumps it — `TurnSubmitted` skipped the bump and that skip was wrong by this very doc; both
 /// in-repo clients compile against this constant, so the bump costs nothing in-repo.
-pub const PROTOCOL_VERSION: u32 = 1;
+///
+/// 1 → 2 (server-crate.md §6.4.5a, amended 2026-08-22): `ApprovalPrompt` gains `name` and
+/// `args` — the tool name and the call's verbatim arguments. `server` was dropping both when
+/// it narrowed `core`'s prompt onto the wire, so no client could show WHAT it was approving.
+/// Additive to the JSON, but a v1 client decoding a v2 prompt would still be missing the two
+/// fields that make the prompt safe to answer, which is precisely the kind of skew this
+/// constant exists to refuse.
+pub const PROTOCOL_VERSION: u32 = 2;

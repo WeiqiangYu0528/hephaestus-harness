@@ -521,10 +521,11 @@ mod tests {
     /// an `hephaestus-events` `SessionId`/`ToolCallId`, which `cli` cannot name directly (it
     /// does not depend on `hephaestus-events` — Global Constraint 6); writing the wire text by
     /// hand, mirroring `crates/server/src/transport.rs`'s own test style, sidesteps that without
-    /// needing the type.
+    /// needing the type. Carries `name`/`args` since server-crate.md §6.4.5a's 2026-08-22
+    /// amendment: without them the prompt no longer decodes at all.
     fn approval_notification_line(approval: u64) -> String {
         format!(
-            "{{\"jsonrpc\":\"2.0\",\"method\":\"approval/request\",\"params\":{{\"approval\":{approval},\"session\":\"s1\",\"request\":{{\"call\":\"t1\",\"summary\":\"do a thing\",\"policy\":\"policy-x\"}}}}}}\n"
+            "{{\"jsonrpc\":\"2.0\",\"method\":\"approval/request\",\"params\":{{\"approval\":{approval},\"session\":\"s1\",\"request\":{{\"call\":\"t1\",\"name\":\"bash\",\"args\":{{\"command\":\"echo hi\"}},\"summary\":\"do a thing\",\"policy\":\"policy-x\"}}}}}}\n"
         )
     }
 

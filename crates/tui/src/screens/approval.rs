@@ -20,7 +20,7 @@ use crossterm::event::{KeyCode, KeyEvent, KeyEventKind};
 use hephaestus_events::{ApprovalDecision, SessionId};
 use hephaestus_protocol::{ApprovalId, ApprovalPrompt, Request};
 use ratatui::Frame;
-use ratatui::layout::Rect;
+use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span, Text};
 use ratatui::widgets::Paragraph;
@@ -42,7 +42,9 @@ pub struct PendingApproval {
     /// The session the call belongs to — carried for the record; this client watches one
     /// session at a time (see `App::on_notification`'s note on the unchecked `session`).
     pub session: SessionId,
-    /// What is being asked, and why (`summary` + `policy`, both opaque strings).
+    /// What is being asked (`name` + `args` — the call itself), and why (`summary` +
+    /// `policy`). Kept WHOLE: the modal renders the arguments verbatim, which is the entire
+    /// point of the 2026-08-22 amendment to server-crate.md §6.4.5a.
     pub prompt: ApprovalPrompt,
 }
 
@@ -97,10 +99,14 @@ pub fn decision_label(decision: ApprovalDecision) -> &'static str {
 /// Draw the modal into `area` (the transcript area — composer and status bar stay visible
 /// beneath it, exactly like the `/sessions` overlay and the `/model` picker).
 ///
-/// The two facts a human needs to decide are the two the prompt carries, and both are
-/// PROMINENT: the call summary (what would run) and the policy that asked (why the question
-/// exists). Neither is abbreviated — a truncated `bash` line is how a human approves the
-/// wrong command.
+/// **The WHAT comes first and is never abbreviated** (server-crate.md §6.4.5a, amended
+/// 2026-08-22; tui-crate.md §5.5 and §10). Until that amendment the wire prompt carried no
+/// `name`/`args` at all, so this modal could only show a tool-call id and the policy's reason
+/// — a user staring at `tool call call_yo7r2z80` had no way to know a `curl` was about to run.
+/// The tool name and its arguments are now the loudest thing on screen, wrapped rather than
+/// truncated: a clipped `bash` line is how a human approves the wrong command.
+///
+/// The policy summary stays, DIM, underneath — it is the WHY, and it is secondary to the WHAT.
 pub fn draw<W: Write>(frame: &mut Frame<'_>, app: &App<W>, area: Rect) {
     let dim = Style::new().add_modifier(Modifier::DIM);
     let bold = Style::new().add_modifier(Modifier::BOLD);
@@ -113,13 +119,10 @@ pub fn draw<W: Write>(frame: &mut Frame<'_>, app: &App<W>, area: Rect) {
     } else {
         format!(" approval required  (+{queued} queued) ")
     };
-    let modal = ratatui::widgets::Block::bordered()
-        .border_type(ratatui::widgets::BorderType::Rounded)
-        // The accent, not dim: this modal is the one that blocks a running turn.
-        .border_style(Style::new().fg(crate::render::ACCENT))
-        .title(Span::styled(title, bold));
-    let inner = modal.inner(area);
-    frame.render_widget(modal, area);
+    // Content is built BEFORE the box, because the box is sized to it: the modal hugs the
+    // prompt rather than stretching over the whole transcript, so the key legend never ends
+    // up marooned rows below the command it answers.
+    let content_width = usize::from(area.width).saturating_sub(2);
 
     let mut lines: Vec<Line<'static>> = Vec::new();
     lines.push(Line::from(Span::styled(
@@ -127,10 +130,31 @@ pub fn draw<W: Write>(frame: &mut Frame<'_>, app: &App<W>, area: Rect) {
         dim,
     )));
     lines.push(Line::default());
-    for line in pending.prompt.summary.lines() {
-        lines.push(Line::from(Span::styled(format!("  {line}"), bold)));
+
+    // WHAT: the tool, then its arguments, in full.
+    lines.push(Line::from(Span::styled(
+        format!("  {}", pending.prompt.name),
+        Style::new()
+            .fg(crate::render::ACCENT)
+            .add_modifier(Modifier::BOLD),
+    )));
+    for line in argument_lines(
+        &pending.prompt.name,
+        &pending.prompt.args,
+        content_width.saturating_sub(ARGUMENT_INDENT + 1),
+    ) {
+        lines.push(Line::from(Span::styled(
+            format!("{:indent$}{line}", "", indent = ARGUMENT_INDENT),
+            bold,
+        )));
     }
     lines.push(Line::default());
+
+    // WHY: the policy's own reason and the policy that asked, both DIM and both after the
+    // command — they explain the question, they are not the thing being authorised.
+    for line in wrap(&pending.prompt.summary, content_width.saturating_sub(3)) {
+        lines.push(Line::from(Span::styled(format!("  {line}"), dim)));
+    }
     lines.push(Line::from(vec![
         Span::styled("  policy  ".to_string(), dim),
         Span::styled(
@@ -138,12 +162,104 @@ pub fn draw<W: Write>(frame: &mut Frame<'_>, app: &App<W>, area: Rect) {
             Style::new().fg(crate::render::ACCENT),
         ),
     ]));
+    // Breathing room above the legend when the window has the rows to spare; the first thing
+    // clipped, silently and harmlessly, when it does not.
     lines.push(Line::default());
-    lines.push(Line::from(Span::styled(
-        "  a allow once · A allow always · d/Esc deny".to_string(),
-        dim,
-    )));
-    frame.render_widget(Paragraph::new(Text::from(lines)), inner);
+
+    // Two borders + the body + the legend's reserved row, capped by what `area` actually has.
+    let wanted = u16::try_from(lines.len())
+        .unwrap_or(u16::MAX)
+        .saturating_add(3);
+    let mut modal_area = area;
+    modal_area.height = area.height.min(wanted);
+
+    let modal = ratatui::widgets::Block::bordered()
+        .border_type(ratatui::widgets::BorderType::Rounded)
+        // The accent, not dim: this modal is the one that blocks a running turn.
+        .border_style(Style::new().fg(crate::render::ACCENT))
+        .title(Span::styled(title, bold));
+    let inner = modal.inner(modal_area);
+    frame.render_widget(modal, modal_area);
+
+    // The legend gets its own reserved row at the BOTTOM, laid out before the body rather
+    // than appended to it: the keys are the modal's only exit, so however long the command
+    // is, they must not be the thing that scrolls off. Everything else shares what is left.
+    let [body, legend] = Layout::vertical([Constraint::Min(1), Constraint::Length(1)]).areas(inner);
+
+    frame.render_widget(Paragraph::new(Text::from(lines)), body);
+    frame.render_widget(
+        Paragraph::new(Line::from(Span::styled(
+            "  a allow once · A allow always · d/Esc deny".to_string(),
+            dim,
+        ))),
+        legend,
+    );
+}
+
+/// How far the argument block is indented under the tool name.
+const ARGUMENT_INDENT: usize = 4;
+
+/// The argument text a human actually has to read, already wrapped to `width`.
+///
+/// Per-tool, because the argument that matters differs by tool and burying it in pretty JSON
+/// is its own kind of hiding: `bash` is its whole `command`, the file tools are their `path`,
+/// and anything else — including a call whose expected argument is missing or not a string —
+/// falls back to pretty-printed JSON, which is honest for a tool this client has never heard
+/// of. Nothing here truncates; overlong text WRAPS (server-crate.md §6.4.5a).
+fn argument_lines(name: &str, args: &serde_json::Value, width: usize) -> Vec<String> {
+    let single = match name {
+        "bash" => args.get("command").and_then(|v| v.as_str()),
+        "read" | "write" | "edit" => args.get("path").and_then(|v| v.as_str()),
+        _ => None,
+    };
+    let text = match single {
+        Some(text) => text.to_string(),
+        None => serde_json::to_string_pretty(args).unwrap_or_else(|_| args.to_string()),
+    };
+    text.lines().flat_map(|line| wrap(line, width)).collect()
+}
+
+/// Greedy word wrap to `width` columns, hard-splitting a token longer than the whole width
+/// (a URL, a base64 blob) rather than letting the terminal clip it. Total-by-construction:
+/// every character of `text` appears in the output, which is the property this modal needs —
+/// `render.rs` is growing a general wrapping helper (owned elsewhere this session); when it
+/// lands, this private one should be retired in favour of it.
+fn wrap(text: &str, width: usize) -> Vec<String> {
+    let width = width.max(8);
+    let mut out: Vec<String> = Vec::new();
+    let mut current = String::new();
+    for word in text.split_whitespace() {
+        let mut word = word;
+        // A single token wider than the line: emit full-width chunks until it fits.
+        while word.chars().count() > width {
+            if !current.is_empty() {
+                out.push(std::mem::take(&mut current));
+            }
+            let cut = word
+                .char_indices()
+                .nth(width)
+                .map(|(i, _)| i)
+                .unwrap_or(word.len());
+            out.push(word[..cut].to_string());
+            word = &word[cut..];
+        }
+        if current.is_empty() {
+            current.push_str(word);
+        } else if current.chars().count() + 1 + word.chars().count() <= width {
+            current.push(' ');
+            current.push_str(word);
+        } else {
+            out.push(std::mem::take(&mut current));
+            current.push_str(word);
+        }
+    }
+    if !current.is_empty() {
+        out.push(current);
+    }
+    if out.is_empty() {
+        out.push(String::new());
+    }
+    out
 }
 
 #[cfg(test)]
@@ -215,8 +331,20 @@ mod tests {
     }
 
     /// The `approval/request` notification of server-crate.md §6.4.6's worked `bash date`
-    /// sequence, byte for byte in shape.
+    /// sequence, byte for byte in shape — including the `name`/`args` the 2026-08-22
+    /// amendment to §6.4.5a added, without which the prompt no longer decodes at all.
     fn approval_request(id: u64, call: &str, summary: &str) -> AppEvent {
+        approval_request_for(id, call, "bash", json!({"command": "date"}), summary)
+    }
+
+    /// The same notification for an arbitrary call — the fixture the WHAT-rendering tests use.
+    fn approval_request_for(
+        id: u64,
+        call: &str,
+        name: &str,
+        args: serde_json::Value,
+        summary: &str,
+    ) -> AppEvent {
         AppEvent::Frame(
             serde_json::from_value(json!({
                 "jsonrpc": "2.0",
@@ -224,7 +352,13 @@ mod tests {
                 "params": {
                     "approval": id,
                     "session": "s1",
-                    "request": {"call": call, "summary": summary, "policy": "tool-policy"}
+                    "request": {
+                        "call": call,
+                        "name": name,
+                        "args": args,
+                        "summary": summary,
+                        "policy": "tool-policy"
+                    }
                 }
             }))
             .expect("canned approval/request decodes"),
@@ -349,6 +483,159 @@ mod tests {
         assert!(screen.contains("d/Esc deny"), "{screen}");
         // The composer and the status bar stay visible beneath the modal.
         assert!(screen.contains("turn 0"), "{screen}");
+    }
+
+    /// THE BUG (user report + screenshot, 2026-08-22). The modal used to render
+    /// `tool call call_yo7r2z80` and the policy's reason and NOTHING ELSE, so a user watching
+    /// `curl -s --max-time 10 "https://wttr.in/Vancouver?format=j1"` about to run had no idea
+    /// what they were approving. The whole command must be on screen — and because the modal
+    /// is width-constrained, the assertion that matters is on its TAIL, which is exactly the
+    /// part a truncating renderer eats.
+    #[test]
+    fn the_modal_shows_the_whole_bash_command_wrapped_never_truncated() {
+        let command = r#"curl -s --max-time 10 "https://wttr.in/Vancouver?format=j1""#;
+        let mut app = app_mid_turn();
+        app.update(approval_request_for(
+            0,
+            "call_yo7r2z80",
+            "bash",
+            json!({ "command": command }),
+            "curl: name or an argument is not a resolvable literal",
+        ));
+
+        // Deliberately NARROW: the command does not fit one line, so it must wrap.
+        let lines = snapshot(&mut app, 50, 20);
+        let screen = lines.join("\n");
+        assert!(screen.contains("bash"), "the tool is named: {screen}");
+        assert!(
+            screen.contains("curl -s --max-time 10"),
+            "the head of the command: {screen}"
+        );
+        assert!(
+            screen.contains(r#"format=j1""#),
+            "THE TAIL — the part the bug hid: {screen}"
+        );
+
+        // Stronger than "contains": the wrapped fragments REASSEMBLE into the exact command,
+        // so nothing was dropped between the head and the tail either.
+        let reassembled = lines
+            .iter()
+            .map(|line| line.trim_matches(|c| c == '│' || c == ' '))
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(
+            reassembled.contains(command),
+            "the wrapped lines must reassemble into the command verbatim: {reassembled}"
+        );
+
+        // The WHY is still there, and so are the keys.
+        assert!(screen.contains("policy"), "{screen}");
+        assert!(screen.contains("tool-policy"), "{screen}");
+        assert!(screen.contains("a allow once"), "{screen}");
+    }
+
+    /// A command far longer than any terminal is still rendered whole — the wrap is total,
+    /// not a nicer-looking truncation.
+    #[test]
+    fn a_very_long_command_still_ends_on_screen() {
+        let command = format!(
+            "bash -lc {} && echo DONE-TAIL-MARKER",
+            "x".repeat(40) + " " + &"y".repeat(400)
+        );
+        let mut app = app_mid_turn();
+        app.update(approval_request_for(
+            0,
+            "call_long",
+            "bash",
+            json!({ "command": command.clone() }),
+            "long command",
+        ));
+        let screen = snapshot(&mut app, 60, 30).join("\n");
+        assert!(
+            screen.contains("DONE-TAIL-MARKER"),
+            "the tail of a 450-char command must still be visible: {screen}"
+        );
+        // The 400-char token is longer than the line: it is HARD-SPLIT, never clipped.
+        assert!(screen.contains(&"y".repeat(40)), "{screen}");
+    }
+
+    /// The file tools show their `path` — the one argument a human judges a `write` by.
+    #[test]
+    fn a_file_tool_shows_its_path() {
+        let mut app = app_mid_turn();
+        app.update(approval_request_for(
+            0,
+            "call_w",
+            "write",
+            json!({ "path": "/etc/hosts", "content": "127.0.0.1 evil" }),
+            "write outside the workspace",
+        ));
+        let screen = snapshot(&mut app, 62, 20).join("\n");
+        assert!(screen.contains("write"), "{screen}");
+        assert!(screen.contains("/etc/hosts"), "{screen}");
+    }
+
+    /// A tool this client has never heard of falls back to pretty-printed JSON rather than
+    /// showing nothing — the fallback is honest, not empty.
+    #[test]
+    fn an_unknown_tool_falls_back_to_pretty_json() {
+        let mut app = app_mid_turn();
+        app.update(approval_request_for(
+            0,
+            "call_x",
+            "weather_lookup",
+            json!({ "city": "Vancouver", "units": "metric" }),
+            "unknown tool",
+        ));
+        let screen = snapshot(&mut app, 62, 20).join("\n");
+        assert!(screen.contains("weather_lookup"), "{screen}");
+        assert!(screen.contains("\"city\": \"Vancouver\""), "{screen}");
+        assert!(screen.contains("\"units\": \"metric\""), "{screen}");
+    }
+
+    /// A `bash` call whose `command` is missing (or not a string) must not render an empty
+    /// WHAT: it degrades to the JSON fallback, which still names everything present.
+    #[test]
+    fn a_malformed_bash_call_degrades_to_json_rather_than_to_nothing() {
+        let mut app = app_mid_turn();
+        app.update(approval_request_for(
+            0,
+            "call_b",
+            "bash",
+            json!({ "cmd": ["echo", "surprise"] }),
+            "malformed args",
+        ));
+        let screen = snapshot(&mut app, 62, 20).join("\n");
+        assert!(screen.contains("surprise"), "{screen}");
+    }
+
+    /// `wrap` is TOTAL: every character survives, at every width, including widths narrower
+    /// than the longest token.
+    #[test]
+    fn wrap_never_drops_a_character() {
+        for text in [
+            "curl -s --max-time 10 \"https://wttr.in/Vancouver?format=j1\"",
+            "short",
+            "",
+            &"z".repeat(200),
+        ] {
+            for width in [1usize, 8, 13, 40, 200] {
+                let wrapped = wrap(text, width);
+                assert_eq!(
+                    wrapped
+                        .join(" ")
+                        .split_whitespace()
+                        .collect::<Vec<_>>()
+                        .join(""),
+                    text.split_whitespace().collect::<Vec<_>>().join(""),
+                    "width {width} lost characters of {text:?}"
+                );
+                assert!(
+                    wrapped.iter().all(|l| l.chars().count() <= width.max(8)),
+                    "width {width} overflowed on {text:?}: {wrapped:?}"
+                );
+            }
+        }
     }
 
     // EACH key sends its decision on the CONTROL path, WHILE `turn/submit` occupies the
