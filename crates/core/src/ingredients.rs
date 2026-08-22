@@ -125,7 +125,9 @@ fn default_response_ms() -> u64 {
 
 /// PROVENANCE: 256 (the live test's value) truncates a reasoning model mid-thought — the probe
 /// spent 27 chunks reasoning before any answer. Local generation is cheap; default high.
-fn default_max_output_tokens() -> u32 {
+/// `pub(crate)` so `discovery` synthesizes profiles with the SAME default serde would apply
+/// to an equivalent hand-written file (provider-wiring spec §3.9) — one source of truth.
+pub(crate) fn default_max_output_tokens() -> u32 {
     4_096
 }
 

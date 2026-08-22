@@ -7,10 +7,17 @@
 //! dependency to this one crate (§3.7's boundary edit) without teaching `cli` any dialect
 //! knowledge of its own; the `Deserialize` impl and its field defaults live entirely on `core`'s
 //! `AgentConfig`.
+//!
+//! When file and env BOTH configure nothing, [`load_or_discover`] falls through to
+//! zero-config discovery (`core::discover`, provider-wiring spec §3.9): a running Ollama,
+//! then `ANTHROPIC_API_KEY`, then `OPENAI_API_KEY`, merged into one synthesized
+//! `AgentConfig`. Explicit beats discovered, always.
 
 use std::path::{Path, PathBuf};
 
-use hephaestus_server::{AgentConfig, Dialect, ProviderProfile, Timeouts};
+use hephaestus_server::{
+    AgentConfig, Dialect, DiscoveredSource, ProviderProfile, Timeouts, Transport, discover,
+};
 
 /// Where `load` looks when `--config` is omitted.
 const DEFAULT_CONFIG: &str = "./hephaestus.toml";
@@ -36,6 +43,17 @@ const ENV_ONLY_DEFAULT_MODEL: &str = "local-model";
 /// the same class of mistake as a bad `--config`, and `main.rs` (§3.5) is deliberately built to
 /// stop hard on either rather than silently falling back to no provider.
 pub fn load(config_flag: Option<&Path>) -> Result<Option<AgentConfig>, String> {
+    load_with_env(config_flag, &|key| std::env::var(key).ok())
+}
+
+/// [`load`] with the environment injected as a lookup function — the same
+/// injectable-`env` pattern as `core`'s `discover` (and its `Clock`), so the full load
+/// ladder is testable without mutating process env. `load` is the thin
+/// real-environment wrapper.
+pub fn load_with_env(
+    config_flag: Option<&Path>,
+    env: &dyn Fn(&str) -> Option<String>,
+) -> Result<Option<AgentConfig>, String> {
     let path: PathBuf =
         config_flag.map_or_else(|| PathBuf::from(DEFAULT_CONFIG), Path::to_path_buf);
 
@@ -49,12 +67,57 @@ pub fn load(config_flag: Option<&Path>) -> Result<Option<AgentConfig>, String> {
         None
     };
 
-    overlay_env(&mut cfg);
+    overlay_env(&mut cfg, env);
     if let Some(cfg) = &cfg {
         check_unreachable_profiles(cfg)?;
     }
 
     Ok(cfg)
+}
+
+/// What the full load ladder produced, and how (provider-wiring spec §3.9): the explicit
+/// half's config, or discovery's — plus what discovery has to report either way.
+#[derive(Debug)]
+pub struct LoadOutcome {
+    /// The effective config — `None` only when file, env, AND discovery all came up empty.
+    pub config: Option<AgentConfig>,
+    /// Discovery's reachable sources, for the `discovered: …` startup lines. Empty when the
+    /// config came from file/env (discovery never ran) or when discovery found nothing.
+    pub discovered: Vec<DiscoveredSource>,
+    /// Discovery warnings (a keyed source whose listing failed) — `main.rs` prints these to
+    /// stderr BEFORE any terminal takes over the screen. Empty when discovery never ran.
+    pub warnings: Vec<String>,
+}
+
+/// The FULL load ladder (provider-wiring spec §3.9): explicit configuration first
+/// ([`load_with_env`] — file + `HEPH_OPENAI_*` overlay, spec §3.5), and only when that
+/// produces NOTHING, zero-config discovery (`core::discover` over `transport`). Explicit
+/// beats discovered — discovery is a fallback, never an override — so a `hephaestus.toml`
+/// user sees byte-identical behavior to before discovery existed, including the hard stop
+/// on a broken file (`Err` here never falls through to discovery).
+///
+/// `env` and `transport` are injected for the same reason `core::discover`'s are: the
+/// ladder's ordering rules are tested as pure fixture tests below. `main.rs` passes the
+/// real environment and `hephaestus_server::discovery_transport()` (the short-timeout probe
+/// transport, spec §3.9).
+pub fn load_or_discover(
+    config_flag: Option<&Path>,
+    env: &dyn Fn(&str) -> Option<String>,
+    transport: &dyn Transport,
+) -> Result<LoadOutcome, String> {
+    if let Some(cfg) = load_with_env(config_flag, env)? {
+        return Ok(LoadOutcome {
+            config: Some(cfg),
+            discovered: Vec::new(),
+            warnings: Vec::new(),
+        });
+    }
+    let discovery = discover(env, transport);
+    Ok(LoadOutcome {
+        config: discovery.config,
+        discovered: discovery.sources,
+        warnings: discovery.warnings,
+    })
 }
 
 /// Fails loud on a `[models.<name>]` key that resolution can never reach (provider-wiring
@@ -91,10 +154,10 @@ fn check_unreachable_profiles(cfg: &AgentConfig) -> Result<(), String> {
 /// [`env_only_config`] if and only if `HEPH_OPENAI_BASE_URL` is set — env supplying only a
 /// model or a key with no base URL isn't enough to name an endpoint, so `cfg` stays `None` in
 /// that case.
-fn overlay_env(cfg: &mut Option<AgentConfig>) {
-    let base_url = non_empty_env(ENV_BASE_URL);
-    let model = non_empty_env(ENV_MODEL);
-    let api_key = non_empty_env(ENV_API_KEY);
+fn overlay_env(cfg: &mut Option<AgentConfig>, env: &dyn Fn(&str) -> Option<String>) {
+    let base_url = non_empty_env(env, ENV_BASE_URL);
+    let model = non_empty_env(env, ENV_MODEL);
+    let api_key = non_empty_env(env, ENV_API_KEY);
 
     match cfg {
         Some(existing) => {
@@ -116,10 +179,11 @@ fn overlay_env(cfg: &mut Option<AgentConfig>) {
     }
 }
 
-/// Reads `key`, treating an empty string the same as unset — an env var exported but blanked
-/// (e.g. `HEPH_OPENAI_API_KEY=`) should not overwrite a real file value with emptiness.
-fn non_empty_env(key: &str) -> Option<String> {
-    std::env::var(key).ok().filter(|v| !v.is_empty())
+/// Reads `key` through the injected lookup, treating an empty string the same as unset — an
+/// env var exported but blanked (e.g. `HEPH_OPENAI_API_KEY=`) should not overwrite a real
+/// file value with emptiness.
+fn non_empty_env(env: &dyn Fn(&str) -> Option<String>, key: &str) -> Option<String> {
+    env(key).filter(|v| !v.is_empty())
 }
 
 /// Builds a bare [`AgentConfig`] from env alone, for the file-absent-but-env-present case
@@ -149,5 +213,155 @@ fn env_only_config(
         // Env alone can only name ONE endpoint; named profiles exist only in a file.
         models: std::collections::BTreeMap::new(),
         timeouts: Timeouts::default(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    //! Ladder-ordering tests (provider-wiring spec §3.9): pure fixture tests — env is the
+    //! injected lookup and the network is a fake `Transport`, so unlike `tests/config.rs`
+    //! (which exercises the REAL-env `load` wrapper and needs its `unsafe` `EnvGuard`),
+    //! nothing here touches process state beyond a temp file.
+
+    use super::*;
+    use hephaestus_server::ProviderError;
+
+    /// Ollama's ACTUAL response, captured live 2026-08-21 (the fixture `providers::catalog`
+    /// and `core::discovery` also pin).
+    const OLLAMA_FIXTURE: &str = r#"{"object":"list","data":[{"id":"qwen3.8:27b-mlx","object":"model","created":1786765057,"owned_by":"library"}]}"#;
+
+    /// Serves the Ollama fixture for the Ollama listing URL, refuses everything else.
+    struct OllamaOnly;
+
+    impl Transport for OllamaOnly {
+        fn post_sse(
+            &self,
+            _url: &str,
+            _headers: &[(&str, String)],
+            _body: &[u8],
+            _provider: &str,
+        ) -> Result<Box<dyn std::io::BufRead + Send>, ProviderError> {
+            panic!("the load ladder must never POST");
+        }
+
+        fn get_json(
+            &self,
+            url: &str,
+            _headers: &[(&str, String)],
+            provider: &str,
+        ) -> Result<String, ProviderError> {
+            if url == "http://127.0.0.1:11434/v1/models" {
+                Ok(OLLAMA_FIXTURE.to_string())
+            } else {
+                Err(ProviderError {
+                    class: hephaestus_events::ErrorClass::Transport,
+                    provider: provider.to_string(),
+                    message: "connection refused".to_string(),
+                    status: None,
+                    retry_after_ms: None,
+                })
+            }
+        }
+    }
+
+    /// Panics on ANY network use — proves the explicit half of the ladder never probes.
+    struct MustNotProbe;
+
+    impl Transport for MustNotProbe {
+        fn post_sse(
+            &self,
+            _url: &str,
+            _headers: &[(&str, String)],
+            _body: &[u8],
+            _provider: &str,
+        ) -> Result<Box<dyn std::io::BufRead + Send>, ProviderError> {
+            panic!("explicit config present — the ladder must not touch the network");
+        }
+
+        fn get_json(
+            &self,
+            _url: &str,
+            _headers: &[(&str, String)],
+            _provider: &str,
+        ) -> Result<String, ProviderError> {
+            panic!("explicit config present — the ladder must not touch the network");
+        }
+    }
+
+    fn no_env(_key: &str) -> Option<String> {
+        None
+    }
+
+    fn temp_toml(label: &str, contents: &str) -> PathBuf {
+        let path = std::env::temp_dir().join(format!(
+            "hephaestus-cli-ladder-test-{label}-{}.toml",
+            std::process::id()
+        ));
+        std::fs::write(&path, contents).expect("write temp config file");
+        path
+    }
+
+    /// FILE WINS OVER DISCOVERY: with a config file present, discovery never runs — the
+    /// `MustNotProbe` transport panics on any network call, so passing is the proof — and
+    /// the outcome reports no discovered sources.
+    #[test]
+    fn file_wins_over_discovery() {
+        let path = temp_toml(
+            "file-wins",
+            "[provider]\n\
+             dialect = \"openai\"\n\
+             base_url = \"http://file-base:1234\"\n\
+             model = \"file-model\"\n",
+        );
+
+        let outcome = load_or_discover(Some(&path), &no_env, &MustNotProbe).unwrap();
+        let cfg = outcome.config.expect("the file configured a provider");
+        assert_eq!(cfg.provider.base_url, "http://file-base:1234");
+        assert_eq!(cfg.provider.model, "file-model");
+        assert!(outcome.discovered.is_empty(), "discovery never ran");
+        assert!(outcome.warnings.is_empty());
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// ENV WINS OVER DISCOVERY too: `HEPH_OPENAI_BASE_URL` alone (no file) is explicit
+    /// configuration, so the ladder stops before the probe — same panic-transport proof.
+    #[test]
+    fn env_wins_over_discovery() {
+        let missing = std::env::temp_dir().join("hephaestus-cli-ladder-test-nonexistent.toml");
+        let env = |key: &str| (key == ENV_BASE_URL).then(|| "http://env-base:5678".to_string());
+
+        let outcome = load_or_discover(Some(&missing), &env, &MustNotProbe).unwrap();
+        let cfg = outcome.config.expect("env configured a provider");
+        assert_eq!(cfg.provider.base_url, "http://env-base:5678");
+        assert!(outcome.discovered.is_empty(), "discovery never ran");
+    }
+
+    /// DISCOVERY FIRES ONLY WHEN FILE AND ENV ARE BOTH ABSENT — and then the synthesized
+    /// config plus the per-source report come back through the same outcome.
+    #[test]
+    fn discovery_fires_only_when_file_and_env_absent() {
+        let missing = std::env::temp_dir().join("hephaestus-cli-ladder-test-nonexistent2.toml");
+
+        let outcome = load_or_discover(Some(&missing), &no_env, &OllamaOnly).unwrap();
+        let cfg = outcome.config.expect("discovery found ollama");
+        assert_eq!(cfg.provider.model, "qwen3.8:27b-mlx");
+        assert_eq!(cfg.provider.base_url, "http://127.0.0.1:11434");
+        assert_eq!(outcome.discovered.len(), 1);
+        assert_eq!(outcome.discovered[0].name, "ollama");
+        assert_eq!(outcome.discovered[0].host, "127.0.0.1:11434");
+        assert_eq!(outcome.discovered[0].model_count, 1);
+    }
+
+    /// A BROKEN file is still a hard stop (spec §3.5) — it must NOT fall through to
+    /// discovery and silently mask the user's mistake with a discovered provider.
+    #[test]
+    fn broken_file_is_err_not_discovery() {
+        let path = temp_toml("broken", "this is not [ valid toml");
+
+        let err = load_or_discover(Some(&path), &no_env, &OllamaOnly).unwrap_err();
+        assert!(err.contains("failed to parse"), "{err}");
+
+        let _ = std::fs::remove_file(&path);
     }
 }

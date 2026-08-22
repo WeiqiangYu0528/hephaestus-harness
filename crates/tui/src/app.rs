@@ -891,8 +891,9 @@ impl<W: Write> App<W> {
                         body: BlockBody::Error(error),
                     });
                     self.chat.push(ChatItem::Notice(
-                        "the turn could not run: no model provider is configured for this \
-                         build — the message was not logged; the session remains valid \
+                        "the turn could not run: no provider found — start Ollama, set \
+                         ANTHROPIC_API_KEY / OPENAI_API_KEY, or write hephaestus.toml; \
+                         the message was not logged; the session remains valid \
                          (tui-crate.md §5 (v2))"
                             .to_string(),
                     ));
@@ -1810,7 +1811,14 @@ mod tests {
             "the failed turn is not running"
         );
         let notice = last_notice(&app);
-        assert!(notice.contains("no model provider"), "{notice}");
+        assert!(notice.contains("no provider found"), "{notice}");
+        // The notice names all three zero-config ways in (provider-wiring spec §3.9).
+        assert!(notice.contains("Ollama"), "{notice}");
+        assert!(
+            notice.contains("ANTHROPIC_API_KEY / OPENAI_API_KEY"),
+            "{notice}"
+        );
+        assert!(notice.contains("hephaestus.toml"), "{notice}");
         assert!(notice.contains("session remains valid"), "{notice}");
         // The raw error is preserved in the /wire view, not hidden.
         assert!(

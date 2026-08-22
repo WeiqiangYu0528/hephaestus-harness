@@ -19,11 +19,43 @@ pub trait Transport {
         body: &[u8],
         provider: &str,
     ) -> Result<Box<dyn std::io::BufRead + Send>, ProviderError>;
+
+    /// GET a small JSON document — the model-listing endpoint (`{base_url}/v1/models`,
+    /// provider-wiring spec §3.9) is the only caller. A non-2xx status is returned as
+    /// `Err(ProviderError)` with the body read and classified, exactly as [`post_sse`]
+    /// (`Transport::post_sse`) does.
+    ///
+    /// Default implementation refuses honestly: the streaming fixture transports
+    /// (`tests/end_to_end.rs`) exist to script SSE bodies and never issue a GET, so they are
+    /// not forced to carry a dead method — while any transport that IS asked to list models
+    /// without overriding this reports itself rather than pretending an empty catalog.
+    fn get_json(
+        &self,
+        url: &str,
+        headers: &[(&str, String)],
+        provider: &str,
+    ) -> Result<String, ProviderError> {
+        let _ = (url, headers);
+        Err(ProviderError {
+            class: ErrorClass::Transport,
+            provider: provider.to_string(),
+            message: "this Transport does not implement get_json".to_string(),
+            status: None,
+            retry_after_ms: None,
+        })
+    }
 }
 
 /// `ureq`-backed transport.
 pub struct UreqTransport {
     agent: ureq::Agent,
+    /// The per-request body deadline [`Transport::get_json`] applies (reusing
+    /// `response_timeout_ms` — a listing body should arrive as fast as its headers did).
+    /// The agent-level config deliberately has no recv-body timeout (see [`UreqTransport::new`]),
+    /// so without this override a host that stalls AFTER sending headers would hang a
+    /// zero-config discovery probe forever — before any terminal or abort path exists
+    /// (provider-wiring spec §3.9: "a probe at startup must never hang the launch").
+    recv_body_timeout: Duration,
 }
 
 impl UreqTransport {
@@ -31,11 +63,14 @@ impl UreqTransport {
     /// - `http_status_as_error(false)` — otherwise `ureq` 3 discards the error body, which is
     ///   the exact thing `classify` needs (spec §5.6);
     /// - `timeout_connect(config.connect_timeout_ms)`;
-    /// - `timeout_recv_response(config.response_timeout_ms)`.
+    /// - `timeout_recv_response(config.response_timeout_ms)` — headers only, in `ureq` 3.
     ///
-    /// It sets NO `timeout_global` and NO `timeout_recv_body`: both are TOTAL durations in
-    /// `ureq` 3, and a turn that legitimately streams for minutes is not a failure (spec §6).
-    /// The idle-stall gap this leaves is recorded in spec §9.1.
+    /// It sets NO agent-level `timeout_global` and NO `timeout_recv_body`: both are TOTAL
+    /// durations in `ureq` 3, and a turn that legitimately streams for minutes is not a
+    /// failure (spec §6). The idle-stall gap this leaves on the SSE path is recorded in spec
+    /// §9.1. `get_json` — bounded JSON documents, never streams — instead applies
+    /// [`UreqTransport::recv_body_timeout`] per request, so the streaming path keeps its
+    /// unbounded body while a discovery probe cannot hang on a stalled one.
     pub fn new(config: TransportConfig) -> Self {
         let ureq_config = ureq::Agent::config_builder()
             .http_status_as_error(false)
@@ -44,6 +79,7 @@ impl UreqTransport {
             .build();
         UreqTransport {
             agent: ureq::Agent::new_with_config(ureq_config),
+            recv_body_timeout: Duration::from_millis(config.response_timeout_ms),
         }
     }
 }
@@ -83,6 +119,69 @@ impl Transport for UreqTransport {
             })
             .collect();
         let text = ureq_body.read_to_string().unwrap_or_default();
+        let wire = WireError::parse(&text);
+        let class = classify(Some(status), &wire);
+        let message = wire
+            .message
+            .clone()
+            .unwrap_or_else(|| format!("HTTP {status}"));
+
+        Err(ProviderError {
+            class,
+            provider: provider.to_string(),
+            message,
+            status: Some(status),
+            retry_after_ms: retry_after_ms(&response_headers),
+        })
+    }
+
+    fn get_json(
+        &self,
+        url: &str,
+        headers: &[(&str, String)],
+        provider: &str,
+    ) -> Result<String, ProviderError> {
+        // Per-request recv-body deadline: `timeout_recv_response` covers HEADERS ONLY in
+        // `ureq` 3, so without this a host that stalls mid-body would hang the pre-terminal
+        // discovery probe indefinitely (caught in review, 2026-08-21; provider-wiring §3.9).
+        let mut request = self
+            .agent
+            .get(url)
+            .config()
+            .timeout_recv_body(Some(self.recv_body_timeout))
+            .build();
+        for (name, value) in headers {
+            request = request.header(*name, value.as_str());
+        }
+
+        let response = request
+            .call()
+            .map_err(|err| transport_error(provider, &err))?;
+
+        let status = response.status().as_u16();
+        // Read the whole (small) body, then decide. A listing response is a bounded JSON
+        // document, not a stream; the read below runs under the per-request
+        // `timeout_recv_body` set above. On a 2xx the read error PROPAGATES — a body that
+        // timed out or died mid-read must be an `Err`, never a silently empty `Ok` (the
+        // stalled-body test below pins this); on a non-2xx the body is best-effort context
+        // for the error message, so there `unwrap_or_default` is honest.
+        let (parts, mut ureq_body) = response.into_parts();
+        let body_result = ureq_body.read_to_string();
+        if (200..300).contains(&status) {
+            return body_result.map_err(|err| transport_error(provider, &err));
+        }
+        let text = body_result.unwrap_or_default();
+
+        let response_headers: Vec<(String, String)> = parts
+            .headers
+            .iter()
+            .filter_map(|(name, value)| {
+                value
+                    .to_str()
+                    .ok()
+                    .map(|v| (name.as_str().to_string(), v.to_string()))
+            })
+            .collect();
         let wire = WireError::parse(&text);
         let class = classify(Some(status), &wire);
         let message = wire
@@ -301,6 +400,118 @@ mod tests {
 
         assert_eq!(err.class, ErrorClass::Timeout);
         assert_eq!(err.status, None);
+
+        handle.join().expect("handler thread");
+    }
+
+    /// `get_json`'s happy path over a real socket: a 200 with a JSON body comes back as the
+    /// body text, whole (no streaming semantics — a listing is a bounded document).
+    #[test]
+    fn loopback_get_json_returns_body() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().unwrap();
+        let body = br#"{"object":"list","data":[]}"#;
+
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            drain_request(&mut stream);
+            let response = format!(
+                "HTTP/1.1 200 OK\r\n\
+                 content-type: application/json\r\n\
+                 content-length: {}\r\n\
+                 \r\n",
+                body.len()
+            );
+            stream.write_all(response.as_bytes()).unwrap();
+            stream.write_all(body).unwrap();
+            stream.flush().unwrap();
+        });
+
+        let transport = test_transport();
+        let url = format!("http://{addr}/v1/models");
+        let text = transport.get_json(&url, &[], "test").expect("200 response");
+        assert_eq!(text.as_bytes(), body);
+
+        handle.join().expect("handler thread");
+    }
+
+    /// `get_json`'s error path mirrors `post_sse`'s: a non-2xx is `Err` with the status and
+    /// the body-derived classification, never an `Ok` carrying an error document.
+    #[test]
+    fn loopback_get_json_401_is_err_with_status() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().unwrap();
+
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            drain_request(&mut stream);
+            let body =
+                br#"{"type":"error","error":{"type":"authentication_error","message":"bad key"}}"#;
+            let response = format!(
+                "HTTP/1.1 401 Unauthorized\r\n\
+                 content-type: application/json\r\n\
+                 content-length: {}\r\n\
+                 \r\n",
+                body.len()
+            );
+            stream.write_all(response.as_bytes()).unwrap();
+            stream.write_all(body).unwrap();
+            stream.flush().unwrap();
+        });
+
+        let transport = test_transport();
+        let url = format!("http://{addr}/v1/models");
+        let err = match transport.get_json(&url, &[], "test") {
+            Ok(_) => panic!("401 must be Err"),
+            Err(err) => err,
+        };
+        assert_eq!(err.status, Some(401));
+        assert_eq!(err.message, "bad key");
+
+        handle.join().expect("handler thread");
+    }
+
+    /// The review-caught regression (2026-08-21; provider-wiring §3.9): `timeout_recv_response`
+    /// bounds HEADERS ONLY in `ureq` 3, so a host that sends headers promptly and then stalls
+    /// mid-body would hang `get_json` — and with it every pre-terminal zero-config discovery
+    /// probe — forever. The per-request `timeout_recv_body` in `get_json` is the fix; this test
+    /// pins it: a fixture server that promises 64 body bytes, sends 5, and then holds the
+    /// socket open must produce an `Err` well before the 10s assertion bound (the transport's
+    /// 2s budget + margin), not a hang.
+    #[test]
+    fn get_json_bounds_a_stalled_body_read() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().unwrap();
+
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            drain_request(&mut stream);
+            // Headers arrive instantly and promise more body than will ever come.
+            stream
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\n\
+                      content-type: application/json\r\n\
+                      content-length: 64\r\n\
+                      \r\n\
+                      {\"da",
+                )
+                .unwrap();
+            stream.flush().unwrap();
+            // Hold the socket open past the client's recv-body budget, then drop it.
+            std::thread::sleep(Duration::from_secs(4));
+        });
+
+        let transport = test_transport(); // 2s response budget = 2s recv-body budget
+        let url = format!("http://{addr}/v1/models");
+        let started = Instant::now();
+        let result = transport.get_json(&url, &[], "test");
+        let elapsed = started.elapsed();
+
+        assert!(result.is_err(), "a stalled body must be an Err, not a hang");
+        assert!(
+            elapsed < Duration::from_secs(10),
+            "the recv-body deadline must bound the stall (took {elapsed:?})"
+        );
 
         handle.join().expect("handler thread");
     }

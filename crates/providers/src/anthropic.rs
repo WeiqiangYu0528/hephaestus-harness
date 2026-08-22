@@ -2,6 +2,13 @@
 
 use hephaestus_events::ModelContext;
 
+/// The `anthropic-version` header value every Anthropic request carries — streaming POSTs
+/// (Task 6 endpoint/header table) and the model-listing GET (provider-wiring spec §3.9) alike.
+/// `2023-06-01`: a protocol constant, not a tuned number — the only kind of literal this crate
+/// is allowed (Global Constraint 5). Single source of truth; `AnthropicProvider::API_VERSION`
+/// aliases it rather than repeating the literal.
+pub const ANTHROPIC_API_VERSION: &str = "2023-06-01";
+
 use crate::normalize::AnthropicNormalizer;
 use crate::provider::{Provider, ProviderStream, serialize_body};
 use crate::shape::shape_anthropic;
@@ -21,8 +28,10 @@ impl<T: Transport> AnthropicProvider<T> {
     }
 
     /// `2023-06-01`. A protocol constant, not a tuned number — the only kind of literal this
-    /// crate is allowed (Global Constraint 5).
-    pub const API_VERSION: &'static str = "2023-06-01";
+    /// crate is allowed (Global Constraint 5). Aliases [`ANTHROPIC_API_VERSION`] so the
+    /// listing module (`catalog.rs`, provider-wiring spec §3.9) shares the same value without
+    /// naming a transport type parameter.
+    pub const API_VERSION: &'static str = ANTHROPIC_API_VERSION;
 }
 
 impl<T: Transport> Provider for AnthropicProvider<T> {

@@ -370,7 +370,9 @@ New `crates/cli/src/config.rs`. Adds the **`toml`** external dependency (boundar
 - **Loader signature:** `fn load(config_flag: Option<&Path>) -> Result<Option<AgentConfig>, String>`.
   Returns `Ok(None)` when no file exists **and** no env base_url is set — the honest "nothing
   configured" case. `Ok(Some(cfg))` when a file parsed or env supplied a base_url. `Err` only on a
-  malformed TOML file the user explicitly pointed at.
+  malformed TOML file the user explicitly pointed at. *Amended by §3.9 (2026-08-21):* the
+  `Ok(None)` arm now runs the discovery ladder before the server falls back to no-provider —
+  explicit config, when present, still wins unconditionally.
 
 ```toml
 # ./hephaestus.toml — the live run against Ollama the coordinator will use
@@ -473,6 +475,87 @@ by the first rule, permanently. The `cli` loader rejects such a file at load tim
 stop-hard treatment §3.5 gives a file that fails to parse — rather than shipping a silently
 dead roster entry (`check_unreachable_profiles`, checked after the env overlay because
 `HEPH_OPENAI_MODEL` can rewrite the default's tag into the collision).
+
+### 3.9 Zero-config discovery — amendment, 2026-08-21
+
+*Why now: §3.5 made a hand-written `./hephaestus.toml` (or the `HEPH_OPENAI_*` overlay) the
+price of the first turn, and the maintainer rejected that as the front door — for the majority
+of TUIs in use, nobody writes a config file to get started. The corpus agrees: none of the
+studied harnesses demands a hand-authored file as the entry path. codex **fetches** its model
+catalog from a remote `/models` endpoint, cached with a 5-minute TTL and ETag
+(reports/codex.md §4); pi ships a **generated** model catalog plus OAuth subscription login
+(reports/pi.md §8 item 6); opencode's `provider` plugin hook serves custom model lists
+(reports/opencode.md §6); hermes-agent's model providers are declarative `ProviderProfile`
+dataclasses carrying auth type and endpoints (reports/hermes-agent.md §6). Every one of them
+derives the roster from somewhere; none asks the user to author it.*
+
+**When it runs.** Only when the §3.5 loader would return `Ok(None)` — no file and no
+`HEPH_OPENAI_*` base_url. **Explicit beats discovered**: a file or the env overlay configures
+providers exactly as before, and discovery never runs, never overrides, and never merges into
+an explicit config. Discovery is a fallback *author* of the config the user would have
+written, not a second configuration system.
+
+> **Ruling: the discovery ladder, in order; every source found is merged into one synthesized
+> `AgentConfig`.**
+>
+> 1. **Local Ollama.** `GET http://127.0.0.1:11434/v1/models`, no auth — Ollama's
+>    OpenAI-compatible surface (ollama.com/blog/openai-compatibility), live-verified on the
+>    development machine 2026-08-21, where it returned the same `qwen3.8:27b-mlx` this spec's
+>    own §1 probe (2026-08-19) ran against. Connection failure means Ollama is not running:
+>    silent skip, no warning. Local is first by ruling — it costs nothing, needs no key, and
+>    is this project's live-proven provider.
+> 2. **`ANTHROPIC_API_KEY` set** → `GET https://api.anthropic.com/v1/models` with `x-api-key`
+>    plus `anthropic-version: 2023-06-01` — the exact header pair the anthropic provider
+>    already sends (`crates/providers/src/anthropic.rs`); models read from the response's
+>    `data[].id`.
+> 3. **`OPENAI_API_KEY` set** → `GET https://api.openai.com/v1/models` with
+>    `Authorization: Bearer` (platform.openai.com/docs/api-reference/models/list); models read
+>    from `data[].id`, curated to the chat families (`gpt-*` / `o<digit>*` / `chatgpt*`)
+>    because the endpoint also lists embeddings, audio, and image models. Cap 20 models per
+>    source — a roster, not a catalog dump.
+
+**Synthesis.** The first source's first model becomes the default `[provider]` profile; every
+other discovered model becomes a `[models.<tag>]` entry keyed by its tag. One key is skipped
+by construction: a tag equal to the default profile's own model tag (or the `""`/`"none"`
+aliases) — §3.8's shadowed-profile guard rejects exactly that row, and a generator that
+produces output its own validator refuses would be arguing with itself. The payoff is that
+nothing downstream changes: §3.8's resolution, the TUI roster (tui-crate.md §5.8), and
+`/model` operate on a discovered config exactly as on an authored one.
+
+| Option | Verdict |
+|---|---|
+| Require a hand-written `./hephaestus.toml` (the §3.5 status quo) | **Rejected — by the maintainer, on first use.** No studied harness makes a hand-authored file the price of entry (the four citations above), and an empty-handed first run should find the local model that is demonstrably there. |
+| Built-in static model catalog | **Rejected.** A compiled-in list goes stale the day a model ships — which is why codex fetches its catalog remotely with a 5-minute TTL (reports/codex.md §4) and pi generates its catalog (reports/pi.md §8 item 6) rather than hardcoding one. And the listing endpoints are free to call, so staleness buys nothing. |
+| **Discovery synthesizes the `AgentConfig` the user would have written** | **Chosen.** One config shape, one resolution path: §3.8, the roster, and `/model` work unchanged on a discovered config. Discovery authors the file's contents; it does not grow a parallel system that must agree with the file forever. |
+
+Two rules bound the ladder's failure modes:
+
+- **A keyed source that fails to list warns, then is skipped.** `ANTHROPIC_API_KEY` set but
+  the listing call failing (bad key, network down) prints a stderr warning **before the
+  terminal opens** — naming the source and the error — and discovery continues down the
+  ladder. A set key is a user statement; failing it silently would hide a misconfiguration
+  behind a mysteriously shorter roster. (Rung 1 stays silent on connection failure: an absent
+  Ollama is the normal case, not a statement.)
+- **Nothing found is the honest no-provider state.** No Ollama answering, no key set — the
+  server starts unconfigured exactly as §3.5's `Ok(None)` arm always did, and tui-crate.md
+  §5.7's notice now names the three ways in: run Ollama, set a key, or write the file.
+
+**Mechanism.** Every edge already exists; the boundary map does not change:
+
+| Piece | Crate | Why there |
+|---|---|---|
+| `Transport::get_json` — a GET seam beside the existing streaming POST | `providers` | the transport trait lives here; a listing GET is transport, not dialect knowledge |
+| `list_models(dialect, base_url, key)` | `providers` | the URL join is `{base_url}/v1/models`, the same shape as the providers' own `{base_url}/v1/chat/completions` (`crates/providers/src/openai.rs`) and `{base_url}/v1/messages` (`crates/providers/src/anthropic.rs`) |
+| `discover_config(env, transport)` | `core` | env and transport are **injected** — the Clock pattern — so `core` still reads no real env and opens no socket in tests |
+| re-export of `discover_config` | `server` | the corridor `AgentConfig` already travels (§3.4), so `cli` can name it |
+| the call site, in the load ladder's `Ok(None)` arm | `cli` | the entrypoint owns argv, env, and stdio (GC7/10) |
+
+**Open question — catalog caching and login.** No catalog cache in v1: every zero-config
+launch re-lists, which is one to three fast HTTP calls. codex's 5-minute-TTL + ETag cache
+(reports/codex.md §4) is the precedent to follow when launch latency is *measured* to hurt,
+not before. Likewise deliberately not attempted: OAuth/subscription login as a key source —
+pi ships it for Anthropic/Copilot/Codex-style plans (reports/pi.md §8 item 6), but that is a
+whole auth flow, not a fallback rung.
 
 ---
 

@@ -15,7 +15,10 @@ pub mod transport;
 
 pub use dispatch::LiveIngredients;
 pub use dispatch::*;
-pub use hephaestus_core::{AgentConfig, Dialect, ProviderProfile, Timeouts};
+pub use hephaestus_core::{
+    AgentConfig, Dialect, DiscoveredSource, Discovery, ProviderError, ProviderProfile, Timeouts,
+    Transport, discover, discover_config, discovery_transport,
+};
 pub use recovery::*;
 pub use schema::*;
 pub use store::*;

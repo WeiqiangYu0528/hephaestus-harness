@@ -18,6 +18,7 @@
 pub mod approver;
 pub mod bash;
 pub mod config;
+pub mod discovery;
 pub mod dispatch;
 pub mod eviction;
 pub mod ingredients;
@@ -43,10 +44,13 @@ pub use approver::{
 // already permitted to depend on both, so it is the one crate that can honestly re-export them.
 pub use bash::{Command, commands_invoked};
 pub use config::SessionConfig;
+pub use discovery::{
+    DiscoveredSource, Discovery, OLLAMA_BASE_URL, discover, discover_config, discovery_transport,
+};
 pub use eviction::{estimate_tokens, record_result};
 pub use hephaestus_providers::{
     CacheObservation, PrefixWitness, Provider, ProviderError, ProviderEvent, ProviderStream,
-    RequestParams, ShapedRequest, ShapingDiagnostics, Usage,
+    RequestParams, ShapedRequest, ShapingDiagnostics, Transport, Usage,
 };
 pub use hephaestus_tools::{FsOperations, LocalFsOperations, Tool, catalog};
 pub use ingredients::{

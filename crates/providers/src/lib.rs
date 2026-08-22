@@ -9,6 +9,7 @@
 
 pub mod anthropic;
 pub mod cache;
+pub mod catalog;
 pub mod classify;
 pub mod config;
 pub mod digest;
@@ -24,6 +25,7 @@ mod wire;
 
 pub use anthropic::*;
 pub use cache::*;
+pub use catalog::*;
 pub use classify::*;
 pub use config::*;
 pub use digest::*;

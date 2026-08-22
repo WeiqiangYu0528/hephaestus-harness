@@ -4,7 +4,8 @@ Executable by implementer subagents working test-first. Ten tasks in dependency 
 self-contained given the Global Constraints plus that task's own text. The **v2 UX addendum**
 (Tasks 11–16, appended 2026-08-21) follows the same rules: spec §5 is its ruling. The
 **`/model` addendum** (Tasks 17–21, same date) likewise: spec §5.8 and provider-wiring spec
-§3.8 are its ruling.
+§3.8 are its ruling. The **discovery addendum** (Task 22, same date) likewise: provider-wiring
+spec §3.9 and the amended spec §5.7 are its ruling.
 
 Spec: [docs/design/tui-crate.md](../design/tui-crate.md). Upstream:
 [cli-crate.md](../design/cli-crate.md), [server-crate.md](../design/server-crate.md) (both
@@ -481,3 +482,31 @@ tui line carries `[--config PATH] [--continue]` and the `[models.<name>]` senten
 **Done:** `cargo test --workspace`, clippy, and `check_boundaries.py` green; spec §12 Q6 (the
 remote-roster gap) is the only open item this addendum leaves, and it is recorded, not
 implied.
+
+---
+
+## Discovery addendum (2026-08-21)
+
+Provider-wiring spec §3.9 records the ruling: with no config file and no `HEPH_OPENAI_*`
+overlay, `cli` runs the discovery ladder (local Ollama, then `ANTHROPIC_API_KEY`, then
+`OPENAI_API_KEY`) and synthesizes the `AgentConfig` the user would have written — explicit
+config always wins. The mechanism (`Transport::get_json` and `list_models` in `providers`,
+`discover_config` in `core`, the `server` re-export, the `cli` call site) belongs to those
+crates' work, **executed with the same change that landed the ruling**, not to this plan. The
+TUI half is deliberately near-nothing, which is the ruling's point: the discovered roster
+arrives through the existing `RunOptions.models` plumbing (Task 17) unchanged, and the Global
+Constraints — in particular Constraint 6's dependency answer — do not move.
+
+## Task 22: The three-ways-in notice
+
+**Files:** `crates/tui/src/render.rs`, layer-1 snapshot baselines, `CLAUDE.md`.
+
+Spec §5.7 as amended: the no-provider notice now names the three ways in — run Ollama, set a
+key (`ANTHROPIC_API_KEY` / `OPENAI_API_KEY`), or write `hephaestus.toml` — because the state
+is now the *end* of the discovery ladder, not the default first run. No other TUI behaviour
+changes: an empty roster still renders this state (Tasks 15/18), never a fabricated list.
+
+**Tests first:** (1) the notice block names all three routes; (2) the Task 15 suite stays
+green — the `-32005` handling, the `Idle` return, and the composer's usability are untouched.
+**Done:** `cargo test --workspace`, clippy, and `check_boundaries.py` green; CLAUDE.md's
+"Running the binary" paragraph leads with zero-config discovery.

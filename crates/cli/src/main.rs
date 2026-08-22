@@ -118,21 +118,48 @@ fn print_help() {
     print!("{}", command::HELP);
 }
 
-/// Loads the effective config for this run (`config::load`, provider-wiring plan Task 4),
-/// printing the honest "no provider" hint on `Ok(None)` and the read/parse error on `Err` —
-/// shared by `run_serve` and `run_repl` so both fail the same way. A `--config` the user
-/// pointed at (or the default `./hephaestus.toml`, if present but broken) that fails to parse
-/// is a mistake worth stopping for, not a silent fallback to `NoProvidersConfigured` — that's
-/// why this returns `Err(ExitCode::FAILURE)` instead of degrading to `Ok(None)`.
+/// Loads the effective config for this run — the FULL ladder (`config::load_or_discover`,
+/// provider-wiring spec §3.9): file/env first, zero-config discovery only when both are
+/// absent. Shared by all three subcommands (`serve`, `repl`, `tui`) so each fails and
+/// reports the same way, and called BEFORE any terminal takes over the screen, so the
+/// `discovered:` lines, discovery warnings, and the no-provider hint all land on a normal
+/// stderr. A `--config` the user pointed at (or the default `./hephaestus.toml`, if present
+/// but broken) that fails to parse is a mistake worth stopping for, not a silent fallback
+/// to discovery or `NoProvidersConfigured` — that's why this returns `Err(ExitCode::FAILURE)`
+/// instead of degrading.
 fn load_config(config_flag: Option<&Path>) -> Result<Option<AgentConfig>, ExitCode> {
-    match config::load(config_flag) {
-        Ok(Some(cfg)) => Ok(Some(cfg)),
-        Ok(None) => {
-            eprintln!(
-                "no provider configured — create ./hephaestus.toml or set HEPH_OPENAI_BASE_URL; \
-                 non-turn commands still work"
-            );
-            Ok(None)
+    let outcome = config::load_or_discover(
+        config_flag,
+        &|key| std::env::var(key).ok(),
+        &hephaestus_server::discovery_transport(),
+    );
+    match outcome {
+        Ok(outcome) => {
+            // Honest startup reporting (spec §3.9): what discovery reached, then what it
+            // could not — all before any terminal opens.
+            for source in &outcome.discovered {
+                let plural = if source.model_count == 1 { "" } else { "s" };
+                eprintln!(
+                    "discovered: {} ({}) — {} model{plural}",
+                    source.name, source.host, source.model_count
+                );
+            }
+            for warning in &outcome.warnings {
+                eprintln!("{warning}");
+            }
+            match outcome.config {
+                Some(cfg) => Ok(Some(cfg)),
+                None => {
+                    // Fires only when explicit config AND discovery both found nothing:
+                    // name every way in.
+                    eprintln!(
+                        "no provider found — start Ollama, set ANTHROPIC_API_KEY or \
+                         OPENAI_API_KEY, or write ./hephaestus.toml; non-turn commands \
+                         still work"
+                    );
+                    Ok(None)
+                }
+            }
         }
         Err(e) => {
             eprintln!("failed to load config: {e}");

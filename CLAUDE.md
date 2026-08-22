@@ -36,11 +36,15 @@ cargo run -p hephaestus-cli -- serve [--db PATH] [--config PATH]  # NDJSON JSON-
 cargo run -p hephaestus-cli -- tui [--db PATH] [--config PATH] [--continue]  # ratatui client + in-process server over pipes
 ```
 
-`--db` defaults to `./hephaestus.db`, `--config` to `./hephaestus.toml` (if present).
-`HEPH_OPENAI_BASE_URL` / `HEPH_OPENAI_MODEL` / `HEPH_OPENAI_API_KEY` overlay the file
-(env > file > default — the default `[provider]` profile only). Without either, the server
-starts with no provider configured. Named `[models.<name>]` tables in `hephaestus.toml` define
-the `/model` roster; a session's model is fixed at creation — `/model` starts a new session.
+`--db` defaults to `./hephaestus.db`. With no config at all, providers are discovered: a
+running Ollama at 127.0.0.1:11434, then `ANTHROPIC_API_KEY`, then `OPENAI_API_KEY` — models
+listed live from each (docs/design/provider-wiring.md §3.9). `./hephaestus.toml` / `--config` /
+`HEPH_OPENAI_*` override discovery: explicit beats discovered, and within explicit config the
+`HEPH_OPENAI_BASE_URL` / `HEPH_OPENAI_MODEL` / `HEPH_OPENAI_API_KEY` overlay follows
+env > file > default (the default `[provider]` profile only). Only when discovery also finds
+nothing does the server start with no provider configured. Named `[models.<name>]` tables in
+`hephaestus.toml` define the `/model` roster (discovered models fill it the same way); a
+session's model is fixed at creation — `/model` starts a new session.
 The REPL has no line editing by design — run it under `rlwrap` for history.
 
 ## Architecture

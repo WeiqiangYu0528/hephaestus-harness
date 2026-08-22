@@ -497,6 +497,13 @@ This is the `Enforcement::Unenforced` instinct applied to a UI: a predictable, l
 state gets a label that tells the truth calmly, not a red banner that implies the user broke
 something. Every other `RpcError` keeps the cli spec §5.3 recovery-hint rendering unchanged.
 
+*Amended by provider-wiring §3.9 (2026-08-21):* the no-provider state is now the **end of the
+discovery ladder**, not the default first run. With no file and no `HEPH_OPENAI_*` overlay,
+`cli` discovers providers — a running Ollama at `127.0.0.1:11434`, then `ANTHROPIC_API_KEY`,
+then `OPENAI_API_KEY` — and synthesizes the config the user would have written; this state is
+reached only when all three rungs come up empty. The notice therefore names the three ways
+in: run Ollama, set a key, or write `hephaestus.toml`.
+
 ### 5.8 `/model` — the model picker (2026-08-21)
 
 The config side is provider-wiring spec §3.8: `hephaestus.toml` gains named `[models.<name>]`
@@ -510,6 +517,11 @@ roster, part of the §5 v2 family. Four rulings:
 > `hephaestus.toml`, exactly as it never opens a store — the types are defined in `tui`, filled
 > by `cli`, and the dependency answer of §2.1 does not change. The `hephaestus tui` line gains
 > `[--config PATH]`, the same flag `repl`/`serve` already take.
+
+*Amended by provider-wiring §3.9 (2026-08-21):* the roster `cli` fills is usually
+**discovered** rather than authored — with no config file, the discovery ladder's found models
+populate the same `Vec<ModelChoice>` — so nothing in this section changes when the config was
+synthesized instead of written.
 
 > **Ruling 2 — `/model` is an overlay, `/model <name>` is direct.** Bare `/model` opens a modal
 > picker in the same overlay pattern as `/sessions` (§5.1), with the active session's model

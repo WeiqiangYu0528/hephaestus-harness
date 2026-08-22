@@ -61,6 +61,35 @@ pub const PREVIEW_BUDGET: PreviewBudget = PreviewBudget {
     max_bytes: 4_000,
 };
 
+/// Connect timeout for the zero-config discovery probes (provider-wiring spec §3.9) — the
+/// dedicated short-timeout transport `discovery::discovery_transport` builds, NOT the turn
+/// transport's `Timeouts` (a probe at startup must never hang the launch).
+///
+/// PROVENANCE: MEASURED LOCALLY — the Ollama probe targets loopback, where TCP connect is
+/// sub-millisecond when the daemon is up (live-verified 2026-08-21); 500ms bounds a
+/// firewalled/blackholed hang while never false-failing a healthy daemon. Peer precedent for
+/// a network catalog fetch at startup: codex fetches its model catalog from a remote
+/// `/models` endpoint (with a 5-min TTL) rather than treating it as free
+/// (../reports/codex.md §4).
+pub const DISCOVERY_CONNECT_TIMEOUT_MS: u64 = 500;
+
+/// Time-to-headers for a discovery listing response, once connected.
+///
+/// PROVENANCE: a `/v1/models` listing is a small bounded JSON document — the hosted APIs
+/// answer well under a second; 5s tolerates a slow WAN or a briefly busy local daemon while
+/// keeping worst-case startup delay visible-but-short. Same catalog-fetch precedent as the
+/// connect timeout above (../reports/codex.md §4).
+pub const DISCOVERY_RESPONSE_TIMEOUT_MS: u64 = 5_000;
+
+/// Maximum models one discovered source contributes to the synthesized config.
+///
+/// PROVENANCE: roster sanity — the `/model` picker and `/status` render every entry, and
+/// OpenAI's unfiltered listing runs to dozens of ids. Peer precedent for curating rather
+/// than mirroring a raw listing: pi ships a generated, curated model catalog instead of the
+/// endpoint's full output (../reports/pi.md §8.6). A user who wants more writes
+/// `hephaestus.toml` — discovery is the zero-config path, not the only path.
+pub const DISCOVERY_MODEL_CAP: usize = 20;
+
 /// Session configuration `server` supplies. Everything `core` needs about a session that is
 /// not itself part of the log — merged config (design.md 4.1), not defaulted here.
 pub struct SessionConfig {
