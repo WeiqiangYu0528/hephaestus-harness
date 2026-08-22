@@ -800,8 +800,15 @@ out-of-scope list confirms.)* This crate is built so that day is a deletion, not
   answered with `approval/respond`. Same shape for `Steering` (`turn/steer` from the input line
   mid-turn) and `Compaction`. *(Done, 2026-08-22: the approval modal, Esc-interrupt, and
   mid-turn steering all landed — `crates/tui/src/screens/approval.rs`, `session::escape`,
-  `App::submit_line`'s steering branch. The prediction held exactly: the gate opened on the
-  handshake — `Capabilities::v1_with_controls` — and no capability check needed rewriting.
+  `App::submit_line`'s steering branch. The gate opened on the handshake —
+  `Capabilities::v1_with_controls` — and the two OUTBOUND affordances (`turn/steer`,
+  `turn/interrupt`) needed no new check: they already consulted `Capability::Steering`.
+  The prediction was WRONG in one place, caught in review the same day: the INBOUND path
+  had no gate at all, so a server that never advertised `Approvals` could push an
+  `approval/request` and this client would open a modal and harvest the keystroke that
+  answered it. §4's rule binds the arrival of a prompt exactly as it binds the sending of
+  a control; `App::on_notification` now refuses an unadvertised prompt with a banner and
+  never queues it (`an_unadvertised_approval_request_is_refused_and_never_prompts`).
   `Compaction` stays gated, honestly, because the server still does not serve it.)*
 - **Nothing about the transport, the threads, or correlation changes.** One request in flight
   (§3.1) remains sufficient after the split: the expensive thing — the turn — already runs

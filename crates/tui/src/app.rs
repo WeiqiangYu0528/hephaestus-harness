@@ -958,6 +958,22 @@ impl<W: Write> App<W> {
                 // request while one is open QUEUES — the server serializes approvals today
                 // (§6.4.5a), but overwriting a prompt the server is still blocked on would
                 // strand it, so this client does not rely on that.
+                //
+                // THE §4 GATE ON THE INBOUND PATH (found in review, 2026-08-22): a control
+                // is rendered only when its capability is SERVED, and that rule binds the
+                // arrival of a prompt exactly as it binds the sending of a steer or an
+                // interrupt. A server that never advertised `Approvals` has no business
+                // driving a modal over this transcript and harvesting a keystroke for it —
+                // that would be a buggy, skewed, or hostile peer steering the UI. Refuse
+                // loudly and never open the prompt; the server's own fail-safe (deny on
+                // timeout, §6.4.5a) still resolves whatever it thinks it is waiting for.
+                if !self.connected.capabilities.serves(Capability::Approvals) {
+                    self.push_banner(format!(
+                        "server sent approval/request for {} without advertising the                          Approvals capability — refusing to prompt (tui-crate.md §4)",
+                        approval.0
+                    ));
+                    return;
+                }
                 self.ui.approvals.push(PendingApproval {
                     approval,
                     session,

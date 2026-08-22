@@ -151,6 +151,7 @@ mod tests {
     use super::*;
     use crossterm::event::KeyModifiers;
     use hephaestus_events::{Seq, SessionId, SyntheticReason, Timestamp, ToolCallId};
+    use hephaestus_protocol::Capability;
     use hephaestus_protocol::{Capabilities, SessionSummary};
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
@@ -270,6 +271,64 @@ mod tests {
 
     // The modal opens on the notification and shows the two facts a human decides with —
     // the summary and the policy — plus the key legend.
+    #[test]
+    /// THE §4 GATE ON THE INBOUND PATH (found in review, 2026-08-22; tui-crate.md §4).
+    /// A server that never advertised `Approvals` has no business driving a modal over
+    /// this transcript: a skewed, buggy, or hostile peer could otherwise pop a prompt and
+    /// harvest the keystroke that answers it. The prompt must be REFUSED loudly (a banner,
+    /// never a silent drop), no modal may open, and no key may then produce an
+    /// `approval/respond` on either path.
+    #[test]
+    fn an_unadvertised_approval_request_is_refused_and_never_prompts() {
+        let mut app = App::new(
+            Client::new(Vec::new()),
+            Connected {
+                // The pre-split advertisement: Approvals is `not_yet_served`.
+                capabilities: Capabilities::v1_without_loop(),
+                protocol_version: 1,
+                schema_version: 1,
+                server_version: "test".to_string(),
+            },
+            Box::new(FixedClock),
+            "/w".to_string(),
+            Vec::new(),
+        );
+        app.set_session(summary());
+        assert!(!app.capabilities().serves(Capability::Approvals));
+
+        assert!(
+            app.update(approval_request(0, "toolu_9", "run `date`"))
+                .is_empty()
+        );
+        assert!(
+            app.ui().approvals.is_empty(),
+            "an unadvertised prompt must never queue"
+        );
+
+        // It was refused LOUDLY, naming the capability.
+        let said = format!("{:?}", app.chat().items());
+        assert!(said.contains("without advertising"), "{said}");
+        assert!(said.contains("Approvals"), "{said}");
+
+        // And no key can now answer an approval that was never accepted.
+        for code in [
+            KeyCode::Char('a'),
+            KeyCode::Char('A'),
+            KeyCode::Char('d'),
+            KeyCode::Esc,
+        ] {
+            let effects = app.update(key(code));
+            assert!(
+                !effects.iter().any(|e| matches!(
+                    e,
+                    Effect::Send(Request::ApprovalResponse { .. })
+                        | Effect::SendControl(Request::ApprovalResponse { .. })
+                )),
+                "{code:?} answered an approval that was refused"
+            );
+        }
+    }
+
     #[test]
     fn approval_request_opens_the_modal_showing_summary_policy_and_keys() {
         let mut app = app_mid_turn();
