@@ -96,10 +96,18 @@ pub fn handle_key<W: Write>(app: &mut App<W>, key: KeyEvent) -> Vec<Effect> {
 /// visible beneath the modal, exactly like the `/sessions` overlay — spec §5 (v2)).
 pub fn draw<W: Write>(frame: &mut Frame<'_>, app: &App<W>, area: Rect) {
     let dim = Style::new().add_modifier(Modifier::DIM);
-    let mut lines: Vec<Line<'static>> = vec![Line::from(Span::styled(
-        "models",
-        Style::new().add_modifier(Modifier::BOLD),
-    ))];
+    // The same modal chrome as the /sessions overlay (spec §5 (v2)): rounded dim border,
+    // bold title, accent selection marker.
+    let modal = ratatui::widgets::Block::bordered()
+        .border_type(ratatui::widgets::BorderType::Rounded)
+        .border_style(dim)
+        .title(Span::styled(
+            " models ",
+            Style::new().add_modifier(Modifier::BOLD),
+        ));
+    let inner = modal.inner(area);
+    frame.render_widget(modal, area);
+    let mut lines: Vec<Line<'static>> = Vec::new();
     if let Some(picker) = &app.ui().model_picker {
         // The active row: the session's model string resolved against the roster
         // (tui-crate.md §5.8). No session, or an unmatched string, marks nothing.
@@ -107,12 +115,13 @@ pub fn draw<W: Write>(frame: &mut Frame<'_>, app: &App<W>, area: Rect) {
             .session()
             .and_then(|s| roster_index(app.models(), &s.model));
         for (index, choice) in app.models().iter().enumerate() {
-            let marker = if index == picker.selected {
-                "▸ "
+            let selected = index == picker.selected;
+            let marker = if selected {
+                Span::styled("▸ ".to_string(), Style::new().fg(crate::render::ACCENT))
             } else {
-                "  "
+                Span::raw("  ".to_string())
             };
-            let style = if index == picker.selected {
+            let style = if selected {
                 Style::new().add_modifier(Modifier::BOLD)
             } else {
                 Style::new()
@@ -122,13 +131,16 @@ pub fn draw<W: Write>(frame: &mut Frame<'_>, app: &App<W>, area: Rect) {
             } else {
                 ""
             };
-            lines.push(Line::from(Span::styled(
-                format!(
-                    "{marker}{}  ·  {}  ·  {}{active_tag}",
-                    choice.name, choice.model_tag, choice.endpoint
+            lines.push(Line::from(vec![
+                marker,
+                Span::styled(
+                    format!(
+                        "{}  ·  {}  ·  {}{active_tag}",
+                        choice.name, choice.model_tag, choice.endpoint
+                    ),
+                    style,
                 ),
-                style,
-            )));
+            ]));
         }
         lines.push(Line::default());
         lines.push(Line::from(Span::styled(
@@ -136,7 +148,7 @@ pub fn draw<W: Write>(frame: &mut Frame<'_>, app: &App<W>, area: Rect) {
             dim,
         )));
     }
-    frame.render_widget(Paragraph::new(Text::from(lines)), area);
+    frame.render_widget(Paragraph::new(Text::from(lines)), inner);
 }
 
 #[cfg(test)]
@@ -245,7 +257,7 @@ mod tests {
     #[test]
     fn picker_snapshot_shows_the_roster_with_the_active_choice_marked() {
         let mut app = app_with_picker("haiku");
-        let rows = snapshot(&mut app, 80, 10);
+        let rows = snapshot(&mut app, 80, 12);
         let all = rows.join("\n");
         assert!(all.contains("models"), "{all}");
         assert!(

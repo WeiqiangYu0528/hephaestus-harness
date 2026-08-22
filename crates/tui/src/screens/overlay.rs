@@ -200,22 +200,26 @@ fn row_text(summary: &SessionSummary, now_ms: u64) -> String {
 /// visible beneath the modal, spec §5 (v2)).
 pub fn draw<W: Write>(frame: &mut Frame<'_>, app: &App<W>, area: Rect) {
     let dim = Style::new().add_modifier(Modifier::DIM);
-    let mut lines: Vec<Line<'static>> = vec![Line::from(Span::styled(
-        "sessions",
-        Style::new().add_modifier(Modifier::BOLD),
-    ))];
+    // The modal chrome matches the composer (spec §5 (v2)): a rounded dim border with the
+    // modal's name as its title, the selection marker in the accent.
+    let modal = ratatui::widgets::Block::bordered()
+        .border_type(ratatui::widgets::BorderType::Rounded)
+        .border_style(dim)
+        .title(Span::styled(
+            " sessions ",
+            Style::new().add_modifier(Modifier::BOLD),
+        ));
+    let inner = modal.inner(area);
+    frame.render_widget(modal, area);
+    let mut lines: Vec<Line<'static>> = Vec::new();
     let now_ms = app.now_ms();
     if let Some(overlay) = &app.ui().overlay {
         if overlay.sessions.is_empty() {
             lines.push(Line::from(Span::styled("  (no sessions yet)", dim)));
         }
         for (index, summary) in overlay.sessions.iter().enumerate() {
-            let marker = if index == overlay.selected {
-                "▸ "
-            } else {
-                "  "
-            };
-            let mut style = if index == overlay.selected {
+            let selected = index == overlay.selected;
+            let mut style = if selected {
                 Style::new().add_modifier(Modifier::BOLD)
             } else {
                 Style::new()
@@ -224,10 +228,15 @@ pub fn draw<W: Write>(frame: &mut Frame<'_>, app: &App<W>, area: Rect) {
                 // Closed sessions sit dimmed at the bottom (spec §5 (v2)).
                 style = style.add_modifier(Modifier::DIM);
             }
-            lines.push(Line::from(Span::styled(
-                format!("{marker}{}", row_text(summary, now_ms)),
-                style,
-            )));
+            let marker = if selected {
+                Span::styled("▸ ".to_string(), Style::new().fg(crate::render::ACCENT))
+            } else {
+                Span::raw("  ".to_string())
+            };
+            lines.push(Line::from(vec![
+                marker,
+                Span::styled(row_text(summary, now_ms), style),
+            ]));
         }
         lines.push(Line::default());
         lines.push(Line::from(Span::styled(
@@ -235,7 +244,7 @@ pub fn draw<W: Write>(frame: &mut Frame<'_>, app: &App<W>, area: Rect) {
             dim,
         )));
     }
-    frame.render_widget(Paragraph::new(Text::from(lines)), area);
+    frame.render_widget(Paragraph::new(Text::from(lines)), inner);
 }
 
 #[cfg(test)]
@@ -366,7 +375,7 @@ mod tests {
     #[test]
     fn overlay_snapshot_shows_humane_rows_sorted_open_first() {
         let mut app = app_with_overlay();
-        let rows = snapshot(&mut app, 70, 10);
+        let rows = snapshot(&mut app, 70, 12);
         let all = rows.join("\n");
         assert!(all.contains("sessions"), "{all}");
         // Humane labels, not raw columns.

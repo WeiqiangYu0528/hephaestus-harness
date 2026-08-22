@@ -22,7 +22,6 @@ use ratatui::text::{Line, Span, Text};
 use ratatui::widgets::Paragraph;
 
 use crate::app::{App, Effect, LIST_LIMIT, roster_index};
-use crate::chat::ChatLog;
 use crate::command::{self, Command};
 use crate::editor::{Editor, EditorAction};
 use crate::render;
@@ -407,17 +406,42 @@ fn transcript_lines(transcript: &Transcript, current_session: Option<&str>) -> V
     lines
 }
 
-/// Flatten the chat projection into lines (the default view — spec §5 (v2)), one blank
-/// separator line between items so the conversation breathes.
-fn chat_lines(chat: &ChatLog, current_session: Option<&str>) -> Vec<Line<'static>> {
+/// Flatten the chat projection into lines (the default view — spec §5 (v2)): one blank
+/// separator line between items so the conversation breathes, a one-column left padding on
+/// every line so content never touches the terminal edge, and the `Preamble`'s projection
+/// rendered as the full welcome header — this is the one place the app-level facts
+/// (server version, resolved model, cwd) are in reach, so the header is built here rather
+/// than in the pure per-item renderer.
+fn chat_lines<W: Write>(app: &App<W>, current_session: Option<&str>) -> Vec<Line<'static>> {
     let mut lines: Vec<Line<'static>> = Vec::new();
-    for item in chat.items() {
+    let model = app.model_display();
+    for item in app.chat().items() {
         if !lines.is_empty() {
             lines.push(Line::default());
         }
-        lines.extend(render::render_chat_item(item, current_session));
+        match item {
+            crate::chat::ChatItem::SessionStart { tools } => {
+                let cwd = app.session().map(|s| s.cwd.as_str()).unwrap_or(app.cwd());
+                lines.extend(render::render_welcome(
+                    app.server_version(),
+                    model.as_deref(),
+                    render::cwd_basename(cwd),
+                    *tools,
+                ));
+            }
+            other => lines.extend(render::render_chat_item(other, current_session)),
+        }
     }
+    // The one-column gutter (spec §5 (v2)'s message rhythm), applied uniformly at the end
+    // so every renderer stays padding-free and testable on its own.
     lines
+        .into_iter()
+        .map(|line| {
+            let mut spans = vec![Span::raw(" ")];
+            spans.extend(line.spans);
+            Line::from(spans).style(line.style)
+        })
+        .collect()
 }
 
 /// Draw the session screen (spec §5 (v2)): the transcript viewport (chat projection, or the
@@ -427,9 +451,12 @@ fn chat_lines(chat: &ChatLog, current_session: Option<&str>) -> Vec<Line<'static
 /// key handlers' page math (see the field docs).
 pub fn draw<W: Write>(frame: &mut Frame<'_>, app: &mut App<W>) {
     let area = frame.area();
+    // The composer takes three rows: its rounded-border box (spec §5 (v2)) plus the input
+    // line — the bottom-pane-over-a-live-composer shape codex's TUI stacks its modals on
+    // (reports/codex.md §7).
     let [transcript_area, input_area, status_area] = Layout::vertical([
         Constraint::Min(0),
-        Constraint::Length(1),
+        Constraint::Length(3),
         Constraint::Length(1),
     ])
     .areas(area);
@@ -446,7 +473,7 @@ pub fn draw<W: Write>(frame: &mut Frame<'_>, app: &mut App<W>) {
         let lines = if app.wire_trace() {
             transcript_lines(app.transcript(), current.as_deref())
         } else {
-            chat_lines(app.chat(), current.as_deref())
+            chat_lines(app, current.as_deref())
         };
         let total = lines.len();
         let height = transcript_area.height as usize;
@@ -466,22 +493,48 @@ pub fn draw<W: Write>(frame: &mut Frame<'_>, app: &mut App<W>) {
         );
     }
 
-    // The composer: prompt, the editor's text, and — while a request is in flight with a
-    // line waiting — the queued draft (spec §3.1/§8: a second Enter queues rather than
-    // sending; the queue shows in the status area, not the transcript).
+    // The composer (spec §5 (v2)): a rounded-border box around the input line with a "❯ "
+    // prompt inside. While a turn runs the border and prompt shift to the accent — the
+    // screen says "live" without stealing the composer (codex keeps its composer alive
+    // under running turns the same way, reports/codex.md §7). Chrome is dim otherwise.
+    let running = matches!(app.turn(), crate::app::TurnState::Running { .. });
+    let chrome = if running {
+        Style::new().fg(render::ACCENT)
+    } else {
+        dim()
+    };
+    let composer_box = ratatui::widgets::Block::bordered()
+        .border_type(ratatui::widgets::BorderType::Rounded)
+        .border_style(chrome);
+    let inner = composer_box.inner(input_area);
+    frame.render_widget(composer_box, input_area);
+
     let editor_text = app.ui().editor.text().to_string();
     let cursor = app.ui().editor.cursor();
-    let mut spans = vec![Span::raw("> "), Span::raw(editor_text)];
-    if let Some(queued) = app.queued_submit() {
-        spans.push(Span::styled(format!("   (queued: {queued})"), dim()));
+    let mut spans = vec![Span::styled("❯ ", chrome)];
+    if editor_text.is_empty() && app.queued_submit().is_none() {
+        // The placeholder (spec §5 (v2)) — dim, and honest about the queue while running.
+        spans.push(Span::styled(
+            if running {
+                "turn running — input will be queued"
+            } else {
+                "Message hephaestus (Enter to send, /help)"
+            },
+            dim(),
+        ));
+    } else {
+        spans.push(Span::raw(editor_text));
+        if let Some(queued) = app.queued_submit() {
+            // The queued draft shows beside the input (spec §3.1/§8: a second Enter
+            // queues rather than sending; the queue shows here, not in the transcript).
+            spans.push(Span::styled(format!("   (queued: {queued})"), dim()));
+        }
     }
-    frame.render_widget(Paragraph::new(Line::from(spans)), input_area);
-    // The composer cursor (spec §5.2). Char == column holds for the v1 palette's ASCII
-    // prompt; wide-glyph columns arrive with a measured need (spec §12 Q1's instinct).
-    frame.set_cursor_position((
-        input_area.x + 2 + cursor.min(u16::MAX as usize) as u16,
-        input_area.y,
-    ));
+    frame.render_widget(Paragraph::new(Line::from(spans)), inner);
+    // The composer cursor (spec §5.2), inside the border: the box's inner origin plus the
+    // 2-char prompt. Char == column holds for the ASCII editor content; wide-glyph
+    // columns arrive with a measured need (spec §12 Q1's instinct).
+    frame.set_cursor_position((inner.x + 2 + cursor.min(u16::MAX as usize) as u16, inner.y));
 
     // The v2 status bar (spec §5 (v2)): turn state · model (or "no provider") · short
     // session id · token totals · /help. The capability roster and versions moved to
@@ -741,7 +794,7 @@ mod tests {
         }
         let rows = snapshot(&mut app, 80, 8);
         assert!(
-            rows.iter().any(|r| r.contains("> next")),
+            rows.iter().any(|r| r.contains("❯ next")),
             "the composer renders the editor: {rows:?}"
         );
     }
@@ -806,15 +859,90 @@ mod tests {
 
         let rows = snapshot(&mut app, 60, 14);
         let all = rows.join("\n");
-        assert!(all.contains("you  run the tests"), "{all}");
+        assert!(all.contains("❯ run the tests"), "{all}");
         assert!(all.contains("running them now"), "{all}");
-        assert!(all.contains("✓ bash: cargo test"), "{all}");
+        assert!(all.contains("✓ bash cargo test"), "{all}");
         assert!(all.contains("ok. 97 passed"), "{all}");
         // The raw vocabulary is GONE from the chat view (spec §5 (v2)).
         assert!(!all.contains("seq "), "{all}");
         assert!(!all.contains("journal/"), "{all}");
         assert!(!all.contains("surface/"), "{all}");
         assert!(!all.contains("origin human"), "{all}");
+    }
+
+    // The welcome header (spec §5 (v2)): the Preamble replay renders as the accent
+    // identity block — version, model/dir/tool facts, and the three keys — replacing the
+    // bare "session started" line.
+    #[test]
+    fn preamble_renders_the_welcome_header() {
+        let mut app = app();
+        let effects = app.update(frame_event(json!({
+            "jsonrpc": "2.0", "method": "stream/event",
+            "params": {"session": "s1", "event": {
+                "seq": 0, "session": "s1", "at": 0,
+                "body": {"surface": {"type": "preamble",
+                    "system_prompt": "you are hephaestus",
+                    "tools": [
+                        {"name": "read", "description": "", "input_schema": {}},
+                        {"name": "bash", "description": "", "input_schema": {}}
+                    ]}}
+            }}
+        })));
+        assert!(effects.is_empty());
+        let rows = snapshot(&mut app, 60, 10);
+        let all = rows.join("\n");
+        assert!(all.contains("hephaestus test"), "identity + version: {all}");
+        // Model resolves like the status bar (no roster + "none" → "no provider"); the
+        // cwd shows as its basename; the tool count survives from the v1 line.
+        assert!(all.contains("no provider · w · 2 tools"), "{all}");
+        assert!(
+            all.contains("Enter send · /help commands · /model switch"),
+            "{all}"
+        );
+        assert!(!all.contains("session started"), "{all}");
+    }
+
+    // The composer box (spec §5 (v2)): rounded border, "❯ " prompt, placeholder when
+    // empty, and the accent + queue-honest placeholder while a turn runs. The cursor sits
+    // inside the border, after the prompt.
+    #[test]
+    fn composer_box_placeholder_and_running_state() {
+        let mut app = app();
+        let rows = snapshot(&mut app, 60, 10);
+        let all = rows.join("\n");
+        assert!(all.contains("╭"), "the rounded border renders: {all}");
+        assert!(
+            all.contains("❯ Message hephaestus (Enter to send, /help)"),
+            "the idle placeholder: {all}"
+        );
+
+        // While running: the placeholder is honest about the queue.
+        let effects = type_line(&mut app, "go");
+        perform(&mut app, &effects);
+        let rows = snapshot(&mut app, 60, 10);
+        let all = rows.join("\n");
+        assert!(
+            all.contains("❯ turn running — input will be queued"),
+            "{all}"
+        );
+
+        // Typed text replaces the placeholder, and the cursor tracks it inside the box:
+        // inner origin (1,1 borders) + the 2-char prompt + the 4 typed chars.
+        for c in "next".chars() {
+            assert!(app.update(key(KeyCode::Char(c))).is_empty());
+        }
+        let backend = TestBackend::new(60, 10);
+        let mut terminal = Terminal::new(backend).expect("test terminal");
+        terminal
+            .draw(|frame| crate::screens::draw(frame, &mut app))
+            .expect("draw");
+        // 3 composer rows + 1 status row from the bottom → the input line is row 7; the
+        // column is the left border (1) + the "❯ " prompt (2) + the 4 typed chars.
+        assert_eq!(
+            terminal.get_cursor_position().expect("cursor position"),
+            ratatui::layout::Position::new(1 + 2 + 4, 10 - 4 + 1),
+            "the cursor sits inside the border, after the prompt and the draft"
+        );
     }
 
     // /wire flips to the raw view (the v1 event lines) and back (spec §5 (v2)).
@@ -824,7 +952,7 @@ mod tests {
         user_event(&mut app, 4, "hello wire");
         let rows = snapshot(&mut app, 80, 8);
         let all = rows.join("\n");
-        assert!(all.contains("you  hello wire"), "{all}");
+        assert!(all.contains("❯ hello wire"), "{all}");
         assert!(!all.contains("surface/user_message"), "{all}");
 
         assert!(type_line(&mut app, "/wire").is_empty(), "/wire is local");
@@ -868,7 +996,7 @@ mod tests {
         assert!(type_line(&mut app, "/wire").is_empty());
         let rows = snapshot(&mut app, 80, 18);
         let all = rows.join("\n");
-        assert!(all.contains("you  hello wire"), "{all}");
+        assert!(all.contains("❯ hello wire"), "{all}");
         assert!(!all.contains("surface/"), "{all}");
     }
 

@@ -72,6 +72,25 @@ pub struct ToolCard {
     pub state: ToolCardState,
 }
 
+/// A user chat item's delivery state — the LOCAL ECHO lifecycle (spec §5.6 (v2): the chat
+/// projection is presentation state, deterministically rebuildable from the stream; a
+/// pending echo is exactly such view state, never log state). A submit echoes into the
+/// chat immediately as `Pending`; the server's `UserMessage(origin Human)` event for it —
+/// the turn burst, or the append confirmation replay — RECONCILES it to `Confirmed` in
+/// place. An echo that can no longer confirm (the wire died, the submit's reply was an
+/// error) becomes `Failed` rather than silently implying delivery.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum EchoState {
+    /// Event-backed: the server's `UserMessage(origin Human)` for this text arrived (or
+    /// the item was projected straight from the event, replay included).
+    Confirmed,
+    /// Locally echoed at submit/queue time; the confirming event has not arrived yet.
+    Pending,
+    /// The echo will never confirm — the connection closed or the submit's reply was an
+    /// error before any confirming event. Rendered with an honest marker, never dropped.
+    Failed,
+}
+
 /// One item in the chat view (spec §5 (v2)). Data, not lines: rendering happens at draw
 /// time in `render.rs`, so this model stays free of widget types — the same discipline as
 /// `transcript.rs`.
@@ -81,6 +100,9 @@ pub enum ChatItem {
     User {
         /// The message's text content, joined.
         text: String,
+        /// Local-echo delivery state (spec §5.6 (v2): presentation state, see
+        /// [`EchoState`]). Event-projected items are born `Confirmed`.
+        echo: EchoState,
     },
     /// A non-human `UserMessage` (steer / follow-up / project instructions / synthetic) —
     /// a dim one-liner labeled by origin (spec §5 (v2)).
@@ -136,17 +158,25 @@ pub enum ChatItem {
     RawEvent(Event),
 }
 
-/// The chat view's item list. Append-mostly: the ONE in-place mutation is
-/// [`ChatLog::push_event`]'s tool-card resolution (see the module doc).
+/// The chat view's item list. Append-mostly: the in-place mutations are
+/// [`ChatLog::push_event`]'s tool-card resolution (see the module doc) and the local-echo
+/// reconciliation ([`EchoState`]) — both presentation state over an untouched log
+/// (spec §5.6 (v2)). Items are never removed or reordered, so the pending-echo indices
+/// stay valid for the log's whole life.
 #[derive(Clone, PartialEq, Debug, Default)]
 pub struct ChatLog {
     items: Vec<ChatItem>,
+    /// Indices of `User` items still in [`EchoState::Pending`], oldest first — a `Vec`,
+    /// never a `HashMap` (workspace invariant), and per-session by construction: a session
+    /// switch installs a fresh `ChatLog` (`App::set_session`), so a replay-from-0 can
+    /// never be eaten by another session's stale echoes.
+    pending_echoes: Vec<usize>,
 }
 
 impl ChatLog {
     /// An empty chat log.
     pub fn new() -> Self {
-        ChatLog { items: Vec::new() }
+        ChatLog::default()
     }
 
     /// All items, in append order.
@@ -174,6 +204,73 @@ impl ChatLog {
         self.items.push(item);
     }
 
+    /// INSTANT LOCAL ECHO (spec §5.6 (v2)): append `text` as a pending user item, shown
+    /// immediately on submit — before any server frame — and reconciled in place when its
+    /// `UserMessage(origin Human)` event arrives ([`ChatLog::push_event`]). The caller
+    /// (app.rs) echoes only submits that will actually be sent: a refused third-while-
+    /// queued submit echoes nothing.
+    pub fn push_pending_echo(&mut self, text: impl Into<String>) {
+        self.pending_echoes.push(self.items.len());
+        self.items.push(ChatItem::User {
+            text: text.into(),
+            echo: EchoState::Pending,
+        });
+    }
+
+    /// Whether any local echo is still awaiting its confirming event.
+    pub fn has_pending_echoes(&self) -> bool {
+        !self.pending_echoes.is_empty()
+    }
+
+    /// Mark the OLDEST pending echo [`EchoState::Failed`] — the app layer calls this when
+    /// the in-flight submit's reply is an error (the message did not run; for the
+    /// no-provider rejection it was not even logged — spec §5.7 (v2)). Oldest is correct
+    /// because echoes confirm oldest-first: the in-flight submit's echo is always the
+    /// oldest unconfirmed one.
+    pub fn fail_oldest_pending_echo(&mut self) {
+        if !self.pending_echoes.is_empty() {
+            let index = self.pending_echoes.remove(0);
+            if let ChatItem::User { echo, .. } = &mut self.items[index] {
+                *echo = EchoState::Failed;
+            }
+        }
+    }
+
+    /// Mark EVERY pending echo [`EchoState::Failed`] — the `ServerClosed` path: the wire
+    /// is gone, so neither the in-flight submit nor the queued line can ever confirm;
+    /// leaving them pending would imply delivery (spec §5.6 (v2)'s honesty, applied to the
+    /// echo).
+    pub fn fail_all_pending_echoes(&mut self) {
+        for index in std::mem::take(&mut self.pending_echoes) {
+            if let ChatItem::User { echo, .. } = &mut self.items[index] {
+                *echo = EchoState::Failed;
+            }
+        }
+    }
+
+    /// RECONCILE one arriving `UserMessage(origin Human)` against the pending echoes:
+    /// consume the OLDEST pending echo whose text matches — replaced in place, so ordering
+    /// is stable and the echo becomes the event-backed item — instead of pushing a
+    /// duplicate. No match (a resume replay, another client's message) appends normally.
+    fn confirm_or_push_user(&mut self, text: String) {
+        let matched = self.pending_echoes.iter().position(|&index| {
+            matches!(&self.items[index], ChatItem::User { text: t, echo: EchoState::Pending } if *t == text)
+        });
+        match matched {
+            Some(position) => {
+                let index = self.pending_echoes.remove(position);
+                self.items[index] = ChatItem::User {
+                    text,
+                    echo: EchoState::Confirmed,
+                };
+            }
+            None => self.push(ChatItem::User {
+                text,
+                echo: EchoState::Confirmed,
+            }),
+        }
+    }
+
     /// Project one wire event into the chat (spec §5 (v2)) — the projection table of the
     /// module doc. The `SurfaceEvent` match names all five variants, no wildcard (workspace
     /// invariant); the `JournalEvent` match names the shown variants and hides the rest
@@ -188,7 +285,9 @@ impl ChatLog {
                 SurfaceEvent::UserMessage(m) => {
                     let text = text_of(&m.content);
                     match m.origin {
-                        UserOrigin::Human => self.push(ChatItem::User { text }),
+                        // A human message may already be on screen as a local echo — the
+                        // reconcile consumes it instead of duplicating (spec §5.6 (v2)).
+                        UserOrigin::Human => self.confirm_or_push_user(text),
                         origin => self.push(ChatItem::OriginNote { origin, text }),
                     }
                 }
@@ -442,7 +541,8 @@ mod tests {
             chat.items(),
             &[
                 ChatItem::User {
-                    text: "fix the failing test".to_string()
+                    text: "fix the failing test".to_string(),
+                    echo: EchoState::Confirmed,
                 },
                 ChatItem::OriginNote {
                     origin: UserOrigin::ProjectInstructions,
@@ -755,6 +855,105 @@ mod tests {
                 },
             ]
         );
+    }
+
+    /// A canned human `UserMessage` surface event saying `text`.
+    fn human_message(text: &str) -> Event {
+        event(EventBody::Surface(SurfaceEvent::UserMessage(UserMessage {
+            step: StepId::new(0, 0),
+            slot: 0,
+            origin: UserOrigin::Human,
+            content: vec![ContentBlock::text(text)],
+        })))
+    }
+
+    // LOCAL ECHO (spec §5.6 (v2)): the echo appears immediately as Pending; the arriving
+    // event RECONCILES it in place — no duplicate item, stable ordering.
+    #[test]
+    fn pending_echo_is_confirmed_in_place_not_duplicated() {
+        let mut chat = ChatLog::new();
+        chat.push_pending_echo("run the tests");
+        assert!(chat.has_pending_echoes());
+        assert_eq!(
+            chat.items(),
+            &[ChatItem::User {
+                text: "run the tests".to_string(),
+                echo: EchoState::Pending,
+            }]
+        );
+
+        chat.push_event(&human_message("run the tests"));
+        assert_eq!(
+            chat.items(),
+            &[ChatItem::User {
+                text: "run the tests".to_string(),
+                echo: EchoState::Confirmed,
+            }],
+            "reconciled in place — one item, event-backed"
+        );
+        assert!(!chat.has_pending_echoes());
+    }
+
+    // The reconcile consumes the OLDEST matching echo; a mismatching event appends.
+    #[test]
+    fn reconcile_consumes_oldest_matching_echo_and_appends_on_mismatch() {
+        let mut chat = ChatLog::new();
+        chat.push_pending_echo("same text");
+        chat.push_pending_echo("same text");
+        chat.push_event(&human_message("same text"));
+        assert_eq!(
+            chat.items(),
+            &[
+                ChatItem::User {
+                    text: "same text".to_string(),
+                    echo: EchoState::Confirmed,
+                },
+                ChatItem::User {
+                    text: "same text".to_string(),
+                    echo: EchoState::Pending,
+                },
+            ],
+            "the OLDEST matching echo confirmed first"
+        );
+
+        // A replayed message from history matches no echo text: appended, not eaten.
+        chat.push_event(&human_message("older history line"));
+        assert_eq!(chat.len(), 3);
+        assert_eq!(
+            chat.items()[2],
+            ChatItem::User {
+                text: "older history line".to_string(),
+                echo: EchoState::Confirmed,
+            }
+        );
+    }
+
+    // Failure marking: oldest-only (the in-flight submit's echo), and all (ServerClosed).
+    #[test]
+    fn failing_echoes_marks_them_failed_without_dropping_them() {
+        let mut chat = ChatLog::new();
+        chat.push_pending_echo("first");
+        chat.push_pending_echo("second");
+        chat.fail_oldest_pending_echo();
+        assert_eq!(
+            chat.items()[0],
+            ChatItem::User {
+                text: "first".to_string(),
+                echo: EchoState::Failed,
+            }
+        );
+        chat.fail_all_pending_echoes();
+        assert_eq!(
+            chat.items()[1],
+            ChatItem::User {
+                text: "second".to_string(),
+                echo: EchoState::Failed,
+            }
+        );
+        assert!(!chat.has_pending_echoes());
+        // A failed echo no longer reconciles: a later matching event appends fresh.
+        chat.push_event(&human_message("second"));
+        assert_eq!(chat.len(), 3);
     }
 
     // The args-summary table: bash → command, read/write/edit → path, else compact JSON

@@ -31,7 +31,7 @@ use hephaestus_protocol::{
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 
-use crate::chat::{ChatItem, ToolCard, ToolCardState};
+use crate::chat::{ChatItem, EchoState, ToolCard, ToolCardState};
 
 /// The spinner frame set for the turn-running state (spec §5.4). The braille "dots" cycle —
 /// the de-facto terminal spinner (cli-spinners' `dots`) — whose fourth frame `⠸` is the one
@@ -63,12 +63,28 @@ pub enum TurnStatus {
 }
 
 // ---------------------------------------------------------------------------------------
-// The palette — one deliberate set of styles, no theme system (spec §5.5). Roles are told
-// apart by colour, the medium the REPL refused and the TUI is allowed (spec §6).
+// The palette — ONE deliberate set of colors, defined once, no theme system (spec §5.5
+// (v2): a theme system with one theme is scaffolding; pi ships hot-reloading themes for
+// its from-scratch TUI — reports/pi.md §7 — and that is exactly the machinery v2 defers).
+// Named `Color::*` terminal colors only, never RGB: named colors resolve through the
+// user's terminal theme, so the TUI inherits whatever palette the terminal was already
+// configured to be legible in. Roles are told apart by colour, the medium the REPL
+// refused and the TUI is allowed (spec §6).
 // ---------------------------------------------------------------------------------------
 
-/// The dim style for structural chrome: `seq` numbers, journal lines, labels.
-fn dim() -> Style {
+/// The accent — user gutters, the running spinner, the active model, modal selection.
+pub(crate) const ACCENT: Color = Color::Cyan;
+/// Success — resolved-Ok tool cards.
+pub(crate) const OK: Color = Color::Green;
+/// Warnings and skips — `⚠` lines, the `⊘` denied-by-approver card.
+pub(crate) const WARN: Color = Color::Yellow;
+/// Errors — failed cards, `RpcError` banners.
+pub(crate) const ERR: Color = Color::Red;
+/// Inline `code` spans in markdown-lite (distinct from WARN's semantic use by position).
+pub(crate) const CODE: Color = Color::Yellow;
+
+/// The dim style for structural chrome: `seq` numbers, journal lines, labels, notices.
+pub(crate) fn dim() -> Style {
     Style::new().add_modifier(Modifier::DIM)
 }
 
@@ -86,12 +102,12 @@ fn surface_style(surface: &SurfaceEvent) -> Style {
 
 /// The style for error headers and detail lines.
 fn error_style() -> Style {
-    Style::new().fg(Color::Red)
+    Style::new().fg(ERR)
 }
 
 /// The style for `→ …` recovery hints (cli spec §5.3's suggestion marker, kept verbatim).
 fn hint_style() -> Style {
-    Style::new().fg(Color::Yellow)
+    Style::new().fg(WARN)
 }
 
 // ---------------------------------------------------------------------------------------
@@ -530,7 +546,8 @@ pub fn render_repairs(repairs: &[RepairAction]) -> Vec<Line<'static>> {
         return Vec::new();
     }
 
-    let mut lines = vec![Line::from(Span::styled("repaired:", hint_style()))];
+    // The whole repairs block is dim (spec §5 (v2)): recovery bookkeeping, not an alarm.
+    let mut lines = vec![Line::from(Span::styled("repaired:", dim()))];
     for repair in repairs {
         let text = match repair {
             RepairAction::SyntheticResult { call, seq } => {
@@ -554,7 +571,7 @@ pub fn render_repairs(repairs: &[RepairAction]) -> Vec<Line<'static>> {
                 format!("  turn_interrupted   turn {}   seq {}", turn.0, seq.0)
             }
         };
-        lines.push(Line::from(text));
+        lines.push(Line::from(Span::styled(text, dim())));
     }
     lines
 }
@@ -579,10 +596,11 @@ pub fn render_repairs(repairs: &[RepairAction]) -> Vec<Line<'static>> {
 /// that does not exist invites a client to mutate a log it only meant to read (all three
 /// rules from cli spec §5.3, carried unchanged).
 pub fn render_error(error: &RpcError, current_session: Option<&str>) -> Vec<Line<'static>> {
-    /// The red header line: `error <code> <kind>`.
+    /// The red header line: `✗ error <code> <kind>` (spec §5 (v2): errors carry the ERR
+    /// glyph the tool cards already taught).
     fn header(code: i32, kind: &str) -> Line<'static> {
         Line::from(Span::styled(
-            format!("error {code} {kind}"),
+            format!("✗ error {code} {kind}"),
             error_style().add_modifier(Modifier::BOLD),
         ))
     }
@@ -595,7 +613,7 @@ pub fn render_error(error: &RpcError, current_session: Option<&str>) -> Vec<Line
         // Envelope-level failure (parse/invalid-request/method-not-found/invalid-params):
         // no typed `ErrorData` to match on at all.
         return vec![Line::from(Span::styled(
-            format!("error {} {}", error.code, error.message),
+            format!("✗ error {} {}", error.code, error.message),
             error_style().add_modifier(Modifier::BOLD),
         ))];
     };
@@ -691,9 +709,9 @@ pub fn render_error(error: &RpcError, current_session: Option<&str>) -> Vec<Line
 // Chat items (spec tui-crate.md §5 (v2))
 // ---------------------------------------------------------------------------------------
 
-/// The glyph a resolved-Ok card carries (spec §5 (v2)'s `✓ bash: cargo test`).
+/// The glyph a resolved-Ok card carries (spec §5 (v2)'s `✓ bash cargo test`).
 const CARD_OK: &str = "✓";
-/// The glyph a failed card carries (`✗ bash: … — <message>`).
+/// The glyph a failed card carries (`✗ bash …`, message red beneath).
 const CARD_FAILED: &str = "✗";
 /// The glyph a skipped (synthetic) card carries (`⊘ name — skipped: <reason>`).
 const CARD_SKIPPED: &str = "⊘";
@@ -714,50 +732,240 @@ fn shadow_cause_detail(cause: &ShadowCause) -> String {
     }
 }
 
-/// A card's `name: summary` head, the summary dropped when empty.
-fn card_head(card: &ToolCard) -> String {
-    if card.summary.is_empty() {
-        card.name.clone()
-    } else {
-        format!("{}: {}", card.name, card.summary)
+/// A card's header line (spec §5 (v2)): colored status glyph, BOLD tool name, args
+/// summary plain — the shape of jcode's live activity row, whose required `intent` label
+/// exists to make "what is this call doing" readable at a glance (reports/jcode.md §3);
+/// our args summary is the harness-side stand-in for that label.
+fn card_header(glyph: &str, glyph_style: Style, card: &ToolCard) -> Line<'static> {
+    let mut spans = vec![
+        Span::styled(format!("{glyph} "), glyph_style),
+        Span::styled(card.name.clone(), Style::new().add_modifier(Modifier::BOLD)),
+    ];
+    if !card.summary.is_empty() {
+        spans.push(Span::raw(format!(" {}", card.summary)));
     }
+    Line::from(spans)
 }
 
-/// Renders one tool-call card (spec §5 (v2)): the state glyph + `name: summary` head, plus
-/// the resolved outcome's preview/message lines.
+/// Renders one tool-call card (spec §5 (v2)): the glyph-colored header, plus the resolved
+/// outcome indented 2 under it — Ok previews dim, the failed message red, the skip reason
+/// (the denied-by-approver case included) dim under a yellow `⊘`.
 fn render_tool_card(card: &ToolCard) -> Vec<Line<'static>> {
     match &card.state {
-        ToolCardState::Running => vec![Line::from(vec![
-            Span::styled(format!("{CARD_RUNNING} "), Style::new().fg(Color::Yellow)),
-            Span::styled(card_head(card), Style::new().fg(Color::Yellow)),
-        ])],
+        ToolCardState::Running => {
+            vec![card_header(CARD_RUNNING, Style::new().fg(ACCENT), card)]
+        }
         ToolCardState::Ok { preview } => {
-            let mut lines = vec![Line::from(vec![
-                Span::styled(format!("{CARD_OK} "), Style::new().fg(Color::Green)),
-                Span::raw(card_head(card)),
-            ])];
+            let mut lines = vec![card_header(CARD_OK, Style::new().fg(OK), card)];
             for text in preview {
-                lines.push(Line::from(Span::styled(format!("    {text}"), dim())));
+                lines.push(Line::from(Span::styled(format!("  {text}"), dim())));
             }
             lines
         }
-        ToolCardState::Failed { message } => vec![Line::from(vec![
-            Span::styled(format!("{CARD_FAILED} "), error_style()),
-            Span::raw(card_head(card)),
-            Span::styled(format!(" — {message}"), error_style()),
-        ])],
+        ToolCardState::Failed { message } => {
+            let mut lines = vec![card_header(CARD_FAILED, error_style(), card)];
+            for l in message.lines() {
+                lines.push(Line::from(Span::styled(format!("  {l}"), error_style())));
+            }
+            lines
+        }
         ToolCardState::Skipped { reason, message } => {
+            // The `SyntheticReason::Denied` case is the one a user actually hits (an
+            // approver denying `date`): the yellow ⊘ plus the reason, never a silent gap.
             let detail = if message.is_empty() {
                 synthetic_reason_tag(*reason).to_string()
             } else {
                 message.clone()
             };
-            vec![Line::from(Span::styled(
-                format!("{CARD_SKIPPED} {} — skipped: {detail}", card.name),
-                dim(),
-            ))]
+            vec![
+                card_header(CARD_SKIPPED, Style::new().fg(WARN), card),
+                Line::from(Span::styled(format!("  skipped: {detail}"), dim())),
+            ]
         }
     }
+}
+
+// ---------------------------------------------------------------------------------------
+// Markdown-lite (spec §5 (v2))
+// ---------------------------------------------------------------------------------------
+
+/// Renders assistant text as **markdown-lite**: fenced code blocks, `inline code`,
+/// **bold**, `- `/`* ` bullets, and `# ` headings — the subset a coding model's replies
+/// actually use. This is a renderer, not a spec-complete markdown engine: it is a small,
+/// pure, line-at-a-time pass (no nesting, no tables, no links), kept hand-rolled because
+/// the workspace pins its dependencies (no new crates). codex's full streaming-markdown
+/// machinery — `MarkdownStreamCollector` + adaptive chunking (reports/codex.md §7) — stays
+/// deliberately deferred until the server split delivers streaming (spec §5.5 (v2), §10).
+pub fn render_markdown_lite(text: &str) -> Vec<Line<'static>> {
+    let mut lines = Vec::new();
+    // `Some` while inside a fenced code block. An unterminated fence renders as the open
+    // fence plus code lines to the end — fence-open, never a panic.
+    let mut in_fence = false;
+    for raw in text.lines() {
+        let trimmed = raw.trim_start();
+        if in_fence {
+            if trimmed.starts_with("```") {
+                lines.push(Line::from(Span::styled("  ╰─".to_string(), dim())));
+                in_fence = false;
+            } else {
+                // Code lines are verbatim behind a dim border gutter: NO inline parsing,
+                // so backticks nested inside a fence stay literal.
+                lines.push(Line::from(vec![
+                    Span::styled("  │ ".to_string(), dim()),
+                    Span::raw(raw.to_string()),
+                ]));
+            }
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix("```") {
+            // The fence-open line: dim border with the language tag dim in the corner.
+            let lang = rest.trim();
+            let tag = if lang.is_empty() {
+                String::new()
+            } else {
+                format!(" {lang}")
+            };
+            lines.push(Line::from(Span::styled(format!("  ╭─{tag}"), dim())));
+            in_fence = true;
+            continue;
+        }
+        if trimmed.starts_with('#') {
+            // `# `-prefixed lines: bold underlined, hashes stripped — heading text, not
+            // heading syntax.
+            let heading = trimmed.trim_start_matches('#').trim_start();
+            lines.push(Line::from(Span::styled(
+                heading.to_string(),
+                Style::new().add_modifier(Modifier::BOLD | Modifier::UNDERLINED),
+            )));
+            continue;
+        }
+        if let Some(rest) = trimmed
+            .strip_prefix("- ")
+            .or_else(|| trimmed.strip_prefix("* "))
+        {
+            // Bullets: `• ` with a hang indent — continuation content starts past the dot.
+            let mut spans = vec![Span::raw("• ".to_string())];
+            spans.extend(inline_spans(rest));
+            lines.push(Line::from(spans));
+            continue;
+        }
+        lines.push(Line::from(inline_spans(raw)));
+    }
+    lines
+}
+
+/// Inline markdown-lite over one line: `` `code` `` gets the [`CODE`] color, `**bold**`
+/// gets bold. Parsing is per line — a marker pair spanning a line break (bold spanning a
+/// wrap) is unterminated on both lines and renders its markers literally, which is the
+/// honest fallback for a renderer this small.
+fn inline_spans(text: &str) -> Vec<Span<'static>> {
+    let mut spans = Vec::new();
+    let mut rest = text;
+    loop {
+        match rest.find('`') {
+            None => {
+                bold_spans(rest, &mut spans);
+                break;
+            }
+            Some(open) => {
+                bold_spans(&rest[..open], &mut spans);
+                let after = &rest[open + 1..];
+                match after.find('`') {
+                    Some(close) => {
+                        spans.push(Span::styled(
+                            after[..close].to_string(),
+                            Style::new().fg(CODE),
+                        ));
+                        rest = &after[close + 1..];
+                    }
+                    None => {
+                        // Unterminated backtick: the rest renders literally, backtick
+                        // included — never dropped, never a panic.
+                        spans.push(Span::raw(rest[open..].to_string()));
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    if spans.is_empty() {
+        spans.push(Span::raw(String::new()));
+    }
+    spans
+}
+
+/// The `**bold**` half of [`inline_spans`]: matched pairs go bold, an unterminated `**`
+/// renders literally.
+fn bold_spans(text: &str, out: &mut Vec<Span<'static>>) {
+    let mut rest = text;
+    while let Some(open) = rest.find("**") {
+        let after = &rest[open + 2..];
+        let Some(close) = after.find("**") else {
+            break;
+        };
+        if open > 0 {
+            out.push(Span::raw(rest[..open].to_string()));
+        }
+        out.push(Span::styled(
+            after[..close].to_string(),
+            Style::new().add_modifier(Modifier::BOLD),
+        ));
+        rest = &after[close + 2..];
+    }
+    if !rest.is_empty() {
+        out.push(Span::raw(rest.to_string()));
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// Welcome header (spec §5 (v2))
+// ---------------------------------------------------------------------------------------
+
+/// The welcome header the chat opens with — the `Preamble`'s projection, replacing the
+/// bare "session started · N tools" line: an accent identity line, then dim orientation
+/// facts (model, directory, tool count) and the three keys a first-time user needs. All
+/// inputs are data the app already holds (the handshake's server version, the session
+/// summary, the roster) — nothing is fetched to say hello.
+pub fn render_welcome(
+    version: &str,
+    model: Option<&str>,
+    cwd_basename: &str,
+    tools: usize,
+) -> Vec<Line<'static>> {
+    let model_text = match model {
+        // The same honest label the status bar uses for the "none" placeholder (spec §5.7
+        // (v2)).
+        None | Some(crate::app::NO_MODEL) => "no provider".to_string(),
+        Some(name) => name.to_string(),
+    };
+    vec![
+        Line::from(vec![
+            Span::styled(
+                "hephaestus".to_string(),
+                Style::new().fg(ACCENT).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(format!(" {version}"), dim()),
+        ]),
+        Line::from(Span::styled(
+            format!("{model_text} · {cwd_basename} · {tools} tools"),
+            dim(),
+        )),
+        Line::from(Span::styled(
+            "Enter send · /help commands · /model switch".to_string(),
+            dim(),
+        )),
+    ]
+}
+
+/// The cwd's basename — the humane stand-in for a full path in a one-line fact
+/// (spec §5 (v2)); a cwd of `/` (no basename) shows as itself. Shared by the welcome
+/// header and the `/sessions` overlay rows.
+pub(crate) fn cwd_basename(cwd: &str) -> &str {
+    cwd.trim_end_matches('/')
+        .rsplit('/')
+        .next()
+        .filter(|s| !s.is_empty())
+        .unwrap_or(cwd)
 }
 
 /// Renders one chat item into transcript lines (spec §5 (v2)). Data in, lines out — the
@@ -765,23 +973,37 @@ fn render_tool_card(card: &ToolCard) -> Vec<Line<'static>> {
 /// `current_session` feeds `render_error`'s resume-hint suppression, unchanged from v1.
 pub fn render_chat_item(item: &ChatItem, current_session: Option<&str>) -> Vec<Line<'static>> {
     match item {
-        ChatItem::User { text } => {
-            // The "you" gutter: label on the first line, continuation lines indented to the
-            // same column (spec §5 (v2)).
-            let label = Span::styled(
-                "you  ".to_string(),
-                Style::new().fg(Color::Cyan).add_modifier(Modifier::BOLD),
-            );
+        ChatItem::User { text, echo } => {
+            // The accent "❯" gutter with bold text (spec §5 (v2)): the user's own words
+            // read as the strongest thing on screen. Continuations indent to the gutter's
+            // column.
+            let gutter = Span::styled("❯ ".to_string(), Style::new().fg(ACCENT));
+            let body = Style::new().add_modifier(Modifier::BOLD);
             let mut lines = Vec::new();
             for (i, l) in text.lines().enumerate() {
                 if i == 0 {
-                    lines.push(Line::from(vec![label.clone(), Span::raw(l.to_string())]));
+                    lines.push(Line::from(vec![
+                        gutter.clone(),
+                        Span::styled(l.to_string(), body),
+                    ]));
                 } else {
-                    lines.push(Line::from(format!("     {l}")));
+                    lines.push(Line::from(Span::styled(format!("  {l}"), body)));
                 }
             }
             if lines.is_empty() {
-                lines.push(Line::from(label));
+                lines.push(Line::from(gutter));
+            }
+            // The local-echo marker (spec §5.6 (v2)): a dim "…" while unconfirmed, a red
+            // honest "not delivered" when the echo can never confirm. `Confirmed` — the
+            // event-backed state every projected item is born in — adds nothing.
+            if let Some(last) = lines.last_mut() {
+                match echo {
+                    EchoState::Confirmed => {}
+                    EchoState::Pending => last.spans.push(Span::styled(" …".to_string(), dim())),
+                    EchoState::Failed => last
+                        .spans
+                        .push(Span::styled(" ✗ not delivered".to_string(), error_style())),
+                }
             }
             lines
         }
@@ -794,19 +1016,22 @@ pub fn render_chat_item(item: &ChatItem, current_session: Option<&str>) -> Vec<L
         }
         ChatItem::Assistant { thinking, text } => {
             let mut lines = Vec::new();
-            // Thinking renders dim/italic inline before the text (spec §5 (v2)).
+            // Thinking renders dim/italic inline before the text (spec §5 (v2), kept).
             for l in thinking.lines() {
                 lines.push(Line::from(Span::styled(
                     l.to_string(),
                     dim().add_modifier(Modifier::ITALIC),
                 )));
             }
-            for l in text.lines() {
-                lines.push(Line::from(l.to_string()));
-            }
+            // Assistant text is plain high-contrast, through the markdown-lite pass
+            // (spec §5 (v2); grammar in `render_markdown_lite`'s doc).
+            lines.extend(render_markdown_lite(text));
             lines
         }
         ChatItem::Tool(card) => render_tool_card(card),
+        // The item-only fallback line; the session screen renders the `Preamble`'s
+        // projection as the full welcome header instead (`render_welcome`, spec §5 (v2)),
+        // where the app-level facts (version, model, cwd) are in reach.
         ChatItem::SessionStart { tools } => vec![Line::from(Span::styled(
             format!("session started · {tools} tools"),
             dim(),
@@ -821,13 +1046,14 @@ pub fn render_chat_item(item: &ChatItem, current_session: Option<&str>) -> Vec<L
         ))],
         ChatItem::Notice(text) => text
             .lines()
-            // "·· ": the REPL's NOTE prefix (cli render.rs), kept as vocabulary.
-            .map(|l| Line::from(Span::styled(format!("·· {l}"), dim())))
+            // "· ": notices are quiet chrome in the chat view (spec §5 (v2)); the REPL's
+            // "·· " prefix survives in the `/wire` inspector, which stays plain.
+            .map(|l| Line::from(Span::styled(format!("· {l}"), dim())))
             .collect(),
         ChatItem::Warning(text) => text
             .lines()
-            // "!! ": the REPL's ERR prefix (cli render.rs) at warning strength.
-            .map(|l| Line::from(Span::styled(format!("!! {l}"), hint_style())))
+            // "⚠ ": warnings carry the WARN color and an honest glyph (spec §5 (v2)).
+            .map(|l| Line::from(Span::styled(format!("⚠ {l}"), Style::new().fg(WARN))))
             .collect(),
         ChatItem::Error(error) => render_error(error, current_session),
         ChatItem::Repairs(repairs) => render_repairs(repairs),
@@ -897,10 +1123,11 @@ pub fn status_line(
             elapsed_secs,
             spinner_frame,
         } => {
+            // The spinner runs in the accent while a turn is live (spec §5 (v2)).
             let frame = SPINNER_FRAMES[spinner_frame % SPINNER_FRAMES.len()];
             spans.push(Span::styled(
                 format!("{frame} turn {} · {}s", turn.0, elapsed_secs),
-                Style::new().fg(Color::Yellow),
+                Style::new().fg(ACCENT),
             ));
         }
     }
@@ -908,13 +1135,19 @@ pub fn status_line(
     match (session, model) {
         (Some(id), model) => {
             spans.push(sep());
-            let model_text = match model {
+            match model {
                 // "none" is the no-provider placeholder the chat-first entry creates with
-                // (spec §5 (v2)); saying "no provider" is honest, echoing it would not be.
-                None | Some("none") => "no provider".to_string(),
-                Some(other) => other.to_string(),
-            };
-            spans.push(Span::raw(model_text));
+                // (spec §5 (v2)); saying "no provider" is honest, echoing it would not be —
+                // and it stays dim, not accent: there is nothing to highlight.
+                None | Some("none") => {
+                    spans.push(Span::styled("no provider".to_string(), dim()));
+                }
+                // A real model name carries the accent (spec §5 (v2): the status bar's one
+                // colored fact besides the running spinner).
+                Some(other) => {
+                    spans.push(Span::styled(other.to_string(), Style::new().fg(ACCENT)));
+                }
+            }
             spans.push(sep());
             let short: String = id.as_str().chars().take(SHORT_ID_CHARS).collect();
             spans.push(Span::styled(
@@ -1587,13 +1820,47 @@ mod tests {
     // --- Chat items (spec §5 (v2)) ----------------------------------------------------
 
     #[test]
-    fn user_chat_item_renders_the_you_gutter_with_indented_continuations() {
+    fn user_chat_item_renders_the_accent_gutter_with_indented_continuations() {
         let item = crate::chat::ChatItem::User {
             text: "fix the failing test\nthen run clippy".to_string(),
+            echo: EchoState::Confirmed,
         };
         let lines = render_chat_item(&item, None);
-        assert_eq!(line_text(&lines[0]), "you  fix the failing test");
-        assert_eq!(line_text(&lines[1]), "     then run clippy");
+        assert_eq!(line_text(&lines[0]), "❯ fix the failing test");
+        assert_eq!(line_text(&lines[1]), "  then run clippy");
+        // The key styling facts (spec §5 (v2)): the gutter carries the accent, the text
+        // is bold, and a confirmed item carries no echo marker.
+        assert_eq!(lines[0].spans[0].style.fg, Some(ACCENT), "accent ❯ gutter");
+        assert!(
+            lines[0].spans[1]
+                .style
+                .add_modifier
+                .contains(Modifier::BOLD),
+            "user text is bold"
+        );
+    }
+
+    // The local-echo markers (spec §5.6 (v2)): pending gets a dim "…", failed gets a red
+    // honest "not delivered"; the text itself renders identically to a confirmed item.
+    #[test]
+    fn user_echo_states_render_their_markers() {
+        let pending = crate::chat::ChatItem::User {
+            text: "run the tests".to_string(),
+            echo: EchoState::Pending,
+        };
+        let lines = render_chat_item(&pending, None);
+        assert_eq!(line_text(&lines[0]), "❯ run the tests …");
+        let marker = lines[0].spans.last().expect("marker span");
+        assert!(marker.style.add_modifier.contains(Modifier::DIM));
+
+        let failed = crate::chat::ChatItem::User {
+            text: "run the tests".to_string(),
+            echo: EchoState::Failed,
+        };
+        let lines = render_chat_item(&failed, None);
+        assert_eq!(line_text(&lines[0]), "❯ run the tests ✗ not delivered");
+        let marker = lines[0].spans.last().expect("marker span");
+        assert_eq!(marker.style.fg, Some(ERR), "the failure marker is red");
     }
 
     #[test]
@@ -1635,36 +1902,150 @@ mod tests {
             state,
         };
 
-        let text = block_text(&render_chat_item(
+        // Running: accent glyph, bold name, plain summary.
+        let lines = render_chat_item(
             &crate::chat::ChatItem::Tool(card(ToolCardState::Running)),
             None,
-        ));
-        assert_eq!(text, "⠋ bash: cargo test");
+        );
+        assert_eq!(block_text(&lines), "⠋ bash cargo test");
+        assert_eq!(
+            lines[0].spans[0].style.fg,
+            Some(ACCENT),
+            "running glyph is accent"
+        );
+        assert!(
+            lines[0].spans[1]
+                .style
+                .add_modifier
+                .contains(Modifier::BOLD),
+            "tool name is bold"
+        );
 
-        let text = block_text(&render_chat_item(
+        // Ok: the ✓ cell is green; the preview indents 2 and is dim.
+        let lines = render_chat_item(
             &crate::chat::ChatItem::Tool(card(ToolCardState::Ok {
                 preview: vec!["ok. 97 passed".to_string()],
             })),
             None,
-        ));
-        assert_eq!(text, "✓ bash: cargo test\n    ok. 97 passed");
+        );
+        assert_eq!(block_text(&lines), "✓ bash cargo test\n  ok. 97 passed");
+        assert_eq!(lines[0].spans[0].style.fg, Some(OK), "the ✓ cell is green");
+        assert!(lines[1].spans[0].style.add_modifier.contains(Modifier::DIM));
 
-        let text = block_text(&render_chat_item(
+        // Failed: red ✗, the message red and indented under the header.
+        let lines = render_chat_item(
             &crate::chat::ChatItem::Tool(card(ToolCardState::Failed {
                 message: "exit 101".to_string(),
             })),
             None,
-        ));
-        assert_eq!(text, "✗ bash: cargo test — exit 101");
+        );
+        assert_eq!(block_text(&lines), "✗ bash cargo test\n  exit 101");
+        assert_eq!(lines[0].spans[0].style.fg, Some(ERR), "the ✗ cell is red");
+        assert_eq!(lines[1].spans[0].style.fg, Some(ERR), "the message is red");
 
-        let text = block_text(&render_chat_item(
+        // Skipped (the denied-by-approver case the user actually hit with `date`):
+        // yellow ⊘ plus the reason.
+        let lines = render_chat_item(
             &crate::chat::ChatItem::Tool(card(ToolCardState::Skipped {
                 reason: SyntheticReason::Denied,
                 message: String::new(),
             })),
             None,
-        ));
-        assert_eq!(text, "⊘ bash — skipped: denied");
+        );
+        assert_eq!(block_text(&lines), "⊘ bash cargo test\n  skipped: denied");
+        assert_eq!(
+            lines[0].spans[0].style.fg,
+            Some(WARN),
+            "the ⊘ cell is yellow"
+        );
+    }
+
+    // --- Markdown-lite (spec §5 (v2)) -------------------------------------------------
+
+    // The grammar's happy paths: heading, bullet, inline code, bold — assistant text
+    // flows through the same pass via `render_chat_item`.
+    #[test]
+    fn markdown_lite_renders_headings_bullets_code_and_bold() {
+        let lines =
+            render_markdown_lite("# Plan\n- run `cargo test` now\nthis is **important** work");
+        assert_eq!(line_text(&lines[0]), "Plan");
+        assert!(
+            lines[0].spans[0]
+                .style
+                .add_modifier
+                .contains(Modifier::BOLD | Modifier::UNDERLINED),
+            "headings are bold underlined"
+        );
+        assert_eq!(line_text(&lines[1]), "• run cargo test now");
+        let code = lines[1]
+            .spans
+            .iter()
+            .find(|s| s.content == "cargo test")
+            .expect("code span");
+        assert_eq!(code.style.fg, Some(CODE), "inline code has the code color");
+        assert_eq!(line_text(&lines[2]), "this is important work");
+        let bold = lines[2]
+            .spans
+            .iter()
+            .find(|s| s.content == "important")
+            .expect("bold span");
+        assert!(bold.style.add_modifier.contains(Modifier::BOLD));
+    }
+
+    // A fenced block renders behind the dim border with the language tag on the corner
+    // line, and backticks nested INSIDE the fence stay literal (no inline parsing).
+    #[test]
+    fn markdown_lite_fences_keep_nested_backticks_literal() {
+        let lines = render_markdown_lite("```rust\nlet x = `weird`;\n```\ndone");
+        assert_eq!(line_text(&lines[0]), "  ╭─ rust");
+        assert_eq!(line_text(&lines[1]), "  │ let x = `weird`;");
+        assert_eq!(line_text(&lines[2]), "  ╰─");
+        assert_eq!(line_text(&lines[3]), "done");
+        // The code line's content is one raw span — the backticks were not parsed.
+        assert_eq!(lines[1].spans[1].content, "let x = `weird`;");
+    }
+
+    // An unterminated fence renders as fence-open plus code lines to the end — no panic,
+    // nothing dropped.
+    #[test]
+    fn markdown_lite_unterminated_fence_renders_open_not_panics() {
+        let lines = render_markdown_lite("before\n```sh\necho hi");
+        assert_eq!(line_text(&lines[0]), "before");
+        assert_eq!(line_text(&lines[1]), "  ╭─ sh");
+        assert_eq!(line_text(&lines[2]), "  │ echo hi");
+        assert_eq!(lines.len(), 3);
+    }
+
+    // Bold spanning a wrap (a `**` pair split across a line break): the per-line parser
+    // treats each half as unterminated and renders the markers literally — honest, and
+    // never a panic. An unterminated backtick behaves the same.
+    #[test]
+    fn markdown_lite_unterminated_inline_markers_render_literally() {
+        let lines = render_markdown_lite("start **bold\nspans wrap** end\nand `open code");
+        assert_eq!(line_text(&lines[0]), "start **bold");
+        assert_eq!(line_text(&lines[1]), "spans wrap** end");
+        assert_eq!(line_text(&lines[2]), "and `open code");
+    }
+
+    // --- Welcome header (spec §5 (v2)) ------------------------------------------------
+
+    #[test]
+    fn welcome_header_shows_identity_facts_and_keys() {
+        let lines = render_welcome("0.1.0", Some("sonnet"), "hephaestus", 6);
+        assert_eq!(line_text(&lines[0]), "hephaestus 0.1.0");
+        assert_eq!(
+            lines[0].spans[0].style.fg,
+            Some(ACCENT),
+            "the identity carries the accent"
+        );
+        assert_eq!(line_text(&lines[1]), "sonnet · hephaestus · 6 tools");
+        assert_eq!(
+            line_text(&lines[2]),
+            "Enter send · /help commands · /model switch"
+        );
+        // The "none" placeholder reads as the honest no-provider label (spec §5.7 (v2)).
+        let lines = render_welcome("0.1.0", None, "w", 6);
+        assert!(line_text(&lines[1]).starts_with("no provider"));
     }
 
     #[test]

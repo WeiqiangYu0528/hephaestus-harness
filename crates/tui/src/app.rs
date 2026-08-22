@@ -649,6 +649,9 @@ impl<W: Write> App<W> {
                 self.fallback_say = None;
                 self.pending_intent = None;
                 self.model_switch = None;
+                // Every unconfirmed local echo — in-flight and queued alike — can never
+                // confirm now: marked failed, never left implying delivery (spec §5.6 (v2)).
+                self.chat.fail_all_pending_echoes();
                 self.push_banner("server closed the connection");
                 Vec::new()
             }
@@ -704,19 +707,32 @@ impl<W: Write> App<W> {
         }
         if self.client.in_flight().is_some() {
             if self.queued_submit.is_none() {
-                // Queued silently: spec §8 — "a second Enter queues it rather than
-                // sending"; the queued line shows in the status area, not the transcript.
+                // Queued: spec §8 — "a second Enter queues it rather than sending". The
+                // queued line ECHOES into the chat once, at queue time (spec §5.6 (v2)'s
+                // local echo): it WILL be sent when the slot frees; if the wire dies first,
+                // `ServerClosed` marks the echo failed rather than implying delivery.
+                self.chat.push_pending_echo(text.clone());
                 self.queued_submit = Some(text);
             } else {
                 // Spec §3.1 rules ONE queued line and is silent on a third submit. Ruling
                 // here: refuse with a notice rather than overwrite — silently losing
-                // either line would be dishonest.
+                // either line would be dishonest. A REFUSED submit echoes NOTHING: it will
+                // never be sent, so an echo would be a lie.
                 self.push_notice(
                     "a line is already queued — wait for the in-flight request \
                      (one request at a time, tui-crate.md §3.1)",
                 );
             }
             return Vec::new();
+        }
+        // INSTANT LOCAL ECHO (spec §5.6 (v2): the chat projection is presentation state,
+        // so showing the submit before its event arrives mutates a view, not the log).
+        // Echoed BEFORE the send so the fallback arm's inline pre-core notice reads after
+        // the user's own line, and only when a session exists — `send_say`'s no-session
+        // refusal must echo nothing. The wire transcript is deliberately NOT echoed:
+        // `/wire` renders what crossed the wire, and nothing has yet.
+        if self.session.is_some() {
+            self.chat.push_pending_echo(text.clone());
         }
         self.send_say(text)
     }
@@ -873,11 +889,16 @@ impl<W: Write> App<W> {
                 // turn is not running (its error is the answer).
                 if pending.method == "turn/submit" {
                     self.turn = TurnState::Idle;
+                    // Its local echo will never confirm — no burst came, so the oldest
+                    // pending echo is this submit's; mark it failed rather than leaving a
+                    // pending marker implying delivery (spec §5.6 (v2)).
+                    self.chat.fail_oldest_pending_echo();
                 }
                 // A failed fallback say never happened server-side: discard the ordinal
-                // without mirroring it (the REPL's `rewind_turn` rollback, cli repl.rs).
-                if pending.method == "log/append" {
-                    self.fallback_say = None;
+                // without mirroring it (the REPL's `rewind_turn` rollback, cli repl.rs),
+                // and fail its echo for the same reason as the turn/submit arm.
+                if pending.method == "log/append" && self.fallback_say.take().is_some() {
+                    self.chat.fail_oldest_pending_echo();
                 }
                 if pending.method == "turn/submit" && is_no_provider(&error) {
                     // THE HONEST NO-PROVIDER NOTICE (spec §5 (v2)): the friendly line in
@@ -917,9 +938,18 @@ impl<W: Write> App<W> {
             self.model_switch = None;
         }
         // The slot is free: dispatch the queued line (spec §3.1 — "queued and dispatched
-        // when the slot frees"), whether the reply was a result or an error.
+        // when the slot frees"), whether the reply was a result or an error. The line
+        // already echoed at queue time (spec §5.6 (v2)) — `send_say` is called directly,
+        // never through `submit_line`, so it does NOT echo twice; a dispatch that refuses
+        // (the session vanished meanwhile) fails the queued echo instead.
         match self.queued_submit.take() {
-            Some(text) if !self.closed => self.send_say(text),
+            Some(text) if !self.closed => {
+                let effects = self.send_say(text);
+                if effects.is_empty() {
+                    self.chat.fail_oldest_pending_echo();
+                }
+                effects
+            }
             _ => Vec::new(),
         }
     }
@@ -1052,6 +1082,9 @@ impl<W: Write> App<W> {
                     self.turn = TurnState::Idle;
                     self.queued_submit = None;
                     self.ui.subscribed = false;
+                    // A queued line just dropped with its session; a closed session can
+                    // never append, so no echo here can confirm (spec §5.6 (v2)).
+                    self.chat.fail_all_pending_echoes();
                     self.push_notice(
                         "session closed — /new starts another, /sessions lists the rest",
                     );
@@ -1567,7 +1600,7 @@ mod tests {
         assert_eq!(seqs, vec![Some(Seq(5)), Some(Seq(6))], "seq order");
         assert!(matches!(
             &app.chat().items()[0],
-            ChatItem::User { text } if text == "hi"
+            ChatItem::User { text, .. } if text == "hi"
         ));
     }
 
@@ -1612,6 +1645,221 @@ mod tests {
                 turn: TurnId(1),
                 since_ticks: 0
             }
+        );
+    }
+
+    /// A canned human `user_message` event notification at `seq` saying `text`.
+    fn user_event(seq: u64, text: &str) -> AppEvent {
+        frame(json!({
+            "jsonrpc": "2.0",
+            "method": "stream/event",
+            "params": {"session": "s1", "event": {
+                "seq": seq, "session": "s1", "at": 0,
+                "body": {"surface": {"type": "user_message",
+                    "step": {"turn": 0, "step": 0}, "slot": 0, "origin": "human",
+                    "content": [{"type": "text", "text": text}]}}
+            }}
+        }))
+    }
+
+    /// The `User` items in the chat, as `(text, echo)` pairs.
+    fn user_items(app: &App<Vec<u8>>) -> Vec<(String, crate::chat::EchoState)> {
+        app.chat()
+            .items()
+            .iter()
+            .filter_map(|i| match i {
+                ChatItem::User { text, echo } => Some((text.clone(), *echo)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    // LOCAL ECHO (spec §5.6 (v2)): the submitted line appears in the chat IMMEDIATELY —
+    // before any frame comes back — and the turn burst's own UserMessage reconciles it
+    // instead of duplicating it.
+    #[test]
+    fn submit_echoes_immediately_and_the_burst_does_not_duplicate() {
+        use crate::chat::EchoState;
+        let mut app = app();
+        app.set_session(summary(None));
+
+        let effects = app.submit_line("run the tests".to_string());
+        assert_eq!(submitted_text(&effects), "run the tests");
+        // BEFORE performing the send or receiving anything: the echo is already there.
+        assert_eq!(
+            user_items(&app),
+            vec![("run the tests".to_string(), EchoState::Pending)],
+            "the echo renders before any frame"
+        );
+        perform(&mut app, &effects);
+
+        // The burst delivers the server-logged UserMessage: reconciled in place.
+        assert!(app.update(user_event(2, "run the tests")).is_empty());
+        assert_eq!(
+            user_items(&app),
+            vec![("run the tests".to_string(), EchoState::Confirmed)],
+            "one item, event-backed — never a duplicate"
+        );
+        assert!(app.update(turn_submitted(1, 0, "completed")).is_empty());
+        assert_eq!(user_items(&app).len(), 1);
+    }
+
+    // The fallback-append path (no TurnExecution) echoes identically; the subscribe
+    // stream's confirmation replay reconciles it the same way (spec §5.6 (v2)).
+    #[test]
+    fn fallback_append_submit_echoes_and_reconciles() {
+        use crate::chat::EchoState;
+        let mut app = app_with(Capabilities {
+            served: vec![Capability::Sessions, Capability::Append],
+            not_yet_served: vec![Capability::TurnExecution],
+        });
+        app.set_session(summary(None));
+        let effects = app.submit_line("hello".to_string());
+        assert!(matches!(
+            effects.as_slice(),
+            [Effect::Send(Request::Append { .. })]
+        ));
+        assert_eq!(
+            user_items(&app),
+            vec![("hello".to_string(), EchoState::Pending)],
+            "the echo appears on the append path too"
+        );
+        perform(&mut app, &effects);
+        // The subscribed stream replays the appended UserMessage: reconciled, not doubled.
+        assert!(app.update(user_event(2, "hello")).is_empty());
+        assert_eq!(
+            user_items(&app),
+            vec![("hello".to_string(), EchoState::Confirmed)]
+        );
+    }
+
+    // A queued submit echoes ONCE, at queue time; the slot-free dispatch does not echo
+    // again, and a REFUSED third submit echoes nothing (spec §5.6 (v2)).
+    #[test]
+    fn queued_submit_echoes_once_and_refused_submit_echoes_nothing() {
+        use crate::chat::EchoState;
+        let mut app = app();
+        app.set_session(summary(None));
+
+        let effects = app.submit_line("one".to_string());
+        perform(&mut app, &effects);
+        let effects = app.submit_line("two".to_string());
+        assert!(effects.is_empty(), "queued, not sent");
+        assert_eq!(
+            user_items(&app),
+            vec![
+                ("one".to_string(), EchoState::Pending),
+                ("two".to_string(), EchoState::Pending),
+            ],
+            "the queued line echoed once, at queue time"
+        );
+
+        // The refused third submit: notice only, NO echo.
+        let effects = app.submit_line("three".to_string());
+        assert!(effects.is_empty());
+        assert_eq!(user_items(&app).len(), 2, "a refused submit echoes nothing");
+
+        // Turn 0's burst confirms "one"; the reply frees the slot and dispatches "two"
+        // WITHOUT a second echo.
+        assert!(app.update(user_event(2, "one")).is_empty());
+        let effects = app.update(turn_submitted(1, 0, "completed"));
+        assert_eq!(submitted_text(&effects), "two");
+        assert_eq!(
+            user_items(&app),
+            vec![
+                ("one".to_string(), EchoState::Confirmed),
+                ("two".to_string(), EchoState::Pending),
+            ]
+        );
+        perform(&mut app, &effects);
+        assert!(app.update(user_event(8, "two")).is_empty());
+        assert_eq!(
+            user_items(&app),
+            vec![
+                ("one".to_string(), EchoState::Confirmed),
+                ("two".to_string(), EchoState::Confirmed),
+            ]
+        );
+    }
+
+    // A session switch clears the pending-echo state with the chat itself, so the new
+    // session's replay-from-0 is never eaten by a stale echo — and a resume replay of the
+    // SAME text renders history exactly once per event (spec §5.6 (v2)).
+    #[test]
+    fn session_switch_clears_pending_echoes_and_replay_renders_history_once() {
+        use crate::chat::EchoState;
+        let mut app = app();
+        app.set_session(summary(None));
+        let effects = app.submit_line("same words".to_string());
+        perform(&mut app, &effects);
+        assert!(app.chat().has_pending_echoes());
+
+        // Switch installs a fresh chat: the echo state goes with the old projection.
+        app.set_session(summary_in("s1", "/w", Some(3)));
+        assert!(!app.chat().has_pending_echoes());
+        assert!(app.chat().is_empty());
+
+        // The replay-from-0 carries the same text twice (history!): BOTH render, in
+        // order, exactly once each — nothing is eaten by the dead echo.
+        assert!(app.update(user_event(2, "same words")).is_empty());
+        assert!(app.update(user_event(9, "same words")).is_empty());
+        assert_eq!(
+            user_items(&app),
+            vec![
+                ("same words".to_string(), EchoState::Confirmed),
+                ("same words".to_string(), EchoState::Confirmed),
+            ]
+        );
+    }
+
+    // ServerClosed marks every unconfirmed echo Failed — the queued line was dropped and
+    // the in-flight one can never confirm; neither may imply delivery (spec §5.6 (v2)).
+    #[test]
+    fn server_closed_marks_unconfirmed_echoes_failed() {
+        use crate::chat::EchoState;
+        let mut app = app();
+        app.set_session(summary(None));
+        let effects = app.submit_line("in flight".to_string());
+        perform(&mut app, &effects);
+        assert!(app.submit_line("queued".to_string()).is_empty());
+
+        assert!(app.update(AppEvent::ServerClosed).is_empty());
+        assert_eq!(
+            user_items(&app),
+            vec![
+                ("in flight".to_string(), EchoState::Failed),
+                ("queued".to_string(), EchoState::Failed),
+            ]
+        );
+    }
+
+    // An error reply to the submit fails ITS echo — the oldest pending one — while a
+    // queued line's echo stays pending for its own dispatch (spec §5.6 (v2), §5.7 (v2):
+    // the no-provider rejection's message was never logged, and the echo says so).
+    #[test]
+    fn submit_error_reply_fails_the_in_flight_echo_only() {
+        use crate::chat::EchoState;
+        let mut app = app();
+        app.set_session(summary(None));
+        let effects = app.submit_line("doomed".to_string());
+        perform(&mut app, &effects);
+        assert!(app.submit_line("next".to_string()).is_empty());
+
+        // The server rejects the submit (the no-provider shape, spec §5.7 (v2)).
+        let effects = app.update(frame(json!({
+            "jsonrpc": "2.0", "id": 1,
+            "error": {"code": -32005, "message": "no provider is configured",
+                       "data": {"kind": "storage",
+                                 "detail": "no provider is configured", "io_kind": null}}
+        })));
+        // The queued line dispatches on the freed slot, as its own turn.
+        assert_eq!(submitted_text(&effects), "next");
+        assert_eq!(
+            user_items(&app),
+            vec![
+                ("doomed".to_string(), EchoState::Failed),
+                ("next".to_string(), EchoState::Pending),
+            ]
         );
     }
 

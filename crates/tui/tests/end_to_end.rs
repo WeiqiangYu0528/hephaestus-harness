@@ -30,7 +30,7 @@ use hephaestus_server::{
 };
 use hephaestus_tui::app::{App, Clock, Effect, TICK_MS, TurnState};
 use hephaestus_tui::app_event::{AppEvent, spawn_reader};
-use hephaestus_tui::chat::ChatItem;
+use hephaestus_tui::chat::{ChatItem, EchoState};
 use hephaestus_tui::client::{Client, Connected};
 use hephaestus_tui::input::{InputSource, ScriptedInput};
 use hephaestus_tui::{LoopControl, perform_effects, run_loop, step};
@@ -265,7 +265,7 @@ impl Harness {
             .items()
             .iter()
             .filter_map(|item| match item {
-                ChatItem::User { text } => Some(text.clone()),
+                ChatItem::User { text, .. } => Some(text.clone()),
                 ChatItem::Assistant { text, .. } => Some(text.clone()),
                 _ => None,
             })
@@ -345,7 +345,7 @@ fn entry_lands_in_a_session_and_say_renders_chat_items() {
     // the v2 status bar (spec §5 (v2)): idle · no provider (model "none") · short id.
     let rows = harness.snapshot();
     let all = rows.join("\n");
-    assert!(all.contains("you  hello wire"), "{all}");
+    assert!(all.contains("❯ hello wire"), "{all}");
     assert!(all.contains("done"), "{all}");
     assert!(
         !all.contains("surface/"),
@@ -496,7 +496,7 @@ fn sessions_overlay_lists_humane_rows_and_esc_closes() {
     assert!(harness.app.ui().overlay.is_none(), "Esc closed the overlay");
     let rows = harness.snapshot();
     assert!(
-        rows.iter().any(|r| r.contains("you  hello")),
+        rows.iter().any(|r| r.contains("❯ hello")),
         "the chat view is back: {rows:?}"
     );
 
@@ -510,9 +510,11 @@ fn sessions_overlay_lists_humane_rows_and_esc_closes() {
 
 /// THE BURST ASSERTION. Today the server's `handle` is synchronous and notifications flush
 /// only after the turn returns (spec §4): no frame can reach this client until the turn is
-/// over, so the chat items for a turn appear only after the turn completes — the chat stays
-/// untouched between submit and burst, and the whole burst then arrives ahead of the
-/// `TurnSubmitted` response (server spec §6.2's notifications-first ordering).
+/// over, so the chat items for a turn appear only after the turn completes — between
+/// submit and burst the chat gains only the submit's own LOCAL ECHO (presentation state,
+/// spec §5.6 (v2)), and the whole burst then arrives ahead of the `TurnSubmitted`
+/// response (server spec §6.2's notifications-first ordering), reconciling the echo in
+/// place.
 ///
 /// Spec §10's "to actively retire" paragraph names THIS test: when the server reader/writer
 /// split lands, it inverts into the streaming assertion — chat items (and in-place card
@@ -537,9 +539,18 @@ fn turn_chat_items_appear_only_after_the_turn_completes_as_one_burst() {
     );
     assert_eq!(
         harness.app.chat().len(),
-        chat_baseline,
-        "between submit and burst the TUI knows only 'a turn is running' (spec §4): \
-         no chat item renders mid-turn"
+        chat_baseline + 1,
+        "between submit and burst the TUI knows only 'a turn is running' (spec §4) — \
+         the ONE mid-turn item is the LOCAL ECHO of the submit itself (spec §5.6 (v2)): \
+         presentation state, not an event render"
+    );
+    assert!(
+        matches!(
+            harness.app.chat().last(),
+            Some(ChatItem::User { text, echo: EchoState::Pending }) if text == "run a turn"
+        ),
+        "the echo is pending until its event confirms it: {:?}",
+        harness.app.chat().last()
     );
 
     // The burst: every one of the turn's `stream/event` notifications arrives — and feeds
@@ -580,10 +591,16 @@ fn turn_chat_items_appear_only_after_the_turn_completes_as_one_burst() {
     // The chat projection gained the CONVERSATION — the user and assistant items — while
     // the journal bookkeeping stayed hidden (spec §5 (v2)).
     let new_items = &harness.app.chat().items()[chat_baseline..];
-    assert!(
+    // The burst's own UserMessage RECONCILED the pending echo in place (spec §5.6 (v2)):
+    // exactly one confirmed user item — never a duplicate under the echo.
+    assert_eq!(
         new_items
             .iter()
-            .any(|i| matches!(i, ChatItem::User { text } if text == "run a turn")),
+            .filter(
+                |i| matches!(i, ChatItem::User { text, echo: EchoState::Confirmed } if text == "run a turn")
+            )
+            .count(),
+        1,
         "{new_items:?}"
     );
     assert!(
