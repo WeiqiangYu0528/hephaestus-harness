@@ -189,6 +189,25 @@ these tests construct the inbox-bearing server (a construction seam this task ad
 rewritten: the loop can now read while dispatch blocks — what remains is wiring the seams
 (Tasks 6–8).
 
+*(Recorded amendments, 2026-08-22, as built:)*
+
+- *Connection lifecycle the spec's sketch left implicit: the inbox's inbound channel is
+  installed per connection (`ControlInbox::connect`, called by `serve` — a fresh channel per
+  `serve` call, draining any prior connection's unread frames into the deferred queue), the
+  writer sender is attached per connection (`attach_writer`), and it MUST be detached when
+  the connection's dispatch loop ends (`detach_writer`): the writer thread's shutdown signal
+  is its channel closing, and a sender clone left inside the inbox holds it open forever —
+  found as a real deadlock in `serve`'s writer join, not hypothesized.*
+- *`Server::with_controls` advertises the full `Capabilities::v1_with_controls`, `Approvals`
+  included, from this task — §6.4.6's construction-decides rule names that split for the
+  inbox-bearing construction, and this task's own test-first list needs `approval/respond`'s
+  idle `-32007` to be reachable through the capability gate. This is honest: with no
+  registry entry possible before Task 10's `ChannelApprover`, every `approval/respond` names
+  an unknown `ApprovalId` and `-32007` IS the served answer. Ordinary clients still see
+  `v1_without_loop` because `serve` constructs no inbox until Task 9 — whose "minus
+  `Approvals`" staging therefore applies to what `serve` constructs (a staged set at the
+  `serve` construction site), not to `with_controls` itself.*
+
 ## Task 6: `core::controls` — the boundary poll and the interrupt seam
 
 **Files:** `crates/core/src/controls.rs` (new), `crates/core/src/turn.rs`,

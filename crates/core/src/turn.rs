@@ -68,6 +68,7 @@ use hephaestus_tools::{LocalFsOperations, Tool, ToolContext};
 
 use crate::approver::Approver;
 use crate::config::{EXEC_TIMEOUT, MAX_STEPS_PER_TURN, SessionConfig};
+use crate::controls::{ControlEvent, TurnControls};
 use crate::policy::Policy;
 use crate::recovery::{backoff, recovery_for, void_batch};
 use crate::sandboxed::SandboxedExec;
@@ -179,6 +180,11 @@ pub struct Agent<'a> {
     cfg: SessionConfig,
     queues: SteeringQueues,
     witness: Option<PrefixWitness>,
+    /// The turn-boundary control seam (server spec §6.4.5c, server-split-plan.md Task 6):
+    /// `None` (the default — equivalent to [`crate::controls::NoControls`]) unless the caller
+    /// wired a live transport via [`Agent::set_controls`]. Polled once at the top of each step
+    /// loop iteration, before `StepStarted`.
+    controls: Option<&'a mut dyn TurnControls>,
 }
 
 impl<'a> Agent<'a> {
@@ -214,7 +220,16 @@ impl<'a> Agent<'a> {
             cfg,
             queues: SteeringQueues::new(drain_mode),
             witness: None,
+            controls: None,
         })
+    }
+
+    /// Wires the turn-boundary control seam (server spec §6.4.5c, server-split-plan.md
+    /// Task 6). A separate setter — not an eighth `Agent::new` parameter — so every existing
+    /// constructor call site compiles unchanged and an `Agent` without a live transport
+    /// behaves byte-identically to before this seam existed.
+    pub fn set_controls(&mut self, controls: &'a mut dyn TurnControls) {
+        self.controls = Some(controls);
     }
 
     /// Enqueues operator input onto one of the two steering channels (design.md 2.4, core spec
@@ -260,6 +275,42 @@ impl<'a> Agent<'a> {
         let reason: TurnEndReason;
 
         loop {
+            // The boundary poll (server spec §6.4.5c, server-split-plan.md Task 6): the one
+            // place control input enters the loop — at the top of each iteration, before
+            // `StepStarted` and before the step budget, because the trait contract promises
+            // an `Interrupt`/`Disconnected` returned here WILL end the turn at this boundary.
+            // Steers go through the existing durable enqueue path (`SteeringEnqueued` is in
+            // the log before `steer_enqueued` reports the minted id back); they drain into
+            // the coming step's prelude through the drain sites below, untouched. A live
+            // interrupt is an ORDERLY abort: `TurnEndReason::Aborted`, closed by the ordinary
+            // `TurnEnded` append after the previous step's results all landed — never the
+            // crash-recovery-only reason (Global Constraint 9; `interrupted_is_never_emitted`
+            // holds the line).
+            let control_events = match self.controls.as_mut() {
+                Some(controls) => controls.poll(),
+                None => Vec::new(),
+            };
+            let mut interrupted = false;
+            for event in control_events {
+                match event {
+                    ControlEvent::Steer { channel, content } => {
+                        let item = self
+                            .queues
+                            .enqueue(self.sink, self.clock, channel, content)?;
+                        if let Some(controls) = self.controls.as_mut() {
+                            controls.steer_enqueued(&item);
+                        }
+                    }
+                    ControlEvent::Interrupt | ControlEvent::Disconnected => {
+                        interrupted = true;
+                    }
+                }
+            }
+            if interrupted {
+                reason = TurnEndReason::Aborted;
+                break;
+            }
+
             if step_num >= MAX_STEPS_PER_TURN {
                 reason = TurnEndReason::MaxSteps;
                 break;
@@ -1730,6 +1781,377 @@ mod tests {
             "Auth's ladder has no Retry rung, so this must be near-instant: {elapsed:?}"
         );
 
+        assert_turn_validates_clean(&sink);
+    }
+
+    // ---- server-split-plan Task 6: the boundary poll (spec §6.4.5c) ----
+
+    use crate::controls::{ControlEvent, NoControls, TurnControls};
+
+    /// A scripted `TurnControls`: each `poll` pops the next canned event batch (empty once
+    /// exhausted), and every `steer_enqueued` callback is recorded in order — the core-side
+    /// double for the server's `LiveControls`.
+    struct ScriptedControls {
+        polls: VecDeque<Vec<ControlEvent>>,
+        enqueued: Vec<SteerItemId>,
+    }
+
+    impl ScriptedControls {
+        fn new(polls: Vec<Vec<ControlEvent>>) -> Self {
+            ScriptedControls {
+                polls: polls.into_iter().collect(),
+                enqueued: Vec::new(),
+            }
+        }
+    }
+
+    impl TurnControls for ScriptedControls {
+        fn poll(&mut self) -> Vec<ControlEvent> {
+            self.polls.pop_front().unwrap_or_default()
+        }
+
+        fn steer_enqueued(&mut self, item: &SteerItemId) {
+            self.enqueued.push(item.clone());
+        }
+    }
+
+    /// Task 6 test (a): an interrupt delivered at the poll before step N ends the turn with
+    /// `TurnEnded { Aborted }` AFTER step N−1's declared calls are all paired — the
+    /// batch-integrity invariant survives a live interrupt, and `validate()` is clean.
+    /// Task 6 test (e) rides along: the reason is asserted exhaustively — anything but
+    /// `Aborted` (the crash-recovery-only variant very much included; its name is asserted
+    /// absent from this file's source by `interrupted_is_never_emitted`, so this test spells
+    /// the check by value) is a loud failure (Global Constraint 9).
+    #[test]
+    fn interrupt_at_a_boundary_aborts_after_the_batch_settles() {
+        let mut sink = sink_with_preamble();
+        let clock = FixedClock::new(0);
+        let dir = temp_dir("interrupt-at-boundary");
+        let cfg = session_config(&dir);
+        let tools: Vec<Box<dyn Tool>> = vec![Box::new(NoOpTool {
+            name: "read",
+            body: "file contents".to_string(),
+        })];
+
+        // Step 0 declares a call and stops ToolUse; a second step is NEVER scripted — if the
+        // interrupt failed to end the turn at the next boundary, SequencedProvider's
+        // "exhausted" panic fails this test loudly rather than letting it pass by luck.
+        let call = tool_call("t0", 0, "read");
+        let provider: Box<dyn Provider> = Box::new(SequencedProvider::new(
+            witness(),
+            vec![vec![
+                tool_call_parsed(0, call),
+                finished(StopReason::ToolUse, false),
+            ]],
+        ));
+        let policy: Box<dyn Policy> = Box::new(AllowlistPolicy::v1());
+        let approver: Box<dyn Approver> =
+            Box::new(RecordingApprover::new(ApprovalDecision::AllowOnce));
+
+        // Poll 1 (before step 0): nothing. Poll 2 (before the would-be step 1): interrupt.
+        let mut controls = ScriptedControls::new(vec![vec![], vec![ControlEvent::Interrupt]]);
+
+        let mut agent = Agent::new(
+            &mut sink,
+            &clock,
+            vec![provider],
+            tools,
+            policy,
+            approver,
+            cfg,
+        )
+        .unwrap();
+        agent.set_controls(&mut controls);
+
+        let reason = agent
+            .run_turn(
+                TurnId(0),
+                TurnTrigger::UserInput,
+                vec![ContentBlock::text("go")],
+            )
+            .unwrap();
+
+        // Task 6 test (e): the exhaustive-reason assertion (Global Constraint 9) — a live
+        // interrupt ends the turn `Aborted`, and NO other reason (the crash-recovery-only
+        // one included) is acceptable.
+        match reason {
+            TurnEndReason::Aborted => {}
+            other => panic!(
+                "a live interrupt must end the turn Aborted (Global Constraint 9), got \
+                 {other:?}"
+            ),
+        }
+        assert_eq!(turn_ended_reason(&sink), TurnEndReason::Aborted);
+        assert_eq!(turn_ended_count(&sink), 1);
+        assert_eq!(step_started_count(&sink), 1, "step 1 never opened");
+
+        // Batch integrity: step 0's declared call got its real result before the abort.
+        let results: Vec<&ToolOutcome> = sink
+            .log()
+            .events()
+            .iter()
+            .filter_map(|e| match &e.body {
+                EventBody::Surface(SurfaceEvent::ToolResult(r)) => Some(&r.outcome),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(results.len(), 1, "the declared call is paired exactly once");
+        assert!(matches!(results[0], ToolOutcome::Ok { .. }));
+
+        assert_turn_validates_clean(&sink);
+    }
+
+    /// Task 6 test (b): a polled steer is enqueued durably (`SteeringEnqueued` first), the
+    /// minted id is reported through `steer_enqueued`, and the EXISTING drain path delivers
+    /// it into the next step's prelude — this seam adds delivery, not a second queue.
+    #[test]
+    fn polled_steer_drains_into_the_next_step() {
+        let mut sink = sink_with_preamble();
+        let clock = FixedClock::new(0);
+        let dir = temp_dir("polled-steer-drains");
+        let cfg = session_config(&dir);
+        let tools: Vec<Box<dyn Tool>> = vec![Box::new(NoOpTool {
+            name: "read",
+            body: "contents".to_string(),
+        })];
+
+        let call = tool_call("t0", 0, "read");
+        let scripts = vec![
+            vec![
+                tool_call_parsed(0, call),
+                finished(StopReason::ToolUse, false),
+            ],
+            vec![
+                content_finished_event(),
+                finished(StopReason::EndTurn, true),
+            ],
+        ];
+        let provider: Box<dyn Provider> = Box::new(SequencedProvider::new(witness(), scripts));
+        let policy: Box<dyn Policy> = Box::new(AllowlistPolicy::v1());
+        let approver: Box<dyn Approver> =
+            Box::new(RecordingApprover::new(ApprovalDecision::AllowOnce));
+
+        let steer_content = vec![ContentBlock::text("also check the fixtures")];
+        let mut controls = ScriptedControls::new(vec![
+            vec![],
+            vec![ControlEvent::Steer {
+                channel: SteerChannel::Steer,
+                content: steer_content.clone(),
+            }],
+        ]);
+
+        let mut agent = Agent::new(
+            &mut sink,
+            &clock,
+            vec![provider],
+            tools,
+            policy,
+            approver,
+            cfg,
+        )
+        .unwrap();
+        agent.set_controls(&mut controls);
+
+        let reason = agent
+            .run_turn(
+                TurnId(0),
+                TurnTrigger::UserInput,
+                vec![ContentBlock::text("go")],
+            )
+            .unwrap();
+        assert_eq!(reason, TurnEndReason::Completed);
+
+        // Durable enqueue: SteeringEnqueued carries the full content, and its minted id is
+        // exactly what steer_enqueued reported back.
+        let (enqueued_id, enqueued_content) = sink
+            .log()
+            .events()
+            .iter()
+            .find_map(|e| match &e.body {
+                EventBody::Journal(JournalEvent::SteeringEnqueued { item, content, .. }) => {
+                    Some((item.clone(), content.clone()))
+                }
+                _ => None,
+            })
+            .expect("the polled steer was enqueued durably");
+        assert_eq!(enqueued_content, steer_content);
+        assert_eq!(controls.enqueued, vec![enqueued_id.clone()]);
+
+        // Existing drain path: the steer landed as step (0,1)'s prelude UserMessage, linked
+        // by SteeringDrained.
+        let steer_msgs: Vec<&UserMessage> = sink
+            .log()
+            .events()
+            .iter()
+            .filter_map(|e| match &e.body {
+                EventBody::Surface(SurfaceEvent::UserMessage(m))
+                    if m.origin == UserOrigin::Steer =>
+                {
+                    Some(m)
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(steer_msgs.len(), 1);
+        assert_eq!(steer_msgs[0].step, StepId::new(0, 1));
+        assert_eq!(steer_msgs[0].slot, 0);
+        assert_eq!(steer_msgs[0].content, steer_content);
+        assert!(sink.log().events().iter().any(|e| matches!(
+            &e.body,
+            EventBody::Journal(JournalEvent::SteeringDrained { item, .. }) if *item == enqueued_id
+        )));
+
+        assert_turn_validates_clean(&sink);
+    }
+
+    /// Task 6 test (c): `set_controls(NoControls)` and never-calling-`set_controls` produce
+    /// byte-identical logs — the seam's default is a true no-op (every OTHER existing test in
+    /// this module is the never-called half at scale; this pins the equivalence directly).
+    #[test]
+    fn no_controls_is_byte_identical_to_none() {
+        let run = |wire_no_controls: bool| -> MemorySink {
+            let mut sink = sink_with_preamble();
+            let clock = FixedClock::new(0);
+            let dir = temp_dir("no-controls-identical");
+            let cfg = session_config(&dir);
+            let tools: Vec<Box<dyn Tool>> = vec![Box::new(NoOpTool {
+                name: "read",
+                body: "contents".to_string(),
+            })];
+            let call = tool_call("t0", 0, "read");
+            let scripts = vec![
+                vec![
+                    tool_call_parsed(0, call),
+                    finished(StopReason::ToolUse, false),
+                ],
+                vec![
+                    content_finished_event(),
+                    finished(StopReason::EndTurn, true),
+                ],
+            ];
+            let provider: Box<dyn Provider> = Box::new(SequencedProvider::new(witness(), scripts));
+            let policy: Box<dyn Policy> = Box::new(AllowlistPolicy::v1());
+            let approver: Box<dyn Approver> =
+                Box::new(RecordingApprover::new(ApprovalDecision::AllowOnce));
+            let mut no_controls = NoControls;
+            let mut agent = Agent::new(
+                &mut sink,
+                &clock,
+                vec![provider],
+                tools,
+                policy,
+                approver,
+                cfg,
+            )
+            .unwrap();
+            if wire_no_controls {
+                agent.set_controls(&mut no_controls);
+            }
+            agent
+                .run_turn(
+                    TurnId(0),
+                    TurnTrigger::UserInput,
+                    vec![ContentBlock::text("go")],
+                )
+                .unwrap();
+            sink
+        };
+
+        let with = run(true);
+        let without = run(false);
+        assert_eq!(
+            with.log().events(),
+            without.log().events(),
+            "NoControls must change nothing"
+        );
+    }
+
+    /// Task 6 test (d): an interrupt already pending at the very first poll yields a minimal,
+    /// legal turn — `TurnStarted` then `TurnEnded { Aborted }`, no step ever opened — and the
+    /// log validates.
+    #[test]
+    fn interrupt_before_step_zero_yields_an_empty_aborted_turn() {
+        let mut sink = sink_with_preamble();
+        let clock = FixedClock::new(0);
+        let dir = temp_dir("interrupt-before-step-zero");
+        let cfg = session_config(&dir);
+        // No scripts at all: if the loop opened a step anyway, SequencedProvider panics.
+        let provider: Box<dyn Provider> = Box::new(SequencedProvider::new(witness(), vec![]));
+        let policy: Box<dyn Policy> = Box::new(AllowlistPolicy::v1());
+        let approver: Box<dyn Approver> =
+            Box::new(RecordingApprover::new(ApprovalDecision::AllowOnce));
+        let mut controls = ScriptedControls::new(vec![vec![ControlEvent::Interrupt]]);
+
+        let mut agent = Agent::new(
+            &mut sink,
+            &clock,
+            vec![provider],
+            vec![],
+            policy,
+            approver,
+            cfg,
+        )
+        .unwrap();
+        agent.set_controls(&mut controls);
+
+        let reason = agent
+            .run_turn(
+                TurnId(0),
+                TurnTrigger::UserInput,
+                vec![ContentBlock::text("never sent")],
+            )
+            .unwrap();
+
+        match reason {
+            TurnEndReason::Aborted => {}
+            other => panic!(
+                "an interrupt before step 0 must end the turn Aborted (Global Constraint \
+                 9), got {other:?}"
+            ),
+        }
+        assert_eq!(step_started_count(&sink), 0);
+        assert_eq!(turn_started_count(&sink), 1);
+        assert_eq!(turn_ended_reason(&sink), TurnEndReason::Aborted);
+        assert_eq!(latency_turn_total_count(&sink), 1);
+        assert_turn_validates_clean(&sink);
+    }
+
+    /// A `Disconnected` control event takes the same orderly-abort path as `Interrupt`
+    /// (spec §6.4.3's disconnect rows: the turn closes durably rather than running on for
+    /// nobody).
+    #[test]
+    fn disconnected_aborts_like_an_interrupt() {
+        let mut sink = sink_with_preamble();
+        let clock = FixedClock::new(0);
+        let dir = temp_dir("disconnected-aborts");
+        let cfg = session_config(&dir);
+        let provider: Box<dyn Provider> = Box::new(SequencedProvider::new(witness(), vec![]));
+        let policy: Box<dyn Policy> = Box::new(AllowlistPolicy::v1());
+        let approver: Box<dyn Approver> =
+            Box::new(RecordingApprover::new(ApprovalDecision::AllowOnce));
+        let mut controls = ScriptedControls::new(vec![vec![ControlEvent::Disconnected]]);
+
+        let mut agent = Agent::new(
+            &mut sink,
+            &clock,
+            vec![provider],
+            vec![],
+            policy,
+            approver,
+            cfg,
+        )
+        .unwrap();
+        agent.set_controls(&mut controls);
+
+        let reason = agent
+            .run_turn(
+                TurnId(0),
+                TurnTrigger::UserInput,
+                vec![ContentBlock::text("never sent")],
+            )
+            .unwrap();
+        assert_eq!(reason, TurnEndReason::Aborted);
+        assert_eq!(turn_ended_reason(&sink), TurnEndReason::Aborted);
         assert_turn_validates_clean(&sink);
     }
 }

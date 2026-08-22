@@ -6,6 +6,7 @@
 //! Internal dependencies: protocol, events. `hephaestus-core` returns once turn execution
 //! lands (docs/plans/server-crate-plan.md, Global Constraint 9).
 
+pub mod controls;
 pub mod dispatch;
 pub mod recovery;
 pub mod schema;
@@ -13,6 +14,7 @@ pub mod store;
 pub mod subscriptions;
 pub mod transport;
 
+pub use controls::{ControlInbox, Inbound};
 pub use dispatch::LiveIngredients;
 pub use dispatch::*;
 pub use hephaestus_core::{

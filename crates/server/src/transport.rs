@@ -1,8 +1,9 @@
-//! NDJSON transport: bytes in, bytes out (docs/design/server-crate.md §6, Task 7; writer
-//! thread per §6.4.3, server-split-plan Task 3).
+//! NDJSON transport: bytes in, bytes out (docs/design/server-crate.md §6, Task 7; the §6.4.3
+//! reader/writer threads per server-split-plan Tasks 3 and 5).
 //!
 //! Everything interesting already happened in `dispatch::Server::handle_emit` — this module
-//! reads LF-delimited JSON-RPC lines, feeds them to `handle_emit`, and forwards every emitted
+//! reads LF-delimited JSON-RPC lines on a dedicated reader thread, feeds them (via the
+//! inbound channel) to `handle_emit` on the dispatch thread, and forwards every emitted
 //! frame to a dedicated writer thread that writes them back LF-delimited. It contains no
 //! `SessionStore`, no `EventLog`, and no matching on `Request`'s variants or on serde's
 //! `Display` text: it may only construct the four envelope-level errors
@@ -18,6 +19,7 @@ use hephaestus_protocol::{
     ServerMessage,
 };
 
+use crate::controls::Inbound;
 use crate::dispatch::Server;
 
 /// What can go wrong serving a connection: only IO, since a malformed line is handled inline
@@ -57,7 +59,7 @@ impl std::error::Error for ServeError {
 /// fatal error: one bad line must not kill the session. Only an IO failure ends the loop
 /// early.
 ///
-/// **The §6.4.3 split, as far as this task takes it:** the writer thread owns `W` and drains
+/// **The §6.4.3 split, writer half:** the writer thread owns `W` and drains
 /// an unbounded `std::sync::mpsc` channel through [`write_message`], exiting when the channel
 /// closes (dispatch done: no sentinel, no flag — the dropped `Sender` IS the shutdown signal,
 /// after every queued frame drains) or when a write fails (client hung up: `BrokenPipe`).
@@ -71,13 +73,24 @@ impl std::error::Error for ServeError {
 /// `Server` itself never crosses a thread — dispatch runs right here on the caller's thread,
 /// so `SessionStore`'s single-writer-by-type property (§2.3) is untouched.
 ///
-/// The old module doc named two preconditions of the collapsed single loop. Their standing
-/// under this task:
+/// **The reader thread (spec §6.4.3, server-split-plan Task 5):** a second scoped thread owns
+/// `R` and runs [`parse_line`] — nothing else: it sends `Inbound::Frame` /
+/// `Inbound::Malformed` down one channel, constructs no other frame, and drops its `Sender`
+/// at EOF (the dropped `Sender` IS the EOF signal — no sentinel). Dispatch — still this
+/// function's own thread, `Server` never crossing a thread boundary — loops: pop the deferred
+/// queue, else block on `recv`. On an inbox-bearing `Server` ([`Server::with_controls`]) that
+/// loop runs through the server's own `ControlInbox`, so a turn's boundary poll drains the
+/// SAME channel mid-turn: control frames are consumed at the turn's seams and every other
+/// frame is deferred, answered in arrival order after the turn (spec §6.4.4). On a bare
+/// `Server` the loop drains a serve-local channel and every frame flows straight through
+/// `handle_emit`, exactly as before.
 ///
-/// 1. ~~`handle` never blocks~~ — **still a precondition, until server-split-plan Tasks 5/7**:
-///    the read half remains inline in this loop, so a `handle_emit` that blocks mid-turn
-///    (an approval wait) still cannot be preempted by a control frame the loop has not read
-///    yet. The reader thread (Task 5) and the control inbox (Task 7) are what retire it.
+/// The old module doc named two preconditions of the collapsed single loop. Their standing:
+///
+/// 1. ~~`handle` never blocks~~ — **resolved by the reader thread (Task 5)**: the loop can now
+///    read while dispatch blocks inside `handle_emit`, because reading happens on the reader
+///    thread and the frames queue in the channel. What consumes them mid-turn is the control
+///    inbox's boundary poll and (Task 10) the approval wait — the seams Tasks 6–8 wire.
 /// 2. ~~Every notification originates from a client request~~ — **resolved by the writer
 ///    thread**: emitted frames leave through the channel without waiting for the client to
 ///    read, so a client that pipelines requests before reading responses can no longer
@@ -91,7 +104,7 @@ impl std::error::Error for ServeError {
 /// their pipe ends on exit, and stdio serving ends at process death.
 pub fn serve<R: BufRead + Send, W: Write + Send>(
     server: &mut Server,
-    mut input: R,
+    input: R,
     output: W,
 ) -> Result<(), ServeError> {
     std::thread::scope(|scope| {
@@ -108,58 +121,103 @@ pub fn serve<R: BufRead + Send, W: Write + Send>(
             Ok(())
         });
 
-        // The read/dispatch loop, on the caller's own thread — `Server` never crosses a
-        // thread boundary (spec §6.4.3). A failed `send` means the writer died (its own
-        // error is reported after the join below); stop reading cleanly per §6.4.3's
-        // disconnect row.
-        let mut buf: Vec<u8> = Vec::new();
-        let read_result: Result<(), ServeError> = loop {
-            buf.clear();
-            // `read_until` rather than `read_line`: `read_line` requires the bytes to be
-            // valid UTF-8 and returns `Err(InvalidData)` otherwise, which would propagate
-            // through this loop's break and kill the whole session over one mangled line —
-            // the exact "one bad line must not kill the session" invariant this module
-            // documents. Reading raw bytes and validating them ourselves (strictly, spec
-            // §6.3 — never `from_utf8_lossy`, which would silently substitute replacement
-            // characters and let a mangled line masquerade as valid text) keeps the stream
-            // recoverable: a non-UTF-8 line answers a normal `-32700` right here and the
-            // next line still reads fine.
-            let bytes_read = match input.read_until(b'\n', &mut buf) {
-                Ok(n) => n,
-                Err(e) => break Err(ServeError::Io(e)),
-            };
-            if bytes_read == 0 {
-                break Ok(());
+        // Which channel the dispatch loop drains (spec §6.4.3/§6.4.4): an inbox-bearing
+        // `Server` supplies its own — the same channel its turns poll at their boundaries,
+        // which is the whole point — and gets the writer sender attached for mid-turn acks.
+        // A bare `Server` gets a serve-local channel; nothing ever defers on it, so its loop
+        // is a plain `recv`.
+        let (inbound_tx, local_rx) = match server.connect_controls() {
+            Some(tx) => {
+                server.attach_control_writer(frame_tx.clone());
+                (tx, None)
             }
-            let text = match std::str::from_utf8(&buf) {
-                Ok(text) => text,
-                Err(_) => {
-                    let frame = ServerMessage::Response(JsonRpcResponse {
-                        jsonrpc: JsonRpcVersion,
-                        id: None,
-                        outcome: Outcome::Error(RpcError::parse_error("line is not valid UTF-8")),
-                    });
-                    if frame_tx.send(frame).is_err() {
-                        break Ok(());
+            None => {
+                let (tx, rx) = mpsc::channel::<Inbound>();
+                (tx, Some(rx))
+            }
+        };
+
+        // The reader thread (spec §6.4.3): owns `R`, runs `parse_line` and NOTHING else — it
+        // constructs only the four envelope-level errors and never any other frame. On EOF
+        // (or a read error) it drops its `Sender` and exits; the dropped `Sender` is the
+        // EOF signal dispatch's `recv` observes once the already-read frames drain.
+        let reader = scope.spawn(move || -> Result<(), std::io::Error> {
+            let mut input = input;
+            let mut buf: Vec<u8> = Vec::new();
+            let result = loop {
+                buf.clear();
+                // `read_until` rather than `read_line`: `read_line` requires the bytes to be
+                // valid UTF-8 and returns `Err(InvalidData)` otherwise, which would kill the
+                // whole session over one mangled line — the exact "one bad line must not
+                // kill the session" invariant this module documents. Reading raw bytes and
+                // validating them ourselves (strictly, spec §6.3 — never `from_utf8_lossy`)
+                // keeps the stream recoverable: a non-UTF-8 line becomes a normal `-32700`
+                // and the next line still reads fine.
+                let bytes_read = match input.read_until(b'\n', &mut buf) {
+                    Ok(n) => n,
+                    Err(e) => break Err(e),
+                };
+                if bytes_read == 0 {
+                    break Ok(());
+                }
+                let text = match std::str::from_utf8(&buf) {
+                    Ok(text) => text,
+                    Err(_) => {
+                        let inbound = Inbound::Malformed {
+                            id: None,
+                            error: RpcError::parse_error("line is not valid UTF-8"),
+                        };
+                        if inbound_tx.send(inbound).is_err() {
+                            break Ok(());
+                        }
+                        continue;
                     }
+                };
+                let text = text.trim_end_matches(['\n', '\r']);
+                if text.trim().is_empty() {
+                    // NDJSON convention: a blank line carries no frame and is not a protocol
+                    // error — skip it silently rather than answering a spurious `-32700`.
                     continue;
                 }
-            };
-            let text = text.trim_end_matches(['\n', '\r']);
-            if text.trim().is_empty() {
-                // NDJSON convention: a blank line carries no frame and is not a protocol
-                // error — skip it silently rather than answering a spurious `-32700`.
-                continue;
-            }
 
-            let (id, parsed) = parse_line(text);
-            match parsed {
-                Ok(msg) => {
+                let (id, parsed) = parse_line(text);
+                let inbound = match parsed {
+                    Ok(msg) => Inbound::Frame(msg),
+                    Err(error) => Inbound::Malformed { id, error },
+                };
+                if inbound_tx.send(inbound).is_err() {
+                    // Dispatch stopped listening (writer death path) — nothing left to feed.
+                    break Ok(());
+                }
+            };
+            // Deterministic shutdown order, deliberately explicit: the `Sender` drops BEFORE
+            // `R` is released, so by the time anything can observe `R`'s release (e.g. a
+            // test double's `Drop`), every frame this thread read is already in the channel
+            // and the channel is closed. Tests key their "the whole pipe is in the inbox"
+            // waits off exactly this ordering.
+            drop(inbound_tx);
+            drop(input);
+            result
+        });
+
+        // The dispatch loop, on the caller's own thread — `Server` never crosses a thread
+        // boundary (spec §6.4.3). Pop deferred, else `recv`; `None` means reader EOF with
+        // nothing deferred: the connection is over. A failed emit `send` means the writer
+        // died (its own error is reported after the join below); dispatch still runs the
+        // current frame to completion so a turn closes durably (§6.4.3's disconnect row),
+        // then stops cleanly.
+        let dispatch_result: Result<(), ServeError> = loop {
+            let inbound = match &local_rx {
+                Some(rx) => rx.recv().ok(),
+                None => server.next_inbound(),
+            };
+            let Some(inbound) = inbound else {
+                break Ok(());
+            };
+            match inbound {
+                Inbound::Frame(msg) => {
                     // `emit` forwards to the writer channel THE MOMENT dispatch produces a
-                    // frame (spec §6.4.1/§6.4.2) — mid-`handle_emit`, mid-turn. A send
-                    // failure (writer dead) is remembered rather than unwound: dispatch must
-                    // run to completion so the turn closes durably (§6.4.3's disconnect
-                    // row), and only then does the loop stop.
+                    // frame (spec §6.4.1/§6.4.2) — mid-`handle_emit`, mid-turn.
                     let mut writer_gone = false;
                     server.handle_emit(msg, &mut |frame| {
                         if frame_tx.send(frame).is_err() {
@@ -170,11 +228,11 @@ pub fn serve<R: BufRead + Send, W: Write + Send>(
                         break Ok(());
                     }
                 }
-                Err(err) => {
+                Inbound::Malformed { id, error } => {
                     let frame = ServerMessage::Response(JsonRpcResponse {
                         jsonrpc: JsonRpcVersion,
                         id,
-                        outcome: Outcome::Error(err),
+                        outcome: Outcome::Error(error),
                     });
                     if frame_tx.send(frame).is_err() {
                         break Ok(());
@@ -184,14 +242,24 @@ pub fn serve<R: BufRead + Send, W: Write + Send>(
         };
 
         // Dropping the sender is the writer's shutdown signal (spec §6.4.3): it drains every
-        // queued frame, then its `recv` errors and it exits.
+        // queued frame, then its `recv` errors and it exits. The reader exits on its own EOF
+        // or read error; if dispatch stopped early (writer death), the reader's next `send`
+        // fails and it exits too — though a client that neither reads nor closes can still
+        // hold the reader (and therefore this join) in a blocked read, exactly the stated
+        // termination contract above.
+        // The inbox's writer-sender clone must go too — the writer thread only exits once
+        // EVERY sender is gone, and the clone attached for mid-turn acks lives inside the
+        // server, which outlives this call.
+        server.detach_control_writer();
         drop(frame_tx);
         let writer_result = writer.join().expect("the writer thread must not panic");
+        let reader_result = reader.join().expect("the reader thread must not panic");
 
-        // A read error takes precedence (it ended the loop first); otherwise surface the
-        // writer's IO error — `BrokenPipe` keeps `ServeError::Io`'s documented
-        // map-to-clean-exit guidance at the caller.
-        read_result?;
+        // A dispatch-side error takes precedence, then a read error (the same precedence the
+        // old single loop gave it), then the writer's — `BrokenPipe` keeps `ServeError::Io`'s
+        // documented map-to-clean-exit guidance at the caller.
+        dispatch_result?;
+        reader_result.map_err(ServeError::Io)?;
         writer_result.map_err(ServeError::Io)
     })
 }
@@ -1357,6 +1425,834 @@ mod tests {
                 "the prelude echo arrives inside the turn: {frames:?}"
             );
         }
+    }
+
+    // ---- Server-split-plan Tasks 5, 7, 8: control frames over real pipes ----
+
+    use hephaestus_events::{
+        ApprovalDecision, DrainMode, JournalEvent, SteerChannel, ToolCallId, ToolCallRef,
+        TurnEndReason,
+    };
+    use hephaestus_protocol::{ApprovalId, ErrorData};
+
+    /// A one-shot gate: `open` releases every current and future `wait_open`. The transport
+    /// control tests use it to hold a scripted provider's step INSIDE a running turn until an
+    /// externally observable fact is true (reader EOF, feed quiescence), making "the control
+    /// frame is in the inbox before the boundary poll" a proven precondition instead of a
+    /// race.
+    struct TestGate {
+        state: Mutex<bool>,
+        cv: Condvar,
+    }
+
+    impl TestGate {
+        fn new() -> Arc<Self> {
+            Arc::new(TestGate {
+                state: Mutex::new(false),
+                cv: Condvar::new(),
+            })
+        }
+
+        fn open(&self) {
+            *self.state.lock().unwrap() = true;
+            self.cv.notify_all();
+        }
+
+        fn wait_open(&self) {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            let mut open = self.state.lock().unwrap();
+            while !*open {
+                let remaining = deadline
+                    .checked_duration_since(std::time::Instant::now())
+                    .unwrap_or_else(|| panic!("timed out waiting for the test gate"));
+                let (guard, _timeout) = self.cv.wait_timeout(open, remaining).unwrap();
+                open = guard;
+            }
+        }
+    }
+
+    /// A `BufRead` wrapper whose `Drop` opens a [`TestGate`]. `serve`'s reader thread drops
+    /// its `Sender` BEFORE it drops `R` (the explicit drop order the reader documents), so by
+    /// the time this gate opens, every line of the input is parsed and sitting in the inbox
+    /// channel AND the channel is closed — the deterministic "the whole pipe has been read"
+    /// signal the mid-turn tests key on.
+    struct EofFlagged<R: BufRead> {
+        inner: R,
+        gate: Arc<TestGate>,
+    }
+
+    impl<R: BufRead> std::io::Read for EofFlagged<R> {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            self.inner.read(buf)
+        }
+    }
+
+    impl<R: BufRead> BufRead for EofFlagged<R> {
+        fn fill_buf(&mut self) -> std::io::Result<&[u8]> {
+            self.inner.fill_buf()
+        }
+        fn consume(&mut self, amt: usize) {
+            self.inner.consume(amt);
+        }
+    }
+
+    impl<R: BufRead> Drop for EofFlagged<R> {
+        fn drop(&mut self) {
+            self.gate.open();
+        }
+    }
+
+    /// A two-step scripted provider whose FIRST act on every `stream()` call is to wait on a
+    /// gate — the mechanism that keeps the turn open until the control frames under test are
+    /// provably in the inbox. Step 0 declares a non-allowlisted `bash` call (`Ask` →
+    /// `DenyingApprover` denies → synthetic result, `ToolUse` continues); step 1, when
+    /// reached, answers `EndTurn`. A turn that takes more steps than scripted panics loudly.
+    struct GatedProvider {
+        gate: Arc<dyn Fn() + Send + Sync>,
+        scripts: Mutex<
+            std::collections::VecDeque<
+                Vec<Result<hephaestus_core::ProviderEvent, hephaestus_core::ProviderError>>,
+            >,
+        >,
+    }
+
+    impl hephaestus_core::Provider for GatedProvider {
+        fn name(&self) -> &str {
+            "gated"
+        }
+
+        fn shape(
+            &self,
+            _ctx: &hephaestus_events::ModelContext,
+            _params: &hephaestus_core::RequestParams,
+        ) -> Result<hephaestus_core::ShapedRequest, hephaestus_core::ProviderError> {
+            Ok(hephaestus_core::ShapedRequest {
+                body: serde_json::json!({}),
+                witness: hephaestus_core::PrefixWitness {
+                    provider: "gated".to_string(),
+                    model: "gated".to_string(),
+                    system_digest: 0,
+                    tools_digest: 0,
+                    params_digest: 0,
+                    message_digests: vec![],
+                },
+                diagnostics: hephaestus_core::ShapingDiagnostics::default(),
+            })
+        }
+
+        fn stream<'a>(
+            &'a self,
+            _request: &hephaestus_core::ShapedRequest,
+        ) -> Result<hephaestus_core::ProviderStream<'a>, hephaestus_core::ProviderError> {
+            (self.gate)();
+            let script = self
+                .scripts
+                .lock()
+                .unwrap()
+                .pop_front()
+                .expect("GatedProvider exhausted: the turn took more steps than scripted");
+            Ok(Box::new(script.into_iter()))
+        }
+    }
+
+    /// `AgentIngredients` for the control-frame pipe tests: a [`GatedProvider`] with the
+    /// served path's real policy and approver.
+    struct GatedControlIngredients {
+        gate: Arc<dyn Fn() + Send + Sync>,
+    }
+
+    impl crate::dispatch::AgentIngredients for GatedControlIngredients {
+        #[allow(clippy::type_complexity)]
+        fn build(
+            &self,
+            cwd: &Path,
+            _model: &str,
+        ) -> Result<
+            (
+                Vec<Box<dyn hephaestus_core::Provider>>,
+                Vec<Box<dyn hephaestus_core::Tool>>,
+                Box<dyn hephaestus_core::Policy>,
+                Box<dyn hephaestus_core::Approver>,
+                hephaestus_core::SessionConfig,
+            ),
+            String,
+        > {
+            let call = ToolCallRef {
+                id: ToolCallId::new("bash1"),
+                slot: 0,
+                name: "bash".to_string(),
+                args: serde_json::json!({ "command": "curl evil.com" }),
+            };
+            let usage = Some(hephaestus_core::Usage {
+                input: 10,
+                output: 5,
+                cache_read: 0,
+                cache_write: 0,
+            });
+            let cache = hephaestus_core::CacheObservation {
+                hit: false,
+                unreported: false,
+            };
+            let scripts = vec![
+                vec![
+                    Ok(hephaestus_core::ProviderEvent::ToolCallParsed { block: 0, call }),
+                    Ok(hephaestus_core::ProviderEvent::Finished {
+                        stop_reason: hephaestus_events::StopReason::ToolUse,
+                        usage,
+                        cache,
+                    }),
+                ],
+                vec![
+                    Ok(hephaestus_core::ProviderEvent::BlockFinished {
+                        block: 0,
+                        content: ContentBlock::text("done"),
+                    }),
+                    Ok(hephaestus_core::ProviderEvent::Finished {
+                        stop_reason: hephaestus_events::StopReason::EndTurn,
+                        usage,
+                        cache,
+                    }),
+                ],
+            ];
+            Ok((
+                vec![Box::new(GatedProvider {
+                    gate: Arc::clone(&self.gate),
+                    scripts: Mutex::new(scripts.into_iter().collect()),
+                })],
+                hephaestus_core::catalog(),
+                Box::new(hephaestus_core::AllowlistPolicy::v1()),
+                Box::new(hephaestus_core::DenyingApprover),
+                hephaestus_core::SessionConfig {
+                    cwd: cwd.to_path_buf(),
+                    params: hephaestus_core::RequestParams {
+                        model: "gated".to_string(),
+                        max_output_tokens: 1024,
+                        temperature: None,
+                        top_p: None,
+                        stop_sequences: vec![],
+                    },
+                    eviction_dir: cwd.join(".hephaestus-evicted"),
+                    drain_mode: DrainMode::OneAtATime,
+                },
+            ))
+        }
+    }
+
+    fn gated_controls_server(path: &Path, gate: Arc<dyn Fn() + Send + Sync>) -> Server {
+        Server::with_controls(
+            crate::store::SessionStore::open(path, Box::new(FixedClock::new(1_000))).unwrap(),
+            Box::new(GatedControlIngredients { gate }),
+            Box::new(hephaestus_core::FixedClock::new(0)),
+        )
+    }
+
+    /// Runs the standard setup round over pipes — initialize + create at a real cwd — and
+    /// returns the session id plus how many frames the setup produced in `sink`.
+    fn setup_session_over_pipes(server: &mut Server, sink: &Arc<SharedSink>) -> (SessionId, usize) {
+        let mut input = initialize_line(1);
+        input.push_str(&line(
+            2,
+            Request::CreateSession {
+                cwd: std::env::temp_dir().to_string_lossy().into_owned(),
+                model: "claude".to_string(),
+                parent: None,
+                forked_from: None,
+            },
+        ));
+        serve(
+            server,
+            Cursor::new(input.into_bytes()),
+            SharedWriter(Arc::clone(sink)),
+        )
+        .unwrap();
+        let frames = parse_output(&sink.contents());
+        let session = match &response_of(&frames[1]).outcome {
+            Outcome::Result(Response::SessionCreated { summary }) => summary.id.clone(),
+            other => panic!("expected SessionCreated, got {other:?}"),
+        };
+        (session, frames.len())
+    }
+
+    /// The position of the first notification whose event satisfies `pred`, or a loud panic.
+    fn event_position(
+        frames: &[ServerMessage],
+        label: &str,
+        pred: impl Fn(&Event) -> bool,
+    ) -> usize {
+        frames
+            .iter()
+            .position(|m| match m {
+                ServerMessage::Notification(n) => match &n.notification {
+                    Notification::Event { event, .. } => pred(event),
+                    _ => false,
+                },
+                _ => false,
+            })
+            .unwrap_or_else(|| panic!("no {label} event in {frames:?}"))
+    }
+
+    /// The position of the response answering request `id`, or a loud panic.
+    fn response_position(frames: &[ServerMessage], id: u64) -> usize {
+        frames
+            .iter()
+            .position(
+                |m| matches!(m, ServerMessage::Response(r) if r.id == Some(RequestId::Number(id))),
+            )
+            .unwrap_or_else(|| panic!("no response for id {id} in {frames:?}"))
+    }
+
+    /// Task 5 (spec §6.4.4's idle rows + EOF-drain, over pipes): on an inbox-bearing server
+    /// with no turn running, control and non-control frames interleaved on one pipe are
+    /// answered in exact pipe order — the idle steer and interrupt as `-32008 NoActiveTurn`,
+    /// the idle `approval/respond` as `-32007` — and reader EOF (the whole input is read
+    /// before dispatch finishes) still drains every already-read frame before `serve`
+    /// returns `Ok`.
+    #[test]
+    fn idle_control_frames_answer_in_pipe_order() {
+        let path = crate::store::temp_db_path();
+        let gate: Arc<dyn Fn() + Send + Sync> = Arc::new(|| {});
+        let mut server = gated_controls_server(&path, gate);
+
+        let bogus = SessionId::new("no-such-turn");
+        let mut input = initialize_line(1);
+        input.push_str(&line(
+            2,
+            Request::Steer {
+                session: bogus.clone(),
+                channel: SteerChannel::Steer,
+                drain: DrainMode::OneAtATime,
+                content: vec![ContentBlock::text("too early")],
+            },
+        ));
+        input.push_str(&line(
+            3,
+            Request::ListSessions {
+                limit: 10,
+                cwd: None,
+            },
+        ));
+        input.push_str(&line(
+            4,
+            Request::Interrupt {
+                session: bogus.clone(),
+            },
+        ));
+        input.push_str(&line(
+            5,
+            Request::ApprovalResponse {
+                approval: ApprovalId(3),
+                decision: ApprovalDecision::AllowOnce,
+            },
+        ));
+
+        let mut output = Vec::new();
+        serve(&mut server, Cursor::new(input.into_bytes()), &mut output).unwrap();
+
+        let messages = parse_output(&output);
+        assert_eq!(messages.len(), 5, "every frame answered: {messages:?}");
+        // Pipe order: each response carries the id it answers, in send order.
+        for (at, id) in [(0u64, 1u64), (1, 2), (2, 3), (3, 4), (4, 5)] {
+            assert_eq!(
+                response_of(&messages[at as usize]).id,
+                Some(RequestId::Number(id)),
+                "answers must arrive in pipe order: {messages:?}"
+            );
+        }
+        match &response_of(&messages[1]).outcome {
+            Outcome::Error(e) => {
+                assert_eq!(e.code, hephaestus_protocol::codes::NOT_FOUND);
+                assert!(matches!(
+                    e.data,
+                    Some(ErrorData::NoActiveTurn { ref session }) if *session == bogus
+                ));
+            }
+            other => panic!("idle steer must answer NoActiveTurn, got {other:?}"),
+        }
+        match &response_of(&messages[2]).outcome {
+            Outcome::Result(Response::Sessions { .. }) => {}
+            other => panic!("expected Sessions, got {other:?}"),
+        }
+        match &response_of(&messages[3]).outcome {
+            Outcome::Error(e) => assert_eq!(e.code, hephaestus_protocol::codes::NOT_FOUND),
+            other => panic!("idle interrupt must answer NoActiveTurn, got {other:?}"),
+        }
+        match &response_of(&messages[4]).outcome {
+            Outcome::Error(e) => assert_eq!(e.code, hephaestus_protocol::codes::APPROVAL),
+            other => panic!("idle approval/respond must answer -32007, got {other:?}"),
+        }
+    }
+
+    /// Task 7, end to end over pipes: a subscribed client sends `turn/interrupt` while the
+    /// turn runs (the provider holds the turn open until the WHOLE pipe — interrupt
+    /// included — is provably in the inbox), and the wire shows, in order: the
+    /// `Response::Interrupted` ack, the durable `TurnEnded { Aborted }` stream event, the
+    /// `TurnSubmitted { reason: Aborted }` response, and only then the answer to the
+    /// deferred non-control frame that followed the interrupt on the pipe. The declared
+    /// `bash` call has its (denied, synthetic) `ToolResult` — batch integrity survives the
+    /// interrupt.
+    #[test]
+    fn mid_turn_interrupt_end_to_end_over_pipes() {
+        let path = crate::store::temp_db_path();
+        // The two-gate handshake that makes "mid-turn" a proven fact, not a race with the
+        // reader thread's read-ahead: the provider opens `in_step` from INSIDE step 0's
+        // stream (so the step-0 boundary poll is already past), then blocks on `resume`;
+        // the test feeds the interrupt only after `in_step`, waits until the feed has
+        // provably delivered it into the inbox, and only then opens `resume`.
+        let in_step = TestGate::new();
+        let resume = TestGate::new();
+        let (in_step_p, resume_p) = (Arc::clone(&in_step), Arc::clone(&resume));
+        let gate: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            in_step_p.open();
+            resume_p.wait_open();
+        });
+        let mut server = gated_controls_server(&path, gate);
+        let sink = SharedSink::new();
+        let (session, setup_count) = setup_session_over_pipes(&mut server, &sink);
+
+        let state = Arc::new(FeedState {
+            state: Mutex::new((0, false)),
+            cv: Condvar::new(),
+        });
+        let (line_tx, line_rx) = mpsc::channel::<Vec<u8>>();
+        line_tx
+            .send(
+                line(
+                    3,
+                    Request::Subscribe {
+                        session: session.clone(),
+                        from_seq: Seq(0),
+                    },
+                )
+                .into_bytes(),
+            )
+            .unwrap();
+        line_tx
+            .send(
+                line(
+                    4,
+                    Request::SubmitTurn {
+                        session: session.clone(),
+                        content: vec![ContentBlock::text("run curl")],
+                    },
+                )
+                .into_bytes(),
+            )
+            .unwrap();
+        let feed = ChannelFeed {
+            lines: Mutex::new(line_rx),
+            current: Vec::new(),
+            offset: 0,
+            state: Arc::clone(&state),
+        };
+
+        std::thread::scope(|scope| {
+            let sink_for_serve = Arc::clone(&sink);
+            let handle =
+                scope.spawn(move || serve(&mut server, feed, SharedWriter(sink_for_serve)));
+            // Step 0 is running — the step-0 boundary poll is behind us. NOW send the
+            // interrupt, and a trailing non-control frame that must defer behind the turn.
+            in_step.wait_open();
+            line_tx
+                .send(
+                    line(
+                        5,
+                        Request::Interrupt {
+                            session: session.clone(),
+                        },
+                    )
+                    .into_bytes(),
+                )
+                .unwrap();
+            line_tx
+                .send(
+                    line(
+                        6,
+                        Request::ListSessions {
+                            limit: 10,
+                            cwd: None,
+                        },
+                    )
+                    .into_bytes(),
+                )
+                .unwrap();
+            // All 4 lines parsed and in the inbox; release step 0 so the next boundary
+            // poll consumes them.
+            state.wait_quiescent(4);
+            resume.open();
+            sink.wait_for_substring("\"type\":\"turn_submitted\"");
+            drop(line_tx);
+            handle.join().expect("serve must not panic").unwrap();
+        });
+
+        let all = parse_output(&sink.contents());
+        let frames = &all[setup_count..];
+
+        let interrupted_at = response_position(frames, 5);
+        match &response_of(&frames[interrupted_at]).outcome {
+            Outcome::Result(Response::Interrupted { session: s }) => assert_eq!(*s, session),
+            other => panic!("expected Interrupted, got {other:?}"),
+        }
+        let turn_ended_at = event_position(frames, "TurnEnded", |e| {
+            matches!(
+                &e.body,
+                EventBody::Journal(JournalEvent::TurnEnded {
+                    reason: TurnEndReason::Aborted,
+                    ..
+                })
+            )
+        });
+        let submitted_at = response_position(frames, 4);
+        match &response_of(&frames[submitted_at]).outcome {
+            Outcome::Result(Response::TurnSubmitted { reason, .. }) => {
+                assert_eq!(*reason, TurnEndReason::Aborted);
+            }
+            other => panic!("expected TurnSubmitted{{Aborted}}, got {other:?}"),
+        }
+        let deferred_at = response_position(frames, 6);
+        match &response_of(&frames[deferred_at]).outcome {
+            Outcome::Result(Response::Sessions { .. }) => {}
+            other => panic!("expected the deferred Sessions answer, got {other:?}"),
+        }
+
+        assert!(
+            interrupted_at < turn_ended_at,
+            "the ack precedes the durable close: {frames:?}"
+        );
+        assert!(
+            turn_ended_at < submitted_at,
+            "§6.2: the response follows its events: {frames:?}"
+        );
+        assert!(
+            submitted_at < deferred_at,
+            "the deferred frame is answered after the turn: {frames:?}"
+        );
+
+        // Batch integrity: the declared bash call got exactly one (synthetic denied) result.
+        let tool_results = frames
+            .iter()
+            .filter(|m| match m {
+                ServerMessage::Notification(n) => match &n.notification {
+                    Notification::Event { event, .. } => event.kind() == "tool_result",
+                    _ => false,
+                },
+                _ => false,
+            })
+            .count();
+        assert_eq!(tool_results, 1, "every declared call answered: {frames:?}");
+    }
+
+    /// Task 7, the §6.4.3 disconnect row end to end: the client vanishes (EOF) mid-turn —
+    /// nothing but subscribe + submit ever arrives — and the turn aborts at the next
+    /// boundary, appending `TurnEnded { Aborted }` durably; `serve` returns `Ok`, and a
+    /// fresh server over the SAME store resumes the session with ZERO crash-window repairs:
+    /// the log closed cleanly (the ruling that rejected "finish and discard" and "kill the
+    /// turn" paid off).
+    #[test]
+    fn disconnect_mid_turn_closes_the_turn_durably() {
+        let path = crate::store::temp_db_path();
+        let eof = TestGate::new();
+        let eof_for_provider = Arc::clone(&eof);
+        let gate: Arc<dyn Fn() + Send + Sync> = Arc::new(move || eof_for_provider.wait_open());
+        let mut server = gated_controls_server(&path, gate);
+        let sink = SharedSink::new();
+        let (session, setup_count) = setup_session_over_pipes(&mut server, &sink);
+
+        let mut input = line(
+            3,
+            Request::Subscribe {
+                session: session.clone(),
+                from_seq: Seq(0),
+            },
+        );
+        input.push_str(&line(
+            4,
+            Request::SubmitTurn {
+                session: session.clone(),
+                content: vec![ContentBlock::text("run curl")],
+            },
+        ));
+
+        serve(
+            &mut server,
+            EofFlagged {
+                inner: Cursor::new(input.into_bytes()),
+                gate: Arc::clone(&eof),
+            },
+            SharedWriter(Arc::clone(&sink)),
+        )
+        .unwrap();
+
+        let all = parse_output(&sink.contents());
+        let frames = &all[setup_count..];
+        let turn_ended_at = event_position(frames, "TurnEnded{Aborted}", |e| {
+            matches!(
+                &e.body,
+                EventBody::Journal(JournalEvent::TurnEnded {
+                    reason: TurnEndReason::Aborted,
+                    ..
+                })
+            )
+        });
+        let submitted_at = response_position(frames, 4);
+        assert!(turn_ended_at < submitted_at);
+
+        // The log closed cleanly: a resume on a FRESH server over the same store finds no
+        // crash-window violations to repair.
+        drop(server);
+        let mut reopened = Server::new(
+            crate::store::SessionStore::open(&path, Box::new(FixedClock::new(2_000))).unwrap(),
+        );
+        let mut input = initialize_line(1);
+        input.push_str(&line(2, Request::ResumeSession { session }));
+        let mut output = Vec::new();
+        serve(&mut reopened, Cursor::new(input.into_bytes()), &mut output).unwrap();
+        let messages = parse_output(&output);
+        match &response_of(&messages[1]).outcome {
+            Outcome::Result(Response::SessionResumed { repaired, .. }) => {
+                assert!(
+                    repaired.is_empty(),
+                    "a live-interrupted turn closed cleanly, so resume must repair NOTHING \
+                     (TurnEndReason::Interrupted stays crash-recovery-only): {repaired:?}"
+                );
+            }
+            other => panic!("expected SessionResumed, got {other:?}"),
+        }
+    }
+
+    /// A `BufRead` fed lines through a channel, tracking (fully consumed lines, currently
+    /// blocked waiting for the next line) behind a `Condvar` — the Task 8 pipe test's way to
+    /// prove "the steer line is parsed and in the inbox" (the reader only comes back for
+    /// line N+1 after fully processing line N) while keeping the connection OPEN so the turn
+    /// can finish and drain the steer. Dropping the line sender is EOF.
+    struct ChannelFeed {
+        lines: Mutex<mpsc::Receiver<Vec<u8>>>,
+        current: Vec<u8>,
+        offset: usize,
+        state: Arc<FeedState>,
+    }
+
+    struct FeedState {
+        /// `(lines fully consumed, reader currently blocked waiting for the next line)`.
+        state: Mutex<(usize, bool)>,
+        cv: Condvar,
+    }
+
+    impl FeedState {
+        /// Blocks until `n` lines are fully consumed AND the reader is parked waiting for
+        /// more — at which point line `n` is guaranteed parsed and sent into the inbox.
+        fn wait_quiescent(&self, n: usize) {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            let mut s = self.state.lock().unwrap();
+            while !(s.0 >= n && s.1) {
+                let remaining = deadline
+                    .checked_duration_since(std::time::Instant::now())
+                    .unwrap_or_else(|| {
+                        panic!("timed out waiting for the feed to quiesce at {n} lines")
+                    });
+                let (guard, _timeout) = self.cv.wait_timeout(s, remaining).unwrap();
+                s = guard;
+            }
+        }
+    }
+
+    impl std::io::Read for ChannelFeed {
+        fn read(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
+            unreachable!("read_until only calls fill_buf/consume on a manual BufRead impl")
+        }
+    }
+
+    impl BufRead for ChannelFeed {
+        fn fill_buf(&mut self) -> std::io::Result<&[u8]> {
+            if self.offset >= self.current.len() {
+                {
+                    let mut s = self.state.state.lock().unwrap();
+                    s.1 = true;
+                    self.state.cv.notify_all();
+                }
+                let next = self.lines.lock().unwrap().recv();
+                {
+                    let mut s = self.state.state.lock().unwrap();
+                    s.1 = false;
+                }
+                match next {
+                    Ok(next_line) => {
+                        self.current = next_line;
+                        self.offset = 0;
+                    }
+                    // Line sender dropped: EOF.
+                    Err(_) => return Ok(&[]),
+                }
+            }
+            Ok(&self.current[self.offset..])
+        }
+
+        fn consume(&mut self, amt: usize) {
+            self.offset += amt;
+            if self.offset >= self.current.len() && !self.current.is_empty() {
+                self.current.clear();
+                self.offset = 0;
+                let mut s = self.state.state.lock().unwrap();
+                s.0 += 1;
+                self.state.cv.notify_all();
+            }
+        }
+    }
+
+    /// Task 8, end to end over pipes: `turn/steer` sent while the turn runs — the provider
+    /// holds step 0 open until the steer line is provably in the inbox, and the feed stays
+    /// OPEN so nothing disconnects — is enqueued at the next boundary (`SteeringEnqueued` on
+    /// the stream BEFORE the `Steered` ack), drains into the SAME turn's next step as a
+    /// live-streamed `UserMessage { origin: Steer }`, and the turn completes normally with
+    /// the response last.
+    #[test]
+    fn mid_turn_steer_end_to_end_over_pipes() {
+        let path = crate::store::temp_db_path();
+        let state = Arc::new(FeedState {
+            state: Mutex::new((0, false)),
+            cv: Condvar::new(),
+        });
+        let state_for_provider = Arc::clone(&state);
+        // Quiescent at 3 lines = subscribe + submit + steer all parsed and in the inbox.
+        let gate: Arc<dyn Fn() + Send + Sync> =
+            Arc::new(move || state_for_provider.wait_quiescent(3));
+        let mut server = gated_controls_server(&path, gate);
+        let sink = SharedSink::new();
+        let (session, setup_count) = setup_session_over_pipes(&mut server, &sink);
+
+        let (line_tx, line_rx) = mpsc::channel::<Vec<u8>>();
+        line_tx
+            .send(
+                line(
+                    3,
+                    Request::Subscribe {
+                        session: session.clone(),
+                        from_seq: Seq(0),
+                    },
+                )
+                .into_bytes(),
+            )
+            .unwrap();
+        line_tx
+            .send(
+                line(
+                    4,
+                    Request::SubmitTurn {
+                        session: session.clone(),
+                        content: vec![ContentBlock::text("run curl")],
+                    },
+                )
+                .into_bytes(),
+            )
+            .unwrap();
+        line_tx
+            .send(
+                line(
+                    5,
+                    Request::Steer {
+                        session: session.clone(),
+                        channel: SteerChannel::Steer,
+                        drain: DrainMode::OneAtATime,
+                        content: vec![ContentBlock::text("also check the tests")],
+                    },
+                )
+                .into_bytes(),
+            )
+            .unwrap();
+
+        let feed = ChannelFeed {
+            lines: Mutex::new(line_rx),
+            current: Vec::new(),
+            offset: 0,
+            state: Arc::clone(&state),
+        };
+
+        std::thread::scope(|scope| {
+            let sink_for_serve = Arc::clone(&sink);
+            let handle =
+                scope.spawn(move || serve(&mut server, feed, SharedWriter(sink_for_serve)));
+            // Only close the pipe once the whole turn is answered — the steer must drain
+            // into a LIVE turn, not be cut short by a disconnect.
+            sink.wait_for_substring("\"type\":\"turn_submitted\"");
+            drop(line_tx);
+            handle.join().expect("serve must not panic").unwrap();
+        });
+
+        let all = parse_output(&sink.contents());
+        let frames = &all[setup_count..];
+
+        let enqueued_at = event_position(frames, "SteeringEnqueued", |e| {
+            matches!(
+                &e.body,
+                EventBody::Journal(JournalEvent::SteeringEnqueued { .. })
+            )
+        });
+        let steered_at = response_position(frames, 5);
+        let steered_item = match &response_of(&frames[steered_at]).outcome {
+            Outcome::Result(Response::Steered {
+                session: s,
+                item,
+                channel,
+            }) => {
+                assert_eq!(*s, session);
+                assert_eq!(*channel, SteerChannel::Steer);
+                item.clone()
+            }
+            other => panic!("expected Steered, got {other:?}"),
+        };
+        let enqueued_item = frames
+            .iter()
+            .find_map(|m| match m {
+                ServerMessage::Notification(n) => match &n.notification {
+                    Notification::Event { event, .. } => match &event.body {
+                        EventBody::Journal(JournalEvent::SteeringEnqueued { item, .. }) => {
+                            Some(item.clone())
+                        }
+                        _ => None,
+                    },
+                    _ => None,
+                },
+                _ => None,
+            })
+            .expect("SteeringEnqueued streamed");
+        assert_eq!(steered_item, enqueued_item, "the ack names the minted item");
+
+        let steer_msg_at = event_position(frames, "UserMessage{Steer}", |e| {
+            matches!(
+                &e.body,
+                EventBody::Surface(SurfaceEvent::UserMessage(um))
+                    if um.origin == UserOrigin::Steer
+            )
+        });
+        let turn_ended_at = event_position(frames, "TurnEnded{Completed}", |e| {
+            matches!(
+                &e.body,
+                EventBody::Journal(JournalEvent::TurnEnded {
+                    reason: TurnEndReason::Completed,
+                    ..
+                })
+            )
+        });
+        let submitted_at = response_position(frames, 4);
+        match &response_of(&frames[submitted_at]).outcome {
+            Outcome::Result(Response::TurnSubmitted { reason, .. }) => {
+                assert_eq!(*reason, TurnEndReason::Completed);
+            }
+            other => panic!("expected TurnSubmitted{{Completed}}, got {other:?}"),
+        }
+
+        assert!(
+            enqueued_at < steered_at,
+            "durability precedes the ack: {frames:?}"
+        );
+        assert!(
+            steered_at < steer_msg_at,
+            "the drained message follows the ack: {frames:?}"
+        );
+        assert!(
+            steer_msg_at < turn_ended_at,
+            "the steer drained into the SAME turn, live: {frames:?}"
+        );
+        assert!(turn_ended_at < submitted_at, "§6.2: response last");
     }
 
     /// Task 1b test 3: the version probe precedes the known-method lookup — a line that is

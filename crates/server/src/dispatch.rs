@@ -38,6 +38,7 @@ use hephaestus_core::RecordingApprover;
 // call.
 pub use hephaestus_core::{Clock as CoreClock, SystemClock as CoreSystemClock};
 
+use crate::controls::{ControlInbox, Inbound, LiveControls};
 use crate::store::{SessionStore, StoreError};
 use crate::subscriptions::Subscriptions;
 
@@ -263,6 +264,12 @@ pub struct Server {
     /// [`SessionStore`]'s own internal `Clock` (which only stamps session bookkeeping columns,
     /// never `EventDraft::at`; every event timestamp is caller-supplied, `core`'s own included).
     clock: Box<dyn CoreClock>,
+    /// The control inbox (spec §6.4.4), present only on a [`Server::with_controls`]
+    /// construction — which is also what selects `Capabilities::v1_with_controls` (spec
+    /// §6.4.6's construction-decides rule). `None` on a bare `Server`: no inbox, no mid-turn
+    /// control frames, `DenyingApprover` stays the served-path approver, and the capability
+    /// gate keeps refusing the `Steering`/`Approvals` methods honestly.
+    controls: Option<ControlInbox>,
 }
 
 impl Server {
@@ -277,6 +284,7 @@ impl Server {
             capabilities: Capabilities::v1_without_loop(),
             ingredients: Box::new(NoProvidersConfigured),
             clock: Box::new(CoreSystemClock),
+            controls: None,
         }
     }
 
@@ -294,7 +302,70 @@ impl Server {
             capabilities: Capabilities::v1_without_loop(),
             ingredients,
             clock,
+            controls: None,
         }
+    }
+
+    /// [`Server::with_ingredients`] plus a control inbox (server-split-plan.md Task 5's
+    /// construction seam; spec §6.4.4/§6.4.6). Construction decides the advertisement: an
+    /// inbox-bearing server advertises `Capabilities::v1_with_controls` — the `Steering` and
+    /// `Approvals` method families route instead of being refused by the capability gate.
+    /// Until Task 9 flips `serve` to construct with controls, only tests (and embedders that
+    /// wire the inbox deliberately) build this shape, so ordinary clients still see
+    /// `v1_without_loop` — the advertisement stays honest build-by-build.
+    pub fn with_controls(
+        store: SessionStore,
+        ingredients: Box<dyn AgentIngredients>,
+        clock: Box<dyn CoreClock>,
+    ) -> Self {
+        Server {
+            store,
+            subs: Subscriptions::new(),
+            handshaken: false,
+            capabilities: Capabilities::v1_with_controls(),
+            ingredients,
+            clock,
+            controls: Some(ControlInbox::new()),
+        }
+    }
+
+    /// Installs a fresh inbound channel on the control inbox for one connection, returning
+    /// the `Sender` the reader thread (or a test) feeds — `None` on a bare `Server`, which
+    /// has no inbox. See [`crate::controls::ControlInbox::connect`].
+    pub fn connect_controls(&mut self) -> Option<std::sync::mpsc::Sender<Inbound>> {
+        self.controls.as_mut().map(ControlInbox::connect)
+    }
+
+    /// Attaches the writer channel's `Sender` to the control inbox for mid-turn acks —
+    /// a no-op returning `false` on a bare `Server`. See
+    /// [`crate::controls::ControlInbox::attach_writer`].
+    pub fn attach_control_writer(
+        &mut self,
+        writer: std::sync::mpsc::Sender<ServerMessage>,
+    ) -> bool {
+        match self.controls.as_mut() {
+            Some(inbox) => {
+                inbox.attach_writer(writer);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Drops the control inbox's writer sender — `serve` calls this when a connection's
+    /// dispatch loop ends, because the writer thread's shutdown signal is its channel closing
+    /// and a clone left in the inbox would hold it open forever. No-op on a bare `Server`.
+    pub(crate) fn detach_control_writer(&mut self) {
+        if let Some(inbox) = self.controls.as_mut() {
+            inbox.detach_writer();
+        }
+    }
+
+    /// The dispatch loop's blocking point on an inbox-bearing server (spec §6.4.3): pops the
+    /// deferred queue, else blocks on the reader channel. `None` when the server has no inbox
+    /// OR the connection is over (reader EOF and nothing deferred).
+    pub(crate) fn next_inbound(&mut self) -> Option<Inbound> {
+        self.controls.as_mut()?.next_inbound()
     }
 
     /// Handles exactly one message, returning everything to send: the response (or error),
@@ -401,9 +472,12 @@ impl Server {
     /// Routes every post-handshake, capability-cleared request. Does NOT match on
     /// `Request::session()` (per the Task 6 ruling) — each arm destructures its own `session`
     /// field, and the four sessionless methods (`initialize`, `session/list`,
-    /// `session/create`, `approval/respond`) are handled elsewhere: the first in
-    /// `initialize`, the last never reaches here (gated by capability), and `session/list` /
-    /// `session/create` are ordinary arms below that simply carry no `session`.
+    /// `session/create`, `approval/respond`) are handled per their own shapes: the first in
+    /// `initialize`; `session/list` / `session/create` are ordinary arms below that simply
+    /// carry no `session`; and `approval/respond` reaches its arm below only on an
+    /// inbox-bearing server (server-split-plan Task 5) — a bare server's capability gate
+    /// still refuses it, and while a turn runs it is consumed at the turn's seams
+    /// (`controls.rs`), never here.
     fn route(&mut self, id: RequestId, request: Request, emit: &mut dyn FnMut(ServerMessage)) {
         match request {
             Request::Initialize { .. } => {
@@ -505,13 +579,34 @@ impl Server {
                 self.dispatch_submit_turn(id, session, content, emit)
             }
 
-            Request::Steer { .. }
-            | Request::Interrupt { .. }
-            | Request::Compact { .. }
-            | Request::ApprovalResponse { .. } => unreachable!(
-                "`handle`'s capability gate refuses every not-yet-served seam before `route`; \
-                 `Steering`/`Approvals`/`Compaction` stay not_yet_served through Task 10 — see \
-                 `Capabilities::v1_without_loop`'s doc for why"
+            // The idle control-frame rows of spec §6.4.4's validation table (server-split-plan
+            // Task 5). A control frame reaching `route` means NO turn is running: mid-turn
+            // control frames are consumed at the turn's boundary poll (`controls.rs`) and
+            // never re-enter dispatch, and `handle_emit` is not reentrant. Only an
+            // inbox-bearing `Server` (`with_controls`) serves these capabilities — on a bare
+            // `Server` the capability gate already refused them above with `NotYetServed`.
+            Request::Steer { session, .. } => {
+                // Idle steer: rejected as a typed error, never an idempotent success that
+                // would claim an enqueue-into-a-turn which did not happen.
+                emit(error_data(Some(id), ErrorData::NoActiveTurn { session }));
+            }
+            Request::Interrupt { session } => {
+                // Idle interrupt: `-32008`, deliberately NOT idempotent success (spec
+                // §6.4.4 — the TUI's Esc handler treats the typed error as its no-op).
+                emit(error_data(Some(id), ErrorData::NoActiveTurn { session }));
+            }
+            Request::ApprovalResponse { approval, .. } => {
+                // No approval is pending while idle (the wait-loop registry is Task 10's
+                // `ChannelApprover`, and it only ever holds an entry while a turn blocks in
+                // the approval wait), so every idle respond names an unknown `ApprovalId`:
+                // `-32007` (spec §6.4.4).
+                emit(error_data(Some(id), ErrorData::Approval { approval }));
+            }
+
+            Request::Compact { .. } => unreachable!(
+                "`handle_emit`'s capability gate refuses `Compaction` before `route` in every \
+                 build — it stays not_yet_served, blocked on spec §4.2a, in both capability \
+                 splits (spec §6.4.6)"
             ),
         }
     }
@@ -642,16 +737,38 @@ impl Server {
         // The inner block scopes `sink` (and with it the reborrow of `emit`): the turn's
         // outcome is carried out of the block so the response/error below can use `emit`
         // again once the sink's borrows have ended.
+        //
+        // The control seam (server-split-plan Task 7, spec §6.4.5): on an inbox-bearing
+        // server, the turn's context — session and the session's configured `DrainMode`, for
+        // §6.4.5b's drain ruling — is captured into the inbox before the turn, `LiveControls`
+        // is wired through `Agent::set_controls`, and the context is cleared after. The
+        // inbox borrow (`self.controls`) is disjoint from the sink's borrows
+        // (`self.store`/`self.subs`/`emit`), so mid-turn acks travel the inbox's own writer
+        // sender rather than a second borrow of `emit`. `live` is declared BEFORE the sink
+        // and agent so the agent (which holds `&mut` into both) drops first.
+        let drain_mode = cfg.drain_mode;
         let outcome = {
+            let mut live = self.controls.as_mut().map(|inbox| {
+                inbox.begin_turn(session.clone(), drain_mode);
+                LiveControls { inbox }
+            });
             let mut sink = StoreSink::new(&mut self.store, &self.subs, emit, session.clone());
             match Agent::new(&mut sink, clock, providers, tools, policy, approver, cfg) {
-                Ok(mut agent) => Ok(agent.run_turn(turn, TurnTrigger::UserInput, content)),
+                Ok(mut agent) => {
+                    if let Some(live) = live.as_mut() {
+                        agent.set_controls(live);
+                    }
+                    Ok(agent.run_turn(turn, TurnTrigger::UserInput, content))
+                }
                 Err(policy_err) => Err(ErrorData::Storage {
                     detail: policy_err.to_string(),
                     io_kind: None,
                 }),
             }
         };
+        if let Some(inbox) = self.controls.as_mut() {
+            inbox.end_turn();
+        }
 
         match outcome {
             Ok(Ok(reason)) => emit(ok(
@@ -854,8 +971,10 @@ fn repair_action_seqs(action: &RepairAction) -> Vec<Seq> {
     }
 }
 
-/// Builds a successful `ServerMessage::Response`.
-fn ok(id: Option<RequestId>, response: Response) -> ServerMessage {
+/// Builds a successful `ServerMessage::Response`. `pub(crate)` since the §6.4 split:
+/// `controls.rs`'s mid-turn acks (`Response::Interrupted`/`Steered`) are built with the same
+/// helper so the wire shape cannot drift between the idle and mid-turn paths.
+pub(crate) fn ok(id: Option<RequestId>, response: Response) -> ServerMessage {
     ServerMessage::Response(JsonRpcResponse {
         jsonrpc: JsonRpcVersion,
         id,
@@ -865,7 +984,8 @@ fn ok(id: Option<RequestId>, response: Response) -> ServerMessage {
 
 /// Builds a `ServerMessage::Response` carrying a typed application error. The code always
 /// comes from `data.code()` via `RpcError::from_data` — never chosen at the call site.
-fn error_data(id: Option<RequestId>, data: ErrorData) -> ServerMessage {
+/// `pub(crate)` since the §6.4 split, for the same one-shape reason as [`ok`].
+pub(crate) fn error_data(id: Option<RequestId>, data: ErrorData) -> ServerMessage {
     let message = describe(&data);
     ServerMessage::Response(JsonRpcResponse {
         jsonrpc: JsonRpcVersion,
@@ -1209,9 +1329,9 @@ mod tests {
     use hephaestus_events::{
         ApprovalDecision, AssistantMessage, CompactionStrategy, ContentBlock, DrainMode, EventBody,
         JournalEvent, Lane, LatencyPhase, MetricSample, Preamble, SessionEndReason, SteerChannel,
-        StepId, StopReason, SurfaceEvent, SurfaceKey, SurfaceRange, SyntheticReason, SystemPrompt,
-        Timestamp, ToolCallId, ToolCallRef, ToolOutcome, TurnEndReason, TurnId, TurnTrigger,
-        UserMessage, UserOrigin, validate,
+        SteerItemId, StepId, StopReason, SurfaceEvent, SurfaceKey, SurfaceRange, SyntheticReason,
+        SystemPrompt, Timestamp, ToolCallId, ToolCallRef, ToolOutcome, TurnEndReason, TurnId,
+        TurnTrigger, UserMessage, UserOrigin, validate,
     };
     use hephaestus_protocol::{ApprovalId, Capability, RepairAction};
 
@@ -3508,5 +3628,888 @@ mod tests {
             request_failed_count > 0,
             "expected the retry ladder to have logged at least one RequestFailed event, got 0"
         );
+    }
+
+    // ---- server-split-plan Tasks 5, 7, 8: the control inbox through dispatch ----
+
+    use crate::controls::Inbound;
+    use std::sync::Arc;
+    use std::sync::mpsc::Sender;
+
+    /// Shared state between a test and its [`InjectingIngredients`]-built provider: the inbox
+    /// sender (filled in after `Server::connect_controls`, which cannot run until the server —
+    /// and therefore the ingredients — exists) and the control frames to inject into it from
+    /// INSIDE the running turn (during step 0's `Provider::stream`, i.e. strictly before the
+    /// step-1 boundary poll). This is the deterministic mid-turn injection seam: the frames
+    /// are in the inbox channel before the poll that must consume them can possibly run.
+    #[derive(Default)]
+    struct Injection {
+        tx: Mutex<Option<Sender<Inbound>>>,
+        frames: Mutex<Vec<ClientMessage>>,
+    }
+
+    /// A two-step scripted provider (denied-`bash` `ToolUse`, then `EndTurn` — the
+    /// `AskDeniesIngredients` shape) that injects the shared [`Injection`]'s frames into the
+    /// control inbox at the start of step 0's stream.
+    struct InjectingProvider {
+        injection: Arc<Injection>,
+        scripts: Mutex<VecDeque<Vec<Result<ProviderEvent, ProviderError>>>>,
+    }
+
+    impl Provider for InjectingProvider {
+        fn name(&self) -> &str {
+            "injecting"
+        }
+
+        fn shape(
+            &self,
+            _ctx: &hephaestus_events::ModelContext,
+            _params: &RequestParams,
+        ) -> Result<ShapedRequest, ProviderError> {
+            Ok(ShapedRequest {
+                body: serde_json::json!({}),
+                witness: PrefixWitness {
+                    provider: "injecting".to_string(),
+                    model: "injecting".to_string(),
+                    system_digest: 0,
+                    tools_digest: 0,
+                    params_digest: 0,
+                    message_digests: vec![],
+                },
+                diagnostics: ShapingDiagnostics::default(),
+            })
+        }
+
+        fn stream<'a>(
+            &'a self,
+            _request: &ShapedRequest,
+        ) -> Result<ProviderStream<'a>, ProviderError> {
+            // Inject exactly once, from inside the turn: this call sits inside
+            // `Agent::run_turn`, so everything sent here is buffered in the inbox before the
+            // NEXT boundary poll — deterministically mid-turn, no sleeps, no races.
+            let frames: Vec<ClientMessage> =
+                self.injection.frames.lock().unwrap().drain(..).collect();
+            if !frames.is_empty() {
+                let tx = self.injection.tx.lock().unwrap();
+                let tx = tx
+                    .as_ref()
+                    .expect("the test wires the inbox sender before submitting the turn");
+                for frame in frames {
+                    tx.send(Inbound::Frame(frame))
+                        .expect("the inbox receiver outlives the turn");
+                }
+            }
+            let script = self
+                .scripts
+                .lock()
+                .unwrap()
+                .pop_front()
+                .expect("InjectingProvider exhausted: the turn took more steps than scripted");
+            Ok(Box::new(script.into_iter()))
+        }
+    }
+
+    /// `AgentIngredients` wiring [`InjectingProvider`] with the served path's real policy and
+    /// approver — same shape as `AskDeniesIngredients`, plus the injection seam.
+    struct InjectingIngredients {
+        injection: Arc<Injection>,
+    }
+
+    impl AgentIngredients for InjectingIngredients {
+        fn build(
+            &self,
+            cwd: &Path,
+            _model: &str,
+        ) -> Result<
+            (
+                Vec<Box<dyn Provider>>,
+                Vec<Box<dyn Tool>>,
+                Box<dyn Policy>,
+                Box<dyn Approver>,
+                SessionConfig,
+            ),
+            String,
+        > {
+            let call = ToolCallRef {
+                id: ask_denies_bash_call_id(),
+                slot: 0,
+                name: "bash".to_string(),
+                args: serde_json::json!({ "command": "curl evil.com" }),
+            };
+            let usage = Some(Usage {
+                input: 10,
+                output: 5,
+                cache_read: 0,
+                cache_write: 0,
+            });
+            let cache = CacheObservation {
+                hit: false,
+                unreported: false,
+            };
+            let scripts = vec![
+                vec![
+                    Ok(ProviderEvent::ToolCallParsed { block: 0, call }),
+                    Ok(ProviderEvent::Finished {
+                        stop_reason: StopReason::ToolUse,
+                        usage,
+                        cache,
+                    }),
+                ],
+                vec![
+                    Ok(ProviderEvent::BlockFinished {
+                        block: 0,
+                        content: ContentBlock::text("done"),
+                    }),
+                    Ok(ProviderEvent::Finished {
+                        stop_reason: StopReason::EndTurn,
+                        usage,
+                        cache,
+                    }),
+                ],
+            ];
+            Ok((
+                vec![Box::new(InjectingProvider {
+                    injection: Arc::clone(&self.injection),
+                    scripts: Mutex::new(scripts.into_iter().collect()),
+                })],
+                hephaestus_core::catalog(),
+                Box::new(AllowlistPolicy::v1()),
+                Box::new(DenyingApprover),
+                SessionConfig {
+                    cwd: cwd.to_path_buf(),
+                    params: RequestParams {
+                        model: "injecting".to_string(),
+                        max_output_tokens: 1024,
+                        temperature: None,
+                        top_p: None,
+                        stop_sequences: vec![],
+                    },
+                    eviction_dir: cwd.join(".hephaestus-evicted"),
+                    drain_mode: DrainMode::OneAtATime,
+                },
+            ))
+        }
+    }
+
+    /// An inbox-bearing server over [`InjectingIngredients`], connected and with its writer
+    /// attached to `frames_tx` — the standard Task 7/8 direct-test rig. Every frame — stream
+    /// events and responses via the `emit` closure, mid-turn acks via the inbox's writer
+    /// sender — funnels into the ONE `frames_tx` channel, so cross-frame ordering is directly
+    /// observable in the receiver.
+    fn injecting_server(
+        path: &Path,
+        injection: &Arc<Injection>,
+        frames_tx: &Sender<ServerMessage>,
+    ) -> Server {
+        let mut server = Server::with_controls(
+            SessionStore::open(path, Box::new(FixedClock::new(1_000))).unwrap(),
+            Box::new(InjectingIngredients {
+                injection: Arc::clone(injection),
+            }),
+            Box::new(hephaestus_core::FixedClock::new(0)),
+        );
+        let tx = server
+            .connect_controls()
+            .expect("with_controls always has an inbox");
+        *injection.tx.lock().unwrap() = Some(tx);
+        server.attach_control_writer(frames_tx.clone());
+        server
+    }
+
+    fn controls_echo_server(path: &Path) -> Server {
+        Server::with_controls(
+            SessionStore::open(path, Box::new(FixedClock::new(1_000))).unwrap(),
+            Box::new(EchoIngredients),
+            Box::new(hephaestus_core::FixedClock::new(0)),
+        )
+    }
+
+    /// Task 5: construction decides the advertisement (spec §6.4.6) — an inbox-bearing server
+    /// advertises `v1_with_controls` at `initialize`; the bare-server half of this pairing is
+    /// `initialize_advertises_the_v1_split`, untouched.
+    #[test]
+    fn with_controls_advertises_the_controls_split() {
+        let path = temp_db_path();
+        let mut server = controls_echo_server(&path);
+        let out = server.handle(initialize(1));
+        match expect_result(&out) {
+            Response::Initialized { capabilities, .. } => {
+                assert_eq!(capabilities, Capabilities::v1_with_controls());
+                assert!(capabilities.serves(Capability::Steering));
+                assert!(capabilities.serves(Capability::Approvals));
+                assert!(!capabilities.serves(Capability::Compaction));
+            }
+            other => panic!("expected Initialized, got {other:?}"),
+        }
+    }
+
+    /// Task 5 (spec §6.4.4's idle rows): on an inbox-bearing server with NO turn running,
+    /// `turn/steer` and `turn/interrupt` answer `-32008 NoActiveTurn` (typed, never an
+    /// idempotent success claiming an effect that did not happen) and `approval/respond`
+    /// answers `-32007` (no approval can be pending while idle).
+    #[test]
+    fn idle_control_frames_answer_their_typed_errors() {
+        let path = temp_db_path();
+        let mut server = controls_echo_server(&path);
+        server.handle(initialize(1));
+        let session = expect_session_created(&mut server, 2);
+
+        let out = server.handle(msg(
+            3,
+            Request::Steer {
+                session: session.clone(),
+                channel: SteerChannel::Steer,
+                drain: DrainMode::OneAtATime,
+                content: vec![ContentBlock::text("too late")],
+            },
+        ));
+        match expect_error(&out) {
+            ErrorData::NoActiveTurn { session: s } => assert_eq!(s, session),
+            other => panic!("expected NoActiveTurn for an idle steer, got {other:?}"),
+        }
+
+        let out = server.handle(msg(
+            4,
+            Request::Interrupt {
+                session: session.clone(),
+            },
+        ));
+        match expect_error(&out) {
+            ErrorData::NoActiveTurn { session: s } => assert_eq!(s, session),
+            other => panic!("expected NoActiveTurn for an idle interrupt, got {other:?}"),
+        }
+
+        let out = server.handle(msg(
+            5,
+            Request::ApprovalResponse {
+                approval: ApprovalId(7),
+                decision: ApprovalDecision::AllowOnce,
+            },
+        ));
+        match expect_error(&out) {
+            ErrorData::Approval { approval } => assert_eq!(approval, ApprovalId(7)),
+            other => panic!("expected -32007 for an idle approval/respond, got {other:?}"),
+        }
+    }
+
+    /// The frame kinds observed on the Task 7/8 rig's single ordered channel, for concise
+    /// order assertions: responses by variant name + request id, notifications by event kind.
+    fn frame_labels(frames: &[ServerMessage]) -> Vec<String> {
+        frames
+            .iter()
+            .map(|m| match m {
+                ServerMessage::Response(r) => {
+                    let id = match &r.id {
+                        Some(RequestId::Number(n)) => n.to_string(),
+                        other => format!("{other:?}"),
+                    };
+                    match &r.outcome {
+                        Outcome::Result(resp) => {
+                            let name = match resp {
+                                Response::TurnSubmitted { .. } => "turn_submitted",
+                                Response::Interrupted { .. } => "interrupted",
+                                Response::Steered { .. } => "steered",
+                                Response::Sessions { .. } => "sessions",
+                                other => panic!("unexpected response in a turn window: {other:?}"),
+                            };
+                            format!("resp:{name}:{id}")
+                        }
+                        Outcome::Error(e) => format!("err:{}:{id}", e.code),
+                    }
+                }
+                ServerMessage::Notification(n) => match &n.notification {
+                    Notification::Event { event, .. } => format!("event:{}", event.kind()),
+                    other => format!("notif:{other:?}"),
+                },
+            })
+            .collect()
+    }
+
+    fn label_position(labels: &[String], needle: &str) -> usize {
+        labels
+            .iter()
+            .position(|l| l == needle)
+            .unwrap_or_else(|| panic!("no {needle:?} frame in {labels:?}"))
+    }
+
+    /// Task 7, the mid-turn interrupt seam driven directly through `handle_emit`: an
+    /// interrupt injected while the turn runs is acked at the boundary poll
+    /// (`Response::Interrupted` BEFORE the `TurnEnded` append reaches the stream), a
+    /// duplicate interrupt is ALSO acked (latest-wins, spec §6.4.4), the turn ends
+    /// `TurnEnded { Aborted }` with every declared call paired (batch integrity), the
+    /// response reports `reason: Aborted`, and a non-control frame injected in the same
+    /// window is deferred — answered after the turn, in arrival order.
+    #[test]
+    fn mid_turn_interrupt_acks_aborts_and_defers() {
+        let path = temp_db_path();
+        let injection: Arc<Injection> = Arc::default();
+        let (frames_tx, frames_rx) = std::sync::mpsc::channel::<ServerMessage>();
+        let mut server = injecting_server(&path, &injection, &frames_tx);
+
+        server.handle(initialize(1));
+        let session = expect_session_created_with_real_cwd(&mut server, 2);
+        server.handle(msg(
+            3,
+            Request::Subscribe {
+                session: session.clone(),
+                from_seq: Seq(0),
+            },
+        ));
+
+        // The frames the provider will push mid-turn: interrupt, duplicate interrupt, and a
+        // non-control frame that must defer (spec §6.4.4's ordering ruling).
+        *injection.frames.lock().unwrap() = vec![
+            msg(
+                10,
+                Request::Interrupt {
+                    session: session.clone(),
+                },
+            ),
+            msg(
+                11,
+                Request::Interrupt {
+                    session: session.clone(),
+                },
+            ),
+            msg(
+                12,
+                Request::ListSessions {
+                    limit: 10,
+                    cwd: None,
+                },
+            ),
+        ];
+
+        let emit_tx = frames_tx.clone();
+        server.handle_emit(
+            msg(
+                4,
+                Request::SubmitTurn {
+                    session: session.clone(),
+                    content: vec![ContentBlock::text("run curl")],
+                },
+            ),
+            &mut |frame| emit_tx.send(frame).expect("collector alive"),
+        );
+
+        // The deferred non-control frame is served after the turn, exactly as `serve`'s
+        // dispatch loop would: pop deferred, route through handle_emit.
+        match server.next_inbound() {
+            Some(Inbound::Frame(deferred)) => {
+                assert_eq!(deferred.id, Some(RequestId::Number(12)));
+                server.handle_emit(deferred, &mut |frame| {
+                    frames_tx.send(frame).expect("collector alive")
+                });
+            }
+            other => panic!(
+                "the non-control frame must be deferred and popped first, got {:?}",
+                other.map(|i| match i {
+                    Inbound::Frame(m) => format!("frame {:?}", m.id),
+                    Inbound::Malformed { .. } => "malformed".to_string(),
+                })
+            ),
+        }
+
+        // `try_iter`, not `into_iter`: the inbox inside `server` still holds a writer
+        // sender clone, so the channel never closes while the server lives — and every send
+        // already happened synchronously before this line.
+        let frames: Vec<ServerMessage> = frames_rx.try_iter().collect();
+        let labels = frame_labels(&frames);
+
+        // Both interrupts acked, in order, before the turn's close reaches the stream; the
+        // response last among the turn's frames; the deferred list answered after everything.
+        let first_ack = label_position(&labels, "resp:interrupted:10");
+        let second_ack = label_position(&labels, "resp:interrupted:11");
+        let turn_ended = label_position(&labels, "event:turn_ended");
+        let submitted = label_position(&labels, "resp:turn_submitted:4");
+        let deferred_answer = label_position(&labels, "resp:sessions:12");
+        assert!(first_ack < second_ack, "{labels:?}");
+        assert!(
+            second_ack < turn_ended,
+            "acks precede the close: {labels:?}"
+        );
+        assert!(turn_ended < submitted, "§6.2: response last: {labels:?}");
+        assert!(
+            submitted < deferred_answer,
+            "deferred drains after: {labels:?}"
+        );
+
+        // The turn closed Aborted, durably, with the declared bash call paired (the denied
+        // synthetic result) — batch integrity survives the interrupt.
+        let turn_submitted = frames.iter().find_map(|m| match m {
+            ServerMessage::Response(r) => match &r.outcome {
+                Outcome::Result(Response::TurnSubmitted { reason, .. }) => Some(*reason),
+                _ => None,
+            },
+            _ => None,
+        });
+        assert_eq!(turn_submitted, Some(TurnEndReason::Aborted));
+        let log = server.store.log(&session).expect("loaded");
+        let ended_reason = log
+            .events()
+            .iter()
+            .find_map(|e| match &e.body {
+                EventBody::Journal(JournalEvent::TurnEnded { reason, .. }) => Some(*reason),
+                _ => None,
+            })
+            .expect("TurnEnded was appended durably");
+        assert_eq!(ended_reason, TurnEndReason::Aborted);
+        let results: Vec<&SurfaceEvent> = log
+            .events()
+            .iter()
+            .filter_map(|e| match &e.body {
+                EventBody::Surface(s @ SurfaceEvent::ToolResult(_)) => Some(s),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(results.len(), 1, "the declared call got exactly one result");
+        assert_eq!(validate(log), Ok(()));
+    }
+
+    /// Task 7: a mid-turn interrupt naming a DIFFERENT session answers `NoActiveTurn` for
+    /// that session and does not touch the running turn.
+    #[test]
+    fn mid_turn_interrupt_for_another_session_is_refused() {
+        let path = temp_db_path();
+        let injection: Arc<Injection> = Arc::default();
+        let (frames_tx, frames_rx) = std::sync::mpsc::channel::<ServerMessage>();
+        let mut server = injecting_server(&path, &injection, &frames_tx);
+
+        server.handle(initialize(1));
+        let session = expect_session_created_with_real_cwd(&mut server, 2);
+
+        *injection.frames.lock().unwrap() = vec![msg(
+            10,
+            Request::Interrupt {
+                session: SessionId::new("someone-else"),
+            },
+        )];
+
+        let emit_tx = frames_tx.clone();
+        server.handle_emit(
+            msg(
+                4,
+                Request::SubmitTurn {
+                    session: session.clone(),
+                    content: vec![ContentBlock::text("run curl")],
+                },
+            ),
+            &mut |frame| emit_tx.send(frame).expect("collector alive"),
+        );
+
+        // `try_iter`, not `into_iter`: the inbox inside `server` still holds a writer
+        // sender clone, so the channel never closes while the server lives — and every send
+        // already happened synchronously before this line.
+        let frames: Vec<ServerMessage> = frames_rx.try_iter().collect();
+
+        // The stray interrupt got its typed refusal...
+        let refusal = frames
+            .iter()
+            .find_map(|m| match m {
+                ServerMessage::Response(r) if r.id == Some(RequestId::Number(10)) => {
+                    match &r.outcome {
+                        Outcome::Error(e) => e.data.clone(),
+                        Outcome::Result(other) => {
+                            panic!("expected a refusal, got {other:?}")
+                        }
+                    }
+                }
+                _ => None,
+            })
+            .expect("the stray interrupt was answered");
+        assert!(matches!(
+            refusal,
+            ErrorData::NoActiveTurn { session: ref s } if *s == SessionId::new("someone-else")
+        ));
+
+        // ...and the running turn was NOT aborted: both scripted steps ran to completion.
+        let turn_submitted = frames.iter().find_map(|m| match m {
+            ServerMessage::Response(r) => match &r.outcome {
+                Outcome::Result(Response::TurnSubmitted { reason, .. }) => Some(*reason),
+                _ => None,
+            },
+            _ => None,
+        });
+        assert_eq!(turn_submitted, Some(TurnEndReason::Completed));
+    }
+
+    /// Task 7: a mid-turn `approval/respond` with no approval pending answers `-32007`
+    /// (spec §6.4.4's unknown-`ApprovalId` row) at the boundary poll; the turn continues.
+    #[test]
+    fn mid_turn_approval_respond_without_pending_is_refused() {
+        let path = temp_db_path();
+        let injection: Arc<Injection> = Arc::default();
+        let (frames_tx, frames_rx) = std::sync::mpsc::channel::<ServerMessage>();
+        let mut server = injecting_server(&path, &injection, &frames_tx);
+
+        server.handle(initialize(1));
+        let session = expect_session_created_with_real_cwd(&mut server, 2);
+
+        *injection.frames.lock().unwrap() = vec![msg(
+            10,
+            Request::ApprovalResponse {
+                approval: ApprovalId(0),
+                decision: ApprovalDecision::AllowOnce,
+            },
+        )];
+
+        let emit_tx = frames_tx.clone();
+        server.handle_emit(
+            msg(
+                4,
+                Request::SubmitTurn {
+                    session,
+                    content: vec![ContentBlock::text("run curl")],
+                },
+            ),
+            &mut |frame| emit_tx.send(frame).expect("collector alive"),
+        );
+
+        // `try_iter`, not `into_iter`: the inbox inside `server` still holds a writer
+        // sender clone, so the channel never closes while the server lives — and every send
+        // already happened synchronously before this line.
+        let frames: Vec<ServerMessage> = frames_rx.try_iter().collect();
+        let refusal = frames
+            .iter()
+            .find_map(|m| match m {
+                ServerMessage::Response(r) if r.id == Some(RequestId::Number(10)) => {
+                    match &r.outcome {
+                        Outcome::Error(e) => Some(e.code),
+                        Outcome::Result(other) => panic!("expected -32007, got {other:?}"),
+                    }
+                }
+                _ => None,
+            })
+            .expect("the respond was answered");
+        assert_eq!(refusal, hephaestus_protocol::codes::APPROVAL);
+        let turn_submitted = frames.iter().find_map(|m| match m {
+            ServerMessage::Response(r) => match &r.outcome {
+                Outcome::Result(Response::TurnSubmitted { reason, .. }) => Some(*reason),
+                _ => None,
+            },
+            _ => None,
+        });
+        assert_eq!(turn_submitted, Some(TurnEndReason::Completed));
+    }
+
+    /// Task 8, the mid-turn steering seam driven directly through `handle_emit`: two steers
+    /// injected while step 0 runs are enqueued durably at the step-1 boundary —
+    /// `SteeringEnqueued` on the stream BEFORE each `Steered` ack (durability precedes the
+    /// ack, spec §6.4.5b) — acked FIFO with distinct `SteerItemId`s, and the first drains
+    /// into the SAME turn's next step as a live-streamed `UserMessage { origin: Steer }`
+    /// (`DrainMode::OneAtATime` holds the second for a boundary this turn never reaches).
+    #[test]
+    fn mid_turn_steer_enqueues_acks_fifo_and_drains_into_the_same_turn() {
+        let path = temp_db_path();
+        let injection: Arc<Injection> = Arc::default();
+        let (frames_tx, frames_rx) = std::sync::mpsc::channel::<ServerMessage>();
+        let mut server = injecting_server(&path, &injection, &frames_tx);
+
+        server.handle(initialize(1));
+        let session = expect_session_created_with_real_cwd(&mut server, 2);
+        server.handle(msg(
+            3,
+            Request::Subscribe {
+                session: session.clone(),
+                from_seq: Seq(0),
+            },
+        ));
+
+        *injection.frames.lock().unwrap() = vec![
+            msg(
+                20,
+                Request::Steer {
+                    session: session.clone(),
+                    channel: SteerChannel::Steer,
+                    drain: DrainMode::OneAtATime,
+                    content: vec![ContentBlock::text("first steer")],
+                },
+            ),
+            msg(
+                21,
+                Request::Steer {
+                    session: session.clone(),
+                    channel: SteerChannel::Steer,
+                    drain: DrainMode::OneAtATime,
+                    content: vec![ContentBlock::text("second steer")],
+                },
+            ),
+        ];
+
+        let emit_tx = frames_tx.clone();
+        server.handle_emit(
+            msg(
+                4,
+                Request::SubmitTurn {
+                    session: session.clone(),
+                    content: vec![ContentBlock::text("run curl")],
+                },
+            ),
+            &mut |frame| emit_tx.send(frame).expect("collector alive"),
+        );
+
+        // `try_iter`, not `into_iter`: the inbox inside `server` still holds a writer
+        // sender clone, so the channel never closes while the server lives — and every send
+        // already happened synchronously before this line.
+        let frames: Vec<ServerMessage> = frames_rx.try_iter().collect();
+
+        // FIFO acks with distinct minted items.
+        let acks: Vec<(u64, SteerItemId)> = frames
+            .iter()
+            .filter_map(|m| match m {
+                ServerMessage::Response(r) => match (&r.id, &r.outcome) {
+                    (
+                        Some(RequestId::Number(n)),
+                        Outcome::Result(Response::Steered { item, .. }),
+                    ) => Some((*n, item.clone())),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .collect();
+        assert_eq!(acks.len(), 2, "both steers acked: {frames:?}");
+        assert_eq!(acks[0].0, 20, "FIFO: the first-sent steer acks first");
+        assert_eq!(acks[1].0, 21);
+        assert_ne!(acks[0].1, acks[1].1, "distinct minted SteerItemIds");
+
+        // Durability precedes each ack: the nth SteeringEnqueued stream event lands before
+        // the nth Steered response.
+        let enqueued_positions: Vec<usize> = frames
+            .iter()
+            .enumerate()
+            .filter_map(|(at, m)| match m {
+                ServerMessage::Notification(n) => match &n.notification {
+                    Notification::Event { event, .. } if event.kind() == "steering_enqueued" => {
+                        Some(at)
+                    }
+                    _ => None,
+                },
+                _ => None,
+            })
+            .collect();
+        let ack_positions: Vec<usize> = frames
+            .iter()
+            .enumerate()
+            .filter_map(|(at, m)| match m {
+                ServerMessage::Response(r)
+                    if matches!(&r.outcome, Outcome::Result(Response::Steered { .. })) =>
+                {
+                    Some(at)
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(enqueued_positions.len(), 2);
+        for (enqueued_at, ack_at) in enqueued_positions.iter().zip(&ack_positions) {
+            assert!(
+                enqueued_at < ack_at,
+                "SteeringEnqueued must reach the stream before its Steered ack: {frames:?}"
+            );
+        }
+
+        // The first steer drained into the SAME turn: its UserMessage { origin: Steer }
+        // streamed live, between the acks and the turn's close.
+        let steer_msg_at = frames
+            .iter()
+            .position(|m| match m {
+                ServerMessage::Notification(n) => match &n.notification {
+                    Notification::Event { event, .. } => matches!(
+                        &event.body,
+                        EventBody::Surface(SurfaceEvent::UserMessage(um))
+                            if um.origin == hephaestus_events::UserOrigin::Steer
+                    ),
+                    _ => false,
+                },
+                _ => false,
+            })
+            .expect("the drained steer streamed live");
+        let turn_ended_at = frames
+            .iter()
+            .position(|m| match m {
+                ServerMessage::Notification(n) => match &n.notification {
+                    Notification::Event { event, .. } => event.kind() == "turn_ended",
+                    _ => false,
+                },
+                _ => false,
+            })
+            .expect("turn_ended streamed");
+        assert!(ack_positions[1] < steer_msg_at, "{frames:?}");
+        assert!(
+            steer_msg_at < turn_ended_at,
+            "drained into this turn: {frames:?}"
+        );
+
+        // The drained message is the FIRST steer's content, in step (0,1)'s prelude; the
+        // second stays queued (OneAtATime) — durable in the log, not drained.
+        let log = server.store.log(&session).expect("loaded");
+        let steer_messages: Vec<&hephaestus_events::UserMessage> = log
+            .events()
+            .iter()
+            .filter_map(|e| match &e.body {
+                EventBody::Surface(SurfaceEvent::UserMessage(um))
+                    if um.origin == hephaestus_events::UserOrigin::Steer =>
+                {
+                    Some(um)
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(steer_messages.len(), 1, "OneAtATime drains exactly one");
+        assert_eq!(
+            steer_messages[0].content,
+            vec![ContentBlock::text("first steer")]
+        );
+        assert_eq!(steer_messages[0].step, StepId::new(0, 1));
+        assert_eq!(validate(log), Ok(()));
+
+        let turn_submitted = frames.iter().find_map(|m| match m {
+            ServerMessage::Response(r) => match &r.outcome {
+                Outcome::Result(Response::TurnSubmitted { reason, .. }) => Some(*reason),
+                _ => None,
+            },
+            _ => None,
+        });
+        assert_eq!(turn_submitted, Some(TurnEndReason::Completed));
+    }
+
+    /// Task 8 (spec §6.4.5b's drain ruling): a mid-turn steer whose `drain` differs from the
+    /// running session's configured `DrainMode` answers `-32009 SteerRejected` naming both
+    /// modes, is NOT delivered to `core` (no `SteeringEnqueued`), and the turn completes
+    /// undisturbed.
+    #[test]
+    fn mid_turn_steer_with_mismatched_drain_is_rejected() {
+        let path = temp_db_path();
+        let injection: Arc<Injection> = Arc::default();
+        let (frames_tx, frames_rx) = std::sync::mpsc::channel::<ServerMessage>();
+        let mut server = injecting_server(&path, &injection, &frames_tx);
+
+        server.handle(initialize(1));
+        let session = expect_session_created_with_real_cwd(&mut server, 2);
+
+        *injection.frames.lock().unwrap() = vec![msg(
+            20,
+            Request::Steer {
+                session: session.clone(),
+                channel: SteerChannel::Steer,
+                drain: DrainMode::All,
+                content: vec![ContentBlock::text("wrong mode")],
+            },
+        )];
+
+        let emit_tx = frames_tx.clone();
+        server.handle_emit(
+            msg(
+                4,
+                Request::SubmitTurn {
+                    session: session.clone(),
+                    content: vec![ContentBlock::text("run curl")],
+                },
+            ),
+            &mut |frame| emit_tx.send(frame).expect("collector alive"),
+        );
+
+        // `try_iter`, not `into_iter`: the inbox inside `server` still holds a writer
+        // sender clone, so the channel never closes while the server lives — and every send
+        // already happened synchronously before this line.
+        let frames: Vec<ServerMessage> = frames_rx.try_iter().collect();
+
+        let rejection = frames
+            .iter()
+            .find_map(|m| match m {
+                ServerMessage::Response(r) if r.id == Some(RequestId::Number(20)) => {
+                    match &r.outcome {
+                        Outcome::Error(e) => e.data.clone(),
+                        Outcome::Result(other) => panic!("expected SteerRejected, got {other:?}"),
+                    }
+                }
+                _ => None,
+            })
+            .expect("the mismatched steer was answered");
+        match rejection {
+            ErrorData::SteerRejected {
+                session: s,
+                requested,
+                configured,
+            } => {
+                assert_eq!(s, session);
+                assert_eq!(requested, DrainMode::All);
+                assert_eq!(configured, DrainMode::OneAtATime);
+            }
+            other => panic!("expected SteerRejected, got {other:?}"),
+        }
+
+        // Never delivered to core: nothing was enqueued.
+        let log = server.store.log(&session).expect("loaded");
+        assert!(
+            !log.events().iter().any(|e| matches!(
+                &e.body,
+                EventBody::Journal(JournalEvent::SteeringEnqueued { .. })
+            )),
+            "a rejected steer must not reach the queues"
+        );
+        let turn_submitted = frames.iter().find_map(|m| match m {
+            ServerMessage::Response(r) => match &r.outcome {
+                Outcome::Result(Response::TurnSubmitted { reason, .. }) => Some(*reason),
+                _ => None,
+            },
+            _ => None,
+        });
+        assert_eq!(turn_submitted, Some(TurnEndReason::Completed));
+    }
+
+    /// Task 8: a mid-turn steer naming a different session than the running turn's answers
+    /// `NoActiveTurn` (spec §6.4.5b's same-session rule).
+    #[test]
+    fn mid_turn_steer_for_another_session_is_refused() {
+        let path = temp_db_path();
+        let injection: Arc<Injection> = Arc::default();
+        let (frames_tx, frames_rx) = std::sync::mpsc::channel::<ServerMessage>();
+        let mut server = injecting_server(&path, &injection, &frames_tx);
+
+        server.handle(initialize(1));
+        let session = expect_session_created_with_real_cwd(&mut server, 2);
+
+        *injection.frames.lock().unwrap() = vec![msg(
+            20,
+            Request::Steer {
+                session: SessionId::new("someone-else"),
+                channel: SteerChannel::Steer,
+                drain: DrainMode::OneAtATime,
+                content: vec![ContentBlock::text("misaddressed")],
+            },
+        )];
+
+        let emit_tx = frames_tx.clone();
+        server.handle_emit(
+            msg(
+                4,
+                Request::SubmitTurn {
+                    session,
+                    content: vec![ContentBlock::text("run curl")],
+                },
+            ),
+            &mut |frame| emit_tx.send(frame).expect("collector alive"),
+        );
+
+        // `try_iter`, not `into_iter`: the inbox inside `server` still holds a writer
+        // sender clone, so the channel never closes while the server lives — and every send
+        // already happened synchronously before this line.
+        let frames: Vec<ServerMessage> = frames_rx.try_iter().collect();
+        let refusal = frames
+            .iter()
+            .find_map(|m| match m {
+                ServerMessage::Response(r) if r.id == Some(RequestId::Number(20)) => {
+                    match &r.outcome {
+                        Outcome::Error(e) => e.data.clone(),
+                        Outcome::Result(other) => panic!("expected NoActiveTurn, got {other:?}"),
+                    }
+                }
+                _ => None,
+            })
+            .expect("the misaddressed steer was answered");
+        assert!(matches!(
+            refusal,
+            ErrorData::NoActiveTurn { session: ref s } if *s == SessionId::new("someone-else")
+        ));
     }
 }

@@ -18,6 +18,7 @@
 pub mod approver;
 pub mod bash;
 pub mod config;
+pub mod controls;
 pub mod discovery;
 pub mod dispatch;
 pub mod eviction;
@@ -44,6 +45,7 @@ pub use approver::{
 // already permitted to depend on both, so it is the one crate that can honestly re-export them.
 pub use bash::{Command, commands_invoked};
 pub use config::SessionConfig;
+pub use controls::{ControlEvent, NoControls, TurnControls};
 pub use discovery::{
     DiscoveredSource, Discovery, OLLAMA_BASE_URL, discover, discover_config, discovery_transport,
 };
