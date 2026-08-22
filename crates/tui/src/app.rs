@@ -18,12 +18,13 @@
 use std::io::Write;
 
 use hephaestus_events::{
-    ContentBlock, Event, EventBody, JournalEvent, MetricSample, Seq, SessionId, StepId,
-    SurfaceEvent, Timestamp, TurnEndReason, TurnId, TurnTrigger, UserMessage, UserOrigin,
+    ApprovalDecision, ContentBlock, DrainMode, Event, EventBody, JournalEvent, MetricSample, Seq,
+    SessionId, SteerChannel, StepId, SurfaceEvent, Timestamp, TurnEndReason, TurnId, TurnTrigger,
+    UserMessage, UserOrigin,
 };
 use hephaestus_protocol::{
-    Capabilities, Capability, ErrorData, EventDraft, Notification, Request, Response, RpcError,
-    ServerMessage, SessionSummary,
+    ApprovalId, Capabilities, Capability, ErrorData, EventDraft, Notification, Request, Response,
+    RpcError, ServerMessage, SessionSummary,
 };
 
 use crate::ModelChoice;
@@ -32,6 +33,7 @@ use crate::chat::{ChatItem, ChatLog};
 use crate::client::{Client, Connected, Pending, Routed};
 use crate::render::{TurnStatus, turn_end_reason_tag};
 use crate::screens;
+use crate::screens::approval::{PendingApproval, decision_label};
 use crate::screens::session::SessionState;
 use crate::transcript::{Block, BlockBody, Transcript};
 
@@ -109,6 +111,16 @@ pub enum Effect {
     /// per call and only while the in-flight slot is empty (spec §3.1), so the send cannot
     /// be refused.
     Send(Request),
+    /// Send this CONTROL request — `approval/respond`, `turn/steer`, `turn/interrupt` —
+    /// **bypassing the single in-flight slot**: `run` calls `Client::send_control` with it.
+    ///
+    /// The narrowing of spec §3.1, dated 2026-08-22, is ruled at
+    /// [`crate::client::Client::send_control`] and rests on server-crate.md §6.4.3
+    /// (the reader thread dissolves transport.rs's old precondition 2) and §6.4.4 (dispatch
+    /// consumes control frames mid-turn, defers everything else). Emitting this while
+    /// `turn/submit` occupies the slot is not a bug — it is the only way an approval, a
+    /// steer, or an interrupt can reach a turn that is already running.
+    SendControl(Request),
     /// Restore the terminal — raw mode off, alternate screen left — and exit the loop,
     /// dropping the write half so the server unwinds (spec §3.3 teardown; §5.3 `/quit`,
     /// spec §5 (v2)'s Ctrl+C).
@@ -236,6 +248,12 @@ pub struct App<W: Write> {
     /// Token totals from `Metric { Tokens }` events, `None` until the first sample
     /// (spec §5 (v2): the status bar shows the segment only once tokens have been seen).
     tokens: Option<TokenTotals>,
+    /// Approvals answered but not yet acknowledged: the decision this client sent, kept so
+    /// the `ApprovalRecorded` reply — which carries only the [`ApprovalId`] (server spec
+    /// §6.4.7: "deliberately thin") — can name the decision in its chat notice. A `Vec`,
+    /// drained by id; at most one entry deep in practice (approvals are serialized by the
+    /// server, spec §6.4.5a) but not assumed to be.
+    answered_approvals: Vec<(ApprovalId, ApprovalDecision)>,
 }
 
 impl<W: Write> App<W> {
@@ -271,6 +289,7 @@ impl<W: Write> App<W> {
             transcript: Transcript::new(),
             chat: ChatLog::new(),
             tokens: None,
+            answered_approvals: Vec::new(),
         }
     }
 
@@ -652,6 +671,11 @@ impl<W: Write> App<W> {
                 // Every unconfirmed local echo — in-flight and queued alike — can never
                 // confirm now: marked failed, never left implying delivery (spec §5.6 (v2)).
                 self.chat.fail_all_pending_echoes();
+                // A prompt whose answer can never be delivered must not keep owning the
+                // keyboard: the server's own `Disconnected` path denies the call as
+                // `Cancelled` (server spec §6.4.5a).
+                self.ui.approvals.clear();
+                self.answered_approvals.clear();
                 self.push_banner("server closed the connection");
                 Vec::new()
             }
@@ -681,7 +705,9 @@ impl<W: Write> App<W> {
         // incoming traces carry the full frame.
         if self.wire_trace {
             for effect in &effects {
-                if let Effect::Send(request) = effect {
+                // Both send variants trace: a control frame crosses the wire exactly like
+                // any other request, and `/wire` renders what crossed the wire.
+                if let Effect::Send(request) | Effect::SendControl(request) = effect {
                     let line = serde_json::to_string(request)
                         .expect("a Request built from valid values always serializes");
                     self.transcript.push(Block {
@@ -704,6 +730,17 @@ impl<W: Write> App<W> {
         if self.closed {
             self.push_notice("the server connection is closed — input not sent");
             return Vec::new();
+        }
+        // MID-TURN STEERING (server-crate.md §6.4.5b): while a turn runs, Enter is no longer
+        // a local queue — it is a real `turn/steer` on the CONTROL path, delivered to
+        // `core`'s steering queues at the next step-boundary poll. The line echoes
+        // immediately, exactly like an idle submit; the server's drained
+        // `UserMessage { origin: Steer }` reconciles that echo (`ChatLog::push_event`).
+        if matches!(self.turn, TurnState::Running { .. })
+            && self.connected.capabilities.serves(Capability::Steering)
+            && self.session.is_some()
+        {
+            return self.send_steer(text);
         }
         if self.client.in_flight().is_some() {
             if self.queued_submit.is_none() {
@@ -759,6 +796,70 @@ impl<W: Write> App<W> {
             return Vec::new();
         }
         vec![Effect::Send(request)]
+    }
+
+    /// Send `text` as a `turn/steer` on the CONTROL path (server-crate.md §6.4.5b).
+    ///
+    /// DRAIN MODE: `OneAtATime`, because that is what `core`'s `SessionConfig` configures
+    /// both in-repo ingredients with, and the server REFUSES a mismatch rather than
+    /// reinterpreting it (`-32009 SteerRejected`, naming `requested` and `configured` —
+    /// §6.4.5b's "refusal, not reinterpretation"). Sending the configured mode is therefore
+    /// the only value that can succeed today; if a build configures `All`, the refusal
+    /// renders with BOTH modes named and the human learns the truth rather than a guess.
+    ///
+    /// Callers guarantee a running turn and a session.
+    fn send_steer(&mut self, text: String) -> Vec<Effect> {
+        let Some(summary) = &self.session else {
+            return Vec::new();
+        };
+        let session = summary.id.clone();
+        // Echo BEFORE the send, the same order as `submit_line`'s idle path.
+        self.chat.push_pending_echo(text.clone());
+        vec![Effect::SendControl(Request::Steer {
+            session,
+            channel: SteerChannel::Steer,
+            drain: DrainMode::OneAtATime,
+            content: vec![ContentBlock::text(text)],
+        })]
+    }
+
+    /// Esc while a turn runs (server-crate.md §6.4.5c): `turn/interrupt` on the CONTROL
+    /// path. The turn aborts at the NEXT STEP BOUNDARY — a running tool finishes first —
+    /// so the notice says "interrupting", not "interrupted"; the confirmation arrives as
+    /// `Response::Interrupted`, and the turn's own `TurnEnded { reason: Aborted }` streams
+    /// in behind it.
+    ///
+    /// Called only while [`TurnState::Running`]; an idle Esc is a no-op, because the server
+    /// answers an idle interrupt with `-32008 NoActiveTurn` and asking a question whose
+    /// answer is already known is not honesty, it is noise (server spec §6.4.4: "the TUI's
+    /// Esc handler treats the typed error as its no-op").
+    pub fn interrupt_turn(&mut self) -> Vec<Effect> {
+        if self.closed {
+            self.push_notice("the server connection is closed — turn/interrupt not sent");
+            return Vec::new();
+        }
+        if !self.connected.capabilities.serves(Capability::Steering) {
+            // The §4 gate, still honest against an older server: `turn/interrupt` IS the
+            // `Steering` capability family (protocol `request.rs`'s `capability()`).
+            self.push_notice(
+                "this server does not serve steering — a running turn cannot be \
+                 interrupted (tui-crate.md §4)",
+            );
+            return Vec::new();
+        }
+        let Some(summary) = &self.session else {
+            return Vec::new();
+        };
+        let session = summary.id.clone();
+        self.push_notice("interrupting…");
+        vec![Effect::SendControl(Request::Interrupt { session })]
+    }
+
+    /// Remember the decision sent for `approval`, so the `ApprovalRecorded` reply — which
+    /// carries only the id (server spec §6.4.7) — can name it. Called by the approval
+    /// modal at the moment the key is pressed.
+    pub fn record_approval_answer(&mut self, approval: ApprovalId, decision: ApprovalDecision) {
+        self.answered_approvals.push((approval, decision));
     }
 
     /// Build the `say` for `text` on a free slot (spec §5.2's capability branch) and emit
@@ -838,19 +939,20 @@ impl<W: Write> App<W> {
             }
             Notification::ApprovalRequest {
                 approval,
-                session: _,
+                session,
                 request,
             } => {
-                // Approvals is `not_yet_served` in every current build (spec §4), and no
-                // affordance may render while it is (plan Global Constraint 4) — the
-                // affordance itself is the work spec §10 defers to the server split. Until
-                // then, a notice is the honest rendering: the request is noted, and
-                // nothing pretends it can be answered.
-                self.push_notice(format!(
-                    "approval {} requested: {} — no approval affordance in this build \
-                     (tui-crate.md §4)",
-                    approval.0, request.summary
-                ));
+                // THE APPROVAL MODAL (tui-crate.md §10's retirement, 2026-08-22): the
+                // server's gate is BLOCKED on our answer right now (server spec §6.4.5a),
+                // so the prompt opens over the transcript and owns the keyboard. A second
+                // request while one is open QUEUES — the server serializes approvals today
+                // (§6.4.5a), but overwriting a prompt the server is still blocked on would
+                // strand it, so this client does not rely on that.
+                self.ui.approvals.push(PendingApproval {
+                    approval,
+                    session,
+                    prompt: request,
+                });
             }
         }
     }
@@ -881,6 +983,26 @@ impl<W: Write> App<W> {
     /// session-flow intent — and failing that, the queued submit — is dispatched here
     /// (spec §3.1; plan Task 6).
     fn on_reply(&mut self, pending: Pending, outcome: Result<Response, RpcError>) -> Vec<Effect> {
+        // CONTROL replies leave the main slot alone (spec §3.1 narrowed, 2026-08-22 —
+        // `Client::send_control`), so they must not run the slot-freed bookkeeping below:
+        // the intent chain and the queued submit are the SLOT's business, and firing them
+        // while `turn/submit` still occupies it would emit a send that `Client::send`
+        // refuses. Handled and returned here instead.
+        if is_control_method(pending.method) {
+            match outcome {
+                Ok(response) => self.on_response(response),
+                Err(error) => {
+                    if pending.method == "turn/steer" {
+                        // The steer was refused (`-32009 SteerRejected` or `-32008
+                        // NoActiveTurn`): its local echo will never confirm, so it is
+                        // marked failed rather than left implying delivery (spec §5.6 (v2)).
+                        self.chat.fail_oldest_pending_echo();
+                    }
+                    self.push_error(error);
+                }
+            }
+            return Vec::new();
+        }
         let succeeded = outcome.is_ok();
         match outcome {
             Ok(response) => self.on_response(response),
@@ -1155,17 +1277,66 @@ impl<W: Write> App<W> {
             // exists (spec §3.2) and nothing re-sends `initialize` — so there is nothing to
             // do that a stray-id banner would not already have done.
             Response::Initialized { .. } => {}
-            // The §6.4 control-frame answers (server-crate.md §6.4.7): this client sends no
-            // `turn/steer`/`turn/interrupt`/`approval/respond` while the §4 capability gate
-            // holds, so none of these can arrive yet. Their affordances (approval prompt,
-            // steer-from-composer, Esc-interrupt) belong to the follow-up client plan
-            // (tui-crate.md §10) — matched by name so that plan's work starts at a compile
-            // error here, not a silent gap.
-            Response::Steered { .. }
-            | Response::Interrupted { .. }
-            | Response::ApprovalRecorded { .. } => {}
+            // The §6.4 control-frame answers (server-crate.md §6.4.7), all three thin by
+            // ruling — the durable evidence travels on the event stream, not in a second
+            // copy here. Each arrives through the CONTROL path of §3.1-narrowed, typically
+            // while `turn/submit` still occupies the slot.
+            Response::Steered {
+                session: _,
+                item: _,
+                channel: _,
+            } => {
+                // Nothing to say: the steer's local echo is already on screen and the
+                // server's drained `UserMessage { origin: Steer }` reconciles it
+                // (`ChatLog::confirm_or_push_user`). Announcing the `SteerItemId` here
+                // would be bookkeeping noise in a chat view — it stays reachable whole
+                // through `/wire`.
+            }
+            Response::Interrupted { session: _ } => {
+                // The turn does not end here: it aborts at the NEXT STEP BOUNDARY (server
+                // spec §6.4.5c), and its `TurnEnded { reason: Aborted }` streams in and
+                // renders through `ChatItem::TurnNote`. Saying "interrupted" now would
+                // claim an effect that has not happened yet.
+                self.push_notice(
+                    "interrupt accepted — the turn stops at the next step boundary \
+                     (a running tool finishes first; server-crate.md §6.4.5c)",
+                );
+            }
+            Response::ApprovalRecorded { approval } => {
+                // Name the decision we sent (the reply carries only the id). Closing here
+                // is defensive — the modal already closed when the key was pressed — and
+                // covers a recorded approval that is somehow still on screen.
+                self.ui.approvals.retain(|p| p.approval != approval);
+                let decision = self
+                    .answered_approvals
+                    .iter()
+                    .position(|(id, _)| *id == approval)
+                    .map(|index| self.answered_approvals.remove(index).1);
+                match decision {
+                    Some(decision) => self.push_notice(format!(
+                        "approval {}: {}",
+                        approval.0,
+                        decision_label(decision)
+                    )),
+                    // An id we never answered: honest, not a panic.
+                    None => self.push_notice(format!(
+                        "approval {} recorded — this client sent no decision for it",
+                        approval.0
+                    )),
+                }
+            }
         }
     }
+}
+
+/// Whether `method` is one of server-crate.md §6.4.4's three CONTROL frames — the methods
+/// dispatch consumes MID-TURN at the turn's seams, and therefore the ones this client sends
+/// off the single in-flight slot ([`crate::client::Client::send_control`]).
+///
+/// One list, consulted by the reply router; `Request::method()`'s strings are the same
+/// constants the server matches on.
+pub fn is_control_method(method: &str) -> bool {
+    matches!(method, "approval/respond" | "turn/steer" | "turn/interrupt")
 }
 
 /// The roster position whose `name` — or, when no name matches, whose `model_tag` —
@@ -1377,6 +1548,14 @@ mod tests {
                     app.client_mut()
                         .send(request.clone())
                         .expect("update only emits Send while the slot is empty");
+                }
+                // The control path (spec §3.1 narrowed, 2026-08-22): off the slot, so it
+                // goes out even while `turn/submit` is outstanding — exactly as
+                // `lib.rs::perform_effects` does it.
+                Effect::SendControl(request) => {
+                    app.client_mut()
+                        .send_control(request.clone())
+                        .expect("send_control is never refused; only IO can fail");
                 }
                 Effect::Quit => {}
             }

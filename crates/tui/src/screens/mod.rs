@@ -1,5 +1,5 @@
 //! Screen modules for the chat-first v2 UX (spec tui-crate.md §5 (v2)): the session screen
-//! and its `/sessions` overlay. The v1 picker SCREEN is gone — the overlay is its demoted
+//! and its `/sessions` overlay, `/model` picker, and approval modal. The v1 picker SCREEN is gone — the overlay is its demoted
 //! successor, held as session-screen state. Each module owns its state struct and key
 //! handling; `app.rs` only routes, and this module owns the one draw entry point `run`
 //! (plan Task 9) calls per frame.
@@ -10,6 +10,7 @@ use ratatui::Frame;
 
 use crate::app::App;
 
+pub mod approval;
 pub mod model_picker;
 pub mod overlay;
 pub mod session;

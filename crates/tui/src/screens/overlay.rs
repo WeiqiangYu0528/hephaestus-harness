@@ -294,6 +294,14 @@ mod tests {
                         .send(request.clone())
                         .expect("update only emits Send while the slot is empty");
                 }
+                // The control path (spec §3.1 narrowed, 2026-08-22): off the slot, so it
+                // goes out even while `turn/submit` is outstanding — exactly as
+                // `lib.rs::perform_effects` does it.
+                Effect::SendControl(request) => {
+                    app.client_mut()
+                        .send_control(request.clone())
+                        .expect("send_control is never refused; only IO can fail");
+                }
                 Effect::Quit => {}
             }
         }

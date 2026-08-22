@@ -308,7 +308,16 @@ impl ChatLog {
                     match m.origin {
                         // A human message may already be on screen as a local echo — the
                         // reconcile consumes it instead of duplicating (spec §5.6 (v2)).
-                        UserOrigin::Human => self.confirm_or_push_user(text),
+                        //
+                        // `Steer` joins `Human` as of 2026-08-22: a mid-turn steer is the
+                        // human's own typed line (server-crate.md §6.4.5b — the client
+                        // sends `turn/steer`, `core` drains it as
+                        // `UserMessage { origin: Steer }`), so it reconciles against the
+                        // echo the composer already put on screen and renders as what it
+                        // is — the user's message — rather than as a dim origin note about
+                        // a mechanism. An unmatched one (a replay, another client) appends
+                        // normally, exactly like an unmatched `Human`.
+                        UserOrigin::Human | UserOrigin::Steer => self.confirm_or_push_user(text),
                         origin => self.push(ChatItem::OriginNote { origin, text }),
                     }
                 }

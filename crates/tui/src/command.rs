@@ -194,17 +194,20 @@ fn parse_seq(rest: &str) -> Result<Command, ParseError> {
 }
 
 /// The `/help` text (spec §5.3, reworded for the v2 UX — spec §5 (v2)): keys, commands,
-/// and the honesty notices. Spec §10's retirement fired on 2026-08-22: the server's
-/// reader/writer split (server-crate.md §6.4) landed, so the burst notice is gone —
-/// events stream live — and steering/approvals are SERVED by the server. What remains
-/// honestly unbuilt is this client's affordances for them; that is what the notice now
-/// says, and it retires when the approval modal and Esc-interrupt land.
+/// and the honesty notices. Spec §10's retirement fired in two stages, both on 2026-08-22:
+/// first the server's reader/writer split (server-crate.md §6.4) retired the burst notice
+/// — events stream live — and then this client's affordances landed, retiring the
+/// client-gap notice that replaced it. What the notice section carries now is the ONE thing
+/// still honestly unserved: compaction (server-crate.md §4.2a). The keys section documents
+/// the three new affordances, because a key nobody knows about is not an affordance.
 pub const HELP: &str = "\
 keys
-  Enter        send the message (plain text runs a turn)
+  Enter        send the message; while a turn runs it STEERS the running turn
   ↑ / ↓        input history (at a line boundary)
   PgUp / PgDn  scroll the transcript
-  Esc          close the overlay, else clear the composer
+  Esc          close the modal, else clear the composer, else interrupt the turn
+  a / A / d    answer an approval prompt: allow once / allow always / deny
+               (Esc also denies; the prompt owns the keyboard while it is up)
   Ctrl+C       quit
 commands
   /sessions              switch, create, or close sessions (overlay)
@@ -220,10 +223,10 @@ commands
   /help                  this text
   /quit                  exit
 honesty notices
-  the server serves steering and approvals (server-crate.md §6.4), but THIS
-  client has no affordance for either yet: a tool the policy wants to ask
-  about is auto-denied by the server's fail-safe, and Esc cannot interrupt a
-  running turn. Both land with the approval modal (tui-crate.md §10)
+  steering and approvals are SERVED and ANSWERED: a tool the policy wants to
+  ask about opens the approval prompt above, Esc interrupts a running turn at
+  its next step boundary (a running tool finishes first), and Enter mid-turn
+  steers rather than queueing (server-crate.md §6.4.4-§6.4.5)
   compaction is not served by the server at all (server-crate.md §4.2a)";
 
 #[cfg(test)]
@@ -339,7 +342,7 @@ mod tests {
     }
 
     #[test]
-    fn help_retires_the_burst_names_the_client_gap_and_lists_the_v2_commands() {
+    fn help_retires_the_burst_and_the_client_gap_and_lists_the_affordance_keys() {
         // Spec §10's retirement, FIRED 2026-08-22 (server-crate.md §6.4 landed): the burst
         // explanation is a lie now that events stream at append time, so /help must NOT
         // carry it — this assertion is the tripwire that keeps it retired.
@@ -347,11 +350,28 @@ mod tests {
             !HELP.contains("burst"),
             "the burst notice must stay retired: {HELP}"
         );
-        // What replaced it is the honest CLIENT-side gap: the server serves steering and
-        // approvals; this client has no affordance yet.
+        // SECOND RETIREMENT, same day: the client-gap notice that replaced the burst one
+        // ("no affordance", "auto-denied") became false the moment the approval modal, the
+        // Esc-interrupt, and mid-turn steering landed. The tripwire now points the other
+        // way — these phrases must be GONE, and the affordances documented instead.
+        assert!(
+            !HELP.contains("no affordance"),
+            "the client-gap notice must stay retired: {HELP}"
+        );
+        assert!(
+            !HELP.contains("auto-denied"),
+            "the auto-deny claim must stay retired: {HELP}"
+        );
         assert!(HELP.contains("approvals"));
-        assert!(HELP.contains("no affordance"));
-        assert!(HELP.contains("auto-denied"));
+        // The three affordance keys are documented — a key nobody knows about is not an
+        // affordance.
+        assert!(HELP.contains("allow once"));
+        assert!(HELP.contains("allow always"));
+        assert!(HELP.contains("deny"));
+        assert!(HELP.contains("interrupt the turn"));
+        assert!(HELP.contains("STEERS"));
+        // The ONE capability still honestly unserved (server-crate.md §4.2a).
+        assert!(HELP.contains("compaction is not served"));
         assert!(HELP.contains("/quit"));
         // The v2 command set and keys (spec §5 (v2)).
         assert!(HELP.contains("/sessions"));

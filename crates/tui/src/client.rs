@@ -147,6 +147,12 @@ pub struct Client<W: Write> {
     next_id: u64,
     /// Spec §3.1's ruling verbatim: `Option<(RequestId, Pending)>`, never a map.
     pending: Option<(RequestId, Pending)>,
+    /// The CONTROL requests outstanding alongside the slot — the one narrowing of §3.1,
+    /// dated 2026-08-22 (see [`Client::send_control`]). A `Vec`, not a map: it holds at
+    /// most a couple of entries at a time (an approval answer, an interrupt, a steer), and
+    /// a linear scan over three elements is cheaper than a hash — the same reasoning that
+    /// keeps `ChatLog`'s lookups linear.
+    control: Vec<(RequestId, Pending)>,
 }
 
 impl<W: Write> Client<W> {
@@ -156,6 +162,7 @@ impl<W: Write> Client<W> {
             writer,
             next_id: 1,
             pending: None,
+            control: Vec::new(),
         }
     }
 
@@ -179,6 +186,43 @@ impl<W: Write> Client<W> {
                 refused: request.method(),
             });
         }
+        let (id, method) = self.write_request(request)?;
+        // Only a committed line burns an id and fills the slot.
+        self.pending = Some((id.clone(), Pending { method }));
+        Ok(id)
+    }
+
+    /// Serializes a CONTROL request — `approval/respond`, `turn/steer`, `turn/interrupt` —
+    /// **bypassing the single in-flight slot** (§3.1 narrowed, 2026-08-22).
+    ///
+    /// Why this is not a violation of §3.1: that ruling rests on `transport.rs`'s
+    /// documented precondition that a pipelining client deadlocks a single-threaded
+    /// `serve`. server-crate.md §6.4.3 dissolves precondition 2 in as many words — *"the
+    /// reader thread guarantees the client can never be blocked writing to us
+    /// (transport.rs's old precondition 2 dissolves)"* — and §6.4.4 rules that dispatch
+    /// **consumes control frames mid-turn** at the turn's seams while deferring everything
+    /// else in arrival order. A control frame sent while `turn/submit` is outstanding is
+    /// therefore not merely safe, it is the ONLY way the affordances work at all: an
+    /// approval answer that waited for the slot would wait for the turn that is blocked on
+    /// the approval (server spec §6.4.5a, §6.4.6's worked `bash date` sequence).
+    ///
+    /// The narrowing is deliberately minimal. Non-control requests keep the single-slot
+    /// discipline: app state is simpler for it, and the server defers them mid-turn anyway,
+    /// so pipelining them would buy latency the UI cannot use.
+    ///
+    /// Never refused — a control frame has no slot to be busy. On an IO error nothing is
+    /// recorded and no id is burned, exactly as in [`Client::send`].
+    pub fn send_control(&mut self, request: Request) -> Result<RequestId, TuiError> {
+        let (id, method) = self.write_request(request)?;
+        self.control.push((id.clone(), Pending { method }));
+        Ok(id)
+    }
+
+    /// The shared write half of [`Client::send`] and [`Client::send_control`]: one NDJSON
+    /// line (line + `\n` + flush) under a fresh id. The id is burned only once the line is
+    /// committed, so a failed write leaves the sequence — and the caller's bookkeeping —
+    /// untouched.
+    fn write_request(&mut self, request: Request) -> Result<(RequestId, &'static str), TuiError> {
         let method = request.method();
         let id = RequestId::Number(self.next_id);
         let msg = ClientMessage {
@@ -195,10 +239,21 @@ impl<W: Write> Client<W> {
             .map_err(TuiError::Io)?;
         self.writer.write_all(b"\n").map_err(TuiError::Io)?;
         self.writer.flush().map_err(TuiError::Io)?;
-        // Only a committed line burns an id and fills the slot.
         self.next_id += 1;
-        self.pending = Some((id.clone(), Pending { method }));
-        Ok(id)
+        Ok((id, method))
+    }
+
+    /// The write half, by shared reference — enough to READ what has been written (a
+    /// `Vec<u8>` transport in tests) and not enough to write: [`std::io::Write`] needs
+    /// `&mut`, so no caller can inject a frame that bypassed id minting.
+    pub fn writer(&self) -> &W {
+        &self.writer
+    }
+
+    /// How many control requests are outstanding (see [`Client::send_control`]) — for
+    /// tests and for anything that wants to know the wire is not idle.
+    pub fn control_in_flight(&self) -> usize {
+        self.control.len()
     }
 
     /// Classifies one decoded frame against the slot — a pure function, no IO (spec §3.1).
@@ -209,20 +264,36 @@ impl<W: Write> Client<W> {
     pub fn route(&mut self, message: ServerMessage) -> Routed {
         match message {
             ServerMessage::Notification(note) => Routed::Notification(note.notification),
-            ServerMessage::Response(response) => match self.pending.take() {
-                Some((want, pending)) if response.id.as_ref() == Some(&want) => Routed::Reply {
-                    pending,
-                    outcome: match response.outcome {
-                        Outcome::Result(r) => Ok(r),
-                        Outcome::Error(e) => Err(e),
+            ServerMessage::Response(response) => {
+                // The main slot first, then the control list (§3.1 narrowed, 2026-08-22 —
+                // see `send_control`). A control answer may arrive WHILE the slot is
+                // occupied by `turn/submit`; matching the list before falling through to
+                // `Stray` is what keeps it from being rendered as a server bug.
+                let matched_main = match &self.pending {
+                    Some((want, _)) => response.id.as_ref() == Some(want),
+                    None => false,
+                };
+                let pending = if matched_main {
+                    self.pending.take().map(|(_, pending)| pending)
+                } else {
+                    self.control
+                        .iter()
+                        .position(|(want, _)| response.id.as_ref() == Some(want))
+                        .map(|index| self.control.remove(index).1)
+                };
+                match pending {
+                    Some(pending) => Routed::Reply {
+                        pending,
+                        outcome: match response.outcome {
+                            Outcome::Result(r) => Ok(r),
+                            Outcome::Error(e) => Err(e),
+                        },
                     },
-                },
-                kept => {
-                    // Not our answer — put the slot back exactly as it was.
-                    self.pending = kept;
-                    Routed::Stray { response }
+                    // Neither the slot nor the control list owns this id — and both were
+                    // left exactly as they were.
+                    None => Routed::Stray { response },
                 }
-            },
+            }
         }
     }
 

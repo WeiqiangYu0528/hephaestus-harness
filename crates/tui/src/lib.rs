@@ -103,6 +103,16 @@ pub fn perform_effects<W: Write>(app: &mut App<W>, effects: Vec<Effect>) -> Loop
                     app.push_banner(format!("send {method} failed: {error}"));
                 }
             }
+            // The CONTROL path (spec §3.1 narrowed, 2026-08-22; server-crate.md §6.4.4):
+            // off the single in-flight slot, so it goes out even while `turn/submit` is
+            // outstanding — which is the only moment an approval, a steer, or an interrupt
+            // is worth anything. `send_control` cannot be refused; only IO can fail.
+            Effect::SendControl(request) => {
+                let method = request.method();
+                if let Err(error) = app.client_mut().send_control(request) {
+                    app.push_banner(format!("send {method} failed: {error}"));
+                }
+            }
             Effect::Quit => control = LoopControl::Quit,
         }
     }

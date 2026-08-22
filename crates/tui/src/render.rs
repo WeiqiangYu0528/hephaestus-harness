@@ -21,9 +21,9 @@
 //! discharged there, where a new journal variant already fails to compile.
 
 use hephaestus_events::{
-    AppendError, ContentBlock, ErrorClass, Event, EventBody, JournalEvent, Lane, NodeBody, Seq,
-    SessionId, Shadow, ShadowCause, ShadowOp, ShadowReplacement, StepId, StopReason, SurfaceEvent,
-    SurfaceKey, SyntheticReason, ToolOutcome, TurnEndReason, TurnId, UserOrigin,
+    AppendError, ContentBlock, DrainMode, ErrorClass, Event, EventBody, JournalEvent, Lane,
+    NodeBody, Seq, SessionId, Shadow, ShadowCause, ShadowOp, ShadowReplacement, StepId, StopReason,
+    SurfaceEvent, SurfaceKey, SyntheticReason, ToolOutcome, TurnEndReason, TurnId, UserOrigin,
 };
 use hephaestus_protocol::{
     Capability, ContextView, ErrorData, RepairAction, RpcError, SessionErrorKind,
@@ -146,6 +146,15 @@ fn node_role(body: &NodeBody) -> &'static str {
         NodeBody::User { .. } => "user",
         NodeBody::Assistant { .. } => "assistant",
         NodeBody::ToolResult { .. } => "tool_result",
+    }
+}
+
+/// `DrainMode`'s wire tag — used by the `SteerRejected` rendering, which must name BOTH
+/// modes (server-crate.md §6.4.5b: refusal, not reinterpretation).
+fn drain_mode_tag(mode: DrainMode) -> &'static str {
+    match mode {
+        DrainMode::All => "all",
+        DrainMode::OneAtATime => "one_at_a_time",
     }
 }
 
@@ -662,15 +671,27 @@ pub fn render_error(error: &RpcError, current_session: Option<&str>) -> Vec<Line
                 detail(format!("missing: {missing}")),
             ]
         }
-        // Server-split protocol additions (server-crate.md §6.4.7): rendered in the plain
-        // code + kind + message shape — nothing generates them until the control paths land.
+        // Server-split protocol additions (server-crate.md §6.4.7), reachable as of
+        // 2026-08-22 — this client now sends all three control frames.
         ErrorData::NoActiveTurn { .. } => vec![
             header(error.code, "no_active_turn"),
             detail(error.message.clone()),
         ],
-        ErrorData::SteerRejected { .. } => vec![
+        // BOTH modes, from the typed data — never from the server's prose. §6.4.5b refuses
+        // rather than reinterprets precisely so the client can say what was asked and what
+        // the session is configured with; rendering only `message` would throw that away.
+        ErrorData::SteerRejected {
+            requested,
+            configured,
+            ..
+        } => vec![
             header(error.code, "steer_rejected"),
             detail(error.message.clone()),
+            detail(format!(
+                "requested drain {} · session configured {}",
+                drain_mode_tag(*requested),
+                drain_mode_tag(*configured)
+            )),
         ],
         ErrorData::AppendRejected { error: append, .. } => vec![
             header(error.code, "append_rejected"),
@@ -1168,6 +1189,10 @@ pub fn status_line(
                 format!("{frame} turn {} · {}s", turn.0, elapsed_secs),
                 Style::new().fg(ACCENT),
             ));
+            // The interrupt hint, shown only while there IS a turn to interrupt
+            // (server-crate.md §6.4.5c; tui-crate.md §10's retirement, 2026-08-22). Dim:
+            // it is chrome, and the spinner is already this segment's one colored fact.
+            spans.push(Span::styled(" · Esc interrupt".to_string(), dim()));
         }
     }
 

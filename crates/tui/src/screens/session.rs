@@ -7,8 +7,9 @@
 //! bottom the window follows new items, scrolled up it does not jump (plan Task 7 test 2).
 //! `Enter` routes plain text to `App::submit_line` (the capability branch and the queue
 //! live there) and `/`-prefixed lines to the slash commands of `command.rs`. `Esc` closes
-//! the overlay, else clears the composer, else — while a turn runs — states the honest
-//! mid-turn-interrupt limitation; `Ctrl+C` quits (spec §5 (v2)).
+//! the modal on top, else clears the composer, else — while a turn runs — interrupts it
+//! (`turn/interrupt` on the control path, server-crate.md §6.4.5c); `Ctrl+C` quits
+//! (spec §5 (v2)).
 
 use std::io::Write;
 
@@ -25,6 +26,7 @@ use crate::app::{App, Effect, LIST_LIMIT, roster_index};
 use crate::command::{self, Command};
 use crate::editor::{Editor, EditorAction};
 use crate::render;
+use crate::screens::approval::{self, PendingApproval};
 use crate::screens::model_picker::{self, ModelPickerState};
 use crate::screens::overlay::{self, OverlayState};
 use crate::transcript::{Block, BlockBody, Transcript};
@@ -56,6 +58,13 @@ pub struct SessionState {
     /// `/sessions` overlay. Mutually exclusive with it structurally: each is opened by a
     /// slash command, and the composer is unreachable while either modal owns the keys.
     pub model_picker: Option<ModelPickerState>,
+    /// Approvals awaiting an answer, oldest first (tui-crate.md §10's retirement,
+    /// 2026-08-22). The FRONT entry is the modal on screen; the rest are queued. Unlike the
+    /// other two modals this one is opened by the SERVER — a `Notification::ApprovalRequest`
+    /// whose gate is blocked on our answer (server-crate.md §6.4.5a) — which is exactly why
+    /// it outranks them for the keyboard: the other two are waiting on a human, this one has
+    /// a turn waiting on it.
+    pub approvals: Vec<PendingApproval>,
 }
 
 /// Handle one key on the session screen: `Ctrl+C` quits from anywhere (spec §5 (v2)); an
@@ -70,6 +79,12 @@ pub fn handle_key<W: Write>(app: &mut App<W>, key: KeyEvent) -> Vec<Effect> {
     // it as an ordinary key event through the input thread, so this arm IS the handler.
     if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
         return vec![Effect::Quit];
+    }
+    // The approval modal outranks the other two: the server's turn is BLOCKED on its
+    // answer (server-crate.md §6.4.5a), while `/sessions` and `/model` are merely waiting
+    // on a human.
+    if !app.ui().approvals.is_empty() {
+        return approval::handle_key(app, key);
     }
     if app.ui().overlay.is_some() {
         return overlay::handle_key(app, key);
@@ -114,20 +129,24 @@ fn submit<W: Write>(app: &mut App<W>) -> Vec<Effect> {
     app.submit_line(line)
 }
 
-/// `Esc` (spec §5 (v2)): the overlay case is handled before this is reached, so here it
-/// clears a non-empty composer, and otherwise — while a turn runs — states the honest
-/// limitation: a mid-turn interrupt needs the server reader/writer split (steering is not
-/// yet served, spec §4). With nothing to clear and nothing running it is a quiet no-op.
+/// `Esc` (spec §5 (v2)), precedence UNCHANGED — modal → composer-clear → interrupt: the
+/// modal cases (approval, `/sessions`, `/model`) are handled before this is reached, so
+/// here it clears a non-empty composer, and only with nothing to clear does it reach the
+/// turn.
+///
+/// While a turn runs that last step is now a REAL `turn/interrupt` on the control path
+/// (`App::interrupt_turn`; server-crate.md §6.4.5c), retiring the honesty notice this arm
+/// used to carry — the server's reader/writer split landed, so the limitation it named is
+/// gone. With nothing to clear and nothing running it stays a quiet no-op: the server
+/// answers an idle interrupt `-32008 NoActiveTurn`, and asking a question whose answer is
+/// already known is noise (server spec §6.4.4).
 fn escape<W: Write>(app: &mut App<W>) -> Vec<Effect> {
     if !app.ui().editor.text().is_empty() {
         app.ui_mut().editor.clear();
         return Vec::new();
     }
     if matches!(app.turn(), crate::app::TurnState::Running { .. }) {
-        app.push_notice(
-            "mid-turn interrupt requires the server reader/writer split \
-             (steering not yet served — tui-crate.md §4)",
-        );
+        return app.interrupt_turn();
     }
     Vec::new()
 }
@@ -462,7 +481,11 @@ pub fn draw<W: Write>(frame: &mut Frame<'_>, app: &mut App<W>) {
     .areas(area);
 
     let current = app.session().map(|s| s.id.as_str().to_string());
-    if app.ui().overlay.is_some() {
+    if !app.ui().approvals.is_empty() {
+        // The approval modal takes the transcript area, ahead of the other two — same
+        // precedence as `handle_key`'s, for the same reason (server-crate.md §6.4.5a).
+        approval::draw(frame, app, transcript_area);
+    } else if app.ui().overlay.is_some() {
         // The modal overlay owns the transcript area while open (spec §5 (v2)); the
         // composer and status bar stay visible beneath it.
         overlay::draw(frame, app, transcript_area);
@@ -662,6 +685,14 @@ mod tests {
                     app.client_mut()
                         .send(request.clone())
                         .expect("update only emits Send while the slot is empty");
+                }
+                // The control path (spec §3.1 narrowed, 2026-08-22): off the slot, so it
+                // goes out even while `turn/submit` is outstanding — exactly as
+                // `lib.rs::perform_effects` does it.
+                Effect::SendControl(request) => {
+                    app.client_mut()
+                        .send_control(request.clone())
+                        .expect("send_control is never refused; only IO can fail");
                 }
                 Effect::Quit => {}
             }
@@ -1102,10 +1133,11 @@ mod tests {
         assert_eq!(app.chat().len(), items_before);
     }
 
-    // Esc (spec §5 (v2)): clears a non-empty composer; while Running with an empty
-    // composer it states the honest interrupt limitation; idle-and-empty is a no-op.
+    // Esc against an OLD server (Steering `not_yet_served`, spec §4): the composer clears,
+    // idle-and-empty is a quiet no-op, and Running-and-empty says so honestly rather than
+    // sending a `turn/interrupt` the server cannot serve.
     #[test]
-    fn esc_clears_the_composer_then_explains_the_interrupt_limitation() {
+    fn esc_clears_the_composer_and_refuses_to_interrupt_an_unserving_server() {
         let mut app = app();
         for c in "draft".chars() {
             assert!(app.update(key(KeyCode::Char(c))).is_empty());
@@ -1119,8 +1151,7 @@ mod tests {
         assert!(app.update(key(KeyCode::Esc)).is_empty());
         assert_eq!(app.chat().len(), items);
 
-        // Running + empty composer: the honest notice, and NO interrupt request (steering
-        // is not yet served — spec §4).
+        // Running + empty composer: the honest notice, and NO interrupt request.
         let effects = type_line(&mut app, "go");
         perform(&mut app, &effects);
         let effects = app.update(key(KeyCode::Esc));
@@ -1128,12 +1159,89 @@ mod tests {
         assert!(
             matches!(
                 app.chat().last(),
-                Some(ChatItem::Notice(t))
-                    if t.contains("reader/writer split") && t.contains("steering")
+                Some(ChatItem::Notice(t)) if t.contains("does not serve steering")
             ),
             "{:?}",
             app.chat().last()
         );
+    }
+
+    // ESC-INTERRUPT (server-crate.md §6.4.5c; tui-crate.md §10's retirement, 2026-08-22),
+    // and the PRECEDENCE that guards it — unchanged by this change: modal → composer-clear
+    // → interrupt. A non-empty composer therefore absorbs the FIRST Esc; the second one,
+    // with nothing left to clear, interrupts.
+    #[test]
+    fn esc_while_running_clears_the_composer_first_then_interrupts() {
+        let mut app = app_with(Capabilities::v1_with_controls());
+        let effects = type_line(&mut app, "go");
+        perform(&mut app, &effects);
+        assert!(matches!(app.turn(), crate::app::TurnState::Running { .. }));
+
+        // A draft typed WHILE the turn runs: the first Esc clears it and sends nothing —
+        // the composer-clear step of the precedence still comes before the interrupt.
+        for c in "half a thought".chars() {
+            assert!(app.update(key(KeyCode::Char(c))).is_empty());
+        }
+        let effects = app.update(key(KeyCode::Esc));
+        assert!(
+            effects.is_empty(),
+            "composer-clear precedes interrupt: {effects:?}"
+        );
+        assert_eq!(app.ui().editor.text(), "");
+
+        // The second Esc reaches the turn: `turn/interrupt` on the CONTROL path, with the
+        // main slot still occupied by the `turn/submit` it is interrupting.
+        let effects = app.update(key(KeyCode::Esc));
+        assert_eq!(
+            effects,
+            vec![Effect::SendControl(Request::Interrupt {
+                session: SessionId::new("s1")
+            })]
+        );
+        assert!(
+            matches!(app.chat().last(), Some(ChatItem::Notice(t)) if t.contains("interrupting")),
+            "{:?}",
+            app.chat().last()
+        );
+        assert_eq!(
+            app.client().in_flight().map(|p| p.method),
+            Some("turn/submit"),
+            "the interrupt must not disturb the single in-flight slot"
+        );
+        perform(&mut app, &effects);
+        assert_eq!(app.client().control_in_flight(), 1);
+        let wire = String::from_utf8(app.client().writer().clone()).expect("the wire is utf-8");
+        assert!(
+            wire.contains(r#""method":"turn/interrupt""#),
+            "the frame must actually be on the wire: {wire}"
+        );
+
+        // The ack: honest about WHEN it takes effect (next step boundary).
+        app.update(frame_event(json!({
+            "jsonrpc": "2.0", "id": 2,
+            "result": {"type": "interrupted", "session": "s1"}
+        })));
+        assert_eq!(app.client().control_in_flight(), 0);
+        assert!(
+            matches!(
+                app.chat().last(),
+                Some(ChatItem::Notice(t)) if t.contains("next step boundary")
+            ),
+            "{:?}",
+            app.chat().last()
+        );
+    }
+
+    // Esc while IDLE stays a no-op — the server answers an idle interrupt `-32008
+    // NoActiveTurn` (server spec §6.4.4), and asking a question whose answer is known is
+    // noise, not honesty.
+    #[test]
+    fn esc_while_idle_sends_nothing_even_with_steering_served() {
+        let mut app = app_with(Capabilities::v1_with_controls());
+        let items = app.chat().len();
+        assert!(app.update(key(KeyCode::Esc)).is_empty());
+        assert_eq!(app.chat().len(), items);
+        assert_eq!(app.client().control_in_flight(), 0);
     }
 
     // Ctrl+C quits gracefully — the same effect as /quit (spec §5 (v2)).
