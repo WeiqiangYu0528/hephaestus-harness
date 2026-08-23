@@ -633,18 +633,112 @@ fn dispatch<W: Write, CR: BufRead, CW: Write>(
             let Some(session) = require_session(state, output) else {
                 return Ok(false);
             };
-            let resp = send(
-                conn,
-                output,
-                Some(session.as_str()),
-                Request::ExportJsonl {
-                    session: session.clone(),
-                    path,
-                },
-            )?;
-            if let Some(Response::Exported { path, events }) = resp {
-                let _ = writeln!(output, "exported {events} events → {path}");
+            // `log/export` left the wire (gateway-crate.md §9.1, §9.3): the client now pages
+            // `log/events` from `Seq(0)` and writes the file itself — byte-identical to what
+            // `events::write_jsonl` always wrote server-side
+            // (crates/events/src/storage.rs:107-114), just assembled here instead.
+            //
+            // Fix 4 (review, 2026-08-23): written to a `{path}.part` temp file and renamed
+            // onto `path` only once every page has landed, rather than truncating `path` up
+            // front and streaming straight into it. A page failing partway through must not
+            // leave a short, silently-truncated jsonl at the path the user asked for —
+            // `events::read_jsonl` would happily replay it as a complete log — and it must
+            // not destroy a pre-existing file at `path` either. Chosen over "delete the
+            // partial on error" because that alternative deletes whatever was already AT
+            // `path` the moment `File::create` truncates it, before the export is known to
+            // succeed. This also brings the REPL in line with the TUI, which buffers the
+            // whole export in memory and performs one `std::fs::write` only after its loop
+            // finishes (`crates/tui/src/app.rs`'s `Effect::WriteExportFile`) — same
+            // no-partial-file guarantee, a different mechanism (streamed to a temp file
+            // here instead of buffered in memory, so the REPL does not pay the transient
+            // memory cost `ExportState`'s doc comment now flags as a TUI-side tradeoff).
+            let temp_path = format!("{path}.part");
+            let mut file = match std::fs::File::create(&temp_path) {
+                Ok(file) => file,
+                Err(io_error) => {
+                    let _ = writeln!(output, "{ERR}cannot create {temp_path}: {io_error}");
+                    return Ok(false);
+                }
+            };
+            // Page size for the client-side export loop: gateway-crate.md §12(e)'s worked
+            // example pages `log/events` at 500. A local literal, not a `pub const` — the
+            // provenance test (gateway-crate.md §11) reads only core/config.rs and
+            // gateway/config.rs, matching the existing `limit: 50` literals' style
+            // (`command.rs`'s own `parse_log` default).
+            let page_limit: u32 = 500;
+            let mut from_seq = Seq(0);
+            let mut total: u64 = 0;
+            loop {
+                let resp = send(
+                    conn,
+                    output,
+                    Some(session.as_str()),
+                    Request::GetEvents {
+                        session: session.clone(),
+                        from_seq,
+                        limit: page_limit,
+                        kinds: None,
+                    },
+                )?;
+                let Some(Response::Events { events, .. }) = resp else {
+                    // Either a typed `RpcError` (already rendered by `send`) or a non-fatal
+                    // `ClientError` (also already rendered) ended the page early — nothing
+                    // more to write, and no "exported N events" notice: that would claim a
+                    // completion that did not happen. Fix 4: the temp file is discarded
+                    // rather than left behind as a truncated `{path}.part`.
+                    drop(file);
+                    let _ = std::fs::remove_file(&temp_path);
+                    return Ok(false);
+                };
+                let page_len = events.len() as u32;
+                for event in &events {
+                    // `next_seq` on `Response::Events` is NOT a pagination cursor — reusing
+                    // it here would silently skip events whenever the log outgrows one
+                    // page. The next `from_seq` is derived from the events actually
+                    // returned instead, below. Fix 8 (review, 2026-08-23): the authoritative
+                    // statement of what the field IS is `crates/protocol/src/response.rs:69`
+                    // ("The `Seq` the next append will mint"), not server-crate.md §5.5,
+                    // which only declares it.
+                    if let Err(json_error) = serde_json::to_writer(&mut file, event) {
+                        // Fix 5 (review, 2026-08-23): the real error, not a swallowed
+                        // `.is_err()` — this and the `write_all` below used to collapse
+                        // both possible failures into one message with neither's cause.
+                        let _ = writeln!(
+                            output,
+                            "{ERR}export write to {temp_path} failed: {json_error}"
+                        );
+                        drop(file);
+                        let _ = std::fs::remove_file(&temp_path);
+                        return Ok(false);
+                    }
+                    if let Err(io_error) = file.write_all(b"\n") {
+                        let _ = writeln!(
+                            output,
+                            "{ERR}export write to {temp_path} failed: {io_error}"
+                        );
+                        drop(file);
+                        let _ = std::fs::remove_file(&temp_path);
+                        return Ok(false);
+                    }
+                    total += 1;
+                }
+                if let Some(last) = events.last() {
+                    from_seq = Seq(last.seq.0 + 1);
+                }
+                if page_len < page_limit {
+                    break;
+                }
             }
+            drop(file);
+            if let Err(io_error) = std::fs::rename(&temp_path, &path) {
+                let _ = writeln!(
+                    output,
+                    "{ERR}export finished but renaming {temp_path} to {path} failed: {io_error}"
+                );
+                let _ = std::fs::remove_file(&temp_path);
+                return Ok(false);
+            }
+            let _ = writeln!(output, "exported {total} events → {path}");
         }
 
         Command::Raw { line } => {
@@ -1451,5 +1545,87 @@ mod tests {
         assert!(output.contains("last turn 3 (next: 4)"), "{output}");
         assert!(output.contains("turn_interrupted"), "{output}");
         assert_eq!(state.take_next_turn(), 4);
+    }
+
+    /// gateway-crate.md §9.1, §9.3: `export`'s page-and-write loop must derive each page's
+    /// `from_seq` from the events the PREVIOUS page actually returned (one past the last
+    /// one's `seq`), never from `Response::Events::next_seq` — server-crate.md §5.5 defines
+    /// that field as the session's log-tail Seq, not a pagination cursor, and reusing it here
+    /// would silently skip every event beyond the first page whenever a session outgrows
+    /// one. This test manufactures a full first page (500 — the loop's own page size) with
+    /// a deliberately WRONG `next_seq` standing in for "the log has far more events than
+    /// this one page"; a loop that used it as the next `from_seq` would ask for seq 99_999
+    /// and silently drop 499 events.
+    #[test]
+    fn export_pages_from_returned_events_not_from_next_seq() {
+        use hephaestus_events::{Event, EventBody, JournalEvent};
+
+        let dir = TempDir::new("export-pagination");
+        let export_path = dir.path().join("out.jsonl");
+
+        fn filler_event(seq: u64) -> Event {
+            Event {
+                seq: Seq(seq),
+                session: SessionId::new("s1"),
+                at: Timestamp(0),
+                body: EventBody::Journal(JournalEvent::SessionEnded {
+                    reason: SessionEndReason::Closed,
+                }),
+            }
+        }
+
+        let page_one: Vec<Event> = (0..500).map(filler_event).collect();
+        let page_two: Vec<Event> = (500..503).map(filler_event).collect();
+
+        let mut script = String::new();
+        script.push_str(&response_line(
+            1,
+            Outcome::Result(Response::Events {
+                events: page_one,
+                next_seq: Seq(99_999),
+            }),
+        ));
+        script.push_str(&response_line(
+            2,
+            Outcome::Result(Response::Events {
+                events: page_two,
+                next_seq: Seq(99_999),
+            }),
+        ));
+
+        let mut state = state_with_session("s1");
+        let (result, output, sink) = run_scripted(
+            &mut state,
+            &script,
+            &format!("export {}\n", export_path.display()),
+        );
+        assert!(result.is_ok(), "{result:?}");
+        assert!(output.contains("exported 503 events"), "{output}");
+
+        // The SECOND `log/events` request (id 2) must ask `from_seq: 500` — derived from
+        // page one's last returned event — never the bogus `next_seq: 99999` it was handed.
+        let sent = sink.text();
+        let second_request: serde_json::Value = sent
+            .lines()
+            .find(|l| l.contains("\"id\":2"))
+            .map(|l| serde_json::from_str(l).expect("well-formed request line"))
+            .expect("a second log/events request was sent");
+        assert_eq!(second_request["method"], "log/events");
+        assert_eq!(
+            second_request["params"]["from_seq"], 500,
+            "must page from the last RETURNED event's seq + 1, not next_seq: {sent}"
+        );
+
+        let contents = std::fs::read_to_string(&export_path).expect("export file exists");
+        let lines: Vec<&str> = contents.lines().collect();
+        assert_eq!(
+            lines.len(),
+            503,
+            "all events across both pages were written"
+        );
+        for (i, line) in lines.iter().enumerate() {
+            let event: Event = serde_json::from_str(line).expect("line decodes as an Event");
+            assert_eq!(event.seq.0, i as u64, "seq must ascend from 0 with no gaps");
+        }
     }
 }

@@ -219,7 +219,7 @@ fn dispatch_command<W: Write>(app: &mut App<W>, line: &str) -> Vec<Effect> {
             Vec::new()
         }
         Command::Quit => vec![Effect::Quit],
-        Command::Context | Command::Log { .. } | Command::Seq { .. } | Command::Export { .. } => {
+        Command::Context | Command::Log { .. } | Command::Seq { .. } => {
             let Some(session) = app.session().map(|s| s.id.clone()) else {
                 app.push_notice("no session yet — still connecting");
                 return Vec::new();
@@ -239,18 +239,28 @@ fn dispatch_command<W: Write>(app: &mut App<W>, line: &str) -> Vec<Effect> {
                     session,
                     seqs: seqs.into_iter().map(Seq).collect(),
                 },
-                Command::Export { path } => Request::ExportJsonl { session, path },
-                Command::Sessions
+                Command::Export { .. }
+                | Command::Sessions
                 | Command::New
                 | Command::Model { .. }
                 | Command::Status
                 | Command::Wire
                 | Command::Help
                 | Command::Quit => {
-                    unreachable!("local commands are handled above")
+                    unreachable!("local commands and /export are handled above/below")
                 }
             };
             app.issue_request(request)
+        }
+        // `/export` is its own arm, not folded into the one above: it is no longer a single
+        // request/response — `log/export` left the wire (gateway-crate.md §9.1) — but a
+        // page-and-write loop `App::issue_export` drives across several replies.
+        Command::Export { path } => {
+            let Some(session) = app.session().map(|s| s.id.clone()) else {
+                app.push_notice("no session yet — still connecting");
+                return Vec::new();
+            };
+            app.issue_export(session, path)
         }
     }
 }
@@ -719,6 +729,16 @@ mod tests {
                         .expect("send_control is never refused; only IO can fail");
                 }
                 Effect::Quit => {}
+                // Mirrors `lib.rs::perform_effects` exactly — the finishing write for the
+                // `/export` loop (gateway-crate.md §9.1).
+                Effect::WriteExportFile {
+                    path,
+                    contents,
+                    count,
+                } => match std::fs::write(path, contents) {
+                    Ok(()) => app.push_notice(format!("exported {count} events to {path}")),
+                    Err(error) => app.push_banner(format!("export to {path} failed: {error}")),
+                },
             }
         }
     }

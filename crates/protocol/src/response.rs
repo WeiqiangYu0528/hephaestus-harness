@@ -86,13 +86,6 @@ pub enum Response {
         /// The session unsubscribed from.
         session: SessionId,
     },
-    /// Answers `log/export`.
-    Exported {
-        /// Where the export was written.
-        path: String,
-        /// The number of events exported.
-        events: u64,
-    },
     /// Answers `turn/submit` (core-crate-plan.md Task 10). No wire shape for this existed
     /// before `core` landed — `TurnStarted`/`TurnEnded` are already on the log by the time this
     /// answers, so a client that wants the detail reads it back off the stream/log rather than
@@ -280,10 +273,6 @@ mod tests {
             Response::Unsubscribed {
                 session: SessionId::new("s1"),
             },
-            Response::Exported {
-                path: "/tmp/out.jsonl".to_string(),
-                events: 10,
-            },
             Response::TurnSubmitted {
                 session: SessionId::new("s1"),
                 turn: TurnId(0),
@@ -306,7 +295,7 @@ mod tests {
     #[test]
     fn every_response_variant_round_trips() {
         let variants = all_variants();
-        assert_eq!(variants.len(), 15, "Response has 15 variants");
+        assert_eq!(variants.len(), 14, "Response has 14 variants");
         let json = serde_json::to_string(&variants).unwrap();
         let round_tripped: Vec<Response> = serde_json::from_str(&json).unwrap();
         assert_eq!(round_tripped, variants);
@@ -359,7 +348,6 @@ mod tests {
             "context",
             "subscribed",
             "unsubscribed",
-            "exported",
             "turn_submitted",
             "steered",
             "interrupted",

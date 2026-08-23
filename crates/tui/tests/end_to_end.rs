@@ -513,9 +513,23 @@ fn entry_lands_in_a_session_and_say_renders_chat_items() {
             _ => None,
         })
         .expect("the exported-N-events notice rendered");
+    // The file is now written by the CLIENT (gateway-crate.md §9.1, §9.3) — that is the
+    // point of this change, so it is not enough to prove the file exists; every line must
+    // decode as an `Event`, with `seq` ascending from 0, proving the client wrote the same
+    // bytes `log/events` actually returned rather than something merely file-shaped.
     let contents = std::fs::read_to_string(&export_path).expect("the export file exists");
-    let lines = contents.lines().filter(|l| !l.trim().is_empty()).count();
-    assert!(lines > 0, "the export holds events");
+    let lines: Vec<&str> = contents.lines().filter(|l| !l.trim().is_empty()).collect();
+    assert!(!lines.is_empty(), "the export holds events");
+    for (i, line) in lines.iter().enumerate() {
+        let event: Event = serde_json::from_str(line)
+            .unwrap_or_else(|e| panic!("export line {i} does not decode as an Event: {e}\n{line}"));
+        assert_eq!(
+            event.seq.0, i as u64,
+            "seq must ascend from 0 with no gaps: line {i} carries seq {}",
+            event.seq.0
+        );
+    }
+    let lines = lines.len();
     assert!(
         exported_notice.contains(&format!("exported {lines} events")),
         "the notice's count matches the file: {exported_notice} vs {lines} lines"
@@ -799,7 +813,7 @@ impl Clock for FixedClock {
 
 /// Spec §11.2's measurement, as a test that walks the list, not prose: every protocol
 /// method the REPL exercises — `initialize`, `session/create|list|resume|close`,
-/// `log/append` (fallback arm), `turn/submit`, `log/context|events|eventsBySeq|export`,
+/// `log/append` (fallback arm), `turn/submit`, `log/context|events|eventsBySeq`,
 /// `stream/subscribe|unsubscribe` — is reachable from a v2 TUI code path. Each method is
 /// reached by driving the actual path (the chat-first entry, keys through the screen and
 /// the `/sessions` overlay, the slash commands, the handshake) over canned frames,
@@ -941,9 +955,9 @@ fn coverage_checklist_every_repl_method_is_reachable_from_a_tui_code_path() {
         }),
     );
 
-    // log/context, log/events, log/eventsBySeq, log/export — the slash commands
-    // (spec §5.3's table), each answered (ids 4..=7, continuing the client's sequential
-    // minting) so the slot frees for the next.
+    // log/context, log/events, log/eventsBySeq — the slash commands (spec §5.3's table),
+    // each answered (ids 4..=6, continuing the client's sequential minting) so the slot
+    // frees for the next.
     for (next_id, (text, canned)) in (4u64..).zip([
         (
             "/context",
@@ -958,10 +972,6 @@ fn coverage_checklist_every_repl_method_is_reachable_from_a_tui_code_path() {
             "/seq 0",
             json!({"type": "events", "events": [], "next_seq": 0}),
         ),
-        (
-            "/export /tmp/never-written.jsonl",
-            json!({"type": "exported", "path": "/tmp/never-written.jsonl", "events": 0}),
-        ),
     ]) {
         line(&mut reached, &mut app, text);
         reply(
@@ -972,6 +982,30 @@ fn coverage_checklist_every_repl_method_is_reachable_from_a_tui_code_path() {
             }),
         );
     }
+
+    // `/export` now pages `log/events` too (gateway-crate.md §9.1): its canned reply
+    // (id 7) is a SHORT (empty) page, so the loop ends in this one round trip and the
+    // finishing `Effect::WriteExportFile` actually writes the (empty) file below —
+    // deliberately not `/tmp/never-written.jsonl` any more, since it now genuinely is
+    // (cleaned up after the assertion, below). The path is process-unique (Fix 6, review
+    // 2026-08-23) rather than a fixed `/tmp` literal, matching every other temp path in
+    // this suite: a fixed path collides across two concurrent `cargo test` runs, and this
+    // test's own cleanup — like the rest of the suite's — never runs if an earlier
+    // assertion panics first, which a shared name would then leave to trip the NEXT run.
+    let export_path = unique_temp_path("coverage-export", "jsonl");
+    line(
+        &mut reached,
+        &mut app,
+        &format!("/export {}", export_path.display()),
+    );
+    reply(
+        &mut reached,
+        &mut app,
+        json!({
+            "jsonrpc": "2.0", "id": 7,
+            "result": {"type": "events", "events": [], "next_seq": 0}
+        }),
+    );
 
     // session/list — /sessions opens the overlay (spec §5 (v2)).
     line(&mut reached, &mut app, "/sessions"); // id 8
@@ -1090,7 +1124,6 @@ fn coverage_checklist_every_repl_method_is_reachable_from_a_tui_code_path() {
         "log/context",
         "log/events",
         "log/eventsBySeq",
-        "log/export",
         "stream/subscribe",
         "stream/unsubscribe",
     ]
@@ -1113,6 +1146,11 @@ fn coverage_checklist_every_repl_method_is_reachable_from_a_tui_code_path() {
             "{method} is not a protocol method"
         );
     }
+
+    // `/export`'s canned page above actually reached `perform_effects` (`record` performs
+    // every effect, `WriteExportFile` included), so unlike its old namesake this file is
+    // genuinely written — an empty file, since the canned page carried no events.
+    let _ = std::fs::remove_file(&export_path);
 }
 
 // ---------------------------------------------------------------------------------------

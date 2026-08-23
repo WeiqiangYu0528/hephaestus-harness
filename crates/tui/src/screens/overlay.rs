@@ -303,6 +303,16 @@ mod tests {
                         .expect("send_control is never refused; only IO can fail");
                 }
                 Effect::Quit => {}
+                // Mirrors `lib.rs::perform_effects` exactly — the finishing write for the
+                // `/export` loop (gateway-crate.md §9.1).
+                Effect::WriteExportFile {
+                    path,
+                    contents,
+                    count,
+                } => match std::fs::write(path, contents) {
+                    Ok(()) => app.push_notice(format!("exported {count} events to {path}")),
+                    Err(error) => app.push_banner(format!("export to {path} failed: {error}")),
+                },
             }
         }
     }

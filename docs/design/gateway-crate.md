@@ -1205,6 +1205,9 @@ session to be resident and refuses a poisoned one (`store.rs:1214`, via `loaded(
 `log/events` is answered from SQL and needs neither (server-crate.md §5.3, "no — SQL only").
 Exporting a session you have not resumed becomes possible for the first time — and resuming
 to export was never innocent, because `session/resume` runs crash recovery and *appends*.
+What paging `log/events` costs the CLIENT that implements the loop — buffering, and losing
+the ability to cancel mid-export — is a client-side consequence of this ruling, not a gap in
+it; recorded as [§16 Q8](#16-open-questions) rather than decided here.
 
 ### 9.2 The alternatives
 
@@ -1641,3 +1644,22 @@ is the same discipline in prose — but prose is not enforced by a test, and gui
 point is that an enforced list is what turns drift into a reviewed decision. Whether a transport
 crate warrants the same mechanism, or whether these belong in the experiments README instead, is
 not settled.
+
+**Q8 — Should the client-side `/export` loop be cancellable, and does its in-memory buffering
+matter? (Added 2026-08-23, from crates/tui review.)** §9.1 rules `log/export` off the wire in
+favor of a client that pages `log/events` and writes the file itself. The TUI's implementation
+of that loop (`ExportState`, `crates/tui/src/app.rs`) buffers the WHOLE export in memory before
+one `std::fs::write`, rather than streaming to disk page by page — the same SHAPE of transient
+cost §9.2 rejected for the server's "return the whole jsonl in one response" alternative, now
+paid on the client instead of the server (a session's whole exported byte count, held at once,
+rather than one page). It is a defensible consequence of tui-crate.md's Constraint 10 (`update`
+stays IO-free, so a page cannot stream to disk from inside it) rather than an oversight, but
+went undocumented until this review. The same loop also refuses every OTHER slash command for
+as many round trips as the session has pages (tui-crate.md §3.1's single-in-flight-slot rule),
+with no Esc path out the way a running turn has one: exporting a large session is a committed,
+uninterruptible wait. Left open rather than fixed: cancelling mid-export needs either a second
+in-flight slot (a real widening of §3.1, not a small one) or a way for the app to abandon a
+page's reply when it arrives instead of folding it in, and the buffering could be traded for
+the REPL's approach (`crates/cli/src/repl.rs`'s `Command::Export`: stream to a temp file, rename
+on success) at the cost of `update` no longer being IO-free for that one path. Neither is free,
+and no session has yet been large enough to make either cost real.

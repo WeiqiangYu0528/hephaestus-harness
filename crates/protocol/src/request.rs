@@ -97,15 +97,6 @@ pub enum Request {
         /// The session to project.
         session: SessionId,
     },
-    /// Exports a session's log as JSONL.
-    #[serde(rename = "log/export")]
-    ExportJsonl {
-        /// The session to export.
-        session: SessionId,
-        /// Where to write the export.
-        path: String,
-    },
-
     /// Subscribes to a session's live event stream.
     #[serde(rename = "stream/subscribe")]
     Subscribe {
@@ -192,7 +183,6 @@ impl Request {
                 Some(Capability::EventStream)
             }
             Request::GetContext { .. } => Some(Capability::Projection),
-            Request::ExportJsonl { .. } => Some(Capability::Export),
             Request::Subscribe { .. } | Request::Unsubscribe { .. } => {
                 Some(Capability::EventStream)
             }
@@ -221,7 +211,6 @@ impl Request {
             Request::GetEvents { session, .. } => Some(session),
             Request::GetEventsBySeq { session, .. } => Some(session),
             Request::GetContext { session } => Some(session),
-            Request::ExportJsonl { session, .. } => Some(session),
             Request::Subscribe { session, .. } => Some(session),
             Request::Unsubscribe { session } => Some(session),
             Request::SubmitTurn { session, .. } => Some(session),
@@ -244,7 +233,6 @@ impl Request {
             Request::GetEvents { .. } => "log/events",
             Request::GetEventsBySeq { .. } => "log/eventsBySeq",
             Request::GetContext { .. } => "log/context",
-            Request::ExportJsonl { .. } => "log/export",
             Request::Subscribe { .. } => "stream/subscribe",
             Request::Unsubscribe { .. } => "stream/unsubscribe",
             Request::SubmitTurn { .. } => "turn/submit",
@@ -269,7 +257,6 @@ impl Request {
         "log/events",
         "log/eventsBySeq",
         "log/context",
-        "log/export",
         "stream/subscribe",
         "stream/unsubscribe",
         "turn/submit",
@@ -374,13 +361,6 @@ mod tests {
                 "log/context",
             ),
             (
-                Request::ExportJsonl {
-                    session: SessionId::new("s1"),
-                    path: "/tmp/out.jsonl".to_string(),
-                },
-                "log/export",
-            ),
-            (
                 Request::Subscribe {
                     session: SessionId::new("s1"),
                     from_seq: Seq(0),
@@ -436,7 +416,7 @@ mod tests {
     #[test]
     fn every_request_variant_round_trips() {
         let variants = all_variants();
-        assert_eq!(variants.len(), 17, "Request has 17 variants");
+        assert_eq!(variants.len(), 16, "Request has 16 variants");
         let requests: Vec<Request> = variants.into_iter().map(|(r, _)| r).collect();
         let json = serde_json::to_string(&requests).unwrap();
         let round_tripped: Vec<Request> = serde_json::from_str(&json).unwrap();
@@ -524,13 +504,12 @@ mod tests {
         );
 
         // Every other method lands in the served set (docs/design/server-crate.md §5.3):
-        // `Sessions`, `Append`, `EventStream`, `Projection`, `Export`.
+        // `Sessions`, `Append`, `EventStream`, `Projection`.
         let served: BTreeSet<Capability> = [
             Capability::Sessions,
             Capability::Append,
             Capability::EventStream,
             Capability::Projection,
-            Capability::Export,
         ]
         .into_iter()
         .collect();
@@ -626,6 +605,15 @@ mod tests {
             Request::METHODS.len(),
             from_const.len(),
             "Request::METHODS must contain no duplicates"
+        );
+        // gateway-crate.md §9.3's tripwire: `log/export` left the protocol in this version
+        // (PROTOCOL_VERSION 2 → 3). A half-finished deletion — the variant gone but a stray
+        // `METHODS` entry or `method()` arm left behind — fails the two assertions above in
+        // one direction or the other; this assertion is the one the plan names explicitly,
+        // pinning the negative directly rather than leaving it merely implied by set equality.
+        assert!(
+            !Request::is_known_method("log/export"),
+            "log/export must not be a known method — removed by gateway-crate.md §9"
         );
     }
 

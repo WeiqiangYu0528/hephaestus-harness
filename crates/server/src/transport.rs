@@ -268,16 +268,6 @@ pub fn serve<R: BufRead + Send, W: Write + Send>(
 }
 
 /// Serves one client over the process's own stdin/stdout.
-///
-/// **Coupling this function documents, not `log/export`:** `log/export` (spec §10 Q7) writes to
-/// a client-supplied filesystem path. That is only safe because THIS function is what puts a
-/// `Server` on the wire in practice — a local pipe to a process the operator already started
-/// (design.md 1.3, author-only), so "write wherever the client points" costs nothing a local
-/// shell doesn't already grant the same user. If a future transport listens on anything other
-/// than a unix socket with filesystem permissions (e.g. a network socket), `log/export` must
-/// become a streamed response before that transport ships — the writable path stops being a
-/// transport precondition and becomes a real vulnerability. This is a precondition of *this*
-/// function, not a property of `log/export` itself.
 pub fn serve_stdio(server: &mut Server) -> Result<(), ServeError> {
     // The OWNED handles, not `lock()`: `StdinLock`/`StdoutLock` hold thread-local guards and
     // are not `Send`, and `serve`'s writer half now moves to the writer thread (spec §6.4.3).
@@ -741,6 +731,41 @@ mod tests {
             Outcome::Error(e) => {
                 assert_eq!(e.code, hephaestus_protocol::codes::METHOD_NOT_FOUND)
             }
+            other => panic!("expected MethodNotFound, got {other:?}"),
+        }
+    }
+
+    /// gateway-crate.md §9.3 / plan Task 2 test 2: `log/export` left the protocol in this
+    /// version (`PROTOCOL_VERSION` 2 → 3) — it is not merely unserved, it does not exist. A
+    /// raw line naming it must classify exactly like `totally/unknown` above: `-32601`
+    /// `MethodNotFound`, structurally, via `Request::is_known_method`. The tripwire this test
+    /// guards is answering `-32000 NotYetServed` instead — the code this build uses for a
+    /// method that IS in the protocol but this build doesn't serve yet (`turn/compact`, e.g.)
+    /// — which would falsely promise a later build serves `log/export` again (server-crate.md
+    /// §5.6; gateway-crate.md §9.3, §12(f)).
+    #[test]
+    fn deleted_log_export_answers_method_not_found_not_not_yet_served() {
+        let mut server = test_server();
+        let mut input = String::new();
+        input.push_str(
+            "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"log/export\",\
+             \"params\":{\"session\":\"s1\",\"path\":\"/tmp/out.jsonl\"}}\n",
+        );
+
+        let mut output = Vec::new();
+        serve(&mut server, Cursor::new(input.into_bytes()), &mut output).unwrap();
+
+        let messages = parse_output(&output);
+        assert_eq!(messages.len(), 1);
+        let resp = response_of(&messages[0]);
+        assert_eq!(resp.id, Some(RequestId::Number(3)));
+        match &resp.outcome {
+            Outcome::Error(e) => assert_eq!(
+                e.code,
+                hephaestus_protocol::codes::METHOD_NOT_FOUND,
+                "log/export must answer MethodNotFound (-32601), not NotYetServed (-32000) — \
+                 the latter would falsely promise a later build serves it"
+            ),
             other => panic!("expected MethodNotFound, got {other:?}"),
         }
     }

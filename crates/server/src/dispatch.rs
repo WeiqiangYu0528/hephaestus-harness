@@ -593,13 +593,6 @@ impl Server {
                 Err(e) => emit(store_error(Some(id), e, Some(&session))),
             },
 
-            Request::ExportJsonl { session, path } => {
-                match self.store.export_jsonl(&session, Path::new(&path)) {
-                    Ok(events) => emit(ok(Some(id), Response::Exported { path, events })),
-                    Err(e) => emit(store_error(Some(id), e, Some(&session))),
-                }
-            }
-
             Request::Subscribe { session, from_seq } => {
                 self.dispatch_subscribe(id, session, from_seq, emit)
             }
@@ -877,9 +870,8 @@ impl Server {
     }
 
     /// `log/events`: SQL-served, so it answers even for a session this process has not loaded
-    /// (`SessionStore::get_events`'s contract) — unlike `log/eventsBySeq` / `log/context` /
-    /// `log/export`, which require the session already loaded (created or resumed in this
-    /// process).
+    /// (`SessionStore::get_events`'s contract) — unlike `log/eventsBySeq` / `log/context`,
+    /// which require the session already loaded (created or resumed in this process).
     fn dispatch_get_events(
         &self,
         id: RequestId,
@@ -2295,10 +2287,6 @@ mod tests {
             Request::GetContext {
                 session: missing.clone(),
             },
-            Request::ExportJsonl {
-                session: missing.clone(),
-                path: "/tmp/out.jsonl".to_string(),
-            },
             Request::Subscribe {
                 session: missing.clone(),
                 from_seq: Seq(0),
@@ -2905,17 +2893,20 @@ mod tests {
 
     /// Amendment 71cfefe, test `reads_on_an_unloaded_session_say_not_loaded`: pins spec §5.3's
     /// residency table. Create a session, then reopen the same on-disk database in a fresh
-    /// `SessionStore`/`Server` (nothing resident) — `log/context`, `log/eventsBySeq`,
-    /// `log/append`, and `log/export` must each answer `-32001`/`SessionErrorKind::NotLoaded`,
-    /// NOT `Unknown`: `Unknown` would be a lie about a session `session/list` can still see,
-    /// and would push a client into a speculative `session/resume` — which runs crash
-    /// recovery, so a client auto-retrying a READ on `Unknown` would mutate the log it is
-    /// trying to read. `session/list` and `log/events` are unaffected by residency and must
-    /// still succeed unloaded. After `session/resume`, all four must succeed too.
+    /// `SessionStore`/`Server` (nothing resident) — `log/context`, `log/eventsBySeq`, and
+    /// `log/append` must each answer `-32001`/`SessionErrorKind::NotLoaded`, NOT `Unknown`:
+    /// `Unknown` would be a lie about a session `session/list` can still see, and would push
+    /// a client into a speculative `session/resume` — which runs crash recovery, so a client
+    /// auto-retrying a READ on `Unknown` would mutate the log it is trying to read.
+    /// `session/list` and `log/events` are unaffected by residency and must still succeed
+    /// unloaded. After `session/resume`, all three must succeed too. (`log/export` was a
+    /// fourth read here until gateway-crate.md §9 removed it from the wire — it needed
+    /// residency because `SessionStore::export_jsonl` still goes through `loaded()`, but
+    /// nothing reaches that function from the protocol any more.)
     ///
     /// TDD: against the pre-amendment code (no `StoreError::NotLoaded`; `SessionStore::loaded`
     /// answers `UnknownSession` for a session that is on disk but not resident), this test
-    /// fails RED: every one of the four reads answers `SessionErrorKind::Unknown` instead of
+    /// fails RED: every one of the three reads answers `SessionErrorKind::Unknown` instead of
     /// `NotLoaded`.
     #[test]
     fn reads_on_an_unloaded_session_say_not_loaded() {
@@ -2937,16 +2928,6 @@ mod tests {
             session: session.clone(),
             state: SessionErrorKind::NotLoaded,
         };
-
-        let export_path = std::env::temp_dir().join(format!(
-            "hephaestus-dispatch-notloaded-{}-{}.jsonl",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        let export_path_str = export_path.to_string_lossy().to_string();
 
         let context_out = server.handle(msg(
             2,
@@ -2973,15 +2954,6 @@ mod tests {
             },
         ));
         assert_eq!(expect_error(&append_out), not_loaded, "log/append");
-
-        let export_out = server.handle(msg(
-            5,
-            Request::ExportJsonl {
-                session: session.clone(),
-                path: export_path_str.clone(),
-            },
-        ));
-        assert_eq!(expect_error(&export_out), not_loaded, "log/export");
 
         // Unaffected by residency: still served straight from SQL.
         let list_out = server.handle(msg(
@@ -3011,7 +2983,7 @@ mod tests {
             Response::Events { .. }
         ));
 
-        // After `session/resume`, all four succeed.
+        // After `session/resume`, all three succeed.
         let resume_out = server.handle(msg(
             8,
             Request::ResumeSession {
@@ -3056,18 +3028,6 @@ mod tests {
         assert!(matches!(
             expect_result(&append_out),
             Response::Appended { .. }
-        ));
-
-        let export_out = server.handle(msg(
-            12,
-            Request::ExportJsonl {
-                session: session.clone(),
-                path: export_path_str,
-            },
-        ));
-        assert!(matches!(
-            expect_result(&export_out),
-            Response::Exported { .. }
         ));
     }
 

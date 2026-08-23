@@ -34,4 +34,16 @@ pub use view::*;
 /// Additive to the JSON, but a v1 client decoding a v2 prompt would still be missing the two
 /// fields that make the prompt safe to answer, which is precisely the kind of skew this
 /// constant exists to refuse.
-pub const PROTOCOL_VERSION: u32 = 2;
+///
+/// 2 → 3 (gateway-crate.md §9, §9.3): `log/export`, `Response::Exported`, and
+/// `Capability::Export` are REMOVED — not additive, the first deletion this constant has
+/// tracked. `log/export` wrote a client-supplied path with no restriction whatsoever, a
+/// hazard `transport.rs`'s `serve_stdio` doc comment always flagged as a precondition of
+/// stdio (a local pipe to a process the operator already started) rather than a property of
+/// the method itself; a WebSocket listener is precisely "a future transport [listening] on
+/// anything other than a unix socket" that same comment named as the trigger to fix it. The
+/// replacement is strictly more capable, not a narrowing: a client exports by paging
+/// `log/events` from `Seq(0)` and writing the file itself — byte-identical to what
+/// `events::write_jsonl` always wrote, and unlike `log/export`, it needs no resident session
+/// (server-crate.md §5.3, "no — SQL only").
+pub const PROTOCOL_VERSION: u32 = 3;

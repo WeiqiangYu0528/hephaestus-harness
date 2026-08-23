@@ -207,8 +207,6 @@ pub enum Capability {
     EventStream,
     /// `log/context`.
     Projection,
-    /// `log/export`.
-    Export,
     /// `turn/submit`.
     TurnExecution,
     /// `turn/steer`, `turn/interrupt`.
@@ -251,7 +249,6 @@ impl Capabilities {
                 Capability::Append,
                 Capability::EventStream,
                 Capability::Projection,
-                Capability::Export,
                 Capability::TurnExecution,
             ],
             not_yet_served: vec![
@@ -281,7 +278,6 @@ impl Capabilities {
                 Capability::Append,
                 Capability::EventStream,
                 Capability::Projection,
-                Capability::Export,
                 Capability::TurnExecution,
                 Capability::Steering,
                 Capability::Approvals,
@@ -454,7 +450,6 @@ mod tests {
                 Capability::Append,
                 Capability::EventStream,
                 Capability::Projection,
-                Capability::Export,
                 Capability::TurnExecution,
             ]
         );
@@ -472,7 +467,6 @@ mod tests {
             Capability::Append,
             Capability::EventStream,
             Capability::Projection,
-            Capability::Export,
             Capability::TurnExecution,
             Capability::Steering,
             Capability::Approvals,

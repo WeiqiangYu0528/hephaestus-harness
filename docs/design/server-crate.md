@@ -465,7 +465,7 @@ pub struct Capabilities {
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Capability {
-    Sessions, Append, EventStream, Projection, Export,   // v1: served
+    Sessions, Append, EventStream, Projection,           // v1: served
     TurnExecution, Steering, Approvals, Compaction,      // v1: not_yet_served
 }
 
@@ -474,6 +474,12 @@ impl Capabilities {
     pub fn serves(&self, cap: Capability) -> bool;
 }
 ```
+
+*(`Export` removed 2026-08-23: gateway-crate.md §9 takes `log/export` out of the protocol
+outright — not narrowed to `not_yet_served`, REMOVED, the first deletion `PROTOCOL_VERSION`'s
+own doc block has tracked (`crates/protocol/src/lib.rs`, 2 → 3). This enum, the method table
+below, and the `Request`/`Response` shapes in the rest of §5.3 and in §5.5 all drop their
+`Export`-shaped entries together. See §10 Q7 for the ruling in full.)*
 
 An unserved method must **not** answer `-32601 MethodNotFound`. The method exists in this
 protocol version; only this build does not serve it. Conflating the two would tell a client the
@@ -492,7 +498,6 @@ method is unknown and make capability negotiation a lie — hence the dedicated 
 | `log/events` | `EventStream` | no — SQL only | served |
 | `log/eventsBySeq` | `EventStream` | **yes** — uses `EventLog::get` | served |
 | `log/context` | `Projection` | **yes** — projects the in-memory log | served |
-| `log/export` | `Export` | **yes** | served |
 | `stream/subscribe`, `stream/unsubscribe` | `EventStream` | no | served |
 | `turn/submit` | `TurnExecution` | **yes** | served (core Task 10) |
 | `turn/steer`, `turn/interrupt` | `Steering` | **yes** | served under the §6.4 split (amended 2026-08-22) |
@@ -503,6 +508,12 @@ method is unknown and make capability negotiation a lie — hence the dedicated 
 flipped with core-crate-plan.md Task 10; `Steering` and `Approvals` flip with the §6.4
 reader/writer split — and only for a `Server` actually running under it, see §6.4.6.
 `Compaction` stays refused until the §4.2a shadow-over-undispatched-call fix lands.)*
+
+*(Table amended 2026-08-23: the `log/export` row is removed, not flipped — gateway-crate.md
+§9 takes the method out of the protocol entirely (`PROTOCOL_VERSION` 2 → 3), because the
+streamed replacement `log/export` was always going to need already existed under a different
+name: `log/events`. A client now exports by paging it from `Seq(0)` and writing the file
+itself. See §10 Q7.)*
 
 **Residency is a real precondition, and it must be visible.** A session on disk is not
 automatically in memory: only `session/resume` loads one. Methods marked "yes" answer `-32001`
@@ -537,8 +548,8 @@ pub enum Request {
     GetEventsBySeq { session: SessionId, seqs: Vec<Seq> },
     #[serde(rename = "log/context")]
     GetContext { session: SessionId },
-    #[serde(rename = "log/export")]
-    ExportJsonl { session: SessionId, path: String },
+    // `ExportJsonl` removed 2026-08-23 (`log/export`, gateway-crate.md §9, §10 Q7): the
+    // client exports by paging `GetEvents` from `Seq(0)` and writing the file itself.
 
     #[serde(rename = "stream/subscribe")]
     Subscribe { session: SessionId, from_seq: Seq },
@@ -613,7 +624,8 @@ pub enum Response {
     Context { context: ContextView },
     Subscribed { session: SessionId, from_seq: Seq },
     Unsubscribed { session: SessionId },
-    Exported { path: String, events: u64 },
+    // `Exported` removed 2026-08-23 alongside `Request::ExportJsonl` — see the note above
+    // and §10 Q7.
 }
 
 #[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
@@ -1245,8 +1257,15 @@ C → {"jsonrpc":"2.0","id":1,"method":"initialize",
      "params":{"protocol_version":0,"client":"hephaestus-repl/0.1.0"}}
 S → {"jsonrpc":"2.0","id":1,"result":{"type":"initialized","protocol_version":0,
      "server_version":"0.1.0","schema_version":0,
-     "capabilities":{"served":["sessions","append","event_stream","projection","export"],
+     "capabilities":{"served":["sessions","append","event_stream","projection"],
                      "not_yet_served":["turn_execution","steering","approvals","compaction"]}}}
+```
+
+*(`export` removed 2026-08-23 from this `served` list — gateway-crate.md §12(d) pins the same
+`initialize` payload, on the current protocol version, without it; showing `export` here for
+an OLDER version would otherwise read as "this build still serves it somewhere." §10 Q7.)*
+
+```
 
 C → {"jsonrpc":"2.0","id":2,"method":"session/create",
      "params":{"cwd":"/w/hephaestus","model":"claude-opus-5","parent":null,
@@ -1347,8 +1366,12 @@ Small, and each lands naturally here rather than in `events`:
    nobody can invert is a column nobody can trust.
 3. **`EventRow`'s DDL doc comment says `seq INTEGER PRIMARY KEY`** — wrong once a second
    session exists (§2.1). Doc-only fix in `crates/events/src/storage.rs`.
-4. **`write_jsonl` returns `io::Result`** — `ExportJsonl` maps it to `StorageFailure` with the
-   `io::ErrorKind` in `detail`.
+4. **`write_jsonl` returns `io::Result`** — `ExportJsonl` mapped it to `StorageFailure` with
+   the `io::ErrorKind` in `detail`.
+   *(Moot 2026-08-23: `ExportJsonl` — the dispatch arm this item describes — is deleted along
+   with the rest of `log/export` (gateway-crate.md §9, §10 Q7). `write_jsonl` itself survives
+   as `SessionStore::export_jsonl`'s in-process implementation; only the wire request that
+   reached it is gone, so nothing maps its `io::Result` to an RPC error any more.)*
 
 ---
 
@@ -1400,11 +1423,22 @@ line in half — the exact trap pi documents for its RPC mode. Options: escape t
 (cheap, slightly non-standard output), or document the constraint and let clients cope. I lean
 escape; flagging because it makes our output differ byte-wise from vanilla `serde_json`.
 
-**Q7 — `ExportJsonl` writes a server-side path.**
+**Q7 — `ExportJsonl` writes a server-side path. → RESOLVED: removed (2026-08-23).**
 Simple and right for a single-operator local tool, but it is a protocol request that writes an
 arbitrary file. Acceptable under design.md 1.3 (author only, no compatibility promises) and
 called out so it is a decision rather than an oversight. If the server ever listens on
 anything but a unix socket, this must become a streamed response instead.
+
+Resolved exactly that way, and then some: [gateway-crate.md](gateway-crate.md) §9 is the
+"anything but a unix socket" this note predicted — a WebSocket listener — and its ruling goes
+past "become a streamed response" to **removing the method outright**. `log/export`,
+`Response::Exported`, and `Capability::Export` all leave the protocol (`PROTOCOL_VERSION`
+2 → 3), because the streamed response this note asked for already existed under a different
+name: `log/events`. A client now exports by paging it from `Seq(0)` and writing the file
+itself, byte-identical to what `write_jsonl` always wrote. `SessionStore::export_jsonl` and
+`events::write_jsonl` survive as in-process library functions — what changes is only that no
+wire request can reach them any more. See gateway-crate.md §9 for the ruling in full and §9.3
+for the exact change list.
 
 **Q8 — `session/list` fails wholesale when one row is corrupt. → DECIDED: per-row degrade, not
 yet implemented.**

@@ -481,7 +481,6 @@ fn capability_tag(c: Capability) -> &'static str {
         Capability::Append => "append",
         Capability::EventStream => "event_stream",
         Capability::Projection => "projection",
-        Capability::Export => "export",
         Capability::TurnExecution => "turn_execution",
         Capability::Steering => "steering",
         Capability::Approvals => "approvals",

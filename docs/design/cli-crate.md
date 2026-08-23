@@ -215,7 +215,7 @@ help text for eleven commands would be larger than the crate.
 | `seq <n> [n…]` | `log/eventsBySeq` | provenance resolution |
 | `watch` / `unwatch` | `stream/subscribe` / `stream/unsubscribe` | |
 | `wait [n]` | — | block reading until `n` notifications (default 1) or EOF |
-| `export <path>` | `log/export` | |
+| `export <path>` | `log/events` (paged from `Seq(0)`) | the command and grammar are unchanged; `log/export` itself left the wire — a client-side page-and-write loop replaced it (gateway-crate.md §9.1, §9.3, amended 2026-08-23) |
 | `raw <json>` | writes the line verbatim | the escape hatch (§4.1) |
 | `wire on\|off` | — | echo every frame both directions |
 | `help`, `quit` | — | |

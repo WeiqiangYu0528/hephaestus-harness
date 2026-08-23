@@ -125,6 +125,22 @@ pub enum Effect {
     /// dropping the write half so the server unwinds (spec §3.3 teardown; §5.3 `/quit`,
     /// spec §5 (v2)'s Ctrl+C).
     Quit,
+    /// Write the finished `/export` file to disk — the one piece of local, non-wire IO `run`
+    /// performs (spec §7; Constraint 10: `update` stays IO-free). `App::on_response`'s
+    /// `Response::Events` arm only ever ACCUMULATES bytes in memory
+    /// (`serde_json::to_writer` into a `Vec<u8>` is not IO); this effect is emitted once,
+    /// when a short page ends the loop, and `perform_effects` is the only place the
+    /// filesystem is actually touched (gateway-crate.md §9.1, §9.3).
+    WriteExportFile {
+        /// Destination path, as the user typed it to `/export`.
+        path: String,
+        /// The exact bytes to write: `serde_json::to_writer(&event)` then `b"\n"` per event,
+        /// already assembled — byte-identical to what `events::write_jsonl` used to write
+        /// server-side (crates/events/src/storage.rs:107-114).
+        contents: Vec<u8>,
+        /// Event count, for the `exported N events to PATH` notice.
+        count: u64,
+    },
 }
 
 /// The follow-up step of a multi-step session flow, held as an INTENT rather than a built
@@ -159,6 +175,55 @@ pub enum PendingIntent {
         /// The `model` string for the chained `session/create`.
         model: String,
     },
+}
+
+/// Accumulated state for the client-side `/export` loop (gateway-crate.md §9.1: `log/export`
+/// left the wire, so the client pages `log/events` and writes the file itself). `App::export`
+/// is `Some` from the first page's request until the export finishes (a short page) or errors
+/// — the single in-flight slot (tui-crate.md §3.1) guarantees nothing else can be mid-flight
+/// meanwhile, so `App::on_response`'s generic `Response::Events` handling (`/log`, `/seq`)
+/// checks this first to tell an export's own page apart from an inspector query.
+///
+/// Two consequences of that, recorded rather than accidental (Fix 7, review 2026-08-23 —
+/// open question gateway-crate.md §16 Q8): `buffer` holds the WHOLE export until the loop
+/// ends, reintroducing on the client the same shape of transient-memory cost
+/// gateway-crate.md §9.2 rejected for the server's "return the whole jsonl in one response"
+/// alternative — a session's whole exported byte count, held at once, rather than one page
+/// at a time. And the export cannot be cancelled: `issue_request`'s single-in-flight-slot
+/// rule refuses every OTHER slash command for as many round trips as the session has pages
+/// of events, with no Esc path out the way a running turn has one. Both are a defensible
+/// consequence of Constraint 10 (`update` stays IO-free, so there is nowhere to stream the
+/// write from mid-loop) rather than an oversight — but do NOT build cancellation to fix the
+/// second one; it is recorded as an open question, not a task.
+#[derive(Clone, PartialEq, Debug)]
+struct ExportState {
+    /// The session being exported — carried so the next page's request can be rebuilt.
+    session: SessionId,
+    /// Destination path, kept for the finishing write and notice.
+    path: String,
+    /// The `Seq` the next page starts from — advanced by the events actually returned in
+    /// each page, NEVER by `Response::Events::next_seq` ("The `Seq` the next append will
+    /// mint" — `crates/protocol/src/response.rs:69`, the authoritative statement for what
+    /// the field means; Fix 8, review 2026-08-23, corrects the citation from server-crate.md
+    /// §5.5, which only declares the field). Reusing it here would silently skip events
+    /// whenever the log outgrows one page.
+    from_seq: Seq,
+    /// Every exported event, already serialized: `serde_json::to_writer` then `b"\n"` per
+    /// event — the same bytes `events::write_jsonl` produces server-side
+    /// (crates/events/src/storage.rs:107-114). Held in memory and written in one
+    /// `Effect::WriteExportFile` when the loop ends (Constraint 10: `update` stays IO-free).
+    buffer: Vec<u8>,
+    /// Events folded into `buffer` so far, for the final `exported N events to PATH` notice.
+    count: u64,
+    /// Page size this loop requests each round: gateway-crate.md §12(e)'s worked example
+    /// (500), threaded through as DATA rather than a `pub const` (gateway-crate.md §11's
+    /// provenance test reads only core/config.rs and gateway/config.rs) so the "was this page
+    /// short" check below and the next request agree by construction — one literal, set once
+    /// in `App::issue_export`.
+    page_limit: u32,
+    /// Set once a page shorter than `page_limit` arrives: the loop is over and
+    /// `App::take_export_effect` should emit the finishing write, not another page request.
+    done: bool,
 }
 
 /// Token totals accumulated from `Metric { Tokens { .. } }` journal events, for the status
@@ -261,6 +326,9 @@ pub struct App<W: Write> {
     /// submit is older. FIFO: the server answers control frames in arrival order
     /// (server-crate.md §6.4.5b — "correlated FIFO with the buffered `RequestId`s").
     steers_in_flight: Vec<String>,
+    /// The in-progress `/export` page-and-write loop, if any (gateway-crate.md §9.1). `Some`
+    /// only once the first page's request has actually gone out — see `App::issue_export`.
+    export: Option<ExportState>,
 }
 
 impl<W: Write> App<W> {
@@ -298,6 +366,7 @@ impl<W: Write> App<W> {
             tokens: None,
             answered_approvals: Vec::new(),
             steers_in_flight: Vec::new(),
+            export: None,
         }
     }
 
@@ -543,6 +612,13 @@ impl<W: Write> App<W> {
         self.turn = TurnState::Idle;
         self.queued_submit = None;
         self.fallback_say = None;
+        // Fix 3 (review, 2026-08-23): an in-progress (or zombie — see `App::abandon_export`)
+        // `/export` names the OLD session by id (`ExportState::session`) and its
+        // `Response::Events` handling keys on `self.export.is_some()` alone
+        // (gateway-crate.md §9.1). Left uncleared across a switch, the stale export would
+        // page `log/events` for a session this app no longer shows AND swallow the reply
+        // that should have subscribed the NEW one.
+        self.export = None;
         self.transcript = Transcript::new();
         self.chat = ChatLog::new();
         self.tokens = None;
@@ -676,6 +752,12 @@ impl<W: Write> App<W> {
                 self.fallback_say = None;
                 self.pending_intent = None;
                 self.model_switch = None;
+                // Fix 3 (review, 2026-08-23): a dead wire can never answer the export
+                // loop's next page either — leaving `self.export` `Some` here would let it
+                // survive as a zombie that `Response::Events` handling could mistake a
+                // later, unrelated reply for (it never arrives once `closed`, but nothing
+                // else in this app should have to reason about that to stay correct).
+                self.export = None;
                 // Every unconfirmed local echo — in-flight and queued alike — can never
                 // confirm now: marked failed, never left implying delivery (spec §5.6 (v2)).
                 self.chat.fail_all_pending_echoes();
@@ -805,6 +887,77 @@ impl<W: Write> App<W> {
             return Vec::new();
         }
         vec![Effect::Send(request)]
+    }
+
+    /// Starts the client-side `/export` loop (gateway-crate.md §9.1, §9.3): pages
+    /// `log/events` from `Seq(0)` and writes the file itself, now that `log/export` has left
+    /// the wire. Refused exactly like any other protocol command while a request is in
+    /// flight or the connection is closed — `issue_request`'s own rule (spec §3.1) — and
+    /// nothing is stashed unless the first page's request actually goes out.
+    pub fn issue_export(&mut self, session: SessionId, path: String) -> Vec<Effect> {
+        // Page size for the client-side export loop: gateway-crate.md §12(e)'s worked
+        // example pages `log/events` at 500. A local literal, not a `pub const` — see
+        // `ExportState::page_limit`'s doc.
+        let page_limit: u32 = 500;
+        let effects = self.issue_request(Request::GetEvents {
+            session: session.clone(),
+            from_seq: Seq(0),
+            limit: page_limit,
+            kinds: None,
+        });
+        if !effects.is_empty() {
+            self.export = Some(ExportState {
+                session,
+                path,
+                from_seq: Seq(0),
+                buffer: Vec::new(),
+                count: 0,
+                page_limit,
+                done: false,
+            });
+        }
+        effects
+    }
+
+    /// After `on_response` folds one `log/events` page into `self.export`, decide what
+    /// happens next: another page, or the finishing write. `None` when no export is in
+    /// progress — the overwhelmingly common case for every OTHER reply this app receives.
+    fn take_export_effect(&mut self) -> Option<Effect> {
+        let export = self.export.as_ref()?;
+        if !export.done {
+            return Some(Effect::Send(Request::GetEvents {
+                session: export.session.clone(),
+                from_seq: export.from_seq,
+                limit: export.page_limit,
+                kinds: None,
+            }));
+        }
+        let export = self.export.take().expect("checked Some above");
+        Some(Effect::WriteExportFile {
+            path: export.path,
+            contents: export.buffer,
+            count: export.count,
+        })
+    }
+
+    /// Clears a zombie export after its page's `Effect::Send` fails to reach the wire
+    /// (Fix 3, review 2026-08-23; gateway-crate.md §9.1).
+    ///
+    /// `issue_export` and `take_export_effect` stash/advance `self.export` the moment
+    /// `update` DECIDES to send a page — before the write is attempted, since sending is
+    /// IO and `update` stays IO-free (Constraint 10). The write is committed only in
+    /// `lib.rs::perform_effects` (`Client::send` fills the slot only on success,
+    /// `client.rs`'s own `write_request`), so a failed write means the reply that would
+    /// normally advance or finish the loop can never arrive. Left uncleared, `self.export`
+    /// would survive as a zombie with the slot empty — and `on_response`'s
+    /// `Response::Events` arm keys the export's own buffer off `self.export.is_some()`
+    /// alone, trusting the single in-flight slot (tui-crate.md §3.1) to guarantee nothing
+    /// else can be mid-flight while it is `Some`. A later, unrelated `/log` or `/seq`
+    /// reply would be folded into a file the user never asked for instead of reaching the
+    /// chat. `perform_effects` calls this on every `Effect::Send` failure — harmless (a
+    /// no-op) on the overwhelming majority where no export is running.
+    pub fn abandon_export(&mut self) {
+        self.export = None;
     }
 
     /// Send `text` as a `turn/steer` on the CONTROL path (server-crate.md §6.4.5b).
@@ -1051,6 +1204,13 @@ impl<W: Write> App<W> {
                 if pending.method == "log/append" && self.fallback_say.take().is_some() {
                     self.chat.fail_oldest_pending_echo();
                 }
+                if pending.method == "log/events" && self.export.is_some() {
+                    // The export loop's page failed mid-flight: nothing more to page, and
+                    // the buffered bytes (if any) are discarded rather than written as a
+                    // truncated, silently-partial file (gateway-crate.md §9.1). The RPC
+                    // error itself still renders below, exactly like any other failed read.
+                    self.export = None;
+                }
                 if pending.method == "turn/submit" && is_no_provider(&error) {
                     // THE HONEST NO-PROVIDER NOTICE (spec §5 (v2)): the friendly line in
                     // the chat view; the raw typed error stays in the /wire view. One
@@ -1074,14 +1234,41 @@ impl<W: Write> App<W> {
                 }
             }
         }
-        // Session-flow follow-up first (plan Task 6): "resume, then — only after the
+        // The export loop's own follow-up (gateway-crate.md §9.1) outranks the session-flow
+        // intent below: it is this SAME reply's continuation, not a chained request that
+        // waits for a later one, and `self.export` is `None` for every other reply (the
+        // overwhelmingly common case), so this is a no-op then.
+        //
+        // An INTERMEDIATE page is `Effect::Send` — it owns the slot for the next round
+        // trip, exactly like the intent chain's own `Send` below, so it must return ALONE
+        // (at most one `Effect::Send` per returned `Vec`, spec §3.1). The TERMINAL page is
+        // `Effect::WriteExportFile`, not a `Send`: the loop is over and the slot is
+        // genuinely free, so a line queued mid-export (spec §3.1's "queued and dispatched
+        // when the slot frees") must fall through to the SAME queued-submit drain every
+        // other reply gets, instead of being stranded behind a page that will never reply
+        // again. Fix 1 (review, 2026-08-23): the old unconditional `return` here skipped
+        // that drain even on the terminal page.
+        let export_effect = self.take_export_effect();
+        if let Some(Effect::Send(request)) = export_effect {
+            return vec![Effect::Send(request)];
+        }
+        // Reachable only when `export_effect` was `None` (the overwhelmingly common case)
+        // or `Some(Effect::WriteExportFile { .. })` (the export just finished) — the `if
+        // let` above never moves `export_effect` on this path, so it is still here to fold
+        // into the `Vec` this function returns.
+        let mut effects: Vec<Effect> = export_effect.into_iter().collect();
+        // Session-flow follow-up next (plan Task 6): "resume, then — only after the
         // resume response — subscribe" (spec §8), same shape for every chained flow. The
         // intent fires only on a successful reply; an errored first step leaves its second
         // step unsent. A queued submit waits its own turn — the intent's reply frees the
-        // slot again and re-enters this function.
+        // slot again and re-enters this function. (An export in progress never leaves
+        // `pending_intent` set — `issue_export` requires an empty slot, exactly like every
+        // other command — so this `Send` and the export effect above are never both
+        // present: the `Vec` still carries at most one `Effect::Send`.)
         if succeeded {
             if let Some(request) = self.take_intent_request() {
-                return vec![Effect::Send(request)];
+                effects.push(Effect::Send(request));
+                return effects;
             }
         } else {
             self.pending_intent = None;
@@ -1095,14 +1282,15 @@ impl<W: Write> App<W> {
         // (the session vanished meanwhile) fails the queued echo instead.
         match self.queued_submit.take() {
             Some(text) if !self.closed => {
-                let effects = self.send_say(text);
-                if effects.is_empty() {
+                let dispatched = self.send_say(text);
+                if dispatched.is_empty() {
                     self.chat.fail_oldest_pending_echo();
                 }
-                effects
+                effects.extend(dispatched);
             }
-            _ => Vec::new(),
+            _ => {}
         }
+        effects
     }
 
     /// Consume the pending intent into the concrete request it stands for, possibly
@@ -1266,17 +1454,42 @@ impl<W: Write> App<W> {
                 self.chat.push(ChatItem::Context(context));
             }
             Response::Events { events, .. } => {
-                // `/log` and `/seq` results are inspector output: raw event lines in both
-                // views (spec §5 (v2) — `ChatItem::RawEvent` keeps the provenance walk
-                // usable without toggling `/wire`).
-                for event in events {
-                    self.chat.push(ChatItem::RawEvent(event.clone()));
-                    self.transcript.push(Block::event(event));
+                match &mut self.export {
+                    // `/export`'s own page (gateway-crate.md §9.1): fold into the buffer,
+                    // never into the transcript/chat — an export must not flood the chat
+                    // with every raw event of the whole session. Safe to key on
+                    // `self.export.is_some()` alone (no need to also check `pending.method`
+                    // here — `on_response` does not even have it): the single in-flight slot
+                    // (tui-crate.md §3.1) guarantees nothing else can be mid-flight while an
+                    // export is, so the ONLY `Response::Events` that can land while
+                    // `self.export` is `Some` is that export's own page.
+                    Some(export) => {
+                        let page_len = events.len() as u32;
+                        for event in &events {
+                            // `serde_json::to_writer` into an in-memory `Vec<u8>` is not IO
+                            // (Constraint 10) — the same per-event bytes `events::write_jsonl`
+                            // writes server-side (crates/events/src/storage.rs:107-114).
+                            let _ = serde_json::to_writer(&mut export.buffer, event);
+                            export.buffer.push(b'\n');
+                            export.count += 1;
+                        }
+                        if let Some(last) = events.last() {
+                            export.from_seq = Seq(last.seq.0 + 1);
+                        }
+                        if page_len < export.page_limit {
+                            export.done = true;
+                        }
+                    }
+                    // `/log` and `/seq` results are inspector output: raw event lines in
+                    // both views (spec §5 (v2) — `ChatItem::RawEvent` keeps the provenance
+                    // walk usable without toggling `/wire`).
+                    None => {
+                        for event in events {
+                            self.chat.push(ChatItem::RawEvent(event.clone()));
+                            self.transcript.push(Block::event(event));
+                        }
+                    }
                 }
-            }
-            Response::Exported { path, events } => {
-                // `/export` answers with `exported N events` as a notice (spec §8).
-                self.push_notice(format!("exported {events} events to {path}"));
             }
             Response::Sessions { sessions } => {
                 if matches!(self.pending_intent, Some(PendingIntent::ContinueFromList)) {
@@ -1592,6 +1805,16 @@ mod tests {
                         .expect("send_control is never refused; only IO can fail");
                 }
                 Effect::Quit => {}
+                // Mirrors `lib.rs::perform_effects` exactly — the finishing write for the
+                // `/export` loop (gateway-crate.md §9.1).
+                Effect::WriteExportFile {
+                    path,
+                    contents,
+                    count,
+                } => match std::fs::write(path, contents) {
+                    Ok(()) => app.push_notice(format!("exported {count} events to {path}")),
+                    Err(error) => app.push_banner(format!("export to {path} failed: {error}")),
+                },
             }
         }
     }
@@ -2877,5 +3100,357 @@ mod tests {
         }
         app.set_session(summary(None));
         assert_eq!(app.ui().editor.text(), "draft");
+    }
+
+    /// gateway-crate.md §9.1, §9.3: the `/export` loop's second page must ask `from_seq`
+    /// derived from the events the FIRST page actually returned (the last one's `seq` + 1),
+    /// never from `Response::Events::next_seq` — server-crate.md §5.5 defines that field as
+    /// the session's log-tail Seq, not a pagination cursor, and reusing it here would
+    /// silently skip every event beyond the first page whenever a session outgrows one. A
+    /// full first page (500 — `issue_export`'s own page size) carries a deliberately WRONG
+    /// `next_seq` standing in for "the log has far more events than this one page"; a loop
+    /// that used it would ask for seq 99_999 next and silently drop 499 events. Also proves
+    /// the finishing `Effect::WriteExportFile` carries the concatenation of both pages,
+    /// correctly ordered, once the second (short) page ends the loop.
+    #[test]
+    fn export_pages_by_returned_events_not_by_next_seq() {
+        fn filler_event(seq: u64) -> Event {
+            Event {
+                seq: Seq(seq),
+                session: SessionId::new("s1"),
+                at: Timestamp(0),
+                body: EventBody::Journal(JournalEvent::TurnStarted {
+                    turn: TurnId(0),
+                    trigger: TurnTrigger::UserInput,
+                }),
+            }
+        }
+
+        let mut app = app();
+        app.set_session(summary(None));
+
+        let effects = app.issue_export(SessionId::new("s1"), "/does/not/matter.jsonl".to_string());
+        assert_eq!(
+            effects,
+            vec![Effect::Send(Request::GetEvents {
+                session: SessionId::new("s1"),
+                from_seq: Seq(0),
+                limit: 500,
+                kinds: None,
+            })]
+        );
+        let Effect::Send(request) = effects.into_iter().next().unwrap() else {
+            unreachable!("just asserted this is a Send")
+        };
+        app.client_mut()
+            .send(request)
+            .expect("the slot is empty at the start of the test");
+
+        let page_one: Vec<Event> = (0..500).map(filler_event).collect();
+        let effects = app.update(frame(json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "result": {
+                "type": "events",
+                "events": serde_json::to_value(&page_one).unwrap(),
+                "next_seq": 99_999
+            }
+        })));
+        assert_eq!(
+            effects,
+            vec![Effect::Send(Request::GetEvents {
+                session: SessionId::new("s1"),
+                from_seq: Seq(500),
+                limit: 500,
+                kinds: None,
+            })],
+            "page two must ask from_seq: 500 — derived from page one's last returned event \
+             — never the bogus next_seq: 99999 it was handed"
+        );
+        let Effect::Send(request) = effects.into_iter().next().unwrap() else {
+            unreachable!("just asserted this is a Send")
+        };
+        app.client_mut()
+            .send(request)
+            .expect("the slot freed when the first page's reply landed");
+
+        let page_two: Vec<Event> = (500..503).map(filler_event).collect();
+        let effects = app.update(frame(json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "result": {
+                "type": "events",
+                "events": serde_json::to_value(&page_two).unwrap(),
+                "next_seq": 99_999
+            }
+        })));
+        assert_eq!(effects.len(), 1, "{effects:?}");
+        match &effects[0] {
+            Effect::WriteExportFile {
+                path,
+                contents,
+                count,
+            } => {
+                assert_eq!(path, "/does/not/matter.jsonl");
+                assert_eq!(*count, 503);
+                let lines: Vec<&[u8]> = contents
+                    .split(|&b| b == b'\n')
+                    .filter(|l| !l.is_empty())
+                    .collect();
+                assert_eq!(lines.len(), 503, "both pages' events were written");
+                for (i, line) in lines.iter().enumerate() {
+                    let event: Event =
+                        serde_json::from_slice(line).expect("line decodes as an Event");
+                    assert_eq!(event.seq.0, i as u64, "seq must ascend from 0 with no gaps");
+                }
+            }
+            other => panic!("expected WriteExportFile, got {other:?}"),
+        }
+    }
+
+    // Fix 1 (review, 2026-08-23): `on_reply` used to return the export's own effect and
+    // nothing else, even on the TERMINAL page — stranding a line queued while `/export`
+    // ran, because the `queued_submit` drain below it never ran. The terminal
+    // `Effect::WriteExportFile` owns no slot, so it must fall through to the same drain
+    // every other reply gets; only an INTERMEDIATE page's `Effect::Send` still needs to
+    // return alone (spec §3.1: at most one `Effect::Send` per returned `Vec`).
+    #[test]
+    fn a_line_queued_mid_export_is_sent_once_the_export_completes() {
+        let mut app = app();
+        app.set_session(summary(None));
+
+        let effects = app.issue_export(SessionId::new("s1"), "/does/not/matter.jsonl".to_string());
+        let Effect::Send(request) = effects.into_iter().next().expect("issue_export sends") else {
+            unreachable!("issue_export always returns a Send while the slot is empty");
+        };
+        app.client_mut()
+            .send(request)
+            .expect("the slot is empty at the start of the test");
+
+        // A line typed while the export's page is in flight queues instead of sending
+        // (spec §3.1) and echoes once, at queue time (spec §5.6 (v2)).
+        assert!(
+            app.submit_line("queued during export".to_string())
+                .is_empty(),
+            "queued, not refused: the export's page occupies the slot"
+        );
+        assert_eq!(app.queued_submit(), Some("queued during export"));
+
+        // The export's own (short, empty) page ends the loop.
+        let effects = app.update(frame(json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "result": {"type": "events", "events": [], "next_seq": 0}
+        })));
+
+        // Both the finishing write AND the queued line's dispatch land in the SAME `Vec` —
+        // the write owns no slot, so there is nothing for the queued `turn/submit` to wait
+        // on.
+        assert_eq!(effects.len(), 2, "{effects:?}");
+        assert!(
+            matches!(&effects[0], Effect::WriteExportFile { count: 0, .. }),
+            "the export's finishing write comes first: {effects:?}"
+        );
+        assert_eq!(
+            submitted_text(&effects[1..]),
+            "queued during export",
+            "the queued line was dispatched once the export's own loop released the slot"
+        );
+        assert!(
+            app.queued_submit().is_none(),
+            "the slot is drained, not left stranded behind a page that will never reply \
+             again"
+        );
+    }
+
+    // The other half of Fix 1's constraint: an INTERMEDIATE page's `Effect::Send` still
+    // owns the slot for the next round trip, so it must return ALONE — a queued line stays
+    // queued rather than being drained early into a second `Effect::Send` the single
+    // in-flight slot (tui-crate.md §3.1) forbids.
+    #[test]
+    fn a_line_queued_mid_export_stays_queued_across_an_intermediate_page() {
+        fn filler_event(seq: u64) -> Event {
+            Event {
+                seq: Seq(seq),
+                session: SessionId::new("s1"),
+                at: Timestamp(0),
+                body: EventBody::Journal(JournalEvent::TurnStarted {
+                    turn: TurnId(0),
+                    trigger: TurnTrigger::UserInput,
+                }),
+            }
+        }
+
+        let mut app = app();
+        app.set_session(summary(None));
+
+        let effects = app.issue_export(SessionId::new("s1"), "/does/not/matter.jsonl".to_string());
+        let Effect::Send(request) = effects.into_iter().next().expect("issue_export sends") else {
+            unreachable!("issue_export always returns a Send while the slot is empty");
+        };
+        app.client_mut()
+            .send(request)
+            .expect("the slot is empty at the start of the test");
+
+        assert!(
+            app.submit_line("queued during export".to_string())
+                .is_empty()
+        );
+        assert_eq!(app.queued_submit(), Some("queued during export"));
+
+        // A FULL page (500 — `issue_export`'s own page size) does not end the loop.
+        let page_one: Vec<Event> = (0..500).map(filler_event).collect();
+        let effects = app.update(frame(json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "result": {
+                "type": "events",
+                "events": serde_json::to_value(&page_one).unwrap(),
+                "next_seq": 500
+            }
+        })));
+
+        assert_eq!(
+            effects,
+            vec![Effect::Send(Request::GetEvents {
+                session: SessionId::new("s1"),
+                from_seq: Seq(500),
+                limit: 500,
+                kinds: None,
+            })],
+            "the intermediate page's Send must return alone: {effects:?}"
+        );
+        assert_eq!(
+            app.queued_submit(),
+            Some("queued during export"),
+            "still queued — the slot is occupied by the export's next page, not free"
+        );
+    }
+
+    /// A `Write` that always fails — unlike the `Vec<u8>` writer every other test in this
+    /// module uses, which can never error, this stands in for a real socket whose write
+    /// syscall fails (a broken pipe, a peer that stopped reading). Fix 3 (review,
+    /// 2026-08-23).
+    struct FailingWriter;
+    impl Write for FailingWriter {
+        fn write(&mut self, _buf: &[u8]) -> std::io::Result<usize> {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "simulated send failure",
+            ))
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    // Fix 3, send-failure path (review, 2026-08-23): `issue_export` stashes `self.export`
+    // as soon as `update` DECIDES to send a page — before `perform_effects` actually
+    // attempts the write. A failed write must not leave that stash behind as a zombie: the
+    // reply that would advance or finish the loop can now never arrive, and
+    // `Response::Events` handling trusts `self.export.is_some()` alone to mean "the single
+    // in-flight slot holds this export's own page" (tui-crate.md §3.1).
+    #[test]
+    fn a_failed_send_while_exporting_clears_the_zombie_state() {
+        let mut app = App::new(
+            Client::new(FailingWriter),
+            connected(Capabilities::v1_without_loop()),
+            Box::new(FixedClock(1_700_000_000_000)),
+            "/w".to_string(),
+            Vec::new(),
+        );
+        app.set_session(summary(None));
+
+        let effects = app.issue_export(SessionId::new("s1"), "/does/not/matter.jsonl".to_string());
+        assert!(
+            matches!(
+                effects.as_slice(),
+                [Effect::Send(Request::GetEvents { .. })]
+            ),
+            "{effects:?}"
+        );
+        assert!(
+            app.export.is_some(),
+            "stashed speculatively the moment `update` decided to send — unchanged by \
+             this fix, see `App::abandon_export`'s doc"
+        );
+
+        // `perform_effects` is where the write is actually attempted; here it fails.
+        let control = crate::perform_effects(&mut app, effects);
+        assert_eq!(control, crate::LoopControl::Continue);
+        assert!(
+            app.client_mut().in_flight().is_none(),
+            "a failed write must not fill the slot (client.rs's own invariant)"
+        );
+        assert!(
+            app.export.is_none(),
+            "the zombie must not survive a failed send — a later, unrelated \
+             Response::Events would otherwise be mistaken for this export's own page"
+        );
+    }
+
+    // Fix 3, mid-export session switch (review, 2026-08-23): `set_session` used to clear
+    // `queued_submit`/`fallback_say`/... but not `export`. A zombie export (however one
+    // arises — the test above proves one path) must not survive a switch and hijack the
+    // NEW session's replies.
+    #[test]
+    fn set_session_clears_a_zombie_export_so_the_new_sessions_replies_are_not_hijacked() {
+        let mut app = app();
+        app.set_session(summary(None)); // session "s1"
+
+        // Simulate the zombie directly: the export started against "s1" and, for whatever
+        // reason (a failed send, proven above), is still `Some` with the slot empty.
+        let _ = app.issue_export(SessionId::new("s1"), "/does/not/matter.jsonl".to_string());
+        assert!(app.export.is_some());
+
+        app.set_session(summary_in("s2", "/w", None));
+        assert!(
+            app.export.is_none(),
+            "a session switch must not leave the OLD session's export hijacking the NEW \
+             session's replies"
+        );
+
+        // Proof, not just an internal-state assertion: a reply shaped like `/log`'s now
+        // reaches the chat as inspector output (`Response::Events`'s `None` arm) instead of
+        // being folded into a `self.export` that no longer belongs to "s2".
+        let event = Event {
+            seq: Seq(0),
+            session: SessionId::new("s2"),
+            at: Timestamp(0),
+            body: EventBody::Journal(JournalEvent::TurnStarted {
+                turn: TurnId(0),
+                trigger: TurnTrigger::UserInput,
+            }),
+        };
+        let effects = app.issue_request(Request::GetEvents {
+            session: SessionId::new("s2"),
+            from_seq: Seq(0),
+            limit: 50,
+            kinds: None,
+        });
+        assert!(matches!(
+            effects.as_slice(),
+            [Effect::Send(Request::GetEvents { .. })]
+        ));
+        perform(&mut app, &effects);
+        app.update(frame(json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "result": {
+                "type": "events",
+                "events": serde_json::to_value(std::slice::from_ref(&event)).unwrap(),
+                "next_seq": 1
+            }
+        })));
+        assert!(
+            app.chat()
+                .items()
+                .iter()
+                .any(|i| matches!(i, ChatItem::RawEvent(e) if e.seq.0 == event.seq.0)),
+            "the reply reached the chat as inspector output, proving self.export was None \
+             (not hijacked into a nonexistent export's buffer): {:?}",
+            app.chat().items()
+        );
+        assert!(app.export.is_none());
     }
 }

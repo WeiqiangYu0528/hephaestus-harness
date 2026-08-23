@@ -50,7 +50,8 @@ pub enum Command {
         /// The seqs to fetch.
         seqs: Vec<u64>,
     },
-    /// `/export <path>` — `log/export`.
+    /// `/export <path>` — pages `log/events` from `Seq(0)` and writes the file client-side
+    /// (`log/export` left the wire, gateway-crate.md §9).
     Export {
         /// Destination path.
         path: String,

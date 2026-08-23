@@ -443,7 +443,7 @@ Everything else mirrors a REPL verb, prefixed with `/` so plain text can be `say
 | `/context` | `log/context` | renders `ContextView` as a block in the transcript |
 | `/log [from] [limit] [kind…]` | `log/events` | same grammar as the REPL's `log` |
 | `/seq <n> [n…]` | `log/eventsBySeq` | the provenance walk of cli spec §5.2, one keystroke closer |
-| `/export <path>` | `log/export` | |
+| `/export <path>` | `log/events` (paged from `Seq(0)`) | the command and grammar are unchanged; `log/export` itself left the wire — a client-side page-and-write loop replaced it (gateway-crate.md §9.1, §9.3, amended 2026-08-23) |
 | `/wire` | — | toggle into the raw protocol view: v1's per-event rendering, retained verbatim as a mode (§5.6) |
 | `/help` | — | keys, commands, and the honesty notices |
 | `/quit` | — | restore terminal, drop write half, exit |
@@ -914,8 +914,12 @@ as:
    patched around.
 2. **The coverage checklist**: every protocol method the REPL exercises is reachable from the
    TUI — `initialize`, `session/create|list|resume|close`, `log/append` (fallback arm),
-   `turn/submit`, `log/context|events|eventsBySeq|export`, `stream/subscribe|unsubscribe` — as
-   a test that walks the list, not prose.
+   `turn/submit`, `log/context|events|eventsBySeq`, `stream/subscribe|unsubscribe` — as
+   a test that walks the list, not prose. *(List amended 2026-08-23: `export` dropped —
+   `log/export` left the protocol (gateway-crate.md §9); `/export` now exercises
+   `log/events` like every other paging client, already named here. See
+   `crates/tui/tests/end_to_end.rs`'s `coverage_checklist_every_repl_method_is_reachable_from_a_tui_code_path`,
+   whose 12-method list this describes verbatim.)*
 3. **Any protocol gap found is written into §12** the way cli spec §10 Q1 recorded `last_turn`:
    what a client needed to ask, and why the protocol could not answer. §12 Q5 already holds a
    candidate found at spec time.

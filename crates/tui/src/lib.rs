@@ -86,13 +86,18 @@ pub enum LoopControl {
 
 /// Perform `update`'s effects — the ONLY place effects meet IO (spec §7; plan Global
 /// Constraint 10): [`Effect::Send`] goes to `Client::send` through [`App::client_mut`],
-/// [`Effect::Quit`] is reported as [`LoopControl::Quit`].
+/// [`Effect::Quit`] is reported as [`LoopControl::Quit`], and [`Effect::WriteExportFile`]
+/// writes the finished `/export` file (gateway-crate.md §9.1) — the only local filesystem
+/// write this crate performs.
 ///
 /// `update` emits at most one `Send` per call and only while the in-flight slot is empty
 /// (spec §3.1), so `RequestInFlight` cannot occur here; what CAN occur is an IO error on a
 /// wire whose far end just died. That is surfaced as a transcript error banner — never
 /// dropped, never a panic — and the reader thread's own EOF will deliver
 /// `AppEvent::ServerClosed`, which moves the app to the terminal-error state (plan Task 4).
+/// A failed `Send` also abandons any `/export` in flight (`App::abandon_export`, Fix 3
+/// review 2026-08-23): the reply that would have advanced or finished that loop can now
+/// never arrive, and `ServerClosed` is not guaranteed to follow a single failed write.
 pub fn perform_effects<W: Write>(app: &mut App<W>, effects: Vec<Effect>) -> LoopControl {
     let mut control = LoopControl::Continue;
     for effect in effects {
@@ -101,6 +106,10 @@ pub fn perform_effects<W: Write>(app: &mut App<W>, effects: Vec<Effect>) -> Loop
                 let method = request.method();
                 if let Err(error) = app.client_mut().send(request) {
                     app.push_banner(format!("send {method} failed: {error}"));
+                    // Fix 3 (review, 2026-08-23): a failed write can never be answered, so
+                    // any export mid-flight — this Send's own page, most of the time —
+                    // must not survive as a zombie (`App::abandon_export`'s doc).
+                    app.abandon_export();
                 }
             }
             // The CONTROL path (spec §3.1 narrowed, 2026-08-22; server-crate.md §6.4.4):
@@ -114,6 +123,18 @@ pub fn perform_effects<W: Write>(app: &mut App<W>, effects: Vec<Effect>) -> Loop
                 }
             }
             Effect::Quit => control = LoopControl::Quit,
+            // The `/export` loop's finishing write (gateway-crate.md §9.1) — the one piece
+            // of local, non-wire IO this function performs. `update` only ever accumulated
+            // bytes in memory (`App::on_response`'s `Response::Events` arm); this is where
+            // the filesystem is actually touched, exactly once per export.
+            Effect::WriteExportFile {
+                path,
+                contents,
+                count,
+            } => match std::fs::write(&path, &contents) {
+                Ok(()) => app.push_notice(format!("exported {count} events to {path}")),
+                Err(error) => app.push_banner(format!("export to {path} failed: {error}")),
+            },
         }
     }
     control
