@@ -76,6 +76,21 @@ Ship, roughly in order (1–3 are the critical path; 8 is what makes it a resear
 8. Metrics-as-events + replay runner + Claude Code session importer
 9. Pruning-only compaction (shadow-summary compaction is v1.1)
 
+## 6. GUI — web client + local daemon (added 2026-08-23)
+
+The decision record lives in [docs/design/gui.md](design/gui.md): 22 decisions covering the web
+client, the `gateway` crate that serves it, multi-client attach, and the pre-registered protocol
+additions. Three of those decisions amend rulings made above or in the crate specs, and each
+amends its spec in the same commit:
+
+| Amends | What changes |
+|---|---|
+| server-crate.md §10 Q1 ("one client per process → RULED: one") | Reopened on the revisit trigger it named itself: the TUI and the GUI want to watch one live session at once |
+| 3.7 ("dumb REPL first, then ratatui TUI") | A third client joins, and it is the *primary* one. 3.7's "no hand-rolled rendering" spirit survives — the GUI is React, not a renderer we wrote |
+| 4.4 ("v1 session UX is linear") | Upheld, not amended: sidebar list, one session on screen, no split panes until turns can run concurrently |
+
+---
+
 **Deferred with hypothesis stubs** (each becomes an experiment when it earns its slot):
 subagents · extension-protocol activation (incl. MCP) · skills loading · memory · TUI ·
 todo tool · swappable permission-policy experiments (blast-radius classifier, reviewer model) ·

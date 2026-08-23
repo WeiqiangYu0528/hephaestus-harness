@@ -1,0 +1,1339 @@
+# Implementation Plan — `hephaestus-gateway`
+
+Executable by implementer subagents working test-first. Nineteen tasks in dependency order; each
+is self-contained given the Global Constraints plus that task's own text. The tree compiles and
+`cargo test --workspace` is green **after every task**, not only at the end — sessions die
+mid-flight, so every task must be independently re-launchable from a partially-built tree.
+
+Spec: [docs/design/gateway-crate.md](../design/gateway-crate.md) (2026-08-23) — **authoritative**.
+Its rulings are decided; this plan sequences them and does not re-decide them. Parent decision
+record: [docs/design/gui.md](../design/gui.md), especially §0 (the hypothesis and its
+measurement, binding) and §8 (the order of work). Upstream, all merged:
+[server-crate.md](../design/server-crate.md) (every invariant is a precondition here, especially
+§2.3 and §6.4.3), [cli-crate.md](../design/cli-crate.md) §4, [tui-crate.md](../design/tui-crate.md)
+§2.1. Hard rules: [AGENTS.md](../../AGENTS.md), [CLAUDE.md](../../CLAUDE.md). Experiment charter:
+[docs/experiments/README.md](../experiments/README.md) — the **GUI client (web + daemon)** row's
+hypothesis is binding and Task 19 records this plan's half of its measurement.
+
+**Scope.** Exactly two items from gui.md §8's global order:
+
+| gui.md §8 item | What this plan owns | Tasks |
+|---|---|---|
+| **1 — the `gateway` crate** | WebSocket listener, per-boot secret + Host/Origin fence, daemon registry, embedded static assets, the `--listen` grammar, and the `log/export` removal (`PROTOCOL_VERSION` 2 → 3, spanning `protocol`/`server`/`cli`/`tui`) | 1–17 |
+| **6 — TUI discover-or-start-then-attach** | bare `hephaestus` becomes a daemon client; `--no-daemon` keeps today's pipes | 18–19 |
+
+Everything else in gui.md §8 belongs to a sibling plan:
+[protocol-amendments-gui.md](../design/protocol-amendments-gui.md) owns items 2, 7 and 8 (plus
+item 3), [web-client.md](../design/web-client.md) owns items 4 and 5. Item 6 is deliberately
+sequenced **after** items 2–5, per gui.md §8's own note ("*Deliberately after the daemon has been
+exercised by a second client, not before*"), which makes Part II's precondition a hard cross-plan
+gate — stated in Global Constraint 20 and again at Task 18.
+
+---
+
+## Global Constraints
+
+**Binding. They apply to every task; violating one is a defect even if the tests pass.**
+
+### Inherited — preconditions, not suggestions
+
+1. **`Server` never crosses a thread boundary, and neither does `SessionStore`.** Dispatch is the
+   thread that called `Listener::run`; the accept thread and the transient handshake threads hold
+   neither (spec §2.1, §2.2; server-crate.md §6.4.3, §2.3). This is not a preference — `Server`
+   holds an `Rc<RefCell<ControlInbox>>` during a turn (`crates/server/src/controls.rs:513-523`)
+   and is therefore not `Send`. No `Arc<Mutex<Server>>`, no second `SessionStore`, no second
+   `rusqlite::Connection`: spec §2.2's table rejects all three by name.
+2. **`gateway` is not a dispatcher, not a store, not a second protocol, not a proxy** (spec §1.4).
+   Its only protocol knowledge is that a frame is one line of UTF-8 ending in `\n` — the same
+   knowledge `transport.rs` already encodes. No `match` on `Request`, no `ServerMessage`
+   construction after the socket is up, no version check of its own (§ *Version accounting*
+   below), no path rewriting.
+3. **`server::transport` is untouched, byte for byte.** `serve`
+   (`crates/server/src/transport.rs:108`), `serve_stdio` (`:281`), `write_message` (`:301`),
+   `read_message` (`:344`) and `parse_line` (`:351`) all stay exactly where they are and keep
+   their bodies (spec §10, §14). Exactly one exception, and it is a deletion: `serve_stdio`'s
+   `log/export` precondition paragraph (`:270-280`), whose subject Task 2 removes (spec §9.3,
+   §10 reason 4). A task that seems to need a change inside `transport.rs` is a plan defect to
+   raise, not a licence.
+4. **One admitted WebSocket connection at a time, refused loudly.** A second is fenced, secret-
+   checked, upgraded, then closed with `Close(1013, …)` naming the stage that removes the limit
+   (spec §2.3). Static asset requests stay concurrent. The mechanism is one `AtomicBool` and one
+   `compare_exchange` in one place, so that gui.md §8 item 2 can **delete** it rather than change
+   it (protocol-amendments-gui.md §7). Nothing else in this crate may learn that there is a
+   connection count.
+5. **The fence is unconditional and comes before everything.** Bind `127.0.0.1` only — any other
+   bind is a typed `Listener::bind` error, never a warning; then `Host`, then `Sec-Fetch-Site`,
+   then `Origin`, then the secret, and only then the route (spec §4.1 steps 4–5, §5.4). Every
+   rejection answers `403 Forbidden`, `Connection: close`, `Content-Type: text/plain`, body
+   exactly `forbidden`, and names no failed check (spec §5.5). Static assets are unauthenticated
+   and that is deliberate (spec §5.3).
+6. **The secret is a type property, not a discipline** (spec §5.2). `Secret` has a hand-written
+   `Debug` printing `Secret(<redacted>)`, no `Display`, no `Serialize` of its own; comparison is
+   constant-time over the full length after a length check; it is never echoed in the `101`'s
+   `Sec-WebSocket-Protocol`, never in a URL path or query, never in a log line. It reaches a
+   browser only through a URL **fragment** (spec §5.6).
+7. **Determinism reaches the wire here.** No `HashMap`/`HashSet` anywhere iteration order can
+   reach an event, a serialized value, or a rendered string (CLAUDE.md; spec §4.2, §6.2, §7.1).
+   The route table is a `&[(&str, Route)]` slice, the asset table is a sorted `&[Asset]` binary-
+   searched, and `DaemonRecord` is a derived struct whose declaration order *is* its serialization
+   order — never a map.
+8. **Constants cite provenance, enforced by a test.** Every `pub const` lives in
+   `crates/gateway/src/config.rs` with a comment containing the literal string `PROVENANCE:`
+   naming a concrete incident or a peer-harness default, and a test reads that file's own source
+   and fails without one (spec §11). This is `core::config`'s discipline copied verbatim
+   (`crates/core/src/config.rs:1-6`, `every_constant_has_a_provenance_comment` at `:115-158`) —
+   copied, not shared, so the rule stays auditable by reading one file per crate. "Seemed
+   reasonable" is not provenance; `DISCOVERY_ATTEMPTS` is the one constant whose provenance is
+   the literal string `PROVENANCE: NONE.` plus the reason it is invented (spec §11).
+
+### Dependencies — the answer is no
+
+9. **The boundary map's exact rows, and nothing else.** Task 1 applies spec §1.2 verbatim:
+
+   ```python
+   # ALLOWED
+   "gateway": {"server", "protocol", "events"},
+   "cli":     {"server", "protocol", "events", "tui", "gateway"},   # was: no "gateway"
+   # EXTERNAL
+   "gateway": {"tungstenite", "serde", "serde_json"},
+   # DEV_ALLOWED — no row. See Constraint 10.
+   ```
+
+   `gateway` may name `server` where `tui` may not, because it *drives*
+   `server::transport::serve`; `tui` speaks the wire alone (tui-crate.md §2.1,
+   `scripts/check_boundaries.py:23`). `cli` gains `gateway` because it is the only crate that
+   both starts a daemon and attaches to one (spec §1.2).
+   **An unlisted dependency is a plan defect to raise, never a constraint to reinterpret.** If a
+   task appears to need `libc`, `getrandom`, `httparse`, `sha1`, `base64`, `include_dir`,
+   `rust-embed`, `url`, `tokio` or anything else, stop and report it: each is refused by name in
+   spec §1.2, §4.1, §5.2, §7.1 or §8.5, with the reason.
+10. **No `DEV_ALLOWED` row for `gateway` in this plan.** The layer-2 suite (Task 16) drives a real
+    `Server` built from `EchoIngredients`, which `server` already re-exports
+    (`crates/server/src/lib.rs:19` via `pub use dispatch::*`; `crates/tui/tests/end_to_end.rs:42-44`
+    imports it that way), so unlike `tui` this crate's tests never name a `core` type (spec §1.2).
+    web-client.md §10.2's `crates/gateway/examples/scripted_daemon.rs` **will** need one —
+    `"gateway": {"core"}`, landing with web-client-plan.md Task 2 (its Amendment 4) at gui.md §8
+    item 5, not here. See Amendment A5. Until then the crate genuinely has no dev-only internal
+    edge, and a task that reaches for one is a plan defect to raise.
+11. **No `[build-dependencies]`.** `check_boundaries.py:99-102` folds build-dependencies into
+    `shipped_deps`, so a proc-macro embedder would have to be declared and defended like any other
+    dependency — for a 40-line script. `build.rs` is std-only (spec §1.2, §7.1).
+12. **No async runtime.** `std::thread`, `std::sync::mpsc`, and blocking syscalls only. No
+    `tokio`, `async-std`, `futures`; no `tokio-tungstenite`, no `axum`. This is a workspace
+    invariant (CLAUDE.md), not a preference, and it is not re-argued per crate (spec §2, following
+    tui-crate.md §3's precedent). The thread census is fixed by spec §2.1: two permanent (accept,
+    dispatch), one transient per accepted TCP socket, and the two `serve` already spawns per
+    admitted connection. A task that wants a third permanent thread is a plan defect to raise.
+13. **`cargo test --workspace` must never require Node.** A missing `web/dist` makes the asset
+    table empty, the binary still builds, and `GET /` answers `503` with a plain-text body naming
+    the build command (spec §7.1, §7.2; web-client.md §2.3 item 5). No `build.rs` may shell out to
+    a JavaScript toolchain. This is load-bearing: `cargo test --workspace` is CLAUDE.md's gate and
+    no other crate requires Node.
+
+### Process — how a task is done
+
+14. **Test-first.** Write the failing test, watch it fail, then implement. Inline
+    `#[cfg(test)] mod tests` for everything in §13.1's table; integration suites in
+    `crates/gateway/tests/` (Task 16) and the existing `crates/{cli,tui}/tests/` (Tasks 2, 18).
+15. **No sleeps in tests. Anywhere.** Every wait is a blocking read with a deadline
+    (`TcpStream::set_read_timeout`) or a `recv_timeout`, so a hang fails loudly with a message
+    instead of hanging quietly (spec §13; the discipline `crates/tui/tests/end_to_end.rs:22`
+    states — "loud deadlines instead of silent hangs"). `thread::sleep` in a test file is a defect
+    even if the test passes. Timing-dependent constants (`IDLE_TICK`, the approval timeout, the
+    probe timeout) are injected, never waited out.
+16. **Crate lints and edition.** `crates/gateway/src/lib.rs` opens with `#![forbid(unsafe_code)]`
+    and `#![deny(missing_docs)]`; edition 2024, default `cargo fmt` style (spec §1.2). Restated
+    because this is the crate that parses attacker-shaped bytes and therefore the one where
+    someone reaches for `unsafe` to skip a bounds check — every parse here is over `&[u8]` or
+    `&str` with std's own bounds, and the one genuinely hostile parser (RFC 6455 framing) is the
+    dependency.
+17. **Every task ends green on:**
+    ```bash
+    cargo test -p hephaestus-gateway          # from Task 1 on
+    cargo test --workspace                    # every task
+    cargo clippy --all-targets -- -D warnings
+    python3 scripts/check_boundaries.py
+    ```
+18. **Do not implement outside the task's listed files.** A type needed from a later task is a
+    plan bug — report it rather than inventing it. A ruling the spec does not make is a question
+    to raise, not a decision to take quietly.
+19. **`PROTOCOL_VERSION` bumps by exactly one per commit that changes the vocabulary, and is never
+    bumped ahead of a change** (protocol-amendments-gui.md §6.2). This plan bumps it exactly once,
+    in Task 2. See § *Version accounting*.
+20. **Part II (Tasks 18–19) has a hard cross-plan precondition:** gui.md §8 items 2, 3, 4 and 5
+    must have landed. Item 2 in particular — until Amendment A deletes the `1013` refusal
+    (Constraint 4), a TUI that attaches to the daemon cannot coexist with a browser tab, which is
+    the exact failure spec §2.2 predicts ("*stage 1 cannot serve the browser and the TUI at
+    once*"). Do not start Task 18 against a tree where `gateway`'s busy flag still exists.
+
+---
+
+## Version accounting
+
+Three constants, all fail-closed, none with an N-1 window (server-crate.md §2.2, §5.2;
+`crates/protocol/src/lib.rs:22-23`). Today: `protocol::PROTOCOL_VERSION = 2`
+(`crates/protocol/src/lib.rs:37`), `events::SCHEMA_VERSION = 1` (`crates/events/src/lib.rs:42`),
+`server::DB_SCHEMA_VERSION = 1` (`crates/server/src/schema.rs:14`).
+
+**The global sequence**, folding this plan's bump into protocol-amendments-gui.md §6.1's table.
+Its accounting is deliberately *relative* — "each amendment adds one to whatever it finds" (§6.2)
+— and this plan's bump is the one that lands first, so every later bump counts from 3, not 2.
+
+| Order | gui.md §8 item | Change | `PROTOCOL_VERSION` | `SCHEMA_VERSION` | `DB_SCHEMA_VERSION` | Owner |
+|---|---|---|---|---|---|---|
+| 1 | **1** | `log/export`, `Response::Exported`, `Capability::Export` **removed** (spec §9.3) | **2 → 3** | 1 | 1 | **this plan, Task 2** |
+| 2 | 2 | Amendment A — `Notification::ApprovalResolved` | 3 → 4 | 1 | 1 | protocol plan |
+| 3 | 3 | Amendment D — `models/list` — plus the workspace root on `Initialized` | 4 → 5 *(one commit)* | 1 | 1 | protocol plan |
+| 4 | 4, 5 | `ts-rs` codegen; web client | no bump | 1 | 1 | web-client plan |
+| 5 | **6** | **TUI discover-or-start-then-attach** | **no bump** | 1 | 1 | **this plan, Task 18** |
+| 6 | 7 + 8 | Amendments B + C, batched | 5 → 6 | 1 → 2 | 1 → 2 | protocol plan |
+
+**What can batch.** Only one thing, and it is not this plan's: protocol-amendments-gui.md §6.2
+rules that B and C **may** share a commit, and recommends it, because each `SCHEMA_VERSION` bump
+makes every existing session unreadable and each `DB_SCHEMA_VERSION` bump destroys the whole local
+database — landing them apart costs a developer their working sessions twice for no benefit. If
+they land apart, row 6 becomes 5 → 6 → 7 / 1 → 2 → 3 / 1 → 2 → 3. Row 3 is one commit and
+therefore one bump; if the workspace root ships separately from `models/list`, it is two.
+
+**Nothing in this plan batches.** Task 2's bump is the only vocabulary change across all nineteen
+tasks: Tasks 1 and 3–17 add a transport and a listener, not a protocol (spec §14: "*Protocol
+deltas in this change, stated honestly and in full: … Nothing is added*"), and Task 18 adds
+nothing at all — which is the item-6 half of the §0 measurement (Task 19).
+
+**What a mismatched client sees.** `initialize` answers `-32002` with
+`ErrorData::VersionMismatch { which: Protocol, found, expected }`
+(`crates/server/src/dispatch.rs:479-488`; `crates/protocol/src/error.rs:40, 85-92`), the connection
+is never marked handshaken, and every subsequent method answers `NotInitialized`. Over a
+WebSocket that arrives as an ordinary JSON-RPC error frame, **not** a close code: the gateway has
+no protocol knowledge (Constraint 2) and must not add a version check of its own. There is exactly
+one place a version is compared outside `server`, and it is not on the wire — `DaemonRecord`
+carries `protocol_version` and `schema_version` so a *CLI* client can refuse a daemon it cannot
+speak to **before** opening a socket (spec §6.2, §8.3's last failure row), comparing the record
+against its own compiled constants. Both in-repo clients compile against `PROTOCOL_VERSION`, so
+the in-repo cost of the bump is zero; the out-of-repo cost is a browser tab that must reload,
+which web-client.md §4.2 already owns.
+
+---
+
+# Part I — gui.md §8 item 1: the `gateway` crate
+
+## Task 1: Crate scaffold, the boundary rows, the constants, and the two pinned `tungstenite` calls
+
+**Files:** `crates/gateway/Cargo.toml`, `crates/gateway/src/lib.rs`,
+`crates/gateway/src/config.rs`, workspace `Cargo.toml`, `scripts/check_boundaries.py`.
+
+Create `hephaestus-gateway` as a library crate: the Constraint 16 lint block, crate docs citing
+spec §1, workspace membership, and **exactly** the dependency set of Constraint 9 —
+`hephaestus-server`, `hephaestus-protocol`, `hephaestus-events`, `serde`, `serde_json`, and
+`tungstenite = { version = "0.28", default-features = false, features = ["handshake"] }`.
+`lib.rs` exposes crate docs and empty module skeletons (`http`, `route`, `fence`, `auth`, `ws`,
+`assets`, `registry`, `client`, `listen`, `config` — spec §1.3's map) with no logic.
+
+`config.rs` lands whole, in one place, because §11 is a rule about *auditability by reading one
+file*: `SECRET_BYTES`, `PROBE_TIMEOUT`, `DAEMON_START_TIMEOUT`, `IDLE_SHUTDOWN`, `IDLE_TICK`,
+`HEAD_READ_TIMEOUT`, `MAX_HEAD_BYTES`, `MAX_INBOUND_MESSAGE_BYTES`, `MAX_PENDING_HANDSHAKES`,
+`DISCOVERY_ATTEMPTS`, `EXIT_DAEMON_EXISTS` — each with the value and the `PROVENANCE:` text spec
+§11's table gives it, verbatim, including `DISCOVERY_ATTEMPTS`' `PROVENANCE: NONE.` and its
+pointer to [Q5](#open-questions-and-where-each-one-goes).
+
+**The boundary map edit and the starting state it creates.** Applying spec §1.2's rows to
+`scripts/check_boundaries.py` (ALLOWED at `:14`, DEV_ALLOWED at `:33`, EXTERNAL at `:54`) before
+`crates/gateway/` exists makes the script fail with `gateway: declared in ALLOWED map but missing
+from crates/` and the matching EXTERNAL line (`check_boundaries.py:128-130`). **That failure is
+this plan's starting state, not a defect** — the same state tui-crate-plan.md Global Constraint 6
+documents — and this task clears it by landing the crate in the same change. Do the map edit and
+the crate creation in one task for exactly that reason; do not split them.
+
+**Q6 is resolved by this task, by compiling the two calls** (spec §16 Q6 demands it "before the
+plan's first task"). Verified against the crate source in the local registry: in tungstenite
+**0.28.0**, `tungstenite::handshake::derive_accept_key(&[u8]) -> String` is public at
+`src/handshake/mod.rs:117` behind the `handshake` feature (its own doc names
+`WebSocket::from_raw_socket` as the intended companion), and
+`WebSocket::from_raw_socket(stream, Role::Server, Option<WebSocketConfig>)` is public and
+ungated at `src/protocol/mod.rs:178`. The `handshake` feature pulls `data-encoding`, `http`,
+`httparse`, `sha1`; the unconditional deps are `bytes`, `log`, `rand`, `thiserror`, `utf-8`. No
+TLS feature is enabled. Record the pinned version in `Cargo.toml` and in §1.2's comment; the
+`sha1` + `base64` fallback §16 Q6 names — and the two extra `EXTERNAL` rows it would cost — is
+**not** needed.
+
+**Tests first:**
+1. `derive_accept_key(b"dGhlIHNhbXBsZSBub25jZQ==") == "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="` — RFC 6455's
+   own example, which is also the exact pair in spec §12(c)'s worked example. This is the Q6
+   resolution as an assertion: it pins the API, the feature set and the version in one line, and
+   it fails at compile time if a later bump moves either symbol.
+2. `every_constant_has_a_provenance_comment`, reading `include_str!("config.rs")` — a direct port
+   of `crates/core/src/config.rs:115-158`, including its "checked at least N constants" guard so
+   the test cannot silently check nothing (Constraint 8).
+
+**Done:** `cargo check --workspace` green; `python3 scripts/check_boundaries.py` returns to green
+(the transient failure above ends here); `cargo doc -p hephaestus-gateway` builds with no
+missing-docs error; `Cargo.lock` carries the pinned `tungstenite` and no TLS crate.
+
+## Task 2: `log/export` leaves the wire — `PROTOCOL_VERSION` 2 → 3
+
+**Files:** `crates/protocol/src/{request.rs,response.rs,rpc.rs,lib.rs}`,
+`crates/server/src/{dispatch.rs,transport.rs}`, `crates/cli/src/{repl.rs,render.rs,command.rs}`,
+`crates/tui/src/{command.rs,screens/session.rs,app.rs,render.rs}`,
+`crates/tui/tests/end_to_end.rs`, `crates/cli/tests/end_to_end.rs`,
+`docs/design/server-crate.md` (§10 Q7).
+
+Spec §9 rules it, §9.1 gives the ruling, §9.3 gives the exact change list, and gui.md §6.2 (as
+amended 2026-08-23) is the parent decision. **This task is atomic by construction** — deleting a
+`Request` variant breaks four crates at once and there is no intermediate state where the tree
+compiles — so it is one task and it must not be split. It lands before anything can accept a
+network connection (Task 14), which is what gui.md §6.2 means by "must be fixed first".
+
+`protocol`: delete `Request::ExportJsonl` (`request.rs:101-103`) and its arms in `capability()`
+(`:195`), `session()` (`:224`), `method()` (`:247`), plus the `"log/export"` entry in `METHODS`
+(`:272`) and the round-trip fixture at `:377-381`. Delete `Response::Exported` (`response.rs:90`,
+`:283`). Delete `Capability::Export` (`rpc.rs:211`) and its entries in `v1_without_loop` (`:254`)
+and `v1_with_controls` (`:284`) and its two occurrences inside
+`v1_capabilities_split_matches_the_spec` (`:457`, `:475`).
+`PROTOCOL_VERSION` 2 → 3 (`lib.rs:37`), with a `2 → 3` paragraph in the constant's own doc block
+matching the style of the `0 → 1` and `1 → 2` ones already there (`lib.rs:22-36`), citing spec §9.
+
+`server`: delete the dispatch arm (`dispatch.rs:596-601`) and fix the two docs and three tests
+that name it (`:881`, `:2298`, `:2909`, `:2979-2984`, `:3063-3070`). **Keep**
+`SessionStore::export_jsonl` (`store.rs:1213-1218`), its round-trip test (`:2726-2745`), and
+`events::write_jsonl` (`crates/events/src/storage.rs:107-114`): they are the in-process API, and
+what changes is that no wire request can reach them (spec §9.3). Delete `serve_stdio`'s
+`log/export` precondition paragraph (`transport.rs:270-280`) — its subject is gone (spec §10
+reason 4). Constraint 3 otherwise holds: no other byte of `transport.rs` moves.
+
+`cli` and `tui`: `export <path>` (`crates/cli/src/command.rs:180-188`, handler at
+`crates/cli/src/repl.rs:632-647`) and `/export <path>` (`crates/tui/src/command.rs:137-145`,
+request at `crates/tui/src/screens/session.rs:242`, response at `crates/tui/src/app.rs:1277-1280`)
+keep their argv/slash grammar and their `exported N events to PATH` notice, and become a
+**page-and-write loop over `log/events`** from `Seq(0)`: `Request::GetEvents { session, from_seq,
+limit, kinds: None }`, writing `serde_json::to_writer(&event)` then `b"\n"` per event, repeating
+until a short page. Page size `500`, as a literal with a comment citing spec §12(e)'s worked
+example — matching the existing `limit: 50` literals' style (`crates/cli/src/command.rs:356`,
+`crates/tui/src/command.rs:262`); do **not** add a `pub const`, since the provenance test reads
+only `core/config.rs` and `gateway/config.rs`. The TUI's loop must respect the one-request-in-
+flight slot (tui-crate.md §3.1) — each page is a separate request, answered before the next is
+sent, never pipelined. Delete `Capability::Export`'s label rows (`crates/cli/src/render.rs:484`,
+`crates/tui/src/render.rs:245`).
+
+Then amend server-crate.md §10 Q7 (`docs/design/server-crate.md:1403-1407`) in place, dated
+2026-08-23, to **RESOLVED: removed** with a pointer to gateway-crate.md §9 — CLAUDE.md requires
+the spec change in the same commit, and §9 explicitly calls Q7 "now forced".
+
+**Tests first:**
+1. `protocol`'s existing `methods_census` (`request.rs:611-630`) is the tripwire and needs no new
+   test: it asserts `METHODS` and `method()` agree **in both directions**, so a half-finished
+   deletion fails. Add one assertion that `Request::is_known_method("log/export")` is `false`.
+2. A `server` transport-level test that a raw `{"jsonrpc":"2.0","id":3,"method":"log/export",…}`
+   line answers **`-32601 MethodNotFound`** — the correct code for "not in this protocol version
+   at all" (server-crate.md §5.6), and deliberately distinct from `-32000 NotYetServed`, which
+   would falsely promise a later build serves it (spec §9.3, §12(f)).
+3. Both capability tests — `v1_capabilities_split_matches_the_spec` (`rpc.rs:450`) and
+   `v1_with_controls_partitions_the_same_universe` — stay green over the **smaller universe**:
+   `Export` is in neither `served` nor `not_yet_served`, in either split, and the two splits still
+   partition the same set.
+4. `crates/tui/tests/end_to_end.rs`'s export assertion (`:435-526`) keeps asserting **the export
+   file exists** — the file is now written by the client, which is the point (spec §9.3) —
+   strengthened to assert every line decodes as an `Event` with `seq` ascending from 0, so
+   "the client writes the same bytes" is proven rather than assumed.
+5. The TUI coverage checklist (`crates/tui/tests/end_to_end.rs:1082-1099`) drops `"log/export"`
+   from the 13-method REPL list and stays a **set equality** — the assertion is that the TUI
+   emits nothing beyond the list, and removing a method must shrink both sides together.
+   The canned `/export` reply at `:962-963` becomes a canned `log/events` page.
+6. `crates/cli/tests/end_to_end.rs:123-172` keeps asserting the file's line count matches the
+   reported count; only the mechanism underneath changes.
+
+**Done:** `cargo test --workspace` green; `grep -rn "log/export\|Capability::Export\|ExportJsonl\|Response::Exported" crates/`
+finds nothing outside a comment that says it was removed; `PROTOCOL_VERSION` is 3 and its doc
+block explains why; server-crate.md §10 Q7 reads as resolved.
+
+## Task 3: `http.rs` — reading and answering an HTTP/1.1 head
+
+**Files:** `crates/gateway/src/http.rs`.
+
+Spec §4.1 rules it. `parse_head(&[u8]) -> Result<RequestHead, HeadError>` and the response
+writers, all pure. Hand-rolled `str` splitting, **no `httparse`**: this follows `endpoint_label`'s
+no-url-crate precedent (tui-crate.md §5.8, `crates/cli/src/main.rs:435-445`), and it is not the
+security-sensitive parser — that is the RFC 6455 frame codec, which is why *that* is the
+dependency (spec §1.2). The head reader itself (the socket-facing loop that stops at
+`\r\n\r\n`, caps at `MAX_HEAD_BYTES`, and bounds itself with `HEAD_READ_TIMEOUT`) is Task 11's;
+this task owns the pure parse over a `&[u8]` the caller already has, plus the classification of
+the four failures: over cap → `431`, malformed → `400`, missing terminator → a distinguishable
+`Incomplete`, and timeout → close with no response (a slowloris gets nothing to parse).
+
+`RequestHead` carries method, raw target, percent-decoded path, and the headers as a
+`Vec<(String, String)>` with case-insensitive lookup — a `Vec`, not a map (Constraint 7).
+Duplicate `Host` → `400`. Obsolete line folding → `400`. A header with no colon → `400`. A
+malformed `%`-escape in the target → `400` (deepseek returns exactly that from its own
+last-resort guard and keeps the process alive, `packages/host/webserver/src/index.ts:170-180`).
+
+The response writers emit the status line, the headers, and the body for the fixed set this crate
+answers: `101`, `200`, `403`, `404`, `405` (with `Allow`), `426` (with `Connection: Upgrade` and
+`Upgrade: websocket`), `431`, `503`. They take a `&mut dyn Write` so they are testable against a
+`Vec<u8>`.
+
+**Tests first:** request-line variants (`GET / HTTP/1.1`, `HEAD`, `POST`, a missing version, a
+two-token line); missing `\r\n\r\n`; a head one byte over `MAX_HEAD_BYTES`; duplicate `Host`;
+obsolete line folding; a header with no colon; `%2e%2e%2f` decodes and `%zz` is `400`; header
+lookup is case-insensitive and preserves duplicate-detection; each response writer's exact bytes,
+including that a `403` body is exactly `forbidden` with `Connection: close` (Constraint 5) and
+that `405` always carries the right `Allow`.
+
+**Done:** the module compiles with no `use std::net`; every function is a pure function of bytes;
+`grep -n 'HashMap' crates/gateway/src/http.rs` finds nothing.
+
+## Task 4: `route.rs` — the §4.2 table
+
+**Files:** `crates/gateway/src/route.rs`.
+
+Spec §4.2, exactly: `route(method, path) -> Route` over a `&[(&str, Route)]` slice, exact-match
+first and then the single fallback — a slice, never a map (Constraint 7). `Route` names
+`Upgrade` (`GET /rpc` with a valid `Upgrade: websocket`), `UpgradeRequired` (`GET /rpc` without
+it → `426`), `Health` (`GET`/`HEAD /healthz`), `Reserved` (`/blob/{hash}`), `Asset`, and
+`MethodNotAllowed { allow }`.
+
+`/rpc` is an **exact path, never a prefix**. `/blob/{hash}` is **reserved and answered by
+nothing** in v1: it is listed so it is reserved from the SPA fallback from day one, exactly as
+openclaw reserves its namespaces (`src/gateway/control-ui-routing.ts:65-97`) — a stage-7 route
+that stage 1 answers with `index.html` is a bug waiting for a schedule. It arrives with
+`ContentBlock::Image` (gui.md §8 item 7; protocol-amendments-gui.md Ruling B3a; web-client.md
+§2.3 item 6). Reserved means: not the SPA fallback, and not a `404` that a client could mistake
+for a missing asset — answer `503` with the same "not in this build" shape the empty asset table
+uses, or `404`; **choose one, name it in the module doc, and pin it with the test below**. The
+spec reserves the route and does not name the answer; this plan's ruling is `404` (it is a route
+that does not exist yet, and `503` is spec §7.1's reserved meaning for "the bundle was never
+built").
+
+**Tests first:** the whole §4.2 table as a table-driven test, one row per line of the spec's
+table, including: `GET /rpc` with upgrade headers → `Upgrade`; `GET /rpc` without → `426` with
+both headers; `POST /rpc` → `405 Allow: GET`; `GET`/`HEAD /healthz` → `Health`; `PUT /healthz` →
+`405 Allow: GET, HEAD`; `/blob/abc123` → `Reserved` for every method; `/rpcx` and `/rpc/` are
+**not** the upgrade route; `/sessions/01JD8` → `Asset`; `POST /` → `405 Allow: GET, HEAD`.
+
+**Done:** adding a route means adding a row and a test row; the module has no knowledge of
+whether an asset exists (that is Task 8) and no knowledge of auth (that is Tasks 5–6).
+
+## Task 5: `fence.rs` — the DNS-rebinding gate
+
+**Files:** `crates/gateway/src/fence.rs`.
+
+Spec §5.4 rules it and §5.1 says why loopback is not a trust boundary. `FenceConfig { port,
+dev_origin: Option<String> }`, `Verdict`, and `fence::decide(&RequestHead, &FenceConfig) ->
+Verdict` — pure, and applied to **every** request, upgrade and asset alike, **before** the secret
+check and **before** routing (spec §4.1 step 4).
+
+In order: `Host` must be present and must be `127.0.0.1:PORT`, `localhost:PORT` or `[::1]:PORT`
+for this listener's actual bound port — missing, unparsable, or anything else refuses, and this
+check is unconditional because it is the DNS-rebinding gate. Then `Sec-Fetch-Site`, if present,
+must not be the literal `cross-site`. Then `Origin`, if present, must equal `http://` + the
+accepted `Host`, or the single `--dev-origin` value if one was named (spec §7.5) — **one value,
+not a list, no wildcard, and no `Access-Control-Allow-Origin` is ever emitted**, because this is
+an `Origin` allowlist and not CORS. An absent `Origin` passes: a non-browser client sends none,
+and the Host fence above already bound the request.
+
+The bind-address half of §5.4 point 1 is Task 11's (`Listener::bind` refuses any non-loopback
+bind with a typed error); this module owns points 2–4.
+
+**Tests first:** the full cross-product of `Host` × `Origin` × `Sec-Fetch-Site` from §13.1,
+including — absent `Origin` passes; `Origin` present and mismatched fails; `Host: evil.com`
+fails **even with a good secret** (the fence runs first, so this test constructs no secret at
+all); `Host` naming the wrong port fails; `Host` absent fails; two `Host` headers never reach
+here (Task 3 already `400`s them) and a test pins that ordering; `Sec-Fetch-Site: cross-site`
+fails while `same-origin`, `same-site`, `none` and an absent header pass; `--dev-origin` admits
+exactly one extra value and no wildcard, and does not widen `Host`.
+
+**Done:** every branch returns a `Verdict` with no detail about which check failed (the *caller*
+logs the failed check to the daemon log with the peer port and no header values, spec §5.5 — that
+wiring is Task 11's); `decide` takes no `&Secret` and cannot.
+
+## Task 6: `auth.rs` — `Secret`, the constant-time check, and the two carriers
+
+**Files:** `crates/gateway/src/auth.rs`.
+
+Spec §5.2 (the secret) and §5.3 (where it is checked). `Secret::mint()` reads exactly
+`SECRET_BYTES` from `/dev/urandom` — a short read is a hard error, because a partially-filled
+secret is worse than no daemon — and renders 64 lowercase hex characters. No `getrandom`
+dependency: v1 is Unix-only by ruling (CLAUDE.md), so portability we have already declined is not
+worth an `EXTERNAL` row (Constraint 9). Hex rather than base64url because RFC 6455 requires a
+subprotocol name to be an RFC 7230 `token`.
+
+`Secret` is the Constraint 6 type: hand-written `Debug` printing `Secret(<redacted>)`, no
+`Display`, no `Serialize` impl of its own. Comparison is constant-time — a length check, then a
+byte-wise XOR folded into one accumulator over the full length, compared once. `subtle` is not a
+dependency; the fold is six lines (codex uses `constant_time_eq_32`,
+`app-server-transport/src/transport/auth.rs:283-290`; openclaw a constant-time
+`verifyPairingToken`, `src/infra/pairing-token.ts:14-17`; hermes `hmac.compare_digest`,
+`hermes_cli/web_server.py:15436-15441`; opencode's plain `===` is the outlier, three to one).
+
+`auth::check(&RequestHead, &Secret, Carrier) -> Verdict` accepts **two carriers, one comparison**:
+
+- **`Sec-WebSocket-Protocol`** on `/rpc` (spec §5.3). The client requests `hephaestus.v1` and
+  `hephaestus.auth.<64 hex>`; the server checks the second and echoes back **only**
+  `hephaestus.v1`, so the secret is never written into the response. The grammar is a
+  comma-separated token list with optional whitespace; a missing `hephaestus.v1`, a missing
+  `hephaestus.auth.` token, more than one auth token, or a non-hex/wrong-length payload all
+  refuse.
+- **`Authorization: Bearer <64 hex>`** on `/healthz` (spec §6.4: the probe is "`GET /healthz` with
+  the record's secret in an `Authorization: Bearer` header"). §5.3's ruling sentence names only
+  the subprotocol carrier because it is written about the *upgrade*; §4.2 makes `/healthz`
+  "auth-gated like everything else" and a plain `GET` has no subprotocol to ride. Recorded as
+  Amendment A10 rather than left implicit.
+
+Never per frame, never in the URL path or query (spec §5.3's rejected-alternatives table names
+what `?token=` cost opencode and jcode). Static assets are never checked.
+
+**Tests first:** missing subprotocol header; a subprotocol list without `hephaestus.v1`; wrong
+secret; right secret; **a secret of the right length differing only in the last byte** (the
+constant-time path — the test asserts the verdict, not the timing); uppercase hex is refused;
+a 63- and a 65-character payload refused; the echoed subprotocol is exactly `hephaestus.v1` and
+**never** contains the secret; `Authorization: Bearer <good>` passes on the health carrier and a
+subprotocol carrying the same secret does **not** satisfy the health carrier (and vice versa);
+`Secret`'s `Debug` renders `Secret(<redacted>)`; the type has no `Display` (a compile-fail note
+in the module doc, plus a test that `format!("{:?}", secret)` contains none of the hex); and
+`mint()` twice yields different values of exactly 64 lowercase hex characters.
+
+**Done:** `grep -n 'Display' crates/gateway/src/auth.rs` finds only the prose saying there is
+none; no function in the module takes or returns the raw bytes as a `String` that could be
+formatted by accident.
+
+## Task 7: `ws.rs` — the `101`, the two adapters, and the control frames
+
+**Files:** `crates/gateway/src/ws.rs`.
+
+Spec §3 rules the framing and §2.4 rules the write mutex. This is the module that turns a
+WebSocket into the `(impl BufRead + Send, impl Write + Send)` pair `serve` already takes
+(`crates/server/src/transport.rs:108`).
+
+The `101`: compute `Sec-WebSocket-Accept` with `derive_accept_key` (pinned in Task 1), write the
+response head with Task 3's writer, then take the socket over with
+`WebSocket::from_raw_socket(stream, Role::Server, None)` — no re-read and no peek, because
+neither a `GET` nor an upgrade has a body, so the socket is positioned exactly at the first frame
+(spec §4.1).
+
+`WsWrite` is the cloned `TcpStream` plus the tungstenite frame writer, behind `Arc<Mutex<_>>`.
+**The lock is taken for the duration of one frame write and never across a blocking read** (spec
+§2.4). This is not the shared-state mutex server-crate.md §2.3 refuses: it serializes a *file
+descriptor* so two threads cannot interleave the bytes of two frames — there is no invariant a
+caller could forget. The read half is an owned handle from `TcpStream::try_clone()`.
+
+`WsReader: Read` yields each text frame's payload followed by a **synthetic `\n`**, so the
+caller's `BufReader` makes `read_until(b'\n')` yield exactly one line. `WsWriter: Write` buffers
+until `\n`, then emits one text frame carrying the bytes before it — exact rather than heuristic,
+because `write_message` is the only producer and it writes the JSON, then `b"\n"`, then flushes
+(`crates/server/src/transport.rs:312-314`). `flush()` with a non-empty, newline-free buffer is a
+**defect**: return `InvalidData` rather than emit a partial frame — a tripwire, not a tolerance.
+
+**Read leniently** (spec §3.1): a frame carrying newline-joined messages is accepted (the reader
+appends its `\n` and `read_until` simply yields several lines), and a payload's trailing newline
+is not a frame (`serve`'s reader already skips blank lines by NDJSON convention,
+`crates/server/src/transport.rs:180-183`). This is free — `serde_json` and `JSON.stringify` both
+escape a literal newline inside a string, so splitting on `\n` is safe by construction — and
+being strict would mean *adding* three special cases. The module doc must name spec §3.1 **and
+Objection O1**, so that "hermes says there are no framing differences" cannot come back and turn
+the lenient read into a strict one; the docstring O1 is about is falsified by its own code.
+
+Control frames, spec §3.3's table exactly: `Text` → payload + `\n`; `Binary` → `Close(1003,
+"text frames only")` then EOF; `Ping` → `Pong` with the same payload, written through the mutex;
+`Pong` → ignored; `Close` → echo `Close` then EOF (so `serve` observes EOF and returns `Ok(())`,
+the same termination contract as a closed pipe, `transport.rs:103-107`); over
+`MAX_INBOUND_MESSAGE_BYTES` → `Close(1009, "message too large")` then EOF; invalid UTF-8 in a text
+frame → `Close(1007, "invalid utf-8")` then EOF — deliberately *stricter* than stdio, because RFC
+6455 makes a text frame's UTF-8 validity part of the framing contract. **No keepalive pings in
+v1** (spec §3.3, [Q4](#open-questions-and-where-each-one-goes)). Continuation frames are
+reassembled by tungstenite up to the cap; the adapter never sees a partial message.
+
+**Tests first, over an in-memory duplex (no socket):** one message per frame; **two newline-joined
+messages in one frame** yield two lines (the §3.1 lenient read); a payload with a trailing
+newline yields no blank line; a message split across continuation frames arrives whole; a binary
+frame produces `Close(1003)` then EOF; a `Ping` produces a `Pong` with the same payload; a
+message over the cap produces `Close(1009)`; invalid UTF-8 produces `Close(1007)`; `flush()` with
+a newline-free buffer returns `InvalidData`; a `Close` from the peer is echoed and then the
+reader EOFs; and — the framing thesis — a `ServerMessage` written through `write_message` into a
+`WsWriter` produces exactly one text frame whose payload has **no trailing newline** and parses
+back with `read_message`.
+
+**Done:** `WsReader` and `WsWriter` satisfy `Send`; the U+2028 escape in `write_message` is
+untouched (spec §3.4 — it is dead on this transport and stays, because the lenient read means a
+client *may* newline-split a payload and because the two transports' bytes must not differ);
+`grep -n 'thread::sleep' crates/gateway/src/ws.rs` finds nothing.
+
+## Task 8: `assets.rs` + `build.rs` — the embedded bundle and the SPA fallback
+
+**Files:** `crates/gateway/build.rs`, `crates/gateway/src/assets.rs`,
+`crates/gateway/Cargo.toml` (the `build = "build.rs"` line).
+
+Spec §7 rules it. A **std-only** `build.rs` (Constraint 11) walks `web/dist` in sorted order and
+emits `pub static ASSETS: &[Asset]` of `include_bytes!` entries; `Asset { path, mime, bytes }`;
+lookup is a **binary search over the sorted slice**, never a `HashMap` (Constraint 7). The root
+resolves as `$HEPH_WEB_DIST` or `$CARGO_MANIFEST_DIR/../../web/dist`, and the script emits
+`cargo:rerun-if-changed=` for the root and its entries.
+
+**A missing `web/dist` is not a build failure** (Constraint 13): the table is empty, the binary
+builds, and `GET /` answers `503` with a plain-text body naming the build command
+(`cd web && npm run build`). `web/` does not exist in this repo today and will not until gui.md
+§8 item 4, so **every task in this plan runs against an empty table** — which is exactly the state
+the constraint exists to keep working.
+
+Status codes, spec §7.2's table: hit → `200` + MIME; `HEAD` on a hit → `200` with
+`Content-Length` and no body; non-`GET`/`HEAD` → `405 Allow: GET, HEAD`; path traversal (`..`,
+absolute, or a decoded segment escaping the root) → `403`; miss with an extension in the
+static-asset set → `404`; miss otherwise → `200 index.html`; empty table → `503`. Traversal
+cannot escape anything (the lookup key is a slice index, not a path join) and is still refused,
+because a request containing `..` means something and answering `404` hides an attempt.
+
+SPA fallback is **extension-gated** (spec §7.3): the static-asset set is
+`.js .mjs .css .json .map .svg .png .jpg .jpeg .gif .webp .avif .ico .txt .wasm .woff .woff2
+.webmanifest`, and `.html` is **deliberately excluded** so a client-side route ending in `.html`
+still resolves. openclaw is the harness that split it (`src/gateway/control-ui.ts:1284-1291`,
+`control-ui-static.ts:161-178`); the blanket form deepseek and opencode ship turns a deleted chunk
+into `Uncaught SyntaxError: Unexpected token '<'` inside the bundle, pointing at nothing.
+
+Caching (spec §7.4): `Cache-Control: public, max-age=31536000, immutable` for anything under
+`/assets/`; `Cache-Control: no-cache` for everything else, `index.html` included. No `ETag`, no
+`Last-Modified`, no conditional requests, no compression. A **configured** root (`--assets DIR`,
+Task 11) never gets the immutable header, because immutable caching is only safe for a root whose
+naming is our contract (openclaw, `control-ui-static.ts:224-232`).
+
+**Tests first, against a fixture table** so the suite never requires a built bundle: hit; miss
+with a listed extension → `404`; miss without one → `index.html`; `.html` miss → `index.html`
+(the openclaw exclusion); `..`, `/../etc/passwd`, `%2e%2e%2f` and an absolute target → `403`;
+`HEAD` on a hit has the right `Content-Length` and an empty body; `POST` → `405`; **empty table →
+`503` and the body names the build command**; `/assets/index-b41f9c2a.js` gets the immutable
+header and `/index.html` gets `no-cache`; MIME is right for every extension in the set; and a
+`build.rs` unit test (or a fixture-directory test of the emitting function) that the generated
+slice is sorted, so the binary search is sound.
+
+**Done:** `cargo test --workspace` green **with no `web/` directory present**; no
+`[build-dependencies]` in `crates/gateway/Cargo.toml`; `python3 scripts/check_boundaries.py`
+still green (it folds build-dependencies into `shipped_deps`, `check_boundaries.py:99-102`).
+
+## Task 9: `registry.rs` — the record, the exclusive publish, discovery and the probe
+
+**Files:** `crates/gateway/src/registry.rs`.
+
+Spec §6 rules it, and gui.md Q2 (RESOLVED) is the parent. `$HEPH_STATE_DIR` (default
+`~/.hephaestus`) `/daemons/<flattened-path>.json`, one file per project directory, named by the
+canonicalized absolute path with every `/` replaced by `-`; the record also carries the canonical
+path, and a reader that finds a mismatch treats the entry as **`Foreign`, not stale**. The whole
+module is pure over an **injected root** so the tests never touch the real state directory
+(spec §1.3).
+
+`DaemonRecord` is spec §6.2's struct verbatim — `#[derive(Clone, PartialEq, Debug, Serialize,
+Deserialize)]` + `#[serde(deny_unknown_fields)]`, every field required, declaration order is
+serialization order (Constraint 7). Every field must have a named reader: `cwd` and `db` are read
+by §6.4's `Foreign` check, `endpoint` and `secret` by `connect`, `pid` and `started_at` by §6.3's
+compare-and-delete, `protocol_version`/`schema_version`/`server_version` by §8.3's
+refuse-before-connecting row. (jcode's `sessions: Vec<String>` is the counter-example spec §6.2
+names — a field that exists because it seemed useful. `hephaestus daemons`, mentioned in §6.2's
+`pid` doc, is not in this plan; `pid`'s reader is compare-and-delete.)
+
+**Publish is exclusive and atomic:** `daemons/` created `0700`; `<key>.json.tmp.<pid>` created
+with `OpenOptions::mode(0o600)` **at create time**, written, `sync_all`, closed;
+`std::fs::hard_link(tmp, <key>.json)` — which fails `EEXIST` atomically on POSIX and *is* the
+whole mutual exclusion, with no lock file to leak and no window in which a partial record is
+visible; then `remove_file(tmp)`. `rename` would be wrong: it silently overwrites, which is
+exactly the property we need it not to have. Mode `0600` comes from `OpenOptions::mode()`, never
+a `chmod` afterwards (jcode's TOCTOU window, `registry.rs:86-87`).
+
+**Removal is compare-and-delete:** re-read, confirm the record decodes and its `pid` and
+`started_at` match ours, then unlink. A daemon must never delete a successor's entry.
+
+**Discovery** returns `Live | Absent | Stale { record, raw } | Foreign(record)`, with `Stale`
+carrying the exact bytes read so the caller can compare-and-delete without a second race. The
+probe is `GET /healthz` with the record's secret in `Authorization: Bearer`, plain HTTP, no
+upgrade, bounded by `PROBE_TIMEOUT`; live iff `200`, the body decodes, `product == "hephaestus"`,
+and `cwd` matches the record's. **Liveness is connect-and-probe, never a PID check** (spec §6.4):
+`kill(pid, 0)` needs `libc`, `/proc` is Linux-only, and neither answers the question — a recycled
+PID reads as alive, a live PID on a wedged process reads as healthy. The probe being auth-gated is
+what makes it safe on a recycled port.
+
+**The health body**, which spec §4.2 defers to §6.4 without naming its fields: exactly
+`{"product":"hephaestus","cwd":"…"}`, a derived struct, nothing else — because those are the only
+two fields §6.4 reads and §6.2's own rule is that every field has a named reader. Recorded as a
+plan ruling in the module doc.
+
+**Permissions on the state directory** (spec §6.7): `daemons/` created `0700` and, if it already
+exists, **verified** — not a symlink, owned by the current uid, not group- or other-writable —
+with any failure a hard error naming the path and the offending bit. Records are re-checked on
+read; looser bits are **refused, not repaired**, because a file someone else could have written is
+a file someone else may have written. Provenance: OpenSSH's `StrictModes`.
+
+**Tests first, over a temp `HEPH_STATE_DIR`:** publish/read round trip; the created file's mode is
+exactly `0600` and the directory's exactly `0700`; a second `publish` of the same key returns
+`Taken` and leaves the first record **byte-identical** (the `hard_link` exclusivity, proven
+without spawning anything); `remove_if_unchanged` refuses when the bytes differ and succeeds when
+they match; a record whose `cwd` differs reads as `Foreign`; a record whose `db` differs reads as
+`Foreign`; a record missing a field does not decode; an unknown field does not decode
+(`deny_unknown_fields`); a group-writable `daemons/` is refused; a symlinked `daemons/` is
+refused; a `0644` record is refused on read; `DaemonRecord`'s `Debug` **does not contain the
+hex secret**; and a probe against a closed port returns `Stale` carrying the raw bytes. The probe
+tests use a `TcpListener` on `127.0.0.1:0` bound and immediately dropped for the closed-port case
+and a deadlined blocking read for the answered case — never a sleep (Constraint 15).
+
+**Done:** the module names no absolute path outside a default that the injected root overrides;
+`grep -n 'HashMap' crates/gateway/src/registry.rs` finds nothing; no test writes outside its temp
+root.
+
+## Task 10: `listen.rs` and `GatewayConfig` — the `--listen` grammar
+
+**Files:** `crates/gateway/src/listen.rs`, `crates/gateway/src/lib.rs` (`GatewayConfig`,
+`GatewayError`).
+
+Spec §8.1. `listen::parse(&str) -> Result<Endpoint, ListenError>` over codex's grammar, of whose
+four values we take two and refuse the other two **by name rather than by "unsupported"**:
+
+| Value | v1 |
+|---|---|
+| `stdio://` | accepted — the default, so `hephaestus serve` is unchanged (spec §10) |
+| `ws://IP:PORT` | accepted, **loopback IP only**; the remainder parses as a literal `SocketAddr`, so **a hostname is an error** — a hostname is a thing DNS can move (spec §5.1) and the fence's whole job is to pin the authority. `PORT 0` binds ephemeral. |
+| `unix://[PATH]` | **refused**, with a message saying what it would buy (filesystem permissions are a real trust boundary where a loopback port is not, and the browser cannot use one) — [Q2](#open-questions-and-where-each-one-goes) |
+| `off` | **refused** — codex has it because its listener is a side channel of an interactive session; ours is the entire job of `serve`, so "serve, but do not" is incoherent |
+
+Errors quote the offending value and list the accepted forms, in codex's style: ``unsupported
+--listen URL `ws://example.com:80`; expected `stdio://` or `ws://IP:PORT` with a loopback IP``.
+
+`GatewayConfig` is the plain-data struct Task 11 consumes and Task 14 builds from argv: bind
+`SocketAddr`, canonicalized `cwd`, absolute `db` path, state-directory root, asset source
+(embedded or `--assets DIR`), `dev_origin: Option<String>`, and `idle_shutdown:
+Option<Duration>` (`None` = `off`). `GatewayError` is the crate's typed error, and it must
+distinguish the case `cli` maps to `EXIT_DAEMON_EXISTS` (spec §6.5 step 3) from every other
+failure.
+
+**Tests first:** every accepted and refused value from §8.1, each with its error text —
+`stdio://`; `ws://127.0.0.1:53411`; `ws://127.0.0.1:0`; `ws://[::1]:0`; `ws://0.0.0.0:8080`
+refused as non-loopback; `ws://192.168.1.5:8080` refused as non-loopback;
+`ws://localhost:8080` refused as **a hostname**, with the error naming DNS; `ws://example.com:80`
+refused; `unix:///tmp/h.sock` and bare `unix://` refused with the message naming what it would
+buy; `off` refused; a garbage string refused. Every error message contains the offending value
+and the two accepted forms.
+
+**Done:** `parse` is total and returns no `panic!`; `GatewayConfig` derives `Debug` and its
+`Debug` contains no secret (it holds none — the secret is minted inside `Listener::bind`).
+
+## Task 11: `Listener` — bind, accept, admit, and the `1013` refusal
+
+**Files:** `crates/gateway/src/lib.rs`.
+
+Spec §2.1 (the thread census), §2.3 (one connection at a time), §4.1 (the head read), §5.4 point 1
+(the bind fence), §5.5 (the rejection log), §2.5 (`TCP_NODELAY`).
+
+`Listener::bind(GatewayConfig) -> Result<Listener, GatewayError>` performs §6.5's daemon-side
+steps 1–3: bind `127.0.0.1` only (**any other bind, including `0.0.0.0` and a LAN address, is a
+typed error, not a warning** — deepseek refuses the same thing with the reason written out,
+`packages/bundle/web-app/src/startup.ts:69-71`), resolve the port after `:0`, mint the `Secret`,
+and `hard_link`-publish the record via Task 9. `EEXIST` returns the `GatewayError` variant `cli`
+maps to `EXIT_DAEMON_EXISTS`, **before any store is opened** — that is the mutual exclusion: the
+loser never opens SQLite, so two writers never exist even transiently. `bind` exposes the
+**resolved endpoint** so `cli` can print the ready line (Amendment A2); it does **not** expose the
+`Secret` — nothing on the `serve` path needs it, the record on disk is how a client learns it, and
+a getter is a leak waiting for a `dbg!` (Constraint 6).
+
+`Listener::run(&mut Server) -> Result<(), GatewayError>` is called on the **dispatch** thread and
+starts the accept thread. The accept thread owns the `TcpListener`, an `Arc<Secret>`, the
+`&'static` (or `--assets`-backed) asset table, and the busy flag; it sets `TCP_NODELAY` on every
+accepted stream (spec §2.5 — `write_message` flushes per frame, and Nagle interacting with delayed
+ACK adds up to 40 ms per token during a `StreamDelta` burst; hermes disables it for the same
+reason, `tui_gateway/ws.py:268-283`) and spawns one **transient handshake thread** per socket,
+bounded by `MAX_PENDING_HANDSHAKES`.
+
+The handshake thread does exactly spec §4.1's five steps and then **ends**: read the head (capped
+by `MAX_HEAD_BYTES`, bounded by `HEAD_READ_TIMEOUT` via `set_read_timeout`; over cap → `431`,
+timeout → close with no response), parse it (Task 3), fence it (Task 5), auth it (Task 6), route
+it (Task 4), and then either write a static response and close, or write the `101` and hand a
+`WsConn` to dispatch over a channel. **It does not stay for the connection's life** — threads 4
+and 5 of the census are spawned inside `server::transport::serve`, not by this crate.
+
+**The `1013` refusal** (Constraint 4, spec §2.3): after the fence and the secret check and
+**before** writing the `101`, `compare_exchange(false, true)` on one `AtomicBool`; on failure
+write the `101` anyway and immediately `Close(1013, "busy: one client at a time until
+multi-client lands (gui.md §8 stage 2)")`. `compare_exchange` makes the admission decision exact —
+no rendezvous-channel race about whether dispatch happens to be blocked in `recv`. The dispatch
+thread clears the flag when `serve` returns. Refusing *after* the upgrade is deliberate: a
+browser's `WebSocket` surfaces a failed handshake as a bare `error` event with no status and no
+body, so a pre-upgrade `503` is indistinguishable from "daemon is down", while a close frame
+carries a code and a UTF-8 reason that reaches `onclose`.
+
+Dispatch's loop: `admitted_rx.recv_timeout(IDLE_TICK)`; on a `WsConn`, call
+`server::transport::serve(&mut server, BufReader::new(ws_reader), ws_writer)` — the same call
+`cli::run_tui` makes over pipes (`crates/cli/src/main.rs:385`) — and clear the busy flag when it
+returns. The idle clock that the `recv_timeout` drives is Task 12.
+
+`/healthz` is answered by the handshake thread from data `bind` already resolved (Task 9's
+two-field body). Every rejection is **counted and logged to the daemon log with the peer port,
+the failed check, and no header values** (spec §5.5) — a rejection you cannot see is a rejection
+you cannot debug.
+
+**Tests first (real `TcpListener` on `127.0.0.1:0`, deadlined reads, no sleeps):**
+`bind("0.0.0.0:0")` and `bind` on a LAN address both return the typed error and open no socket;
+`bind` twice for the same cwd — the second returns the `EXIT_DAEMON_EXISTS` variant and the first
+record is byte-identical; a `GET /` reaches the asset path with no secret; a `GET /rpc` with a
+good `Host`/`Origin`/secret gets a `101` whose `Sec-WebSocket-Accept` matches `derive_accept_key`
+and whose `Sec-WebSocket-Protocol` is exactly `hephaestus.v1`; a head that never terminates is
+closed at `HEAD_READ_TIMEOUT` with **no bytes written**; a head over `MAX_HEAD_BYTES` gets `431`;
+`TCP_NODELAY` is set on the accepted stream; and the handshake thread has exited by the time the
+`101` is observable (assert the thread count, or a `JoinHandle` that has returned).
+
+**Done:** `grep -n 'AtomicBool' crates/gateway/src/lib.rs` finds exactly one — so gui.md §8 item 2
+deletes it rather than untangling it (Constraint 4); `Server` is named in exactly one function
+signature (`run`) and never moved; no `unsafe`, no `HashMap`.
+
+## Task 12: Idle shutdown and the registry lifecycle in `run`
+
+**Files:** `crates/gateway/src/lib.rs`.
+
+Spec §6.6. The daemon exits when it has had **no admitted connection AND no running turn** for
+`IDLE_SHUTDOWN`. Shutdown is a **clean return from `Listener::run`** — the registry entry is
+compare-and-deleted (Task 9), the store is dropped by its owner, the process exits `0`.
+`--idle-shutdown off` disables it; `--idle-shutdown SECONDS` overrides it (the flag is parsed in
+Task 14; `GatewayConfig` already carries the value from Task 10).
+
+The clock is driven by the dispatch thread's `admitted_rx.recv_timeout(IDLE_TICK)` — the same
+mechanism the TUI uses to mint `AppEvent::Tick` without a third thread (tui-crate.md §3.3) — and
+is **not** a sleep, which is what keeps Constraint 15 satisfiable in the test below.
+
+Provenance and the two failure modes the ruling steers between are already in spec §6.6 and in
+`config.rs` (Task 1): jcode takes 300 s but `process::exit`s from its monitor tick over in-flight
+work, terminating a headless mid-turn session at five minutes
+(`crates/jcode-app-core/src/server.rs:1807-1808`); codex has no idle shutdown at all, which is
+right for a daemon a human installs and wrong for one a bare `hephaestus` starts implicitly.
+**We take the number and refuse the mechanism.** "No turn running" is part of the idle predicate,
+and the exit is a return, not a `process::exit`.
+
+The "no running turn" half is observable without new `server` API: dispatch is the thread that
+calls `serve`, so a turn is running exactly when `run`'s own loop is inside `serve` — the
+`recv_timeout` cannot fire while a connection is being served. The predicate is therefore "the
+`recv_timeout` has fired `IDLE_SHUTDOWN / IDLE_TICK` consecutive times with no admitted
+connection since the last one". State this in the module doc; it is the reason the design needs
+no hook into `core` and no change to Constraint 3.
+
+**Do not delete the "no running turn" conjunct as dead code.** Under Constraint 4's one-connection
+limit it is implied by "no admitted connection" — a turn cannot run without one, and a client that
+disconnects mid-turn still leaves `run` blocked inside `serve` until the turn closes durably
+(server-crate.md §6.4.3's disconnect row, `crates/server/src/transport.rs:206-232`). It stops
+being implied at gui.md §8 item 2, when connections are multiplexed and a turn can outlive the
+connection that started it. Spec §6.6 states it because that is when jcode's failure — a headless
+mid-turn session terminated at five minutes — becomes reachable here too.
+
+**Tests first:** (1) constructed with `--idle-shutdown 0` and an injected `IDLE_TICK`, `run`
+returns and the registry entry is gone, **with no connection ever admitted**; (2) with an
+injected short `IDLE_SHUTDOWN`, a connection admitted and then closed resets the clock — `run`
+returns only after the full window *following* the disconnect, and the test proves the reset by
+asserting the elapsed tick count, not the wall clock; (3) `run` does **not** return while a turn
+is in flight (a scripted connection holding the socket open through a `turn/submit`, released by
+the test, not by a timer); (4) `--idle-shutdown off` never returns on its own and the test ends by
+dropping the listener; (5) the registry entry is compare-and-deleted, not blindly unlinked — a
+hand-substituted successor record with a different `started_at` survives the shutdown.
+
+**Done:** `cargo test -p hephaestus-gateway` green with no `thread::sleep` anywhere in the crate;
+`IDLE_TICK` and `IDLE_SHUTDOWN` are injectable through a documented test-only seam (the pattern
+`Server::set_approval_timeout` established, server-split-plan.md Task 10's amendments), so no test
+waits 300 seconds.
+
+## Task 13: `client.rs` — `connect` and `probe`
+
+**Files:** `crates/gateway/src/client.rs`.
+
+Spec §8.3 step 2 and §6.4. This is the half `cli` uses to attach and to health-check, and it must
+be usable without a terminal.
+
+`connect(endpoint, &Secret) -> Result<(impl BufRead + Send + 'static, impl Write + Send),
+GatewayError>` opens the TCP stream, sets `TCP_NODELAY`, writes the upgrade request — `Host` set
+to the endpoint's authority, `Sec-WebSocket-Version: 13`, a fresh `Sec-WebSocket-Key`, and
+`Sec-WebSocket-Protocol: hephaestus.v1, hephaestus.auth.<64 hex>` — reads and validates the `101`
+(including that `Sec-WebSocket-Accept` matches and the negotiated subprotocol is exactly
+`hephaestus.v1`), and returns Task 7's adapters. The `'static` bound matters: `hephaestus_tui::run`
+moves the read half onto its own reader thread (`crates/tui/src/lib.rs:196-200`,
+`run<R: BufRead + Send + 'static, W: Write>`), and an owned `WsReader` satisfies it. A `403`
+answer must surface as a *distinct* typed error from a connection refusal, because Task 15's
+discover-or-start loop treats them differently.
+
+`probe(&DaemonRecord) -> Discovery` is Task 9's probe, exposed here for `cli` and bounded by
+`PROBE_TIMEOUT`.
+
+**Tests first:** against a `TcpListener` the test drives by hand (deadlined reads, no sleeps) —
+`connect` sends both subprotocols and the auth one carries the secret; a server answering `403`
+yields the auth-failure error and no socket is returned; a server answering `101` with a wrong
+`Sec-WebSocket-Accept` is rejected; a server echoing the **secret** back in
+`Sec-WebSocket-Protocol` is rejected (the client must not accept a server that leaks it); a
+connection refusal yields the connect-failure error; and a full round trip against Task 11's own
+`Listener` — `connect`, write one `initialize` line, read the reply — proving the two halves fit.
+
+**Done:** `client.rs` names no `Server` type and opens no database; the returned pair satisfies
+`Send + 'static` on the read half (a compile-time assertion in the test module).
+
+## Task 14: `cli` — `hephaestus serve --listen ws://…`, the four flags, and the daemon's startup order
+
+**Files:** `crates/cli/src/main.rs`, `crates/cli/Cargo.toml`, `crates/cli/tests/end_to_end.rs`.
+
+Spec §8.1, §8.4, §8.5, §6.5. This is the task after which the listener is reachable, which is why
+Task 2 had to land first (gui.md §6.2).
+
+Four more `--flag VALUE` linear scans in the shape of `db_path`/`config_path`
+(`crates/cli/src/main.rs:94-104`, `:116-126`) — `--listen`, `--assets`, `--dev-origin`,
+`--idle-shutdown` — and no parser. **cli-crate.md §4's no-`clap` ruling is respected** (spec §8.4):
+the rule was about *grammar*, not flag count, and nothing here needs subcommand-scoped flags,
+short options, `=`-joined values, or repetition. The moment one of those is wanted, the rule is
+repealed deliberately in its own change rather than eroded.
+
+`run_serve` (`crates/cli/src/main.rs:240-257`) branches on the parsed endpoint:
+
+- `stdio://` (the default, and the value of a bare `hephaestus serve`) — **byte-identical to
+  today**: `serve_stdio(&mut server)`, no `Listener`, no threads 1 and 3 of the census (spec §2.1,
+  §10). This is a completion criterion, not an aspiration.
+- `ws://IP:PORT` — spec §6.5's daemon-side order, exactly: `Listener::bind` (bind, mint,
+  publish) → on the `EEXIST` error, `ExitCode::from(EXIT_DAEMON_EXISTS)` **before opening the
+  store** → `open_store` + `server_for` (`main.rs:221-227`, unchanged: every production server is
+  built with the control inbox) → print **exactly one line** to stdout,
+  `hephaestus-daemon ready ws://127.0.0.1:PORT` → `Listener::run(&mut server)`. **The daemon never
+  writes to stdout again**: everything else goes to `daemons/<key>.log`, which is the child's
+  stderr. See Amendment A2 for why the ready line is printed before `run` rather than after the
+  accept thread starts, and Amendment A3 for why it is **not** the JSON line web-client.md §2.3
+  item 7 asks for.
+
+Spawning (spec §8.5), used by Tasks 15 and 18: `std::process::Command` on `current_exe()` with
+argv `serve --listen ws://127.0.0.1:0 --db <abs> [--config <abs>] [--idle-shutdown …]`,
+`stdin: null`, `stdout: piped`, `stderr:` the append-opened `daemons/<key>.log`, and
+`CommandExt::process_group(0)`. That is **not** `setsid()`: the child survives a `Ctrl-C` in the
+parent's terminal but not a `SIGHUP` from a closing one. Both jcode
+(`crates/jcode-app-core/src/server/socket.rs:267`) and codex
+(`app-server-daemon/src/backend/pid.rs:173-183`) call the real `setsid()` through `libc`; we
+decline the dependency (Constraint 9) and accept the weaker detachment, because a hung-up daemon
+becomes a stale entry the next invocation deletes (spec §6.5) — [Q3](#open-questions-and-where-each-one-goes).
+The parent's `read_line` on the child's piped stdout is the readiness signal, bounded by
+`DAEMON_START_TIMEOUT`: **no polling, no sleep**, and an EOF-without-ready is an unambiguous
+failure reported with the last few KiB of the log file.
+
+`print_help` (`main.rs:128-160`) gains the `serve` flags. CLAUDE.md's "Running the binary" block
+gains the `--listen` line in the same change.
+
+**Tests first:** (1) each of the four flag scans, in the unit-test shape `config_path`'s already
+have (`main.rs:491-511`); (2) `hephaestus serve` with no `--listen` still takes the stdio path — assert
+on the parsed endpoint, since the topology itself is unchanged; (3) an invalid `--listen` value
+exits `FAILURE` with the §8.1 error text on stderr and opens **no** store and **no** socket
+(so a typo never creates a database); (4) the second `serve` for the same cwd exits exactly
+`EXIT_DAEMON_EXISTS` and the first daemon's record is untouched — a real two-process test over a
+temp `HEPH_STATE_DIR`, with the loser's exit code read from `Child::wait`; (5) the ready line is
+exactly one line and matches `hephaestus-daemon ready ws://127.0.0.1:<port>`, and nothing further
+arrives on stdout for the daemon's lifetime (read to EOF with a deadline after killing it);
+(6) a failed start puts the child's real error in front of the user — the parent's message
+contains the tail of the log file, not "failed to start server".
+
+**Q1 must be surfaced by this task, not fixed** (spec §8.4, §16 Q1). The flag scans read the whole
+argv, so `hephaestus repl --listen ws://…` accepts and ignores a flag that means nothing there —
+a pre-existing property pinned by `flag_scans_ignore_a_leading_verb`
+(`crates/cli/src/main.rs:617-633`), and at odds with `parse_invocation`'s own refusal to let a
+typo'd verb fall through (`main.rs:49-58`). Extend that test to cover the four new flags so the
+property stays *pinned* rather than merely true, and report Q1 to the maintainer with the spec's
+own candidate answer — "an unknown or misplaced `--flag` is an error", a much smaller change than
+a parser, which would also catch `--continue` on `repl`. **Do not implement it here**: it is a
+cli-crate.md §4 decision, not a gateway one.
+
+**Done:** `cargo test --workspace` green; `python3 scripts/check_boundaries.py` green with `cli`'s
+new `gateway` edge; `hephaestus serve` with no flags behaves byte-identically to the previous
+commit (assert by running the existing `crates/cli/tests/end_to_end.rs` suite unmodified).
+
+## Task 15: `cli` — `hephaestus gui`, discover-or-start, and the browser handoff
+
+**Files:** `crates/cli/src/main.rs`, `crates/cli/tests/end_to_end.rs`.
+
+Spec §8.2, §6.5, §5.6. `gui` is one more arm on `parse_invocation`'s five-arm match
+(`crates/cli/src/main.rs:59-69`) — a separate verb rather than a flag on `serve`, because it does
+the opposite thing: `serve` *is* the daemon, `gui` *finds or starts* one and then exits.
+
+```
+hephaestus gui [--db PATH] [--config PATH] [--no-open]
+```
+
+The discover-or-start loop is spec §6.5's client side, **bounded and sleepless**:
+
+```
+for attempt in 0..DISCOVERY_ATTEMPTS:
+    Live(r)               -> attach/print; return
+    Foreign(r)            -> error naming BOTH cwds (and both db paths); change nothing; return
+    Stale { record, raw } -> registry.remove_if_unchanged(&raw)?; continue
+    Absent                -> spawn (Task 14) and block on the ready line:
+                               Ok(endpoint) -> re-read the registry; attach
+                               LostRace     -> continue        # EXIT_DAEMON_EXISTS
+                               Died(tail)   -> error with the tail; return
+error: "could not reach or start a daemon for <cwd> after N attempts"
+```
+
+A lost `hard_link` race is recognised by the child's **exit code**, never by string-matching its
+error message — jcode does the latter (`server_start_matches_existing_server`,
+`socket.rs:380-434`) and a distinct exit code costs nothing and cannot drift.
+
+Then print `http://127.0.0.1:PORT/#k=<64 hex>` to **stdout** and hand it to `open` (macOS) /
+`xdg-open` (Linux); `--no-open` prints only. The secret rides a **URL fragment**, which never
+reaches the server, never lands in an access log, and never rides a `Referer` (spec §5.6;
+openclaw's mechanism, `src/commands/control-ui-handoff.ts:143-160`). The URL goes to stdout so a
+failed opener leaves the user something to paste. **This task answers web-client.md §13 Q7 and
+§12.6** — the credential-delivery mechanism the client spec could not settle — and its completion
+includes recording the choice in gui.md §6.1 (web-client.md §12.6's own recommendation).
+
+**Tests first:** (1) `parse_invocation` gains `gui` and a typo'd `guii` is still
+`Invocation::Unknown` (extend `crates/cli/src/main.rs:594-615`); (2) the loop's decision table as
+a unit test over an injected `Discovery` sequence — `Live` attaches on attempt 0; `Stale` deletes
+then retries; three consecutive `Stale`s exhaust `DISCOVERY_ATTEMPTS` with the named error;
+`Foreign` returns immediately, names both cwds, and **deletes nothing**; `Absent` → `LostRace` →
+`Live` attaches on the second attempt; (3) a two-process race test: two `gui` invocations in one
+temp cwd produce exactly one daemon and both print the same endpoint; (4) the printed URL's
+fragment is the record's secret and the **path is `/`** — assert the secret appears after `#` and
+nowhere before it, so a future refactor cannot move it into a query; (5) `--no-open` spawns no
+opener process.
+
+**Q5 must be surfaced by this task** (spec §16 Q5, §11's `PROVENANCE: NONE.`). `DISCOVERY_ATTEMPTS`
+exists only because a daemon that loses the `hard_link` race exits without knowing the winner's
+endpoint. The four-line fix — the loser reads the winner's record and prints
+`hephaestus-daemon exists ws://…` before exiting, so its parent attaches on the first pass and
+both the constant and the loop disappear — is **not** implemented here, because it introduces a
+read of a file another process wrote milliseconds ago, and §6.4's compare-and-delete discipline
+exists precisely because that read is where staleness bugs live. Instrument instead: log the
+attempt number on every retry, and report to the maintainer how often the loop consumed more than
+one attempt. Task 19 records the answer.
+
+**Done:** `cargo test --workspace` green; `hephaestus gui --no-open` in a fresh temp directory
+starts a daemon, prints one URL, and exits `0`; running it a second time prints the same URL and
+starts nothing.
+
+## Task 16: Layer 2 — real socket, real `Server`, eight tests
+
+**Files:** `crates/gateway/tests/gateway_e2e.rs`.
+
+Spec §13.2, verbatim, in this order. A real `TcpListener` on `127.0.0.1:0`, a real `Server` over
+a temp-file database with `EchoIngredients` (`crates/server/src/lib.rs:19`), and a real WebSocket
+client built from `tungstenite` — already a normal dependency, so the test client costs nothing
+(Constraint 10: no `DEV_ALLOWED` row is needed). The temp-path and cleanup helpers are the ones
+`crates/tui/tests/end_to_end.rs:62-85` already uses — **copied, not shared**, for the reason
+stated there (no shared test crate exists). Constraint 15 governs every wait.
+
+1. **The wire is unchanged** — the crate's whole thesis. `initialize` → `session/create` →
+   `log/append` → `stream/subscribe`; assert the `stream/event` frames arrive in order, one per
+   frame, and that the `initialize` reply's `capabilities` are **byte-identical** to what the same
+   `Server` advertises over `std::io::pipe()`. Same dispatcher, same frames, different socket.
+2. **The fence over a real socket.** `101` with a good `Host`/`Origin`/secret; `403` with
+   `Host: evil.com`; `403` with a cross-origin `Origin`; `403` with `Sec-Fetch-Site: cross-site`;
+   `403` with a wrong secret; the `403` body is exactly `forbidden` and leaks nothing about which
+   check failed.
+3. **Static assets over a real socket**, against a fixture table so the suite never requires a
+   built bundle: `200` for `index.html`; `403` for `/../etc/passwd`; `404` for
+   `/assets/missing.js`; `200 index.html` for `/sessions/abc`; `405` for `POST /`.
+4. **Busy refusal.** Two clients; the second gets `101` then `Close(1013, …)` whose reason names
+   gui.md §8's multi-client stage; **the first is undisturbed and completes a `log/append`
+   afterwards**.
+5. **Registry lifecycle end to end.** `Listener::bind` → publish → probe returns `Live` → drop →
+   the entry is gone. Then: hand-write a record naming a closed port, probe it, assert `Stale`,
+   assert `remove_if_unchanged` deletes it. (This test is why the Playwright suite of gui.md §8
+   item 5 can depend on the daemon: its lifecycle is provable before a browser does.)
+6. **Idle shutdown**, as Task 12's tests but through the public surface: `--idle-shutdown 0` with
+   an injected `IDLE_TICK` returns and removes the entry with **no connection ever admitted**;
+   separately, it does not return while a turn is in flight.
+7. **`log/export` is gone.** `{"method":"log/export",…}` over the socket answers `-32601`. Pinned
+   here as well as in `protocol` (Task 2) because the transport's classification
+   (`crates/server/src/transport.rs:351-399`) is what a client actually observes.
+8. **Client half round trip.** `gateway::connect(endpoint, secret)` returns a pair; drive an
+   `initialize` over it and assert the reply. This is the code path Task 18 hands to
+   `hephaestus_tui::run`, exercised without a terminal.
+
+Deliberately **not** in this suite: turns, approvals, steering, interrupts. Those are pinned
+frame-for-frame by `crates/server/tests/streaming_e2e.rs` against the same `handle_emit`, and
+re-asserting them here would test `server` through a longer pipe. The gateway's claim is that the
+pipe is transparent, and test 1 is that claim.
+
+**Done:** the suite runs with no `web/` directory, no Node, and no sleep; `cargo test --workspace`
+green; every test names the spec section it pins in its doc comment.
+
+## Task 17: Documentation closure for item 1
+
+**Files:** `docs/design/gateway-crate.md` (§15, §16, and the stale stage numbers),
+`docs/design/gui.md` (§6.1, §9 Q5), `docs/design/server-crate.md` (§10 Q7 — verify Task 2's
+amendment), `CLAUDE.md`, `crates/gateway/src/lib.rs` docs.
+
+Apply the [Amendments this plan requires](#amendments-this-plan-requires) section below, in place
+and dated 2026-08-23 in the style gateway-crate.md and gui.md already use for same-day
+amendments. Specifically: A1 (the stale gui.md §8 stage numbers), A2 (§6.5's ready-line ordering),
+A3 and A4 (**verify only** — web-client-plan.md's Amendments 5 and 4 already carry the same
+resolutions; confirm the two plans still agree and that web-client.md §2.3 item 7 and §10.2 were
+actually corrected), A5 (`DEV_ALLOWED` is "none **in stage 1**", not "none"), A6 (§1.2's
+transitive list), A7 (§16 Q6 marked RESOLVED with the pinned version and the two symbol
+locations), A10 (§5.3's two carriers).
+
+Mark §16 Q6 resolved. Leave Q1, Q2, Q3, Q4, Q5 and Q7 open, each with the task that surfaced it
+named in its own text — a question that no longer says who is holding it is a question that has
+been dropped.
+
+`CLAUDE.md`: add `gateway` to the crate-graph table with its `May depend on` cell (`server`,
+`protocol`, `events`) and one sentence on what it is; add the `--listen` line to "Running the
+binary"; add `hephaestus gui`. The `log/export` sentence, if any, must already be gone from
+Task 2.
+
+**Q7 is surfaced here, to the maintainer, with an analysis rather than an invention** (spec §16
+Q7). gui.md §4.3 requires the web client's `NOT_PORTED` table to be **enforced by a test**, and
+the gateway has the analogous list with no table: `unix://` (Q2), `off`, keepalive (Q4), reconnect
+(Q4), outbound backpressure (§2.5), token coalescing (§2.5), Ed25519 pairing (§5.7), `ETag` and
+compression (§7.4), multi-client (§2.3). The honest finding is that **no mechanical enforcement is
+constructible here**: jcode's test works because two tables must stay disjoint over the same
+keyspace (`jcode-desktop2/src/keymap.rs:645-663`), and a transport crate's deferrals have no
+second table to be disjoint from. Recommend the experiments README as the home — it is already
+where deferred capabilities live and where Task 19 writes — and let the maintainer rule. Do not
+invent a census test that asserts nothing.
+
+**Done:** no doc references a task or behaviour that shipped differently; `cargo test --workspace`,
+clippy and `check_boundaries.py` green; every `Q` in §16 either says RESOLVED with how, or says
+which task surfaced it and to whom.
+
+---
+
+# Part II — gui.md §8 item 6: TUI discover-or-start-then-attach
+
+**Precondition (Global Constraint 20): gui.md §8 items 2, 3, 4 and 5 have landed.** Item 6 is
+deliberately sequenced after the daemon has been exercised by a second client, per gui.md §8's own
+note. Item 2 in particular must have deleted the `1013` refusal (protocol-amendments-gui.md §7:
+"*Landing A deletes that refusal* — the `AtomicBool` busy flag and its `1013` path — which is a
+deletion in `gateway`, not a change to it"), or a TUI attaching alongside a browser tab hits
+exactly the limitation spec §2.2 predicts.
+
+## Task 18: Bare `hephaestus` attaches to the daemon
+
+**Files:** `crates/cli/src/main.rs`, `crates/cli/tests/end_to_end.rs`,
+`docs/design/gateway-crate.md` (§8.3, marked implemented).
+
+Spec §8.3. Today bare `hephaestus` runs the TUI over two `std::io::pipe()` pairs with the server
+on a spawned thread (`crates/cli/src/main.rs:350-403`). After this task:
+
+```
+hephaestus [--db PATH] [--config PATH] [--continue] [--no-daemon]
+```
+
+1. Canonicalize the cwd; run Task 15's discover-or-start loop (§6.5).
+2. `gateway::connect(endpoint, &secret)` (Task 13) returns
+   `(impl BufRead + Send + 'static, impl Write + Send)`.
+3. Hand them to `hephaestus_tui::run` — **which needs no change at all**, because its signature is
+   already `run<R: BufRead + Send + 'static, W: Write>(reader, writer, RunOptions)`
+   (`crates/tui/src/lib.rs:196-200`; tui-crate.md §2.1). The TUI does not learn that it is talking
+   over a socket.
+4. `--no-daemon` keeps today's in-process pipes **verbatim** — gui.md §3.5's named fallback, and
+   the escape hatch if the daemon path misbehaves.
+
+The failure table is spec §8.3's, implemented exactly: daemon running and probe good → attach;
+entry present and probe fails → compare-and-delete, start fresh; two invocations racing → the
+`hard_link` loser exits `EXIT_DAEMON_EXISTS` and its parent re-reads and attaches; `Foreign` entry
+→ refuse, naming both, change nothing; **daemon dies mid-session** → the read half EOFs, the TUI's
+reader thread sends `AppEvent::ServerClosed`, `run` returns and restores the terminal
+(tui-crate.md §3.3) — **no automatic reconnect in v1**, ruled here as "report and exit", the same
+as a closed pipe today (gui.md Q3 leaves the *browser's* reconnect policy to web-client.md);
+protocol or schema version in the record does not match this build → **refuse before connecting**,
+citing both numbers, which is the reason `DaemonRecord` carries them (§6.2).
+
+The model roster (`model_roster`, `crates/cli/src/main.rs:405-430`) still comes from the config
+`cli` loads on the client side, unchanged: it is plain data passed through `RunOptions`, and the
+daemon's own config is what it was started with. If attaching makes the two disagree — a daemon
+started from a different `--config` than the attaching client reads — **that is a finding to
+report, not a thing to paper over**; it is the first place the per-project daemon's configuration
+identity becomes observable, and `DaemonRecord` carries `db` but not `config`.
+
+**Tests first (real daemon process, real socket, temp `HEPH_STATE_DIR` and temp db, deadlined
+reads):** (1) bare `hephaestus` in a fresh directory starts a daemon and reaches a usable
+composer, and a second invocation in the same directory attaches to the same daemon (assert one
+process, one record); (2) `--no-daemon` starts no daemon, writes no registry entry, and takes the
+pipe path verbatim; (3) killing the daemon mid-session returns `run` cleanly with the terminal
+restored and a non-panicking exit; (4) a hand-written record whose `protocol_version` is
+`PROTOCOL_VERSION - 1` is refused **before** a socket is opened, and the error names both numbers;
+(5) a `Foreign` record (different `cwd`, and separately a different `db`) refuses, names both, and
+leaves the file byte-identical; (6) **the measurement assertion** — a test or a checked-in
+`git diff --stat` in the task report showing `crates/tui/` is untouched by this task. Spec §8.3
+says it outright: "*if attaching the TUI to the daemon requires a change inside `crates/tui`, the
+transport abstraction was wrong somewhere*".
+
+**Done:** `cargo test --workspace` green; `git diff --stat` for this task lists no file under
+`crates/tui/src/`; gateway-crate.md §8.3 is marked implemented with the date.
+
+## Task 19: The experiment record
+
+**Files:** `docs/experiments/README.md` (the **GUI client (web + daemon)** row),
+`docs/design/gateway-crate.md` (§16, if new gaps surfaced), `CLAUDE.md`.
+
+Take the measurement gui.md §0 demands, for this plan's two items, following the pattern of
+tui-crate-plan.md Task 10 and the TUI row already in `docs/experiments/README.md` — which records
+**both** the confirmation and the one gap found, and is the shape to copy. Append a
+**`Result (gateway + TUI attach, <date>)`** sentence-block to the GUI row; do not replace the
+row's hypothesis, measurement or "known before starting" text.
+
+What the block must say, each answerable from a task above:
+
+1. **The pre-registered-additions test, for item 1.** gui.md §7 is the falsifiable list. This
+   plan's protocol delta is a **removal** — `log/export`, `Response::Exported`,
+   `Capability::Export`, `PROTOCOL_VERSION` 2 → 3 — and **zero additions** (spec §14). Record
+   whether that held: nothing was added, and the removal was itself pre-registered by gui.md §6.2.
+   If any task added a method, an event body or a content variant, it is a **recorded gap** and
+   must be written up here before it is defended anywhere else.
+2. **The transparency claim, for item 1.** Layer-2 test 1 (Task 16) asserts the `initialize`
+   reply's capabilities are byte-identical over a socket and over `std::io::pipe()`, and that
+   `stream/event` frames arrive in order, one per frame. Record pass or fail, and record that
+   `Server::handle_emit` (`crates/server/src/dispatch.rs:418`), `serve`, `serve_stdio`,
+   `write_message`, `read_message` and `parse_line` are unchanged (spec §14's list).
+3. **The seam claim, for item 6.** Record whether attaching the TUI required any change inside
+   `crates/tui` (Task 18, test 6). This is a *second, independent* measurement of tui-crate.md
+   §2.1's refusal to depend on `server`, and spec §8.3 names it as the payoff.
+4. **The gaps.** At minimum, whatever Tasks 14, 15, 17 and 18 surfaced: Q1 (silently-inert flags),
+   Q3 (whether `process_group(0)`'s recovery path was observed to be enough — the question needs a
+   week of use, so record the observation, not a verdict), Q5 (how often the discover-or-start
+   loop consumed more than one attempt), Q7 (the maintainer's ruling on a gateway `NOT_PORTED`
+   mechanism, or that it is still open), the ready-line contract mismatch with web-client.md §2.3
+   item 7 (Amendment A3), and any daemon/client config divergence Task 18 found.
+
+`CLAUDE.md`: move the gateway from "specified" to "implemented" wording wherever it appears, and
+verify the crate-table row and the "Running the binary" lines still match reality.
+
+**Done:** the experiments row reads as a **result, not a stub**; no doc references a task or
+behaviour that shipped differently; `cargo test --workspace`, `cargo clippy --all-targets -- -D
+warnings`, and `python3 scripts/check_boundaries.py` all green.
+
+---
+
+## Objections and where each one goes
+
+Spec §15 records two, both "recorded rather than resolved, per the instruction to implement gui.md
+as written". Neither may be silently dropped.
+
+**O1 — gui.md §3.3's framing provenance does not survive reading the code it cites.**
+*Already absorbed upstream, and this plan keeps it from coming back.* gui.md §3.3 now carries its
+own `Provenance corrected 2026-08-23, same day` amendment naming the hermes docstring as false
+against its own code, so no task needs to amend it. **Task 7 must name O1 in `ws.rs`'s module
+doc**, next to the §3.1 lenient-read tests: the risk O1 describes is a future reader "simplifying"
+the lenient read to a strict single-document parse on the strength of a docstring that hermes's
+own code falsifies. The tests are the enforcement; the citation is what tells a reader why they
+exist.
+
+**O2 — spec §9 answers gui.md §6.2 with an option it did not offer.**
+*Resolved by Task 2, and already recorded upstream.* gui.md §6.2 carries the same-day amendment
+naming the third option (delete the method) and the argument for it — the streamed response gui.md
+asked for already exists and is called `log/events`. Task 2 implements it and amends
+server-crate.md §10 Q7 in the same change. web-client.md §12.5 independently reached "drop the
+command entirely" and records that gateway-crate.md §9 subsumes its objection. Nothing is left
+open; the record of the deviation stays in §15 so it remains a decision someone can overrule
+rather than an implementation detail someone discovers.
+
+## Open questions and where each one goes
+
+Spec §16 records seven. Each is either resolved by a task or surfaced by a named task to a named
+owner.
+
+| Q | Subject | Disposition |
+|---|---|---|
+| **Q1** | Per-verb flags, or keep silently-inert ones? | **Surfaced by Task 14** to the maintainer, as a cli-crate.md §4 decision. Task 14 extends `flag_scans_ignore_a_leading_verb` (`crates/cli/src/main.rs:617-633`) to the four new flags so the property stays pinned, and reports the spec's own candidate answer ("an unknown or misplaced `--flag` is an error"). **Not implemented** — fixing it properly means per-verb flag sets, which is the parser the ruling refuses. |
+| **Q2** | When does `unix://` land? | **Surfaced by Task 10**, which implements the refusal *with the message saying what it would buy*. Owner: a future listener change, and it is the concrete test of gui.md §3.1's "remote is a listener change, not a redesign". Recorded in §16, left open. |
+| **Q3** | `process_group(0)`, or a `libc` dependency for `setsid()`? | **Implemented as `process_group(0)` by Task 14** (Constraint 9 refuses the dependency); the question is whether the recovery path is *observed* to be enough, which needs a week of use rather than an argument. **Task 19 records the observation** in the experiments row. |
+| **Q4** | Keepalive, and how the browser reconnects. | **Not this plan's.** No pings in v1 (spec §3.3), and the TUI's own answer — report and exit, no reconnect — is ruled by spec §8.3 and implemented in Task 18. The browser's reconnect policy and the keepalive interval belong together in web-client.md §4.4 (gui.md Q3, RESOLVED there). **Task 17 verifies** it is recorded there and does not silently become the gateway's. |
+| **Q5** | Can the start race avoid `DISCOVERY_ATTEMPTS` entirely? | **Surfaced by Task 15**, which implements §6.5 as written and instruments the retry count instead of taking the four-line fix — the fix reads a file another process wrote milliseconds ago, which is where staleness bugs live. **Task 19 records** how often the loop consumed more than one attempt, which is the evidence the decision needs. |
+| **Q6** | Is `tungstenite`'s handshake helper reachable the way §4.1 assumes? | **RESOLVED by Task 1.** `derive_accept_key` is public at `src/handshake/mod.rs:117` behind the `handshake` feature and `WebSocket::from_raw_socket` is public and ungated at `src/protocol/mod.rs:178`, both in tungstenite **0.28.0**. Task 1 pins the version and asserts the RFC 6455 example key pair, so the resolution is a compiled test rather than a claim. The `sha1` + `base64` fallback and its two extra `EXTERNAL` rows are not needed. Amendment A7 marks §16 Q6 resolved. |
+| **Q7** | Where does the `NOT_PORTED` discipline apply to *this* crate? | **Surfaced by Task 17** to the maintainer, with the finding that no mechanical enforcement is constructible for a transport crate (jcode's test works on two tables that must stay disjoint; the gateway's deferrals have no second table) and a recommendation that the experiments README is the home. **Not invented** — a census test that asserts nothing is worse than prose. |
+
+---
+
+## Amendments this plan requires
+
+Each names the section and the replacement text. Task 17 applies them; Task 2 applies the one
+inside its own change list (server-crate.md §10 Q7).
+
+**A1 — gateway-crate.md's gui.md §8 stage numbers are stale.** gui.md §8 was amended the same day
+it was written (`models/list` and the workspace root moved from item 7 to item 3), which renumbered
+everything after item 2. The spec cites the pre-amendment numbers in four places.
+*Replacement:* §1's seam table "gui.md §8 stage 6" → **item 7**; §2.2's "why stage 2 is stage 2 and
+stage 5 is stage 5" → **stage 2 is stage 2 and item 6 is item 6**; §4.2's "`ContentBlock::Image`'s
+content-addressed bytes are gui.md §8 stage 6" → **item 7**; §8.3's "This is gui.md §8 stage 5" →
+**item 6**; §14's two "stage 6" mentions → **item 7**. §2.3's "gui.md §8 stage 2" is correct and
+stays. protocol-amendments-gui.md §7 restates the pre-amendment list too and needs the same
+correction from its own plan's owner.
+
+**A2 — §6.5's daemon-side steps 5 and 6 are ambiguous about who prints the ready line.** The spec
+orders "start the accept thread" then "print exactly one line", but `Listener::run` blocks, so a
+caller cannot print between them without a callback.
+*Replacement, appended to §6.5's daemon-side list:* "*Steps 5 and 6 may be inverted by the caller:
+`cli` prints the ready line after `Listener::bind` returns and before `Listener::run` starts the
+accept thread. This is equivalent because `TcpListener::bind` already accepts connections into the
+kernel's listen backlog — a client that connects between the two waits in the backlog rather than
+being refused — and it is what lets `run` keep a blocking signature with no readiness callback.*"
+
+**A3 — the ready line contradicts web-client.md §2.3 item 7.** gateway-crate.md §6.5 prints
+`hephaestus-daemon ready ws://127.0.0.1:PORT` and then never writes to stdout again;
+web-client.md §2.3 item 7 asks the daemon to print `{"listening":"127.0.0.1:PORT","secret":"…"}`
+so its Playwright harness can attach to an ephemeral port without reading the user's real registry
+file. Both cannot be "exactly one line", and the JSON form puts the **secret on the shipped
+binary's stdout**, which §5.2's "never logged" and §5.6's deliberate scoping of that exposure to
+the `gui` verb both refuse.
+*Ruling this plan needs, and the owner:* keep §6.5's line as the daemon's contract. The JSON line
+belongs to `crates/gateway/examples/scripted_daemon.rs` (web-client.md §10.2's own chosen shape),
+which is a dev-only example binary that ships in no release artifact — so the harness gets its
+ephemeral port and its secret without the shipped daemon ever printing one. Adding a
+machine-readable secret line to the shipped binary's stdout would create a second credential
+channel with a second threat model, for one test harness's benefit.
+**Owner: the web-client plan** (gui.md §8 item 5), which reached the identical resolution
+independently — see web-client-plan.md **Amendment 5** ("the listening line belongs to the
+example, not to `hephaestus serve`") and its Task 2, which carries the replacement text for
+web-client.md §2.3 item 7. Nothing is left for this plan to do beyond keeping §6.5 as written;
+Task 17 verifies the two plans still agree.
+
+**A4 — web-client.md §10.2's harness invocation is not accepted by §8.1's grammar.** It spawns the
+daemon with `--listen 127.0.0.1:0`; §8.1 requires a scheme, and a bare `IP:PORT` is an error whose
+message lists `stdio://` and `ws://IP:PORT`. *Replacement:* `--listen ws://127.0.0.1:0`. **Owner:
+the web-client plan**, which has already corrected it at its own Task 2 (`--db <temp> --listen
+ws://127.0.0.1:0 --plan <plan.json>`). Named here because `gateway` owns the grammar, and Task 17
+verifies web-client.md §10.2's own prose is corrected too.
+
+**A5 — §1.2's "No `DEV_ALLOWED` row" is true only for stage 1.** web-client.md §10.2 puts the
+Playwright harness's daemon in `crates/gateway/examples/scripted_daemon.rs`, and examples link
+dev-dependencies, so the row arrives with that example — `"gateway": {"core"}`, for exactly the
+reason `DEV_ALLOWED["tui"]` already records (`scripts/check_boundaries.py:33-43`):
+`AgentIngredients`'s signature names `core` types `server` does not re-export, and
+`EchoIngredients` never issues a tool call, so an approval cannot arise against it. Added by
+web-client-plan.md **Amendment 4** and its Task 2, not by this plan.
+*Replacement, §1.2:* "*No `DEV_ALLOWED` row **in stage 1***…" followed by the existing sentence,
+plus: "*web-client-plan.md Task 2 adds one — `"gateway": {"core"}` — at gui.md §8 item 5, for the
+`scripted_daemon` example. Dev edges do not propagate and examples ship in no release artifact, so
+the shipped crate still links `server` + `protocol` + `events` alone.*"
+
+**A6 — §1.2's transitive-dependency list names a crate tungstenite no longer depends on.** With
+`version = "0.28", default-features = false, features = ["handshake"]`, the tree is `bytes`,
+`log`, `rand`, `thiserror`, `utf-8` (unconditional) plus `data-encoding`, `http`, `httparse`,
+`sha1` (from `handshake`). *Replacement:* strike `byteorder` from the list and pin the version in
+the comment. The spec says "roughly", so this corrects the accounting, not the ruling.
+
+**A7 — §16 Q6 is resolved.** *Replacement:* mark it **RESOLVED** with the two symbol locations and
+the pinned version (Task 1), and strike the `sha1`/`base64` fallback paragraph's "which is why it
+is a question and not a TODO" — it is now neither.
+
+**A10 — §5.3's ruling sentence does not carve out `/healthz`.** It says the secret is "carried in
+a `Sec-WebSocket-Protocol` subprotocol token", which is right for the upgrade and impossible for
+the plain `GET` that §4.2 auth-gates and §6.4 probes with `Authorization: Bearer`.
+*Replacement, appended to §5.3's ruling:* "*On `/rpc` the carrier is `Sec-WebSocket-Protocol`,
+because that is the only request header a browser's `WebSocket` API lets a page set. On `/healthz`
+— a plain `GET` with no subprotocol to ride — the carrier is `Authorization: Bearer <64 hex>`
+(§6.4's probe). Two carriers, one constant-time comparison, one secret; neither carrier satisfies
+the other's route.*"
+
+*(There is no A8 or A9: the numbering is left with gaps so a later amendment can be inserted
+without renumbering citations from the tasks above.)*
+
+---
+
+## After Task 19
+
+Not part of this plan, and named so their absence is a decision:
+
+- **Multi-client** (gui.md §8 item 2, protocol-amendments-gui.md Amendment A) — deletes this
+  crate's `1013` refusal and the `AtomicBool` behind it. The seam is left exactly where §1.2 and
+  §1.3 of that spec need it: a connection id on `Inbound` and a connection axis on `Subscriptions`
+  (`crates/server/src/subscriptions.rs:12-16`), neither of which this plan touches.
+- **`GET /blob/{hash}`** (gui.md §8 item 7) — reserved from the SPA fallback by Task 4, answered by
+  nothing until `ContentBlock::Image` lands (protocol-amendments-gui.md Ruling B3a; web-client.md
+  §2.3 item 6).
+- **Backpressure** (gui.md §5.6, spec §2.5) — an inherited, named gap, not solved here. The fix is
+  codex's (bound the gateway's outbound queue and *disconnect* the slow client rather than block or
+  grow, `codex-rs/app-server/src/transport.rs:156-168`), and it is not v1's because taking it means
+  choosing a queue depth with no measurement behind it. **Do not bound `serve`'s dispatch→writer
+  channel** (`crates/server/src/transport.rs:114`) without re-deriving server-crate.md §6.4.3 —
+  gui.md §5.6 forbids it, and the bound would recreate the mid-turn deadlock the split escaped.
+- **Ed25519 device pairing** (spec §5.7) — the right answer the day remote lands. The row that will
+  hurt first is **attribution**, not revocation: with one shared secret, gui.md §5.3's
+  "first answer wins" on a broadcast approval has no record of who answered, which becomes a real
+  audit gap the moment item 2 lands.
+- **`ETag`, compression, keepalive, reconnect, token coalescing, `unix://`, `off`** — each recorded
+  in its own spec section with a reason, and collectively the subject of Q7.

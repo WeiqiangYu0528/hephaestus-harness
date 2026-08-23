@@ -1,0 +1,1501 @@
+# `web` — Design Spec
+
+The React client: the third consumer of the client protocol, the first one that is not written
+in Rust, and — per [docs/design/gui.md](gui.md) §1.1 — the one that becomes **the primary human
+surface**.
+
+Binding parent decisions: **[gui.md](gui.md)** in full (this spec implements its decision
+record and does not re-open it; objections are collected in §12 rather than acted on),
+[docs/design.md](../design.md) 2.2 (core-as-service), 4.4 (linear session UX), 2.7 (the frozen
+preamble and cache-prefix stability), 1.7 (additions must earn their place).
+Builds on **[docs/design/server-crate.md](server-crate.md)** §5 (envelope, handshake, methods,
+notifications, errors, `ContextView`), §6.2 (subscriptions: historical events first, then live,
+no gap and no duplicate) and §6.4 (the control-frame split), and on
+**[docs/design/tui-crate.md](tui-crate.md)**, whose §5 v2 rulings this client ports rather than
+rediscovers — *its v1 UX was built and rejected on first real use, and §5 records why.*
+
+The `gateway` crate — listener, auth, embedded assets — is specced separately. §2.3 states only
+the contract this client needs from it, in both directions.
+
+Status: agreed, pre-implementation. Contestable points: [§12 Objections](#12-objections) and
+[§13 Open questions](#13-open-questions).
+
+---
+
+## 1. What this client is for
+
+The TUI's job (tui-crate.md §1) was to prove the protocol is client-agnostic *within Rust*. This
+client's job is the harder half of the same claim: **the protocol survives a consumer in another
+language, with no exhaustiveness checking, no `Send` bounds, no crate boundaries, and a renderer
+that can re-render sixty times a second.** gui.md §4.1 rules that the client projects — the
+server streams raw events and the browser rebuilds the chat view, exactly as `crates/tui/src/chat.rs`
+does — so the projection thesis is being asserted twice, in two languages, over one log.
+
+Three things follow, and they shape every ruling below:
+
+1. **The client is wire-only.** It never assumes colocation with the server, never reads the
+   filesystem, never shells out, never opens a database. This is stricter than the TUI's
+   position: the TUI *is* colocated and merely declines to depend on `server` (tui-crate.md
+   §2.1). A browser has no choice, which turns a discipline into a property. Two consequences
+   surface immediately and are dealt with honestly in §6.1: the client has no cwd and no model
+   roster, and both are inputs `session/create` demands.
+2. **The safety properties that Rust's type system enforces for the TUI must be re-established
+   by other mechanisms.** "No wildcard match arms on `SurfaceEvent`" (CLAUDE.md) is a compiler
+   guarantee in Rust and a *convention* in TypeScript unless something is built. §3.3 builds it.
+3. **Capability gating binds both directions.** A control is rendered only when its capability
+   is served, and a prompt is accepted only from a server that advertised it. The second half
+   was a real review finding on the TUI (tui-crate.md §10, `crates/tui/src/app.rs:970-976`) and
+   is restated as a hard rule in §7.4.
+
+The parent invariants that reach this crate are restated because a browser is where each is
+most tempting to bend: **determinism** (no iteration-order dependence reaching a rendered
+string), **honesty over convenience** (an unserved capability gets no affordance and no
+placeholder; an unknown fact is not fabricated), **constants cite provenance** (every backoff,
+timeout and threshold in §4.4 names the harness or incident it came from), and **version gates
+fail closed** — one pinned protocol version, no N-1 window, a mismatch typed and fatal, never a
+panic and never lenient decoding (§4.2).
+
+---
+
+## 2. Where the code lives
+
+### 2.1 The directory, and why it is not a crate
+
+> **Ruling: `web/` sits beside `crates/`, is not a Cargo workspace member, and is not a crate.
+> The `gateway` binary embeds its build output; nothing in the Rust workspace depends on its
+> source.**
+
+gui.md §2.4 already rules the location and the embedding. What this spec adds is the *shape* of
+the dependency: `gateway` depends on a **directory of built files**, not on a build system. The
+Rust build must never invoke `npm`. A `build.rs` that shells out to a JavaScript toolchain makes
+`cargo test --workspace` — CLAUDE.md's gate — depend on Node being installed, on a network for
+the first install, and on a lockfile resolving identically on two machines. It also makes the
+boundary between the two languages a *build-time* coupling, which is the one kind this workspace
+has consistently refused (tui-crate.md §2's feature-flag rejection is the same argument).
+
+| Option | Verdict |
+|---|---|
+| `web/` as a Cargo workspace member with a `build.rs` that runs Vite | **Rejected.** Makes `cargo test --workspace` require Node; makes a Rust-only change fail on a JavaScript toolchain problem; and hides the JS dependency graph from `check_boundaries.py` behind a shell-out. |
+| A separate repository for the web client | **Rejected.** gui.md §2.4's whole point is one artifact and one version. Two repositories means a version-skew matrix and a second place for the generated types (§3) to go stale. |
+| `web/` inside `crates/gateway/` | **Rejected.** It is not gateway source; the TUI-equivalent would be putting `ratatui` widgets in `cli`. Beside `crates/`, at the workspace root, states what it is: a peer client. |
+| **`web/` beside `crates/`, built independently, embedded as artifacts** | **Chosen.** Two toolchains, two commands, one artifact. The only coupling is a directory path and a generated type tree, both of which are checked (§2.3, §3.2). |
+
+### 2.2 Toolchain
+
+React 19 + Vite + Tailwind + TypeScript, per gui.md §2.5. Beyond that:
+
+- **Package manager: `npm`, with `package-lock.json` committed.** Provenance: this repo commits
+  `Cargo.lock`; the lockfile is the same discipline in the other language, and `npm` is the one
+  package manager that needs no additional binary installed. `pnpm` and `bun` were considered
+  and rejected as a second thing to install and version for a benefit (install speed) that a
+  one-developer repository does not collect.
+- **Test runner: Vitest** (layer 1, §10) and **Playwright** (layer 2, §10, per gui.md §4.7).
+- **Type checking is a gate, not an editor feature**: `tsc --noEmit` with `strict`,
+  `noUncheckedIndexedAccess`, `exactOptionalPropertyTypes`, and `noImplicitReturns`. §3.3's
+  exhaustiveness mechanism depends on all four; without `strict` the `never` assertion silently
+  accepts `any`.
+- **No state-management library, no data-fetching library, no component library.** §5.1 rules
+  why. Tailwind is the one styling dependency, per gui.md §2.5.
+- **One command runs everything the way `cargo test --workspace` does**: `npm run check` =
+  `tsc --noEmit && eslint && vitest run`. Playwright is `npm run e2e`, separate because it needs
+  a built daemon.
+
+### 2.3 The build contract with `gateway`
+
+Stated as a two-way contract so the gateway spec can be written against it without either side
+guessing.
+
+**What `web` produces:**
+
+| Item | Value |
+|---|---|
+| Build command | `npm run build`, run from `web/` |
+| Output root | `web/dist/` — the embed root, containing `index.html` and `assets/` |
+| Entry document | `web/dist/index.html`; every asset it references is content-hashed by Vite |
+| Build stamp | `web/dist/build-id` — one line, the short git rev plus the Vite build timestamp, also compiled into the bundle via `import.meta.env.VITE_BUILD_ID` |
+
+**What `gateway` must provide:**
+
+1. **The same origin serves both.** The WebSocket endpoint and the static bundle are on one
+   listener (gui.md §2.4). No CORS, no second port.
+2. **A single, fixed WebSocket path.** The client derives its socket URL from
+   `document.location` alone — scheme `ws:`/`wss:` mirroring `http:`/`https:`, same host, same
+   port, path `/rpc`. **The client never reads a host, port, or endpoint from configuration or
+   from an environment variable.** That is what makes the dev and embedded cases identical code
+   (below) and what makes gui.md §3.1's "remote later is a listener change, not a redesign"
+   true on this side of the wire.
+3. **SPA fallback on unmatched `GET`, but never on `/rpc`.** Any path that is not an asset and
+   not the socket returns `index.html`, so a deep link reloads.
+4. **Hashed assets are served immutable; everything else, `index.html` included, is
+   revalidated on every load** (`Cache-Control: no-cache` — gateway-crate.md §7.4). Vite's
+   content hashing is what makes the first half safe; the second half is what stops a tab from
+   pinning last week's entry document against this week's daemon (§4.2's build-stamp banner is
+   the backstop, not the mechanism).
+5. **A missing `web/dist` never produces a binary that silently serves nothing.**
+   `gateway-crate.md` §7.2 rules the resolution this spec asked for and improves on it: the
+   embed table is simply empty, the binary still builds — because `cargo test --workspace` is
+   the gate and no other crate requires Node — and `GET /` answers **`503` with a plain-text
+   body naming the build command**. That is the honest half-true state §8 asks for, at no cost
+   to the Rust-only workflow, and this spec defers to it.
+6. **`GET /blob/{hash}` on the same origin, behind the same auth fence** — not needed in v1, but
+   named now because gui.md §7.2 puts image bytes in a BLOB table rather than on the wire, so
+   the day `ContentBlock::Image` lands the client needs exactly this one route and nothing else
+   (§11.3).
+7. **The daemon prints one machine-readable line on listen** —
+   `{"listening":"127.0.0.1:PORT","secret":"…"}` on stdout — so §10's Playwright harness can
+   attach to an ephemeral port without reading the user's real registry file.
+
+**Dev versus embedded.** There is no switch in client code.
+
+> **Ruling: the dev server proxies, the client does not branch.** `vite dev` serves the app on
+> its own port and proxies `/rpc` (WebSocket upgrade included) and `/blob` to the daemon named
+> by `VITE_DEV_DAEMON`, a Vite-config-only value. The client's URL derivation is identical in
+> both worlds, so the embedded path is exercised by every line of code the dev path exercises.
+
+The rejected alternative is an `if (import.meta.env.DEV)` in the connection runtime choosing a
+hardcoded `localhost:PORT`. It is one line and it is the line that makes production the only
+untested configuration.
+
+**Credential delivery is the gateway's decision, with two constraints from this side.** gui.md
+§6.1 rules a random per-boot secret "written to the registry, read by clients" — a browser
+cannot read a registry file, and this spec does not settle the mechanism (§12.6, §13 Q7). What
+it does settle: **the client will not read a file, will not prompt for a password, and will not
+store a credential in `localStorage` or `sessionStorage`.** Whatever the gateway chooses, the
+credential must be either an `HttpOnly` cookie the browser attaches on the upgrade request, or a
+token held only in memory for the lifetime of the page. A token that arrives in the URL must be
+removed with `history.replaceState` before the first render, so it does not persist in history
+or leak through `Referer`.
+
+### 2.4 What replaces the boundary map
+
+`scripts/check_boundaries.py` globs `(root / "crates").glob("*/Cargo.toml")`
+(`scripts/check_boundaries.py:87`). **`web/` is invisible to it.** design.md 4.2 makes boundaries
+the architecture's enforcement mechanism, and tui-crate.md §2 refused a feature flag on the
+grounds that "making them conditional makes them decorative." Leaving an entire client outside
+them is the same failure by omission.
+
+> **Ruling: `scripts/check_boundaries.py` gains a second half that reads `web/package.json` and
+> `web/src/`, so the command CLAUDE.md already names — `python3 scripts/check_boundaries.py` —
+> polices both languages. Two new maps, edited deliberately in the same commit as any change
+> that needs them, exactly like `ALLOWED` and `EXTERNAL`.**
+
+**`WEB_EXTERNAL`** — the allowed npm dependencies, split `dependencies` / `devDependencies`, the
+direct analogue of `EXTERNAL` (`check_boundaries.py:54`). An undeclared package fails the check.
+This is the rule that keeps a transitive UI-kit or a state library from arriving as a
+convenience.
+
+**`WEB_LAYERS`** — the import graph inside `web/src/`, because TypeScript has no crate boundary
+and a browser bundle is one linkage unit:
+
+| Layer | May import | Exists to |
+|---|---|---|
+| `wire/` | nothing local (generated types + the frame codec) | be the only place a wire shape is named |
+| `projection/` | `wire/` | be the chat projection and the sanitizer — pure, no React, no IO |
+| `runtime/` | `wire/`, `projection/` | own the socket, the slot, the supervisor, the store |
+| `ui/` | `wire/` (types only), `projection/` (types only), `runtime/` (the store's read+dispatch API) | render |
+
+Two forbidden-identifier rules ride along, because a layer map alone does not stop a component
+from doing the wrong thing inside its own layer: **`new WebSocket`, `fetch(`, `setTimeout` used
+for retry, and any timer scheduling a reconnect may appear only under `runtime/`**; and
+**`projection/` may not import from `react`.** The first is the rule every studied harness with
+a shared client runtime states in prose and none of them enforces — t3code says it twice
+(`../t3code/docs/internals/connection-runtime.md:39-40`, "React components do not create
+connections, transports, retry loops, or RPC clients"; `docs/internals/overview.md:58-59`) and
+its own custom lint plugin registers four rules, none of them this one
+(`../t3code/oxlint-plugin-t3code/index.ts:12-17`). Making it a check is a small, cheap
+improvement on the best prior art in the corpus.
+
+| Option | Verdict |
+|---|---|
+| Leave `web/` unpoliced; rely on review | **Rejected.** It is the exact drift `check_boundaries.py` exists to prevent, and a bundler will happily link anything. |
+| A separate `web/scripts/check-deps.mjs` | **Rejected.** Two commands means one of them is the one people forget. CLAUDE.md names one boundary command; keep it one. |
+| `eslint-plugin-boundaries` for the layer map | **Rejected as the primary mechanism** — it is a dependency that must itself be in `WEB_EXTERNAL`, and its config is a second place the map lives. The Python script already walks files; walking `import` statements is a dozen lines. (An ESLint rule may still be added later as an editor affordance; the check is the authority.) |
+| **One script, two maps, both languages** | **Chosen.** One discipline, one failure message, one place to edit deliberately. |
+
+---
+
+## 3. The generated type contract
+
+gui.md §4.2 rules it: types generated from Rust via `ts-rs`, output committed, with a drift
+test — *"the TUI's 'no wildcard match arms on `SurfaceEvent`' invariant, ported across the
+language boundary by the only mechanism available."* Provenance: codex ships
+`codex app-server generate-ts --out DIR` producing a TypeScript SDK matching the exact binary
+version. This section says which types, where, how the drift test works, and — the part that is
+not solved by generation alone — how TypeScript gets exhaustiveness.
+
+### 3.1 What is exported
+
+Everything the client can receive or send, transitively closed. Naming the roots:
+
+**From `protocol`** — the whole client API surface: `ClientMessage`, `ServerMessage`,
+`JsonRpcResponse`, `JsonRpcNotification`, `Outcome`, `RequestId`, `Request` (every variant, so
+the seventeen methods of `Request::METHODS`, `crates/protocol/src/request.rs:262`), `Response`
+(every variant), `Notification` (`stream/event`, `approval/request`), `RpcError`, `ErrorData`
+(every variant — `crates/protocol/src/error.rs:65-…`, including `NoActiveTurn` and
+`SteerRejected` added by server-crate.md §6.4.7), `SessionErrorKind`, `VersionKind`,
+`Capability`, `Capabilities`, `SessionSummary`, `RepairAction`, `EventDraft`, `ApprovalId`,
+`ApprovalPrompt` (all five members, server-crate.md §6.4.5a), `ApprovalDecision`,
+`SteerChannel`, `SteerItemId`, `DrainMode`, `CompactionStrategy`, and `ContextView` /
+`ContextNodeView` / `NodeBody` (server-crate.md §5.7).
+
+**From `events`** — the event vocabulary the projection folds over: `Event`, `EventBody`,
+`SurfaceEvent` and its five bodies (`Preamble`, `UserMessage`, `AssistantMessage`, `ToolResult`,
+`Shadow` — `crates/events/src/surface.rs:18-29`), `UserOrigin`, `ToolCallRef`, `StopReason`,
+`ToolOutcome`, `SyntheticReason`, `ShadowOp`, `ShadowReplacement`, `ShadowCause`, **all
+twenty-eight `JournalEvent` variants** (`crates/events/src/journal.rs:250-281`), `Delta`,
+`ContentBlock` (`crates/events/src/content.rs:11-25`), `ErrorClass`, `HarnessError`,
+`ErrorSource`, `Recovery`, `MetricSample`, `TurnEndReason`, `TurnTrigger`, `SessionEndReason`,
+`ParentLink`, `SurfaceKey`, `SurfaceRange`, `Lane`, `ToolSchemaSnapshot`, `SystemPrompt`, and
+the id newtypes (`Seq`, `SessionId`, `StepId`, `TurnId`, `ToolCallId`, `Timestamp`).
+
+Twenty-eight journal variants is deliberate emphasis. §5.4 shows the client rendering six of
+them and hiding twenty-two — and the hiding is a *ruling per variant*, not a `default:` arm.
+That is only enforceable if all twenty-eight are named types on the TypeScript side.
+
+`ts-rs` is a plain (non-optional) dependency of `events` and `protocol`, declared in
+`EXTERNAL` for both. It is not behind a cargo feature: tui-crate.md §2 rejected feature flags
+because `check_boundaries.py` reads manifests, not feature graphs, and the boundary check would
+then police the union and enforce nothing. That reasoning is unchanged here.
+
+| Option | Verdict |
+|---|---|
+| **`ts-rs` derive on the Rust types** | **Chosen.** The type *is* the generator input, so a variant cannot be added without the export changing. gui.md §4.2's provenance (codex) ships the generator inside the binary that speaks the protocol, which is the same property. |
+| `typeshare` (source-parsing CLI) | **Rejected.** Its annotations are comments, which drift silently — the failure mode the whole exercise exists to remove — and it is a separate binary to install and version-match. |
+| `schemars` → JSON Schema → `json-schema-to-typescript` | **Rejected.** Two generators, two failure modes, and JSON Schema renders an adjacently-tagged Rust enum as an `anyOf` that degrades into a union TypeScript cannot narrow by discriminant — which would destroy §3.3. |
+| Hand-written TypeScript mirroring the Rust | **Rejected.** This is precisely the two-definitions hazard gui.md §4.2 exists to prevent, and it is how a browser gets a silent decode of a shape the server stopped sending. |
+
+### 3.2 Where it lands, and the drift test
+
+> **Ruling: generated output lands in `web/src/wire/generated/`, is committed, carries a
+> `// @generated` header, and is never hand-edited. A Rust test in `crates/protocol` fails —
+> under the ordinary `cargo test --workspace` gate — when the committed tree does not match what
+> the current types produce.**
+
+Committing the output is what lets the web app build with no Rust toolchain (gui.md §4.2) and
+what makes a variant addition show up as a reviewable diff rather than as a runtime surprise.
+
+The test, precisely, so it cannot be implemented as a weaker thing:
+
+`crates/protocol/tests/ts_bindings.rs` builds the expected file set in memory (each exported
+type's declaration, via `ts_rs`), reads the committed directory at
+`$CARGO_MANIFEST_DIR/../../web/src/wire/generated`, and asserts **set equality over filenames
+and byte equality over contents**. Set equality is the half that catches a *removed* or
+*renamed* type — a byte comparison over the intersection would pass while a file went stale on
+disk and kept compiling in the browser. The failure message names the one command that fixes it.
+A second test asserts the header is present on every committed file, so a hand-edit is caught
+rather than silently overwritten later.
+
+One extra generated artifact exists because `ts-rs` emits types and TypeScript needs *values*
+for a runtime census: **`web/src/wire/generated/kinds.ts`**, written by the same test, holding
+`export const SURFACE_KINDS`, `JOURNAL_KINDS`, `REQUEST_METHODS`, and
+`export const PROTOCOL_VERSION` — sourced from `SurfaceEvent::NAMES`
+(`crates/events/src/surface.rs:36-42`), `Request::METHODS`
+(`crates/protocol/src/request.rs:262`), and `PROTOCOL_VERSION`
+(`crates/protocol/src/lib.rs:37`). `JournalEvent` has no `NAMES` constant today; it gains one,
+mirroring `SurfaceEvent`'s, beside the existing `kinds_are_unique_and_snake_case` census
+(`crates/events/src/journal.rs:635`). That is a small addition inside an existing discipline,
+and it is what turns "the client pins the protocol version it speaks" (§4.2) into a fact the
+build carries rather than a number someone typed twice.
+
+### 3.3 Exhaustiveness without `match`
+
+The Rust invariant is exact: *a sixth surface variant must break the build* (CLAUDE.md;
+tui-crate.md §6). TypeScript has no `match` and no non-exhaustive-match error. Four mechanisms
+together reproduce it, in descending order of strength.
+
+**(a) Total records, not switches — the primary mechanism.** Wherever the set is closed, the
+projection dispatches through a record keyed by the discriminant:
+
+```ts
+const SURFACE: { [K in SurfaceEvent["type"]]: (e: Extract<SurfaceEvent, {type: K}>, s: Draft) => void } = { … };
+```
+
+A missing key is a compile error (the object does not satisfy the mapped type) *and* an extra
+key is a compile error (excess property). This is stronger than a `switch`, because it fails
+even when nobody wrote any dispatch code for the new variant — the table itself is incomplete.
+Applied to: `SurfaceEvent` (5), `JournalEvent` (28), `ContentBlock`, `Delta`, `ToolOutcome`,
+`ShadowOp`, `ErrorData`, `Response`, `Notification`.
+
+**(b) `assertNever` at the tail of every `switch` that remains.** Some places read better as a
+switch (short, returning). Those end with `return assertNever(x)`, where
+`assertNever(x: never): never` throws. If the union is not exhausted the residual type is not
+`never`, and `tsc --noEmit` fails at the call.
+
+**(c) `@typescript-eslint/switch-exhaustiveness-check` set to `error`,** so a switch that
+*forgets* (b) is caught by lint rather than by nothing.
+
+**(d) A runtime census, against the generated values.** One Vitest test per closed set asserts
+`Object.keys(TABLE).sort()` equals the corresponding array in `kinds.ts` (§3.2). This is the
+belt to (a)'s braces: it survives a table whose type annotation someone loosened, and it is the
+direct analogue of `render.rs`'s census test pinning against `SurfaceEvent::VARIANTS`
+(tui-crate.md §6).
+
+> **Ruling: closed sets are dispatched through total records; residual switches end in
+> `assertNever`; `switch-exhaustiveness-check` is `error`; and a census test pins every table
+> against the generated `kinds.ts`. A sixth surface variant regenerates `kinds.ts`, breaks the
+> record's type, breaks the census, and fails `npm run check` — which is the Rust invariant, in
+> the only language where it has to be built rather than declared.**
+
+A note on the honest limit: this makes the *build* break. It does not make the build break in
+the same commit as the Rust change, because the two toolchains run separately. The drift test
+(§3.2) is what closes that: `cargo test --workspace` fails first, on the uncommitted binding, so
+the Rust change cannot land without touching `web/src/wire/generated/` — and the moment it does,
+`npm run check` is the next thing that fails. The order is: Rust test, then commit, then
+TypeScript. Nothing silently ships.
+
+### 3.4 What the generator cannot express, and what we do about it
+
+Three gaps, each with a ruling, because each is a place a client could quietly become
+permissive.
+
+1. **`serde_json::Value` becomes `unknown`, never `any`.** `ToolCallRef.args`,
+   `ApprovalPrompt.args` and `ToolSchemaSnapshot.input_schema` are opaque JSON by design
+   (`crates/events/src/surface.rs:158-159`). `ts-rs` must be configured to map them to
+   `unknown`. That forces a narrowing at every render seam — which is exactly the behaviour the
+   TUI's `args_summary` has, where an unknown tool "falls to the JSON arm, never to a panic"
+   (`crates/tui/src/chat.rs:567-583`). `any` here would let a malformed `args` reach the
+   approval panel as `undefined` and render an empty command, which is the §7 scar again.
+2. **Newtypes are branded, not aliased.** `SessionId`, `ToolCallId`, `Seq`, `StepId`, `TurnId`
+   and `ApprovalId` all become `string`/`number` under a naive generation, and then a `Seq` is
+   assignable to a `TurnId`. Each is emitted as a branded type
+   (`type SessionId = string & { readonly __brand: "SessionId" }`), so the compiler keeps the
+   distinctions `events` pays for.
+3. **Decoding is validating, and a bad frame is a typed value.** Generated types are erased at
+   runtime; they check nothing. The codec in `wire/` performs the check server-crate.md §5.1's
+   client guidance names — *branch on the presence of a `"method"` key before decoding* — and
+   returns a tagged result, never a throw and never a cast. A line that does not decode becomes
+   the client's `BadFrame`, rendered as an error banner and never dropped, exactly as
+   `AppEvent::BadFrame` is in the TUI (tui-crate.md §3). **Lenient decoding is forbidden**: an
+   unknown `type` discriminant is a `BadFrame`, not an ignored frame, because the whole point of
+   the version gate is that a shape we do not know means a peer we should not be talking to.
+
+---
+
+## 4. Connection lifecycle
+
+### 4.1 One socket, one runtime
+
+> **Ruling: one WebSocket per tab, owned by a single `ConnectionRuntime` created once at the
+> application root. Components subscribe to it; nothing else constructs it, and nothing else
+> retries.**
+
+t3code states the rule twice and enforces it nowhere
+(`../t3code/docs/internals/connection-runtime.md:39-40`; `docs/internals/overview.md:58-59`);
+§2.4 makes it a check here. The runtime owns: the socket, the handshake result, the in-flight
+slot, the control list, the reconnect supervisor, the subscription cursor, and the store. It
+exposes a read API (`subscribe`/`getSnapshot`, for `useSyncExternalStore`) and a dispatch API
+that takes *intents*, not frames.
+
+Its internal shape is the direct port of `crates/tui/src/client.rs`, and the names are kept so
+the two implementations can be read against each other: `Connected` (`client.rs:97-107`),
+`Routed` = `Notification | Reply | Stray` (`client.rs:112-134`), `send` (`client.rs:182-195`),
+`sendControl` (`client.rs:215-222`), `route` (`client.rs:264-300`).
+
+### 4.2 Handshake, and the version gate
+
+`initialize { protocol_version: PROTOCOL_VERSION, client: "hephaestus-web/<build-id>" }` is the
+first and only frame on the wire until its answer arrives (server-crate.md §5.2;
+tui-crate.md §3.2). The reply seeds a `Connected { capabilities, protocol_version,
+server_version, schema_version }` — **all four**, because the status surface must report the
+*server's* numbers, not this build's constants. Returning only `Capabilities` was a plan-time
+gap on the TUI, fixed there (`crates/tui/src/client.rs:90-107`); it is not re-made here.
+
+> **Ruling: an unexpected handshake reply is a typed, terminal state — never a throw, never a
+> retry, never a partial start.** The states are `VersionMismatch { found, expected }`,
+> `Rejected { error: RpcError }`, `Malformed { detail }`. Each renders a full-surface honest
+> notice naming both numbers and the remedy. No session is created, no subscription is opened,
+> and **the supervisor does not schedule a retry** (§4.4).
+
+The last clause is the load-bearing one. `PROTOCOL_VERSION` is `2` today
+(`crates/protocol/src/lib.rs:37`) and `gateway-crate.md` bumps it to `3` in the same change that
+deletes `log/export`; **the client never writes the number down** — it pins it from the generated
+`kinds.ts` (§3.2), so the two cannot drift by hand and a bump costs this client nothing. Version gates fail closed with no N-1 window (server-crate.md
+§5.2), and retrying a closed gate is a reconnect storm against a wall — claude-code shipped
+that failure repeatedly (`../claude-code/CHANGELOG.md:877`, background agents "repeatedly
+showing 'Reconnecting…' every ~52 seconds"; `:852`, "repeatedly opening the reconnect page").
+A version mismatch is a *blocked* condition in t3code's exact sense
+(`../t3code/packages/client-runtime/src/connection/model.ts:70-75`, where
+`ConnectionBlockedReason` is `authentication | configuration | permission | unsupported`), and
+blocked conditions park until an external wakeup rather than burning attempts.
+
+A separate, non-fatal check rides alongside: if `initialize` succeeds but the daemon's
+`server_version` differs from the `build-id` compiled into this bundle, the app shows a
+persistent "a newer version of this app is available — reload" banner and keeps working. The
+bundle and the binary are one artifact (gui.md §2.4), but a browser tab outlives a daemon
+restart, and a tab running last week's JavaScript against today's daemon is the shape of
+claude-code's stale-state family (`../claude-code/CHANGELOG.md:306`, clients keeping stale
+status "after a model switch, reconnect, or failed org check").
+
+### 4.3 The slot, and the control bypass
+
+The rule is server-crate.md §6.4.4's, and the narrowing is tui-crate.md §3.1's amendment of
+2026-08-22. Restated here because **getting it wrong deadlocks the approval that would free the
+slot**, and because it is the single most likely thing for a TypeScript port to "simplify" into
+a promise map.
+
+> **Ruling: exactly one ordinary request in flight — `pending: {id, method} | null`, an
+> optional, never a map. The three control methods — `approval/respond`, `turn/steer`,
+> `turn/interrupt` — bypass the slot entirely, are written immediately, and are tracked in a
+> small array of outstanding control ids. `route` matches the slot first, then the control
+> array, then classifies the response `Stray` and renders a banner naming the id.**
+
+Why the bypass is not the pipelining that tui-crate.md §3.1 rejected, in the two sentences that
+matter: it cannot deadlock, because server-crate.md §6.4.3's reader thread drains continuously
+so a client can never block writing; and it is the *only* thing that works, because an
+`approval/respond` that waited for the slot would wait for the `turn/submit` occupying it —
+which is itself blocked inside the gate on that very approval (server-crate.md §6.4.5a, and its
+worked `bash date` sequence in §6.4.6). Applied to control frames, the deadlock argument
+inverts: the slot discipline is what deadlocks, not the bypass.
+
+Consequences the port must carry, each already load-bearing in `crates/tui/src/app.rs`:
+
+- A control reply is processed **before** any slot-freed bookkeeping. Firing the queued-submit
+  drain on a control reply would emit a send the slot must refuse.
+- An ordinary request attempted while the slot is occupied does not go on the wire. A submit is
+  **queued visibly** (§8.2); a command is refused with a notice. Nothing is silently dropped and
+  nothing is silently sent later.
+- A failed write burns no id and records nothing (`crates/tui/src/client.rs:232-249`), so the id
+  sequence and the bookkeeping cannot disagree.
+
+A layer-1 test pins the property directly: with `turn/submit` occupying the slot, an
+`approval/respond` reaches the socket. A test that only checks "the app does not crash" would
+pass against the deadlocking implementation.
+
+### 4.4 Reconnect
+
+gui.md §9 Q3 leaves this unowned. **This spec owns it.** Provenance is t3code's
+`EnvironmentSupervisor` (`../t3code/docs/internals/connection-runtime.md`, implementation
+`../t3code/packages/client-runtime/src/connection/supervisor.ts`), corrected against the
+reconnect bugs claude-code shipped.
+
+**States.** `connecting → handshaking → live → backoff → connecting …`, plus two absorbing-ish
+states: `offline` and `blocked`. The UI's vocabulary is derived from these and is deliberately
+smaller (§8.3).
+
+**The rules, each with its provenance:**
+
+| # | Rule | Provenance |
+|---|---|---|
+| R1 | **Transient failures retry forever.** No attempt ceiling. | `../t3code/docs/internals/connection-runtime.md:51`; `supervisor.ts:651`'s unbounded loop. A ceiling means a tab that was asleep is permanently dead with no indication. |
+| R2 | **A discrete backoff ladder — 3s, 4s, 8s, 16s, then 16s forever — with full jitter.** | Ladder: `../t3code/packages/client-runtime/src/connection/supervisor.ts:32` (`RETRY_DELAYS_MS = [3_000, 4_000, 8_000, 16_000]`), clamped at `supervisor.ts:104-106`. **Jitter is ours, and t3code does not have it** (verified absent): t3code's ladder is deterministic, which is fine for one client per environment and wrong for a browser, where N tabs woken by one `online` event reconnect in lockstep. Full jitter (`random() * delay`) is the minimum fix. |
+| R3 | **A connection that stayed live for 30 s resets the ladder.** | `supervisor.ts:36` (`BACKOFF_RESET_AFTER_MS = 30_000`), applied at `supervisor.ts:604-611` and `:686-691`. Without it a flapping link degrades to the cap permanently and never recovers its responsiveness. |
+| R4 | **Blocked failures do not retry and do not consume attempts.** A version mismatch (§4.2), an auth rejection, or a `Host`/`Origin` refusal parks with no timer until an *external wakeup*. | `../t3code/docs/internals/connection-runtime.md:54-55`; `supervisor.ts:700-715`, which sets `retryAt: null` and waits on a signal. claude-code's counterexamples: `../claude-code/CHANGELOG.md:400` (403-looping on reconnect), `:1250` (stuck on "reconnecting" when a token refresh raced a resume). |
+| R5 | **Offline is not an attempt.** `navigator.onLine === false` releases the socket, shows the offline state, schedules no timer, and does not increment the failure count. | `../t3code/docs/internals/connection-runtime.md:47-48` ("without consuming retry attempts or running a timer"); `supervisor.ts:667-676`. |
+| R6 | **External wakeups: `online`, `visibilitychange → visible`, and an explicit user Retry.** Any of them wakes a parked supervisor immediately; the first two also short-circuit an outstanding backoff timer. | t3code's wakeup vocabulary, `../t3code/packages/client-runtime/src/connection/wakeups.ts:5-9`, wired on web at `apps/web/src/connection/platform.ts:76-107`. The cost of not having it: `../claude-code/CHANGELOG.md:3430`, reconnect after laptop wake taking "up to 10 minutes" instead of seconds; `:3463`, "transport loss immediately wakes fast polling." |
+| R7 | **A healthy transport is never torn down for a domain failure.** | `../t3code/docs/internals/connection-runtime.md:105`, quoted verbatim. An `RpcError` is an *answer*. `-32001 NotLoaded`, `-32005 Storage` (the no-provider state, §8.1), `-32009 SteerRejected` and every other typed error render in the transcript and leave the socket alone. This is the rule that keeps a missing provider from looking like a network outage. |
+| R8 | **Only an application-active wakeup resets the ladder**; a network-level `online` merely triggers an immediate attempt. | `../t3code/packages/client-runtime/src/connection/wakeups.ts:11-17`, used at `supervisor.ts:637-639` and `:712-714`. A link that flaps `online`/`offline` must not be able to reset its own backoff. |
+
+**What is deliberately not built in v1:** an application-level heartbeat. A WebSocket can be
+dead with no `close` event (`../claude-code/CHANGELOG.md:3101`, voice audio "not recovering when
+the server silently drops the WebSocket"), and browser JavaScript cannot see protocol-level
+pings. The honest options are a server-sent heartbeat notification — *a protocol addition, and
+gui.md §7's list is a pre-registered prediction, so it would be a recorded gap* — or nothing.
+v1 chooses nothing, plus a **deadline on ordinary requests only** (30 s; a `turn/submit` has no
+deadline, a turn is unbounded). A deadline expiring is surfaced as a notice and **does not tear
+down the socket** (R7). If real use produces silently-dead sockets, the heartbeat is written up
+as a recorded gap before it is implemented (§13 Q3).
+
+### 4.5 What a reconnect does to client state
+
+A reconnect is a **new connection to a possibly-restarted process**. Nothing survives it
+server-side: not the subscription, not the in-flight request, not the pending approval's
+`ApprovalId` (minted per connection, server-crate.md §6.4.5a). The client's job is to say so.
+
+> **Ruling: on transport loss the client fails everything that can no longer complete, keeps
+> everything the user typed, and never queues a send across the gap.**
+
+1. **The in-flight request resolves to a typed `Disconnected` outcome** and is rendered. It is
+   never left spinning and never silently retried — a retried `turn/submit` after an unseen
+   partial turn would double a turn.
+2. **Every pending local echo is marked failed**, the direct port of
+   `ChatLog::fail_all_pending_echoes` (`crates/tui/src/chat.rs:287-293`): "leaving them pending
+   would imply delivery." A failed echo stays on screen with an honest marker and a Resend
+   affordance — it is never removed, because removing the user's own words is the silent drop
+   §8.4 forbids.
+3. **The composer's contents survive untouched**, and the composer is disabled with a banner
+   naming the state. A submit attempted while disconnected is refused visibly. **It is not
+   queued for delivery on reconnect.** This is the one place this spec declines to follow
+   claude-code, which fixed its lost-reply bugs by persisting and replaying
+   (`../claude-code/CHANGELOG.md:618`, `:1355`) — correct for a message to a long-lived remote
+   agent, wrong for a local daemon whose state may have changed underneath the message. The rule
+   jcode's iOS scope doc asserts as an outcome — "Error and disconnect banners that never
+   silently drop user input" (`../jcode/docs/IOS_APP.md:99`) — is asserted there without a
+   mechanism; this is the mechanism.
+4. **The pending approval panel closes**, with a notice, because its `ApprovalId` is dead. The
+   server's own fail-safe still resolves what it was waiting on (30-minute timeout → deny,
+   server-crate.md §6.4.5a), and if the daemon survived the socket loss the turn aborted at its
+   next boundary anyway (§6.4.3's disconnect ruling).
+5. **Reattachment is: `initialize` → `session/resume { session }` → `stream/subscribe
+   { session, from_seq: highestSeqSeen + 1 }`,** sequential, each on the slot. `session/resume`
+   is required because most methods need a resident session (server-crate.md §5.3) and a
+   restarted daemon has none; it also runs crash recovery, whose `repaired` array is reported
+   (§8.3).
+
+### 4.6 Rehydration — the cursor, and the union we are not building
+
+server-crate.md §6.2 gives the exact contract: `subscribe { from_seq }` records the
+subscription, snapshots `next_seq`, emits historical `[from_seq, snapshot)`, then live events
+with `seq >= snapshot` — **no gap and no duplicate**, and *"the notifications a subscriber
+receives are exactly the events appended to that session while it was subscribed."*
+
+> **Ruling: first attach subscribes from `0`; every reattach subscribes from
+> `highestSeqSeen + 1`. The projection additionally drops any event whose `seq` is not greater
+> than the high-water mark, so a duplicate cannot reach the view even if a future server ever
+> emits one.**
+
+The client-side watermark is belt-and-braces, not distrust: it is exactly what t3code relies on
+(`../t3code/packages/client-runtime/src/state/threads.ts:342`,
+`if (item.event.sequence <= sequence) return;`) and it costs one comparison per event. It is
+also what makes the projection **idempotent under replay**, which is the property §10's
+reconnect test asserts.
+
+**Is `stream/subscribe {from_seq}` sufficient, or do we want t3code's
+`{snapshot | event | synchronized}` union with an `afterSequence` cursor?** Asked and answered:
+
+| Option | Verdict |
+|---|---|
+| **`from_seq` cursor, as the protocol already has it** | **Chosen.** It is the same cursor: t3code's `afterSequence` and our `from_seq` are one idea, and t3code's server bounds replay to a head sequence captured before splicing the live stream (`../t3code/apps/server/src/ws.ts:1267-1270`) exactly as server-crate.md §6.2 step 1–3 does. We already have the mechanism the union is built around. |
+| Add a `snapshot` variant (a materialized view instead of a replay) | **Rejected for v1, and the cursor is why.** t3code needs it because a stale cursor "can sit hundreds of thousands of global events behind" and replaying that "has OOM-killed servers on large databases" (`../t3code/apps/server/src/ws.ts:1350-1357`), so past a 1,000-event gap (`ws.ts:303`, `:310`) it resets the client with a snapshot. Our reattach replays only the events since the last one we saw, which for a reconnect is a handful — the unbounded case is *first* attach, once per session, over a loopback socket against local SQLite. claude-code's `:161` is the failure this avoids: "re-sending a growing event backlog on every reconnect." Revisit when a first attach is measured to hurt; that is the same deferral as tui-crate.md §12 Q1's windowed rendering, and it should be answered with the same measurement. |
+| Add a `synchronized` marker | **Rejected — but the need behind it is real, and is met differently.** The client genuinely must know when replay ends and live begins: autoscroll must not fight a long replay, and the turn spinner must not flicker on a replayed `TurnStarted`. t3code emits the marker into the *same queue* as live events so nothing buffered can arrive after it (`../t3code/apps/server/src/ws.ts:1226-1240`) — and it only emits it when asked (`requestCompletionMarker`). We can derive the boundary without a protocol change: `next_seq` from the `session/create`/`session/resume` summary is a lower bound on the live threshold, so events below it are replay. The derivation is *slightly conservative* — events appended by another client between the summary and the subscribe are treated as live — which is harmless for both uses, since those events are at the tail regardless. |
+
+The exact boundary is not observable today, because `Response::Subscribed { session, from_seq }`
+echoes the request rather than reporting the snapshot the server just took. If the conservative
+derivation proves wrong, the minimal fix is one additive field on a response the server already
+computes — recorded as §13 Q2, not smuggled in here.
+
+---
+
+## 5. State and the chat projection
+
+### 5.1 Where state lives
+
+> **Ruling: session state is a plain reducer — `update(state, AppEvent) → [state, Effect[]]` —
+> living in `runtime/`, framework-agnostic, with `useSyncExternalStore` as the only React
+> binding. Effects are returned as data; the runtime's `perform` is the one place an effect
+> meets IO.**
+
+This is `crates/tui/src/app.rs`'s `App::update(&mut self, AppEvent) → Vec<Effect>` and
+`crates/tui/src/lib.rs`'s `run`/`perform_effects` seam, transliterated. tui-crate.md §7 says
+what it buys: *"that split, not any test harness, is what makes layer 1 of §9 possible."* The
+same holds here — layer 1 of §10 drives the reducer with canned frames and zero DOM.
+
+| Option | Verdict |
+|---|---|
+| **Reducer + `useSyncExternalStore`** | **Chosen.** No dependency (React 19 ships the hook); effects-as-data keeps every decision testable without a socket; and the module is readable side-by-side with `app.rs`. |
+| Redux Toolkit | **Rejected.** A middleware layer for effects we already model as returned data, plus a devtools dependency, plus an idiom (`createSlice`) that encourages splitting one coherent state machine across files. |
+| Zustand | **Rejected, narrowly.** It is small and it works. It buys the `useSyncExternalStore` subscription we get for free, and it costs the discipline: `set()` is callable from anywhere, which is exactly what §2.4's layer map exists to prevent. |
+| TanStack Query | **Rejected.** It models request/response caching with invalidation. Our source of truth is an ordered push stream with a cursor; the impedance mismatch would be paid at every event. |
+| React Context alone | **Rejected.** Context re-renders every consumer on every change. A token-level `StreamDelta` stream is the worst possible input to that. |
+
+**Render throughput.** A `StreamDelta` arrives per token (`crates/events/src/journal.rs:92-101`),
+flushed at append-commit time (server-crate.md §6.4.2). gui.md §5.6 records t3code's finding
+that "too much data over websockets is the #1 performance regression."
+
+> **Ruling: the reducer applies every event immediately; the React *notification* is coalesced
+> to one per animation frame. State is never coalesced — only the subscriber wake-up is.** Chat
+> items are keyed by a stable identity and memoised, so a delta re-renders one item.
+
+The distinction is the whole rule: dropping a notification is a repaint you did not need;
+dropping an event is a hole in the log's projection, and §4.6's idempotence claim would be false.
+
+### 5.2 The `ChatItem` model
+
+The TypeScript port of `crates/tui/src/chat.rs:101-178`, member for member:
+
+| `ChatItem` | Carries | From |
+|---|---|---|
+| `user` | `text`, `echo: EchoState` | `UserMessage { origin: Human \| Steer }` |
+| `origin_note` | `origin: UserOrigin`, `text` | `UserMessage` with any other origin — a dim one-liner labelled by origin |
+| `assistant` | `thinking`, `text` | `AssistantMessage` |
+| `streaming` | `step: StepId`, `thinking`, `text` | grows from `StreamDelta`; replaced in place by the step's `AssistantMessage` |
+| `tool` | `ToolCard { call, name, summary, state }` | one per declared `ToolCallRef`, in declared order |
+| `session_start` | `tools: number` | `Preamble` — one dim line, never the prompt text |
+| `compacted` | `cause: ShadowCause` | `Shadow` |
+| `turn_note` | `turn`, `reason` | `TurnEnded` where `reason !== Completed` |
+| `notice` | `text` | local notices; resume repairs (§8.3); the no-provider explanation (§8.1) |
+| `warning` | `text` | `ErrorOccurred`, `RetryScheduled`, `RequestFailed` |
+| `error` | `RpcError` | a server-typed rejection, rendered with its `ErrorData` |
+
+`ToolCardState` is `running | ok { preview } | failed { message } | skipped { reason, message }`
+(`crates/tui/src/chat.rs:41-64`), and `EchoState` is `confirmed | pending | failed`
+(`crates/tui/src/chat.rs:86-95`).
+
+Two deliberate divergences from the TUI's list, both stated rather than drifted into:
+
+- **`ChatItem::Repairs` is not ported as a distinct item.** The TUI renders the
+  `SessionResumed.repaired` array as its own block. Here it renders as **one `notice`** —
+  "repaired N events after an unclean shutdown" — because the repair *events* themselves
+  (synthetic `ToolResult`s, `TurnEnded`) also arrive on the subscription and render through the
+  ordinary projection. Rendering both would double them. The summary notice is what satisfies
+  §8.3's crash-repair requirement; the detail is the transcript.
+- **`ChatItem::Context` and `ChatItem::RawEvent` are not ported at all** — `/context`, `/log`
+  and `/seq` are not in gui.md §1.4's slice, and cli-crate.md §4.1 keeps the REPL as the
+  conformance tool. They are rows in the `NOT_PORTED` table (§9), not omissions.
+
+### 5.3 The three in-place mutations
+
+The chat projection is **presentation state over an append-only log** (tui-crate.md §5.6). The
+log is never mutated; the view has exactly three in-place updates, and each is a reverse scan
+over the item array rather than an index map — small, correct under removal, and matching the
+Rust so the two can be diffed by eye.
+
+**(a) Tool cards resolve by `ToolCallId`.** `resolve_tool` finds the newest *still-running* card
+with that id and sets its state from the `ToolOutcome`
+(`crates/tui/src/chat.rs:494-524`). A result for a call that was never declared becomes a
+`notice`, not a dropped frame. Card summaries follow `args_summary`
+(`crates/tui/src/chat.rs:567-583`): `bash` → its `command`, `read`/`write`/`edit` → their
+`path`, anything else → compact JSON, all truncated to 60 characters
+(`chat.rs:32`); `ok` previews are the first 3 lines plus a "+N more" marker, with `read`
+digested to a line count (`chat.rs:27`, `:590-607`). **Truncation is legal here and illegal in
+an approval (§7.2)** — a card is a glance, an approval is a decision.
+
+**(b) `StreamDelta` accumulates into the step's `streaming` item.** `Delta::Text` and
+`Delta::Thinking` append; `Delta::ToolArgs` is ignored, because the card appears when the
+`AssistantMessage` declares the call. A `RequestStarted` with no delta yet pre-creates the item
+empty, which renders as a "thinking…" shimmer. `RequestFailed` **removes** the item whole — a
+retry re-streams from the beginning, so keeping the partial would double the text — and leaves a
+`warning` behind. All four behaviours are `crates/tui/src/chat.rs:404-443, 448-487`.
+
+**(c) Local echo reconciles against the server-confirmed event.** A submit appends a `user` item
+in `pending` immediately, before any frame leaves
+(`ChatLog::push_pending_echo`, `crates/tui/src/chat.rs:233-239`). The arriving
+`UserMessage { origin: Human | Steer }` consumes the **oldest pending echo whose text matches**,
+replacing it in place as `confirmed`; no match appends normally
+(`confirm_or_push_user`, `chat.rs:299-317`). Three failure paths exist and all are honest: the
+in-flight submit's reply was an error → fail the oldest (`chat.rs:251-259`); a refused
+`turn/steer` → fail the pending echo *matching that text*, because a steer's echo is never the
+oldest (`chat.rs:267-283`); the transport died → fail them all (`chat.rs:287-293`).
+
+One thing changes with multiple clients attached (gui.md §5.2) and it is worth naming so nobody
+"fixes" it later: if another client sends a byte-identical message, our pending echo may confirm
+against *their* event and ours will append separately. Both messages exist, both render as
+"you", and the order is the log's order — so the only thing lost is which pixel was originally
+ours, which is not observable. Matching by text is still right; adding a client-side correlation
+id to a `UserMessage` would be a protocol change to fix a non-problem.
+
+### 5.4 What the projection hides, and how the hiding is enforced
+
+Journal events are hidden by default. The exceptions, each a ruling rather than a filter
+predicate: `TurnEnded` when the reason is not `Completed`; the error family (`ErrorOccurred`,
+`RetryScheduled`, `RequestFailed`) as warnings; `StreamDelta` and `RequestStarted` as the
+streaming content of (b). Everything else — turn and step bookkeeping, dispatch timing,
+approvals' own journal records, compaction records, metrics, child links — is bookkeeping.
+`Metric { Tokens }` is consumed by the status surface before the projection sees it, exactly as
+`App::project_event` does (`crates/tui/src/app.rs:988-1010`).
+
+**`Shadow` is rendered as a one-line notice — never a silent disappearance.** `Shadow` is how
+anything leaves the model's view (CLAUDE.md), so a client that quietly removed the shadowed
+content from the transcript would be showing a *projection* while claiming to show a log. Both
+`ShadowOp::Replace` (compaction) and `ShadowOp::Supersede` (an evicted oversized tool output)
+append a `compacted` notice naming the cause, and the shadowed item stays exactly where it was.
+
+The enforcement is §3.3's total record: the `JournalEvent` handler table has twenty-eight keys,
+and twenty-two of them are explicitly `hidden`. Writing `hidden` for a new variant is a
+deliberate act that shows up in a diff; a `default: break` would not. This is the TypeScript
+form of tui-crate.md §6's ruling that the projection "matches every variant by name (to a chat
+item or an explicitly ruled hidden rendering)."
+
+### 5.5 What a component may not do
+
+Restated as rules because §2.4 enforces them and a reviewer needs the list:
+
+1. A component may not construct a `WebSocket`, a retry timer, or a request. It dispatches an
+   intent to the runtime.
+2. A component may not decode a wire frame. `wire/` decodes; `projection/` folds; `ui/` reads.
+3. A component may not hold a copy of transcript state. It reads the store. A second copy is a
+   second projection, and the whole thesis is one.
+4. A component may not render a server-supplied string through any HTML sink.
+   `dangerouslySetInnerHTML` is banned outright (§7.3 rule 5).
+5. A component may not render an affordance for an unserved capability, and may not react to a
+   notification for one (§7.4).
+
+---
+
+## 6. Screens
+
+### 6.1 Entry — chat-first, and the two facts the client does not have
+
+> **Ruling: the app loads into a conversation. There is no gate screen, no cwd prompt, and no
+> model prompt.**
+
+tui-crate.md §5.1 built the picker-as-front-door and rejected it on first real use: it
+"front-loads two questions the process already answers." Every studied harness opens into a
+conversation; none of the ten ships a picker as the front door. The web client does not repeat
+the experiment.
+
+But it cannot copy the TUI's answer either, and this is the sharpest consequence of being
+wire-only. `session/create { cwd, model, parent, forked_from }`
+(`crates/protocol/src/request.rs`) requires **both** a cwd and a model. The TUI supplies the
+process cwd and a roster entry from `RunOptions.models` — in-process data
+(tui-crate.md §5.8 Ruling 1, and §12 Q6, which records that a remote client has no roster). A
+browser has neither: it has no filesystem (hard constraint) and `models/list` is gui.md §7.1's
+item, sequenced *after* this client in gui.md §8.
+
+> **Ruling: v1 does not fabricate either value.** On load the client issues `session/list`. If
+> any session exists, its `cwd` and `model` are the daemon's — the daemon is per project
+> directory (gui.md §3.2), so every session in it shares a cwd — and `session/create` reuses
+> them. If the list is **empty**, the client cannot create a session and says exactly that: a
+> one-screen notice explaining that this daemon has no sessions yet, that the client cannot
+> invent a working directory or a model, and naming the two ways forward (start one from the
+> terminal; or the protocol additions that would fix it). **No placeholder cwd. No model string
+> called `"none"` sent to a server that will reject it.**
+
+That is an honest interim and a bad first run, and it should be read as an argument, not a
+design: the fix is two small additive protocol changes — a workspace field on `Initialized`, and
+`models/list` — neither of which this spec adds unilaterally (§12.2, §13 Q1).
+
+| Option | Verdict |
+|---|---|
+| Client sends `cwd: "."` or the daemon's guessed path | **Rejected.** The client would be asserting a fact about a filesystem it cannot see, and `session/create` records that string in `SessionStarted { cwd, … }` (`crates/events/src/journal.rs:22-32`) — a lie in the log, permanently. |
+| The gateway rewrites `session/create` params, injecting its own cwd | **Rejected.** It makes the network edge a protocol-mutating middlebox, so what the client sent and what the log records differ. gui.md §3.4 put the gateway there to keep the network edge *thin*, not to give it opinions. |
+| **Derive from `session/list`; refuse honestly when empty** | **Chosen for v1.** Correct in the common case, honest in the empty case, and it needs no protocol change to ship — while making the missing field visible enough to fix. |
+
+`--continue`'s equivalent is the default: the client opens the most recently updated non-closed
+session for the daemon, exactly as tui-crate.md §5.1 rules, falling back to create.
+
+**Preamble fabrication stays retired.** The server authors the `Preamble` at `session/create`
+(cli-crate.md §9's retirement, executed). This client never appends one, never appends any
+event, and has no fallback arm that would (§6.4).
+
+### 6.2 The sidebar
+
+gui.md §4.4: sidebar list, one session on screen, rows carrying live status. The layout is
+ruled; the *status* needs a correction the record could not have made.
+
+> **Ruling: the client subscribes to exactly one session — the one on screen. Rows for other
+> sessions render only what `SessionSummary` states: relative `updated_at`, turn count from
+> `last_turn`, the cwd basename, the short id, and `closed`. They carry **no** live status
+> badge, because the client has no data from which to make one honest.**
+
+`stream/event` flows only for subscribed sessions (server-crate.md §6.2). A badge on an
+unsubscribed row would be either stale or invented. And the five-state vocabulary is *nearly
+moot in v1 anyway*: gui.md §3.6 rules one turn at a time, server-wide, so at most one session
+can be "working" or "needs approval" at any instant — the one the user is looking at, if they
+are looking at it.
+
+So the vocabulary applies, in full, to the **active** session, rendered in the status bar and
+on its own sidebar row: `working` (a turn is running), `needs approval` (a takeover is open),
+`needs input` (idle with a failed echo or an unanswered notice), `failed` (the last turn ended
+non-`Completed`, or the last request errored), `ready`. Resolution order is t3code's, which is
+worth copying because the ordering is the design:
+approval → input → working → failed → ready
+(`../t3code/apps/web/src/components/Sidebar.logic.ts:475-499`; note their comment at `:486-487`,
+"A failed session outranks lingering background liveness").
+
+Colour is reserved for act-now / in-motion / broken: amber for approval, indigo for input, sky
+for working, red for failed, nothing for ready — t3code's system-wide convention
+(`../t3code/apps/web/src/components/Sidebar.tsx:811-866`). One correction for the record: gui.md
+§4.4 cites t3code's "five-state, three-colour vocabulary," which is what t3code's own header
+comment claims; its code now has six states and four hues (`Sidebar.logic.ts:462-468` adds
+`monitoring`). We take the five that mean something here and leave `monitoring` out, since
+nothing in this harness backgrounds a session.
+
+Sidebar actions: switch (the `stream/unsubscribe` → `session/resume` → `stream/subscribe` chain,
+sequential per §4.3), new, and close (`session/close`). No delete: gui.md §7.4 rules
+`session/delete` as a hidden-marking append, and it is gui.md §8's item 7, after this client.
+
+### 6.3 The composer and the keys
+
+The composer is a multiline `textarea`. That is a genuine addition over the TUI's single-line
+editor, and it is why several of the TUI's editing keys become `NOT_PORTED` rows (§9): a browser
+textarea owns editing, and re-implementing readline over it fights the platform for no gain.
+
+| Key | Behaviour | Note |
+|---|---|---|
+| `Enter` | Send | Plain text is `turn/submit`; a leading `/` is a command (§6.4) |
+| `Shift+Enter` | Newline | The browser-native expectation; the TUI has no multiline to differ from |
+| `Esc` | Close the open overlay; else, if a turn is running **and `Steering` is served**, `turn/interrupt`; else clear the composer | The TUI's order is composer-first (`crates/tui/src/screens/session.rs:143-152`); the web inverts the last two because a browser has a visible Stop button and clearing text with `Esc` is not a web idiom |
+| `Cmd/Ctrl+K` | Focus the session switcher | The web form of `/sessions` |
+| `⌘/Ctrl+Enter` | — | Deliberately unbound; see §7.1 on why the approval takeover must not be answerable by a submit chord |
+
+While a turn is running the composer stays live: typing is always allowed, and a submit becomes
+either a `turn/steer` (when `Steering` is served) or a visibly queued line (§8.2). While a
+request occupies the slot and a submit is already queued, a further submit is refused with a
+notice — never a silent second queue slot.
+
+**No composer at all when `TurnExecution` is not served**, replaced by the honest notice §4's
+rule demands. There is no fabricated-append fallback (§6.4).
+
+### 6.4 Slash commands — what survives, what becomes UI, what is dropped
+
+The TUI has eleven (tui-crate.md §5.3; `crates/tui/src/command.rs:18-65`).
+
+| TUI command | Web v1 | Why |
+|---|---|---|
+| `/sessions` | **Becomes UI** — the sidebar is always visible; the overlay is redundant | gui.md §4.4 |
+| `/new` | **Survives**, and also a sidebar button | The typed fast path is worth keeping |
+| `/status` | **Becomes UI** — a popover off the status bar with the capability roster, protocol/schema/server versions, and the session id | tui-crate.md §5.4 moved these facts off the bar and behind a command; a popover is the same move |
+| `/model` | **Dropped in v1** — with a notice, not an empty picker | The roster is in-process data the wire does not carry (tui-crate.md §12 Q6). An empty picker would be the fabricated list §5.7 forbids. Returns with `models/list` (gui.md §7.1) |
+| `/context` | **Dropped** | `ContextView` rendering is an inspector feature, not in gui.md §1.4's slice |
+| `/log` | **Dropped** | Same; cli-crate.md §4.1 keeps the REPL as the conformance tool |
+| `/seq` | **Dropped** | Same — the provenance walk is the REPL's job |
+| `/export` | **Dropped, and this one is a security ruling** | `log/export` takes a **client-supplied server-side path**, safe today only because a unix socket is what puts a `Server` on the wire (`crates/server/src/transport.rs:270-280`, and gui.md §6.2 which makes that note's condition arrive). A browser must never have that capability, and "fix it server-side then expose it" is the wrong order |
+| `/wire` | **Dropped** | An inspector, not in the slice. The rejected-alternative table in tui-crate.md §5.6 kept the raw view because "the provenance walk and wire debugging are needs this repo exercises constantly" — they are, and the REPL and the TUI both still serve them |
+| `/help` | **Becomes UI** — a shortcut sheet | |
+| `/quit` | **Dropped** | A tab has no terminal to restore; closing it is quitting |
+
+**No `log/append` fallback arm.** The TUI keeps one for a server that does not serve
+`TurnExecution`, fabricating the five-draft `say` batch (tui-crate.md §5.2). This client does
+not.
+
+| Option | Verdict |
+|---|---|
+| Port the fallback arm | **Rejected.** It makes a browser mint event drafts — the one thing a wire-only client should never do — for a configuration (`Server::new` without the loop) that no gateway ever constructs. Its cost is a whole class of client-authored log shapes that could go wrong in a language with no `AppendError` to catch them. |
+| **Capability-gate the composer instead** | **Chosen.** `TurnExecution` unserved ⇒ no composer, one honest notice. This is §4's rule applied without exception, and it removes `log/append` from this client's reachable method set (§10.4). |
+
+---
+
+## 7. Approvals
+
+### 7.1 Composer takeover
+
+> **Ruling: a pending approval replaces the input bar. The composer is not disabled beside a
+> dialog; it is *gone*, and the approval occupies its place until it is answered.**
+
+gui.md §4.5 rules it and names the convergence — deepseek, t3code and openclaw landed on
+composer takeover independently. The property that matters is stated there in five words:
+*impossible to miss, impossible to type past*.
+
+Consequences that must be built, not assumed:
+
+- **No button is focused by default, and `Enter` is not bound to any decision.** The takeover
+  exists so an approval cannot be typed past; auto-focusing "Allow" so that an in-flight
+  keystroke answers it would re-open the hole from the other side. The keys are the TUI's
+  legend — `a` allow once, `A` allow always, `d`/`Esc` deny
+  (`crates/tui/src/screens/approval.rs:190-196`) — plus three buttons. No timed
+  "mis-click guard," because a magic delay would be a constant with no provenance.
+- **`Esc` means deny while the takeover is up**, not "close the dialog." There is no dismissal
+  that leaves the request unanswered; the only exits are a decision, a server-side resolution
+  (§7.5), or the transport dying (§4.5 rule 4).
+- **The transcript stays scrollable behind it.** A human deciding whether to allow `bash …`
+  frequently needs the two messages above it.
+
+### 7.2 What it shows, in order
+
+This repo's own scar, recorded in server-crate.md §6.4.5a and tui-crate.md §5.5: the TUI's first
+approval modal read `tool call call_yo7r2z80`, then a policy reason, then a policy label — and
+never once named the `curl -s --max-time 10 "https://wttr.in/Vancouver?format=j1"` that was
+about to run. The user's report was exactly right: *"I don't know what I am approving for."* The
+root cause was upstream (the wire prompt dropped `name` and `args`), and the wire now carries
+five members. The client's obligation is to render them in the order that answers the question.
+
+| Order | Content | Rule |
+|---|---|---|
+| 1 | **The tool name** (`bash`, `write`, …) | Prominent. It is what tells a reader which argument matters |
+| 2 | **The arguments, in full** | Per-tool selection: `bash` → its whole `command`; `read`/`write`/`edit` → their `path`; anything else — including a call whose expected argument is missing or not a string — pretty-printed JSON (`crates/tui/src/screens/approval.rs:209-219`). **Wrapped, scrollable, never truncated and never ellipsised.** A `bash` line missing its tail is the whole bug |
+| 3 | **The policy summary** (`Ask { summary }`) and policy label | De-emphasised. This is the WHY; it does not answer "what would run" |
+| 4 | **The call id** | Dim, small, a correlation handle and nothing more |
+| 5 | The three decisions | §7.1 |
+
+Two CSS-level rules, because in a browser the truncation hazard has a different shape than in a
+terminal:
+
+- The argument block uses `white-space: pre-wrap` and `overflow-wrap: anywhere`, and its
+  container scrolls. **It has no `max-height` without a visible scrollbar, no `text-overflow:
+  ellipsis`, and no `-webkit-line-clamp`.** A test asserts the *tail* of a long command is
+  reachable — the TUI has exactly this test
+  (`the_modal_shows_the_whole_bash_command_wrapped_never_truncated`,
+  `a_very_long_command_still_ends_on_screen`), and §10 ports both.
+- The decision row is laid out so it can never be the thing pushed off screen — the TUI
+  reserves a bottom row for the same reason (tui-crate.md §10's second amendment).
+
+### 7.3 The sanitizer
+
+gui.md §4.6 rules that bidi overrides, zero-width characters, look-alike quotes and padding are
+neutralised before display, citing the two CVE-shaped fixes claude-code shipped:
+`../claude-code/CHANGELOG.md:207` — commands "padded with tabs or invisible Unicode can no
+longer hide part of the command" — and `:533` — relayed previews "not neutralizing
+bidirectional-override, zero-width, and look-alike quote characters." Here are the exact rules.
+
+The sanitizer is a **pure function in `projection/`**, `sanitize(text, profile) → { text, flags }`,
+with two profiles. It is not a renderer and it produces no HTML.
+
+**Profile `strict`** — tool names, tool arguments, policy summaries, tool-output previews, cwds,
+session ids, and every error message. **Profile `prose`** — assistant and user message text.
+
+| # | Rule | Applies | Provenance |
+|---|---|---|---|
+| S1 | **Bidi controls are escaped, not deleted.** U+202A–U+202E, U+2066–U+2069, U+061C, U+200E, U+200F each render as a visible marker naming the codepoint (`⟨U+202E⟩`) in a flagged style | both | `../claude-code/CHANGELOG.md:533`. Deleting them would silently change the text a human is approving, which is its own lie — the marker keeps the rendering both safe *and* faithful |
+| S2 | **Invisible formatting characters are escaped the same way**: the Unicode `Cf` category, plus U+200B, U+2060, U+FEFF, U+00AD, U+180E, and the U+2000–U+200A space family | `strict` | `:207`. The space family is escaped rather than normalised, because collapsing it would change a command |
+| S3 | **In `prose`, U+200D is preserved when it joins two Extended_Pictographic codepoints**, and escaped otherwise | `prose` only | Emoji ZWJ sequences are legitimate in a chat message and mangling them is a real cost; in a `bash` argument there is no such case |
+| S4 | **Tabs render as a visible glyph plus their width; `\r` and every C0 control other than `\n` are escaped** | both | `:207` names tab padding directly. In HTML, default whitespace handling *collapses* tabs — the browser hides them the way a terminal's tab stops did |
+| S5 | **Look-alike characters are flagged, never rewritten.** In `strict`, any non-ASCII codepoint is highlighted and the panel shows one line: "this text contains characters that are not plain ASCII — check them before allowing" | `strict` | `:533`'s "look-alike quote characters." Rewriting `“` to `"` would change what is approved. A confusables table was considered and rejected as a data dependency with a maintenance burden for a marginal precision gain over "highlight the non-ASCII"; a legitimately accented filename gets one highlight and one line, resolved at a glance |
+| S6 | **No HTML sink exists.** `dangerouslySetInnerHTML` is banned by lint; markdown is not rendered in v1 (§11.2); ANSI is parsed to *data* and rendered as React elements, never through an HTML conversion (§11.2) | everywhere | The `prose` profile is not an XSS boundary — React's escaping is — but removing the sink entirely means there is no boundary to get wrong |
+| S7 | **Nothing in an approval is truncated by the sanitizer.** It only escapes and flags; length is the renderer's problem and the renderer scrolls (§7.2) | `strict` | server-crate.md §6.4.5a: "what a human approves and what runs must be the same text" |
+
+> **Ruling: the approval panel accepts only branded `Sanitized` strings.** `type Sanitized =
+> string & { readonly __sanitized: unique symbol }` is produced by `sanitize` alone, so passing
+> a raw server string into the panel is a **compile error**, not a review catch. This is the same
+> technique §3.4 uses for id newtypes, applied where forgetting once is a vulnerability.
+
+The sanitizer has its own attack table in layer-1 tests: an RLO-reversed `rm -rf`, a command
+padded with tabs and a trailing comment, a zero-width-joined `curl`, smart quotes around a shell
+argument, a `\r` line rewind, and an emoji family in `prose`. Each asserts both the rendered
+output and that the escaped text still reassembles to the original verbatim — the TUI's
+`wrap_never_drops_a_character` property (`crates/tui/src/screens/approval.rs:615`), restated for
+escaping.
+
+### 7.4 Capability gating binds both directions
+
+> **Ruling: no approval UI is ever opened from a server that did not advertise `Approvals`.**
+
+This is not defensive coding, it is a real review finding this repo already made once. The TUI's
+first approvals implementation gated the *outbound* controls and left the inbound path ungated,
+so "a server that never advertised `Approvals` could push an `approval/request` and this client
+would open a modal and harvest the keystroke that answered it" (tui-crate.md §10). The fix is
+`crates/tui/src/app.rs:970-976`: refuse with a banner, and **never queue the prompt**. Ported
+verbatim, with the same test — an unadvertised `approval/request` produces a banner and no
+takeover.
+
+The rule is general, and applies in both directions to every capability:
+
+| Capability | Outbound gate | Inbound gate |
+|---|---|---|
+| `TurnExecution` | no composer (§6.3) | — |
+| `Steering` | no Stop button, no steer-on-submit, `Esc` does not interrupt | — |
+| `Approvals` | no `approval/respond` is constructible | `approval/request` refused with a banner |
+| `Compaction` | no affordance at all — still `not_yet_served` (server-crate.md §6.4.6) | — |
+| `Export` | moot: `/export` is dropped outright (§6.4), and `gateway-crate.md` deletes the capability from the protocol | — |
+
+### 7.5 Two clients, one approval
+
+gui.md §5.3 rules broadcast to every subscribed connection, first answer wins, and "always emit
+a `resolved` notification — including when a turn interrupt or completion clears the request."
+gui.md §5.4 rules that a newly-subscribed client receives any still-pending approval.
+
+The client's obligation is to dismiss its takeover when someone else answered. **It can do that
+today, from the event stream, with no new notification:** `orchestrator::gate` appends
+`ApprovalDecided` after consulting the approver and maps all five decisions — including
+`TimedOut` and `Cancelled` (server-crate.md §6.4.5a) — so every terminal outcome of an approval
+is a journal event flushed to every subscriber at append time (§6.4.2).
+
+> **Ruling: the takeover closes on the first of (a) our own `ApprovalRecorded` reply, or (b) an
+> `ApprovalDecided` journal event naming the same `ToolCallId`, whichever arrives first. Case
+> (b) renders a one-line notice saying the decision was made elsewhere and what it was.**
+
+That is a narrowing of gui.md §5.3's protocol surface and it is offered as one (§12.3): the
+`resolved` notification is not needed for dismissal. What the event stream does **not** provide
+is §5.4's replay — a client attaching mid-approval sees no pending prompt, because
+`approval/request` was a notification sent before it subscribed. That half is still required,
+and the client depends on it: on subscribe, a pending approval must arrive. Until it does, a
+client that attaches during an approval simply shows the turn as running, which is honest but
+useless, and is why gui.md §8 sequences multi-client (item 2) before this client (item 4).
+
+---
+
+## 8. Honest states
+
+Four states this client must get right, because each is a place where a comfortable lie is one
+line away.
+
+### 8.1 No provider
+
+The end of the discovery ladder (provider-wiring §3.9): no Ollama, no `ANTHROPIC_API_KEY`, no
+`OPENAI_API_KEY`, no `hephaestus.toml`. A submitted turn fails `-32005` with an `ErrorData::Storage`
+whose detail names the missing provider (`crates/tui/src/app.rs:1390-1395`).
+
+> **Ruling: rendered as a friendly inline notice — what happened, that the session and its event
+> log remain real and valid, and the three ways in (run Ollama, set a key, write
+> `hephaestus.toml`) — never an error wall.** The status surface reads `no provider` from the
+> start, so the notice confirms what the screen already said rather than springing it.
+
+Verbatim from tui-crate.md §5.7, including its reasoning: this is `Enforcement::Unenforced`'s
+instinct applied to a UI. A predictable, legitimate state gets a label that tells the truth
+calmly. Every *other* `RpcError` keeps its typed rendering with the recovery hint. And by §4.4's
+R7, none of this touches the socket: a missing provider is a domain failure, not a transport
+one.
+
+### 8.2 One turn at a time
+
+gui.md §3.6 rules one turn at a time, server-wide, in v1 — "and the UI says so plainly rather
+than queueing silently."
+
+> **Ruling: the queue is visible or it does not exist.** A submit that cannot be sent because
+> the slot is occupied is echoed into the transcript immediately as a `pending` user item
+> (§5.3c), so the user can see their line sitting there. The composer's placeholder says the
+> rule outright — "one turn at a time (v1)" — whenever a turn is running. A *second* queued
+> submit is refused with a notice; there is one queue slot and it is on screen.
+
+The TUI already solved this honestly (`App::queued_submit`, and the echo-on-queue rule its test
+`queued_submit_echoes_once_and_refused_submit_echoes_nothing` pins). What the web adds is the
+cross-session case: another session's turn makes *this* session's submit sit unanswered, because
+dispatch defers non-control frames until the running turn ends (server-crate.md §6.4.4). The
+client cannot distinguish that from a slow turn — it only knows its request is outstanding — so
+it does not guess. It shows the queued line, the elapsed time, and the rule.
+
+### 8.3 Crash repair on resume
+
+`session/resume` runs crash recovery and answers `SessionResumed { summary, repaired }`
+(server-crate.md §5.5), where each `RepairAction` distinguishes "the tool ran and we lost the
+result" from "the tool never started."
+
+> **Ruling: a resumed session announces its repairs; it never hides them.** One `notice`
+> summarising the count and the kinds, plus the repair events themselves rendering through the
+> ordinary projection (§5.2) — the synthetic `ToolResult`s appear as `⊘` cards with their
+> reason, the `TurnEnded { Interrupted }` as a turn note. This is cli-crate.md §8's `repaired:`
+> lines and tui-crate.md §5.1's rule, in a browser.
+
+Note the one thing that must not be inferred from a repair: `TurnEndReason::Interrupted` means
+*process death*, not a user interrupt — a live interrupt closes the turn as `Aborted`
+(server-crate.md §6.4.5c). The projection renders the two differently, and the wording matters:
+one says "the harness stopped between steps," the other says "you stopped it."
+
+### 8.4 Disconnected
+
+> **Ruling: a disconnect is a banner, a disabled composer with its text intact, failed echoes
+> with a Resend affordance, and never a silent drop.** §4.5 states the mechanics; this is the
+> UX contract they exist to satisfy.
+
+The banner names the state honestly and distinctly: `reconnecting in Ns` (backoff, with a Retry
+now button), `offline — waiting for the network` (R5, and no countdown, because no timer is
+running), `cannot connect: <typed reason>` (blocked, R4, with the remedy and a Retry button).
+Three different states with three different sentences, because "Reconnecting…" shown while
+nothing is scheduled is the lie t3code names in its corollary — a healthy-looking spinner over
+"a reconnect that is not actually scheduled"
+(`../t3code/docs/internals/connection-runtime.md:88-91`).
+
+jcode's iOS scope doc asserts the outcome — "Error and disconnect banners that never silently
+drop user input" (`../jcode/docs/IOS_APP.md:99`) — and, checked, says nothing about what happens
+to text typed while disconnected. This spec's §4.5 rule 3 is that missing half.
+
+---
+
+## 9. The `NOT_PORTED` table
+
+gui.md §4.3: every TUI affordance the web client deliberately lacks, with a reason, enforced by
+a test. Provenance: jcode keeps exactly this — a `PORTED` table of
+`{ chord, action, tui }` (`../jcode/crates/jcode-desktop2/src/keymap.rs:215-219`), a
+`NOT_PORTED: &[(&str, &str)]` of `(chord, reason)` pairs (`keymap.rs:647-661`), and a test
+`ported_and_unported_lists_do_not_overlap` (`keymap.rs:1116-1124`) that fails when an entry
+appears in both. Both tables are printed by `--keys` so the parity list is discoverable to users
+and not only to readers of the source (`../jcode/crates/jcode-desktop2/src/cli.rs:413-436`).
+
+**One thing jcode cannot do, and we can.** Its invariant is *no overlap only*: nothing asserts
+that every TUI binding lands in one table or the other, and it structurally cannot — `jcode-desktop2`
+has no dependency on the TUI crate, so there is no machine-readable set to diff against. We are
+in one repository with a codegen pipeline already built (§3.2), so a third of the table can be
+made total by construction.
+
+> **Ruling: two committed tables plus a generated key set.**
+>
+> - `TuiAffordance` is a string-literal union in `web/src/notported/affordances.ts`. Its
+>   **slash-command members are generated** — a Rust test in `crates/tui` writes
+>   `web/src/notported/tui-commands.generated.ts` from the `Command` enum
+>   (`crates/tui/src/command.rs:18-65`) under the same drift discipline as §3.2 — so adding or
+>   renaming a TUI command breaks this table. Its key and behaviour members are declared by
+>   hand, because a ratatui keymap is not a machine-readable set.
+> - `PORTED` is `as const satisfies Partial<Record<TuiAffordance, string>>`, each entry naming
+>   the web equivalent.
+> - `NOT_PORTED` is `as const satisfies Record<Exclude<TuiAffordance, keyof typeof PORTED>, string>`,
+>   each entry a reason.
+>
+> The `Exclude` makes **overlap a compile error** (an entry in both is an excess property) and
+> **omission a compile error** (a missing key fails the `Record`). A Vitest test re-asserts both
+> at runtime, so a loosened annotation still fails something, and asserts every reason is
+> non-empty — jcode's reasons are what "turns drift into a reviewed decision" (gui.md §4.3), and
+> an empty string would be a row without one.
+
+The initial table, walked from tui-crate.md §5.3's command list, §5.5's deferral list, and
+§5.1/§5.2/§5.8's affordances.
+
+**Ported (26 of the affordances, with their web form):**
+
+| TUI affordance | Web form |
+|---|---|
+| chat-first entry, no gate (§5.1) | same, §6.1 |
+| `--continue` — resume most recent for this cwd | the default on load, §6.1 |
+| `/sessions` overlay (§5.1) | the always-visible sidebar, §6.2 |
+| overlay `Enter` switch chain | sidebar row click, same three-request chain |
+| overlay `n` new | `/new` and the sidebar button |
+| overlay `c` close | sidebar close action |
+| `/new` | survives as a command, §6.4 |
+| `/status` facts (§5.4) | status-bar popover, §6.4 |
+| `/help` | shortcut sheet, §6.4 |
+| `Enter` sends (§5.2) | same, §6.3 |
+| `Esc` closes the open overlay | same, §6.3 |
+| `Esc` interrupts a running turn (§10) | same, plus a visible Stop button |
+| mid-turn steer (§10) | submit while running, when `Steering` is served |
+| approval modal, args-first (§5.5 amendment) | composer takeover, §7 |
+| the chat-item projection (§5.6) | §5.2 |
+| tool cards updated in place by call id | §5.3a |
+| `StreamDelta` accumulation | §5.3b |
+| local echo + reconciliation (`EchoState`) | §5.3c |
+| thinking rendered dimmed | §5.2 |
+| journal events hidden by default, six exceptions | §5.4 |
+| `Shadow` as a one-line notice | §5.4 |
+| `Preamble` as `session started · N tools` | §5.2 |
+| spinner + `turn N · Ns` elapsed | status bar, §6.2 |
+| token totals from `Metric` | status bar |
+| capability gating, both directions (§4, §10) | §7.4 |
+| the no-provider notice (§5.7) | §8.1 |
+
+**Not ported (each with its reason — this is the committed table's content):**
+
+| TUI affordance | Reason |
+|---|---|
+| `/model` picker (§5.8) | no model roster on the wire; `RunOptions.models` is in-process data (tui-crate.md §12 Q6). Returns with `models/list` (gui.md §7.1) |
+| `/context` | inspector, not in gui.md §1.4's slice |
+| `/log` | inspector; the REPL keeps the conformance-tool job (cli-crate.md §4.1) |
+| `/seq` | inspector; the provenance walk is the REPL's |
+| `/export` | `log/export` takes a client-supplied server-side path; gui.md §6.2 blocks it until it is streamed or path-restricted, and a browser should never have it regardless |
+| `/wire` raw view (§5.6) | inspector; not in the slice. `/log` and `/seq` are absent for the same reason |
+| `/quit` | a tab has no terminal to restore |
+| `log/append` fallback arm (§5.2) | a wire-only client must not mint event drafts; the composer is capability-gated instead (§6.4) |
+| word-wise cursor motion (`Alt+←/→`) | the browser textarea owns editing; re-implementing readline over it fights the platform |
+| kill-to-end-of-line | same |
+| input history on `↑`/`↓` (§5.2) | collides with cursor movement in a multiline composer; browser undo covers the recovery case |
+| `PgUp`/`PgDn` scrollback (§5.2) | native scrolling; binding them would steal a key the platform owns |
+| configurable themes (§5.5) | one deliberate palette first (design.md 1.7). The palette follows `prefers-color-scheme`; that is not a theme system |
+| split panes (§5.5) | design.md 4.4's linear ruling and gui.md §4.4; §3.6 makes it pointless before concurrent turns exist |
+| search in scrollback (§5.5) | the browser's own find works on the rendered transcript — *while v1 does not virtualise*. If virtualisation lands, this row's reason expires and the row must be re-decided (§13 Q6) |
+| streaming markdown rendering (§5.5) | plain text with `pre-wrap`, per §11.2 — and it removes the HTML sink §7.3 S6 bans |
+| bracketed paste | terminal-only concept |
+
+**One deferral inverts, and the inversion is a row too:** tui-crate.md §5.5 defers mouse support
+because "mouse capture also breaks terminal-native select-and-copy, a real cost for zero benefit
+today." A browser is a pointer device and has no such cost, so pointer interaction is **ported**
+— it appears in the ported table with the TUI deferral named, so a reader can see the reasoning
+was checked rather than skipped.
+
+---
+
+## 10. Testing
+
+gui.md §4.7: Playwright end-to-end against a real daemon — real listener, real database —
+mirroring the TUI's layer-2 suite. Two layers, as tui-crate.md §9 has them.
+
+### 10.1 Layer 1 — the reducer and the projection, no DOM, no server
+
+Vitest over `runtime/` and `projection/` with canned `ServerMessage` values, decoded through the
+real codec. This is `crates/tui/src/app.rs`'s inline tests: the reducer is pure, so the layer
+can stage what a real server rarely produces — every `ErrorData` variant, a stray response id, a
+malformed line, an `approval/request` from a server that never advertised `Approvals`, a
+`Shadow` over an already-rendered node, a `ToolResult` for an undeclared call.
+
+It also owns: the sanitizer's attack table (§7.3), the exhaustiveness census (§3.3d), the
+`NOT_PORTED` runtime assertions (§9), and the protocol-coverage checklist (§10.4).
+
+### 10.2 Layer 2 — Playwright against a real daemon
+
+**What the harness starts.** Per worker, in `globalSetup`:
+
+1. `npm run build` once, shared across workers — the tests run the *embedded* bundle path, not
+   the dev server, because that is the path users get (§2.3).
+2. `cargo build --example scripted_daemon -p hephaestus-gateway` once.
+3. Per test file: a unique temp database path (no `tempfile`; the TUI's process-id + clock +
+   atomic-counter scheme, `crates/tui/tests/end_to_end.rs:62-77`), and the daemon spawned with
+   `--db <temp> --listen 127.0.0.1:0 --plan <plan.json>`. The harness reads the
+   `{"listening":…,"secret":…}` line from stdout (§2.3 item 7) — **it never reads the user's real
+   registry file**, so a test run cannot touch a real session.
+
+**What it tears down.** The daemon is killed; the temp database and its `-wal`/`-shm` siblings
+are removed, failures ignored so a cleanup error cannot mask a prior assertion
+(`crates/tui/tests/end_to_end.rs:78-85`).
+
+**Why an example binary, not the shipped one.**
+
+| Option | Verdict |
+|---|---|
+| Test against a real provider | **Rejected.** Non-deterministic, costs money, needs a network, and CI cannot have a key. |
+| A `--features test-provider` build of the real binary | **Rejected.** Feature flags and `check_boundaries.py` (tui-crate.md §2); and a released binary that can be told to fake a model is a liability. |
+| **`crates/gateway/examples/scripted_daemon.rs`** | **Chosen.** Cargo builds examples on demand and ships them in no release artifact; examples link dev-dependencies, so the boundary map's `DEV_ALLOWED` carries the edge deliberately, exactly as it already does for `tui`'s test-only `server` edge. Two modes: `echo` (the real `EchoIngredients`, no tool calls) and `scripted` (a per-test JSON plan). |
+
+The daemon is **real** in every sense that matters: real listener, real `SessionStore`, real
+SQLite file, real `Server::with_controls` construction, real `AllowlistPolicy::v1`, real turn
+loop. Only the model is scripted — which is also what the TUI's layer 2 does
+(`crates/tui/tests/end_to_end.rs:1119-1146`).
+
+### 10.3 Determinism without sleeps
+
+`waitForTimeout` is banned by lint in the test directory. Three mechanisms replace it, two of
+them lifted straight from the TUI's section 7, whose header explains both
+(`crates/tui/tests/end_to_end.rs:1133-1146`):
+
+1. **The approver blocks the turn.** `ChannelApprover` blocks inside the gate until the client
+   answers (server-crate.md §6.4.5a), so between the `approval/request` and the keypress
+   *nothing can arrive*. The test drives the exchange, not the clock. Every approval assertion
+   is made against a state the server is holding still.
+2. **A keep-polling scripted provider drives the control frames.** A steer or an interrupt is
+   consumed only at a boundary poll (server-crate.md §6.4.4), and nothing observable happens
+   before that poll — so a test cannot know when its frame landed, and does not need to. The
+   plan's `keep_polling` mode improvises another `ToolUse` step until either a needle appears in
+   the model context or the control lands, and every assertion is about the **outcome** (turn
+   aborted; steer drained and reconciled), which is identical whichever poll consumed it.
+   `MAX_STEPS_PER_TURN` bounds it, so a frame that never lands fails loudly instead of hanging
+   (`crates/tui/tests/end_to_end.rs:1154-1174`).
+3. **Playwright's auto-retrying assertions, against declared state.** The app exposes its own
+   state as data attributes — `data-conn`, `data-turn`, `data-echo`, `data-approval`,
+   `data-seq-high` — which are the same hooks accessibility needs. Assertions target roles and
+   these attributes, **never CSS classes and never pixel geometry**.
+
+Transport failure is produced by killing and restarting the daemon process on the same port, not
+by a test hook. Offline is produced with Playwright's `context.setOffline(true)`, which is what
+makes R5 (offline consumes no attempts) directly assertable: the attempt counter, exposed on
+`data-conn`, must not advance while offline, and must reconnect on the `online` event without
+waiting out a timer.
+
+### 10.4 The flows, and the coverage checklist
+
+The suite covers, at minimum:
+
+| # | Flow | The assertion that matters |
+|---|---|---|
+| 1 | Cold load | a conversation, composer focused, **no gate screen** (tui-crate.md §5.1) |
+| 2 | Submit → stream → tool card | the echo appears before any frame leaves; text grows across multiple frames; the card flips `running → ✓` on its `ToolResult` |
+| 3 | Approval, allow | the **whole** `bash` command is on screen, tail included, and reassembles verbatim from the wrapped fragments |
+| 4 | Approval, deny | the card resolves `⊘` with the synthetic reason, not silence |
+| 5 | Unadvertised `approval/request` (echo-mode daemon) | a banner, **no takeover**, and no keystroke harvested |
+| 6 | Interrupt | `TurnEnded { Aborted }`, a turn note, composer live again |
+| 7 | Steer mid-turn | one confirmed user item, **no duplicate**, and the steered text reaches the model context |
+| 8 | Reconnect mid-turn | banner; composer text intact; echoes marked failed; after restart, resume → repairs notice → resubscribe from cursor → **item count and `data-seq-high` prove no gap and no duplicate** |
+| 9 | Offline | no attempts consumed; immediate reconnect on `online` |
+| 10 | Version mismatch (a daemon pinned to a different `PROTOCOL_VERSION`) | one typed, terminal notice; **no retry loop** — the attempt counter never advances |
+| 11 | No provider | the friendly notice; the session still valid; **the socket still live** (§4.4 R7) |
+| 12 | Sanitizer | a scripted tool call carrying U+202E, tabs and zero-width characters renders escapes and the warning line |
+
+**The protocol-coverage checklist**, mirroring tui-crate.md §11's measurement and its test
+`coverage_checklist_every_repl_method_is_reachable_from_a_tui_code_path`
+(`crates/tui/tests/end_to_end.rs:829`), which asserts **set equality** — every method reachable,
+and nothing beyond the list emittable.
+
+> **Ruling: the web client's declared slot-bound method set is exactly**
+> `initialize`, `session/create`, `session/list`, `session/resume`, `session/close`,
+> `stream/subscribe`, `stream/unsubscribe`, `turn/submit`
+> — **eight, not the REPL's thirteen** — because §6.4 drops the four inspector commands and
+> §6.4 drops the `log/append` fallback arm. The three control methods
+> (`approval/respond`, `turn/steer`, `turn/interrupt`) are excluded from this set for the same
+> reason the TUI excludes them: they never touch the slot, and they are proven end to end by
+> flows 3–7 instead.
+
+The checklist is asserted twice, from both ends:
+
+- **Layer 1**: drive every code path over canned frames, collect each emitted `Effect.Send`'s
+  method, assert set equality against the eight. This is the "nothing beyond the list" half, and
+  it is what catches a method smuggled in by a new feature.
+- **Layer 2**: the `scripted_daemon` logs every method it *receives* to a file, and one test
+  asserts that set is a subset of the eight plus the three controls. This is the same property
+  proven on the wire rather than in the reducer — the difference between "no code path emits it"
+  and "it never went out."
+
+---
+
+## 11. What v1 does not include
+
+gui.md §1.4 rules the thin slice: one session — chat, streaming, tool cards, approvals,
+interrupt/steer, diffs. Three of those need qualifying, and the qualification is the point of
+this section: an absence that is written down is a decision, and an absence that is not is drift.
+
+### 11.1 Diffs — the seam, and the honest note
+
+gui.md §1.4 puts diffs in the slice. gui.md §7.3 says, in its own words, that this **"has no
+foundation in the repo yet"**: there is no git integration anywhere — no snapshotting, no
+checkpoint refs, no tree hashes — and "server computes diffs from git plumbing is a subsystem,
+not a method, and it is the largest single item in this document."
+
+> **Ruling: v1 renders no diff view. What a file change looks like in its absence is the tool
+> card it already produces** — `write`/`edit`/`read` cards summarised by their `path`
+> (`crates/tui/src/chat.rs:567-583`) with the tool's own output as the preview. That is less than
+> a diff and it is not nothing: the *what* and the *where* are on screen, and the ordering is
+> the log's.
+
+The seam, named so the later work is a plug-in and not a redesign, and **not built in v1**
+(building the type and the empty state would be scaffolding for a need that has not spoken,
+design.md 1.7):
+
+1. **Capability-gated.** A `Diffs` capability advertised at `initialize`. The affordance appears
+   only when served — §7.4's rule, no exceptions, and it is what lets the client ship before the
+   subsystem does.
+2. **Snapshot-shaped, not delta-shaped.** gui.md §7.3 rules the server publishes the whole
+   turn-level unified diff after every file change, so *"UIs can render this without stitching
+   individual fileChange items."* The client renders a **string**; it never accumulates one. A
+   client that stitched would be a second implementation of the diff, in the language with no
+   tests for it.
+3. **Raw blob content.** gui.md §7.3 says to copy claude-code's switch to raw git blob content,
+   "ignoring the user's configured diff drivers and textconv"
+   (`../claude-code/CHANGELOG.md:243`). That is a server-side property; the client's obligation
+   is not to undo it by post-processing.
+
+The client's share of the diff work is a day. The subsystem is not, and gui.md §8 sequences it
+eighth for that reason — which means "diffs" cannot honestly be inside the same v1 as chat
+(§12.1).
+
+### 11.2 No terminal emulator
+
+gui.md §7.5 rules it out: the `bash` tool returns text, not a stream, so ANSI renders
+client-side with a parser — deepseek's `anser` approach — and not with an emulator, at "a tenth
+the complexity of `ghostty-web`."
+
+> **Ruling: tool output is parsed with `anser` in its *JSON* mode and rendered as React elements
+> carrying class names. `anser`'s HTML mode is forbidden by the same lint that bans
+> `dangerouslySetInnerHTML` (§7.3 S6).** A parser that emits markup is an HTML sink wearing a
+> library's name.
+
+Two consequences of having no emulator, stated rather than discovered:
+
+- **Cursor-control sequences have no meaning without a screen to move a cursor on.** A `\r`
+  progress bar renders as a pile of lines. Ruling: `\r`-separated segments within a line collapse
+  to the last segment — which is what a terminal would have shown — and other cursor-control
+  sequences (`\x1b[A`, `\x1b[2K`, …) are stripped and **counted**, with one line appended when
+  any were: "this output used terminal cursor control; the rendering is approximate." Honest
+  about the tradeoff gui.md §7.5 chose, rather than silently mangling.
+- **Markdown is not rendered in v1.** tui-crate.md §5.5 deferred streaming markdown ("rendering
+  machinery for events that arrive in a burst"); the events no longer arrive in a burst, but the
+  other two reasons stand: it is not in gui.md §1.4's slice, and it is the HTML sink §7.3 S6
+  removes. Assistant text renders as plain text with `pre-wrap`, and fenced blocks get monospace
+  styling by detection alone — no parser, no markup.
+
+### 11.3 No images — and exactly when they arrive
+
+`ContentBlock` has two variants today, `Text` and `Thinking`
+(`crates/events/src/content.rs:11-25`). gui.md §7.2 rules a third —
+`Image { hash, mime, width, height }`, bytes in a content-addressed BLOB table, never in the
+event body — and gui.md §8 sequences it **sixth**, after this client.
+
+> **Ruling: v1 handles two content variants and the third one breaks the build the day it
+> lands.** That is not a defect; it is §3.3's mechanism doing its job. The `ContentBlock` handler
+> is a total record, so regenerating the bindings with a third variant fails `tsc`, and the
+> failure is the notification.
+
+What the client needs on that day, so the gateway spec can carry it now (§2.3 item 6):
+`GET /blob/{hash}` on the same origin, behind the same auth fence, serving the bytes with the
+recorded `mime`. Then `<img>` from that URL, sized from the recorded `width`/`height` to avoid
+layout shift, plus paste-to-attach in the composer. **The client stays wire-only**: the bytes
+come over HTTP from the daemon it is already talking to, never from a file input path and never
+from the filesystem.
+
+---
+
+## 12. Objections
+
+gui.md is the decision record and this spec implements it. Six places where implementing it
+surfaced something the record could not have known. None is acted on unilaterally.
+
+**12.1 — "v1 includes diffs" and "there is no git integration at all" cannot both hold.**
+gui.md §1.4's slice names diffs; §7.3 says the foundation does not exist and calls it possibly
+its own spec. gui.md §8 then sequences diffs eighth, after the Electron shell's prerequisites.
+Recommendation: strike diffs from the §1.4 slice and let §7.3's subsystem carry them, or state
+explicitly that "v1" spans two milestones. As written, the first thing a reader checks the client
+against is a feature the client cannot have.
+
+**12.2 — the order of work leaves the web client unable to create a session.**
+gui.md §8 puts `models/list` at item 7 and this client at item 4, and there is no protocol
+answer at all for the daemon's cwd. `session/create` requires both (§6.1). The interim — derive
+both from `session/list`, refuse honestly when it is empty — works for every run except the first
+one, which is the run that decides whether someone keeps using the thing.
+Recommendation: promote `models/list` ahead of item 4, and add one pre-registered addition to
+gui.md §7.1 — **a workspace field on `Initialized`** naming the daemon's project directory. Both
+are additive, both are small, and both are the same shape as tui-crate.md §12 Q6's finding: a
+client that is not in-process cannot see in-process data.
+
+**12.3 — §5.3's `resolved` notification may be narrower than ruled.**
+`orchestrator::gate` appends `ApprovalDecided` for all five decisions, including `Cancelled` and
+`TimedOut` (server-crate.md §6.4.5a), and §6.4.2 flushes it to every subscriber at append time.
+So the *dismissal* case gui.md §5.3 gives the notification — "including when a turn interrupt or
+completion clears the request" — is already on the event stream (§7.5). What is **not** derivable
+is §5.4's replay-on-attach, and that half is genuinely required.
+Recommendation: keep §5.4, and re-derive whether §5.3's notification buys anything the stream does
+not, before it is built.
+
+**12.4 — §4.7's "Playwright against a real daemon" is not achievable without a scripted
+provider, and the record should say so.** `EchoIngredients` never issues a tool call
+(`crates/tui/tests/end_to_end.rs:1123-1130`), so an approval — the flow §4.5 exists for — cannot
+arise against it. A live provider is non-deterministic and costs money.
+Recommendation: gui.md §8 item 4 should include the dev-only scripted daemon (§10.2) as part of
+the deliverable, not as test scaffolding discovered later.
+
+**12.5 — §6.2's `log/export` fix is necessary but not sufficient for this client.**
+Making it streamed or path-restricted before the listener ships is right for the *protocol*. It
+is still wrong to expose from a browser: a client-supplied server-side path is a capability a web
+page should not have at any level of restriction. §6.4 drops the command entirely.
+Recommendation: record in §6.2 that the client-side answer is removal, so a later reader does not
+restore the command once the server-side fix lands. *(Written concurrently with
+`gateway-crate.md`, which goes further and deletes `log/export`, `Response::Exported` and
+`Capability::Export` from the protocol outright — §1191 there. That subsumes this objection: a
+method that does not exist cannot be restored by a UI.)*
+
+**12.6 — §6.1's auth mechanism has no browser story.** "A random per-boot secret written to the
+registry, read by clients" describes a client that can read a file. A browser cannot. The choices
+(inject the secret into `index.html`; a one-time pairing URL exchanged for an `HttpOnly` cookie;
+a token on the upgrade request) have materially different threat models, and the first one — the
+obvious one — reduces the secret to a no-op, because anything that can `GET /` gets it.
+Recommendation: settle this in the gateway spec against §2.3's two constraints (the client reads
+no file and stores no credential in web storage), and record the choice in gui.md §6.1.
+
+**A note, not an objection:** gui.md §4.4 cites t3code's "five-state, three-colour vocabulary."
+That is what t3code's own header comment claims
+(`../t3code/apps/web/src/components/Sidebar.logic.ts:455-461`); its code has since grown to six
+states and four hues (`Sidebar.logic.ts:462-468`). The five gui.md names are the right five for
+this harness — the sixth, `monitoring`, has no meaning where nothing runs in the background — so
+the ruling stands as written, on better evidence than the comment it came from.
+
+---
+
+## 13. Open questions
+
+**Q1 — Where does the daemon's working directory come from?** §6.1 derives it from an existing
+`SessionSummary` and refuses when there is none. The protocol has no way to ask, and gui.md §7's
+pre-registered addition list does not contain one. The candidate answer is one additive field on
+`Initialized` (a `workspace` object, alongside the versions and capabilities already there) —
+deliberately *not* proposed here, because what a server advertises about its own configuration is
+a protocol ruling, not a UI spec's to make. This is the same restraint tui-crate.md §12 Q5 and Q6
+exercised, and it is the first recorded gap of this client under gui.md §0's measurement.
+
+**Q2 — Should `Response::Subscribed` carry the snapshot seq?** §4.6 derives the replay/live
+boundary from the session summary's `next_seq`, which is conservative by however many events
+another client appended in between. The server computes the exact snapshot at
+`stream/subscribe` (server-crate.md §6.2 step 1) and then does not report it. One additive field
+would make the boundary exact. Deferred until the conservative derivation is observed to be
+wrong — autoscroll and spinner flicker are the only two consumers, and both tolerate the slack.
+
+**Q3 — Liveness with no heartbeat.** §4.4 relies on `close`/`error` events and per-request
+deadlines. A socket can be dead with neither (`../claude-code/CHANGELOG.md:3101`). The fix is a
+server-sent heartbeat, which is a protocol addition and therefore a recorded gap under gui.md
+§0 — to be written up *before* it is implemented, not bolted on the first time a tab looks stuck.
+Measurement: does a real week of use produce a session that was silently dead?
+
+**Q4 — Live status for sessions not on screen.** §6.2 subscribes to one session and refuses to
+badge the others, because gui.md §3.6 means at most one can be working anyway. The day concurrent
+turns land (gui.md §9 Q4), the sidebar needs either N subscriptions — with gui.md §5.6's
+unresolved backpressure gap now multiplied by N, and by a backgrounded tab — or a status field on
+`SessionSummary`. The second is cheaper and is the one to consider first; both are blocked behind
+the same core change, so neither is proposed now.
+
+**Q5 — What a tab does when the daemon restarts at a different build. → RULED (maintainer,
+2026-08-23): fatal, force a page reload.** §4.2 shows a reload banner and keeps working, which is
+right for a patch-level difference and wrong for one that changed the projection's meaning.
+`schema_version` is the honest discriminator and is already on the handshake.
+
+> **Ruling: a `schema_version` change observed across a reconnect is fatal, and the client forces
+> a page reload rather than continuing.** Same fail-closed stance as the protocol gate, and for
+> the same reason: the committed TypeScript was generated against one schema (§3), so a changed
+> one means this tab's decoders are wrong about the events it is being sent. Continuing would
+> render a projection of a vocabulary the client no longer understands — the failure the
+> exhaustiveness machinery exists to prevent, arriving through the back door.
+>
+> A reload is *safe here specifically* because the bundle is served by the same daemon that
+> changed (gui.md §2.4): reloading fetches the build that matches the new schema, so the tab
+> heals rather than looping. A client served from anywhere else would need a different answer,
+> which is one more reason §2.4's one-origin ruling earns its keep.
+
+Cost recorded honestly: a reload discards unsent composer text. The narrower alternative — hold
+the tab, refuse to reconnect, show a manual reload control — was offered and not taken; if
+losing a half-typed prompt to a background daemon upgrade turns out to bite, that is the fallback,
+and it is a presentation change, not a re-ruling.
+
+**Q6 — Virtualisation versus find-in-page.** §9's `NOT_PORTED` row for scrollback search rests on
+the browser's own find working, which stops being true the moment the transcript is virtualised.
+tui-crate.md §12 Q1 defers the same question for the same reason (do not build it before a
+session has been slow). Whichever one arrives first changes the other's answer, and they should be
+decided together.
+
+**Q7 — Credential delivery to a browser.** §2.3 and §12.6. The client's constraints are settled;
+the mechanism is not, and it belongs to the gateway spec. Recorded here because the client cannot
+be built without knowing which of the three shapes it is talking to.
+
+**Q8 — Backpressure, from the browser's side.** gui.md §5.6 records the unbounded dispatch→writer
+channel as a deliberate gap, sound "for a colocated TUI that always reads" and explicitly *not*
+sound "for a backgrounded browser tab." §5.1's coalescing keeps the client reading as fast as the
+socket delivers — the client never applies backpressure by not reading, which is the one thing
+that would turn the gap into daemon memory growth. Whether that is *enough* is unmeasured, and
+must not be answered by bounding the channel without re-deriving server-crate.md §6.4.3, which
+chose unbounded to escape a mid-turn deadlock.

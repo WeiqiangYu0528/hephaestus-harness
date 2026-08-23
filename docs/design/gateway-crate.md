@@ -1,0 +1,1643 @@
+# `gateway` — Design Spec
+
+The network edge. A blocking WebSocket listener, an authentication fence, a per-project daemon
+registry, and an embedded static web bundle — sitting *beside* `server`, never inside it.
+
+Binding parent decisions: [docs/design/gui.md](gui.md), the decision record this spec
+implements — §2.4 (the bundle is embedded and served from the same listener), §3.1 (local
+daemon now, remote later, as a listener change), §3.2 (one daemon per project directory), §3.3
+(blocking WebSocket, thread per connection, no async runtime), §3.4 (a new crate), §3.5
+(discover-or-start-then-attach), §3.6 (one turn at a time), §5.6 (backpressure is a recorded
+gap), §6.1 (per-boot secret + Host/Origin fence), §6.2 (`log/export` must be fixed first), §8
+(this crate is stage 1). Also [docs/design.md](../design.md) 1.3 (author only, no compatibility
+promises), 2.2 (core-as-service behind a versioned protocol), 4.2 (crate boundaries are the
+enforcement mechanism), 4.5 (pre-1.0). Builds on
+[docs/design/server-crate.md](server-crate.md) — every invariant there is a precondition here,
+especially §2.3 (single writer by type) and §6.4.3 (`Server` never crosses a thread boundary).
+
+**This crate does not re-decide anything gui.md decided.** Where a gui.md decision looks wrong
+from inside the implementation, it is recorded in [§15 Objections](#15-objections) and
+implemented anyway.
+
+**Sibling specs, written against the same gui.md.**
+[protocol-amendments-gui.md](protocol-amendments-gui.md) is stage 2 and onward — the connection
+dimension on `Subscriptions`, approval broadcast, `ContentBlock::Image`, `session/delete`,
+`models/list`; [web-client.md](web-client.md) is stage 4. Three seams between them are stated
+here so they cannot drift apart quietly:
+
+| Seam | This spec | Where it lands next |
+|---|---|---|
+| **One connection at a time** (§2.3) and the `1013` refusal | ships the refusal and leaves the seam: a connection id on `Inbound`, a connection axis on `Subscriptions` | protocol-amendments-gui.md's stage-2 change **deletes** the refusal |
+| **`log/export` removed** (§9), `PROTOCOL_VERSION` 2 → 3 | this change | every later version bump counts from 3, not 2 |
+| **`GET /blob/{hash}`** — the browser-only accelerator beside `blob/get` | **reserved** in §4.2's route table, answered by nothing | arrives with `ContentBlock::Image` (gui.md §8 stage 6); protocol-amendments-gui.md Ruling B3a |
+
+Status: spec, pre-implementation. This is gui.md §8 stage 1: the listener, the secret, the
+fence, the registry, and the `log/export` fix. Nothing above it changes.
+
+---
+
+## 1. Shape of the thing
+
+```
+ browser  ─┐
+           ├─ TCP 127.0.0.1:PORT ─┐
+ cli/tui  ─┘                      │
+                                  ▼
+     ┌──────────── gateway (deps: server, protocol, events) ───────────────┐
+     │  accept ─▶ head parse ─▶ fence ─▶ auth ─┬─▶ 101 + WsReader/WsWriter │
+     │                                         └─▶ static asset response   │
+     │  registry (cwd → endpoint + secret)   embedded web/dist             │
+     └──────────────────────────┬──────────────────────────────────────────┘
+                                │  R: BufRead + Send,  W: Write + Send
+                                ▼
+     ┌──────────── server (unchanged) ─────────────────────────────────────┐
+     │  transport::serve → reader/dispatch/writer → Server::handle_emit    │
+     │                    → SessionStore (the single writer)               │
+     └─────────────────────────────────────────────────────────────────────┘
+```
+
+The whole crate exists to turn a WebSocket into the `(impl BufRead + Send, impl Write + Send)`
+pair `serve` takes, and to decide who is allowed to get one. `server::transport::serve`
+is already generic over exactly that pair (`crates/server/src/transport.rs:108`), so **the
+dispatcher does not change**: no new method, no new frame, no branch in `Server::handle_emit`
+(`crates/server/src/dispatch.rs:418`). gui.md §3.3 asserted this; this spec's job is to make it
+true rather than convenient.
+
+### 1.1 Division of labour
+
+| Concern | Crate | Why |
+|---|---|---|
+| TCP accept, HTTP/1.1 head parse, route table | `gateway` | Network edge; `server` has zero network dependencies today and adding three jobs to the crate that owns the SQLite writer is exactly what gui.md §3.4 refused |
+| WebSocket handshake + framing, the `BufRead`/`Write` adapters | `gateway` | |
+| Host/Origin fence, per-boot secret, constant-time compare | `gateway` | Auth is a property of *this* transport, not of the protocol (§10) |
+| Daemon registry: cwd → endpoint + secret | `gateway` | Written by the daemon, read by `cli`; owned by one crate so there is one definition of the file (gui.md Q2, ruled here) |
+| Embedded `web/dist`, SPA fallback, MIME | `gateway` | One origin, one artifact (gui.md §2.4) |
+| NDJSON framing over a byte stream, dispatch, subscriptions, SQLite | `server` | **Unchanged.** `serve`, `serve_stdio`, `write_message`, `parse_line` all stay where they are (§10) |
+| Turn execution, steering, approvals | `core`, via `server` | Unchanged |
+| Which client the daemon is talking to | *nobody, in v1* | One connection at a time (§2.3); the connection dimension is gui.md §8 stage 2 |
+
+### 1.2 Dependencies — the exact boundary rows
+
+Two rows change in `scripts/check_boundaries.py`, and one is added.
+
+```python
+ALLOWED: dict[str, set[str]] = {
+    ...
+    # gateway is the NETWORK EDGE (gui.md §3.4): listener, auth fence, daemon registry,
+    # embedded web bundle. It DRIVES `server::transport::serve` — which is why it may name
+    # `server` where `tui` may not (tui-crate.md §2.1: the TUI speaks the wire alone). It owns
+    # neither the SQLite writer nor dispatch: `SessionStore` stays inside `server` and
+    # `Server::handle_emit` is untouched by this crate.
+    "gateway": {"server", "protocol", "events"},
+    # cli gained gateway for `hephaestus serve --listen ws://…`, `hephaestus gui`, and the
+    # registry read that makes discover-or-start-then-attach possible (gui.md §3.5). cli is
+    # the only crate that both STARTS a daemon and ATTACHES to one, so it is the only crate
+    # that needs both halves of gateway's surface.
+    "cli": {"server", "protocol", "events", "tui", "gateway"},
+}
+```
+
+```python
+EXTERNAL: dict[str, set[str]] = {
+    ...
+    # tungstenite is used for RFC 6455 FRAMING ONLY (`default-features = false`, feature
+    # "handshake" for `derive_accept_key`; no TLS features — this listener is loopback-only
+    # and gui.md §6.1 forbids binding anything else). We deliberately do NOT use its
+    # `accept`/`accept_hdr` server handshake: the same port must also answer a plain `GET`
+    # for the web bundle (gui.md §2.4), which means reading and classifying the request head
+    # BEFORE deciding whether an upgrade is happening — see §4.1.
+    #   * WHY A DEPENDENCY AT ALL. Hand-rolling RFC 6455 means a masked-length parser,
+    #     continuation reassembly, control-frame policy and per-frame UTF-8 validation:
+    #     ~500 lines of security-sensitive byte handling. `#![forbid(unsafe_code)]` bounds the
+    #     blast radius to a panic or a memory blow-up rather than RCE, which is a reason to
+    #     accept the risk somewhere cheap — not in the one crate a browser can reach.
+    #   * WHY *THIS* CRATE. The no-async-runtime invariant (CLAUDE.md) rules out
+    #     tokio-tungstenite, axum (codex's choice — `app-server-transport/src/transport/
+    #     websocket.rs:148-163`), and every other server WS stack in the ecosystem.
+    #     `tungstenite` is the blocking one, and it is the crate the async wrappers wrap.
+    #   * WHAT IT COSTS. This is the largest external tree in the workspace: tungstenite
+    #     pulls roughly `byteorder`, `bytes`, `data-encoding`, `http`, `httparse`, `log`,
+    #     `rand`, `sha1`, `thiserror`, `utf-8`. `check_boundaries.py` reads manifests, so it
+    #     is structurally blind to transitive edges — the cost is therefore recorded HERE, in
+    #     the map, rather than being invisible. Compare `providers`' single `ureq`.
+    # serde/serde_json: the registry record and the `/healthz` body. The record is a derived
+    # struct (declaration order is serialization order), never a map — the determinism rule.
+    "gateway": {"tungstenite", "serde", "serde_json"},
+}
+```
+
+No `DEV_ALLOWED` row. `gateway`'s layer-2 suite (§13) drives a real `Server` built from
+`EchoIngredients`, which `server` already re-exports (`crates/tui/tests/end_to_end.rs:43-45`
+imports it from `hephaestus_server`), so unlike `tui` this crate's tests never need to name a
+`core` type.
+
+No `build-dependencies`. The asset build script (§7.1) is std-only, which matters because
+`check_boundaries.py` folds `build-dependencies` into `shipped_deps` — a proc-macro embedding
+crate would have to be declared and justified like any other.
+
+`crates/gateway/src/lib.rs` opens with `#![forbid(unsafe_code)]` and
+`#![deny(missing_docs)]`, edition 2024, default `cargo fmt` style — the workspace lint block,
+restated because a crate that parses attacker-shaped bytes is the one where someone reaches for
+`unsafe` to avoid a bounds check. It never needs to: every parse in this crate is over `&[u8]`
+or `&str` with std's own bounds, and the one genuinely hostile parser (RFC 6455 framing) is the
+dependency (§1.2's first justification).
+
+The `web/` directory sits beside `crates/` (gui.md §2.4) and is not a Cargo crate, so
+`check_boundaries.py`'s `crates/*/Cargo.toml` glob never sees it. Deliberate: the boundary map
+polices Rust crate edges, and the TypeScript bundle's contract is enforced by the `ts-rs` drift
+test (gui.md §4.2, stage 3), not by this script.
+
+### 1.3 Module map
+
+Named here because the plan is written against it, and because every seam in §13's layer-1
+table is one of these being a pure function.
+
+| Module | Owns | Pure? |
+|---|---|---|
+| `lib.rs` | `Listener`, `GatewayConfig`, `GatewayError`; the accept loop and the admission handoff | no — threads and sockets |
+| `http.rs` | `parse_head`, `RequestHead`, percent-decoding, the response writers | **yes** |
+| `route.rs` | the §4.2 table, `Route`, `route(method, path)` | **yes** |
+| `fence.rs` | `FenceConfig`, `Verdict`, `fence::decide` | **yes** |
+| `auth.rs` | `Secret` (mint, redacted `Debug`, constant-time eq), `auth::check`, the subprotocol grammar | **yes** except the `/dev/urandom` read |
+| `ws.rs` | the `101`, `WsReader`, `WsWriter`, `WsWrite` behind the §2.4 mutex, close codes | reader/writer are pure over an in-memory duplex |
+| `assets.rs` | `Asset`, `ASSETS` (generated by `build.rs`), `lookup`, MIME, the §7.3 extension set | **yes** |
+| `registry.rs` | `DaemonRecord`, `Registry`, `Discovery`, publish/probe/compare-and-delete | pure over an injected root |
+| `client.rs` | `connect`, `probe` — the half `cli` uses to attach and to health-check | no — sockets |
+| `listen.rs` | `--listen` parsing (§8.1) | **yes** |
+| `config.rs` | every constant, each with its `PROVENANCE:` comment, plus the test that enforces it (§11) | **yes** |
+| `build.rs` | walks `web/dist`, emits `ASSETS` | std only, no `[build-dependencies]` |
+
+### 1.4 What this crate is not
+
+Stated because each is a thing a "gateway" crate in another codebase would own, and each would
+be a defect here:
+
+- **Not the SQLite writer.** `SessionStore` owns the `rusqlite::Connection` by value and takes
+  `&mut self` on every mutation (server-crate.md §2.3). Nothing in this crate holds one, and
+  **this crate's** §2.2 is the mechanism that keeps it that way.
+- **Not a dispatcher.** No `match` on `Request`, no `ServerMessage` construction after the
+  socket is up. The gateway's only protocol knowledge is that a frame is one line of UTF-8
+  ending in `\n` — the same knowledge `transport.rs` already encodes.
+- **Not a second protocol.** The wire is unchanged JSON-RPC 2.0 (§3). A client that speaks
+  `hephaestus serve` on stdio speaks this listener with a different socket and nothing else
+  different.
+- **Not a proxy.** There is no forwarding, no path rewriting, no second upstream. One process,
+  one store, one listener.
+
+---
+
+## 2. Threading — one dispatcher, N sockets, no runtime
+
+CLAUDE.md's no-async-runtime invariant is binding and is not re-argued per crate
+(tui-crate.md §3 set that precedent). Everything below is `std::thread`, `std::sync::mpsc`,
+and blocking syscalls.
+
+### 2.1 The thread census
+
+Exact counts, because "thread per connection" is ambiguous about *which* threads and this is
+the section a reader will come back to.
+
+**Permanent, per daemon process (2):**
+
+| # | Thread | Owns | Blocks in |
+|---|---|---|---|
+| 1 | **accept** | the `TcpListener`, an `Arc<Secret>`, the `&'static` asset table, the busy flag | `TcpListener::accept()` |
+| 2 | **dispatch** — the caller of `Listener::run` | the `Server` (and therefore `SessionStore`, `Subscriptions`, `ControlInbox`), the registry handle, the idle clock | `admitted_rx.recv_timeout(IDLE_TICK)`, or inside `server::transport::serve` |
+
+**Transient, per accepted TCP socket (1, short-lived):**
+
+| # | Thread | Lives for | Ends by |
+|---|---|---|---|
+| 3 | **handshake** | one HTTP request head | writing a static response and closing, **or** writing the `101` and handing a `WsConn` to dispatch. It does *not* stay for the connection's life. |
+
+**Per admitted WebSocket connection (2), spawned inside `server::transport::serve` — not by
+this crate:**
+
+| # | Thread | Owns | Provenance |
+|---|---|---|---|
+| 4 | `serve`'s **reader** | the `WsReader` (`impl BufRead`) | `transport.rs:147-203`, unchanged |
+| 5 | `serve`'s **writer** | the `WsWriter` (`impl Write`) | `transport.rs:114-119`, unchanged |
+
+So a daemon serving one browser, with the SPA's chunk requests in flight, holds:
+`2 permanent + 2 for the live connection + k transient handshake threads`, `k ≤
+MAX_PENDING_HANDSHAKES` (§11).
+
+`hephaestus serve` on stdio (`--listen stdio://`, the default) does not construct a `Listener`
+at all: threads 1 and 3 do not exist, and the count is exactly today's — the caller's thread
+plus `serve`'s two.
+
+### 2.2 `Server` does not move, and here is what that costs
+
+server-crate.md §6.4.3 states it as a property, not a preference: *"Dispatch is the thread that
+called `serve` — `Server` never crosses a thread boundary, so `SessionStore`'s
+single-writer-by-type property (§2.3) is untouched and `Server` needs no `Send`."* It is also
+literally true of the type: during a turn the control inbox is shared as `Rc<RefCell<_>>`
+(`crates/server/src/controls.rs:513-518`), so `Server` is not `Send` and could not be moved
+even if we wanted to.
+
+That forces the topology. **N connections share one `Server` and one `SessionStore` by all
+being served from the same thread, one at a time — never by sharing the value.**
+
+| Option | Verdict |
+|---|---|
+| One `Server` + one `SessionStore` **per connection** | **Rejected.** Two `SessionStore`s over one database file is two writers over one file, which server-crate.md §6.1 says the design "has no way to express" — and it is precisely the failure gui.md §3.2 chose the per-project daemon to avoid. WAL would not save it: the invariant is by-type, and a lock we remember to take is the convention §2.3 refuses. |
+| One `Server` behind `Arc<Mutex<_>>`, one thread per connection | **Rejected.** Repeals server-crate.md §2.3's "single-writer is a property of the type, not a convention" — the exact regression §6.4.4 already rejected once ("requires `SessionStore`/`Server` behind `Arc<Mutex<_>>`… or a second store connection"). It also does not compile: `Rc<RefCell<_>>` inside `ControlInbox` makes `Server` `!Send`. |
+| Move `Server` to a dedicated thread; connections are transport-only front-ends multiplexing into one inbound channel | **Chosen — and it is what `serve` already is.** `transport.rs:212-234` is that dispatch loop today; the only thing missing for N connections is a connection id on `Inbound` and a connection axis on `Subscriptions` (`subscriptions.rs:12-16`). That change is gui.md §8 **stage 2**, and this crate is stage 1 — so v1 serves **one connection at a time** (§2.3) and the seam is left where stage 2 needs it. |
+
+The cost, stated plainly: **stage 1 cannot serve the browser and the TUI at once.** gui.md §3.5
+makes the TUI a daemon client, so the day that lands, the refusal in §2.3 becomes the thing a
+user hits. That is why stage 2 is stage 2 and stage 5 is stage 5 in gui.md §8's order, and why
+this spec ships the refusal loudly rather than silently queueing.
+
+### 2.3 One connection at a time in v1
+
+> **Ruling: exactly one admitted WebSocket connection at a time. A second is admitted through
+> the fence and the secret check, upgraded, and then closed immediately with WebSocket close
+> code `1013` (Try Again Later) and a reason naming the stage that removes the limit. Static
+> asset requests are unaffected and stay concurrent.**
+
+Mechanism: an `AtomicBool` busy flag. The handshake thread does a
+`compare_exchange(false, true)` *after* the fence and the secret check and *before* writing the
+`101`; on failure it writes the `101` anyway and immediately sends `Close(1013, reason)`. The
+dispatch thread clears the flag when `serve` returns. `compare_exchange` makes the admission
+decision exact — no rendezvous-channel race about whether the dispatch thread happens to be
+blocked in `recv` at that instant.
+
+Why refuse *after* the upgrade rather than answering HTTP `503` before it: the browser's
+`WebSocket` API surfaces a failed handshake as a bare `error` event with no status code and no
+body, so a pre-upgrade `503` is indistinguishable from "daemon is down". A close frame carries
+a code and a UTF-8 reason that reaches `onclose`, which is the only channel that can tell the
+page *why*. deepseek answers its upgrade rejections with a hand-written `HTTP/1.1 403` and no
+body (`packages/client/connection/src/websocket-downlink.ts:144-153`) — correct for a fence
+rejection, where saying more is a gift to an attacker, and wrong for a transient busy signal,
+where the client is trusted and needs to act.
+
+| Rejected alternative | Why |
+|---|---|
+| **Queue the newcomer** until the incumbent leaves | Indistinguishable from a hang. This is gui.md §3.6's own ruling applied one layer down: honesty over silent queueing. |
+| **Displace the incumbent** (last-writer-wins, claude-code's "Remote Control" shape) | A disconnect mid-turn aborts the turn at the next step boundary (server-crate.md §6.4.3's disconnect row). Opening a browser tab would kill a running TUI turn. gui.md §5.5 already declined a handoff verb; this is the same decision arriving as an implementation detail. |
+| **Serve the second connection read-only** | A second `Subscriptions` with no request path is most of stage 2's work for none of its value, and "read-only" is not a state `initialize`'s capability vocabulary can express (server-crate.md §5.2). |
+
+### 2.4 The socket-write mutex — and why it is not the mutex §2.3 forbids
+
+A WebSocket is one duplex socket, but `serve` wants two independent halves on two threads. The
+read half is easy: `TcpStream::try_clone()` gives the reader thread an owned handle to block
+`read()` on. The write half is contended, because the *reader* must also write — RFC 6455 says
+an endpoint SHOULD answer a Ping with a Pong, and a received Close must be echoed.
+
+> **Ruling: `Arc<Mutex<WsWrite>>`, where `WsWrite` is the cloned `TcpStream` plus a tungstenite
+> frame writer. The lock is taken for the duration of one frame write and never across a
+> blocking read.**
+
+This is not the shared-state mutex server-crate.md §2.3 and §6.4.4 refuse. Those refuse a lock
+over *domain* state — a `SessionStore`, a `Server` — where "single writer" would degrade from a
+type property to a discipline. This one serializes access to a **file descriptor**, so that two
+threads cannot interleave the bytes of two frames. There is no invariant a caller could forget;
+there is a syscall two threads must not overlap.
+
+| Rejected alternative | Why |
+|---|---|
+| One `tungstenite::WebSocket` shared behind a mutex | Instant deadlock: the reader holds the lock while blocked in `read()`, so the writer never runs. |
+| Reader posts `Pong`/`Close` to the writer thread over a second channel | `std::sync::mpsc` has no `select`, so the writer thread cannot wait on both its `ServerMessage` channel and a control channel. Pongs would be delivered only behind the next outbound frame — i.e. never, on an idle connection, which is exactly when a peer pings. |
+| Ignore Ping and Close entirely | Browsers cannot send pings (the API does not expose them), so this survives the only client we ship — and silently misbehaves for `wscat`, `websocat`, and any liveness-probing client. hermes leaves control frames to its ASGI server (`tui_gateway/ws.py`, no keepalive of its own) because it *has* one; we do not. |
+
+### 2.5 Backpressure — inherited gap, named fix, not solved here
+
+gui.md §5.6 records this as a deliberate v1 gap and forbids bounding the dispatch→writer channel
+without re-deriving server-crate.md §6.4.3. This spec obeys and adds the mechanism, so the gap
+is legible rather than merely declared:
+
+`serve`'s dispatch→writer channel is an unbounded `mpsc` (`transport.rs:114`). Our `WsWriter`
+is the `W: Write` that channel drains into. A backgrounded browser tab stops reading, the
+kernel's socket buffer fills, `WsWriter::write` blocks, the writer thread stops draining, and
+the unbounded channel grows in the daemon's heap for the length of the turn. Nothing deadlocks
+— that is what the unbounded channel bought — but memory is unbounded in exactly the
+configuration gui.md §5.6 named ("not sound for a backgrounded browser tab").
+
+The named fix, for whoever measures it: **codex disconnects the slow client rather than
+blocking or growing.** Its outbound WebSocket queue is bounded at `32 * 1024` messages and a
+client that fills it is dropped (`codex-rs/app-server/src/transport.rs:156-168`), while its
+stdio transport cannot be dropped at all (`disconnect_sender: None`). That shape does *not*
+recreate server-crate.md §6.4.3's deadlock, because the bound lives in the gateway's
+writer and its remedy is `close`, not `block`. It is the right answer and it is not v1's,
+because taking it means choosing a queue depth with no measurement behind it — and t3code's "too much data over
+websockets is the #1 performance regression" (gui.md §5.6) is a warning, not a number.
+
+Two things this spec *does* do, because they cost nothing:
+
+- **`TCP_NODELAY` on every accepted stream.** `write_message` flushes per frame
+  (`transport.rs:301-330`); Nagle's algorithm interacting with delayed ACK turns that contract
+  into up-to-40 ms of added latency per token during a `StreamDelta` burst. hermes disables
+  Nagle for the same reason (`tui_gateway/ws.py:268-283`, `_disable_nagle`).
+- **No token coalescing.** hermes buffers `*.delta` frames on a 33 ms timer
+  (`_TOKEN_COALESCE_S`, `ws.py:60`) and flushes the batch behind any non-streaming frame so
+  ordering survives (`ws.py:144-163`). Its stated reason is a Python one: one event-loop wakeup
+  per token competes with the agent turn for the GIL (`ws.py:44-52`). Our writer is its own OS
+  thread and the turn runs on a different one, so the pressure does not exist — and coalescing
+  would require the gateway to parse frames to know which are deltas, which is the protocol
+  knowledge §1.4 refuses. Recorded so the absence is a decision.
+
+---
+
+## 3. Framing
+
+### 3.1 The ruling
+
+> **Ruling: write one JSON-RPC message per WebSocket text frame, with no trailing newline.
+> Read leniently — a frame carrying newline-delimited messages is accepted, and a payload's
+> trailing newline is not a frame.**
+
+Two harnesses shipped the strict form and both are unambiguous in code:
+
+- **codex** documents it in the transport list itself —
+  `websocket (--listen ws://IP:PORT): one JSON-RPC message per websocket text frame`
+  (`codex-rs/app-server/README.md:26-29`) — and the writer proves it:
+  `websocket_writer.send(M::text(json))` with no newline
+  (`app-server-transport/src/transport/websocket.rs:312-325`), against a stdio writer that does
+  `json.push('\n')` (`stdio.rs:88`). Its reader parses the *whole frame*
+  (`websocket.rs:349-360`).
+- **hermes** is the harness gui.md §3.3 cites for *"Identical to stdio: newline-delimited
+  JSON-RPC in both directions… No framing differences"* (`hermes-agent/tui_gateway/ws.py:8-12`).
+  **That docstring does not describe the code.** `ws.py:341` does `raw = await
+  ws.receive_text()` then `json.loads(line)` on the entire stripped frame — a strict
+  single-document parse — and the writer omits the newline that its own stdio transport adds
+  (`ws.py:122` vs `transport.py:137`). Two newline-joined messages in one frame produce
+  `JSONDecodeError("Extra data")` and a `-32700` (`ws.py:361-382`). The claim gui.md relies on
+  is true of the *serialization* and false of the *delimiter*; see §15.
+
+The lenient read is not Postel-for-its-own-sake — it is free, and refusing it would cost code:
+
+- `serde_json` escapes `\n` inside strings as `\\n`, and so does `JSON.stringify`. A serialized
+  JSON-RPC message therefore never contains a literal newline byte. Splitting a frame payload
+  on `\n` is safe by construction.
+- `WsReader` (§3.2) already appends a synthetic `\n` after each payload so that
+  `BufRead::read_until(b'\n')` yields exactly one line. If the payload already contains
+  newlines, `read_until` simply yields several lines and `serve`'s reader loop handles each —
+  no extra state, no buffer.
+- A payload ending in `\n` would otherwise synthesize a blank line, and `serve`'s reader already
+  skips blank lines by NDJSON convention (`transport.rs:180-183`).
+
+So being lenient is *not writing three special cases*. Being strict would mean adding them.
+
+### 3.2 The adapters
+
+```rust
+/// The read half of an admitted connection, as `server::transport::serve` wants it.
+/// Yields each text frame's payload followed by a synthetic `\n`.
+pub struct WsReader { /* read half, frame codec, Arc<Mutex<WsWrite>>, carry buffer */ }
+impl std::io::Read for WsReader { /* … */ }
+// `serve` takes `R: BufRead`; the caller wraps in `BufReader`, exactly as `cli` does today
+// (`crates/cli/src/main.rs:308-311`).
+
+/// The write half. Buffers until `\n`, then emits one text frame carrying the bytes before it.
+pub struct WsWriter { /* Arc<Mutex<WsWrite>>, line buffer */ }
+impl std::io::Write for WsWriter { /* … */ }
+```
+
+`WsWriter::write` appending to a buffer and emitting on `\n` is exact rather than heuristic,
+because `write_message` is the only producer and it writes the JSON, then `b"\n"`, then flushes
+(`transport.rs:325-329`). `flush()` with a non-empty, newline-free buffer is a defect and
+returns `InvalidData` rather than emitting a partial frame — a tripwire, not a tolerance.
+
+### 3.3 Control frames, close codes, and caps
+
+| Inbound | Response |
+|---|---|
+| `Text` | payload + `\n` to the reader |
+| `Binary` | `Close(1003, "text frames only")`, then EOF to the reader. codex drops binary frames with a warning (`websocket.rs:374-376`); hermes tears the connection down with an unhandled `KeyError` and sends nothing (`ws.py:349-352`). Closing with a code says which of those two we meant. |
+| `Ping` | `Pong` with the same payload, written through the §2.4 mutex |
+| `Pong` | ignored (we send no pings — see below) |
+| `Close` | echo `Close`, then EOF to the reader. `serve` observes EOF and returns `Ok(())` — the same termination contract as a closed pipe (`transport.rs:103-107`). |
+| a message exceeding `MAX_INBOUND_MESSAGE_BYTES` | `Close(1009, "message too large")`, EOF |
+| invalid UTF-8 in a text frame | `Close(1007, "invalid utf-8")`, EOF. Note this is *stricter* than stdio, where a non-UTF-8 line becomes a `-32700` and the stream continues (`transport.rs:166-178`) — RFC 6455 makes a text frame's UTF-8 validity part of the framing contract, not the payload's problem. |
+
+Continuation frames are reassembled by tungstenite up to the cap; the adapter never sees a
+partial message. hermes gets this for free from its ASGI server and has no reassembly of its own
+(`ws.py`, no buffer) — worth naming because "the library does it" is a dependency justification,
+not an accident.
+
+**No keepalive pings in v1.** On loopback there is no silently-dead peer: a process that exits
+closes its socket and the kernel delivers EOF immediately, and there is no network path to
+partition. jcode pings its *remote* gateway every 20 s
+(`WEBSOCKET_KEEPALIVE_INTERVAL_SECS`, `crates/jcode-base/src/gateway.rs:43`) — the right constant
+for the transport it has. This becomes required the day gui.md §3.1's remote listener ships, and
+is recorded as [Q4](#16-open-questions) so it is a deferral rather than an omission.
+
+### 3.4 `write_message`'s U+2028 escape
+
+`write_message` escapes U+2028/U+2029 because a JavaScript client using Node's `readline` would
+split a line on them (`transport.rs:301-308`, server-crate.md §10 Q6). Over WebSocket the escape
+is **unnecessary** — frames are not newline-split, and the browser's `onmessage` hands the page a
+whole string.
+
+It stays, unchanged, for two reasons: `write_message` is the same function stdio uses, and
+removing it would make the two transports' bytes differ for no gain; and the §3.1 lenient read
+means a client *may* newline-split a frame payload, at which point the hazard returns. Recorded
+because "this escape is dead code on the new transport" is the kind of true-but-wrong observation
+that gets a safety property deleted.
+
+---
+
+## 4. The HTTP edge
+
+### 4.1 Reading the head
+
+The same port serves the WebSocket upgrade and the web bundle (gui.md §2.4), so the gateway must
+classify a request before either handler can run. It reads the head itself:
+
+1. Read bytes until `\r\n\r\n`, capped at `MAX_HEAD_BYTES`, bounded by
+   `HEAD_READ_TIMEOUT` (`TcpStream::set_read_timeout`). Over cap → `431`; timeout → close with
+   no response (a slowloris gets nothing to parse).
+2. Parse the request line as `METHOD SP TARGET SP HTTP/1.x` and the headers as `Name: value`
+   until the blank line. Hand-rolled `str` splitting, no `httparse`: this follows
+   `endpoint_label`'s no-url-crate precedent (tui-crate.md §5.8) and is not the
+   security-sensitive parser — that is the WebSocket frame codec, which is why *that* is a
+   dependency (§1.2). Duplicate `Host` → `400`. Obsolete line folding → `400`.
+3. Percent-decode the target's path. A malformed `%`-escape → `400`; deepseek returns exactly
+   that from its own last-resort guard and keeps the process alive
+   (`packages/host/webserver/src/index.ts:170-180`).
+4. Apply the fence and the auth check (§5) — **before** routing, so a rejected request never
+   reaches an asset lookup or an upgrade.
+5. Route (§4.2).
+
+After step 5 the socket is positioned exactly at the first WebSocket frame, because neither a
+`GET` nor an upgrade has a body. That is what lets `WebSocket::from_raw_socket(stream,
+Role::Server, None)` take over with no re-read and no peek.
+
+| Rejected alternative | Why |
+|---|---|
+| `TcpStream::peek()` the head, then hand the untouched stream to `tungstenite::accept_hdr` | `MSG_PEEK` can return a partial head, so it needs a loop with its own cap — the same code as reading it properly, plus a second parse of the same bytes and a race about how much was peeked. |
+| `tiny_http` (or any blocking HTTP crate) + socket hijacking for the upgrade | A second dependency the size of the first, to avoid a 60-line parser, and hijacking is the least-tested path in every such crate. |
+| Two listeners, two ports: assets on one, WebSocket on the other | Two origins, which reintroduces CORS — the exact thing gui.md §2.4 chose one listener to avoid — and doubles the registry record and the fence surface. |
+
+### 4.2 The route table
+
+Exact-match first, then the single fallback. Deliberately a `&[(&str, Route)]` slice, not a map
+(the determinism rule).
+
+| Target | Method | Behaviour |
+|---|---|---|
+| `/rpc` | `GET` **with** a valid `Upgrade: websocket` | `101`, then §2.3's admission decision |
+| `/rpc` | `GET` without the upgrade headers | `426 Upgrade Required`, `Connection: Upgrade`, `Upgrade: websocket`. deepseek answers exactly this on its WebSocket paths (`packages/client/connection/src/index.ts:150-155`). |
+| `/rpc` | anything else | `405`, `Allow: GET` |
+| `/healthz` | `GET`, `HEAD` | `200 application/json` — the probe body (§6.4). Auth-gated like everything else. |
+| `/healthz` | anything else | `405`, `Allow: GET, HEAD` |
+| `/blob/{hash}` | — | **Reserved, not served in v1.** `ContentBlock::Image`'s content-addressed bytes are gui.md §8 stage 6; protocol-amendments-gui.md Ruling B3a names this route as the browser-only accelerator beside `blob/get`. It is listed here so it is reserved from the SPA fallback from day one, exactly as openclaw reserves its namespaces (`src/gateway/control-ui-routing.ts:65-97`) — a stage-6 route that stage 1 answers with `index.html` is a bug waiting for a schedule. |
+| everything else | `GET`, `HEAD` | static assets (§7) |
+| everything else | anything else | `405`, `Allow: GET, HEAD`. deepseek's fallback does the same (`packages/host/frontend-static/src/index.ts:101-105`). |
+
+`/rpc` is an exact path, never a prefix. deepseek registers upgrades by exact path only and
+`socket.destroy()`s an unmatched upgrade (`webserver/src/index.ts:181-214`); openclaw goes
+further and reserves whole namespaces from the SPA fallback so "a plain GET or a malformed
+descendant" can never be answered with HTML (`src/gateway/control-ui-routing.ts:65-97`). We get
+that property for free from having exactly two reserved paths and an exact-match table — but it
+is the property, not the smallness, that matters: the day a third route appears it must be
+reserved from the fallback in the same change.
+
+---
+
+## 5. Auth
+
+### 5.1 Loopback is not a trust boundary
+
+gui.md §6.1 asserts it; the reasons are worth writing down once because two peer harnesses ship
+the opposite default.
+
+1. **Every local process can connect.** A loopback TCP port is reachable by any program running
+   as any user on the machine, including anything the agent itself just ran through the `bash`
+   tool. There is no filesystem permission on a TCP port — that is precisely what a unix socket
+   has and this does not (§8.1's `unix://` deferral).
+2. **DNS rebinding reaches it from the open web.** A page at `evil.com` whose DNS re-resolves to
+   `127.0.0.1` issues same-origin requests to the daemon from the browser the user is already
+   sitting in front of. The only thing that distinguishes it from the real client is the `Host`
+   header it sends — which is why the Host fence (§5.4) is unconditional and comes first.
+   deepseek names its own fence exactly that: *"`trustedHosts` is a DNS-rebinding fence,
+   explicitly not authentication"* (`packages/client/connection/src/index.ts:89-119`).
+3. **`http://localhost` is a secure context.** Browsers treat it as potentially-trustworthy, so
+   a page served from it gets APIs a plain-HTTP page elsewhere would not. Reachability is
+   therefore worth more here than the plaintext scheme suggests.
+
+The two counter-examples are the argument: **codex's `ws://` listener is unauthenticated by
+default** — `WebsocketAuthPolicy::default()` has `mode: None` and `authorize_upgrade` returns
+`Ok(())` immediately (`app-server-transport/src/transport/auth.rs:88-91, 277-279`) — and auth
+becomes mandatory only for a non-loopback bind (`websocket.rs:135-142`). **opencode's server runs
+unauthenticated whenever `OPENCODE_SERVER_PASSWORD` is unset**, and `opencode web` prints
+`"!  OPENCODE_SERVER_PASSWORD is not set; server is unsecured."` and opens the browser anyway
+(`packages/opencode/src/cli/cmd/web.ts:40-41, 52, 74`). Both are defensible for a tool whose
+listener is opt-in and non-default. Ours is the primary surface (gui.md §1.1), so the default
+must be the safe one.
+
+### 5.2 The secret
+
+> **Ruling: 32 bytes read from `/dev/urandom` at daemon start, rendered as 64 lowercase hex
+> characters, written into the registry record (§6) with mode `0600`, and never logged.**
+
+- **32 bytes**: opencode mints its daemon password as `randomBytes(32).toString("base64url")`
+  (`packages/cli/src/services/daemon.ts:44`) and openclaw mints its bootstrap token as
+  `randomBytes(32).base64url` (`src/infra/pairing-token.ts:9-11`). Two harnesses, the same
+  figure, for the same job.
+- **`/dev/urandom`, not a crate**: v1 is Unix-only by ruling (CLAUDE.md), so a `getrandom`
+  dependency buys portability we have already declined. The read is exact-length and a short
+  read is a hard error — a partially-filled secret is worse than no daemon.
+- **Hex, not base64url**: RFC 6455 requires a subprotocol name to be an RFC 7230 `token`; hex is
+  trivially one, needs no encoder, and has no alphabet ambiguity. The 2×-length cost is
+  irrelevant at 64 characters.
+- **Per boot, not persisted.** opencode's *CLI daemon* persists its password across restarts so
+  "discovered clients can reconnect without exposing a password flag" (`daemon.ts:48-49`); its
+  *Electron sidecar* mints a fresh `randomUUID()` per boot (`packages/desktop/src/main/
+  index.ts:375`). We take the per-boot half: the registry entry is per-boot anyway (§6), the
+  secret's lifetime and the daemon's are then the same object, and there is no on-disk
+  credential to leak after the process is gone. The cost is that a browser bookmark stops
+  working across a daemon restart (§5.6).
+- **Redaction is a type property.** `Secret` has a hand-written `Debug` printing
+  `Secret(<redacted>)`, no `Display`, and no `Serialize` of its own — the registry record
+  serializes it through an explicit field, so a future `dbg!(record)` or an error `{e:?}` cannot
+  spill it. Pinned by a unit test (§13).
+- **Constant-time comparison.** `subtle`-style: fold a byte-wise XOR into an accumulator over
+  the full length and compare once, after a length check. codex compares its token digests with
+  `constant_time_eq_32` (`transport/auth.rs:283-290`), openclaw with a constant-time
+  `verifyPairingToken` (`src/infra/pairing-token.ts:14-17`), hermes with `hmac.compare_digest`
+  (`hermes_cli/web_server.py:15436-15441`). opencode compares with plain `===`
+  (`packages/opencode/src/server/routes/instance/httpapi/middleware/authorization.ts`, via
+  `auth.ts:28-34`) — three to one, and the one is the outlier.
+
+### 5.3 Where the secret is checked
+
+> **Ruling: once, on the HTTP request that opens the connection, before the `101` — carried in
+> a `Sec-WebSocket-Protocol` subprotocol token. Never per frame. Never in the URL path or query.
+> Static assets are served without it.**
+
+The client requests two subprotocols: `hephaestus.v1` and `hephaestus.auth.<64 hex>`. The
+server checks the second and echoes back **only** `hephaestus.v1`, so the secret is not written
+into the response. This is the standard browser workaround — `new WebSocket(url, protocols)` is
+the only place the browser's WebSocket API lets a page set a request header — and it is the
+same technique Kubernetes uses to carry a bearer token onto an exec stream.
+
+| Where it is checked | Verdict |
+|---|---|
+| **On the upgrade request, pre-`101`** | **Chosen.** jcode validates its gateway token *inside* the handshake callback specifically so a bad token gets a `401` rather than an accept-then-drop (`crates/jcode-base/src/gateway.rs:152-182`, rationale at `:152-156`); hermes checks before `accept()` for the same reason (`hermes_cli/web_server.py:16626-16642`). An unauthenticated socket that exists for even one frame is a socket something can send frames into. |
+| Per frame | **Rejected.** The socket cannot change hands, so re-checking proves nothing new — and it would put auth state into the framing layer, which §1.4 forbids. |
+| First-frame auth (a `gateway/auth` message before `initialize`) | **Rejected.** Requires the gateway to parse JSON to make an admission decision, dragging protocol knowledge into a byte pipe, and leaves an unauthenticated socket alive while it waits. |
+| Query string `?token=` | **Rejected.** It lands in browser history, in the `Referer` of anything the page links to, and in any access log the day one exists. opencode reads `?auth_token=` *first*, before the header (`authorization.ts:77-83`), and then has to scrub it from the address bar with `history.replaceState` (`packages/app/src/entry.tsx:112-118, 154`); jcode kept a `?token=` fallback and logs a deprecation every time it fires (`gateway.rs:192-197`). Two harnesses, two mitigations for a hazard we can simply not create. |
+| A cookie set by a bootstrap redirect | **Rejected.** Needs an unauthenticated endpoint that mints credentials, plus `SameSite`/`HttpOnly`/path correctness, plus a logout story — for a single-user local tool with one page. |
+
+**Static assets are unauthenticated.** They are the application bundle: no session data, no
+transcript, no secret. Gating them would mean the page could not load before it had the secret,
+which forces the secret into the URL — the thing we just refused. openclaw reaches the same
+split from the other direction: it exempts its Control-UI assets from auth and hard-rejects the
+*connection* instead (`connect-policy.ts:104-135`), and opencode's route comment says it
+outright — "auth is router middleware so public static assets can bypass it"
+(`packages/opencode/src/server/routes/instance/httpapi/server.ts:139`).
+
+### 5.4 The fence
+
+Applied to **every** request, upgrade and asset alike, before the secret check. Order matters:
+the fence is what stops a hostile page from ever getting to guess a secret.
+
+1. **Bind address.** `127.0.0.1` only. Any other bind — including `0.0.0.0` and a LAN address —
+   is refused at `Listener::bind` with a typed error, not a warning. deepseek refuses the same
+   thing at its CLI with the reason written out: *"`--host 0.0.0.0` is intentionally not
+   supported yet for safety: it would expose remote code execution to the network"*
+   (`packages/bundle/web-app/src/startup.ts:69-71`).
+2. **`Host`** must be present and must be `127.0.0.1:PORT`, `localhost:PORT`, or `[::1]:PORT`
+   for this listener's actual bound port. Missing, unparsable, or anything else → refuse. This
+   is the DNS-rebinding gate and it is unconditional. deepseek's Host fence is likewise the
+   first and only unconditional check (`api-request-trust.ts:104-108`); hermes re-implements it
+   on the WebSocket path with the reason stated — *"FastAPI HTTP middleware does not run for
+   WebSocket routes, so the DNS-rebinding Host check … must be repeated here before accepting
+   the upgrade"* (`web_server.py:15424-15432`).
+3. **`Sec-Fetch-Site`**, if present, must not be `cross-site`. deepseek refuses exactly the
+   literal `cross-site` and passes the rest (`api-request-trust.ts:111`).
+4. **`Origin`**, if present, must equal `http://` + the accepted `Host`, or the single
+   `--dev-origin` value if one was named (§7.5). If absent, pass — a non-browser client (the
+   TUI, `curl`) sends none, and a browser cannot suppress it on a WebSocket upgrade. deepseek
+   makes the same call and documents why absence is safe: *"the Host fence above already bound
+   the request"* (`api-request-trust.ts:116-122`).
+
+codex takes the maximal position — **any** request carrying an `Origin` header is `403`, health
+probes included (`app-server/README.md:31-35`, `websocket.rs:89-103, 152`) — which is coherent
+because no browser is ever meant to reach it. We cannot: the browser *is* the client.
+
+### 5.5 Failure responses
+
+| Condition | Response |
+|---|---|
+| Fence failure (Host/Origin/Sec-Fetch-Site) | `403 Forbidden`, `Connection: close`, `Content-Type: text/plain`, body `forbidden`. No detail about which check failed. Byte-for-byte deepseek's answer (`connection/src/index.ts:165-169`, and the hand-written upgrade rejection at `websocket-downlink.ts:144-153`). |
+| Missing or wrong secret on `/rpc` | `403 Forbidden`, same body. **Not `401`** — `401` invites the browser's native credential dialog, which cannot supply this credential and which the user cannot dismiss usefully. opencode returns `401` + `WWW-Authenticate: Basic realm="Secure Area"` (`authorization.ts:13-14, 48-51`) because its scheme *is* HTTP Basic; ours is not. |
+| Busy (§2.3) | `101`, then `Close(1013, …)` |
+| Head too large / malformed / timeout | `431` / `400` / silent close |
+
+Every rejection is counted and logged to the daemon log with the peer port, the failed check,
+and no header values. openclaw audit-logs its rejections the same way; hermes logs the reason
+code (`web_server.py:15513-15519`). A rejection you cannot see is a rejection you cannot debug.
+
+### 5.6 How the browser learns the secret
+
+`hephaestus gui` (§8.2) prints and opens:
+
+```
+http://127.0.0.1:53411/#k=<64 hex>
+```
+
+The fragment is never sent to the server, never appears in an access log, and is not included in
+a `Referer`. The page reads `location.hash`, keeps the value in memory, and clears the hash with
+`history.replaceState` before doing anything else.
+
+This is openclaw's mechanism, named: its loopback browser handoff puts the bootstrap token in
+`${httpUrl}#bootstrapToken=…` precisely so it never reaches the server or the logs
+(`src/commands/control-ui-handoff.ts:143-160`). It is strictly better than the `?token=` variant
+both opencode and jcode shipped and then had to mitigate (§5.3).
+
+Consequences, recorded:
+
+- **A bookmark breaks across a daemon restart**, because the secret is per-boot (§5.2). The page
+  loaded with no usable `#k=` renders a "run `hephaestus gui`" screen rather than an error — the
+  assets are unauthenticated, so it *can* render something.
+- **The URL is printed to the terminal**, so the secret is in shell scrollback. Acceptable for a
+  single-operator local tool (design.md 1.3) and the same exposure opencode and openclaw accept.
+  `--no-open` prints it too; there is no mode that hides it, because a client that cannot be
+  told the secret cannot connect.
+- **The fragment does not survive a page reload the user types themselves.** The page therefore
+  keeps the secret in `sessionStorage` for the tab's lifetime. That is a web-client decision and
+  belongs in `web-client.md`; it is named here because the daemon's per-boot rotation is what
+  makes it necessary.
+
+### 5.7 What deferring Ed25519 device pairing costs
+
+gui.md §6.1 defers openclaw's device pairing to the day remote lands. The bill, so the deferral
+is priced rather than waved:
+
+| Capability | With Ed25519 pairing | With a shared per-boot secret |
+|---|---|---|
+| Per-client revocation | revoke one device, others unaffected (`src/infra/device-pairing.ts:1860`, `:1452`) | rotating means restarting the daemon, which disconnects everyone |
+| Attribution | every connection carries a stable `deviceId = sha256(pubkey)` with `lastSeenAtMs` (`device-pairing.ts:1694-1697`) | all clients are indistinguishable — so gui.md §5.3's "first answer wins" on a broadcast approval has **no record of who answered**, which is a real audit gap the moment stage 2 lands |
+| Per-device authority | roles and scope baselines fixed at approval, issuance cannot exceed them (`device-pairing.ts:1676-1690`) | one secret, one authority level: full |
+| Secret in transit | a signature over a server nonce and timestamp; the key never crosses the wire (`packages/gateway-client/src/device-auth.ts:45-64`) | the bearer secret crosses on every connect and lands in a terminal (§5.6) |
+| Explicit human consent | a pending request with owner approval and a TTL (`device-pairing.ts:908-971`) | possession is consent |
+| Blast radius of a leak | one-time bootstrap token, bound to the first identity that redeems it, profile-limited, auto-downgraded over plaintext (`device-bootstrap.ts:491-575`, `src/pairing/setup-code.ts:538-547`) | full access until the daemon restarts |
+
+The price of *adopting* it, so the trade is symmetric: openclaw's pairing state machine is ~1900
+lines, its bootstrap-token lifecycle ~500 more, plus a versioned byte-exact signing payload, a UI
+approval surface, and a secure-context requirement that makes plain-HTTP non-loopback access
+impossible by construction. For a loopback listener whose only two clients are ours, that is the
+wrong purchase — and the row that will hurt first is **attribution**, not revocation.
+
+---
+
+## 6. The registry
+
+gui.md §3.2 rules one daemon per project directory; gui.md Q2 leaves the file unowned. It is
+owned here.
+
+### 6.1 Location and naming
+
+```
+$HEPH_STATE_DIR (default ~/.hephaestus)
+└── daemons/
+    ├── -Users-alice-src-hephaestus.json     ← one file per project directory
+    ├── -Users-alice-src-hephaestus.log      ← that daemon's stderr
+    └── -Users-alice-src-other.json
+```
+
+> **Ruling: one file per project directory, named by the canonicalized absolute path with every
+> `/` replaced by `-`. The record also carries the canonical path, and a reader that finds a
+> mismatch treats the entry as foreign, not stale.**
+
+- **Per project, not one shared file.** jcode keeps a single `~/.jcode/servers.json` and pays
+  for it: `ServerRegistry::save` is a read-modify-write with `fs::write` — no temp file, no
+  rename, no lock (`crates/jcode-base/src/registry.rs:70-95`) — so two daemons registering
+  concurrently are last-writer-wins, and a torn read is swallowed by
+  `ServerRegistry::load().await.unwrap_or_default()` (`crates/jcode-app-core/src/server.rs:
+  1829-1831`), silently discarding every other server's entry. One file per project makes the
+  publish an *exclusive create* (§6.3) instead of a merge.
+- **Named by the path, not a hash.** A hash needs a hash crate and makes the directory
+  unreadable; the flattened path is greppable and needs nothing. It is the same scheme Claude
+  Code uses for its own per-project state directories. It is ambiguous in principle — a path
+  containing `-` can collide with one containing `/` — which is why the record stores the
+  canonical path and §6.4 compares it.
+- **`$HEPH_STATE_DIR`**, not `$XDG_STATE_HOME`, because the tests need an override that does not
+  fight the ambient environment and because macOS (the primary dev host) has no XDG convention.
+  jcode's `$JCODE_HOME` (`crates/jcode-storage/src/lib.rs:150-157`) and opencode's per-candidate
+  `XDG_STATE_HOME` probing (`packages/desktop/src/main/background-cli.ts:27-35`) are the two
+  shapes; the single-variable one is smaller and is all the tests need.
+
+### 6.2 The record
+
+```rust
+/// One running daemon. Field order is serialization order — a derived struct, never a map
+/// (the determinism rule). Every field is required; a record missing one does not decode,
+/// which is how a half-written or foreign file fails loudly instead of half-working.
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DaemonRecord {
+    /// The canonicalized project directory. Compared against the caller's own cwd on read
+    /// (§6.4) — the file NAME is a convenience, this is the identity.
+    pub cwd: String,
+    /// Absolute path of the database this daemon opened. A second `--db` for the same cwd is
+    /// a different daemon and is refused (§6.5), not silently attached to.
+    pub db: String,
+    /// `ws://127.0.0.1:PORT` — the bound port, resolved after `:0`.
+    pub endpoint: String,
+    /// 64 lowercase hex characters (§5.2). This is why the file is 0600.
+    pub secret: String,
+    /// Recorded for humans and for `hephaestus daemons`. NOT used for liveness (§6.4).
+    pub pid: u32,
+    pub started_at: u64,
+    /// `protocol::PROTOCOL_VERSION` and `events::SCHEMA_VERSION` at start, so a client can
+    /// refuse a daemon it cannot speak to BEFORE opening a socket.
+    pub protocol_version: u32,
+    pub schema_version: u32,
+    pub server_version: String,
+}
+```
+
+jcode's equivalent has ten fields and none of them is a cwd — it is keyed by a random server
+name (`registry.rs:98-100`) with the working directory being a per-client subscribe parameter.
+That is the right shape for a machine-wide daemon and the wrong one for gui.md §3.2's
+per-project ruling. jcode's `sessions: Vec<String>` field is also instructive: it is always
+written empty and its mutators have no callers outside the module
+(`crates/jcode-app-core/src/server.rs:831`, `registry.rs:173-186`) — a field that exists because
+it seemed useful. Every field above has a named reader.
+
+### 6.3 Publishing — exclusive, atomic, `0600`
+
+```
+daemons/                       mkdir with mode 0700, then verify (§6.7)
+  <key>.json.tmp.<pid>         create with OpenOptions::mode(0o600), write, sync_all, close
+  hard_link(tmp, <key>.json)   ← the exclusive publish
+  remove_file(tmp)
+```
+
+`std::fs::hard_link` fails with `EEXIST` if the destination exists, and does so **atomically** on
+POSIX. That single call is the whole mutual exclusion: it is the create-exclusive and the
+publish-atomic in one, with no lock file to leak and no window in which a partial record is
+visible. `rename` would be wrong here — it silently overwrites, which is exactly the property we
+need it not to have.
+
+Mode `0600` comes from `OpenOptions::mode()` **at create time**, not `chmod` afterwards. jcode
+does it the other way: `fs::write` (creating at `0666 & ~umask`, typically `0644`) followed by
+`set_permissions_owner_only` (`registry.rs:86-87`, `crates/jcode-core/src/fs.rs:7-18`), leaving a
+window in which the file — which in our case holds a secret, and in jcode's does not — is
+world-readable. opencode gets this right for both its password file and its registration
+(`packages/cli/src/services/daemon.ts:51-54`, `:164-186`): `mode: 0o600` on the temp write, then
+rename.
+
+Removal on shutdown is **compare-and-delete**: re-read the file, confirm it decodes to a record
+whose `pid` and `started_at` match ours, then unlink. A daemon must never delete a successor's
+entry. opencode reaches for a heavier version of the same worry — its registration writer
+SIGTERMs *itself* every 10 s if another process has overwritten the file (`daemon.ts:164-186`) —
+which is only necessary because its publish is not exclusive. Ours is.
+
+### 6.4 Discovery, the probe, and staleness
+
+```rust
+pub enum Discovery {
+    /// A record whose probe succeeded. Attach.
+    Live(DaemonRecord),
+    /// No entry.
+    Absent,
+    /// An entry that failed its probe. Carries the exact bytes read, so the caller can
+    /// compare-and-delete without a second race (§6.5).
+    Stale { record: DaemonRecord, raw: Vec<u8> },
+    /// An entry whose `cwd` is not ours (the flattened-path collision of §6.1) or whose
+    /// `db` differs. NOT stale — refuse, name both paths, and change nothing.
+    Foreign(DaemonRecord),
+}
+```
+
+The probe is `GET /healthz` with the record's secret in an `Authorization: Bearer` header —
+plain HTTP, no upgrade, bounded by `PROBE_TIMEOUT`. It is live iff the response is `200`, the
+body decodes, `product == "hephaestus"`, and `cwd` matches the record's. Anything else —
+connection refused, timeout, non-200, a body from some unrelated program that grabbed the port —
+is `Stale`.
+
+> **Ruling: liveness is connect-and-probe, never a PID check.**
+
+`kill(pid, 0)` needs `libc`, `/proc` is Linux-only, and neither answers the question that
+matters. A recycled PID reads as alive; a live PID on a wedged process reads as healthy. jcode
+uses `libc::kill(pid, 0)` for registry cleanup (`crates/jcode-base/src/platform.rs:249-276`) but
+does **not** use the registry at all on its launch path — that one connects and pings within
+50 ms (`crates/jcode-app-core/src/server/socket.rs:348-359`). opencode says why in a comment:
+*"A stale registration may point at a PID that has since been reused by another process. Only
+signal the PID after authenticating the server"* (`packages/cli/src/services/daemon.ts:157-158`).
+codex's `daemon version` probe is the same shape — connect, `initialize`, read the version out
+of the response, all inside a 2 s budget (`app-server-daemon/src/client.rs:34-61`, `:25`).
+
+The probe being **auth-gated** is what makes it safe on a recycled port: an unrelated program
+that inherited port 53411 cannot answer a request whose header it cannot validate, so it fails
+the probe and the entry reads `Stale`. An unauthenticated probe would have to distinguish "our
+daemon" from "something that returns 200 for everything" by body inspection alone.
+
+### 6.5 The start race
+
+Two `hephaestus` invocations in the same directory at the same instant must produce one daemon.
+
+**Client side (`cli`), bounded, no sleep:**
+
+```
+for attempt in 0..DISCOVERY_ATTEMPTS:
+    match registry.discover(cwd, db):
+        Live(r)             -> attach(r); return
+        Foreign(r)          -> error naming both cwds; return           # never overwrite
+        Stale { record, raw } -> registry.remove_if_unchanged(&raw)?; continue
+        Absent              -> spawn a daemon (§8.5) and block on its ready line:
+                                 Ok(endpoint)   -> re-read the registry; attach
+                                 LostRace       -> continue             # someone else won
+                                 Died(log_tail) -> error with the tail; return
+error: "could not reach or start a daemon for <cwd> after N attempts"
+```
+
+**Daemon side, in this order:**
+
+1. Bind `127.0.0.1:PORT` (or `:0` and resolve).
+2. Mint the secret.
+3. `hard_link`-publish the record (§6.3). `EEXIST` → **exit immediately with
+   `EXIT_DAEMON_EXISTS`, before opening the store.** This is the mutual exclusion: the loser
+   never opens SQLite, so two writers never exist even transiently.
+4. Open the `SessionStore`; build the `Server`.
+5. Start the accept thread.
+6. Print exactly one line to stdout: `hephaestus-daemon ready ws://127.0.0.1:PORT`.
+
+The parent's `read_line` on the child's piped stdout is the readiness signal: no polling, no
+sleep, and an EOF-without-ready is an unambiguous failure it can report with the log tail. jcode
+achieves the same determinism with an anonymous pipe whose fd is passed through
+`JCODE_READY_FD`, awaiting one byte `b"R"` (`socket.rs:227-324`, `:436-454`) — a better fit for
+its double-purposed stdout, and the same idea. codex instead polls its probe every 50 ms for
+10 s (`app-server-daemon/src/lib.rs:451-467`), which works and is a sleep we do not need.
+
+The one thing the parent must not do after reading the ready line is keep the pipe open with
+nobody draining it: the daemon therefore **never writes to stdout again**. Everything else goes
+to `daemons/<key>.log`, which is the child's stderr (§8.5). jcode hit the mirror-image problem
+and solved it by draining the child's stderr into `io::sink()` forever so "later reloads cannot
+die on SIGPIPE" (`socket.rs:313-321`); one line and then silence is cheaper.
+
+`DISCOVERY_ATTEMPTS` bounds the loop; a lost `hard_link` race consumes one attempt and the next
+one finds `Live`. Compare jcode, which recognizes its own loser by **string-matching the child's
+error message** (`server_start_matches_existing_server`, `socket.rs:380-434`) — a distinct exit
+code costs nothing and cannot drift.
+
+### 6.6 Idle shutdown
+
+> **Ruling: the daemon exits when it has had no admitted connection AND no running turn for
+> `IDLE_SHUTDOWN`. Shutdown is a clean return from `Listener::run` — the registry entry is
+> compare-and-deleted, the store is dropped, the process exits `0`. `--idle-shutdown off`
+> disables it; `--idle-shutdown SECONDS` overrides it.**
+
+The clock is driven by the dispatch thread's `admitted_rx.recv_timeout(IDLE_TICK)` — the same
+mechanism the TUI uses to mint `AppEvent::Tick` without a third thread (tui-crate.md §3.3), and
+not a sleep.
+
+Provenance and the two failure modes it steers between:
+
+- **jcode: 5 minutes, and it kills in-flight work.** `IDLE_TIMEOUT_SECS = 300`
+  (`crates/jcode-app-core/src/server.rs:637`), a 10 s monitor tick (`:1783`), reset by
+  **connections, not requests** (`:1811-1817`) — and the shutdown is
+  `std::process::exit(EXIT_IDLE_TIMEOUT)` from the monitor tick (`:1807-1808`), with no drain and
+  no check for running work. Because jcode's agent turns run inside the daemon and headless
+  sessions hold no socket, **a headless session mid-turn with no attached client is terminated at
+  five minutes.** We take the number and refuse the mechanism: "no turn running" is part of the
+  idle predicate, and the exit is a return, not a `process::exit`.
+- **codex: no idle shutdown at all.** Stop is explicit — SIGTERM, 60 s grace, SIGKILL, 70 s hard
+  (`app-server-daemon/src/backend/pid.rs:22-24, 240-285`). Coherent for a daemon a human
+  installs; wrong for one that a bare `hephaestus` starts implicitly, because then nothing ever
+  cleans up.
+
+jcode also records the shape of the escape hatch we need: its *temporary* server honours
+`JCODE_TEMP_SERVER_IDLE_SECS` (`crates/jcode-app-core/src/server/lifecycle.rs:10, 54-58`) while
+its shared daemon's 300 s is a hard-coded `const` with no override at all. `--idle-shutdown` is
+one flag and closes that gap before it opens.
+
+### 6.7 Permissions on the state directory
+
+The registry holds secrets, so the *directory* is part of the boundary. On open:
+
+- `daemons/` is created with mode `0700` and, if it already exists, is **verified**: not a
+  symlink, owned by the current uid, and not group- or other-writable. Any failure is a hard
+  error naming the path and the offending bit.
+- Records are created `0600` (§6.3) and are re-checked on read; a record with looser bits is
+  refused, not repaired, because a file someone else could have written is a file someone else
+  may have written.
+
+Provenance: OpenSSH's `StrictModes`, which refuses to use `~/.ssh` when the mode is too
+permissive rather than fixing it. codex applies the same discipline to its socket directory —
+`prepare_private_socket_directory` at mode `0700`, and it requires the parent to be a directory
+owned by the current uid (`codex-rs/uds/src/lib.rs:100, 133`;
+`tui/src/ide_context/ipc.rs:531-545`). jcode hardens only its *fallback* runtime directory and
+returns `$XDG_RUNTIME_DIR`/`$TMPDIR` unchecked (`crates/jcode-storage/src/lib.rs:97-148`) — the
+gap worth not inheriting.
+
+---
+
+## 7. Static assets
+
+### 7.1 Embedding
+
+> **Ruling: a std-only `build.rs` walks `web/dist` in sorted order and emits a
+> `&'static [Asset]` slice of `include_bytes!` entries. Lookup is a binary search over that
+> slice — a sorted slice, never a `HashMap` (the determinism rule).**
+
+```rust
+pub struct Asset { pub path: &'static str, pub mime: &'static str, pub bytes: &'static [u8] }
+pub static ASSETS: &[Asset] = &[ /* generated, sorted by path */ ];
+```
+
+`build.rs` emits `cargo:rerun-if-changed=` for `web/dist` and for the directory's entries, and
+resolves the root as `$HEPH_WEB_DIST` or `$CARGO_MANIFEST_DIR/../../web/dist`.
+
+| Option | Verdict |
+|---|---|
+| `include_dir` / `rust-embed` | **Rejected.** A proc-macro dependency in `[build-dependencies]`, which `check_boundaries.py` folds into `shipped_deps` and would therefore have to be declared and defended — for a 40-line build script. |
+| Read `web/dist` from disk at runtime | **Rejected as the default.** openclaw does this and pays for it with a nine-candidate resolution ladder covering `.app` bundles, symlinked global installs, and Bun wrappers (`src/infra/control-ui-assets.ts:205-236`), plus an eight-level package.json walk as a last resort (`:100-118`). gui.md §2.4's "one artifact" is exactly the property that ladder is missing. Kept as an opt-in for development (§7.5). |
+| **`build.rs` + `include_bytes!`** | **Chosen.** No dependency, one artifact, and the file map is a compile-time constant. opencode does the moral equivalent — a generated `opencode-web-ui.gen.ts` of Bun `type: "file"` imports built by `createEmbeddedWebUIBundle()` (`packages/opencode/script/build.ts:26-48`) — and it is a *file map*, not base64, for the same reason: the encoding is the build system's job, not the source's. |
+
+**A missing `web/dist` is not a build failure.** The table is empty, the binary builds, and
+`GET /` answers `503` with a plain-text body naming the build command. This is load-bearing:
+`cargo test --workspace` is the gate (CLAUDE.md), and no other crate requires Node. opencode
+ships the same opt-out (`--skip-embed-web-ui`, `build.ts:24, 50`); deepseek takes the other side
+and fails loudly at composition time — *"web-app: frontend dist not built; run pnpm run build
+from the repository root first"* (`packages/bundle/web-app/src/index.ts:122`) — which is right
+for a distribution and wrong for a test gate.
+
+### 7.2 Status codes
+
+| Case | Code | Provenance |
+|---|---|---|
+| Hit | `200` + MIME | |
+| `HEAD` on a hit | `200`, `Content-Length`, no body | openclaw handles HEAD distinctly (`src/gateway/control-ui-static.ts:239-250`) |
+| Non-`GET`/`HEAD` | `405`, `Allow: GET, HEAD` | deepseek (`frontend-static/src/index.ts:101-105`) |
+| Path traversal (`..`, absolute, or a decoded segment escaping the root) | `403` | deepseek (`frontend-static/src/index.ts:64-68`) |
+| Miss, path **has** an extension in the static-asset set | `404` | openclaw (§7.3) |
+| Miss, path has no extension or an unlisted one | `200` + `index.html` | §7.3 |
+| No embedded bundle at all | `503` + build instructions | §7.1 |
+
+Traversal cannot escape anything — the lookup key is a slice index, not a path join, so there is
+no filesystem to escape (opencode gets the same property from an object-key lookup,
+`packages/opencode/src/server/shared/ui.ts:69`). It is still refused with `403` rather than
+falling through to `404`, because a request containing `..` is a request that means something,
+and answering it with "not found" hides an attempt.
+
+### 7.3 SPA fallback, extension-gated
+
+> **Ruling: a miss on a path whose extension is in the static-asset set is `404`. A miss on
+> anything else is `200 index.html`.**
+
+Static-asset extensions: `.js .mjs .css .json .map .svg .png .jpg .jpeg .gif .webp .avif .ico
+.txt .wasm .woff .woff2 .webmanifest`. `.html` is **deliberately excluded** so a client-side
+route ending in `.html` still resolves.
+
+deepseek takes the blanket form — every miss becomes `index.html` with `200`
+(`frontend-static/src/index.ts:78-85`, comment "Miss (ENOENT/EISDIR) falls back to index.html
+with 200 (SPA routing)") — as does opencode (`ui.ts:69`). The failure mode is familiar and bad: a
+`<script src>` that 404s in the network tab is a one-line fix, while a `<script src>` that
+*succeeds* with HTML surfaces as `Uncaught SyntaxError: Unexpected token '<'` inside the bundle,
+pointing at nothing. openclaw is the harness that split it —
+`CONTROL_UI_STATIC_ASSET_EXTENSIONS` gates the fallback and a listed extension gets `404`
+(`src/gateway/control-ui.ts:1284-1291`, `control-ui-static.ts:164-178`), with `.html` excluded
+for exactly the reason above (`control-ui-static.ts:161-163`) — and it is the one to copy.
+
+### 7.4 Caching
+
+`Cache-Control: public, max-age=31536000, immutable` for anything under `/assets/` (Vite's
+content-hashed output); `Cache-Control: no-cache` for everything else, `index.html` included. No
+`ETag`, no `Last-Modified`, no conditional requests, no compression.
+
+openclaw draws the line in the same place and states the rule that justifies it: immutable
+caching is only safe for a root whose naming *is* our contract, so a configured (i.e. `--assets
+DIR`) root never gets it (`control-ui-static.ts:224-232`, `:1228`). deepseek sets no caching
+headers at all and lists it as a known limitation (`packages/host/frontend-static/README.md:19`).
+Compression and `ETag` are deferred: the bundle is served over loopback, where the transfer is
+memory bandwidth, and openclaw's build-time `.br`/`.gz` sidecars with RFC-9110 q-value
+negotiation and a bounded single-flight compression cache (`control-ui-static.ts:186-198,
+243-268, 285-309`) is a subsystem, not a header.
+
+### 7.5 Development
+
+Two flags, both explicit, because the safe configuration must be the one you get by typing
+nothing.
+
+- **`--assets DIR`** serves from a directory instead of the embedded table, so a Vite rebuild
+  is visible without a `cargo build`. Same routing, same status codes, plus a real traversal
+  check (`..` is now dangerous) and no immutable caching (§7.4).
+- **`--dev-origin URL`** adds exactly one additional accepted `Origin` to the §5.4 fence, for
+  running Vite's own dev server on its own port. One value, not a list; no wildcard; no
+  `Access-Control-Allow-Origin` is ever emitted, because the WebSocket fence is an
+  `Origin`-allowlist and not CORS.
+
+The alternative — Vite's `server.proxy` forwarding `/rpc` to the daemon so the browser's origin
+is Vite's — is **rejected as the documented path**: it works only if the proxy's `changeOrigin`
+and `Origin`-forwarding behaviour happen to line up with the fence, which makes the security
+property depend on a third party's default. An explicit flag makes the widening a thing someone
+typed.
+
+The cost, recorded: `--dev-origin` in a shell alias is a permanently widened fence on a machine
+where nobody remembers it is set. openclaw's answer to the same hazard is to *require*
+`gateway.controlUi.allowedOrigins` to be explicit for any non-loopback bind and to seed it with
+the loopback entries (`src/config/gateway-control-ui-origins.ts:36-50`), with the only escape
+being a flag literally named `dangerouslyAllowHostHeaderOriginFallback` (`:18-20`). If
+`--dev-origin` starts appearing in aliases, that naming convention is the fix.
+
+---
+
+## 8. The CLI surface
+
+### 8.1 `hephaestus serve`
+
+```
+hephaestus serve [--db PATH] [--config PATH] [--listen ENDPOINT]
+                 [--assets DIR] [--dev-origin URL] [--idle-shutdown off|SECONDS]
+
+ENDPOINT := stdio://                 the default — byte-identical to today (§10)
+          | ws://IP:PORT             IP must be loopback; PORT 0 binds an ephemeral port
+```
+
+The grammar is codex's, which gui.md §3.1 names: `--listen stdio:// | unix://[PATH] |
+ws://IP:PORT | off`, default `stdio://`
+(`codex-rs/app-server-transport/src/transport/mod.rs:113-169`, help text at
+`codex-rs/cli/src/main.rs:537-538`). We take two of its four values and refuse the other two by
+name rather than by "unsupported":
+
+| Value | v1 |
+|---|---|
+| `stdio://` | served. The default, so `hephaestus serve` is unchanged. |
+| `ws://IP:PORT` | served, loopback IP only. Like codex, the remainder is parsed as a literal `SocketAddr` — **a hostname is an error**, because a hostname is a thing DNS can move (§5.1) and the fence's whole job is to pin the authority. |
+| `unix://[PATH]` | **refused**, with a message saying what it would buy: filesystem permissions are a real trust boundary where a loopback port is not, and the browser cannot use one. It is the natural second listener and it is [Q2](#16-open-questions). |
+| `off` | **refused.** codex has it because its listener is a side channel of an interactive session; ours is the entire job of `serve`, so "serve, but do not" is incoherent. |
+
+Errors quote the offending value and list the accepted forms, in codex's style:
+`` unsupported --listen URL `ws://example.com:80`; expected `stdio://` or `ws://IP:PORT` with a
+loopback IP ``.
+
+### 8.2 `hephaestus gui`
+
+```
+hephaestus gui [--db PATH] [--config PATH] [--no-open]
+```
+
+Discover-or-start (§6.5), then print `http://127.0.0.1:PORT/#k=<secret>` and hand it to `open`
+(macOS) / `xdg-open` (Linux). `--no-open` prints only. The URL goes to stdout so a failed opener
+leaves the user something to paste.
+
+It is a separate verb rather than a flag on `serve` because it does the opposite thing: `serve`
+*is* the daemon, `gui` *finds or starts* one and then exits. Conflating them would make
+`hephaestus serve --open` mean "become the daemon and also open a browser at yourself", which is
+a third behaviour nobody asked for.
+
+### 8.3 Bare `hephaestus` — discover-or-start-then-attach
+
+**This is gui.md §8 stage 5 and does not land with this crate.** Specified here because the
+gateway's client half exists for it, and because "the TUI becomes a daemon client" is the change
+that decides whether the registry design is right.
+
+Today bare `hephaestus` runs the TUI over two `std::io::pipe()` pairs with the server on a
+spawned thread (`crates/cli/src/main.rs:350-400`). At stage 5:
+
+```
+hephaestus [--db PATH] [--config PATH] [--continue] [--no-daemon]
+```
+
+1. Canonicalize cwd; run §6.5's discover-or-start loop.
+2. `gateway::connect(endpoint, secret)` returns `(impl BufRead + Send + 'static, impl Write
+   + Send)` — the `'static` because `hephaestus_tui::run` moves the read half onto its own
+   reader thread (tui-crate.md §2.1), and an owned `WsReader` satisfies it.
+3. Hand them to `hephaestus_tui::run` — **which needs no change at all**, because its signature
+   is already `run<R: BufRead + Send + 'static, W: Write>(reader, writer, …)`
+   (tui-crate.md §2.1). The TUI does not learn that it is talking over a socket.
+4. `--no-daemon` keeps today's in-process pipes verbatim — gui.md §3.5's named fallback.
+
+That step 3 costs nothing is the payoff of tui-crate.md §2.1's refusal to depend on `server`,
+and it is worth stating as the measurement: if attaching the TUI to the daemon requires a change
+inside `crates/tui`, the transport abstraction was wrong somewhere.
+
+| Failure | Behaviour |
+|---|---|
+| Daemon already running, probe good | attach |
+| Registry entry present, probe fails | compare-and-delete, start a fresh one (§6.5) |
+| Two invocations racing | the `hard_link` loser exits `EXIT_DAEMON_EXISTS`; its parent re-reads and attaches (§6.5) |
+| `Foreign` entry (path collision, or a different `--db`) | refuse, naming both; change nothing |
+| Daemon dies mid-session | the read half EOFs; the TUI's reader thread sends `AppEvent::ServerClosed` and `run` returns, restoring the terminal (tui-crate.md §3.3) — **no automatic reconnect in v1**. gui.md Q3 leaves the browser's reconnect policy unowned; the TUI's is ruled here, and it is "report and exit", the same as a closed pipe today. |
+| Protocol/schema version in the record does not match this build | refuse **before** connecting, citing both numbers — the reason the record carries them (§6.2) |
+
+### 8.4 The no-clap ruling, re-examined
+
+cli-crate.md §4 rules it: *"No `clap` — a `match` on `&str` is the whole parser, and a dependency
+that generates help text for eleven commands would be larger than the crate."* `main.rs` has
+three linear argv scans (`db_path` at `:94`, `config_path` at `:116`, `continue_flag` at `:110`)
+and a five-arm `match` on the first token (`parse_invocation` at `:59`, its typo'd-verb
+doc at `:49-58`).
+
+> **Ruling: respect it. `--listen`, `--assets`, `--dev-origin` and `--idle-shutdown` are four
+> more `--flag VALUE` scans of the same shape; `gui` is one more match arm. No parser, no clap.**
+
+The rule was about *grammar*, not about flag count: a linear scan for `--name VALUE` composes
+without a grammar, and nothing here needs subcommand-scoped flags, short options, `=`-joined
+values, or repetition. The moment one of those is wanted, the rule is repealed deliberately in
+its own change rather than eroded.
+
+One honest amendment, because the scans are getting numerous enough for it to matter: **the
+existing scans read the whole argv, so a flag meant for one verb is silently inert on another.**
+`hephaestus repl --continue` accepts and ignores `--continue` today, and `hephaestus repl
+--listen ws://…` would do the same. That is a pre-existing property with a test pinning it
+(`flag_scans_ignore_a_leading_verb`, `crates/cli/src/main.rs:611-627`), and it is at odds with
+`parse_invocation`'s own stated reason for refusing an unknown verb — *"a typo'd `hephaestus
+serv` must not silently open a UI"* (`main.rs:51-58`). A flag that silently does nothing is the
+same failure as a verb that silently does something else. Recorded as [Q1](#16-open-questions)
+rather than fixed here, because fixing it properly means per-verb flag sets, which means the
+parser the rule refuses.
+
+### 8.5 Spawning the daemon
+
+`std::process::Command` on `current_exe()`:
+
+```
+argv:   serve --listen ws://127.0.0.1:0 --db <abs> [--config <abs>] [--idle-shutdown …]
+stdin:  Stdio::null()
+stdout: Stdio::piped()          ← exactly one line, then never written again (§6.5)
+stderr: Stdio::from(File::options().create(true).append(true).open(daemons/<key>.log))
+group:  CommandExt::process_group(0)
+```
+
+`process_group(0)` (stable, std) puts the child in a new process group so a `Ctrl-C` in the
+parent's terminal does not reach it. It is **not** `setsid()`: the child stays in the parent's
+session, so closing the terminal can still deliver `SIGHUP`. jcode calls the real `setsid()` from
+a `pre_exec` hook (`crates/jcode-app-core/src/server/socket.rs:267`), as does codex
+(`app-server-daemon/src/backend/pid.rs:173-183`) — both via `libc`. We decline the dependency and
+accept the weaker detachment, because a daemon that dies with its terminal is recoverable (the
+next `hephaestus` finds a stale entry, deletes it, and starts a fresh one — §6.5) and because
+adding `libc` to buy one syscall is a poor trade in a workspace whose largest external tree is
+about to be `tungstenite`. Recorded as [Q3](#16-open-questions).
+
+The log file is appended, never rotated, and never read by the daemon. It is read by the *parent*
+on a failed start, to put the child's real error in front of the user instead of "failed to start
+server". jcode points users at its log directory by hand (`socket.rs:405`); tailing it into the
+error is strictly better and costs a `read_to_string` of the last few KiB.
+
+---
+
+## 9. `log/export` — fixed in this change
+
+`transport.rs:270-280` states the precondition as a promise: the client-supplied filesystem path
+*"is only safe because THIS function is what puts a `Server` on the wire… If a future transport
+listens on anything other than a unix socket… `log/export` must become a streamed response before
+that transport ships."* gui.md §6.2 says this decision **is** that transport arriving. It is also
+server-crate.md §10 Q7, now forced.
+
+The hazard, concretely: a page that gets past the fence, or any local process holding the secret,
+sends `{"method":"log/export","params":{"session":"…","path":"/Users/me/.ssh/authorized_keys"}}`
+and the daemon writes a file there as the user. `SessionStore::export_jsonl` does
+`std::fs::File::create(path)` with no restriction whatsoever
+(`crates/server/src/store.rs:1213-1218`).
+
+### 9.1 The ruling
+
+> **Ruling: `log/export` is removed from the protocol, along with `Response::Exported` and
+> `Capability::Export`. The streamed export already exists and is called `log/events`; the
+> ruling is to stop having two. `SessionStore::export_jsonl` survives as an in-process library
+> function and leaves the wire.**
+
+The jsonl file is, byte for byte, the concatenation of the `Event` values `log/events` already
+returns: `write_jsonl` writes `serde_json::to_writer(event)` then `\n` per event
+(`crates/events/src/storage.rs:107-114`), and `Response::Events { events, next_seq }` carries
+exactly those values with a cursor (`crates/protocol/src/response.rs`, server-crate.md §5.5). A
+client exports by paging `log/events` from `Seq(0)` and writing each event as a line.
+
+The replacement is **strictly more capable than what it replaces**: `log/export` requires the
+session to be resident and refuses a poisoned one (`store.rs:1214`, via `loaded()`), while
+`log/events` is answered from SQL and needs neither (server-crate.md §5.3, "no — SQL only").
+Exporting a session you have not resumed becomes possible for the first time — and resuming
+to export was never innocent, because `session/resume` runs crash recovery and *appends*.
+
+### 9.2 The alternatives
+
+| Option | Verdict |
+|---|---|
+| **Path restriction** — confine the path to the session's `cwd`, or to a fixed export directory | **Rejected.** It narrows the hazard without removing it (the session cwd is the project the agent is already editing) and it is dead weight for the client that motivated the change: a browser cannot read a file the daemon wrote. It also means owning path canonicalization, symlink resolution and TOCTOU on the daemon side — a small security subsystem to keep a convenience. |
+| **Streamed notifications** — `log/exportChunk` notifications terminated by the response | **Rejected.** It is `log/events` with a second name and a second serialization, i.e. exactly the "second definition" that server-crate.md §3 refuses for the projection. A new notification family also has to answer whether it respects subscriptions, ordering, and the §6.2 streaming contract — three questions `log/events` already answered. |
+| **Keep the method, drop the `path`, return the whole jsonl in the response** | **Rejected.** One frame carrying the entire log: `write_message` already builds the line in memory and then copies it once more for the U+2028 escape (`transport.rs:309-321`), so a 25 MB session costs ~50 MB transient — and it re-invents paging that `log/events` has. |
+| **Remove it** | **Chosen.** Deletion is the change with the smallest surface, the hazard goes to zero rather than getting smaller, and the replacement is a method every client already calls. |
+
+Honesty about the deviation: gui.md §6.2 offered two options — *"streamed response, or
+path-restricted"* — and this is a third. It clears the bar gui.md set (the client-supplied write
+path is gone before the listener ships) by a wider margin than either, and "the streamed response
+already exists" is the reason. Recorded again in [§15](#15-objections) so it is not smuggled.
+
+### 9.3 The handoff — the exact change list
+
+A `server` + `protocol` change, specified here and landed in the same commit as this crate
+(gui.md §8 stage 1).
+
+**`protocol`:**
+- Delete `Request::ExportJsonl` (`crates/protocol/src/request.rs:100-103`) and its arms in
+  `capability()` (`:195`), `session()` (`:224`), `method()` (`:247`), and the `"log/export"`
+  entry in `METHODS` (`:272`). The `methods_census` test
+  (`request.rs:610-630`) is the tripwire that the deletion is complete in both directions.
+- Delete `Response::Exported` (`crates/protocol/src/response.rs:90`, `:283`).
+- Delete `Capability::Export` (`crates/protocol/src/rpc.rs:211`) and its entries in
+  `v1_without_loop` / `v1_with_controls` (`rpc.rs:254`, `:284`, `:457`, `:475`).
+- `PROTOCOL_VERSION` **2 → 3** (`crates/protocol/src/lib.rs:37`) — the constant's own rule is
+  "bumped on ANY change to the protocol vocabulary", and this one is not even additive.
+
+**`server`:**
+- Delete the `Request::ExportJsonl` dispatch arm (`crates/server/src/dispatch.rs:596-601`).
+- **Keep** `SessionStore::export_jsonl` (`store.rs:1213`) and `events::write_jsonl`. They are the
+  in-process API and its own round-trip test (`store.rs:2726-2745`); what changes is that no wire
+  request can reach them.
+
+**`cli` and `tui`:**
+- `export <path>` (`crates/cli/src/command.rs:180-186`) and `/export <path>`
+  (`crates/tui/src/command.rs:137-145`, handler at `crates/tui/src/app.rs:1277-1280`) become a
+  page-and-write loop over `log/events`. Both keep their argv/slash grammar and their
+  `exported N events to PATH` notice — the client writes the file it was always going to write,
+  it just writes it itself now. `crates/tui/src/render.rs:245`'s `Capability::Export` label goes.
+
+**Tests:**
+- A protocol test asserting `log/export` is no longer in `METHODS`, so the transport classifies
+  it `-32601 MethodNotFound` — the correct code for "method is not in this protocol version at
+  all" (server-crate.md §5.6), and distinct from `-32000 NotYetServed`, which would falsely
+  promise a later build serves it.
+- The TUI's layer-2 export assertion (`crates/tui/tests/end_to_end.rs`, "the export file exists")
+  keeps asserting the file exists — the file is now written by the client, which is the point.
+
+---
+
+## 10. gui.md Q1 — `gateway` sits beside `serve_stdio`, it does not swallow it
+
+> **Ruling: `server::transport::serve`, `serve_stdio`, `write_message`, `read_message` and
+> `parse_line` all stay exactly where they are, unchanged. `gateway` adds a second way to obtain
+> the `(R, W)` pair `serve` already takes. `hephaestus serve` with no `--listen` is
+> byte-identical to today.**
+
+Four reasons, in decreasing order of force:
+
+1. **`serve` is the generic function and `gateway` is one of its callers.** Its signature is
+   `serve<R: BufRead + Send, W: Write + Send>` (`transport.rs:108`); it has three callers today
+   (`serve_stdio`, `cli::run_repl`, `cli::run_tui`) and would have four. Moving a generic
+   function up into the crate that holds one of its callers inverts the dependency for nothing.
+2. **Moving it would invert two test suites.** `crates/server/tests/streaming_e2e.rs` pins
+   server-crate.md's §6.4 worked example frame for frame against `serve`, and
+   `crates/tui/tests/end_to_end.rs` spawns a real `Server` thread over real pipes
+   (tui-crate.md §9 layer 2). Both would have to dev-depend on `gateway` to test
+   `server`'s own transport.
+3. **Stdio has no network edge to pay for.** `hephaestus serve` on stdio is how a headless
+   research run attaches (design.md 2.2) and what the REPL uses. Making it link `tungstenite`
+   and an asset table to read a pipe is a cost with no matching benefit.
+4. **The stdio precondition paragraph is what changes, not the function.** `serve_stdio`'s doc
+   comment (`transport.rs:270-280`) documents the `log/export` coupling as *"a precondition of
+   this function, not a property of `log/export` itself"*. §9 removes `log/export`, so that
+   paragraph is deleted in the same commit — the coupling is gone, and the function it was
+   attached to is untouched.
+
+---
+
+## 11. Constants and their provenance
+
+Every constant lives in one module, `crates/gateway/src/config.rs`, carrying a comment containing
+the literal string `PROVENANCE:` — and a test reads that file's own source and fails if a
+`pub const` lacks one. This is `core::config`'s discipline verbatim
+(`crates/core/src/config.rs:1-6`, `every_constant_has_a_provenance_comment` at `:115-158`), and
+it is copied rather than referenced so the rule stays auditable by reading one file per crate.
+
+| Constant | Value | PROVENANCE |
+|---|---|---|
+| `SECRET_BYTES` | `32` | opencode's daemon password (`randomBytes(32)`, `packages/cli/src/services/daemon.ts:44`) and openclaw's bootstrap token (`randomBytes(32)`, `src/infra/pairing-token.ts:9-11`). Two harnesses, same figure. |
+| `PROBE_TIMEOUT` | `2 s` | codex's `CONTROL_SOCKET_RESPONSE_TIMEOUT` for exactly this probe (`app-server-daemon/src/client.rs:25`) and opencode's `v2.health.get` budget (`packages/cli/src/services/daemon.ts:66-72`). Two harnesses independently chose 2 s for a local-daemon liveness probe. |
+| `DAEMON_START_TIMEOUT` | `10 s` | jcode's readiness pipe waits 10 s for one byte (`crates/jcode-app-core/src/server/socket.rs:279-287`); codex's `START_TIMEOUT` is also 10 s (`app-server-daemon/src/backend/pid.rs:25`). |
+| `IDLE_SHUTDOWN` | `300 s` | jcode's `IDLE_TIMEOUT_SECS` (`crates/jcode-app-core/src/server.rs:637`). The number is taken; the mechanism is not — §6.6 records that jcode's monitor `process::exit`s over in-flight work. |
+| `IDLE_TICK` | `10 s` | jcode's idle monitor interval (`server.rs:1783`). |
+| `HEAD_READ_TIMEOUT` | `5 s` | Bracketed by two named peers: opencode's 2 s local health budget (`daemon.ts:66-72`) below, jcode's 10 s readiness wait (`socket.rs:279-287`) above. This repo's own `DISCOVERY_CONNECT_TIMEOUT_MS = 500` (`crates/core/src/config.rs:74`) records the measured fact that loopback round trips are sub-millisecond, so a peer that has completed the TCP handshake and then sends nothing for five seconds is not slow, it is a slowloris. |
+| `MAX_HEAD_BYTES` | `8 KiB` | nginx's `large_client_header_buffers` default buffer size. Our own head — a browser's standard set plus one `Sec-WebSocket-Protocol` carrying 64 hex characters — is under 1 KiB. |
+| `MAX_INBOUND_MESSAGE_BYTES` | `1 MiB` | Sized off this workspace's own `EVICTION_THRESHOLD_BYTES = 50_000` (`crates/core/src/config.rs:54`, itself provenanced to opencode's `Truncate.Service` and dsh's `maxInlineBytes`): 1 MiB is twenty such bodies in one `log/append` batch, more than any in-repo client constructs. The counter-example is codex, which caps its IPC frames at 256 MiB (`tui/src/ide_context/ipc.rs:21`) — a number chosen never to refuse. We prefer a bound that refuses. Outbound is deliberately **uncapped**: a `Response::Events` page and a `ContextView` are both legitimately large, and truncating a response is worse than sending it. |
+| `MAX_PENDING_HANDSHAKES` | `64` | Chrome and Firefox cap parallel HTTP/1.1 connections per origin at 6, so a loading SPA opens at most 6; 64 admits ten such clients at once while bounding the transient thread count. |
+| `DISCOVERY_ATTEMPTS` | `3` | **PROVENANCE: NONE.** An invented bound, flagged as such following `MAX_STEPS_PER_TURN`'s precedent (`crates/core/src/config.rs:48`). The principled bound is "one per racing starter", which is unbounded in theory and two in practice. The principled *replacement* is to make the lost-race path not consume an attempt at all, which needs the loser to learn the winner's endpoint — see [Q5](#16-open-questions). |
+| `EXIT_DAEMON_EXISTS` | `44` | jcode's own `EXIT_IDLE_TIMEOUT = 44` (`crates/jcode-app-core/src/server.rs:648`) is the precedent for a daemon reporting a *specific* lifecycle outcome through its exit code rather than through a string the parent matches — which is what jcode does elsewhere and what §6.5 refuses to copy (`socket.rs:380-434`). The value is arbitrary; being a distinct value is the point. |
+
+Not constants, recorded so their absence is deliberate: **no reconnect backoff** (v1 does not
+reconnect — §8.3), **no keepalive interval** (no pings on loopback — §3.3), **no
+outbound queue bound** (gui.md §5.6's gap — §2.5), **no token-coalescing window** (§2.5).
+
+---
+
+## 12. Worked example — a browser attaches
+
+The whole crate in one trace. Client already has a daemon; nothing below is hypothetical
+protocol, only hypothetical values.
+
+**(a) The CLI finds or starts the daemon and hands over the secret (§6.5, §8.2).**
+
+```
+$ hephaestus gui
+discovered: ollama (127.0.0.1:11434) — 7 models
+hephaestus-daemon ready ws://127.0.0.1:53411
+open http://127.0.0.1:53411/#k=9f3c1e0a…c1a2
+```
+
+The fragment never leaves the browser (§5.6). `daemons/-Users-alice-src-hephaestus.json` now
+exists, mode `0600`, published by `hard_link` (§6.3).
+
+**(b) The page loads. No secret, no auth — these are just assets (§5.3, §7).**
+
+```
+GET / HTTP/1.1                                     → 200 text/html
+Host: 127.0.0.1:53411                                Cache-Control: no-cache
+Sec-Fetch-Site: none
+
+GET /assets/index-b41f9c2a.js HTTP/1.1             → 200 text/javascript
+Host: 127.0.0.1:53411                                Cache-Control: public, max-age=31536000,
+Origin: http://127.0.0.1:53411                                      immutable
+Sec-Fetch-Site: same-origin
+
+GET /assets/deleted-chunk.js                       → 404          ← §7.3: a listed extension
+GET /sessions/01JD8                                → 200 index.html  never gets index.html
+POST /                                             → 405 Allow: GET, HEAD
+GET /../../etc/passwd                              → 403
+```
+
+**(c) The upgrade. Fence, then secret, then `101` (§4.1, §5.3, §5.4).**
+
+```
+GET /rpc HTTP/1.1
+Host: 127.0.0.1:53411                              ← checked first, unconditionally
+Origin: http://127.0.0.1:53411                     ← must equal http:// + Host
+Sec-Fetch-Site: same-origin
+Upgrade: websocket
+Connection: Upgrade
+Sec-WebSocket-Version: 13
+Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==
+Sec-WebSocket-Protocol: hephaestus.v1, hephaestus.auth.9f3c1e0a…c1a2
+
+HTTP/1.1 101 Switching Protocols
+Upgrade: websocket
+Connection: Upgrade
+Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=
+Sec-WebSocket-Protocol: hephaestus.v1              ← the secret is NOT echoed back
+```
+
+The handshake thread then `compare_exchange`s the busy flag (§2.3), hands a `WsConn` to the
+dispatch thread, and **ends**. Dispatch calls `server::transport::serve(&mut server,
+BufReader::new(WsReader), WsWriter)` — the same call `cli::run_tui` makes over pipes
+(`crates/cli/src/main.rs:385`).
+
+**(d) From here the bytes are `server`'s, unchanged (§3.1). One JSON-RPC message per text
+frame; no newline on the wire.**
+
+```
+C ─text─▶ {"jsonrpc":"2.0","id":1,"method":"initialize",
+           "params":{"protocol_version":3,"client":"hephaestus-web/0.1.0"}}
+S ◀─text─ {"jsonrpc":"2.0","id":1,"result":{"type":"initialized","protocol_version":3,
+           "server_version":"0.1.0","schema_version":0,
+           "capabilities":{"served":["sessions","append","event_stream","projection",
+                                     "turn_execution","steering","approvals"],
+                           "not_yet_served":["compaction"]}}}
+```
+
+Note what is *not* in `served`: `export`. §9 removed it, and the handshake is where a client
+learns that without a round trip (server-crate.md §5.2). `protocol_version` is 3, not 2, for
+the same reason.
+
+A turn then streams exactly the §6.4.6 worked example from server-crate.md, frame for frame,
+with one WebSocket text frame per line that transport would have written to a pipe:
+
+```
+S ◀─text─ {"jsonrpc":"2.0","method":"stream/event","params":{…"turn_started"…}}
+S ◀─text─ {"jsonrpc":"2.0","method":"stream/event","params":{…"user_message"…}}
+S ◀─text─ {"jsonrpc":"2.0","method":"stream/event","params":{…"stream_delta"…}}   × n
+S ◀─text─ {"jsonrpc":"2.0","method":"approval/request","params":{"approval":0,…
+             "request":{"call":"toolu_9","name":"bash","args":{"command":"date"},…}}}
+C ─text─▶ {"jsonrpc":"2.0","id":8,"method":"approval/respond",
+           "params":{"approval":0,"decision":"allow_once"}}
+```
+
+`TCP_NODELAY` is why each `stream_delta` frame reaches the page as it is written rather than in
+a 40 ms clump (§2.5).
+
+**(e) Exporting, after §10.** The client pages and writes; the daemon writes nothing.
+
+```
+C ─text─▶ {"jsonrpc":"2.0","id":9,"method":"log/events",
+           "params":{"session":"01JD8…","from_seq":0,"limit":500,"kinds":null}}
+S ◀─text─ {"jsonrpc":"2.0","id":9,"result":{"type":"events","events":[…],"next_seq":500}}
+          … repeat until events is short …
+```
+
+The bytes the client writes are byte-identical to what `events::write_jsonl` produces
+(`crates/events/src/storage.rs:107-114`), because they are the same `Event` values.
+
+**(f) The rejections, so their shape is pinned somewhere a client author will find it.**
+
+```
+GET /rpc  Host: evil.com                     → 403 forbidden        ← DNS rebinding (§5.4)
+GET /rpc  Origin: https://evil.com           → 403 forbidden
+GET /rpc  Sec-WebSocket-Protocol: hephaestus.v1
+                                             → 403 forbidden        ← no secret (§5.5)
+GET /rpc  (no Upgrade headers)               → 426 Upgrade Required
+second client, everything valid              → 101, then Close(1013,
+                                                  "busy: one client at a time until
+                                                   multi-client lands (gui.md §8 stage 2)")
+{"jsonrpc":"2.0","id":3,"method":"log/export","params":{…}}
+                                             → -32601 method not found   (§9)
+```
+
+---
+
+## 13. Testing
+
+Test-first, two layers, mirroring tui-crate.md §9 and cli-crate.md §7. Determinism is the
+constraint that shapes both: **no `thread::sleep` anywhere.** Every wait is a blocking read with
+a deadline (`TcpStream::set_read_timeout`) or a `recv_timeout`, so a hang fails loudly with a
+message instead of hanging quietly — the discipline `crates/tui/tests/end_to_end.rs:22` states
+("loud deadlines instead of silent hangs") and its `Harness::settle` implements.
+
+### 13.1 Layer 1 — inline `#[cfg(test)] mod tests`, no socket
+
+Everything below is a pure function of bytes or of an injected filesystem root. This is most of
+the crate, and it is most of the crate *because* the seams were drawn to make it so.
+
+| Unit | Tests |
+|---|---|
+| `parse_head(&[u8]) -> Result<RequestHead, HeadError>` | request line variants; missing `\r\n\r\n`; over `MAX_HEAD_BYTES`; duplicate `Host`; obsolete line folding; a header with no colon; malformed `%`-escape in the target |
+| `fence::decide(&RequestHead, &FenceConfig) -> Verdict` | the full cross-product of `Host` × `Origin` × `Sec-Fetch-Site`, including: absent `Origin` passes; `Origin` present and mismatched fails; `Host: evil.com` fails **even with a good secret**; `Host` naming the wrong port fails; `Sec-Fetch-Site: cross-site` fails; `--dev-origin` admits exactly one extra value and no wildcard |
+| `auth::check(&RequestHead, &Secret) -> Verdict` | missing subprotocol; wrong secret; right secret; a secret of the right length differing in the last byte (the constant-time path); the echoed subprotocol is `hephaestus.v1` and **never** contains the secret |
+| `Secret` | `Debug` renders `Secret(<redacted>)`; the type has no `Display`; a `DaemonRecord` `Debug` does not contain the hex |
+| `route(method, path) -> Route` | the whole §4.2 table, including `426` on a bare `GET /rpc` and `405` with a correct `Allow` |
+| `assets::lookup(path)` | hit; miss with a listed extension → `404`; miss without → `index.html`; `..` and encoded traversal → `403`; `.html` miss → `index.html` (the openclaw exclusion); empty table → `503` |
+| `WsReader` / `WsWriter` over an in-memory duplex | one message per frame; **two newline-joined messages in one frame** (the §3.1 lenient read); a payload with a trailing newline yields no blank line; a message split across continuation frames; a binary frame → `Close(1003)`; a Ping → a Pong; over-cap → `Close(1009)`; `flush()` with a newline-free buffer → `InvalidData` |
+| `Registry` over a temp `HEPH_STATE_DIR` | publish/read round trip; the created file's mode is exactly `0600` and the directory's `0700`; a second `publish` of the same key returns `Taken` and leaves the first record byte-identical (the `hard_link` exclusivity, proven without spawning anything); `remove_if_unchanged` refuses when the bytes differ; a record whose `cwd` differs reads as `Foreign`; a group-writable `daemons/` is refused (§6.7) |
+| `listen::parse(&str)` | every accepted and refused `--listen` value from §8.1, including a hostname and a non-loopback IP, each with its error text |
+| `config.rs` | `every_constant_has_a_provenance_comment`, reading this crate's own source (`core::config`'s test, `crates/core/src/config.rs:115-158`) |
+
+### 13.2 Layer 2 — `crates/gateway/tests/`, real socket, real `Server`
+
+A real `TcpListener` on `127.0.0.1:0`, a real `Server` over a temp-file database with
+`EchoIngredients`, and a real WebSocket client built from `tungstenite` (already a normal
+dependency, so the test client costs nothing). The temp-path and cleanup helpers are the ones
+`crates/tui/tests/end_to_end.rs:62-85` already uses — copied, not shared, for the reason stated
+there (no shared test crate exists).
+
+1. **The wire is unchanged.** `initialize` → `session/create` → `log/append` →
+   `stream/subscribe` → assert the `stream/event` frames arrive, in order, one per frame, and
+   that the `initialize` reply's `capabilities` are byte-identical to what the same `Server`
+   advertises over `std::io::pipe()`. This is the crate's whole thesis: same dispatcher, same
+   frames, different socket.
+2. **The fence over a real socket.** `101` with a good `Host`/`Origin`/secret; `403` with
+   `Host: evil.com`; `403` with a cross-origin `Origin`; `403` with a wrong secret; `403` body is
+   exactly `forbidden` and leaks nothing about which check failed.
+3. **Static assets over a real socket.** `200` for `index.html`; `403` for `/../etc/passwd`;
+   `404` for `/assets/missing.js`; `200 index.html` for `/sessions/abc`; `405` for `POST /`.
+   Runs against a fixture asset table so the suite does not require a built bundle.
+4. **Busy refusal.** Two clients; the second gets `101` then `Close(1013)`; the first is
+   undisturbed and completes a `log/append` afterwards.
+5. **Registry lifecycle end to end.** `Listener::bind` → publish → probe returns `Live`
+   → drop → the entry is gone. Then: hand-write a record naming a closed port, probe it, assert `Stale`,
+   assert `remove_if_unchanged` deletes it.
+6. **Idle shutdown.** Constructed with `--idle-shutdown 0` and an injected `IDLE_TICK`, assert
+   `run` returns and the registry entry is removed, with **no connection ever admitted** — and,
+   separately, that it does *not* return while a turn is in flight.
+7. **`log/export` is gone.** `{"method":"log/export",…}` over the socket answers `-32601`. Pinned
+   here as well as in `protocol` because the transport's classification is what a client actually
+   observes (`transport.rs:351-400`).
+8. **Client half round trip.** `gateway::connect(endpoint, secret)` returns a pair; drive
+   `hephaestus_cli`-style `initialize` over it and assert the reply. This is the code path §8.3
+   hands to `hephaestus_tui::run`, exercised without a terminal.
+
+Deliberately **not** in this suite: turns, approvals, steering, interrupts. Those are pinned
+frame-for-frame by `crates/server/tests/streaming_e2e.rs` against the same `handle_emit`, and
+re-asserting them here would test `server` through a longer pipe. The gateway's claim is that the
+pipe is transparent; test 1 is that claim.
+
+The Playwright suite gui.md §4.7 requires is stage 4 and belongs in `web-client.md`. It will run
+against a daemon started by this crate, which is why §13.2's test 5 exists: the daemon's own
+lifecycle must be provable before a browser depends on it.
+
+---
+
+## 14. What this change does not touch
+
+Verified against the code, and listed because each is a thing that looks like it should have to
+change:
+
+- **`Server::handle_emit`** (`crates/server/src/dispatch.rs:418`) and every dispatch arm — no
+  branch on transport, no connection parameter.
+- **`serve` / `serve_stdio` / `write_message` / `read_message` / `parse_line`**
+  (`transport.rs:108`, `:281`, `:301`, `:344`, `:351`) — byte for byte (§10). The `serve_stdio`
+  doc paragraph about `log/export` is deleted because its subject is (§9.3).
+- **`SessionStore`'s single-writer-by-type property** (server-crate.md §2.3) — the store never
+  leaves the dispatch thread (§2.2).
+- **The closed surface** — no new `SurfaceEvent`, no `events`-crate change at all.
+  `ContentBlock::Image` is gui.md §8 stage 6.
+- **`Subscriptions`** (`crates/server/src/subscriptions.rs:12-16`) — the connection axis is stage
+  2, and this crate is written so stage 2 does not have to undo anything here.
+- **`ControlInbox`, `ChannelApprover`, `APPROVAL_TIMEOUT`** (`crates/server/src/controls.rs:42`,
+  `:88`) — unchanged. A WebSocket disconnect reaches the turn through the exact same
+  `Disconnected` path as a closed pipe (server-crate.md §6.4.3).
+- **`hephaestus_tui::run`'s signature** — §8.3's payoff.
+- **`hephaestus serve` with no flags** — the default is `stdio://` (§8.1).
+- **`GET /blob/{hash}`** — reserved in §4.2's table, answered by nothing. It arrives with
+  `ContentBlock::Image` (gui.md §8 stage 6) and protocol-amendments-gui.md Ruling B3a.
+
+Protocol deltas in this change, stated honestly and in full: **`log/export`, `Response::Exported`
+and `Capability::Export` are removed, and `PROTOCOL_VERSION` goes 2 → 3** (§9.3). Nothing is
+added.
+
+---
+
+## 15. Objections
+
+Two, both recorded rather than resolved, per the instruction to implement gui.md as written.
+
+**O1 — gui.md §3.3's framing provenance does not survive reading the code it cites.**
+
+gui.md §3.3 justifies mounting the same dispatcher on a WebSocket by quoting hermes: *"Identical
+to stdio: newline-delimited JSON-RPC in both directions… No framing differences."* That sentence
+is hermes's own module docstring (`hermes-agent/tui_gateway/ws.py:8-12`), and it is **not what
+hermes does**. Its WebSocket writer omits the newline its stdio writer adds (`ws.py:122` vs
+`transport.py:137`); its reader `json.loads`es the entire frame (`ws.py:341, 360`); two
+newline-joined messages in one frame produce a `-32700` (`ws.py:361-382`); and `_safe_send_many`
+emits one frame per message even for a coalesced batch (`ws.py:228-237`). Its own TypeScript
+client agrees with the code, not the docstring (`apps/shared/src/json-rpc-gateway.ts:339-345,
+357-363`).
+
+The *conclusion* gui.md draws is right, and codex reaches it explicitly rather than by accident
+(`codex-rs/app-server/README.md:26-29`). But the specific evidence is a docstring that its
+codebase falsified, and a design record that cites it is one grep away from being wrong in
+public. §3.1 therefore rules from codex and from the mechanical argument, and cites hermes as
+what it actually is: a harness that believed it had no framing differences and shipped one.
+
+**O2 — §9 answers gui.md §6.2 with an option it did not offer.**
+
+gui.md §6.2 says `log/export` *"must become a streamed response, or path-restricted, before the
+listener ships."* This spec removes it instead. The bar gui.md set is cleared — the
+client-supplied write path is gone before the listener ships — and cleared more completely than
+either named option would clear it, because the hazard goes to zero rather than getting smaller.
+The reason a third option exists at all is that the streamed response gui.md asked for **already
+exists and is called `log/events`**; building a second one would have created the duplicate
+definition server-crate.md §3 refuses on the projection. Recorded here so the deviation is a
+decision someone can overrule, not an implementation detail someone discovers.
+
+---
+
+## 16. Open questions
+
+**Q1 — Per-verb flags, or keep silently-inert ones?** §8.4 keeps cli-crate.md §4's no-clap
+ruling and adds four flags to the linear scans. That inherits a property already in the code: the
+scans read the whole argv, so `hephaestus repl --listen ws://…` accepts and ignores a flag that
+means nothing there — pinned today by `flag_scans_ignore_a_leading_verb`
+(`crates/cli/src/main.rs:620`). It sits badly beside `parse_invocation`'s refusal to let a
+typo'd verb fall through silently (`main.rs:49-58`): a flag that silently does nothing is the
+same failure as a verb that silently does something else. Fixing it means per-verb flag sets,
+which is the parser the ruling refuses. Left open because the right answer might be "an unknown
+or misplaced `--flag` is an error" — a much smaller change than a parser, and one that would also
+catch `--continue` on `repl`.
+
+**Q2 — When does `unix://` land?** §8.1 refuses it in v1 because the browser cannot use one. It
+is the listener with the property loopback TCP lacks: filesystem permissions are a real trust
+boundary, which is why codex (`app-server-transport/src/transport/unix_socket.rs:22, 158-167`,
+mode `0600`) and jcode (`crates/jcode-app-core/src/server.rs:2277-2279`) both rely on it and
+neither authenticates its local socket at all. Adding it would let the TUI attach without a
+secret crossing anything, and it is the concrete test of gui.md §3.1's claim that remote is "a
+listener change, not a redesign". The open part is whether it earns a second code path before
+that claim is actually cashed.
+
+**Q3 — `process_group(0)` or a `libc` dependency for `setsid()`?** §8.5 takes the weaker,
+dependency-free detachment: the daemon survives `Ctrl-C` but not a `SIGHUP` from a closing
+terminal. Both jcode (`socket.rs:267`) and codex (`backend/pid.rs:173-183`) call the real
+`setsid()` through `libc` in a `pre_exec` hook. The recovery path makes the weaker form
+survivable (a hung-up daemon becomes a stale entry that the next invocation deletes — §6.5), so
+the question is whether the recovery is *observed* to be enough, which needs a week of use rather
+than an argument.
+
+**Q4 — Keepalive, and how the browser reconnects.** §3.3 ships no pings because loopback has no
+silently-dead peer. gui.md Q3 separately leaves the browser's reconnect policy unowned, naming
+t3code's `EnvironmentSupervisor` (forever retry, exponential backoff capped at 16 s, a 30 s
+stability window resetting backoff, auth failures blocked until an external wakeup) as the shape.
+These are one question: a reconnect policy needs a liveness signal to trigger on, and the day
+either a remote listener or a reconnecting client exists, the interval jcode chose for exactly
+this (`WEBSOCKET_KEEPALIVE_INTERVAL_SECS = 20`, `crates/jcode-base/src/gateway.rs:43`) is the
+number to start from. Unowned here, and it belongs in `web-client.md` together with the backoff.
+
+**Q5 — Can the start race avoid `DISCOVERY_ATTEMPTS` entirely?** §11 flags that constant as
+invented. It exists only because a daemon that loses the `hard_link` race exits without knowing
+the winner's endpoint, so its parent has to loop. The daemon *could* read the winner's record and
+print `hephaestus-daemon exists ws://…` before exiting, which would make the loser's parent attach
+on the first pass and delete both the constant and the loop. It is four lines. It is left open
+because it introduces a read of a file another process wrote milliseconds ago, and the
+compare-and-delete discipline of §6.4 exists precisely because that read is where staleness bugs
+live.
+
+**Q6 — Is `tungstenite`'s handshake helper reachable the way §4.1 assumes?** The design
+writes the `101` itself and then takes over the socket with
+`WebSocket::from_raw_socket(stream, Role::Server, None)`, computing `Sec-WebSocket-Accept`
+with `tungstenite::handshake::derive_accept_key`. Both
+are public API in the versions this design targets, but that has not been verified against a
+pinned version in-tree. If `derive_accept_key` turns out not to be reachable, the fallback is six
+lines of SHA-1 + base64 and **two more named `EXTERNAL` entries** (`sha1`, `base64`) — a real
+boundary-map change, not an implementation detail, which is why it is a question and not a TODO.
+Resolve it before the plan's first task, by pinning the version and compiling the two calls.
+
+**Q7 — Where does the `NOT_PORTED` discipline apply to *this* crate?** gui.md §4.3 requires the
+web client to keep a written table of TUI affordances it lacks, enforced by a test. The gateway
+has the analogous list and no table: `unix://` (Q2), `off`, keepalive (Q4), reconnect (Q4),
+outbound backpressure (§2.5), token coalescing (§2.5), Ed25519 pairing (§5.7), `ETag` and
+compression (§7.4), multi-client (§2.3). Each is recorded in its own section with a reason, which
+is the same discipline in prose — but prose is not enforced by a test, and gui.md §4.3's whole
+point is that an enforced list is what turns drift into a reviewed decision. Whether a transport
+crate warrants the same mechanism, or whether these belong in the experiments README instead, is
+not settled.
