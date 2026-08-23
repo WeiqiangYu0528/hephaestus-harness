@@ -326,7 +326,7 @@ websockets is the #1 performance regression" (gui.md §5.6) is a warning, not a 
 Two things this spec *does* do, because they cost nothing:
 
 - **`TCP_NODELAY` on every accepted stream.** `write_message` flushes per frame
-  (`transport.rs:301-330`); Nagle's algorithm interacting with delayed ACK turns that contract
+  (`transport.rs:302-304`); Nagle's algorithm interacting with delayed ACK turns that contract
   into up-to-40 ms of added latency per token during a `StreamDelta` burst. hermes disables
   Nagle for the same reason (`tui_gateway/ws.py:268-283`, `_disable_nagle`).
 - **No token coalescing.** hermes buffers `*.delta` frames on a 33 ms timer
@@ -396,7 +396,7 @@ impl std::io::Write for WsWriter { /* … */ }
 
 `WsWriter::write` appending to a buffer and emitting on `\n` is exact rather than heuristic,
 because `write_message` is the only producer and it writes the JSON, then `b"\n"`, then flushes
-(`transport.rs:325-329`). `flush()` with a non-empty, newline-free buffer is a defect and
+(`transport.rs:302-304`). `flush()` with a non-empty, newline-free buffer is a defect and
 returns `InvalidData` rather than emitting a partial frame — a tripwire, not a tolerance.
 
 ### 3.3 Control frames, close codes, and caps
@@ -410,6 +410,7 @@ returns `InvalidData` rather than emitting a partial frame — a tripwire, not a
 | `Close` | echo `Close`, then EOF to the reader. `serve` observes EOF and returns `Ok(())` — the same termination contract as a closed pipe (`transport.rs:103-107`). |
 | a message exceeding `MAX_INBOUND_MESSAGE_BYTES` | `Close(1009, "message too large")`, EOF |
 | invalid UTF-8 in a text frame | `Close(1007, "invalid utf-8")`, EOF. Note this is *stricter* than stdio, where a non-UTF-8 line becomes a `-32700` and the stream continues (`transport.rs:166-178`) — RFC 6455 makes a text frame's UTF-8 validity part of the framing contract, not the payload's problem. |
+| any other protocol violation tungstenite itself rejects (a non-zero `rsv1`/`rsv2`/`rsv3` bit, an unmasked client frame, and the like) | `Close(1002, "protocol error")`, EOF. **Amendment (review 2026-08-23):** this row did not exist before this pass — every such violation instead tore the connection down with a bare `io::Error` and no close frame at all, verified live for both a non-zero `rsv1` bit and an unmasked client frame. RFC 6455 §7.4.1 reserves 1002 for exactly this; ruled here rather than left as a silent TCP teardown so the decision is recorded, not merely accidental, and so a client that hits it can log something useful. |
 
 Continuation frames are reassembled by tungstenite up to the cap; the adapter never sees a
 partial message. hermes gets this for free from its ASGI server and has no reassembly of its own
@@ -426,7 +427,7 @@ is recorded as [Q4](#16-open-questions) so it is a deferral rather than an omiss
 ### 3.4 `write_message`'s U+2028 escape
 
 `write_message` escapes U+2028/U+2029 because a JavaScript client using Node's `readline` would
-split a line on them (`transport.rs:301-308`, server-crate.md §10 Q6). Over WebSocket the escape
+split a line on them (`transport.rs:291-298`, server-crate.md §10 Q6). Over WebSocket the escape
 is **unnecessary** — frames are not newline-split, and the browser's `onmessage` hands the page a
 whole string.
 
@@ -491,7 +492,12 @@ and `auth.rs`'s module docs carry the full mechanism).
 
 After step 6 the socket is positioned exactly at the first WebSocket frame, because neither a
 `GET` nor an upgrade has a body. That is what lets `WebSocket::from_raw_socket(stream,
-Role::Server, None)` take over with no re-read and no peek.
+Role::Server, None)` take over with no re-read and no peek. **Amendment (review 2026-08-23,
+gateway-crate-plan.md Amendment A8):** step 1's `set_read_timeout` sets `SO_RCVTIMEO` on the
+socket itself, so it survives into the connection unless something clears it — `ws.rs`'s
+`upgrade` does, calling `stream.set_read_timeout(None)` before cloning the socket for its two
+halves, so an admitted connection is not left carrying a deadline scoped only to the head it
+already read.
 
 | Rejected alternative | Why |
 |---|---|
@@ -1139,7 +1145,7 @@ gateway's client half exists for it, and because "the TUI becomes a daemon clien
 that decides whether the registry design is right.
 
 Today bare `hephaestus` runs the TUI over two `std::io::pipe()` pairs with the server on a
-spawned thread (`crates/cli/src/main.rs:350-400`). At stage 5:
+spawned thread (`crates/cli/src/main.rs:350-403`). At stage 5:
 
 ```
 hephaestus [--db PATH] [--config PATH] [--continue] [--no-daemon]
@@ -1187,7 +1193,7 @@ One honest amendment, because the scans are getting numerous enough for it to ma
 existing scans read the whole argv, so a flag meant for one verb is silently inert on another.**
 `hephaestus repl --continue` accepts and ignores `--continue` today, and `hephaestus repl
 --listen ws://…` would do the same. That is a pre-existing property with a test pinning it
-(`flag_scans_ignore_a_leading_verb`, `crates/cli/src/main.rs:611-627`), and it is at odds with
+(`flag_scans_ignore_a_leading_verb`, `crates/cli/src/main.rs:617-633`), and it is at odds with
 `parse_invocation`'s own stated reason for refusing an unknown verb — *"a typo'd `hephaestus
 serv` must not silently open a UI"* (`main.rs:51-58`). A flag that silently does nothing is the
 same failure as a verb that silently does something else. Recorded as [Q1](#16-open-questions)
@@ -1265,7 +1271,7 @@ it; recorded as [§16 Q8](#16-open-questions) rather than decided here.
 |---|---|
 | **Path restriction** — confine the path to the session's `cwd`, or to a fixed export directory | **Rejected.** It narrows the hazard without removing it (the session cwd is the project the agent is already editing) and it is dead weight for the client that motivated the change: a browser cannot read a file the daemon wrote. It also means owning path canonicalization, symlink resolution and TOCTOU on the daemon side — a small security subsystem to keep a convenience. |
 | **Streamed notifications** — `log/exportChunk` notifications terminated by the response | **Rejected.** It is `log/events` with a second name and a second serialization, i.e. exactly the "second definition" that server-crate.md §3 refuses for the projection. A new notification family also has to answer whether it respects subscriptions, ordering, and the §6.2 streaming contract — three questions `log/events` already answered. |
-| **Keep the method, drop the `path`, return the whole jsonl in the response** | **Rejected.** One frame carrying the entire log: `write_message` already builds the line in memory and then copies it once more for the U+2028 escape (`transport.rs:309-321`), so a 25 MB session costs ~50 MB transient — and it re-invents paging that `log/events` has. |
+| **Keep the method, drop the `path`, return the whole jsonl in the response** | **Rejected.** One frame carrying the entire log: `write_message` already builds the line in memory and then copies it once more for the U+2028 escape (`transport.rs:292-301`), so a 25 MB session costs ~50 MB transient — and it re-invents paging that `log/events` has. |
 | **Remove it** | **Chosen.** Deletion is the change with the smallest surface, the hazard goes to zero rather than getting smaller, and the replacement is a method every client already calls. |
 
 Honesty about the deviation: gui.md §6.2 offered two options — *"streamed response, or
@@ -1282,11 +1288,11 @@ A `server` + `protocol` change, specified here and landed in the same commit as 
 - Delete `Request::ExportJsonl` (`crates/protocol/src/request.rs:100-103`) and its arms in
   `capability()` (`:195`), `session()` (`:224`), `method()` (`:247`), and the `"log/export"`
   entry in `METHODS` (`:272`). The `methods_census` test
-  (`request.rs:610-630`) is the tripwire that the deletion is complete in both directions.
+  (`request.rs:594-618`) is the tripwire that the deletion is complete in both directions.
 - Delete `Response::Exported` (`crates/protocol/src/response.rs:90`, `:283`).
 - Delete `Capability::Export` (`crates/protocol/src/rpc.rs:211`) and its entries in
   `v1_without_loop` / `v1_with_controls` (`rpc.rs:254`, `:284`, `:457`, `:475`).
-- `PROTOCOL_VERSION` **2 → 3** (`crates/protocol/src/lib.rs:37`) — the constant's own rule is
+- `PROTOCOL_VERSION` **2 → 3** (`crates/protocol/src/lib.rs:49`) — the constant's own rule is
   "bumped on ANY change to the protocol vocabulary", and this one is not even additive.
 
 **`server`:**
@@ -1296,8 +1302,8 @@ A `server` + `protocol` change, specified here and landed in the same commit as 
   request can reach them.
 
 **`cli` and `tui`:**
-- `export <path>` (`crates/cli/src/command.rs:180-186`) and `/export <path>`
-  (`crates/tui/src/command.rs:137-145`, handler at `crates/tui/src/app.rs:1277-1280`) become a
+- `export <path>` (`crates/cli/src/command.rs:180-188`) and `/export <path>`
+  (`crates/tui/src/command.rs:138-146`, handler at `crates/tui/src/app.rs:1277-1280`) become a
   page-and-write loop over `log/events`. Both keep their argv/slash grammar and their
   `exported N events to PATH` notice — the client writes the file it was always going to write,
   it just writes it itself now. `crates/tui/src/render.rs:245`'s `Capability::Export` label goes.
@@ -1549,7 +1555,7 @@ there (no shared test crate exists).
    separately, that it does *not* return while a turn is in flight.
 7. **`log/export` is gone.** `{"method":"log/export",…}` over the socket answers `-32601`. Pinned
    here as well as in `protocol` because the transport's classification is what a client actually
-   observes (`transport.rs:351-400`).
+   observes (`transport.rs:341-389`).
 8. **Client half round trip.** `gateway::connect(endpoint, secret)` returns a pair; drive
    `hephaestus_cli`-style `initialize` over it and assert the reply. This is the code path §8.3
    hands to `hephaestus_tui::run`, exercised without a terminal.
@@ -1573,7 +1579,7 @@ change:
 - **`Server::handle_emit`** (`crates/server/src/dispatch.rs:418`) and every dispatch arm — no
   branch on transport, no connection parameter.
 - **`serve` / `serve_stdio` / `write_message` / `read_message` / `parse_line`**
-  (`transport.rs:108`, `:281`, `:301`, `:344`, `:351`) — byte for byte (§10). The `serve_stdio`
+  (`transport.rs:108`, `:271`, `:291`, `:334`, `:341`) — byte for byte (§10). The `serve_stdio`
   doc paragraph about `log/export` is deleted because its subject is (§9.3).
 - **`SessionStore`'s single-writer-by-type property** (server-crate.md §2.3) — the store never
   leaves the dispatch thread (§2.2).

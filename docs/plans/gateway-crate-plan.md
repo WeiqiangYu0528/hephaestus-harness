@@ -49,8 +49,8 @@ gate — stated in Global Constraint 20 and again at Task 18.
    construction after the socket is up, no version check of its own (§ *Version accounting*
    below), no path rewriting.
 3. **`server::transport` is untouched, byte for byte.** `serve`
-   (`crates/server/src/transport.rs:108`), `serve_stdio` (`:281`), `write_message` (`:301`),
-   `read_message` (`:344`) and `parse_line` (`:351`) all stay exactly where they are and keep
+   (`crates/server/src/transport.rs:108`), `serve_stdio` (`:271`), `write_message` (`:291`),
+   `read_message` (`:334`) and `parse_line` (`:341`) all stay exactly where they are and keep
    their bodies (spec §10, §14). Exactly one exception, and it is a deletion: `serve_stdio`'s
    `log/export` precondition paragraph (`:270-280`), whose subject Task 2 removes (spec §9.3,
    §10 reason 4). A task that seems to need a change inside `transport.rs` is a plan defect to
@@ -175,9 +175,15 @@ gate — stated in Global Constraint 20 and again at Task 18.
 ## Version accounting
 
 Three constants, all fail-closed, none with an N-1 window (server-crate.md §2.2, §5.2;
-`crates/protocol/src/lib.rs:22-23`). Today: `protocol::PROTOCOL_VERSION = 2`
-(`crates/protocol/src/lib.rs:37`), `events::SCHEMA_VERSION = 1` (`crates/events/src/lib.rs:42`),
+`crates/protocol/src/lib.rs:22-23`). Today: `protocol::PROTOCOL_VERSION = 3`
+(`crates/protocol/src/lib.rs:49`), `events::SCHEMA_VERSION = 1` (`crates/events/src/lib.rs:42`),
 `server::DB_SCHEMA_VERSION = 1` (`crates/server/src/schema.rs:14`).
+
+*Amended 2026-08-23: this said `PROTOCOL_VERSION = 2` at `:37`. Task 2's removal of `log/export`
+bumped the value to 3 and grew the constant's doc block, moving it to `:49` — the value went stale
+the moment its own plan step landed, which is the same failure mode A17 records for line numbers.
+A citation checker of the kind A17 suggests would not have caught this one: the line was wrong
+about a **value**, not a location.*
 
 **The global sequence**, folding this plan's bump into protocol-amendments-gui.md §6.1's table.
 Its accounting is deliberately *relative* — "each amendment adds one to whatever it finds" (§6.2)
@@ -307,14 +313,14 @@ what changes is that no wire request can reach them (spec §9.3). Delete `serve_
 reason 4). Constraint 3 otherwise holds: no other byte of `transport.rs` moves.
 
 `cli` and `tui`: `export <path>` (`crates/cli/src/command.rs:180-188`, handler at
-`crates/cli/src/repl.rs:632-647`) and `/export <path>` (`crates/tui/src/command.rs:137-145`,
+`crates/cli/src/repl.rs:632-742`) and `/export <path>` (`crates/tui/src/command.rs:138-146`,
 request at `crates/tui/src/screens/session.rs:242`, response at `crates/tui/src/app.rs:1277-1280`)
 keep their argv/slash grammar and their `exported N events to PATH` notice, and become a
 **page-and-write loop over `log/events`** from `Seq(0)`: `Request::GetEvents { session, from_seq,
 limit, kinds: None }`, writing `serde_json::to_writer(&event)` then `b"\n"` per event, repeating
 until a short page. Page size `500`, as a literal with a comment citing spec §12(e)'s worked
 example — matching the existing `limit: 50` literals' style (`crates/cli/src/command.rs:356`,
-`crates/tui/src/command.rs:262`); do **not** add a `pub const`, since the provenance test reads
+`crates/tui/src/command.rs:263`); do **not** add a `pub const`, since the provenance test reads
 only `core/config.rs` and `gateway/config.rs`. The TUI's loop must respect the one-request-in-
 flight slot (tui-crate.md §3.1) — each page is a separate request, answered before the next is
 sent, never pipelined. Delete `Capability::Export`'s label rows (`crates/cli/src/render.rs:484`,
@@ -325,14 +331,14 @@ Then amend server-crate.md §10 Q7 (`docs/design/server-crate.md:1403-1407`) in 
 the spec change in the same commit, and §9 explicitly calls Q7 "now forced".
 
 **Tests first:**
-1. `protocol`'s existing `methods_census` (`request.rs:611-630`) is the tripwire and needs no new
+1. `protocol`'s existing `methods_census` (`request.rs:594-618`) is the tripwire and needs no new
    test: it asserts `METHODS` and `method()` agree **in both directions**, so a half-finished
    deletion fails. Add one assertion that `Request::is_known_method("log/export")` is `false`.
 2. A `server` transport-level test that a raw `{"jsonrpc":"2.0","id":3,"method":"log/export",…}`
    line answers **`-32601 MethodNotFound`** — the correct code for "not in this protocol version
    at all" (server-crate.md §5.6), and deliberately distinct from `-32000 NotYetServed`, which
    would falsely promise a later build serves it (spec §9.3, §12(f)).
-3. Both capability tests — `v1_capabilities_split_matches_the_spec` (`rpc.rs:450`) and
+3. Both capability tests — `v1_capabilities_split_matches_the_spec` (`rpc.rs:444`) and
    `v1_with_controls_partitions_the_same_universe` — stay green over the **smaller universe**:
    `Export` is in neither `served` nor `not_yet_served`, in either split, and the two splits still
    partition the same set.
@@ -534,7 +540,7 @@ caller could forget. The read half is an owned handle from `TcpStream::try_clone
 caller's `BufReader` makes `read_until(b'\n')` yield exactly one line. `WsWriter: Write` buffers
 until `\n`, then emits one text frame carrying the bytes before it — exact rather than heuristic,
 because `write_message` is the only producer and it writes the JSON, then `b"\n"`, then flushes
-(`crates/server/src/transport.rs:312-314`). `flush()` with a non-empty, newline-free buffer is a
+(`crates/server/src/transport.rs:302-304`). `flush()` with a non-empty, newline-free buffer is a
 **defect**: return `InvalidData` rather than emit a partial frame — a tripwire, not a tolerance.
 
 **Read leniently** (spec §3.1): a frame carrying newline-joined messages is accepted (the reader
@@ -569,7 +575,16 @@ back with `read_message`.
 **Done:** `WsReader` and `WsWriter` satisfy `Send`; the U+2028 escape in `write_message` is
 untouched (spec §3.4 — it is dead on this transport and stays, because the lenient read means a
 client *may* newline-split a payload and because the two transports' bytes must not differ);
-`grep -n 'thread::sleep' crates/gateway/src/ws.rs` finds nothing.
+`grep -n 'thread::sleep' crates/gateway/src/ws.rs` finds nothing. Two criteria added on review
+(2026-08-23; Amendments A8, A9 below): `upgrade` clears any read deadline the caller left on the
+socket — Task 11's handshake thread bounds the head read with `HEAD_READ_TIMEOUT` via
+`set_read_timeout`, which sets `SO_RCVTIMEO` on the socket itself and therefore survives
+`try_clone()` into both halves undisturbed unless `upgrade` clears it first — pinned by a test
+asserting `read_timeout()` is `None` on both halves afterward (Amendment A8); and the internal
+`adapters(read_half, write_half, role: Role)` constructor takes its `Role` explicitly rather than
+hardcoding `Role::Server`, and is `pub(crate)` rather than private to this module, so Task 13's
+`connect` can build a `Role::Client` pair from it without duplicating this module's framing —
+`upgrade` itself always passes `Role::Server` (Amendment A9).
 
 ## Task 8: `assets.rs` + `build.rs` — the embedded bundle and the SPA fallback
 
@@ -756,8 +771,11 @@ timeout → close with no response), parse it (Task 3), fence it (Task 5), route
 it (Task 6) — in that order, not fence-then-auth-then-route as an earlier version of this plan
 had it: `auth::check`'s `Carrier` is chosen by which route matched, so routing must run first
 (Amendment A16) — and then either write a static response and close, or write the `101` and hand
-a `WsConn` to dispatch over a channel. **It does not stay for the connection's life** — threads 4
-and 5 of the census are spawned inside `server::transport::serve`, not by this crate.
+a `WsConn` to dispatch over a channel. `HEAD_READ_TIMEOUT` is `SO_RCVTIMEO` on the socket itself,
+not a property of this step alone — Task 7's `upgrade` is what clears it before handing the
+socket to `WsReader`/`WsWriter`, so an admitted connection is not left carrying a deadline scoped
+only to the head it already read (Amendment A8). **It does not stay for the connection's life** —
+threads 4 and 5 of the census are spawned inside `server::transport::serve`, not by this crate.
 
 **The `1013` refusal** (Constraint 4, spec §2.3): after the fence and the secret check and
 **before** writing the `101`, `compare_exchange(false, true)` on one `AtomicBool`; on failure
@@ -857,8 +875,13 @@ GatewayError>` opens the TCP stream, sets `TCP_NODELAY`, writes the upgrade requ
 to the endpoint's authority, `Sec-WebSocket-Version: 13`, a fresh `Sec-WebSocket-Key`, and
 `Sec-WebSocket-Protocol: hephaestus.v1, hephaestus.auth.<64 hex>` — reads and validates the `101`
 (including that `Sec-WebSocket-Accept` matches and the negotiated subprotocol is exactly
-`hephaestus.v1`), and returns Task 7's adapters. The `'static` bound matters: `hephaestus_tui::run`
-moves the read half onto its own reader thread (`crates/tui/src/lib.rs:196-200`,
+`hephaestus.v1`), and returns Task 7's adapters, built with `Role::Client` — `ws::adapters` takes
+an explicit `role: Role` parameter for exactly this caller and is `pub(crate)` rather than
+private to `ws` for the same reason (Amendment A9). Passing the wrong role here is not cosmetic:
+a `Role::Server` pair would emit unmasked frames RFC 6455 requires a client to mask, and would in
+turn reject the server's own correctly-unmasked replies. The `'static` bound matters:
+`hephaestus_tui::run`
+moves the read half onto its own reader thread (`crates/tui/src/lib.rs:243`,
 `run<R: BufRead + Send + 'static, W: Write>`), and an owned `WsReader` satisfies it. A `403`
 answer must surface as a *distinct* typed error from a connection refusal, because Task 15's
 discover-or-start loop treats them differently.
@@ -1045,7 +1068,7 @@ stated there (no shared test crate exists). Constraint 15 governs every wait.
    separately, it does not return while a turn is in flight.
 7. **`log/export` is gone.** `{"method":"log/export",…}` over the socket answers `-32601`. Pinned
    here as well as in `protocol` (Task 2) because the transport's classification
-   (`crates/server/src/transport.rs:351-399`) is what a client actually observes.
+   (`crates/server/src/transport.rs:341-389`) is what a client actually observes.
 8. **Client half round trip.** `gateway::connect(endpoint, secret)` returns a pair; drive an
    `initialize` over it and assert the reply. This is the code path Task 18 hands to
    `hephaestus_tui::run`, exercised without a terminal.
@@ -1126,7 +1149,7 @@ hephaestus [--db PATH] [--config PATH] [--continue] [--no-daemon]
    `(impl BufRead + Send + 'static, impl Write + Send)`.
 3. Hand them to `hephaestus_tui::run` — **which needs no change at all**, because its signature is
    already `run<R: BufRead + Send + 'static, W: Write>(reader, writer, RunOptions)`
-   (`crates/tui/src/lib.rs:196-200`; tui-crate.md §2.1). The TUI does not learn that it is talking
+   (`crates/tui/src/lib.rs:217`; tui-crate.md §2.1). The TUI does not learn that it is talking
    over a socket.
 4. `--no-daemon` keeps today's in-process pipes **verbatim** — gui.md §3.5's named fallback, and
    the escape hatch if the daemon path misbehaves.
@@ -1331,8 +1354,48 @@ because that is the only request header a browser's `WebSocket` API lets a page 
 (§6.4's probe). Two carriers, one constant-time comparison, one secret; neither carrier satisfies
 the other's route.*"
 
-*(There is no A8 or A9: the numbering is left with gaps so a later amendment can be inserted
-without renumbering citations from the tasks above.)*
+**A8 — Task 7's `upgrade` left `HEAD_READ_TIMEOUT` on the socket, and every idle admitted
+connection paid for it (review 2026-08-23, live probe).** `set_read_timeout` sets `SO_RCVTIMEO`
+on the underlying socket, not on the `TcpStream` value — `try_clone()` dups the fd, so the
+deadline Task 11's handshake thread sets before reading the head (`HEAD_READ_TIMEOUT`, spec §4.1
+step 1) survives into both the read and write halves `upgrade` builds, undisturbed. Nothing
+between Task 11's read and `upgrade`'s handoff to `WsReader`/`WsWriter` ever cleared it.
+Reproduced live, reissuing Task 11's exact sequence: an idle connection's read returns
+`Err((WouldBlock, "Resource temporarily unavailable (os error 35)"))` once `HEAD_READ_TIMEOUT`
+has elapsed since the head was read, and `WsReader::read` passes `WsError::Io` straight through,
+so `serve` returns `Err(ServeError::Io(WouldBlock))` — not EOF, not `BrokenPipe`, so
+`ServeError::Io`'s documented EPIPE-to-clean-exit guidance (`transport.rs`'s own doc comment)
+does not cover it. A healthy, merely-idle browser tab is dropped with a logged transport error.
+*Replacement, Task 7's prose and Done criteria (applied in place):* `upgrade` calls
+`stream.set_read_timeout(None)?` before `stream.try_clone()`, with a comment naming step 1's
+deadline as the thing being undone, and its Done criteria gains a test asserting `read_timeout()`
+is `None` on both halves afterward — deadline-free by construction (a plain getter), so it cannot
+be flaky.
+*Replacement, Task 11's prose (applied in place):* a sentence cross-referencing that Task 7's
+`upgrade` is what clears the deadline Task 11 sets.
+*Applies to:* Task 7, already landed — `crates/gateway/src/ws.rs`'s `upgrade`.
+
+**A9 — Task 7's internal `adapters` hardcoded `Role::Server`, so Task 13 cannot call it (review
+2026-08-23, compile-tested and live-probed both directions).** Two independent defects. First,
+`adapters` (`ws.rs`) carried no visibility modifier, so it was private to the `ws` module;
+`client.rs` is a sibling module, and a call from there is `error[E0603]: function 'adapters' is
+private` — compile-tested. `WsReader`/`WsWriter`'s fields are likewise private with no other
+constructor, and `upgrade` cannot substitute because it is server-side by construction (it writes
+the `101` response before building the pair). Second, and worse: `adapters` passed `Role::Server`
+to *both* codecs unconditionally. RFC 6455 requires a client to mask every frame it sends and a
+server to reject an unmasked one; a Task 13 built on the unpatched function would construct a
+client that emits unmasked frames — live-probed against this module's own `Role::Server` reader,
+which answered `Err(Protocol(UnmaskedFrameFromClient))` — and whose own `Role::Server`-mode read
+codec would in turn reject the real server's correctly-unmasked replies.
+*Replacement, Task 7's prose and Done criteria (applied in place):* `adapters` takes an explicit
+third parameter, `role: Role`, used for both the read-side and write-side codecs, and is
+`pub(crate)` rather than private; `upgrade` passes `Role::Server`. A test pins that a
+`Role::Client` pair's frames are masked and accepted by a `Role::Server` reader.
+*Replacement, Task 13's prose (applied in place):* names `Role::Client` as the role its own call
+to `adapters` must pass, and states why passing the wrong one fails in both directions.
+*Applies to:* Task 7, already landed — `crates/gateway/src/ws.rs`'s `adapters`; read by Task 13,
+not yet implemented (`client.rs` is still plan Task 1's empty scaffold), before it could be built
+on the wrong signature.
 
 **A11 — Task 12's prose `IDLE_SHUTDOWN / IDLE_TICK` (`gateway-crate-plan.md:803`) will not
 compile.** `Duration` implements `Div<u32>`, not `Div<Duration>` — reviewer compile-tested.
@@ -1358,7 +1421,7 @@ expects `Reserved`.
 **A13 — Task 4's opening line and gateway-crate.md's own citations (§1.3's module map, §13.1's
 test table) assert a two-argument `route`, which is not what was implemented.** The shipped
 signature is `route(method, path, has_upgrade_headers: bool) -> Route`
-(`crates/gateway/src/route.rs:110`). §4.2's table gives `GET /rpc` two different answers
+(`crates/gateway/src/route.rs:163`). §4.2's table gives `GET /rpc` two different answers
 depending on a fact the path and method alone don't carry — whether the request already has a
 valid `Upgrade: websocket` header — and `route` parses no headers itself, so it must take that
 fact as an argument.
@@ -1461,6 +1524,86 @@ cannot be called at all without a value only `decide`'s `Ok` arm can produce.
 `Result<Authenticated, Verdict>`) and `route.rs`'s `auth_carrier`; this amendment brings the
 citations into agreement with the code instead of leaving them stale (CLAUDE.md), the same
 service A13 performed for `route()`'s third argument.
+
+**A17 — a family of `transport.rs` line citations, and several more into other Task-2-touched
+files, were left stale by Task 2's deletion, in both documents (review 2026-08-23).** Task 2
+deleted `serve_stdio`'s eleven-line `log/export` precondition paragraph (old `transport.rs:270-
+280`), shifting every symbol below it up by ten lines — the four citations Global Constraint 3
+and gateway-crate.md §14 give for `serve_stdio`/`write_message`/`read_message`/`parse_line` were
+computed before that shift and never corrected. Task 2's edits to `crates/protocol/src/
+{request.rs,response.rs,rpc.rs,lib.rs}`, `crates/server/src/dispatch.rs`, and
+`crates/cli/src/repl.rs` / `crates/tui/src/{command.rs,app.rs}` shifted or regrew several more —
+the last two by dozens to over a hundred lines, since the one-shot `log/export`/`/export`
+handlers Task 2 kept became a stateful page-and-write loop. A reviewer auditing something else
+caught the first eight; this amendment records a full sweep of both documents prompted by that
+find, not just the citations first spotted.
+
+*Replacement — each verified against the current file with `grep -n`/`sed -n`, not inferred:*
+- Global Constraint 3 and gateway-crate.md §14: `serve_stdio` `:281`→`:271`, `write_message`
+  `:301`→`:291`, `read_message` `:344`→`:334`, `parse_line` `:351`→`:341` (`serve`'s own `:108`
+  was already correct and untouched — Constraint 3's one exception is the paragraph deletion, not
+  a move of `serve` itself).
+- `write_message`'s three-line flush evidence (`w.write_all(&escaped)?; w.write_all(b"\n")?;
+  w.flush()`, now `transport.rs:302-304`): every citation that meant it, in either document —
+  plan `:312-314`, gateway-crate.md §2.5's `:301-330`, and §3.2's `:325-329` — corrected to the
+  same `:302-304`.
+- `write_message`'s U+2028/U+2029 escape (gateway-crate.md §3.4): `:301-308` → `:291-298`.
+- `write_message`'s two-allocation memory cost (§9.2's alternatives table): `:309-321` →
+  `:292-301`.
+- `parse_line`'s classification span (plan Task 16 test 7; spec §13.2 test 7): `:351-399` /
+  `:351-400` → `:341-389`.
+- `crates/protocol/src/lib.rs`'s `PROTOCOL_VERSION` declaration (§9.3): `:37` → `:49` — the
+  constant survived Task 2; its own doc block grew by twelve lines to carry the new `2 → 3`
+  paragraph, pushing the `pub const` line down.
+- `crates/protocol/src/request.rs`'s `methods_census` test, cited in both documents as the Task 2
+  tripwire: `:611-630` / `:610-630` → `:594-618`.
+- `crates/protocol/src/rpc.rs`'s `v1_capabilities_split_matches_the_spec`: `:450` → `:444`.
+- `crates/cli/src/repl.rs`'s `Command::Export` handler: `:632-647` → `:632-742` — the cited end
+  was the old one-shot handler's closing brace; the temp-file page-and-write loop it became
+  (gateway-crate.md §9.1) closes 95 lines further down.
+- `crates/tui/src/command.rs`'s `/export` arm and its `limit: 50`-style page-size literal:
+  `:137-145` → `:138-146` (both documents); `:262` → `:263` (plan only).
+- `crates/cli/src/command.rs`'s `export` arm, gateway-crate.md's copy only: `:180-186` →
+  `:180-188` (the plan's own `:180-188` was already correct).
+- `crates/gateway/src/route.rs`'s `route` signature, cited by Amendment A13 itself: `:110` →
+  `:163`.
+- `crates/tui/src/lib.rs`, cited twice in the plan under the one stale span `:196-200` for two
+  different facts: the `run` signature (§10 Q1's discussion) → `:217`; the
+  `app_event::spawn_reader` call that actually moves the read half onto its own thread (Task 13's
+  discussion) → `:243`.
+
+*Checked and deliberately left alone:* citations that name where DELETED content used to live —
+`transport.rs:270-280` (the removed precondition paragraph, quoted verbatim twice in
+gateway-crate.md §9 and §10), and Task 2's own citations into the removed
+`Request::ExportJsonl`/`Response::Exported`/`Capability::Export` variants, the deleted dispatch
+arm, and the "two docs and three tests" it touched in `dispatch.rs` — are accurate descriptions
+of a diff that already landed, not claims about where anything is *now*; renumbering them to
+"current" lines would misdescribe the change, since nothing at any current line matches what they
+quote. Also left alone, but flagged rather than silently skipped: `/export`'s old "request at
+`screens/session.rs:242`, response at `app.rs:1277-1280`" pair (both documents) — Task 2 replaced
+that single request/response with `App::issue_export`/`ExportState`/`take_export_effect`
+(`app.rs`, roughly lines 897–959 and 1245–1259), and no single current line stands in for the old
+pair without editorializing about the new design; left for a maintainer to rewrite. Separately,
+and not a line citation at all: "Version accounting"'s "Today: `protocol::PROTOCOL_VERSION = 2`"
+is now a stale VALUE (Task 2 already landed; it reads `3`), independent of whichever line its
+`lib.rs:37` points at — out of this amendment's scope, which is line numbers, not rulings.
+
+*The fragility this amendment does not fix:* every citation above is an absolute line number
+typed into prose, and nothing in the repo checks that it still points at what it claims —
+`scripts/check_boundaries.py` verifies the crate dependency graph, not prose. A sibling script
+could parse `` `path/to/file.rs:LINE` ``-shaped citations out of `docs/design/*.md` and
+`docs/plans/*.md`, resolve the symbol named in the surrounding prose against a real parse of the
+target file, and fail if it is not found at the cited line or span — the same shape of check
+`check_boundaries.py` already runs for dependencies, aimed at prose instead of `Cargo.toml`. Left
+as a suggestion for the maintainer; not implemented here.
+
+*Applies to:* Task 2, already landed (the citations above into `transport.rs`, `request.rs`,
+`response.rs`, `rpc.rs`, `lib.rs`, `dispatch.rs`, `repl.rs`, `command.rs`, `app.rs`), plus two
+citations into already-landed Task 4 (`route.rs`) and Task 9 (`tui/src/lib.rs`) work that had
+independently drifted. The sweep covered every `transport.rs:` citation in both documents, and
+every citation into `crates/protocol/src/*.rs`, `crates/server/src/dispatch.rs`,
+`crates/cli/src/*.rs`, `crates/tui/src/*.rs`, and `crates/gateway/src/*.rs` other than `ws.rs`
+(owned by a concurrent pass); nothing outside that file set was checked.
 
 ---
 
