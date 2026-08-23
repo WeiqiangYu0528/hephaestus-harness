@@ -62,8 +62,11 @@ gate — stated in Global Constraint 20 and again at Task 18.
    it (protocol-amendments-gui.md §7). Nothing else in this crate may learn that there is a
    connection count.
 5. **The fence is unconditional and comes before everything else that could reject a request.**
-   Bind `127.0.0.1` only — any other bind is a typed `Listener::bind` error, never a warning;
-   then `Host`, then `Sec-Fetch-Site`, then `Origin` — the whole fence precedes routing, and
+   Bind `127.0.0.1` or `::1` only (Amendment A19 — this constraint previously said `127.0.0.1`
+   only, which literally forbids `::1` even though this same plan's Task 10 accepts
+   `ws://[::1]:0`) — any other bind, including any other member of the IPv4 `127.0.0.0/8` block
+   such as `127.0.0.2`, is a typed `Listener::bind` error, never a warning; then `Host`, then
+   `Sec-Fetch-Site`, then `Origin` — the whole fence precedes routing, and
    routing in turn precedes the secret check, because the secret's carrier is chosen by which
    route matched (spec §4.1 steps 4–6, §5.4; Amendment A16 — this constraint previously said
    "then the secret, and only then the route", which is backwards from what Task 5/6/4 actually
@@ -647,8 +650,10 @@ path, and a reader that finds a mismatch treats the entry as **`Foreign`, not st
 module is pure over an **injected root** so the tests never touch the real state directory
 (spec §1.3).
 
-`DaemonRecord` is spec §6.2's struct verbatim — `#[derive(Clone, PartialEq, Debug, Serialize,
-Deserialize)]` + `#[serde(deny_unknown_fields)]`, every field required, declaration order is
+`DaemonRecord` is spec §6.2's struct (Amendment A20 strikes this section's former "verbatim" —
+`#[derive(Clone, PartialEq, Serialize, Deserialize)]` + `#[serde(deny_unknown_fields)]`; `Debug`
+is hand-written, not derived, and redacts `secret`, the same rule extended to every type that
+transports the record's raw bytes), every field required, declaration order is
 serialization order (Constraint 7). Every field must have a named reader: `cwd` and `db` are read
 by §6.4's `Foreign` check, `endpoint` and `secret` by `connect`, `pid` and `started_at` by §6.3's
 compare-and-delete, `protocol_version`/`schema_version`/`server_version` by §8.3's
@@ -1604,6 +1609,129 @@ independently drifted. The sweep covered every `transport.rs:` citation in both 
 every citation into `crates/protocol/src/*.rs`, `crates/server/src/dispatch.rs`,
 `crates/cli/src/*.rs`, `crates/tui/src/*.rs`, and `crates/gateway/src/*.rs` other than `ws.rs`
 (owned by a concurrent pass); nothing outside that file set was checked.
+
+**A18 — §8.1's grammar block and value-table row both said "loopback IP" where R1 narrows the
+implementation to exactly two literals (review 2026-08-23).** `gateway-crate.md:1106` (the
+`ENDPOINT` grammar block) and `:1118` (the `ws://IP:PORT` value-table row) both said "IP must be
+loopback" / "loopback IP only" — `std::net::IpAddr::is_loopback`'s own definition, the whole
+IPv4 `127.0.0.0/8` block, not only `127.0.0.1`. R1 narrows `listen::parse` to accept only
+`127.0.0.1` and `::1` — the same two literals `fence::is_accepted_host` has always recognized as
+an accepted `Host` — because a wider parser only meant a value like `127.0.0.2` sailed through
+`parse` and then failed at `Listener::bind` (Task 11) with a worse, less specific message: a
+split check where the refusal landed in the wrong place.
+*Replacement:*
+- `:1106` — "IP must be loopback; PORT 0 binds an ephemeral port" → "IP must be exactly
+  `127.0.0.1` or `::1`; PORT 0 binds an ephemeral port" (applied in place).
+- `:1118` — "served, loopback IP only." → "served, `IP` must be exactly `127.0.0.1` or `::1`",
+  plus a clause explaining the narrowing and citing `fence::is_accepted_host` (applied in
+  place).
+*Applies to:* Task 10, already landed (`listen.rs`); this review's own narrowing is what makes
+the prior wording false rather than merely imprecise.
+
+**A19 — §5.4 point 1 and Global Constraint 5 both said "`127.0.0.1` only", contradicting Task
+10's own accepted-value list (review 2026-08-23).** Both said the bind address must be
+`127.0.0.1` only, which literally forbids `::1` — yet this plan's own Task 10 Tests-first list
+(`:732`) has always included `ws://[::1]:0` as an accepted value. Pre-existing, and R1 forces
+this contradiction open by making `listen::parse` (which already accepted `::1`) the narrower,
+authoritative check that Task 11's `Listener::bind` must agree with.
+*Replacement:*
+- `gateway-crate.md:647` (§5.4 point 1) — "`127.0.0.1` only." → "`127.0.0.1` or `::1` only
+  (Amendment A19)." (applied in place, with a `127.0.0.2` example added to the "any other bind"
+  clause).
+- `gateway-crate-plan.md:65` (Global Constraint 5) — "Bind `127.0.0.1` only" → "Bind `127.0.0.1`
+  or `::1` only (Amendment A19 — ...)" (applied in place, self-citing in the same style A16
+  does for its own correction).
+*Applies to:* Tasks 10 and 11 — Task 10's `listen.rs` already accepts `::1`; Task 11's
+`Listener::bind` (not yet implemented) inherits the corrected wording.
+
+**A20 — §6.2 shows `Debug` in `DaemonRecord`'s derive list and this plan's own Task 9 text says
+"verbatim"; the implementation hand-writes `Debug` to redact `secret` (review 2026-08-23).**
+`gateway-crate.md:786` showed `#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]`, and
+this plan's Task 9 text (`:650`) said to copy the struct "verbatim." A derived `Debug` would
+print `secret` — a 64-character bearer credential — in full, which is exactly the leak Global
+Constraint 6 makes `auth::Secret` structurally incapable of. `registry.rs`'s own implementation
+hand-writes `Debug` instead, redacting `secret` to the literal `<redacted>`, and extends the
+same rule to `Discovery::Stale`'s and `RegistryError::Corrupt`'s `raw: Vec<u8>` fields (both
+carry the exact file bytes, plaintext secret included). `registry.rs`'s own module doc already
+records this as a "spec/plan defect found while implementing this task"; this amendment is that
+finding's spec/plan-side fix.
+*Replacement:*
+- `gateway-crate.md:786` — `#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]` →
+  `#[derive(Clone, PartialEq, Serialize, Deserialize)]`, plus a new block quote after the code
+  block stating the hand-written-`Debug` ruling and extending it to raw-bytes-carrying types
+  (applied in place).
+- `gateway-crate-plan.md:650` (this task's own text, above) — strikes "verbatim", states the
+  corrected derive list, and notes `Debug` is hand-written (applied in place).
+*Applies to:* Task 9, already landed (`registry.rs`) — the code was already correct; only the
+spec and plan text were stale.
+
+**A21 — §6.4 never states `discover`'s real signature, and §6.5's client-loop pseudocode has no
+`Err` arm (review 2026-08-23).** §6.4 showed only the `Discovery` enum, as if `discover`
+returned it bare; the real signature is `pub fn discover(root: &Path, cwd: &str, db: &str) ->
+Result<Discovery, RegistryError>` — every fallible registry operation shares one
+`RegistryError` (§6.7's "any failure is a hard error naming the path"). §6.5's client-loop
+pseudocode (`:894-903`) matched directly on `Discovery`'s four variants with no `Err` arm at
+all, so a Task 15 implementer following it literally would have no case for a record whose
+bytes fail to decode (`RegistryError::Corrupt`) or for a `daemons/` directory that fails §6.7
+permission verification — cases `registry.rs`'s own module doc already identifies as "a spec
+gap found while implementing this task."
+*Replacement:*
+- `gateway-crate.md:849` (§6.4, before the `Discovery` code block) — new block quote stating
+  `discover`'s real signature and that a caller matches on the `Result`, not `Discovery` alone
+  (applied in place).
+- `gateway-crate.md:894-903` (§6.5's pseudocode) — every existing arm wrapped in `Ok(...)`; two
+  new arms appended: `Err(RegistryError::Corrupt { raw, .. }) -> remove_if_unchanged(&raw)?;
+  continue` (identical to `Stale`) and `Err(other) -> error with other; return` (every other
+  `RegistryError` is fatal), plus a paragraph explaining why (applied in place).
+*Applies to:* Task 9, already landed (`registry.rs`'s `discover` and `RegistryError`); read by
+Task 15, not yet implemented (`cli`'s `gui` verb), before it could be built against an
+incomplete pseudocode.
+
+**A22 — §6.3 describes `remove_if_unchanged` as a semantic `pid`/`started_at` comparison; the
+implementation compares raw bytes exactly (review 2026-08-23).** §6.3 (`:841-842`) said
+compare-and-delete works by confirming the record "decodes to a record whose `pid` and
+`started_at` match ours." `registry.rs`'s `remove_if_unchanged` instead compares the file's
+current bytes against the exact bytes the caller already read — strictly *stronger*: two
+daemons whose `pid` was reused and which happened to start in the same recorded instant would
+satisfy a `pid`+`started_at` check, but a byte-exact one additionally requires their `secret`
+(32 fresh random bytes per daemon) to also collide, which does not happen. `registry.rs`'s own
+module doc already records this reconciliation, "in favour of the safer one rather than left in
+tension."
+*Replacement:* `gateway-crate.md:841-842` — "confirm it decodes to a record whose `pid` and
+`started_at` match ours" → "confirm its bytes are exactly the ones we published", plus the
+strictly-stronger reasoning (applied in place).
+*Applies to:* Task 9, already landed (`registry.rs`'s `remove_if_unchanged`) — the code was
+already correct; only the spec text was stale.
+
+**A23 — §8.1's worked example omits the DNS wording this plan's own Task 10 requires for a
+hostname refusal (review 2026-08-23).** §8.1's worked example (`:1122-1124`) shows only the
+generic codex-style refusal sentence for `ws://example.com:80`, with no mention of DNS. This
+plan's Task 10 test list (`:734`) requires `ws://localhost:8080` to be "refused as a hostname,
+with the error naming DNS" — a requirement the worked example never reflected, even though it
+uses a hostname value (`example.com`) as its own example.
+*Replacement:* `gateway-crate.md`, appended after the worked example at `:1122-1124` — new
+paragraph stating that a hostname refusal specifically (not every refusal) additionally names
+DNS, quoting `listen.rs`'s actual `ListenError::NotLiteralAddress` wording, and noting that a
+non-hostname refusal (an address that parses but is not loopback) does not mention DNS (applied
+in place).
+*Applies to:* Task 10, already landed (`listen.rs`'s `ListenError::NotLiteralAddress`).
+
+**A24 — whether `STATIC_ASSET_EXTENSIONS` should be case-folded is a ruling the spec never
+made — raised, not resolved (S15, review 2026-08-23).** `assets.rs`'s extension set is compared
+byte-for-byte, matching `route.rs`'s no-case-normalization philosophy for method/path — but
+spec §7.3 never actually rules on case-folding for this specific set, so `/assets/app.JS`
+currently misses the set (`.JS` ≠ `.js`) and falls to the SPA fallback (`200 index.html`)
+instead of `404`. That produces exactly the `Uncaught SyntaxError: Unexpected token '<'` failure
+mode §7.3 exists to prevent — for a real, if unusual, input (a case-mangled build artifact or a
+hand-typed URL). Global Constraint 18: "a ruling the spec does not make is a question to raise,
+not a decision to take quietly" — raised here rather than changed unilaterally.
+*Question for the maintainer:* should `STATIC_ASSET_EXTENSIONS` membership (and therefore the
+`404`-vs-fallback decision) be checked case-insensitively? The `route.rs` precedent argues no
+(this crate never case-normalizes anything); the `Uncaught SyntaxError` failure mode §7.3 was
+written to prevent argues yes, at least for this one set. No default is applied here;
+`assets.rs`'s current byte-exact behavior stands until a ruling lands.
+*Applies to:* Task 8, already landed (`assets.rs`'s `STATIC_ASSET_EXTENSIONS`, `extension_of`)
+— no code change; this is a question raised, not a replacement.
 
 ---
 

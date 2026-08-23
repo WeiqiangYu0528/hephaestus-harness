@@ -644,8 +644,10 @@ outright — "auth is router middleware so public static assets can bypass it"
 Applied to **every** request, upgrade and asset alike, before the secret check. Order matters:
 the fence is what stops a hostile page from ever getting to guess a secret.
 
-1. **Bind address.** `127.0.0.1` only. Any other bind — including `0.0.0.0` and a LAN address —
-   is refused at `Listener::bind` with a typed error, not a warning. deepseek refuses the same
+1. **Bind address.** `127.0.0.1` or `::1` only (Amendment A19). Any other bind — including
+   `0.0.0.0`, a LAN address, or any other member of the IPv4 `127.0.0.0/8` block such as
+   `127.0.0.2` — is refused at `Listener::bind` with a typed error, not a warning. deepseek
+   refuses the same
    thing at its CLI with the reason written out: *"`--host 0.0.0.0` is intentionally not
    supported yet for safety: it would expose remote code execution to the network"*
    (`packages/bundle/web-app/src/startup.ts:69-71`).
@@ -783,7 +785,7 @@ $HEPH_STATE_DIR (default ~/.hephaestus)
 /// One running daemon. Field order is serialization order — a derived struct, never a map
 /// (the determinism rule). Every field is required; a record missing one does not decode,
 /// which is how a half-written or foreign file fails loudly instead of half-working.
-#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DaemonRecord {
     /// The canonicalized project directory. Compared against the caller's own cwd on read
@@ -806,6 +808,16 @@ pub struct DaemonRecord {
     pub server_version: String,
 }
 ```
+
+> **`Debug` is hand-written, not derived (Amendment A20).** A derived `Debug` would print
+> `secret` — a 64-character bearer credential — in full, which is exactly the leak Global
+> Constraint 6 makes `auth::Secret` structurally incapable of; `Secret::to_registry_hex`
+> converts that protection into a plain `String` so the record can be written to disk as JSON
+> at all, and nothing else in the type system re-closes the leak unless this hand-written `impl`
+> does. The rule extends to every type that transports the record's raw bytes: `Discovery::
+> Stale`'s `raw: Vec<u8>` and `RegistryError::Corrupt`'s `raw: Vec<u8>` both carry the exact
+> file bytes, plaintext secret included, and both also hand-write `Debug` (printing only
+> `raw`'s length) for the same reason.
 
 jcode's equivalent has ten fields and none of them is a cwd — it is keyed by a random server
 name (`registry.rs:98-100`) with the working directory being a per-client subscribe parameter.
@@ -838,13 +850,26 @@ world-readable. opencode gets this right for both its password file and its regi
 (`packages/cli/src/services/daemon.ts:51-54`, `:164-186`): `mode: 0o600` on the temp write, then
 rename.
 
-Removal on shutdown is **compare-and-delete**: re-read the file, confirm it decodes to a record
-whose `pid` and `started_at` match ours, then unlink. A daemon must never delete a successor's
-entry. opencode reaches for a heavier version of the same worry — its registration writer
+Removal on shutdown is **compare-and-delete**: re-read the file and confirm its bytes are
+**exactly** the ones we published, then unlink (Amendment A22 — this section previously said
+"confirm it decodes to a record whose `pid` and `started_at` match ours"; the implementation
+compares raw bytes instead, which is strictly *stronger*: two daemons whose `pid` was reused
+and which happened to start in the same recorded instant would satisfy a `pid`+`started_at`
+check, but satisfying a byte-exact one additionally requires their `secret` — a fresh random 32
+bytes per daemon — to also collide, which does not happen). A daemon must never delete a
+successor's entry. opencode reaches for a heavier version of the same worry — its registration writer
 SIGTERMs *itself* every 10 s if another process has overwritten the file (`daemon.ts:164-186`) —
 which is only necessary because its publish is not exclusive. Ours is.
 
 ### 6.4 Discovery, the probe, and staleness
+
+> **`discover`'s real signature (Amendment A21):** `pub fn discover(root: &Path, cwd: &str, db:
+> &str) -> Result<Discovery, RegistryError>`. This section previously showed only the
+> `Discovery` type, as if `discover` returned it bare; every fallible registry operation
+> (`publish`, `discover`, `remove_if_unchanged`) in fact funnels into one shared
+> `RegistryError` (§6.7's "any failure is a hard error naming the path", not split per
+> function), so a caller matches on `Result<Discovery, RegistryError>`, not `Discovery` alone
+> — see §6.5's corrected client-loop pseudocode for the `Err` arm this forces.
 
 ```rust
 pub enum Discovery {
@@ -892,16 +917,32 @@ Two `hephaestus` invocations in the same directory at the same instant must prod
 
 ```
 for attempt in 0..DISCOVERY_ATTEMPTS:
-    match registry.discover(cwd, db):
-        Live(r)             -> attach(r); return
-        Foreign(r)          -> error naming both cwds; return           # never overwrite
-        Stale { record, raw } -> registry.remove_if_unchanged(&raw)?; continue
-        Absent              -> spawn a daemon (§8.5) and block on its ready line:
-                                 Ok(endpoint)   -> re-read the registry; attach
-                                 LostRace       -> continue             # someone else won
-                                 Died(log_tail) -> error with the tail; return
+    match registry.discover(cwd, db):                                  # Result<Discovery, RegistryError>
+        Ok(Live(r))             -> attach(r); return
+        Ok(Foreign(r))          -> error naming both cwds; return       # never overwrite
+        Ok(Stale { record, raw }) -> registry.remove_if_unchanged(&raw)?; continue
+        Ok(Absent)              -> spawn a daemon (§8.5) and block on its ready line:
+                                     Ok(endpoint)   -> re-read the registry; attach
+                                     LostRace       -> continue         # someone else won
+                                     Died(log_tail) -> error with the tail; return
+        Err(RegistryError::Corrupt { raw, .. }) -> registry.remove_if_unchanged(&raw)?; continue  # identical to Stale
+        Err(other)              -> error with `other`; return           # every other RegistryError is fatal
 error: "could not reach or start a daemon for <cwd> after N attempts"
 ```
+
+**Amendment A21:** the `Err` arm above did not exist before this pass. `discover` returns
+`Result<Discovery, RegistryError>` (§6.4), and this loop's own pseudocode omitted `Result`
+entirely, so a caller following it literally would have no case for "the record's bytes exist
+but do not decode as a `DaemonRecord`" — truncated, hand-edited, or corrupted (`RegistryError::
+Corrupt`) — nor for a `daemons/` directory that fails §6.7's permission verification, nor for a
+record with looser-than-`0600` permissions. `Corrupt` is treated exactly like `Stale`: it
+carries the same raw bytes a `Stale` record does, for the same reason (so `remove_if_unchanged`
+can compare-and-delete without a second race), and a corrupt file left in place would wedge the
+project's registry permanently, blocking every future `hard_link` publish at that key. Every
+other `RegistryError` — `Directory`, `LoosePermissions`, `NotARegularFile`, `Io` (the shapes
+`discover` can actually produce; `Taken` and `Changed` are `publish`'s and
+`remove_if_unchanged`'s own) — is fatal: propagate immediately, matching §6.7's "refused, not
+repaired" ruling for permission problems rather than silently retrying past them.
 
 **Daemon side, in this order:**
 
@@ -1103,7 +1144,8 @@ hephaestus serve [--db PATH] [--config PATH] [--listen ENDPOINT]
                  [--assets DIR] [--dev-origin URL] [--idle-shutdown off|SECONDS]
 
 ENDPOINT := stdio://                 the default — byte-identical to today (§10)
-          | ws://IP:PORT             IP must be loopback; PORT 0 binds an ephemeral port
+          | ws://IP:PORT             IP must be exactly `127.0.0.1` or `::1` (Amendment A18);
+                                      PORT 0 binds an ephemeral port
 ```
 
 The grammar is codex's, which gui.md §3.1 names: `--listen stdio:// | unix://[PATH] |
@@ -1115,13 +1157,23 @@ name rather than by "unsupported":
 | Value | v1 |
 |---|---|
 | `stdio://` | served. The default, so `hephaestus serve` is unchanged. |
-| `ws://IP:PORT` | served, loopback IP only. Like codex, the remainder is parsed as a literal `SocketAddr` — **a hostname is an error**, because a hostname is a thing DNS can move (§5.1) and the fence's whole job is to pin the authority. |
+| `ws://IP:PORT` | served, `IP` must be **exactly** `127.0.0.1` or `::1` (Amendment A18) — narrower than merely "loopback": std's own `is_loopback` also accepts the rest of the IPv4 `127.0.0.0/8` block (e.g. `127.0.0.2`), which `fence::is_accepted_host` has never recognized as an accepted `Host`, so a wider parser would only move that refusal to `Listener::bind`'s worse error message. Like codex, the remainder is parsed as a literal `SocketAddr` — **a hostname is an error**, because a hostname is a thing DNS can move (§5.1) and the fence's whole job is to pin the authority. |
 | `unix://[PATH]` | **refused**, with a message saying what it would buy: filesystem permissions are a real trust boundary where a loopback port is not, and the browser cannot use one. It is the natural second listener and it is [Q2](#16-open-questions). |
 | `off` | **refused.** codex has it because its listener is a side channel of an interactive session; ours is the entire job of `serve`, so "serve, but do not" is incoherent. |
 
 Errors quote the offending value and list the accepted forms, in codex's style:
 `` unsupported --listen URL `ws://example.com:80`; expected `stdio://` or `ws://IP:PORT` with a
 loopback IP ``.
+
+**Amendment A23:** for the specific case of a hostname (`ws://localhost:8080`, and the
+`ws://example.com:80` example just above), plan Task 10 additionally requires the refusal to
+name DNS by name rather than stopping at "unsupported" the way the one-line example above does
+— this section never said so. The implemented message extends the codex-style form: `` the part
+after `ws://` must be a literal loopback IP and port, not a hostname — a hostname is a thing DNS
+can move, and the fence's whole job is pinning the authority to a fixed address ``, folded into
+the same `unsupported --listen URL ...; expected ...` sentence. A non-hostname refusal (a
+literal address that parses but is not loopback, e.g. `ws://0.0.0.0:8080`) does not name DNS —
+there is no DNS involved in rejecting an address that already parsed.
 
 ### 8.2 `hephaestus gui`
 

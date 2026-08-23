@@ -4,6 +4,12 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
+# std-only (Global Constraint 11): walks `web/dist` and emits `assets.rs`'s generated
+# `ASSETS` array literal (plan Task 8, spec §7.1). Deliberately no build-time dependency
+# section anywhere in this file — `scripts/check_boundaries.py:99-102` folds that section into
+# `shipped_deps`, so adding one would have to be declared and defended in
+# `EXTERNAL["gateway"]` like any other dependency.
+build = "build.rs"
 
 [dependencies]
 hephaestus-server.workspace = true

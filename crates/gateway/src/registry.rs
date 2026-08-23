@@ -1,3 +1,1815 @@
 //! `DaemonRecord` and the per-project daemon registry: exclusive publish, discovery, the
-//! liveness probe (spec §6; module map spec §1.3). Empty scaffold as of plan Task 1; filled
-//! in by plan Task 9.
+//! liveness probe, and the `daemons/` permission boundary (spec `docs/design/gateway-
+//! crate.md` §6, §6.1-§6.7; module map §1.3; plan `docs/plans/gateway-crate-plan.md` Task 9).
+//!
+//! The whole module is **pure over an injected root**: every function takes `root: &Path` and
+//! never resolves `$HEPH_STATE_DIR` or `~` itself — that resolution is `GatewayConfig::
+//! state_dir`'s job (plan Task 10, assembled by `cli` in a later task), not this module's.
+//! Nothing here names an absolute path; `"daemons"` and `"<key>.json"` are the only path
+//! literals, both relative, both joined onto whatever `root` a caller — real or a test's own
+//! temp directory — hands in. No test in this file's `tests` module ever touches the real
+//! state directory.
+//!
+//! # Rulings this task records
+//!
+//! **The health body** (spec §4.2 defers this to §6.4 without naming its fields): exactly
+//! [`HealthBody`] `{"product":"hephaestus","cwd":"…"}`, nothing else, because those are the
+//! only two fields [`probe`] (private below) reads.
+//!
+//! **What the probe reveals** (S14, review 2026-08-23): [`probe`] sends the record's own
+//! bearer secret to whatever is listening at `endpoint` *before* it has established that the
+//! answer is our daemon — inherent to spec §6.4's connect-and-probe design, and harmless: a
+//! `Stale` record's secret belongs to a daemon that is, by definition of `Stale`, not
+//! answering as itself, and a `Live` probe is by definition talking to the daemon that minted
+//! the secret in the first place. Recorded because spec §6.4's own framing reads as though
+//! the secret were withheld until liveness is established, when it is actually the mechanism
+//! liveness is established by.
+//!
+//! **`DaemonRecord`'s `Debug` is hand-written, not derived — a deliberate divergence from
+//! spec §6.2's own code block**, which shows `#[derive(Clone, PartialEq, Debug, Serialize,
+//! Deserialize)]` verbatim, and which plan Task 9's own text says to copy "verbatim". A
+//! derived `Debug` would print `secret` — a 64-character bearer credential — in full, which
+//! is exactly the leak Global Constraint 6 makes `auth::Secret` structurally incapable of.
+//! `Secret::to_registry_hex` (this task's other prescribed use of it) converts that
+//! protection into a plain `String` so the record can be written to disk as JSON at all;
+//! nothing else in the type system re-closes the leak unless this `impl` does. Recorded here
+//! as a spec/plan defect found while implementing this task — see the final report.
+//!
+//! **`Discovery` stays exactly spec §6.4's four variants; a fifth was the wrong fix for
+//! "the file exists but cannot be read as a record".** A symlink or directory sitting at a
+//! record's path, a zero-byte file, or bytes that fail `deny_unknown_fields` decoding cannot
+//! be `Stale` or `Foreign` (both require an actually-decoded `DaemonRecord`, which none of
+//! these have) and must not be silently `Absent` (a corrupt file blocks every future
+//! `hard_link` publish attempt at that key forever, so "pretend it isn't there" would wedge
+//! the project's registry permanently). These read as `Err(RegistryError::NotARegularFile |
+//! Corrupt)` instead — a hard error naming the path, matching spec §6.7's own "any failure is
+//! a hard error" treatment of the directory check, extended here to the file. `Corrupt`
+//! carries the raw bytes for the same reason `Stale` does: so a caller can still
+//! `remove_if_unchanged` it without a second race. This is also recorded as a spec gap found
+//! while implementing this task.
+//!
+//! **`remove_if_unchanged` compares raw bytes exactly, not `pid`+`started_at` semantically**
+//! (spec §6.3's prose: "confirm the record decodes and its `pid` and `started_at` match
+//! ours"). Byte-exact comparison is strictly *stronger*: two daemons whose `pid` was reused
+//! and which happened to start in the same recorded instant would satisfy a `pid`+
+//! `started_at` check, but satisfying a byte-exact one additionally requires their `secret` —
+//! a fresh random 32 bytes per daemon (`auth::Secret::mint`) — to also collide, which does
+//! not happen. This is also the shape the plan's own test list demands ("refuses when the
+//! bytes differ and succeeds when they match"), so the two descriptions are reconciled in
+//! favour of the safer one rather than left in tension.
+//!
+//! **`started_at` is wall-clock, never monotonic**, and is therefore immune to a clock change
+//! by construction rather than by careful comparison logic: [`std::time::Instant`] cannot be
+//! serialized at all, so a value that must survive a JSON round trip across a process boundary
+//! has no other honest representation than wall-clock time. `remove_if_unchanged`'s byte
+//! comparison never reads "now" — it compares a value written once at publish time against
+//! itself, so a clock change occurring after publish changes nothing it looks at.
+//!
+//! # Attacking the plan's own list, beyond what it enumerates
+//!
+//! - **A `.tmp.<pid>` left by a crashed predecessor that shared this pid**: [`publish`] first
+//!   unlinks whatever sits at the tmp path (M1, review 2026-08-23) — the filename is scoped
+//!   by `record.pid`, so a leftover with that exact name is disposable garbage this process
+//!   now owns by naming convention, and clobbering it is correct — then creates fresh with
+//!   `create_new(true)`, so `mode(0o600)` actually applies to the inode the secret is about to
+//!   be written into instead of inheriting a looser leftover mode (the previous
+//!   `create(true).truncate(true)` reused the existing inode's mode unchanged, since
+//!   `OpenOptions::mode()` only applies at creation). Refusing to start because of a leftover
+//!   would not be correct either; silently reusing its inode was the actual defect.
+//! - **`hard_link` succeeds but the follow-up `remove_file(tmp)` fails**: [`publish`] still
+//!   returns `Ok(bytes)` — the published bytes (S9, review 2026-08-23) — never an error. The
+//!   publish is real and durable the instant `hard_link` returns — the tmp file is now
+//!   harmless litter (nothing ever globs `*.tmp.*` as a record), and reporting the publish as
+//!   failed here would be actively wrong: a caller told "failed" might spawn a redundant
+//!   daemon when one is already correctly registered.
+//! - **A garbage `endpoint`**: [`parse_endpoint`] fails before any syscall — no connection is
+//!   even attempted, so this can never hang.
+//! - **A garbage `secret`**: [`probe`] validates it through `auth::Secret::from_registry_hex`
+//!   before sending anything — a malformed stored secret is refused the same way a malformed
+//!   `endpoint` is, and is never placed on the wire.
+//! - **Can a `Foreign` record be mistaken for `Stale` and deleted?** No: [`discover`] checks
+//!   `cwd`/`db` equality *before* probing at all, so a foreign record's liveness is never even
+//!   asked about, and `Discovery::Foreign` is a distinct variant `remove_if_unchanged`'s
+//!   callers have no path from (they hold a `Stale`'s `raw`, never a `Foreign`'s).
+//! - **A zero-byte file, a directory, a dangling symlink where a record should be**: see the
+//!   `Discovery`/`RegistryError` ruling above — all three are refused before any byte of the
+//!   path is trusted as JSON, and a symlink is never followed (checked via
+//!   [`std::fs::symlink_metadata`], which does not follow it).
+
+use serde::{Deserialize, Serialize};
+use std::fmt;
+use std::fs::{self, OpenOptions};
+use std::io::{self, Read, Write};
+use std::net::{SocketAddr, TcpStream};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+
+use crate::auth::Secret;
+use crate::config::PROBE_TIMEOUT;
+
+// ---------------------------------------------------------------------------------------
+// DaemonRecord
+// ---------------------------------------------------------------------------------------
+
+/// One running daemon, and the whole content of one `daemons/<key>.json` file (spec §6.2).
+/// Field order is serialization order — a derived struct, never a map (Global Constraint 7).
+/// Every field is required and an unknown one is refused (`#[serde(deny_unknown_fields)]`): a
+/// record missing a field, or carrying an extra one, fails to decode rather than half-loading.
+///
+/// Every field below has a named reader — see each field's own doc for which function reads
+/// it now and which later task's function will. jcode's `sessions: Vec<String>`
+/// (`crates/jcode-app-core/src/server.rs:831`, always written empty, no caller outside its own
+/// module) is the counter-example spec §6.2 names; nothing here has that shape.
+///
+/// **`Debug` is hand-written below, not derived — see the module doc's first ruling.**
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DaemonRecord {
+    /// The canonicalized project directory this daemon serves, already-canonical by the time
+    /// it reaches this module (this module never calls `canonicalize` itself). Read by
+    /// [`discover`]'s foreign-entry check (spec §6.4): the file NAME is a convenience (§6.1),
+    /// this field is the identity a mismatch refuses on.
+    pub cwd: String,
+    /// Absolute path of the database this daemon opened. Read by the same foreign-entry check
+    /// as `cwd` — a second `--db` for the same `cwd` is a different daemon (spec §6.5) and
+    /// reads as `Foreign`, never silently attached to.
+    pub db: String,
+    /// `ws://127.0.0.1:PORT`, the bound port resolved after `:0`. Read by [`probe`] (private)
+    /// to open the liveness connection, and — plan Task 13 — by `client::connect`.
+    pub endpoint: String,
+    /// This daemon's bearer secret, rendered as 64 lowercase hex characters
+    /// (`auth::Secret::to_registry_hex`). Read by `probe` to authenticate the liveness check,
+    /// and — plan Task 13 — by `client::connect`. This is why the file is `0600` (spec §6.3)
+    /// and why this struct's `Debug` is hand-written.
+    pub secret: String,
+    /// Recorded for humans and a future `hephaestus daemons`. **Not** used for liveness (spec
+    /// §6.4: connect-and-probe only), and not `remove_if_unchanged`'s comparison either — see
+    /// the module doc's ruling on why that compares the full raw bytes instead.
+    pub pid: u32,
+    /// Wall-clock seconds since the Unix epoch at publish time — see the module doc's ruling
+    /// on why this can only ever be wall-clock. Read the same way `pid` is.
+    pub started_at: u64,
+    /// `protocol::PROTOCOL_VERSION` at publish time. Read by a future CLI (spec §8.3's
+    /// refuse-before-connecting row) to reject an incompatible daemon before opening a socket
+    /// to it.
+    pub protocol_version: u32,
+    /// `events::SCHEMA_VERSION` at publish time. Read the same way `protocol_version` is.
+    pub schema_version: u32,
+    /// This build's own version string. Read the same way `protocol_version` is, and by a
+    /// human inspecting the file directly.
+    pub server_version: String,
+}
+
+/// Hand-written — see the module doc's first ruling. Every field prints normally except
+/// `secret`, which never does; there is no code path anywhere in this `impl` that touches
+/// `self.secret`'s actual bytes.
+impl fmt::Debug for DaemonRecord {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DaemonRecord")
+            .field("cwd", &self.cwd)
+            .field("db", &self.db)
+            .field("endpoint", &self.endpoint)
+            .field("secret", &"<redacted>")
+            .field("pid", &self.pid)
+            .field("started_at", &self.started_at)
+            .field("protocol_version", &self.protocol_version)
+            .field("schema_version", &self.schema_version)
+            .field("server_version", &self.server_version)
+            .finish()
+    }
+}
+
+impl DaemonRecord {
+    /// spec §6.3's own compare-and-delete description, verbatim: `pid` and `started_at` both
+    /// match. [`remove_if_unchanged`] does not call this — it compares the full raw bytes
+    /// instead, which is strictly stronger (see the module doc's ruling) — but this gives
+    /// both fields a named reader in their own right, for a future caller that only has
+    /// `(pid, started_at)` in memory rather than the exact bytes [`publish`] wrote (e.g. a
+    /// daemon's own shutdown path, which knows its own pid and start time first-hand).
+    pub fn matches_process(&self, pid: u32, started_at: u64) -> bool {
+        self.pid == pid && self.started_at == started_at
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// HealthBody
+// ---------------------------------------------------------------------------------------
+
+/// The exact and only shape of a `/healthz` response body — see the module doc's ruling.
+/// `pub` and both `Serialize`/`Deserialize` so a future `/healthz` response writer (a later
+/// task, outside `registry.rs`) constructs exactly this type rather than inventing a second
+/// one with the same two fields.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HealthBody {
+    /// Always the literal `"hephaestus"` on a real response; anything else means some other
+    /// program answered on this port (spec §6.4: "a body from some unrelated program that
+    /// grabbed the port").
+    pub product: String,
+    /// The daemon's own canonical project directory, compared against the registry record's
+    /// `cwd` by `probe` — the second half of what makes the probe more than "some hephaestus
+    /// daemon answered."
+    pub cwd: String,
+}
+
+// ---------------------------------------------------------------------------------------
+// Discovery
+// ---------------------------------------------------------------------------------------
+
+/// The outcome of [`discover`]ing whatever entry (if any) exists for one project directory
+/// (spec §6.4). See the module doc for why this stays exactly spec's four variants rather
+/// than growing a fifth for "unreadable garbage" — that case is `discover`'s `Err` arm.
+///
+/// **`Debug` is hand-written below, not derived — see M3, review 2026-08-23.** A derived
+/// `Debug` on `Stale` would print `raw` — the exact file bytes, which contain the plaintext
+/// hex secret — in full via `Vec<u8>`'s own derive, re-leaking one wrapper up from
+/// `DaemonRecord`, whose `Debug` this module already hand-writes for exactly that reason.
+#[derive(PartialEq)]
+pub enum Discovery {
+    /// A record whose probe succeeded: decodes, `cwd`/`db` match, and the `/healthz` probe
+    /// got a `200` with a matching body. Attach.
+    Live(DaemonRecord),
+    /// No entry exists for this project directory.
+    Absent,
+    /// A record whose `cwd` and `db` both matched, but whose probe failed — connection
+    /// refused, timed out, a non-200, or a body that does not name this project. Carries the
+    /// exact bytes read so [`remove_if_unchanged`] can compare-and-delete without re-reading
+    /// the file a second time (a second read would itself be a race).
+    Stale {
+        /// The decoded record — the same value a caller would have attached to had the probe
+        /// succeeded.
+        record: DaemonRecord,
+        /// The exact bytes read from disk, for [`remove_if_unchanged`].
+        raw: Vec<u8>,
+    },
+    /// An entry whose `cwd` or `db` does not match the caller's own — the flattened-path
+    /// collision spec §6.1 warns about (a path containing a literal `-` can collide with one
+    /// containing `/`), or a second `--db` for the same directory (spec §6.5). **Never**
+    /// treated as stale and never removed: a daemon must not delete a project it does not
+    /// belong to just because it happens to share a flattened key.
+    Foreign(DaemonRecord),
+}
+
+/// Hand-written — see M3 (review 2026-08-23) and the type's own doc. Every variant prints
+/// normally except `Stale`'s `raw`, which prints only its length: there is no code path here
+/// that touches `raw`'s actual bytes.
+impl fmt::Debug for Discovery {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Discovery::Live(record) => f.debug_tuple("Live").field(record).finish(),
+            Discovery::Absent => write!(f, "Absent"),
+            Discovery::Stale { record, raw } => f
+                .debug_struct("Stale")
+                .field("record", record)
+                .field("raw", &format!("<{} bytes>", raw.len()))
+                .finish(),
+            Discovery::Foreign(record) => f.debug_tuple("Foreign").field(record).finish(),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// Errors
+// ---------------------------------------------------------------------------------------
+
+/// Why `daemons/` failed its spec §6.7 verification. Carried by
+/// [`RegistryError::Directory`], which also carries the path — together, "a hard error naming
+/// the path and the offending bit."
+#[derive(Debug)]
+pub enum DirectoryReason {
+    /// `daemons/` exists and is a symlink. Never followed, unconditionally refused.
+    Symlink,
+    /// `daemons/` exists and is not a directory at all (e.g. a plain file).
+    NotADirectory,
+    /// `daemons/` exists, is a real directory, but its mode carries a group or other bit
+    /// (anything beyond owner-only `0700`).
+    TooPermissive {
+        /// The offending mode, masked to the permission bits.
+        mode: u32,
+    },
+    /// `daemons/` exists but is owned by a uid other than the caller's own.
+    WrongOwner {
+        /// The directory's actual owner.
+        owner_uid: u32,
+        /// This process's own uid (see [`current_uid`]'s doc for how that is learned without
+        /// `libc`).
+        current_uid: u32,
+    },
+}
+
+impl fmt::Display for DirectoryReason {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            DirectoryReason::Symlink => write!(f, "is a symlink"),
+            DirectoryReason::NotADirectory => write!(f, "exists and is not a directory"),
+            DirectoryReason::TooPermissive { mode } => {
+                write!(f, "mode {mode:03o} is group- or other-writable")
+            }
+            DirectoryReason::WrongOwner {
+                owner_uid,
+                current_uid,
+            } => write!(
+                f,
+                "owned by uid {owner_uid}, expected the current uid {current_uid}"
+            ),
+        }
+    }
+}
+
+/// Every fallible registry operation funnels into this one error type (spec §6.7: "any
+/// failure is a hard error naming the path"). Not split per function: `publish`, `discover`
+/// and `remove_if_unchanged` have different failure shapes, but a caller handling any of them
+/// wants the same thing — the path, and why.
+///
+/// **`Debug` is hand-written below, not derived — see M3, review 2026-08-23**, for the same
+/// reason `Discovery`'s is: `Corrupt`'s `raw` is the exact file bytes, plaintext secret
+/// included.
+pub enum RegistryError {
+    /// `daemons/` could not be created, or exists but fails verification (spec §6.7).
+    Directory {
+        /// Always `root.join("daemons")`.
+        path: PathBuf,
+        /// Which check failed.
+        reason: DirectoryReason,
+    },
+    /// A record file exists with permission bits looser than `0600` (spec §6.7) — refused,
+    /// not repaired. The `Display` names the manual recovery (S12, review 2026-08-23): if the
+    /// operator knows the entry is stale, `rm` the path this error names.
+    LoosePermissions {
+        /// The record file's path.
+        path: PathBuf,
+        /// The offending mode, masked to the permission bits.
+        mode: u32,
+    },
+    /// A record's path exists but is not a regular file — a symlink (never followed: checked
+    /// via [`std::fs::symlink_metadata`]) or a directory. See the module doc's ruling on why
+    /// this is `Err`, not a silent `Discovery::Absent`. The `Display` names the manual
+    /// recovery (S12, review 2026-08-23): if the operator knows the entry is stale, `rm` the
+    /// path this error names.
+    NotARegularFile {
+        /// The record file's path.
+        path: PathBuf,
+    },
+    /// A record file exists, is a regular file, and has acceptable permissions, but its bytes
+    /// do not decode as a [`DaemonRecord`] — truncated, hand-edited, or corrupted. Carries the
+    /// raw bytes so a caller can still [`remove_if_unchanged`] it.
+    Corrupt {
+        /// The record file's path.
+        path: PathBuf,
+        /// The bytes that failed to decode.
+        raw: Vec<u8>,
+    },
+    /// [`publish`]'s `hard_link` lost the race (spec §6.3): an entry already exists for this
+    /// key. The expected, designed outcome of two `hephaestus` invocations racing (spec §6.5)
+    /// — a future task maps this to `EXIT_DAEMON_EXISTS`, outside Task 9's scope.
+    Taken,
+    /// [`remove_if_unchanged`] found different bytes than the caller expected (spec §6.3,
+    /// §6.5): the entry was replaced by someone else's publish since it was read. Never
+    /// deleted — "a daemon must never delete a successor's entry."
+    Changed,
+    /// Any other I/O failure not covered above (create, write, sync, link, unlink, mkdir,
+    /// stat, read).
+    Io {
+        /// The path the failing operation was on.
+        path: PathBuf,
+        /// The underlying OS error.
+        source: io::Error,
+    },
+}
+
+impl fmt::Display for RegistryError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            RegistryError::Directory { path, reason } => {
+                write!(f, "{}: {reason}", path.display())
+            }
+            RegistryError::LoosePermissions { path, mode } => {
+                write!(
+                    f,
+                    "{p}: mode {mode:03o} is looser than 0600; refusing to trust it — a file \
+                     someone else could have written is a file someone else may have \
+                     written. If you know this record is stale, remove it by hand: rm {p}",
+                    p = path.display(),
+                )
+            }
+            RegistryError::NotARegularFile { path } => {
+                write!(
+                    f,
+                    "{p}: not a regular file; refusing to trust it. If you know this record \
+                     is stale, remove it by hand: rm {p}",
+                    p = path.display(),
+                )
+            }
+            RegistryError::Corrupt { path, .. } => {
+                write!(f, "{}: does not decode as a daemon record", path.display())
+            }
+            RegistryError::Taken => write!(f, "a daemon is already registered for this key"),
+            RegistryError::Changed => {
+                write!(f, "record changed since it was read; refusing to remove it")
+            }
+            RegistryError::Io { path, source } => write!(f, "{}: {source}", path.display()),
+        }
+    }
+}
+
+impl std::error::Error for RegistryError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            RegistryError::Io { source, .. } => Some(source),
+            _ => None,
+        }
+    }
+}
+
+/// Hand-written — see M3 (review 2026-08-23) and the type's own doc. Every variant/field
+/// prints normally except `Corrupt`'s `raw`, which prints only its length; `io::Error`'s own
+/// `Debug` is unaffected — it carries no secret material.
+impl fmt::Debug for RegistryError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            RegistryError::Directory { path, reason } => f
+                .debug_struct("Directory")
+                .field("path", path)
+                .field("reason", reason)
+                .finish(),
+            RegistryError::LoosePermissions { path, mode } => f
+                .debug_struct("LoosePermissions")
+                .field("path", path)
+                .field("mode", mode)
+                .finish(),
+            RegistryError::NotARegularFile { path } => f
+                .debug_struct("NotARegularFile")
+                .field("path", path)
+                .finish(),
+            RegistryError::Corrupt { path, raw } => f
+                .debug_struct("Corrupt")
+                .field("path", path)
+                .field("raw", &format!("<{} bytes>", raw.len()))
+                .finish(),
+            RegistryError::Taken => write!(f, "Taken"),
+            RegistryError::Changed => write!(f, "Changed"),
+            RegistryError::Io { path, source } => f
+                .debug_struct("Io")
+                .field("path", path)
+                .field("source", source)
+                .finish(),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// key_for_cwd
+// ---------------------------------------------------------------------------------------
+
+/// Flattens a canonicalized absolute path into this project's registry key — every `/`
+/// replaced with `-` (spec §6.1: `-Users-alice-src-hephaestus` for
+/// `/Users/alice/src/hephaestus`). Pure string manipulation, never a filesystem call — this
+/// module never canonicalizes a path itself; `cwd` is assumed already-canonical, the same
+/// assumption every function below makes of its own `cwd` parameter.
+///
+/// Ambiguous in principle (spec §6.1: a path containing a literal `-` can collide with one
+/// containing `/`) — exactly why every record also carries its own `cwd` and [`discover`]
+/// compares it (`Discovery::Foreign` on a mismatch) rather than trusting the filename alone.
+pub fn key_for_cwd(cwd: &str) -> String {
+    cwd.replace('/', "-")
+}
+
+fn record_path(daemons_dir: &Path, cwd: &str) -> PathBuf {
+    daemons_dir.join(format!("{}.json", key_for_cwd(cwd)))
+}
+
+// ---------------------------------------------------------------------------------------
+// daemons/ — creation and verification (spec §6.7)
+// ---------------------------------------------------------------------------------------
+
+/// This process's own uid, learned without `libc` (Global Constraint 9 forbids it as a
+/// dependency, and std exposes no `getuid()`) and without trusting any ambient environment
+/// variable (M2, review 2026-08-23). The previous implementation read `$HOME`'s *owner*,
+/// which is the caller's own uid only by convention: it is wrong whenever `HOME` is unset or
+/// names a directory this process does not own — a container image with `HOME=/root` and a
+/// non-root uid, a `cron`/`env -i` invocation, or any service manager that never sets it.
+/// Proven by running this crate's test binary with `HOME=/usr` and with `HOME` unset: every
+/// `discover`/`publish` on a directory the daemon itself created and owns at `0700` failed
+/// `WrongOwner` — the daemon refusing a directory it just made.
+///
+/// This version creates a small probe file directly under `root` — a location the caller
+/// already controls, never the as-yet-unverified `daemons/` directory itself — stats its
+/// owner, then removes it. The file this process just created is owned by this process's
+/// real uid by construction, on every POSIX system, unspoofably; no environment variable is
+/// consulted at all. The probe's name is scoped by this process's pid so concurrent callers
+/// in different processes never collide; two callers racing *within* the same process on the
+/// same name is harmless (`create` + `truncate` never conflicts, and the final unlink is
+/// `let _ =` — a second remover finding it already gone is not a failure).
+fn current_uid(root: &Path) -> io::Result<u32> {
+    let probe = root.join(format!(".uid-probe.{}", std::process::id()));
+    let file = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(&probe)?;
+    let uid = file.metadata()?.uid();
+    drop(file);
+    let _ = fs::remove_file(&probe);
+    Ok(uid)
+}
+
+/// Creates `root/daemons` at mode `0700` if absent, or verifies an existing one (spec §6.7):
+/// not a symlink, a real directory, not group- or other-writable, and owned by the current
+/// uid. Any failure is `Err(RegistryError::Directory)` naming the path and the offending bit.
+/// Called at the start of every public function below — the directory is re-verified on
+/// every operation, never trusted from a previous call.
+fn open_daemons_dir(root: &Path) -> Result<PathBuf, RegistryError> {
+    let dir = root.join("daemons");
+    match fs::symlink_metadata(&dir) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(RegistryError::Directory {
+                    path: dir,
+                    reason: DirectoryReason::Symlink,
+                });
+            }
+            if !meta.is_dir() {
+                return Err(RegistryError::Directory {
+                    path: dir,
+                    reason: DirectoryReason::NotADirectory,
+                });
+            }
+            let mode = meta.permissions().mode() & 0o777;
+            if mode & 0o077 != 0 {
+                return Err(RegistryError::Directory {
+                    path: dir,
+                    reason: DirectoryReason::TooPermissive { mode },
+                });
+            }
+            let current = current_uid(root).map_err(|source| RegistryError::Io {
+                path: dir.clone(),
+                source,
+            })?;
+            if meta.uid() != current {
+                return Err(RegistryError::Directory {
+                    path: dir,
+                    reason: DirectoryReason::WrongOwner {
+                        owner_uid: meta.uid(),
+                        current_uid: current,
+                    },
+                });
+            }
+            Ok(dir)
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            fs::create_dir_all(root).map_err(|source| RegistryError::Io {
+                path: root.to_path_buf(),
+                source,
+            })?;
+            fs::DirBuilder::new()
+                .mode(0o700)
+                .create(&dir)
+                .map_err(|source| RegistryError::Io {
+                    path: dir.clone(),
+                    source,
+                })?;
+            Ok(dir)
+        }
+        Err(source) => Err(RegistryError::Io { path: dir, source }),
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// publish
+// ---------------------------------------------------------------------------------------
+
+/// Publishes `record` for its own `record.cwd`, exclusively and atomically (spec §6.3):
+/// `daemons/` is created or verified (§6.7); a `<key>.json.tmp.<record.pid>` file is created
+/// with `OpenOptions::mode(0o600)` **at create time** (never a `chmod` afterward — jcode's
+/// TOCTOU window, cited in gateway-crate.md §6.3, deliberately not reproduced here), written
+/// in full, `sync_all`ed, and closed; then [`std::fs::hard_link`] publishes it to
+/// `<key>.json` — which fails `EEXIST` atomically on POSIX and **is** the whole mutual
+/// exclusion, not merely a step toward it: no lock file to leak, no window in which a caller
+/// could observe a partially-written record. `rename` would be wrong here: it silently
+/// overwrites, which is exactly the property this function must not have.
+///
+/// The tmp file is named after `record.pid`, not this call's own `std::process::id()` — see
+/// the module doc's answer on a crashed predecessor sharing a pid for why the tmp path is
+/// deliberately clobbered rather than refused when something is already there.
+///
+/// **M1 (review 2026-08-23): the tmp path is unlinked before it is opened, and the open is
+/// `create_new`, not `create` + `truncate`.** `OpenOptions::mode()` only applies at creation
+/// — reusing an existing inode via `create(true).truncate(true)` keeps *that inode's* mode,
+/// so a looser-mode leftover (e.g. `0644`, left by a crashed predecessor that used a plain
+/// `fs::write`) published the secret world-readable and, because the read path then refuses
+/// its own `LoosePermissions` record (which carries no `raw`), permanently wedged the key.
+/// The same call also followed a symlink planted at the tmp path, truncating and overwriting
+/// whatever it pointed at while leaving the symlink itself and the target's mode untouched —
+/// the read path never follows a symlink ([`fs::symlink_metadata`] in [`discover`]), but the
+/// old write path did. `fs::remove_file` unlinks a symlink rather than following it, so
+/// removing whatever is at `tmp_path` first — ignoring the error, since "nothing there" is
+/// the common case — and then creating fresh with `create_new(true)` guarantees `mode(0o600)`
+/// actually applies to the inode this process is about to write the secret into, and that a
+/// pre-existing symlink is discarded, never dereferenced.
+///
+/// This also closes a cross-pid-namespace hazard: two live daemons sharing a
+/// `$HEPH_STATE_DIR` can coincidentally hold the same pid (distinct containers, distinct pid
+/// namespaces), and after `hard_link` succeeds, `tmp_path` and `<key>.json` name the *same*
+/// inode until `remove_file(tmp_path)` runs — so a second process opening that tmp path with
+/// the old `create(true).truncate(true)` in that window would truncate the just-published
+/// record out from under its owner, even though its own `hard_link` then correctly loses the
+/// race and returns `Taken`. `create_new(true)` refuses to open a path that already exists at
+/// all, so that second process now fails to even open the tmp path, leaving the published
+/// record untouched.
+///
+/// `Err(RegistryError::Taken)` on a lost race is the intended, expected outcome of two
+/// `hephaestus` invocations racing (spec §6.5) — a later task turns this into
+/// `EXIT_DAEMON_EXISTS` daemon-side, outside Task 9's scope.
+///
+/// **S9 (review 2026-08-23): returns the exact bytes written**, not `()`. Byte-exact
+/// compare-and-delete ([`remove_if_unchanged`]) needs the caller to hold the exact published
+/// bytes; before this, a caller had to re-serialize the record itself and hope it matched —
+/// correct only as long as nobody adds a `#[serde(skip_serializing_if)]` or a rename.
+pub fn publish(root: &Path, record: &DaemonRecord) -> Result<Vec<u8>, RegistryError> {
+    let dir = open_daemons_dir(root)?;
+    let final_path = record_path(&dir, &record.cwd);
+    let tmp_path = dir.join(format!(
+        "{}.json.tmp.{}",
+        key_for_cwd(&record.cwd),
+        record.pid
+    ));
+
+    // M1: unlink whatever is at `tmp_path` first — a leftover regular file from a
+    // crashed same-pid predecessor, or a planted symlink — rather than opening it in
+    // place. `remove_file` unlinks a symlink itself rather than following it. Absence
+    // (`NotFound`) is the common case and is not an error.
+    let _ = fs::remove_file(&tmp_path);
+
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&tmp_path)
+        .map_err(|source| RegistryError::Io {
+            path: tmp_path.clone(),
+            source,
+        })?;
+
+    let bytes = serde_json::to_vec(record).expect("DaemonRecord has no fallible Serialize path");
+    file.write_all(&bytes).map_err(|source| RegistryError::Io {
+        path: tmp_path.clone(),
+        source,
+    })?;
+    file.sync_all().map_err(|source| RegistryError::Io {
+        path: tmp_path.clone(),
+        source,
+    })?;
+    drop(file);
+
+    match fs::hard_link(&tmp_path, &final_path) {
+        Ok(()) => {
+            // Best-effort: the publish already succeeded the instant `hard_link` returned
+            // `Ok`. A failure here is harmless litter, never a reason to report the publish
+            // itself as failed — see the module doc.
+            let _ = fs::remove_file(&tmp_path);
+            Ok(bytes)
+        }
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+            let _ = fs::remove_file(&tmp_path);
+            Err(RegistryError::Taken)
+        }
+        Err(source) => Err(RegistryError::Io {
+            path: final_path,
+            source,
+        }),
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// remove_if_unchanged
+// ---------------------------------------------------------------------------------------
+
+/// Compare-and-delete (spec §6.3, §6.5): re-reads `<key>.json` for `cwd` and deletes it only
+/// if its current bytes are **exactly** `expected` — see the module doc's ruling on why this
+/// is byte-exact rather than a semantic `pid`/`started_at` comparison.
+///
+/// `Ok(())` both when the delete happens and when the file is already gone (idempotent: two
+/// racing deleters agreeing an entry should not exist is not a failure). `Err(Changed)` when
+/// the bytes differ — the file was replaced by someone else's publish and **must not** be
+/// touched.
+pub fn remove_if_unchanged(root: &Path, cwd: &str, expected: &[u8]) -> Result<(), RegistryError> {
+    let dir = open_daemons_dir(root)?;
+    let path = record_path(&dir, cwd);
+    let current = match fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(source) => return Err(RegistryError::Io { path, source }),
+    };
+    if current != expected {
+        return Err(RegistryError::Changed);
+    }
+    fs::remove_file(&path).map_err(|source| RegistryError::Io { path, source })
+}
+
+// ---------------------------------------------------------------------------------------
+// discover
+// ---------------------------------------------------------------------------------------
+
+/// Looks up whatever entry (if any) exists for `cwd` (already canonicalized by the caller)
+/// and `db`, and classifies it per spec §6.4. Every filesystem and permission check runs
+/// before any interpretation of the bytes as a record — a `daemons/` that fails §6.7's
+/// verification, or a record file with looser-than-`0600` permissions, is `Err` before this
+/// function ever asks "is this mine," because a file someone else could have written is a
+/// file someone else may have written (§6.7), regardless of what it claims to be. See the
+/// module doc for the `NotARegularFile`/`Corrupt` ruling on unreadable garbage.
+pub fn discover(root: &Path, cwd: &str, db: &str) -> Result<Discovery, RegistryError> {
+    let dir = open_daemons_dir(root)?;
+    let path = record_path(&dir, cwd);
+
+    let meta = match fs::symlink_metadata(&path) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Discovery::Absent),
+        Err(source) => return Err(RegistryError::Io { path, source }),
+    };
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err(RegistryError::NotARegularFile { path });
+    }
+    let mode = meta.permissions().mode() & 0o777;
+    if mode & 0o077 != 0 {
+        return Err(RegistryError::LoosePermissions { path, mode });
+    }
+
+    let raw = fs::read(&path).map_err(|source| RegistryError::Io {
+        path: path.clone(),
+        source,
+    })?;
+    let record: DaemonRecord = match serde_json::from_slice(&raw) {
+        Ok(record) => record,
+        Err(_) => return Err(RegistryError::Corrupt { path, raw }),
+    };
+
+    if record.cwd != cwd || record.db != db {
+        return Ok(Discovery::Foreign(record));
+    }
+
+    if probe(&record) {
+        Ok(Discovery::Live(record))
+    } else {
+        Ok(Discovery::Stale { record, raw })
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// probe (spec §6.4 — connect-and-probe, never a PID check)
+// ---------------------------------------------------------------------------------------
+
+/// Sanity cap on a `/healthz` response: the body is two short strings, so anything past a few
+/// KiB is not our daemon answering honestly. Not `pub` (Global Constraint 8 only requires
+/// provenance on `pub const`s in `config.rs`) — an internal safety bound, not a tunable — but
+/// it gets one anyway (S13, review 2026-08-23): compliant with Constraint 8's letter without
+/// one is still a number invented without a stated reason, and this module is exactly the
+/// kind of file the constraint exists to keep honest.
+///
+/// PROVENANCE: [`HealthBody`]'s own shape (spec §6.4) is `product` (the fixed literal
+/// `"hephaestus"`) plus `cwd` (a filesystem path), so a genuine response is at most a few
+/// hundred bytes even for an unusually long project path. `8 * 1024` mirrors this crate's own
+/// `MAX_HEAD_BYTES` sibling bound (`crates/gateway/src/config.rs`) rather than inventing a new
+/// order of magnitude for the same kind of decision.
+const PROBE_RESPONSE_CAP: usize = 8 * 1024;
+
+const HEALTHZ_PRODUCT: &str = "hephaestus";
+
+/// spec §6.4's liveness probe: `GET /healthz` with `record`'s own secret as `Authorization:
+/// Bearer`, plain HTTP, no upgrade, bounded end-to-end by `PROBE_TIMEOUT` from the first
+/// connect attempt through the last byte read.
+///
+/// > **Ruling: liveness is connect-and-probe, never a PID check** (spec §6.4). `kill(pid, 0)`
+/// > needs `libc`; `/proc` is Linux-only; neither answers the question — a recycled PID reads
+/// > as alive, a live PID on a wedged process reads as healthy.
+///
+/// Every failure mode — an unparsable `endpoint`, a malformed stored `secret`, connection
+/// refused, a timeout at any stage, a non-200, a body that does not decode, a `product` or
+/// `cwd` mismatch — collapses to `false`: `discover` cannot distinguish "wrong process" from
+/// "no process" and does not need to (spec §6.4: "anything else ... is Stale").
+fn probe(record: &DaemonRecord) -> bool {
+    let deadline = Instant::now() + PROBE_TIMEOUT;
+
+    let Some(addr) = parse_endpoint(&record.endpoint) else {
+        return false; // garbage `endpoint`: refused before any syscall, never a hang.
+    };
+    let Some(secret) = Secret::from_registry_hex(&record.secret) else {
+        return false; // garbage `secret`: same treatment, and never sent on the wire.
+    };
+
+    let connect_budget = deadline.saturating_duration_since(Instant::now());
+    if connect_budget.is_zero() {
+        return false;
+    }
+    let Ok(mut stream) = TcpStream::connect_timeout(&addr, connect_budget) else {
+        return false; // refused, unreachable, or the connect itself timed out.
+    };
+
+    let request = format!(
+        "GET /healthz HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {}\r\nConnection: close\r\n\r\n",
+        secret.to_registry_hex(),
+    );
+    // S7 (review 2026-08-23): the remaining budget to `deadline`, not a fresh `PROBE_TIMEOUT`
+    // — the doc above promises end-to-end bounding "from the first connect attempt through
+    // the last byte read". Re-applying the full constant here let connect and write each cost
+    // up to a full `PROBE_TIMEOUT`, doubling the worst case.
+    let write_budget = deadline.saturating_duration_since(Instant::now());
+    if write_budget.is_zero() {
+        return false;
+    }
+    if stream.set_write_timeout(Some(write_budget)).is_err() {
+        return false;
+    }
+    if stream.write_all(request.as_bytes()).is_err() {
+        return false;
+    }
+
+    let Ok(response) = read_bounded(&mut stream, deadline) else {
+        return false;
+    };
+
+    let Some(header_end) = find_header_end(&response) else {
+        return false;
+    };
+    let Ok(head) = std::str::from_utf8(&response[..header_end]) else {
+        return false;
+    };
+    let Some(status_line) = head.lines().next() else {
+        return false;
+    };
+    if !status_line.starts_with("HTTP/1.1 200") && !status_line.starts_with("HTTP/1.0 200") {
+        return false;
+    }
+
+    let body = &response[header_end..];
+    let Ok(health) = serde_json::from_slice::<HealthBody>(body) else {
+        return false;
+    };
+    health.product == HEALTHZ_PRODUCT && health.cwd == record.cwd
+}
+
+/// `record.endpoint` is always minted as `ws://127.0.0.1:PORT` (spec §6.2), but this module
+/// never trusts that on a value it only ever reads back off disk: strips the fixed `ws://`
+/// prefix and parses the remainder with `str::parse::<SocketAddr>`, std's own parser — no
+/// `url` crate (Global Constraint 9). Anything else — a missing prefix, a hostname instead of
+/// an IP, trailing garbage, an empty remainder — is `None`, which `probe` treats as an
+/// immediate refusal rather than a connection attempt.
+fn parse_endpoint(endpoint: &str) -> Option<SocketAddr> {
+    endpoint.strip_prefix("ws://")?.parse().ok()
+}
+
+/// Reads `stream` until a complete `Content-Length`-bounded response has arrived, EOF, a byte
+/// cap, or `deadline`, whichever comes first — never a bare `PROBE_TIMEOUT` re-applied per
+/// syscall, which would let a peer that dribbles one byte just under the timeout on every read
+/// extend the total wait far past `PROBE_TIMEOUT`. Any timeout, cap breach, or I/O error is
+/// `Err`, and `probe` treats every `Err` as a refusal.
+///
+/// **S6 (review 2026-08-23): stops as soon as `Content-Length` bytes have arrived, rather
+/// than always waiting for EOF.** `http.rs`'s `write_200`/`write_200_head` emit
+/// `Content-Length` but no `Connection: close` (unlike the crate's error responses, which all
+/// do) — so a `/healthz` responder that writes a complete `200` and then legitimately keeps
+/// the socket open (no `Connection: close`, no hangup) previously made every probe burn the
+/// full `PROBE_TIMEOUT` and report `Stale`, wedging an otherwise-live daemon as permanently
+/// undiscoverable. Fixed here, in the reader, rather than by changing `write_200` to always
+/// close — that makes `probe` correct regardless of what the HTTP-serving side ever does.
+/// When no valid `Content-Length` is present this falls back to the original EOF/cap/deadline
+/// behavior unchanged.
+fn read_bounded(stream: &mut TcpStream, deadline: Instant) -> io::Result<Vec<u8>> {
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 4096];
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "probe deadline exceeded",
+            ));
+        }
+        stream.set_read_timeout(Some(remaining))?;
+        match stream.read(&mut chunk) {
+            Ok(0) => return Ok(buf),
+            Ok(n) => {
+                buf.extend_from_slice(&chunk[..n]);
+                if buf.len() > PROBE_RESPONSE_CAP {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "probe response too large",
+                    ));
+                }
+                if let Some(header_end) = find_header_end(&buf)
+                    && let Some(len) = parse_content_length(&buf[..header_end])
+                {
+                    let total = header_end.saturating_add(len);
+                    if buf.len() >= total {
+                        buf.truncate(total);
+                        return Ok(buf);
+                    }
+                }
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+/// The `Content-Length` header's value, read case-insensitively out of `head` (the response
+/// bytes up to and including the blank line [`find_header_end`] located) — `None` if absent,
+/// not valid UTF-8, or not a plain decimal integer, in which case [`read_bounded`] falls back
+/// to its original EOF/cap/deadline behavior. The status line and the trailing blank line
+/// have no `:` and are skipped rather than aborting the scan.
+fn parse_content_length(head: &[u8]) -> Option<usize> {
+    let head = std::str::from_utf8(head).ok()?;
+    for line in head.split("\r\n") {
+        if let Some((name, value)) = line.split_once(':')
+            && name.trim().eq_ignore_ascii_case("content-length")
+        {
+            return value.trim().parse().ok();
+        }
+    }
+    None
+}
+
+/// Byte offset immediately after the blank line separating an HTTP response's headers from
+/// its body (`\r\n\r\n`), or `None` if `response` does not contain one — e.g. because the
+/// deadline cut off a slow reply before the terminator arrived.
+fn find_header_end(response: &[u8]) -> Option<usize> {
+    response
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .map(|i| i + 4)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    // -----------------------------------------------------------------------------------
+    // TempRoot — hand-rolled, since `tempfile` is not in this crate's EXTERNAL allowlist
+    // (scripts/check_boundaries.py checks dev-dependencies too, not only shipped ones).
+    // -----------------------------------------------------------------------------------
+
+    /// A unique subdirectory of `std::env::temp_dir()`, removed recursively on drop even if
+    /// the test panics. Every test below uses one of these as its `root` — never the real
+    /// `$HEPH_STATE_DIR` — which is this task's Done criterion.
+    struct TempRoot {
+        path: PathBuf,
+    }
+
+    impl TempRoot {
+        fn new() -> Self {
+            static COUNTER: AtomicU64 = AtomicU64::new(0);
+            let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "hephaestus-gateway-registry-test-{}-{n}",
+                std::process::id()
+            ));
+            fs::create_dir_all(&path).expect("creating a fresh temp test root must succeed");
+            TempRoot { path }
+        }
+    }
+
+    impl Drop for TempRoot {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.path);
+        }
+    }
+
+    fn sample_record(cwd: &str, db: &str, endpoint: &str) -> DaemonRecord {
+        DaemonRecord {
+            cwd: cwd.to_string(),
+            db: db.to_string(),
+            endpoint: endpoint.to_string(),
+            secret: Secret::mint()
+                .expect("reading /dev/urandom must succeed on a Unix test host")
+                .to_registry_hex(),
+            pid: 4242,
+            started_at: 1_700_000_000,
+            protocol_version: 3,
+            schema_version: 1,
+            server_version: "0.0.0-test".to_string(),
+        }
+    }
+
+    /// An endpoint pointing at a port nothing is listening on: bind an ephemeral listener,
+    /// read back its port, then drop the listener immediately — the closed-port probe
+    /// technique Constraint 15 calls for instead of a sleep.
+    fn closed_port_endpoint() -> String {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind an ephemeral port");
+        let addr = listener
+            .local_addr()
+            .expect("a bound listener has a local address");
+        drop(listener);
+        format!("ws://{addr}")
+    }
+
+    /// Spawns a real listener that accepts exactly one connection, reads whatever the client
+    /// sends (bounded by its own read timeout — never a sleep), and answers with a `200` plus
+    /// `body` as the JSON response — the "answered case" probe technique Constraint 15 calls
+    /// for. Returns the endpoint to publish and a join handle the test waits on, which is
+    /// itself a bounded blocking operation (the thread always finishes, whether or not a
+    /// client ever connects, once *its own* accept/read/write complete or time out).
+    fn spawn_fake_healthz_server(body: String) -> (String, std::thread::JoinHandle<()>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind an ephemeral port");
+        let addr = listener
+            .local_addr()
+            .expect("a bound listener has a local address");
+        let handle = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let _ = stream.set_read_timeout(Some(PROBE_TIMEOUT));
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf);
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(response.as_bytes());
+            }
+        });
+        (format!("ws://{addr}"), handle)
+    }
+
+    /// Like [`spawn_fake_healthz_server`], but after writing a complete `200` (with an
+    /// accurate `Content-Length`) it does **not** close the socket — S6 (review 2026-08-23):
+    /// a legitimate peer that never sends `Connection: close` and never hangs up. Before the
+    /// `read_bounded` fix, `probe` waited for EOF and so never returned before
+    /// `PROBE_TIMEOUT`. The second read here is itself deadline-bounded (never a sleep,
+    /// Constraint 15) purely as a safety net so the thread cannot hang the suite even if the
+    /// fix under test regresses; in the passing case it unblocks almost immediately, because
+    /// the client (the probe under test) drops its connection the instant `probe` returns.
+    fn spawn_fake_healthz_server_that_holds_the_socket_open(
+        body: String,
+    ) -> (String, std::thread::JoinHandle<()>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind an ephemeral port");
+        let addr = listener
+            .local_addr()
+            .expect("a bound listener has a local address");
+        let handle = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let _ = stream.set_read_timeout(Some(PROBE_TIMEOUT));
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf);
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(response.as_bytes());
+                // Deliberately no `Connection: close` and no shutdown/drop here — this is
+                // the trap S6 found. Hold the socket open behind a bounded second read
+                // instead of an unbounded one.
+                let _ = stream.set_read_timeout(Some(PROBE_TIMEOUT * 5));
+                let mut sink = [0u8; 64];
+                let _ = stream.read(&mut sink);
+            }
+        });
+        (format!("ws://{addr}"), handle)
+    }
+
+    // -----------------------------------------------------------------------------------
+    // key_for_cwd
+    // -----------------------------------------------------------------------------------
+
+    #[test]
+    fn key_for_cwd_replaces_every_slash_with_a_dash() {
+        assert_eq!(
+            key_for_cwd("/Users/alice/src/hephaestus"),
+            "-Users-alice-src-hephaestus"
+        );
+    }
+
+    // -----------------------------------------------------------------------------------
+    // publish / discover — the round trip, and the closed-port Stale case
+    // -----------------------------------------------------------------------------------
+
+    #[test]
+    fn discover_against_a_closed_port_returns_stale_with_every_field_intact() {
+        let root = TempRoot::new();
+        let record = sample_record("/proj/a", "/proj/a/heph.db", &closed_port_endpoint());
+        // S9 (review 2026-08-23): capture `publish`'s own return value rather than
+        // re-serializing the record a second time — that is the whole point of the fix.
+        let expected_bytes =
+            publish(&root.path, &record).expect("first publish for a fresh key must succeed");
+
+        match discover(&root.path, &record.cwd, &record.db).expect("discover must not error") {
+            Discovery::Stale { record: got, raw } => {
+                assert_eq!(
+                    got, record,
+                    "every field must round-trip through publish+discover"
+                );
+                assert_eq!(
+                    raw, expected_bytes,
+                    "raw bytes must be exactly what publish wrote"
+                );
+            }
+            other => panic!("expected Stale against a closed port, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn publish_returns_the_exact_bytes_it_wrote() {
+        // S9 (review 2026-08-23): `publish` used to return `Result<(), _>`, forcing a
+        // byte-exact caller (e.g. a shutdown path's compare-and-delete) to re-serialize the
+        // record itself and hope it matched what actually landed on disk — correct only
+        // until someone adds a `#[serde(skip_serializing_if)]` or a rename. It now returns
+        // the exact bytes it wrote.
+        let root = TempRoot::new();
+        let record = sample_record("/proj/s9", "/proj/s9/heph.db", &closed_port_endpoint());
+
+        let returned = publish(&root.path, &record).expect("publish must succeed");
+
+        let path = root
+            .path
+            .join("daemons")
+            .join(format!("{}.json", key_for_cwd(&record.cwd)));
+        let on_disk = fs::read(&path).unwrap();
+        assert_eq!(
+            returned, on_disk,
+            "publish's return value must be byte-identical to what it actually wrote"
+        );
+        assert_eq!(
+            returned,
+            serde_json::to_vec(&record).unwrap(),
+            "and that must be the canonical serialization of the published record"
+        );
+    }
+
+    #[test]
+    fn discover_of_an_unpublished_key_is_absent() {
+        let root = TempRoot::new();
+        assert_eq!(
+            discover(&root.path, "/nobody/here", "/nobody/here/heph.db").unwrap(),
+            Discovery::Absent
+        );
+    }
+
+    #[test]
+    fn open_daemons_dir_verify_branch_succeeds_on_a_directory_this_process_created() {
+        // M2 (review 2026-08-23): the old `current_uid()` read `$HOME`'s owner, which is
+        // wrong whenever `HOME` is unset or points somewhere this process does not own — a
+        // container with `HOME=/root`, a `cron`/`env -i` invocation, or any service manager
+        // that never sets it. Proven by running this crate's test binary with a hostile
+        // `HOME`:
+        //   HOME=<real>   -> 30 passed
+        //   HOME=/usr     -> 12 passed, 18 failed (WrongOwner { owner_uid: <ours>, current_uid: 0 })
+        //   HOME unset    -> 12 passed, 18 failed
+        // — the daemon refusing a `daemons/` directory it created itself, at 0700, owned by
+        // its own uid. The fixed `current_uid` derives the uid from a probe file created
+        // directly under `root`, so it must succeed here regardless of `HOME` — this test
+        // does not touch `HOME` at all to prove it, which is the point: the verify branch no
+        // longer depends on it in any way.
+        let root = TempRoot::new();
+
+        // First call takes the CREATE branch (`daemons/` does not exist yet).
+        open_daemons_dir(&root.path).expect("create branch must succeed");
+        // Second call takes the VERIFY branch on a directory this same process just
+        // created — exactly the call that used to hard-fail under a hostile `HOME`.
+        open_daemons_dir(&root.path).expect(
+            "verify branch must succeed on a directory this process created and owns, \
+             regardless of $HOME",
+        );
+
+        // And a full publish/discover round trip through the verify branch, since that is
+        // the path every real second-and-later daemon invocation takes.
+        let record = sample_record(
+            "/proj/uid-verify",
+            "/proj/uid-verify/heph.db",
+            &closed_port_endpoint(),
+        );
+        publish(&root.path, &record).expect("publish must succeed through the verify branch");
+        assert!(matches!(
+            discover(&root.path, &record.cwd, &record.db).unwrap(),
+            Discovery::Stale { .. }
+        ));
+    }
+
+    #[test]
+    fn publish_creates_daemons_directory_at_mode_0700() {
+        let root = TempRoot::new();
+        let record = sample_record("/proj/a", "/proj/a/heph.db", &closed_port_endpoint());
+        publish(&root.path, &record).unwrap();
+
+        let mode = fs::metadata(root.path.join("daemons"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o700);
+    }
+
+    #[test]
+    fn publish_creates_the_record_at_mode_0600() {
+        let root = TempRoot::new();
+        let record = sample_record("/proj/a", "/proj/a/heph.db", &closed_port_endpoint());
+        publish(&root.path, &record).unwrap();
+
+        let path = root
+            .path
+            .join("daemons")
+            .join(format!("{}.json", key_for_cwd(&record.cwd)));
+        let mode = fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+
+    #[test]
+    fn publish_cleans_up_its_own_tmp_file_on_success() {
+        let root = TempRoot::new();
+        let record = sample_record("/proj/a", "/proj/a/heph.db", &closed_port_endpoint());
+        publish(&root.path, &record).unwrap();
+
+        let tmp = root.path.join("daemons").join(format!(
+            "{}.json.tmp.{}",
+            key_for_cwd(&record.cwd),
+            record.pid
+        ));
+        assert!(
+            !tmp.exists(),
+            "the tmp file must not survive a successful publish"
+        );
+    }
+
+    // -----------------------------------------------------------------------------------
+    // The hard_link exclusivity — proven sequentially, without spawning anything
+    // -----------------------------------------------------------------------------------
+
+    #[test]
+    fn second_publish_of_same_key_returns_taken_and_leaves_first_record_byte_identical() {
+        let root = TempRoot::new();
+        let first = sample_record("/proj/a", "/proj/a/heph.db", &closed_port_endpoint());
+        publish(&root.path, &first).expect("first publish must succeed");
+
+        let path = root
+            .path
+            .join("daemons")
+            .join(format!("{}.json", key_for_cwd(&first.cwd)));
+        let bytes_after_first = fs::read(&path).unwrap();
+
+        // A second record for the SAME cwd (so the same key), with every other field
+        // different, so any bleed-through from the second attempt would be visible.
+        let mut second = sample_record("/proj/a", "/proj/a/heph.db", "ws://127.0.0.1:1");
+        second.pid = 9999;
+        second.started_at = 1;
+        second.server_version = "different".to_string();
+
+        let result = publish(&root.path, &second);
+        assert!(matches!(result, Err(RegistryError::Taken)), "{result:?}");
+
+        let bytes_after_second_attempt = fs::read(&path).unwrap();
+        assert_eq!(
+            bytes_after_first, bytes_after_second_attempt,
+            "hard_link's EEXIST must leave the original record byte-identical"
+        );
+    }
+
+    #[test]
+    fn publish_overwrites_a_stale_tmp_file_left_by_a_crashed_predecessor_with_the_same_pid() {
+        let root = TempRoot::new();
+        let record = sample_record("/proj/a", "/proj/a/heph.db", &closed_port_endpoint());
+
+        // Bootstrap `daemons/` at the right mode first (a real predecessor would have made
+        // it), then plant a leftover tmp file named exactly as this publish will name its
+        // own — same key, same pid — with garbage content and a LOOSER mode (0644, as
+        // `fs::write` + a typical umask would leave it), as if a prior process crashed after
+        // `open` but before `hard_link`. M1 (review 2026-08-23): this is the exact
+        // precondition that used to leak the secret world-readable — the old
+        // `.create(true).truncate(true)` reused this inode as-is, and `OpenOptions::mode()`
+        // only applies at creation, so the published record kept this file's 0644. Proven
+        // against the real code: "PROBE: leftover tmp mode 644; PUBLISHED RECORD MODE 644;
+        // contains secret: true".
+        let dir = open_daemons_dir(&root.path).unwrap();
+        let tmp = dir.join(format!(
+            "{}.json.tmp.{}",
+            key_for_cwd(&record.cwd),
+            record.pid
+        ));
+        fs::write(&tmp, b"not valid json, left behind by a crash").unwrap();
+        fs::set_permissions(&tmp, fs::Permissions::from_mode(0o644)).unwrap();
+
+        publish(&root.path, &record).expect("a leftover same-pid tmp file must not block publish");
+
+        let final_path = dir.join(format!("{}.json", key_for_cwd(&record.cwd)));
+        let decoded: DaemonRecord =
+            serde_json::from_slice(&fs::read(&final_path).unwrap()).unwrap();
+        assert_eq!(
+            decoded, record,
+            "the final record must be the new one, not the crash garbage"
+        );
+        assert_eq!(
+            fs::metadata(&final_path).unwrap().permissions().mode() & 0o777,
+            0o600,
+            "M1: a looser-mode leftover tmp file must never leak its mode into the published \
+             record — the published secret must always be 0600, never inherited from a \
+             pre-existing inode"
+        );
+        assert!(!tmp.exists());
+    }
+
+    #[test]
+    fn publish_does_not_follow_a_symlink_planted_at_the_tmp_path() {
+        // M1 (review 2026-08-23): the old `.create(true).truncate(true)` on the tmp path
+        // followed a symlink planted there instead of unlinking it — truncating and
+        // overwriting whatever it pointed at, while leaving the target's mode and the
+        // symlink itself untouched. `discover`'s read path already refuses a symlink via
+        // `fs::symlink_metadata`; this proves the write path now refuses one too, by
+        // `remove_file`-ing it before ever opening the tmp path.
+        let root = TempRoot::new();
+        let record = sample_record("/proj/a", "/proj/a/heph.db", &closed_port_endpoint());
+
+        let dir = open_daemons_dir(&root.path).unwrap();
+        let victim = root.path.join("victim.txt");
+        fs::write(&victim, b"innocent bystander content").unwrap();
+        fs::set_permissions(&victim, fs::Permissions::from_mode(0o644)).unwrap();
+
+        let tmp = dir.join(format!(
+            "{}.json.tmp.{}",
+            key_for_cwd(&record.cwd),
+            record.pid
+        ));
+        symlink(&victim, &tmp).unwrap();
+
+        publish(&root.path, &record)
+            .expect("a symlink planted at the tmp path must not block publish");
+
+        // The victim is completely untouched: neither its content nor its mode changed —
+        // the old bug truncated and overwrote it while keeping its mode at 0644.
+        assert_eq!(
+            fs::read(&victim).unwrap(),
+            b"innocent bystander content",
+            "the symlink target must never be written through"
+        );
+        assert_eq!(
+            fs::metadata(&victim).unwrap().permissions().mode() & 0o777,
+            0o644,
+            "the symlink target's mode must be untouched"
+        );
+
+        // The tmp path itself does not survive as a symlink (or at all) after a successful
+        // publish — the old bug left the symlink itself standing, pointing at now-truncated
+        // content.
+        assert!(
+            fs::symlink_metadata(&tmp).is_err(),
+            "the tmp path must not survive a successful publish, symlink or otherwise"
+        );
+
+        // The published record is a real regular file at 0600 with the intended content —
+        // never the symlink, never the victim's inode.
+        let final_path = dir.join(format!("{}.json", key_for_cwd(&record.cwd)));
+        let final_meta = fs::symlink_metadata(&final_path).unwrap();
+        assert!(!final_meta.file_type().is_symlink());
+        assert_eq!(final_meta.permissions().mode() & 0o777, 0o600);
+        let decoded: DaemonRecord =
+            serde_json::from_slice(&fs::read(&final_path).unwrap()).unwrap();
+        assert_eq!(decoded, record);
+    }
+
+    // -----------------------------------------------------------------------------------
+    // remove_if_unchanged
+    // -----------------------------------------------------------------------------------
+
+    #[test]
+    fn remove_if_unchanged_refuses_when_bytes_differ() {
+        let root = TempRoot::new();
+        let record = sample_record("/proj/a", "/proj/a/heph.db", &closed_port_endpoint());
+        publish(&root.path, &record).unwrap();
+
+        let result = remove_if_unchanged(&root.path, &record.cwd, b"not the real bytes");
+        assert!(matches!(result, Err(RegistryError::Changed)), "{result:?}");
+
+        // And the record must still be there, untouched.
+        assert!(matches!(
+            discover(&root.path, &record.cwd, &record.db).unwrap(),
+            Discovery::Stale { .. }
+        ));
+    }
+
+    #[test]
+    fn remove_if_unchanged_succeeds_when_bytes_match() {
+        let root = TempRoot::new();
+        let record = sample_record("/proj/a", "/proj/a/heph.db", &closed_port_endpoint());
+        publish(&root.path, &record).unwrap();
+        let raw = serde_json::to_vec(&record).unwrap();
+
+        remove_if_unchanged(&root.path, &record.cwd, &raw).expect("matching bytes must remove");
+        assert_eq!(
+            discover(&root.path, &record.cwd, &record.db).unwrap(),
+            Discovery::Absent
+        );
+    }
+
+    #[test]
+    fn remove_if_unchanged_on_an_absent_entry_is_ok() {
+        let root = TempRoot::new();
+        remove_if_unchanged(&root.path, "/never/published", b"anything").unwrap();
+    }
+
+    #[test]
+    fn stale_entry_can_be_cleaned_up_and_a_fresh_one_published_in_its_place() {
+        let root = TempRoot::new();
+        let dead = sample_record("/proj/a", "/proj/a/heph.db", &closed_port_endpoint());
+        publish(&root.path, &dead).unwrap();
+
+        let raw = match discover(&root.path, &dead.cwd, &dead.db).unwrap() {
+            Discovery::Stale { raw, .. } => raw,
+            other => panic!("expected Stale, got {other:?}"),
+        };
+        remove_if_unchanged(&root.path, &dead.cwd, &raw).unwrap();
+
+        let mut fresh = sample_record("/proj/a", "/proj/a/heph.db", &closed_port_endpoint());
+        fresh.pid = dead.pid + 1;
+        publish(&root.path, &fresh).expect("the slot must be free after compare-and-delete");
+
+        match discover(&root.path, &fresh.cwd, &fresh.db).unwrap() {
+            Discovery::Stale { record, .. } => assert_eq!(record, fresh),
+            other => panic!("expected Stale (still a closed port), got {other:?}"),
+        }
+    }
+
+    // -----------------------------------------------------------------------------------
+    // Foreign
+    // -----------------------------------------------------------------------------------
+
+    #[test]
+    fn discover_with_mismatched_db_reads_as_foreign() {
+        let root = TempRoot::new();
+        let record = sample_record("/proj/a", "/proj/a/heph.db", &closed_port_endpoint());
+        publish(&root.path, &record).unwrap();
+
+        match discover(&root.path, &record.cwd, "/a/totally/different.db").unwrap() {
+            Discovery::Foreign(got) => assert_eq!(got, record),
+            other => panic!("expected Foreign, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn discover_with_a_flattened_path_collision_reads_as_foreign_not_the_callers_own() {
+        // spec §6.1's own named ambiguity: "/proj/a-b" and "/proj/a/b" both flatten to
+        // "-proj-a-b". A record published for the slash form must read as Foreign — never
+        // Live/Stale — to a caller asking about the hyphen form, because the record's own
+        // `cwd` field, not the shared filename, is the identity.
+        let root = TempRoot::new();
+        let record = sample_record("/proj/a/b", "/proj/a/b/heph.db", &closed_port_endpoint());
+        publish(&root.path, &record).unwrap();
+        assert_eq!(key_for_cwd("/proj/a-b"), key_for_cwd("/proj/a/b"));
+
+        match discover(&root.path, "/proj/a-b", "/proj/a/b/heph.db").unwrap() {
+            Discovery::Foreign(got) => assert_eq!(got.cwd, "/proj/a/b"),
+            other => panic!("expected Foreign, got {other:?}"),
+        }
+    }
+
+    // -----------------------------------------------------------------------------------
+    // DaemonRecord — serde shape
+    // -----------------------------------------------------------------------------------
+
+    #[test]
+    fn daemon_record_missing_a_field_does_not_decode() {
+        let json = r#"{"cwd":"/a","db":"/a/db","endpoint":"ws://127.0.0.1:1","secret":"aa","pid":1,"started_at":1,"protocol_version":1,"schema_version":1}"#;
+        assert!(serde_json::from_str::<DaemonRecord>(json).is_err());
+    }
+
+    #[test]
+    fn daemon_record_unknown_field_does_not_decode() {
+        let record = sample_record("/a", "/a/db", "ws://127.0.0.1:1");
+        let mut value = serde_json::to_value(&record).unwrap();
+        value
+            .as_object_mut()
+            .unwrap()
+            .insert("surprise".to_string(), serde_json::json!("unexpected"));
+        assert!(serde_json::from_value::<DaemonRecord>(value).is_err());
+    }
+
+    #[test]
+    fn daemon_record_debug_does_not_contain_the_hex_secret() {
+        let record = sample_record("/a", "/a/db", "ws://127.0.0.1:1");
+        let secret_hex = record.secret.clone();
+        let debug_output = format!("{record:?}");
+        assert!(!debug_output.contains(&secret_hex));
+        assert!(debug_output.contains("redacted"));
+        // Not a blanket redaction — the rest of the struct must still be legible.
+        assert!(debug_output.contains("/a"));
+    }
+
+    #[test]
+    fn discovery_stale_debug_does_not_contain_the_hex_secret() {
+        // M3 (review 2026-08-23): `raw` is the exact file bytes, which contain the secret in
+        // plain hex — a derived `Debug` on `Vec<u8>` prints every byte (as a decimal array,
+        // which round-trips back to the original text trivially), re-leaking the secret one
+        // wrapper up from `DaemonRecord`, whose own `Debug` is already redacted.
+        let record = sample_record("/proj/m3", "/proj/m3/db", "ws://127.0.0.1:1");
+        let secret_hex = record.secret.clone();
+        let raw = serde_json::to_vec(&record).unwrap();
+        assert!(
+            std::str::from_utf8(&raw).unwrap().contains(&secret_hex),
+            "sanity: the raw bytes really do contain the secret in plain text"
+        );
+
+        let discovery = Discovery::Stale { record, raw };
+        let debug_output = format!("{discovery:?}");
+        assert!(!debug_output.contains(&secret_hex));
+        assert!(debug_output.contains("bytes"), "{debug_output}");
+    }
+
+    #[test]
+    fn registry_error_corrupt_debug_does_not_contain_the_hex_secret() {
+        // M3 (review 2026-08-23): the same leak, one level up — `RegistryError::Corrupt`
+        // also carries raw bytes read off disk.
+        let record = sample_record("/proj/m3-err", "/proj/m3-err/db", "ws://127.0.0.1:1");
+        let secret_hex = record.secret.clone();
+        let raw = serde_json::to_vec(&record).unwrap();
+
+        let err = RegistryError::Corrupt {
+            path: PathBuf::from("/proj/m3-err/daemons/whatever.json"),
+            raw,
+        };
+        let debug_output = format!("{err:?}");
+        assert!(!debug_output.contains(&secret_hex));
+        assert!(debug_output.contains("bytes"), "{debug_output}");
+    }
+
+    #[test]
+    fn matches_process_compares_both_pid_and_started_at() {
+        let record = sample_record("/a", "/a/db", "ws://127.0.0.1:1");
+        assert!(record.matches_process(record.pid, record.started_at));
+        assert!(!record.matches_process(record.pid + 1, record.started_at));
+        assert!(!record.matches_process(record.pid, record.started_at + 1));
+    }
+
+    // -----------------------------------------------------------------------------------
+    // discover — unreadable garbage at the record's path (RegistryError, not a 5th variant)
+    // -----------------------------------------------------------------------------------
+
+    #[test]
+    fn discover_a_zero_byte_record_is_refused_as_corrupt() {
+        let root = TempRoot::new();
+        let dir = open_daemons_dir(&root.path).unwrap();
+        let cwd = "/proj/zero";
+        fs::write(dir.join(format!("{}.json", key_for_cwd(cwd))), b"").unwrap();
+        fs::set_permissions(
+            dir.join(format!("{}.json", key_for_cwd(cwd))),
+            fs::Permissions::from_mode(0o600),
+        )
+        .unwrap();
+
+        match discover(&root.path, cwd, "/proj/zero/db") {
+            Err(RegistryError::Corrupt { raw, .. }) => assert!(raw.is_empty()),
+            other => panic!("expected Err(Corrupt), got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn discover_malformed_json_is_refused_as_corrupt_carrying_the_raw_bytes() {
+        let root = TempRoot::new();
+        let dir = open_daemons_dir(&root.path).unwrap();
+        let cwd = "/proj/garbage";
+        let path = dir.join(format!("{}.json", key_for_cwd(cwd)));
+        fs::write(&path, b"{ not json").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+
+        match discover(&root.path, cwd, "/proj/garbage/db") {
+            Err(RegistryError::Corrupt { raw, .. }) => assert_eq!(raw, b"{ not json"),
+            other => panic!("expected Err(Corrupt), got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn discover_a_directory_where_a_record_should_be_is_refused_not_absent() {
+        let root = TempRoot::new();
+        let dir = open_daemons_dir(&root.path).unwrap();
+        let cwd = "/proj/dir";
+        fs::create_dir(dir.join(format!("{}.json", key_for_cwd(cwd)))).unwrap();
+
+        let result = discover(&root.path, cwd, "/proj/dir/db");
+        assert!(
+            matches!(result, Err(RegistryError::NotARegularFile { .. })),
+            "a directory must not read as Absent (that would let a future publish collide \
+             silently) or panic: {result:?}"
+        );
+    }
+
+    #[test]
+    fn discover_a_dangling_or_live_symlink_where_a_record_should_be_is_never_followed() {
+        let root = TempRoot::new();
+        let dir = open_daemons_dir(&root.path).unwrap();
+        let cwd = "/proj/link";
+
+        // A decoy record with recognizable, DIFFERENT content the symlink points at — if
+        // this module ever accidentally followed the link, the decoy's `cwd` would leak
+        // into the result instead of a clean refusal.
+        let decoy = dir.join("decoy.json");
+        let decoy_record = sample_record("/should/never/be/seen", "/x", "ws://127.0.0.1:1");
+        fs::write(&decoy, serde_json::to_vec(&decoy_record).unwrap()).unwrap();
+
+        symlink(&decoy, dir.join(format!("{}.json", key_for_cwd(cwd)))).unwrap();
+
+        let result = discover(&root.path, cwd, "/proj/link/db");
+        assert!(
+            matches!(result, Err(RegistryError::NotARegularFile { .. })),
+            "{result:?}"
+        );
+    }
+
+    #[test]
+    fn discover_a_0644_record_is_refused_on_read() {
+        let root = TempRoot::new();
+        let record = sample_record("/proj/loose", "/proj/loose/db", &closed_port_endpoint());
+        publish(&root.path, &record).unwrap();
+
+        let path = root
+            .path
+            .join("daemons")
+            .join(format!("{}.json", key_for_cwd(&record.cwd)));
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+
+        match discover(&root.path, &record.cwd, &record.db) {
+            Err(RegistryError::LoosePermissions { mode, .. }) => assert_eq!(mode, 0o644),
+            other => panic!("expected Err(LoosePermissions), got {other:?}"),
+        }
+    }
+
+    // -----------------------------------------------------------------------------------
+    // S12 — LoosePermissions/NotARegularFile name the manual recovery
+    // -----------------------------------------------------------------------------------
+
+    #[test]
+    fn loose_permissions_display_names_the_manual_recovery() {
+        // S12 (review 2026-08-23): both wedge variants carry no `raw`, so unlike `Corrupt`
+        // they cannot be compare-and-deleted — the message must name the manual fix.
+        let err = RegistryError::LoosePermissions {
+            path: PathBuf::from("/root/.hephaestus/daemons/-proj-a.json"),
+            mode: 0o644,
+        };
+        let message = err.to_string();
+        assert!(
+            message.contains("rm /root/.hephaestus/daemons/-proj-a.json"),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn not_a_regular_file_display_names_the_manual_recovery() {
+        let err = RegistryError::NotARegularFile {
+            path: PathBuf::from("/root/.hephaestus/daemons/-proj-a.json"),
+        };
+        let message = err.to_string();
+        assert!(
+            message.contains("rm /root/.hephaestus/daemons/-proj-a.json"),
+            "{message}"
+        );
+    }
+
+    // -----------------------------------------------------------------------------------
+    // daemons/ permission verification (spec §6.7)
+    // -----------------------------------------------------------------------------------
+
+    #[test]
+    fn a_group_writable_daemons_dir_is_refused() {
+        let root = TempRoot::new();
+        open_daemons_dir(&root.path).unwrap(); // bootstrap at 0700
+        fs::set_permissions(root.path.join("daemons"), fs::Permissions::from_mode(0o770)).unwrap();
+
+        let result = discover(&root.path, "/anything", "/anything/db");
+        assert!(
+            matches!(
+                result,
+                Err(RegistryError::Directory {
+                    reason: DirectoryReason::TooPermissive { mode: 0o770 },
+                    ..
+                })
+            ),
+            "{result:?}"
+        );
+    }
+
+    #[test]
+    fn a_symlinked_daemons_dir_is_refused() {
+        let root = TempRoot::new();
+        let elsewhere = TempRoot::new();
+        let real_dir = elsewhere.path.join("real-daemons");
+        fs::DirBuilder::new().mode(0o700).create(&real_dir).unwrap();
+
+        symlink(&real_dir, root.path.join("daemons")).unwrap();
+
+        let result = discover(&root.path, "/anything", "/anything/db");
+        assert!(
+            matches!(
+                result,
+                Err(RegistryError::Directory {
+                    reason: DirectoryReason::Symlink,
+                    ..
+                })
+            ),
+            "{result:?}"
+        );
+    }
+
+    // -----------------------------------------------------------------------------------
+    // probe — the two Constraint-15-compliant techniques
+    // -----------------------------------------------------------------------------------
+
+    #[test]
+    fn probe_against_a_listener_that_answers_correctly_returns_live() {
+        let root = TempRoot::new();
+        let cwd = "/proj/live";
+        let body = serde_json::json!({"product": "hephaestus", "cwd": cwd}).to_string();
+        let (endpoint, handle) = spawn_fake_healthz_server(body);
+
+        let record = sample_record(cwd, "/proj/live/db", &endpoint);
+        publish(&root.path, &record).unwrap();
+
+        assert_eq!(
+            discover(&root.path, cwd, "/proj/live/db").unwrap(),
+            Discovery::Live(record)
+        );
+        handle.join().expect("fake server thread must not panic");
+    }
+
+    #[test]
+    fn probe_with_wrong_product_in_the_body_is_stale() {
+        let root = TempRoot::new();
+        let cwd = "/proj/wrong-product";
+        let body = serde_json::json!({"product": "not-hephaestus", "cwd": cwd}).to_string();
+        let (endpoint, handle) = spawn_fake_healthz_server(body);
+
+        let record = sample_record(cwd, "/proj/wrong-product/db", &endpoint);
+        publish(&root.path, &record).unwrap();
+
+        assert!(matches!(
+            discover(&root.path, cwd, "/proj/wrong-product/db").unwrap(),
+            Discovery::Stale { .. }
+        ));
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn probe_with_mismatched_cwd_in_the_body_is_stale() {
+        let root = TempRoot::new();
+        let cwd = "/proj/wrong-cwd";
+        let body =
+            serde_json::json!({"product": "hephaestus", "cwd": "/some/other/project"}).to_string();
+        let (endpoint, handle) = spawn_fake_healthz_server(body);
+
+        let record = sample_record(cwd, "/proj/wrong-cwd/db", &endpoint);
+        publish(&root.path, &record).unwrap();
+
+        assert!(matches!(
+            discover(&root.path, cwd, "/proj/wrong-cwd/db").unwrap(),
+            Discovery::Stale { .. }
+        ));
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn probe_with_a_garbage_endpoint_is_stale_without_a_network_call() {
+        let root = TempRoot::new();
+        let record = sample_record("/proj/garbage-endpoint", "/x/db", "not-a-url-at-all");
+        publish(&root.path, &record).unwrap();
+
+        assert!(matches!(
+            discover(&root.path, &record.cwd, &record.db).unwrap(),
+            Discovery::Stale { .. }
+        ));
+    }
+
+    #[test]
+    fn probe_with_a_malformed_stored_secret_is_stale_without_a_network_call() {
+        let root = TempRoot::new();
+        let mut record = sample_record(
+            "/proj/bad-secret",
+            "/proj/bad-secret/db",
+            &closed_port_endpoint(),
+        );
+        record.secret = "not valid hex".to_string();
+        publish(&root.path, &record).unwrap();
+
+        assert!(matches!(
+            discover(&root.path, &record.cwd, &record.db).unwrap(),
+            Discovery::Stale { .. }
+        ));
+    }
+
+    #[test]
+    fn probe_returns_promptly_when_the_peer_holds_the_socket_open_after_a_complete_200() {
+        // S6 (review 2026-08-23): before the `read_bounded` fix, this test would only pass
+        // at the very edge of `PROBE_TIMEOUT` (or not at all) because `read_bounded` waited
+        // for EOF, a byte cap, or the deadline — never "a complete Content-Length body" — so
+        // a `/healthz` responder that answers correctly and then legitimately keeps the
+        // socket open (no `Connection: close`) made the daemon permanently undiscoverable.
+        let root = TempRoot::new();
+        let cwd = "/proj/holds-open";
+        let body = serde_json::json!({"product": "hephaestus", "cwd": cwd}).to_string();
+        let (endpoint, handle) = spawn_fake_healthz_server_that_holds_the_socket_open(body);
+
+        let record = sample_record(cwd, "/proj/holds-open/db", &endpoint);
+        publish(&root.path, &record).unwrap();
+
+        let started = Instant::now();
+        let result = discover(&root.path, cwd, "/proj/holds-open/db").unwrap();
+        let elapsed = started.elapsed();
+
+        assert_eq!(result, Discovery::Live(record));
+        assert!(
+            elapsed < PROBE_TIMEOUT / 2,
+            "probe must return as soon as a complete Content-Length body has arrived, not \
+             wait for EOF or the deadline: took {elapsed:?}"
+        );
+        handle.join().expect("fake server thread must not panic");
+    }
+}
