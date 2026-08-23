@@ -156,7 +156,7 @@ table is one of these being a pure function.
 |---|---|---|
 | `lib.rs` | `Listener`, `GatewayConfig`, `GatewayError`; the accept loop and the admission handoff | no — threads and sockets |
 | `http.rs` | `parse_head`, `RequestHead`, percent-decoding, the response writers | **yes** |
-| `route.rs` | the §4.2 table, `Route`, `route(method, path)` | **yes** |
+| `route.rs` | the §4.2 table, `Route`, `route(method, path, has_upgrade_headers)` | **yes** |
 | `fence.rs` | `FenceConfig`, `Verdict`, `fence::decide` | **yes** |
 | `auth.rs` | `Secret` (mint, redacted `Debug`, constant-time eq), `auth::check`, the subprotocol grammar | **yes** except the `/dev/urandom` read |
 | `ws.rs` | the `101`, `WsReader`, `WsWriter`, `WsWrite` behind the §2.4 mutex, close codes | reader/writer are pure over an in-memory duplex |
@@ -475,6 +475,12 @@ Role::Server, None)` take over with no re-read and no peek.
 Exact-match first, then the single fallback. Deliberately a `&[(&str, Route)]` slice, not a map
 (the determinism rule).
 
+The table's `/rpc` row depends on more than method and path alone — whether the request already
+carries a valid `Upgrade: websocket` header. `route(method, path, has_upgrade_headers) -> Route`
+takes that as a third, precomputed argument rather than parsing headers itself; the caller
+(`http.rs`'s `is_websocket_upgrade(&RequestHead)`, Task 3) computes it and hands in the one bit
+`route` needs. The parameter is inert for every row but `/rpc`.
+
 | Target | Method | Behaviour |
 |---|---|---|
 | `/rpc` | `GET` **with** a valid `Upgrade: websocket` | `101`, then §2.3's admission decision |
@@ -482,7 +488,7 @@ Exact-match first, then the single fallback. Deliberately a `&[(&str, Route)]` s
 | `/rpc` | anything else | `405`, `Allow: GET` |
 | `/healthz` | `GET`, `HEAD` | `200 application/json` — the probe body (§6.4). Auth-gated like everything else. |
 | `/healthz` | anything else | `405`, `Allow: GET, HEAD` |
-| `/blob/{hash}` | — | **Reserved, not served in v1.** `ContentBlock::Image`'s content-addressed bytes are gui.md §8 stage 6; protocol-amendments-gui.md Ruling B3a names this route as the browser-only accelerator beside `blob/get`. It is listed here so it is reserved from the SPA fallback from day one, exactly as openclaw reserves its namespaces (`src/gateway/control-ui-routing.ts:65-97`) — a stage-6 route that stage 1 answers with `index.html` is a bug waiting for a schedule. |
+| `/blob/{hash}` | — | **Reserved, not served in v1.** `ContentBlock::Image`'s content-addressed bytes are gui.md §8 stage 6; protocol-amendments-gui.md Ruling B3a names this route as the browser-only accelerator beside `blob/get`. It is listed here so it is reserved from the SPA fallback from day one, exactly as openclaw reserves its namespaces (`src/gateway/control-ui-routing.ts:65-97`) — a stage-6 route that stage 1 answers with `index.html` is a bug waiting for a schedule. This reserves the whole `/blob` namespace, including the bare path with no trailing slash and no hash — a plain `GET /blob` is the plain GET of that namespace and must never reach the SPA fallback. |
 | everything else | `GET`, `HEAD` | static assets (§7) |
 | everything else | anything else | `405`, `Allow: GET, HEAD`. deepseek's fallback does the same (`packages/host/frontend-static/src/index.ts:101-105`). |
 
@@ -493,6 +499,9 @@ descendant" can never be answered with HTML (`src/gateway/control-ui-routing.ts:
 that property for free from having exactly two reserved paths and an exact-match table — but it
 is the property, not the smallness, that matters: the day a third route appears it must be
 reserved from the fallback in the same change.
+
+`method` is matched case-sensitively — `"get"` is not `"GET"` (RFC 7231 §4.1) — and so is
+`path`, as an opaque string; neither is normalized before the table lookup.
 
 ---
 
@@ -1460,7 +1469,7 @@ the crate, and it is most of the crate *because* the seams were drawn to make it
 | `fence::decide(&RequestHead, &FenceConfig) -> Verdict` | the full cross-product of `Host` × `Origin` × `Sec-Fetch-Site`, including: absent `Origin` passes; `Origin` present and mismatched fails; `Host: evil.com` fails **even with a good secret**; `Host` naming the wrong port fails; `Sec-Fetch-Site: cross-site` fails; `--dev-origin` admits exactly one extra value and no wildcard |
 | `auth::check(&RequestHead, &Secret) -> Verdict` | missing subprotocol; wrong secret; right secret; a secret of the right length differing in the last byte (the constant-time path); the echoed subprotocol is `hephaestus.v1` and **never** contains the secret |
 | `Secret` | `Debug` renders `Secret(<redacted>)`; the type has no `Display`; a `DaemonRecord` `Debug` does not contain the hex |
-| `route(method, path) -> Route` | the whole §4.2 table, including `426` on a bare `GET /rpc` and `405` with a correct `Allow` |
+| `route(method, path, has_upgrade_headers) -> Route` | the whole §4.2 table, including `426` on a bare `GET /rpc` and `405` with a correct `Allow` |
 | `assets::lookup(path)` | hit; miss with a listed extension → `404`; miss without → `index.html`; `..` and encoded traversal → `403`; `.html` miss → `index.html` (the openclaw exclusion); empty table → `503` |
 | `WsReader` / `WsWriter` over an in-memory duplex | one message per frame; **two newline-joined messages in one frame** (the §3.1 lenient read); a payload with a trailing newline yields no blank line; a message split across continuation frames; a binary frame → `Close(1003)`; a Ping → a Pong; over-cap → `Close(1009)`; `flush()` with a newline-free buffer → `InvalidData` |
 | `Registry` over a temp `HEPH_STATE_DIR` | publish/read round trip; the created file's mode is exactly `0600` and the directory's `0700`; a second `publish` of the same key returns `Taken` and leaves the first record byte-identical (the `hard_link` exclusivity, proven without spawning anything); `remove_if_unchanged` refuses when the bytes differ; a record whose `cwd` differs reads as `Foreign`; a group-writable `daemons/` is refused (§6.7) |

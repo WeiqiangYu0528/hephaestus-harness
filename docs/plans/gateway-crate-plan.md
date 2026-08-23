@@ -386,8 +386,12 @@ that `405` always carries the right `Allow`.
 
 **Files:** `crates/gateway/src/route.rs`.
 
-Spec §4.2, exactly: `route(method, path) -> Route` over a `&[(&str, Route)]` slice, exact-match
-first and then the single fallback — a slice, never a map (Constraint 7). `Route` names
+Spec §4.2: `route(method, path, has_upgrade_headers) -> Route` over a `&[(&str, Route)]` slice,
+exact-match first and then the single fallback — a slice, never a map (Constraint 7). The third
+argument is the one precomputed bit `/rpc`'s row needs — whether the request already carries a
+valid `Upgrade: websocket` header — computed by `is_websocket_upgrade(&RequestHead)` in
+`http.rs` (Task 3) and handed in by the caller; `route` parses no header list itself (Amendment
+A13). `Route` names
 `Upgrade` (`GET /rpc` with a valid `Upgrade: websocket`), `UpgradeRequired` (`GET /rpc` without
 it → `426`), `Health` (`GET`/`HEAD /healthz`), `Reserved` (`/blob/{hash}`), `Asset`, and
 `MethodNotAllowed { allow }`.
@@ -1322,6 +1326,74 @@ without renumbering citations from the tasks above.)*
 compile.** `Duration` implements `Div<u32>`, not `Div<Duration>` — reviewer compile-tested.
 *Replacement:* `.as_secs()` on both sides of the division, or `div_duration_f64`. Both stay
 `Duration`; this is a Task 12 prose fix, applied when Task 12 runs.
+
+**A12 — §4.2's `/blob/{hash}` reservation is a namespace rule, not a literal-string match, and
+`route.rs`'s fallback originally missed the bare path.** `GET /blob` (no trailing slash, no
+hash) matched neither the exact-match table nor the `starts_with("/blob/")` guard, so it fell
+through to the asset lookup: with the asset table empty that is `503`, and once `web/dist`
+exists it is a miss with no extension, which §7.3 answers `200 index.html` — the exact SPA
+answer §4.2 rules out for this route. The spec's own rationale already names the namespace
+property ("exactly as openclaw reserves its namespaces … a plain GET or a malformed descendant
+can never be answered with HTML"); the literal target `/blob/{hash}` in the table is shorthand
+for that property, not the boundary of it, and `GET /blob` is the plain GET of that namespace.
+*Replacement, §4.2's `/blob/{hash}` row, appended:* "*This reserves the whole `/blob` namespace,
+including the bare path with no trailing slash and no hash — a plain `GET /blob` is the plain
+GET of that namespace and must never reach the SPA fallback.*"
+*Applies to:* Task 4, already landed — `crates/gateway/src/route.rs`'s fallback guard is
+`path == "/blob" || path.starts_with("/blob/")`, and its table-driven test's `/blob` row now
+expects `Reserved`.
+
+**A13 — Task 4's opening line and gateway-crate.md's own citations (§1.3's module map, §13.1's
+test table) assert a two-argument `route`, which is not what was implemented.** The shipped
+signature is `route(method, path, has_upgrade_headers: bool) -> Route`
+(`crates/gateway/src/route.rs:110`). §4.2's table gives `GET /rpc` two different answers
+depending on a fact the path and method alone don't carry — whether the request already has a
+valid `Upgrade: websocket` header — and `route` parses no headers itself, so it must take that
+fact as an argument.
+*Ruling, on review (upheld):* keep the third parameter rather than the alternative — `route`
+returns a bare `Upgrade` for any `GET /rpc`, and the caller checks headers itself before
+treating the socket as a WebSocket. The two shapes fail in opposite directions. With the
+parameter, a caller that forgets to compute `has_upgrade_headers` and leaves it `false` gets
+`UpgradeRequired` → `426`: fail-safe. Without it, a caller that forgets the header check in
+Task 11 hands a plain `GET /rpc` socket straight to `WebSocket::from_raw_socket` and writes a
+`101` to a request that never asked to upgrade: fail-open, and the `Route::Upgrade` variant
+would misname the request that produced it. This does not reopen the module's "knows nothing
+about auth" claim: auth is a gate ordered strictly before routing (module doc's opening
+paragraph), while upgrade-ness is part of §4.2's own routing key — the `/rpc` row is defined in
+terms of it — taken as one precomputed bit rather than a header list.
+*Replacement:*
+- `gateway-crate-plan.md:389` — "`route(method, path) -> Route`" → "`route(method, path,
+  has_upgrade_headers) -> Route`", plus a clause naming the third argument (applied in place).
+- `gateway-crate.md:159` — "`route(method, path)`" → "`route(method, path,
+  has_upgrade_headers)`".
+- `gateway-crate.md:1463` — "`route(method, path) -> Route`" → "`route(method, path,
+  has_upgrade_headers) -> Route`".
+- `gateway-crate.md` §4.2 — new sentence naming the third argument and stating that the caller
+  (`http.rs`'s `is_websocket_upgrade(&RequestHead)`, Task 3) computes it.
+*Applies to:* Task 4, already landed with the three-argument signature; this amendment brings
+the citations into agreement with the code instead of leaving them stale (CLAUDE.md).
+
+**A14 — `route.rs`'s `TABLE` overloaded `Route` as both the exact-match family tag and the
+final result, so its own `match` needed an `unreachable!()` arm for the `Route` variants
+`TABLE` never seeds.** Task 4's Done criterion ("adding a route means adding a row and a test
+row") is meant as a compile-time guarantee; seeding `TABLE` with a `Reserved` or `Asset` row
+followed that literally and instead produced a runtime panic in the request path (and, since
+`route` returns before writing any response, a dropped socket with no bytes sent).
+*Replacement, appended to Task 4:* "*`TABLE`'s second column is a private `Exact` enum (`Rpc`,
+`Health`), not `Route` (`route.rs:78-89`). This makes the exact-match `match` in `route`
+exhaustive over two variants with no `unreachable!()` arm, so seeding `TABLE` with anything
+`Exact` doesn't yet name is a compile error, not a panic.*"
+*Applies to:* Task 4, already landed.
+
+**A15 — §4.2 never states that the table's method and path comparisons are case-sensitive.**
+`route("get", "/rpc", true)` and `route("GET", "/RPC", true)` were both untested and
+unspecified; the implementation (plain `==` / `starts_with` over `&str`) is case-sensitive,
+correctly per RFC 7231 §4.1 for methods, but nothing said so before this pass.
+*Replacement, §4.2, appended after the "`/rpc` is an exact path, never a prefix." paragraph:*
+"*`method` is matched case-sensitively — `"get"` is not `"GET"` (RFC 7231 §4.1) — and so is
+`path`, as an opaque string; neither is normalized before the table lookup.*"
+*Applies to:* Task 4, already landed; its test-driven table gains the lowercase-method and
+uppercase-path rows this amendment documents.
 
 ---
 
