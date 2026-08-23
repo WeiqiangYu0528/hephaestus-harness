@@ -16,18 +16,30 @@
 //! failure, and every test below that needs a populated table uses a hand-written fixture
 //! instead (plan Task 8's "tests first, against a fixture table").
 //!
-//! # Reuse across a configured root (S5, review 2026-08-23)
+//! # One decision table, two sources (J3, review 2026-08-24)
 //!
 //! [`mime_for`], [`STATIC_ASSET_EXTENSIONS`], [`extension_of`], [`is_path_traversal`] and
-//! `serve_from` are `pub(crate)`, not private: spec §7.5's `--assets DIR` (Task 11, not yet
-//! implemented in this checkout) reads a live directory instead of [`ASSETS`], but must answer
-//! with the exact same status-code table (§7.2), the exact same extension set (§7.3), the exact
-//! same MIME map, and the exact same traversal check (§7.5 calls for "a real traversal check",
-//! not a second one) — one of which is a safety rule. Before this pass, nothing stopped Task 11
-//! from being written against private copies of all five, guaranteed to drift out of sync one
-//! at a time. [`AssetSource`] closes the one gap `pub(crate)` alone could not: which caller gets
-//! the immutable `Cache-Control` (§7.4) is now a parameter [`cache_control_for`] matches on, not
-//! a doc comment asking a future caller to route around it.
+//! [`serve_from`] are `pub(crate)`, not private, and [`Asset`] carries a lifetime parameter
+//! (`Asset<'a>`, with the real embedded table typed `&[Asset<'static>]`): spec §7.5's
+//! `--assets DIR` (`lib.rs`'s `Listener`) reads a live directory instead of [`ASSETS`], and
+//! answers with the exact same status-code table (§7.2), the exact same extension set (§7.3),
+//! the exact same MIME map, and the exact same traversal check (§7.5 calls for "a real
+//! traversal check", not a second one) — one of which is a safety rule — because it calls
+//! [`serve_from`] itself, against a table built fresh per request from bytes read off disk
+//! (`Asset`'s lifetime is what makes a non-`'static` table possible at all). A prior pass made
+//! every primitive `pub(crate)` for exactly this reuse but left [`Asset`] permanently
+//! `'static`-only, which meant `lib.rs` could not actually call [`serve_from`] — a per-request
+//! disk read cannot produce a `'static` slice without leaking it — so it grew a second,
+//! independent ~120-line implementation of this whole module's decision table instead. That
+//! implementation and this one then drifted (the `503` row and the traversal check both
+//! diverged and were separately repatched), which is what this pass closes: `lib.rs` now
+//! builds a one-element (or empty) per-request `&[Asset]` from owned bytes and calls
+//! [`serve_from`] directly, so every rule below has exactly one implementation and one set of
+//! tests, shared rather than mirrored. [`AssetSource`] is the other half of that reuse: which
+//! caller gets the immutable `Cache-Control` (§7.4), and which gets the `503` body naming
+//! `--assets` instead of the build command, are both parameters [`cache_control_for`] and
+//! [`serve_from`]'s own empty-table branch match on, not a doc comment asking a future caller
+//! to route around them.
 //!
 //! `build.rs`'s own asset-collecting function is reused in the other direction, for the same
 //! reason — see that file's module doc and
@@ -43,21 +55,31 @@ use crate::http::{write_200, write_200_head, write_403, write_404, write_405, wr
 // Asset / ASSETS
 // -----------------------------------------------------------------------------------------
 
-/// One file embedded from the built `web/dist` bundle (spec §7.1's ruling — this struct's
-/// three fields are the spec's own shape, verbatim).
+/// One servable file — either embedded from the built `web/dist` bundle (spec §7.1's ruling —
+/// this struct's three fields are the spec's own shape, verbatim) or, since J3 (review
+/// 2026-08-24), read fresh off disk for one `--assets DIR` request. `'a` is `'static` for the
+/// former ([`ASSETS`]'s own element type) and tied to one request's own owned buffer for the
+/// latter — the lifetime parameter is exactly what lets [`serve_from`] serve both from the same
+/// function: a per-request table of owned bytes can never be `'static`, so before this pass
+/// `lib.rs` could not build one at all and had to reimplement this module's decision table
+/// instead of calling into it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Asset {
+pub struct Asset<'a> {
     /// The URL-absolute path this asset answers, e.g. `/assets/index-b41f9c2a.js` or
-    /// `/index.html` — always `build.rs`'s `/`-prefixed relative path from `web/dist`'s root,
-    /// never the requested path verbatim (the SPA fallback serves this same field's
-    /// `"/index.html"` for many different requested paths).
-    pub path: &'static str,
-    /// The `Content-Type` this asset is served with (spec §7.2), computed by [`mime_for`] at
-    /// compile time from the file's extension.
+    /// `/index.html` — always `/`-prefixed, never the requested path verbatim (the SPA
+    /// fallback serves this same field's `"/index.html"` for many different requested paths).
+    /// For [`ASSETS`], `build.rs`'s own relative path from `web/dist`'s root; for a configured
+    /// root, the requested path itself (or `"/index.html"` for the fallback), borrowed, since
+    /// unlike `mime` it is never computed — only looked up.
+    pub path: &'a str,
+    /// The `Content-Type` this asset is served with (spec §7.2), computed by [`mime_for`] —
+    /// at compile time for [`ASSETS`], per request for a configured root. Always `'static`:
+    /// [`mime_for`] returns one of a fixed set of string literals regardless of caller.
     pub mime: &'static str,
-    /// The file's bytes, embedded via `include_bytes!` — a compile-time constant, never read
-    /// from disk at runtime.
-    pub bytes: &'static [u8],
+    /// The file's bytes — `include_bytes!`, a compile-time constant, for [`ASSETS`]; read
+    /// fresh from disk per request for a configured root (spec §7.5's whole point: a rebuild
+    /// is visible without restarting the daemon).
+    pub bytes: &'a [u8],
 }
 
 /// Spec §7's `Content-Type` for one file extension — no leading `.`, matching
@@ -73,17 +95,13 @@ pub struct Asset {
 /// `web/dist` happens to contain that spec §7.3 never named, or no extension at all — is
 /// `application/octet-stream`, the standard "unknown binary" default (RFC 2046 §4.5.1).
 ///
-/// `pub(crate)` (S5, review 2026-08-23) so `Listener` (plan Task 11, `lib.rs`) can compute the
-/// right `Content-Type` for a `--assets DIR` hit without a second, hand-maintained copy of this
-/// table — see the module doc's "Reuse across a configured root" section.
-///
-/// `#[allow(dead_code)]`: this function's only non-test caller is inside the generated
-/// [`ASSETS`] literal — one `mime_for(..)` call per embedded file. `web/dist` does not exist
-/// in this repository yet (Global Constraint 13), so that literal is `&[]` and the loop in
-/// `build.rs` that would emit those calls never runs; a plain (non-test) build of this crate
-/// therefore sees zero callers today. This stops being dead code, with no change needed here,
-/// the moment `web/dist` exists and the generated table is non-empty.
-#[allow(dead_code)]
+/// `pub(crate)` (S5, review 2026-08-23) so `Listener` (`lib.rs`) can compute the right
+/// `Content-Type` for a `--assets DIR` hit without a second, hand-maintained copy of this
+/// table — see the module doc's "One decision table, two sources" section. Two real callers as
+/// of J3 (review 2026-08-24): the generated [`ASSETS`] literal (one `mime_for(..)` call per
+/// embedded file — `&[]` in this checkout, since `web/dist` does not exist yet, Global
+/// Constraint 13) and `lib.rs`'s configured-root path, which calls this directly to build each
+/// request's own [`Asset`].
 pub(crate) const fn mime_for(extension: &str) -> &'static str {
     match extension.as_bytes() {
         b"js" | b"mjs" => "text/javascript",
@@ -116,7 +134,11 @@ pub(crate) const fn mime_for(extension: &str) -> &'static str {
 /// ruling, not a settled ambiguity — spec §7.3 never states whether this set is case-folded,
 /// and Global Constraint 18 says a ruling the spec does not make is a question to raise, not
 /// one this module should decide quietly; raised for the maintainer as Amendment A24
-/// (`docs/plans/gateway-crate-plan.md`, S15, review 2026-08-23) rather than changed here.
+/// (`docs/plans/gateway-crate-plan.md`, S15, review 2026-08-23) rather than changed here. Before
+/// J3 (review 2026-08-24) this question had two homes — this set was consulted from here AND
+/// from `lib.rs`'s independent `serve_configured` — so a future case-folding ruling would have
+/// had to be applied in both places to actually take effect; [`serve_from`] is now the only
+/// caller of this set for both sources, so the ruling, whenever it lands, has one home too.
 ///
 /// `pub(crate)` (S5, review 2026-08-23) — see [`mime_for`]'s doc.
 pub(crate) const STATIC_ASSET_EXTENSIONS: &[&str] = &[
@@ -146,7 +168,8 @@ pub(crate) const STATIC_ASSET_EXTENSIONS: &[&str] = &[
 /// 7). Each entry's `bytes` is `include_bytes!`, so this table is a compile-time constant with
 /// no runtime file IO — and, per Global Constraint 13, empty rather than absent when
 /// `web/dist` does not exist (true of this checkout today: see the module doc).
-pub static ASSETS: &[Asset] = include!(concat!(env!("OUT_DIR"), "/gateway_assets_generated.rs"));
+pub static ASSETS: &[Asset<'static>] =
+    include!(concat!(env!("OUT_DIR"), "/gateway_assets_generated.rs"));
 
 // -----------------------------------------------------------------------------------------
 // lookup
@@ -159,7 +182,7 @@ pub static ASSETS: &[Asset] = include!(concat!(env!("OUT_DIR"), "/gateway_assets
 /// when `table` is sorted by `path` ascending — true of [`ASSETS`] by construction and pinned
 /// by this module's own tests, and true of every fixture below by explicit assertion rather
 /// than by hoping nobody edits one out of order later.
-pub fn lookup<'a>(table: &'a [Asset], path: &str) -> Option<&'a Asset> {
+pub fn lookup<'t, 'a>(table: &'t [Asset<'a>], path: &str) -> Option<&'t Asset<'a>> {
     table
         .binary_search_by(|asset| asset.path.cmp(path))
         .ok()
@@ -170,27 +193,31 @@ pub fn lookup<'a>(table: &'a [Asset], path: &str) -> Option<&'a Asset> {
 // Caching (spec §7.4) and path classification (spec §7.2, §7.3)
 // -----------------------------------------------------------------------------------------
 
-/// Where an [`Asset`] table being served came from — consulted only by [`cache_control_for`]
-/// (S5, review 2026-08-23). Before this type existed, the only thing stopping a `--assets DIR`
-/// root from getting the immutable header was a doc comment on `cache_control_for` telling a
-/// future caller to route around it — unenforceable, and Task 11 could not have honored it
-/// anyway without reimplementing this module's whole decision table (see the module doc's
-/// "Reuse across a configured root" section). `pub(crate)` so `Listener` (Task 11, `lib.rs`)
-/// can name it.
+/// Where an [`Asset`] table being served came from — consulted by [`cache_control_for`] (S5,
+/// review 2026-08-23) and, since J3 (review 2026-08-24), by [`serve_from`]'s own empty-table
+/// branch. Before this type existed, the only thing stopping a `--assets DIR` root from getting
+/// the immutable header was a doc comment on `cache_control_for` telling a future caller to
+/// route around it — unenforceable, and `lib.rs` could not have honored it anyway without
+/// reimplementing this module's whole decision table (see the module doc's "One decision
+/// table, two sources" section). `pub(crate)` so `Listener` (`lib.rs`) can name it — true only
+/// after J3: before it, `lib.rs` named neither this type nor [`serve_from`] at all, despite
+/// both already being `pub(crate)` for exactly this reuse.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum AssetSource {
+pub(crate) enum AssetSource<'a> {
     /// The compile-time embedded `web/dist` table ([`ASSETS`]) — the only source whose naming
     /// is our own build's contract (spec §7.4), and therefore the only one eligible for the
     /// immutable `Cache-Control`.
     Embedded,
-    /// A `--assets DIR` root read from disk at runtime (spec §7.5, Task 11). Never gets the
-    /// immutable header, regardless of the served path.
-    ///
-    /// `#[allow(dead_code)]`: constructed only by this module's own tests today — `Listener`,
-    /// this variant's real caller, is plan Task 11 and does not exist in this checkout. Same
-    /// shape as [`mime_for`]'s `#[allow(dead_code)]`, for the same reason.
-    #[allow(dead_code)]
-    Configured,
+    /// A `--assets DIR` root read from disk at runtime (spec §7.5). Never gets the immutable
+    /// header, regardless of the served path. Carries the configured directory itself so
+    /// [`serve_from`]'s empty-table `503` can name the flag responsible, the same way
+    /// [`BUNDLE_NOT_BUILT`] names the build command for [`AssetSource::Embedded`] — one
+    /// `write_503` call site for both, with source-specific wording rather than a second one.
+    Configured {
+        /// The `--assets DIR` value, unresolved beyond whatever the caller already
+        /// canonicalized — used only for the `503` body's own display text.
+        dir: &'a Path,
+    },
 }
 
 /// Spec §7.4's two `Cache-Control` values, chosen from the *served* asset's own path — never
@@ -199,20 +226,36 @@ pub(crate) enum AssetSource {
 /// `/dashboard` serves `/index.html`'s bytes, and must carry `/index.html`'s `no-cache`, not
 /// something derived from `/dashboard`.
 ///
-/// A **configured** root (`source == `[`AssetSource::Configured`]`, `--assets DIR`, Task 11)
-/// never reaches the immutable branch, structurally: the `match` below only ever returns the
-/// immutable value for [`AssetSource::Embedded`], so there is no `served_path` a `Configured`
-/// caller could pass that would get it — this function can no longer "grow a trust-the-caller
-/// flag that widens the immutable branch" by accident, because there is no flag, only the enum
-/// spec §7.4 already requires the caller to have. Spec §7.4's reason: immutable caching is safe
-/// only for a root whose naming *is* our own build's contract, which a `--assets DIR` root
-/// cannot promise. See `tests::configured_source_never_gets_the_immutable_header` below.
-fn cache_control_for(served_path: &str, source: AssetSource) -> &'static str {
+/// A **configured** root ([`AssetSource::Configured`], `--assets DIR`) never reaches the
+/// immutable branch, structurally: the `match` below only ever returns the immutable value for
+/// [`AssetSource::Embedded`], so there is no `served_path` a `Configured` caller could pass
+/// that would get it — this function can no longer "grow a trust-the-caller flag that widens
+/// the immutable branch" by accident, because there is no flag, only the enum spec §7.4 already
+/// requires the caller to have. Spec §7.4's reason: immutable caching is safe only for a root
+/// whose naming *is* our own build's contract, which a `--assets DIR` root cannot promise. See
+/// `tests::configured_source_never_gets_the_immutable_header` below.
+fn cache_control_for(served_path: &str, source: AssetSource<'_>) -> &'static str {
     match source {
         AssetSource::Embedded if served_path.starts_with("/assets/") => {
             "public, max-age=31536000, immutable"
         }
         _ => "no-cache",
+    }
+}
+
+/// The `503` body naming the flag responsible for a configured root that cannot serve
+/// anything (spec §7.5: "Same routing, same status codes" as the embedded path) — the
+/// [`AssetSource::Configured`] counterpart to [`BUNDLE_NOT_BUILT`], selected by [`serve_from`]'s
+/// own empty-table branch so the two 503 bodies share one call site instead of one being a
+/// second, independently-maintained copy (J3, review 2026-08-24: this is the exact shape the
+/// row had already drifted in once before this pass).
+fn service_unavailable_body(source: AssetSource<'_>) -> String {
+    match source {
+        AssetSource::Embedded => BUNDLE_NOT_BUILT.to_string(),
+        AssetSource::Configured { dir } => format!(
+            "--assets directory is missing or empty: {} (check the --assets flag)",
+            dir.display()
+        ),
     }
 }
 
@@ -308,14 +351,17 @@ pub fn serve(w: &mut dyn Write, method: &str, path: &str) -> io::Result<()> {
 }
 
 /// [`serve`]'s logic against an explicit `table` and [`AssetSource`], so tests never need a
-/// built bundle (plan Task 8: "tests first, against a fixture table") and so a future
-/// `--assets DIR` caller (Task 11) can reuse this exact decision table instead of
-/// reimplementing it — see the module doc's "Reuse across a configured root" section (S5,
-/// review 2026-08-23). `pub(crate)` for that reuse; `source` is threaded straight through to
-/// [`respond_hit`]/[`cache_control_for`] and never inspected here.
-pub(crate) fn serve_from(
-    table: &[Asset],
-    source: AssetSource,
+/// built bundle (plan Task 8: "tests first, against a fixture table") and so `--assets DIR`
+/// (`lib.rs`'s `Listener`) can reuse this exact decision table instead of reimplementing it —
+/// see the module doc's "One decision table, two sources" section (J3, review 2026-08-24).
+/// `pub(crate)` for that reuse; `source` is threaded straight through to
+/// [`respond_hit`]/[`cache_control_for`]/[`service_unavailable_body`] and never otherwise
+/// inspected here. `table` need not be `ASSETS` itself, or even `'static` — `lib.rs` builds a
+/// one-element (or empty) table per request from bytes it just read off disk, which is exactly
+/// what [`Asset`]'s lifetime parameter exists to allow.
+pub(crate) fn serve_from<'a>(
+    table: &[Asset<'a>],
+    source: AssetSource<'a>,
     w: &mut dyn Write,
     method: &str,
     path: &str,
@@ -327,7 +373,7 @@ pub(crate) fn serve_from(
         return write_403(w);
     }
     if table.is_empty() {
-        return write_503(w, BUNDLE_NOT_BUILT);
+        return write_503(w, &service_unavailable_body(source));
     }
 
     let head_only = method == "HEAD";
@@ -349,9 +395,9 @@ pub(crate) fn serve_from(
 /// 2026-08-23).
 fn respond_hit(
     w: &mut dyn Write,
-    asset: &Asset,
+    asset: &Asset<'_>,
     head_only: bool,
-    source: AssetSource,
+    source: AssetSource<'_>,
 ) -> io::Result<()> {
     let cache_control = cache_control_for(asset.path, source);
     if head_only {
@@ -368,7 +414,7 @@ mod tests {
     /// A fixture mirroring a real (tiny) `web/dist` — sorted by construction. Verified sorted
     /// by `fixture_is_sorted_by_construction` below rather than assumed silently: a future
     /// edit to this list is exactly the kind of thing that could quietly desync it.
-    const FIXTURE: &[Asset] = &[
+    const FIXTURE: &[Asset<'static>] = &[
         Asset {
             path: "/assets/index-b41f9c2a.js",
             mime: "text/javascript",
@@ -393,7 +439,7 @@ mod tests {
 
     /// A fixture with no `/index.html` at all, for the defensive "non-empty table, but the
     /// fallback target itself is missing" case.
-    const FIXTURE_NO_INDEX: &[Asset] = &[Asset {
+    const FIXTURE_NO_INDEX: &[Asset<'static>] = &[Asset {
         path: "/assets/app.js",
         mime: "text/javascript",
         bytes: b"x",
@@ -461,7 +507,7 @@ mod tests {
 
     #[test]
     fn lookup_on_a_single_entry_table_hits_and_misses_correctly() {
-        let single: &[Asset] = &[Asset {
+        let single: &[Asset<'static>] = &[Asset {
             path: "/only.txt",
             mime: "text/plain",
             bytes: b"x",
@@ -819,6 +865,27 @@ mod tests {
         assert!(text.contains("cd web && npm run build"));
     }
 
+    /// J3 (review 2026-08-24): the configured-root counterpart of the test above, exercised
+    /// directly against `serve_from` rather than only observed end to end through `lib.rs`'s
+    /// `configured_assets_dir_missing_or_empty_answers_503_naming_the_flag` — this is the unit
+    /// test that pins `service_unavailable_body`'s own source-specific wording at the function
+    /// that actually implements it.
+    #[test]
+    fn empty_table_for_a_configured_source_is_503_naming_the_assets_flag() {
+        let dir = std::path::Path::new("/some/configured/dir");
+        let mut buf = Vec::new();
+        serve_from(&[], AssetSource::Configured { dir }, &mut buf, "GET", "/").unwrap();
+        let text = String::from_utf8(buf).unwrap();
+        assert!(text.starts_with("HTTP/1.1 503 Service Unavailable\r\n"));
+        assert!(text.contains("--assets"));
+        assert!(text.contains("/some/configured/dir"));
+        assert!(
+            !text.contains("cd web && npm run build"),
+            "a configured root's 503 must name the flag, not the embedded path's build \
+             command: {text:?}"
+        );
+    }
+
     #[test]
     fn serve_against_the_real_empty_assets_table_is_also_503() {
         // The public entry point, over the REAL `ASSETS` — empty in this checkout (no
@@ -937,10 +1004,11 @@ mod tests {
         // S5, review 2026-08-23: a `--assets DIR` root (AssetSource::Configured) must never
         // reach the immutable branch, even for a path under `/assets/` that would get it from
         // the embedded table — this is the structural guarantee `AssetSource` exists for.
+        let dir = std::path::Path::new("/configured/root");
         let mut buf = Vec::new();
         serve_from(
             FIXTURE,
-            AssetSource::Configured,
+            AssetSource::Configured { dir },
             &mut buf,
             "GET",
             "/assets/index-b41f9c2a.js",
@@ -953,7 +1021,7 @@ mod tests {
         // Directly against `cache_control_for` too, so the guarantee is pinned at the unit
         // that actually implements it, not only observed through one `serve_from` call.
         assert_eq!(
-            cache_control_for("/assets/index-b41f9c2a.js", AssetSource::Configured),
+            cache_control_for("/assets/index-b41f9c2a.js", AssetSource::Configured { dir }),
             "no-cache"
         );
     }

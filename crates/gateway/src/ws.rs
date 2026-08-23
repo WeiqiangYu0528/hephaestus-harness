@@ -46,15 +46,25 @@
 //! (one `send` call, see [`WsReader::reply`] and [`WsWriter::emit_frame`]) is the whole of what
 //! it protects, and nothing downstream depends on holding it any longer or shorter.
 //!
-//! # No re-read, no peek (spec §4.1)
+//! # No re-read of the socket — but pipelined bytes already in hand are threaded through, not
+//! discarded (spec §4.1; Amendment A26, M3, security review 2026-08-23)
 //!
-//! Neither an HTTP `GET` nor a WebSocket upgrade request carries a body, so once the caller
-//! (Task 11's handshake thread) has read exactly the request head and this module has written
-//! the `101`, the socket sits positioned exactly at the first WebSocket frame. [`upgrade`]
-//! therefore never reads from the stream itself before handing it to
-//! `tungstenite::protocol::WebSocket::from_raw_socket` — re-reading or `MSG_PEEK`-ing first
-//! would either lose bytes to a second parse or need its own retry loop for a partial peek
-//! (spec §4.1's rejected-alternatives table).
+//! Neither an HTTP `GET` nor a WebSocket upgrade request carries a body, so [`upgrade`] never
+//! goes back to the stream itself looking for more of the *request* — re-reading or
+//! `MSG_PEEK`-ing first would either lose bytes to a second parse or need its own retry loop for
+//! a partial peek (spec §4.1's rejected-alternatives table). That ruling is about a request
+//! body, which neither kind of request has, and it is not a license to discard bytes the caller
+//! already holds for an unrelated reason: a client is free to pipeline its first WebSocket frame
+//! into the *same* `write` as the upgrade request, and Task 11's handshake thread reads in up to
+//! 4 KiB chunks (`lib.rs`'s own `read_head`), so a byte past the head's own terminator may
+//! already be sitting in that thread's buffer — not on the wire — by the time it calls
+//! [`upgrade`]. Before this fix, that buffer's tail was silently dropped: reproduced live, a
+//! `write_all` carrying the upgrade request plus a masked `initialize` frame yielded a `101` and
+//! then zero further bytes, ever — no error, no close, the connection idle forever. [`upgrade`]
+//! now takes those bytes as an explicit `leftover` parameter and hands them to
+//! `tungstenite::protocol::WebSocket::from_partially_read` when it builds the *read-side* codec,
+//! in place of `from_raw_socket`. The write-side codec has nothing analogous to receive —
+//! nothing is ever buffered ahead of an outbound socket — and stays on `from_raw_socket`.
 //!
 //! # `write_message`'s U+2028/U+2029 escape stays (spec §3.4)
 //!
@@ -480,9 +490,35 @@ pub(crate) fn adapters<S: Read + Write + Send + 'static>(
     write_half: S,
     role: Role,
 ) -> (WsReader<S>, WsWriter<S>) {
+    // No caller of `adapters` today has bytes buffered ahead of the socket (only [`upgrade`]
+    // does, and it calls [`adapters_with_leftover`] directly) — an empty `leftover` here is
+    // behaviorally identical to the old, unconditional `from_raw_socket` this function used to
+    // call: `WebSocketContext::from_partially_read` with an empty `part` builds the exact same
+    // `FrameCodec` state `WebSocketContext::new` does (empty `in_buffer`, same capacity floor,
+    // same every other field), so `client.rs`'s `Role::Client` call site (Amendment A9) and this
+    // module's own in-memory-duplex tests keep their observable behavior unchanged (M3, security
+    // review 2026-08-23).
+    adapters_with_leftover(read_half, write_half, role, Vec::new())
+}
+
+/// [`adapters`]'s shared implementation, plus the one thing a caller with pipelined bytes
+/// already in hand needs: `leftover` seeds the *read*-side codec's input buffer via
+/// `WebSocket::from_partially_read`, exactly as if those bytes had simply arrived first over the
+/// wire (M3, security review 2026-08-23; see the module doc's opening section). The write side
+/// has no analogous concept — nothing is ever buffered ahead of an outbound socket — and always
+/// uses `from_raw_socket`. Not `pub(crate)`: [`upgrade`] is this crate's only caller with real
+/// bytes to hand over; [`adapters`] itself covers every other caller, [`client::connect`]
+/// included, by calling this with an empty `Vec`.
+fn adapters_with_leftover<S: Read + Write + Send + 'static>(
+    read_half: S,
+    write_half: S,
+    role: Role,
+    leftover: Vec<u8>,
+) -> (WsReader<S>, WsWriter<S>) {
     let write_ws = WebSocket::from_raw_socket(write_half, role, Some(websocket_config()));
-    let read_ws = WebSocket::from_raw_socket(
+    let read_ws = WebSocket::from_partially_read(
         ReadOnly { inner: read_half },
+        leftover,
         role,
         Some(websocket_config()),
     );
@@ -503,8 +539,13 @@ pub(crate) fn adapters<S: Read + Write + Send + 'static>(
 
 /// Takes a TCP connection over as a WebSocket (spec §4.1, §4.2's `/rpc` row): writes the `101`
 /// response with the accept key derived from `sec_websocket_key`, then constructs the
-/// `(WsReader, WsWriter)` pair `server::transport::serve` takes — with no re-read and no peek
-/// (see the module doc for why that is safe here).
+/// `(WsReader, WsWriter)` pair `server::transport::serve` takes — with no re-read of the socket
+/// (see the module doc for why that is safe here) but with `leftover` — whatever the caller's
+/// own head-reading loop already pulled in past the request head's terminator — threaded into
+/// the read-side codec rather than dropped (Amendment A26, M3, security review 2026-08-23). Pass
+/// `Vec::new()` when the caller knows there is nothing pipelined (e.g. a test that reads the
+/// head one byte at a time and stops exactly at the terminator); Task 11's `handshake` always has
+/// a real answer, because its own `read_head` returns it alongside the parsed head.
 ///
 /// **Precondition**, mirroring [`http::write_101`]'s own: the caller MUST already have admitted
 /// this request over `auth::Carrier::Subprotocol` — the only carrier that proves the client
@@ -515,6 +556,7 @@ pub(crate) fn adapters<S: Read + Write + Send + 'static>(
 pub fn upgrade(
     stream: TcpStream,
     sec_websocket_key: &str,
+    leftover: Vec<u8>,
 ) -> io::Result<(WsReader<TcpStream>, WsWriter<TcpStream>)> {
     let accept_key = tungstenite::handshake::derive_accept_key(sec_websocket_key.as_bytes());
     // Undoes spec §4.1 step 1: Task 11's handshake thread bounds the head read with
@@ -529,7 +571,43 @@ pub fn upgrade(
     let read_half = stream.try_clone()?;
     let mut write_half = stream;
     http::write_101(&mut write_half, &accept_key)?;
-    Ok(adapters(read_half, write_half, Role::Server))
+    Ok(adapters_with_leftover(
+        read_half,
+        write_half,
+        Role::Server,
+        leftover,
+    ))
+}
+
+/// Writes the `101` for `sec_websocket_key`, then immediately sends `Close(code, reason)` and
+/// lets the connection drop — the crate's one way to refuse a request that must still complete
+/// the WebSocket handshake first (spec §2.3's `1013` busy refusal is the only caller today): a
+/// browser's `WebSocket` surfaces a failed *handshake* as a bare `error` event with no code and
+/// no body, so admitting the connection far enough to send a real close frame is what lets the
+/// reason reach `onclose`.
+///
+/// Builds its own short-lived `tungstenite::WebSocket` directly over `stream`, using
+/// [`websocket_config`] and [`close_message`] — the same primitives [`upgrade`] itself is built
+/// on, used here for exactly one frame instead of the connection's whole life (J2, security
+/// review 2026-08-23: this construction previously lived in `lib.rs` as the crate's fourth
+/// `from_raw_socket` site, duplicating this module's config and close-frame shape instead of
+/// reusing them).
+///
+/// **Precondition**, identical to [`upgrade`]'s own: the caller MUST already have admitted this
+/// request over `auth::Carrier::Subprotocol`, which is what makes echoing `hephaestus.v1` back
+/// via [`http::write_101`] correct here.
+pub(crate) fn refuse_with_close(
+    mut stream: TcpStream,
+    sec_websocket_key: &str,
+    code: CloseCode,
+    reason: &'static str,
+) {
+    let accept_key = tungstenite::handshake::derive_accept_key(sec_websocket_key.as_bytes());
+    if http::write_101(&mut stream, &accept_key).is_err() {
+        return;
+    }
+    let mut raw = WebSocket::from_raw_socket(stream, Role::Server, Some(websocket_config()));
+    let _ = raw.send(close_message(code, reason));
 }
 
 #[cfg(test)]
@@ -1227,7 +1305,9 @@ mod tests {
                 .expect("reading the request head must not hang or fail");
             head.push(byte[0]);
         }
-        let (mut reader, _writer) = upgrade(stream, KEY).expect("upgrade must succeed");
+        // Nothing pipelined in this test's own request write, and the byte-at-a-time read
+        // above stops exactly at the terminator, so `leftover` is genuinely empty here.
+        let (mut reader, _writer) = upgrade(stream, KEY, Vec::new()).expect("upgrade must succeed");
         let mut buf = [0u8; 64];
         let n = reader.read(&mut buf).expect("read must succeed");
         assert_eq!(&buf[..n], b"hello\n");
@@ -1291,7 +1371,7 @@ mod tests {
             .set_read_timeout(Some(crate::config::HEAD_READ_TIMEOUT))
             .expect("set_read_timeout must succeed");
 
-        let (reader, writer) = upgrade(stream, KEY).expect("upgrade must succeed");
+        let (reader, writer) = upgrade(stream, KEY, Vec::new()).expect("upgrade must succeed");
 
         // Deadline-free by construction, not merely by a generous timeout: `read_timeout()` is
         // a plain getter over `SO_RCVTIMEO`, so neither assertion below can hang or flake

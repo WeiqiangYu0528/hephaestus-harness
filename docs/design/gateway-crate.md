@@ -446,9 +446,15 @@ that gets a safety property deleted.
 The same port serves the WebSocket upgrade and the web bundle (gui.md §2.4), so the gateway must
 classify a request before either handler can run. It reads the head itself:
 
-1. Read bytes until `\r\n\r\n`, capped at `MAX_HEAD_BYTES`, bounded by
-   `HEAD_READ_TIMEOUT` (`TcpStream::set_read_timeout`). Over cap → `431`; timeout → close with
-   no response (a slowloris gets nothing to parse).
+1. Read bytes until `\r\n\r\n`, capped at `MAX_HEAD_BYTES`, bounded by `HEAD_READ_TIMEOUT` as a
+   **wall-clock deadline over the whole read** (Amendment A25), re-arming `TcpStream::
+   set_read_timeout` to the remaining time before every individual `read()` rather than arming
+   it once as `SO_RCVTIMEO` and trusting that to bound the loop — `SO_RCVTIMEO` bounds a single
+   syscall, not a read loop built on top of it, so a peer that trickles one byte per interval
+   shorter than `HEAD_READ_TIMEOUT` used to get a fresh full window on every read that arrived
+   in time, holding a slot for up to `MAX_HEAD_BYTES x HEAD_READ_TIMEOUT` in the worst case (M2,
+   security review 2026-08-23). Over cap → `431`; timeout → close with no response (a slowloris
+   gets nothing to parse).
 2. Parse the request line as `METHOD SP TARGET SP HTTP/1.x` and the headers as `Name: value`
    until the blank line. Hand-rolled `str` splitting, no `httparse`: this follows
    `endpoint_label`'s no-url-crate precedent (tui-crate.md §5.8) and is not the
@@ -490,14 +496,23 @@ run before auth for its own sake. `auth::check`'s new first parameter makes the 
 order a compile error to violate, not merely a rule to remember (Amendment A16; `fence.rs`'s
 and `auth.rs`'s module docs carry the full mechanism).
 
-After step 6 the socket is positioned exactly at the first WebSocket frame, because neither a
-`GET` nor an upgrade has a body. That is what lets `WebSocket::from_raw_socket(stream,
-Role::Server, None)` take over with no re-read and no peek. **Amendment (review 2026-08-23,
-gateway-crate-plan.md Amendment A8):** step 1's `set_read_timeout` sets `SO_RCVTIMEO` on the
-socket itself, so it survives into the connection unless something clears it — `ws.rs`'s
-`upgrade` does, calling `stream.set_read_timeout(None)` before cloning the socket for its two
-halves, so an admitted connection is not left carrying a deadline scoped only to the head it
-already read.
+After step 6 the socket itself has nothing left to read of the request — neither a `GET` nor an
+upgrade has a body. That is what licenses `upgrade` never going back to the stream looking for
+more of the *request*; it is not, on its own, a claim that nothing may already be sitting in the
+handshake thread's own buffer. Step 1's read loop reads in up to 4 KiB chunks and stops the
+moment it has a complete head, so a client that pipelines its first WebSocket frame into the
+*same* `write` as the upgrade request can leave the start of that frame in the same buffer,
+past the head's own terminator. **Amendment A26 (M3, security review 2026-08-23), correcting
+the previous wording here:** `upgrade` takes that leftover as an explicit parameter and hands it
+to `WebSocket::from_partially_read(stream, leftover, Role::Server, Some(websocket_config()))`
+when it builds the *read-side* codec, in place of `from_raw_socket(stream, Role::Server, None)`
+— discarding it was reachable live: a `write_all` carrying the upgrade request plus a masked
+frame produced a `101` and then no reply, ever. The *write*-side codec has nothing analogous to
+receive and stays on `from_raw_socket`. **Amendment (review 2026-08-23, gateway-crate-plan.md
+Amendment A8):** step 1's `set_read_timeout` sets `SO_RCVTIMEO` on the socket itself, so it
+survives into the connection unless something clears it — `ws.rs`'s `upgrade` does, calling
+`stream.set_read_timeout(None)` before cloning the socket for its two halves, so an admitted
+connection is not left carrying a deadline scoped only to the head it already read.
 
 | Rejected alternative | Why |
 |---|---|
@@ -1113,8 +1128,11 @@ Two flags, both explicit, because the safe configuration must be the one you get
 nothing.
 
 - **`--assets DIR`** serves from a directory instead of the embedded table, so a Vite rebuild
-  is visible without a `cargo build`. Same routing, same status codes, plus a real traversal
-  check (`..` is now dangerous) and no immutable caching (§7.4).
+  is visible without a `cargo build`. Same routing, same status codes — structurally, not just
+  by intent: both sources are served by the same `assets::serve_from` (`Asset` carries a
+  lifetime parameter for exactly this, `gateway-crate-plan.md` Amendment A27) — plus a real
+  traversal check (`..` is now dangerous, the same `is_path_traversal` the embedded path uses)
+  and no immutable caching (§7.4).
 - **`--dev-origin URL`** adds exactly one additional accepted `Origin` to the §5.4 fence, for
   running Vite's own dev server on its own port. One value, not a list; no wildcard; no
   `Access-Control-Allow-Origin` is ever emitted, because the WebSocket fence is an

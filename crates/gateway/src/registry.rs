@@ -14,7 +14,7 @@
 //!
 //! **The health body** (spec §4.2 defers this to §6.4 without naming its fields): exactly
 //! [`HealthBody`] `{"product":"hephaestus","cwd":"…"}`, nothing else, because those are the
-//! only two fields [`probe`] (private below) reads.
+//! only two fields [`probe`] (`pub(crate)` below, J5/S1) reads.
 //!
 //! **What the probe reveals** (S14, review 2026-08-23): [`probe`] sends the record's own
 //! bearer secret to whatever is listening at `endpoint` *before* it has established that the
@@ -135,8 +135,8 @@ pub struct DaemonRecord {
     /// as `cwd` — a second `--db` for the same `cwd` is a different daemon (spec §6.5) and
     /// reads as `Foreign`, never silently attached to.
     pub db: String,
-    /// `ws://127.0.0.1:PORT`, the bound port resolved after `:0`. Read by [`probe`] (private)
-    /// to open the liveness connection, and — plan Task 13 — by `client::connect`.
+    /// `ws://127.0.0.1:PORT`, the bound port resolved after `:0`. Read by [`probe`] to open
+    /// the liveness connection, and by `client::connect`.
     pub endpoint: String,
     /// This daemon's bearer secret, rendered as 64 lowercase hex characters
     /// (`auth::Secret::to_registry_hex`). Read by `probe` to authenticate the liveness check,
@@ -772,7 +772,14 @@ pub fn discover(root: &Path, cwd: &str, db: &str) -> Result<Discovery, RegistryE
 /// order of magnitude for the same kind of decision.
 const PROBE_RESPONSE_CAP: usize = 8 * 1024;
 
-const HEALTHZ_PRODUCT: &str = "hephaestus";
+/// The fixed `product` literal a genuine `/healthz` response carries (spec §6.4) — the single
+/// source of truth for the string `"hephaestus"` on the wire (J5/S1, review 2026-08-24).
+/// `pub(crate)` so `lib.rs`'s `serve_health` (which writes it) and `client.rs`'s `probe`
+/// (which, via this module, reads it) never carry their own copy: before this pass, both did,
+/// and the reviewer proved the drift is not hypothetical — renaming this constant and its own
+/// three test fixtures below, plus `lib.rs`'s reader, left every test green while `client.rs`'s
+/// then-independent copy silently kept comparing the old value.
+pub(crate) const HEALTHZ_PRODUCT: &str = "hephaestus";
 
 /// spec §6.4's liveness probe: `GET /healthz` with `record`'s own secret as `Authorization:
 /// Bearer`, plain HTTP, no upgrade, bounded end-to-end by `PROBE_TIMEOUT` from the first
@@ -786,7 +793,12 @@ const HEALTHZ_PRODUCT: &str = "hephaestus";
 /// refused, a timeout at any stage, a non-200, a body that does not decode, a `product` or
 /// `cwd` mismatch — collapses to `false`: `discover` cannot distinguish "wrong process" from
 /// "no process" and does not need to (spec §6.4: "anything else ... is Stale").
-fn probe(record: &DaemonRecord) -> bool {
+///
+/// `pub(crate)` (J5/S1, review 2026-08-24) so `client::probe` (`client.rs`) can call this
+/// directly instead of carrying its own ~120-line reimplementation of the same `GET /healthz`
+/// wire contract, `Content-Length` early-stop included — `client.rs` is `cli`'s only other
+/// caller of this exact check, and it now IS this function, not a copy of it.
+pub(crate) fn probe(record: &DaemonRecord) -> bool {
     let deadline = Instant::now() + PROBE_TIMEOUT;
 
     let Some(addr) = parse_endpoint(&record.endpoint) else {

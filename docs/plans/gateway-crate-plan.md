@@ -528,10 +528,16 @@ WebSocket into the `(impl BufRead + Send, impl Write + Send)` pair `serve` alrea
 (`crates/server/src/transport.rs:108`).
 
 The `101`: compute `Sec-WebSocket-Accept` with `derive_accept_key` (pinned in Task 1), write the
-response head with Task 3's writer, then take the socket over with
-`WebSocket::from_raw_socket(stream, Role::Server, None)` — no re-read and no peek, because
-neither a `GET` nor an upgrade has a body, so the socket is positioned exactly at the first frame
-(spec §4.1).
+response head with Task 3's writer, then take the socket over. No re-read of the socket: neither
+a `GET` nor an upgrade has a body, so `upgrade` never goes back to the stream looking for more
+of the *request* (spec §4.1). That is not the same claim as "nothing is left to hand the codec"
+— a client may pipeline its first frame into the same `write` as the upgrade request, and the
+caller's own head-reading loop can legitimately have some of it already in a buffer by the time
+`upgrade` runs (Amendment A26, M3, security review 2026-08-23). `upgrade` therefore takes that
+buffer's tail as an explicit `leftover: Vec<u8>` parameter and builds the *read-side* codec with
+`WebSocket::from_partially_read(stream, leftover, Role::Server, Some(websocket_config()))`
+rather than `from_raw_socket`, which silently discarded it. The *write*-side codec has nothing
+analogous to receive and stays on `from_raw_socket(stream, Role::Server, Some(websocket_config()))`.
 
 `WsWrite` is the cloned `TcpStream` plus the tungstenite frame writer, behind `Arc<Mutex<_>>`.
 **The lock is taken for the duration of one frame write and never across a blocking read** (spec
@@ -771,16 +777,23 @@ reason, `tui_gateway/ws.py:268-283`) and spawns one **transient handshake thread
 bounded by `MAX_PENDING_HANDSHAKES`.
 
 The handshake thread does exactly spec §4.1's six steps and then **ends**: read the head (capped
-by `MAX_HEAD_BYTES`, bounded by `HEAD_READ_TIMEOUT` via `set_read_timeout`; over cap → `431`,
-timeout → close with no response), parse it (Task 3), fence it (Task 5), route it (Task 4), auth
-it (Task 6) — in that order, not fence-then-auth-then-route as an earlier version of this plan
-had it: `auth::check`'s `Carrier` is chosen by which route matched, so routing must run first
-(Amendment A16) — and then either write a static response and close, or write the `101` and hand
-a `WsConn` to dispatch over a channel. `HEAD_READ_TIMEOUT` is `SO_RCVTIMEO` on the socket itself,
-not a property of this step alone — Task 7's `upgrade` is what clears it before handing the
-socket to `WsReader`/`WsWriter`, so an admitted connection is not left carrying a deadline scoped
-only to the head it already read (Amendment A8). **It does not stay for the connection's life** —
-threads 4 and 5 of the census are spawned inside `server::transport::serve`, not by this crate.
+by `MAX_HEAD_BYTES`, bounded by `HEAD_READ_TIMEOUT` as a wall-clock deadline over the whole read
+— Amendment A25, M2, security review 2026-08-23, correcting this paragraph's own prior wording:
+`set_read_timeout` is re-armed to the remaining time before every individual `read()`, not armed
+once and trusted as `SO_RCVTIMEO` to bound the loop on its own, which under-bounded a peer that
+trickled data slower than `HEAD_READ_TIMEOUT`; over cap → `431`, timeout → close with no
+response), parse it (Task 3), fence it (Task 5), route it (Task 4), auth it (Task 6) — in that
+order, not fence-then-auth-then-route as an earlier version of this plan had it: `auth::check`'s
+`Carrier` is chosen by which route matched, so routing must run first (Amendment A16) — and then
+either write a static response and close, or write the `101` and hand a `WsConn` to dispatch over
+a channel, together with whatever bytes the same read that completed the head also pulled in
+past its terminator (Amendment A26, M3) — a client may pipeline its first WebSocket frame into
+the same `write` as the upgrade request. `HEAD_READ_TIMEOUT` is `SO_RCVTIMEO` on the socket
+itself for its very first read of this step — not a property of this step alone — Task 7's
+`upgrade` is what clears it before handing the socket to `WsReader`/`WsWriter`, so an admitted
+connection is not left carrying a deadline scoped only to the head it already read (Amendment
+A8). **It does not stay for the connection's life** — threads 4 and 5 of the census are spawned
+inside `server::transport::serve`, not by this crate.
 
 **The `1013` refusal** (Constraint 4, spec §2.3): after the fence and the secret check and
 **before** writing the `101`, `compare_exchange(false, true)` on one `AtomicBool`; on failure
@@ -876,7 +889,9 @@ Spec §8.3 step 2 and §6.4. This is the half `cli` uses to attach and to health
 be usable without a terminal.
 
 `connect(endpoint, &Secret) -> Result<(impl BufRead + Send + 'static, impl Write + Send),
-GatewayError>` opens the TCP stream, sets `TCP_NODELAY`, writes the upgrade request — `Host` set
+GatewayError>` (accurate again as of Amendment A29 — `client.rs`'s implementer could not honor
+this at the time, for the reason recorded there, and used a locally-defined `ConnectError`
+instead; A29 folds it back into `GatewayError`) opens the TCP stream, sets `TCP_NODELAY`, writes the upgrade request — `Host` set
 to the endpoint's authority, `Sec-WebSocket-Version: 13`, a fresh `Sec-WebSocket-Key`, and
 `Sec-WebSocket-Protocol: hephaestus.v1, hephaestus.auth.<64 hex>` — reads and validates the `101`
 (including that `Sec-WebSocket-Accept` matches and the negotiated subprotocol is exactly
@@ -891,8 +906,11 @@ moves the read half onto its own reader thread (`crates/tui/src/lib.rs:243`,
 answer must surface as a *distinct* typed error from a connection refusal, because Task 15's
 discover-or-start loop treats them differently.
 
-`probe(&DaemonRecord) -> Discovery` is Task 9's probe, exposed here for `cli` and bounded by
-`PROBE_TIMEOUT`.
+`probe(&DaemonRecord) -> bool` (corrected by Amendment A29 — not implementable as `-> Discovery`
+from a single record alone, since `Discovery::Foreign`/`Live`/`Stale` all need directory context
+a bare record lacks) is Task 9's probe, exposed here for `cli` and bounded by `PROBE_TIMEOUT`; as
+of Amendment A28, a one-line re-export of `registry::probe` rather than a second implementation
+of it.
 
 **Tests first:** against a `TcpListener` the test drives by hand (deadlined reads, no sleeps) —
 `connect` sends both subprotocols and the auth one carries the secret; a server answering `403`
@@ -900,7 +918,9 @@ yields the auth-failure error and no socket is returned; a server answering `101
 `Sec-WebSocket-Accept` is rejected; a server echoing the **secret** back in
 `Sec-WebSocket-Protocol` is rejected (the client must not accept a server that leaks it); a
 connection refusal yields the connect-failure error; and a full round trip against Task 11's own
-`Listener` — `connect`, write one `initialize` line, read the reply — proving the two halves fit.
+`Listener` — `connect`, write one `initialize` line, read the reply — proving the two halves fit
+(landed as a real test rather than an `#[ignore]`d placeholder by Amendment A30, once Task 11's
+`Listener` existed in the same file this task's own text already assumed it would).
 
 **Done:** `client.rs` names no `Server` type and opens no database; the returned pair satisfies
 `Send + 'static` on the read half (a compile-time assertion in the test module).
@@ -1732,6 +1752,209 @@ written to prevent argues yes, at least for this one set. No default is applied 
 `assets.rs`'s current byte-exact behavior stands until a ruling lands.
 *Applies to:* Task 8, already landed (`assets.rs`'s `STATIC_ASSET_EXTENSIONS`, `extension_of`)
 — no code change; this is a question raised, not a replacement.
+
+**A25 — §4.1 step 1's "bounded by `HEAD_READ_TIMEOUT` (`TcpStream::set_read_timeout`)" licensed
+a per-syscall reading that left the real bound `MAX_HEAD_BYTES x HEAD_READ_TIMEOUT`, not
+`HEAD_READ_TIMEOUT` (M2, security review 2026-08-23, live probe).** Task 11's implementation
+armed `HEAD_READ_TIMEOUT` once, as `SO_RCVTIMEO`, before the handshake thread's first read, and
+never touched it again inside the read loop. `SO_RCVTIMEO` bounds one `read()` syscall, not the
+loop built on top of it — a peer that sends one byte per interval shorter than
+`HEAD_READ_TIMEOUT` gets a fresh full window on every read that arrives in time, so the loop
+could in principle run for `MAX_HEAD_BYTES` reads before giving up, each up to
+`HEAD_READ_TIMEOUT` long: about 11.4 hours at this crate's own constants (`MAX_HEAD_BYTES =
+8192`, `HEAD_READ_TIMEOUT = 5s`). Reproduced live with a one-byte-per-interval client: still
+open at `2.87x HEAD_READ_TIMEOUT` with no sign of stopping. The existing test at the time
+(`head_that_never_terminates_is_closed_at_the_deadline_with_no_bytes_written`) writes once and
+then goes silent forever — the one shape `SO_RCVTIMEO` alone does catch — so it gave false
+confidence that the deadline was real.
+*Ruling:* `HEAD_READ_TIMEOUT` bounds `read_head` as a wall-clock deadline computed once at entry,
+not a value handed to the kernel once and trusted. `read_head` now re-arms `set_read_timeout` to
+the remaining time before every individual read, giving up the moment none is left —
+`client.rs`'s own `read_response_head` (`client.rs:378-428`) already read its mirror-image
+response head exactly this way; this was the one caller that had not.
+*Replacement:*
+- `gateway-crate.md` §4.1 step 1 — "bounded by `HEAD_READ_TIMEOUT` (`TcpStream::
+  set_read_timeout`)" gains the wall-clock-deadline clause and the per-syscall-vs-loop
+  distinction (applied in place).
+- `gateway-crate-plan.md`'s own Task 11 prose (`:779-789` before this pass) — corrected in
+  place to the same effect, plus a note that the accept loop's own `set_read_timeout` call now
+  only seeds the very first read.
+*Applies to:* Task 11, already landed (`crates/gateway/src/lib.rs`'s `read_head`) — the same
+review pass that found M1, M3, J2, S3, S5 and S6.
+
+**A26 — `upgrade` discarded any bytes pipelined immediately after the upgrade request, silently
+dropping a client's first WebSocket frame (M3, security review 2026-08-23, live probe).** Task
+11's `read_head` reads in up to 4 KiB chunks and stops as soon as `http::parse_head_incremental`
+finds the head's own terminator; a client that pipelines its first frame into the *same* `write`
+as the upgrade request — exactly the coalescing hazard `client.rs`'s own module doc already
+names for the opposite direction — can land bytes past that terminator in the same buffer, which
+`read_head` discarded, handing `handshake` only a bare `RequestHead`. `ws::upgrade` then built
+its read-side codec with `WebSocket::from_raw_socket` — an empty read buffer — so the pipelined
+frame was gone from both the buffer and the socket (already consumed by the read that completed
+the head). Reproduced live: a `write_all` carrying the upgrade request plus a masked `initialize`
+frame yielded a `101` and then zero further bytes, ever — no error, no close, the connection idle
+forever. `client.rs`'s own read direction (`read_response_head`, returning `(head, leftover)`)
+already handles exactly this hazard for the opposite direction; `lib.rs`'s `read_head` was the
+"only one side fixed" half `client.rs`'s module doc calls "the headline fix."
+*Ruling:* spec §4.1's "no re-read, no peek" sentence is about a request/response **body**, which
+neither a `GET` nor a WebSocket upgrade carries — it licenses `upgrade` never going back to the
+stream to look for more of the *request*, and says nothing about bytes the caller already holds
+for an unrelated reason (an opportunistic pipelined frame). Discarding them was an unlicensed
+reading of that sentence, not something it actually required.
+*Replacement:*
+- `lib.rs`'s `read_head` returns `(RequestHead, Vec<u8>)` — the parsed head plus whatever
+  followed its terminator in the same read buffer — threaded through `handshake` and
+  `handle_upgrade` to `ws::upgrade`. The busy-refusal path (`ws::refuse_with_close`, J2)
+  discards it deliberately: the client already learns it was refused via the close frame's own
+  code, so whatever it pipelined ahead of that answer is moot.
+- `ws.rs`'s `upgrade` gains a `leftover: Vec<u8>` parameter and builds its read-side codec with
+  `WebSocket::from_partially_read(ReadOnly { inner: read_half }, leftover, Role::Server,
+  Some(websocket_config()))` in place of `from_raw_socket` — the same constructor this crate's
+  own tests already use for the client side of the identical hazard
+  (`second_rpc_connection_while_busy_gets_101_then_close_1013`,
+  `admitted_connection_round_trips_initialize_through_serve`, both `lib.rs`). The write-side
+  codec is unaffected (`from_raw_socket` still — nothing is ever buffered ahead of an outbound
+  socket). `adapters`'s own three-argument signature (Amendment A9) is untouched, so
+  `client.rs`'s call site keeps compiling unchanged: the leftover-aware construction is a new
+  internal helper, `adapters_with_leftover`, that `adapters` itself now calls with an empty
+  `Vec` — behaviorally identical to the old unconditional `from_raw_socket` path, since
+  `WebSocketContext::from_partially_read` with an empty `part` builds the same `FrameCodec`
+  state `WebSocketContext::new` does.
+- `gateway-crate.md` §4.1's closing paragraph (previously: "the socket is positioned exactly at
+  the first WebSocket frame... `WebSocket::from_raw_socket(stream, Role::Server, None)` take
+  over with no re-read and no peek") is corrected to name `from_partially_read` and the
+  `leftover` parameter, distinguishing "no re-read of the request" from "no discarding of bytes
+  already in hand" (applied in place).
+- `ws.rs`'s own module doc ("No re-read, no peek") gains the same distinction, so a future
+  reader cannot re-derive the discard from the same sentence a second time.
+*Applies to:* Task 7, already landed (`crates/gateway/src/ws.rs`'s `upgrade`/`adapters`) and
+Task 11, already landed (`crates/gateway/src/lib.rs`'s `read_head`/`handshake`/
+`handle_upgrade`) — both touched in the same review pass that found M1, M2, J2, S3, S5 and S6.
+Authorized in that review to edit `ws.rs` despite it being Task 7's file, since Task 11's own
+fix is incomplete without it.
+
+**A27 — J3 (adversarial review 2026-08-24): the `--assets DIR` static-asset decision table had
+two independent implementations, and `AssetSource` — added specifically to prevent that —
+never had a real caller.** A prior review pass (S5, 2026-08-23) made `assets.rs`'s primitives
+(`mime_for`, `STATIC_ASSET_EXTENSIONS`, `extension_of`, `is_path_traversal`, `serve_from`)
+`pub(crate)` and added `AssetSource` so Task 11's configured-root path could inherit §7.2's
+status table, §7.3's extension set, and §7.4's cache rule structurally. Task 11 could not
+actually use it: `Asset`'s fields were `&'static str`/`&'static [u8]`, and a `--assets DIR`
+request must re-read its file from disk on every request (so a Vite rebuild is visible without
+a `cargo build`) — a `'static` slice per request would mean leaking its bytes forever. Task 11
+therefore wrote a parallel `serve_configured` in `lib.rs` that never named `AssetSource` or
+`serve_from` at all, duplicating eight rules by hand: the §7.2 method row and its `Allow`
+literal; the traversal→`403` row; the §7.3 extension gate and its `404`-vs-fallback branch; the
+`/index.html` fallback target; the `HEAD`/`GET` body split; MIME derivation; the §7.4
+`Cache-Control` value; and the check ordering. Two had already diverged and were separately
+repatched before this pass found the root cause: the `503` row (S5 itself, giving the
+configured path an empty-source `503` the embedded path already had) and the traversal check
+(M1, a `//abs/path` escape `strip_prefix('/')` let through).
+*Ruling:* `Asset` gains a lifetime parameter (`Asset<'a>`, `ASSETS: &[Asset<'static>]`), so
+`serve_from` can take a per-request table built from bytes read off disk — `lib.rs`'s
+configured-root path resolves its own candidate (the direct hit, or the `/index.html` fallback)
+and calls `assets::serve_from` with a one-element (or, for a missing/empty root, explicitly
+empty) table, rather than reimplementing the table it would otherwise have looked up against.
+`AssetSource::Configured` gains a `dir: &'a Path` field so `serve_from`'s own empty-table `503`
+can name the `--assets` flag the same way it already names the build command for
+`AssetSource::Embedded` — one `write_503` call site for both, not two.
+*Replacement:*
+- `gateway-crate.md` §7.5 — "Same routing, same status codes" is now structurally true (both
+  sources call `assets::serve_from`), not merely intended; a footnote names the function.
+- `assets.rs`'s module doc, `AssetSource`'s own doc, and `mime_for`'s `#[allow(dead_code)]`
+  rationale are corrected in place to describe the real caller rather than a forward reference
+  to a task that had already landed without using them.
+- **Amendment A24 (the `.JS` case-folding question left for the maintainer) had two homes**
+  before this pass — `STATIC_ASSET_EXTENSIONS` was consulted from both `assets.rs`'s own
+  `serve_from` and `lib.rs`'s independent `serve_configured`, so a future case-folding ruling
+  would have had to be applied in both places to take effect. `serve_from` is now the only
+  caller of that set for either source, so the ruling, whenever it lands, has one home.
+*Applies to:* Task 8 (`crates/gateway/src/assets.rs`, `crates/gateway/build.rs` — the generated
+table's element type changes with no change to what `build.rs` emits) and Task 11
+(`crates/gateway/src/lib.rs`'s `serve_configured`, rewritten to call `assets::serve_from`
+instead of reimplementing it), both already landed.
+
+**A28 — J5/S1 (adversarial review 2026-08-24): the `GET /healthz` probe had two independent
+implementations, and its `"hephaestus"` product literal had three, pinned by nothing.**
+`client::probe` duplicated `registry.rs`'s probe body — ~120 lines including the
+`Content-Length` early-stop (registry.rs's own "S6" fix) — because `registry::probe` was
+private and `bool`-returning, unreachable and un-honestly-widenable from `client.rs` at the
+time (Task 13's own report, recorded in Task 13's text below). The `"hephaestus"` literal
+existed in three places: `registry.rs` (a private const), `lib.rs`'s `serve_health` (its own
+separate const, pinned equal to `registry.rs`'s only by an end-to-end test), and `client.rs`'s
+probe body (a bare inline literal, pinned by nothing). The review proved the drift is not
+hypothetical: renaming the literal consistently across `registry.rs`'s const, its own three
+test fixtures, and `lib.rs`'s reader left every other test green while `client::probe` kept
+comparing the old literal and would have returned `false` against every real daemon — silently
+breaking Task 15's discover-or-start loop the moment it is implemented.
+*Ruling:* `registry::probe` becomes `pub(crate) fn probe(record: &DaemonRecord) -> bool`;
+`client::probe` becomes a one-line re-export of it (a real function, not a bare `pub use`,
+since `pub use` of a `pub(crate)` item does not widen its effective external visibility).
+`registry.rs`'s product literal becomes `pub(crate) const HEALTHZ_PRODUCT: &str =
+"hephaestus"`, with `lib.rs`'s `serve_health` and `client.rs`'s (now-deleted) probe as its only
+other would-be readers — `client.rs` no longer needs to read it directly at all, since the
+comparison now lives entirely in `registry::probe`. `PROBE_RESPONSE_CAP` vs. `MAX_HEAD_BYTES`
+(the reviewer's other named drift risk — `client.rs`'s copy used the latter where the original
+uses the former) is resolved the same way: `client.rs`'s duplicate reader, and with it the
+mismatched constant, is deleted rather than reconciled in place.
+*Replacement:* `registry.rs`'s module doc ("only two fields `probe` (private below) reads") and
+`DaemonRecord.endpoint`'s field doc ("Read by `probe` (private)") are corrected in place —
+`probe` is `pub(crate)` now. `client.rs`'s module doc's second "thing this task's plan text got
+wrong" is corrected to describe the re-export rather than the (now-deleted) independent
+implementation it used to justify.
+*Applies to:* Task 9 (`crates/gateway/src/registry.rs`, visibility only — the probe's own logic
+is untouched, a real vulnerability-relevant fix is not being reopened) and Task 13
+(`crates/gateway/src/client.rs`, ~120 lines deleted), both already landed. `lib.rs`'s
+`serve_health` (Task 11) is also touched, reading the moved constant by its new path.
+
+**A29 — J4 (review 2026-08-24): `client::connect` returned a locally-defined `ConnectError`
+instead of this crate's own `GatewayError`, past the point where the reason for the split had
+expired.** Task 13's own text below (`connect(endpoint, &Secret) -> Result<(...),
+GatewayError>`) was right the whole time — it is what Task 13's implementer could not honor,
+because `lib.rs`'s `GatewayError` was `{DaemonExists, Other(String)}` when `client.rs` was
+written concurrently with `lib.rs`'s own Task 11, and that shape cannot type-distinguish a
+`403` from a plain connection refusal (a distinction Task 15's discover-or-start loop requires,
+and which Global Constraint 18 and this plan's own no-string-matching precedent both forbid
+solving by inspecting an error message). Defining `ConnectError` as its own type at the time
+was the correct call, recorded honestly in `client.rs`'s own module doc as a worked-around
+plan defect rather than silently followed; leaving two error types in one crate for one
+workflow, once `lib.rs` was no longer being concurrently written, was not.
+*Ruling:* `GatewayError` gains `Forbidden`, `Refused(io::Error)` and `InvalidHandshake(String)`
+— `ConnectError`'s three distinguishing variants, folded in verbatim; its fourth
+(`Io(io::Error)`, no distinction worth typing) folds into the pre-existing `GatewayError::Other`
+instead. `client::connect` returns `GatewayError` directly; `ConnectError` is deleted.
+`cli`'s Task 14 mapping (`GatewayError::DaemonExists -> ExitCode::from(EXIT_DAEMON_EXISTS)`,
+spec §6.5 step 3) is unaffected: it matches `DaemonExists` by name and falls through to the
+same plain-failed-exit arm for every other variant, the three new ones included, so nothing
+about that mapping needed to change for it to keep holding — verified directly against
+`GatewayError`'s current definition, since Task 14 has not been implemented in this checkout to
+verify against its own code.
+*Replacement:* Task 13's text below is corrected in place: `probe(&DaemonRecord) -> Discovery`
+is not implementable from one record — `Discovery::Foreign`/`Live`/`Stale` all need directory
+context (`cwd`, `db`, `root`) a bare `DaemonRecord` lacks, which is exactly why `registry.rs`'s
+real `probe` (A28) returns `bool`, not `Discovery` — corrected to `probe(&DaemonRecord) ->
+bool`. Its `connect(...) -> ... GatewayError` line needed no correction; a sentence is added
+confirming it is accurate again as of this amendment, rather than leaving a reader to wonder
+whether it was ever true.
+*Applies to:* Task 10 (`crates/gateway/src/lib.rs`'s `GatewayError`, three variants added) and
+Task 13 (`crates/gateway/src/client.rs`'s `connect`, return type only — its body is unchanged
+apart from the mechanical rename), both already landed.
+
+**A30 — S2 (adversarial review 2026-08-24): the one test covering the seam Tasks 11 and 13
+exist to create was `#[ignore]`d with the reason it now names a landed task.** `client.rs`'s
+`round_trip_against_a_real_listener` (Task 13's own Done criterion: "a full round trip against
+Task 11's own `Listener`") was `#[ignore]`d "needs Task 11's `Listener`, not present in `lib.rs`
+when Task 13 was implemented" — true when written, false since Task 11 landed in the same pass.
+Until this amendment, no test drove `client::connect` against a real `Listener`:
+`lib.rs`'s own `admitted_connection_round_trips_initialize_through_serve` proves `Listener`
+accepts a correctly-formed connection using raw `tungstenite`, and `client.rs`'s other tests
+prove `connect` builds a correctly-formed one against a hand-driven fake server, but nothing
+proved the two halves fit together — exactly the gap an integration point exists to close.
+*Ruling:* the ignored test's `panic!()` body is replaced with the real round trip — bind a
+`Listener` on a fresh temp `state_dir`/`cwd`, read its published secret the same way a real
+client would, run it on a spawned thread, `connect`, write one `initialize` line, and read the
+reply — and the `#[ignore]` attribute is dropped.
+*Applies to:* Task 13 (`crates/gateway/src/client.rs`), already landed.
 
 ---
 
