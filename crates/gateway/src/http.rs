@@ -101,7 +101,13 @@ pub fn is_websocket_upgrade(head: &RequestHead) -> bool {
 /// (`Connection` and `Upgrade` both included, §6.7) as a comma-separated list of tokens, so
 /// "the value MUST include the X token" (RFC 6455 §4.1, of both headers this backs) means
 /// exactly this, not a whole-value string match.
-fn header_has_token(head: &RequestHead, name: &str, token: &str) -> bool {
+///
+/// `pub(crate)`, not private: `fence.rs`'s `decide` reuses this exact treatment for
+/// `Sec-Fetch-Site` (S1, review 2026-08-23) rather than a second copy of the same
+/// split/trim/case-fold logic — `Sec-Fetch-Site` is defined by Fetch Metadata as one of a
+/// small set of lowercase tokens and, like `Connection`/`Upgrade`, is list-valued per RFC
+/// 7230 §7.
+pub(crate) fn header_has_token(head: &RequestHead, name: &str, token: &str) -> bool {
     head.header(name).is_some_and(|value| {
         value
             .split(',')
@@ -489,12 +495,16 @@ fn reject_crlf(value: &str) -> io::Result<()> {
 /// property of the code rather than a discipline every caller has to remember.
 ///
 /// **Precondition:** the caller MUST already have verified the client's
-/// `Sec-WebSocket-Protocol` request header actually offered `hephaestus.v1` (Task 6 enforces
-/// this, spec §5.3). Hard-coding the echo is correct *because* of that check, not on its
-/// own: if it were ever skipped or relaxed, this would echo a subprotocol the client never
-/// offered, and RFC 6455 §4.1 requires every conforming client to fail the connection when
-/// that happens — silently, from this crate's side, since the failure is entirely the
-/// browser's.
+/// `Sec-WebSocket-Protocol` request header actually offered `hephaestus.v1` — true of a
+/// request `auth::check` admitted via `Carrier::Subprotocol` (Task 6 enforces this, spec
+/// §5.3), and **only** of that carrier (S5, review 2026-08-23): `Carrier::Bearer` — the
+/// `/healthz` probe's carrier — never reads `Sec-WebSocket-Protocol` at all, so an admission
+/// over `Bearer` proves nothing about what the client offered and must never reach this
+/// function. Hard-coding the echo is correct *because* of the `Subprotocol` check, not on its
+/// own: if it were ever skipped, relaxed, or fed a `Bearer`-admitted request, this would echo
+/// a subprotocol the client never offered, and RFC 6455 §4.1 requires every conforming client
+/// to fail the connection when that happens — silently, from this crate's side, since the
+/// failure is entirely the browser's.
 pub fn write_101(w: &mut dyn Write, accept_key: &str) -> io::Result<()> {
     reject_crlf(accept_key)?;
     write!(w, "HTTP/1.1 101 Switching Protocols\r\n")?;

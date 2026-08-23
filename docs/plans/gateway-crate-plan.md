@@ -61,12 +61,16 @@ gate — stated in Global Constraint 20 and again at Task 18.
    `compare_exchange` in one place, so that gui.md §8 item 2 can **delete** it rather than change
    it (protocol-amendments-gui.md §7). Nothing else in this crate may learn that there is a
    connection count.
-5. **The fence is unconditional and comes before everything.** Bind `127.0.0.1` only — any other
-   bind is a typed `Listener::bind` error, never a warning; then `Host`, then `Sec-Fetch-Site`,
-   then `Origin`, then the secret, and only then the route (spec §4.1 steps 4–5, §5.4). Every
-   rejection answers `403 Forbidden`, `Connection: close`, `Content-Type: text/plain`, body
-   exactly `forbidden`, and names no failed check (spec §5.5). Static assets are unauthenticated
-   and that is deliberate (spec §5.3).
+5. **The fence is unconditional and comes before everything else that could reject a request.**
+   Bind `127.0.0.1` only — any other bind is a typed `Listener::bind` error, never a warning;
+   then `Host`, then `Sec-Fetch-Site`, then `Origin` — the whole fence precedes routing, and
+   routing in turn precedes the secret check, because the secret's carrier is chosen by which
+   route matched (spec §4.1 steps 4–6, §5.4; Amendment A16 — this constraint previously said
+   "then the secret, and only then the route", which is backwards from what Task 5/6/4 actually
+   implement and is corrected here in the same terms A16 corrects the spec in). Every rejection
+   answers `403 Forbidden`, `Connection: close`, `Content-Type: text/plain`, body exactly
+   `forbidden`, and names no failed check (spec §5.5). Static assets are unauthenticated and
+   that is deliberate (spec §5.3).
 6. **The secret is a type property, not a discipline** (spec §5.2). `Secret` has a hand-written
    `Debug` printing `Secret(<redacted>)`, no `Display`, no `Serialize` of its own; comparison is
    constant-time over the full length after a length check; it is never echoed in the `101`'s
@@ -423,8 +427,11 @@ whether an asset exists (that is Task 8) and no knowledge of auth (that is Tasks
 
 Spec §5.4 rules it and §5.1 says why loopback is not a trust boundary. `FenceConfig { port,
 dev_origin: Option<String> }`, `Verdict`, and `fence::decide(&RequestHead, &FenceConfig) ->
-Verdict` — pure, and applied to **every** request, upgrade and asset alike, **before** the secret
-check and **before** routing (spec §4.1 step 4).
+Result<Fenced, Verdict>` — pure, and applied to **every** request, upgrade and asset alike,
+**before** routing, which in turn precedes the secret check (spec §4.1 step 4; Amendment A16 —
+superseding this paragraph's original "before the secret check and before routing", which was
+impossible for the reason A16 gives). `Fenced` is the zero-sized proof token `auth::check`
+requires before it can be called at all.
 
 In order: `Host` must be present and must be `127.0.0.1:PORT`, `localhost:PORT` or `[::1]:PORT`
 for this listener's actual bound port — missing, unparsable, or anything else refuses, and this
@@ -469,7 +476,10 @@ dependency; the fold is six lines (codex uses `constant_time_eq_32`,
 `verifyPairingToken`, `src/infra/pairing-token.ts:14-17`; hermes `hmac.compare_digest`,
 `hermes_cli/web_server.py:15436-15441`; opencode's plain `===` is the outlier, three to one).
 
-`auth::check(&RequestHead, &Secret, Carrier) -> Verdict` accepts **two carriers, one comparison**:
+`auth::check(&Fenced, &RequestHead, &Secret, Carrier) -> Result<Authenticated, Verdict>` accepts
+**two carriers, one comparison** (the `&Fenced` witness parameter and the `Result` return are
+Amendment A16 — `check` cannot be called without a value only `fence::decide`'s `Ok` arm
+produces):
 
 - **`Sec-WebSocket-Protocol`** on `/rpc` (spec §5.3). The client requests `hephaestus.v1` and
   `hephaestus.auth.<64 hex>`; the server checks the second and echoes back **only**
@@ -740,11 +750,13 @@ ACK adds up to 40 ms per token during a `StreamDelta` burst; hermes disables it 
 reason, `tui_gateway/ws.py:268-283`) and spawns one **transient handshake thread** per socket,
 bounded by `MAX_PENDING_HANDSHAKES`.
 
-The handshake thread does exactly spec §4.1's five steps and then **ends**: read the head (capped
+The handshake thread does exactly spec §4.1's six steps and then **ends**: read the head (capped
 by `MAX_HEAD_BYTES`, bounded by `HEAD_READ_TIMEOUT` via `set_read_timeout`; over cap → `431`,
-timeout → close with no response), parse it (Task 3), fence it (Task 5), auth it (Task 6), route
-it (Task 4), and then either write a static response and close, or write the `101` and hand a
-`WsConn` to dispatch over a channel. **It does not stay for the connection's life** — threads 4
+timeout → close with no response), parse it (Task 3), fence it (Task 5), route it (Task 4), auth
+it (Task 6) — in that order, not fence-then-auth-then-route as an earlier version of this plan
+had it: `auth::check`'s `Carrier` is chosen by which route matched, so routing must run first
+(Amendment A16) — and then either write a static response and close, or write the `101` and hand
+a `WsConn` to dispatch over a channel. **It does not stay for the connection's life** — threads 4
 and 5 of the census are spawned inside `server::transport::serve`, not by this crate.
 
 **The `1013` refusal** (Constraint 4, spec §2.3): after the fence and the secret check and
@@ -1394,6 +1406,61 @@ correctly per RFC 7231 §4.1 for methods, but nothing said so before this pass.
 `path`, as an opaque string; neither is normalized before the table lookup.*"
 *Applies to:* Task 4, already landed; its test-driven table gains the lowercase-method and
 uppercase-path rows this amendment documents.
+
+**A16 — the spec's ordering (fence, then auth, both before routing) is impossible, and three
+citations of `auth::check`'s signature were left stale by the fix (review 2026-08-23).**
+`auth::check`'s `Carrier` is chosen by which route matched (§5.3 for `/rpc`,
+`Sec-WebSocket-Protocol`; §6.4 for `/healthz`, `Authorization: Bearer`) — a fact routing alone
+carries — so a caller following gateway-crate.md §4.1's old step 4 ("apply the fence and the
+auth check … before routing") and Global Constraint 5's old text ("then the secret, and only
+then the route") would have to pick a carrier with no route in hand. The natural repair — try
+one carrier, then the other — was checked and rejected: it destroys the carrier isolation two
+tests pin (a secret riding the wrong carrier must never be admitted). Separately, and before
+this fix, `auth::check(&RequestHead, &Secret) -> Verdict` (gateway-crate.md:1470, its §13.1 test
+row) and its §1.3 module-map row (gateway-crate.md:161) both pre-dated `Carrier` entirely — the
+same shape of staleness A13 already corrected for `route()`, and, like A13, owned by no other
+amendment (A10 rewrites only §5.3's ruling sentence and is silent on both citations).
+
+*Ruling:* the corrected pipeline is **parse → fence → route → auth → serve**. The fence is the
+only check that precedes routing (spec §5.1: a rejected request must never reach an asset
+lookup, independent of anything auth-related); routing determines the route *and* the carrier
+in one pure decision (`Route::auth_carrier() -> Option<Carrier>`, `route.rs`, exhaustive over
+all six `Route` variants with no wildcard arm); auth runs last, against whichever carrier
+routing selected, or is skipped entirely for `Route::Asset` (§5.3's one named exception) and for
+`Route::Reserved`/`Route::MethodNotAllowed` (no natural carrier, no data behind either response
+worth protecting). The ordering is enforced by the type system, not merely documented: `fence::
+decide` now returns `Result<Fenced, Verdict>` where `Fenced` is a zero-sized, no-public-
+constructor token, and `auth::check` takes `&Fenced` as its unnamed first parameter — so `check`
+cannot be called at all without a value only `decide`'s `Ok` arm can produce.
+
+*Replacement:*
+- `gateway-crate-plan.md:745` (Task 11's handshake-thread prose) — "fence it (Task 5), auth it
+  (Task 6), route it (Task 4)" → "fence it (Task 5), route it (Task 4), auth it (Task 6)",
+  applied in place, with the reason stated inline.
+- `gateway-crate-plan.md`'s Global Constraint 5 — "then `Origin`, then the secret, and only
+  then the route" → "then `Origin` — the whole fence precedes routing, and routing in turn
+  precedes the secret check", applied in place.
+- `gateway-crate.md` §4.1 — steps 4–5 ("apply the fence and the auth check … before routing" /
+  "Route (§4.2)") replaced with three steps (fence; route, which also selects the carrier; auth,
+  gated on `&Fenced`), plus a new "Why the order changed" paragraph naming the impossibility
+  directly. "step 5" in the paragraph that follows (about the socket's position after head
+  processing) → "step 6".
+- `gateway-crate.md:161` (§1.3 module map, `auth.rs` row) — gains `Carrier`, `Authenticated`,
+  and `to_registry_hex`/`from_registry_hex` (M2); the `route.rs` row gains `Route::auth_carrier`;
+  the `fence.rs` row gains `Fenced`.
+- `gateway-crate.md:1470` (§13.1 test table) — `auth::check(&RequestHead, &Secret) -> Verdict` →
+  `auth::check(&Fenced, &RequestHead, &Secret, Carrier) -> Result<Authenticated, Verdict>`, and
+  the adjacent `fence::decide` row's return type corrected to `Result<Fenced, Verdict>` in the
+  same pass (it was not separately flagged, but was left stale by the identical change). Two new
+  rows added for the carrier `auth::check` lacked test coverage for in the table itself: `Bearer`
+  passing the health carrier, and carrier isolation in both directions (neither carrier satisfies
+  the other's route) — both already covered in `auth.rs`'s own test list, just not reflected here.
+
+*Applies to:* Tasks 5–6, already landed with the corrected signatures (`fence::decide` returning
+`Result<Fenced, Verdict>`, `auth::check` taking `&Fenced` and returning
+`Result<Authenticated, Verdict>`) and `route.rs`'s `auth_carrier`; this amendment brings the
+citations into agreement with the code instead of leaving them stale (CLAUDE.md), the same
+service A13 performed for `route()`'s third argument.
 
 ---
 

@@ -37,6 +37,20 @@
 //! (Global Constraint 7). `/rpc` and `/healthz` are exact paths, never prefixes: `/rpcx` and
 //! `/rpc/` are not [`Route::Upgrade`], they fall through to the single fallback like any other
 //! unmatched path.
+//!
+//! # Ordering (Amendment A16, M3a/M3b)
+//!
+//! The documented pipeline used to be fence, then auth, then route — impossible, because
+//! `auth::check`'s `Carrier` is chosen by which route matched (spec §5.3 for `/rpc`, §6.4 for
+//! `/healthz`), so a caller reaches auth with no route in hand. The corrected order is
+//! **parse, fence, route, auth, serve**: this module now runs strictly *before* the secret
+//! check, and [`Route::auth_carrier`] is what a caller (Task 11) consults to learn which
+//! carrier, if any, the matched route requires. `route` itself still parses no headers and
+//! knows nothing about the secret — `auth_carrier` only maps an already-decided `Route` to a
+//! `Carrier`, the same "pure function of already-known facts" shape every other function in
+//! this module has.
+
+use crate::auth::Carrier;
 
 /// The outcome of routing one request through the §4.2 table — which of the six behaviors the
 /// caller must now answer with. `route.rs` decides only this; the actual bytes on the wire are
@@ -73,6 +87,45 @@ pub enum Route {
         /// `"GET, HEAD"`).
         allow: &'static str,
     },
+}
+
+impl Route {
+    /// Which [`Carrier`] — if any — a request must satisfy before this route may be served
+    /// (Amendment A16, M3b). Exhaustive over all six variants with no wildcard arm, so a
+    /// seventh `Route` variant is a compile error here rather than an unauthenticated route
+    /// at runtime.
+    ///
+    /// - [`Route::Upgrade`] and [`Route::UpgradeRequired`] are both `/rpc`, and `/rpc`'s one
+    ///   carrier is [`Carrier::Subprotocol`] (spec §5.3) — the header a client actually
+    ///   trying to open a WebSocket already sends. Both outcomes belong to the same route and
+    ///   the same carrier; they differ only in whether the client also remembered the
+    ///   `Upgrade` header itself.
+    /// - [`Route::Health`] is `/healthz`, whose carrier is [`Carrier::Bearer`] (spec §6.4,
+    ///   Amendment A10).
+    /// - [`Route::Asset`] is `None` — spec §5.3's one explicit exception: static assets are
+    ///   never checked, because gating them would force the secret into the URL before the
+    ///   page could even load (spec §5.3's own reasoning for why that is refused).
+    /// - [`Route::Reserved`] (`/blob/...`) is `None`, deliberately, not by omission: `/blob`
+    ///   is neither `/rpc` nor `/healthz`, so neither carrier is the *natural* one, and in v1
+    ///   it is "answered by nothing" (this module's own doc) — a fixed `404` with no body
+    ///   worth protecting, the same category `Asset` is in, not the category `Upgrade` and
+    ///   `Health` are in.
+    /// - [`Route::MethodNotAllowed`] is `None`. This single variant is what `/rpc`'s
+    ///   non-`GET` methods, `/healthz`'s non-`GET`/`HEAD` methods, *and* every unmatched
+    ///   path's non-`GET`/`HEAD` methods all collapse into (see `route`'s own `match` above)
+    ///   — the type has already erased which family produced it, carrying only the `Allow`
+    ///   string. There is no single carrier that is correct for all three origins, and
+    ///   picking one arbitrarily would silently misgate the other two the moment this variant
+    ///   is reused for them — exactly the accident this method exists to make impossible. A
+    ///   `405` carries no data beyond a header name, so `None` costs nothing here that
+    ///   `Asset`'s already-unauthenticated `405` does not already cost.
+    pub fn auth_carrier(self) -> Option<Carrier> {
+        match self {
+            Route::Upgrade | Route::UpgradeRequired => Some(Carrier::Subprotocol),
+            Route::Health => Some(Carrier::Bearer),
+            Route::Reserved | Route::Asset | Route::MethodNotAllowed { .. } => None,
+        }
+    }
 }
 
 /// Which family an exact-match `TABLE` row belongs to. A separate type from [`Route`] so that
@@ -389,5 +442,53 @@ mod tests {
     #[test]
     fn rpc_with_a_stripped_query_string_still_upgrades() {
         assert_eq!(route("GET", "/rpc", true), Route::Upgrade);
+    }
+
+    // -----------------------------------------------------------------------------------
+    // Route::auth_carrier (Amendment A16, M3b)
+    // -----------------------------------------------------------------------------------
+
+    #[test]
+    fn auth_carrier_is_subprotocol_for_both_rpc_outcomes() {
+        // Upgrade and UpgradeRequired are both /rpc, and /rpc has exactly one carrier —
+        // they differ only in whether the client also sent the Upgrade header.
+        assert_eq!(Route::Upgrade.auth_carrier(), Some(Carrier::Subprotocol));
+        assert_eq!(
+            Route::UpgradeRequired.auth_carrier(),
+            Some(Carrier::Subprotocol)
+        );
+    }
+
+    #[test]
+    fn auth_carrier_is_bearer_for_health() {
+        assert_eq!(Route::Health.auth_carrier(), Some(Carrier::Bearer));
+    }
+
+    #[test]
+    fn auth_carrier_is_none_for_asset_reserved_and_method_not_allowed() {
+        // Asset: spec §5.3's explicit exception. Reserved and MethodNotAllowed: no natural
+        // carrier and no data behind either response worth protecting — see auth_carrier's
+        // own doc for the reasoning `route.rs` treats as settled rather than obvious.
+        assert_eq!(Route::Asset.auth_carrier(), None);
+        assert_eq!(Route::Reserved.auth_carrier(), None);
+        assert_eq!(
+            Route::MethodNotAllowed { allow: "GET" }.auth_carrier(),
+            None
+        );
+        assert_eq!(
+            Route::MethodNotAllowed { allow: "GET, HEAD" }.auth_carrier(),
+            None
+        );
+    }
+
+    #[test]
+    fn auth_carrier_is_exhaustive_over_every_table_driven_row() {
+        // Every row already exercised by `matches_the_whole_section_4_2_table` produces a
+        // `Route` that `auth_carrier` accepts without panicking — this is mostly a
+        // compile-time guarantee (no wildcard arm in `auth_carrier`'s own match), but this
+        // test pins it as a runtime property too, over the exact same table.
+        for row in TABLE_DRIVEN {
+            let _ = row.expect.auth_carrier();
+        }
     }
 }
