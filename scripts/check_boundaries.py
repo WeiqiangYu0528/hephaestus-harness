@@ -21,8 +21,18 @@ ALLOWED: dict[str, set[str]] = {
     "server": {"core", "protocol", "events"},
     # tui speaks the wire only: protocol + events, never server — tui-crate.md §2.1.
     "tui": {"protocol", "events"},
+    # gateway is the NETWORK EDGE (gui.md §3.4): listener, auth fence, daemon registry,
+    # embedded web bundle. It DRIVES `server::transport::serve` — which is why it may name
+    # `server` where `tui` may not (tui-crate.md §2.1: the TUI speaks the wire alone). It owns
+    # neither the SQLite writer nor dispatch: `SessionStore` stays inside `server` and
+    # `Server::handle_emit` is untouched by this crate (gateway-crate.md §1.2).
+    "gateway": {"server", "protocol", "events"},
     # cli gained tui for the `hephaestus tui` subcommand (shared binary) — tui-crate.md §2.
-    "cli": {"server", "protocol", "events", "tui"},
+    # cli gained gateway for `hephaestus serve --listen ws://…`, `hephaestus gui`, and the
+    # registry read that makes discover-or-start-then-attach possible (gui.md §3.5). cli is
+    # the only crate that both STARTS a daemon and ATTACHES to one, so it is the only crate
+    # that needs both halves of gateway's surface (gateway-crate.md §1.2).
+    "cli": {"server", "protocol", "events", "tui", "gateway"},
 }
 
 # Internal dependencies allowed in `[dev-dependencies]` ONLY, on top of `ALLOWED`.
@@ -62,6 +72,37 @@ EXTERNAL: dict[str, set[str]] = {
     # named here — the config LOADER still lives in cli alone.
     "core": {"serde", "serde_json", "tree-sitter", "tree-sitter-bash", "toml"},
     "server": {"serde", "serde_json", "rusqlite"},
+    # tungstenite is used for RFC 6455 FRAMING ONLY (`default-features = false`, feature
+    # "handshake" for `derive_accept_key`; no TLS features — this listener is loopback-only
+    # and gui.md §6.1 forbids binding anything else). We deliberately do NOT use its
+    # `accept`/`accept_hdr` server handshake: the same port must also answer a plain `GET`
+    # for the web bundle (gui.md §2.4), which means reading and classifying the request head
+    # BEFORE deciding whether an upgrade is happening — see gateway-crate.md §4.1.
+    #   * WHY A DEPENDENCY AT ALL. Hand-rolling RFC 6455 means a masked-length parser,
+    #     continuation reassembly, control-frame policy and per-frame UTF-8 validation:
+    #     ~500 lines of security-sensitive byte handling. `#![forbid(unsafe_code)]` bounds the
+    #     blast radius to a panic or a memory blow-up rather than RCE, which is a reason to
+    #     accept the risk somewhere cheap — not in the one crate a browser can reach.
+    #   * WHY *THIS* CRATE. The no-async-runtime invariant (CLAUDE.md) rules out
+    #     tokio-tungstenite, axum (codex's choice — `app-server-transport/src/transport/
+    #     websocket.rs:148-163`), and every other server WS stack in the ecosystem.
+    #     `tungstenite` is the blocking one, and it is the crate the async wrappers wrap.
+    #   * WHAT IT COSTS. This is the second-largest external tree in the workspace after
+    #     `ratatui`'s 50. Pinned at
+    #     `version = "0.28", default-features = false, features = ["handshake"]`
+    #     (gateway-crate.md §16 Q6, resolved by gateway-crate-plan.md Task 1): the
+    #     unconditional deps are `bytes`, `log`, `rand`, `thiserror`, `utf-8`; the
+    #     "handshake" feature additionally pulls `data-encoding`, `http`, `httparse`,
+    #     `sha1` (corrected per gateway-crate-plan.md A6; spec §1.2's byteorder is stale
+    #     until Task 17.). No TLS feature is enabled on tungstenite, so it contributes no
+    #     TLS crate. The workspace's only TLS stack is rustls, reached by
+    #     server → core → providers → ureq — pre-existing and untouched here.
+    #     `check_boundaries.py` reads manifests, so it is structurally blind to transitive
+    #     edges — the cost is therefore recorded HERE, in the map, rather than being
+    #     invisible. Compare `providers`' single `ureq`.
+    # serde/serde_json: the registry record and the `/healthz` body. The record is a derived
+    # struct (declaration order is serialization order), never a map — the determinism rule.
+    "gateway": {"tungstenite", "serde", "serde_json"},
     # toml added by provider-wiring Task 4 (config loader lives in cli alone).
     "cli": {"serde_json", "toml"},
     # tui is where the rendering stack lives so cli never carries it; crossterm is named

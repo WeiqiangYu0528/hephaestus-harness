@@ -220,7 +220,9 @@ which web-client.md §4.2 already owns.
 ## Task 1: Crate scaffold, the boundary rows, the constants, and the two pinned `tungstenite` calls
 
 **Files:** `crates/gateway/Cargo.toml`, `crates/gateway/src/lib.rs`,
-`crates/gateway/src/config.rs`, workspace `Cargo.toml`, `scripts/check_boundaries.py`.
+`crates/gateway/src/config.rs`,
+`crates/gateway/src/{http.rs,route.rs,fence.rs,auth.rs,ws.rs,assets.rs,registry.rs,client.rs,listen.rs}`,
+workspace `Cargo.toml`, `scripts/check_boundaries.py`.
 
 Create `hephaestus-gateway` as a library crate: the Constraint 16 lint block, crate docs citing
 spec §1, workspace membership, and **exactly** the dependency set of Constraint 9 —
@@ -1044,7 +1046,8 @@ green; every test names the spec section it pins in its doc comment.
 
 **Files:** `docs/design/gateway-crate.md` (§15, §16, and the stale stage numbers),
 `docs/design/gui.md` (§6.1, §9 Q5), `docs/design/server-crate.md` (§10 Q7 — verify Task 2's
-amendment), `CLAUDE.md`, `crates/gateway/src/lib.rs` docs.
+amendment), `CLAUDE.md`, `crates/gateway/src/lib.rs` docs, `scripts/check_boundaries.py`
+(verify-only).
 
 Apply the [Amendments this plan requires](#amendments-this-plan-requires) section below, in place
 and dated 2026-08-23 in the style gateway-crate.md and gui.md already use for same-day
@@ -1293,8 +1296,11 @@ the shipped crate still links `server` + `protocol` + `events` alone.*"
 **A6 — §1.2's transitive-dependency list names a crate tungstenite no longer depends on.** With
 `version = "0.28", default-features = false, features = ["handshake"]`, the tree is `bytes`,
 `log`, `rand`, `thiserror`, `utf-8` (unconditional) plus `data-encoding`, `http`, `httparse`,
-`sha1` (from `handshake`). *Replacement:* strike `byteorder` from the list and pin the version in
-the comment. The spec says "roughly", so this corrects the accounting, not the ruling.
+`sha1` (from `handshake`). *Replacement:* strike `byteorder` from the list, pin the version in
+the comment, and correct "the largest external tree in the workspace" to "the second-largest
+external tree in the workspace after `ratatui`'s 50". Task 1 already applied the corrected list
+to `scripts/check_boundaries.py`; Task 17 corrects only the spec's copy. The spec says "roughly",
+so this corrects the accounting, not the ruling.
 
 **A7 — §16 Q6 is resolved.** *Replacement:* mark it **RESOLVED** with the two symbol locations and
 the pinned version (Task 1), and strike the `sha1`/`base64` fallback paragraph's "which is why it
@@ -1311,6 +1317,11 @@ the other's route.*"
 
 *(There is no A8 or A9: the numbering is left with gaps so a later amendment can be inserted
 without renumbering citations from the tasks above.)*
+
+**A11 — Task 12's prose `IDLE_SHUTDOWN / IDLE_TICK` (`gateway-crate-plan.md:803`) will not
+compile.** `Duration` implements `Div<u32>`, not `Div<Duration>` — reviewer compile-tested.
+*Replacement:* `.as_secs()` on both sides of the division, or `div_duration_f64`. Both stay
+`Duration`; this is a Task 12 prose fix, applied when Task 12 runs.
 
 ---
 

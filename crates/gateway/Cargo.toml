@@ -1,0 +1,26 @@
+[package]
+name = "hephaestus-gateway"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+hephaestus-server.workspace = true
+hephaestus-protocol.workspace = true
+hephaestus-events.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+# RFC 6455 FRAMING ONLY (`default-features = false`, feature "handshake" for
+# `derive_accept_key`; no TLS feature — this listener is loopback-only and gui.md §6.1
+# forbids binding anything else, gateway-crate.md §1.2). Version pinned and the two calls
+# this crate needs compiled against it, resolving spec §16 Q6 (plan Task 1): in 0.28.0,
+# `tungstenite::handshake::derive_accept_key(&[u8]) -> String` is public behind the
+# "handshake" feature (`src/handshake/mod.rs:117`) and
+# `WebSocket::from_raw_socket(stream, Role::Server, Option<WebSocketConfig>)` is public and
+# ungated (`src/protocol/mod.rs:178`). The "handshake" feature pulls `data-encoding`,
+# `http`, `httparse`, `sha1`; the unconditional deps are `bytes`, `log`, `rand`,
+# `thiserror`, `utf-8`. No TLS feature is enabled on tungstenite, so it contributes no TLS
+# crate. The workspace's only TLS stack is rustls, reached by server → core → providers →
+# ureq — pre-existing and untouched here.
+tungstenite = { version = "0.28", default-features = false, features = ["handshake"] }
