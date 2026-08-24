@@ -87,13 +87,20 @@ Cross-plan dependencies, by stage number, stated once:
    (spec §3.1's rejected-alternatives table, first row). **A task that seems to need a sixth
    surface variant stops and reports** — CLAUDE.md's own words. It does not add one, and it does
    not work around the rule by widening an existing variant's meaning.
-2. **No wildcard match arms on `SurfaceEvent`, and none on `ContentBlock` either.** The
+2. **No wildcard match arms on `SurfaceEvent`, `ContentBlock`, or `Notification`.** The
    `SurfaceEvent` half is CLAUDE.md. The `ContentBlock` half is what makes spec §2.7's list
    *finite*: "`ContentBlock` has no `#[non_exhaustive]` and no wildcard arms in production code,
-   which is what makes this list finite and this table a compile-error checklist." A task that
-   silences a broken match with `_ =>` instead of giving it an `Image` arm destroys the only
-   mechanism that will catch the *next* variant. Verification, per task that touches one:
-   `grep -n '_ =>' <file>` finds nothing inside a `match` on `ContentBlock`.
+   which is what makes this list finite and this table a compile-error checklist." **The
+   `Notification` half is the same argument applied to the wire vocabulary
+   `Notification::METHODS` pins (spec §5.4, Task 1): a hand-maintained census only stays honest
+   if the compiler forces every match on the enum to grow an arm when a variant does — a `_ =>`
+   defeats that exactly as it would on `ContentBlock`.** Task 1's `frame_labels`
+   (`dispatch.rs:3942-3982`) and its twin `label` (`streaming_e2e.rs:288-325`) are the concrete
+   precedent this rule was already being followed by, in comments, before it said so in words
+   (Amendment 1a). A task that silences a broken match with `_ =>` instead of giving it a real
+   arm destroys the only mechanism that will catch the *next* variant. Verification, per task
+   that touches one: `grep -n '_ =>' <file>` finds nothing inside a `match` on `ContentBlock`
+   or `Notification`.
 3. **Nothing rewrites history, and `Shadow` is still the only way anything leaves the model's
    view.** `SessionHidden` hides a *listing row*, not context: `project()` is journal-blind
    (events-crate.md §6.1), so resuming a hidden session gives the model bit-identical context
@@ -321,7 +328,10 @@ gui.md's framing.
 
 **Files:** `crates/protocol/src/rpc.rs`, `crates/protocol/src/lib.rs`,
 `crates/cli/src/render.rs`, `crates/cli/src/connection.rs` (tests),
-`crates/tui/src/app.rs`, `crates/tui/src/screens/approval.rs`.
+`crates/tui/src/app.rs`, `crates/tui/src/screens/approval.rs`,
+`crates/server/src/dispatch.rs` (test helper only), `crates/server/tests/streaming_e2e.rs`
+(test helper only) — the one place this task legitimately reaches into `hephaestus-server`
+(Amendment 1a).
 
 Spec §1.5 (Rulings A4/A5's wire shape), §5.3 (the inbound gate), §5.4 (the census).
 
@@ -346,17 +356,25 @@ checks is a list that drifts.
 row — including *why* a single additive notification bumps it: a client that ignores
 `approval/resolved` leaves a dismissed dialog on screen forever.
 
-**Exhaustive matches this variant breaks — all four fixed in this task** (Constraint 22):
+**Exhaustive matches this variant breaks — all six fixed in this task** (Constraint 22):
 
 | file:line | What the new arm does |
 |---|---|
-| `crates/cli/src/render.rs:453-475` `render_notification` | one `{NOTE}approval {n} resolved` line — the REPL is the conformance tool, it names the frame |
-| `crates/tui/src/app.rs:936-983` `on_notification` | the gated dismissal below |
-| `crates/cli/src/connection.rs:614-617` (test) | `panic!("unexpected resolved notification")`, matching its siblings |
-| `crates/cli/src/connection.rs:844-847` (test) | same |
+| `crates/cli/src/render.rs` `render_notification` | one `{NOTE}approval {n} resolved` line — the REPL is the conformance tool, it names the frame |
+| `crates/tui/src/app.rs` `on_notification` | the gated dismissal below |
+| `crates/cli/src/connection.rs`, first notification-matching test | `panic!("unexpected resolved notification")`, matching its siblings |
+| `crates/cli/src/connection.rs`, second notification-matching test | same |
+| `crates/server/src/dispatch.rs` `frame_labels` (test helper) | one `notif:approval_resolved:{id}` frame label — a real arm, not `_ =>`, so the next `Notification` variant breaks here too (Global Constraint 2, widened by this plan's adversarial-review pass to name `Notification` explicitly) |
+| `crates/server/tests/streaming_e2e.rs` `label` (test helper) | same — the twin of `dispatch.rs`'s `frame_labels`; found only by replaying Task 1 alone onto `aa51b2b` (Amendment 1a) |
+
+> **Locate every site in this table by symbol name, not by line number.** The four original rows
+> carried line numbers that were already ~150 lines stale when Round 1 executed (`on_notification`
+> was cited at `:936` and lives at `:1089`), in the two files that grow fastest —
+> `crates/tui/src/app.rs` and `crates/server/src/dispatch.rs`. Line numbers were removed from this
+> table on 2026-08-25 rather than refreshed, because refreshing them only resets a clock.
 
 **The TUI's arm, and the gate.** `crates/tui/src/app.rs`'s approval queue
-(`app.rs:977-981`, `self.ui.approvals`) gains removal-by-`ApprovalId`. The gate mirrors
+(`self.ui.approvals` in `app.rs`) already has removal-by-`ApprovalId` -- reuse it, do not add a second. The gate mirrors
 `approval/request`'s exactly (`app.rs:962-976`): **a server that never advertised `Approvals` has
 no business dismissing a prompt this client is showing, any more than it had business opening
 one** — refuse with a banner, change no dialog state.
@@ -375,7 +393,7 @@ one** — refuse with a banner, change no dialog state.
    matching id closes it; an unknown id is a silent no-op (never a panic, never a banner: a
    `resolved` may legitimately name an approval this connection was sent before it unsubscribed).
 
-**Done when:** the four exhaustive matches compile with no `_` arm added; `PROTOCOL_VERSION` reads
+**Done when:** the six exhaustive matches compile with no `_` arm added; `PROTOCOL_VERSION` reads
 one higher with its comment; the census test fails if a fourth notification is added without
 listing it; `cargo test --workspace` green.
 
@@ -417,9 +435,14 @@ needs. `Subscriptions` gains `subscribe(connection, session, from)`,
 5. `subscribers_of_an_unwatched_session_is_empty` — the range scan must not spill into the next
    session's rows (the one way a composite key can go wrong).
 
-**Done when:** no `HashMap` anywhere in the module; every existing dispatch and transport test
-passes **unmodified** (Constraint 11); `grep -n 'HashMap' crates/server/src/subscriptions.rs`
-finds nothing.
+**Done when:** no `HashMap` TYPE is used anywhere in the module — a doc comment naming
+`HashMap` as the rejected alternative, copied verbatim per this task's own instruction above,
+is not a violation of this criterion and must stay; only a `use` or a value/type position
+naming it would be. `grep -n 'HashMap' crates/server/src/subscriptions.rs | grep -v '///'`
+finds nothing (the original wording — "`grep -n 'HashMap' …` finds nothing", no exclusion —
+was self-contradictory: it demanded exactly the string the verbatim-copy instruction requires
+the file to contain). Every existing dispatch and transport test passes **unmodified**
+(Constraint 11).
 
 ## Task 3: `Inbound`'s connection axis, the `Connections` registry, per-connection `handshaken`
 
@@ -509,6 +532,20 @@ is gone is removed from `Connections` **and** from `Subscriptions` on the **firs
 `Sender::send`**, or a dead browser tab accumulates the entire remaining session in memory. This
 replaces `controls.rs:240-242`'s process-wide `writer_dead` latch for the non-turn path (the
 mid-turn half lands in Task 5).
+
+**Replace the watched-guard, do not add fan-out beside it.** `notify_subscribers`
+(`dispatch.rs:847`) and `StoreSink::flush_appended` (`dispatch.rs:1253`) already guard on
+`Subscriptions::watched` — "does *anyone* watch" — but still emit exactly once, to the
+frame's originating connection only. That is safe today because `dispatch_subscribe` is
+hard-coded to `ConnectionId::LOCAL` until Task 5, so "anyone" and "the originator" are the
+same connection and the guard's boolean answer has been enough. This task's fan-out changes
+that: **replace the `watched()` check and the single `emit(...)` / `(self.emit)(...)` call in
+both functions with an iteration over `Subscriptions::subscribers(session)` that sends each
+event to every subscribed connection's own writer, in the ascending order `subscribers()`
+yields (Constraint 16).** Do not leave the existing guard in place and add fan-out beside it —
+that would keep delivering to the originating connection regardless of whether it is
+subscribed, which is exactly what test 2 below (the fan-out determinism test) is written to
+catch.
 
 **What is deliberately not built** (spec §1.10, §1.11, gui.md §5.5, §5.6): no session locking, no
 handoff verb, no presence, and **the dispatch→writer channel stays an unbounded `mpsc`**. Do not
@@ -1726,8 +1763,15 @@ and both implementers said so rather than letting it pass.
 (test helper only) and `crates/server/tests/streaming_e2e.rs` to Task 1's **Files** line — noting
 that they are the one place Task 1 legitimately reaches into `hephaestus-server`, and that both
 arms are real arms, never `_ =>`, per Global Constraint 2.
-*Lands in:* **already applied 2026-08-25** — both arms added by hand during Round 1 with the
-Constraint 2 reasoning stated in a comment at each site.
+*Lands in:* **Split, and the split is the point.** The two match arms themselves —
+`dispatch.rs`'s `frame_labels`, `streaming_e2e.rs`'s `label` — were applied by hand during
+Round 1 (2026-08-25), Constraint 2 reasoning included as a comment at each site; that half was
+true. **Task 1's own text was not touched at the time.** This line previously read "already
+applied 2026-08-25" for the whole amendment, which over-claimed: a re-launched Task 1 reads
+its Files line and its table, neither of which had been edited, so it would still miss both
+files and hit the same `E0004`s this amendment exists to prevent (Constraint 24). The
+replacement above — the two table rows and the two Files-line entries — is applied to Task 1's
+own text in the adversarial-review pass that caught this line's over-claim (2026-08-25).
 *General lesson, for every remaining task in this plan:* neither the plan's break tables nor any
 audit of them produced by reading is trustworthy for a change that adds an enum variant or alters
 a signature. Make the change, let the **compiler** enumerate the breaks, and brief from that list.
@@ -1827,6 +1871,35 @@ a seven-crate change into one implementer session, and without producing a task 
 re-launched from a partially-built tree. The rest of B and C stay separate. Full argument in
 [Version accounting](#version-accounting--the-global-sequence).
 *Lands in:* this plan; recorded in the spec by **Task 20**.
+
+**9. Spec §1.2's `ConnectionId` doc comment states a Task-4 fact in the present tense on a type
+that lands at Task 2.**
+*Section:* protocol-amendments-gui.md §1.2, the `ConnectionId` doc comment block.
+*Defect:* "Minting is the listener's; `serve` mints exactly one" was true of the *design*
+(spec §1.3 rules that Task 4's `transport::spawn_connection` mints one `ConnectionId` per
+accepted connection) but false of the *tree* at every point between Task 2 (which lands the
+type) and Task 4 (which lands the minter) — `crates/server/src/transport.rs` names no
+`ConnectionId` at all until then. Task 1's own text instructs "copy the doc comments verbatim,"
+so the false claim was carried unmodified from spec to code (`crates/server/src/subscriptions.rs:17`,
+before this pass), where `#![deny(missing_docs)]` would have caught the comment's *absence*
+but has no way to catch its *falsity* — a doc comment existing is not the same fact as a doc
+comment being true, and nothing enforces the second one.
+*Replacement:* the block's doc comment now reads: "Minting will be the listener's, starting at
+Task 4: `transport::spawn_connection` mints one per accepted connection and hands it to
+dispatch on the `Inbound::Connected` frame (§1.3, below). **Not yet, though** — as of Task 2
+(the task that lands this type), `transport.rs` does not construct a `ConnectionId` at all, and
+the only value actually in use anywhere is the `LOCAL` constant below." Applied identically to
+`crates/server/src/subscriptions.rs`'s copy (adjusted only to cross-reference this document by
+name, since the code copy cannot say "below").
+*General lesson:* "copy verbatim" is right for keeping a spec and its code in sync, but a
+verbatim copy of a claim that names a *future* task is only true starting at that task — a
+doc comment landing at task N stating what becomes true at task N+k should say so explicitly
+("as of task N, X; task N+k makes X true"), not assert the end state as already present. Worth
+naming here because the failure mode is invisible to every automated gate this plan already
+runs: `cargo doc --workspace --no-deps` and `#![deny(missing_docs)]` both only check that a doc
+comment *exists*, never that it is *true*.
+*Lands in:* this adversarial-review pass (2026-08-25) — `crates/server/src/subscriptions.rs`
+and this spec's own §1.2 block, in the same change.
 
 ---
 

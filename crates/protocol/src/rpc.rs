@@ -158,6 +158,21 @@ pub enum Notification {
 }
 
 impl Notification {
+    /// The method string, matching the serde rename exactly. Mirrors `Request::method()`
+    /// (`crates/protocol/src/request.rs:225`); `notification_methods_census` derives its
+    /// variant-to-string mapping by CALLING this accessor rather than re-typing the strings
+    /// inline, so there is exactly one hand-maintained mapping instead of two that could
+    /// drift together. Exhaustive, no `_` arm: adding a variant without extending this match
+    /// is a compile error — the same discipline Global Constraint 2 requires of a `match` on
+    /// `ContentBlock`.
+    pub fn method(&self) -> &'static str {
+        match self {
+            Notification::Event { .. } => "stream/event",
+            Notification::ApprovalRequest { .. } => "approval/request",
+            Notification::ApprovalResolved { .. } => "approval/resolved",
+        }
+    }
+
     /// Every notification method this protocol version defines, in declaration order.
     /// Hand-maintained and pinned by `notification_methods_census` — the same discipline as
     /// `Request::METHODS` and `SurfaceEvent::NAMES`. It exists now because notifications are
@@ -453,13 +468,17 @@ mod tests {
         assert_eq!(decoded, note);
     }
 
-    /// Same discipline as `Request::methods_census` (request.rs:594) and `SurfaceEvent`'s
-    /// `surface_set_is_closed` (events/src/surface.rs:408): one hand-written sample per
-    /// variant, in declaration order, matched EXHAUSTIVELY below (no `_` arm) — adding a
-    /// fourth `Notification` variant without an arm here is a compile error, so the census
-    /// cannot go stale silently. Set equality against `Notification::METHODS`, both
-    /// directions, then catches the case that DOES compile: an entry added to one list and
-    /// not the other.
+    /// Same discipline as `Request::methods_census` (request.rs:594) — `from_variants` is
+    /// derived by CALLING `Notification::method()`, never by re-typing the method strings in
+    /// this test, so there is one hand-maintained mapping (the accessor's match) instead of
+    /// two that could drift together while still agreeing with each other. That alone is not
+    /// enough, though: a hand-maintained `method()` arm and a hand-maintained `METHODS` entry
+    /// can BOTH be "fixed" to the same wrong string while the real `#[serde(rename)]` tag
+    /// says something else — set equality between two hand-written lists never notices,
+    /// because neither one touches serde. So every sample below is ALSO checked against
+    /// `serde_json::to_value`'s actual `"method"` field — the same technique
+    /// `Request::method_names_match_the_spec_table` (request.rs:427) uses to tie `method()`
+    /// to the wire rather than to a second opinion of itself.
     #[test]
     fn notification_methods_census() {
         let samples: Vec<Notification> = vec![
@@ -484,18 +503,30 @@ mod tests {
             },
         ];
 
-        let from_variants: BTreeSet<&'static str> = samples
-            .iter()
-            .map(|n| match n {
-                Notification::Event { .. } => "stream/event",
-                Notification::ApprovalRequest { .. } => "approval/request",
-                Notification::ApprovalResolved { .. } => "approval/resolved",
-            })
-            .collect();
+        // The serialized TRUTH, per sample. Without this loop the two assertions below would
+        // compare `method()`'s opinion against `METHODS`' opinion and nothing else — a
+        // variant whose wire tag drifted while both were hand-fixed to agree on some other
+        // string would sail through. This is what makes it a census of the wire, not of
+        // itself.
+        for note in &samples {
+            let value = serde_json::to_value(note).unwrap();
+            let wire_method = value
+                .get("method")
+                .and_then(|v| v.as_str())
+                .expect("Notification JSON carries a `method` field");
+            assert_eq!(
+                wire_method,
+                note.method(),
+                "Notification::method() must match the serde-serialized wire tag"
+            );
+        }
+
+        let from_variants: BTreeSet<&'static str> =
+            samples.iter().map(Notification::method).collect();
         let from_const: BTreeSet<&'static str> = Notification::METHODS.iter().copied().collect();
         assert_eq!(
             from_variants, from_const,
-            "Notification::METHODS must agree with the declared variants exactly, both directions"
+            "Notification::METHODS must agree with method() exactly, both directions"
         );
         assert_eq!(
             Notification::METHODS.len(),

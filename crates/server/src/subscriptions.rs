@@ -13,8 +13,12 @@ use hephaestus_events::{Seq, SessionId};
 /// Identifies one client connection for the process's lifetime.
 ///
 /// NEVER on the wire, and deliberately not in `protocol`: no method addresses a connection,
-/// no notification names one, and a client has no id for itself. Minting is the listener's;
-/// `serve` mints exactly one.
+/// no notification names one, and a client has no id for itself. Minting will be the
+/// listener's, starting at Task 4: `transport::spawn_connection` mints one per accepted
+/// connection and hands it to dispatch on the `Inbound::Connected` frame
+/// (protocol-amendments-gui.md §1.3). **Not yet, though** — as of this task (Task 2),
+/// `crates/server/src/transport.rs` does not construct a `ConnectionId` at all, and the only
+/// value actually in use anywhere is the `LOCAL` constant below.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub struct ConnectionId(pub u64);
 
@@ -22,10 +26,34 @@ impl ConnectionId {
     /// The single connection a bare `Server` serves — what `Server::handle` uses so every
     /// existing pure-`handle` test keeps its exact meaning (protocol-amendments-gui.md §1.3).
     pub const LOCAL: ConnectionId = ConnectionId(0);
+    /// The first id Task 4's minter may hand to a real remote connection — reserved so a
+    /// minter that starts counting at 0 can never hand out a value equal to `LOCAL`'s.
+    /// Task 3 pre-seeds `Connections` with a `LOCAL` entry and Task 4 introduces the minter;
+    /// without this reservation, a minter that began at `ConnectionId(0)` would alias
+    /// `LOCAL`, and `drop_connection` on that aliased "remote" id would evict the bare
+    /// server's own subscription instead of a real client's. `local_is_reserved_below_first_remote`
+    /// pins the ordering this constant exists to guarantee; the minter itself is Task 4's to
+    /// build, not this one's.
+    pub const FIRST_REMOTE: ConnectionId = ConnectionId(1);
     /// The low end of the per-session range scan `Subscriptions::subscribers` runs.
     const MIN: ConnectionId = ConnectionId(u64::MIN);
-    /// The high end of the per-session range scan `Subscriptions::subscribers` runs.
-    const MAX: ConnectionId = ConnectionId(u64::MAX);
+}
+
+/// A borrowed start-only bound for `Subscriptions::subscribers`'s range scan: `Included(&K)`,
+/// unbounded above. Exists so that function needs only ONE owned `(SessionId, ConnectionId)`
+/// — `BTreeMap::range` takes any `RangeBounds<K>` by value but only reads it to position its
+/// cursor, so lending it a reference (rather than a second owned tuple) costs nothing and the
+/// caller keeps its own copy to reuse afterward.
+struct FromSession<'a>(&'a (SessionId, ConnectionId));
+
+impl std::ops::RangeBounds<(SessionId, ConnectionId)> for FromSession<'_> {
+    fn start_bound(&self) -> std::ops::Bound<&(SessionId, ConnectionId)> {
+        std::ops::Bound::Included(self.0)
+    }
+
+    fn end_bound(&self) -> std::ops::Bound<&(SessionId, ConnectionId)> {
+        std::ops::Bound::Unbounded
+    }
 }
 
 /// Which sessions each connection watches, and from where.
@@ -35,9 +63,9 @@ pub struct Subscriptions {
     /// ONE `BTreeMap` keyed by the pair — never a `HashMap` (CLAUDE.md determinism: this
     /// order reaches the wire, because it is the order a broadcast's frames are emitted in),
     /// and never a map of maps (§1.2's table). The hot read is "every connection watching
-    /// this session", which is a range scan over `(session, MIN)..=(session, MAX)` and yields
-    /// connections in `ConnectionId` order, so a fan-out is reproducible frame for frame in a
-    /// test.
+    /// this session", which is a range scan starting at `(session, MIN)` and running while
+    /// the key's session component keeps matching, and yields connections in `ConnectionId`
+    /// order, so a fan-out is reproducible frame for frame in a test.
     watching: BTreeMap<(SessionId, ConnectionId), Seq>,
 }
 
@@ -69,13 +97,37 @@ impl Subscriptions {
         self.watching.contains_key(&(session.clone(), connection))
     }
 
-    /// THE fan-out read: every connection watching `session`, ascending. A range scan over
-    /// `(session, ConnectionId::MIN)..=(session, ConnectionId::MAX)`, bounded on both ends by
-    /// the fixed `session` component of the key, so it can never spill into a neighboring
-    /// session's rows (`subscribers_of_an_unwatched_session_is_empty`).
+    /// The `Seq` `connection`'s subscription to `session` began replay from, or `None` if it
+    /// is not currently subscribed. Exists so a resubscribe's recorded `Seq` is observable —
+    /// without it, `resubscribe_replaces_the_recorded_seq` can only see row COUNT, which a
+    /// `BTreeMap` keeps at one regardless of whether a resubscribe actually overwrote the
+    /// prior value or (wrongly) left it in place.
+    pub fn from_seq(&self, connection: ConnectionId, session: &SessionId) -> Option<Seq> {
+        self.watching.get(&(session.clone(), connection)).copied()
+    }
+
+    /// THE fan-out read: every connection watching `session`, ascending. Reached once per
+    /// appended event on a streaming turn (via `watched`, below), so its allocation cost is
+    /// not incidental.
+    ///
+    /// One `session.clone()` seeds the lower bound `(session, ConnectionId::MIN)`; a second
+    /// clone for an inclusive upper bound `(session, ConnectionId::MAX)` would double the
+    /// cost of every call for no reason a tuple key requires. `BTreeMap::range` only needs a
+    /// bound's VALUE to position its cursor — it does not hold onto the `RangeBounds`
+    /// argument for the life of the scan — so `FromSession` (below) lends it a *reference* to the
+    /// one owned `lower` this function already built, and `lower` itself survives to be
+    /// moved into `take_while`, which stops the scan at the first key whose session
+    /// component no longer matches. Still bounded on both ends by the fixed `session`
+    /// component of the key, so it can never spill into a neighboring session's rows
+    /// (`subscribers_of_an_unwatched_session_is_empty`), and it still yields
+    /// `ConnectionId(0)` and `ConnectionId::MAX` when they belong to `session`
+    /// (`subscribers_of_the_target_session_includes_both_domain_extremes`).
     pub fn subscribers(&self, session: &SessionId) -> impl Iterator<Item = ConnectionId> + '_ {
-        let range = (session.clone(), ConnectionId::MIN)..=(session.clone(), ConnectionId::MAX);
-        self.watching.range(range).map(|(key, _)| key.1)
+        let lower = (session.clone(), ConnectionId::MIN);
+        self.watching
+            .range(FromSession(&lower))
+            .take_while(move |(key, _)| key.0 == lower.0)
+            .map(|(key, _)| key.1)
     }
 
     /// Whether ANY connection watches `session` — the cheap guard `StoreSink::flush_appended`
@@ -101,6 +153,14 @@ impl Default for Subscriptions {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn local_is_reserved_below_first_remote() {
+        // Pins the ordering `ConnectionId::FIRST_REMOTE`'s doc comment depends on: whatever
+        // Task 4's minter does, starting it at `FIRST_REMOTE` (rather than at `LOCAL`, i.e.
+        // 0) is only a real guarantee if `FIRST_REMOTE` is strictly above `LOCAL`.
+        assert!(ConnectionId::LOCAL < ConnectionId::FIRST_REMOTE);
+    }
 
     #[test]
     fn a_fresh_set_watches_nothing() {
@@ -156,6 +216,14 @@ mod tests {
             subs.subscribers(&session).collect::<Vec<_>>(),
             vec![connection],
             "resubscribing the same (session, connection) pair must not add a second row"
+        );
+        // Row COUNT alone does not prove REPLACEMENT — an `entry().or_insert()` mutation
+        // leaves exactly one row too, just with the stale `Seq`. This is the assertion that
+        // pins the test's own name: the recorded `Seq` must actually have moved to 5.
+        assert_eq!(
+            subs.from_seq(connection, &session),
+            Some(Seq(5)),
+            "a resubscribe must replace the recorded Seq, not merely leave one row present"
         );
     }
 
@@ -220,6 +288,33 @@ mod tests {
 
         // Dropping a connection holding nothing removes nothing further.
         assert_eq!(subs.drop_connection(departing), 0);
+    }
+
+    #[test]
+    fn subscribers_of_the_target_session_includes_both_domain_extremes() {
+        // `subscribers_of_an_unwatched_session_is_empty` (below) puts the extremes in
+        // NEIGHBOURING sessions and reads them back with `watches()` — a plain
+        // `contains_key` on the exact composite key, which cannot observe an inclusive-range
+        // endpoint bug because it never runs a range scan at all. This test puts
+        // `ConnectionId(0)` and `ConnectionId::MAX` in the TARGET session instead and reads
+        // them back through `subscribers()` itself: an exclusive upper bound (silently
+        // dropping `ConnectionId::MAX` from every fan-out) or an exclusive lower bound
+        // (dropping `ConnectionId(0)`) fails here, where the earlier test could not catch it.
+        let mut subs = Subscriptions::new();
+        let session = SessionId::new("s1");
+        let lowest = ConnectionId(0);
+        let middle = ConnectionId(42);
+        let highest = ConnectionId(u64::MAX);
+
+        // Subscribed out of order, so a correct result also re-confirms ascending sort.
+        subs.subscribe(highest, session.clone(), Seq(0));
+        subs.subscribe(lowest, session.clone(), Seq(0));
+        subs.subscribe(middle, session.clone(), Seq(0));
+
+        assert_eq!(
+            subs.subscribers(&session).collect::<Vec<_>>(),
+            vec![lowest, middle, highest],
+        );
     }
 
     #[test]

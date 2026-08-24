@@ -95,8 +95,12 @@ axis. It gains one.
 /// Identifies one client connection for the process's lifetime.
 ///
 /// NEVER on the wire, and deliberately not in `protocol`: no method addresses a connection,
-/// no notification names one, and a client has no id for itself. Minting is the listener's;
-/// `serve` mints exactly one.
+/// no notification names one, and a client has no id for itself. Minting will be the
+/// listener's, starting at Task 4: `transport::spawn_connection` mints one per accepted
+/// connection and hands it to dispatch on the `Inbound::Connected` frame (§1.3, below).
+/// **Not yet, though** — as of Task 2 (the task that lands this type), `transport.rs` does
+/// not construct a `ConnectionId` at all, and the only value actually in use anywhere is the
+/// `LOCAL` constant below.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub struct ConnectionId(pub u64);
 
