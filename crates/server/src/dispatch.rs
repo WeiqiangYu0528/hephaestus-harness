@@ -42,7 +42,7 @@ pub use hephaestus_core::{Clock as CoreClock, SystemClock as CoreSystemClock};
 
 use crate::controls::{ChannelApprover, ControlInbox, Inbound, LiveControls};
 use crate::store::{SessionStore, StoreError};
-use crate::subscriptions::Subscriptions;
+use crate::subscriptions::{ConnectionId, Subscriptions};
 
 /// What `Server` needs to build a `core::Agent` for one session, beyond the sink/clock dispatch
 /// supplies per call (core-crate.md §3.2's "Providers"/"Tool operations" seams).
@@ -850,7 +850,7 @@ impl Server {
         seqs: &[Seq],
         emit: &mut dyn FnMut(ServerMessage),
     ) {
-        if seqs.is_empty() || !self.subs.watches(session) {
+        if seqs.is_empty() || !self.subs.watched(session) {
             return;
         }
         let log = self
@@ -971,7 +971,8 @@ impl Server {
             Vec::new()
         };
 
-        self.subs.subscribe(session.clone(), from_seq);
+        self.subs
+            .subscribe(ConnectionId::LOCAL, session.clone(), from_seq);
 
         emit(ok(
             Some(id),
@@ -997,7 +998,7 @@ impl Server {
         session: SessionId,
         emit: &mut dyn FnMut(ServerMessage),
     ) {
-        if self.subs.unsubscribe(&session) {
+        if self.subs.unsubscribe(ConnectionId::LOCAL, &session) {
             emit(ok(Some(id), Response::Unsubscribed { session }));
         } else {
             emit(error_data(Some(id), ErrorData::Subscription { session }));
@@ -1250,7 +1251,7 @@ impl<'a> StoreSink<'a> {
     /// off the loaded log — the same read `notify_subscribers` performs — so the frames carry
     /// exactly what the log holds.
     fn flush_appended(&mut self, seqs: &[Seq]) {
-        if seqs.is_empty() || !self.subs.watches(&self.session) {
+        if seqs.is_empty() || !self.subs.watched(&self.session) {
             return;
         }
         let log = self
@@ -3966,6 +3967,14 @@ mod tests {
                     Notification::Event { event, .. } => format!("event:{}", event.kind()),
                     Notification::ApprovalRequest { approval, .. } => {
                         format!("notif:approval_request:{}", approval.0)
+                    }
+                    // A real arm, not `_ =>`: Global Constraint 2 keeps every `Notification`
+                    // match a compile-error checklist, so the NEXT variant breaks here too.
+                    // This site and its twin in `tests/streaming_e2e.rs` are not in the plan's
+                    // Task 1 table of "exhaustive matches this variant breaks" (found by
+                    // Task 2's implementer, 2026-08-25).
+                    Notification::ApprovalResolved { approval, .. } => {
+                        format!("notif:approval_resolved:{}", approval.0)
                     }
                 },
             })

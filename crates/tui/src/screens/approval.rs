@@ -365,6 +365,23 @@ mod tests {
         )
     }
 
+    /// The `approval/resolved` notification (protocol-amendments-gui.md §1.5): thin,
+    /// `{approval, session}` only — it says "dismiss your dialog," never "here is the
+    /// answer."
+    fn approval_resolved(id: u64) -> AppEvent {
+        AppEvent::Frame(
+            serde_json::from_value(json!({
+                "jsonrpc": "2.0",
+                "method": "approval/resolved",
+                "params": {
+                    "approval": id,
+                    "session": "s1"
+                }
+            }))
+            .expect("canned approval/resolved decodes"),
+        )
+    }
+
     fn key(code: KeyCode) -> AppEvent {
         AppEvent::Key(KeyEvent::new(code, KeyModifiers::NONE))
     }
@@ -470,6 +487,92 @@ mod tests {
                 "{code:?} answered an approval that was refused"
             );
         }
+    }
+
+    /// THE SAME GATE, ON THE DISMISSAL SIDE (protocol-amendments-gui.md §5.3, Global
+    /// Constraint 6): a server that never advertised `Approvals` has no business dismissing a
+    /// prompt this client is showing, any more than it had business opening one
+    /// (`an_unadvertised_approval_request_is_refused_and_never_prompts`, above). The prompt
+    /// is placed directly rather than through `approval/request`, because a server that never
+    /// advertises `Approvals` could never have legitimately opened one — this isolates the
+    /// RESOLVED-side gate from the already-pinned REQUEST-side gate.
+    #[test]
+    fn an_unadvertised_approval_resolved_is_refused_and_dismisses_nothing() {
+        let mut app = App::new(
+            Client::new(Vec::new()),
+            Connected {
+                // The pre-split advertisement: Approvals is `not_yet_served`.
+                capabilities: Capabilities::v1_without_loop(),
+                protocol_version: 1,
+                schema_version: 1,
+                server_version: "test".to_string(),
+            },
+            Box::new(FixedClock),
+            "/w".to_string(),
+            Vec::new(),
+        );
+        app.set_session(summary());
+        assert!(!app.capabilities().serves(Capability::Approvals));
+
+        app.ui_mut().approvals.push(PendingApproval {
+            approval: ApprovalId(0),
+            session: SessionId::new("s1"),
+            prompt: ApprovalPrompt {
+                call: ToolCallId::new("toolu_9"),
+                name: "bash".to_string(),
+                args: json!({"command": "date"}),
+                summary: "run `date`".to_string(),
+                policy: "tool-policy".to_string(),
+            },
+        });
+
+        assert!(app.update(approval_resolved(0)).is_empty());
+
+        // Refused LOUDLY, naming the capability — mirrors the request-side gate exactly.
+        let said = format!("{:?}", app.chat().items());
+        assert!(said.contains("without advertising"), "{said}");
+        assert!(said.contains("Approvals"), "{said}");
+
+        // And the prompt is STILL OPEN: an unadvertised `resolved` changes no dialog state.
+        assert_eq!(app.ui().approvals.len(), 1);
+        assert_eq!(app.ui().approvals[0].approval, ApprovalId(0));
+    }
+
+    /// The gate passed (`Approvals` served): the matching id closes EXACTLY that prompt, and
+    /// an unknown id is a SILENT no-op — never a panic, never a banner, because a `resolved`
+    /// may legitimately name an approval this connection was sent before it unsubscribed
+    /// (protocol-amendments-gui.md §1.5's rejected-alternative 3).
+    #[test]
+    fn a_served_approval_resolved_dismisses_exactly_that_prompt() {
+        let mut app = app_mid_turn();
+        app.update(approval_request(0, "toolu_9", "run `date`"));
+        app.update(approval_request(1, "toolu_10", "write `/etc/hosts`"));
+        assert_eq!(app.ui().approvals.len(), 2);
+
+        // The matching id closes exactly that prompt — the other stays queued.
+        assert!(app.update(approval_resolved(0)).is_empty());
+        assert_eq!(app.ui().approvals.len(), 1);
+        assert_eq!(app.ui().approvals[0].approval, ApprovalId(1));
+        assert!(
+            !format!("{:?}", app.chat().items()).contains("without advertising"),
+            "a served resolved must not bank a capability banner"
+        );
+
+        // An unknown id touches nothing: no panic (this test would have aborted), no banner,
+        // no notice, and the still-queued prompt is untouched.
+        let before = app.chat().items().len();
+        assert!(app.update(approval_resolved(999)).is_empty());
+        assert_eq!(
+            app.ui().approvals.len(),
+            1,
+            "the unknown id removed nothing"
+        );
+        assert_eq!(app.ui().approvals[0].approval, ApprovalId(1));
+        assert_eq!(
+            app.chat().items().len(),
+            before,
+            "an unknown id must add nothing to either view — silent no-op"
+        );
     }
 
     #[test]

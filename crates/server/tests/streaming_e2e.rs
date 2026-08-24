@@ -315,6 +315,11 @@ fn label(m: &ServerMessage) -> String {
             Notification::ApprovalRequest { approval, .. } => {
                 format!("notif:approval_request:{}", approval.0)
             }
+            // A real arm, not `_ =>` (Global Constraint 2). Twin of the site in
+            // `dispatch.rs`'s `frame_labels`; neither is in the plan's Task 1 table.
+            Notification::ApprovalResolved { approval, .. } => {
+                format!("notif:approval_resolved:{}", approval.0)
+            }
         },
     }
 }

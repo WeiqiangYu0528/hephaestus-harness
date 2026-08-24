@@ -1704,6 +1704,34 @@ matches across five crates** … Eight of the ten are a one-line arm; the two in
 actual work."
 *Lands in:* **Task 11.**
 
+**1a. Task 1's own exhaustive-match table is two rows short, and both are in a crate Task 1 may
+not edit.**
+*Section:* this plan, Task 1, the table headed "Exhaustive matches this variant breaks — all four
+fixed in this task".
+*Defect:* adding `Notification::ApprovalResolved` also breaks two exhaustive `Notification`
+matches in `hephaestus-server` — `frame_labels` (an inline `#[cfg(test)]` labelling helper in
+`crates/server/src/dispatch.rs`) and its twin in `crates/server/tests/streaming_e2e.rs`. Neither
+is named. Confirmed 2026-08-25 by `cargo check -p hephaestus-server --all-targets`, which reports
+`E0004: non-exhaustive patterns` twice, and independently by both the Task 1 and Task 2
+implementers. A workspace-wide sweep for `Notification::` confirms these are the *only* two
+undercounted sites: every other match either already carries a wildcard or is one of the four
+correctly named.
+*Why it matters beyond the count:* Constraint 24 requires every task to be independently
+re-launchable from a partially-built tree. Task 1 alone, run from scratch against `aa51b2b`,
+hits a compile break in a crate its own Files line does not list and its own text does not
+mention. In this run it was masked — Task 2 happened to be editing `dispatch.rs` in parallel, so
+the tree went green for a reason unrelated to Task 1's correctness. That is luck, not coverage,
+and both implementers said so rather than letting it pass.
+*Replacement:* add the two rows to Task 1's table, and add `crates/server/src/dispatch.rs`
+(test helper only) and `crates/server/tests/streaming_e2e.rs` to Task 1's **Files** line — noting
+that they are the one place Task 1 legitimately reaches into `hephaestus-server`, and that both
+arms are real arms, never `_ =>`, per Global Constraint 2.
+*Lands in:* **already applied 2026-08-25** — both arms added by hand during Round 1 with the
+Constraint 2 reasoning stated in a comment at each site.
+*General lesson, for every remaining task in this plan:* neither the plan's break tables nor any
+audit of them produced by reading is trustworthy for a change that adds an enum variant or alters
+a signature. Make the change, let the **compiler** enumerate the breaks, and brief from that list.
+
 **2. Spec §1.6's `PendingApproval` cannot satisfy Ruling A4 as written.**
 *Section:* protocol-amendments-gui.md §1.6, the `struct PendingApproval` block.
 *Defect:* Ruling A4 requires `approval/resolved` to reach "every connection that was sent the

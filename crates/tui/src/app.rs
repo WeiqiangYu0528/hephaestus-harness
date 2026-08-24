@@ -1133,6 +1133,29 @@ impl<W: Write> App<W> {
                     prompt: request,
                 });
             }
+            // `session` is unchecked for the same reason `Event`'s is (this note, above).
+            Notification::ApprovalResolved {
+                approval,
+                session: _,
+            } => {
+                // THE SAME GATE, MIRRORED EXACTLY (protocol-amendments-gui.md §5.3, Global
+                // Constraint 6): a server that never advertised `Approvals` has no business
+                // dismissing a prompt this client is showing, any more than it had business
+                // opening one. Refuse loudly; change no dialog state.
+                if !self.connected.capabilities.serves(Capability::Approvals) {
+                    self.push_banner(format!(
+                        "server sent approval/resolved for {} without advertising the Approvals capability — refusing to dismiss (tui-crate.md §4)",
+                        approval.0
+                    ));
+                    return;
+                }
+                // The same removal-by-id `Response::ApprovalRecorded` already performs
+                // below — one dismissal path, not two. `retain` makes an unknown id a
+                // SILENT no-op for free: a `resolved` may legitimately name an approval this
+                // connection was sent before it unsubscribed (spec §1.5's
+                // rejected-alternative 3), so an unmatched id is not an error condition.
+                self.ui.approvals.retain(|p| p.approval != approval);
+            }
         }
     }
 

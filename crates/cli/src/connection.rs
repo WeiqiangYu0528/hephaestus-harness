@@ -614,6 +614,9 @@ mod tests {
             .request(sample_request(), &mut trace, &mut |note, _| match note {
                 Notification::ApprovalRequest { approval, .. } => seen.push(approval.0),
                 Notification::Event { .. } => panic!("unexpected event notification"),
+                Notification::ApprovalResolved { .. } => {
+                    panic!("unexpected resolved notification")
+                }
             })
             .unwrap();
 
@@ -844,6 +847,9 @@ mod tests {
                 &mut |note, _| match note {
                     Notification::ApprovalRequest { approval, .. } => seen.push(approval.0),
                     Notification::Event { .. } => panic!("unexpected event notification"),
+                    Notification::ApprovalResolved { .. } => {
+                        panic!("unexpected resolved notification")
+                    }
                 },
             )
             .unwrap();

@@ -146,6 +146,25 @@ pub enum Notification {
         /// What is being asked, and why.
         request: ApprovalPrompt,
     },
+    /// A pending approval is over — answered, timed out, or cancelled. Sent to every connection
+    /// that was sent the `approval/request`, including whichever one answered it.
+    #[serde(rename = "approval/resolved")]
+    ApprovalResolved {
+        /// The approval that is no longer pending.
+        approval: ApprovalId,
+        /// The session it belonged to.
+        session: SessionId,
+    },
+}
+
+impl Notification {
+    /// Every notification method this protocol version defines, in declaration order.
+    /// Hand-maintained and pinned by `notification_methods_census` — the same discipline as
+    /// `Request::METHODS` and `SurfaceEvent::NAMES`. It exists now because notifications are
+    /// about to be decoded by a second client in a second language (gui.md §4.2's `ts-rs`
+    /// drift test), and a list nothing checks is a list that drifts.
+    pub const METHODS: &'static [&'static str] =
+        &["stream/event", "approval/request", "approval/resolved"];
 }
 
 /// What is being asked, and why.
@@ -411,6 +430,83 @@ mod tests {
         let value: serde_json::Value = serde_json::from_str(&json).unwrap();
         assert!(!value.as_object().unwrap().contains_key("id"));
         assert!(json.contains("\"method\":\"stream/event\""));
+    }
+
+    /// PINNED WIRE SHAPE for `approval/resolved` (protocol-amendments-gui.md §1.5, Ruling A5).
+    /// Deliberately thin — `{approval, session}` and nothing else, both directions. No
+    /// `outcome` field: the answer is already durable on the stream as `ApprovalDecided`, and
+    /// carrying it here too would be two sources for one fact.
+    #[test]
+    fn approval_resolved_serde_shape() {
+        let note = Notification::ApprovalResolved {
+            approval: ApprovalId(3),
+            session: SessionId::new("s1"),
+        };
+
+        let json = serde_json::to_string(&note).unwrap();
+        assert_eq!(
+            json,
+            r#"{"method":"approval/resolved","params":{"approval":3,"session":"s1"}}"#
+        );
+
+        let decoded: Notification = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded, note);
+    }
+
+    /// Same discipline as `Request::methods_census` (request.rs:594) and `SurfaceEvent`'s
+    /// `surface_set_is_closed` (events/src/surface.rs:408): one hand-written sample per
+    /// variant, in declaration order, matched EXHAUSTIVELY below (no `_` arm) — adding a
+    /// fourth `Notification` variant without an arm here is a compile error, so the census
+    /// cannot go stale silently. Set equality against `Notification::METHODS`, both
+    /// directions, then catches the case that DOES compile: an entry added to one list and
+    /// not the other.
+    #[test]
+    fn notification_methods_census() {
+        let samples: Vec<Notification> = vec![
+            Notification::Event {
+                session: SessionId::new("s1"),
+                event: sample_event(),
+            },
+            Notification::ApprovalRequest {
+                approval: ApprovalId(0),
+                session: SessionId::new("s1"),
+                request: ApprovalPrompt {
+                    call: ToolCallId::new("call_1"),
+                    name: "bash".to_string(),
+                    args: serde_json::json!({}),
+                    summary: "why".to_string(),
+                    policy: "tool-policy".to_string(),
+                },
+            },
+            Notification::ApprovalResolved {
+                approval: ApprovalId(0),
+                session: SessionId::new("s1"),
+            },
+        ];
+
+        let from_variants: BTreeSet<&'static str> = samples
+            .iter()
+            .map(|n| match n {
+                Notification::Event { .. } => "stream/event",
+                Notification::ApprovalRequest { .. } => "approval/request",
+                Notification::ApprovalResolved { .. } => "approval/resolved",
+            })
+            .collect();
+        let from_const: BTreeSet<&'static str> = Notification::METHODS.iter().copied().collect();
+        assert_eq!(
+            from_variants, from_const,
+            "Notification::METHODS must agree with the declared variants exactly, both directions"
+        );
+        assert_eq!(
+            Notification::METHODS.len(),
+            from_const.len(),
+            "Notification::METHODS must contain no duplicates"
+        );
+        assert_eq!(
+            samples.len(),
+            Notification::METHODS.len(),
+            "one sample per declared method, no more, no fewer"
+        );
     }
 
     #[test]

@@ -46,4 +46,12 @@ pub use view::*;
 /// `log/events` from `Seq(0)` and writing the file itself — byte-identical to what
 /// `events::write_jsonl` always wrote, and unlike `log/export`, it needs no resident session
 /// (server-crate.md §5.3, "no — SQL only").
-pub const PROTOCOL_VERSION: u32 = 3;
+///
+/// 3 → 4 (protocol-amendments-gui.md §6.1, amendment A row): `Notification::ApprovalResolved`.
+/// A single additive notification, and still a bump — this constant's own rule is ANY change,
+/// and skipping it would be substantively wrong here too: the answer to an approval already
+/// lives on the stream as `ApprovalDecided`, so `resolved`'s only job is telling a client to
+/// stop showing a question that has already been answered. A client built before this change
+/// has no arm for the new tag and no way to learn a dialog is over, so it leaves that dialog
+/// on screen forever against a server that now sends it.
+pub const PROTOCOL_VERSION: u32 = 4;

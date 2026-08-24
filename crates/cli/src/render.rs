@@ -34,7 +34,7 @@ use hephaestus_protocol::{
 pub const SENT: &str = ">> ";
 /// What the server sent — only printed with `wire on`.
 pub const RECV: &str = "<< ";
-/// A server notification (`stream/event` or `approval/request`).
+/// A server notification (`stream/event`, `approval/request`, or `approval/resolved`).
 pub const NOTE: &str = "·· ";
 /// An error.
 pub const ERR: &str = "!! ";
@@ -471,6 +471,15 @@ pub fn render_notification(n: &Notification) -> String {
                 request.policy,
             )
         }
+        Notification::ApprovalResolved {
+            approval,
+            session: _,
+        } => {
+            // Thin by design (Ruling A5): this frame carries no outcome, so the line names
+            // only the frame — the REPL is the conformance tool, and the decision itself
+            // already rendered when `ApprovalDecided` streamed by.
+            format!("{NOTE}approval {} resolved\n", approval.0)
+        }
     }
 }
 
@@ -891,6 +900,13 @@ mod tests {
         }
     }
 
+    fn resolved_notification() -> Notification {
+        Notification::ApprovalResolved {
+            approval: ApprovalId(1),
+            session: SessionId::new("s1"),
+        }
+    }
+
     // --- Tests --------------------------------------------------------------------------
 
     #[test]
@@ -1004,6 +1020,19 @@ mod tests {
     fn notifications_use_the_note_prefix() {
         assert!(render_notification(&approval_notification()).starts_with(NOTE));
         assert!(render_notification(&event_notification()).starts_with(NOTE));
+        assert!(render_notification(&resolved_notification()).starts_with(NOTE));
+    }
+
+    #[test]
+    fn resolved_notification_names_the_frame() {
+        let out = render_notification(&resolved_notification());
+        assert!(out.contains("approval 1"), "{out}");
+        assert!(out.contains("resolved"), "{out}");
+        // Thin by design: no outcome word (allowed/denied/timed out) appears — that decision
+        // already rendered when `ApprovalDecided` streamed by, and this frame carries none.
+        for word in ["allow", "deny", "timed out", "cancelled"] {
+            assert!(!out.to_lowercase().contains(word), "{out}");
+        }
     }
 
     #[test]
@@ -1185,6 +1214,7 @@ mod tests {
             render_repairs(&repair_actions()),
             render_notification(&event_notification()),
             render_notification(&approval_notification()),
+            render_notification(&resolved_notification()),
             render_capabilities(&Capabilities::v1_without_loop()),
             render_event(&surface_event()),
             render_events(&[surface_event(), journal_event()]),
