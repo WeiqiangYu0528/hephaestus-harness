@@ -774,3 +774,191 @@ fn ready_line_is_exact_and_stdout_stays_silent_for_the_daemons_lifetime() {
         String::from_utf8_lossy(&rest)
     );
 }
+
+// =============================================================================================
+// `hephaestus gui` (gateway-crate.md §8.2, §6.5, §5.6; plan Task 15, test 3).
+//
+// Same "shelling out to the real binary" reasoning as the `serve --listen` section above:
+// `run_gui`/`discover_or_start` are private to the `[[bin]]` target (this task's own decision-
+// table tests, covering every branch with an INJECTED `Discovery` sequence, live in `main.rs`'s
+// own `#[cfg(test)]` module instead — see that file). What can only be proven by running the
+// real compiled binary is the thing this section tests: that two independent OS processes,
+// racing on the same `hard_link`, really do converge on one daemon and one printed URL.
+// =============================================================================================
+
+/// Reads and decodes the registry record `gui`/`serve --listen` published for `cwd` under
+/// `state_dir` — the same path [`registry_record_path`] names, decoded via the real
+/// `hephaestus_gateway::registry::DaemonRecord` type (already `pub`, already `Deserialize`)
+/// rather than hand-parsing JSON here. Lets a test recover the daemon's `pid` (to kill it in
+/// cleanup — a `gui` invocation's own process has already exited by the time this runs, so
+/// there is no `Child` handle left to kill it by, only what the registry itself names) without
+/// depending on any of `main.rs`'s private items.
+fn read_registry_record(state_dir: &Path, cwd: &Path) -> gateway_registry::DaemonRecord {
+    let bytes = std::fs::read(registry_record_path(state_dir, cwd))
+        .expect("the registry record must exist");
+    serde_json::from_slice(&bytes).expect("the registry record must decode as a DaemonRecord")
+}
+
+/// [`DaemonGuard`]'s counterpart for a daemon `gui` started rather than one this test spawned
+/// directly: `gui`'s own process exits as soon as it has printed the URL (spec §8.2 — it is not
+/// the daemon, it only finds or starts one), so by the time a test can observe anything this
+/// test process never held a `Child` for the actual long-lived daemon at all — only whatever
+/// `pid` its registry record eventually names. Same "cleanup happens no matter how the test
+/// returns, panic included" property as `DaemonGuard`, by the same `Drop` mechanism — but
+/// constructed BEFORE anything is spawned (every assertion in the test that follows can panic,
+/// this task's own failed first draft against the `open_daemons_dir` race below proved it: that
+/// draft's guard was built only after several assertions had already run, and the very failure
+/// it was reacting to left a daemon running with nothing left to kill it, S8-style) and reads
+/// whatever registry record exists at DROP time, not at construction time, so it cleans up
+/// correctly regardless of how early the test unwound. Killing by pid rather than by
+/// `Child::kill` is safe here specifically because this test process is never the daemon's
+/// parent (`gui` was, and by drop time `gui` has already exited), so there is no zombie to reap
+/// on this side — the daemon's re-parented owner (init/launchd) reaps it once `kill -9` lands.
+struct DaemonPidGuard {
+    state_dir: PathBuf,
+    cwd: PathBuf,
+    project_dir: PathBuf,
+    db_path: PathBuf,
+}
+
+impl Drop for DaemonPidGuard {
+    fn drop(&mut self) {
+        // Best-effort: read whatever the registry currently holds for `cwd`, if anything, and
+        // kill that pid. A record that never got published (an early panic before either `gui`
+        // invocation even started a daemon) or that already decoded successfully is both fine —
+        // there is simply nothing to kill in the first case.
+        if let Ok(bytes) = std::fs::read(registry_record_path(&self.state_dir, &self.cwd))
+            && let Ok(record) = serde_json::from_slice::<gateway_registry::DaemonRecord>(&bytes)
+        {
+            let _ = Command::new("kill")
+                .arg("-9")
+                .arg(record.pid.to_string())
+                .status();
+        }
+        remove_db(&self.db_path);
+        let _ = std::fs::remove_dir_all(&self.project_dir);
+        let _ = std::fs::remove_dir_all(&self.state_dir);
+    }
+}
+
+/// Test 3 (plan Task 15, spec §6.5): two `hephaestus gui --no-open` invocations, spawned before
+/// either is waited on so they genuinely race on the same `hard_link` rather than running
+/// sequentially, in the SAME fresh temp cwd. No `--db`: both default to `./hephaestus.db`
+/// relative to that cwd — the ordinary "open this project twice" shape, unlike the `serve` race
+/// test above, which deliberately gives the loser a DISTINCT db to prove it never opens SQLite.
+/// Here the point is the opposite: both invocations name the SAME project, so they must coalesce
+/// onto the SAME daemon and print the SAME URL — the whole reason the registry exists (spec
+/// §6.1). `--no-open` keeps this test from trying to launch a real browser.
+///
+/// `state_dir/daemons` is deliberately NOT pre-created: the race starts from a state directory
+/// with no `daemons/` in it, which is what a fresh install actually looks like. An earlier draft
+/// of this test did pre-create it, to work around a real bug this test found in
+/// `hephaestus_gateway::registry::open_daemons_dir` — its `NotFound` arm called
+/// `DirBuilder::create`, a plain non-recursive `mkdir`, with no handling for
+/// `ErrorKind::AlreadyExists`, so of two racing invocations the loser exited 1 with
+/// `<path-to-daemons>: File exists (os error 17)` on the very first run. That bug is now fixed
+/// (`open_daemons_dir` retries into its own verification branch, and
+/// `registry::tests::concurrent_bootstrap_of_a_missing_daemons_dir_does_not_lose_the_create_race`
+/// pins it), so the workaround is gone with it — a test that pre-creates the directory is a test
+/// that cannot see the bug, which is exactly how the bug survived to be found here by accident.
+///
+/// Doubles as a real-binary check of this task's test 4 (the fragment carries the secret, the
+/// path is `/`): rather than a synthetic record, this asserts the shape of the URL the real
+/// `hephaestus gui` printed, against the real secret the real daemon published.
+#[test]
+fn two_concurrent_gui_invocations_produce_one_daemon_and_the_same_url() {
+    let project_dir = unique_temp_path("gui-race-project", "dir");
+    std::fs::create_dir_all(&project_dir).expect("create project dir");
+    let cwd = std::fs::canonicalize(&project_dir).expect("canonicalize project dir");
+    let state_dir = unique_temp_path("gui-race-state", "dir");
+    std::fs::create_dir_all(&state_dir).expect("create state dir");
+    // Constructed before anything is spawned, precisely so that EVERY assertion below — exit
+    // codes, matching URLs, a decodable registry record — can panic without leaking the daemon
+    // this test is about to start (see `DaemonPidGuard`'s own doc for why this ordering matters
+    // and does not merely look tidy).
+    let _guard = DaemonPidGuard {
+        state_dir: state_dir.clone(),
+        cwd: cwd.clone(),
+        project_dir: project_dir.clone(),
+        db_path: project_dir.join("hephaestus.db"),
+    };
+
+    let spawn_gui = || {
+        Command::new(env!("CARGO_BIN_EXE_hephaestus"))
+            .arg("gui")
+            .arg("--no-open")
+            .current_dir(&project_dir)
+            .env("HEPH_STATE_DIR", &state_dir)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn hephaestus gui")
+    };
+
+    // Both spawned before either is waited on: a real race, not two sequential runs.
+    let child_a = spawn_gui();
+    let child_b = spawn_gui();
+
+    let output_a = child_a
+        .wait_with_output()
+        .expect("wait for gui invocation A");
+    let output_b = child_b
+        .wait_with_output()
+        .expect("wait for gui invocation B");
+
+    assert_eq!(
+        output_a.status.code(),
+        Some(0),
+        "gui A must exit 0; stderr: {}",
+        String::from_utf8_lossy(&output_a.stderr)
+    );
+    assert_eq!(
+        output_b.status.code(),
+        Some(0),
+        "gui B must exit 0; stderr: {}",
+        String::from_utf8_lossy(&output_b.stderr)
+    );
+
+    let url_a = String::from_utf8(output_a.stdout).expect("gui A stdout is utf8");
+    let url_b = String::from_utf8(output_b.stdout).expect("gui B stdout is utf8");
+    let url_a = url_a.trim();
+    let url_b = url_b.trim();
+    assert_eq!(
+        url_a, url_b,
+        "both invocations must print the SAME daemon's URL"
+    );
+
+    let record = read_registry_record(&state_dir, &cwd);
+
+    // Test 4, against the real thing: the fragment carries the secret, and nothing before `#`
+    // does — a future refactor that slipped the secret into a query string would fail this.
+    let hash = url_a.find('#').expect("the url must carry a fragment");
+    assert_eq!(
+        &url_a[..hash],
+        format!("http://{}/", record.endpoint.strip_prefix("ws://").unwrap()),
+        "the path before the fragment must be exactly `/`"
+    );
+    assert!(
+        !url_a[..hash].contains(&record.secret),
+        "the secret must never appear before the fragment: {url_a:?}"
+    );
+    assert!(
+        url_a[hash..].contains(&record.secret),
+        "the secret must appear in the fragment: {url_a:?}"
+    );
+
+    // Exactly one registry record for this project: only the race's winner ever published one,
+    // and the loser never overwrote it (spec §6.3's hard_link exclusion) — the `gui` process
+    // that lost the race attached to the SAME entry instead (spec §6.5's client loop).
+    let daemons_dir = state_dir.join("daemons");
+    let record_count = std::fs::read_dir(&daemons_dir)
+        .expect("daemons dir exists")
+        .filter_map(|entry| entry.ok())
+        .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "json"))
+        .count();
+    assert_eq!(
+        record_count, 1,
+        "expected exactly one registry record for this project"
+    );
+}

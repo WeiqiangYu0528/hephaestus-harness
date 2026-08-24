@@ -519,6 +519,36 @@ fn current_uid(root: &Path) -> io::Result<u32> {
 /// Called at the start of every public function below — the directory is re-verified on
 /// every operation, never trusted from a previous call.
 fn open_daemons_dir(root: &Path) -> Result<PathBuf, RegistryError> {
+    // Two attempts, not a loop with a bound: the only way round 1 falls through to round 2 is
+    // the `AlreadyExists` arm below, and that arm proves the directory now exists, so round 2
+    // cannot reach the creating branch again. A third round is unreachable by construction.
+    // (Found by plan Task 15's own two-process race, 2026-08-25: two `hephaestus gui`
+    // invocations starting from a state directory with no `daemons/` yet both saw `NotFound`,
+    // both called `DirBuilder::create`, and the loser died with `File exists (os error 17)` —
+    // a bootstrap race on the very first run of a fresh install. `cli`'s own
+    // `ensure_daemons_dir_exists` already handled this correctly; this function did not.)
+    for _ in 0..2 {
+        match open_daemons_dir_once(root)? {
+            Some(dir) => return Ok(dir),
+            None => continue,
+        }
+    }
+    // Unreachable by the argument above; answered as a typed error rather than a panic,
+    // because a panic here would take down a daemon over a directory that almost certainly
+    // does exist by now.
+    Err(RegistryError::Directory {
+        path: root.join("daemons"),
+        reason: DirectoryReason::NotADirectory,
+    })
+}
+
+/// One attempt at [`open_daemons_dir`]. `Ok(None)` means "another process created the
+/// directory between our `symlink_metadata` and our `create`" — the caller retries, which
+/// re-runs the *verification* branch against whatever that process actually made. Swallowing
+/// `AlreadyExists` and returning the path would skip the symlink, mode and owner checks
+/// (spec §6.7) on a directory this process did not create, which is precisely the case those
+/// checks exist for.
+fn open_daemons_dir_once(root: &Path) -> Result<Option<PathBuf>, RegistryError> {
     let dir = root.join("daemons");
     match fs::symlink_metadata(&dir) {
         Ok(meta) => {
@@ -554,21 +584,24 @@ fn open_daemons_dir(root: &Path) -> Result<PathBuf, RegistryError> {
                     },
                 });
             }
-            Ok(dir)
+            Ok(Some(dir))
         }
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
             fs::create_dir_all(root).map_err(|source| RegistryError::Io {
                 path: root.to_path_buf(),
                 source,
             })?;
-            fs::DirBuilder::new()
-                .mode(0o700)
-                .create(&dir)
-                .map_err(|source| RegistryError::Io {
+            match fs::DirBuilder::new().mode(0o700).create(&dir) {
+                Ok(()) => Ok(Some(dir)),
+                // Another process won the bootstrap race between our `symlink_metadata` and
+                // this `create`. Its directory still has to pass spec §6.7's checks, so we
+                // report "retry" rather than returning a path we never verified.
+                Err(source) if source.kind() == io::ErrorKind::AlreadyExists => Ok(None),
+                Err(source) => Err(RegistryError::Io {
                     path: dir.clone(),
                     source,
-                })?;
-            Ok(dir)
+                }),
+            }
         }
         Err(source) => Err(RegistryError::Io { path: dir, source }),
     }
@@ -1141,6 +1174,61 @@ mod tests {
             returned,
             serde_json::to_vec(&record).unwrap(),
             "and that must be the canonical serialization of the published record"
+        );
+    }
+
+    /// Spec §6.7's bootstrap path, raced. Found by plan Task 15's own two-process test
+    /// (2026-08-25): two `hephaestus gui` invocations against a state directory with no
+    /// `daemons/` yet both saw `NotFound`, both called `DirBuilder::create`, and the loser
+    /// died with `File exists (os error 17)` — on the very first run of a fresh install.
+    ///
+    /// A `Barrier` rather than a sleep (Global Constraint 15): every thread is released into
+    /// `discover` at the same instant, which is what makes the collision reliable instead of
+    /// merely likely. Before the fix this failed on essentially every run; the mutation that
+    /// proves it still bites is to replace `open_daemons_dir`'s two-attempt loop with a single
+    /// `open_daemons_dir_once(root)?.expect(..)`.
+    #[test]
+    fn concurrent_bootstrap_of_a_missing_daemons_dir_does_not_lose_the_create_race() {
+        let root = TempRoot::new();
+        // Deliberately NOT pre-creating `root/daemons` — the race under test is the one where
+        // it does not exist yet, which is exactly what a test that pre-creates it cannot see.
+        const RACERS: usize = 8;
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(RACERS));
+        let results: Vec<_> = std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..RACERS)
+                .map(|i| {
+                    let barrier = std::sync::Arc::clone(&barrier);
+                    let root = root.path.clone();
+                    scope.spawn(move || {
+                        barrier.wait();
+                        discover(
+                            &root,
+                            &format!("/racer/{i}"),
+                            &format!("/racer/{i}/heph.db"),
+                        )
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| h.join().expect("no racer thread may panic"))
+                .collect()
+        });
+
+        for (i, result) in results.iter().enumerate() {
+            assert!(
+                matches!(result, Ok(Discovery::Absent)),
+                "racer {i} must see an empty registry, not a bootstrap error; got {result:?}"
+            );
+        }
+
+        let meta = fs::symlink_metadata(root.path.join("daemons"))
+            .expect("the raced-for directory must exist afterward");
+        assert!(meta.is_dir(), "the raced-for path must be a directory");
+        assert_eq!(
+            meta.permissions().mode() & 0o777,
+            0o700,
+            "whichever racer won must still have created it at 0700"
         );
     }
 

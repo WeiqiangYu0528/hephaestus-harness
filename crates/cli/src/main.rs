@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
-//! Entrypoint: argv → `repl` | `tui` | `serve` | `--help` (docs/design/cli-crate.md §2, §6;
-//! tui-crate.md §7).
+//! Entrypoint: argv → `repl` | `tui` | `serve` | `gui` | `--help` (docs/design/cli-crate.md §2,
+//! §6; tui-crate.md §7; gateway-crate.md §8.2).
 //!
 //! The whole topology in one place: opens the `SessionStore`, wires two `std::io::pipe()`
 //! pairs, spawns the server thread, and hands the client ends to `hephaestus_cli::repl` (a
@@ -19,13 +19,22 @@
 //! 6's one ready line, and hand the bound `Listener` a `Server` built the same way every other
 //! subcommand builds one (`server_for`). `--listen stdio://` (the default) is untouched:
 //! `run_serve_stdio` is byte-identical to this file's `serve` handling before this task.
+//!
+//! `gui` (gateway-crate.md §8.2, §6.5, plan Task 15) is a THIRD `serve`-adjacent topology, and
+//! the odd one out: it never builds a `Server` or opens a store itself. It runs spec §6.5's
+//! client-side discover-or-start loop (`discover_or_start`, below) — attach to whatever daemon
+//! already answers for this project directory, deleting a stale entry first if needed, or
+//! `spawn_daemon` a fresh one — then prints the browser URL (spec §5.6: the secret rides a URL
+//! **fragment**, never the path or query) and exits. It shares `spawn_daemon`/`SpawnError`
+//! with the future bare-`hephaestus` attach path (spec §8.3, plan Task 18), which is why those
+//! were already built, `#[allow(dead_code)]`, by Task 14 — this task is their first caller.
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::SocketAddr;
 use std::os::unix::fs::DirBuilderExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitCode, Stdio};
+use std::process::{Command, ExitCode, ExitStatus, Stdio};
 use std::sync::mpsc;
 use std::thread;
 use std::time::Duration;
@@ -36,6 +45,7 @@ use hephaestus_cli::connection::Connection;
 use hephaestus_cli::repl;
 use hephaestus_cli::session::{ReplState, SystemClock as ReplClock};
 use hephaestus_gateway::listen::{Endpoint, ListenError};
+use hephaestus_gateway::registry::{self, DaemonRecord, Discovery, RegistryError};
 use hephaestus_gateway::{GatewayConfig, GatewayError, Listener};
 use hephaestus_server::SystemClock as StoreClock;
 use hephaestus_server::{
@@ -61,6 +71,10 @@ enum Invocation {
     Repl,
     /// `serve` — the server on stdin/stdout.
     Serve,
+    /// `gui` — discover or start a daemon for this project, print its browser URL, exit
+    /// (gateway-crate.md §8.2). The opposite of `Serve`: `serve` *is* the daemon; `gui` *finds
+    /// or starts* one and then exits.
+    Gui,
     /// `--help` / `-h`.
     Help,
     /// A first argument that is neither a flag nor a known verb.
@@ -76,13 +90,15 @@ enum Invocation {
 ///
 /// A first argument that is neither a flag nor a known verb stays an ERROR rather than
 /// falling through to the default: a typo'd `hephaestus serv` must not silently open a UI
-/// and leave the user wondering why their server never started.
+/// and leave the user wondering why their server never started. Same reasoning covers `gui`'s
+/// own typos (`guii`, `giu`): they fall to `Unknown`, not `Tui` and not `Gui`.
 fn parse_invocation(args: &[String]) -> Invocation {
     match args.first().map(String::as_str) {
         None => Invocation::Tui,
         Some("tui") => Invocation::Tui,
         Some("repl") => Invocation::Repl,
         Some("serve") => Invocation::Serve,
+        Some("gui") => Invocation::Gui,
         Some("--help") | Some("-h") => Invocation::Help,
         Some(flag) if flag.starts_with('-') => Invocation::Tui,
         Some(other) => Invocation::Unknown(other.to_string()),
@@ -98,6 +114,7 @@ fn main() -> ExitCode {
         Invocation::Tui => run_tui(&db_path(&args), config_path(&args), continue_flag(&args)),
         Invocation::Repl => run_repl(&db_path(&args), config_path(&args)),
         Invocation::Serve => run_serve(&args),
+        Invocation::Gui => run_gui(&args),
         Invocation::Help => {
             print_help();
             ExitCode::SUCCESS
@@ -208,6 +225,14 @@ fn idle_shutdown_value(args: &[String]) -> Option<String> {
         }
     }
     None
+}
+
+/// Whether `--no-open` was passed (`gui` only, spec §8.2): print the browser URL without
+/// handing it to the platform opener. A boolean flag, same shape as `continue_flag` — not a
+/// `--flag VALUE` pair, so there is no `_value`/interpret split the way `--listen`/
+/// `--idle-shutdown` have one.
+fn no_open_flag(args: &[String]) -> bool {
+    args.iter().any(|arg| arg == "--no-open")
 }
 
 /// Resolves `--listen`'s value against spec §8.1's grammar, applying the default (`stdio://`)
@@ -435,6 +460,15 @@ fn print_help() {
     println!(
         "                                                (--assets/--dev-origin/--idle-shutdown \
          apply only to that mode)"
+    );
+    println!("  hephaestus gui [--db PATH] [--config PATH] [--no-open]");
+    println!(
+        "                                                find or start a daemon for this \
+         directory, print its browser URL"
+    );
+    println!(
+        "                                                (--no-open prints only; the URL is \
+         always printed regardless)"
     );
     println!("  hephaestus --help                              this text");
     println!();
@@ -717,8 +751,9 @@ fn run_serve_ws(bind: SocketAddr, args: &[String]) -> ExitCode {
 }
 
 // ---------------------------------------------------------------------------------------
-// Spawning the daemon (gateway-crate.md §8.5). Tasks 15 and 18 consume this; this task's own
-// test 6 is its only caller today, since no verb wires it up to real argv yet.
+// Spawning the daemon (gateway-crate.md §8.5). Built by Task 14 (whose own test 6 was its only
+// caller at the time, no verb yet wiring it to real argv); `gui` (Task 15, below) is its first
+// production caller. Task 18's bare-`hephaestus` attach will be its second.
 // ---------------------------------------------------------------------------------------
 
 /// Bound on the daemon's readiness line (spec §6.5 step 6): the real line is under 100 bytes
@@ -738,15 +773,8 @@ const MAX_READY_LINE_BYTES: u64 = 8 * 1024;
 
 /// Why [`spawn_daemon`] could not hand its caller a ready daemon (spec §8.5). Both variants
 /// carry enough for a caller to build the message spec §8.5 asks for — "the child's real error
-/// in front of the user instead of 'failed to start server'" (this task's test 6).
-///
-/// `#[allow(dead_code)]`: no verb constructs this yet — `spawn_daemon`'s only caller today is
-/// this task's own unit tests (Tasks 15's `hephaestus gui` and 18's bare-`hephaestus` attach
-/// are the real callers, per this section's own header comment), so the production (non-test)
-/// build sees no live path to it. Mirrors `hephaestus_gateway::Listener`'s own `published`
-/// field, allowed dead for the identical reason ("unread by this task itself — the seam a
-/// later task builds on").
-#[allow(dead_code)]
+/// in front of the user instead of 'failed to start server'" (Task 14's own test 6; consumed in
+/// production by [`discover_or_start`]'s `Died` arm below, Task 15).
 #[derive(Debug)]
 enum SpawnError {
     /// The daemon process itself could not be launched at all: the log file could not be
@@ -807,9 +835,6 @@ impl std::fmt::Display for SpawnError {
 /// THIS thread bounds it with `mpsc::Receiver::recv_timeout` (Global Constraint 15: no
 /// polling, no sleep; `ChildStdout` has no `set_read_timeout` the way `TcpStream` does, so a
 /// thread plus a channel is the std-only way to bound the read at all).
-///
-/// `#[allow(dead_code)]`: see [`SpawnError`]'s own doc — no verb calls this yet.
-#[allow(dead_code)]
 fn spawn_daemon(
     exe: &Path,
     db: &Path,
@@ -951,10 +976,6 @@ fn ensure_daemons_dir_exists(log_path: &Path) -> std::io::Result<()> {
 /// an address that fails to parse) is `None`; a byte-perfect line is [`print_ready_line`]'s own
 /// contract, so anything else reaching here is already the failure [`spawn_daemon`] reports
 /// through the log tail, not something this function tries to explain.
-///
-/// `#[allow(dead_code)]`: see [`SpawnError`]'s own doc — reachable only from [`spawn_daemon`],
-/// itself not yet called from any verb.
-#[allow(dead_code)]
 fn parse_ready_line(line: &str) -> Option<SocketAddr> {
     line.trim_end_matches('\n')
         .strip_prefix(READY_LINE_PREFIX)?
@@ -968,10 +989,6 @@ fn parse_ready_line(line: &str) -> Option<SocketAddr> {
 /// point is at most a handful of `eprintln!`s, nowhere near large enough for a seek to matter —
 /// and a read failure becomes a short, honest note instead of propagating and hiding the exit
 /// status the caller already has.
-///
-/// `#[allow(dead_code)]`: see [`SpawnError`]'s own doc — reachable only from [`spawn_daemon`],
-/// itself not yet called from any verb.
-#[allow(dead_code)]
 fn tail_of_log(path: &Path) -> String {
     // PROVENANCE: spec §8.5 says "the last few KiB"; one page comfortably holds a fresh
     // daemon's own startup log (a handful of `eprintln!` lines at most).
@@ -987,6 +1004,229 @@ fn tail_of_log(path: &Path) -> String {
         Ok(contents) => contents,
         Err(e) => format!("(could not read {}: {e})", path.display()),
     }
+}
+
+// ---------------------------------------------------------------------------------------
+// `hephaestus gui` (gateway-crate.md §8.2, §6.5, §5.6; plan Task 15).
+// ---------------------------------------------------------------------------------------
+
+/// Recognizes a lost `hard_link` race by the CHILD'S OWN EXIT CODE (spec §6.5's client loop) —
+/// never by string-matching its stderr, which is what jcode does
+/// (`server_start_matches_existing_server`, `socket.rs:380-434`) and this plan explicitly
+/// refuses to copy: a distinct exit code costs nothing and cannot drift the way a matched
+/// substring can. `EXIT_DAEMON_EXISTS` is the very code `run_serve_ws` returns on
+/// `GatewayError::DaemonExists` (spec §6.5 step 3) — this reads the loser's side of the same
+/// race. A status this process could not even determine (`None` — e.g. the child died by
+/// signal) is never read as a lost race: that is a genuine, unexplained death, spec §6.5's
+/// plain `Died(log_tail)` arm.
+fn lost_the_start_race(status: Option<ExitStatus>) -> bool {
+    status.and_then(|status| status.code())
+        == Some(i32::from(hephaestus_gateway::config::EXIT_DAEMON_EXISTS))
+}
+
+/// spec §6.5's client-side discover-or-start loop, in Amendment A21's corrected shape:
+/// `discover` returns `Result<Discovery, RegistryError>`, not `Discovery` bare, so this matches
+/// on BOTH levels rather than the plan's own pseudocode, which the plan states is illustrative
+/// and `Result`-free. Bounded at `DISCOVERY_ATTEMPTS` (spec §6.5) and sleepless (Global
+/// Constraint 15): every wait is [`spawn_daemon`]'s own deadlined channel read, never a timer
+/// in this loop.
+///
+/// `discover`/`remove_if_unchanged`/`spawn` are injected rather than this function calling
+/// `hephaestus_gateway::registry`/[`spawn_daemon`] directly, so a test can drive an exact,
+/// canned `Discovery` sequence with no real registry directory and no real spawned process
+/// (this task's own "decision table" tests, below) — [`run_gui`] is the only production caller,
+/// and binds all three to the real registry and [`spawn_daemon`].
+///
+/// `log_retry` is spec §16 Q5's instrumentation, not its fix: `DISCOVERY_ATTEMPTS` exists only
+/// because a daemon that loses the `hard_link` race exits without telling its parent the
+/// winner's endpoint (spec §11's `PROVENANCE: NONE.`) — the real fix needs the loser to read
+/// the winner's record, which is exactly the kind of freshly-written-by-another-process read
+/// §6.4's compare-and-delete discipline exists to be wary of, so it is not done here (see this
+/// task's own report). This closure is called once per attempt that does NOT terminate the
+/// loop, naming the attempt number and why, so a maintainer scanning stderr across many real
+/// invocations can answer "how often does this loop need more than one attempt" empirically;
+/// [`run_gui`] binds it to `eprintln!` — stderr, never stdout, which spec §8.2 reserves for the
+/// URL alone.
+fn discover_or_start(
+    cwd: &str,
+    db: &str,
+    mut discover: impl FnMut() -> Result<Discovery, RegistryError>,
+    mut remove_if_unchanged: impl FnMut(&[u8]) -> Result<(), RegistryError>,
+    mut spawn: impl FnMut() -> Result<SocketAddr, SpawnError>,
+    mut log_retry: impl FnMut(u32, &str),
+) -> Result<DaemonRecord, String> {
+    for attempt in 0..hephaestus_gateway::config::DISCOVERY_ATTEMPTS {
+        match discover() {
+            Ok(Discovery::Live(record)) => return Ok(record),
+            Ok(Discovery::Foreign(record)) => {
+                return Err(format!(
+                    "a daemon is already registered for this project directory, but for a \
+                     different project: we are {cwd:?} (db {db:?}), the registered entry is \
+                     {:?} (db {:?}) — refusing to overwrite it; nothing was changed",
+                    record.cwd, record.db
+                ));
+            }
+            Ok(Discovery::Stale { raw, .. }) => {
+                log_retry(attempt, "stale registry entry; removing it and retrying");
+                remove_if_unchanged(&raw)
+                    .map_err(|e| format!("removing the stale registry entry: {e}"))?;
+            }
+            Ok(Discovery::Absent) => match spawn() {
+                Ok(_addr) => {
+                    // The ready line carries only the address, never the secret (spec §6.5
+                    // step 6) — re-read the registry to get the record `browser_url` needs.
+                    return match discover() {
+                        Ok(Discovery::Live(record)) => Ok(record),
+                        Ok(other) => Err(format!(
+                            "started a daemon for {cwd:?} but its registry entry did not read \
+                             back as live: {other:?}"
+                        )),
+                        Err(e) => Err(format!(
+                            "re-reading the registry after starting a daemon: {e}"
+                        )),
+                    };
+                }
+                Err(SpawnError::Died { status, .. }) if lost_the_start_race(status) => {
+                    log_retry(attempt, "lost the daemon-start race; retrying");
+                }
+                Err(e) => return Err(e.to_string()),
+            },
+            Err(RegistryError::Corrupt { raw, .. }) => {
+                log_retry(attempt, "corrupt registry entry; removing it and retrying");
+                remove_if_unchanged(&raw)
+                    .map_err(|e| format!("removing the corrupt registry entry: {e}"))?;
+            }
+            Err(other) => return Err(other.to_string()),
+        }
+    }
+    Err(format!(
+        "could not reach or start a daemon for {cwd} after {} attempts",
+        hephaestus_gateway::config::DISCOVERY_ATTEMPTS
+    ))
+}
+
+/// Builds spec §5.6/§8.2's browser URL from a live daemon's registry record: `http://HOST:PORT/
+/// #k=<64 hex>`. Built by direct string formatting rather than through any URL crate (none is
+/// an allowed dependency — gateway plan Global Constraint 9), which also means there is no
+/// intermediate "add a query parameter" step for a future change to slip the secret into by
+/// accident: the fragment is the ONLY thing ever appended after the base URL.
+///
+/// The secret rides the fragment, never the path or query (spec §5.6): it is never sent to the
+/// server, never lands in an access log, and never rides a `Referer`. `record.endpoint` is
+/// always `ws://{addr}` — `Listener::bind`'s own construction (`crates/gateway/src/lib.rs`) —
+/// so stripping the `ws://` prefix and reusing the rest verbatim as the URL's authority is
+/// exact, not a reparse.
+fn browser_url(record: &DaemonRecord) -> Result<String, String> {
+    let authority = record.endpoint.strip_prefix("ws://").ok_or_else(|| {
+        format!(
+            "the registry record's endpoint {:?} is not a ws://HOST:PORT URL",
+            record.endpoint
+        )
+    })?;
+    Ok(format!("http://{authority}/#k={}", record.secret))
+}
+
+/// The platform opener spec §8.2 names: `open` on macOS, `xdg-open` everywhere else this crate
+/// ships (v1 is Unix-only, CLAUDE.md). Never invoked when `--no-open` is set —
+/// [`opener_invocation`] is the gate.
+#[cfg(target_os = "macos")]
+const OPENER: &str = "open";
+#[cfg(not(target_os = "macos"))]
+const OPENER: &str = "xdg-open";
+
+/// Whether [`run_gui`] should hand `url` to the platform opener, and what it would run if so
+/// (spec §8.2) — split from the actual `Command::spawn` so a test can pin that `--no-open`
+/// produces NO invocation at all, without spawning a real process (this task's test 5; there is
+/// no process-mocking crate in this crate's dependency allowlist, and no real browser in a test
+/// environment either).
+fn opener_invocation(url: &str, no_open: bool) -> Option<(&'static str, String)> {
+    if no_open {
+        None
+    } else {
+        Some((OPENER, url.to_string()))
+    }
+}
+
+/// `hephaestus gui [--db PATH] [--config PATH] [--no-open]` (gateway-crate.md §8.2): discover or
+/// start a daemon for THIS project directory (spec §6.5), then print
+/// `http://127.0.0.1:PORT/#k=<64 hex>` to stdout and hand it to the platform opener —
+/// `--no-open` prints only. The URL always reaches stdout first, opener success or not (spec
+/// §8.2: "a failed opener leaves the user something to paste").
+fn run_gui(args: &[String]) -> ExitCode {
+    let cwd = match canonical_cwd() {
+        Ok(cwd) => cwd,
+        Err(e) => {
+            eprintln!("{e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let cwd_string = cwd.to_string_lossy().into_owned();
+    let db_abs = absolute_path(&cwd, &db_path(args));
+    let db_string = db_abs.to_string_lossy().into_owned();
+    let state_dir = match resolve_state_dir() {
+        Ok(dir) => dir,
+        Err(e) => {
+            eprintln!("{e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let exe = match std::env::current_exe() {
+        Ok(exe) => exe,
+        Err(e) => {
+            eprintln!("resolving the current executable: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let config_flag = config_path(args);
+    let log_path = state_dir
+        .join("daemons")
+        .join(format!("{}.log", registry::key_for_cwd(&cwd_string)));
+
+    let record = discover_or_start(
+        &cwd_string,
+        &db_string,
+        || registry::discover(&state_dir, &cwd_string, &db_string),
+        |raw| registry::remove_if_unchanged(&state_dir, &cwd_string, raw),
+        || spawn_daemon(&exe, &db_abs, config_flag.as_deref(), None, &log_path),
+        // Q5 instrumentation (spec §11, §16 — `DISCOVERY_ATTEMPTS`' `PROVENANCE: NONE.`):
+        // stderr only, never stdout, so it can never be mistaken for the URL a script captures.
+        |attempt, reason| eprintln!("hephaestus gui: attempt {attempt}: {reason}"),
+    );
+
+    let record = match record {
+        Ok(record) => record,
+        Err(e) => {
+            eprintln!("{e}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let url = match browser_url(&record) {
+        Ok(url) => url,
+        Err(e) => {
+            eprintln!("{e}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    // stdout, and ONLY the URL (spec §8.2): "the URL goes to stdout so a failed opener leaves
+    // the user something to paste."
+    println!("{url}");
+
+    if let Some((program, arg)) = opener_invocation(&url, no_open_flag(args))
+        && let Err(e) = Command::new(program)
+            .arg(&arg)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+    {
+        eprintln!(
+            "could not open a browser automatically ({program}): {e}; open the URL above by hand"
+        );
+    }
+
+    ExitCode::SUCCESS
 }
 
 /// `hephaestus repl [--db PATH] [--config PATH]`: the whole topology
@@ -1334,6 +1574,16 @@ mod tests {
         assert_eq!(parse_invocation(&argv(&["-h"])), Invocation::Help);
     }
 
+    /// Test 1 (plan Task 15): `gui` joins the verb table exactly like `repl`/`serve` did.
+    #[test]
+    fn gui_dispatches() {
+        assert_eq!(parse_invocation(&argv(&["gui"])), Invocation::Gui);
+        assert_eq!(
+            parse_invocation(&argv(&["gui", "--no-open"])),
+            Invocation::Gui
+        );
+    }
+
     /// A typo'd verb must NOT fall through to the default: silently opening a UI when the
     /// user asked for a server is the failure this arm exists to prevent.
     #[test]
@@ -1345,6 +1595,12 @@ mod tests {
         assert_eq!(
             parse_invocation(&argv(&["chat", "--continue"])),
             Invocation::Unknown("chat".to_string())
+        );
+        // Test 1 (plan Task 15): `gui`'s own typo must land on `Unknown`, not silently on `Tui`
+        // (it doesn't start with `-`) and not on `Gui` (it isn't the literal verb).
+        assert_eq!(
+            parse_invocation(&argv(&["guii"])),
+            Invocation::Unknown("guii".to_string())
         );
     }
 
@@ -1388,6 +1644,23 @@ mod tests {
             idle_shutdown_value(&argv(&["repl", "--idle-shutdown", "60"])),
             Some("60".to_string())
         );
+        // Task 15's own flag: `hephaestus serve --no-open` accepts and silently ignores it,
+        // same as every other flag/verb combination this test already pins.
+        assert!(no_open_flag(&argv(&["serve", "--no-open"])));
+    }
+
+    // -- `no_open_flag` (plan Task 15, spec §8.2) — boolean, same shape as `continue_flag` ---
+
+    #[test]
+    fn no_open_flag_true_when_present() {
+        assert!(no_open_flag(&argv(&["--no-open"])));
+        assert!(no_open_flag(&argv(&["gui", "--no-open"])));
+    }
+
+    #[test]
+    fn no_open_flag_false_when_absent() {
+        assert!(!no_open_flag(&argv(&["gui"])));
+        assert!(!no_open_flag(&argv(&["--db", "x.db"])));
     }
 
     // -- the four new flag scans (Task 14), in `config_path`'s own three-test shape ---------
@@ -1968,5 +2241,486 @@ mod tests {
         assert_eq!(tail_of_log(&path), "a small log\n");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // =========================================================================================
+    // `hephaestus gui` (plan Task 15, gateway-crate.md §8.2, §6.5, §5.6).
+    // =========================================================================================
+
+    use std::cell::RefCell;
+    use std::collections::VecDeque;
+
+    /// A `DaemonRecord` with every field filled in with an obviously-fake, distinguishable
+    /// value — the shape every `discover_or_start`/`browser_url` test below needs, factored out
+    /// so each test states only the fields it actually cares about.
+    fn sample_record(cwd: &str, db: &str, endpoint: &str, secret: &str) -> DaemonRecord {
+        DaemonRecord {
+            cwd: cwd.to_string(),
+            db: db.to_string(),
+            endpoint: endpoint.to_string(),
+            secret: secret.to_string(),
+            pid: 4_242,
+            started_at: 1_700_000_000,
+            protocol_version: 3,
+            schema_version: 1,
+            server_version: "0.1.0-test".to_string(),
+        }
+    }
+
+    /// A raw wait-status `ExitStatus` reporting a plain, non-signal exit with `code` (Unix wait-
+    /// status encoding: the exit code occupies the high byte; the low 7 bits, `0` here, mean
+    /// "exited normally", not "killed by signal") — lets [`lost_the_start_race`]'s tests, and
+    /// the `discover_or_start` tests that drive [`SpawnError::Died`], construct an `ExitStatus`
+    /// directly, with no real child process to exit with a chosen code.
+    fn exit_status(code: u8) -> ExitStatus {
+        use std::os::unix::process::ExitStatusExt;
+        ExitStatus::from_raw(i32::from(code) << 8)
+    }
+
+    // -- `browser_url` (this task's test 4: the secret rides the fragment, never the path) ----
+
+    #[test]
+    fn browser_url_places_the_secret_only_after_the_fragment() {
+        let secret = "a".repeat(64);
+        let record = sample_record(
+            "/proj",
+            "/proj/hephaestus.db",
+            "ws://127.0.0.1:54321",
+            &secret,
+        );
+
+        let url = browser_url(&record).expect("a ws:// endpoint must build a url");
+
+        let hash = url.find('#').expect("the url must carry a fragment");
+        assert_eq!(
+            &url[..hash],
+            "http://127.0.0.1:54321/",
+            "the path before the fragment must be exactly `/`: {url:?}"
+        );
+        assert!(
+            !url[..hash].contains(&secret),
+            "the secret must never appear before the fragment: {url:?}"
+        );
+        assert!(
+            url[hash..].contains(&secret),
+            "the secret must appear in the fragment: {url:?}"
+        );
+        assert_eq!(url, format!("http://127.0.0.1:54321/#k={secret}"));
+    }
+
+    #[test]
+    fn browser_url_rejects_a_non_ws_endpoint() {
+        let secret = "b".repeat(64);
+        let record = sample_record("/proj", "/proj/hephaestus.db", "not-a-ws-url", &secret);
+        assert!(browser_url(&record).is_err());
+    }
+
+    // -- `opener_invocation` (this task's test 5: `--no-open` spawns no opener process) -------
+
+    #[test]
+    fn opener_invocation_is_none_when_no_open_is_set() {
+        assert_eq!(opener_invocation("http://127.0.0.1:1/#k=x", true), None);
+    }
+
+    #[test]
+    fn opener_invocation_carries_the_url_when_no_open_is_not_set() {
+        assert_eq!(
+            opener_invocation("http://127.0.0.1:1/#k=x", false),
+            Some((OPENER, "http://127.0.0.1:1/#k=x".to_string()))
+        );
+    }
+
+    // -- `lost_the_start_race` (spec §6.5: recognized by exit code, never by string-matching) -
+
+    #[test]
+    fn lost_the_start_race_true_for_exit_daemon_exists() {
+        assert!(lost_the_start_race(Some(exit_status(
+            hephaestus_gateway::config::EXIT_DAEMON_EXISTS
+        ))));
+    }
+
+    #[test]
+    fn lost_the_start_race_false_for_a_different_exit_code() {
+        assert!(!lost_the_start_race(Some(exit_status(1))));
+    }
+
+    #[test]
+    fn lost_the_start_race_false_when_the_status_is_unknown() {
+        assert!(!lost_the_start_race(None));
+    }
+
+    // -- `discover_or_start` (this task's test 2: the decision table, over an injected
+    // `Discovery` sequence — spec §6.5, Amendment A21) ----------------------------------------
+
+    /// `Live` on the very first `discover()` call attaches immediately: no delete, no spawn, no
+    /// logged retry, and `discover` itself is called exactly once.
+    #[test]
+    fn discover_or_start_live_attaches_on_attempt_0() {
+        let secret = "c".repeat(64);
+        let record = sample_record("/proj", "/proj/db", "ws://127.0.0.1:1", &secret);
+        let discover_calls = RefCell::new(0u32);
+        let discover = || -> Result<Discovery, RegistryError> {
+            *discover_calls.borrow_mut() += 1;
+            Ok(Discovery::Live(record.clone()))
+        };
+        let remove_if_unchanged = |_: &[u8]| -> Result<(), RegistryError> {
+            panic!("remove_if_unchanged must not be called when discover() is Live")
+        };
+        let spawn = || -> Result<SocketAddr, SpawnError> {
+            panic!("spawn must not be called when discover() is Live")
+        };
+
+        let result = discover_or_start(
+            "/proj",
+            "/proj/db",
+            discover,
+            remove_if_unchanged,
+            spawn,
+            |_, _| panic!("no retry should be logged when Live attaches on attempt 0"),
+        );
+
+        assert_eq!(result, Ok(record));
+        assert_eq!(
+            *discover_calls.borrow(),
+            1,
+            "must not call discover() more than once"
+        );
+    }
+
+    /// `Stale` deletes the exact bytes it read, then retries — attaching to the `Live` entry
+    /// the SECOND `discover()` call reports.
+    #[test]
+    fn discover_or_start_stale_deletes_then_retries() {
+        let secret = "d".repeat(64);
+        let stale_record = sample_record("/proj", "/proj/db", "ws://127.0.0.1:1", &secret);
+        let live_record = sample_record("/proj", "/proj/db", "ws://127.0.0.1:2", &secret);
+        let raw = b"stale-record-bytes".to_vec();
+
+        let mut discover_script: VecDeque<Result<Discovery, RegistryError>> = VecDeque::from([
+            Ok(Discovery::Stale {
+                record: stale_record,
+                raw: raw.clone(),
+            }),
+            Ok(Discovery::Live(live_record.clone())),
+        ]);
+        let discover = move || {
+            discover_script
+                .pop_front()
+                .expect("discover called more times than scripted")
+        };
+
+        let remove_calls: RefCell<Vec<Vec<u8>>> = RefCell::new(Vec::new());
+        let remove_if_unchanged = |bytes: &[u8]| -> Result<(), RegistryError> {
+            remove_calls.borrow_mut().push(bytes.to_vec());
+            Ok(())
+        };
+        let spawn = || -> Result<SocketAddr, SpawnError> {
+            panic!("spawn must not be called for a Stale entry")
+        };
+        let retries: RefCell<Vec<(u32, String)>> = RefCell::new(Vec::new());
+        let log_retry =
+            |attempt: u32, reason: &str| retries.borrow_mut().push((attempt, reason.to_string()));
+
+        let result = discover_or_start(
+            "/proj",
+            "/proj/db",
+            discover,
+            remove_if_unchanged,
+            spawn,
+            log_retry,
+        );
+
+        assert_eq!(result, Ok(live_record));
+        assert_eq!(
+            remove_calls.into_inner(),
+            vec![raw],
+            "must delete exactly the Stale record's own raw bytes"
+        );
+        assert_eq!(retries.into_inner().len(), 1, "must log exactly one retry");
+    }
+
+    /// Three consecutive `Stale` results (`DISCOVERY_ATTEMPTS` of them) exhaust the loop and
+    /// report the named error — deleting on every attempt, never spawning.
+    #[test]
+    fn discover_or_start_exhausts_attempts_on_repeated_stale() {
+        let attempts = hephaestus_gateway::config::DISCOVERY_ATTEMPTS;
+        let secret = "e".repeat(64);
+        let raw = b"stale-record-bytes".to_vec();
+        let mut discover_script: VecDeque<Result<Discovery, RegistryError>> = (0..attempts)
+            .map(|_| {
+                Ok(Discovery::Stale {
+                    record: sample_record("/proj", "/proj/db", "ws://127.0.0.1:1", &secret),
+                    raw: raw.clone(),
+                })
+            })
+            .collect();
+        let discover = move || {
+            discover_script
+                .pop_front()
+                .expect("discover called more times than scripted")
+        };
+
+        let remove_calls = RefCell::new(0u32);
+        let remove_if_unchanged = |_: &[u8]| -> Result<(), RegistryError> {
+            *remove_calls.borrow_mut() += 1;
+            Ok(())
+        };
+        let spawn = || -> Result<SocketAddr, SpawnError> {
+            panic!("spawn must not be called for a Stale entry")
+        };
+
+        let result = discover_or_start(
+            "/proj",
+            "/proj/db",
+            discover,
+            remove_if_unchanged,
+            spawn,
+            |_, _| {},
+        );
+
+        let err = result.expect_err("must exhaust DISCOVERY_ATTEMPTS and report failure");
+        assert!(err.contains("/proj"), "must name the cwd: {err:?}");
+        assert!(
+            err.contains(&attempts.to_string()),
+            "must name the attempt count: {err:?}"
+        );
+        assert_eq!(
+            *remove_calls.borrow(),
+            attempts,
+            "must attempt a delete on every one of the attempts"
+        );
+    }
+
+    /// `Foreign` refuses immediately — no delete, no spawn, no logged retry — and the error
+    /// names BOTH cwds and BOTH db paths (ours and the registered entry's).
+    #[test]
+    fn discover_or_start_foreign_returns_immediately_and_deletes_nothing() {
+        let their_record =
+            sample_record("/other", "/other/db", "ws://127.0.0.1:9", &"f".repeat(64));
+        let discover_calls = RefCell::new(0u32);
+        let discover = || -> Result<Discovery, RegistryError> {
+            *discover_calls.borrow_mut() += 1;
+            Ok(Discovery::Foreign(their_record.clone()))
+        };
+        let remove_if_unchanged = |_: &[u8]| -> Result<(), RegistryError> {
+            panic!("a Foreign entry must never be deleted")
+        };
+        let spawn = || -> Result<SocketAddr, SpawnError> {
+            panic!("spawn must not be called for a Foreign entry")
+        };
+
+        let result = discover_or_start(
+            "/proj",
+            "/proj/db",
+            discover,
+            remove_if_unchanged,
+            spawn,
+            |_, _| panic!("a Foreign refusal is not a retry"),
+        );
+
+        let err = result.expect_err("a Foreign entry must be refused");
+        assert!(err.contains("/proj"), "must name our own cwd: {err:?}");
+        assert!(err.contains("/proj/db"), "must name our own db: {err:?}");
+        assert!(
+            err.contains("/other"),
+            "must name the registered cwd: {err:?}"
+        );
+        assert!(
+            err.contains("/other/db"),
+            "must name the registered db: {err:?}"
+        );
+        assert_eq!(
+            *discover_calls.borrow(),
+            1,
+            "must return on the very first discover() call"
+        );
+    }
+
+    /// `Absent` → the spawned daemon loses the `hard_link` race (`SpawnError::Died` carrying
+    /// `EXIT_DAEMON_EXISTS`, recognized by exit code) → `Live` attaches on the SECOND attempt.
+    #[test]
+    fn discover_or_start_absent_lost_race_then_live_attaches_on_second_attempt() {
+        let secret = "g".repeat(64);
+        let live_record = sample_record("/proj", "/proj/db", "ws://127.0.0.1:3", &secret);
+
+        let mut discover_script: VecDeque<Result<Discovery, RegistryError>> = VecDeque::from([
+            Ok(Discovery::Absent),
+            Ok(Discovery::Live(live_record.clone())),
+        ]);
+        let discover = move || {
+            discover_script
+                .pop_front()
+                .expect("discover called more times than scripted")
+        };
+
+        let mut spawn_script: VecDeque<Result<SocketAddr, SpawnError>> =
+            VecDeque::from([Err(SpawnError::Died {
+                status: Some(exit_status(hephaestus_gateway::config::EXIT_DAEMON_EXISTS)),
+                log_tail: "someone else won the hard_link race".to_string(),
+            })]);
+        let spawn = move || {
+            spawn_script
+                .pop_front()
+                .expect("spawn called more times than scripted")
+        };
+
+        let remove_if_unchanged = |_: &[u8]| -> Result<(), RegistryError> {
+            panic!("nothing to delete: Absent, a lost race, then Live")
+        };
+        let retries: RefCell<Vec<(u32, String)>> = RefCell::new(Vec::new());
+        let log_retry =
+            |attempt: u32, reason: &str| retries.borrow_mut().push((attempt, reason.to_string()));
+
+        let result = discover_or_start(
+            "/proj",
+            "/proj/db",
+            discover,
+            remove_if_unchanged,
+            spawn,
+            log_retry,
+        );
+
+        assert_eq!(result, Ok(live_record));
+        let retries = retries.into_inner();
+        assert_eq!(retries.len(), 1, "exactly one retry: the lost race");
+        assert_eq!(retries[0].0, 0, "the lost race happens on attempt 0");
+    }
+
+    /// `Absent` → `spawn` succeeds outright → the loop re-reads the registry (the ready line
+    /// carries no secret, spec §6.5 step 6) and attaches to what THAT read reports.
+    #[test]
+    fn discover_or_start_absent_spawn_success_rereads_and_attaches() {
+        let secret = "h".repeat(64);
+        let live_record = sample_record("/proj", "/proj/db", "ws://127.0.0.1:4", &secret);
+        let addr: SocketAddr = "127.0.0.1:4".parse().unwrap();
+
+        let mut discover_script: VecDeque<Result<Discovery, RegistryError>> = VecDeque::from([
+            Ok(Discovery::Absent),
+            Ok(Discovery::Live(live_record.clone())),
+        ]);
+        let discover = move || {
+            discover_script
+                .pop_front()
+                .expect("discover called more times than scripted")
+        };
+
+        let mut spawn_script: VecDeque<Result<SocketAddr, SpawnError>> = VecDeque::from([Ok(addr)]);
+        let spawn = move || {
+            spawn_script
+                .pop_front()
+                .expect("spawn called more times than scripted")
+        };
+
+        let remove_if_unchanged = |_: &[u8]| -> Result<(), RegistryError> {
+            panic!("nothing to delete when spawn succeeds outright")
+        };
+
+        let result = discover_or_start(
+            "/proj",
+            "/proj/db",
+            discover,
+            remove_if_unchanged,
+            spawn,
+            |_, _| panic!("a successful spawn is not a logged retry"),
+        );
+
+        assert_eq!(result, Ok(live_record));
+    }
+
+    /// `Absent` → `spawn` dies for a reason OTHER than losing the race → the loop stops
+    /// immediately and reports the log tail, rather than retrying.
+    #[test]
+    fn discover_or_start_died_not_a_race_returns_the_tail() {
+        let discover = || -> Result<Discovery, RegistryError> { Ok(Discovery::Absent) };
+        let remove_if_unchanged =
+            |_: &[u8]| -> Result<(), RegistryError> { panic!("Absent never deletes") };
+        let spawn = || -> Result<SocketAddr, SpawnError> {
+            Err(SpawnError::Died {
+                status: Some(exit_status(1)),
+                log_tail: "distinctive-crash-marker".to_string(),
+            })
+        };
+
+        let result = discover_or_start(
+            "/proj",
+            "/proj/db",
+            discover,
+            remove_if_unchanged,
+            spawn,
+            |_, _| panic!("a genuine death is not a retry"),
+        );
+
+        let err = result.expect_err("a genuine crash must be reported, not retried");
+        assert!(err.contains("distinctive-crash-marker"), "{err:?}");
+    }
+
+    /// Amendment A21: `Err(RegistryError::Corrupt { raw, .. })` is treated exactly like `Stale`
+    /// — delete the raw bytes it carries, then retry.
+    #[test]
+    fn discover_or_start_corrupt_registry_error_deletes_then_retries() {
+        let secret = "i".repeat(64);
+        let live_record = sample_record("/proj", "/proj/db", "ws://127.0.0.1:5", &secret);
+        let raw = b"not valid json".to_vec();
+
+        let mut discover_script: VecDeque<Result<Discovery, RegistryError>> = VecDeque::from([
+            Err(RegistryError::Corrupt {
+                path: PathBuf::from("/state/daemons/-proj.json"),
+                raw: raw.clone(),
+            }),
+            Ok(Discovery::Live(live_record.clone())),
+        ]);
+        let discover = move || {
+            discover_script
+                .pop_front()
+                .expect("discover called more times than scripted")
+        };
+
+        let remove_calls: RefCell<Vec<Vec<u8>>> = RefCell::new(Vec::new());
+        let remove_if_unchanged = |bytes: &[u8]| -> Result<(), RegistryError> {
+            remove_calls.borrow_mut().push(bytes.to_vec());
+            Ok(())
+        };
+        let spawn = || -> Result<SocketAddr, SpawnError> {
+            panic!("spawn must not be called for a Corrupt entry")
+        };
+
+        let result = discover_or_start(
+            "/proj",
+            "/proj/db",
+            discover,
+            remove_if_unchanged,
+            spawn,
+            |_, _| {},
+        );
+
+        assert_eq!(result, Ok(live_record));
+        assert_eq!(remove_calls.into_inner(), vec![raw]);
+    }
+
+    /// Amendment A21: every OTHER `RegistryError` (not `Corrupt`) is fatal — propagated
+    /// immediately, never retried, matching §6.7's "refused, not repaired" ruling.
+    #[test]
+    fn discover_or_start_other_registry_error_is_fatal() {
+        let discover = || -> Result<Discovery, RegistryError> {
+            Err(RegistryError::NotARegularFile {
+                path: PathBuf::from("/state/daemons/-proj.json"),
+            })
+        };
+        let remove_if_unchanged = |_: &[u8]| -> Result<(), RegistryError> {
+            panic!("a non-Corrupt RegistryError must never trigger a delete")
+        };
+        let spawn = || -> Result<SocketAddr, SpawnError> { panic!("must not spawn") };
+
+        let result = discover_or_start(
+            "/proj",
+            "/proj/db",
+            discover,
+            remove_if_unchanged,
+            spawn,
+            |_, _| panic!("a fatal RegistryError is not a retry"),
+        );
+
+        let err = result.expect_err("every other RegistryError must be fatal (Amendment A21)");
+        assert!(err.contains("not a regular file"), "{err:?}");
     }
 }

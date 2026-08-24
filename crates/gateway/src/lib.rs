@@ -91,7 +91,8 @@
 //! answering `200`, indefinitely, after `run` has returned — assessed against every mechanism
 //! this crate's own constraints allow and found to have none that closes it cleanly, so
 //! documented at `run`'s own accept-thread doc and raised to the maintainer rather than
-//! resolved (Amendment A35); and (4) three tests answered `503` only because this checkout's
+//! resolved (Amendment A35, now recorded as spec §16 **Q9** — gateway-crate-plan.md Task 17,
+//! 2026-08-25); and (4) three tests answered `503` only because this checkout's
 //! embedded asset table happens to be empty, not because each stated that as its own
 //! precondition — closed by giving each an explicit empty table or an explicit empty
 //! `--assets DIR` (Amendment A36).
@@ -547,7 +548,9 @@ impl Listener {
         // do on every platform anyway.
         //
         // Fix 3 (adversarial review 2026-08-24, confirmed by execution; Amendment A35 raises
-        // this as a spec question rather than resolving it here — see that amendment for why).
+        // this as a spec question rather than resolving it here — see that amendment for why,
+        // and spec `docs/design/gateway-crate.md` §16 Q9, where it is now recorded as an open
+        // question held by the maintainer, with the four refused mechanisms costed).
         // This decision has a consequence spec §6.6 never rules on and this paragraph did not
         // used to name: once `run` returns (idle shutdown, or any other return), THIS thread
         // and every handshake thread it spawns keep running — they hold their own
@@ -685,9 +688,9 @@ impl Listener {
     /// against the record's own `endpoint` — it never inspects the file itself, only whether
     /// something answers. Staleness recognition therefore depends on the **socket** going
     /// quiet, not on this delete succeeding — and Fix 3 (adversarial review 2026-08-24, see
-    /// `run`'s own doc on the accept thread below) proves the socket does NOT reliably go quiet
-    /// either, on the timeline this crate controls, independent of whether this delete
-    /// succeeds.
+    /// `run`'s own doc on the accept thread below, and spec §16 Q9) proves the socket does NOT
+    /// reliably go quiet either, on the timeline this crate controls, independent of whether
+    /// this delete succeeds.
     ///
     /// **Precondition this function relies on its caller to uphold, when called from `run`'s
     /// idle path:** the process must exit promptly once `Listener::run` returns, so the leaked

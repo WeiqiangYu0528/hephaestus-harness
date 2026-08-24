@@ -35,7 +35,15 @@ cargo run -p hephaestus-cli -- [--db PATH] [--config PATH] [--continue]  # THE D
 cargo run -p hephaestus-cli -- repl [--db PATH] [--config PATH]   # the line-based protocol REPL (conformance tool)
 cargo run -p hephaestus-cli -- serve [--db PATH] [--config PATH]  # NDJSON JSON-RPC on stdin/stdout
 cargo run -p hephaestus-cli -- serve --listen ws://127.0.0.1:PORT [--db PATH] [--config PATH] [--assets DIR] [--dev-origin URL] [--idle-shutdown off|SECONDS]  # daemon over WebSocket (gateway-crate.md §8.1)
+cargo run -p hephaestus-cli -- gui [--db PATH] [--config PATH] [--no-open]  # find-or-start this directory's daemon, print http://127.0.0.1:PORT/#k=<secret>, open it (gateway-crate.md §8.2)
 ```
+
+`serve --listen` **is** the daemon; `gui` *finds or starts* one and exits — which is why they
+are two verbs and not `serve --open` (gateway-crate.md §8.2). One daemon per project directory,
+keyed by canonicalized cwd in `$HEPH_STATE_DIR/daemons/` (default `~/.hephaestus`), mode
+`0600`; the per-boot secret rides the URL fragment, never a query string
+(gateway-crate.md §5.6, §6). An idle daemon exits after 300 s with no admitted connection and
+no running turn — `--idle-shutdown off|SECONDS` overrides it (gateway-crate.md §6.6).
 
 A bare `hephaestus` (or one carrying only flags) runs the TUI — the interactive client is the
 product, and no peer harness makes you name it (cli-crate.md §6, amended 2026-08-22). `tui`
@@ -71,11 +79,14 @@ all the same mechanism — a different projection, or a different event, over th
 | `core` | Turn/step loop, steering, orchestrator gate, recovery ladder | events, providers, tools, sandbox |
 | `server` | Owns the SQLite log (single writer), serves the protocol | core, protocol, events |
 | `tui` | ratatui client: chat-first transcript, session overlay, line editing | protocol, events |
-| `cli` | `hephaestus` binary: REPL + TUI clients | server, protocol, events, tui |
+| `gateway` | The network edge: blocking WebSocket listener, Host/Origin fence + per-boot secret, per-project daemon registry, embedded web bundle — it *drives* `server::transport::serve`, it does not live inside `server` | server, protocol, events |
+| `cli` | `hephaestus` binary: REPL + TUI clients, and both halves of the daemon (start one, attach to one) | server, protocol, events, tui, gateway |
 
 The script pins internal (`ALLOWED`), external (`EXTERNAL`), and dev-only (`DEV_ALLOWED` —
-currently just `tui`'s test-only `server` edge) dependencies. Adding any dependency means
-editing that map deliberately in the same commit, or the check fails.
+currently just `tui`'s test-only `server` + `core` edges, for its layer-2 end-to-end suite)
+dependencies. Adding any dependency means editing that map deliberately in the same commit, or
+the check fails. `gateway` has no `DEV_ALLOWED` row today; web-client-plan.md Task 2 adds
+`{"core"}` for `examples/scripted_daemon.rs` (gateway-crate.md §1.2).
 
 ### The closed surface (`crates/events`)
 

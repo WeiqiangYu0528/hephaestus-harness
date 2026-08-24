@@ -22,17 +22,32 @@ implemented anyway.
 **Sibling specs, written against the same gui.md.**
 [protocol-amendments-gui.md](protocol-amendments-gui.md) is stage 2 and onward — the connection
 dimension on `Subscriptions`, approval broadcast, `ContentBlock::Image`, `session/delete`,
-`models/list`; [web-client.md](web-client.md) is stage 4. Three seams between them are stated
+`models/list`; [web-client.md](web-client.md) is item 5. Three seams between them are stated
 here so they cannot drift apart quietly:
 
 | Seam | This spec | Where it lands next |
 |---|---|---|
 | **One connection at a time** (§2.3) and the `1013` refusal | ships the refusal and leaves the seam: a connection id on `Inbound`, a connection axis on `Subscriptions` | protocol-amendments-gui.md's stage-2 change **deletes** the refusal |
 | **`log/export` removed** (§9), `PROTOCOL_VERSION` 2 → 3 | this change | every later version bump counts from 3, not 2 |
-| **`GET /blob/{hash}`** — the browser-only accelerator beside `blob/get` | **reserved** in §4.2's route table, answered by nothing | arrives with `ContentBlock::Image` (gui.md §8 stage 6); protocol-amendments-gui.md Ruling B3a |
+| **`GET /blob/{hash}`** — the browser-only accelerator beside `blob/get` | **reserved** in §4.2's route table, answered by nothing | arrives with `ContentBlock::Image` (gui.md §8 item 7); protocol-amendments-gui.md Ruling B3a |
 
-Status: spec, pre-implementation. This is gui.md §8 stage 1: the listener, the secret, the
-fence, the registry, and the `log/export` fix. Nothing above it changes.
+Status: **implemented**. This is gui.md §8 item 1 — the listener, the secret, the fence, the
+registry, and the `log/export` fix — landed as `crates/gateway` across gateway-crate-plan.md
+Tasks 1–14 and 16. Nothing above it changes. Two CLI surfaces below are specified here but not
+yet built: §8.2's `hephaestus gui` (plan Task 15) and §8.3's bare-`hephaestus` attach (plan
+Task 18, which is gui.md §8 item **6**, not this item).
+
+**Amendment A1 (applied 2026-08-25).** Every citation of a gui.md §8 stage below now uses that
+section's **post-amendment item numbers**. gui.md §8 was amended the day it was written
+(`models/list` and the workspace root moved from item 7 to item 3), which renumbered everything
+after item 2; this spec was written against the pre-amendment numbers and carried **eleven**
+such citations across eight sections — A1 itself named five of them; the other six (§1's
+preamble, §1.2's `ts-rs` reference, §4.2's second mention inside the row A1 did name, §8.3's
+second mention, and §13.2's closing) were found while applying it. Resolved through gui.md §8's own renumbering table: old stage 3 → item **4**, old stage
+4 → item **5**, old stage 5 → item **6**, old stage 6 → item **7**. Items 1 and 2 are unchanged
+and every "stage 1"/"stage 2" below is therefore correct as written. protocol-amendments-gui.md
+§7 restates the pre-amendment list too and needs the same correction from its own plan's
+owner.
 
 ---
 
@@ -115,21 +130,35 @@ EXTERNAL: dict[str, set[str]] = {
     #     tokio-tungstenite, axum (codex's choice — `app-server-transport/src/transport/
     #     websocket.rs:148-163`), and every other server WS stack in the ecosystem.
     #     `tungstenite` is the blocking one, and it is the crate the async wrappers wrap.
-    #   * WHAT IT COSTS. This is the largest external tree in the workspace: tungstenite
-    #     pulls roughly `byteorder`, `bytes`, `data-encoding`, `http`, `httparse`, `log`,
-    #     `rand`, `sha1`, `thiserror`, `utf-8`. `check_boundaries.py` reads manifests, so it
-    #     is structurally blind to transitive edges — the cost is therefore recorded HERE, in
-    #     the map, rather than being invisible. Compare `providers`' single `ureq`.
+    #   * WHAT IT COSTS (corrected, Amendment A6, 2026-08-25). This is the SECOND-largest
+    #     external tree in the workspace, after `ratatui`'s ~50. Pinned at
+    #     `version = "0.28", default-features = false, features = ["handshake"]`, the tree is
+    #     `bytes`, `log`, `rand`, `thiserror`, `utf-8` (unconditional) plus `data-encoding`,
+    #     `http`, `httparse`, `sha1` (from `handshake`) — nine direct edges, no TLS crate,
+    #     and **no `byteorder`**: this list previously named a crate tungstenite 0.28 does not
+    #     depend on. `check_boundaries.py` reads manifests, so it is structurally blind to
+    #     transitive edges — the cost is therefore recorded HERE, in the map, rather than
+    #     being invisible. Compare `providers`' single `ureq`.
     # serde/serde_json: the registry record and the `/healthz` body. The record is a derived
     # struct (declaration order is serialization order), never a map — the determinism rule.
     "gateway": {"tungstenite", "serde", "serde_json"},
 }
 ```
 
-No `DEV_ALLOWED` row. `gateway`'s layer-2 suite (§13) drives a real `Server` built from
-`EchoIngredients`, which `server` already re-exports (`crates/tui/tests/end_to_end.rs:43-45`
-imports it from `hephaestus_server`), so unlike `tui` this crate's tests never need to name a
-`core` type.
+No `DEV_ALLOWED` row **in stage 1** (Amendment A5, applied 2026-08-25). `gateway`'s layer-2
+suite (§13) drives a real `Server` built from `EchoIngredients`, which `server` already
+re-exports (`crates/tui/tests/end_to_end.rs:43-45` imports it from `hephaestus_server`), so
+unlike `tui` this crate's tests never need to name a `core` type.
+
+web-client-plan.md Task 2 adds one — `"gateway": {"core"}` — at gui.md §8 item 5, for the
+`examples/scripted_daemon.rs` the Playwright suite drives (web-client.md §10.2). Examples link
+dev-dependencies, and a scripted provider must name `core`'s
+`Provider`/`Tool`/`Policy`/`Approver`/`SessionConfig`, which `server` does not re-export —
+exactly the reason `DEV_ALLOWED["tui"]` already carries `core`
+(`scripts/check_boundaries.py`'s `DEV_ALLOWED` map), since `EchoIngredients` never issues a
+tool call and an approval cannot arise against it. Dev edges do not propagate and examples ship
+in no release artifact, so the shipped crate still links `server` + `protocol` + `events`
+alone.
 
 No `build-dependencies`. The asset build script (§7.1) is std-only, which matters because
 `check_boundaries.py` folds `build-dependencies` into `shipped_deps` — a proc-macro embedding
@@ -145,7 +174,7 @@ dependency (§1.2's first justification).
 The `web/` directory sits beside `crates/` (gui.md §2.4) and is not a Cargo crate, so
 `check_boundaries.py`'s `crates/*/Cargo.toml` glob never sees it. Deliberate: the boundary map
 polices Rust crate edges, and the TypeScript bundle's contract is enforced by the `ts-rs` drift
-test (gui.md §4.2, stage 3), not by this script.
+test (gui.md §4.2, item 4), not by this script.
 
 ### 1.3 Module map
 
@@ -154,7 +183,7 @@ table is one of these being a pure function.
 
 | Module | Owns | Pure? |
 |---|---|---|
-| `lib.rs` | `Listener`, `GatewayConfig`, `GatewayError`; the accept loop and the admission handoff | no — threads and sockets |
+| `lib.rs` | `Listener` (`bind`, `run(&mut self, ..)` — Amendment A34 — and `impl Drop`'s RAII registry unpublish, Amendment A33), `GatewayConfig`, `GatewayError`; the accept loop and the admission handoff | no — threads and sockets |
 | `http.rs` | `parse_head`, `RequestHead`, percent-decoding, the response writers | **yes** |
 | `route.rs` | the §4.2 table, `Route`, `route(method, path, has_upgrade_headers)`, `Route::auth_carrier` (Amendment A16) | **yes** |
 | `fence.rs` | `FenceConfig`, `Verdict`, `Fenced`, `fence::decide` | **yes** |
@@ -230,10 +259,25 @@ plus `serve`'s two.
 
 server-crate.md §6.4.3 states it as a property, not a preference: *"Dispatch is the thread that
 called `serve` — `Server` never crosses a thread boundary, so `SessionStore`'s
-single-writer-by-type property (§2.3) is untouched and `Server` needs no `Send`."* It is also
-literally true of the type: during a turn the control inbox is shared as `Rc<RefCell<_>>`
-(`crates/server/src/controls.rs:513-518`), so `Server` is not `Send` and could not be moved
-even if we wanted to.
+single-writer-by-type property (§2.3) is untouched and `Server` needs no `Send`."*
+
+> **Amendment A32 (adversarial review 2026-08-24, compile-tested; applied here 2026-08-25).**
+> This paragraph used to continue *"It is also literally true of the type: during a turn the
+> control inbox is shared as `Rc<RefCell<_>>` (`crates/server/src/controls.rs:513-518`), so
+> `Server` is not `Send` and could not be moved even if we wanted to."* **That reason is
+> false.** `assert_send::<hephaestus_server::Server>()` compiles — pinned by
+> `crates/gateway/src/lib.rs`'s `tests::server_itself_compiles_as_send`. `Server`'s own field
+> is `controls: Option<ControlInbox>` (`crates/server/src/dispatch.rs`'s `Server`), and
+> `ControlInbox` holds no `Rc`; the `Rc<RefCell<ControlInbox>>` that paragraph pointed at is
+> real but lives in `LiveControls` and `ChannelApprover` (`crates/server/src/controls.rs`),
+> both built by `dispatch_submit_turn` and dropped when a turn returns, neither a field of
+> `Server`. The **conclusion** stands and stays binding — `Server` and `SessionStore` never
+> cross a thread boundary — but it rests on this crate's own single-threaded dispatch
+> contract (`Listener::run` is the only place `server: &mut Server` is ever named) plus
+> server-crate.md §6.4.3's single-writer-by-type discipline, **not on the compiler**. A future
+> change that gave `Server` a second caller on a second thread would compile, which is exactly
+> why §6.6's "no running turn" conjunct must stay written down as a rule to maintain rather
+> than be deleted as something the type system would catch.
 
 That forces the topology. **N connections share one `Server` and one `SessionStore` by all
 being served from the same thread, one at a time — never by sharing the value.**
@@ -241,12 +285,12 @@ being served from the same thread, one at a time — never by sharing the value.
 | Option | Verdict |
 |---|---|
 | One `Server` + one `SessionStore` **per connection** | **Rejected.** Two `SessionStore`s over one database file is two writers over one file, which server-crate.md §6.1 says the design "has no way to express" — and it is precisely the failure gui.md §3.2 chose the per-project daemon to avoid. WAL would not save it: the invariant is by-type, and a lock we remember to take is the convention §2.3 refuses. |
-| One `Server` behind `Arc<Mutex<_>>`, one thread per connection | **Rejected.** Repeals server-crate.md §2.3's "single-writer is a property of the type, not a convention" — the exact regression §6.4.4 already rejected once ("requires `SessionStore`/`Server` behind `Arc<Mutex<_>>`… or a second store connection"). It also does not compile: `Rc<RefCell<_>>` inside `ControlInbox` makes `Server` `!Send`. |
+| One `Server` behind `Arc<Mutex<_>>`, one thread per connection | **Rejected.** Repeals server-crate.md §2.3's "single-writer is a property of the type, not a convention" — the exact regression §6.4.4 already rejected once ("requires `SessionStore`/`Server` behind `Arc<Mutex<_>>`… or a second store connection"). *(This row used to add "It also does not compile: `Rc<RefCell<_>>` inside `ControlInbox` makes `Server` `!Send`." — struck by Amendment A32: it would compile. The rejection stands on the repealed invariant alone, which is the reason that was ever load-bearing.)* |
 | Move `Server` to a dedicated thread; connections are transport-only front-ends multiplexing into one inbound channel | **Chosen — and it is what `serve` already is.** `transport.rs:212-234` is that dispatch loop today; the only thing missing for N connections is a connection id on `Inbound` and a connection axis on `Subscriptions` (`subscriptions.rs:12-16`). That change is gui.md §8 **stage 2**, and this crate is stage 1 — so v1 serves **one connection at a time** (§2.3) and the seam is left where stage 2 needs it. |
 
 The cost, stated plainly: **stage 1 cannot serve the browser and the TUI at once.** gui.md §3.5
 makes the TUI a daemon client, so the day that lands, the refusal in §2.3 becomes the thing a
-user hits. That is why stage 2 is stage 2 and stage 5 is stage 5 in gui.md §8's order, and why
+user hits. That is why stage 2 is stage 2 and item 6 is item 6 in gui.md §8's order, and why
 this spec ships the refusal loudly rather than silently queueing.
 
 ### 2.3 One connection at a time in v1
@@ -262,6 +306,19 @@ Mechanism: an `AtomicBool` busy flag. The handshake thread does a
 dispatch thread clears the flag when `serve` returns. `compare_exchange` makes the admission
 decision exact — no rendezvous-channel race about whether the dispatch thread happens to be
 blocked in `recv` at that instant.
+
+> **Amendment A34 (adversarial review 2026-08-24, compile-tested; applied 2026-08-25).** "One
+> at a time" is a property of *one* `Listener::run` call, and the receiver is what bounds the
+> number of those. `run(&self, ..)` did not: a downstream crate compiled, cleanly and with no
+> `unsafe`, a `thread::scope` spawning `l.run(a)` and `l.run(b)` over one shared `&Listener` —
+> each call minting its own busy flag and its own accept thread over its own `try_clone` of the
+> same socket, so "one admitted connection at a time" silently became two, each admitting one,
+> with two independent idle clocks each calling the registry delete. The shipped signature is
+> therefore **`pub fn run(&mut self, server: &mut Server) -> Result<(), GatewayError>`**: two
+> overlapping `&mut Listener` borrows do not compile, so the race has no way to exist rather
+> than being discouraged in a doc comment. The same `&mut self` is what lets Amendment A33's
+> `Drop` guard be a plain `bool` instead of a second atomic (Global Constraint 4 counts this
+> crate's occurrences of the busy flag's atomic type and must keep finding exactly one).
 
 Why refuse *after* the upgrade rather than answering HTTP `503` before it: the browser's
 `WebSocket` API surfaces a failed handshake as a bare `error` event with no status code and no
@@ -387,7 +444,7 @@ So being lenient is *not writing three special cases*. Being strict would mean a
 pub struct WsReader { /* read half, frame codec, Arc<Mutex<WsWrite>>, carry buffer */ }
 impl std::io::Read for WsReader { /* … */ }
 // `serve` takes `R: BufRead`; the caller wraps in `BufReader`, exactly as `cli` does today
-// (`crates/cli/src/main.rs:308-311`).
+// (`crates/cli/src/main.rs`'s `run_tui`, over its two `std::io::pipe()` pairs).
 
 /// The write half. Buffers until `\n`, then emits one text frame carrying the bytes before it.
 pub struct WsWriter { /* Arc<Mutex<WsWrite>>, line buffer */ }
@@ -538,7 +595,7 @@ takes that as a third, precomputed argument rather than parsing headers itself; 
 | `/rpc` | anything else | `405`, `Allow: GET` |
 | `/healthz` | `GET`, `HEAD` | `200 application/json` — the probe body (§6.4). Auth-gated like everything else. |
 | `/healthz` | anything else | `405`, `Allow: GET, HEAD` |
-| `/blob/{hash}` | — | **Reserved, not served in v1.** `ContentBlock::Image`'s content-addressed bytes are gui.md §8 stage 6; protocol-amendments-gui.md Ruling B3a names this route as the browser-only accelerator beside `blob/get`. It is listed here so it is reserved from the SPA fallback from day one, exactly as openclaw reserves its namespaces (`src/gateway/control-ui-routing.ts:65-97`) — a stage-6 route that stage 1 answers with `index.html` is a bug waiting for a schedule. This reserves the whole `/blob` namespace, including the bare path with no trailing slash and no hash — a plain `GET /blob` is the plain GET of that namespace and must never reach the SPA fallback. |
+| `/blob/{hash}` | — | **Reserved, not served in v1.** `ContentBlock::Image`'s content-addressed bytes are gui.md §8 item 7; protocol-amendments-gui.md Ruling B3a names this route as the browser-only accelerator beside `blob/get`. It is listed here so it is reserved from the SPA fallback from day one, exactly as openclaw reserves its namespaces (`src/gateway/control-ui-routing.ts:65-97`) — an item-7 route that stage 1 answers with `index.html` is a bug waiting for a schedule. This reserves the whole `/blob` namespace, including the bare path with no trailing slash and no hash — a plain `GET /blob` is the plain GET of that namespace and must never reach the SPA fallback. |
 | everything else | `GET`, `HEAD` | static assets (§7) |
 | everything else | anything else | `405`, `Allow: GET, HEAD`. deepseek's fallback does the same (`packages/host/frontend-static/src/index.ts:101-105`). |
 
@@ -872,7 +929,25 @@ compares raw bytes instead, which is strictly *stronger*: two daemons whose `pid
 and which happened to start in the same recorded instant would satisfy a `pid`+`started_at`
 check, but satisfying a byte-exact one additionally requires their `secret` — a fresh random 32
 bytes per daemon — to also collide, which does not happen). A daemon must never delete a
-successor's entry. opencode reaches for a heavier version of the same worry — its registration writer
+successor's entry.
+
+> **Amendment A33 (adversarial review 2026-08-24, confirmed by execution; applied
+> 2026-08-25).** The compare-and-delete is **RAII**, not a step on one code path:
+> `impl Drop for Listener` (`crates/gateway/src/lib.rs`) delegates to the same
+> `Listener::shutdown_idle` §6.6's idle path calls, guarded by a `registry_removed: bool` so it
+> runs at most once per `Listener`. Without it, a failure *between* step 3's publish and `run`
+> ever being called orphaned the record forever, secret included: step 3 mandates
+> publish-before-`open_store` (that ordering is not negotiable), and `open_store`,
+> `load_config` and the ready line all happen after `Listener::bind` returns and before
+> `Listener::run` starts. Proven live — `--db` pointing at a directory makes `open_store` fail,
+> the process exits `1` with the record still on disk, and every later `hephaestus serve
+> --listen` for that cwd exits `44` (`EXIT_DAEMON_EXISTS`) in silence, forever, because
+> `hard_link` keys on `cwd` alone and never checks whether anything is listening. §6.5's
+> client-side `Stale` recovery would eventually clear it, but nothing calls that yet (plan Task
+> 15). `Drop::drop` never panics: logged, best-effort, the same treatment `shutdown_idle`
+> already gives a `RegistryError`.
+
+opencode reaches for a heavier version of the same worry — its registration writer
 SIGTERMs *itself* every 10 s if another process has overwritten the file (`daemon.ts:164-186`) —
 which is only necessary because its publish is not exclusive. Ours is.
 
@@ -970,6 +1045,18 @@ repaired" ruling for permission problems rather than silently retrying past them
 5. Start the accept thread.
 6. Print exactly one line to stdout: `hephaestus-daemon ready ws://127.0.0.1:PORT`.
 
+> **Amendment A2 (applied 2026-08-25).** *Steps 5 and 6 may be inverted by the caller: `cli`
+> prints the ready line after `Listener::bind` returns and before `Listener::run` starts the
+> accept thread. This is equivalent because `TcpListener::bind` already accepts connections
+> into the kernel's listen backlog — a client that connects between the two waits in the
+> backlog rather than being refused — and it is what lets `run` keep a blocking signature with
+> no readiness callback.* This is what shipped: `Listener::bind` performs steps 1–3 and exposes
+> the resolved endpoint (`Listener::local_addr`), the caller performs step 4 and prints step
+> 6's line, and `Listener::run` starts step 5's accept thread and then becomes the dispatch
+> thread. Without the inversion the spec's literal order is unimplementable: `run` blocks, so a
+> caller cannot print between steps 5 and 6 without a readiness callback this design does not
+> have.
+
 The parent's `read_line` on the child's piped stdout is the readiness signal: no polling, no
 sleep, and an EOF-without-ready is an unambiguous failure it can report with the log tail. jcode
 achieves the same determinism with an anonymous pipe whose fd is passed through
@@ -994,6 +1081,17 @@ code costs nothing and cannot drift.
 > `IDLE_SHUTDOWN`. Shutdown is a clean return from `Listener::run` — the registry entry is
 > compare-and-deleted, the store is dropped, the process exits `0`. `--idle-shutdown off`
 > disables it; `--idle-shutdown SECONDS` overrides it.**
+>
+> **Amendment A33 (applied 2026-08-25):** the compare-and-delete is not exclusive to this
+> path. `Listener::shutdown_idle` is idempotent behind a `registry_removed` flag and is called
+> both from `run`'s idle branch and from `impl Drop for Listener`, so an early return between
+> `bind` and `run` — or an `Err` from `run`, or a panic unwinding through a caller — unpublishes
+> the record too (§6.3).
+>
+> **Amendment A35 (raised, not resolved — adversarial review 2026-08-24, confirmed by
+> execution; recorded 2026-08-25):** this ruling says what `run` returning *means* and is silent
+> on what a client observes *after* it returns but before the process exits. The window is real
+> and this design has no clean way to close it — see [Q9](#16-open-questions).
 
 The clock is driven by the dispatch thread's `admitted_rx.recv_timeout(IDLE_TICK)` — the same
 mechanism the TUI uses to mint `AppEvent::Tick` without a third thread (tui-crate.md §3.3), and
@@ -1064,7 +1162,18 @@ resolves the root as `$HEPH_WEB_DIST` or `$CARGO_MANIFEST_DIR/../../web/dist`.
 
 **A missing `web/dist` is not a build failure.** The table is empty, the binary builds, and
 `GET /` answers `503` with a plain-text body naming the build command. This is load-bearing:
-`cargo test --workspace` is the gate (CLAUDE.md), and no other crate requires Node. opencode
+`cargo test --workspace` is the gate (CLAUDE.md), and no other crate requires Node.
+
+> **Amendment A36 (adversarial review 2026-08-24, proven live; applied 2026-08-25).** The
+> requirement is **two-way**, and stating only half of it let the suite drift. A missing bundle
+> must be *tolerated*; it must not be *required*. Three tests asserted `503` with no explicit
+> empty-table precondition of their own and passed only because this checkout happens to have
+> no `web/dist` — pointing `HEPH_WEB_DIST` at a populated fixture and re-running `build.rs`
+> turned `GET /` into `200` and failed all three. `cargo test --workspace` and a Node build
+> could therefore never both be green on the same tree. **Every test that asserts an
+> empty-bundle status code must construct that emptiness itself**, using the seams §7.5 and
+> §7.1 already provide — an explicit empty table passed to `assets::serve_from`, or an
+> explicitly empty `--assets DIR` — never the ambient filesystem. See §13.2's test 3. opencode
 ships the same opt-out (`--skip-embed-web-ui`, `build.ts:24, 50`); deepseek takes the other side
 and fails loudly at composition time — *"web-app: frontend dist not built; run pnpm run build
 from the repository root first"* (`packages/bundle/web-app/src/index.ts:122`) — which is right
@@ -1210,12 +1319,12 @@ a third behaviour nobody asked for.
 
 ### 8.3 Bare `hephaestus` — discover-or-start-then-attach
 
-**This is gui.md §8 stage 5 and does not land with this crate.** Specified here because the
+**This is gui.md §8 item 6 and does not land with this crate.** Specified here because the
 gateway's client half exists for it, and because "the TUI becomes a daemon client" is the change
 that decides whether the registry design is right.
 
 Today bare `hephaestus` runs the TUI over two `std::io::pipe()` pairs with the server on a
-spawned thread (`crates/cli/src/main.rs:350-403`). At stage 5:
+spawned thread (`crates/cli/src/main.rs`'s `run_tui`). At item 6:
 
 ```
 hephaestus [--db PATH] [--config PATH] [--continue] [--no-daemon]
@@ -1246,10 +1355,13 @@ inside `crates/tui`, the transport abstraction was wrong somewhere.
 ### 8.4 The no-clap ruling, re-examined
 
 cli-crate.md §4 rules it: *"No `clap` — a `match` on `&str` is the whole parser, and a dependency
-that generates help text for eleven commands would be larger than the crate."* `main.rs` has
-three linear argv scans (`db_path` at `:94`, `config_path` at `:116`, `continue_flag` at `:110`)
-and a five-arm `match` on the first token (`parse_invocation` at `:59`, its typo'd-verb
-doc at `:49-58`).
+that generates help text for eleven commands would be larger than the crate."* `main.rs` had
+three linear argv scans when this section was written — `db_path`, `config_path`,
+`continue_flag` — and a `match` on the first token (`parse_invocation`, whose own doc carries the
+typo'd-verb refusal). Plan Task 14 added four more scans of the identical shape: `listen_value`,
+`assets_dir`, `dev_origin`, `idle_shutdown_value`. *(Cited by symbol, not by line: this file is
+the workspace's most-edited one and every line number this section previously carried — `:94`,
+`:116`, `:110`, `:59`, `:49-58` — had drifted by the time Task 17 checked them, 2026-08-25.)*
 
 > **Ruling: respect it. `--listen`, `--assets`, `--dev-origin` and `--idle-shutdown` are four
 > more `--flag VALUE` scans of the same shape; `gui` is one more match arm. No parser, no clap.**
@@ -1263,9 +1375,9 @@ One honest amendment, because the scans are getting numerous enough for it to ma
 existing scans read the whole argv, so a flag meant for one verb is silently inert on another.**
 `hephaestus repl --continue` accepts and ignores `--continue` today, and `hephaestus repl
 --listen ws://…` would do the same. That is a pre-existing property with a test pinning it
-(`flag_scans_ignore_a_leading_verb`, `crates/cli/src/main.rs:617-633`), and it is at odds with
+(`flag_scans_ignore_a_leading_verb`, `crates/cli/src/main.rs`), and it is at odds with
 `parse_invocation`'s own stated reason for refusing an unknown verb — *"a typo'd `hephaestus
-serv` must not silently open a UI"* (`main.rs:51-58`). A flag that silently does nothing is the
+serv` must not silently open a UI"* (`parse_invocation`'s own doc). A flag that silently does nothing is the
 same failure as a verb that silently does something else. Recorded as [Q1](#16-open-questions)
 rather than fixed here, because fixing it properly means per-verb flag sets, which means the
 parser the rule refuses.
@@ -1354,6 +1466,16 @@ already exists" is the reason. Recorded again in [§15](#15-objections) so it is
 A `server` + `protocol` change, specified here and landed in the same commit as this crate
 (gui.md §8 stage 1).
 
+> **Reading note (added 2026-08-25).** This list **has landed** — gateway-crate-plan.md Task 2.
+> Its line numbers are *as of the diff*, naming where the deleted content used to live, and
+> gateway-crate-plan.md Amendment A17 ruled deliberately that they stay that way rather than
+> being renumbered, since nothing at any current line matches what they quote. Several of those
+> ranges now hold **unrelated live code** (`request.rs:100-103` is `Subscribe`'s doc,
+> `dispatch.rs:596-601` is the `Subscribe` arm, `rpc.rs:211` is `Capability::TurnExecution`,
+> `render.rs:245` is its label). Read them as a record of what was removed, never as a
+> present-tense instruction — the deletions are already done, and `methods_census`
+> (`crates/protocol/src/request.rs:594-618`) is the tripwire that keeps them done.
+
 **`protocol`:**
 - Delete `Request::ExportJsonl` (`crates/protocol/src/request.rs:100-103`) and its arms in
   `capability()` (`:195`), `session()` (`:224`), `method()` (`:247`), and the `"log/export"`
@@ -1373,7 +1495,10 @@ A `server` + `protocol` change, specified here and landed in the same commit as 
 
 **`cli` and `tui`:**
 - `export <path>` (`crates/cli/src/command.rs:180-188`) and `/export <path>`
-  (`crates/tui/src/command.rs:138-146`, handler at `crates/tui/src/app.rs:1277-1280`) become a
+  (`crates/tui/src/command.rs:138-146`; handler now `App::issue_export` / `ExportState` /
+  `App::take_export_effect` in `crates/tui/src/app.rs` — Amendment A17 flagged the old
+  `app.rs:1277-1280` pair as no longer describing anything and left the rewrite to a maintainer;
+  done here 2026-08-25) become a
   page-and-write loop over `log/events`. Both keep their argv/slash grammar and their
   `exported N events to PATH` notice — the client writes the file it was always going to write,
   it just writes it itself now. `crates/tui/src/render.rs:245`'s `Capability::Export` label goes.
@@ -1504,7 +1629,7 @@ Sec-WebSocket-Protocol: hephaestus.v1              ← the secret is NOT echoed 
 The handshake thread then `compare_exchange`s the busy flag (§2.3), hands a `WsConn` to the
 dispatch thread, and **ends**. Dispatch calls `server::transport::serve(&mut server,
 BufReader::new(WsReader), WsWriter)` — the same call `cli::run_tui` makes over pipes
-(`crates/cli/src/main.rs:385`).
+(`crates/cli/src/main.rs`'s `run_tui`).
 
 **(d) From here the bytes are `server`'s, unchanged (§3.1). One JSON-RPC message per text
 frame; no newline on the wire.**
@@ -1614,7 +1739,12 @@ there (no shared test crate exists).
    exactly `forbidden` and leaks nothing about which check failed.
 3. **Static assets over a real socket.** `200` for `index.html`; `403` for `/../etc/passwd`;
    `404` for `/assets/missing.js`; `200 index.html` for `/sessions/abc`; `405` for `POST /`.
-   Runs against a fixture asset table so the suite does not require a built bundle.
+   Runs against a fixture asset table so the suite does not require a built bundle — and, per
+   Amendment A36, **no test in either layer may infer its asset table from the filesystem**:
+   a test asserting the populated-table codes supplies a fixture, and a test asserting the
+   empty-table `503` supplies an explicitly empty table (`assets::serve_from(&[], ..)`) or an
+   explicitly empty `--assets DIR` (§7.5). A suite that is green only while `web/dist` is
+   absent is a suite that cannot survive the bundle being built.
 4. **Busy refusal.** Two clients; the second gets `101` then `Close(1013)`; the first is
    undisturbed and completes a `log/append` afterwards.
 5. **Registry lifecycle end to end.** `Listener::bind` → publish → probe returns `Live`
@@ -1635,7 +1765,7 @@ frame-for-frame by `crates/server/tests/streaming_e2e.rs` against the same `hand
 re-asserting them here would test `server` through a longer pipe. The gateway's claim is that the
 pipe is transparent; test 1 is that claim.
 
-The Playwright suite gui.md §4.7 requires is stage 4 and belongs in `web-client.md`. It will run
+The Playwright suite gui.md §4.7 requires is item 5 and belongs in `web-client.md`. It will run
 against a daemon started by this crate, which is why §13.2's test 5 exists: the daemon's own
 lifecycle must be provable before a browser depends on it.
 
@@ -1654,7 +1784,7 @@ change:
 - **`SessionStore`'s single-writer-by-type property** (server-crate.md §2.3) — the store never
   leaves the dispatch thread (§2.2).
 - **The closed surface** — no new `SurfaceEvent`, no `events`-crate change at all.
-  `ContentBlock::Image` is gui.md §8 stage 6.
+  `ContentBlock::Image` is gui.md §8 item 7.
 - **`Subscriptions`** (`crates/server/src/subscriptions.rs:12-16`) — the connection axis is stage
   2, and this crate is written so stage 2 does not have to undo anything here.
 - **`ControlInbox`, `ChannelApprover`, `APPROVAL_TIMEOUT`** (`crates/server/src/controls.rs:42`,
@@ -1663,7 +1793,7 @@ change:
 - **`hephaestus_tui::run`'s signature** — §8.3's payoff.
 - **`hephaestus serve` with no flags** — the default is `stdio://` (§8.1).
 - **`GET /blob/{hash}`** — reserved in §4.2's table, answered by nothing. It arrives with
-  `ContentBlock::Image` (gui.md §8 stage 6) and protocol-amendments-gui.md Ruling B3a.
+  `ContentBlock::Image` (gui.md §8 item 7) and protocol-amendments-gui.md Ruling B3a.
 
 Protocol deltas in this change, stated honestly and in full: **`log/export`, `Response::Exported`
 and `Capability::Export` are removed, and `PROTOCOL_VERSION` goes 2 → 3** (§9.3). Nothing is
@@ -1708,18 +1838,42 @@ decision someone can overrule, not an implementation detail someone discovers.
 
 ## 16. Open questions
 
-**Q1 — Per-verb flags, or keep silently-inert ones?** §8.4 keeps cli-crate.md §4's no-clap
-ruling and adds four flags to the linear scans. That inherits a property already in the code: the
-scans read the whole argv, so `hephaestus repl --listen ws://…` accepts and ignores a flag that
-means nothing there — pinned today by `flag_scans_ignore_a_leading_verb`
-(`crates/cli/src/main.rs:620`). It sits badly beside `parse_invocation`'s refusal to let a
-typo'd verb fall through silently (`main.rs:49-58`): a flag that silently does nothing is the
-same failure as a verb that silently does something else. Fixing it means per-verb flag sets,
-which is the parser the ruling refuses. Left open because the right answer might be "an unknown
-or misplaced `--flag` is an error" — a much smaller change than a parser, and one that would also
-catch `--continue` on `repl`.
+*Every question below either says **RESOLVED** and how, or names the plan task that surfaced it
+and who is holding it. A question that no longer says who holds it is a question that has been
+dropped. Reviewed and re-attributed 2026-08-25 (gateway-crate-plan.md Task 17).*
 
-**Q2 — When does `unix://` land?** §8.1 refuses it in v1 because the browser cannot use one. It
+**Q1 — Per-verb flags, or keep silently-inert ones? → OPEN. Surfaced by plan Task 14, which
+added the four flags; held by the maintainer, as a cli-crate.md §4 decision. Not implemented,
+because fixing it properly means the per-verb flag sets that ruling refuses.** §8.4 keeps
+cli-crate.md §4's no-clap ruling and adds four flags to the linear scans. That inherits a
+property already in the code: the scans read the whole argv, so `hephaestus repl --listen ws://…`
+accepts and ignores a flag that means nothing there — pinned today by
+`flag_scans_ignore_a_leading_verb` (`crates/cli/src/main.rs`), which Task 14 extended to cover
+the four new flags so the property stays pinned rather than merely inherited. It sits badly
+beside `parse_invocation`'s refusal to let a typo'd verb fall through silently (the same file's
+`parse_invocation` doc): a flag that silently does nothing is the same failure as a verb that
+silently does something else.
+
+**A sharper second example, and the reason this is worth a ruling rather than a shrug
+(verified live 2026-08-25).** A *missing value* is worse than an inert flag, because the scan
+that finds nothing after its flag returns `None` and the caller falls through to the default.
+`hephaestus serve --listen` — `--listen` last in argv, no value after it — does **not** error:
+`listen_value` returns `None`, `ENDPOINT` defaults to `stdio://` (§8.1), and the process becomes
+a **stdio** server on a terminal that asked for a WebSocket daemon, opening `--db` (default
+`./hephaestus.db`) and creating that file on the way. Probed directly: `hephaestus serve
+--listen </dev/null` in an empty directory exits `0` and leaves a `hephaestus.db` behind. That
+is a **topology change and a filesystem side effect** from a truncated flag, not an inert flag
+on the wrong verb — the same class of failure `parse_invocation` already refuses for a typo'd
+verb, arriving through the flag scans instead.
+
+Left open because the right answer might be "an unknown or misplaced `--flag`, or a
+value-taking flag with no value, is an error" — a much smaller change than a parser, and one
+that would also catch `--continue` on `repl` and the truncated `--listen` above.
+
+**Q2 — When does `unix://` land? → OPEN. Surfaced by plan Task 10, which implements the refusal
+with the message saying what a unix socket would buy; held by whoever writes the second
+listener, and it is the concrete test of gui.md §3.1's "remote is a listener change, not a
+redesign".** §8.1 refuses it in v1 because the browser cannot use one. It
 is the listener with the property loopback TCP lacks: filesystem permissions are a real trust
 boundary, which is why codex (`app-server-transport/src/transport/unix_socket.rs:22, 158-167`,
 mode `0600`) and jcode (`crates/jcode-app-core/src/server.rs:2277-2279`) both rely on it and
@@ -1728,15 +1882,23 @@ secret crossing anything, and it is the concrete test of gui.md §3.1's claim th
 listener change, not a redesign". The open part is whether it earns a second code path before
 that claim is actually cashed.
 
-**Q3 — `process_group(0)` or a `libc` dependency for `setsid()`?** §8.5 takes the weaker,
-dependency-free detachment: the daemon survives `Ctrl-C` but not a `SIGHUP` from a closing
+**Q3 — `process_group(0)` or a `libc` dependency for `setsid()`? → OPEN, but not as a design
+choice: implemented as `process_group(0)` by plan Task 14 (Global Constraint 9 refuses the
+`libc` dependency by name). What is open is whether the recovery path is *observed* to be
+enough; held by the maintainer, and plan Task 19 records the observation — not a verdict — in
+the experiments README row.** §8.5 takes the weaker, dependency-free detachment: the daemon survives `Ctrl-C` but not a `SIGHUP` from a closing
 terminal. Both jcode (`socket.rs:267`) and codex (`backend/pid.rs:173-183`) call the real
 `setsid()` through `libc` in a `pre_exec` hook. The recovery path makes the weaker form
 survivable (a hung-up daemon becomes a stale entry that the next invocation deletes — §6.5), so
 the question is whether the recovery is *observed* to be enough, which needs a week of use rather
 than an argument.
 
-**Q4 — Keepalive, and how the browser reconnects.** §3.3 ships no pings because loopback has no
+**Q4 — Keepalive, and how the browser reconnects. → OPEN, and deliberately not this crate's.
+Owner: `web-client.md` §4.4, which Task 17 verified (2026-08-25) does own it** — eight numbered
+reconnect rules R1–R8 with provenance, plus an explicit "what is deliberately not built in v1:
+an application-level heartbeat" ruling that defers the heartbeat to web-client.md's own §13 Q3.
+**The keepalive interval is held here only until a remote listener exists**; nothing about it
+has silently become the gateway's. §3.3 ships no pings because loopback has no
 silently-dead peer. gui.md Q3 separately leaves the browser's reconnect policy unowned, naming
 t3code's `EnvironmentSupervisor` (forever retry, exponential backoff capped at 16 s, a 30 s
 stability window resetting backoff, auth failures blocked until an external wakeup) as the shape.
@@ -1745,7 +1907,10 @@ either a remote listener or a reconnecting client exists, the interval jcode cho
 this (`WEBSOCKET_KEEPALIVE_INTERVAL_SECS = 20`, `crates/jcode-base/src/gateway.rs:43`) is the
 number to start from. Unowned here, and it belongs in `web-client.md` together with the backoff.
 
-**Q5 — Can the start race avoid `DISCOVERY_ATTEMPTS` entirely?** §11 flags that constant as
+**Q5 — Can the start race avoid `DISCOVERY_ATTEMPTS` entirely? → OPEN. Surfaced by plan Task
+15, which implements §6.5 as written and instruments the retry count instead of taking the
+four-line fix; held by the maintainer, and plan Task 19 records how often the loop consumed more
+than one attempt, which is the evidence the decision needs.** §11 flags that constant as
 invented. It exists only because a daemon that loses the `hard_link` race exits without knowing
 the winner's endpoint, so its parent has to loop. The daemon *could* read the winner's record and
 print `hephaestus-daemon exists ws://…` before exiting, which would make the loser's parent attach
@@ -1754,28 +1919,70 @@ because it introduces a read of a file another process wrote milliseconds ago, a
 compare-and-delete discipline of §6.4 exists precisely because that read is where staleness bugs
 live.
 
-**Q6 — Is `tungstenite`'s handshake helper reachable the way §4.1 assumes?** The design
-writes the `101` itself and then takes over the socket with
-`WebSocket::from_raw_socket(stream, Role::Server, None)`, computing `Sec-WebSocket-Accept`
-with `tungstenite::handshake::derive_accept_key`. Both
-are public API in the versions this design targets, but that has not been verified against a
-pinned version in-tree. If `derive_accept_key` turns out not to be reachable, the fallback is six
-lines of SHA-1 + base64 and **two more named `EXTERNAL` entries** (`sha1`, `base64`) — a real
-boundary-map change, not an implementation detail, which is why it is a question and not a TODO.
-Resolve it before the plan's first task, by pinning the version and compiling the two calls.
+**Q6 — Is `tungstenite`'s handshake helper reachable the way §4.1 assumes? → RESOLVED by plan
+Task 1 (Amendment A7, marked here 2026-08-25).** Yes, and it is now a compiled test rather than
+a claim. The version is pinned at **`tungstenite = { version = "0.28", default-features =
+false, features = ["handshake"] }`** (`crates/gateway/Cargo.toml`), and against **0.28.0** both
+symbols the design depends on are public:
 
-**Q7 — Where does the `NOT_PORTED` discipline apply to *this* crate?** gui.md §4.3 requires the
+- `tungstenite::handshake::derive_accept_key(&[u8]) -> String` — public behind the `handshake`
+  feature, `src/handshake/mod.rs:117`.
+- `WebSocket::from_raw_socket(stream, Role::Server, Option<WebSocketConfig>)` — public and
+  ungated, `src/protocol/mod.rs:178`. (§4.1's *read-side* codec now uses the sibling
+  `from_partially_read` instead, per Amendment A26; both are public on the same type.)
+
+Task 1 asserts the RFC 6455 worked-example key pair against `derive_accept_key`
+(`crates/gateway/src/lib.rs`'s `tests::derive_accept_key_matches_rfc_6455_worked_example`,
+which is also §12(c)'s example verbatim), so a version bump that moved or gated either symbol
+fails `cargo test` rather than being rediscovered by a reader. The `sha1` + `base64` fallback
+and its two extra `EXTERNAL` rows are **not needed** — and the sentence that used to close this
+question, *"which is why it is a question and not a TODO"*, is struck: it is now neither.
+
+**Q7 — Where does the `NOT_PORTED` discipline apply to *this* crate? → OPEN, and surfaced here
+to the maintainer with an analysis rather than an invention. Surfaced by plan Task 17
+(2026-08-25); held by the maintainer, as a gui.md §4.3 scoping decision. Deliberately not
+implemented — a census test that asserts nothing is worse than prose.** gui.md §4.3 requires the
 web client to keep a written table of TUI affordances it lacks, enforced by a test. The gateway
-has the analogous list and no table: `unix://` (Q2), `off`, keepalive (Q4), reconnect (Q4),
-outbound backpressure (§2.5), token coalescing (§2.5), Ed25519 pairing (§5.7), `ETag` and
+has the analogous list and no table: `unix://` (Q2), `off` (§8.1), keepalive (Q4), reconnect
+(Q4), outbound backpressure (§2.5), token coalescing (§2.5), Ed25519 pairing (§5.7), `ETag` and
 compression (§7.4), multi-client (§2.3). Each is recorded in its own section with a reason, which
 is the same discipline in prose — but prose is not enforced by a test, and gui.md §4.3's whole
-point is that an enforced list is what turns drift into a reviewed decision. Whether a transport
-crate warrants the same mechanism, or whether these belong in the experiments README instead, is
-not settled.
+point is that an enforced list is what turns drift into a reviewed decision.
+
+**The finding: no mechanical enforcement is constructible here, and the reason is structural,
+not a lack of effort.** jcode's test — the one gui.md §4.3 cites — is
+`ported_and_unported_lists_do_not_overlap`
+(`../jcode/crates/jcode-desktop2/src/keymap.rs:1116-1124`), and all it asserts is that no chord
+appears in both `PORTED` and `NOT_PORTED` (`:223`, `:645-663`). It works because **two tables
+partition one enumerable keyspace**: a chord is a value the type system already names, every
+chord must be in exactly one table, and "in both" is a decidable question about two lists. A
+transport crate's deferrals have **no second table**. There is no `PORTED` list of transport
+capabilities for `unix://`, `ETag`, keepalive and Ed25519 pairing to be disjoint from, and no
+closed vocabulary those nine rows are drawn from — they are nine independent design rulings, not
+nine members of an enumeration. The only test constructible over a one-table list is a census —
+"this list still has nine rows", or "every row's `&str` is non-empty" — which fails when someone
+*edits* the list and passes when someone *forgets* it, i.e. the exact opposite of the property
+gui.md §4.3 wants. Two enforceable-looking alternatives were considered and both collapse to the
+same thing: a test asserting each deferral's section still exists in this file is a spell-checker
+for headings, and a test asserting each deferred capability is *absent* from the code is
+`grep -c` with a hard-coded expected count.
+
+**Recommendation, for the maintainer to rule on: the experiments README is the home.** It is
+already where deferred capabilities live under a hypothesis and a measurement plan (CLAUDE.md's
+"deferred capabilities are experiments"), it is already where plan Task 19 writes this crate's
+result row, and a list whose enforcement is *a human re-reading it when the row's hypothesis is
+measured* is honest about what it is. Moving the nine rows there costs nothing this spec would
+lose — each keeps its own section's reason — and buys the one thing gui.md §4.3 actually wants
+that a census test cannot give: a scheduled moment at which someone must look. **Not decided
+here.** The alternative rulings available are "the discipline is web-client-only, and prose in
+nine sections is the gateway's version" and "invent the mechanism anyway"; the second is the one
+this task refuses.
 
 **Q8 — Should the client-side `/export` loop be cancellable, and does its in-memory buffering
-matter? (Added 2026-08-23, from crates/tui review.)** §9.1 rules `log/export` off the wire in
+matter? → OPEN. Added 2026-08-23 from the `crates/tui` review of plan Task 2 — the task that
+took `log/export` off the wire and therefore created this loop; held by the maintainer, as a
+tui-crate.md §3.1 (single-in-flight-slot) decision, not a gateway one. Attribution added
+2026-08-25.** §9.1 rules `log/export` off the wire in
 favor of a client that pages `log/events` and writes the file itself. The TUI's implementation
 of that loop (`ExportState`, `crates/tui/src/app.rs`) buffers the WHOLE export in memory before
 one `std::fs::write`, rather than streaming to disk page by page — the same SHAPE of transient
@@ -1792,3 +1999,63 @@ page's reply when it arrives instead of folding it in, and the buffering could b
 the REPL's approach (`crates/cli/src/repl.rs`'s `Command::Export`: stream to a temp file, rename
 on success) at the cost of `update` no longer being IO-free for that one path. Neither is free,
 and no session has yet been large enough to make either cost real.
+
+**Q9 — What does a client observe after `Listener::run` returns but before the process exits,
+and should `/healthz` keep answering there? → OPEN, raised rather than resolved. Surfaced by the
+Tasks 11–12 adversarial review of 2026-08-24 (gateway-crate-plan.md Amendment A35, Fix 3,
+confirmed by execution); recorded here 2026-08-25 because §16 is where this spec keeps questions
+and A35's own amendment discipline forbids editing a spec silently. Held by the maintainer, as a
+§6.6 ruling and secondarily a §2.3 one. Deliberately not implemented — every available mechanism
+was built or costed and each breaks a Global Constraint or fails to close the proven window.**
+
+§6.6 rules what `run` returning *means*; neither it nor §2.3 rules on the window between that
+return and the process actually exiting. Proven live, against a `Listener` whose `run` had
+already returned via idle shutdown:
+
+- **`GET /healthz` keeps answering `200`** with the same body, indefinitely. Nothing in
+  `serve_health` depends on `run` still being on the stack.
+- **A WebSocket upgrade still gets a real `101 Switching Protocols`**, and the connection is then
+  dropped with **no close frame at all** — the busy flag is untouched by `run` returning, so the
+  first post-shutdown attempt claims it and the `101` is written; then the admitted-connection
+  send fails, because its receiver died with `run`'s stack frame, and the freshly built
+  connection drops, closing the socket out from under the client. A browser sees `101` then a
+  bare EOF: no `1013`, no code, no reason, **structurally indistinguishable from the daemon
+  crashing mid-handshake** — the exact ambiguity §2.3 gives the `1013` refusal existing to avoid.
+
+The mechanism is `run`'s own accept thread (§2.1's thread 1) and every handshake thread it
+spawns: each holds its own cloned socket and its own handshake context, independent of `run`'s
+now-dead frame, and nothing ties either to `run`'s lifetime — a decision `run`'s own doc already
+named ("deliberately not joined") without naming this consequence.
+
+**This is also the second half of a §6.4 problem.** `registry::discover`'s liveness check is
+connect-and-probe, never a PID check, so a registry file leaked by a failed
+`shutdown_idle` unlink is **not** reliably recognized as `Stale`: the socket keeps producing a
+`Live`-shaped answer regardless of the daemon's own internal decision to stop. Amendment A33's
+`Drop` closes the ordinary leak; it does not close this one.
+
+*What was considered and why each was refused (all four costed, one built and discarded):* (a) a
+second cross-thread flag the accept thread polls — breaks Global Constraint 4's one-atomic
+census, and worse, does not close the proven window at all, since the first post-shutdown
+connection is already past any such check by the time it would run; (b) a stopper thread, or a
+nonblocking-`accept`-plus-sleep loop — breaks Global Constraint 12 (no new permanent thread) and
+is an unproven redesign of thread 1's blocking contract; (c) closing the listening fd from
+another thread to unblock `accept()` — needs `libc` (Global Constraint 9 refuses it by name) or
+hand-written `unsafe extern "C"` (forbidden by `#![forbid(unsafe_code)]`), and is unreliable
+per-platform besides; (d) reusing the existing busy flag, set permanently once `run` decides to
+return, so every later upgrade takes the `1013` branch — the only mechanism adding no atomic, no
+thread, no dependency and no `unsafe`, so it **was built and tested**, and it closes exactly half
+the symptom (a real close code reaches the client) while leaving `/healthz` untouched and
+permanently mislabelling the reason as *"busy: one client at a time until multi-client lands"* on
+a daemon that will never free up. Trading a documented, understood gap for an undocumented,
+misleading one. **Not shipped.**
+
+*The question, stated for the ruling:* should §6.6 gain an explicit shutdown-versus-in-flight-
+handshake clause — a stated "best-effort, not guaranteed" for v1, or a scoped mechanism accepted
+as a narrow, named exception to Global Constraint 4 or 12 — and should `/healthz` in particular
+keep answering after `run` returns, given that doing so is precisely what lets a leaked registry
+file masquerade as `Live` to `registry::discover`? In production the window is bounded by how
+fast the OS reclaims the process's sockets, because `cli`'s only caller exits immediately after
+`run` returns; **nothing in this crate enforces that bound on any caller**, and this crate's own
+test suite is the proof it is not theoretical — every daemon fixture runs a `Listener` inside a
+long-lived `cargo test` process that never exits between tests. The full live trace is in
+`crates/gateway/src/lib.rs`, in `Listener::run`'s accept-thread doc.

@@ -1116,9 +1116,11 @@ amendment), `CLAUDE.md`, `crates/gateway/src/lib.rs` docs, `scripts/check_bounda
 Apply the [Amendments this plan requires](#amendments-this-plan-requires) section below, in place
 and dated 2026-08-23 in the style gateway-crate.md and gui.md already use for same-day
 amendments. Specifically: A1 (the stale gui.md §8 stage numbers), A2 (§6.5's ready-line ordering),
-A3 and A4 (**verify only** — web-client-plan.md's Amendments 5 and 4 already carry the same
+A3 and A4 (**verify only** — web-client-plan.md's Amendments 5 and **7** already carry the same
 resolutions; confirm the two plans still agree and that web-client.md §2.3 item 7 and §10.2 were
-actually corrected), A5 (`DEV_ALLOWED` is "none **in stage 1**", not "none"), A6 (§1.2's
+actually corrected. *Corrected 2026-08-25: this line said "Amendments 5 and 4". Amendment 5 is
+A3's counterpart and Amendment **7** is A4's; web-client-plan.md's Amendment **4** is **A5**'s
+counterpart, the `DEV_ALLOWED` row*), A5 (`DEV_ALLOWED` is "none **in stage 1**", not "none"), A6 (§1.2's
 transitive list), A7 (§16 Q6 marked RESOLVED with the pinned version and the two symbol
 locations), A10 (§5.3's two carriers).
 
@@ -1145,6 +1147,137 @@ invent a census test that asserts nothing.
 **Done:** no doc references a task or behaviour that shipped differently; `cargo test --workspace`,
 clippy and `check_boundaries.py` green; every `Q` in §16 either says RESOLVED with how, or says
 which task surfaced it and to whom.
+
+### Task 17 — completion record (2026-08-25)
+
+**Applied in place** (`docs/design/gateway-crate.md` unless noted): **A1** (seven sites, three
+more than A1 itself named — see below), **A2** (§6.5's daemon-side list gains the
+inverted-steps-5-and-6 clause; the shipped `cli` already does it that way), **A5** (§1.2's
+`DEV_ALLOWED` paragraph), **A6** (§1.2's `EXTERNAL` comment: `byteorder` struck, version pinned,
+"largest" → "second-largest after `ratatui`'s ~50"), **A7** (§16 Q6 marked RESOLVED with the
+pinned version and both symbol locations), **A32** (§2.2 — *not* in A32's own "Applies to" list,
+see below), **A33** (§1.3, §6.3, §6.6), **A34** (§1.3, §2.3), **A36** (§7.1, §13.2 test 3).
+`docs/design/gui.md`: §6.1 gains an "implemented as decided" note; §9 Q2 and Q5's `§E`/`§F`
+pointers corrected. `CLAUDE.md`: `gateway` row added, `cli` row given its real dependency set,
+`DEV_ALLOWED` sentence corrected, `hephaestus gui` added. `crates/gateway/src/lib.rs`: three doc
+comments cross-reference the new spec §16 Q9 (doc comments only; `cargo fmt -p
+hephaestus-gateway` clean).
+
+**Verified as already correct, no change needed:** **A10** (§5.3 already carries the two-carrier
+ruling, dated 2026-08-23), **server-crate.md §10 Q7** (already `RESOLVED: removed (2026-08-23)`
+with the full gateway-crate.md §9 handoff — Task 2 did it), and **CLAUDE.md's `log/export`
+sentence** (there is none; the word "export" does not appear in the file).
+
+**A3 / A4 — verified, and the answer is that half of each is NOT done.** The two *plans* still
+agree: gateway A3 ≡ web-client-plan.md Amendment 5, and gateway A4 ≡ web-client-plan.md
+Amendment **7** (Task 17's own text said "Amendment 4"; corrected above). But the *spec* was not
+corrected, in either case:
+
+- **`web-client.md` §2.3 item 7 still reads "The daemon prints one machine-readable line on
+  listen"** — unscoped, so it still contradicts gateway-crate.md §6.5's "exactly one line, then
+  never writes to stdout again" and still asks the shipped binary to put a secret on stdout.
+  Amendment 5's replacement text (scoping it to `examples/scripted_daemon.rs`) is unapplied.
+- **`web-client.md` §10.2 still spawns `--listen 127.0.0.1:0`** — a bare `IP:PORT`, which
+  §8.1's grammar refuses by design; `listen::parse` would reject it today.
+
+Both are owned by **web-client-plan.md's Task 2**, which has not run (no `web/` directory, no
+`crates/gateway/examples/`). Nothing for this plan to do beyond keeping §6.5 as written, which
+it does — recorded here so the two unapplied corrections are not mistaken for applied ones.
+
+**A32 applied beyond its own "Applies to" list.** A32 corrected Global Constraint 1 and
+`lib.rs`'s docs but did not name `gateway-crate.md` §2.2 — which carried the *same* disproved
+claim, twice: the prose *"It is also literally true of the type: … so `Server` is not `Send` and
+could not be moved even if we wanted to"* and the rejected-alternatives row *"It also does not
+compile: `Rc<RefCell<_>>` inside `ControlInbox` makes `Server` `!Send`."* Both are false —
+`tests::server_itself_compiles_as_send` compiles. Corrected in place with A32's ruling; the
+conclusion (`Server` never crosses a thread boundary) stands, its reason is now discipline, not
+the type system.
+
+**A35 → spec §16 Q9, not Q8.** A35 says it raises a question "without inventing a Q8". Q8
+already exists — added 2026-08-23 from the `crates/tui` review of Task 2 (the client-side
+`/export` loop's cancellability and buffering) — so the post-shutdown-socket-window question is
+recorded as **Q9**, with A35's four refused mechanisms costed in it and the live trace left in
+`Listener::run`'s own accept-thread doc.
+
+**Stale citations found and fixed** (every one re-checked against the tree on 2026-08-25;
+`crates/cli/src/main.rs` was under concurrent edit by Task 15, so its citations were converted to
+**symbol names with no line numbers** rather than renumbered):
+
+| Where | Was | Now |
+|---|---|---|
+| gateway-crate.md §3.2 | `crates/cli/src/main.rs:308-311` (a `}`) | `crates/cli/src/main.rs`'s `run_tui` |
+| gateway-crate.md §8.3 | `crates/cli/src/main.rs:350-403` (a `HEPH_STATE_DIR` error) | `crates/cli/src/main.rs`'s `run_tui` |
+| gateway-crate.md §8.4 | `db_path` `:94`, `config_path` `:116`, `continue_flag` `:110`, `parse_invocation` `:59`, its doc `:49-58` (real: 115, 137, 130, 80, 74-79) | symbol names only; plus "three linear argv scans" corrected — Task 14 added four more — and the stale "five-arm `match`" count dropped (it is seven arms) |
+| gateway-crate.md §8.4 | `flag_scans_ignore_a_leading_verb` at `:617-633` (real: `:1354`) | symbol only |
+| gateway-crate.md §8.4 | `main.rs:51-58` for the typo'd-verb doc (real: `:74-79`) | `parse_invocation`'s own doc |
+| gateway-crate.md §12 | `crates/cli/src/main.rs:385` (the `READY_LINE_PREFIX` doc) | `crates/cli/src/main.rs`'s `run_tui` |
+| gateway-crate.md §9.3 | `handler at crates/tui/src/app.rs:1277-1280` (a bare `}`) — the one A17 explicitly flagged and left "for a maintainer to rewrite" | `App::issue_export` / `ExportState` / `App::take_export_effect` in `crates/tui/src/app.rs` (verified at `:897`, `:199`, `:925`) |
+| gateway-crate.md §16 Q1 | `crates/cli/src/main.rs:620`, `main.rs:49-58` | symbol names only |
+
+**A1 covered three sites it did not name, plus one inside a row it did.** Beyond §1's seam
+table, §2.2, §4.2, §8.3 and §14: **§1's preamble** said web-client.md is "stage 4" (it is item
+**5**); **§1.2** cited the `ts-rs` drift test as "stage 3" (item **4**); **§13.2**'s closing said
+the Playwright suite is "stage 4" (item **5**); and §4.2's `/blob` row restated the same number a
+second time as "a stage-6 route" (item **7**). All resolved through gui.md §8's own renumbering
+table. Every remaining "stage N" in the spec is stage 1 or stage 2, which the table leaves
+unchanged.
+
+**Other corrections made while closing:**
+
+- **gateway-crate.md's Status line said "spec, pre-implementation."** The crate has shipped
+  (Tasks 1–14, 16). Rewritten to name what landed and what is still only specified (§8.2, plan
+  Task 15; §8.3, plan Task 18). Task 19 still owns the experiments-README row and any
+  "specified → implemented" wording elsewhere.
+- **§9.3's change list read as a present-tense instruction** for a deletion that already landed,
+  and four of its ranges now hold unrelated live code (`request.rs:100-103` is `Subscribe`'s doc;
+  `dispatch.rs:596-601` is the `Subscribe` arm; `rpc.rs:211` is `Capability::TurnExecution`;
+  `render.rs:245` is its label). A17 ruled deliberately that such citations are **not**
+  renumbered, since nothing current matches what they quote — that ruling is kept, and a reading
+  note now says so at the head of §9.3 so nobody follows the list into the wrong code.
+- **CLAUDE.md's crate table omitted `gateway` entirely and gave `cli` the wrong dependency set**
+  (missing `gateway`, which `scripts/check_boundaries.py` has allowed since Task 1), and its
+  `DEV_ALLOWED` sentence said "just `tui`'s test-only `server` edge" when the map is
+  `{"tui": {"server", "core"}}`. All three corrected.
+
+**Left for someone else, deliberately:**
+
+- **`scripts/check_boundaries.py`'s own note is now stale in one clause.** Its
+  `EXTERNAL["gateway"]` comment ends *"(corrected per gateway-crate-plan.md A6; spec §1.2's
+  byteorder is stale until Task 17.)"* — A6 is applied, so that second clause should go. This
+  task's brief makes that file **verify-only**, so it is recorded here rather than edited. One
+  clause, no behaviour.
+- **protocol-amendments-gui.md §7** restates gui.md §8's pre-amendment item list and needs the
+  same A1 correction from its own plan's owner (A1 says so; unchanged here).
+- **web-client.md §2.3 item 7 and §10.2**, per A3/A4 above — web-client-plan.md Task 2.
+
+**Q7's answer, for the maintainer.** Written into spec §16 Q7 in full. In short: **no mechanical
+enforcement is constructible for this crate**, and the reason is structural. jcode's
+`ported_and_unported_lists_do_not_overlap`
+(`../jcode/crates/jcode-desktop2/src/keymap.rs:1116-1124`, tables at `:223` and `:645-663`)
+asserts only that no chord is in both `PORTED` and `NOT_PORTED` — it works because two tables
+partition one enumerable keyspace. The gateway's nine deferrals (`unix://`, `off`, keepalive,
+reconnect, outbound backpressure, token coalescing, Ed25519 pairing, `ETag`/compression,
+multi-client) have **no second table** and are not drawn from any closed vocabulary; the only
+test constructible over a one-table list is a census, which fails when someone edits the list and
+passes when someone forgets it — the exact inverse of gui.md §4.3's purpose. **Recommendation:
+the experiments README, where deferred capabilities already live under a hypothesis and a
+measurement plan and where Task 19 already writes.** Not decided here; no census test invented.
+
+**What Task 17 verified, and what it did not.** Verified: every in-repo `file:line` citation in
+`gateway-crate.md`, in both its `crates/…/x.rs:N` and bare `x.rs:N` forms, resolved against the
+current tree — the peer-harness citations
+into `../jcode`, `../codex`, `../openclaw`, `../opencode`, `../deepseek-harness`, `../hermes-agent`
+and `../t3code` were **not** swept, except the two jcode `NOT_PORTED` ones Q7 leans on, which
+were, and the A17-ruled "where deleted content used to live" citations, which were checked and
+deliberately left; tungstenite 0.28.0's two symbol locations, read out of the vendored source; A6's
+dependency list, read out of tungstenite's own manifest and confirmed with `cargo tree`; Q1's
+sharper example, probed live (`hephaestus serve --listen </dev/null` in an empty directory exits
+`0` and creates `hephaestus.db`); A2's shipped ordering, read out of `cli`'s `run_serve_ws`;
+A33/A34/A35/A36 against `crates/gateway/src/lib.rs` rather than against the amendment text.
+**Not verified:** that "no doc references a task or behaviour that shipped differently" — that
+Done criterion is not mechanically checkable as written, and this record enumerates what was
+actually checked instead of claiming it; the peer-harness citation sweep above; anything in
+`crates/cli/` beyond reading it, since Task 15 was editing that crate concurrently.
 
 ---
 
@@ -1291,7 +1424,9 @@ owner.
 | **Q4** | Keepalive, and how the browser reconnects. | **Not this plan's.** No pings in v1 (spec §3.3), and the TUI's own answer — report and exit, no reconnect — is ruled by spec §8.3 and implemented in Task 18. The browser's reconnect policy and the keepalive interval belong together in web-client.md §4.4 (gui.md Q3, RESOLVED there). **Task 17 verifies** it is recorded there and does not silently become the gateway's. |
 | **Q5** | Can the start race avoid `DISCOVERY_ATTEMPTS` entirely? | **Surfaced by Task 15**, which implements §6.5 as written and instruments the retry count instead of taking the four-line fix — the fix reads a file another process wrote milliseconds ago, which is where staleness bugs live. **Task 19 records** how often the loop consumed more than one attempt, which is the evidence the decision needs. |
 | **Q6** | Is `tungstenite`'s handshake helper reachable the way §4.1 assumes? | **RESOLVED by Task 1.** `derive_accept_key` is public at `src/handshake/mod.rs:117` behind the `handshake` feature and `WebSocket::from_raw_socket` is public and ungated at `src/protocol/mod.rs:178`, both in tungstenite **0.28.0**. Task 1 pins the version and asserts the RFC 6455 example key pair, so the resolution is a compiled test rather than a claim. The `sha1` + `base64` fallback and its two extra `EXTERNAL` rows are not needed. Amendment A7 marks §16 Q6 resolved. |
-| **Q7** | Where does the `NOT_PORTED` discipline apply to *this* crate? | **Surfaced by Task 17** to the maintainer, with the finding that no mechanical enforcement is constructible for a transport crate (jcode's test works on two tables that must stay disjoint; the gateway's deferrals have no second table) and a recommendation that the experiments README is the home. **Not invented** — a census test that asserts nothing is worse than prose. |
+| **Q7** | Where does the `NOT_PORTED` discipline apply to *this* crate? | **Surfaced by Task 17** to the maintainer, with the finding that no mechanical enforcement is constructible for a transport crate (jcode's test works on two tables that must stay disjoint; the gateway's deferrals have no second table) and a recommendation that the experiments README is the home. **Not invented** — a census test that asserts nothing is worse than prose. **Done 2026-08-25:** the analysis is written into spec §16 Q7 in full, including the two enforceable-looking alternatives that were considered and why each collapses to a census. |
+| **Q8** | Should the client-side `/export` loop be cancellable, and does its buffering matter? | *(Not in this table's original seven — added to spec §16 on 2026-08-23, from the `crates/tui` review of **Task 2**, which is the task that took `log/export` off the wire and therefore created the loop.)* **Held by the maintainer**, as a tui-crate.md §3.1 single-in-flight-slot decision, not a gateway one. Task 17 added the attribution; the question is unchanged. |
+| **Q9** | What does a client observe after `Listener::run` returns but before the process exits, and should `/healthz` keep answering there? | **Raised by Amendment A35** (Fix 3, adversarial review 2026-08-24, confirmed by execution) against **Tasks 11 and 12**; **recorded in spec §16 by Task 17** (2026-08-25) with A35's four refused mechanisms costed. **Held by the maintainer**, as a §6.6 ruling and secondarily a §2.3 one. Numbered **Q9**, not Q8 — A35 said "without inventing a Q8" not knowing Q8 was already taken. |
 
 ---
 
