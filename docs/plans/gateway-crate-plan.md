@@ -2015,6 +2015,187 @@ rather than silently rewriting binding text); `crates/gateway/src/lib.rs`'s `Lis
 and this file's own module doc, both already corrected in place to match, plus the new
 `tests::server_itself_compiles_as_send` compile-time pin (all already landed).
 
+**A33 — Fix 1 (adversarial review 2026-08-24, confirmed by execution): a failure between
+`Listener::bind` publishing the registry record and `Listener::run` ever being called orphaned
+that record forever, secret included, with no shipped recovery.** Spec §6.5 step 3 mandates
+publish-before-`open_store` — that ordering is not negotiable — but cleanup (`shutdown_idle`,
+Task 12) lived only inside `run`, which is not called until after `cli::run_serve_ws` has
+already called `open_store`, `load_config`, and written the ready line, every one of which can
+fail. Proven live: `--db` pointing at a directory makes `open_store` fail; the process exits `1`
+with the record still on disk; and every LATER `hephaestus serve --listen` for that cwd — the
+same bad `--db`, a good `--db`, or the plain default — exits `44` (`EXIT_DAEMON_EXISTS`) in
+total silence, forever, because `registry::publish`'s `hard_link` keys on `cwd` alone and never
+checks whether anything is actually listening. Task 15's `Stale`-record recovery
+(`registry::discover`, spec §6.5's client loop) would fix this, but no shipped code path calls
+it yet — Task 15 is not built by this pass.
+*Ruling:* `impl Drop for Listener` (`crates/gateway/src/lib.rs`) performs the identical
+best-effort compare-and-delete `Listener::shutdown_idle` (Task 12) already performs on the
+idle-shutdown path — delegating to that same function rather than duplicating its body — guarded
+by a new `registry_removed: bool` field so a `Listener` whose `run` already did the
+compare-and-delete is never asked to do it again. A plain `bool`, not a second copy of the
+atomic type `busy` uses (Global Constraint 4's Done criterion — `grep -n 'AtomicBool'
+crates/gateway/src/lib.rs` finds exactly one — must keep holding): both of the guard's readers,
+`run`'s idle-shutdown branch and `Drop::drop`, hold `&mut self` once Amendment A34 lands, so no
+atomic is needed to make the two agree. `Drop::drop` never panics — logged, best-effort, the
+same treatment `shutdown_idle` already gives a `RegistryError`.
+*Replacement:* none to existing spec or plan prose — this closes an implementation gap neither
+Task 11's nor Task 12's own text anticipated (an early return between `bind` and `run`), not a
+wrong sentence to correct.
+*Applies to:* Task 11 (`crates/gateway/src/lib.rs`: the new `impl Drop for Listener`, the new
+`registry_removed` field, `Listener::shutdown_idle` changed from `&self` to `&mut self` and made
+idempotent) and Task 14 (`crates/cli/src/main.rs`'s `run_serve_ws`: `let listener` → `let mut
+listener`, one line, forced by Amendment A34, not by this one — `listener` going out of scope on
+any of that function's early returns now runs `Listener`'s own `Drop` with no other change to
+this function's body).
+
+**A34 — Fix 2 (adversarial review 2026-08-24, compile-tested): `Listener::run(&self, ..)` let
+two callers each admit one connection at once, from outside this crate, with no misuse beyond
+calling a documented public method twice.** A downstream crate compiled, cleanly, against this
+crate's own public API:
+```rust
+fn two_dispatch_threads(l: &Listener, a: &mut Server, b: &mut Server) {
+    std::thread::scope(|s| {
+        s.spawn(|| { let _ = l.run(a); });
+        s.spawn(|| { let _ = l.run(b); });
+    });
+}
+```
+Each call mints its own busy flag and its own accept thread over its own `try_clone` of the same
+socket, so Global Constraint 4's "one admitted connection at a time" becomes two, each
+independently admitting one, and two independent idle clocks each call the registry delete. A
+`&self` receiver made this a caller's ordinary Rust, not a misuse this crate could ever observe
+or refuse from the inside.
+*Ruling:* `pub fn run(&mut self, server: &mut Server) -> Result<(), GatewayError>`. Two
+overlapping `&mut Listener` borrows of the same value do not compile, so the race has no way to
+exist rather than merely being discouraged in a doc comment. Verified negatively: the identical
+snippet above, built as a scratch crate outside this repository against this crate's real,
+compiled API (`[workspace]` root, absolute `path =` dependencies, no source changes on the
+snippet's side), now fails with:
+```
+error[E0524]: two closures require unique access to `*l` at the same time
+error[E0596]: cannot borrow `*l` as mutable, as it is behind a `&` reference
+```
+This is also what lets Amendment A33's `Drop` guard be a plain `bool`: both of its readers
+(`run`'s idle branch and `Drop::drop`) now hold `&mut self`, never a second thread, so no atomic
+is needed to make the two agree.
+*Replacement:* none — Task 11's own text already typed the *parameter* as `&mut Server`; it
+never specified `&self` vs. `&mut self` for the receiver itself, so there is no literal sentence
+to correct, only an implementation choice to fix.
+*Applies to:* Task 11 (`crates/gateway/src/lib.rs`, `Listener::run`'s receiver) and two ripple
+sites, both mechanical (`let` → `let mut`, no behavior change): Task 14
+(`crates/cli/src/main.rs`'s `run_serve_ws`) and Task 13's Amendment A30 test
+(`crates/gateway/src/client.rs`'s `round_trip_against_a_real_listener`). The second ripple site
+was not anticipated by this fix's own task brief, which named only the `cli` call site, and
+`client.rs` is outside that brief's stated file list — recorded here because leaving it unfixed
+means the crate does not compile, which no reading of that brief's own Done criteria (`cargo
+test -p hephaestus-gateway` green) can be reconciled with. One line, `let listener` → `let mut
+listener`, no other change to that file.
+
+**A35 — Fix 3, raised rather than resolved (adversarial review 2026-08-24, confirmed by
+execution): spec §2.3 and §6.6 do not rule on what a client observes, or what `registry::discover`
+concludes, once `Listener::run` has returned but the process has not yet exited — and no
+mechanism available under this crate's own stated constraints closes that window cleanly.**
+Proven live, against a `Listener` whose `run` had already returned via idle shutdown: `GET
+/healthz` keeps answering `200` with the same body, indefinitely; a WebSocket upgrade attempt
+still gets a real `101 Switching Protocols`, and the connection is then silently dropped with no
+close frame at all — `ctx.admitted_tx.send(..)` fails because `run`'s own `admitted_rx` died with
+its stack frame, and `handle_upgrade` discards the failed send's payload without inspecting it, so
+the freshly-built connection just drops, closing the socket out from under the client. A browser
+sees a `101` immediately followed by a bare EOF: no `1013`, no code, no reason, structurally
+indistinguishable from the daemon crashing mid-handshake — the exact ambiguity spec §2.3 gives
+the `1013` refusal existing to avoid in the first place. The mechanism is `run`'s own accept
+thread (census thread 1) and every handshake thread it spawns: both hold their own
+`try_clone`'d socket and their own `Arc<HandshakeContext>` clone, independent of `run`'s now-dead
+stack frame, and nothing in this crate ties either to `run`'s own lifetime — a decision `run`'s
+own doc already named ("deliberately not joined") without naming this consequence. This is also
+why a leaked registry FILE (a `shutdown_idle` I/O failure — already named as a risk in that
+function's own doc, before this amendment existed to explain the other half) is not reliably
+recognized as stale: `discover`'s liveness check is connect-and-probe (spec §6.4), and the socket
+keeps producing a `Live`-shaped answer regardless of the daemon's own internal decision to stop.
+*Assessment (what was considered and why each is refused):* (a) a second cross-thread flag the
+accept thread polls to self-stop — breaks Global Constraint 4's Done criterion that this file
+contain exactly one occurrence of the atomic type its busy flag uses, and, more fundamentally, a
+polling redesign only helps a connection that arrives *after* the accept thread's next lap
+through its loop; the very first post-shutdown connection — the one this amendment's own proof
+exercises — is already inside `handle_upgrade` by the time any such check would run, so it does
+not even close the proven window. (b) a dedicated stopper thread, or a nonblocking-`accept`-plus-
+sleep polling loop in place of the current blocking one — breaks Global Constraint 12 (no new
+permanent thread; a polling rewrite of the existing accept thread is a smaller ask but is still an
+unproven, nontrivial redesign of thread 1's own blocking contract, not a bounded fix). (c) closing
+the listening socket's file descriptor from another thread to unblock the blocked `accept()` —
+needs either the `libc` crate (Global Constraint 9 refuses it by name) or hand-written `unsafe
+extern "C"` FFI (forbidden outright, `#![forbid(unsafe_code)]`), and is independently unreliable
+per-platform even if either were available — which is the exact reason `run`'s own doc already
+declined it, for a different consequence, before this amendment existed. (d) reusing the existing
+busy flag, setting it permanently once `run` decides to return, so every later upgrade attempt
+takes the `1013` branch — the one mechanism that adds no atomic, no thread, no dependency, and no
+`unsafe`, so it was built and tested. It closes exactly half the proven symptom (a real close code
+now reaches the client) and leaves `/healthz` completely unaddressed, while permanently mislabeling
+the reason as `"busy: one client at a time until multi-client lands"` on a daemon that will never
+free up — trading a documented, understood gap for an undocumented, misleading one. Not shipped.
+*Ruling:* documented, not implemented. `Listener::run`'s own doc, at the exact paragraph that
+already declines to join the accept thread, now names precisely what a client observes in this
+window and why `registry::discover`'s connect-and-probe liveness check cannot detect it on its
+own — see that paragraph (`crates/gateway/src/lib.rs`) for the full text.
+*Replacement:* none to existing spec or plan text — nothing currently claims this window is
+closed, so nothing is being corrected; this raises a question spec §16 does not yet record,
+in the same register as spec §16's own Q1–Q7, without inventing a Q8 inside a spec document this
+plan's own amendment discipline edits only by dated amendment, never silently.
+*Question for the maintainer:* should spec §6.6 (and, secondarily, §2.3) gain an explicit ruling
+on shutdown-versus-in-flight-handshake — e.g. a stated "best-effort, not guaranteed" clause for
+v1, or a scoped mechanism accepted as a new, narrow exception to Global Constraint 4 or 12 — and
+should `/healthz` in particular keep answering after `run` returns, given that doing so is what
+lets a leaked registry file (from a `shutdown_idle` I/O failure, or any future caller of
+`Listener` that does not exit promptly after `run` returns) masquerade as `Live` to
+`registry::discover`?
+*Applies to:* Task 11 (`crates/gateway/src/lib.rs`, `Listener::run`'s accept-thread doc
+paragraph — documentation only, no behavior change) and spec `docs/design/gateway-crate.md`
+§2.3/§6.6 (no edit made here — flagged for the maintainer, the same disposition Task 17 already
+gives spec §16 Q7).
+
+**A36 — Fix 4 (adversarial review 2026-08-24, proven live): three tests answered `503` only
+because this checkout's embedded asset table happens to be empty (no `web/dist`), not because
+each test built that precondition itself — so `cargo test --workspace` and a Node build (`npm
+run e2e`, which builds the bundle first per the web-client plan's own Task 8) could never both be
+green on the same tree.** Global Constraint 13 requires a missing bundle to be tolerated, not
+required — this defect inverted that: the suite passed only while `web/dist` stayed absent.
+Proven live: `HEPH_WEB_DIST` pointed at a populated fixture directory plus `touch
+crates/gateway/build.rs` (to force the build script to re-run) turned `GET /` from `503` into
+`200`, and exactly three tests failed —
+`assets::tests::serve_against_the_real_empty_assets_table_is_also_503`,
+`tests::static_asset_request_needs_no_secret_but_still_needs_the_fence`, and
+`tests::accept_loop_refuses_promptly_when_saturated_and_recovers_once_slots_free` — all three
+asserting `503` with no explicit empty-table precondition of their own. Task 16 test 3's own
+prescription ("static assets over a real socket, against a fixture table so the suite never
+requires a built bundle") already states the discipline these three predate.
+*Ruling:* each test now states its own precondition instead of inheriting one from the
+filesystem, using the seams spec §7.5 and Task 8 already provide — no new seam added.
+`assets::tests::serve_against_the_real_empty_assets_table_is_also_503` is split in two:
+`serve_against_an_explicitly_empty_assets_table_is_also_503` (`crates/gateway/src/assets.rs`)
+asserts `503` against an explicit `serve_from(&[], AssetSource::Embedded, ..)`, the same call
+`empty_table_is_503_naming_the_build_command` already makes; and
+`serve_matches_serve_from_over_asset_regardless_of_what_the_table_contains` recovers the
+original test's own stated-but-not-actually-true purpose ("proving the wiring, not just
+`serve_from`") by asserting `serve()`'s output is byte-identical to `serve_from(ASSETS,
+AssetSource::Embedded, ..)`'s for the same request, for several requests, regardless of what
+`ASSETS` currently contains — true whether this checkout's bundle is absent or built.
+`tests::static_asset_request_needs_no_secret_but_still_needs_the_fence` and
+`tests::accept_loop_refuses_promptly_when_saturated_and_recovers_once_slots_free`
+(`crates/gateway/src/lib.rs`) both switch from `spawn_daemon()` to `spawn_daemon_with(|config|
+config.assets_dir = Some(<a freshly created, genuinely empty temp directory>))` — spec §7.5's
+`--assets DIR` seam, already present on `GatewayConfig` — so both route through
+`serve_configured`/`configured_assets_dir_is_missing_or_empty`, which answers `503` for an empty
+configured root exactly the way the embedded path's own empty-table check does (spec §7.5: "Same
+routing, same status codes"), independent of whatever the real `ASSETS` table happens to contain.
+*Replacement:* `assets.rs`'s own module doc — "every test below that needs a populated table
+uses a hand-written fixture instead," which was true for populated-table tests but silent about
+this one empty-table exception — is corrected in place with the defect and its retrofit, rather
+than left to over-claim a completeness the suite did not actually have.
+*Applies to:* Task 8 (`crates/gateway/src/assets.rs`, one test split into two, module doc
+corrected) and Task 11 (`crates/gateway/src/lib.rs`, two tests' asset source changed from the
+implicit real `ASSETS` table to an explicit empty `--assets` directory) — retroactively
+describing a defect present since Tasks 8 and 11 first landed, fixed in this same pass.
+
 ---
 
 ## After Task 19

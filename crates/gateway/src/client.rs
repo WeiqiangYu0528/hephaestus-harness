@@ -1184,7 +1184,10 @@ mod tests {
             dev_origin: None,
             idle_shutdown: None,
         };
-        let listener =
+        // `mut`: `Listener::run` takes `&mut self` as of Fix 2 (adversarial review 2026-08-24)
+        // -- ripples here as the one-line change its own doc anticipates, alongside the
+        // identical ripple into `cli::run_serve_ws`.
+        let mut listener =
             crate::Listener::bind(config).expect("bind must succeed for a fresh state_dir");
         let addr = listener.local_addr();
 

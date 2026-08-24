@@ -16,6 +16,16 @@
 //! failure, and every test below that needs a populated table uses a hand-written fixture
 //! instead (plan Task 8's "tests first, against a fixture table").
 //!
+//! **That "every test" claim used to have one silent exception (Fix 4, adversarial review
+//! 2026-08-24, proven live): one test asserted `503` straight off the real `ASSETS`, true only
+//! because this checkout has no `web/dist` — the moment a real bundle is built (`HEPH_WEB_DIST`
+//! populated), that assertion flips to `200` and the test fails, which made `cargo test
+//! --workspace` and a Node build mutually exclusive on the same tree, Global Constraint 13
+//! inverted.** Closed the same way as every other test here: an explicit empty table
+//! (`serve_from(&[], ..)`), not an ambient one — see
+//! `tests::serve_against_an_explicitly_empty_assets_table_is_also_503`'s own doc for the split
+//! that also recovers the original test's other, still-valid purpose (plan Amendment A36).
+//!
 //! # One decision table, two sources (J3, review 2026-08-24)
 //!
 //! [`mime_for`], [`STATIC_ASSET_EXTENSIONS`], [`extension_of`], [`is_path_traversal`] and
@@ -886,13 +896,70 @@ mod tests {
         );
     }
 
+    /// Fix 4 (adversarial review 2026-08-24, proven live): this test used to call the public
+    /// `serve()` entry point directly and assert `503`, which held only because `ASSETS` is
+    /// empty in THIS checkout (no `web/dist`, Global Constraint 13) — the instant a real bundle
+    /// is built (`HEPH_WEB_DIST` populated, `touch build.rs`, `cargo test -p hephaestus-gateway`),
+    /// `ASSETS` stops being empty and `GET /` starts answering `200`, failing this test. That
+    /// made `cargo test --workspace` and `npm run e2e` (which builds the bundle first, per the
+    /// web-client plan's own Task 8) mutually exclusive on the same tree — Global Constraint 13
+    /// inverted, since the suite ended up requiring Node's ABSENCE rather than tolerating it.
+    ///
+    /// Split in two, so each half states its own precondition instead of inheriting one from
+    /// the filesystem:
+    /// - `serve_against_an_explicitly_empty_assets_table_is_also_503`, below, is what this
+    ///   test's assertion actually needed — an empty TABLE, not an empty CHECKOUT — expressed
+    ///   as a real argument (`serve_from(&[], ..)`, `serve_from`'s actual signature) rather than
+    ///   an ambient fact about `web/dist`. This makes `empty_table_is_503_naming_the_build_command`
+    ///   above redundant in mechanism (same call), which is fine: that test additionally pins
+    ///   the body text, this one is kept only for the next bullet's sake.
+    /// - `serve_matches_serve_from_over_asset_regardless_of_what_the_table_contains`, below,
+    ///   keeps this test's ORIGINAL stated purpose — "proving the wiring, not just
+    ///   `serve_from`" — but makes it true regardless of `ASSETS`'s actual contents, by
+    ///   asserting `serve()`'s output is byte-identical to `serve_from(ASSETS,
+    ///   AssetSource::Embedded, ..)`'s for the same request, rather than hard-coding the one
+    ///   status code that happened to be true in an unbuilt checkout.
     #[test]
-    fn serve_against_the_real_empty_assets_table_is_also_503() {
-        // The public entry point, over the REAL `ASSETS` — empty in this checkout (no
-        // `web/dist`, Global Constraint 13) — proving the wiring, not just `serve_from`.
+    fn serve_against_an_explicitly_empty_assets_table_is_also_503() {
         let mut buf = Vec::new();
-        serve(&mut buf, "GET", "/").unwrap();
+        serve_from(&[], AssetSource::Embedded, &mut buf, "GET", "/").unwrap();
         assert!(String::from_utf8(buf).unwrap().starts_with("HTTP/1.1 503"));
+    }
+
+    /// See `serve_against_an_explicitly_empty_assets_table_is_also_503`'s own doc: this is the
+    /// half of the old, filesystem-dependent test that actually proved `serve()`'s wiring to
+    /// `ASSETS`/`AssetSource::Embedded`. Runs identically, and passes identically, whether
+    /// `ASSETS` is empty (this checkout, no `web/dist`) or populated (`HEPH_WEB_DIST` set to a
+    /// real build) — it asserts internal consistency between the two call paths, never a
+    /// specific status code, so it needs no fixture and inherits no precondition from either
+    /// state of the filesystem.
+    #[test]
+    fn serve_matches_serve_from_over_asset_regardless_of_what_the_table_contains() {
+        for (method, path) in [
+            ("GET", "/"),
+            ("HEAD", "/"),
+            ("GET", "/nonexistent-asset.js"),
+        ] {
+            let mut via_serve = Vec::new();
+            serve(&mut via_serve, method, path).unwrap();
+
+            let mut via_serve_from = Vec::new();
+            serve_from(
+                ASSETS,
+                AssetSource::Embedded,
+                &mut via_serve_from,
+                method,
+                path,
+            )
+            .unwrap();
+
+            assert_eq!(
+                via_serve, via_serve_from,
+                "serve({method}, {path:?}) must be byte-identical to serve_from(ASSETS, \
+                 AssetSource::Embedded, ..) for the same request, whatever ASSETS currently \
+                 contains"
+            );
+        }
     }
 
     #[test]

@@ -622,6 +622,20 @@ fn run_serve_stdio(db_path: &Path, config_flag: Option<PathBuf>) -> ExitCode {
 /// `--listen ws://IP:PORT`: spec §6.5's daemon-side order exactly, steps 5 and 6 inverted per
 /// Amendment A2 (`Listener::run` blocks, so the ready line must print between `bind` returning
 /// and `run` starting the accept thread, not after it — there is no readiness callback).
+///
+/// `listener` is bound `mut` (`hephaestus_gateway::Listener::run` takes `&mut self` as of Fix 2,
+/// adversarial review 2026-08-24 — see that crate's own doc on `Listener::run` for why a
+/// `&self` receiver let two callers admit two connections at once). This function's own body is
+/// also exactly Fix 1's proven repro shape: `open_store`, `load_config` and
+/// `print_ready_line` all run AFTER `Listener::bind` has already published the registry record
+/// and all BEFORE `Listener::run` ever starts, and every one of them can fail and `return`
+/// early. Before Fix 1, that orphaned the record forever (proven: a bad `--db` here made every
+/// LATER `hephaestus serve --listen` for this cwd exit 44 in silence, permanently); now,
+/// `listener` going out of scope on any of those early returns runs `Listener`'s own `Drop`,
+/// which best-effort compare-and-deletes the very record this function's own `Listener::bind`
+/// call just published. Nothing in this function had to change to get that — it falls out of
+/// `listener` being an ordinary owned local on every path through this function, early returns
+/// included.
 fn run_serve_ws(bind: SocketAddr, args: &[String]) -> ExitCode {
     let cwd = match canonical_cwd() {
         Ok(cwd) => cwd,
@@ -660,7 +674,7 @@ fn run_serve_ws(bind: SocketAddr, args: &[String]) -> ExitCode {
     // `Listener::bind`'s own job. `DaemonExists` exits HERE, before step 4 ever opens the
     // store: the whole mutual exclusion is that the loser never becomes a second writer, not
     // even transiently.
-    let listener = match Listener::bind(config) {
+    let mut listener = match Listener::bind(config) {
         Ok(listener) => listener,
         Err(GatewayError::DaemonExists) => {
             return ExitCode::from(hephaestus_gateway::config::EXIT_DAEMON_EXISTS);

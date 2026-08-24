@@ -79,6 +79,22 @@
 //! `tests::derive_accept_key_matches_rfc_6455_worked_example` test (not a doc-linkable item —
 //! it is `#[cfg(test)]`) is that resolution as an assertion; it is also spec §12(c)'s worked
 //! example verbatim.
+//!
+//! A later pass still (adversarial review 2026-08-24, all four confirmed by execution — plan
+//! Amendments A33–A36) fixed four defects: (1) a failure between `Listener::bind` publishing
+//! the registry record and `Listener::run` ever starting used to orphan that record forever —
+//! closed by `impl Drop for Listener` (Amendment A33); (2) `Listener::run(&self, ..)` let two
+//! callers each admit one connection at once from outside this crate, compiled and proven —
+//! closed by `run(&mut self, ..)` (Amendment A34), which is also what makes (1)'s `Drop` guard
+//! a plain `bool` rather than a second atomic; (3) the socket a client is talking to keeps
+//! answering `101` (then dropping the connection with no close frame) and `/healthz` keeps
+//! answering `200`, indefinitely, after `run` has returned — assessed against every mechanism
+//! this crate's own constraints allow and found to have none that closes it cleanly, so
+//! documented at `run`'s own accept-thread doc and raised to the maintainer rather than
+//! resolved (Amendment A35); and (4) three tests answered `503` only because this checkout's
+//! embedded asset table happens to be empty, not because each stated that as its own
+//! precondition — closed by giving each an explicit empty table or an explicit empty
+//! `--assets DIR` (Amendment A36).
 
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
@@ -286,6 +302,23 @@ pub struct Listener {
     /// [`Listener::shutdown_idle`]'s compare-and-delete needs the caller's own copy of what
     /// it published, not a re-serialization that might drift from it (spec §6.3, §6.6).
     published: Vec<u8>,
+    /// `true` once [`Listener::shutdown_idle`] has run — whether from `run`'s own idle-shutdown
+    /// return path (Task 12) or from this crate's `Drop` impl closing a gap `run` never reached
+    /// (Fix 1, adversarial review 2026-08-24). A plain `bool`, not an atomic type the way `busy`
+    /// below is (Global Constraint 4's Done criterion counts this file's occurrences of that
+    /// specific atomic type by name and must keep finding exactly one, so this doc deliberately
+    /// does not spell it out): both places that read or set this field, `run`'s idle branch and
+    /// `Drop::drop`, hold `&mut self` (Fix 2 made `run` take `&mut self` for exactly this),
+    /// never a second thread, so no atomic is needed to make the two agree.
+    ///
+    /// `shutdown_idle` checks this FIRST and returns immediately if it is already `true` — the
+    /// guard is what stops `Drop` from even *attempting* a second registry operation once `run`
+    /// already performed the compare-and-delete, not merely from succeeding at a wrong one
+    /// (`registry::remove_if_unchanged`'s own byte-exact comparison against `published` is a
+    /// second, independent backstop against ever deleting a successor's record even without
+    /// this guard, since a successor's fresh random secret alone guarantees different bytes —
+    /// but the guard means `Drop` does not even ask).
+    registry_removed: bool,
     /// The idle clock's tick interval — `config::IDLE_TICK` (10s) by default, overridable
     /// through [`Listener::set_idle_tick_for_test`] (Task 12). `run` reads this field once per
     /// loop iteration (`admitted_rx.recv_timeout`), never the bare constant directly, which is
@@ -369,6 +402,7 @@ impl Listener {
             fence,
             config,
             published,
+            registry_removed: false,
             idle_tick: config::IDLE_TICK,
             idle_tick_probe: None,
         })
@@ -465,7 +499,25 @@ impl Listener {
     /// thread's clone really would be the last one when it exits) would make it live with no
     /// further change here — stated plainly rather than left to look like a return path this
     /// task actually exercises.
-    pub fn run(&self, server: &mut Server) -> Result<(), GatewayError> {
+    ///
+    /// **`&mut self`, not `&self` (Fix 2, adversarial review 2026-08-24, compile-tested).** A
+    /// `&self` receiver here let two callers hold only a shared `&Listener` and each call `run`
+    /// on it from its own thread — `std::thread::scope` plus two `s.spawn(|| l.run(a))` /
+    /// `s.spawn(|| l.run(b))` closures compiled cleanly against the crate's public API from a
+    /// downstream crate, with no `unsafe` and no fork of this file. Each call mints its OWN
+    /// `ctx.busy` flag (see that field's own doc for its type — deliberately not spelled out
+    /// again here, for the same reason `registry_removed`'s doc gives) and its own accept
+    /// thread over its own `try_clone` of the same socket, so Global Constraint 4's "one
+    /// admitted connection at a time" becomes two, each independently admitting one — the exact
+    /// limit this function exists to enforce, broken by an ordinary safe caller with no misuse
+    /// beyond calling a documented public method twice. `&mut self` closes it structurally: two
+    /// overlapping `&mut Listener` borrows of the same value do not compile, so the race has no
+    /// way to exist rather than merely being discouraged in a doc comment. This also makes this
+    /// crate's `Drop` impl for `Listener` possible with a plain `bool` guard instead of a
+    /// second copy of that same atomic type — see `registry_removed`'s own field doc — since
+    /// both of that guard's readers (`shutdown_idle`, called from here and from `drop`) now
+    /// hold `&mut self`, never a second thread.
+    pub fn run(&mut self, server: &mut Server) -> Result<(), GatewayError> {
         let limiter = Arc::new(HandshakeLimiter::new());
         let (admitted_tx, admitted_rx) = mpsc::channel::<WsConn>();
 
@@ -493,6 +545,55 @@ impl Listener {
         // after — nothing here needs a graceful way to unblock a thread parked in
         // `TcpListener::accept`, which closing the fd from another thread does not reliably
         // do on every platform anyway.
+        //
+        // Fix 3 (adversarial review 2026-08-24, confirmed by execution; Amendment A35 raises
+        // this as a spec question rather than resolving it here — see that amendment for why).
+        // This decision has a consequence spec §6.6 never rules on and this paragraph did not
+        // used to name: once `run` returns (idle shutdown, or any other return), THIS thread
+        // and every handshake thread it spawns keep running — they hold their own
+        // `try_clone`'d socket and their own `Arc<HandshakeContext>` clone, independent of
+        // `run`'s own now-dead stack frame — for as long as the process itself stays alive.
+        // Proven live, on the SAME `Listener` whose `run` had already returned via idle
+        // shutdown:
+        //   - `GET /healthz` keeps answering `200` with the same body, indefinitely — nothing
+        //     about `serve_health` depends on `run` still being on the stack.
+        //   - A WebSocket upgrade attempt still gets a real `101 Switching Protocols` — `ctx.
+        //     busy` is untouched by `run` returning, so the first post-shutdown attempt claims
+        //     it via the usual `compare_exchange` and `ws::upgrade` writes the `101`
+        //     unconditionally — and then the connection is silently dropped with NO close
+        //     frame at all: `ctx.admitted_tx.send(WsConn { .. })` fails because `admitted_rx`
+        //     died with `run`'s stack frame, `handle_upgrade` discards the `Err`'s payload
+        //     without inspecting it, and the freshly-built `WsConn` drops right there, closing
+        //     the TCP socket out from under the client. A browser (or `wscat`) sees a `101`
+        //     immediately followed by a bare EOF — no `1013`, no code, no reason — structurally
+        //     indistinguishable from the daemon crashing mid-handshake, which is exactly the
+        //     ambiguity spec §2.3 gives the `1013` refusal existing in the first place to avoid.
+        // The second bullet is the mechanism `handle_upgrade` and `ws::upgrade` implement
+        // (below, and `ws.rs`); the first is `serve_health`'s. Neither is guarded by anything
+        // `run` returning changes, because neither reads any state `run` owns.
+        //
+        // This is also why `registry::discover`'s connect-and-probe liveness check cannot, by
+        // itself, ever notice this daemon is "logically" shut down: `/healthz` answering is
+        // precisely the signal `discover` treats as `Live` (spec §6.4 — connect-and-probe,
+        // never a PID check), and this thread keeps producing that signal regardless of
+        // whether `Listener::shutdown_idle` already removed the registry FILE. When the file
+        // IS already gone (the ordinary case — Task 12's own idle-shutdown path, or Fix 1's
+        // `Drop` closing the bind-then-never-ran gap), `discover` has nothing to probe and this
+        // is moot. It stops being moot the moment `shutdown_idle`'s own best-effort delete
+        // fails (that function's own doc already named this risk for a permissions failure,
+        // before Fix 3 existed to explain the other half): a leaked FILE plus a socket that
+        // keeps answering `/healthz` is indistinguishable from a live daemon to `discover`,
+        // and nothing in this crate ties the accept thread's life to the registry file's.
+        //
+        // In production this window is bounded by how quickly the OS reclaims the process's
+        // sockets once `main` returns — `cli`'s only caller today lets the process exit
+        // immediately after `Listener::run` returns, so the practical exposure is whatever a
+        // few more Rust statements and the runtime's own exit path take. Nothing in this crate
+        // enforces that bound on any caller, though, and this crate's OWN test suite is proof
+        // the window is real and not merely theoretical: every `spawn_daemon*` fixture below
+        // runs a `Listener` inside the long-lived `cargo test` process, which never exits
+        // between tests, so an accept thread from an idle-shut-down `Listener` earlier in the
+        // suite is — as far as this crate's own design goes — never proven to stop.
         thread::spawn(move || accept_loop(accept_tcp, accept_ctx, accept_limiter));
 
         // Task 12 (spec §6.6): `None` when `--idle-shutdown off`, so the loop below never
@@ -554,16 +655,27 @@ impl Listener {
         }
     }
 
-    /// Task 12's shutdown action, once the idle predicate fires: a best-effort compare-and-
-    /// delete of this daemon's own registry entry, using the EXACT bytes [`Listener::bind`]
-    /// published (`self.published`) — never a re-serialization that could drift from it (see
-    /// that field's own doc). Best-effort, mirroring `registry::publish`'s own tmp-file
-    /// cleanup (`registry.rs`): this daemon's decision to exit does not depend on the delete
-    /// succeeding, and `Err(RegistryError::Changed)` in particular means someone else's record
-    /// is at this key now, which — by design — is left untouched (spec: "Shutdown is a clean
-    /// return from `Listener::run`," never conditioned on registry cleanup succeeding; spec
-    /// §6.3 and `tests::idle_shutdown_compare_and_deletes_a_replaced_record_survives` both
-    /// require exactly this `Changed` swallow).
+    /// Task 12's shutdown action, once the idle predicate fires — and, since Fix 1 (adversarial
+    /// review 2026-08-24), `Drop for Listener`'s only action too, for a `Listener` whose `run`
+    /// never reached this point at all: a best-effort compare-and-delete of this daemon's own
+    /// registry entry, using the EXACT bytes [`Listener::bind`] published (`self.published`) —
+    /// never a re-serialization that could drift from it (see that field's own doc). Best-
+    /// effort, mirroring `registry::publish`'s own tmp-file cleanup (`registry.rs`): the caller's
+    /// decision to stop does not depend on the delete succeeding, and `Err(RegistryError::
+    /// Changed)` in particular means someone else's record is at this key now, which — by
+    /// design — is left untouched (spec: "Shutdown is a clean return from `Listener::run`,"
+    /// never conditioned on registry cleanup succeeding; spec §6.3 and
+    /// `tests::idle_shutdown_compare_and_deletes_a_replaced_record_survives` both require
+    /// exactly this `Changed` swallow).
+    ///
+    /// **Runs at most once per `Listener` (Fix 1).** `self.registry_removed` is checked first
+    /// and set immediately, before the registry call itself, so this function is idempotent
+    /// regardless of which of its two callers reaches it first or whether the registry call
+    /// below succeeds, fails, or panics partway — a second call (`run`'s idle path having
+    /// already run, then `Drop::drop` calling in again as the `Listener` finally goes out of
+    /// scope, which every caller's normal control flow does) returns immediately without a
+    /// second filesystem operation, and therefore without any risk of that second operation
+    /// racing a successor's publish at the same key. See `registry_removed`'s own field doc.
     ///
     /// A record left behind by a genuine I/O failure here is **not** reliably recognized by
     /// `registry::discover`'s own staleness check (spec §6.4) — an earlier version of this doc
@@ -572,25 +684,76 @@ impl Listener {
     /// `discover` then reports `Live`, not `Stale`, because §6.4's probe is `GET /healthz`
     /// against the record's own `endpoint` — it never inspects the file itself, only whether
     /// something answers. Staleness recognition therefore depends on the **socket** going
-    /// quiet, not on this delete succeeding.
+    /// quiet, not on this delete succeeding — and Fix 3 (adversarial review 2026-08-24, see
+    /// `run`'s own doc on the accept thread below) proves the socket does NOT reliably go quiet
+    /// either, on the timeline this crate controls, independent of whether this delete
+    /// succeeds.
     ///
-    /// **Precondition this function relies on its caller to uphold:** the process must exit
-    /// promptly once `Listener::run` returns, so the leaked record's `endpoint` stops
-    /// answering `/healthz` on its own and `discover`'s staleness check has something to
-    /// recognize the next time someone looks. `Listener::run` neither enforces that on its
-    /// caller nor could — it only returns, it does not exit the process (spec §6.6's own
-    /// ruling, refusing jcode's `process::exit` mechanism). The swallow above is still safe
-    /// in practice: on a genuine I/O failure here the daemon is exiting anyway, since this
-    /// function is only ever called from `run`'s own idle-shutdown return path, immediately
-    /// before that `return Ok(())`. Logged rather than silently swallowed either way, matching
-    /// every other best-effort cleanup in this crate — a failure this function cannot recover
-    /// from is still one worth a human being able to find in `daemons/<key>.log`.
-    fn shutdown_idle(&self) {
+    /// **Precondition this function relies on its caller to uphold, when called from `run`'s
+    /// idle path:** the process must exit promptly once `Listener::run` returns, so the leaked
+    /// record's `endpoint` stops answering `/healthz` on its own and `discover`'s staleness
+    /// check has something to recognize the next time someone looks. `Listener::run` neither
+    /// enforces that on its caller nor could — it only returns, it does not exit the process
+    /// (spec §6.6's own ruling, refusing jcode's `process::exit` mechanism). Fix 1's `Drop`
+    /// caller has no such precondition: it removes the ONE thing `discover`'s socket-based
+    /// staleness check cannot reach on its own — the registry FILE — for exactly the case
+    /// (bind succeeded, `run` never started) where nothing was ever listening for `discover`
+    /// to probe in the first place, so there is no socket-going-quiet precondition to uphold
+    /// there at all. The swallow above is still safe in practice for both callers: on a genuine
+    /// I/O failure here the caller is already on its way out (idle shutdown's own return, or a
+    /// `Listener` being dropped), never a reason to turn a best-effort cleanup into a hard
+    /// failure. Logged rather than silently swallowed either way, matching every other best-
+    /// effort cleanup in this crate — a failure this function cannot recover from is still one
+    /// worth a human being able to find in `daemons/<key>.log`.
+    fn shutdown_idle(&mut self) {
+        if self.registry_removed {
+            return;
+        }
+        self.registry_removed = true;
         let cwd = cwd_string(&self.config);
         if let Err(e) = registry::remove_if_unchanged(&self.config.state_dir, &cwd, &self.published)
         {
             eprintln!("gateway: idle shutdown: registry cleanup for {cwd}: {e}");
         }
+    }
+}
+
+/// Fix 1 (adversarial review 2026-08-24, confirmed by execution): a failure between
+/// [`Listener::bind`] publishing the registry record (spec §6.5 step 3 mandates
+/// publish-before-`open_store`, so that ordering cannot change) and [`Listener::run`] ever
+/// being called used to leave the published record on disk forever, secret included. `cli`'s
+/// `run_serve_ws` (`crates/cli/src/main.rs`) calls `open_store`, `load_config`, and writes the
+/// ready line — all AFTER `Listener::bind` returns and all BEFORE `Listener::run` starts — and
+/// every one of those three can fail. Proven live: `--db` pointing at a directory makes
+/// `open_store` fail, the process exits `1` with the record still on disk, and every LATER
+/// `hephaestus serve --listen` for that cwd — retried with the same bad `--db`, a good `--db`,
+/// or even the plain default — exits `44` (`EXIT_DAEMON_EXISTS`) in total silence, forever,
+/// because `registry::publish`'s `hard_link` keys on `cwd` alone and neither knows nor cares
+/// whether anything is actually listening at the endpoint it names. No shipped code path
+/// recovers from this today: the `Stale`-record recovery `registry::discover` makes possible
+/// (spec §6.5's client loop) has no caller yet — that is plan Task 15, not built by this pass.
+///
+/// This is the RAII answer, applying `OnDrop`'s own philosophy stated above ("a panic is not a
+/// return") one level up, to the `Listener` that owns the published record in the first place.
+/// `run`'s own cleanup ([`Listener::shutdown_idle`], Task 12) already performs exactly this
+/// compare-and-delete for its own exit path; this `impl` is what makes the identical cleanup
+/// run on every OTHER path out of a bound `Listener`'s life — an early return before `run` is
+/// ever called (Fix 1's own proof above), an `Err` from `run` itself, or a panic unwinding
+/// through a caller's stack — not only the one path `run`'s own loop happens to return through.
+///
+/// Delegates entirely to [`Listener::shutdown_idle`], whose own `registry_removed` guard is
+/// what stops this from being a second registry operation when `run`'s idle-shutdown path
+/// already performed the compare-and-delete — see that field's own doc.
+///
+/// Best-effort and logged, never a panic: `shutdown_idle` already treats registry cleanup as
+/// best-effort I/O, the same treatment it gives every `RegistryError` today. `Drop::drop`
+/// panicking while the stack is already unwinding from an earlier panic aborts the whole
+/// process (a double panic) — turning a leaked registry ENTRY into a crashed daemon would be a
+/// strictly worse failure, so this stays a log line, matching every other best-effort cleanup
+/// in this crate (`OnDrop`, `LimiterGuard`).
+impl Drop for Listener {
+    fn drop(&mut self) {
+        self.shutdown_idle();
     }
 }
 
@@ -1764,9 +1927,25 @@ mod tests {
 
     // -- The six-step pipeline over a real socket (Task 11's own test list, items 3-8) ----
 
+    /// Fix 4 (adversarial review 2026-08-24, proven live): this test's second assertion used to
+    /// call `spawn_daemon()`, which leaves `GatewayConfig::assets_dir` at `None` and therefore
+    /// routes through the REAL embedded `ASSETS` table -- empty only because this checkout has
+    /// no `web/dist` (Global Constraint 13). The moment a real bundle is built
+    /// (`HEPH_WEB_DIST` populated, `cargo test -p hephaestus-gateway`), `GET /` starts
+    /// answering `200`, not `503`, and this test fails -- meaning `cargo test --workspace` and
+    /// `npm run e2e` (which builds the bundle first, per the web-client plan's own Task 8) could
+    /// never both be green on the same tree. Fixed by stating this test's OWN precondition
+    /// instead of inheriting it from whatever `web/dist` happens to contain: an explicitly
+    /// empty `--assets DIR`, via the exact seam spec §7.5 already gives `GatewayConfig` for
+    /// this. `configured_assets_dir_is_missing_or_empty` (this file) answers `503` for an empty
+    /// configured root the same way `assets::serve_from`'s own empty-table branch does for the
+    /// embedded one (spec §7.5: "Same routing, same status codes") -- so this is the same
+    /// assertion the test always meant to make, now true regardless of the real `ASSETS` table.
     #[test]
     fn static_asset_request_needs_no_secret_but_still_needs_the_fence() {
-        let daemon = spawn_daemon();
+        let assets_dir = unique_temp_path("fix4-fence-empty-assets");
+        fs::create_dir_all(&assets_dir).expect("create an empty --assets directory");
+        let daemon = spawn_daemon_with(move |config| config.assets_dir = Some(assets_dir));
 
         // No Host at all: the fence refuses it before an asset lookup ever runs, even for a
         // route that needs no secret (spec §5.1: the fence is unconditional).
@@ -2139,9 +2318,19 @@ mod tests {
     /// is refused PROMPTLY -- closed well under a second, never silently hung -- and then frees
     /// every slot and confirms the accept loop is still cycling normally, not permanently
     /// wedged by having had to refuse the connection above.
+    /// Fix 4 (adversarial review 2026-08-24, proven live): the final "recovers once slots free"
+    /// check used to read the closing `503` off `spawn_daemon()`'s REAL embedded `ASSETS`
+    /// table, empty only because this checkout has no `web/dist` -- see
+    /// `static_asset_request_needs_no_secret_but_still_needs_the_fence`'s own doc for the full
+    /// defect and the repro. This test's actual subject is the handshake-slot limiter, not the
+    /// asset table, so an explicitly empty `--assets DIR` (spec §7.5's own seam) makes the
+    /// closing request's expected status filesystem-independent without changing what the test
+    /// proves about recovery.
     #[test]
     fn accept_loop_refuses_promptly_when_saturated_and_recovers_once_slots_free() {
-        let daemon = spawn_daemon();
+        let assets_dir = unique_temp_path("fix4-accept-loop-empty-assets");
+        fs::create_dir_all(&assets_dir).expect("create an empty --assets directory");
+        let daemon = spawn_daemon_with(move |config| config.assets_dir = Some(assets_dir));
 
         // Saturate every handshake slot with a connection that completes its TCP handshake and
         // then sends nothing -- held open for exactly as long as this test keeps its own
@@ -2914,6 +3103,196 @@ mod tests {
             surviving_bytes, substituted_bytes,
             "idle shutdown must compare-and-delete, never blindly unlink -- a hand-substituted \
              successor record must be untouched"
+        );
+    }
+
+    // -- Fix 1: `Drop for Listener` cleans up a registry entry `run` never reached (adversarial
+    //    review 2026-08-24, confirmed by execution -- see `Listener::shutdown_idle`'s and
+    //    `impl Drop for Listener`'s own doc for the full A/B/C/D repro this closes) ------------
+
+    /// The proven defect's minimal repro: bind (which publishes) and then drop WITHOUT ever
+    /// calling `run` -- exactly the shape a caller hits when something between the two fails
+    /// (`open_store`, `load_config`, or the ready-line write, in `cli::run_serve_ws`). Before
+    /// Fix 1, this left the record on disk forever; every later `Listener::bind` for the same
+    /// `cwd` would then see `EEXIST` and report `DaemonExists`, in total silence, permanently.
+    #[test]
+    fn drop_without_run_removes_the_orphaned_registry_entry() {
+        let state_dir = unique_temp_path("fix1-drop-no-run-state");
+        let cwd = unique_temp_path("fix1-drop-no-run-cwd");
+        let config = GatewayConfig {
+            bind: "127.0.0.1:0".parse().unwrap(),
+            db: cwd.join("hephaestus.db"),
+            cwd: cwd.clone(),
+            state_dir: state_dir.clone(),
+            assets_dir: None,
+            dev_origin: None,
+            idle_shutdown: None,
+        };
+        let listener = Listener::bind(config).expect("bind must succeed for a fresh state_dir");
+        let record_path = registry_record_path(&state_dir, &cwd.to_string_lossy());
+        assert!(
+            record_path.exists(),
+            "bind must publish a registry record before this test can prove anything"
+        );
+
+        drop(listener);
+
+        assert!(
+            !record_path.exists(),
+            "dropping a Listener that never ran must remove its own orphaned registry record \
+             -- otherwise EXIT_DAEMON_EXISTS is wedged for this cwd forever, since \
+             registry::publish's hard_link keys on cwd alone and never checks whether anything \
+             is actually listening"
+        );
+
+        // The cwd is usable again immediately -- the actual proof that nothing is wedged, not
+        // just that one file disappeared.
+        let retry_config = GatewayConfig {
+            bind: "127.0.0.1:0".parse().unwrap(),
+            db: cwd.join("hephaestus.db"),
+            cwd,
+            state_dir,
+            assets_dir: None,
+            dev_origin: None,
+            idle_shutdown: None,
+        };
+        assert!(
+            Listener::bind(retry_config).is_ok(),
+            "a fresh bind for the same cwd must succeed once the orphaned Listener is gone"
+        );
+    }
+
+    /// Plan Task 12's own idle-shutdown path already removes its registry entry before `run`
+    /// returns; this proves `Drop` does not then attempt a SECOND delete once that has already
+    /// happened -- `shutdown_idle`'s own `registry_removed` guard is asserted directly (this
+    /// `mod tests` is a descendant module of the one that defines `Listener`, so it can see the
+    /// private field), and then a hand-published successor record at the same key is shown to
+    /// survive dropping the original `Listener` -- if `Drop` attempted a second, unguarded
+    /// compare-and-delete, `registry::remove_if_unchanged`'s own byte comparison would still
+    /// refuse to touch a successor's differently-keyed record (a fresh random secret alone
+    /// guarantees different bytes), so this test's real value is the direct field assertion:
+    /// the guard means `Drop` does not even ATTEMPT the second delete, not merely that
+    /// attempting it would have been harmless.
+    #[test]
+    fn drop_after_idle_shutdown_does_not_double_delete_a_successor_record() {
+        let state_dir = unique_temp_path("fix1-drop-after-idle-state");
+        let cwd = unique_temp_path("fix1-drop-after-idle-cwd");
+        let db = cwd.join("hephaestus.db");
+        let config = GatewayConfig {
+            bind: "127.0.0.1:0".parse().unwrap(),
+            cwd: cwd.clone(),
+            db: db.clone(),
+            state_dir: state_dir.clone(),
+            assets_dir: None,
+            dev_origin: None,
+            idle_shutdown: Some(Duration::ZERO),
+        };
+        let mut listener = Listener::bind(config).expect("bind must succeed for a fresh state_dir");
+        listener.set_idle_tick_for_test(Duration::from_millis(20));
+
+        fs::create_dir_all(&cwd).expect("create the session store's parent directory");
+        let store = SessionStore::open(&db, Box::new(SystemClock))
+            .expect("opening a fresh SessionStore must succeed");
+        let mut server = Server::new(store);
+
+        // Blocking, on this test's own thread: a zero idle-shutdown window with a 20ms tick
+        // returns within roughly one tick, so there is no need to hand this off to a background
+        // thread the way the shared `spawn_daemon*` fixtures do (and doing it inline is what
+        // lets this test keep OWNERSHIP of `listener` afterward, to drop it explicitly below --
+        // `spawn_daemon_with_listener` moves the Listener into a detached thread and never
+        // hands it back, by its own doc).
+        let result = listener.run(&mut server);
+        assert!(
+            result.is_ok(),
+            "a zero idle-shutdown window must return Ok, got {result:?}"
+        );
+
+        let record_path = registry_record_path(&state_dir, &cwd.to_string_lossy());
+        assert!(
+            !record_path.exists(),
+            "run's own idle-shutdown path must have removed the registry entry already"
+        );
+        assert!(
+            listener.registry_removed,
+            "run's idle-shutdown path must mark the registry entry as already removed, so \
+             Drop knows not to attempt a second delete"
+        );
+
+        // Simulate a successor daemon publishing at the same key after this one exited --
+        // possible at all only because the entry above is genuinely gone, not merely reported
+        // gone.
+        let successor = registry::DaemonRecord {
+            cwd: cwd.to_string_lossy().into_owned(),
+            db: db.to_string_lossy().into_owned(),
+            endpoint: "ws://127.0.0.1:1".to_string(),
+            secret: Secret::mint().expect("mint").to_registry_hex(),
+            pid: std::process::id(),
+            started_at: 999_999,
+            protocol_version: PROTOCOL_VERSION,
+            schema_version: SCHEMA_VERSION,
+            server_version: "fix1-successor-test".to_string(),
+        };
+        let successor_bytes = registry::publish(&state_dir, &successor).expect(
+            "publishing a successor record at the same key must succeed once the original \
+             daemon's entry is gone",
+        );
+
+        drop(listener);
+
+        let surviving_bytes = fs::read(&record_path)
+            .expect("the successor's record must survive dropping the ORIGINAL Listener");
+        assert_eq!(
+            surviving_bytes, successor_bytes,
+            "Drop must not delete a successor's registry entry -- run's idle-shutdown path \
+             already removed this Listener's own entry, and the registry_removed guard must \
+             stop Drop from attempting a second delete at all"
+        );
+    }
+
+    /// The compare-and-delete half of Fix 1, mirroring Task 12's own test 5
+    /// (`idle_shutdown_compare_and_deletes_a_replaced_record_survives`) but for the `Drop` path
+    /// instead of the idle-shutdown path: a hand-substituted successor record (same key,
+    /// different `started_at` -- exactly the shape a legitimate second daemon's publish would
+    /// leave behind) survives a drop, because `remove_if_unchanged` compares the full bytes on
+    /// disk against `self.published`, not merely a `pid`/`started_at` pair, before unlinking
+    /// anything. Unlike the test above, `run` is never called at all here, so this exercises
+    /// `Drop`'s compare-and-delete on its own, with no idle-shutdown path involved first.
+    #[test]
+    fn drop_compare_and_deletes_a_hand_substituted_successor_record_survives() {
+        let state_dir = unique_temp_path("fix1-drop-cas-state");
+        let cwd = unique_temp_path("fix1-drop-cas-cwd");
+        let config = GatewayConfig {
+            bind: "127.0.0.1:0".parse().unwrap(),
+            db: cwd.join("hephaestus.db"),
+            cwd: cwd.clone(),
+            state_dir: state_dir.clone(),
+            assets_dir: None,
+            dev_origin: None,
+            idle_shutdown: None,
+        };
+        let listener = Listener::bind(config).expect("bind must succeed for a fresh state_dir");
+
+        let record_path = registry_record_path(&state_dir, &cwd.to_string_lossy());
+        let original_bytes = fs::read(&record_path).expect("published record must exist");
+        let mut record: registry::DaemonRecord =
+            serde_json::from_slice(&original_bytes).expect("published record must decode");
+        record.started_at += 1;
+        let substituted_bytes =
+            serde_json::to_vec(&record).expect("DaemonRecord has no fallible Serialize path");
+        assert_ne!(
+            original_bytes, substituted_bytes,
+            "the substitution must actually change the bytes, or this test proves nothing"
+        );
+        fs::write(&record_path, &substituted_bytes).expect("hand-substitute the registry record");
+
+        drop(listener);
+
+        let surviving_bytes = fs::read(&record_path)
+            .expect("the substituted successor record must survive dropping the original Listener");
+        assert_eq!(
+            surviving_bytes, substituted_bytes,
+            "Drop must compare-and-delete, never blindly unlink -- a hand-substituted successor \
+             record must be untouched (Fix 1, mirroring Task 12 test 5)"
         );
     }
 }
