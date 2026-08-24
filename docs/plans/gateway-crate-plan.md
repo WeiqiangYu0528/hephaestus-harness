@@ -1956,6 +1956,65 @@ client would, run it on a spawned thread, `connect`, write one `initialize` line
 reply — and the `#[ignore]` attribute is dropped.
 *Applies to:* Task 13 (`crates/gateway/src/client.rs`), already landed.
 
+**A31 — A11 is wrong and Task 12 was right to refuse it (adversarial review 2026-08-24).** A11
+(above) replaced the plan's uncompilable `IDLE_SHUTDOWN / IDLE_TICK` prose with two suggested
+fixes: `.as_secs()` on both sides of the division, or `div_duration_f64`. The `.as_secs()` half
+is proven unusable, not merely inelegant: Global Constraint 15 forbids a test waiting out the
+real 10s `IDLE_TICK`, so every idle-shutdown test in this crate injects a sub-second tick
+through `set_idle_tick_for_test`, and `Duration::as_secs()` truncates any sub-second value to
+`0` — a real-window example, `300s.as_secs() / 20ms.as_secs()`, is `300 / 0`, and this crate's
+own test 2 (`admission_then_disconnect_resets_the_idle_clock_by_tick_count`, window `tick *
+ticks_needed` = `30ms * 4` = `120ms`, tick `30ms`) is `120ms.as_secs() / 30ms.as_secs()` = `0 /
+0` — a divide-by-zero panic on the dispatch thread either way, for the exact values this
+crate's own suite exercises, not a hypothetical edge case.
+*Ruling:* A11's *first* prescription (`.as_secs()` on both sides) is withdrawn, disproved by
+this crate's own test discipline rather than merely superseded by taste. A11's *second*
+prescription (`div_duration_f64`) is confirmed workable — it produces the correct tick count on
+every case this crate's suite exercises — but Task 12 declined it in favor of dividing through
+`u128` nanoseconds with `div_ceil` instead, to keep the computation exact and keep floating-
+point rounding away from a shutdown threshold. A11's own binding condition — that
+`config::IDLE_SHUTDOWN` and `config::IDLE_TICK` themselves stay `Duration` at their declaration,
+never becoming raw `u64` seconds — holds under the shipped implementation exactly as it held
+under both of A11's original suggestions; only the specific `.as_secs()` mechanism is withdrawn.
+A11's own compile-proof (`Duration` implements `Div<u32>`, not `Div<Duration>`) is unaffected
+and remains the correct diagnosis of the plan's original prose bug.
+*Applies to:* Task 12, already landed (`crates/gateway/src/lib.rs`'s `ticks_for_window`,
+`:648` at the time of this amendment); narrows Amendment A11 above rather than deleting it.
+
+**A32 — Global Constraint 1's justification for "`Server` never crosses a thread boundary" is
+false; the constraint's conclusion stands on discipline instead, not on the type system
+(adversarial review 2026-08-24, compile-tested).** Global Constraint 1 (above) says `Server`
+"holds an `Rc<RefCell<ControlInbox>>` during a turn (`crates/server/src/controls.rs:513-523`)
+and is therefore not `Send`." This is false: `assert_send::<hephaestus_server::Server>()`
+compiles (pinned as `crates/gateway/src/lib.rs`'s `tests::server_itself_compiles_as_send`).
+`Server`'s own field is `controls: Option<ControlInbox>` (`crates/server/src/dispatch.rs:284`),
+and `ControlInbox` itself holds no `Rc`. The `Rc<RefCell<ControlInbox>>` Global Constraint 1
+points at is real, but it lives in two other types — `LiveControls`
+(`crates/server/src/controls.rs:523`) and `ChannelApprover` (`:549`) — both constructed by
+`dispatch_submit_turn` and dropped when a turn returns; neither is a field of `Server`, and
+neither outlives the stack frame that built it. Nothing in `Server`'s own type forbids a caller
+from moving it to another thread between turns.
+*Ruling:* Global Constraint 1's *conclusion* — `Server` and `SessionStore` never cross a
+thread boundary — stands and remains binding; no task or test may rely on either type crossing
+one. Its *reason* is corrected: not "`Server` is not `Send`," but this crate's own single-
+threaded dispatch contract (`Listener::run` is the only place `server: &mut Server` is ever
+named, spec §2.1's dispatch thread) together with `server-crate.md` §6.4.3's single-writer-by-
+type discipline for `SessionStore`. The invariant is enforced by every author's discipline and
+by `Listener::run`'s own shape, not by the compiler — a future change that gave `Server` a
+second caller on a second thread would compile today without this amendment's correction being
+understood, which is exactly why Task 12's "no running turn" conjunct (spec §6.6, this plan's
+Task 12 section) must stay written down as a rule to maintain, not be deleted as something the
+type system would catch if it were ever broken.
+*Replacement:* Global Constraint 1's text above — the sentence "`Server` holds an
+`Rc<RefCell<ControlInbox>>` during a turn (`crates/server/src/controls.rs:513-523`) and is
+therefore not `Send`" is superseded by this amendment's *Ruling* paragraph; a reader reconciling
+the two should treat this amendment as authoritative.
+*Applies to:* Global Constraint 1 (this document, text unchanged in place — corrected here
+rather than edited at the point of citation, matching this section's own precedent of amending
+rather than silently rewriting binding text); `crates/gateway/src/lib.rs`'s `Listener::run` doc
+and this file's own module doc, both already corrected in place to match, plus the new
+`tests::server_itself_compiles_as_send` compile-time pin (all already landed).
+
 ---
 
 ## After Task 19

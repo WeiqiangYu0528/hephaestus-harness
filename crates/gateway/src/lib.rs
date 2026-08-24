@@ -27,12 +27,41 @@
 //! All ten modules are implemented: [`http`] (Task 3), [`route`] (Task 4), [`fence`] (Task 5),
 //! [`auth`] (Task 6), [`ws`] (Task 7), [`assets`] (Task 8), [`registry`] (Task 9), [`listen`]
 //! (Task 10) — plus [`config`], which landed whole in Task 1 — [`client`] (Task 13), and
-//! [`Listener`] itself (Task 11, this module's own item), which assembles all of the above:
-//! `Listener::bind` performs spec §6.5's daemon-side steps 1-3, and `Listener::run` performs
-//! steps 5-6, running the six-step handshake pipeline (spec §4.1: parse → fence → route → auth
-//! → serve, Amendment A16) on a transient thread per accepted socket and driving
+//! [`Listener`] itself (Tasks 11-12, this module's own item), which assembles all of the
+//! above: `Listener::bind` performs spec §6.5's daemon-side steps 1-3, and `Listener::run`
+//! performs steps 5-6, running the six-step handshake pipeline (spec §4.1: parse → fence →
+//! route → auth → serve, Amendment A16) on a transient thread per accepted socket and driving
 //! `server::transport::serve` from the dispatch thread for whichever one connection is
 //! admitted at a time (spec §2.3).
+//!
+//! `Listener::run` also owns the daemon's exit (Task 12, spec §6.6): it returns — a clean
+//! return, never `std::process::exit` — once `admitted_rx.recv_timeout(IDLE_TICK)` has timed
+//! out `IDLE_SHUTDOWN / IDLE_TICK` consecutive times with no admission since the last one. The
+//! "no admitted connection" half of that predicate is the loop's own `Ok`/`Err(Timeout)` split;
+//! the "no running turn" half needs no separate signal from `core`, and no change to Global
+//! Constraint 3, because dispatch cannot reach `recv_timeout` again until
+//! `server::transport::serve` returns, whatever `serve` is doing meanwhile — idle-reading the
+//! next line, or all the way through a `turn/submit`. That conjunct is *implied* today by
+//! Global Constraint 4's one-admitted-connection limit (a turn cannot start without a
+//! connection, and a client that disconnects mid-turn still leaves `run` blocked inside
+//! `serve` until the turn closes durably, server-crate.md §6.4.3's disconnect row) but must
+//! not be deleted as dead code: it stops being implied the moment gui.md §8 item 2
+//! multiplexes connections and a turn can outlive the connection that started it, which is
+//! exactly when jcode's own failure mode — a headless mid-turn session `process::exit`-ed out
+//! from under itself at five minutes — becomes reachable here too. See `Listener::run`'s own
+//! doc for the same reasoning at the call site.
+//!
+//! That discipline — `server: &mut Server` never crossing a thread boundary — is enforced by
+//! this crate alone, not by the type system (Amendment A32, review 2026-08-24, correcting
+//! Global Constraint 1): `Server` compiles as `Send` (its own field is
+//! `controls: Option<ControlInbox>`; the `Rc<RefCell<ControlInbox>>` Global Constraint 1 once
+//! cited as the reason `Server` "is therefore not `Send`" lives only in
+//! `LiveControls`/`ChannelApprover`, both scoped to a single `dispatch_submit_turn` stack
+//! frame inside `hephaestus_server`, never stored on `Server` itself — see
+//! `tests::server_itself_compiles_as_send`). Nothing but `Listener::run` never handing
+//! `server` to a second thread keeps the "no running turn" conjunct above true, which is the
+//! whole reason it must stay written down rather than deleted as dead code the compiler would
+//! flag if broken.
 //!
 //! A later pass (J3, J4, J5/S1, S2; review 2026-08-24) closed three duplications an adversarial
 //! review found between this file, `assets.rs`, `registry.rs` and `client.rs`: the `--assets
@@ -221,6 +250,23 @@ impl std::error::Error for GatewayError {}
 // Listener
 // ---------------------------------------------------------------------------------------
 
+/// One idle-clock event [`Listener::run`] reports to a test-installed probe
+/// ([`Listener::set_idle_tick_probe_for_test`], Task 12): [`IdleClockEvent::Tick`] once per
+/// consecutive `recv_timeout` timeout with no admission since the last one,
+/// [`IdleClockEvent::Reset`] once per admission — the same two events the idle-shutdown
+/// predicate itself is built from (this module's own doc, spec §6.6). Lets a test locate
+/// exactly where in the stream an admission reset the clock and count ticks strictly after
+/// it, instead of inferring a count from wall-clock timing (Global Constraint 15).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IdleClockEvent {
+    /// A consecutive idle timeout fired: no connection has been admitted since the last
+    /// [`IdleClockEvent::Reset`] (or since `run` started, if none has fired yet).
+    Tick,
+    /// A connection was just admitted — the idle clock restarts counting from here (spec
+    /// §6.6), sent before `server::transport::serve` is even called.
+    Reset,
+}
+
 /// Owns the bound socket, the per-boot secret, and everything else spec §6.5's daemon-side
 /// steps need — the crate's one long-lived, `run`-blocking type (plan Task 11).
 ///
@@ -237,11 +283,17 @@ pub struct Listener {
     fence: FenceConfig,
     config: GatewayConfig,
     /// The exact bytes `registry::publish` returned (S9's own reasoning, `registry.rs`):
-    /// Task 12's compare-and-delete needs the caller's own copy of what it published, not a
-    /// re-serialization that might drift from it. Unread by Task 11 itself — the seam Task
-    /// 12 builds on.
-    #[allow(dead_code)]
+    /// [`Listener::shutdown_idle`]'s compare-and-delete needs the caller's own copy of what
+    /// it published, not a re-serialization that might drift from it (spec §6.3, §6.6).
     published: Vec<u8>,
+    /// The idle clock's tick interval — `config::IDLE_TICK` (10s) by default, overridable
+    /// through [`Listener::set_idle_tick_for_test`] (Task 12). `run` reads this field once per
+    /// loop iteration (`admitted_rx.recv_timeout`), never the bare constant directly, which is
+    /// what makes the override possible.
+    idle_tick: Duration,
+    /// Test-only observation hook for the idle clock (Task 12) — `None` on every production
+    /// path. See [`Listener::set_idle_tick_probe_for_test`].
+    idle_tick_probe: Option<mpsc::Sender<IdleClockEvent>>,
 }
 
 impl Listener {
@@ -317,6 +369,8 @@ impl Listener {
             fence,
             config,
             published,
+            idle_tick: config::IDLE_TICK,
+            idle_tick_probe: None,
         })
     }
 
@@ -330,16 +384,75 @@ impl Listener {
         self.addr
     }
 
+    /// Overrides the idle clock's tick interval — `config::IDLE_TICK` (10s) by default — a
+    /// TEST seam only, following the pattern `Server::set_approval_timeout` established
+    /// (`crates/server/src/dispatch.rs:391`, server-split-plan.md Task 10: "inject a short
+    /// test timeout through the... constructor, never a 30-minute test"). Global Constraint 15
+    /// forbids a test waiting out even one real `IDLE_TICK`, let alone the several consecutive
+    /// ticks an idle-shutdown test needs. Must be called before [`Listener::run`], whose loop
+    /// reads `self.idle_tick` fresh on every iteration; no production path calls this — `cli`
+    /// (Task 14) never sees a `Listener` before handing it straight to `run`.
+    pub fn set_idle_tick_for_test(&mut self, tick: Duration) {
+        self.idle_tick = tick;
+    }
+
+    /// Installs a test-only observer of the idle clock (Task 12): `run` sends
+    /// [`IdleClockEvent::Tick`]/[`IdleClockEvent::Reset`] over `probe`, in order, as they
+    /// happen — letting a test locate exactly where an admission reset the clock and count
+    /// ticks strictly after it, rather than inferring a count from wall-clock timing (Global
+    /// Constraint 15; see `tests::admission_then_disconnect_resets_the_idle_clock_by_tick_count`
+    /// for the technique this enables). Must be called before [`Listener::run`]. No production
+    /// path calls this.
+    pub fn set_idle_tick_probe_for_test(&mut self, probe: mpsc::Sender<IdleClockEvent>) {
+        self.idle_tick_probe = Some(probe);
+    }
+
     /// Runs the daemon (spec §6.5 steps 4-6, this crate's own half): starts the accept
     /// thread (census thread 1) and then becomes the dispatch thread (census thread 2)
-    /// itself, looping on `admitted_rx.recv_timeout(config::IDLE_TICK)` — the same timer
-    /// Task 12's idle clock drives (this task wires the tick and leaves the seam; it does
-    /// not act on it) — and calling `server::transport::serve` for each admitted connection,
-    /// the same call `cli::run_tui` makes over pipes (`crates/cli/src/main.rs`).
+    /// itself, looping on `admitted_rx.recv_timeout(self.idle_tick)` (`config::IDLE_TICK`,
+    /// 10s, unless a test overrode it — [`Listener::set_idle_tick_for_test`]) and calling
+    /// `server::transport::serve` for each admitted connection, the same call `cli::run_tui`
+    /// makes over pipes (`crates/cli/src/main.rs`).
     ///
     /// `server` never crosses a thread boundary (Global Constraint 1): this function's own
-    /// caller's thread is dispatch, for the whole of this call. **This call does not return in
-    /// this task** (Task 12 adds the idle-shutdown return).
+    /// caller's thread is dispatch, for the whole of this call. Upheld by discipline -- this
+    /// function's own single-threaded contract, the only place `server: &mut Server` is ever
+    /// named -- not by the type system: `Server` itself compiles as `Send`
+    /// (`controls: Option<ControlInbox>`, `crates/server/src/dispatch.rs:284`); the
+    /// `Rc<RefCell<ControlInbox>>` Global Constraint 1 used to cite as the reason lives only
+    /// in `LiveControls`/`ChannelApprover`, both scoped to a single `dispatch_submit_turn`
+    /// stack frame (`crates/server/src/controls.rs:523,549` -- see
+    /// `tests::server_itself_compiles_as_send` and Amendment A32). Nothing but this crate's
+    /// own choice keeps `Server` on one thread, which is exactly why the "no running turn"
+    /// conjunct below is a rule worth stating and keeping, not dead weight the compiler would
+    /// flag if it were ever violated.
+    ///
+    /// **Idle shutdown (Task 12, spec §6.6).** The predicate: `recv_timeout` has timed out —
+    /// no connection was admitted — `self.config.idle_shutdown`-many consecutive times since
+    /// the last admission (`None` disables this entirely: `--idle-shutdown off`). Once it
+    /// fires, this function best-effort compare-and-deletes its own registry entry
+    /// ([`Listener::shutdown_idle`]) and returns `Ok(())` — a clean return, never
+    /// `std::process::exit` (spec §6.6's own ruling on jcode's mechanism, refused even though
+    /// its 300s number is kept — see `config::IDLE_SHUTDOWN`'s own `PROVENANCE:` comment).
+    ///
+    /// The predicate's "no admitted connection" half is this loop's own `Ok`/`Err(Timeout)`
+    /// split, counted below. Its "no running turn" half needs no separate signal: this
+    /// function's own loop cannot reach `recv_timeout` again until `server::transport::serve`
+    /// returns, whatever `serve` is doing meanwhile — idle-reading the next line, or all the
+    /// way through a `turn/submit` — so an admitted connection blocks the idle clock
+    /// unconditionally, not only while a turn happens to be running. **Do not delete the "no
+    /// running turn" half as dead code:** under Global Constraint 4's one-admitted-connection
+    /// limit it is *implied* by "no admitted connection" today — a turn cannot start without
+    /// one, and a client that disconnects mid-turn still leaves this function blocked inside
+    /// `serve` until the turn closes durably (server-crate.md §6.4.3's disconnect row,
+    /// `crates/server/src/transport.rs:206-232`) — but it stops being implied the moment
+    /// gui.md §8 item 2 multiplexes connections and a turn can outlive the connection that
+    /// started it. Spec §6.6 states the conjunct because that is exactly when jcode's own
+    /// failure mode — a headless mid-turn session `process::exit`-ed out from under itself at
+    /// five minutes — becomes reachable here too.
+    ///
+    /// An admission resets the clock (the `Ok` arm below, before `serve` is even called): spec
+    /// §6.6 counts idle time since the *last* admission, not since this function started.
     ///
     /// The loop below also has a `RecvTimeoutError::Disconnected` arm, documented as "returns
     /// if the accept thread's `Sender` drops." **That arm is dead code today** (S6, security
@@ -382,9 +495,27 @@ impl Listener {
         // do on every platform anyway.
         thread::spawn(move || accept_loop(accept_tcp, accept_ctx, accept_limiter));
 
+        // Task 12 (spec §6.6): `None` when `--idle-shutdown off`, so the loop below never
+        // shuts down on its own; `Some(n)` is how many CONSECUTIVE `self.idle_tick`-spaced
+        // timeouts, with no admission in between, make up one full `idle_shutdown` window
+        // (`ticks_for_window`, Amendment A11). `consecutive_idle_ticks` is this run's own
+        // count since the last admission — reset to zero the instant one arrives, below.
+        let ticks_to_shutdown = self
+            .config
+            .idle_shutdown
+            .map(|window| ticks_for_window(window, self.idle_tick));
+        let mut consecutive_idle_ticks: u64 = 0;
+
         loop {
-            match admitted_rx.recv_timeout(config::IDLE_TICK) {
+            match admitted_rx.recv_timeout(self.idle_tick) {
                 Ok(conn) => {
+                    // An admission resets the idle clock (spec §6.6) — before `serve` is even
+                    // called, so the reset does not depend on how the connection turns out.
+                    consecutive_idle_ticks = 0;
+                    if let Some(probe) = &self.idle_tick_probe {
+                        let _ = probe.send(IdleClockEvent::Reset);
+                    }
+
                     // Never defused: the flag clears when `serve` returns, errors, OR
                     // *panics* — see `OnDrop`'s own doc for why that distinction matters.
                     let _guard = OnDrop::new(|| ctx.busy.store(false, Ordering::SeqCst));
@@ -395,9 +526,19 @@ impl Listener {
                     }
                 }
                 Err(mpsc::RecvTimeoutError::Timeout) => {
-                    // Task 12's idle-shutdown predicate hooks in here (spec §6.6): "no
-                    // admitted connection AND no running turn for IDLE_SHUTDOWN". This task
-                    // wires the tick and leaves the seam; it does not return on its own.
+                    if let Some(probe) = &self.idle_tick_probe {
+                        let _ = probe.send(IdleClockEvent::Tick);
+                    }
+                    // Task 12's idle-shutdown predicate (spec §6.6): "no admitted connection
+                    // AND no running turn for IDLE_SHUTDOWN" — see this function's own doc for
+                    // why the "no running turn" half needs no separate signal here.
+                    if let Some(threshold) = ticks_to_shutdown {
+                        consecutive_idle_ticks += 1;
+                        if consecutive_idle_ticks >= threshold {
+                            self.shutdown_idle();
+                            return Ok(());
+                        }
+                    }
                 }
                 Err(mpsc::RecvTimeoutError::Disconnected) => {
                     // Unreachable today — see this function's own doc (S6). Kept as a fail-safe
@@ -410,6 +551,45 @@ impl Listener {
                     ));
                 }
             }
+        }
+    }
+
+    /// Task 12's shutdown action, once the idle predicate fires: a best-effort compare-and-
+    /// delete of this daemon's own registry entry, using the EXACT bytes [`Listener::bind`]
+    /// published (`self.published`) — never a re-serialization that could drift from it (see
+    /// that field's own doc). Best-effort, mirroring `registry::publish`'s own tmp-file
+    /// cleanup (`registry.rs`): this daemon's decision to exit does not depend on the delete
+    /// succeeding, and `Err(RegistryError::Changed)` in particular means someone else's record
+    /// is at this key now, which — by design — is left untouched (spec: "Shutdown is a clean
+    /// return from `Listener::run`," never conditioned on registry cleanup succeeding; spec
+    /// §6.3 and `tests::idle_shutdown_compare_and_deletes_a_replaced_record_survives` both
+    /// require exactly this `Changed` swallow).
+    ///
+    /// A record left behind by a genuine I/O failure here is **not** reliably recognized by
+    /// `registry::discover`'s own staleness check (spec §6.4) — an earlier version of this doc
+    /// claimed it was, disproved directly (review 2026-08-24): with `daemons/` at mode `0500`
+    /// the unlink fails, this function still returns having changed nothing on disk, and
+    /// `discover` then reports `Live`, not `Stale`, because §6.4's probe is `GET /healthz`
+    /// against the record's own `endpoint` — it never inspects the file itself, only whether
+    /// something answers. Staleness recognition therefore depends on the **socket** going
+    /// quiet, not on this delete succeeding.
+    ///
+    /// **Precondition this function relies on its caller to uphold:** the process must exit
+    /// promptly once `Listener::run` returns, so the leaked record's `endpoint` stops
+    /// answering `/healthz` on its own and `discover`'s staleness check has something to
+    /// recognize the next time someone looks. `Listener::run` neither enforces that on its
+    /// caller nor could — it only returns, it does not exit the process (spec §6.6's own
+    /// ruling, refusing jcode's `process::exit` mechanism). The swallow above is still safe
+    /// in practice: on a genuine I/O failure here the daemon is exiting anyway, since this
+    /// function is only ever called from `run`'s own idle-shutdown return path, immediately
+    /// before that `return Ok(())`. Logged rather than silently swallowed either way, matching
+    /// every other best-effort cleanup in this crate — a failure this function cannot recover
+    /// from is still one worth a human being able to find in `daemons/<key>.log`.
+    fn shutdown_idle(&self) {
+        let cwd = cwd_string(&self.config);
+        if let Err(e) = registry::remove_if_unchanged(&self.config.state_dir, &cwd, &self.published)
+        {
+            eprintln!("gateway: idle shutdown: registry cleanup for {cwd}: {e}");
         }
     }
 }
@@ -436,6 +616,53 @@ fn is_bindable_loopback(ip: IpAddr) -> bool {
 /// silently break if the two were derived separately.
 fn cwd_string(config: &GatewayConfig) -> String {
     config.cwd.to_string_lossy().into_owned()
+}
+
+/// The number of consecutive `tick`-spaced timeouts that make up one `window` (spec §6.6),
+/// rounded UP so a fractional remainder never shortens the configured window: the earliest a
+/// `recv_timeout(tick)`-driven clock can know `window` has elapsed is the first tick at which
+/// `elapsed_ticks * tick >= window`.
+///
+/// Amendment A11: the plan's own Task 12 prose wrote this as `IDLE_SHUTDOWN / IDLE_TICK`,
+/// which does not compile — `Duration` implements `Div<u32>`, not `Div<Duration>`. This divides
+/// through `u128` nanoseconds rather than either of A11's two suggested fixes (`.as_secs()` or
+/// `div_duration_f64`): `config::IDLE_TICK`/`config::IDLE_SHUTDOWN` themselves stay `Duration`
+/// either way (A11's own condition), but `.as_secs()` truncates any *injected* sub-second tick
+/// to zero — and this crate's tests inject millisecond ticks throughout, never waiting out the
+/// real 10s constant (Global Constraint 15) — which would divide by zero; nanoseconds are
+/// exact for both the real constants and every injected test value, with no float involved.
+///
+/// `tick` is assumed strictly positive — `Listener::run`'s own `tick` is always
+/// `config::IDLE_TICK` or a value a test installed through `set_idle_tick_for_test`, never
+/// zero. Misuse is caught by `debug_assert!` rather than left to the 1ns floor below to paper
+/// over silently (review 2026-08-24): an earlier version of this doc called that floor "a
+/// wrong-but-finite answer... preferable to a division panic," which undersold the actual
+/// failure mode. This function's own division cannot panic either way, floor or not — the
+/// real hazard is one level up, in `Listener::run`'s `admitted_rx.recv_timeout(tick)`, which
+/// does not panic on `Duration::ZERO` either, it **spins**: measured at roughly 15 million
+/// timeouts per second, so a zero tick against the real `IDLE_SHUTDOWN` (300s) would need on
+/// the order of 3×10^11 ticks to reach threshold — about 5.6 hours of a fully pegged core, not
+/// a clean, cheap "wrong but finite" answer. The floor stays as defense in depth for a release
+/// build, where `debug_assert!` compiles out — a wrong-but-finite tick count is still
+/// preferable to an actual divide-by-zero panic in that configuration — but the
+/// `debug_assert!` is what actually catches the misuse in every test and debug build, long
+/// before it could spin a core for hours.
+fn ticks_for_window(window: Duration, tick: Duration) -> u64 {
+    debug_assert!(
+        !tick.is_zero(),
+        "ticks_for_window: tick must be nonzero -- a zero tick doesn't panic here, it makes \
+         Listener::run's recv_timeout(tick) spin at millions of calls/sec instead of ever \
+         blocking (see this function's own doc)"
+    );
+    let tick_nanos = tick.as_nanos().max(1);
+    let window_nanos = window.as_nanos();
+    // `div_ceil` on `u128` never overflows here (`window_nanos` is itself a `u128`), but the
+    // result can still exceed `u64::MAX` -- `Duration::MAX` against a 1s tick divides up to
+    // exactly `2^64`, one past `u64::MAX`. An earlier version of this line converted with a
+    // bare `as u64`, which truncates instead of saturating: `2^64 as u64` wraps to `0`, turning
+    // a "never" shutdown threshold into "shut down on the very first tick" (review 2026-08-24).
+    // `try_from` plus a saturating fallback keeps an enormous-but-finite window enormous.
+    u64::try_from(window_nanos.div_ceil(tick_nanos)).unwrap_or(u64::MAX)
 }
 
 // ---------------------------------------------------------------------------------------
@@ -1157,6 +1384,25 @@ mod tests {
         assert!(ws.get_ref().get_ref().is_empty());
     }
 
+    /// Global Constraint 1 (`docs/plans/gateway-crate-plan.md`) used to justify "`Server`
+    /// never crosses a thread boundary" by claiming `Server` "holds an
+    /// `Rc<RefCell<ControlInbox>>` during a turn... and is therefore not `Send`" -- false
+    /// (Amendment A32, review 2026-08-24): `Server`'s own field is `controls:
+    /// Option<ControlInbox>` (`crates/server/src/dispatch.rs:284`), and the
+    /// `Rc<RefCell<ControlInbox>>` lives only in `LiveControls`/`ChannelApprover`
+    /// (`crates/server/src/controls.rs:523`, `:549`), both scoped to a single
+    /// `dispatch_submit_turn` stack frame. This is a compile-time pin of the corrected fact,
+    /// not a mutation-provable one -- there is no code path to break here, only a claim to
+    /// keep honest the next time `Server`'s fields change shape. See `Listener::run`'s own
+    /// doc and this file's module doc for where the corrected reasoning actually matters: the
+    /// "no running turn" conjunct (Task 12, spec §6.6) is upheld by this crate's own
+    /// single-threaded dispatch discipline, not by the type system.
+    #[test]
+    fn server_itself_compiles_as_send() {
+        fn assert_send<T: Send>() {}
+        assert_send::<hephaestus_server::Server>();
+    }
+
     // -- GatewayConfig / GatewayError (plan Task 10) -------------------------------------
 
     fn sample_config() -> GatewayConfig {
@@ -1273,6 +1519,13 @@ mod tests {
         state_dir: PathBuf,
         cwd: PathBuf,
         db: PathBuf,
+        /// `Listener::run`'s own return value, sent the instant it returns (Task 12's idle
+        /// shutdown is the only way it does, today). A repeatable, non-consuming way to ask
+        /// "has it returned yet" — `recv_timeout`/`try_recv` may be called any number of
+        /// times, unlike `JoinHandle<T>::join`, which is exactly why a test that needs to
+        /// check twice (once expecting NOT YET, later expecting yes — Task 12's "turn in
+        /// flight" test) uses this instead of a join handle.
+        done: mpsc::Receiver<Result<(), GatewayError>>,
     }
 
     fn spawn_daemon() -> RunningDaemon {
@@ -1280,6 +1533,19 @@ mod tests {
     }
 
     fn spawn_daemon_with(customize: impl FnOnce(&mut GatewayConfig)) -> RunningDaemon {
+        spawn_daemon_with_listener(customize, |_| {})
+    }
+
+    /// [`spawn_daemon_with`], plus a chance to customize the bound [`Listener`] itself before
+    /// `run` starts — Task 12's `set_idle_tick_for_test`/`set_idle_tick_probe_for_test` are
+    /// seams on `Listener`, not on `GatewayConfig`, since they only make sense between `bind`
+    /// returning and `run` starting, which a test (like any real caller) has no `Listener` to
+    /// reach any earlier. `spawn_daemon`/`spawn_daemon_with` delegate here with a no-op
+    /// listener customizer, so every existing test's fixture call is unchanged.
+    fn spawn_daemon_with_listener(
+        customize_config: impl FnOnce(&mut GatewayConfig),
+        customize_listener: impl FnOnce(&mut Listener),
+    ) -> RunningDaemon {
         let state_dir = unique_temp_path("daemon-state");
         let cwd = unique_temp_path("daemon-cwd");
         let db = cwd.join("hephaestus.db");
@@ -1292,9 +1558,10 @@ mod tests {
             dev_origin: None,
             idle_shutdown: None,
         };
-        customize(&mut config);
+        customize_config(&mut config);
 
-        let listener = Listener::bind(config).expect("bind must succeed for a fresh state_dir");
+        let mut listener = Listener::bind(config).expect("bind must succeed for a fresh state_dir");
+        customize_listener(&mut listener);
         let addr = listener.local_addr();
         let secret_hex = read_published_secret_hex(&state_dir, &cwd.to_string_lossy());
 
@@ -1303,8 +1570,10 @@ mod tests {
             .expect("opening a fresh SessionStore must succeed");
         let mut server = Server::new(store);
 
+        let (done_tx, done_rx) = mpsc::channel();
         thread::spawn(move || {
-            let _ = listener.run(&mut server);
+            let result = listener.run(&mut server);
+            let _ = done_tx.send(result);
         });
 
         RunningDaemon {
@@ -1313,6 +1582,7 @@ mod tests {
             state_dir,
             cwd,
             db,
+            done: done_rx,
         }
     }
 
@@ -2276,6 +2546,374 @@ mod tests {
         assert!(
             reply.contains("\"id\":1") && reply.contains("\"result\""),
             "expected a successful reply to the pipelined initialize, got: {reply}"
+        );
+    }
+
+    // -- `ticks_for_window` and the production idle configuration (hardening, review
+    // 2026-08-24) --------------------------------------------------------------------------
+
+    /// Every window in the rest of this suite is an exact multiple of its tick, which leaves
+    /// `div_ceil` indistinguishable from truncating division (`window_nanos / tick_nanos`) --
+    /// both give the same answer on an exact multiple. Pins the rounding direction directly on
+    /// a window that is NOT a multiple of its tick: `301s` needs 31 ticks of `10s` each to
+    /// cover it (`30 * 10s = 300s` is one second short), never 30.
+    #[test]
+    fn ticks_for_window_rounds_up_a_non_multiple_window() {
+        assert_eq!(
+            ticks_for_window(Duration::from_secs(301), Duration::from_secs(10)),
+            31,
+            "301s does not divide evenly by a 10s tick -- the remainder must round UP to 31 \
+             ticks, not truncate down to 30"
+        );
+    }
+
+    /// `Duration::MAX` divided by a 1s tick is exactly `2^64` ticks once rounded up, one past
+    /// `u64::MAX` -- an earlier version of this function converted the `u128` result with a
+    /// bare `as u64`, which truncates: `2^64 as u64` wraps to `0`, turning a window meant to
+    /// mean "never" into a threshold that fires on the very first tick. Pins the fix: an
+    /// overflowing tick count saturates to `u64::MAX`, never wraps.
+    #[test]
+    fn ticks_for_window_saturates_instead_of_wrapping_on_an_enormous_window() {
+        assert_eq!(
+            ticks_for_window(Duration::MAX, Duration::from_secs(1)),
+            u64::MAX,
+            "an overflowing tick count must saturate to u64::MAX, never wrap to 0"
+        );
+    }
+
+    /// Nothing else in this suite ever calls `ticks_for_window` with the real, unconfigured
+    /// production constants, and nothing else pins that a freshly bound `Listener` actually
+    /// carries `config::IDLE_TICK` before a test seam overrides it -- changing
+    /// `Listener::bind`'s default `idle_tick` field to `Duration::from_nanos(1)` broke no test
+    /// (review 2026-08-24). Pins both: the ratio a real daemon would use
+    /// (`IDLE_SHUTDOWN / IDLE_TICK` = `300s / 10s` = 30 ticks), and that `bind` actually wires
+    /// `config::IDLE_TICK` in, not an ad hoc value only tests happen to override.
+    #[test]
+    fn production_idle_configuration_is_pinned() {
+        assert_eq!(
+            ticks_for_window(config::IDLE_SHUTDOWN, config::IDLE_TICK),
+            30,
+            "IDLE_SHUTDOWN / IDLE_TICK must be 300s / 10s = 30 ticks"
+        );
+
+        let state_dir = unique_temp_path("idle-tick-default-state");
+        let cwd = unique_temp_path("idle-tick-default-cwd");
+        let config = GatewayConfig {
+            bind: "127.0.0.1:0".parse().unwrap(),
+            db: cwd.join("hephaestus.db"),
+            cwd,
+            state_dir,
+            assets_dir: None,
+            dev_origin: None,
+            idle_shutdown: None,
+        };
+        let listener = Listener::bind(config).expect("bind must succeed for a fresh state_dir");
+        assert_eq!(
+            listener.idle_tick,
+            config::IDLE_TICK,
+            "a freshly bound Listener must default to config::IDLE_TICK, not an ad hoc value"
+        );
+    }
+
+    // -- Idle shutdown and the registry lifecycle (Task 12, spec §6.6) --------------------
+
+    /// `daemons/<key>.json`'s path under `state_dir` for `cwd` — the same construction
+    /// `read_published_secret_hex` and `bind_twice_same_cwd_...` above already inline;
+    /// factored here because the tests below need it standalone, to check existence/content
+    /// rather than to decode a whole record.
+    fn registry_record_path(state_dir: &Path, cwd: &str) -> PathBuf {
+        state_dir
+            .join("daemons")
+            .join(format!("{}.json", registry::key_for_cwd(cwd)))
+    }
+
+    /// Plan Task 12, test 1: constructed with `--idle-shutdown 0` and an injected `IDLE_TICK`,
+    /// `run` returns and the registry entry is gone, with no connection ever admitted.
+    #[test]
+    fn idle_shutdown_zero_with_no_admission_returns_and_clears_the_registry() {
+        let daemon = spawn_daemon_with_listener(
+            |config| config.idle_shutdown = Some(Duration::ZERO),
+            |listener| listener.set_idle_tick_for_test(Duration::from_millis(20)),
+        );
+
+        let result = daemon
+            .done
+            .recv_timeout(Duration::from_secs(2))
+            .expect("run must return well within 2s of a zero idle-shutdown window");
+        assert!(
+            result.is_ok(),
+            "a zero idle-shutdown window must return Ok, got {result:?}"
+        );
+
+        let record_path = registry_record_path(&daemon.state_dir, &daemon.cwd.to_string_lossy());
+        assert!(
+            !record_path.exists(),
+            "the registry entry must be gone after an idle shutdown"
+        );
+    }
+
+    /// Plan Task 12, test 2: with an injected short `IDLE_SHUTDOWN`, a connection admitted and
+    /// then closed resets the clock -- `run` returns only after the FULL window following the
+    /// disconnect. Proven by counting `IdleClockEvent`s off `set_idle_tick_probe_for_test`,
+    /// never by timing wall-clock elapsed (Global Constraint 15).
+    ///
+    /// The test forces at least one idle tick to fire BEFORE admitting the connection (the
+    /// `assert_eq!` immediately below), so a buggy `run` that forgot to reset
+    /// `consecutive_idle_ticks` on admission predicts a DIFFERENT total than a correct one:
+    /// carrying a nonzero pre-admission count across the missing reset means the buggy path
+    /// only needs `ticks_needed` MINUS that count after the `Reset`, so the loop further down
+    /// would then time out waiting for a tick that never comes. An earlier version of this
+    /// test skipped the forced tick and argued the same catch worked "regardless of how many
+    /// pre-connection ticks there happened to be" -- false, and disproved by mutation (review
+    /// 2026-08-24: deleting the `consecutive_idle_ticks = 0;` reset left all 365 tests
+    /// passing). The reason: admission lands well inside the FIRST tick in practice (~739us
+    /// into a 30ms tick, measured), so the pre-admission count was always zero, the subtrahend
+    /// the buggy path would have subtracted was always zero too, and both paths predicted the
+    /// identical post-Reset count. Forcing a nonzero pre-admission count is what makes the two
+    /// paths actually diverge.
+    ///
+    /// A second assertion, after the tick-count loop, closes a separate gap: that loop alone
+    /// only bounds the shutdown from below (it fails if a tick is missing, not if an extra one
+    /// sneaks in), so a threshold check off by one in the wrong direction
+    /// (`consecutive_idle_ticks > threshold` instead of `>=`) would fire shutdown one tick
+    /// LATE and still pass. The probe channel disconnecting -- `run` returning drops this
+    /// `Listener`, and the probe `Sender` with it -- right after the expected tick count, with
+    /// no further `Tick` observable first, is what pins shutdown to tick `ticks_needed`
+    /// EXACTLY.
+    #[test]
+    fn admission_then_disconnect_resets_the_idle_clock_by_tick_count() {
+        let tick = Duration::from_millis(30);
+        let ticks_needed: u32 = 4;
+        let (probe_tx, probe_rx) = mpsc::channel::<IdleClockEvent>();
+
+        let daemon = spawn_daemon_with_listener(
+            |config| config.idle_shutdown = Some(tick * ticks_needed),
+            |listener| {
+                listener.set_idle_tick_for_test(tick);
+                listener.set_idle_tick_probe_for_test(probe_tx);
+            },
+        );
+
+        // Force at least one idle tick to fire before admitting the connection -- see this
+        // test's own doc for why a zero pre-admission count would let a missing reset hide.
+        assert_eq!(
+            probe_rx.recv_timeout(Duration::from_secs(2)),
+            Ok(IdleClockEvent::Tick),
+            "expected one idle tick before admitting"
+        );
+
+        // Admit a connection, then immediately close it -- any FURTHER idle ticks fired before
+        // this (scheduling could let more than the one forced above land) do not matter; only
+        // what happens strictly after the `Reset` this admission produces does.
+        let request = rpc_upgrade_request(daemon.addr.port(), &daemon.secret_hex);
+        let (stream, head, _) = send_and_read_head(daemon.addr, &request, Duration::from_secs(2));
+        assert!(
+            head.starts_with("HTTP/1.1 101"),
+            "admission must succeed: {head}"
+        );
+        drop(stream); // The release: `serve`'s reader thread observes EOF and returns.
+
+        // Skip past any further pre-admission ticks and the `Reset` itself -- deterministic
+        // regardless of how many ticks happened to fire before the connection, or how
+        // scheduling landed.
+        let skip_deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            assert!(
+                Instant::now() < skip_deadline,
+                "never observed the idle clock's Reset event within 5s of admitting a connection"
+            );
+            match probe_rx.recv_timeout(Duration::from_secs(1)) {
+                Ok(IdleClockEvent::Reset) => break,
+                Ok(IdleClockEvent::Tick) => continue,
+                Err(e) => panic!("idle tick probe ended before a Reset arrived: {e}"),
+            }
+        }
+
+        // Exactly `ticks_needed` consecutive Ticks must follow -- the FULL window, counted
+        // from the reset, not a partial remainder left over from before the connection.
+        for n in 1..=ticks_needed {
+            match probe_rx.recv_timeout(Duration::from_secs(2)) {
+                Ok(IdleClockEvent::Tick) => {}
+                Ok(IdleClockEvent::Reset) => panic!("unexpected second Reset at tick {n}"),
+                Err(e) => panic!("expected idle tick {n} of {ticks_needed} within 2s: {e}"),
+            }
+        }
+
+        // Shutdown must fire on tick `ticks_needed` EXACTLY, never one tick late: `run`
+        // returns (dropping this `Listener`, and the probe `Sender` with it) the instant the
+        // loop above's last Tick reaches the threshold, so no further event may arrive here.
+        match probe_rx.recv_timeout(Duration::from_secs(2)) {
+            Err(mpsc::RecvTimeoutError::Disconnected) => {}
+            other => panic!(
+                "expected the idle-tick probe to disconnect right after tick {ticks_needed} \
+                 (run returning and dropping the Listener), with no further tick -- got \
+                 {other:?}, i.e. shutdown fired late"
+            ),
+        }
+
+        let result = daemon
+            .done
+            .recv_timeout(Duration::from_secs(2))
+            .expect("run must return promptly once the full post-reset window has elapsed");
+        assert!(
+            result.is_ok(),
+            "expected a clean idle shutdown, got {result:?}"
+        );
+    }
+
+    /// Plan Task 12, test 3: `run` does not return while a connection is admitted, even
+    /// through a `turn/submit` round trip -- released by the test (dropping the WebSocket),
+    /// never by a timer. A bare `Server` has no providers, so the submitted turn fails fast
+    /// (`NoProvidersConfigured`, `crates/server/src/dispatch.rs`) -- irrelevant to what this
+    /// test proves: `Listener::run`'s own loop cannot reach `recv_timeout` again until `serve`
+    /// returns, whatever `serve` is doing meanwhile, so the admitted connection alone is
+    /// enough to block the idle clock, whether or not the request round trip inside it
+    /// succeeds.
+    #[test]
+    fn run_does_not_return_while_a_turn_submit_holds_the_connection_open() {
+        let tick = Duration::from_millis(30);
+        let ticks_needed: u32 = 3;
+
+        let daemon = spawn_daemon_with_listener(
+            |config| config.idle_shutdown = Some(tick * ticks_needed),
+            |listener| listener.set_idle_tick_for_test(tick),
+        );
+
+        let request = rpc_upgrade_request(daemon.addr.port(), &daemon.secret_hex);
+        let (stream, head, leftover) =
+            send_and_read_head(daemon.addr, &request, Duration::from_secs(2));
+        assert!(
+            head.starts_with("HTTP/1.1 101"),
+            "admission must succeed: {head}"
+        );
+        stream
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .expect("set_read_timeout");
+        let mut ws_client = tungstenite::protocol::WebSocket::from_partially_read(
+            stream,
+            leftover,
+            tungstenite::protocol::Role::Client,
+            None,
+        );
+
+        let initialize = format!(
+            r#"{{"jsonrpc":"2.0","id":1,"method":"initialize","params":{{"protocol_version":{PROTOCOL_VERSION},"client":"gateway-task12-test"}}}}"#,
+        );
+        ws_client
+            .send(tungstenite::Message::text(initialize))
+            .expect("send initialize");
+        let _ = loop {
+            match ws_client.read().expect("read the initialize reply") {
+                tungstenite::Message::Text(text) => break text,
+                tungstenite::Message::Ping(_) | tungstenite::Message::Pong(_) => continue,
+                other => panic!("expected a text frame, got {other:?}"),
+            }
+        };
+
+        // A nonexistent session is enough: `dispatch_submit_turn` looks it up and fails fast
+        // (`store_error`) before ever reaching the ingredients-missing check -- either way, a
+        // reply arrives and the CONNECTION is what matters here, not the turn's own outcome.
+        let submit_turn = r#"{"jsonrpc":"2.0","id":2,"method":"turn/submit","params":{"session":"nonexistent-task-12-session","content":[]}}"#;
+        ws_client
+            .send(tungstenite::Message::text(submit_turn))
+            .expect("send turn/submit");
+        let _ = loop {
+            match ws_client.read().expect("read the turn/submit reply") {
+                tungstenite::Message::Text(text) => break text,
+                tungstenite::Message::Ping(_) | tungstenite::Message::Pong(_) => continue,
+                other => panic!("expected a text frame, got {other:?}"),
+            }
+        };
+
+        // The connection is still open (never dropped) -- enough idle-tick time for a
+        // shutdown to have happened if an admitted connection did not block the clock at all.
+        let outcome = daemon.done.recv_timeout(Duration::from_millis(200));
+        assert!(
+            outcome.is_err(),
+            "run must not return while a connection is admitted, got {outcome:?}"
+        );
+
+        // Released by the test: closing the connection is what lets the idle clock resume.
+        drop(ws_client);
+
+        let result = daemon
+            .done
+            .recv_timeout(Duration::from_secs(5))
+            .expect("run must return once the connection is released and the window elapses");
+        assert!(
+            result.is_ok(),
+            "expected a clean idle shutdown, got {result:?}"
+        );
+    }
+
+    /// Plan Task 12, test 4: `--idle-shutdown off` never returns on its own.
+    ///
+    /// This test does NOT end by dropping the listener, despite an earlier version of this
+    /// doc claiming so (review 2026-08-24): `spawn_daemon_with_listener` moves the `Listener`
+    /// into a detached `thread::spawn` closure (see that fixture's own doc, ~`:1572`), and
+    /// `RunningDaemon` -- the only handle this test gets back -- holds just the address, the
+    /// secret, the three paths, and the `done` receiver, never the `Listener` itself. With
+    /// idle shutdown off, `run` never returns, so that background thread's closure never
+    /// finishes and never drops anything; `daemon` going out of scope at the end of this
+    /// function drops only `RunningDaemon`'s own fields. The `Listener` -- its bound socket,
+    /// the `Server`, and the open `SessionStore` (`rusqlite::Connection`) inside it -- is
+    /// ABANDONED, not dropped, and stays alive for the rest of the test binary's run. This
+    /// fixture gives a test no way to drop a `Listener` early; that would need a seam (a way
+    /// to close the accept socket or signal the dispatch loop out of `recv_timeout` from the
+    /// outside) this plan does not build.
+    #[test]
+    fn idle_shutdown_off_never_returns_on_its_own() {
+        let daemon = spawn_daemon_with_listener(
+            |config| config.idle_shutdown = None,
+            |listener| listener.set_idle_tick_for_test(Duration::from_millis(10)),
+        );
+
+        let outcome = daemon.done.recv_timeout(Duration::from_millis(300));
+        assert!(
+            outcome.is_err(),
+            "--idle-shutdown off must never return on its own, got {outcome:?}"
+        );
+    }
+
+    /// Plan Task 12, test 5: the registry entry is compare-and-deleted, not blindly unlinked --
+    /// a hand-substituted successor record (same key, different `started_at`, exactly the
+    /// shape a legitimate second daemon's publish would leave behind) survives the shutdown.
+    #[test]
+    fn idle_shutdown_compare_and_deletes_a_replaced_record_survives() {
+        let daemon = spawn_daemon_with_listener(
+            |config| config.idle_shutdown = Some(Duration::ZERO),
+            |listener| listener.set_idle_tick_for_test(Duration::from_millis(20)),
+        );
+
+        let record_path = registry_record_path(&daemon.state_dir, &daemon.cwd.to_string_lossy());
+        let original_bytes = fs::read(&record_path).expect("published record must exist");
+        let mut record: registry::DaemonRecord =
+            serde_json::from_slice(&original_bytes).expect("published record must decode");
+        record.started_at += 1;
+        let substituted_bytes =
+            serde_json::to_vec(&record).expect("DaemonRecord has no fallible Serialize path");
+        assert_ne!(
+            original_bytes, substituted_bytes,
+            "the substitution must actually change the bytes, or this test proves nothing"
+        );
+        fs::write(&record_path, &substituted_bytes).expect("hand-substitute the registry record");
+
+        let result = daemon
+            .done
+            .recv_timeout(Duration::from_secs(2))
+            .expect("run must still return promptly even though its own record was replaced");
+        assert!(
+            result.is_ok(),
+            "a foreign record at this daemon's own key must not turn a clean idle shutdown \
+             into a failure, got {result:?}"
+        );
+
+        let surviving_bytes = fs::read(&record_path)
+            .expect("the substituted successor record must survive the shutdown");
+        assert_eq!(
+            surviving_bytes, substituted_bytes,
+            "idle shutdown must compare-and-delete, never blindly unlink -- a hand-substituted \
+             successor record must be untouched"
         );
     }
 }
