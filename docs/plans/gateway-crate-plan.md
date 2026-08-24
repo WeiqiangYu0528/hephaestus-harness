@@ -2331,6 +2331,180 @@ corrected) and Task 11 (`crates/gateway/src/lib.rs`, two tests' asset source cha
 implicit real `ASSETS` table to an explicit empty `--assets` directory) — retroactively
 describing a defect present since Tasks 8 and 11 first landed, fixed in this same pass.
 
+**A37 — a client's own liveness probe cannot tell "nothing is listening" from "something is
+listening but paused", and that ambiguity can put two live daemons on one SQLite database (new
+spec §16 question, adversarial review 2026-08-25, confirmed with `kill -STOP`).** Spec §6.4
+classifies a record `Stale` on ANY probe failure — connection refused, timeout, non-200, or a
+mismatched body — with no distinction between those causes. `Listener::bind` binds the socket
+and publishes the registry record before `Server`/`SessionStore` even exist and before the
+accept thread starts (spec §6.5 steps 1-4; `TcpListener::bind` already accepts connections into
+the kernel's own listen backlog, Amendment A2), so once a daemon has bound, a `TcpStream`
+connect to it always succeeds — only the subsequent read can time out, bounded by
+`PROBE_TIMEOUT` (2 s, `crates/gateway/src/config.rs`). A daemon that is merely paused —
+`kill -STOP`, swapped out under memory pressure, or blocked inside a slow `open_store` on a
+large database — is therefore read as `Stale` by any client that happens to probe it during the
+pause, and spec §6.5's client loop does exactly what it is specified to do: compare-and-delete
+the record (`registry::remove_if_unchanged`) and spawn a second daemon against the same `--db`.
+Proven live: `kill -STOP` on a running daemon, then a second `hephaestus gui` for the same
+project, produces two live processes and one `hephaestus.db` — the registry now names only the
+second daemon; the first is still running, still holding its own open `rusqlite::Connection`.
+Spec §6.4 mandates the classification and spec §6.5 mandates the delete, so the code follows
+both specs exactly — this is not a defect in either. What no document states is the blast
+radius: Global Constraint 1 and server-crate.md §6.4.3 forbid a second `SessionStore`/
+`rusqlite::Connection` at *thread* level, inside one process; neither says anything about
+*process* level, across two, and nothing here does either. SQLite's own file locking is the
+only thing currently preventing corruption — not this crate's design.
+*Ruling:* raised, not resolved — recorded as spec §16's new **Q10**. No mechanism is proposed
+or costed here; the maintainer has not yet ruled on what a fix would even need to be (a longer
+grace probe, a second confirming probe before a client is licensed to delete-and-replace, or an
+accepted v1 reliance on SQLite's own locking).
+*Replacement:* none to existing spec or plan text — neither §6.4 nor §6.5 currently claims this
+window is closed, so nothing is being corrected; this raises a question spec §16 does not yet
+record, in the same register as Q1-Q9, per this plan's own amendment discipline (edit §16 only
+by dated amendment, never silently — the precedent A35/Q9 already set).
+*Applies to:* spec `docs/design/gateway-crate.md` §16 (new Q10, added by this amendment) and,
+secondarily, §6.4/§6.5 (no edit made to either — flagged for the maintainer, the same
+disposition Q9/A35 already has for its own window).
+
+**A38 — a registry key collision does not just prevent mis-attachment (as spec §6.1 says it
+does); it denies `hephaestus gui` permanently, with no operator recourse, which no document
+says (new spec §16 question, adversarial review 2026-08-25).** `registry::key_for_cwd`
+(`crates/gateway/src/registry.rs`) is `cwd.replace('/', "-")`, so `/x/a/b` and `/x/a-b` collide
+on the identical filename. Spec §6.1 names this ambiguity explicitly and says the record's own
+canonical `cwd` field, compared by §6.4, mitigates it — true as far as it goes:
+`Discovery::Foreign` is exactly what a caller asking about `/x/a-b` gets back when the file at
+that shared key actually names `/x/a/b`, never a wrong `Live`/`Stale`
+(`registry::tests::discover_with_a_flattened_path_collision_reads_as_foreign_not_the_callers_own`
+already pins exactly this — mis-*attachment* is prevented). What §6.1 does not say is what
+happens next: spec §6.5's client loop treats `Foreign` as an immediate, terminal refusal —
+"never overwrite" — with no `--force`, no fallback key, no distinct-key retry of any kind. The
+second project is not merely refused ATTACHMENT to the first project's daemon (correct); it is
+refused `hephaestus gui` entirely, forever, for as long as both directories exist. Proven: two
+directories sharing a flattened key, `gui` in the first, then the second: `refusing to overwrite
+it`, exit 1 — and every later invocation in the second directory repeats the identical refusal,
+because nothing about the situation changes on its own. `-` is not a rare character in project
+directory names (`my-project`, any `feature-branch` checkout, ordinary `npm`/`cargo`
+convention); this is not a contrived edge case.
+*Ruling:* raised, not resolved — recorded as spec §16's new **Q11**. One narrow, genuinely
+non-behavioral improvement IS implemented here (Global Constraint 18 permits a diagnostic that
+adds no new decision): `discover_or_start`'s `Foreign` error message
+(`crates/cli/src/main.rs`) now names the collision explicitly when the two cwds differ AND
+flatten to the same registry key — `record.cwd != cwd && key_for_cwd(&record.cwd) ==
+key_for_cwd(cwd)` — leaving the message exactly as before for `Foreign`'s OTHER cause (the same
+cwd, a different `--db`; spec §6.5), which is not a key collision at all and needs no added
+note. Pinned by `discover_or_start_foreign_names_a_registry_key_collision_when_there_is_one`
+(new) alongside the existing `discover_or_start_foreign_returns_immediately_and_deletes_nothing`
+(asserted to stay silent, since its two cwds do not collide). Everything else — `--force`, a
+fallback key, an alternate flattening scheme — is the maintainer's to rule on.
+*Replacement:* none to existing spec or plan text — §6.1 is not wrong about what it claims
+(mitigating mis-attachment); it simply never follows the claim to its "then what" for the
+collision case, which this amendment supplies as a new question rather than a correction.
+*Applies to:* `crates/cli/src/main.rs` (`discover_or_start`'s `Foreign` arm — implemented,
+diagnostic-only, plus its new test) and spec `docs/design/gateway-crate.md` §16 (new Q11) and
+§6.1 (no edit made there — flagged for the maintainer).
+
+**A39 — Q5's own conclusion, wherever it is eventually written up, is scoped narrower than the
+evidence needs it to be: measuring only the `Absent`-race path misses the path that actually
+spends the attempt budget (adversarial review 2026-08-25).** Spec §16 Q5 asks whether
+`DISCOVERY_ATTEMPTS = 3` (`PROVENANCE: NONE.`, §11) can be removed, and defers the answer to
+Task 19's measurement of "how often the loop consumed more than one attempt" — without saying
+which STARTING CONDITION that measurement must be taken from. The obvious one to reach for is
+the one already exercised end-to-end
+(`two_concurrent_gui_invocations_produce_one_daemon_and_the_same_url`,
+`crates/cli/tests/end_to_end.rs`): two `gui` invocations racing from `Discovery::Absent` — no
+prior daemon, no stale record, the ordinary `hard_link` race. 30 such races: exactly one retry
+every time — a plausible basis for concluding `DISCOVERY_ATTEMPTS = 3` carries "one full spare"
+beyond what practice needs. Re-measured at larger scale, the `Absent`-only claim genuinely
+holds, and holds well: 50 runs idle, 80 runs under background load, 160 runs at 8-way
+concurrency — max 1 retry observed, 0 failures, in every configuration.
+`Absent` is not the only starting condition this constant has to survive, and it is not even the
+common one. The ordinary "last daemon died — idle shutdown, a crash, a killed terminal — and two
+windows get reopened on the project at once" case starts every racer from `Discovery::Stale`,
+not `Absent`: EVERY racer's first `discover()` already finds the dead record, and every one of
+them must delete-and-retry before any can spawn. Measured: `N=8` racers from a shared stale
+record, retries-consumed distribution `{0: 100, 1: 98, 2: 2}` (200 runs); `N=16`, `{0: 372, 1:
+102, 2: 6}` (480 runs). Combined, 8 of 680 invocations consumed 2 retries — the LAST of
+`DISCOVERY_ATTEMPTS`'s 3 attempts (indices 0, 1, 2; 2 retries means attempts 0 and 1 both hit
+`Stale`-remove-retry and only the final attempt, 2, succeeds) — meaning those 8 invocations had
+**zero attempts left to spare**. One more racer, one slower disk, one contended `daemons/`
+directory, and any of them would have hit `discover_or_start`'s fatal "could not reach or start
+a daemon … after 3 attempts" and exited 1 — in the ordinary case of reopening a project after
+its daemon died, not an adversarial one.
+*Ruling:* spec §16 Q5's own disposition sentence is corrected in place (this amendment) to
+require BOTH measurements from Task 19, not the `Absent`-only one a reader would otherwise reach
+for first, and the two distributions above are recorded there as the evidence gathered so far.
+No change to `DISCOVERY_ATTEMPTS`'s value or to the discover-or-start loop's shape — Q5 remains
+**OPEN**, held by the maintainer, exactly as before. This amendment corrects the SCOPE of the
+evidence a future ruling is made against, not the ruling itself (Global Constraint 18).
+*Replacement:* spec §16 Q5's text — "plan Task 19 records how often the loop consumed more than
+one attempt, which is the evidence the decision needs" — is corrected to name both starting
+conditions by name (`Absent` and `Stale`), since "the loop" was ambiguous between them and the
+two give materially different answers. See the corrected §16 Q5 for the exact text.
+*Applies to:* spec `docs/design/gateway-crate.md` §16 Q5 (corrected in place by this amendment)
+and plan Task 19 (not yet run — its precondition, Global Constraint 20, is not yet met — so not
+edited here; when it runs, it must report both distributions above, not only the `Absent` one,
+and should extend the `Stale`-path measurement past `N=16`, since the `N=8 -> N=16` trend in
+this amendment's own numbers is monotonically worse, not flat, and Task 19's own row is where
+that trend either continues to be characterized or is shown to plateau).
+
+**A40 — Task 17's own "stale citations found and fixed" table is now itself stale, in exactly
+the way it exists to prevent, and a citation-form nit the reviewer separately named is recorded
+here rather than applied out of this task's scope (adversarial review 2026-08-25).** That
+table's `gateway-crate.md §8.4` row records a set of "real" line numbers Task 17 verified on
+2026-08-25 for `db_path`, `config_path`, `continue_flag`, `parse_invocation`, and
+`parse_invocation`'s own doc comment, plus the claim that `parse_invocation` is a "seven-arm
+match" — and the table's very next row records a "real" line number for
+`flag_scans_ignore_a_leading_verb` the same way. Re-checked against the current tree: every one
+of those "real" line numbers has already moved, and `parse_invocation` now has **eight** arms,
+counted directly against the current source
+(`None`/`"tui"`/`"repl"`/`"serve"`/`"gui"`/`"--help"|"-h"`/a leading-dash catch-all/an unknown-verb
+catch-all), not seven. Every number was accurate the day Task 17 wrote it; none is accurate now.
+The cause is the same one that row's own "Now" column already names for why the SPEC's original
+citations were converted to symbol names in the first place — `crates/cli/src/main.rs` was
+under concurrent edit by Task 15 — and that cause needs no correction; it is honest and already
+recorded. What needs correction is that the PLAN's own record of the fix reintroduced the exact
+failure mode the fix exists to avoid: a second generation of line numbers, embedded as a
+parenthetical "(real: …)", in a table whose entire premise is that line numbers in this file go
+stale. (This amendment's own drafting confirmed it in real time: cross-checking `db_path`,
+`config_path` and `continue_flag` against the tree found them exactly where the reviewer said —
+`:132`, `:154`, `:147` — but by the time this amendment's OWN nearby edits to `main.rs`, for
+A38, had landed, `flag_scans_ignore_a_leading_verb` had already moved again. No line number is
+written into this amendment for that reason — symbol name only, as the ruling below requires.)
+*Ruling:* the corrected form of both rows, symbol names only, no line numbers anywhere: the
+`gateway-crate.md §8.4` row's citation is `db_path` / `config_path` / `continue_flag` /
+`parse_invocation` / `parse_invocation`'s own doc comment, all in `crates/cli/src/main.rs`, with
+`parse_invocation` now an **eight**-arm match, not seven; the "three linear argv scans" count
+Task 17 also corrected there stands (Task 14 added a fourth). The
+`flag_scans_ignore_a_leading_verb` row's citation is that function's name alone, same file. Per
+this task's own scope for `docs/plans/gateway-crate-plan.md` (amendments, appended after A36),
+this correction is recorded here rather than rewritten into Task 17's own table in place — this
+plan's own discipline corrects a completed task's record by dated amendment, not by silent
+edit, which is the same discipline that produced the stale table in the first place, so leaving
+it standing and superseding it here (rather than re-editing a table whose editor is no longer
+the same task) is the more consistent choice, not merely the more cautious one.
+Separately: the reviewer also named a citation-FORM defect in `docs/design/gateway-crate.md`
+itself — outside this task's `§16`-only editing scope for that file, so recorded here rather
+than applied. §6.2's `registry.rs:98-100` (describing jcode's `ServerRegistry`) and §6.3's
+`registry.rs:86-87` (describing jcode's `set_permissions_owner_only` call site) are both BARE
+citations into jcode's `crates/jcode-base/src/registry.rs` — confusable with THIS crate's own
+`crates/gateway/src/registry.rs`, the very file §6 specifies. The SAME section's own §6.1
+already cites the identical jcode file correctly qualified —
+"`crates/jcode-base/src/registry.rs:70-95`" — so the defect is an inconsistency within one
+section, not a missing convention: one bare, one qualified, same target repository. The fix is
+mechanical: prefix both bare citations with "jcode's `crates/jcode-base/src/registry.rs`",
+matching §6.1's own already-correct form.
+*Replacement:* `docs/plans/gateway-crate-plan.md`'s "Stale citations found and fixed" table
+(Task 17's own section): the `gateway-crate.md §8.4` row and the
+`flag_scans_ignore_a_leading_verb` row both have their parenthetical "(real: …)" line-number
+fragments superseded by this amendment's symbol-only form above; "seven arms" is superseded by
+"eight arms." `docs/design/gateway-crate.md` §6.2's `registry.rs:98-100` and §6.3's
+`registry.rs:86-87`: both to be qualified as jcode's file, matching §6.1's own form — not
+applied in this pass, recorded here for whoever next has that file's fuller scope.
+*Applies to:* `docs/plans/gateway-crate-plan.md`'s Task 17 completion record (superseded by this
+amendment's text, not rewritten in place, per this task's own append-only scope for this file)
+and `docs/design/gateway-crate.md` §6.2/§6.3 (not edited — flagged for whoever next touches
+those sections).
+
 ---
 
 ## After Task 19

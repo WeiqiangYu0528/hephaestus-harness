@@ -1150,13 +1150,41 @@ mod tests {
     /// A fresh, collision-free temp path for this test's own `state_dir`/`cwd` -- no `tempfile`
     /// dependency, the same scheme `lib.rs`'s own test module uses (copied, not shared: that
     /// helper is private to `lib.rs`'s test module and unreachable from here).
-    fn unique_temp_path(label: &str) -> std::path::PathBuf {
+    /// A unique temp path that removes itself on drop. Previously this returned a bare
+    /// `PathBuf` and nothing ever cleaned up, so every run of this suite left two directories
+    /// behind in `$TMPDIR` for good (measured 2026-08-25: +2 per run, and `lib.rs`'s own
+    /// helper had the identical bug at the same time -- +52 per run there). `registry.rs`'s
+    /// `TempRoot` is the shape being copied; it was correct all along.
+    struct TempPath(std::path::PathBuf);
+
+    impl std::ops::Deref for TempPath {
+        type Target = std::path::Path;
+        fn deref(&self) -> &std::path::Path {
+            &self.0
+        }
+    }
+
+    impl AsRef<std::path::Path> for TempPath {
+        fn as_ref(&self) -> &std::path::Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempPath {
+        fn drop(&mut self) {
+            // Best-effort: a test that already failed must not fail again, differently, in
+            // its own cleanup.
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn unique_temp_path(label: &str) -> TempPath {
         static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        std::env::temp_dir().join(format!(
+        TempPath(std::env::temp_dir().join(format!(
             "hephaestus-gateway-client-round-trip-{label}-{}-{n}",
             std::process::id()
-        ))
+        )))
     }
 
     /// S2 (review 2026-08-24): `connect` -> a real `Listener` -> `initialize` -> a real
@@ -1177,9 +1205,9 @@ mod tests {
 
         let config = crate::GatewayConfig {
             bind: "127.0.0.1:0".parse().unwrap(),
-            cwd: cwd.clone(),
+            cwd: cwd.to_path_buf(),
             db: db.clone(),
-            state_dir: state_dir.clone(),
+            state_dir: state_dir.to_path_buf(),
             assets_dir: None,
             dev_origin: None,
             idle_shutdown: None,

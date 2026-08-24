@@ -1909,8 +1909,11 @@ number to start from. Unowned here, and it belongs in `web-client.md` together w
 
 **Q5 — Can the start race avoid `DISCOVERY_ATTEMPTS` entirely? → OPEN. Surfaced by plan Task
 15, which implements §6.5 as written and instruments the retry count instead of taking the
-four-line fix; held by the maintainer, and plan Task 19 records how often the loop consumed more
-than one attempt, which is the evidence the decision needs.** §11 flags that constant as
+four-line fix; held by the maintainer. Plan Task 19 records how often the loop consumed more
+than one attempt — from BOTH the `Discovery::Absent` and `Discovery::Stale` starting
+conditions, not `Absent` alone (Amendment A39, adversarial review 2026-08-25, corrected here
+2026-08-25): the two give materially different answers, and only one of them is exercised by
+this crate's own existing end-to-end test.** §11 flags that constant as
 invented. It exists only because a daemon that loses the `hard_link` race exits without knowing
 the winner's endpoint, so its parent has to loop. The daemon *could* read the winner's record and
 print `hephaestus-daemon exists ws://…` before exiting, which would make the loser's parent attach
@@ -1918,6 +1921,21 @@ on the first pass and delete both the constant and the loop. It is four lines. I
 because it introduces a read of a file another process wrote milliseconds ago, and the
 compare-and-delete discipline of §6.4 exists precisely because that read is where staleness bugs
 live.
+
+**Evidence gathered so far (Amendment A39).** Racing from `Absent` (no prior daemon — the shape
+`two_concurrent_gui_invocations_produce_one_daemon_and_the_same_url`,
+`crates/cli/tests/end_to_end.rs`, already exercises), the "one full spare" reading holds at
+every scale measured: 30 races, exactly one retry every time; 50 more idle; 80 under background
+load; 160 at 8-way concurrency — max 1 retry, 0 failures throughout. Racing from `Stale` (a dead
+daemon's record still on disk — the ordinary "last daemon died, two windows reopened at once"
+case, arguably the more common one in practice) is a different story: every racer's first
+`discover()` already finds the dead record, so every racer must delete-and-retry before any can
+spawn. `N=8` racers, retries-consumed distribution `{0: 100, 1: 98, 2: 2}` (200 runs); `N=16`,
+`{0: 372, 1: 102, 2: 6}` (480 runs). 8 of 680 invocations consumed 2 of `DISCOVERY_ATTEMPTS`'s 3
+attempts — the last one, meaning zero spare — and the `N=8 -> N=16` trend is monotonically
+worse, not flat. Task 19, when it runs, must report both distributions, not only the `Absent`
+one, and should extend the `Stale`-path measurement past `N=16` to see whether the trend
+continues or plateaus.
 
 **Q6 — Is `tungstenite`'s handshake helper reachable the way §4.1 assumes? → RESOLVED by plan
 Task 1 (Amendment A7, marked here 2026-08-25).** Yes, and it is now a compiled test rather than
@@ -2059,3 +2077,68 @@ fast the OS reclaims the process's sockets, because `cli`'s only caller exits im
 test suite is the proof it is not theoretical — every daemon fixture runs a `Listener` inside a
 long-lived `cargo test` process that never exits between tests. The full live trace is in
 `crates/gateway/src/lib.rs`, in `Listener::run`'s accept-thread doc.
+
+**Q10 — A client's own liveness probe cannot tell "nothing is listening" from "something is
+listening but paused", and that can put two live daemons on one SQLite database. → OPEN, raised
+rather than resolved. Surfaced by adversarial review 2026-08-25 (gateway-crate-plan.md
+Amendment A37, confirmed live with `kill -STOP`). Held by the maintainer, as a §6.4 ruling and
+secondarily a §6.5 one.**
+
+§6.4's probe classifies ANY failure — refused, timed out, non-200, mismatched body — as
+`Stale`, with no distinction between "nothing is listening" and "something is listening but did
+not answer inside `PROBE_TIMEOUT`" (2 s). `Listener::bind` binds the socket and publishes the
+record before `Server`/`SessionStore` even exist and before the accept thread starts (§6.5
+steps 1-4; `TcpListener::bind` already accepts into the kernel's own listen backlog), so once
+bound, a connect always succeeds — only the read can time out. A daemon that is merely paused —
+`kill -STOP`, swapped out under memory pressure, or blocked inside a slow `open_store` on a
+large database — is therefore read as `Stale` by any client probing it during the pause, and
+§6.5's client loop does exactly what it is specified to do: compare-and-delete the record, then
+spawn a second daemon against the same `--db`.
+
+Proven live: `kill -STOP` on a running daemon, then a second `hephaestus gui` invocation for the
+same project, produces two live processes and one `hephaestus.db` — the registry now names only
+the second daemon, but the first is still running, still holding its own open
+`rusqlite::Connection`. Both specs are followed exactly; neither addresses the consequence.
+server-crate.md §6.4.3 and gateway-crate-plan.md's Global Constraint 1 forbid a second
+`SessionStore`/`rusqlite::Connection` at *thread* level, inside one process; nothing forbids it
+at *process* level, across two. SQLite's own file locking is the only thing currently
+preventing corruption — not this crate's design.
+
+*The question, stated for the ruling:* should §6.4's `Stale` classification distinguish "no
+response inside `PROBE_TIMEOUT`" from "connection refused / nothing listening" — e.g. a longer
+grace probe, or a second confirming probe, before a client is licensed to delete a record and
+start a competing daemon — or is relying on SQLite's own locking an accepted v1 answer, to be
+revisited if remote (Q2) or multi-client (§2.3's deferred item) raises the stakes?
+
+**Q11 — A registry key collision does not just prevent mis-attachment, as §6.1 says it does; it
+denies `hephaestus gui` permanently, with no operator recourse. → OPEN, raised rather than
+resolved. Surfaced by adversarial review 2026-08-25 (gateway-crate-plan.md Amendment A38). Held
+by the maintainer, as a §6.1/§6.5 scoping decision.**
+
+`registry::key_for_cwd` is `cwd.replace('/', "-")`, so `/x/a/b` and `/x/a-b` collide on the
+identical filename. §6.1 names this ambiguity and says the record's own canonical `cwd` field,
+compared by §6.4, mitigates it — true as far as it goes: a caller asking about `/x/a-b` who
+finds a record naming `/x/a/b` at that shared key reads `Discovery::Foreign`, never a wrong
+`Live`/`Stale`. Mis-*attachment* really is prevented. What §6.1 does not say is what happens
+NEXT: §6.5's client loop treats `Foreign` as an immediate, terminal refusal — "never overwrite"
+— with no `--force`, no fallback key, no distinct-key retry. The second project is not merely
+refused attachment to the first project's daemon (correct); it is refused `hephaestus gui`
+entirely, forever, for as long as both directories exist.
+
+Proven: two directories sharing a flattened key, `gui` in the first, then the second: `refusing
+to overwrite it`, exit 1 — repeating identically on every later invocation, since nothing about
+the situation changes on its own. `-` is not a rare character in project directory names
+(`my-project`, any `feature-branch` checkout, ordinary `npm`/`cargo` convention); this is not a
+contrived edge case.
+
+One narrow, non-behavioral improvement is already implemented (Amendment A38): the `Foreign`
+error message (`crates/cli/src/main.rs`'s `discover_or_start`) now names the collision
+explicitly when the two cwds differ AND flatten to the same key, so an operator hitting this
+sees the actual cause rather than needing to know `key_for_cwd`'s implementation to explain it
+themselves. Nothing about the refusal itself changed.
+
+*The question, stated for the ruling:* should a genuine registry-key collision get an escape
+hatch — a `--force` that accepts the ambiguity a human has now confirmed is intentional, an
+alternate flattening scheme that does not lose information (e.g. hashing, or escaping a literal
+`-` before flattening `/`), or is a permanent refusal the correct v1 answer for a situation that
+is rare in absolute terms even though the character that causes it is not?

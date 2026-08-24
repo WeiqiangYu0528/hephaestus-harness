@@ -295,6 +295,18 @@ pub enum DirectoryReason {
         /// `libc`).
         current_uid: u32,
     },
+    /// [`open_daemons_dir`]'s bounded retry (Fix 3, adversarial review 2026-08-25) exhausted
+    /// its rounds without ever returning a verified directory: every round it tried either found
+    /// nothing (`NotFound`, so it attempted `create`) or lost that `create` to a concurrent
+    /// remover (`AlreadyExists`, so it retried the verify branch) without ever reaching a round
+    /// that both found something at `symlink_metadata` time AND still found it there when that
+    /// round's own checks ran. This is not "not a directory" — nothing here claims to have SEEN
+    /// a non-directory at `daemons/`, and reusing [`DirectoryReason::NotADirectory`] for it would
+    /// say exactly that, falsely. It means the directory kept disappearing between attempts,
+    /// which only happens with an external remover racing this function (`rm -rf`, a
+    /// `/var/folders` cleaner, a test suite's own teardown) — nothing shipped in this crate ever
+    /// removes `daemons/` itself.
+    KeptDisappearing,
 }
 
 impl fmt::Display for DirectoryReason {
@@ -311,6 +323,11 @@ impl fmt::Display for DirectoryReason {
             } => write!(
                 f,
                 "owned by uid {owner_uid}, expected the current uid {current_uid}"
+            ),
+            DirectoryReason::KeptDisappearing => write!(
+                f,
+                "kept disappearing between attempts (something outside this process is racing \
+                 its creation, e.g. an external `rm -rf` or cleanup job)"
             ),
         }
     }
@@ -519,26 +536,40 @@ fn current_uid(root: &Path) -> io::Result<u32> {
 /// Called at the start of every public function below — the directory is re-verified on
 /// every operation, never trusted from a previous call.
 fn open_daemons_dir(root: &Path) -> Result<PathBuf, RegistryError> {
-    // Two attempts, not a loop with a bound: the only way round 1 falls through to round 2 is
-    // the `AlreadyExists` arm below, and that arm proves the directory now exists, so round 2
-    // cannot reach the creating branch again. A third round is unreachable by construction.
-    // (Found by plan Task 15's own two-process race, 2026-08-25: two `hephaestus gui`
-    // invocations starting from a state directory with no `daemons/` yet both saw `NotFound`,
-    // both called `DirBuilder::create`, and the loser died with `File exists (os error 17)` —
-    // a bootstrap race on the very first run of a fresh install. `cli`'s own
-    // `ensure_daemons_dir_exists` already handled this correctly; this function did not.)
+    // Two attempts, not an unbounded retry loop (Fix 3, adversarial review 2026-08-25,
+    // corrects this comment's own earlier claim). What the `AlreadyExists` arm below actually
+    // PROVES is narrower than "round 2 cannot reach the creating branch again": it proves the
+    // directory existed at the INSTANT this round's `create` observed the collision -- nothing
+    // pins it there until the next round's own `symlink_metadata` runs. Two threads churning
+    // `create`/`remove_dir` on `daemons/` while a third calls `discover` fell through both
+    // rounds to the fallback below 16 times in 2000 calls (0.8%) -- proof this is not
+    // unreachable, merely rare. Nothing shipped in this crate ever removes `daemons/` once
+    // created, so in production this needs an external remover (`rm -rf ~/.hephaestus`, a
+    // `/var/folders` cleaner, a test suite's own teardown racing a still-running test) to win
+    // the fallback at all -- low likelihood, not zero. The bound stays at two attempts on
+    // purpose: looping until the directory holds still would be an unbounded wait on an
+    // external actor this process does not control, which is a worse failure (a daemon that
+    // never starts, with no error to report) than the typed, honest error below. (Found by
+    // plan Task 15's own two-process race, 2026-08-25: two `hephaestus gui` invocations
+    // starting from a state directory with no `daemons/` yet both saw `NotFound`, both called
+    // `DirBuilder::create`, and the loser died with `File exists (os error 17)` — a bootstrap
+    // race on the very first run of a fresh install. `cli`'s own `ensure_daemons_dir_exists`
+    // already handled this correctly; this function did not.)
     for _ in 0..2 {
         match open_daemons_dir_once(root)? {
             Some(dir) => return Ok(dir),
             None => continue,
         }
     }
-    // Unreachable by the argument above; answered as a typed error rather than a panic,
-    // because a panic here would take down a daemon over a directory that almost certainly
-    // does exist by now.
+    // Reachable, rarely, exactly as the comment above now says -- answered as a typed error
+    // naming what actually happened (`DirectoryReason::KeptDisappearing`), not
+    // `NotADirectory`: nothing in either round ever observed a non-directory at this path, so
+    // claiming that would be false, not merely imprecise. A panic here would still be wrong
+    // regardless of which `DirectoryReason` is accurate -- it would take down a daemon over a
+    // directory an external actor is transiently disturbing, not a bug in this process.
     Err(RegistryError::Directory {
         path: root.join("daemons"),
-        reason: DirectoryReason::NotADirectory,
+        reason: DirectoryReason::KeptDisappearing,
     })
 }
 
@@ -736,7 +767,27 @@ pub fn remove_if_unchanged(root: &Path, cwd: &str, expected: &[u8]) -> Result<()
     if current != expected {
         return Err(RegistryError::Changed);
     }
-    fs::remove_file(&path).map_err(|source| RegistryError::Io { path, source })
+    match fs::remove_file(&path) {
+        Ok(()) => Ok(()),
+        // Fix 1 (adversarial review 2026-08-25): the read above already treats "gone" as
+        // success (the file-never-existed case). The unlink must give the same answer to the
+        // same question asked a few instructions later: another deleter can win the race
+        // between our `fs::read` above and this `remove_file` -- it read the identical bytes
+        // (this is compare-and-delete: two deleters only ever agree because the bytes really
+        // were `expected`) and unlinked first. That second unlink losing to `NotFound` is not
+        // a different outcome, it is the SAME outcome arriving a few nanoseconds later, and
+        // the module doc above (and this function's own doc) already promises `Ok(())` is
+        // idempotent for exactly this case. Measured without this arm, two barrier-
+        // synchronized threads racing `remove_if_unchanged` against the same published record
+        // over 3000 rounds: `Ok=5208 Changed=0 Io(ENOENT)=792` -- 792 of 6000 calls (13%)
+        // hard-erred on the case this function's own doc calls success. See
+        // `remove_if_unchanged_is_idempotent_under_concurrent_deleters` below for the barrier-
+        // synchronized proof, and `gateway-crate-plan.md`'s Fix 1 amendment for the full
+        // measurement. Symmetric with the `open_daemons_dir` EEXIST fix in `1be914c`: that one
+        // absorbed the identical benign race one level up, on `daemons/` itself.
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(source) => Err(RegistryError::Io { path, source }),
+    }
 }
 
 // ---------------------------------------------------------------------------------------
@@ -767,10 +818,24 @@ pub fn discover(root: &Path, cwd: &str, db: &str) -> Result<Discovery, RegistryE
         return Err(RegistryError::LoosePermissions { path, mode });
     }
 
-    let raw = fs::read(&path).map_err(|source| RegistryError::Io {
-        path: path.clone(),
-        source,
-    })?;
+    // The third member of this file's benign-ENOENT family, and the one that closes it
+    // (adversarial review 2026-08-25; the other two were `open_daemons_dir`'s EEXIST bootstrap
+    // race and `remove_if_unchanged`'s unlink). A legitimate concurrent `remove_if_unchanged`
+    // can land between the `symlink_metadata` above and this `read`. The metadata call already
+    // answers that window with `Discovery::Absent`; this one used to answer it with a hard
+    // `Io { NotFound }`, which `cli`'s `discover_or_start` treats as fatal -- so a second
+    // client tidying a stale entry could turn a first client's ordinary discovery into
+    // `hephaestus gui: exit 1`. An entry that is gone by the time we read it IS absent.
+    let raw = match fs::read(&path) {
+        Ok(raw) => raw,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Discovery::Absent),
+        Err(source) => {
+            return Err(RegistryError::Io {
+                path: path.clone(),
+                source,
+            });
+        }
+    };
     let record: DaemonRecord = match serde_json::from_slice(&raw) {
         Ok(record) => record,
         Err(_) => return Err(RegistryError::Corrupt { path, raw }),
@@ -1232,6 +1297,69 @@ mod tests {
         );
     }
 
+    /// The third member of this file's benign-ENOENT family (adversarial review 2026-08-25).
+    /// `discover` reads the record in two steps — `symlink_metadata`, then `fs::read` — and a
+    /// legitimate concurrent `remove_if_unchanged` can land between them. The metadata step
+    /// always answered that window with `Absent`; the read step used to answer it with a hard
+    /// `Io { NotFound }`, and `cli`'s `discover_or_start` maps any registry error to a fatal
+    /// exit. So one client tidying a stale entry could make another client's ordinary
+    /// discovery fail outright.
+    ///
+    /// Rounds, not a single shot, for the same reason the sibling race tests use them: the
+    /// window is a few microseconds wide and a single attempt hits it only sometimes.
+    #[test]
+    fn discover_never_reports_io_not_found_when_a_racing_deleter_removes_the_entry() {
+        const ROUNDS: usize = 40;
+        const READERS: usize = 6;
+        let root = TempRoot::new();
+        let cwd = "/racy/project";
+        let db = "/racy/project/heph.db";
+
+        for round in 0..ROUNDS {
+            let record = sample_record(cwd, db, "ws://127.0.0.1:9");
+            let raw = publish(&root.path, &record).expect("publish must succeed");
+
+            // One deleter, several readers, all released together.
+            let barrier = std::sync::Arc::new(std::sync::Barrier::new(READERS + 1));
+            let outcomes: Vec<_> = std::thread::scope(|scope| {
+                let deleter = {
+                    let barrier = std::sync::Arc::clone(&barrier);
+                    let root = root.path.clone();
+                    let raw = raw.clone();
+                    scope.spawn(move || {
+                        barrier.wait();
+                        remove_if_unchanged(&root, cwd, &raw)
+                    })
+                };
+                let readers: Vec<_> = (0..READERS)
+                    .map(|_| {
+                        let barrier = std::sync::Arc::clone(&barrier);
+                        let root = root.path.clone();
+                        scope.spawn(move || {
+                            barrier.wait();
+                            discover(&root, cwd, db)
+                        })
+                    })
+                    .collect();
+                deleter.join().expect("deleter must not panic").expect(
+                    "the deleter holds the exact published bytes, so its delete must succeed",
+                );
+                readers
+                    .into_iter()
+                    .map(|h| h.join().expect("no reader may panic"))
+                    .collect()
+            });
+
+            for (i, outcome) in outcomes.iter().enumerate() {
+                assert!(
+                    outcome.is_ok(),
+                    "round {round}, reader {i}: an entry deleted out from under a read is \
+                     absent, not an error; got {outcome:?}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn discover_of_an_unpublished_key_is_absent() {
         let root = TempRoot::new();
@@ -1498,6 +1626,81 @@ mod tests {
     fn remove_if_unchanged_on_an_absent_entry_is_ok() {
         let root = TempRoot::new();
         remove_if_unchanged(&root.path, "/never/published", b"anything").unwrap();
+    }
+
+    /// Fix 1 (adversarial review 2026-08-25): the test above is named for the racing-deleters
+    /// case this function's own doc promises ("idempotent: two racing deleters agreeing an
+    /// entry should not exist is not a failure"), but a single thread calling it once against a
+    /// key nothing ever published can only ever take `fs::read`'s own `NotFound` arm -- it does
+    /// not exercise the unlink race at all. This test does: `RACERS` threads all read the SAME
+    /// published bytes (so all pass the compare) and then race `fs::remove_file` on the same
+    /// path -- exactly one unlink actually removes the directory entry, and every loser must
+    /// see that as `Ok(())`, not `Io(NotFound)`, because two deleters agreeing the entry should
+    /// not exist is not a failure the instant one of them says it first.
+    ///
+    /// A `Barrier` rather than a sleep (Global Constraint 15), mirroring
+    /// `concurrent_bootstrap_of_a_missing_daemons_dir_does_not_lose_the_create_race` above:
+    /// every thread is released into `remove_if_unchanged` at the same instant, which is what
+    /// makes the collision reliable instead of merely likely. Before the fix this failed on
+    /// essentially every run (measured over 3000 rounds of two racers: `Ok=5208 Changed=0
+    /// Io(ENOENT)=792`, i.e. 13% of calls hard-errored on the case this function's own doc
+    /// calls success); the mutation that proves it still bites is reverting the `NotFound` arm
+    /// this test exists to pin -- reintroducing `fs::remove_file(&path).map_err(..)` with no
+    /// `NotFound` case fails this test on nearly every run.
+    #[test]
+    fn remove_if_unchanged_is_idempotent_under_concurrent_deleters() {
+        let root = TempRoot::new();
+        const RACERS: usize = 8;
+        // ROUNDS, not a single barrier release: a single round of 8 caught the mutation only
+        // ~60% of the time in manual testing (the read-compare-unlink window is wider than the
+        // create-vs-verify window `concurrent_bootstrap_...` above races, so 8 threads
+        // released together do not always land their unlinks close enough to collide). Many
+        // independent rounds, a fresh publish each time, makes the overall test reliable
+        // without the false confidence of a single lucky/unlucky barrier release -- the
+        // reviewer's own measurement used 3000 rounds of 2 racers for the same reason.
+        const ROUNDS: usize = 40;
+
+        for round in 0..ROUNDS {
+            let cwd = format!("/proj/race-{round}");
+            let record = sample_record(&cwd, "/proj/race/heph.db", &closed_port_endpoint());
+            let expected = publish(&root.path, &record).expect("publish must succeed");
+
+            let barrier = std::sync::Arc::new(std::sync::Barrier::new(RACERS));
+            let results: Vec<_> = std::thread::scope(|scope| {
+                let handles: Vec<_> = (0..RACERS)
+                    .map(|_| {
+                        let barrier = std::sync::Arc::clone(&barrier);
+                        let root = root.path.clone();
+                        let cwd = record.cwd.clone();
+                        let expected = expected.clone();
+                        scope.spawn(move || {
+                            barrier.wait();
+                            remove_if_unchanged(&root, &cwd, &expected)
+                        })
+                    })
+                    .collect();
+                handles
+                    .into_iter()
+                    .map(|h| h.join().expect("no racer thread may panic"))
+                    .collect()
+            });
+
+            for (i, result) in results.iter().enumerate() {
+                assert!(
+                    result.is_ok(),
+                    "round {round}, racer {i} must see Ok(()) whether it won the unlink or \
+                     lost it to another racer that already agreed the same bytes should be \
+                     gone -- two deleters agreeing an entry should not exist is not a \
+                     failure; got {result:?}"
+                );
+            }
+
+            assert_eq!(
+                discover(&root.path, &record.cwd, &record.db).unwrap(),
+                Discovery::Absent,
+                "round {round}: the entry must actually be gone once every racer has returned"
+            );
+        }
     }
 
     #[test]

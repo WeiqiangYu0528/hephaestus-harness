@@ -1059,10 +1059,28 @@ fn discover_or_start(
         match discover() {
             Ok(Discovery::Live(record)) => return Ok(record),
             Ok(Discovery::Foreign(record)) => {
+                // A38 (adversarial review 2026-08-25, new spec §16 Q11): a diagnostic-only
+                // addition, not a behaviour change — when the two cwds are DIFFERENT but
+                // flatten to the SAME registry key (spec §6.1's own named ambiguity: a `-` in
+                // a directory name can collide with a `/`), say so, so an operator sees the
+                // actual cause instead of needing to know `key_for_cwd`'s implementation to
+                // work it out themselves. A same-cwd-different-`--db` Foreign (the OTHER way
+                // this variant is reached, spec §6.5) is not a key collision at all — both
+                // sides are keyed identically because they name the same directory — so the
+                // note is correctly silent there; the existing message already says everything
+                // that case needs.
+                let note = if record.cwd != cwd
+                    && registry::key_for_cwd(&record.cwd) == registry::key_for_cwd(cwd)
+                {
+                    " (these two paths flatten to the same registry key — gateway-crate.md \
+                     §6.1's named ambiguity, a `-` in a directory name colliding with a `/`)"
+                } else {
+                    ""
+                };
                 return Err(format!(
                     "a daemon is already registered for this project directory, but for a \
                      different project: we are {cwd:?} (db {db:?}), the registered entry is \
-                     {:?} (db {:?}) — refusing to overwrite it; nothing was changed",
+                     {:?} (db {:?}){note} — refusing to overwrite it; nothing was changed",
                     record.cwd, record.db
                 ));
             }
@@ -2533,6 +2551,61 @@ mod tests {
             *discover_calls.borrow(),
             1,
             "must return on the very first discover() call"
+        );
+        assert!(
+            !err.contains("registry key"),
+            "these two cwds do not share a flattened key, so the A38 collision note must not \
+             fire: {err:?}"
+        );
+    }
+
+    /// A38 (adversarial review 2026-08-25, spec §16 Q11): the SAME `Foreign` refusal as above,
+    /// but for a registered entry whose `cwd` is DIFFERENT from ours yet flattens to the exact
+    /// same registry key (spec §6.1's own named ambiguity — `/proj/a/b` and `/proj/a-b` both
+    /// flatten to `-proj-a-b`) must additionally name the collision, so an operator is not left
+    /// to reverse-engineer `key_for_cwd` themselves to explain a permanent refusal. Behaviour
+    /// is unchanged (still an immediate refusal, still no delete, still no spawn) — this only
+    /// pins the added diagnostic text.
+    #[test]
+    fn discover_or_start_foreign_names_a_registry_key_collision_when_there_is_one() {
+        assert_eq!(
+            registry::key_for_cwd("/proj/a-b"),
+            registry::key_for_cwd("/proj/a/b"),
+            "sanity: these two paths must actually collide, or this test proves nothing"
+        );
+        let their_record = sample_record(
+            "/proj/a/b",
+            "/proj/a/b/db",
+            "ws://127.0.0.1:9",
+            &"f".repeat(64),
+        );
+        let discover =
+            || -> Result<Discovery, RegistryError> { Ok(Discovery::Foreign(their_record.clone())) };
+        let remove_if_unchanged = |_: &[u8]| -> Result<(), RegistryError> {
+            panic!("a Foreign entry must never be deleted")
+        };
+        let spawn = || -> Result<SocketAddr, SpawnError> {
+            panic!("spawn must not be called for a Foreign entry")
+        };
+
+        let result = discover_or_start(
+            "/proj/a-b",
+            "/proj/a-b/db",
+            discover,
+            remove_if_unchanged,
+            spawn,
+            |_, _| panic!("a Foreign refusal is not a retry"),
+        );
+
+        let err = result.expect_err("a Foreign entry must be refused");
+        assert!(err.contains("/proj/a-b"), "must name our own cwd: {err:?}");
+        assert!(
+            err.contains("/proj/a/b"),
+            "must name the registered cwd: {err:?}"
+        );
+        assert!(
+            err.contains("registry key"),
+            "must name the key collision as the cause when there genuinely is one: {err:?}"
         );
     }
 

@@ -1658,21 +1658,71 @@ mod tests {
     // Task 11 does not make injectable — a real wait bounded by a deadline comfortably past
     // the fixed constant, which is a genuine blocking-read-with-a-deadline, not a sleep.
 
-    /// A fresh, collision-free temp path — no `tempfile` dependency, mirroring
+    /// A `unique_temp_path`'s directory, removed recursively (best-effort) when this guard
+    /// drops — mirrors `registry.rs`'s own `TempRoot` (copied, not shared: no test-only crate
+    /// exists for the two modules to share it from). Fix 4 (adversarial review 2026-08-25):
+    /// before this existed, `unique_temp_path` handed back a bare `PathBuf` with nothing ever
+    /// removing what got created under it, so every `hephaestus-gateway-test-*` directory this
+    /// suite creates — `daemon-state`/`daemon-cwd` on nearly every test, plus every `--assets`
+    /// fixture — accumulated in `$TMPDIR` across every `cargo test` run (measured: 4447 -> 4499
+    /// entries across one run).
+    ///
+    /// Both `Deref<Target = Path>` and `AsRef<Path>` are implemented, not just one, because
+    /// they are not interchangeable here: `Deref` is what lets `.join(..)`,
+    /// `.to_string_lossy()`, and `&guard` coercing to `&Path` keep working unchanged at every
+    /// existing call site; the generic `std::fs` free functions this module calls
+    /// (`create_dir_all`, `write`, ...) are bounded on `AsRef<Path>`, which a `Deref` impl
+    /// alone does not satisfy for a type parameter. Deliberately no `Clone`: a caller that
+    /// needs an owned copy of the path without the cleanup responsibility calls
+    /// `.to_path_buf()` (via `Deref`, same as it would on a borrowed `&Path`) — the compiler
+    /// then catches any call site this refactor missed, since neither `TempPath` nor `Path`
+    /// itself implements `Clone`.
+    struct TempPath {
+        path: PathBuf,
+    }
+
+    impl std::ops::Deref for TempPath {
+        type Target = Path;
+        fn deref(&self) -> &Path {
+            &self.path
+        }
+    }
+
+    impl AsRef<Path> for TempPath {
+        fn as_ref(&self) -> &Path {
+            &self.path
+        }
+    }
+
+    impl Drop for TempPath {
+        fn drop(&mut self) {
+            // Best-effort, exactly like `TempRoot`'s own: most of these paths were never
+            // created at all (many callers only need a value `Listener::bind` refuses before
+            // ever touching disk), so `remove_dir_all` finding nothing there is the common
+            // case, not an error worth surfacing.
+            let _ = fs::remove_dir_all(&self.path);
+        }
+    }
+
+    /// A fresh, collision-free temp path, wrapped in [`TempPath`] so whatever a caller creates
+    /// under it — directly, or via `Listener::bind`'s own registry bootstrap — is removed when
+    /// the guard drops. No `tempfile` dependency, mirroring
     /// `crates/tui/tests/end_to_end.rs:62-73`'s own scheme (copied, not shared: no shared
     /// test crate exists). Used for both directories and files; callers create whatever they
     /// need under it.
-    fn unique_temp_path(label: &str) -> PathBuf {
+    fn unique_temp_path(label: &str) -> TempPath {
         static COUNTER: AtomicU64 = AtomicU64::new(0);
         let n = COUNTER.fetch_add(1, Ordering::Relaxed);
         let now_ns = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .expect("system clock is before the Unix epoch")
             .as_nanos();
-        std::env::temp_dir().join(format!(
-            "hephaestus-gateway-test-{label}-{}-{now_ns}-{n}",
-            std::process::id()
-        ))
+        TempPath {
+            path: std::env::temp_dir().join(format!(
+                "hephaestus-gateway-test-{label}-{}-{now_ns}-{n}",
+                std::process::id()
+            )),
+        }
     }
 
     /// A `Listener` bound and running in the background over a bare `Server`, plus enough to
@@ -1682,8 +1732,13 @@ mod tests {
     struct RunningDaemon {
         addr: SocketAddr,
         secret_hex: String,
-        state_dir: PathBuf,
-        cwd: PathBuf,
+        // Both guards (Fix 4): moved in from `spawn_daemon_with_listener`'s own locals, so
+        // their directories live exactly as long as this `RunningDaemon` does and are removed
+        // when it drops — typically at the end of whichever test created it. `db` stays a
+        // plain `PathBuf`: it names a file inside `cwd`, so `cwd`'s own guard already covers
+        // it, and it needs no cleanup responsibility of its own.
+        state_dir: TempPath,
+        cwd: TempPath,
         db: PathBuf,
         /// `Listener::run`'s own return value, sent the instant it returns (Task 12's idle
         /// shutdown is the only way it does, today). A repeatable, non-consuming way to ask
@@ -1717,9 +1772,9 @@ mod tests {
         let db = cwd.join("hephaestus.db");
         let mut config = GatewayConfig {
             bind: "127.0.0.1:0".parse().unwrap(),
-            cwd: cwd.clone(),
+            cwd: cwd.to_path_buf(),
             db: db.clone(),
-            state_dir: state_dir.clone(),
+            state_dir: state_dir.to_path_buf(),
             assets_dir: None,
             dev_origin: None,
             idle_shutdown: None,
@@ -1833,11 +1888,16 @@ mod tests {
 
         let state_dir = unique_temp_path("bind-refuse-state");
         for bad in ["0.0.0.0", "192.168.1.1", "127.0.0.2"] {
+            // Fix 4: named so the guard's directory (never actually created — every one of
+            // these binds is refused before `Listener::bind` touches the filesystem at all)
+            // lives for exactly this iteration rather than being an unnamed temporary dropped
+            // mid-statement.
+            let cwd = unique_temp_path("bind-refuse-cwd");
             let config = GatewayConfig {
                 bind: format!("{bad}:{port}").parse().unwrap(),
-                cwd: unique_temp_path("bind-refuse-cwd"),
+                cwd: cwd.to_path_buf(),
                 db: PathBuf::from("unused.db"),
-                state_dir: state_dir.clone(),
+                state_dir: state_dir.to_path_buf(),
                 assets_dir: None,
                 dev_origin: None,
                 idle_shutdown: None,
@@ -1876,9 +1936,9 @@ mod tests {
 
         let config_a = GatewayConfig {
             bind: "127.0.0.1:0".parse().unwrap(),
-            cwd: cwd.clone(),
+            cwd: cwd.to_path_buf(),
             db: cwd.join("hephaestus.db"),
-            state_dir: state_dir.clone(),
+            state_dir: state_dir.to_path_buf(),
             assets_dir: None,
             dev_origin: None,
             idle_shutdown: None,
@@ -1893,9 +1953,9 @@ mod tests {
         let losing_db = cwd.join("second-attempt.db");
         let config_b = GatewayConfig {
             bind: "127.0.0.1:0".parse().unwrap(),
-            cwd: cwd.clone(),
+            cwd: cwd.to_path_buf(),
             db: losing_db.clone(),
-            state_dir: state_dir.clone(),
+            state_dir: state_dir.to_path_buf(),
             assets_dir: None,
             dev_origin: None,
             idle_shutdown: None,
@@ -1948,7 +2008,7 @@ mod tests {
     fn static_asset_request_needs_no_secret_but_still_needs_the_fence() {
         let assets_dir = unique_temp_path("fix4-fence-empty-assets");
         fs::create_dir_all(&assets_dir).expect("create an empty --assets directory");
-        let daemon = spawn_daemon_with(move |config| config.assets_dir = Some(assets_dir));
+        let daemon = spawn_daemon_with(|config| config.assets_dir = Some(assets_dir.to_path_buf()));
 
         // No Host at all: the fence refuses it before an asset lookup ever runs, even for a
         // route that needs no secret (spec §5.1: the fence is unconditional).
@@ -2333,7 +2393,7 @@ mod tests {
     fn accept_loop_refuses_promptly_when_saturated_and_recovers_once_slots_free() {
         let assets_dir = unique_temp_path("fix4-accept-loop-empty-assets");
         fs::create_dir_all(&assets_dir).expect("create an empty --assets directory");
-        let daemon = spawn_daemon_with(move |config| config.assets_dir = Some(assets_dir));
+        let daemon = spawn_daemon_with(|config| config.assets_dir = Some(assets_dir.to_path_buf()));
 
         // Saturate every handshake slot with a connection that completes its TCP handshake and
         // then sends nothing -- held open for exactly as long as this test keeps its own
@@ -2443,7 +2503,7 @@ mod tests {
         fs::write(assets_dir.join("app.js"), b"console.log(1)").expect("write app.js");
 
         let daemon = spawn_daemon_with(|config| {
-            config.assets_dir = Some(assets_dir.clone());
+            config.assets_dir = Some(assets_dir.to_path_buf());
         });
 
         let request = format!(
@@ -2508,7 +2568,7 @@ mod tests {
             .expect("create a symlink inside the assets dir pointing outside it");
 
         let daemon = spawn_daemon_with(|config| {
-            config.assets_dir = Some(assets_dir.clone());
+            config.assets_dir = Some(assets_dir.to_path_buf());
         });
 
         // //abs/path: one `strip_prefix('/')` left this absolute, and `Path::join` with an
@@ -2575,7 +2635,7 @@ mod tests {
         // Missing entirely: never created.
         let missing_dir = unique_temp_path("configured-assets-missing");
         let daemon = spawn_daemon_with(|config| {
-            config.assets_dir = Some(missing_dir.clone());
+            config.assets_dir = Some(missing_dir.to_path_buf());
         });
         let request = format!(
             "GET / HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\n\r\n",
@@ -2603,7 +2663,7 @@ mod tests {
         let empty_dir = unique_temp_path("configured-assets-empty");
         fs::create_dir_all(&empty_dir).expect("create empty assets dir");
         let daemon = spawn_daemon_with(|config| {
-            config.assets_dir = Some(empty_dir.clone());
+            config.assets_dir = Some(empty_dir.to_path_buf());
         });
         let request = format!(
             "GET /whatever.js HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\n\r\n",
@@ -2793,8 +2853,8 @@ mod tests {
         let config = GatewayConfig {
             bind: "127.0.0.1:0".parse().unwrap(),
             db: cwd.join("hephaestus.db"),
-            cwd,
-            state_dir,
+            cwd: cwd.to_path_buf(),
+            state_dir: state_dir.to_path_buf(),
             assets_dir: None,
             dev_origin: None,
             idle_shutdown: None,
@@ -3125,8 +3185,8 @@ mod tests {
         let config = GatewayConfig {
             bind: "127.0.0.1:0".parse().unwrap(),
             db: cwd.join("hephaestus.db"),
-            cwd: cwd.clone(),
-            state_dir: state_dir.clone(),
+            cwd: cwd.to_path_buf(),
+            state_dir: state_dir.to_path_buf(),
             assets_dir: None,
             dev_origin: None,
             idle_shutdown: None,
@@ -3153,8 +3213,8 @@ mod tests {
         let retry_config = GatewayConfig {
             bind: "127.0.0.1:0".parse().unwrap(),
             db: cwd.join("hephaestus.db"),
-            cwd,
-            state_dir,
+            cwd: cwd.to_path_buf(),
+            state_dir: state_dir.to_path_buf(),
             assets_dir: None,
             dev_origin: None,
             idle_shutdown: None,
@@ -3183,9 +3243,9 @@ mod tests {
         let db = cwd.join("hephaestus.db");
         let config = GatewayConfig {
             bind: "127.0.0.1:0".parse().unwrap(),
-            cwd: cwd.clone(),
+            cwd: cwd.to_path_buf(),
             db: db.clone(),
-            state_dir: state_dir.clone(),
+            state_dir: state_dir.to_path_buf(),
             assets_dir: None,
             dev_origin: None,
             idle_shutdown: Some(Duration::ZERO),
@@ -3267,8 +3327,8 @@ mod tests {
         let config = GatewayConfig {
             bind: "127.0.0.1:0".parse().unwrap(),
             db: cwd.join("hephaestus.db"),
-            cwd: cwd.clone(),
-            state_dir: state_dir.clone(),
+            cwd: cwd.to_path_buf(),
+            state_dir: state_dir.to_path_buf(),
             assets_dir: None,
             dev_origin: None,
             idle_shutdown: None,

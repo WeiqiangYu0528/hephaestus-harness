@@ -24,6 +24,7 @@ use hephaestus_events::{
     ContentBlock, EventBody, JournalEvent, Preamble, SessionId, StepId, StopReason, SurfaceEvent,
     SystemPrompt, Timestamp, ToolCallId, ToolCallRef, TurnId, TurnTrigger, UserMessage, UserOrigin,
 };
+use hephaestus_gateway::auth::Secret;
 use hephaestus_gateway::config as gateway_config;
 use hephaestus_gateway::registry as gateway_registry;
 use hephaestus_protocol::EventDraft;
@@ -960,5 +961,121 @@ fn two_concurrent_gui_invocations_produce_one_daemon_and_the_same_url() {
     assert_eq!(
         record_count, 1,
         "expected exactly one registry record for this project"
+    );
+}
+
+/// Fix 2 (adversarial review 2026-08-25): `discover_or_start`'s own decision-table tests
+/// (`main.rs`'s `#[cfg(test)]` module) inject a FAKE `remove_if_unchanged` closure for every
+/// branch, including `Stale` — which proves the function's internal branching is correct but
+/// never exercises the one thing [`run_gui`] actually wires together: the REAL
+/// `registry::remove_if_unchanged`, bound to the REAL `state_dir`/`cwd_string` `run_gui`
+/// itself computed (`crates/cli/src/main.rs`'s `run_gui`, the line binding
+/// `|raw| registry::remove_if_unchanged(&state_dir, &cwd_string, raw)`). A wiring bug at
+/// exactly that call site — replacing the closure with a no-op (`|_raw| Ok(())`), or swapping
+/// which locally-computed string it captures (`&cwd_string` -> `&db_string`, the right
+/// function called with the wrong key) — passes every existing test in this crate,
+/// `cargo test -p hephaestus-cli` included (185 tests, 0 failures, checked by hand against
+/// both mutations before this test existed), and ships a `hephaestus gui` that is
+/// PERMANENTLY wedged for any project with a stale record: `discover` reports the identical
+/// `Stale` entry on every attempt, `DISCOVERY_ATTEMPTS` (3) exhausts, and the process exits 1
+/// forever — three `stale registry entry; removing it and retrying` lines on stderr, then
+/// `could not reach or start a daemon … after 3 attempts`. This is the exact scenario
+/// Amendment A33 exists for (a daemon whose registry record outlives it), so this test plants
+/// that scenario directly — a record that decodes, whose `cwd`/`db` match this project
+/// exactly (so `discover` does not classify it `Foreign`), and whose `endpoint` names a
+/// definitely-closed port (so the liveness probe fails and it classifies `Stale`) — rather
+/// than relying on a real daemon dying first.
+#[test]
+fn gui_recovers_from_a_genuinely_stale_registry_record() {
+    let project_dir = unique_temp_path("gui-stale-project", "dir");
+    std::fs::create_dir_all(&project_dir).expect("create project dir");
+    let cwd = std::fs::canonicalize(&project_dir).expect("canonicalize project dir");
+    let state_dir = unique_temp_path("gui-stale-state", "dir");
+    std::fs::create_dir_all(&state_dir).expect("create state dir");
+    // The exact string `run_gui` itself computes with no `--db` flag (`absolute_path` joining
+    // `DEFAULT_DB` onto the canonicalized cwd, `.` normalized away) — the stale fixture's `db`
+    // field must match this byte-for-byte or `discover` reads it as `Foreign`, not `Stale`.
+    let db_path = cwd.join("hephaestus.db");
+
+    // Constructed before anything is spawned or published, for the same reason
+    // `two_concurrent_gui_invocations_produce_one_daemon_and_the_same_url` above does this
+    // first: every assertion below can panic, and this guard reads whatever registry record
+    // exists at DROP time, not construction time, so it correctly finds and kills the REAL
+    // daemon `gui` starts partway through this test regardless of where a panic lands.
+    let _guard = DaemonPidGuard {
+        state_dir: state_dir.clone(),
+        cwd: cwd.clone(),
+        project_dir: project_dir.clone(),
+        db_path: db_path.clone(),
+    };
+
+    // A port nothing is listening on (bind an ephemeral listener, read its port, then drop it
+    // immediately — Global Constraint 15's closed-port technique, not a sleep) — this is what
+    // makes the probe fail and the planted record classify as `Stale` rather than `Live`.
+    let dead_listener =
+        std::net::TcpListener::bind("127.0.0.1:0").expect("bind an ephemeral port to name");
+    let dead_addr = dead_listener.local_addr().expect("local_addr");
+    drop(dead_listener);
+
+    let stale_secret = Secret::mint()
+        .expect("reading /dev/urandom must succeed on a Unix test host")
+        .to_registry_hex();
+    let stale_record = gateway_registry::DaemonRecord {
+        cwd: cwd.to_string_lossy().into_owned(),
+        db: db_path.to_string_lossy().into_owned(),
+        endpoint: format!("ws://{dead_addr}"),
+        secret: stale_secret.clone(),
+        pid: 1,
+        started_at: 1,
+        protocol_version: 1,
+        schema_version: 1,
+        server_version: "0.0.0-stale-fixture".to_string(),
+    };
+    gateway_registry::publish(&state_dir, &stale_record)
+        .expect("planting the stale fixture record must succeed");
+
+    let output = Command::new(env!("CARGO_BIN_EXE_hephaestus"))
+        .arg("gui")
+        .arg("--no-open")
+        .current_dir(&project_dir)
+        .env("HEPH_STATE_DIR", &state_dir)
+        .output()
+        .expect("spawn hephaestus gui");
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "gui must recover from a stale record and exit 0, not stay wedged; stderr: {stderr}"
+    );
+
+    let url = String::from_utf8(output.stdout).expect("gui stdout is utf8");
+    let url = url.trim();
+    assert!(
+        url.starts_with("http://127.0.0.1:") && url.contains("/#k="),
+        "gui must print a URL of the expected shape: {url:?}"
+    );
+    assert!(
+        stderr.contains("stale registry entry"),
+        "gui's own retry log should name the stale entry it recovered from -- if this is \
+         absent, discover() itself never even saw Stale, which would mean this fixture failed \
+         to set the scenario up rather than that recovery worked some other way: {stderr}"
+    );
+
+    // The stale record must have been REPLACED, not merely left in place while gui happened
+    // to exit 0 some other way (e.g. by reading it back as though it were live).
+    let fresh_record = read_registry_record(&state_dir, &cwd);
+    assert_ne!(
+        fresh_record.secret, stale_secret,
+        "the stale record must actually have been replaced by a freshly started daemon"
+    );
+    assert_ne!(
+        fresh_record.endpoint, stale_record.endpoint,
+        "the fresh daemon must be listening on a different (live) endpoint than the dead one \
+         the stale record named"
+    );
+    assert!(
+        url.contains(&fresh_record.secret),
+        "the URL gui printed must carry the FRESH daemon's secret, not the stale one: {url:?}"
     );
 }
