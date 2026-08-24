@@ -324,6 +324,7 @@ name = "hephaestus-cli"
 version = "0.1.0"
 dependencies = [
  "hephaestus-events",
+ "hephaestus-gateway",
  "hephaestus-protocol",
  "hephaestus-server",
  "hephaestus-tui",

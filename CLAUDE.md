@@ -34,6 +34,7 @@ Running the binary:
 cargo run -p hephaestus-cli -- [--db PATH] [--config PATH] [--continue]  # THE DEFAULT: the ratatui coding agent
 cargo run -p hephaestus-cli -- repl [--db PATH] [--config PATH]   # the line-based protocol REPL (conformance tool)
 cargo run -p hephaestus-cli -- serve [--db PATH] [--config PATH]  # NDJSON JSON-RPC on stdin/stdout
+cargo run -p hephaestus-cli -- serve --listen ws://127.0.0.1:PORT [--db PATH] [--config PATH] [--assets DIR] [--dev-origin URL] [--idle-shutdown off|SECONDS]  # daemon over WebSocket (gateway-crate.md §8.1)
 ```
 
 A bare `hephaestus` (or one carrying only flags) runs the TUI — the interactive client is the

@@ -16,5 +16,10 @@ hephaestus-events.workspace = true
 # The `hephaestus tui` subcommand (shared binary) — tui-crate.md §2; the rendering stack
 # stays in `tui` so this crate never names ratatui/crossterm itself.
 hephaestus-tui.workspace = true
+# `hephaestus serve --listen ws://…` and the daemon's own bind/registry/listener machinery
+# (gateway-crate.md §8, plan Task 14). `cli` is the only crate that both STARTS a daemon and
+# ATTACHES to one, so it is the only crate that needs both halves of gateway's surface
+# (gateway-crate.md §1.2; `scripts/check_boundaries.py`'s `cli` row already carries this edge).
+hephaestus-gateway.workspace = true
 serde_json.workspace = true
 toml.workspace = true

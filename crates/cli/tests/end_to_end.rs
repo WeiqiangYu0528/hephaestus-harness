@@ -9,10 +9,13 @@
 //! a `Connection` over a `Server` running on a spawned thread, connected by two real
 //! `std::io::pipe()` pairs) and asserting on what actually came back over them.
 
-use std::io::{BufReader, Cursor};
+use std::io::{BufRead, BufReader, Cursor, Read};
 use std::path::{Path, PathBuf};
+use std::process::{ChildStdout, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::mpsc;
+use std::thread;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use hephaestus_cli::connection::{ClientError, Connection};
 use hephaestus_cli::repl;
@@ -21,6 +24,8 @@ use hephaestus_events::{
     ContentBlock, EventBody, JournalEvent, Preamble, SessionId, StepId, StopReason, SurfaceEvent,
     SystemPrompt, Timestamp, ToolCallId, ToolCallRef, TurnId, TurnTrigger, UserMessage, UserOrigin,
 };
+use hephaestus_gateway::config as gateway_config;
+use hephaestus_gateway::registry as gateway_registry;
 use hephaestus_protocol::EventDraft;
 use hephaestus_server::{
     CoreSystemClock, EchoIngredients, Server, SessionStore, SystemClock, serve,
@@ -461,4 +466,311 @@ fn server_thread_exits_on_eof() {
 
     shut_down_and_assert_clean(harness);
     remove_db(&db_path);
+}
+
+// =============================================================================================
+// `hephaestus serve --listen ws://…` (gateway-crate.md §8.1, §6.5; plan Task 14, tests 3-5).
+//
+// Everything above this point drives `repl`/`Connection` directly against `hephaestus_cli`'s
+// LIBRARY (this crate's own doc: "needs this crate compiled as a library to reach
+// repl::run/repl::handshake directly rather than shelling out to the built binary"). The tests
+// below are the "shelling out" half that doc names: `main.rs`'s `run_serve`/`spawn_daemon` are
+// private to the `[[bin]]` target and therefore invisible here (a `tests/*.rs` file links only
+// the library target) — process-level behavior (real exit codes, a real registry file, a real
+// two-daemon race) can only be observed by running the actual compiled `hephaestus` binary as a
+// subprocess, via Cargo's own `CARGO_BIN_EXE_hephaestus` (documented to be set for integration
+// tests; verified empirically while designing this suite that it is NOT set for a bin target's
+// own inline `#[cfg(test)]` module, which is why `main.rs`'s own test 6 uses a different
+// technique — see that test's doc). This file's existing tests above are untouched by this
+// task (plan Task 14's own "byte-identical" completion criterion): only this section is new.
+// =============================================================================================
+
+/// Blocks on `reader.read_line`, bounded by `deadline` (Global Constraint 15 / this crate's
+/// own `crates/tui/tests/end_to_end.rs`-stated discipline: "loud deadlines instead of silent
+/// hangs" — no `thread::sleep`, no polling anywhere). `ChildStdout` has no `set_read_timeout`
+/// the way `TcpStream` does, so a background thread plus `mpsc::Receiver::recv_timeout` is the
+/// std-only way to bound the read at all. Every caller below expects the daemon to print its
+/// ready line, so a timeout, an I/O error, or an EOF with no line up front IS the test failure
+/// — panicking here (rather than returning an `Option`) is what makes that failure loud
+/// instead of silently swallowed. Hands the SAME `BufReader` back on success so a caller can
+/// keep reading from exactly where this call left off, with no byte ever at risk of being
+/// dropped inside an intermediate buffer that gets thrown away.
+fn read_ready_line_or_panic(
+    reader: BufReader<ChildStdout>,
+    deadline: Duration,
+) -> (String, BufReader<ChildStdout>) {
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        let mut reader = reader;
+        let mut line = String::new();
+        let result = reader.read_line(&mut line).map(|n| (n, line));
+        let _ = tx.send((result, reader));
+    });
+    match rx.recv_timeout(deadline) {
+        Ok((Ok((n, line)), reader)) if n > 0 => (line, reader),
+        Ok((Ok(_), _)) => panic!("the daemon closed stdout (EOF) before printing a ready line"),
+        Ok((Err(e), _)) => panic!("reading the daemon's ready line failed: {e}"),
+        Err(_) => panic!("timed out after {deadline:?} waiting for the daemon's ready line"),
+    }
+}
+
+/// Reads whatever arrives on `reader` until EOF, bounded by `deadline` — used after killing a
+/// daemon to prove nothing further was written to stdout after the ready line (test 5). Same
+/// bounded-read shape and same "panic rather than swallow" reasoning as
+/// [`read_ready_line_or_panic`]: a timeout here must not read as "nothing more arrived" when
+/// really the wait just gave up.
+fn read_remaining_with_deadline(reader: BufReader<ChildStdout>, deadline: Duration) -> Vec<u8> {
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        let mut reader = reader;
+        let mut buf = Vec::new();
+        let _ = reader.read_to_end(&mut buf);
+        let _ = tx.send(buf);
+    });
+    rx.recv_timeout(deadline)
+        .unwrap_or_else(|_| panic!("timed out after {deadline:?} waiting for stdout to close"))
+}
+
+/// The exact path `hephaestus_gateway::registry::publish` writes a `cwd`'s record to (spec
+/// §6.1) — reconstructed here, rather than exposed by the library, so this test can assert
+/// "the winner's record is byte-for-byte untouched" against the very file the daemon wrote.
+fn registry_record_path(state_dir: &Path, cwd: &Path) -> PathBuf {
+    state_dir.join("daemons").join(format!(
+        "{}.json",
+        gateway_registry::key_for_cwd(&cwd.to_string_lossy())
+    ))
+}
+
+/// spec §6.5 step 6's exact ready-line prefix for a loopback-IPv4 daemon (this suite only ever
+/// asks for `--listen ws://127.0.0.1:0`) — mirrored from `crates/cli/src/main.rs`'s own
+/// `READY_LINE_PREFIX`, but necessarily a SEPARATE definition: this file links
+/// `hephaestus_cli`'s LIBRARY target only (this file's own module doc, above), and `main.rs`'s
+/// constant lives in the `[[bin]]` target, which has no importable surface from an integration
+/// test at all, regardless of visibility keyword. One definition here, read by both of this
+/// file's own sites, is the most this crate boundary allows — see `main.rs`'s own doc on
+/// `READY_LINE_PREFIX` for the rest of this story.
+const DAEMON_READY_PREFIX: &str = "hephaestus-daemon ready ws://127.0.0.1:";
+
+/// Kills the wrapped daemon and best-effort-removes its db/state-dir on drop — including when
+/// the drop happens because an assertion panicked partway through the test (a panic unwinds
+/// through `Drop` by default; `cargo test`'s harness catches each test's panic rather than
+/// aborting the whole process, so without a guard a failing assertion below would leave the
+/// daemon it just spawned running forever, still holding its port and its `--db` file — S8,
+/// adversarial review 2026-08-24: three were observed alive for over three minutes). Modeled on
+/// `crates/gateway/src/lib.rs`'s own `OnDrop` — the same "cleanup happens no matter how this
+/// function returns" idea — but written fresh here rather than imported: `cli`'s tests may
+/// depend on `gateway`'s public library surface, never its internals, and `OnDrop` there is not
+/// even `pub`.
+struct DaemonGuard {
+    child: std::process::Child,
+    db_path: PathBuf,
+    state_dir: PathBuf,
+}
+
+impl Drop for DaemonGuard {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        remove_db(&self.db_path);
+        let _ = std::fs::remove_dir_all(&self.state_dir);
+    }
+}
+
+/// Test 3 (plan Task 14, spec §8.1): an invalid `--listen` value exits `FAILURE` with spec
+/// §8.1's own error text on stderr, and — the point of the test — opens no store and binds no
+/// socket, so a typo'd `--listen` value can never create a database or publish a registry
+/// record. `ws://example.com:80` is spec §8.1's own worked example for the refusal text, and
+/// Amendment A23 additionally requires it to name DNS by name.
+#[test]
+fn invalid_listen_value_opens_no_store_and_no_socket() {
+    let db_path = unique_temp_path("bad-listen", "db");
+    let state_dir = unique_temp_path("bad-listen-state", "dir");
+
+    let output = Command::new(env!("CARGO_BIN_EXE_hephaestus"))
+        .arg("serve")
+        .arg("--listen")
+        .arg("ws://example.com:80")
+        .arg("--db")
+        .arg(&db_path)
+        .env("HEPH_STATE_DIR", &state_dir)
+        .output()
+        .expect("spawn hephaestus serve");
+
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("ws://example.com:80"), "{stderr}");
+    assert!(stderr.contains("stdio://"), "{stderr}");
+    assert!(stderr.contains("ws://IP:PORT"), "{stderr}");
+    assert!(stderr.contains("DNS"), "{stderr}");
+
+    assert!(
+        output.stdout.is_empty(),
+        "an invalid --listen must never reach the ready line: {:?}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    assert!(
+        !db_path.exists(),
+        "an invalid --listen must never create the database file"
+    );
+    assert!(
+        !state_dir.join("daemons").exists(),
+        "an invalid --listen must never bind a socket or publish a registry record"
+    );
+}
+
+/// Test 4 (plan Task 14, spec §6.5 step 3): a real two-process race over a shared, temp
+/// `HEPH_STATE_DIR` and the ambient test-process cwd (shared by both children by default,
+/// since neither `Command` overrides `current_dir` — exactly what makes them collide on the
+/// same registry key). The second `serve` for the same cwd exits exactly
+/// `EXIT_DAEMON_EXISTS`, prints no ready line, and — the property spec §6.5 step 3 exists for
+/// — never touches the first daemon's already-published registry record, compared
+/// byte-for-byte before and after. The loser's exit code is read from a real `Child`'s
+/// `Output::status` (`Child::wait` under the hood via `Command::output`), not inferred.
+#[test]
+fn second_serve_for_the_same_cwd_exits_daemon_exists_and_leaves_the_first_record_untouched() {
+    let db_path = unique_temp_path("race-db", "db");
+    // S2 (adversarial review 2026-08-24): a DISTINCT db for the loser. The registry key is
+    // `cwd`-only (`hephaestus_gateway::registry::key_for_cwd`), so this does not weaken the
+    // race — both processes still collide on the same `hard_link` — but it makes "the loser
+    // must never open SQLite" (spec §6.5 step 3's whole mutual-exclusion guarantee) an
+    // observable property instead of an invisible one: reusing the winner's `--db`, as this
+    // test did before, means even a loser that DID open the store leaves no trace, because the
+    // file already exists either way. Mutation-tested: swapping `open_store` ahead of
+    // `Listener::bind` inside `run_serve_ws` left this exact test green when it shared the
+    // winner's db, and fails it once the loser has its own.
+    let loser_db_path = unique_temp_path("race-db-loser", "db");
+    let state_dir = unique_temp_path("race-state", "dir");
+
+    let mut winner = Command::new(env!("CARGO_BIN_EXE_hephaestus"))
+        .arg("serve")
+        .arg("--listen")
+        .arg("ws://127.0.0.1:0")
+        .arg("--db")
+        .arg(&db_path)
+        .env("HEPH_STATE_DIR", &state_dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn the winner");
+
+    let winner_stdout = BufReader::new(winner.stdout.take().expect("piped stdout"));
+    // Guards the winner from here on: every assertion below can panic, and without this the
+    // daemon it just spawned would keep running with nothing left to kill it (S8).
+    let _winner_guard = DaemonGuard {
+        child: winner,
+        db_path: db_path.clone(),
+        state_dir: state_dir.clone(),
+    };
+
+    let (ready_line, _reader) =
+        read_ready_line_or_panic(winner_stdout, gateway_config::DAEMON_START_TIMEOUT);
+    assert!(
+        ready_line.starts_with(DAEMON_READY_PREFIX),
+        "{ready_line:?}"
+    );
+
+    let cwd = std::fs::canonicalize(std::env::current_dir().expect("current dir"))
+        .expect("canonicalize current dir");
+    let record_path = registry_record_path(&state_dir, &cwd);
+    let record_before =
+        std::fs::read(&record_path).expect("winner must have published a registry record");
+
+    let loser_output = Command::new(env!("CARGO_BIN_EXE_hephaestus"))
+        .arg("serve")
+        .arg("--listen")
+        .arg("ws://127.0.0.1:0")
+        .arg("--db")
+        .arg(&loser_db_path)
+        .env("HEPH_STATE_DIR", &state_dir)
+        .output()
+        .expect("spawn the loser");
+
+    assert_eq!(
+        loser_output.status.code(),
+        Some(i32::from(gateway_config::EXIT_DAEMON_EXISTS)),
+        "stderr: {}",
+        String::from_utf8_lossy(&loser_output.stderr)
+    );
+    assert!(
+        loser_output.stdout.is_empty(),
+        "the loser must never print a ready line: {:?}",
+        String::from_utf8_lossy(&loser_output.stdout)
+    );
+    assert!(
+        !loser_db_path.exists(),
+        "spec §6.5 step 3: the loser exits on EEXIST BEFORE opening the store, so its own \
+         --db must never be created — {loser_db_path:?}"
+    );
+
+    let record_after =
+        std::fs::read(&record_path).expect("the winner's record must still be there");
+    assert_eq!(
+        record_before, record_after,
+        "the loser must never touch the winner's registry record"
+    );
+
+    remove_db(&loser_db_path);
+}
+
+/// Test 5 (plan Task 14, spec §6.5 steps 5-6, Amendment A2/A3): the ready line is exactly one
+/// line matching `hephaestus-daemon ready ws://127.0.0.1:<port>`, and nothing further ever
+/// arrives on stdout for the rest of the daemon's life — read to EOF with a deadline after
+/// killing it, so "silence" is proven (the read actually completes with zero bytes) rather
+/// than assumed (a read that simply never returned would be indistinguishable from silence
+/// without the deadline forcing the question).
+#[test]
+fn ready_line_is_exact_and_stdout_stays_silent_for_the_daemons_lifetime() {
+    let db_path = unique_temp_path("ready-line-db", "db");
+    let state_dir = unique_temp_path("ready-line-state", "dir");
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_hephaestus"))
+        .arg("serve")
+        .arg("--listen")
+        .arg("ws://127.0.0.1:0")
+        .arg("--db")
+        .arg(&db_path)
+        .env("HEPH_STATE_DIR", &state_dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn the daemon");
+
+    let stdout = BufReader::new(child.stdout.take().expect("piped stdout"));
+    // Guards the daemon from here on: every assertion below can panic, and without this a
+    // failing one would leave it running with nothing left to kill it (S8, adversarial review
+    // 2026-08-24).
+    let mut guard = DaemonGuard {
+        child,
+        db_path: db_path.clone(),
+        state_dir: state_dir.clone(),
+    };
+
+    let (ready_line, reader) =
+        read_ready_line_or_panic(stdout, gateway_config::DAEMON_START_TIMEOUT);
+
+    assert_eq!(
+        ready_line.matches('\n').count(),
+        1,
+        "expected exactly one line: {ready_line:?}"
+    );
+    let port_str = ready_line
+        .trim_end_matches('\n')
+        .strip_prefix(DAEMON_READY_PREFIX)
+        .unwrap_or_else(|| panic!("unexpected ready line shape: {ready_line:?}"));
+    port_str
+        .parse::<u16>()
+        .unwrap_or_else(|_| panic!("ready line's port did not parse: {ready_line:?}"));
+
+    // Deliberate mid-test kill (not cleanup — the guard owns that): stdout must close so the
+    // read-to-EOF below can observe silence rather than hang.
+    let _ = guard.child.kill();
+    let rest = read_remaining_with_deadline(reader, gateway_config::DAEMON_START_TIMEOUT);
+    assert!(
+        rest.is_empty(),
+        "the daemon must never write to stdout again after the ready line: {:?}",
+        String::from_utf8_lossy(&rest)
+    );
 }
