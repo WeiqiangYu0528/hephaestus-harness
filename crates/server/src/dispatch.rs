@@ -8,7 +8,7 @@
 //! so frames leave the process the moment they exist (spec §6.4.2/§6.4.3).
 
 use std::cell::RefCell;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::rc::Rc;
 
@@ -253,16 +253,120 @@ impl AgentIngredients for LiveIngredients {
     }
 }
 
-/// The protocol dispatcher: owns the store and the live subscription set for one connection
-/// (docs/design/server-crate.md §6.1 — one client per process, so one dispatcher owning both
-/// is sufficient; no bus, no shared state).
+/// Dispatch's registry of live connections (docs/design/protocol-amendments-gui.md §1.3, plan
+/// Task 3). `BTreeMap`, not `HashMap` (Global Constraint 16): a registry a later fan-out reads
+/// to decide who gets a frame must come back in the same order every time. **Not read for
+/// that yet** — as of this task (Task 3) nothing fans out; `Connections` only tracks
+/// per-connection `handshaken` state, and holds the writer `Inbound::Connected` hands over so
+/// Task 4's eviction and fan-out have something to read once they land.
+///
+/// Starts holding exactly one entry — `ConnectionId::LOCAL`, no writer, not handshaken — so a
+/// `Server` that never sees a `Connected` frame is the server that exists today, and
+/// `Server::handle` needs no argument it did not have (Ruling A2).
+pub struct Connections {
+    /// One entry per live connection.
+    live: BTreeMap<ConnectionId, ConnectionState>,
+}
+
+/// One live connection's dispatch-side bookkeeping (docs/design/protocol-amendments-gui.md
+/// §1.3).
+struct ConnectionState {
+    /// `None` for `ConnectionId::LOCAL` on a bare `Server`, which has no writer thread: its
+    /// frames leave through `handle`'s collector `emit` and nowhere else. Every fan-out
+    /// therefore skips it, which is why a one-connection server's `Vec` is unchanged.
+    ///
+    /// Written by `Connections::connect` (plan Task 3, fed from `Inbound::Connected`'s own
+    /// `writer` — Ruling A1) but not yet READ by any production path: nothing fans out until
+    /// Task 4. `connect_stores_the_writer_and_leaves_local_untouched` reads it directly (this
+    /// module's tests share this module's privacy) to pin that the value is captured
+    /// correctly, which is enough to satisfy `dead_code` for the test target; the plain `lib`
+    /// build has no such reader yet, hence the explicit allow rather than a silent warning.
+    #[allow(
+        dead_code,
+        reason = "written now (Ruling A1's handover), read starting Task 4's fan-out"
+    )]
+    writer: Option<std::sync::mpsc::Sender<ServerMessage>>,
+    /// Per CONNECTION, not per `Server`: this field replaces `Server::handshaken`, which this
+    /// task removes. Two clients handshake independently, and a second `initialize` on ONE
+    /// connection is still `BadFrame` while the other connection's is still the first (§1.4).
+    handshaken: bool,
+}
+
+impl Connections {
+    /// Starts with exactly one entry: `ConnectionId::LOCAL`, no writer, not handshaken — see
+    /// the type's own doc comment for why.
+    fn new() -> Self {
+        let mut live = BTreeMap::new();
+        live.insert(
+            ConnectionId::LOCAL,
+            ConnectionState {
+                writer: None,
+                handshaken: false,
+            },
+        );
+        Connections { live }
+    }
+
+    /// Registers a connection that just announced itself (`Inbound::Connected`), not yet
+    /// handshaken. Minting the id is the caller's job (Task 4); this only records it. An id
+    /// already present is overwritten — Ruling A1 guarantees each connection announces itself
+    /// at most once, so this can only happen if a later task's minter reuses an id.
+    fn connect(
+        &mut self,
+        connection: ConnectionId,
+        writer: std::sync::mpsc::Sender<ServerMessage>,
+    ) {
+        self.live.insert(
+            connection,
+            ConnectionState {
+                writer: Some(writer),
+                handshaken: false,
+            },
+        );
+    }
+
+    /// Whether `connection` has completed `initialize`. Panics if `connection` is not
+    /// registered: Ruling A1 guarantees `Connected` precedes every `Frame`/`Malformed`/
+    /// `Disconnected` naming that connection, so by the time anything calls this with a real
+    /// `from`, the registry already holds it — `LOCAL` is pre-seeded by `new`, and any other
+    /// id arrived via `connect` first.
+    fn handshaken(&self, connection: ConnectionId) -> bool {
+        self.live
+            .get(&connection)
+            .expect("Connected precedes every Frame/Malformed for a connection (Ruling A1)")
+            .handshaken
+    }
+
+    /// Marks `connection` as having completed `initialize`. Same registered-first invariant as
+    /// [`Connections::handshaken`].
+    fn set_handshaken(&mut self, connection: ConnectionId) {
+        self.live
+            .get_mut(&connection)
+            .expect("Connected precedes every Frame/Malformed for a connection (Ruling A1)")
+            .handshaken = true;
+    }
+
+    /// Evicts a departed connection's registry entry. Returns whether it was present — the
+    /// disconnect path calls this unconditionally, and a `Disconnected` for an id already gone
+    /// (should not happen under Ruling A1, but is not itself a corruption) is simply a no-op
+    /// the return value makes observable.
+    fn disconnect(&mut self, connection: ConnectionId) -> bool {
+        self.live.remove(&connection).is_some()
+    }
+}
+
+/// The protocol dispatcher: owns the store, the live subscription set, and the connection
+/// registry (docs/design/server-crate.md §6.1 — one dispatcher owning all three is
+/// sufficient; no bus, no shared state). Still served over one connection in production as of
+/// this task (docs/design/protocol-amendments-gui.md §1.3, plan Task 3): `Connections` starts,
+/// and until Task 4's transport seam exists stays, holding only `ConnectionId::LOCAL`.
 pub struct Server {
     store: SessionStore,
     subs: Subscriptions,
-    /// Set once `initialize` has been answered successfully. Every other method is refused
-    /// with `ErrorData::NotInitialized` until then, and a second `initialize` is refused with
-    /// `ErrorData::BadFrame`.
-    handshaken: bool,
+    /// Every live connection's registry entry — writer channel and per-connection handshake
+    /// state. `Server::handshaken` used to live here as a single process-wide bool; it moved
+    /// into `ConnectionState` (plan Task 3) because two clients handshake independently.
+    connections: Connections,
     /// The capability split, decided at construction (spec §6.4.6) and advertised at
     /// `initialize`; every dispatch after that consults it uniformly for
     /// `ErrorData::NotYetServed` (spec §7). Bare constructions advertise `v1_without_loop`;
@@ -292,7 +396,7 @@ impl Server {
         Server {
             store,
             subs: Subscriptions::new(),
-            handshaken: false,
+            connections: Connections::new(),
             capabilities: Capabilities::v1_without_loop(),
             ingredients: Box::new(NoProvidersConfigured),
             clock: Box::new(CoreSystemClock),
@@ -310,7 +414,7 @@ impl Server {
         Server {
             store,
             subs: Subscriptions::new(),
-            handshaken: false,
+            connections: Connections::new(),
             capabilities: Capabilities::v1_without_loop(),
             ingredients,
             clock,
@@ -336,7 +440,7 @@ impl Server {
         Server {
             store,
             subs: Subscriptions::new(),
-            handshaken: false,
+            connections: Connections::new(),
             capabilities: Capabilities::v1_with_controls(),
             ingredients,
             clock,
@@ -383,6 +487,33 @@ impl Server {
         self.controls.as_mut()?.next_inbound()
     }
 
+    /// Dispatches one [`Inbound`] frame, whatever its variant: a connection announcing itself
+    /// is registered in `Connections`; a well-formed message routes through
+    /// [`Server::handle_emit`] as that connection; a malformed line is answered as an error
+    /// frame; a disconnect evicts the registry entry and every subscription the connection
+    /// held (`Inbound::Disconnected`'s own contract, using [`Subscriptions::drop_connection`]).
+    /// `transport::serve`'s single-connection loop drives this directly in this task, over
+    /// frames it tags `ConnectionId::LOCAL` — Task 4's `dispatch_loop` drives the same method
+    /// over N connections once `transport::spawn_connection` exists to mint them and send
+    /// `Connected`/`Disconnected` for real.
+    pub(crate) fn handle_inbound(&mut self, inbound: Inbound, emit: &mut dyn FnMut(ServerMessage)) {
+        match inbound {
+            Inbound::Connected { connection, writer } => {
+                self.connections.connect(connection, writer);
+            }
+            Inbound::Frame { connection, msg } => {
+                self.handle_emit(connection, msg, emit);
+            }
+            Inbound::Malformed { id, error, .. } => {
+                emit(error_frame(id, error));
+            }
+            Inbound::Disconnected { connection } => {
+                self.connections.disconnect(connection);
+                self.subs.drop_connection(connection);
+            }
+        }
+    }
+
     /// Overrides the approval wait's `APPROVAL_TIMEOUT` (30 min, see
     /// `crate::controls::APPROVAL_TIMEOUT`'s provenance comment) — a TEST seam only
     /// (server-split-plan.md Task 10: "inject a short test timeout through the inbox
@@ -398,24 +529,36 @@ impl Server {
         }
     }
 
-    /// Handles exactly one message, returning everything to send: the response (or error),
-    /// plus any pushed `stream/event` notifications. THE unit of test — and, since the §6.4
-    /// split (docs/design/server-crate.md §6.4.1), a three-line collector over
-    /// [`Server::handle_emit`]: its output order is byte-identical to what dispatch emitted,
-    /// so the pure-function testing story survives the emit sink unchanged.
+    /// Handles exactly one message on `ConnectionId::LOCAL`, returning everything to send: the
+    /// response (or error), plus any pushed `stream/event` notifications. THE unit of test —
+    /// and, since the §6.4 split (docs/design/server-crate.md §6.4.1), a three-line collector
+    /// over [`Server::handle_emit`]: its output order is byte-identical to what dispatch
+    /// emitted, so the pure-function testing story survives the emit sink unchanged. Keeps its
+    /// full contract under N connections (docs/design/protocol-amendments-gui.md Ruling A2,
+    /// plan Task 3): every existing caller — every pure-`handle` test included — is
+    /// indistinguishable from a `Server` that has never heard of any other connection.
     pub fn handle(&mut self, msg: ClientMessage) -> Vec<ServerMessage> {
         let mut out = Vec::new();
-        self.handle_emit(msg, &mut |frame| out.push(frame));
+        self.handle_emit(ConnectionId::LOCAL, msg, &mut |frame| out.push(frame));
         out
     }
 
-    /// Handles exactly one message, passing every frame the request produces —
+    /// Handles exactly one message sent by `from`, passing every frame the request produces —
     /// notifications first, response last, exactly [`Server::handle`]'s `Vec` order — to
     /// `emit` at the moment it exists (docs/design/server-crate.md §6.4.1). The sink is a
     /// parameter, deliberately not a `Server` field: the signature IS the documentation that
     /// this function pushes frames mid-call. Production passes a closure over the writer
     /// channel's `Sender` (§6.4.3); tests pass a `Vec` collector.
-    pub fn handle_emit(&mut self, msg: ClientMessage, emit: &mut dyn FnMut(ServerMessage)) {
+    ///
+    /// `from` is new in plan Task 3 (Ruling A2) and is used only for the per-connection
+    /// handshake gate below: frames this request produces still all go to `emit`, exactly as
+    /// before `from` existed — nothing fans out to *other* connections yet (that is Task 4).
+    pub fn handle_emit(
+        &mut self,
+        from: ConnectionId,
+        msg: ClientMessage,
+        emit: &mut dyn FnMut(ServerMessage),
+    ) {
         let ClientMessage {
             jsonrpc: _,
             id,
@@ -435,11 +578,11 @@ impl Server {
             return;
         };
 
-        if !self.handshaken {
+        if !self.connections.handshaken(from) {
             match request {
                 Request::Initialize {
                     protocol_version, ..
-                } => self.initialize(id, protocol_version, emit),
+                } => self.initialize(from, id, protocol_version, emit),
                 _ => emit(error_data(Some(id), ErrorData::NotInitialized)),
             }
             return;
@@ -469,9 +612,14 @@ impl Server {
         self.route(id, request, emit);
     }
 
-    /// Handles the handshake itself: version check, then flips `handshaken`.
+    /// Handles the handshake itself: version check, then flips `from`'s handshake flag. That
+    /// flag moved off `Server` onto `ConnectionState` in plan Task 3
+    /// (docs/design/protocol-amendments-gui.md §1.3): two clients handshake independently, so
+    /// a second `initialize` on ONE connection is `BadFrame` while another connection's is
+    /// still its first.
     fn initialize(
         &mut self,
+        from: ConnectionId,
         id: RequestId,
         protocol_version: u32,
         emit: &mut dyn FnMut(ServerMessage),
@@ -487,7 +635,7 @@ impl Server {
             ));
             return;
         }
-        self.handshaken = true;
+        self.connections.set_handshaken(from);
         emit(ok(
             Some(id),
             Response::Initialized {
@@ -3093,6 +3241,12 @@ mod tests {
     /// special-casing in either path. Two servers over two stores with identical fixed
     /// clocks: session-id minting (`{now_ms}-{counter}`) and every timestamp are
     /// deterministic, so the two must not diverge by a byte.
+    ///
+    /// protocol-amendments-gui.md Ruling A2 / plan Task 3: `handle_emit` gained a leading
+    /// `from: ConnectionId` parameter, and `handle` is defined as `handle_emit` run as
+    /// `ConnectionId::LOCAL` — this test's `via_emit` side now says so explicitly, which is
+    /// the plan Task 3 test `handle_and_handle_emit_agree_frame_for_frame` calls for; the name
+    /// stayed the one already in the tree rather than being churned for its own sake.
     #[test]
     fn handle_and_handle_emit_produce_identical_frames() {
         let path_a = temp_db_path();
@@ -3181,7 +3335,9 @@ mod tests {
         let send_both = |a: &mut Server, b: &mut Server, id: u64, request: Request| {
             let out_handle = a.handle(msg(id, request.clone()));
             let mut out_emit = Vec::new();
-            b.handle_emit(msg(id, request), &mut |frame| out_emit.push(frame));
+            b.handle_emit(ConnectionId::LOCAL, msg(id, request), &mut |frame| {
+                out_emit.push(frame)
+            });
             (out_handle, out_emit)
         };
         for (offset, request) in scripted.into_iter().enumerate() {
@@ -3266,6 +3422,229 @@ mod tests {
         assert!(
             matches!(&resume_frames[0], ServerMessage::Notification(_)),
             "the repair notification precedes the resume response: {resume_frames:?}"
+        );
+    }
+
+    // ---- protocol-amendments-gui.md §1.3, plan Task 3: `Connections`, per-connection
+    // handshake, `handle_inbound` ----
+
+    /// A `Connections` fresh off `new()` holds exactly `ConnectionId::LOCAL`, not handshaken —
+    /// the invariant `Server::handle`'s zero-argument contract depends on (Ruling A2).
+    #[test]
+    fn connections_starts_with_only_local_registered_and_not_handshaken() {
+        let connections = Connections::new();
+        assert!(!connections.handshaken(ConnectionId::LOCAL));
+        assert_eq!(
+            connections.live.keys().copied().collect::<Vec<_>>(),
+            vec![ConnectionId::LOCAL]
+        );
+    }
+
+    /// `connect` hands the writer over verbatim (Ruling A1: "hands over the `Sender` its own
+    /// writer thread drains") and leaves every other entry untouched.
+    #[test]
+    fn connect_stores_the_writer_and_leaves_local_untouched() {
+        let mut connections = Connections::new();
+        let (tx, _rx) = std::sync::mpsc::channel();
+        connections.connect(ConnectionId(1), tx);
+
+        assert!(
+            connections
+                .live
+                .get(&ConnectionId(1))
+                .unwrap()
+                .writer
+                .is_some(),
+            "Connected hands over the Sender its own writer thread drains (Ruling A1)"
+        );
+        assert!(
+            !connections.handshaken(ConnectionId(1)),
+            "a newly connected id is not yet handshaken"
+        );
+        assert!(
+            connections
+                .live
+                .get(&ConnectionId::LOCAL)
+                .unwrap()
+                .writer
+                .is_none(),
+            "LOCAL has no writer thread: its frames leave through handle's collector emit"
+        );
+    }
+
+    /// `set_handshaken` flips only the named connection.
+    #[test]
+    fn set_handshaken_flips_only_the_named_connection() {
+        let mut connections = Connections::new();
+        let (tx, _rx) = std::sync::mpsc::channel();
+        connections.connect(ConnectionId(1), tx);
+
+        connections.set_handshaken(ConnectionId(1));
+
+        assert!(connections.handshaken(ConnectionId(1)));
+        assert!(!connections.handshaken(ConnectionId::LOCAL));
+    }
+
+    /// `disconnect` evicts the entry and reports whether it was present — mirroring
+    /// `Subscriptions::unsubscribe`'s report-prior-membership shape.
+    #[test]
+    fn disconnect_evicts_the_entry_and_reports_prior_presence() {
+        let mut connections = Connections::new();
+        let (tx, _rx) = std::sync::mpsc::channel();
+        connections.connect(ConnectionId(1), tx);
+
+        assert!(connections.disconnect(ConnectionId(1)));
+        assert!(!connections.live.contains_key(&ConnectionId(1)));
+        assert!(
+            !connections.disconnect(ConnectionId(1)),
+            "disconnecting an already-gone id reports absence rather than panicking"
+        );
+    }
+
+    /// Plan Task 3 test 2: the pre-existing single-connection behaviour
+    /// (`second_initialize_is_a_bad_frame`, always implicitly `LOCAL`) still holds when the
+    /// connection is a real, non-`LOCAL` id — proving the gate is keyed by that connection's
+    /// own `handshaken` flag, not by a coincidence of always being `LOCAL`.
+    #[test]
+    fn a_second_initialize_on_one_connection_is_still_bad_frame() {
+        let mut server = test_server();
+        let (tx, _rx) = std::sync::mpsc::channel();
+        server.handle_inbound(
+            Inbound::Connected {
+                connection: ConnectionId(1),
+                writer: tx,
+            },
+            &mut |frame| panic!("Connected emits no frame, got {frame:?}"),
+        );
+
+        let mut first = Vec::new();
+        server.handle_emit(ConnectionId(1), initialize(1), &mut |frame| {
+            first.push(frame)
+        });
+        match expect_result(&first) {
+            Response::Initialized { .. } => {}
+            other => panic!("expected Initialized, got {other:?}"),
+        }
+
+        let mut second = Vec::new();
+        server.handle_emit(ConnectionId(1), initialize(2), &mut |frame| {
+            second.push(frame)
+        });
+        match expect_error(&second) {
+            ErrorData::BadFrame { .. } => {}
+            other => panic!("expected BadFrame, got {other:?}"),
+        }
+        match &only_response(&second).outcome {
+            Outcome::Error(e) => assert_eq!(e.code, -32600),
+            _ => unreachable!(),
+        }
+    }
+
+    /// Plan Task 3 test 3: two connections handshake independently. `Connected(1)`,
+    /// `initialize` on 1, then a pre-handshake method on `LOCAL` (which never handshook in
+    /// this test) is still `NotInitialized`, and 1's own second `initialize` is `BadFrame`.
+    #[test]
+    fn two_connections_handshake_independently() {
+        let mut server = test_server();
+        let (tx, _rx) = std::sync::mpsc::channel();
+        server.handle_inbound(
+            Inbound::Connected {
+                connection: ConnectionId(1),
+                writer: tx,
+            },
+            &mut |frame| panic!("Connected emits no frame, got {frame:?}"),
+        );
+
+        let mut out1 = Vec::new();
+        server.handle_emit(ConnectionId(1), initialize(10), &mut |frame| {
+            out1.push(frame)
+        });
+        match expect_result(&out1) {
+            Response::Initialized { .. } => {}
+            other => panic!("expected Initialized, got {other:?}"),
+        }
+
+        let mut out_local = Vec::new();
+        server.handle_emit(
+            ConnectionId::LOCAL,
+            msg(
+                11,
+                Request::ListSessions {
+                    limit: 10,
+                    cwd: None,
+                },
+            ),
+            &mut |frame| out_local.push(frame),
+        );
+        assert_eq!(expect_error(&out_local), ErrorData::NotInitialized);
+
+        let mut out1_again = Vec::new();
+        server.handle_emit(ConnectionId(1), initialize(12), &mut |frame| {
+            out1_again.push(frame)
+        });
+        match expect_error(&out1_again) {
+            ErrorData::BadFrame { .. } => {}
+            other => panic!("expected BadFrame, got {other:?}"),
+        }
+    }
+
+    /// Plan Task 3 test 4: a `Disconnected` frame evicts both the registry entry AND every
+    /// subscription the connection held (`Inbound::Disconnected`'s own contract, exercised
+    /// through `Server::handle_inbound` using Task 2's `Subscriptions::drop_connection`).
+    #[test]
+    fn a_disconnected_frame_evicts_the_registry_entry_and_every_subscription_it_held() {
+        let mut server = test_server();
+        server.handle(initialize(1));
+        let session = expect_session_created(&mut server, 2);
+
+        let (tx, _rx) = std::sync::mpsc::channel();
+        server.handle_inbound(
+            Inbound::Connected {
+                connection: ConnectionId(1),
+                writer: tx,
+            },
+            &mut |frame| panic!("Connected emits no frame, got {frame:?}"),
+        );
+        server.handle_emit(ConnectionId(1), initialize(3), &mut |_| {});
+
+        // `dispatch_subscribe` does not yet thread a request's own connection through — Task 2
+        // hard-codes `ConnectionId::LOCAL` there deliberately (this task's own text: "nothing
+        // fans out yet"), and making `stream/subscribe` connection-aware is Task 5's seam, not
+        // this one's. So this records connection 1's subscription directly against
+        // `Subscriptions`, exactly as a connection-aware `stream/subscribe` will once Task 5
+        // lands, to exercise the eviction half THIS task actually builds without depending on
+        // a seam this task does not touch.
+        server
+            .subs
+            .subscribe(ConnectionId(1), session.clone(), Seq(0));
+
+        assert!(
+            server.subs.watches(ConnectionId(1), &session),
+            "connection 1 must be recorded as watching before the disconnect"
+        );
+        assert!(
+            server.connections.live.contains_key(&ConnectionId(1)),
+            "connection 1 must be registered before the disconnect"
+        );
+
+        server.handle_inbound(
+            Inbound::Disconnected {
+                connection: ConnectionId(1),
+            },
+            &mut |frame| panic!("Disconnected emits no frame, got {frame:?}"),
+        );
+
+        assert!(
+            !server.connections.live.contains_key(&ConnectionId(1)),
+            "the registry entry must be evicted"
+        );
+        assert!(
+            !server.subs.watches(ConnectionId(1), &session),
+            "every subscription the connection held must be dropped too"
+        );
+        assert!(
+            server.connections.live.contains_key(&ConnectionId::LOCAL),
+            "LOCAL, which never disconnected, is untouched"
         );
     }
 
@@ -3715,8 +4094,11 @@ mod tests {
                     .as_ref()
                     .expect("the test wires the inbox sender before submitting the turn");
                 for frame in frames {
-                    tx.send(Inbound::Frame(frame))
-                        .expect("the inbox receiver outlives the turn");
+                    tx.send(Inbound::Frame {
+                        connection: ConnectionId::LOCAL,
+                        msg: frame,
+                    })
+                    .expect("the inbox receiver outlives the turn");
                 }
             }
             let script = self
@@ -4038,6 +4420,7 @@ mod tests {
 
         let emit_tx = frames_tx.clone();
         server.handle_emit(
+            ConnectionId::LOCAL,
             msg(
                 4,
                 Request::SubmitTurn {
@@ -4051,17 +4434,22 @@ mod tests {
         // The deferred non-control frame is served after the turn, exactly as `serve`'s
         // dispatch loop would: pop deferred, route through handle_emit.
         match server.next_inbound() {
-            Some(Inbound::Frame(deferred)) => {
+            Some(Inbound::Frame {
+                connection,
+                msg: deferred,
+            }) => {
                 assert_eq!(deferred.id, Some(RequestId::Number(12)));
-                server.handle_emit(deferred, &mut |frame| {
+                server.handle_emit(connection, deferred, &mut |frame| {
                     frames_tx.send(frame).expect("collector alive")
                 });
             }
             other => panic!(
                 "the non-control frame must be deferred and popped first, got {:?}",
                 other.map(|i| match i {
-                    Inbound::Frame(m) => format!("frame {:?}", m.id),
+                    Inbound::Frame { msg, .. } => format!("frame {:?}", msg.id),
                     Inbound::Malformed { .. } => "malformed".to_string(),
+                    Inbound::Connected { .. } => "connected".to_string(),
+                    Inbound::Disconnected { .. } => "disconnected".to_string(),
                 })
             ),
         }
@@ -4143,6 +4531,7 @@ mod tests {
 
         let emit_tx = frames_tx.clone();
         server.handle_emit(
+            ConnectionId::LOCAL,
             msg(
                 4,
                 Request::SubmitTurn {
@@ -4220,6 +4609,7 @@ mod tests {
 
         let emit_tx = frames_tx.clone();
         server.handle_emit(
+            ConnectionId::LOCAL,
             msg(
                 4,
                 Request::SubmitTurn {
@@ -4303,6 +4693,7 @@ mod tests {
 
         let emit_tx = frames_tx.clone();
         server.handle_emit(
+            ConnectionId::LOCAL,
             msg(
                 4,
                 Request::SubmitTurn {
@@ -4463,6 +4854,7 @@ mod tests {
 
         let emit_tx = frames_tx.clone();
         server.handle_emit(
+            ConnectionId::LOCAL,
             msg(
                 4,
                 Request::SubmitTurn {
@@ -4546,6 +4938,7 @@ mod tests {
 
         let emit_tx = frames_tx.clone();
         server.handle_emit(
+            ConnectionId::LOCAL,
             msg(
                 4,
                 Request::SubmitTurn {
@@ -4607,6 +5000,7 @@ mod tests {
 
         let emit_tx = frames_tx.clone();
         server.handle_emit(
+            ConnectionId::LOCAL,
             msg(
                 4,
                 Request::SubmitTurn {
@@ -4947,6 +5341,7 @@ mod tests {
 
         let emit_tx = frames_tx.clone();
         server.handle_emit(
+            ConnectionId::LOCAL,
             msg(
                 4,
                 Request::SubmitTurn {

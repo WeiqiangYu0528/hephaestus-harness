@@ -54,4 +54,14 @@ pub use view::*;
 /// stop showing a question that has already been answered. A client built before this change
 /// has no arm for the new tag and no way to learn a dialog is over, so it leaves that dialog
 /// on screen forever against a server that now sends it.
-pub const PROTOCOL_VERSION: u32 = 4;
+///
+/// 4 → 5 (protocol-amendments-gui-plan.md, Task 11, batching spec §6.1's amendment-B and
+/// amendment-C rows into one commit — plan Amendment 8): the event vocabulary gained
+/// `ContentBlock::Image` and `JournalEvent::SessionHidden` in the same change that bumps
+/// `events::SCHEMA_VERSION`, and both ride the wire inside `EventBody` —
+/// `Notification::Event` and `Request::SubmitTurn { content: Vec<ContentBlock> }` — so the wire
+/// vocabulary changed even though neither `Request` nor `Notification` itself grew a new
+/// variant here. A client built before this change has no arm for `ContentBlock::Image` inside
+/// a `stream/event` or a `turn/submit` it decodes, which is exactly the skew this constant
+/// exists to refuse.
+pub const PROTOCOL_VERSION: u32 = 5;

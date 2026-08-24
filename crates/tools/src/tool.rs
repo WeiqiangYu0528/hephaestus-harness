@@ -195,7 +195,9 @@ pub fn view(outcome: &ToolOutcome) -> ResultView<'_> {
                 .iter()
                 .find_map(|block| match block {
                     ContentBlock::Text { text } => Some(text.as_str()),
-                    ContentBlock::Thinking { .. } => None,
+                    // Contributes no body text — same treatment as `Thinking`; an image is
+                    // not something `render_result` renders inline (spec §2.7 row 3).
+                    ContentBlock::Thinking { .. } | ContentBlock::Image { .. } => None,
                 })
                 .unwrap_or("");
             ResultView::Ok { body }
@@ -214,6 +216,7 @@ pub fn view(outcome: &ToolOutcome) -> ResultView<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use hephaestus_events::BlobHash;
 
     #[test]
     fn outcome_ok_wraps_one_text_block() {
@@ -280,6 +283,43 @@ mod tests {
         let out = outcome(Ok(ToolOutput::plain("hello")));
         match view(&out) {
             ResultView::Ok { body } => assert_eq!(body, "hello"),
+            _ => panic!("expected Ok view"),
+        }
+    }
+
+    /// Spec §2.7 row 3: an image contributes no body text — same treatment as `Thinking`.
+    /// `tools::outcome()` never itself produces one (`ToolOutput::body` is a plain `String`),
+    /// so this constructs the `ToolOutcome` directly to exercise `view`'s own match.
+    #[test]
+    fn an_image_block_contributes_no_text() {
+        let out = ToolOutcome::Ok {
+            content: vec![
+                ContentBlock::Image {
+                    hash: BlobHash::new("deadbeef"),
+                    mime: "image/png".to_string(),
+                    width: 10,
+                    height: 10,
+                },
+                ContentBlock::Text {
+                    text: "after the image".to_string(),
+                },
+            ],
+        };
+        match view(&out) {
+            ResultView::Ok { body } => assert_eq!(body, "after the image"),
+            _ => panic!("expected Ok view"),
+        }
+
+        let image_only = ToolOutcome::Ok {
+            content: vec![ContentBlock::Image {
+                hash: BlobHash::new("deadbeef"),
+                mime: "image/png".to_string(),
+                width: 10,
+                height: 10,
+            }],
+        };
+        match view(&image_only) {
+            ResultView::Ok { body } => assert_eq!(body, ""),
             _ => panic!("expected Ok view"),
         }
     }

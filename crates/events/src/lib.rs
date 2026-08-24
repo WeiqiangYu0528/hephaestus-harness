@@ -39,4 +39,11 @@ pub use validate::*;
 /// compatibility promises"). Stored once per session by `server`, never per event.
 ///
 /// 0 -> 1: `SyntheticReason::TruncatedBatch` (events-crate-plan.md Task 10).
-pub const SCHEMA_VERSION: u32 = 1;
+///
+/// 1 -> 2: `ContentBlock::Image` (protocol-amendments-gui.md §2).
+/// 1 -> 2: `JournalEvent::SessionHidden` (protocol-amendments-gui.md §3). Batched into the same
+/// bump as the line above per spec §6.2's ruling, applied to the constants rather than to the
+/// whole of amendments B and C (plan Amendment 8, Task 11): each `SCHEMA_VERSION` bump makes
+/// every existing session unreadable, so landing both event-vocabulary deltas in one commit
+/// costs a developer their working sessions once instead of twice, for no loss of information.
+pub const SCHEMA_VERSION: u32 = 2;

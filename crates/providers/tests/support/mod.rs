@@ -16,7 +16,7 @@
 #![allow(dead_code)]
 
 use hephaestus_events::{
-    AssistantMessage, ContentBlock, ErrorClass, EventBody, EventLog, JournalEvent, Lane,
+    AssistantMessage, BlobHash, ContentBlock, ErrorClass, EventBody, EventLog, JournalEvent, Lane,
     ModelContext, Preamble, SessionId, Shadow, ShadowCause, ShadowOp, ShadowReplacement, StepId,
     StopReason, SurfaceEvent, SurfaceKey, SystemPrompt, Timestamp, ToolCallId, ToolCallRef,
     ToolOutcome, ToolResult, ToolSchemaSnapshot, UserMessage, UserOrigin, project,
@@ -359,6 +359,30 @@ pub fn ctx_with_thinking() -> ModelContext {
             source_deltas: vec![],
         },
     )));
+    log.finish()
+}
+
+/// A `UserMessage` carrying text alongside an `Image` — protocol-amendments-gui.md §2.6's
+/// shaping fixture. Both dialects must drop the image and count it (Task 11 is interim: no
+/// `BlobSource` resolver yet), while leaving the text block shaped exactly as it always was.
+pub fn ctx_with_image() -> ModelContext {
+    let step = StepId::new(0, 0);
+    let mut log = Log::new();
+    log.push(preamble("you are a coding agent", vec![]));
+    log.push(EventBody::Surface(SurfaceEvent::UserMessage(UserMessage {
+        step,
+        slot: 0,
+        origin: UserOrigin::Human,
+        content: vec![
+            ContentBlock::text("what is this a screenshot of?"),
+            ContentBlock::Image {
+                hash: BlobHash::new("deadbeef"),
+                mime: "image/png".to_string(),
+                width: 10,
+                height: 10,
+            },
+        ],
+    })));
     log.finish()
 }
 

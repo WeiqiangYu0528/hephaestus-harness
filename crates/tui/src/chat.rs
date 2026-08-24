@@ -530,7 +530,11 @@ fn text_of(blocks: &[ContentBlock]) -> String {
         .iter()
         .filter_map(|b| match b {
             ContentBlock::Text { text } => Some(text.as_str()),
-            ContentBlock::Thinking { .. } => None,
+            // Contributes no text here either — an image-only message therefore renders as
+            // an empty bubble today. Known and named, not fixed by this task: `ChatItem`'s own
+            // image affordance is Task 19 (spec §2.7's "also changed, without a compile error
+            // to force it" list).
+            ContentBlock::Thinking { .. } | ContentBlock::Image { .. } => None,
         })
         .collect::<Vec<_>>()
         .join(" ")
@@ -542,7 +546,7 @@ fn thinking_of(blocks: &[ContentBlock]) -> String {
         .iter()
         .filter_map(|b| match b {
             ContentBlock::Thinking { text, .. } => Some(text.as_str()),
-            ContentBlock::Text { .. } => None,
+            ContentBlock::Text { .. } | ContentBlock::Image { .. } => None,
         })
         .collect::<Vec<_>>()
         .join(" ")
@@ -608,11 +612,41 @@ fn preview_of(name: &str, content: &[ContentBlock]) -> Vec<String> {
 mod tests {
     use super::*;
     use hephaestus_events::{
-        AssistantMessage, ErrorClass, ErrorSource, HarnessError, Preamble, Recovery, Seq,
+        AssistantMessage, BlobHash, ErrorClass, ErrorSource, HarnessError, Preamble, Recovery, Seq,
         SessionId, StepId, StopReason, SystemPrompt, Timestamp, ToolCallRef, ToolOutcome,
         ToolResult, ToolSchemaSnapshot, UserMessage,
     };
     use serde_json::json;
+
+    // --- ContentBlock::Image, spec §2.7 rows 10 and 11 -------------------------------
+
+    /// Spec §2.7 rows 10-11: an image contributes no text to either projection. Documents the
+    /// "also changed, without a compile error to force it" cost named in this task's report —
+    /// `ChatItem::{User,Assistant}` still carry only `String`s, so an image-only message
+    /// renders as an empty bubble until Task 19 gives it an affordance.
+    #[test]
+    fn text_of_and_thinking_of_ignore_an_image() {
+        let image = ContentBlock::Image {
+            hash: BlobHash::new("deadbeef"),
+            mime: "image/png".to_string(),
+            width: 10,
+            height: 10,
+        };
+        let mixed = vec![
+            ContentBlock::Text {
+                text: "kept".to_string(),
+            },
+            ContentBlock::Thinking {
+                text: "also kept".to_string(),
+                signature: None,
+            },
+            image.clone(),
+        ];
+        assert_eq!(text_of(&mixed), "kept");
+        assert_eq!(thinking_of(&mixed), "also kept");
+        assert_eq!(text_of(std::slice::from_ref(&image)), "");
+        assert_eq!(thinking_of(&[image]), "");
+    }
 
     fn event(body: EventBody) -> Event {
         Event {

@@ -32,12 +32,23 @@ pub struct ShapingDiagnostics {
     /// `Thinking` blocks dropped because the target dialect cannot represent them at all (the
     /// OpenAI-compatible path). Non-zero means a session crossed dialects.
     pub thinking_dropped_unsupported: u32,
+    /// `Image` blocks dropped because the target position cannot represent one — an OpenAI-compatible
+    /// `tool` message, or an assistant message (Ruling B1). Non-zero means a session with images
+    /// crossed dialects or was imported.
+    pub image_dropped_unsupported: u32,
+    /// `Image` blocks dropped because the `BlobSource` had no bytes for the hash. Non-zero means the
+    /// blob table and the log disagree — a copied `.db` missing rows, or a hand-edited jsonl import.
+    /// This one should always be zero and is worth an alert, not just a count.
+    pub image_dropped_unresolved: u32,
 }
 
 impl ShapingDiagnostics {
     /// `true` when shaping discarded nothing.
     pub fn is_clean(&self) -> bool {
-        self.thinking_dropped_unsigned == 0 && self.thinking_dropped_unsupported == 0
+        self.thinking_dropped_unsigned == 0
+            && self.thinking_dropped_unsupported == 0
+            && self.image_dropped_unsupported == 0
+            && self.image_dropped_unresolved == 0
     }
 
     /// Rendered for `JournalEvent::RecoveryApplied { detail }`. **`None` when clean**, so
@@ -57,6 +68,18 @@ impl ShapingDiagnostics {
             parts.push(format!(
                 "{} thinking block(s) dropped: dialect does not support thinking",
                 self.thinking_dropped_unsupported
+            ));
+        }
+        if self.image_dropped_unsupported > 0 {
+            parts.push(format!(
+                "{} image block(s) dropped: target position cannot represent an image",
+                self.image_dropped_unsupported
+            ));
+        }
+        if self.image_dropped_unresolved > 0 {
+            parts.push(format!(
+                "{} image block(s) dropped: blob source had no bytes for the hash",
+                self.image_dropped_unresolved
             ));
         }
         Some(parts.join("; "))
@@ -253,6 +276,13 @@ fn anthropic_content_blocks(
             } => {
                 diagnostics.thinking_dropped_unsigned += 1;
             }
+            // Interim (protocol-amendments-gui.md §2.6, spec §2.7 row 4): Anthropic's dialect
+            // DOES define an image encoding, but this crate cannot resolve `hash` to bytes yet
+            // — `shape()` gaining a `BlobSource` resolver is Task 16. Drop and count rather
+            // than emit a request the wire would reject with a hash where bytes belong.
+            ContentBlock::Image { .. } => {
+                diagnostics.image_dropped_unsupported += 1;
+            }
         }
     }
     blocks
@@ -448,6 +478,14 @@ fn openai_join_text(content: &[ContentBlock], diagnostics: &mut ShapingDiagnosti
             }
             ContentBlock::Thinking { .. } => {
                 diagnostics.thinking_dropped_unsupported += 1;
+            }
+            // Final (protocol-amendments-gui.md §2.6, spec §2.7 row 5): every OpenAI-compatible
+            // position this function feeds — `user`, `assistant`, `tool` — is a plain string
+            // here. The array-form `image_url` path for a `user` message that actually
+            // contains an image lives in the message builder above, not in this join, so an
+            // `Image` reaching this function is always dropped and counted, never rebuilt.
+            ContentBlock::Image { .. } => {
+                diagnostics.image_dropped_unsupported += 1;
             }
         }
     }

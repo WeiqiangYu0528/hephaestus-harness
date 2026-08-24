@@ -415,16 +415,57 @@ pub enum ShadowCause {
 }
 ```
 
-Neutral content:
+Neutral content (amended 2026-08-23, protocol-amendments-gui.md §2.2 — verbatim, doc comments
+included):
 
 ```rust
+/// A block of content within a message: rendered text, the model's private reasoning, or an
+/// image the human supplied.
 #[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ContentBlock {
     Text { text: String },
     Thinking { text: String, signature: Option<String> },
+    /// An image, by reference. The BYTES ARE NOT HERE and never will be: `events.body` is a
+    /// `TEXT` column in a `STRICT` table (server-crate.md §2.1), so an inline base64
+    /// screenshot would be megabytes of JSON riding every projection, every `log/events` page,
+    /// and every `stream/event` frame. The bytes live in the `blobs` table of the SAME
+    /// database (§2.3), which keeps "one file is the whole truth" (server-crate.md §6.1).
+    Image {
+        /// Content address of the bytes: the lowercase hex SHA-256 of exactly what was
+        /// stored. `events` neither computes nor validates it — this crate has no hasher and
+        /// no clock, for the same reason (§1): every constructor stays a pure function of its
+        /// arguments, so replay is bit-exact.
+        hash: BlobHash,
+        /// The media type the provider is told, e.g. `"image/png"`. A `String`, not an enum:
+        /// `events` must not know what a dialect accepts, exactly as it must not interpret
+        /// `ToolSchemaSnapshot::input_schema`. Derived from the bytes at ingest and refused
+        /// there if unrecognized, so nothing reaches the log unverified.
+        mime: String,
+        /// Pixel width, measured from the bytes at ingest.
+        width: u32,
+        /// Pixel height, measured from the bytes at ingest.
+        height: u32,
+    },
 }
+
+/// A content address: lowercase hex SHA-256. A newtype rather than a `String` because a bare
+/// string at this position invites a path or a URL, and neither is a content address — the
+/// property that makes a blob deduplicable and a session copyable is that the name IS the
+/// bytes.
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct BlobHash(String);
 ```
+
+> `ContentBlock::Image` is a change *within* the payload of existing surface bodies, not a sixth
+> `SurfaceEvent`: `VARIANTS` stays 5, `NAMES` is unchanged, and `kind()`/`op()` gain no arm. The
+> bytes live in `server`'s `blobs` table; `events` holds the address and nothing else, for the
+> same reason it holds no clock — every constructor must stay a pure function of its arguments.
+> The block is embedded in **four** of the five surface bodies (`UserMessage`,
+> `AssistantMessage`, `ToolResult` via `ToolOutcome::Ok`, and `Shadow` via `ShadowReplacement`)
+> and in `JournalEvent::SteeringEnqueued`. See
+> [protocol-amendments-gui.md](protocol-amendments-gui.md) §2.
 
 ### 3.2 How "model-visible ⟺ logged" is enforced
 
@@ -1062,7 +1103,10 @@ Encoding rules:
 /// Bumped on ANY change to the event vocabulary. Pre-1.0 there are no migrations: a session
 /// whose header names a different version is rejected outright (dsh's SESSION_FORMAT_VERSION
 /// stance, and design.md 4.5's "no compatibility promises").
-pub const SCHEMA_VERSION: u32 = 1;   // 0 -> 1: SyntheticReason::TruncatedBatch (§3.1)
+pub const SCHEMA_VERSION: u32 = 2;   // 0 -> 1: SyntheticReason::TruncatedBatch (§3.1)
+                                     // 1 -> 2: ContentBlock::Image (§3.1)
+                                     // 1 -> 2: JournalEvent::SessionHidden (§4), batched into
+                                     //         the same bump (protocol-amendments-gui.md §6.2)
 ```
 
 The version lives in the session header (a `server` concern: a `sessions` table column, and the
@@ -1296,11 +1340,15 @@ and exclude it from `jsonl` export; (c) move it entirely to the client protocol 
 log. (c) is tempting but breaks "the log is the single source of truth" for what the *operator*
 saw. Recommend deciding before the server crate lands.
 
-**Q4 — Image content blocks.**
-`ContentBlock` has only `Text` and `Thinking`. None of the six v1 tools returns an image, and
-design.md 1.7 says additions must earn their place. But adding a variant later is a
-`SCHEMA_VERSION` bump that invalidates existing logs. If image support is likely inside the
-pre-1.0 window, adding the variant now is cheaper than adding it later.
+**Q4 — Image content blocks. → RULED 2026-08-23: added.**
+The original text weighed "none of the six v1 tools returns an image" against "adding a variant
+later is a `SCHEMA_VERSION` bump that invalidates existing logs", and concluded that *if image
+support is likely inside the pre-1.0 window, adding the variant now is cheaper than adding it
+later.* It was likely, and this is later: gui.md §7.2 rules `ContentBlock::Image { hash, mime,
+width, height }` with the bytes in a content-addressed `blobs` table in the same database.
+Image paste appears in 10 of 12 studied products; it is the first thing a terminal client never
+had to solve. The bump landed as predicted and cost exactly what this question said it would.
+Spec: [protocol-amendments-gui.md](protocol-amendments-gui.md) §2.
 
 **Q5 — Child sessions: shared or separate `Seq` space?**
 This spec gives each child its own `EventLog` and `Seq` space, linked by

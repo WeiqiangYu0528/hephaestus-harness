@@ -85,6 +85,15 @@ fn content_text(blocks: &[ContentBlock]) -> String {
         .map(|b| match b {
             ContentBlock::Text { text } => text.clone(),
             ContentBlock::Thinking { text, .. } => format!("(thinking) {text}"),
+            // The REPL is a conformance tool (cli-crate.md §4.1): it names the block, it does
+            // not render it — there is no terminal-safe way to show the bytes anyway, since
+            // they are not even here (spec §2.2).
+            ContentBlock::Image {
+                mime,
+                width,
+                height,
+                ..
+            } => format!("[image {width}×{height} {mime}]"),
         })
         .collect::<Vec<_>>()
         .join(" ")
@@ -359,6 +368,14 @@ fn format_content_blocks(blocks: &[ContentBlock]) -> String {
         .map(|b| match b {
             ContentBlock::Text { text } => format!("text {text:?}"),
             ContentBlock::Thinking { text, .. } => format!("thinking {text:?}"),
+            // `/wire` mode shows the wire fact — the four fields the closed surface actually
+            // carries (spec §2.2), never the bytes.
+            ContentBlock::Image {
+                hash,
+                mime,
+                width,
+                height,
+            } => format!("image {mime} {width}x{height} {}", hash.as_str()),
         })
         .collect();
     format!("[{}]", parts.join(", "))
@@ -675,12 +692,39 @@ pub fn render_error(err: &RpcError, session: Option<&str>) -> String {
 #[cfg(test)]
 mod tests {
     use hephaestus_events::{
-        EventBody, JournalEvent, LogViolation, Seq, SessionId, StepId, SurfaceEvent, Timestamp,
-        ToolCallId, TurnId, TurnTrigger, UserMessage, UserOrigin,
+        BlobHash, EventBody, JournalEvent, LogViolation, Seq, SessionId, StepId, SurfaceEvent,
+        Timestamp, ToolCallId, TurnId, TurnTrigger, UserMessage, UserOrigin,
     };
     use hephaestus_protocol::{ApprovalId, ApprovalPrompt, ContextNodeView, VersionKind};
 
     use super::*;
+
+    // --- ContentBlock::Image, spec §2.7 rows 6 and 7 -----------------------------------
+
+    #[test]
+    fn content_text_names_an_image_without_rendering_it() {
+        let blocks = vec![ContentBlock::Image {
+            hash: BlobHash::new("9f2b"),
+            mime: "image/png".to_string(),
+            width: 1024,
+            height: 640,
+        }];
+        assert_eq!(content_text(&blocks), "[image 1024×640 image/png]");
+    }
+
+    #[test]
+    fn format_content_blocks_shows_the_wire_fact_for_an_image() {
+        let blocks = vec![ContentBlock::Image {
+            hash: BlobHash::new("9f2b"),
+            mime: "image/png".to_string(),
+            width: 1024,
+            height: 640,
+        }];
+        assert_eq!(
+            format_content_blocks(&blocks),
+            "[image image/png 1024x640 9f2b]"
+        );
+    }
 
     // --- Fixture builders -------------------------------------------------------------
 

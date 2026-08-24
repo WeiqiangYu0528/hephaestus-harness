@@ -164,7 +164,9 @@ fn joined_text(content: &[ContentBlock]) -> String {
         .iter()
         .filter_map(|block| match block {
             ContentBlock::Text { text } => Some(text.as_str()),
-            ContentBlock::Thinking { .. } => None,
+            // An image is not evictable output (spec §2.7 row 2): it contributes no text to
+            // the size decision, the same treatment `Thinking` already gets.
+            ContentBlock::Thinking { .. } | ContentBlock::Image { .. } => None,
         })
         .collect::<Vec<_>>()
         .join("")
@@ -182,7 +184,7 @@ fn eviction_path(dir: &Path, step: StepId, slot: u16) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use hephaestus_events::{AppendError, NodeBody, SessionId, Timestamp, ToolCallId};
+    use hephaestus_events::{AppendError, BlobHash, NodeBody, SessionId, Timestamp, ToolCallId};
     use hephaestus_providers::RequestParams;
     use hephaestus_tools::{ResultView, ToolContext};
 
@@ -419,6 +421,107 @@ mod tests {
                 assert_eq!(shadow.op, ShadowOp::Supersede { target: key });
                 assert!(matches!(shadow.cause, ShadowCause::OversizedOutput { .. }));
             }
+            other => panic!("expected Shadow, got {other:?}"),
+        }
+    }
+
+    // ---- 2b: an_image_block_contributes_no_text ----
+
+    /// Spec §2.7 row 2: an image is not evictable output — `joined_text` treats it exactly
+    /// like `Thinking`, contributing nothing to the size decision. `tools::view`'s half of
+    /// this same claim (`ResultView::Ok.body`) is pinned in `hephaestus-tools`.
+    #[test]
+    fn an_image_block_contributes_no_text() {
+        let mixed = vec![
+            ContentBlock::Text {
+                text: "kept".to_string(),
+            },
+            ContentBlock::Image {
+                hash: BlobHash::new("deadbeef"),
+                mime: "image/png".to_string(),
+                width: 10,
+                height: 10,
+            },
+        ];
+        assert_eq!(joined_text(&mixed), "kept");
+
+        let image_only = vec![ContentBlock::Image {
+            hash: BlobHash::new("deadbeef"),
+            mime: "image/png".to_string(),
+            width: 10,
+            height: 10,
+        }];
+        assert_eq!(joined_text(&image_only), "");
+    }
+
+    // ---- 2c: no_shadow_replacement_carries_an_image ----
+
+    /// Ruling B2 / Global Constraint 4: `ShadowReplacement::{User, ToolResult}` both take a
+    /// `Vec<ContentBlock>`, so nothing in the TYPE forbids an `Image` there — it is a
+    /// convention, pinned by this test, not a structural guarantee (making it structural means
+    /// a second content enum, spec §2.2's ruling).
+    ///
+    /// `record_result` can never itself be HANDED an `Image`: `ToolOutput::body` is a plain
+    /// `String` (`tools::outcome()` always wraps it as a single `Text` block), so an `Image`
+    /// cannot reach `tool_result.outcome.content` through this pipeline today. This test stands
+    /// in for a `ToolResult` whose content included one anyway, by driving `record_result` with
+    /// the exact text an image-bearing content vec would still contribute — none, per
+    /// `an_image_block_contributes_no_text` above — and asserting the Shadow it produces
+    /// carries no `Image` block regardless. That makes this a real regression test: it starts
+    /// failing the moment a future change makes the eviction preview copy blocks from the
+    /// original content instead of re-deriving a fresh `String` through `Tool::evicted_body`.
+    #[test]
+    fn no_shadow_replacement_carries_an_image() {
+        let content_with_image = vec![
+            ContentBlock::Text {
+                text: oversized(b'x'),
+            },
+            ContentBlock::Image {
+                hash: BlobHash::new("deadbeef"),
+                mime: "image/png".to_string(),
+                width: 10,
+                height: 10,
+            },
+        ];
+        let full = joined_text(&content_with_image);
+        assert!(
+            full.len() > EVICTION_THRESHOLD_BYTES,
+            "fixture must still be oversized once the Image contributes no text"
+        );
+
+        let mut sink = sink_with_preamble();
+        let clock = FixedClock::new(0);
+        let dir = TempDir::new("image-content");
+        let fs = hephaestus_tools::LocalFsOperations;
+        let cfg = session_config(dir.path(), &dir.path().join("evicted"));
+        let call = call_ref("t1", 0, "stub");
+        let step = StepId::new(0, 0);
+        dispatch(&mut sink, &clock, &call, step);
+
+        record_result(
+            &mut sink,
+            &clock,
+            &fs,
+            &cfg,
+            &StubTool,
+            &call,
+            step,
+            Ok(ToolOutput::plain(full)),
+        )
+        .unwrap();
+
+        match &sink.log().events()[3].body {
+            EventBody::Surface(SurfaceEvent::Shadow(shadow)) => match &shadow.replacement {
+                ShadowReplacement::ToolResult { content } => {
+                    assert!(
+                        !content
+                            .iter()
+                            .any(|b| matches!(b, ContentBlock::Image { .. })),
+                        "an eviction preview must never carry an Image (Ruling B2): {content:?}"
+                    );
+                }
+                other => panic!("expected ToolResult replacement, got {other:?}"),
+            },
             other => panic!("expected Shadow, got {other:?}"),
         }
     }

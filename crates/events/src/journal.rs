@@ -35,6 +35,11 @@ pub enum JournalEvent {
         /// Why the session ended.
         reason: SessionEndReason,
     },
+    /// The operator removed this session from the default listing (`session/delete`). NOTHING
+    /// is deleted: the row, every event, `session/resume`, and `log/export` are all unchanged,
+    /// and `session/list` can be asked for hidden sessions explicitly. Deletion of the FILE
+    /// remains what it always was — the user's, with `rm` (gui.md §7.4).
+    SessionHidden,
 
     /// Marks where a turn begins, and what triggered it.
     TurnStarted {
@@ -251,6 +256,7 @@ impl JournalEvent {
         match self {
             JournalEvent::SessionStarted { .. } => "session_started",
             JournalEvent::SessionEnded { .. } => "session_ended",
+            JournalEvent::SessionHidden => "session_hidden",
             JournalEvent::TurnStarted { .. } => "turn_started",
             JournalEvent::TurnEnded { .. } => "turn_ended",
             JournalEvent::StepStarted { .. } => "step_started",
@@ -485,6 +491,7 @@ mod tests {
             JournalEvent::SessionEnded {
                 reason: SessionEndReason::Closed,
             },
+            JournalEvent::SessionHidden,
             JournalEvent::TurnStarted {
                 turn: TurnId(1),
                 trigger: TurnTrigger::UserInput,
@@ -605,10 +612,24 @@ mod tests {
     #[test]
     fn every_journal_variant_round_trips() {
         let events = all_variants();
-        assert_eq!(events.len(), 28, "JournalEvent has 28 variants");
+        assert_eq!(events.len(), 29, "JournalEvent has 29 variants");
         let json = serde_json::to_string(&events).unwrap();
         let round_tripped: Vec<JournalEvent> = serde_json::from_str(&json).unwrap();
         assert_eq!(round_tripped, events);
+    }
+
+    /// Ruling C1: `SessionHidden` is a journal event, appended once by `session/delete`
+    /// (`server::SessionStore::hide_session`, Task 12) — never model-visible, so it carries no
+    /// fields. Pinned by name, not just by inclusion in `all_variants()`, because `"session_
+    /// hidden"` is the SQLite `kind` column value a store migration or a hand-written query
+    /// could reasonably depend on.
+    #[test]
+    fn journal_kind_census() {
+        assert_eq!(JournalEvent::SessionHidden.kind(), "session_hidden");
+        let json = serde_json::to_string(&JournalEvent::SessionHidden).unwrap();
+        assert_eq!(json, r#"{"type":"session_hidden"}"#);
+        let round_tripped: JournalEvent = serde_json::from_str(&json).unwrap();
+        assert_eq!(round_tripped, JournalEvent::SessionHidden);
     }
 
     // Task 10: `SyntheticReason::TruncatedBatch` also appears here — the other place

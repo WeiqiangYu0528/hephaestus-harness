@@ -142,6 +142,28 @@ fn anthropic_drops_unsigned_thinking_keeps_signed() {
 }
 
 #[test]
+fn anthropic_drops_image_and_counts_it() {
+    // Task 11 is interim (protocol-amendments-gui.md §2.7 row 4): Anthropic's dialect DOES
+    // define an image encoding, but this crate has no `BlobSource` resolver yet (Task 16), so
+    // even here the block is dropped and counted rather than encoded. The text block beside it
+    // must still shape normally.
+    let ctx = ctx_with_image();
+    let shaped = shape_anthropic(&ctx, &params(), &config()).unwrap();
+    let messages = shaped.body["messages"].as_array().unwrap();
+    let blocks = messages[0]["content"].as_array().unwrap();
+    assert_eq!(
+        blocks.len(),
+        1,
+        "the image must not appear in the shaped body: {blocks:?}"
+    );
+    assert_eq!(blocks[0]["type"], "text");
+    assert_eq!(blocks[0]["text"], "what is this a screenshot of?");
+
+    assert_eq!(shaped.diagnostics.image_dropped_unsupported, 1);
+    assert_eq!(shaped.diagnostics.image_dropped_unresolved, 0);
+}
+
+#[test]
 fn anthropic_drops_empty_text_block() {
     let ctx = ctx_user_message_with_empty_text();
     let shaped = shape_anthropic(&ctx, &params(), &config()).unwrap();
@@ -390,6 +412,25 @@ fn openai_drops_all_thinking() {
     let shaped = shape_openai(&ctx, &params(), &config()).unwrap();
     assert_eq!(shaped.diagnostics.thinking_dropped_unsupported, 2);
     assert_eq!(shaped.diagnostics.thinking_dropped_unsigned, 0);
+}
+
+#[test]
+fn openai_drops_image_and_counts_it() {
+    // Final for this call site (protocol-amendments-gui.md §2.7 row 5): `openai_join_text` is
+    // a plain-string join at every position it feeds — `user`, `assistant`, `tool`. The
+    // array-form `image_url` path for a `user` message that actually carries an image lives in
+    // the message builder, a change Task 11 does not make.
+    let ctx = ctx_with_image();
+    let shaped = shape_openai(&ctx, &params(), &config()).unwrap();
+    let messages = shaped.body["messages"].as_array().unwrap();
+    let user = messages
+        .iter()
+        .find(|m| m["role"] == "user")
+        .expect("a user message");
+    assert_eq!(user["content"], "what is this a screenshot of?");
+
+    assert_eq!(shaped.diagnostics.image_dropped_unsupported, 1);
+    assert_eq!(shaped.diagnostics.image_dropped_unresolved, 0);
 }
 
 #[test]
@@ -888,6 +929,35 @@ fn divergence_detail_names_counts_and_reason() {
     assert!(detail.contains('2'), "expected the count in {detail}");
     assert!(
         detail.to_lowercase().contains("dialect"),
+        "expected the reason in {detail}"
+    );
+}
+
+#[test]
+fn shaping_diagnostics_are_not_clean_when_an_image_is_dropped() {
+    let ctx = ctx_with_image();
+
+    let anthropic = shape_anthropic(&ctx, &params(), &config()).unwrap();
+    assert!(!anthropic.diagnostics.is_clean());
+    let detail = anthropic
+        .diagnostics
+        .detail()
+        .expect("anthropic dropped an image");
+    assert!(detail.contains('1'), "expected the count in {detail}");
+    assert!(
+        detail.to_lowercase().contains("image"),
+        "expected the reason in {detail}"
+    );
+
+    let openai = shape_openai(&ctx, &params(), &config()).unwrap();
+    assert!(!openai.diagnostics.is_clean());
+    let detail = openai
+        .diagnostics
+        .detail()
+        .expect("openai dropped an image");
+    assert!(detail.contains('1'), "expected the count in {detail}");
+    assert!(
+        detail.to_lowercase().contains("image"),
         "expected the reason in {detail}"
     );
 }

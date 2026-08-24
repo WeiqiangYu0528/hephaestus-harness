@@ -842,10 +842,12 @@ mod tests {
     }
 
     #[test]
-    fn schema_version_is_one() {
-        // `SCHEMA_VERSION` is a wire fact, not an implementation detail. This bump (0 ->
-        // 1, adding `SyntheticReason::TruncatedBatch`) was deliberate: a session created
-        // under 0 is now correctly rejected on load (docs/design.md 4.5).
-        assert_eq!(crate::SCHEMA_VERSION, 1);
+    fn schema_version_is_two() {
+        // `SCHEMA_VERSION` is a wire fact, not an implementation detail. This bump (1 ->
+        // 2, adding `ContentBlock::Image` and `JournalEvent::SessionHidden` in one commit
+        // per protocol-amendments-gui.md §6.2's batching ruling — plan Task 11) was
+        // deliberate: a session created under schema 1 is now correctly rejected on load
+        // (docs/design.md 4.5).
+        assert_eq!(crate::SCHEMA_VERSION, 2);
     }
 }

@@ -491,6 +491,8 @@ mod tests {
             match block {
                 ContentBlock::Text { text } => text.contains(needle),
                 ContentBlock::Thinking { text, .. } => text.contains(needle),
+                // An image carries no text to search — it cannot contain the needle.
+                ContentBlock::Image { .. } => false,
             }
         }
         for node in context.nodes() {

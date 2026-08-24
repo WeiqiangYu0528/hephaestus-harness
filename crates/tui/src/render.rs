@@ -293,6 +293,14 @@ fn content_text(blocks: &[ContentBlock]) -> String {
         .map(|b| match b {
             ContentBlock::Text { text } => text.clone(),
             ContentBlock::Thinking { text, .. } => format!("(thinking) {text}"),
+            // Names the block, does not render it — the bytes are not here to render (spec
+            // §2.2); the chat view's own image affordance is Task 19.
+            ContentBlock::Image {
+                mime,
+                width,
+                height,
+                ..
+            } => format!("[image {width}×{height} {mime}]"),
         })
         .collect::<Vec<_>>()
         .join(" ")
@@ -306,6 +314,14 @@ fn format_content_blocks(blocks: &[ContentBlock]) -> String {
         .map(|b| match b {
             ContentBlock::Text { text } => format!("text {text:?}"),
             ContentBlock::Thinking { text, .. } => format!("thinking {text:?}"),
+            // `/wire` mode shows the wire fact — the four fields the closed surface actually
+            // carries (spec §2.2), never the bytes.
+            ContentBlock::Image {
+                hash,
+                mime,
+                width,
+                height,
+            } => format!("image {mime} {width}x{height} {}", hash.as_str()),
         })
         .collect();
     format!("[{}]", parts.join(", "))
@@ -1453,7 +1469,7 @@ pub fn status_line(
 #[cfg(test)]
 mod tests {
     use hephaestus_events::{
-        AssistantMessage, LogViolation, Preamble, SurfaceRange, SystemPrompt, Timestamp,
+        AssistantMessage, BlobHash, LogViolation, Preamble, SurfaceRange, SystemPrompt, Timestamp,
         ToolCallId, ToolCallRef, ToolResult, ToolSchemaSnapshot, UserMessage,
     };
     use hephaestus_protocol::ContextNodeView;
@@ -1463,6 +1479,33 @@ mod tests {
     use ratatui::widgets::Paragraph;
 
     use super::*;
+
+    // --- ContentBlock::Image, spec §2.7 rows 8 and 9 ---------------------------------
+
+    #[test]
+    fn content_text_names_an_image_without_rendering_it() {
+        let blocks = vec![ContentBlock::Image {
+            hash: BlobHash::new("9f2b"),
+            mime: "image/png".to_string(),
+            width: 1024,
+            height: 640,
+        }];
+        assert_eq!(content_text(&blocks), "[image 1024×640 image/png]");
+    }
+
+    #[test]
+    fn format_content_blocks_shows_the_wire_fact_for_an_image() {
+        let blocks = vec![ContentBlock::Image {
+            hash: BlobHash::new("9f2b"),
+            mime: "image/png".to_string(),
+            width: 1024,
+            height: 640,
+        }];
+        assert_eq!(
+            format_content_blocks(&blocks),
+            "[image image/png 1024x640 9f2b]"
+        );
+    }
 
     // --- Fixture builders -----------------------------------------------------------
 

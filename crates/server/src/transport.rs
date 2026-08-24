@@ -14,13 +14,11 @@
 use std::io::{BufRead, Write};
 use std::sync::mpsc;
 
-use hephaestus_protocol::{
-    ClientMessage, JsonRpcResponse, JsonRpcVersion, Outcome, Request, RequestId, RpcError,
-    ServerMessage,
-};
+use hephaestus_protocol::{ClientMessage, Request, RequestId, RpcError, ServerMessage};
 
 use crate::controls::Inbound;
 use crate::dispatch::Server;
+use crate::subscriptions::ConnectionId;
 
 /// What can go wrong serving a connection: only IO, since a malformed line is handled inline
 /// (see [`read_message`]) rather than aborting the loop.
@@ -75,8 +73,11 @@ impl std::error::Error for ServeError {
 ///
 /// **The reader thread (spec §6.4.3, server-split-plan Task 5):** a second scoped thread owns
 /// `R` and runs [`parse_line`] — nothing else: it sends `Inbound::Frame` /
-/// `Inbound::Malformed` down one channel, constructs no other frame, and drops its `Sender`
-/// at EOF (the dropped `Sender` IS the EOF signal — no sentinel). Dispatch — still this
+/// `Inbound::Malformed` down one channel, both tagged `ConnectionId::LOCAL`
+/// (docs/design/protocol-amendments-gui.md §1.3, plan Task 3 — this function serves exactly
+/// one connection, so every frame it constructs names the same one), constructs no other
+/// frame, and drops its `Sender` at EOF (the dropped `Sender` IS the EOF signal — no
+/// sentinel). Dispatch — still this
 /// function's own thread, `Server` never crossing a thread boundary — loops: pop the deferred
 /// queue, else block on `recv`. On an inbox-bearing `Server` ([`Server::with_controls`]) that
 /// loop runs through the server's own `ControlInbox`, so a turn's boundary poll drains the
@@ -167,6 +168,7 @@ pub fn serve<R: BufRead + Send, W: Write + Send>(
                     Ok(text) => text,
                     Err(_) => {
                         let inbound = Inbound::Malformed {
+                            connection: ConnectionId::LOCAL,
                             id: None,
                             error: RpcError::parse_error("line is not valid UTF-8"),
                         };
@@ -185,8 +187,15 @@ pub fn serve<R: BufRead + Send, W: Write + Send>(
 
                 let (id, parsed) = parse_line(text);
                 let inbound = match parsed {
-                    Ok(msg) => Inbound::Frame(msg),
-                    Err(error) => Inbound::Malformed { id, error },
+                    Ok(msg) => Inbound::Frame {
+                        connection: ConnectionId::LOCAL,
+                        msg,
+                    },
+                    Err(error) => Inbound::Malformed {
+                        connection: ConnectionId::LOCAL,
+                        id,
+                        error,
+                    },
                 };
                 if inbound_tx.send(inbound).is_err() {
                     // Dispatch stopped listening (writer death path) — nothing left to feed.
@@ -217,30 +226,20 @@ pub fn serve<R: BufRead + Send, W: Write + Send>(
             let Some(inbound) = inbound else {
                 break Ok(());
             };
-            match inbound {
-                Inbound::Frame(msg) => {
-                    // `emit` forwards to the writer channel THE MOMENT dispatch produces a
-                    // frame (spec §6.4.1/§6.4.2) — mid-`handle_emit`, mid-turn.
-                    let mut writer_gone = false;
-                    server.handle_emit(msg, &mut |frame| {
-                        if frame_tx.send(frame).is_err() {
-                            writer_gone = true;
-                        }
-                    });
-                    if writer_gone {
-                        break Ok(());
-                    }
+            // `emit` forwards to the writer channel THE MOMENT dispatch produces a frame
+            // (spec §6.4.1/§6.4.2) — mid-`handle_emit`, mid-turn. `Server::handle_inbound`
+            // (plan Task 3) is what interprets `inbound`'s variant; on this single-connection
+            // loop it only ever sees `Frame`/`Malformed`, both tagged `ConnectionId::LOCAL`
+            // above, so this is behaviourally the same two-arm handling as before — now total
+            // over all four `Inbound` variants instead of exhaustive-by-luck over two.
+            let mut writer_gone = false;
+            server.handle_inbound(inbound, &mut |frame| {
+                if frame_tx.send(frame).is_err() {
+                    writer_gone = true;
                 }
-                Inbound::Malformed { id, error } => {
-                    let frame = ServerMessage::Response(JsonRpcResponse {
-                        jsonrpc: JsonRpcVersion,
-                        id,
-                        outcome: Outcome::Error(error),
-                    });
-                    if frame_tx.send(frame).is_err() {
-                        break Ok(());
-                    }
-                }
+            });
+            if writer_gone {
+                break Ok(());
             }
         };
 
@@ -400,7 +399,8 @@ mod tests {
         UserMessage, UserOrigin,
     };
     use hephaestus_protocol::{
-        JsonRpcNotification, Notification, PROTOCOL_VERSION, Request, Response,
+        JsonRpcNotification, JsonRpcResponse, JsonRpcVersion, Notification, Outcome,
+        PROTOCOL_VERSION, Request, Response,
     };
 
     use super::*;

@@ -32,6 +32,7 @@ use hephaestus_protocol::{
 };
 
 use crate::dispatch::{error_data, notification, ok};
+use crate::subscriptions::ConnectionId;
 
 /// How long [`ChannelApprover`] blocks on the inbox for an `approval/respond` before failing
 /// closed as `ApprovalDecision::TimedOut` (spec §6.4.5a step 3). Provenance: openclaw's
@@ -50,18 +51,45 @@ pub const APPROVAL_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 /// end-to-end test pins that this string and the journal event's `policy` field agree.
 const POLICY_LABEL: &str = "tool-policy";
 
-/// One unit of work from the reader thread (spec §6.4.3): a parsed frame, or one of the four
-/// envelope-level parse failures (`-32700`/`-32600`/`-32601`/`-32602`, spec §6.3) with
-/// whatever `id` could be recovered for correlation. The reader constructs nothing else.
+/// One unit of work from a reader thread (spec §6.4.3), now carrying its origin
+/// (docs/design/protocol-amendments-gui.md §1.3, plan Task 3).
 pub enum Inbound {
+    /// A connection arrived. Its reader thread sends this first, exactly once, before any
+    /// frame — and hands over the `Sender` its own writer thread drains: connection
+    /// lifecycle is an inbound frame, not a shared registry (Ruling A1). **Rejected
+    /// alternative:** a registry the listener's accept loop writes to — a shared
+    /// `Arc<Mutex<BTreeMap<ConnectionId, Sender<_>>>>` — which would put a lock between the
+    /// accept thread and the dispatch thread for a map dispatch can own outright. This variant
+    /// costs one enum arm and buys single-threaded ownership instead.
+    Connected {
+        /// The connection announcing itself.
+        connection: ConnectionId,
+        /// Its writer thread's `Sender`, handed to dispatch so `Connections` can push to it
+        /// directly once a later task fans out (Task 4).
+        writer: Sender<ServerMessage>,
+    },
     /// A line that parsed into a well-formed client message.
-    Frame(ClientMessage),
-    /// A line that failed envelope-level parsing; answered as an error frame by dispatch.
+    Frame {
+        /// Which connection sent it.
+        connection: ConnectionId,
+        /// The parsed message.
+        msg: ClientMessage,
+    },
+    /// A line that failed envelope-level parsing (the four errors of spec §6.3); answered as
+    /// an error frame by dispatch.
     Malformed {
+        /// Which connection sent it.
+        connection: ConnectionId,
         /// The request id, when the line was JSON enough to recover one.
         id: Option<RequestId>,
         /// The envelope-level classification (spec §6.3).
         error: RpcError,
+    },
+    /// The reader saw EOF, or its writer died. Dispatch evicts the registry entry and every
+    /// subscription the connection held.
+    Disconnected {
+        /// The connection that is gone.
+        connection: ConnectionId,
     },
 }
 
@@ -276,18 +304,30 @@ impl ControlInbox {
     /// else (including malformed lines and the id-less frames `handle_emit` refuses
     /// uniformly) is deferred in arrival order.
     fn classify_mid_turn(&mut self, inbound: Inbound, events: &mut Vec<ControlEvent>) {
-        let msg = match inbound {
-            Inbound::Frame(msg) => msg,
+        let (connection, msg) = match inbound {
+            Inbound::Frame { connection, msg } => (connection, msg),
             malformed @ Inbound::Malformed { .. } => {
                 self.deferred.push_back(malformed);
                 return;
+            }
+            // As of plan Task 3, nothing feeds a `Connected`/`Disconnected` frame into a
+            // `ControlInbox`'s channel: `serve`'s reader thread constructs only
+            // `Frame`/`Malformed` (`transport.rs`), and Task 4's `spawn_connection` — the
+            // first real source of these two variants — does not exist yet. These arms exist
+            // only so this match stays exhaustive as `Inbound` grows; Task 4/5 must replace
+            // them with real mid-turn connection-lifecycle handling when that source lands.
+            Inbound::Connected { .. } | Inbound::Disconnected { .. } => {
+                unreachable!(
+                    "no production or test path sends Connected/Disconnected through a \
+                     ControlInbox's channel as of plan Task 3"
+                )
             }
         };
         // v1 defines no client notifications: an id-less frame is refused uniformly by
         // `handle_emit`, so it defers like any non-control frame rather than being half-acted
         // on here without an id to answer.
         let Some(id) = msg.id else {
-            self.deferred.push_back(Inbound::Frame(msg));
+            self.deferred.push_back(Inbound::Frame { connection, msg });
             return;
         };
 
@@ -354,11 +394,14 @@ impl ControlInbox {
             request => {
                 // Every non-control frame waits its turn (spec §6.4.4): deferred, answered in
                 // arrival order after the turn returns.
-                self.deferred.push_back(Inbound::Frame(ClientMessage {
-                    jsonrpc: JsonRpcVersion,
-                    id: Some(id),
-                    request,
-                }));
+                self.deferred.push_back(Inbound::Frame {
+                    connection,
+                    msg: ClientMessage {
+                        jsonrpc: JsonRpcVersion,
+                        id: Some(id),
+                        request,
+                    },
+                });
             }
         }
     }
@@ -469,7 +512,7 @@ impl ControlInbox {
         inbound: Inbound,
         pending: ApprovalId,
     ) -> Option<ApprovalDecision> {
-        if let Inbound::Frame(msg) = &inbound
+        if let Inbound::Frame { msg, .. } = &inbound
             && let Some(id) = &msg.id
             && let Request::ApprovalResponse { approval, decision } = &msg.request
             && *approval == pending
@@ -581,14 +624,17 @@ mod tests {
         // Pre-loaded so the wait returns on the answer, not on a timer: the notification is
         // pushed before the block, so it is already in `frames` either way.
         to_inbox
-            .send(Inbound::Frame(ClientMessage {
-                jsonrpc: JsonRpcVersion,
-                id: Some(RequestId::Number(9)),
-                request: Request::ApprovalResponse {
-                    approval: ApprovalId(0),
-                    decision: ApprovalDecision::AllowOnce,
+            .send(Inbound::Frame {
+                connection: ConnectionId::LOCAL,
+                msg: ClientMessage {
+                    jsonrpc: JsonRpcVersion,
+                    id: Some(RequestId::Number(9)),
+                    request: Request::ApprovalResponse {
+                        approval: ApprovalId(0),
+                        decision: ApprovalDecision::AllowOnce,
+                    },
                 },
-            }))
+            })
             .expect("the inbox holds the receiver");
 
         let decision = inbox.request_approval(ApprovalPrompt {
@@ -637,14 +683,17 @@ mod tests {
         inbox.attach_writer(writer);
         inbox.begin_turn(SessionId::new("s1"), DrainMode::OneAtATime);
         to_inbox
-            .send(Inbound::Frame(ClientMessage {
-                jsonrpc: JsonRpcVersion,
-                id: Some(RequestId::Number(1)),
-                request: Request::ApprovalResponse {
-                    approval: ApprovalId(0),
-                    decision: ApprovalDecision::Deny,
+            .send(Inbound::Frame {
+                connection: ConnectionId::LOCAL,
+                msg: ClientMessage {
+                    jsonrpc: JsonRpcVersion,
+                    id: Some(RequestId::Number(1)),
+                    request: Request::ApprovalResponse {
+                        approval: ApprovalId(0),
+                        decision: ApprovalDecision::Deny,
+                    },
                 },
-            }))
+            })
             .expect("the inbox holds the receiver");
 
         inbox.request_approval(ApprovalPrompt {
