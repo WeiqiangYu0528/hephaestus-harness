@@ -67,11 +67,49 @@ pub fn record_result(
         EventBody::Surface(SurfaceEvent::ToolResult(tool_result.clone())),
     )?;
 
+    evict_if_oversized(
+        sink,
+        clock,
+        fs,
+        cfg,
+        tool,
+        call,
+        step,
+        key,
+        seq,
+        &tool_result.outcome,
+        hint.as_ref(),
+    )
+}
+
+/// Steps 3-7 of tools spec §7, given the `ToolOutcome` and `Seq` step 2 already appended.
+///
+/// Split out of [`record_result`] so the production Shadow-building logic (step 7) can be
+/// driven directly by a `ToolOutcome` built by hand — Ruling B2's test
+/// (`no_shadow_replacement_carries_an_image`, below) needs to hand this an `Image` block, and
+/// `record_result`'s own signature can never do that this deep: `ToolOutput::body` is a plain
+/// `String`, and `tools::outcome()` (called at step 1, above) always wraps it as a single
+/// `Text` block. Going through `record_result` alone, an `Image` can never reach `outcome`
+/// here — this function's own parameter is what closes that gap.
+#[allow(clippy::too_many_arguments)]
+fn evict_if_oversized(
+    sink: &mut dyn EventSink,
+    clock: &dyn Clock,
+    fs: &dyn FsOperations,
+    cfg: &SessionConfig,
+    tool: &dyn Tool,
+    call: &ToolCallRef,
+    step: StepId,
+    key: SurfaceKey,
+    seq: Seq,
+    outcome: &ToolOutcome,
+    hint: Option<&serde_json::Value>,
+) -> Result<Seq, SinkError> {
     // Step 3: measure the body that was just logged — Ok's joined text, or Failed's message.
     // `Synthetic` never actually occurs here (`outcome()` only ever produces `Ok` or `Failed`
     // from a tool's `Result`), but is handled rather than wildcarded: this project matches
     // `ToolOutcome` exhaustively wherever it appears rather than relying on a `_` arm.
-    let full = match &tool_result.outcome {
+    let full = match outcome {
         ToolOutcome::Ok { content } => joined_text(content),
         ToolOutcome::Failed { message, .. } => message.clone(),
         ToolOutcome::Synthetic { message, .. } => message.clone(),
@@ -125,7 +163,7 @@ pub fn record_result(
         bytes,
         tokens,
     };
-    let body = tool.evicted_body(&call.args, &full, hint.as_ref(), &evicted, PREVIEW_BUDGET);
+    let body = tool.evicted_body(&call.args, &full, hint, &evicted, PREVIEW_BUDGET);
 
     // Step 7 (events §9.4): append the Shadow Supersede. Deliberately carries neither `call` nor
     // an error flag on the replacement — the projection inherits both from `key`'s original
@@ -462,14 +500,14 @@ mod tests {
     /// a second content enum, spec §2.2's ruling).
     ///
     /// `record_result` can never itself be HANDED an `Image`: `ToolOutput::body` is a plain
-    /// `String` (`tools::outcome()` always wraps it as a single `Text` block), so an `Image`
-    /// cannot reach `tool_result.outcome.content` through this pipeline today. This test stands
-    /// in for a `ToolResult` whose content included one anyway, by driving `record_result` with
-    /// the exact text an image-bearing content vec would still contribute — none, per
-    /// `an_image_block_contributes_no_text` above — and asserting the Shadow it produces
-    /// carries no `Image` block regardless. That makes this a real regression test: it starts
-    /// failing the moment a future change makes the eviction preview copy blocks from the
-    /// original content instead of re-deriving a fresh `String` through `Tool::evicted_body`.
+    /// `String` (`tools::outcome()` always wraps it as a single `Text` block), so a test that
+    /// only calls `record_result` can never get an `Image` into `tool_result.outcome` — a prior
+    /// version of this test tried exactly that and could not catch a builder that copied blocks
+    /// from the original outcome into the replacement, because there was never an `Image` in the
+    /// outcome to copy. This version drives the production Shadow builder
+    /// (`evict_if_oversized`, step 7) directly with a `ToolOutcome` built by hand — the same
+    /// shape `hephaestus_tools::tool::tests::an_image_block_contributes_no_text` uses — so a
+    /// builder that carried the original `Image` forward would actually have one to carry.
     #[test]
     fn no_shadow_replacement_carries_an_image() {
         let content_with_image = vec![
@@ -483,11 +521,13 @@ mod tests {
                 height: 10,
             },
         ];
-        let full = joined_text(&content_with_image);
         assert!(
-            full.len() > EVICTION_THRESHOLD_BYTES,
+            joined_text(&content_with_image).len() > EVICTION_THRESHOLD_BYTES,
             "fixture must still be oversized once the Image contributes no text"
         );
+        let outcome = ToolOutcome::Ok {
+            content: content_with_image,
+        };
 
         let mut sink = sink_with_preamble();
         let clock = FixedClock::new(0);
@@ -496,17 +536,26 @@ mod tests {
         let cfg = session_config(dir.path(), &dir.path().join("evicted"));
         let call = call_ref("t1", 0, "stub");
         let step = StepId::new(0, 0);
+        let key = SurfaceKey::node(step, Lane::Results, call.slot);
         dispatch(&mut sink, &clock, &call, step);
 
-        record_result(
-            &mut sink,
-            &clock,
-            &fs,
-            &cfg,
-            &StubTool,
-            &call,
-            step,
-            Ok(ToolOutput::plain(full)),
+        // Step 2, done by hand here (mirroring `record_result`) so `evict_if_oversized` — step
+        // 7's producer — can be called directly with `outcome` still an owned `ToolOutcome`
+        // that carries the `Image`.
+        let seq = sink
+            .append(
+                clock.now(),
+                EventBody::Surface(SurfaceEvent::ToolResult(ToolResult {
+                    call: call.id.clone(),
+                    step,
+                    slot: call.slot,
+                    outcome: outcome.clone(),
+                })),
+            )
+            .unwrap();
+
+        evict_if_oversized(
+            &mut sink, &clock, &fs, &cfg, &StubTool, &call, step, key, seq, &outcome, None,
         )
         .unwrap();
 

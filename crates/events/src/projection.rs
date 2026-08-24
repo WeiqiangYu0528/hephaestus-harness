@@ -374,7 +374,7 @@ pub fn project(log: &EventLog) -> ModelContext {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::content::ErrorClass;
+    use crate::content::{BlobHash, ErrorClass};
     use crate::event::EventBody;
     use crate::ids::{SessionId, StepId, Timestamp, ToolCallId};
     use crate::journal::{ApprovalDecision, DrainMode, JournalEvent, SteerChannel};
@@ -495,6 +495,23 @@ mod tests {
                 ContentBlock::Image { .. } => false,
             }
         }
+        // Pin the Image arm directly. `context.nodes()` is empty in this test (asserted
+        // above), so the loop below never actually evaluates `block_contains` against any
+        // block at all, image or otherwise — an arm that always returned `true` here would
+        // pass this test by never running, not by being checked and found correct. Called
+        // directly so a future `false -> true` on the Image arm fails this assertion instead.
+        assert!(
+            !block_contains(
+                &ContentBlock::Image {
+                    hash: BlobHash::new("deadbeef"),
+                    mime: "image/png".to_string(),
+                    width: 10,
+                    height: 10,
+                },
+                STEERING_TEXT,
+            ),
+            "an Image block must never appear to contain a text needle"
+        );
         for node in context.nodes() {
             let blocks: &[ContentBlock] = match node.body() {
                 NodeBody::User { content } => content,

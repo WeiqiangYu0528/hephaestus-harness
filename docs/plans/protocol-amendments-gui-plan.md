@@ -1901,6 +1901,141 @@ comment *exists*, never that it is *true*.
 *Lands in:* this adversarial-review pass (2026-08-25) — `crates/server/src/subscriptions.rs`
 and this spec's own §1.2 block, in the same change.
 
+**10. Global Constraint 15's "add the vocabulary, bump, emit later" precedent is directional,
+and the plan never says so.**
+*Section:* this plan, Global Constraints, Constraint 15.
+*Defect:* Constraint 15 licenses landing a vocabulary item before anything uses it — "Adding a
+vocabulary item that nothing yet emits **is** the change (precedent: server-split-plan Task 1
+added `Response::Steered`/`Interrupted`/`ApprovalRecorded` and bumped 0 → 1 five tasks before
+anything emitted them)." The named precedent is SERVER -> CLIENT: a `Response` variant only
+dispatch can construct, which a client cannot forge by hand. `ContentBlock::Image` (Task 11) is
+this plan's first INBOUND vocabulary item landed under that same licence, and inbound is exactly
+backwards from the precedent — a client can put an `Image` block in `turn/submit`'s,
+`turn/steer`'s, or `log/append`'s content the moment the variant exists on the wire, whether or
+not `Capability::Blobs` (Task 15), the `blobs` table (Task 12), or ingest validation (Task 13)
+have landed. Spec §5.3's rule — "the capability that gates an affordance gates every inbound
+datum whose only use is that affordance" — is written and tested only for the OUTBOUND
+direction: Task 19's placeholder-rendering test on the client, gated by whether the SERVER
+advertised `Blobs`. Nothing names an inbound gate for the interval between Task 11 (lands the
+variant) and Task 15 (lands `Capability::Blobs`, the thing that would gate it for real).
+Confirmed exploitable, not merely theoretical: a raw `turn/submit` carrying
+`{"type":"image","hash":"../../../../etc/passwd","mime":"text/html","width":0,"height":0}` was
+accepted at `4de0ef4` (Task 11 landed, Task 15 not) and reached the append-only events table —
+Global Constraint 3 makes that write permanent. At `c0b47ae` (before Task 11) the identical line
+was refused with `unknown variant 'image', expected 'text' or 'thinking'`; Task 11 is what
+opened the hole, by adding inbound vocabulary under a licence that was only ever proven for the
+outbound direction.
+*Replacement:* append to Constraint 15, directly after the `Response::Steered`/`Interrupted`/
+`ApprovalRecorded` precedent sentence: "This precedent is directional: it licenses 'add the
+vocabulary, bump, emit later' only for SERVER -> CLIENT types, which a client cannot forge by
+hand — the whole reason five tasks could pass before anything emitted them safely. A vocabulary
+item a CLIENT can put on the wire has no such interval: from the moment it deserializes, it is
+also a datum dispatch must decide whether to accept, store, or refuse. `ContentBlock::Image`
+(Task 11) is this plan's first inbound vocabulary item, and spec §5.3's rule must be applied to
+the inbound half in the SAME task that lands the variant, not deferred to Task 19 (the outbound,
+client-side half only) or assumed to wait for Task 15 (when the real `Capability::Blobs` gate
+becomes nameable). Until Task 15 lands, every inbound request whose content carries a
+`ContentBlock::Image` must be refused outright — there is no partial-credit gate available
+before then, because there is nothing yet built to honor a `Blobs`-served answer either way."
+Proof: `crates/server/src/dispatch.rs`'s `BLOBS_SERVED`/`request_carries_image`/
+`image_blocks_refusal` (Fix 1, adversarial review 2026-08-25, a stopgap named to be deleted the
+moment Task 15 lands) and `transport::tests::
+the_hostile_image_wire_line_is_refused_by_real_serve_and_appends_nothing`, which replays the
+exact line above against the real `serve` topology.
+*Lands in:* the stopgap code lands in this adversarial-review pass (2026-08-25), because Task 11
+has already landed without it. The correction belongs in Task 11's own text — it is the task
+that adds inbound vocabulary and should have named its own gate — but Task 11 is done, so this
+amendment records the gap at Constraint 15 instead of rewriting a completed task's history; Task
+15 is where the stopgap constant this pass adds is deleted in favor of the real
+`self.capabilities.serves(Capability::Blobs)` check (see `BLOBS_SERVED`'s own doc comment for
+the exact two call sites Task 15 must change).
+
+**11. Task 3's "zero edits to existing test bodies" criterion is unsatisfiable by construction.**
+*Section:* this plan, Task 3, the "Done when" line.
+*Defect:* Task 3 gives `handle_emit` a new, required, leading parameter —
+`handle_emit(&mut self, from: ConnectionId, msg: ClientMessage, emit: ..)`, where it was
+`handle_emit(&mut self, msg: ClientMessage, emit: ..)` — and, in the same breath, requires
+"`cargo test --workspace` green with **zero** edits to existing test bodies." A required
+signature change and zero edits to every existing caller of that signature cannot both hold, in
+Rust or in any statically typed language: a call written against the old arity does not compile
+against the new one. Verified directly against this plan's own landed diff (`git diff c0b47ae
+HEAD -- crates/server/src/dispatch.rs`, 2026-08-25): before Task 3, `dispatch.rs`'s
+`#[cfg(test)] mod tests` called the two-argument `handle_emit(msg, emit)` at **10** existing
+call sites and constructed the pre-Task-3 `Inbound::Frame { msg }` (no `connection` field) at
+**3** more — every one of the 13 needed an edit to keep compiling, and the landed diff shows
+exactly that happening, e.g. `b.handle_emit(msg(id, request), ..)` became
+`b.handle_emit(ConnectionId::LOCAL, msg(id, request), ..)`. The criterion was not met, could not
+have been met by any correct implementation, and the tree is green anyway — because the
+criterion as worded was never the property that actually mattered.
+*Why it matters beyond the count:* Constraint 24 requires a task's completion criteria, not a
+diff, to decide whether it is finished — but a criterion that contradicts the task's own primary
+change (a new required parameter) cannot be satisfied by any implementation, correct or not. Left
+as worded, it either gets silently ignored (as it was here) or sends a re-launched session
+hunting for a way to avoid a compile error the task itself requires, or misleads whoever reads
+Task 3 as a template for how the NEXT signature-changing task should state its own criteria.
+*Replacement:* reword Task 3's "Done when" line to: "**Done when:** `Server` has no `handshaken`
+field; `cargo test --workspace` green; `Connections` is a `BTreeMap` (Constraint 16); and the
+BEHAVIOURAL claim underneath the old wording — `Server::handle`'s `Vec` output is byte-identical
+to before this task, for every existing caller of `handle` (Ruling A2) — holds, pinned by
+`handle_and_handle_emit_produce_identical_frames`. Every pre-existing call to the OLD
+two-argument `handle_emit`, and every pre-existing construction of the OLD connection-less
+`Inbound::Frame`, necessarily gains one argument/field each — that is this task's own signature
+change working as intended, not a defect to avoid. 'Zero edits to existing test bodies' was true
+of the alternative Ruling A2's own rejected-alternatives table names and rejects (an
+`emit`-holding `Server` field, avoided precisely because the signature IS the documentation) and
+false of the one actually chosen; state the invariant that must survive a required signature
+change, not an implementation detail the change itself makes impossible to preserve."
+*General lesson:* the same one Amendment 1a already drew, from the other side — neither the
+plan's own criteria nor an audit of them is trustworthy for a change that alters a signature.
+Here the unreliable artifact was not a missed break (1a's case) but a criterion that can never
+be literally true; both are symptoms of writing implementation-shaped criteria for a
+signature-shaped change instead of stating the behavioural invariant directly.
+*Lands in:* this adversarial-review pass (2026-08-25), correcting Task 3's own "Done when" text.
+No code changes: `handle_and_handle_emit_produce_identical_frames` already pinned the
+behavioural property correctly when Task 3 landed, and needs no change here.
+
+**12. A hazard for Task 4: `handle_inbound`'s `emit` is connection-blind.**
+*Section:* protocol-amendments-gui.md §1.3 (Ruling A2); this plan, Task 4.
+*Gap:* Ruling A2 states "`emit` stays the originating connection's sink; fan-out to *other*
+connections goes through `Connections`," and Task 4's own text builds that fan-out inside
+`notify_subscribers`/`StoreSink::flush_appended`, not inside `handle_inbound`. But
+`Server::handle_inbound` (`crates/server/src/dispatch.rs:546-562`) already has three of its four
+`Inbound` arms carrying a `connection` that need not be the same one `emit` writes to, and does
+nothing with the distinction:
+```rust
+Inbound::Malformed { id, error, .. } => {
+    emit(error_frame(id, error));  // `connection` is discarded by the `..` above
+}
+Inbound::Frame { connection, msg } => {
+    self.handle_emit(connection, msg, emit);  // `connection` reaches the handshake gate
+    // correctly, but every frame `handle_emit` PRODUCES still leaves through this SAME
+    // `emit` — not a sink selected by `connection`.
+}
+```
+This is invisible today only because `transport::serve`'s single-connection loop tags every
+frame `ConnectionId::LOCAL` and always supplies `LOCAL`'s own writer as `emit` — `connection`
+and "whichever connection `emit` writes to" coincide by construction, everywhere `handle_inbound`
+is called in production. Task 4's `dispatch_loop` drives the SAME `handle_inbound` over N
+connections, multiplexing frames from different readers onto one channel: a `Malformed` line
+from connection 7, or a `Frame` popped for connection 7 while the loop's own `emit` closure
+happens to be wired for connection 0, is answered on connection 0's writer — connection 7's own
+malformed-line error, or its own request's response, silently delivered to the wrong client.
+*Additional text (recorded as a plan-level hazard on `handle_inbound`'s existing signature,
+since spec §1.3 does not name it and Ruling A2 does not yet need to):* "**Hazard for Task 4:**
+`Server::handle_inbound`'s `emit` parameter is connection-blind — one sink, handed once by the
+caller — while `Frame` and `Malformed` each carry a `connection` that need not match it, and
+`Malformed`'s arm discards its `connection` field via `..` outright. Task 4's `dispatch_loop`
+must either give `handle_inbound` a way to pick `emit` BY `connection` (a lookup into
+`Connections`, not a single parameter), or stop discarding `Malformed`'s `connection` field and
+route its error frame the same way — before N connections make 'whichever `emit` the caller
+happened to pass' the wrong answer instead of a tautology."
+*Lands in:* this adversarial-review pass (2026-08-25), as a hazard recorded for Task 4's
+implementer. Not fixed here: this fix pass's scope is proven bugs (Fixes 1–5), each reproduced
+by a probe against the tree as it stands, and this hazard has no probe today —
+`transport::serve`'s single-connection invariant makes "connection 7's response reaches
+connection 0" structurally unreachable until Task 4's minter and multi-connection
+`dispatch_loop` exist to produce a connection 7 and a connection 0 at the same time.
+
 ---
 
 ## After Task 20

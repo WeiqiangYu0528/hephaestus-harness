@@ -535,6 +535,11 @@ pub enum JournalEvent {
         forked_from: Option<ParentLink>,
     },
     SessionEnded { reason: SessionEndReason },
+    /// The operator removed this session from the default listing (`session/delete`). NOTHING
+    /// is deleted: the row, every event, `session/resume`, and `log/export` are all unchanged,
+    /// and `session/list` can be asked for hidden sessions explicitly. Deletion of the FILE
+    /// remains what it always was — the user's, with `rm` (gui.md §7.4).
+    SessionHidden,
 
     // ---- turn / step lifecycle ----
     TurnStarted { turn: TurnId, trigger: TurnTrigger },

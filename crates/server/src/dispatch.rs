@@ -12,7 +12,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::rc::Rc;
 
-use hephaestus_events::{ContentBlock, EventBody, Seq, SessionId, Timestamp, TurnId, TurnTrigger};
+use hephaestus_events::{
+    ContentBlock, EventBody, JournalEvent, Seq, SessionId, ShadowReplacement, SurfaceEvent,
+    Timestamp, ToolOutcome, TurnId, TurnTrigger,
+};
 use hephaestus_protocol::{
     Capabilities, ClientMessage, ContextView, ErrorData, EventDraft, JsonRpcNotification,
     JsonRpcResponse, JsonRpcVersion, Notification, Outcome, PROTOCOL_VERSION, RepairAction,
@@ -311,11 +314,28 @@ impl Connections {
     /// handshaken. Minting the id is the caller's job (Task 4); this only records it. An id
     /// already present is overwritten — Ruling A1 guarantees each connection announces itself
     /// at most once, so this can only happen if a later task's minter reuses an id.
+    ///
+    /// **`LOCAL` is not a connectable id (Fix 5, adversarial review 2026-08-25) — refused as a
+    /// silent no-op, never inserted.** The only guard used to be the `FIRST_REMOTE =
+    /// ConnectionId(1)` *convention* documented on [`ConnectionId`] itself, with nothing
+    /// enforcing it at the point that actually mutates the registry — and this point is
+    /// reachable today: `ConnectionId`'s field is `pub`, `Inbound` is re-exported, and
+    /// `Server::connect_controls()` hands back a `pub` `Sender<Inbound>` anyone holding a
+    /// `&mut Server` can feed a hand-built `Connected { connection: ConnectionId::LOCAL, .. }`
+    /// into. Left unguarded, that overwrite resets `LOCAL`'s `handshaken` flag to `false` —
+    /// so the bare server's own connection, having already completed a real `initialize`,
+    /// would answer its very next request `NotInitialized` (breaking Global Constraint 11's
+    /// "byte-identical for a one-connection server") — and installs a writer on `LOCAL`, which
+    /// under Task 4's fan-out means a frame meant for `LOCAL` is delivered twice: once via
+    /// `handle`'s own collector `emit`, once via this newly-live writer.
     fn connect(
         &mut self,
         connection: ConnectionId,
         writer: std::sync::mpsc::Sender<ServerMessage>,
     ) {
+        if connection == ConnectionId::LOCAL {
+            return;
+        }
         self.live.insert(
             connection,
             ConnectionState {
@@ -325,24 +345,40 @@ impl Connections {
         );
     }
 
-    /// Whether `connection` has completed `initialize`. Panics if `connection` is not
-    /// registered: Ruling A1 guarantees `Connected` precedes every `Frame`/`Malformed`/
-    /// `Disconnected` naming that connection, so by the time anything calls this with a real
-    /// `from`, the registry already holds it — `LOCAL` is pre-seeded by `new`, and any other
-    /// id arrived via `connect` first.
+    /// Whether `connection` has completed `initialize`. `false` if `connection` is not
+    /// registered — **not a panic (Fix 4, adversarial review 2026-08-25).** Ruling A1
+    /// guarantees `Connected` precedes every `Frame`/`Malformed`/`Disconnected` for traffic
+    /// that actually travels the `Inbound` pipeline (`LOCAL` is pre-seeded by `new`, and any
+    /// other id arrives via `connect` first) — but `Server::handle_emit` is `pub`, and nothing
+    /// stops a caller from driving it directly with a `ConnectionId` that was never announced
+    /// (`Server::new(store).handle_emit(ConnectionId(7), ..)` is exactly this, and used to
+    /// panic via `.expect` here). A connection this registry has never heard of has, by
+    /// definition, never completed `initialize`, so `false` is not a guess at a safe default —
+    /// it is simply the true answer. See [`Connections::set_handshaken`] for what happens next.
     fn handshaken(&self, connection: ConnectionId) -> bool {
         self.live
             .get(&connection)
-            .expect("Connected precedes every Frame/Malformed for a connection (Ruling A1)")
-            .handshaken
+            .map(|state| state.handshaken)
+            .unwrap_or(false)
     }
 
-    /// Marks `connection` as having completed `initialize`. Same registered-first invariant as
-    /// [`Connections::handshaken`].
+    /// Marks `connection` as having completed `initialize` — registering it first if
+    /// [`Connections::handshaken`] had never heard of it, rather than panicking (Fix 4, same
+    /// rationale as that function's own doc). This is what makes `handle_emit`'s two calls
+    /// agree: a `from` unknown to `handshaken` answers `false`, is routed to `initialize` like
+    /// any fresh connection, and THIS call is what turns "unknown" into "known and
+    /// handshaken" — the same outcome a real `Connected` frame would have produced, minus a
+    /// writer (none was ever supplied, so fan-out already skips it exactly as it does for
+    /// `LOCAL` on a bare `Server`). A connection that arrived through the normal `Inbound`
+    /// pipeline already has an entry (Ruling A1) and this only flips its flag, unchanged from
+    /// before this fix.
     fn set_handshaken(&mut self, connection: ConnectionId) {
         self.live
-            .get_mut(&connection)
-            .expect("Connected precedes every Frame/Malformed for a connection (Ruling A1)")
+            .entry(connection)
+            .or_insert_with(|| ConnectionState {
+                writer: None,
+                handshaken: false,
+            })
             .handshaken = true;
     }
 
@@ -350,7 +386,18 @@ impl Connections {
     /// disconnect path calls this unconditionally, and a `Disconnected` for an id already gone
     /// (should not happen under Ruling A1, but is not itself a corruption) is simply a no-op
     /// the return value makes observable.
+    ///
+    /// **`LOCAL` is not a connectable id (Fix 5, same reservation as [`Connections::connect`])
+    /// — never evicted; always answers `false`.** Removing `LOCAL`'s entry here would delete
+    /// the bare server's own registration mid-session: every frame naming `LOCAL` afterward
+    /// would hit `handshaken`/`set_handshaken`'s missing-registration case (Fix 4) instead of
+    /// the entry a real `initialize` already built, quietly downgrading a handshaken
+    /// connection back to a fresh one. Refused here, at the mutation site, rather than relying
+    /// on Fix 4's safety net one layer down to make the downgrade harmless.
     fn disconnect(&mut self, connection: ConnectionId) -> bool {
+        if connection == ConnectionId::LOCAL {
+            return false;
+        }
         self.live.remove(&connection).is_some()
     }
 }
@@ -606,6 +653,17 @@ impl Server {
             && !self.capabilities.serves(capability)
         {
             emit(error_data(Some(id), ErrorData::NotYetServed { capability }));
+            return;
+        }
+
+        // Fix 1 (CRITICAL, adversarial review 2026-08-25): reject any inbound request whose
+        // content carries a `ContentBlock::Image` while this build does not accept one — see
+        // the block comment above `BLOBS_SERVED` for why. This covers `turn/submit`,
+        // `log/append`, and an idle `turn/steer` (which reaches here too, since mid-turn
+        // `turn/steer` never does — `controls.rs`'s `classify_mid_turn` answers it with the
+        // identical refusal at that separate entry point).
+        if !BLOBS_SERVED && request_carries_image(&request) {
+            emit(image_blocks_refusal(Some(id)));
             return;
         }
 
@@ -1232,6 +1290,151 @@ pub(crate) fn notification(notification: Notification) -> ServerMessage {
         jsonrpc: JsonRpcVersion,
         notification,
     })
+}
+
+// ---------------------------------------------------------------------------------------
+// Fix 1 (CRITICAL, adversarial review 2026-08-25): the inbound `ContentBlock::Image` gate
+// ---------------------------------------------------------------------------------------
+//
+// A raw `turn/submit` carrying `{"type":"image","hash":"../../../../etc/passwd",
+// "mime":"text/html","width":0,"height":0}` used to deserialize cleanly and reach
+// `self.store.append`/`Agent::run_turn`, landing in the append-only events table
+// (Global Constraint 3: every reference written there is permanent) with nothing having
+// validated it: no `Capability::Blobs` to gate it, no `blobs` table backing the bytes it
+// names, no ingest check deriving `mime`/`width`/`height` from real bytes (plan Tasks 12, 13,
+// 15). Spec §5.3's rule, stated for the OUTBOUND half of this exact vocabulary item (a
+// `stream/event` carrying an `Image`, gated on the client by `Blobs`, plan Task 19): "the
+// capability that gates an affordance gates every inbound datum whose only use is that
+// affordance." Applied here to the INBOUND half, which nothing in the plan gated (see this
+// plan's Amendments, "The inbound/outbound asymmetry in Constraint 15").
+
+/// STOPGAP for plan Task 15 (docs/design/protocol-amendments-gui.md §5.1, §5.3): whether this
+/// build may accept an inbound `ContentBlock::Image`. Hardcoded `false` because there is
+/// nothing yet to consult — `Capability::Blobs` does not exist in `protocol::rpc` yet (Task 15
+/// is what adds it), the `blobs` table that would hold the bytes an `Image` names does not
+/// exist (Task 12), and there is no ingest validation deriving real `mime`/`width`/`height`
+/// from real bytes (Task 13). Every prior "add the vocabulary, bump, emit later" precedent
+/// (Global Constraint 15 — e.g. `Response::Steered`/`Interrupted`/`ApprovalRecorded`, added and
+/// bumped five tasks before anything emitted them) was a SERVER -> CLIENT type a client cannot
+/// forge by hand; `ContentBlock::Image` is this plan's first INBOUND vocabulary item, so that
+/// precedent does not transfer — a client can put one in front of dispatch today, at will,
+/// forever, in an append-only log.
+///
+/// **Task 15 MUST delete this constant** and change its two call sites — [`request_carries_image`]
+/// below (used by `Server::handle_emit`), and `ControlInbox::classify_mid_turn`'s `Steer` arm
+/// in `controls.rs`, which reaches the log by a path `handle_emit` never sees (mid-turn
+/// steering never re-enters dispatch) — to read `self.capabilities.serves(Capability::Blobs)`,
+/// the same call every other capability gate in this file already makes. That call will always
+/// answer `true` once Task 15 lands (spec §5.2: `Blobs` is served in both capability splits),
+/// which is the expected end state; this constant exists only for the interval between today
+/// and Task 15, during which "never" is the one honest answer.
+pub(crate) const BLOBS_SERVED: bool = false;
+
+/// `true` if any block in `content` is a `ContentBlock::Image`. Exhaustive match, no wildcard
+/// (Global Constraint 2's `ContentBlock` half): a fourth variant must be considered here, not
+/// silently folded into "not an image".
+pub(crate) fn content_has_image(content: &[ContentBlock]) -> bool {
+    content.iter().any(|block| match block {
+        ContentBlock::Text { .. } | ContentBlock::Thinking { .. } => false,
+        ContentBlock::Image { .. } => true,
+    })
+}
+
+/// `true` if `body` embeds a `ContentBlock::Image` anywhere `events` allows one (spec §2.1's
+/// table): a `UserMessage`, an `AssistantMessage`, a successful `ToolResult`, a `Shadow`
+/// replacement, or a durable `SteeringEnqueued` journal record. `log/append` is the one inbound
+/// request that can plant any of these directly — a client is not limited to `turn/submit`'s
+/// plain `content` list. `pub(crate)`, like [`content_has_image`]: `transport.rs`'s own Fix 1
+/// proof (`the_hostile_image_wire_line_is_refused_by_real_serve_and_appends_nothing`) reuses
+/// this exact predicate to check a REAL `log/events` response for a leaked image, rather than
+/// hand-rolling a second, potentially-drifting copy of the same walk in test code.
+pub(crate) fn event_body_has_image(body: &EventBody) -> bool {
+    match body {
+        EventBody::Surface(surface) => surface_has_image(surface),
+        EventBody::Journal(journal) => journal_has_image(journal),
+    }
+}
+
+/// The `EventBody::Surface` half of [`event_body_has_image`]. Exhaustive match, no wildcard
+/// (Global Constraint 2's `SurfaceEvent` half): every one of the five closed-surface variants
+/// is named, so a sixth would be a compile error here exactly as everywhere else this rule is
+/// enforced. `Preamble` carries no `ContentBlock` at all (spec §2.1's table), hence `false`.
+fn surface_has_image(surface: &SurfaceEvent) -> bool {
+    match surface {
+        SurfaceEvent::Preamble(_) => false,
+        SurfaceEvent::UserMessage(message) => content_has_image(&message.content),
+        SurfaceEvent::AssistantMessage(message) => content_has_image(&message.content),
+        SurfaceEvent::ToolResult(result) => match &result.outcome {
+            ToolOutcome::Ok { content } => content_has_image(content),
+            ToolOutcome::Failed { .. } | ToolOutcome::Synthetic { .. } => false,
+        },
+        SurfaceEvent::Shadow(shadow) => match &shadow.replacement {
+            ShadowReplacement::User { content } | ShadowReplacement::ToolResult { content } => {
+                content_has_image(content)
+            }
+        },
+    }
+}
+
+/// The `EventBody::Journal` half of [`event_body_has_image`]. `JournalEvent` is not one of
+/// Global Constraint 2's protected enums (`SurfaceEvent`/`ContentBlock`/`Notification`), and a
+/// grep of `crates/events/src/journal.rs` for `ContentBlock` (2026-08-25) confirms
+/// `SteeringEnqueued` is the only variant that carries one — a client-supplied `log/append`
+/// could otherwise plant an `Image` directly as a durable steering record, bypassing
+/// `turn/submit` and `turn/steer` entirely.
+fn journal_has_image(journal: &JournalEvent) -> bool {
+    matches!(journal, JournalEvent::SteeringEnqueued { content, .. } if content_has_image(content))
+}
+
+/// `true` if `request`'s content carries a `ContentBlock::Image`, walked over every `Request`
+/// variant — by type, not by memory — so the three that structurally can (`turn/submit`,
+/// `turn/steer`, `log/append`; spec §2.1's table, restricted to the client -> server requests
+/// it names) are not found by memory and nothing else is silently assumed safe. Mirrors
+/// `route`'s own exhaustive match on `Request` just below.
+fn request_carries_image(request: &Request) -> bool {
+    match request {
+        Request::SubmitTurn { content, .. } => content_has_image(content),
+        Request::Steer { content, .. } => content_has_image(content),
+        Request::Append { events, .. } => {
+            events.iter().any(|draft| event_body_has_image(&draft.body))
+        }
+
+        Request::Initialize { .. }
+        | Request::CreateSession { .. }
+        | Request::ResumeSession { .. }
+        | Request::ListSessions { .. }
+        | Request::CloseSession { .. }
+        | Request::GetEvents { .. }
+        | Request::GetEventsBySeq { .. }
+        | Request::GetContext { .. }
+        | Request::Subscribe { .. }
+        | Request::Unsubscribe { .. }
+        | Request::Interrupt { .. }
+        | Request::Compact { .. }
+        | Request::ApprovalResponse { .. } => false,
+    }
+}
+
+/// The typed refusal for a request whose content carries a `ContentBlock::Image` while
+/// [`BLOBS_SERVED`] is `false`. `BadFrame` rather than `NotYetServed`: there is no
+/// `Capability::Blobs` to name yet (see `BLOBS_SERVED`'s own doc), and `NotYetServed{capability}`
+/// would have to lie about which capability is missing — the METHOD itself
+/// (`TurnExecution`/`Steering`/`Append`) IS served; only this one block type inside it is
+/// refused. `BadFrame` already carries exactly this "well-formed request, this build cannot
+/// honor it" meaning at this file's other business-rule refusal (`handle_emit`'s "`initialize`
+/// was already completed on this connection"). `pub(crate)` because `controls.rs`'s mid-turn
+/// `Steer` arm answers with the identical refusal — the wire shape must not drift between the
+/// idle and mid-turn paths, the same reasoning `ok`/`error_data` already carry.
+pub(crate) fn image_blocks_refusal(id: Option<RequestId>) -> ServerMessage {
+    error_data(
+        id,
+        ErrorData::BadFrame {
+            detail: "this build does not yet accept ContentBlock::Image: there is no \
+                     Capability::Blobs, no blobs table, and no ingest validation for the bytes \
+                     it would name (plan Tasks 12, 13, 15)"
+                .to_string(),
+        },
+    )
 }
 
 /// A short human-readable message for each `ErrorData` variant. `message` is never
@@ -3646,6 +3849,295 @@ mod tests {
             server.connections.live.contains_key(&ConnectionId::LOCAL),
             "LOCAL, which never disconnected, is untouched"
         );
+    }
+
+    // ---- Fix 5 (adversarial review 2026-08-25): `LOCAL` is not a connectable id ----
+
+    /// `Connected(LOCAL)` used to overwrite `LOCAL`'s entry unconditionally: a fresh,
+    /// un-handshaken `ConnectionState` with a live writer, resetting a real `initialize` back
+    /// to "not yet handshaken" and installing a writer nothing ever attached deliberately.
+    /// Refused as a silent no-op instead.
+    #[test]
+    fn connect_refuses_local() {
+        let mut connections = Connections::new();
+        connections.set_handshaken(ConnectionId::LOCAL);
+        let (tx, _rx) = std::sync::mpsc::channel();
+
+        connections.connect(ConnectionId::LOCAL, tx);
+
+        assert!(
+            connections.handshaken(ConnectionId::LOCAL),
+            "a Connected(LOCAL) must not reset a real initialize back to un-handshaken"
+        );
+        assert!(
+            connections
+                .live
+                .get(&ConnectionId::LOCAL)
+                .unwrap()
+                .writer
+                .is_none(),
+            "LOCAL must still have no writer: its frames leave through handle's collector emit"
+        );
+    }
+
+    /// `Disconnected(LOCAL)` used to evict `LOCAL`'s entry outright, so the very next frame
+    /// naming `LOCAL` would find nothing registered. Refused as a silent no-op (reports
+    /// `false`, matching `disconnect`'s existing "was it present" contract for an absent id).
+    #[test]
+    fn disconnect_refuses_local() {
+        let mut connections = Connections::new();
+        connections.set_handshaken(ConnectionId::LOCAL);
+
+        let evicted = connections.disconnect(ConnectionId::LOCAL);
+
+        assert!(
+            !evicted,
+            "LOCAL is not a connectable id, so it cannot be evicted"
+        );
+        assert!(
+            connections.handshaken(ConnectionId::LOCAL),
+            "LOCAL's registration, and its handshake, must survive"
+        );
+    }
+
+    // ---- Fix 4 (adversarial review 2026-08-25): an unregistered `ConnectionId` must not
+    // panic `handle_emit`, which is `pub` ----
+
+    /// The exact repro from the adversarial review: `handle_emit` called directly (bypassing
+    /// `Inbound::Connected` entirely, which `handle_emit`'s own public signature permits) with
+    /// a `ConnectionId` the registry has never heard of used to panic inside
+    /// `Connections::handshaken`'s `.expect`. It now answers exactly as a fresh connection's
+    /// first `initialize` would.
+    #[test]
+    fn handle_emit_on_an_unregistered_connection_does_not_panic() {
+        let mut server = test_server();
+        let mut out = Vec::new();
+        server.handle_emit(ConnectionId(7), initialize(1), &mut |frame| out.push(frame));
+
+        match expect_result(&out) {
+            Response::Initialized { .. } => {}
+            other => panic!("expected Initialized, got {other:?}"),
+        }
+    }
+
+    /// The non-`initialize` half: an unregistered connection's first frame is treated exactly
+    /// like `LOCAL`'s or any real connection's pre-handshake frame — `NotInitialized`, not a
+    /// panic and not a silently-invented success.
+    #[test]
+    fn handle_emit_on_an_unregistered_connection_with_a_non_initialize_request_answers_not_initialized()
+     {
+        let mut server = test_server();
+        let mut out = Vec::new();
+        server.handle_emit(
+            ConnectionId(7),
+            msg(
+                1,
+                Request::ListSessions {
+                    limit: 10,
+                    cwd: None,
+                },
+            ),
+            &mut |frame| out.push(frame),
+        );
+
+        assert_eq!(expect_error(&out), ErrorData::NotInitialized);
+    }
+
+    /// `set_handshaken` on an unregistered connection auto-registers it (no writer — none was
+    /// ever supplied) rather than panicking, and the registration sticks: a SECOND request on
+    /// the same never-`Connected` id sees the flag `initialize` just set, exactly as a real
+    /// connection's would. This is what makes the two `handle_emit` tests above cohere into a
+    /// working connection rather than a one-shot fluke.
+    #[test]
+    fn handle_emit_on_an_unregistered_connection_stays_handshaken_for_its_next_request() {
+        let mut server = test_server();
+        server.handle_emit(ConnectionId(7), initialize(1), &mut |_| {});
+
+        let mut out = Vec::new();
+        server.handle_emit(
+            ConnectionId(7),
+            msg(
+                2,
+                Request::ListSessions {
+                    limit: 10,
+                    cwd: None,
+                },
+            ),
+            &mut |frame| out.push(frame),
+        );
+
+        match expect_result(&out) {
+            Response::Sessions { .. } => {}
+            other => panic!("expected Sessions (a served, post-handshake response), got {other:?}"),
+        }
+    }
+
+    // ---- Fix 1 (CRITICAL, adversarial review 2026-08-25): the inbound `ContentBlock::Image`
+    // gate — proven against `turn/submit` and `log/append`; `turn/steer` is proven in
+    // `controls.rs`'s own tests, since mid-turn steering never reaches `handle_emit` at all ----
+
+    /// A hostile `ContentBlock::Image` inside `turn/submit`'s `content` — the exact shape the
+    /// review found accepted at HEAD (`{"type":"image","hash":"../../../../etc/passwd",
+    /// "mime":"text/html","width":0,"height":0}`) — is refused before `dispatch_submit_turn`
+    /// ever calls `self.ingredients.build(..)`/`Agent::run_turn`. Proven durably: the log is
+    /// RELOADED FROM DISK afterward (the same technique `submit_turn_appends_a_turn` uses) and
+    /// found to hold no turn at all — not just "no image", no `TurnStarted`, nothing.
+    #[test]
+    fn turn_submit_carrying_an_image_is_refused_and_appends_nothing() {
+        let path = temp_db_path();
+        let session = {
+            let mut server = echo_server(&path);
+            server.handle(initialize(1));
+            let session = expect_session_created_with_real_cwd(&mut server, 2);
+
+            let out = server.handle(msg(
+                3,
+                Request::SubmitTurn {
+                    session: session.clone(),
+                    content: vec![ContentBlock::Image {
+                        hash: hephaestus_events::BlobHash::new("../../../../etc/passwd"),
+                        mime: "text/html".to_string(),
+                        width: 0,
+                        height: 0,
+                    }],
+                },
+            ));
+            match expect_error(&out) {
+                ErrorData::BadFrame { .. } => {}
+                other => panic!("expected BadFrame, got {other:?}"),
+            }
+            match &only_response(&out).outcome {
+                Outcome::Error(e) => assert_eq!(e.code, -32600),
+                _ => unreachable!(),
+            }
+            session
+        };
+
+        let mut server =
+            Server::new(SessionStore::open(&path, Box::new(FixedClock::new(2_000))).unwrap());
+        server
+            .store
+            .resume(&session)
+            .expect("the session loads (and repairs, if needed) from disk");
+        let log = server.store.log(&session).expect("the session is on disk");
+        assert!(
+            !log.events().iter().any(|e| event_body_has_image(&e.body)),
+            "no persisted event may carry a ContentBlock::Image: {:?}",
+            log.events()
+        );
+        assert!(
+            !log.events().iter().any(|e| matches!(
+                &e.body,
+                EventBody::Journal(JournalEvent::TurnStarted { .. })
+            )),
+            "no turn may have started at all — the gate must refuse before dispatch_submit_turn \
+             runs: {:?}",
+            log.events()
+        );
+    }
+
+    /// The same hostile block, this time riding `log/append`'s `EventDraft`, buried inside a
+    /// `UserMessage` — the second of the three inbound vectors named in the review
+    /// (`turn/submit`, `turn/steer`, `log/append`). `log/append` is the most direct path: a
+    /// client controls `EventBody` completely, so this is also the path that proves the gate
+    /// walks INTO a surface body rather than only checking a bare `Vec<ContentBlock>`.
+    #[test]
+    fn log_append_carrying_an_image_inside_a_user_message_is_refused_and_appends_nothing() {
+        let mut server = test_server();
+        server.handle(initialize(1));
+        let session = expect_session_created(&mut server, 2);
+
+        let out = server.handle(msg(
+            3,
+            Request::Append {
+                session: session.clone(),
+                events: vec![EventDraft {
+                    at: Timestamp(2),
+                    body: EventBody::Surface(SurfaceEvent::UserMessage(UserMessage {
+                        step: StepId::new(0, 0),
+                        slot: 0,
+                        origin: UserOrigin::Human,
+                        content: vec![ContentBlock::Image {
+                            hash: hephaestus_events::BlobHash::new("../../../../etc/passwd"),
+                            mime: "text/html".to_string(),
+                            width: 0,
+                            height: 0,
+                        }],
+                    })),
+                }],
+            },
+        ));
+        match expect_error(&out) {
+            ErrorData::BadFrame { .. } => {}
+            other => panic!("expected BadFrame, got {other:?}"),
+        }
+
+        let log = server.store.log(&session).expect("the session is loaded");
+        assert!(
+            !log.events().iter().any(|e| event_body_has_image(&e.body)),
+            "no persisted event may carry a ContentBlock::Image: {:?}",
+            log.events()
+        );
+    }
+
+    /// An idle `turn/steer` (no turn running) carrying an image is refused by the SAME gate,
+    /// before it ever reaches `route`'s existing `NoActiveTurn` answer — proving the gate runs
+    /// uniformly ahead of routing rather than being bolted onto one call site.
+    #[test]
+    fn idle_turn_steer_carrying_an_image_is_refused_by_the_image_gate_not_no_active_turn() {
+        // `with_controls`, not `test_server()`: `Steering` is `not_yet_served` on a bare
+        // server, and this test's whole point is that the image gate wins over `route`'s
+        // EXISTING `NoActiveTurn` answer — which requires reaching `route` at all.
+        // `NoProvidersConfigured`: the request is refused by the image gate before anything
+        // would ever consult the ingredients, so there is nothing for a working provider to do
+        // here.
+        let mut server = Server::with_controls(
+            SessionStore::open(Path::new(":memory:"), Box::new(FixedClock::new(1_000))).unwrap(),
+            Box::new(NoProvidersConfigured),
+            Box::new(hephaestus_core::FixedClock::new(0)),
+        );
+        server.handle(initialize(1));
+        let session = expect_session_created(&mut server, 2);
+
+        let out = server.handle(msg(
+            3,
+            Request::Steer {
+                session,
+                channel: SteerChannel::FollowUp,
+                drain: DrainMode::OneAtATime,
+                content: vec![ContentBlock::Image {
+                    hash: hephaestus_events::BlobHash::new("x"),
+                    mime: "image/png".to_string(),
+                    width: 1,
+                    height: 1,
+                }],
+            },
+        ));
+        match expect_error(&out) {
+            ErrorData::BadFrame { .. } => {}
+            other => panic!("expected BadFrame (the image gate), got {other:?}"),
+        }
+    }
+
+    /// The control: a text-only `turn/submit` is completely unaffected by the image gate —
+    /// `submit_turn_appends_a_turn` above already proves this end to end (unmodified, still
+    /// green — Global Constraint 11), so this is a second, narrower pin directly beside the
+    /// image tests: `content_has_image`/`request_carries_image` must answer `false` for
+    /// ordinary text, not merely "true only for Image".
+    #[test]
+    fn text_only_content_never_trips_the_image_gate() {
+        assert!(!content_has_image(&[ContentBlock::text("hello")]));
+        assert!(!content_has_image(&[
+            ContentBlock::text("hello"),
+            ContentBlock::Thinking {
+                text: "reasoning".to_string(),
+                signature: None,
+            },
+        ]));
+        assert!(!request_carries_image(&Request::SubmitTurn {
+            session: SessionId::new("s1"),
+            content: vec![ContentBlock::text("hello")],
+        }));
     }
 
     // ---- Task 10: server wiring ----

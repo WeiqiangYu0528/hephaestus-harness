@@ -585,6 +585,21 @@ client per process**" with:
 > `subscribe_at_seam` call, which is also what a mid-turn subscribe uses — so the no-gap /
 > no-duplicate property has one implementation, not two.)*
 
+**§6.4.1 — the emit sink's signature.** *(Named here 2026-08-25, adversarial review; not in
+this list as originally written.)* Task 3 gave `handle_emit` a second parameter, `from:
+ConnectionId` (§1.3's connection axis, used for the per-connection handshake gate), so the
+`Server::handle_emit(&mut self, msg: ClientMessage, emit: &mut dyn FnMut(ServerMessage))` this
+section shows is stale, and its claim that "every existing dispatch test are untouched, byte
+for byte" no longer holds exactly as stated: true of every test that calls `Server::handle`
+(Global Constraint 11's actual guarantee — byte-identical output for a one-connection server —
+covers exactly this case and still holds), false of the smaller number that call `handle_emit`
+directly, each of which needed a `ConnectionId` argument added to its call site. Replace the
+signature with `Server::handle_emit(&mut self, from: ConnectionId, msg: ClientMessage, emit:
+&mut dyn FnMut(ServerMessage))` and append a paragraph recording both corrections. This gap has
+the same shape as protocol-amendments-gui-plan.md's Amendment 9: a doc comment (here, a
+design-doc section) landing before a later task changes the thing it describes, never revisited
+once that task lands.
+
 **§6.4.3 — the shutdown table.** The "Reader EOF mid-turn" and "Writer write error" rows gain:
 
 > *(Amended 2026-08-23: the predicate is now "**the connection set became empty**", not "this
@@ -1111,6 +1126,17 @@ including the doc comments, and add beneath it:
 > `AssistantMessage`, `ToolResult` via `ToolOutcome::Ok`, and `Shadow` via `ShadowReplacement`)
 > and in `JournalEvent::SteeringEnqueued`. See
 > [protocol-amendments-gui.md](protocol-amendments-gui.md) §2.
+
+**`events-crate.md` §4** — *(named here 2026-08-25, adversarial review; not in this list as
+originally written)* add `SessionHidden` to the `JournalEvent` enum block, in the
+session-lifecycle group beside `SessionEnded`, Ruling C1's block (§3.1, above) verbatim. This
+list's own §8.2 entry, below, adds a comment line reading `JournalEvent::SessionHidden (§4)` —
+a citation to *this document's* §4 that only resolves once the enum block there actually
+contains the variant. The gap was harmless in practice: Task 11's Files line named
+`crates/events/src/journal.rs` directly, so the code landed the variant correctly regardless of
+what this amendment list said. But the list itself was one entry short of what it needed to be
+for `events-crate.md` §4 to stay true, and Constraint 25 makes that this document's defect to
+record, not Task 11's to silently absorb.
 
 **`events-crate.md` §8.2** — `SCHEMA_VERSION`'s comment gains its second line:
 
@@ -1661,6 +1687,28 @@ by one is what makes that composable without anyone having to reserve numbers in
 If they land separately, the sequence is `SCHEMA_VERSION` 1 → 2 → 3 and `DB_SCHEMA_VERSION`
 1 → 2 → 3, with each constant's comment carrying its own line, as `SCHEMA_VERSION`'s already does.
 
+**Corrected 2026-08-25 (adversarial review).** "Makes every existing session unreadable"
+overstates what a `SCHEMA_VERSION` bump does to a pre-bump session. Measured against a real v1
+database built at `c0b47ae` and opened with a HEAD binary (`SCHEMA_VERSION` 2):
+
+| Path | Actual |
+|---|---|
+| `session/list` | works |
+| `session/resume` (open session) | `-32002 … found 1, expected 2` |
+| `session/resume` (**closed** session) | `-32001 session closed` — the closed check runs first, so the stated `-32002` is **not** what the common case (an old, closed session) actually sees |
+| `log/context`, `log/eventsBySeq`, `turn/submit`, `session/close` | fail closed |
+| **`log/events`** | **returns v1 bodies — no gate, no signal** |
+| **`stream/subscribe`** | **succeeds and replays every v1 event as `stream/event`** |
+
+No panic, no corruption, no half-migration — the safety property this ruling actually rests on
+holds. But "unreadable" is the wrong word for `log/events` and `stream/subscribe`: a schema-2
+client is handed schema-1 bodies over both, with no version signal at all, while
+`Response::Initialized.schema_version` says 2. Harmless today, because Task 11's only delta is
+additive (a new `ContentBlock` variant, a new `JournalEvent` variant) — a v1 body decodes fine
+under v2 types. The first **non-additive** `SCHEMA_VERSION` bump turns this into a silent
+misread on those two paths rather than a refusal. Whether to gate them is not ruled here — see
+[Q11](#9-open-questions).
+
 ---
 
 ## 7. Order of landing
@@ -1828,3 +1876,20 @@ capability-gated), so if this is added I would expect it to be a `workspace/desc
 under a capability rather than a field — which makes it a slightly larger change than
 web-client.md §12.2 estimates, and a decision for whoever amends gui.md §7.1 rather than for
 either of us.
+
+**Q11 — `log/events` and `stream/subscribe` do not gate on `SCHEMA_VERSION`.** §6.2's batching
+ruling is measured, not just argued, as of the 2026-08-25 correction above: six of eight tested
+paths refuse a pre-bump session outright, but `log/events` returns its v1 bodies with no gate
+and no signal, and `stream/subscribe` replays them as ordinary `stream/event`s. Today that is
+harmless — every `SCHEMA_VERSION` bump so far is additive, so a v1 body still decodes under v2
+types — but the first bump that renames a field or reshapes a variant turns these two paths into
+a silent misread rather than a refusal, while `Response::Initialized.schema_version` keeps
+claiming the newer number. Options: (a) leave it (current) — both paths are documented as SQL/
+replay-only and residency-free by design (server-crate.md §5.3), and adding a per-row schema
+check would cost every call its "no load" property; (b) gate both on `sessions.schema_version`
+the way `load` does, accepting that `log/events` and `stream/subscribe` would then need the
+session row read before serving, which is exactly the residency cost (a) avoids; (c) add the
+schema version to the frames themselves (a `stream/event`/`log/events` row already names a
+`Seq`; naming a schema alongside it costs a field, not a gate) and let the client decide. Not
+ruled here — it is a behaviour change to two shipped paths, made in an amendment about images
+and hiding, and (per Q9's own precedent) it should be reviewed as its own thing.

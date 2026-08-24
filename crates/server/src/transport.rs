@@ -101,6 +101,61 @@ impl std::error::Error for ServeError {
 ///    deadlock this loop against a full OS pipe buffer, and mid-turn appends (spec §6.4.2)
 ///    reach the wire while `handle_emit` is still running.
 ///
+/// Fix 3 (adversarial review 2026-08-25): `Server::detach_control_writer()`, wrapped so it
+/// runs when its guard is dropped — by an explicit `drop(..)` on the ordinary path, or by
+/// ordinary stack unwinding when a dispatch-thread panic passes through `serve`'s scope.
+///
+/// **The hazard this closes.** `serve`'s teardown (`server.detach_control_writer();
+/// drop(frame_tx);`, right before `writer.join()`/`reader.join()`) used to run only on the
+/// path that falls through the dispatch loop normally. `std::thread::scope` always joins its
+/// spawned threads before letting a panic in its own closure continue propagating — so on a
+/// dispatch-thread panic (Task 3 added three new panic sites on this path; Fix 4 has since
+/// closed two of them, but the mechanism itself is pre-existing and general), the writer
+/// thread's `frame_rx.recv()` blocks on the `ControlInbox`'s own cloned writer `Sender`, which
+/// is reachable only through `*server` — a borrowed, not owned, value the panicking closure's
+/// own local-variable unwind does not touch — surviving the unwind and never closing the
+/// channel. `std::thread::scope` then blocks forever inside its own join, and `serve` (and
+/// whatever called it — for the gateway daemon, once per admitted connection) hangs rather
+/// than returning an error or letting the panic propagate. Measured with a 5-second watchdog
+/// before this fix: `serve` never settled. See
+/// `tests::a_panicking_dispatch_lets_serve_return_rather_than_hang`.
+///
+/// **Why a `Deref`/`DerefMut` wrapper instead of a closure-based guard.** `crates/gateway/src/lib.rs`'s
+/// `OnDrop<F: FnOnce()>` is the idiom this repo already uses for exactly this shape of problem,
+/// and its own doc is the reason it is not imported here: `server` has no dependency on
+/// `gateway` (`scripts/check_boundaries.py`), and one must not be added just to reach a
+/// same-shaped private type. Reimplementing that shape here literally (a closure capturing
+/// `server: &mut Server` for later invocation) does not typecheck: `serve`'s dispatch loop
+/// calls `server.next_inbound()`/`server.handle_inbound(..)` — further mutable uses — for its
+/// entire duration, which would conflict with a guard closure holding its OWN exclusive borrow
+/// of the same `&mut Server` open across that whole span. A `Deref`/`DerefMut` wrapper makes
+/// the guard the ONE path to `Server` for the risky section instead of a second, competing one:
+/// every existing `server.foo()` call site keeps compiling unchanged (auto-deref resolves
+/// through the wrapper), and the wrapper's `Drop` impl is the only thing that ever needs
+/// `&mut Server` again, at the moment it already legitimately has it.
+struct DetachWriterOnDrop<'s> {
+    server: &'s mut Server,
+}
+
+impl std::ops::Deref for DetachWriterOnDrop<'_> {
+    type Target = Server;
+    fn deref(&self) -> &Server {
+        self.server
+    }
+}
+
+impl std::ops::DerefMut for DetachWriterOnDrop<'_> {
+    fn deref_mut(&mut self) -> &mut Server {
+        self.server
+    }
+}
+
+impl Drop for DetachWriterOnDrop<'_> {
+    fn drop(&mut self) {
+        self.server.detach_control_writer();
+    }
+}
+
 /// **Termination contract (spec §6.4.3):** the connection ends when the client closes its
 /// write end (EOF). A client that neither reads nor closes can leave `serve` blocked in the
 /// read — exactly as true of the old single loop blocked in `read_until`, so not a
@@ -140,6 +195,14 @@ pub fn serve<R: BufRead + Send, W: Write + Send>(
                 (tx, Some(rx))
             }
         };
+
+        // Fix 3: from here on, every `server.foo(..)` call below goes through the guard, not
+        // the raw `&mut Server` — see `DetachWriterOnDrop`'s own doc for why this has to be a
+        // `Deref`/`DerefMut` wrapper rather than a closure. Wrapped only now, not from the top
+        // of this function, because `connect_controls`/`attach_control_writer` just above are
+        // the two calls that establish the very thing this guard exists to tear down; nothing
+        // before this point can panic in a way this guard would need to catch.
+        let mut server = DetachWriterOnDrop { server };
 
         // The reader thread (spec §6.4.3): owns `R`, runs `parse_line` and NOTHING else — it
         // constructs only the four envelope-level errors and never any other frame. On EOF
@@ -251,8 +314,15 @@ pub fn serve<R: BufRead + Send, W: Write + Send>(
         // termination contract above.
         // The inbox's writer-sender clone must go too — the writer thread only exits once
         // EVERY sender is gone, and the clone attached for mid-turn acks lives inside the
-        // server, which outlives this call.
-        server.detach_control_writer();
+        // server, which outlives this call. Explicit `drop(server)` (Fix 3), not a bare
+        // `server.detach_control_writer()` call: `server` is the `DetachWriterOnDrop` guard
+        // now, and dropping it here — on the ordinary path, BEFORE `writer.join()` below,
+        // which blocks on exactly this having happened — calls that same method from its
+        // `Drop` impl. Nothing after this line uses `server` again, so consuming it here costs
+        // nothing on the path that was already correct; what it buys is the SAME call firing
+        // during a panic's unwind, at the point the panic actually passes through this frame,
+        // which is what a bare method call can never do.
+        drop(server);
         drop(frame_tx);
         let writer_result = writer.join().expect("the writer thread must not panic");
         let reader_result = reader.join().expect("the reader thread must not panic");
@@ -2354,5 +2424,299 @@ mod tests {
             }
             other => panic!("expected an invalid-request error, got {other:?}"),
         }
+    }
+
+    // ---- Fix 1 (CRITICAL, adversarial review 2026-08-25): the inbound `ContentBlock::Image`
+    // gate, proven against the REAL `serve` topology ----
+
+    /// The EXACT hostile line the review used to prove the hole:
+    /// `{"type":"image","hash":"../../../../etc/passwd","mime":"text/html","width":0,
+    /// "height":0}` inside a `turn/submit`'s `content`. At `c0b47ae` (before
+    /// `ContentBlock::Image` existed at all) this line was refused with `unknown variant
+    /// 'image', expected 'text' or 'thinking'`; once the variant landed and before this fix, it
+    /// deserialized cleanly and reached `Agent::run_turn`, unvalidated, ungated, into an
+    /// append-only log. Hand-assembled JSON (not built through `Request`/`ContentBlock` and
+    /// serialized back out) so this test exercises the same raw-wire path a hostile client
+    /// actually uses — the only programmatic part is splicing in the session id
+    /// `session/create` minted. Proved two ways: the response is a refusal, and a follow-up
+    /// `log/events` over the SAME real connection — the wire-level equivalent of
+    /// `dispatch::tests::turn_submit_carrying_an_image_is_refused_and_appends_nothing`'s
+    /// reload-from-disk — finds no image anywhere in the log and no turn ever started.
+    #[test]
+    fn the_hostile_image_wire_line_is_refused_by_real_serve_and_appends_nothing() {
+        let mut server = test_server();
+        let mut setup_input = String::new();
+        setup_input.push_str(&initialize_line(1));
+        setup_input.push_str(&create_session_line(2));
+        let mut setup_output = Vec::new();
+        serve(
+            &mut server,
+            Cursor::new(setup_input.into_bytes()),
+            &mut setup_output,
+        )
+        .unwrap();
+        let session = match &response_of(&parse_output(&setup_output)[1]).outcome {
+            Outcome::Result(Response::SessionCreated { summary }) => summary.id.clone(),
+            other => panic!("expected SessionCreated, got {other:?}"),
+        };
+
+        let hostile_line = format!(
+            "{}\n",
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "turn/submit",
+                "params": {
+                    "session": serde_json::to_value(&session).unwrap(),
+                    "content": [
+                        {
+                            "type": "image",
+                            "hash": "../../../../etc/passwd",
+                            "mime": "text/html",
+                            "width": 0,
+                            "height": 0
+                        }
+                    ]
+                }
+            })
+        );
+
+        let mut submit_output = Vec::new();
+        serve(
+            &mut server,
+            Cursor::new(hostile_line.into_bytes()),
+            &mut submit_output,
+        )
+        .unwrap();
+        let submit_messages = parse_output(&submit_output);
+        assert_eq!(submit_messages.len(), 1, "{submit_messages:?}");
+        match &response_of(&submit_messages[0]).outcome {
+            Outcome::Error(e) => {
+                assert_eq!(e.code, hephaestus_protocol::codes::INVALID_REQUEST);
+                match &e.data {
+                    Some(hephaestus_protocol::ErrorData::BadFrame { .. }) => {}
+                    other => panic!("expected a BadFrame refusal, got {other:?}"),
+                }
+            }
+            Outcome::Result(r) => {
+                panic!("the hostile image line must be REFUSED, not accepted: got {r:?}")
+            }
+        }
+
+        // Confirm nothing reached the events table: page the whole log back over the same real
+        // `serve` topology. `session/create` itself appends two events (a journal
+        // `SessionStarted` at Seq(0), then the real `Preamble` at Seq(1) — Task 10) — this
+        // asserts against THAT baseline structurally (no image, no turn) rather than an exact
+        // count, the same robust pattern `dispatch::tests::
+        // turn_submit_carrying_an_image_is_refused_and_appends_nothing` uses.
+        let events_line = line(
+            4,
+            Request::GetEvents {
+                session,
+                from_seq: Seq(0),
+                limit: 100,
+                kinds: None,
+            },
+        );
+        let mut events_output = Vec::new();
+        serve(
+            &mut server,
+            Cursor::new(events_line.into_bytes()),
+            &mut events_output,
+        )
+        .unwrap();
+        match &response_of(&parse_output(&events_output)[0]).outcome {
+            Outcome::Result(Response::Events { events, .. }) => {
+                assert!(
+                    !events
+                        .iter()
+                        .any(|e| crate::dispatch::event_body_has_image(&e.body)),
+                    "no persisted event may carry a ContentBlock::Image: {events:?}"
+                );
+                assert!(
+                    !events.iter().any(|e| matches!(
+                        &e.body,
+                        EventBody::Journal(hephaestus_events::JournalEvent::TurnStarted { .. })
+                    )),
+                    "no turn may have started at all — the gate must refuse before \
+                     dispatch_submit_turn runs: {events:?}"
+                );
+            }
+            other => panic!("expected Events, got {other:?}"),
+        }
+    }
+
+    /// The control the review asked for: a text-only `turn/submit`, over the same real `serve`
+    /// topology, is completely unaffected by the image gate — run through `EchoIngredients` so
+    /// the turn actually executes to completion rather than merely being un-refused.
+    #[test]
+    fn a_text_only_turn_submit_over_real_serve_is_unaffected_by_the_image_gate() {
+        let mut server = Server::with_ingredients(
+            SessionStore::open(Path::new(":memory:"), Box::new(FixedClock::new(1_000))).unwrap(),
+            Box::new(crate::dispatch::EchoIngredients),
+            Box::new(hephaestus_core::FixedClock::new(0)),
+        );
+
+        // A REAL cwd, not `create_session_line`'s `/repo`: `Agent::new` (core spec, Task 10)
+        // resolves a sandbox root from `cwd` and fails `Storage`/`RootUnresolvable` on a path
+        // that does not exist on disk — every turn-execution test needs one, the same
+        // requirement `dispatch::tests::expect_session_created_with_real_cwd` documents.
+        let mut input = String::new();
+        input.push_str(&initialize_line(1));
+        input.push_str(&line(
+            2,
+            Request::CreateSession {
+                cwd: std::env::temp_dir().to_string_lossy().into_owned(),
+                model: "claude".to_string(),
+                parent: None,
+                forked_from: None,
+            },
+        ));
+        let mut output = Vec::new();
+        serve(&mut server, Cursor::new(input.into_bytes()), &mut output).unwrap();
+        let session = match &response_of(&parse_output(&output)[1]).outcome {
+            Outcome::Result(Response::SessionCreated { summary }) => summary.id.clone(),
+            other => panic!("expected SessionCreated, got {other:?}"),
+        };
+
+        let submit_line = line(
+            3,
+            Request::SubmitTurn {
+                session,
+                content: vec![ContentBlock::text("hello")],
+            },
+        );
+        let mut submit_output = Vec::new();
+        serve(
+            &mut server,
+            Cursor::new(submit_line.into_bytes()),
+            &mut submit_output,
+        )
+        .unwrap();
+        let messages = parse_output(&submit_output);
+        let last = messages.last().expect("at least the final response");
+        match &response_of(last).outcome {
+            Outcome::Result(Response::TurnSubmitted { reason, .. }) => {
+                assert_eq!(
+                    *reason,
+                    hephaestus_events::TurnEndReason::Completed,
+                    "a real, text-only turn must still run end to end"
+                );
+            }
+            other => panic!("expected TurnSubmitted{{Completed}}, got {other:?}"),
+        }
+    }
+
+    // ---- Fix 3 (adversarial review 2026-08-25): a panicking dispatch must not hang `serve` ----
+
+    /// `AgentIngredients::build` panics unconditionally. Fix 3's watchdog probe needs a
+    /// genuine dispatch-thread panic, deliberately independent of Fix 4 (which closes the
+    /// SPECIFIC panics this same review found — using one of those here would prove nothing
+    /// once Fix 4 lands, since it would simply stop panicking): this proves the GENERAL
+    /// "teardown must run on the unwind path too" property, not one now-closed hole.
+    /// `turn/submit` -> `Server::dispatch_submit_turn` -> `self.ingredients.build(..)` is a
+    /// normal, always-reachable, public code path.
+    struct PanickingIngredients;
+
+    impl crate::dispatch::AgentIngredients for PanickingIngredients {
+        fn build(
+            &self,
+            _cwd: &Path,
+            _model: &str,
+        ) -> Result<
+            (
+                Vec<Box<dyn hephaestus_core::Provider>>,
+                Vec<Box<dyn hephaestus_core::Tool>>,
+                Box<dyn hephaestus_core::Policy>,
+                Box<dyn hephaestus_core::Approver>,
+                hephaestus_core::SessionConfig,
+            ),
+            String,
+        > {
+            panic!(
+                "PanickingIngredients::build: deliberate dispatch-thread panic (Fix 3 probe, \
+                 adversarial review 2026-08-25)"
+            )
+        }
+    }
+
+    /// Fix 3. See `DetachWriterOnDrop`'s own doc for the mechanism; this is the end-to-end
+    /// proof. A WATCHDOG, not a plain assertion on `serve`'s return value — the failure mode
+    /// under test is "never returns at all", and an assertion never runs if the call it is
+    /// asserting on never comes back. Measured before this fix, with this exact rig: `serve`
+    /// never settled inside a 5-second watchdog.
+    #[test]
+    fn a_panicking_dispatch_lets_serve_return_rather_than_hang() {
+        let mut server = Server::with_controls(
+            SessionStore::open(Path::new(":memory:"), Box::new(FixedClock::new(1_000))).unwrap(),
+            Box::new(PanickingIngredients),
+            Box::new(hephaestus_core::FixedClock::new(0)),
+        );
+
+        // A real session, set up over the ordinary (non-panicking) path first: `turn/submit`
+        // needs one to look up before `dispatch_submit_turn` ever reaches
+        // `self.ingredients.build(..)`, where `PanickingIngredients` detonates.
+        let mut setup_input = String::new();
+        setup_input.push_str(&initialize_line(1));
+        setup_input.push_str(&create_session_line(2));
+        let mut setup_output = Vec::new();
+        serve(
+            &mut server,
+            Cursor::new(setup_input.into_bytes()),
+            &mut setup_output,
+        )
+        .unwrap();
+        let session = match &response_of(&parse_output(&setup_output)[1]).outcome {
+            Outcome::Result(Response::SessionCreated { summary }) => summary.id.clone(),
+            other => panic!("expected SessionCreated, got {other:?}"),
+        };
+
+        let submit_line = line(
+            3,
+            Request::SubmitTurn {
+                session,
+                content: vec![ContentBlock::text("hi")],
+            },
+        );
+
+        // The watchdog: `serve` runs on ITS OWN thread (it is about to panic inside dispatch),
+        // wrapped in `catch_unwind` so that thread reports back over a channel instead of
+        // itself panicking. The MAIN thread's bounded `recv_timeout` is the actual assertion
+        // under test: before Fix 3, nothing ever arrived here — the writer thread stayed
+        // parked forever on `frame_rx.recv()`, and `std::thread::scope` blocked joining it — so
+        // a plain, un-timed `handle.join()` would have hung the TEST SUITE ITSELF rather than
+        // failing this one test. A bounded channel wait is the only way to turn "hangs forever"
+        // into an ordinary, loud test failure.
+        let (settled_tx, settled_rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let mut server = server;
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let mut output = Vec::new();
+                serve(
+                    &mut server,
+                    Cursor::new(submit_line.into_bytes()),
+                    &mut output,
+                )
+            }));
+            // `send`'s only failure mode is the receiver already having given up, which only
+            // happens after the watchdog below already timed out and failed the test.
+            let _ = settled_tx.send(outcome.is_err());
+        });
+
+        let panicked = settled_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap_or_else(|_| {
+                panic!(
+                    "serve did not return within 5s of a dispatch-thread panic — Fix 3's \
+                     teardown-on-unwind regressed: DetachWriterOnDrop is not running (or was \
+                     removed), the ControlInbox's cloned writer Sender is outliving the panic, \
+                     and the writer thread's recv() is parked forever"
+                )
+            });
+        assert!(
+            panicked,
+            "PanickingIngredients::build must actually panic, or this test is not exercising \
+             Fix 3 at all"
+        );
     }
 }

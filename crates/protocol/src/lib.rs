@@ -65,3 +65,18 @@ pub use view::*;
 /// a `stream/event` or a `turn/submit` it decodes, which is exactly the skew this constant
 /// exists to refuse.
 pub const PROTOCOL_VERSION: u32 = 5;
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn protocol_version_is_five() {
+        // `PROTOCOL_VERSION` is a wire fact, not an implementation detail. This bump (4 -> 5,
+        // adding `ContentBlock::Image` and `JournalEvent::SessionHidden` in the same commit
+        // that bumps `events::SCHEMA_VERSION` — protocol-amendments-gui-plan.md Task 11, per
+        // spec §6.2's batching ruling applied to the constants) was deliberate: a client built
+        // before this change has no arm for `ContentBlock::Image` inside a `stream/event` or a
+        // `turn/submit` it decodes, and is now refused outright at `initialize`
+        // (docs/design.md 4.5) instead of silently mishandling the payload.
+        assert_eq!(crate::PROTOCOL_VERSION, 5);
+    }
+}

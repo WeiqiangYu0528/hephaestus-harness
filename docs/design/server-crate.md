@@ -941,12 +941,23 @@ deltas, honestly.
 
 | | Ruling |
 |---|---|
-| **Chosen** | `Server::handle_emit(&mut self, msg: ClientMessage, emit: &mut dyn FnMut(ServerMessage))`. Every frame the request produces — notifications first, response last, exactly today's `Vec` order — is passed to `emit` at the moment it exists. `handle(msg) -> Vec<ServerMessage>` **stays**, reimplemented as a three-line collector over `handle_emit` (`emit = |m| out.push(m)`), so the pure-function testing story and every existing dispatch test are untouched, byte for byte. |
+| **Chosen** | `Server::handle_emit(&mut self, from: ConnectionId, msg: ClientMessage, emit: &mut dyn FnMut(ServerMessage))`. Every frame the request produces — notifications first, response last, exactly today's `Vec` order — is passed to `emit` at the moment it exists. `handle(msg) -> Vec<ServerMessage>` **stays**, reimplemented as a three-line collector over `handle_emit` (`self.handle_emit(ConnectionId::LOCAL, msg, &mut |m| out.push(m))`), so the pure-function testing story is untouched — see the amendment below for what "untouched" means once `from` exists. |
 | **Rejected: `emit` as a `Server` field** (`Box<dyn FnMut>` / a stored `Sender`) | Entangles transport with dispatch at construction time; `Server::new` in tests would need a drainable stateful sink; and the effect becomes invisible in `handle`'s signature — the signature *is* the documentation that this function pushes frames mid-call. |
 | **Rejected: keep `Vec` return, flush from the loop** | That is the current code and the current bug: nothing can leave the process while `handle` is still executing `Agent::run_turn`. |
 
 The sink is a parameter, threaded by reference; production passes a closure over the
 writer-channel `Sender` (§6.4.3), tests pass a `Vec` collector.
+
+*(Amended 2026-08-25: `handle_emit` gained a second parameter, `from: ConnectionId`, at plan
+Task 3 (protocol-amendments-gui.md §1.3's connection axis) — reflected in the signature above.
+It is used only for the per-connection handshake gate; frames a request produces still all go
+to the same `emit`, nothing fans out to other connections here (that is Task 4). This section
+originally claimed "every existing dispatch test are untouched, byte for byte." That is true of
+every test that calls `Server::handle` — the common case, and the one Global Constraint 11
+actually binds: byte-identical output for a one-connection server — but not of the smaller
+number that call `handle_emit` directly, each of which needed a `ConnectionId` argument added
+to its call site. protocol-amendments-gui.md §1.12 carries this correction; its own amendment
+list did not originally cover this section, which is recorded there too.)*
 
 #### 6.4.2 Append-time flush — the streaming contract enforced structurally
 

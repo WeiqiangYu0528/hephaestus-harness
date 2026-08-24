@@ -31,7 +31,9 @@ use hephaestus_protocol::{
     Notification, Request, RequestId, Response, RpcError, ServerMessage,
 };
 
-use crate::dispatch::{error_data, notification, ok};
+use crate::dispatch::{
+    BLOBS_SERVED, content_has_image, error_data, image_blocks_refusal, notification, ok,
+};
 use crate::subscriptions::ConnectionId;
 
 /// How long [`ChannelApprover`] blocks on the inbox for an `approval/respond` before failing
@@ -310,17 +312,35 @@ impl ControlInbox {
                 self.deferred.push_back(malformed);
                 return;
             }
-            // As of plan Task 3, nothing feeds a `Connected`/`Disconnected` frame into a
-            // `ControlInbox`'s channel: `serve`'s reader thread constructs only
-            // `Frame`/`Malformed` (`transport.rs`), and Task 4's `spawn_connection` — the
-            // first real source of these two variants — does not exist yet. These arms exist
-            // only so this match stays exhaustive as `Inbound` grows; Task 4/5 must replace
-            // them with real mid-turn connection-lifecycle handling when that source lands.
-            Inbound::Connected { .. } | Inbound::Disconnected { .. } => {
-                unreachable!(
-                    "no production or test path sends Connected/Disconnected through a \
-                     ControlInbox's channel as of plan Task 3"
-                )
+            // Fix 2 (adversarial review 2026-08-25): this used to be `unreachable!()`,
+            // reasoning that nothing feeds a `Connected`/`Disconnected` frame into a
+            // `ControlInbox`'s channel "as of plan Task 3". True of the in-repo reader thread
+            // (`transport.rs`'s `serve` constructs only `Frame`/`Malformed`, both tagged
+            // `ConnectionId::LOCAL`) — **false of the crate's own public surface**:
+            // `Server::connect_controls()` is `pub` and hands back the exact `Sender<Inbound>`
+            // a running turn's boundary poll drains here, `Inbound` is re-exported, and
+            // `ConnectionId`'s field is `pub` — so an out-of-crate caller (or a test) can send
+            // either variant mid-turn today, and did, panicking this arm. `consume_during_wait`
+            // (below) funnels the approval-wait path through this same function, so a
+            // connection arriving during an approval wait hit the identical panic.
+            //
+            // DEFERRED, not handled here — chosen specifically to make Task 4/5's job smaller
+            // rather than larger. `Connected`'s real effect (`Connections::connect`) and
+            // `Disconnected`'s (`Connections::disconnect` + `Subscriptions::drop_connection`,
+            // spec §1.8's "connection set becomes empty" predicate) both need
+            // `self.connections`/`self.subs`, which `ControlInbox` does not hold — Task 5 is
+            // the task that plumbs a turn-scoped shared view of them in (spec §1.4). Handling
+            // either variant HERE, today, with nothing to mutate, would mean inventing a
+            // second, throwaway implementation of logic Task 5 is already specified to build
+            // properly — a bigger diff for Task 5 to reconcile, not a smaller one. Deferring
+            // reuses the queue Task 3 already built for "every other frame": both variants are
+            // already handled correctly by `Server::handle_inbound` (`dispatch.rs`) the moment
+            // the turn ends and the deferred queue drains, so today's behaviour is "wait for
+            // the boundary", never a crash — see `a_connected_frame_mid_turn_is_deferred_not_panicked`
+            // / `a_disconnected_frame_mid_turn_is_deferred_not_panicked`.
+            lifecycle @ (Inbound::Connected { .. } | Inbound::Disconnected { .. }) => {
+                self.deferred.push_back(lifecycle);
+                return;
             }
         };
         // v1 defines no client notifications: an id-less frame is refused uniformly by
@@ -357,6 +377,18 @@ impl ControlInbox {
                 drain,
                 content,
             } => {
+                // Fix 1 (CRITICAL, adversarial review 2026-08-25): mid-turn `turn/steer` never
+                // reaches `Server::handle_emit`/`route` — it is consumed entirely here — so
+                // dispatch.rs's inbound `ContentBlock::Image` gate (see `BLOBS_SERVED`'s own
+                // doc) has to be re-applied at this second entry point, or a steered image
+                // would bypass it on its way to `core` and a durable
+                // `JournalEvent::SteeringEnqueued`. Checked first, before any session/drain
+                // validation, mirroring `handle_emit`'s own ordering (the gate runs before
+                // anything else that request could still be refused for).
+                if !BLOBS_SERVED && content_has_image(&content) {
+                    self.send(image_blocks_refusal(Some(id)));
+                    return;
+                }
                 let ctx = self
                     .turn
                     .as_mut()
@@ -603,6 +635,7 @@ impl Approver for ChannelApprover {
 #[cfg(test)]
 mod tests {
     use hephaestus_events::ToolCallRef;
+    use hephaestus_protocol::Outcome;
 
     use super::*;
 
@@ -718,5 +751,201 @@ mod tests {
             .expect("the approval/request notification was pushed");
         assert_eq!(prompt.name, "write");
         assert_eq!(prompt.args["path"], "/etc/hosts");
+    }
+
+    // ---- Fix 2 (adversarial review 2026-08-25): `Connected`/`Disconnected` mid-turn must not
+    // panic `classify_mid_turn` ----
+
+    /// A minimal turn-scoped inbox, ready for `poll_turn` — the shared setup every Fix 2 test
+    /// below starts from.
+    fn turn_inbox() -> (ControlInbox, mpsc::Sender<Inbound>) {
+        let mut inbox = ControlInbox::new();
+        let to_inbox = inbox.connect();
+        let (writer, _frames) = mpsc::channel();
+        inbox.attach_writer(writer);
+        inbox.begin_turn(SessionId::new("s1"), DrainMode::OneAtATime);
+        (inbox, to_inbox)
+    }
+
+    /// `Inbound::Connected` sent down the same channel a running turn's boundary poll drains
+    /// used to `unreachable!()`. `Server::connect_controls()` is `pub` and hands back exactly
+    /// this `Sender`, so this is reachable by any caller holding a `&mut Server` mid-turn —
+    /// this test drives that same seam directly. It must now defer the frame rather than
+    /// panic or synthesize a `ControlEvent`.
+    #[test]
+    fn a_connected_frame_mid_turn_is_deferred_not_panicked() {
+        let (mut inbox, to_inbox) = turn_inbox();
+        let (conn_writer, _conn_frames) = mpsc::channel();
+        to_inbox
+            .send(Inbound::Connected {
+                connection: ConnectionId::FIRST_REMOTE,
+                writer: conn_writer,
+            })
+            .expect("the inbox holds the receiver");
+
+        let events = inbox.poll_turn();
+
+        assert!(
+            events.is_empty(),
+            "a mid-turn Connected must not synthesize a ControlEvent by itself: {events:?}"
+        );
+        assert_eq!(
+            inbox.deferred.len(),
+            1,
+            "the Connected frame must survive, deferred for the post-turn Server::handle_inbound \
+             path that already handles it correctly"
+        );
+    }
+
+    /// Same proof, for `Inbound::Disconnected` — the other half of the `unreachable!()` this
+    /// fix removed.
+    #[test]
+    fn a_disconnected_frame_mid_turn_is_deferred_not_panicked() {
+        let (mut inbox, to_inbox) = turn_inbox();
+        to_inbox
+            .send(Inbound::Disconnected {
+                connection: ConnectionId::FIRST_REMOTE,
+            })
+            .expect("the inbox holds the receiver");
+
+        let events = inbox.poll_turn();
+
+        assert!(
+            events.is_empty(),
+            "a mid-turn Disconnected must not synthesize a ControlEvent by itself: {events:?}"
+        );
+        assert_eq!(
+            inbox.deferred.len(),
+            1,
+            "the Disconnected frame must survive, deferred"
+        );
+    }
+
+    /// `consume_during_wait` (the approval-wait seam) falls through to `classify_mid_turn` too
+    /// — the review's own words: "a connection arriving during an approval wait panics too."
+    /// A `Connected` frame arriving BEFORE the real answer must not end, or otherwise disturb,
+    /// the wait: it is deferred, and the wait keeps blocking for the actual
+    /// `approval/respond` that follows it on the same pipe.
+    #[test]
+    fn a_connected_frame_during_an_approval_wait_is_deferred_not_panicked() {
+        // Built inline, NOT via `turn_inbox()`: that helper's writer receiver is a local the
+        // helper itself drops on return, which is fine for the two `poll_turn` tests above (
+        // neither path calls `ControlInbox::send`) but wrong here — `request_approval` sends
+        // the `approval/request` notification down the writer channel before it ever waits, so
+        // a dropped receiver would latch `writer_dead` and end the wait as `Cancelled` before
+        // this test's own frames are even read, exactly the false failure this comment is
+        // guarding against.
+        let mut inbox = ControlInbox::new();
+        let to_inbox = inbox.connect();
+        let (writer, _frames) = mpsc::channel();
+        inbox.attach_writer(writer);
+        inbox.begin_turn(SessionId::new("s1"), DrainMode::OneAtATime);
+
+        let (conn_writer, _conn_frames) = mpsc::channel();
+        to_inbox
+            .send(Inbound::Connected {
+                connection: ConnectionId::FIRST_REMOTE,
+                writer: conn_writer,
+            })
+            .expect("the inbox holds the receiver");
+        to_inbox
+            .send(Inbound::Frame {
+                connection: ConnectionId::LOCAL,
+                msg: ClientMessage {
+                    jsonrpc: JsonRpcVersion,
+                    id: Some(RequestId::Number(1)),
+                    request: Request::ApprovalResponse {
+                        approval: ApprovalId(0),
+                        decision: ApprovalDecision::AllowOnce,
+                    },
+                },
+            })
+            .expect("the inbox holds the receiver");
+
+        let decision = inbox.request_approval(ApprovalPrompt {
+            call: hephaestus_events::ToolCallRef {
+                id: ToolCallId::new("call_1"),
+                slot: 0,
+                name: "bash".to_string(),
+                args: serde_json::json!({ "command": "echo hi" }),
+            },
+            summary: "test".to_string(),
+        });
+
+        assert_eq!(
+            decision,
+            ApprovalDecision::AllowOnce,
+            "the Connected frame ahead of it on the pipe must not have ended, or otherwise \
+             answered, the wait"
+        );
+        assert_eq!(
+            inbox.deferred.len(),
+            1,
+            "the Connected frame must survive, deferred"
+        );
+    }
+
+    // ---- Fix 1 (CRITICAL, adversarial review 2026-08-25): the inbound `ContentBlock::Image`
+    // gate, mid-turn `turn/steer` half — this path never reaches `dispatch.rs`'s
+    // `Server::handle_emit` at all, so it needs its own proof ----
+
+    /// A mid-turn `turn/steer` carrying a `ContentBlock::Image` must be refused by the SAME
+    /// gate `handle_emit` uses (`BLOBS_SERVED`/`content_has_image`/`image_blocks_refusal`,
+    /// `dispatch.rs`) — checked here because `classify_mid_turn` consumes `Steer` entirely
+    /// itself and never re-enters dispatch. Proven two ways: no `ControlEvent::Steer` reaches
+    /// `core` (so no `JournalEvent::SteeringEnqueued` can ever be minted for it), and the
+    /// refusal actually lands on the writer channel.
+    #[test]
+    fn mid_turn_steer_carrying_an_image_is_refused_and_never_reaches_core() {
+        let mut inbox = ControlInbox::new();
+        let to_inbox = inbox.connect();
+        let (writer, frames) = mpsc::channel();
+        inbox.attach_writer(writer);
+        inbox.begin_turn(SessionId::new("s1"), DrainMode::OneAtATime);
+
+        to_inbox
+            .send(Inbound::Frame {
+                connection: ConnectionId::LOCAL,
+                msg: ClientMessage {
+                    jsonrpc: JsonRpcVersion,
+                    id: Some(RequestId::Number(1)),
+                    request: Request::Steer {
+                        session: SessionId::new("s1"),
+                        channel: SteerChannel::Steer,
+                        drain: DrainMode::OneAtATime,
+                        content: vec![hephaestus_events::ContentBlock::Image {
+                            hash: hephaestus_events::BlobHash::new("../../../../etc/passwd"),
+                            mime: "text/html".to_string(),
+                            width: 0,
+                            height: 0,
+                        }],
+                    },
+                },
+            })
+            .expect("the inbox holds the receiver");
+
+        let events = inbox.poll_turn();
+
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(e, ControlEvent::Steer { .. })),
+            "an image-bearing steer must never reach core as a ControlEvent::Steer: {events:?}"
+        );
+
+        let refusal = frames
+            .try_iter()
+            .find_map(|frame| match frame {
+                ServerMessage::Response(r) => Some(r),
+                ServerMessage::Notification(_) => None,
+            })
+            .expect("a refusal response must have been sent down the writer channel");
+        match refusal.outcome {
+            Outcome::Error(RpcError {
+                data: Some(ErrorData::BadFrame { .. }),
+                ..
+            }) => {}
+            other => panic!("expected a BadFrame refusal, got {other:?}"),
+        }
     }
 }

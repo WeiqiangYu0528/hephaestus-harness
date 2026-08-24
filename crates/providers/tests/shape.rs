@@ -4,8 +4,8 @@ mod support;
 
 use hephaestus_events::{CacheBreakReason, ErrorClass};
 use hephaestus_providers::{
-    CacheObservation, ProviderConfig, RequestParams, attribute_cache_break, digest_json, fnv1a_64,
-    shape_anthropic, shape_openai,
+    CacheObservation, ProviderConfig, RequestParams, ShapingDiagnostics, attribute_cache_break,
+    digest_json, fnv1a_64, shape_anthropic, shape_openai,
 };
 use support::*;
 
@@ -959,5 +959,31 @@ fn shaping_diagnostics_are_not_clean_when_an_image_is_dropped() {
     assert!(
         detail.to_lowercase().contains("image"),
         "expected the reason in {detail}"
+    );
+}
+
+#[test]
+fn shaping_diagnostics_are_not_clean_when_an_image_is_unresolved() {
+    // `image_dropped_unresolved` — the `BlobSource` had no bytes for the hash — has no way to
+    // happen through `shape_anthropic`/`shape_openai` yet: both dialects only ever increment
+    // `image_dropped_unsupported` today (Task 16 gives `unresolved` its first real producer).
+    // Until then, this is the only tripwire on this counter's contribution to `is_clean()` and
+    // `detail()` — constructed directly, the shape `docs/design/protocol-amendments-gui.md`
+    // §2.6 documents on the field itself.
+    let diagnostics = ShapingDiagnostics {
+        image_dropped_unresolved: 1,
+        ..Default::default()
+    };
+    assert!(
+        !diagnostics.is_clean(),
+        "an unresolved image must not read as clean"
+    );
+    let detail = diagnostics
+        .detail()
+        .expect("an unresolved image must produce a detail string");
+    assert!(detail.contains('1'), "expected the count in {detail}");
+    assert!(
+        detail.to_lowercase().contains("blob"),
+        "expected the unresolved-specific reason (not the unsupported one) in {detail}"
     );
 }
