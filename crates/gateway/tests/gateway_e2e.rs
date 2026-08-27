@@ -3,15 +3,17 @@
 //! `docs/design/gateway-crate.md` §13.2; plan `docs/plans/gateway-crate-plan.md` Task 16).
 //!
 //! Everything in `crates/gateway/src/*.rs`'s own `#[cfg(test)] mod tests` is whitebox: it can
-//! see `HandshakeContext`, the `busy` flag, `registry_removed`, and drives most of its own
-//! scenarios (including several real-socket ones) from *inside* the crate. This file is the
-//! blackbox counterpart spec §13's two-layer testing philosophy asks for: everything below goes
-//! through `hephaestus_gateway`'s **public** surface only — the same surface `cli` and `tui`
-//! (and, eventually, a browser) actually get. Where a scenario already exists inline (busy
-//! refusal, idle shutdown, the registry lifecycle), re-proving it here is deliberate, not
-//! redundant: the inline suite proves the mechanism; this suite proves the mechanism survives
-//! being driven only through the crate's own public API, over a real socket, with no shortcut
-//! back into crate-internal state.
+//! see `HandshakeContext` and `registry_removed`, and drives most of its own scenarios
+//! (including several real-socket ones) from *inside* the crate. This file is the blackbox
+//! counterpart spec §13's two-layer testing philosophy asks for: everything below goes through
+//! `hephaestus_gateway`'s **public** surface only — the same surface `cli` and `tui` (and,
+//! eventually, a browser) actually get. Where a scenario already exists inline (idle shutdown,
+//! the registry lifecycle), re-proving it here is deliberate, not redundant: the inline suite
+//! proves the mechanism; this suite proves the mechanism survives being driven only through the
+//! crate's own public API, over a real socket, with no shortcut back into crate-internal state.
+//! (The busy flag was one more such scenario, proved on both sides — `HandshakeContext.busy`
+//! inline, `busy_refusal_leaves_the_first_client_undisturbed` here — until
+//! protocol-amendments-gui-plan.md Task 4 deleted the flag and both tests with it.)
 //!
 //! The temp-path and cleanup helpers are the ones `crates/tui/tests/end_to_end.rs:62-85`
 //! already uses — copied, not shared, for the reason stated there (no shared test crate
@@ -28,7 +30,6 @@ use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use tungstenite::Message;
-use tungstenite::protocol::frame::coding::CloseCode;
 use tungstenite::protocol::{Role, WebSocket};
 
 use hephaestus_events::{
@@ -745,79 +746,13 @@ fn static_assets_over_a_real_socket() {
 }
 
 // =========================================================================================
-// Test 4: busy refusal.
+// Test 4 (spec `docs/design/gateway-crate.md` §13.2 test 4, Global Constraint 4: the busy
+// flag and its `1013` refusal) — DELETED by protocol-amendments-gui-plan.md Task 4. This was
+// `busy_refusal_leaves_the_first_client_undisturbed`, and its own doc comment already said so:
+// "gui.md §8 item 2 will later **delete** this behaviour (and this test with it); that is
+// intended and sequenced, not a defect here." `Listener::run` now admits every connection that
+// passes the fence and the secret check — there is no second-connection refusal left to prove.
 // =========================================================================================
-
-/// spec `docs/design/gateway-crate.md` §13.2 test 4 (Global Constraint 4): a second admission
-/// attempt is fenced, secret-checked, upgraded to `101`, THEN refused with `Close(1013, …)`
-/// naming gui.md §8's multi-client stage — and the first client is entirely undisturbed,
-/// completing a `log/append` after the refusal. gui.md §8 item 2 will later **delete** this
-/// behaviour (and this test with it); that is intended and sequenced, not a defect here.
-#[test]
-fn busy_refusal_leaves_the_first_client_undisturbed() {
-    let daemon = spawn_daemon();
-    let secret_hex = daemon.secret.to_registry_hex();
-
-    let mut client_a = connect_ws(daemon.addr, &good_upgrade_request(daemon.addr, &secret_hex));
-    expect_result(call(
-        &mut client_a,
-        1,
-        Request::Initialize {
-            protocol_version: PROTOCOL_VERSION,
-            client: "gateway-e2e-busy-client-a".to_string(),
-        },
-    ));
-    let (session, next_seq) = match expect_result(call(
-        &mut client_a,
-        2,
-        Request::CreateSession {
-            cwd: session_cwd(),
-            model: "echo".to_string(),
-            parent: None,
-            forked_from: None,
-        },
-    )) {
-        Response::SessionCreated { summary } => (summary.id, summary.next_seq),
-        other => panic!("expected SessionCreated, got {other:?}"),
-    };
-
-    // Client B: admitted (101) — the `1013` refusal is a post-upgrade close, not a pre-upgrade
-    // rejection (spec §2.3: a browser's `WebSocket` surfaces a failed handshake as a bare
-    // `error` event with no code, so refusing before the `101` would be indistinguishable from
-    // the daemon being down) — then closed naming the multi-client stage.
-    let mut client_b = connect_ws(daemon.addr, &good_upgrade_request(daemon.addr, &secret_hex));
-    match client_b
-        .read()
-        .expect("read the busy refusal before the deadline")
-    {
-        Message::Close(Some(frame)) => {
-            assert_eq!(
-                frame.code,
-                CloseCode::Again,
-                "busy refusal must close with code 1013"
-            );
-            assert!(
-                frame.reason.as_str().contains("gui.md §8"),
-                "close reason must name gui.md §8's multi-client stage, got: {}",
-                frame.reason
-            );
-        }
-        other => panic!("expected Close(1013, ..) for the second client, got {other:?}"),
-    }
-
-    // Client A is undisturbed: it completes a `log/append` after client B was refused.
-    match expect_result(call(
-        &mut client_a,
-        3,
-        Request::Append {
-            session: session.clone(),
-            events: vec![turn_started_draft(next_seq.0)],
-        },
-    )) {
-        Response::Appended { seqs, .. } => assert_eq!(seqs, vec![next_seq]),
-        other => panic!("expected Appended, got {other:?}"),
-    }
-}
 
 // =========================================================================================
 // Test 5: registry lifecycle end to end.

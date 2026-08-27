@@ -288,10 +288,26 @@ being served from the same thread, one at a time — never by sharing the value.
 | One `Server` behind `Arc<Mutex<_>>`, one thread per connection | **Rejected.** Repeals server-crate.md §2.3's "single-writer is a property of the type, not a convention" — the exact regression §6.4.4 already rejected once ("requires `SessionStore`/`Server` behind `Arc<Mutex<_>>`… or a second store connection"). *(This row used to add "It also does not compile: `Rc<RefCell<_>>` inside `ControlInbox` makes `Server` `!Send`." — struck by Amendment A32: it would compile. The rejection stands on the repealed invariant alone, which is the reason that was ever load-bearing.)* |
 | Move `Server` to a dedicated thread; connections are transport-only front-ends multiplexing into one inbound channel | **Chosen — and it is what `serve` already is.** `transport.rs:212-234` is that dispatch loop today; the only thing missing for N connections is a connection id on `Inbound` and a connection axis on `Subscriptions` (`subscriptions.rs:12-16`). That change is gui.md §8 **stage 2**, and this crate is stage 1 — so v1 serves **one connection at a time** (§2.3) and the seam is left where stage 2 needs it. |
 
-The cost, stated plainly: **stage 1 cannot serve the browser and the TUI at once.** gui.md §3.5
-makes the TUI a daemon client, so the day that lands, the refusal in §2.3 becomes the thing a
-user hits. That is why stage 2 is stage 2 and item 6 is item 6 in gui.md §8's order, and why
+The cost, stated plainly: ~~**stage 1 cannot serve the browser and the TUI at once.**~~ gui.md
+§3.5 makes the TUI a daemon client, so the day that lands, the refusal in §2.3 becomes the thing
+a user hits. That is why stage 2 is stage 2 and item 6 is item 6 in gui.md §8's order, and why
 this spec ships the refusal loudly rather than silently queueing.
+
+> **Amended 2026-08-27 (protocol-amendments-gui-plan.md Task 4).** The struck sentence is now
+> false. Task 4 deleted §2.3's `AtomicBool` busy flag and its `1013` refusal outright — a
+> deletion in `gateway`, not a change to it (protocol-amendments-gui.md §7, coupling 3) — now
+> that its own multi-connection transport seam (`Server::inbound_sender`,
+> `transport::spawn_connection`, `transport::dispatch_loop`) exists for the refusal to retire in
+> favor of. `handle_upgrade` admits every connection that passes the fence and the secret check;
+> there is no second-admission refusal left for the TUI or the browser to hit. What the
+> sentence got right survives a while longer for a different reason than the one it gave:
+> `Listener::run`'s own loop still drives `server::transport::serve` for one admitted connection
+> at a time (this crate's own module doc states the same), so a second connection is no longer
+> refused, but the two are not yet served concurrently either — rewiring `run` onto the new seam
+> so several admitted connections share one `dispatch_loop` is left for a later task, exactly as
+> this section's own "Chosen" row already said the seam would be
+> (gateway-crate-plan.md's "After Task 19" section names it explicitly, so this is not a new
+> gap this amendment discovers).
 
 ### 2.3 One connection at a time in v1
 

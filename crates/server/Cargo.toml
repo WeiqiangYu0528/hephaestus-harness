@@ -14,3 +14,12 @@ serde_json.workspace = true
 # `bundled` vendors SQLite: identical builds on macOS and Linux CI, and a version new enough
 # for STRICT tables. Do not switch to the system library.
 rusqlite = { version = "0.37", features = ["bundled"] }
+# Two new external dependencies, deliberately (Global Constraint 14, protocol-amendments-gui.md
+# §2.4): a wrong hash is a wrong content address, i.e. silently serving the wrong image, and
+# this workspace hand-rolls a word-wrapper and a U+2028 escape but should not hand-roll a
+# cryptographic primitive; base64 is ~60 lines and getting padding or the URL-safe alphabet
+# wrong is a silent corruption at exactly the boundary this amendment exists to cross. Neither
+# reaches `events` or `protocol` (`scripts/check_boundaries.py` verifies). `sha2` backs
+# `blob::content_address`; `base64` backs `blob/put`/`blob/get`'s wire encoding (Task 15).
+sha2 = "0.10"
+base64 = "0.23"

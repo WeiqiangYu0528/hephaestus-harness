@@ -95,6 +95,52 @@ pub enum Inbound {
     },
 }
 
+/// A persistent `mpsc::channel::<Inbound>()`, plus the one `Sender` clone its owner retains so
+/// the channel never closes on its own once every connection using it disconnects (Ruling A1;
+/// docs/plans/protocol-amendments-gui-plan.md Task 4, spec Amendment 3). Replaces the old
+/// per-call channel [`ControlInbox`] used to mint via `connect()`: Task 4 needs MANY
+/// connections cloning ONE sender (`Server::inbound_sender`), not one connection at a time
+/// replacing the whole channel. The `ControlInbox`-level copy (below) travels inside the SAME
+/// turn-scoped `Rc<RefCell<_>>` share `ControlInbox` itself does, so mid-turn polling
+/// (`poll_turn`) can keep draining it with no second borrow of `Server`; a bare `Server` (no
+/// `ControlInbox`) holds an identical, independent copy directly (`Server::bare_inbound`).
+pub(crate) struct InboundChannel {
+    tx: Sender<Inbound>,
+    rx: Receiver<Inbound>,
+}
+
+impl InboundChannel {
+    pub(crate) fn new() -> Self {
+        let (tx, rx) = mpsc::channel();
+        InboundChannel { tx, rx }
+    }
+
+    /// A clone of the persistent `Sender` — every connection using this channel, and the
+    /// owner's own retained copy, are further clones of the same one.
+    pub(crate) fn sender(&self) -> Sender<Inbound> {
+        self.tx.clone()
+    }
+
+    /// Blocks for the next frame. `None` only if every `Sender` clone (including the owner's
+    /// own retained one) has been dropped — unreachable in practice while the owning
+    /// `ControlInbox`/`Server` is alive, since it always retains one, but not renamed away
+    /// from `Option` on that basis: a caller mid-drop of its own owner is exactly the case
+    /// this must not panic for.
+    pub(crate) fn recv(&mut self) -> Option<Inbound> {
+        self.rx.recv().ok()
+    }
+
+    /// Non-blocking poll, for [`ControlInbox::poll_turn`]'s mid-turn drain.
+    fn try_recv(&mut self) -> Result<Inbound, TryRecvError> {
+        self.rx.try_recv()
+    }
+
+    /// Bounded blocking poll, for [`ControlInbox::request_approval`]'s wait loop.
+    fn recv_timeout(&mut self, timeout: Duration) -> Result<Inbound, RecvTimeoutError> {
+        self.rx.recv_timeout(timeout)
+    }
+}
+
 /// The running turn's captured context (spec §6.4.4: "the per-turn context"): set by
 /// `dispatch_submit_turn` when the turn's ingredients are built, cleared after the turn.
 struct TurnContext {
@@ -116,8 +162,9 @@ struct TurnContext {
 /// which is what flips the advertised capabilities to `v1_with_controls` (spec §6.4.6's
 /// construction-decides rule).
 pub struct ControlInbox {
-    /// The reader thread's channel. Replaced per connection by [`ControlInbox::connect`].
-    rx: Receiver<Inbound>,
+    /// The persistent inbound channel (plan Task 4, Amendment 3) — see [`InboundChannel`]'s
+    /// own doc for why it no longer gets replaced per connection the way it did before Task 4.
+    channel: InboundChannel,
     /// Non-control frames read mid-turn, answered in arrival order after the turn
     /// (spec §6.4.4). Popped first by the dispatch loop even while idle, so ordering survives
     /// a turn boundary.
@@ -155,13 +202,15 @@ pub struct ControlInbox {
 }
 
 impl ControlInbox {
-    /// Starts disconnected: the internal channel's sender is dropped immediately, so
-    /// `next_inbound` on a never-connected inbox returns `None` (an EOF-shaped no-op) rather
-    /// than blocking forever. [`ControlInbox::connect`] installs a live connection.
+    /// Starts with a fresh, persistent [`InboundChannel`] — `next_inbound` blocks until a
+    /// connection sends something, exactly as a real one eventually will (plan Task 4). Before
+    /// Task 4, this started disconnected on purpose (a never-connected inbox's `next_inbound`
+    /// returned `None` rather than blocking forever); Task 4 replaces that with a channel
+    /// `Server` itself always retains a `Sender` clone for, so `None` from `next_inbound` no
+    /// longer means anything a caller need distinguish — see [`InboundChannel::recv`].
     pub fn new() -> Self {
-        let (_tx, rx) = mpsc::channel();
         ControlInbox {
-            rx,
+            channel: InboundChannel::new(),
             deferred: VecDeque::new(),
             writer: None,
             writer_dead: false,
@@ -180,19 +229,13 @@ impl ControlInbox {
         self.approval_timeout = timeout;
     }
 
-    /// Installs a fresh inbound channel for one connection, returning the `Sender` the reader
-    /// thread (or a test) feeds. Any frames still sitting unread in the previous connection's
-    /// channel are drained onto the deferred queue first, so nothing already read off a prior
-    /// pipe is silently dropped. The inbox deliberately retains NO sender of its own: the
-    /// reader dropping its `Sender` at EOF must be observable as a disconnect
-    /// (spec §6.4.3 — "on EOF it drops its `Sender` and exits"; no sentinel).
-    pub fn connect(&mut self) -> Sender<Inbound> {
-        while let Ok(leftover) = self.rx.try_recv() {
-            self.deferred.push_back(leftover);
-        }
-        let (tx, rx) = mpsc::channel();
-        self.rx = rx;
-        tx
+    /// A clone of the persistent inbound `Sender` (plan Task 4, replacing the pre-Task-4
+    /// `connect()`, which minted a brand-new channel per connection — right for "one
+    /// connection at a time", wrong once many connections must clone one sender onto the SAME
+    /// channel). Every connection gets its own clone; nothing is drained or discarded here
+    /// because nothing is being replaced — see [`InboundChannel`]'s own doc.
+    pub(crate) fn sender(&self) -> Sender<Inbound> {
+        self.channel.sender()
     }
 
     /// Attaches the writer channel's `Sender` for mid-turn acks (spec §6.4.4). `serve` calls
@@ -222,7 +265,7 @@ impl ControlInbox {
         if let Some(deferred) = self.deferred.pop_front() {
             return Some(deferred);
         }
-        self.rx.recv().ok()
+        self.channel.recv()
     }
 
     /// Captures the running turn's context (server-split-plan.md Task 7): called by
@@ -280,7 +323,7 @@ impl ControlInbox {
     fn poll_turn(&mut self) -> Vec<ControlEvent> {
         let mut events: Vec<ControlEvent> = self.latched.drain(..).collect();
         loop {
-            match self.rx.try_recv() {
+            match self.channel.try_recv() {
                 Ok(inbound) => self.classify_mid_turn(inbound, &mut events),
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => {
@@ -312,34 +355,46 @@ impl ControlInbox {
                 self.deferred.push_back(malformed);
                 return;
             }
-            // Fix 2 (adversarial review 2026-08-25): this used to be `unreachable!()`,
-            // reasoning that nothing feeds a `Connected`/`Disconnected` frame into a
-            // `ControlInbox`'s channel "as of plan Task 3". True of the in-repo reader thread
-            // (`transport.rs`'s `serve` constructs only `Frame`/`Malformed`, both tagged
-            // `ConnectionId::LOCAL`) — **false of the crate's own public surface**:
-            // `Server::connect_controls()` is `pub` and hands back the exact `Sender<Inbound>`
-            // a running turn's boundary poll drains here, `Inbound` is re-exported, and
-            // `ConnectionId`'s field is `pub` — so an out-of-crate caller (or a test) can send
-            // either variant mid-turn today, and did, panicking this arm. `consume_during_wait`
-            // (below) funnels the approval-wait path through this same function, so a
-            // connection arriving during an approval wait hit the identical panic.
+            // Fix 2 (adversarial review 2026-08-25), extended by plan Task 4: this used to be
+            // `unreachable!()`, reasoning that nothing feeds a `Connected`/`Disconnected` frame
+            // into a `ControlInbox`'s channel "as of plan Task 3". True of the in-repo reader
+            // thread THEN — **false of the crate's own public surface** even then
+            // (`Server::inbound_sender()` is `pub`, `Inbound` is re-exported, `ConnectionId`'s
+            // field is `pub`), and false of the in-repo reader thread NOW: `transport::
+            // spawn_connection` (Task 4) sends a real `Inbound::Disconnected` at EOF for every
+            // connection, `LOCAL` included.
             //
-            // DEFERRED, not handled here — chosen specifically to make Task 4/5's job smaller
-            // rather than larger. `Connected`'s real effect (`Connections::connect`) and
-            // `Disconnected`'s (`Connections::disconnect` + `Subscriptions::drop_connection`,
-            // spec §1.8's "connection set becomes empty" predicate) both need
-            // `self.connections`/`self.subs`, which `ControlInbox` does not hold — Task 5 is
-            // the task that plumbs a turn-scoped shared view of them in (spec §1.4). Handling
-            // either variant HERE, today, with nothing to mutate, would mean inventing a
-            // second, throwaway implementation of logic Task 5 is already specified to build
-            // properly — a bigger diff for Task 5 to reconcile, not a smaller one. Deferring
-            // reuses the queue Task 3 already built for "every other frame": both variants are
-            // already handled correctly by `Server::handle_inbound` (`dispatch.rs`) the moment
-            // the turn ends and the deferred queue drains, so today's behaviour is "wait for
-            // the boundary", never a crash — see `a_connected_frame_mid_turn_is_deferred_not_panicked`
-            // / `a_disconnected_frame_mid_turn_is_deferred_not_panicked`.
-            lifecycle @ (Inbound::Connected { .. } | Inbound::Disconnected { .. }) => {
-                self.deferred.push_back(lifecycle);
+            // Still DEFERRED, not acted on here — `Connected`'s real effect (`Connections::
+            // connect`) and `Disconnected`'s (`Connections::disconnect` +
+            // `Subscriptions::drop_connection`) both need `self.connections`/`self.subs`, which
+            // `ControlInbox` does not hold; Task 5 is still the task that plumbs a turn-scoped
+            // shared view of them in (spec §1.4) and does the eviction itself HERE rather than
+            // waiting for the post-turn deferred-queue drain. **What Task 4 DOES add:** a
+            // `Disconnected` naming `ConnectionId::LOCAL` also pushes a `ControlEvent::
+            // Disconnected` before deferring. `LOCAL` is the only connection a running turn can
+            // belong to before Task 5's seam exists (a turn is always started by, and can only
+            // ever be driven by, whichever connection called `dispatch_submit_turn` — today
+            // always `LOCAL`, since `stream/subscribe` is the only other connection-aware seam
+            // and it does not start turns), so this is spec Ruling A8's predicate — "the
+            // connection set is now empty" — already true FOR THIS TURN'S OWN PURPOSES under
+            // Task 4's single-turn-owner reality, without yet needing Task 5's general N-way
+            // "is the WHOLE set empty" answer. Restoring this signal (lost when Task 4 made the
+            // inbound channel persistent, so a reader's own `Sender` drop no longer closes it
+            // the way `serve`'s single-connection channel used to) is what keeps
+            // `disconnect_mid_turn_closes_the_turn_durably` passing unmodified. A DIFFERENT
+            // connection disconnecting (`FIRST_REMOTE`, say) is correctly NOT this turn's
+            // business yet — Ruling A8's other half, "a browser tab closing must not kill a
+            // turn a terminal started" — and stays a pure defer, exactly as
+            // `a_disconnected_frame_mid_turn_is_deferred_not_panicked` (below) pins.
+            Inbound::Connected { .. } => {
+                self.deferred.push_back(inbound);
+                return;
+            }
+            Inbound::Disconnected { connection: gone } => {
+                if gone == ConnectionId::LOCAL {
+                    events.push(ControlEvent::Disconnected);
+                }
+                self.deferred.push_back(inbound);
                 return;
             }
         };
@@ -515,7 +570,7 @@ impl ControlInbox {
             if remaining.is_zero() {
                 break ApprovalDecision::TimedOut;
             }
-            match self.rx.recv_timeout(remaining) {
+            match self.channel.recv_timeout(remaining) {
                 Ok(inbound) => {
                     if let Some(decision) = self.consume_during_wait(inbound, approval) {
                         break decision;
@@ -649,7 +704,7 @@ mod tests {
         let command = "curl -s --max-time 10 \"https://wttr.in/Vancouver?format=j1\"";
 
         let mut inbox = ControlInbox::new();
-        let to_inbox = inbox.connect();
+        let to_inbox = inbox.sender();
         let (writer, frames) = mpsc::channel();
         inbox.attach_writer(writer);
         inbox.begin_turn(SessionId::new("s1"), DrainMode::OneAtATime);
@@ -711,7 +766,7 @@ mod tests {
     #[test]
     fn a_non_bash_call_crosses_the_seam_with_its_arguments_too() {
         let mut inbox = ControlInbox::new();
-        let to_inbox = inbox.connect();
+        let to_inbox = inbox.sender();
         let (writer, frames) = mpsc::channel();
         inbox.attach_writer(writer);
         inbox.begin_turn(SessionId::new("s1"), DrainMode::OneAtATime);
@@ -760,7 +815,7 @@ mod tests {
     /// below starts from.
     fn turn_inbox() -> (ControlInbox, mpsc::Sender<Inbound>) {
         let mut inbox = ControlInbox::new();
-        let to_inbox = inbox.connect();
+        let to_inbox = inbox.sender();
         let (writer, _frames) = mpsc::channel();
         inbox.attach_writer(writer);
         inbox.begin_turn(SessionId::new("s1"), DrainMode::OneAtATime);
@@ -768,8 +823,9 @@ mod tests {
     }
 
     /// `Inbound::Connected` sent down the same channel a running turn's boundary poll drains
-    /// used to `unreachable!()`. `Server::connect_controls()` is `pub` and hands back exactly
-    /// this `Sender`, so this is reachable by any caller holding a `&mut Server` mid-turn —
+    /// used to `unreachable!()`. `Server::inbound_sender()` is `pub` and hands back a clone of
+    /// exactly this channel's `Sender`, so this is reachable by any caller holding a
+    /// `&mut Server` mid-turn —
     /// this test drives that same seam directly. It must now defer the frame rather than
     /// panic or synthesize a `ControlEvent`.
     #[test]
@@ -836,7 +892,7 @@ mod tests {
         // this test's own frames are even read, exactly the false failure this comment is
         // guarding against.
         let mut inbox = ControlInbox::new();
-        let to_inbox = inbox.connect();
+        let to_inbox = inbox.sender();
         let (writer, _frames) = mpsc::channel();
         inbox.attach_writer(writer);
         inbox.begin_turn(SessionId::new("s1"), DrainMode::OneAtATime);
@@ -898,7 +954,7 @@ mod tests {
     #[test]
     fn mid_turn_steer_carrying_an_image_is_refused_and_never_reaches_core() {
         let mut inbox = ControlInbox::new();
-        let to_inbox = inbox.connect();
+        let to_inbox = inbox.sender();
         let (writer, frames) = mpsc::channel();
         inbox.attach_writer(writer);
         inbox.begin_turn(SessionId::new("s1"), DrainMode::OneAtATime);

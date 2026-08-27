@@ -508,9 +508,18 @@ Today `serve` owns one reader thread, one writer thread and the dispatch loop in
 `serve` is re-expressed on top of them with **bit-identical behaviour**:
 
 - `Server::inbound_sender(&mut self) -> Sender<Inbound>` — a clonable sender onto the one inbound
-  channel `Server` owns. Replaces `connect_controls`; the per-connection writer no longer arrives
-  through `attach_control_writer` but through the `Connected` frame (Ruling A1), so
-  `attach_control_writer`/`detach_control_writer` retire.
+  channel `Server` owns. Replaces `connect_controls`; the per-connection writer for every REMOTE
+  connection no longer arrives through `attach_control_writer` but through the `Connected` frame
+  (Ruling A1). **`ConnectionId::LOCAL` is the one exception, and `attach_control_writer`/
+  `detach_control_writer` do NOT retire — Amendment 13 corrects this bullet's original claim
+  that they would**: `Connections::connect` refuses to register a writer for `LOCAL` at all,
+  even one arriving through a real `Connected` frame, because doing so would let a forged
+  `Connected { connection: LOCAL, .. }` reset its `handshaken` flag and would double-deliver
+  every fanned-out frame once `Server::handle`'s pure-`Vec` contract (Constraint 11) requires
+  `LOCAL` to stay writer-less in the registry. `attach_control_writer`/`detach_control_writer`
+  widen instead: `serve` uses them as `LOCAL`'s dedicated writer-attachment
+  (`Server::local_writer`), alongside their pre-existing job of arming the mid-turn control-ack
+  channel.
 - `transport::spawn_connection<'s, R, W>(scope, connection, inbound_tx, input, output)` — spawns
   one connection's reader and writer thread pair, sends `Connected { connection, writer }` first
   and exactly once, then feeds `Frame`/`Malformed` down the same channel, and sends
@@ -2035,6 +2044,61 @@ by a probe against the tree as it stands, and this hazard has no probe today —
 `transport::serve`'s single-connection invariant makes "connection 7's response reaches
 connection 0" structurally unreachable until Task 4's minter and multi-connection
 `dispatch_loop` exist to produce a connection 7 and a connection 0 at the same time.
+
+**13. Task 4's own text says `attach_control_writer`/`detach_control_writer` "retire"; Fix 5
+means they do not, and completing Task 4 as written would have broken `LOCAL`'s fan-out.**
+*Section:* this plan, Task 4, the `Server::inbound_sender` bullet: "...the per-connection writer
+no longer arrives through `attach_control_writer` but through the `Connected` frame (Ruling A1),
+so `attach_control_writer`/`detach_control_writer` retire."
+*Defect:* that sentence is true for every REMOTE connection and false for `ConnectionId::LOCAL`.
+`Connections::connect` (Fix 5, adversarial review 2026-08-25 — landed before this pass, in the
+same change as `Connections::disconnect`'s and `handshaken`'s own Fix 4/Fix 5 hardening) refuses
+to install a writer for `LOCAL` at all, even one arriving correctly through a real `Connected`
+frame off `transport::spawn_connection`: `Server::inbound_sender()` returns a `pub`, clonable
+`Sender<Inbound>`, so nothing stops a caller from feeding it a hand-built
+`Connected { connection: ConnectionId::LOCAL, .. }`, and honoring that write would (a) reset
+`LOCAL`'s `handshaken` flag on an otherwise-idle bare `Server`, breaking Global Constraint 11's
+byte-identical output, and (b) give fan-out a real writer to route `LOCAL`'s frames through
+*beside* `handle_emit`'s own `emit`, delivering every fanned-out frame to `LOCAL` twice — see
+`Connections::connect`'s own doc comment, which spells out both failure modes. `LOCAL` therefore
+stays permanently writer-less in `Connections`, by construction, for every caller — including
+the entirely legitimate one, `transport::serve` calling `spawn_connection(.., ConnectionId::LOCAL,
+..)` on its own single connection. That is exactly the writer `attach_control_writer` supplies
+instead: `serve` (`crates/server/src/transport.rs`) calls
+`server.attach_control_writer(spawned.writer.clone())` immediately after `spawn_connection`
+returns, and `Server::local_writer` (not a `Connections` entry) is what
+`notify_subscribers`/`StoreSink::flush_appended` route `LOCAL`'s share of a fan-out through.
+Verified by reading through the full call graph, not merely asserted: `dispatch.rs`'s own
+`local_writer` field doc states the property directly ("`Connections` never gives `LOCAL` a
+registered writer... so this is the ONLY way a fanned-out `stream/event` reaches a
+`serve`-driven connection instead of `Server::handle`'s own collector").
+*Why it matters beyond the naming:* had this pass followed Task 4's sentence literally and
+deleted `attach_control_writer`/`detach_control_writer`, a `serve`-driven single connection would
+have kept handshaking and appending correctly (those go through `handle_emit`'s own `emit`
+unconditionally) but silently stopped receiving fanned-out `stream/event`s the moment another
+part of the same turn (or a second `log/append` call) tried to notify a `LOCAL` subscriber
+through a writer that no longer existed — a regression `transport.rs`'s own real-socket/pipe
+tests would have caught, but the pure-`handle` tests (which never attach a writer at all) would
+not have, since `Server::handle`'s own contract is unaffected either way. This is the same shape
+of gap Amendment 12 recorded one layer up: a plan sentence that was true of the design's shape in
+the abstract, contradicted by a concrete hazard the adversarial-review passes (Fix 4, Fix 5) had
+already found and fixed by the time an implementer sat down to do the literal thing the sentence
+said.
+*Replacement:* the `Server::inbound_sender` bullet's closing clause should read: "...the
+per-connection writer for every REMOTE connection now arrives through the `Connected` frame
+(Ruling A1). `ConnectionId::LOCAL` is the one exception: `Connections::connect` refuses to
+register a writer for it at all (Fix 5) — installing one would both let a forged
+`Connected { connection: LOCAL, .. }` reset its `handshaken` flag and double-deliver every
+fanned-out frame once `Server::handle`'s pure-`Vec` contract requires `LOCAL` to stay
+writer-less in the registry. `attach_control_writer`/`detach_control_writer` do NOT retire —
+they widen, exactly as their own doc comments already say: `serve` uses them as `LOCAL`'s
+dedicated writer-attachment (`Server::local_writer`), a role distinct from, and additional to,
+their pre-existing job of arming the mid-turn control-ack channel."
+*Lands in:* this pass (2026-08-27), correcting Task 4's own text. No code change accompanies
+this amendment: `dispatch.rs`'s `Connections::connect`, `Server::attach_control_writer`,
+`Server::detach_control_writer` and `Server::local_writer` already implement and document the
+corrected behaviour — Fix 5 landed before this pass began, and this amendment's whole content is
+bringing Task 4's prose into agreement with code that was already right.
 
 ---
 

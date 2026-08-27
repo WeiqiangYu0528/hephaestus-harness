@@ -71,7 +71,16 @@ EXTERNAL: dict[str, set[str]] = {
     # provider-wiring spec §3 (amended 2026-08-21)); this map covers dev-deps too, so it is
     # named here — the config LOADER still lives in cli alone.
     "core": {"serde", "serde_json", "tree-sitter", "tree-sitter-bash", "toml"},
-    "server": {"serde", "serde_json", "rusqlite"},
+    # sha2 + base64 added by protocol-amendments-gui-plan.md Task 13 (spec §2.4's table).
+    # `sha2` backs `blob::content_address`: a wrong hash is a wrong content address, i.e.
+    # silently serving the wrong image, and this workspace hand-rolls a word-wrapper and a
+    # U+2028 escape but should not hand-roll a cryptographic primitive. `base64` backs
+    # `blob/put`/`blob/get`'s wire encoding (Task 15): ~60 lines, and getting padding or the
+    # URL-safe alphabet wrong is a silent corruption at exactly the boundary this amendment
+    # exists to cross — cheap to depend on, cheap to audit. Neither reaches `events` or
+    # `protocol`: `BlobHash` is an opaque string in both, and the base64 is a `String` field
+    # on the wire.
+    "server": {"serde", "serde_json", "rusqlite", "sha2", "base64"},
     # tungstenite is used for RFC 6455 FRAMING ONLY (`default-features = false`, feature
     # "handshake" for `derive_accept_key`; no TLS features — this listener is loopback-only
     # and gui.md §6.1 forbids binding anything else). We deliberately do NOT use its

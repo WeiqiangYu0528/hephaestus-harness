@@ -41,15 +41,24 @@
 //! the "no running turn" half needs no separate signal from `core`, and no change to Global
 //! Constraint 3, because dispatch cannot reach `recv_timeout` again until
 //! `server::transport::serve` returns, whatever `serve` is doing meanwhile — idle-reading the
-//! next line, or all the way through a `turn/submit`. That conjunct is *implied* today by
-//! Global Constraint 4's one-admitted-connection limit (a turn cannot start without a
-//! connection, and a client that disconnects mid-turn still leaves `run` blocked inside
-//! `serve` until the turn closes durably, server-crate.md §6.4.3's disconnect row) but must
-//! not be deleted as dead code: it stops being implied the moment gui.md §8 item 2
-//! multiplexes connections and a turn can outlive the connection that started it, which is
-//! exactly when jcode's own failure mode — a headless mid-turn session `process::exit`-ed out
-//! from under itself at five minutes — becomes reachable here too. See `Listener::run`'s own
-//! doc for the same reasoning at the call site.
+//! next line, or all the way through a `turn/submit`. This paragraph used to give a second,
+//! redundant reason the conjunct held — Global Constraint 4's one-admitted-connection limit (a
+//! turn cannot start without a connection) — but protocol-amendments-gui-plan.md Task 4 deleted
+//! that limit along with the busy flag and the `1013` refusal that backed it. The conjunct
+//! still holds today, on the first reason alone: `run`'s own loop still drives
+//! `server::transport::serve` for exactly one connection at a time, so dispatch still cannot
+//! reach `recv_timeout` while any turn anywhere could be running. That is a property of THIS
+//! function's own loop, not yet of real multiplexing — Task 4 built the multi-connection seam
+//! `server::transport` now exposes (`Server::inbound_sender`, `spawn_connection`,
+//! `dispatch_loop`) but did not rewire `run` to drive several admitted connections through one
+//! shared `dispatch_loop`; a second admitted connection still only ever waits in `admitted_rx`,
+//! served by nothing, until this function's current `serve` call returns
+//! (gateway-crate-plan.md's own "After Task 19" section names this as the seam being left for
+//! later, not an oversight here). The conjunct stops being implied — and must stop being
+//! treated as free — the day a LATER change does that rewiring and a turn can outlive the
+//! connection that started it, which is exactly when jcode's own failure mode — a headless
+//! mid-turn session `process::exit`-ed out from under itself at five minutes — becomes
+//! reachable here too. See `Listener::run`'s own doc for the same reasoning at the call site.
 //!
 //! That discipline — `server: &mut Server` never crossing a thread boundary — is enforced by
 //! this crate alone, not by the type system (Amendment A32, review 2026-08-24, correcting
@@ -115,7 +124,6 @@ use std::fs;
 use std::io::{self, BufReader, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -305,12 +313,12 @@ pub struct Listener {
     published: Vec<u8>,
     /// `true` once [`Listener::shutdown_idle`] has run — whether from `run`'s own idle-shutdown
     /// return path (Task 12) or from this crate's `Drop` impl closing a gap `run` never reached
-    /// (Fix 1, adversarial review 2026-08-24). A plain `bool`, not an atomic type the way `busy`
-    /// below is (Global Constraint 4's Done criterion counts this file's occurrences of that
-    /// specific atomic type by name and must keep finding exactly one, so this doc deliberately
-    /// does not spell it out): both places that read or set this field, `run`'s idle branch and
-    /// `Drop::drop`, hold `&mut self` (Fix 2 made `run` take `&mut self` for exactly this),
-    /// never a second thread, so no atomic is needed to make the two agree.
+    /// (Fix 1, adversarial review 2026-08-24). A plain `bool`, not an atomic: both places that
+    /// read or set this field, `run`'s idle branch and `Drop::drop`, hold `&mut self` (Fix 2
+    /// made `run` take `&mut self` for exactly this), never a second thread, so no atomic is
+    /// needed to make the two agree — unlike the busy flag this struct used to sit beside,
+    /// which really was shared with the handshake threads and needed one; that flag, and the
+    /// `1013` refusal it backed, were deleted by protocol-amendments-gui-plan.md Task 4.
     ///
     /// `shutdown_idle` checks this FIRST and returns immediately if it is already `true` — the
     /// guard is what stops `Drop` from even *attempting* a second registry operation once `run`
@@ -492,9 +500,10 @@ impl Listener {
     /// The loop below also has a `RecvTimeoutError::Disconnected` arm, documented as "returns
     /// if the accept thread's `Sender` drops." **That arm is dead code today** (S6, security
     /// review 2026-08-23): the `Sender` (`HandshakeContext::admitted_tx`) lives inside the same
-    /// `Arc<HandshakeContext>` this function's own loop holds onto for the `OnDrop` guard's
-    /// `busy` access, so its strong count cannot reach zero while this function is still on the
-    /// stack, and the accept thread's own clone alone is never the last one standing. Kept
+    /// `Arc<HandshakeContext>` this function's own `ctx` binding holds for the whole of this
+    /// call — an ordinary local variable, cloned once into `accept_ctx` but never itself dropped
+    /// early — so its strong count cannot reach zero while this function is still on the stack,
+    /// and the accept thread's own clone alone is never the last one standing either. Kept
     /// rather than deleted because it costs nothing to leave correct-if-unreachable, and because
     /// a future change that moves `admitted_tx` out of `HandshakeContext` (so the accept
     /// thread's clone really would be the last one when it exits) would make it live with no
@@ -505,33 +514,29 @@ impl Listener {
     /// `&self` receiver here let two callers hold only a shared `&Listener` and each call `run`
     /// on it from its own thread — `std::thread::scope` plus two `s.spawn(|| l.run(a))` /
     /// `s.spawn(|| l.run(b))` closures compiled cleanly against the crate's public API from a
-    /// downstream crate, with no `unsafe` and no fork of this file. Each call mints its OWN
-    /// `ctx.busy` flag (see that field's own doc for its type — deliberately not spelled out
-    /// again here, for the same reason `registry_removed`'s doc gives) and its own accept
-    /// thread over its own `try_clone` of the same socket, so Global Constraint 4's "one
-    /// admitted connection at a time" becomes two, each independently admitting one — the exact
-    /// limit this function exists to enforce, broken by an ordinary safe caller with no misuse
-    /// beyond calling a documented public method twice. `&mut self` closes it structurally: two
-    /// overlapping `&mut Listener` borrows of the same value do not compile, so the race has no
-    /// way to exist rather than merely being discouraged in a doc comment. This also makes this
-    /// crate's `Drop` impl for `Listener` possible with a plain `bool` guard instead of a
-    /// second copy of that same atomic type — see `registry_removed`'s own field doc — since
-    /// both of that guard's readers (`shutdown_idle`, called from here and from `drop`) now
-    /// hold `&mut self`, never a second thread.
+    /// downstream crate, with no `unsafe` and no fork of this file. Each call mints its own
+    /// accept thread over its own `try_clone` of the same socket and its own idle-shutdown
+    /// accounting, so one bound socket would silently answer through two independent,
+    /// concurrently running `Listener::run` loops, each free to call `Listener::shutdown_idle`
+    /// out from under the other — reachable by an ordinary safe caller with no misuse beyond
+    /// calling a documented public method twice. (This was also, until protocol-amendments-gui-
+    /// plan.md Task 4 deleted it, literally true of the busy flag: two calls minted two
+    /// independent flags, and Global Constraint 4's "one admitted connection at a time" silently
+    /// became two, each admitting one.) `&mut self` closes it structurally: two overlapping
+    /// `&mut Listener` borrows of the same value do not compile, so the race has no way to exist
+    /// rather than merely being discouraged in a doc comment. This also makes this crate's
+    /// `Drop` impl for `Listener` possible with a plain `bool` guard instead of an atomic — see
+    /// `registry_removed`'s own field doc — since both of that guard's readers (`shutdown_idle`,
+    /// called from here and from `drop`) now hold `&mut self`, never a second thread.
     pub fn run(&mut self, server: &mut Server) -> Result<(), GatewayError> {
         let limiter = Arc::new(HandshakeLimiter::new());
         let (admitted_tx, admitted_rx) = mpsc::channel::<WsConn>();
 
-        // The busy flag is minted here, as `HandshakeContext.busy`'s own field type dictates
-        // (`Default::default()` needs no type named at this call site — see `OnDrop`'s doc
-        // for why that matters); `ctx.busy` below is how both this loop and every handshake
-        // thread reach the same flag afterward.
         let ctx = Arc::new(HandshakeContext {
             secret: Arc::clone(&self.secret),
             fence: self.fence.clone(),
             assets_dir: self.config.assets_dir.clone(),
             cwd: cwd_string(&self.config),
-            busy: Arc::new(Default::default()),
             admitted_tx,
         });
 
@@ -560,17 +565,19 @@ impl Listener {
         // shutdown:
         //   - `GET /healthz` keeps answering `200` with the same body, indefinitely — nothing
         //     about `serve_health` depends on `run` still being on the stack.
-        //   - A WebSocket upgrade attempt still gets a real `101 Switching Protocols` — `ctx.
-        //     busy` is untouched by `run` returning, so the first post-shutdown attempt claims
-        //     it via the usual `compare_exchange` and `ws::upgrade` writes the `101`
-        //     unconditionally — and then the connection is silently dropped with NO close
-        //     frame at all: `ctx.admitted_tx.send(WsConn { .. })` fails because `admitted_rx`
-        //     died with `run`'s stack frame, `handle_upgrade` discards the `Err`'s payload
-        //     without inspecting it, and the freshly-built `WsConn` drops right there, closing
-        //     the TCP socket out from under the client. A browser (or `wscat`) sees a `101`
-        //     immediately followed by a bare EOF — no `1013`, no code, no reason — structurally
-        //     indistinguishable from the daemon crashing mid-handshake, which is exactly the
-        //     ambiguity spec §2.3 gives the `1013` refusal existing in the first place to avoid.
+        //   - A WebSocket upgrade attempt still gets a real `101 Switching Protocols` —
+        //     `ws::upgrade` writes it unconditionally, for every attempt, not only a "first"
+        //     one (protocol-amendments-gui-plan.md Task 4 deleted the busy flag that used to
+        //     make only the first post-shutdown attempt take this path and close every later
+        //     one with `1013` instead; there is no longer any admission limit for
+        //     `handle_upgrade` to enforce, so every attempt behaves identically here) — and
+        //     then the connection is silently dropped with NO close frame at all:
+        //     `ctx.admitted_tx.send(WsConn { .. })` fails because `admitted_rx` died with
+        //     `run`'s stack frame, `handle_upgrade` discards the `Err`'s payload without
+        //     inspecting it, and the freshly-built `WsConn` drops right there, closing the TCP
+        //     socket out from under the client. A browser (or `wscat`) sees a `101` immediately
+        //     followed by a bare EOF — no `1013`, no code, no reason — structurally
+        //     indistinguishable from the daemon crashing mid-handshake.
         // The second bullet is the mechanism `handle_upgrade` and `ws::upgrade` implement
         // (below, and `ws.rs`); the first is `serve_health`'s. Neither is guarded by anything
         // `run` returning changes, because neither reads any state `run` owns.
@@ -620,9 +627,6 @@ impl Listener {
                         let _ = probe.send(IdleClockEvent::Reset);
                     }
 
-                    // Never defused: the flag clears when `serve` returns, errors, OR
-                    // *panics* — see `OnDrop`'s own doc for why that distinction matters.
-                    let _guard = OnDrop::new(|| ctx.busy.store(false, Ordering::SeqCst));
                     if let Err(e) =
                         transport::serve(server, BufReader::new(conn.reader), conn.writer)
                     {
@@ -736,11 +740,12 @@ impl Listener {
 /// recovers from this today: the `Stale`-record recovery `registry::discover` makes possible
 /// (spec §6.5's client loop) has no caller yet — that is plan Task 15, not built by this pass.
 ///
-/// This is the RAII answer, applying `OnDrop`'s own philosophy stated above ("a panic is not a
-/// return") one level up, to the `Listener` that owns the published record in the first place.
-/// `run`'s own cleanup ([`Listener::shutdown_idle`], Task 12) already performs exactly this
-/// compare-and-delete for its own exit path; this `impl` is what makes the identical cleanup
-/// run on every OTHER path out of a bound `Listener`'s life — an early return before `run` is
+/// This is the RAII answer: a panic is not a return, so cleanup that only runs on an ordinary
+/// return path is not enough — applied one level up, to the `Listener` that owns the published
+/// record in the first place. `run`'s own cleanup ([`Listener::shutdown_idle`], Task 12)
+/// already performs exactly this compare-and-delete for its own exit path; this `impl` is what
+/// makes the identical cleanup run on every OTHER path out of a bound `Listener`'s life — an
+/// early return before `run` is
 /// ever called (Fix 1's own proof above), an `Err` from `run` itself, or a panic unwinding
 /// through a caller's stack — not only the one path `run`'s own loop happens to return through.
 ///
@@ -753,7 +758,7 @@ impl Listener {
 /// panicking while the stack is already unwinding from an earlier panic aborts the whole
 /// process (a double panic) — turning a leaked registry ENTRY into a crashed daemon would be a
 /// strictly worse failure, so this stays a log line, matching every other best-effort cleanup
-/// in this crate (`OnDrop`, `LimiterGuard`).
+/// in this crate (`LimiterGuard`).
 impl Drop for Listener {
     fn drop(&mut self) {
         self.shutdown_idle();
@@ -832,59 +837,6 @@ fn ticks_for_window(window: Duration, tick: Duration) -> u64 {
 }
 
 // ---------------------------------------------------------------------------------------
-// The busy flag and the `1013` refusal (spec §2.3, Global Constraint 4)
-// ---------------------------------------------------------------------------------------
-
-/// Runs `action` when dropped, unless [`defuse`](Self::defuse) ran first. Generic over the
-/// closure — rather than a guard typed directly at the atomic busy flag — specifically so
-/// this file names that flag's own concrete type in exactly one place
-/// (`HandshakeContext.busy`'s declaration): Task 11's own Done criterion greps this file for
-/// the flag type's name and expects exactly one match, so that gui.md §8 item 2 can
-/// **delete** the busy mechanism (Global Constraint 4) rather than untangle several typed
-/// references to it scattered through this file.
-///
-/// Two call sites. `handle_upgrade` arms one around its own attempt to claim the busy slot
-/// and defuses it only once a [`WsConn`] has actually been handed to dispatch over the
-/// channel — an upgrade that fails, or a channel whose receiver is gone, must not leave the
-/// flag claimed forever. `Listener::run` arms a second, *never*-defused guard around its own
-/// call to `server::transport::serve`: "the flag is cleared when `serve` returns" must be
-/// true whether `serve` returns normally, returns an error, or the call **panics** — a panic
-/// is not a return, and one poisoned connection leaving the flag set would answer `1013` to
-/// every later connection forever, which is exactly the failure mode `ws.rs`'s own
-/// write-mutex poisoning handling exists to avoid one layer down (see that module's doc on
-/// `WsReader::reply`). `Drop::drop` still runs during an unwind under this workspace's
-/// default `panic = "unwind"` profile (no crate in this workspace sets `panic = "abort"`), so
-/// the guard's `action` runs — clearing the flag — before the panic continues propagating out
-/// of `run`. See `tests::on_drop_runs_its_action_even_when_the_guarded_call_panics`.
-struct OnDrop<F: FnOnce()> {
-    action: Option<F>,
-}
-
-impl<F: FnOnce()> OnDrop<F> {
-    /// Arms a guard that will run `action` on drop unless [`defuse`](Self::defuse) runs
-    /// first.
-    fn new(action: F) -> Self {
-        OnDrop {
-            action: Some(action),
-        }
-    }
-
-    /// Ownership of the cleanup this guard was armed for has moved elsewhere; it must no
-    /// longer run.
-    fn defuse(mut self) {
-        self.action = None;
-    }
-}
-
-impl<F: FnOnce()> Drop for OnDrop<F> {
-    fn drop(&mut self) {
-        if let Some(action) = self.action.take() {
-            action();
-        }
-    }
-}
-
-// ---------------------------------------------------------------------------------------
 // The handshake pipeline (spec §4.1's six steps, Amendment A16's corrected order)
 // ---------------------------------------------------------------------------------------
 
@@ -897,18 +849,17 @@ struct WsConn {
     writer: ws::WsWriter<TcpStream>,
 }
 
-/// What every handshake thread needs, shared read-only (spec §2.1 thread 1's own list: "an
-/// `Arc<Secret>`, the ... asset table, and the busy flag"). Built once per `Listener::run`
-/// call and `Arc`-cloned into each transient thread; nothing in here is ever mutated except
-/// through `busy`'s own atomic operations and `admitted_tx`'s own internal synchronization.
+/// What every handshake thread needs, shared read-only (spec §2.1 thread 1's own list: an
+/// `Arc<Secret>`, the ... asset table, and `admitted_tx` — the busy flag that list also once
+/// named was deleted, along with the `1013` refusal it backed, by
+/// protocol-amendments-gui-plan.md Task 4). Built once per `Listener::run` call and
+/// `Arc`-cloned into each transient thread; nothing in here is ever mutated except through
+/// `admitted_tx`'s own internal synchronization.
 struct HandshakeContext {
     secret: Arc<Secret>,
     fence: FenceConfig,
     assets_dir: Option<PathBuf>,
     cwd: String,
-    /// The one-connection-at-a-time gate (spec §2.3, Global Constraint 4). This is the
-    /// crate's only mention of the flag's concrete type — see [`OnDrop`]'s doc for why.
-    busy: Arc<std::sync::atomic::AtomicBool>,
     admitted_tx: mpsc::Sender<WsConn>,
 }
 
@@ -1099,14 +1050,17 @@ fn handshake(mut stream: TcpStream, peer_port: u16, ctx: &HandshakeContext) {
     }
 }
 
-/// [`Route::Upgrade`] (spec §2.3, §4.1 step 6 onward): the `1013` admission decision, then
-/// either handoff to dispatch or the busy refusal. `stream`'s read deadline
+/// [`Route::Upgrade`] (§4.1 step 6 onward): handoff to dispatch. `stream`'s read deadline
 /// (`HEAD_READ_TIMEOUT`, step 1) is still armed at this point; [`ws::upgrade`] is what clears
-/// it (plan Amendment A8) on the admitted path. `leftover` is whatever `read_head` already
-/// pulled in past the request head's own terminator (M3) — discarded on the busy-refusal path
-/// below (the client already learns it was refused via the close frame's own code, so whatever
-/// it pipelined ahead of that answer is moot), threaded through to [`ws::upgrade`] on the
-/// admitted path so a pipelined first frame is not silently lost.
+/// it (plan Amendment A8). `leftover` is whatever `read_head` already pulled in past the
+/// request head's own terminator (M3), threaded through to [`ws::upgrade`] so a pipelined
+/// first frame is not silently lost.
+///
+/// **No admission limit here** (docs/plans/protocol-amendments-gui-plan.md Task 4, deleting
+/// gateway-crate.md §2.3's one-connection-at-a-time `1013` refusal): every connection that
+/// passes the fence and the secret check is admitted — `server::transport`'s multi-connection
+/// seam (`Server::inbound_sender`, `spawn_connection`, `dispatch_loop`) is what stage 2 needed
+/// to exist before this admission limit could be lifted, and it now does.
 fn handle_upgrade(
     stream: TcpStream,
     head: &RequestHead,
@@ -1121,47 +1075,12 @@ fn handle_upgrade(
         return;
     };
 
-    // The `1013` refusal (Global Constraint 4, spec §2.3): `compare_exchange` AFTER the
-    // fence and the secret check (both already done by the time `route` dispatched here) and
-    // BEFORE the `101`.
-    let claimed = ctx
-        .busy
-        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-        .is_ok();
-
-    if !claimed {
-        // Refusing *after* the `101` rather than before it is deliberate (spec §2.3): a
-        // browser's `WebSocket` surfaces a failed handshake as a bare `error` event with no
-        // status or body, so a pre-upgrade `503` is indistinguishable from "daemon is down",
-        // while a close frame carries a code and a reason that reaches `onclose`. The
-        // connection has already been admitted over `auth::Carrier::Subprotocol` — the only
-        // carrier `Route::Upgrade` selects — which is what makes echoing `hephaestus.v1` back
-        // correct here (`ws::refuse_with_close`'s own precondition doc; J2, security review
-        // 2026-08-23: this used to build its own `tungstenite::WebSocket` directly in this
-        // file, the crate's fourth `from_raw_socket` site, instead of reusing `ws.rs`'s own
-        // config and close-frame construction).
-        ws::refuse_with_close(
-            stream,
-            sec_websocket_key,
-            tungstenite::protocol::frame::coding::CloseCode::Again,
-            "busy: one client at a time until multi-client lands (gui.md §8 stage 2)",
-        );
-        return;
-    }
-
-    // A guard clears the flag again if this attempt claims the slot but never completes the
-    // handoff to dispatch below — an upgrade that fails after claiming the slot must not
-    // wedge every later connection behind a flag nothing will ever clear.
-    let guard = OnDrop::new(|| ctx.busy.store(false, Ordering::SeqCst));
     match ws::upgrade(stream, sec_websocket_key, leftover) {
         Ok((reader, writer)) => {
-            if ctx.admitted_tx.send(WsConn { reader, writer }).is_ok() {
-                // Ownership of clearing the flag transfers to dispatch's own guard, armed
-                // around its call to `server::transport::serve`.
-                guard.defuse();
-            }
             // `send` failing means dispatch (or the whole `run` loop) is gone; nobody will
-            // ever serve this connection, so the guard's drop below is the correct clear.
+            // ever serve this connection, and there is nothing further to clean up — the
+            // `WsConn` is simply dropped, closing the TCP socket.
+            let _ = ctx.admitted_tx.send(WsConn { reader, writer });
         }
         Err(_) => {
             log_rejection(peer_port, "upgrade");
@@ -1368,9 +1287,10 @@ fn accept_loop(tcp: TcpListener, ctx: Arc<HandshakeContext>, limiter: Arc<Handsh
                 // `read_head`), this accept thread stopped calling `accept()` at all, which
                 // stopped EVERY later connection from being served, static assets included —
                 // directly violating spec §2.3's "static asset requests... stay concurrent"
-                // *in spirit*, one resource bound over: it is not the busy flag §2.3 names, but
-                // the accept loop blocking on ANY resource wedges the same way. `try_acquire`
-                // never blocks: at the bound, this refuses the one connection over it and goes
+                // *in spirit*, one resource bound over: the accept loop blocking on ANY
+                // resource wedges every later connection, WebSocket or static, the same way.
+                // `try_acquire` never blocks: at the bound, this refuses the one connection
+                // over it and goes
                 // straight back to `accept()`, so a saturated bound slows down only the
                 // connections actually over it, never the loop itself.
                 if !limiter.try_acquire() {
@@ -1484,9 +1404,9 @@ impl HandshakeLimiter {
     }
 }
 
-/// Releases one [`HandshakeLimiter`] slot when dropped — covers a panicking handshake thread
-/// exactly as [`OnDrop`] covers a panicking `serve` call, so a bug in one connection's
-/// handling cannot also starve every future connection of a handshake slot.
+/// Releases one [`HandshakeLimiter`] slot when dropped — covers a panicking handshake thread,
+/// so a bug in one connection's handling cannot also starve every future connection of a
+/// handshake slot.
 struct LimiterGuard<'a> {
     limiter: &'a HandshakeLimiter,
 }
@@ -1520,7 +1440,7 @@ fn log_rejection(peer_port: u16, check: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::AtomicU64;
+    use std::sync::atomic::{AtomicU64, Ordering};
 
     use hephaestus_server::{SessionStore, SystemClock};
 
@@ -2192,7 +2112,6 @@ mod tests {
             },
             assets_dir: None,
             cwd: "test".to_string(),
-            busy: Arc::new(Default::default()),
             admitted_tx,
         };
 
@@ -2234,90 +2153,6 @@ mod tests {
             Err(_) => panic!(
                 "the handshake thread had not exited within 2s of the 101 becoming observable"
             ),
-        }
-    }
-
-    // -- Attacking the seams (beyond Task 11's own list; the orchestration review's own
-    // questions, each turned into a test) -------------------------------------------------
-
-    #[test]
-    fn on_drop_runs_its_action_even_when_the_guarded_call_panics() {
-        // `Cell<bool>`, not the real atomic flag: this test is about `OnDrop`'s own
-        // panic-safety, generically -- the actual busy flag is exercised end to end by
-        // `second_rpc_connection_while_busy_gets_101_then_close_1013` below.
-        let ran = std::cell::Cell::new(false);
-
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let _guard = OnDrop::new(|| ran.set(true));
-            panic!("simulated panic inside the guarded region");
-        }));
-        assert!(result.is_err(), "the panic must have actually unwound");
-        assert!(
-            ran.get(),
-            "OnDrop must run its action even when the guarded call panics -- a panic is not \
-             a return, and (in `Listener::run`'s real use of this) one poisoned connection \
-             leaving the busy flag set would answer 1013 forever"
-        );
-    }
-
-    #[test]
-    fn on_drop_defuse_leaves_the_action_unrun() {
-        let ran = std::cell::Cell::new(false);
-        {
-            let guard = OnDrop::new(|| ran.set(true));
-            guard.defuse();
-        }
-        assert!(
-            !ran.get(),
-            "a defused guard must not run its action -- ownership of the cleanup has moved \
-             elsewhere"
-        );
-    }
-
-    #[test]
-    fn second_rpc_connection_while_busy_gets_101_then_close_1013() {
-        let daemon = spawn_daemon();
-        let request = rpc_upgrade_request(daemon.addr.port(), &daemon.secret_hex);
-
-        // First connection: admitted. Its `serve` call blocks forever reading from a bare
-        // `Server` nobody sends anything to -- exactly what keeps the busy flag held for the
-        // rest of this test. Kept alive for the whole function (dropped at the end).
-        let (_first_stream, first_head, _) =
-            send_and_read_head(daemon.addr, &request, Duration::from_secs(2));
-        assert!(
-            first_head.starts_with("HTTP/1.1 101"),
-            "first connection: {first_head}"
-        );
-
-        // Second connection: fence and auth both pass identically, but the busy flag is
-        // held.
-        let (second_stream, second_head, leftover) =
-            send_and_read_head(daemon.addr, &request, Duration::from_secs(2));
-        assert!(
-            second_head.starts_with("HTTP/1.1 101"),
-            "second connection: {second_head}"
-        );
-
-        second_stream
-            .set_read_timeout(Some(Duration::from_secs(2)))
-            .expect("set_read_timeout");
-        let mut ws_client = tungstenite::protocol::WebSocket::from_partially_read(
-            second_stream,
-            leftover,
-            tungstenite::protocol::Role::Client,
-            None,
-        );
-        match ws_client.read() {
-            Ok(tungstenite::Message::Close(Some(frame))) => {
-                assert_eq!(u16::from(frame.code), 1013, "expected close code 1013");
-                assert!(
-                    frame.reason.as_str().contains("busy"),
-                    "reason should name the busy condition: {}",
-                    frame.reason
-                );
-            }
-            Ok(other) => panic!("expected a Close frame, got {other:?}"),
-            Err(e) => panic!("expected a Close frame, got an error: {e}"),
         }
     }
 

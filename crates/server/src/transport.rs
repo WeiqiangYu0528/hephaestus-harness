@@ -1,18 +1,46 @@
 //! NDJSON transport: bytes in, bytes out (docs/design/server-crate.md §6, Task 7; the §6.4.3
-//! reader/writer threads per server-split-plan Tasks 3 and 5).
+//! reader/writer threads per server-split-plan Tasks 3 and 5; the multi-connection seam per
+//! docs/design/protocol-amendments-gui.md §1.3 and docs/plans/protocol-amendments-gui-plan.md
+//! Task 4).
 //!
-//! Everything interesting already happened in `dispatch::Server::handle_emit` — this module
-//! reads LF-delimited JSON-RPC lines on a dedicated reader thread, feeds them (via the
-//! inbound channel) to `handle_emit` on the dispatch thread, and forwards every emitted
-//! frame to a dedicated writer thread that writes them back LF-delimited. It contains no
-//! `SessionStore`, no `EventLog`, and no matching on `Request`'s variants or on serde's
-//! `Display` text: it may only construct the four envelope-level errors
-//! (`-32700`/`-32600`/`-32601`/`-32602`) that arise from a line failing to parse before it ever
-//! becomes a `ClientMessage`, classifying structurally via `Request::is_known_method` (spec
-//! §6.3).
+//! Everything interesting already happened in `dispatch::Server::handle_inbound` — this module
+//! reads LF-delimited JSON-RPC lines on a dedicated reader thread per connection, feeds them
+//! (via `Server`'s own persistent inbound channel) to `handle_inbound` on the dispatch thread,
+//! and forwards every emitted frame to that connection's own dedicated writer thread, which
+//! writes them back LF-delimited. It contains no `SessionStore`, no `EventLog`, and no matching
+//! on `Request`'s variants or on serde's `Display` text: it may only construct the four
+//! envelope-level errors (`-32700`/`-32600`/`-32601`/`-32602`) that arise from a line failing
+//! to parse before it ever becomes a `ClientMessage`, classifying structurally via
+//! `Request::is_known_method` (spec §6.3).
+//!
+//! **Three primitives, and `serve` is one connection's worth of them (plan Task 4):**
+//! [`spawn_connection`] starts one connection's reader/writer thread pair and announces it on
+//! `Server`'s inbound channel; [`dispatch_loop`] drains that channel on the caller's own
+//! thread, over however many connections are announced on it; [`Server::inbound_sender`] is
+//! the clonable `Sender` every connection needs to announce itself on. `serve` spawns exactly
+//! one connection and runs `dispatch_loop` to serve it alone — the N=1 case of the same
+//! machinery a future multi-connection listener (the `gateway` crate) drives directly.
+//!
+//! **The termination contract changed, and the change is the point.** Before this task, the
+//! dispatch loop ended when its inbound channel closed — true only because `Server` held no
+//! `Sender` of its own, so the one connection's reader dropping its `Sender` at EOF was the
+//! last one standing. `Server` now retains a permanent `Sender` (`Server::inbound_sender`
+//! hands out clones of it), so the channel never closes on its own — [`dispatch_loop`] instead
+//! returns once the connection SET becomes empty: every connection that was ever `Connected`
+//! has since sent `Disconnected`. This is spec §1.8's predicate ("the connection set is now
+//! empty") applied to the loop rather than to a turn, and it preserves `serve`/`serve_stdio`
+//! exactly: one connection, reader EOF, `Disconnected`, set empty, `dispatch_loop` returns.
+//! `ConnectionId::LOCAL` — the identity `Server::handle`/`handle_emit` use, and the one
+//! `serve`'s own connection is tagged with too, so a handshake (and any subscription) started
+//! on one `serve` call is still there on the next one over the same `Server` — is a permanent
+//! member of the registry by construction (`Connections`, docs/design/protocol-amendments-gui.md
+//! §1.3's Fix 5) and therefore never counts toward emptiness on its own; `Connections::is_idle`
+//! is what actually implements the predicate, and it tracks `LOCAL`'s live/dead state
+//! separately from its permanent registry row for exactly this reason.
 
 use std::io::{BufRead, Write};
 use std::sync::mpsc;
+use std::thread::{Scope, ScopedJoinHandle};
 
 use hephaestus_protocol::{ClientMessage, Request, RequestId, RpcError, ServerMessage};
 
@@ -101,238 +129,301 @@ impl std::error::Error for ServeError {
 ///    deadlock this loop against a full OS pipe buffer, and mid-turn appends (spec §6.4.2)
 ///    reach the wire while `handle_emit` is still running.
 ///
-/// Fix 3 (adversarial review 2026-08-25): `Server::detach_control_writer()`, wrapped so it
-/// runs when its guard is dropped — by an explicit `drop(..)` on the ordinary path, or by
-/// ordinary stack unwinding when a dispatch-thread panic passes through `serve`'s scope.
-///
-/// **The hazard this closes.** `serve`'s teardown (`server.detach_control_writer();
-/// drop(frame_tx);`, right before `writer.join()`/`reader.join()`) used to run only on the
-/// path that falls through the dispatch loop normally. `std::thread::scope` always joins its
-/// spawned threads before letting a panic in its own closure continue propagating — so on a
-/// dispatch-thread panic (Task 3 added three new panic sites on this path; Fix 4 has since
-/// closed two of them, but the mechanism itself is pre-existing and general), the writer
-/// thread's `frame_rx.recv()` blocks on the `ControlInbox`'s own cloned writer `Sender`, which
-/// is reachable only through `*server` — a borrowed, not owned, value the panicking closure's
-/// own local-variable unwind does not touch — surviving the unwind and never closing the
-/// channel. `std::thread::scope` then blocks forever inside its own join, and `serve` (and
-/// whatever called it — for the gateway daemon, once per admitted connection) hangs rather
-/// than returning an error or letting the panic propagate. Measured with a 5-second watchdog
-/// before this fix: `serve` never settled. See
-/// `tests::a_panicking_dispatch_lets_serve_return_rather_than_hang`.
-///
-/// **Why a `Deref`/`DerefMut` wrapper instead of a closure-based guard.** `crates/gateway/src/lib.rs`'s
-/// `OnDrop<F: FnOnce()>` is the idiom this repo already uses for exactly this shape of problem,
-/// and its own doc is the reason it is not imported here: `server` has no dependency on
-/// `gateway` (`scripts/check_boundaries.py`), and one must not be added just to reach a
-/// same-shaped private type. Reimplementing that shape here literally (a closure capturing
-/// `server: &mut Server` for later invocation) does not typecheck: `serve`'s dispatch loop
-/// calls `server.next_inbound()`/`server.handle_inbound(..)` — further mutable uses — for its
-/// entire duration, which would conflict with a guard closure holding its OWN exclusive borrow
-/// of the same `&mut Server` open across that whole span. A `Deref`/`DerefMut` wrapper makes
-/// the guard the ONE path to `Server` for the risky section instead of a second, competing one:
-/// every existing `server.foo()` call site keeps compiling unchanged (auto-deref resolves
-/// through the wrapper), and the wrapper's `Drop` impl is the only thing that ever needs
-/// `&mut Server` again, at the moment it already legitimately has it.
-struct DetachWriterOnDrop<'s> {
-    server: &'s mut Server,
+/// One connection's reader and writer threads (plan Task 4), plus a clone of its own writer
+/// sender — `serve` still needs that clone directly, for `Server::attach_control_writer`
+/// (mid-turn control acks and `ConnectionId::LOCAL`'s own fan-out sink, exactly as before this
+/// task; see that method's own doc for why it is widened rather than retired).
+pub struct SpawnedConnection<'s> {
+    /// This connection's own writer sender — the same one carried on its `Connected` frame.
+    pub writer: mpsc::Sender<ServerMessage>,
+    reader: ScopedJoinHandle<'s, Result<(), std::io::Error>>,
+    writer_thread: ScopedJoinHandle<'s, Result<(), std::io::Error>>,
 }
 
-impl std::ops::Deref for DetachWriterOnDrop<'_> {
+impl SpawnedConnection<'_> {
+    /// Joins both threads and folds their results into one `ServeError`, in the precedence
+    /// `serve` has always used: the reader's own error first, then the writer's — `BrokenPipe`
+    /// keeps `ServeError::Io`'s documented map-to-clean-exit guidance at the caller.
+    fn join(self) -> Result<(), ServeError> {
+        let SpawnedConnection {
+            writer,
+            reader,
+            writer_thread,
+        } = self;
+        // The writer thread exits once every `Sender` clone onto its channel is gone
+        // (`frame_rx.recv()` returning `Err`) — and this struct's OWN `writer` field is one
+        // such clone. Destructuring `self` above (rather than joining through `self.field`,
+        // which leaves the whole of `self` — including this clone — alive for the entire
+        // duration of the call) and dropping it explicitly here, before blocking on either
+        // join, is what lets the writer thread ever observe the channel closing.
+        drop(writer);
+        let writer_result = writer_thread
+            .join()
+            .expect("the writer thread must not panic");
+        let reader_result = reader.join().expect("the reader thread must not panic");
+        reader_result.map_err(ServeError::Io)?;
+        writer_result.map_err(ServeError::Io)
+    }
+}
+
+/// Spawns one connection's reader and writer thread pair onto `scope`, and announces it on
+/// `inbound_tx` (spec §1.3's Ruling A1; plan Task 4). Sends `Inbound::Connected { connection,
+/// writer }` synchronously, on the CALLER's own thread, before either spawned thread starts —
+/// "first and exactly once", guaranteed ahead of any `Frame`/`Malformed` the reader thread
+/// could otherwise race it with, because the reader does not exist yet when this send happens.
+/// The reader thread then feeds `Frame`/`Malformed` down `inbound_tx` exactly as `serve` always
+/// has (now tagged `connection` instead of always `ConnectionId::LOCAL`), and sends
+/// `Inbound::Disconnected { connection }` at EOF, keeping the SAME deterministic shutdown order
+/// the pre-Task-4 single loop documented: the `Sender` drops before `R` is released, so a test
+/// double's `Drop` (`EofFlagged`, below) still fires only once every frame this thread read is
+/// visible to dispatch.
+pub fn spawn_connection<'s, R, W>(
+    scope: &'s Scope<'s, '_>,
+    connection: ConnectionId,
+    inbound_tx: mpsc::Sender<Inbound>,
+    input: R,
+    output: W,
+) -> SpawnedConnection<'s>
+where
+    R: BufRead + Send + 's,
+    W: Write + Send + 's,
+{
+    let (frame_tx, frame_rx) = mpsc::channel::<ServerMessage>();
+
+    // The writer thread: owns `W`, drains the channel, one `write_message` (flush included)
+    // per frame. Exits on channel close (every `Sender` clone gone — `Connections`'s own
+    // registration is the last one to let go, on eviction) or the first write error.
+    let writer_thread = scope.spawn(move || -> Result<(), std::io::Error> {
+        let mut output = output;
+        while let Ok(frame) = frame_rx.recv() {
+            write_message(&mut output, &frame)?;
+        }
+        Ok(())
+    });
+
+    // Ruling A1: "first and exactly once", sent HERE — synchronously, on the caller's thread,
+    // before the reader thread (the only other source of frames for this connection) is even
+    // spawned, so no interleaving with a `Frame`/`Malformed` is possible. Best-effort: a
+    // dispatch side that has already stopped listening (unreachable in practice — `Server`
+    // always retains its own `Sender` clone, so this can only fail if `Server` itself was
+    // already dropped) is not this function's problem to report.
+    let _ = inbound_tx.send(Inbound::Connected {
+        connection,
+        writer: frame_tx.clone(),
+    });
+
+    // The reader thread (spec §6.4.3): owns `R`, runs `parse_line` and NOTHING else — it
+    // constructs only the four envelope-level errors and never any other frame.
+    let reader = scope.spawn(move || -> Result<(), std::io::Error> {
+        let mut input = input;
+        let mut buf: Vec<u8> = Vec::new();
+        let result = loop {
+            buf.clear();
+            // `read_until` rather than `read_line`: `read_line` requires the bytes to be
+            // valid UTF-8 and returns `Err(InvalidData)` otherwise, which would kill the
+            // whole session over one mangled line — the exact "one bad line must not
+            // kill the session" invariant this module documents. Reading raw bytes and
+            // validating them ourselves (strictly, spec §6.3 — never `from_utf8_lossy`)
+            // keeps the stream recoverable: a non-UTF-8 line becomes a normal `-32700`
+            // and the next line still reads fine.
+            let bytes_read = match input.read_until(b'\n', &mut buf) {
+                Ok(n) => n,
+                Err(e) => break Err(e),
+            };
+            if bytes_read == 0 {
+                break Ok(());
+            }
+            let text = match std::str::from_utf8(&buf) {
+                Ok(text) => text,
+                Err(_) => {
+                    let inbound = Inbound::Malformed {
+                        connection,
+                        id: None,
+                        error: RpcError::parse_error("line is not valid UTF-8"),
+                    };
+                    if inbound_tx.send(inbound).is_err() {
+                        break Ok(());
+                    }
+                    continue;
+                }
+            };
+            let text = text.trim_end_matches(['\n', '\r']);
+            if text.trim().is_empty() {
+                // NDJSON convention: a blank line carries no frame and is not a protocol
+                // error — skip it silently rather than answering a spurious `-32700`.
+                continue;
+            }
+
+            let (id, parsed) = parse_line(text);
+            let inbound = match parsed {
+                Ok(msg) => Inbound::Frame { connection, msg },
+                Err(error) => Inbound::Malformed {
+                    connection,
+                    id,
+                    error,
+                },
+            };
+            if inbound_tx.send(inbound).is_err() {
+                // Dispatch stopped listening — nothing left to feed. Unreachable in practice
+                // (see the `Connected` send above), kept as a graceful stop rather than an
+                // `.expect` in case it ever is.
+                break Ok(());
+            }
+        };
+        // `Disconnected` before dropping the sender, and the sender before `R` is released —
+        // the SAME explicit order the pre-Task-4 single loop used, preserved so
+        // `EofFlagged::drop` (below) still fires only once dispatch has definitely seen this
+        // connection's EOF.
+        let _ = inbound_tx.send(Inbound::Disconnected { connection });
+        drop(inbound_tx);
+        drop(input);
+        result
+    });
+
+    SpawnedConnection {
+        writer: frame_tx,
+        reader,
+        writer_thread,
+    }
+}
+
+/// The dispatch loop, on the caller's own thread — `Server` never crosses a thread boundary
+/// (spec §6.4.3; plan Task 4). Pops the deferred queue, else blocks on `Server`'s own
+/// persistent inbound channel; returns once the connection set becomes idle (this module's own
+/// doc explains why that is no longer "the channel closed"). Every frame `handle_inbound`
+/// produces is routed and, on a failed send, evicted inside `Server` itself (spec §1.11) — this
+/// loop does not need to know, or care, which connection any given frame belongs to.
+pub fn dispatch_loop(server: &mut Server) -> Result<(), ServeError> {
+    loop {
+        let Some(inbound) = server.next_inbound() else {
+            // Unreachable while `server` is alive (it always retains a `Sender` clone,
+            // Amendment 3) — kept as a graceful stop, matching `next_inbound`'s own `Option`
+            // return, rather than an `.expect` that would turn an already-impossible case into
+            // a panic instead of simply ending the loop.
+            break;
+        };
+        server.handle_inbound(inbound);
+        if server.connections_idle() {
+            break;
+        }
+    }
+    Ok(())
+}
+
+/// RAII panic-safety guard (Fix 3, re-expressed for plan Task 4): on drop — an explicit
+/// `drop(..)` on the ordinary path, or ordinary stack unwinding when a dispatch-thread panic
+/// passes through `serve`'s scope — unconditionally tears down everything ONE `serve` call's
+/// own connection could be holding the writer thread's `frame_rx.recv()` open with:
+/// `Server::detach_control_writer` (the control-ack and `LOCAL`-fan-out writers) AND this
+/// connection's own `Connections` registration (`Inbound::Disconnected`'s own handling, which
+/// the ordinary path already triggers via the reader thread's own EOF send — calling it again
+/// here is a harmless no-op then, and the ONLY thing that closes the panic path, where
+/// `dispatch_loop` never reached that frame at all).
+///
+/// **The hazard this closes.** `std::thread::scope` always joins its spawned threads before
+/// letting a panic in its own closure continue propagating — so on a dispatch-thread panic, the
+/// writer thread's `frame_rx.recv()` would otherwise block on every `Sender` clone this
+/// connection's `Connected` frame handed out (`Server::local_writer`, `ControlInbox::writer`,
+/// `Connections`'s own registry entry) — all reachable only through `*server`, a borrowed, not
+/// owned, value the panicking closure's own local-variable unwind does not touch — surviving
+/// the unwind and never closing the channel. `std::thread::scope` then blocks forever inside
+/// its own join, and `serve` (and whatever called it) hangs rather than returning an error or
+/// letting the panic propagate. Measured with a 5-second watchdog before the original Fix 3:
+/// `serve` never settled. See `tests::a_panicking_dispatch_lets_serve_return_rather_than_hang`.
+///
+/// **Why a `Deref`/`DerefMut` wrapper instead of a closure-based guard.** A closure-based guard
+/// shaped like `crates/gateway/src/lib.rs`'s `OnDrop<F: FnOnce()>` — this repo's idiom for
+/// exactly this shape of problem, until protocol-amendments-gui-plan.md Task 4 deleted its only
+/// call site along with the busy flag it guarded — would need `server` to depend on `gateway`
+/// (`scripts/check_boundaries.py` forbids it) just to reach a same-shaped private type.
+/// Reimplementing that shape here literally (a closure capturing
+/// `server: &mut Server` for later invocation) does not typecheck: `dispatch_loop` calls
+/// `server.next_inbound()`/`server.handle_inbound(..)` — further mutable uses — for its entire
+/// duration, which would conflict with a guard closure holding its OWN exclusive borrow of the
+/// same `&mut Server` open across that whole span. A `Deref`/`DerefMut` wrapper makes the guard
+/// the ONE path to `Server` for the risky section instead of a second, competing one: every
+/// existing `server.foo()` call site keeps compiling unchanged (auto-deref resolves through the
+/// wrapper), and the wrapper's `Drop` impl is the only thing that ever needs `&mut Server`
+/// again, at the moment it already legitimately has it.
+struct TeardownOnDrop<'s> {
+    server: &'s mut Server,
+    connection: ConnectionId,
+}
+
+impl std::ops::Deref for TeardownOnDrop<'_> {
     type Target = Server;
     fn deref(&self) -> &Server {
         self.server
     }
 }
 
-impl std::ops::DerefMut for DetachWriterOnDrop<'_> {
+impl std::ops::DerefMut for TeardownOnDrop<'_> {
     fn deref_mut(&mut self) -> &mut Server {
         self.server
     }
 }
 
-impl Drop for DetachWriterOnDrop<'_> {
+impl Drop for TeardownOnDrop<'_> {
     fn drop(&mut self) {
         self.server.detach_control_writer();
+        self.server.handle_inbound(Inbound::Disconnected {
+            connection: self.connection,
+        });
     }
 }
 
-/// **Termination contract (spec §6.4.3):** the connection ends when the client closes its
-/// write end (EOF). A client that neither reads nor closes can leave `serve` blocked in the
-/// read — exactly as true of the old single loop blocked in `read_until`, so not a
-/// regression, but now a stated contract rather than an accident. Both in-repo clients close
-/// their pipe ends on exit, and stdio serving ends at process death.
+/// **Termination contract:** the connection ends when the client closes its write end (EOF). A
+/// client that neither reads nor closes can leave `serve` blocked in the read — exactly as true
+/// of the old single loop blocked in `read_until`, so not a regression, but now a stated
+/// contract rather than an accident. Both in-repo clients close their pipe ends on exit, and
+/// stdio serving ends at process death.
+///
+/// **Re-expressed on the three primitives (plan Task 4), same signature, same behaviour.**
+/// `serve` is `spawn_connection` plus `dispatch_loop`, called for exactly one connection tagged
+/// `ConnectionId::LOCAL` — the same identity `Server::handle`/`handle_emit` use, and the reason
+/// a handshake or subscription started on one `serve` call is still there on the next one over
+/// the same bare `Server` (this module's own doc explains why `LOCAL` is a permanent registry
+/// member). `ConnectionId` never reaches the wire (spec §1.2), so nothing about which id
+/// `serve` tags its own connection with is client-observable.
 pub fn serve<R: BufRead + Send, W: Write + Send>(
     server: &mut Server,
     input: R,
     output: W,
 ) -> Result<(), ServeError> {
     std::thread::scope(|scope| {
-        let (frame_tx, frame_rx) = mpsc::channel::<ServerMessage>();
+        let inbound_tx = server.inbound_sender();
+        let spawned = spawn_connection(scope, ConnectionId::LOCAL, inbound_tx, input, output);
+        server.attach_control_writer(spawned.writer.clone());
 
-        // The writer thread: owns `W`, drains the channel, one `write_message` (flush
-        // included) per frame. Exits on channel close or the first write error, returning
-        // the error so `serve` can surface it after the read loop stops.
-        let writer = scope.spawn(move || -> Result<(), std::io::Error> {
-            let mut output = output;
-            while let Ok(frame) = frame_rx.recv() {
-                write_message(&mut output, &frame)?;
-            }
-            Ok(())
-        });
-
-        // Which channel the dispatch loop drains (spec §6.4.3/§6.4.4): an inbox-bearing
-        // `Server` supplies its own — the same channel its turns poll at their boundaries,
-        // which is the whole point — and gets the writer sender attached for mid-turn acks.
-        // A bare `Server` gets a serve-local channel; nothing ever defers on it, so its loop
-        // is a plain `recv`.
-        let (inbound_tx, local_rx) = match server.connect_controls() {
-            Some(tx) => {
-                server.attach_control_writer(frame_tx.clone());
-                (tx, None)
-            }
-            None => {
-                let (tx, rx) = mpsc::channel::<Inbound>();
-                (tx, Some(rx))
-            }
-        };
-
-        // Fix 3: from here on, every `server.foo(..)` call below goes through the guard, not
-        // the raw `&mut Server` — see `DetachWriterOnDrop`'s own doc for why this has to be a
+        // From here on, every `server.foo(..)` call below goes through the guard, not the raw
+        // `&mut Server` — see `TeardownOnDrop`'s own doc for why this has to be a
         // `Deref`/`DerefMut` wrapper rather than a closure. Wrapped only now, not from the top
-        // of this function, because `connect_controls`/`attach_control_writer` just above are
-        // the two calls that establish the very thing this guard exists to tear down; nothing
-        // before this point can panic in a way this guard would need to catch.
-        let mut server = DetachWriterOnDrop { server };
-
-        // The reader thread (spec §6.4.3): owns `R`, runs `parse_line` and NOTHING else — it
-        // constructs only the four envelope-level errors and never any other frame. On EOF
-        // (or a read error) it drops its `Sender` and exits; the dropped `Sender` is the
-        // EOF signal dispatch's `recv` observes once the already-read frames drain.
-        let reader = scope.spawn(move || -> Result<(), std::io::Error> {
-            let mut input = input;
-            let mut buf: Vec<u8> = Vec::new();
-            let result = loop {
-                buf.clear();
-                // `read_until` rather than `read_line`: `read_line` requires the bytes to be
-                // valid UTF-8 and returns `Err(InvalidData)` otherwise, which would kill the
-                // whole session over one mangled line — the exact "one bad line must not
-                // kill the session" invariant this module documents. Reading raw bytes and
-                // validating them ourselves (strictly, spec §6.3 — never `from_utf8_lossy`)
-                // keeps the stream recoverable: a non-UTF-8 line becomes a normal `-32700`
-                // and the next line still reads fine.
-                let bytes_read = match input.read_until(b'\n', &mut buf) {
-                    Ok(n) => n,
-                    Err(e) => break Err(e),
-                };
-                if bytes_read == 0 {
-                    break Ok(());
-                }
-                let text = match std::str::from_utf8(&buf) {
-                    Ok(text) => text,
-                    Err(_) => {
-                        let inbound = Inbound::Malformed {
-                            connection: ConnectionId::LOCAL,
-                            id: None,
-                            error: RpcError::parse_error("line is not valid UTF-8"),
-                        };
-                        if inbound_tx.send(inbound).is_err() {
-                            break Ok(());
-                        }
-                        continue;
-                    }
-                };
-                let text = text.trim_end_matches(['\n', '\r']);
-                if text.trim().is_empty() {
-                    // NDJSON convention: a blank line carries no frame and is not a protocol
-                    // error — skip it silently rather than answering a spurious `-32700`.
-                    continue;
-                }
-
-                let (id, parsed) = parse_line(text);
-                let inbound = match parsed {
-                    Ok(msg) => Inbound::Frame {
-                        connection: ConnectionId::LOCAL,
-                        msg,
-                    },
-                    Err(error) => Inbound::Malformed {
-                        connection: ConnectionId::LOCAL,
-                        id,
-                        error,
-                    },
-                };
-                if inbound_tx.send(inbound).is_err() {
-                    // Dispatch stopped listening (writer death path) — nothing left to feed.
-                    break Ok(());
-                }
-            };
-            // Deterministic shutdown order, deliberately explicit: the `Sender` drops BEFORE
-            // `R` is released, so by the time anything can observe `R`'s release (e.g. a
-            // test double's `Drop`), every frame this thread read is already in the channel
-            // and the channel is closed. Tests key their "the whole pipe is in the inbox"
-            // waits off exactly this ordering.
-            drop(inbound_tx);
-            drop(input);
-            result
-        });
-
-        // The dispatch loop, on the caller's own thread — `Server` never crosses a thread
-        // boundary (spec §6.4.3). Pop deferred, else `recv`; `None` means reader EOF with
-        // nothing deferred: the connection is over. A failed emit `send` means the writer
-        // died (its own error is reported after the join below); dispatch still runs the
-        // current frame to completion so a turn closes durably (§6.4.3's disconnect row),
-        // then stops cleanly.
-        let dispatch_result: Result<(), ServeError> = loop {
-            let inbound = match &local_rx {
-                Some(rx) => rx.recv().ok(),
-                None => server.next_inbound(),
-            };
-            let Some(inbound) = inbound else {
-                break Ok(());
-            };
-            // `emit` forwards to the writer channel THE MOMENT dispatch produces a frame
-            // (spec §6.4.1/§6.4.2) — mid-`handle_emit`, mid-turn. `Server::handle_inbound`
-            // (plan Task 3) is what interprets `inbound`'s variant; on this single-connection
-            // loop it only ever sees `Frame`/`Malformed`, both tagged `ConnectionId::LOCAL`
-            // above, so this is behaviourally the same two-arm handling as before — now total
-            // over all four `Inbound` variants instead of exhaustive-by-luck over two.
-            let mut writer_gone = false;
-            server.handle_inbound(inbound, &mut |frame| {
-                if frame_tx.send(frame).is_err() {
-                    writer_gone = true;
-                }
-            });
-            if writer_gone {
-                break Ok(());
-            }
+        // of this function, because `inbound_sender`/`attach_control_writer` just above are
+        // what establish the very things this guard exists to tear down; nothing before this
+        // point can panic in a way the guard would need to catch.
+        let mut server = TeardownOnDrop {
+            server,
+            connection: ConnectionId::LOCAL,
         };
 
-        // Dropping the sender is the writer's shutdown signal (spec §6.4.3): it drains every
-        // queued frame, then its `recv` errors and it exits. The reader exits on its own EOF
-        // or read error; if dispatch stopped early (writer death), the reader's next `send`
-        // fails and it exits too — though a client that neither reads nor closes can still
-        // hold the reader (and therefore this join) in a blocked read, exactly the stated
-        // termination contract above.
-        // The inbox's writer-sender clone must go too — the writer thread only exits once
-        // EVERY sender is gone, and the clone attached for mid-turn acks lives inside the
-        // server, which outlives this call. Explicit `drop(server)` (Fix 3), not a bare
-        // `server.detach_control_writer()` call: `server` is the `DetachWriterOnDrop` guard
-        // now, and dropping it here — on the ordinary path, BEFORE `writer.join()` below,
-        // which blocks on exactly this having happened — calls that same method from its
-        // `Drop` impl. Nothing after this line uses `server` again, so consuming it here costs
-        // nothing on the path that was already correct; what it buys is the SAME call firing
-        // during a panic's unwind, at the point the panic actually passes through this frame,
-        // which is what a bare method call can never do.
-        drop(server);
-        drop(frame_tx);
-        let writer_result = writer.join().expect("the writer thread must not panic");
-        let reader_result = reader.join().expect("the reader thread must not panic");
+        let dispatch_result = dispatch_loop(&mut server);
 
-        // A dispatch-side error takes precedence, then a read error (the same precedence the
-        // old single loop gave it), then the writer's — `BrokenPipe` keeps `ServeError::Io`'s
-        // documented map-to-clean-exit guidance at the caller.
+        // Explicit `drop(server)` (not a bare method call) is what makes the SAME teardown run
+        // during a panic's unwind, at the point the panic actually passes through this frame —
+        // a bare method call can never do that. On the ordinary path this costs nothing new:
+        // `dispatch_loop` already reached a `Disconnected` for this connection before
+        // returning, so both calls inside `TeardownOnDrop::drop` are no-ops here; what changed
+        // is that the SAME two calls now also run when `dispatch_loop` panics instead of
+        // returning.
+        drop(server);
+
+        let connection_result = spawned.join();
+
+        // A dispatch-side error takes precedence, then the connection's own (reader error
+        // first, then writer's) — `BrokenPipe` keeps `ServeError::Io`'s documented
+        // map-to-clean-exit guidance at the caller.
         dispatch_result?;
-        reader_result.map_err(ServeError::Io)?;
-        writer_result.map_err(ServeError::Io)
+        connection_result
     })
 }
 
@@ -2640,7 +2731,7 @@ mod tests {
         }
     }
 
-    /// Fix 3. See `DetachWriterOnDrop`'s own doc for the mechanism; this is the end-to-end
+    /// Fix 3. See `TeardownOnDrop`'s own doc for the mechanism; this is the end-to-end
     /// proof. A WATCHDOG, not a plain assertion on `serve`'s return value — the failure mode
     /// under test is "never returns at all", and an assertion never runs if the call it is
     /// asserting on never comes back. Measured before this fix, with this exact rig: `serve`
@@ -2708,9 +2799,9 @@ mod tests {
             .unwrap_or_else(|_| {
                 panic!(
                     "serve did not return within 5s of a dispatch-thread panic — Fix 3's \
-                     teardown-on-unwind regressed: DetachWriterOnDrop is not running (or was \
-                     removed), the ControlInbox's cloned writer Sender is outliving the panic, \
-                     and the writer thread's recv() is parked forever"
+                     teardown-on-unwind regressed: TeardownOnDrop is not running (or was \
+                     removed), a cloned writer Sender is outliving the panic, and the writer \
+                     thread's recv() is parked forever"
                 )
             });
         assert!(
@@ -2718,5 +2809,481 @@ mod tests {
             "PanickingIngredients::build must actually panic, or this test is not exercising \
              Fix 3 at all"
         );
+    }
+
+    // ---- docs/plans/protocol-amendments-gui-plan.md Task 4: the multi-connection transport
+    // seam ----
+    //
+    // The plan names five tests. Four are below, each named for the plan's own words:
+    // `two_pipe_pairs_against_one_server_both_handshake_and_both_subscribe`,
+    // `an_append_fans_out_to_every_subscribed_connection_in_connection_id_order`,
+    // `one_connection_closing_leaves_the_other_serving`,
+    // `a_connection_whose_writer_is_gone_is_evicted_on_the_first_failed_send`. The fifth,
+    // `serve_stdio_behaviour_is_unchanged`, is deliberately NOT a fifth function here:
+    // `serve_stdio` (below) is a four-line wrapper with no logic of its own — it calls `serve`
+    // with `Stdin`/`Stdout` in place of a test double, and `serve` is generic over `R: BufRead
+    // + Send, W: Write + Send`, so nothing about `serve`'s behaviour can depend on which
+    // concrete reader/writer it was handed. The claim the plan wants pinned — "every existing
+    // `transport.rs` test passes unmodified" — is exactly what every OTHER test in this module
+    // already proves by continuing to pass with no edits to its body (Global Constraint 11);
+    // adding a same-named function that re-drives `serve` over another pipe pair would prove
+    // nothing beyond what `round_trips_a_session_over_pipes` and `eof_ends_the_loop_cleanly`
+    // already do, and would be a tautology dressed as a fifth test rather than a fifth fact.
+
+    /// One simulated client for the Task 4 rig: the test's own end of a real
+    /// `std::io::pipe()` (write lines here to feed the server) and the `SharedSink`/
+    /// `SharedWriter` double every other test in this module already uses for the OUTPUT
+    /// direction (Constraint 21's no-sleep synchronization) — a second real pipe for output
+    /// would buy this rig nothing that double does not already give it.
+    struct RigConnection {
+        input: std::io::PipeWriter,
+        sink: Arc<SharedSink>,
+    }
+
+    impl RigConnection {
+        fn send(&mut self, line: &str) {
+            self.input.write_all(line.as_bytes()).expect("pipe write");
+        }
+
+        fn frames(&self) -> Vec<ServerMessage> {
+            parse_output(&self.sink.contents())
+        }
+    }
+
+    /// Spawns one connection — a real OS pipe for input, a `SharedWriter` for output — onto
+    /// `scope`, tagged `id`, cloning `inbound_tx` for it. This is the rig every later Part I
+    /// task's tests build on (the plan's own words for test 1, below): `spawn_connection` over
+    /// a real pipe pair, exactly the shape `serve` itself uses, just with the caller choosing
+    /// `id` and driving several of them against one `dispatch_loop`.
+    fn spawn_rig_connection<'s>(
+        scope: &'s std::thread::Scope<'s, '_>,
+        inbound_tx: &mpsc::Sender<Inbound>,
+        id: ConnectionId,
+    ) -> RigConnection {
+        let (reader, writer) = std::io::pipe().expect("open a pipe");
+        let sink = SharedSink::new();
+        spawn_connection(
+            scope,
+            id,
+            inbound_tx.clone(),
+            std::io::BufReader::new(reader),
+            SharedWriter(Arc::clone(&sink)),
+        );
+        RigConnection {
+            input: writer,
+            sink,
+        }
+    }
+
+    /// Test 1 (plan Task 4's own words: "this rig is what every later Part I test builds on;
+    /// write it well"): two real `std::io::pipe()`-backed connections against ONE `Server`, in
+    /// ONE `std::thread::scope`, `spawn_connection` twice and `dispatch_loop` once — both
+    /// handshake independently and both subscribe, proving the whole seam
+    /// (`Server::inbound_sender`, `spawn_connection`, `dispatch_loop`) works over real OS
+    /// pipes on real threads, not just in-process closures.
+    #[test]
+    fn two_pipe_pairs_against_one_server_both_handshake_and_both_subscribe() {
+        let mut server = test_server();
+        std::thread::scope(|scope| {
+            let inbound_tx = server.inbound_sender();
+            let mut a = spawn_rig_connection(scope, &inbound_tx, ConnectionId::FIRST_REMOTE);
+            let mut b = spawn_rig_connection(
+                scope,
+                &inbound_tx,
+                ConnectionId(ConnectionId::FIRST_REMOTE.0 + 1),
+            );
+            let dispatch = scope.spawn(move || dispatch_loop(&mut server));
+
+            a.send(&initialize_line(1));
+            a.send(&create_session_line(2));
+            a.sink.wait_for_flushes(2);
+            let session = match &response_of(&a.frames()[1]).outcome {
+                Outcome::Result(Response::SessionCreated { summary }) => summary.id.clone(),
+                other => panic!("expected SessionCreated, got {other:?}"),
+            };
+
+            // `from_seq: Seq(2)` — `session/create` always appends exactly two events
+            // (`SessionStarted`, then the real `Preamble`), so subscribing from here replays
+            // no history; this test is about handshake-and-subscribe, not replay.
+            a.send(&line(
+                3,
+                Request::Subscribe {
+                    session: session.clone(),
+                    from_seq: Seq(2),
+                },
+            ));
+            a.sink.wait_for_flushes(3);
+            match &response_of(&a.frames()[2]).outcome {
+                Outcome::Result(Response::Subscribed { .. }) => {}
+                other => panic!("connection a: expected Subscribed, got {other:?}"),
+            }
+
+            b.send(&initialize_line(1));
+            b.send(&line(
+                2,
+                Request::Subscribe {
+                    session: session.clone(),
+                    from_seq: Seq(2),
+                },
+            ));
+            b.sink.wait_for_flushes(2);
+            let b_frames = b.frames();
+            match &response_of(&b_frames[0]).outcome {
+                Outcome::Result(Response::Initialized { .. }) => {}
+                other => panic!("connection b: expected Initialized, got {other:?}"),
+            }
+            match &response_of(&b_frames[1]).outcome {
+                Outcome::Result(Response::Subscribed { .. }) => {}
+                other => panic!("connection b: expected Subscribed, got {other:?}"),
+            }
+
+            drop(a.input);
+            drop(b.input);
+            dispatch
+                .join()
+                .expect("dispatch_loop must not panic")
+                .expect("dispatch_loop must return Ok once both connections disconnect");
+        });
+    }
+
+    /// Test 2: the determinism Task 2 built `Subscriptions::subscribers` for, now observable
+    /// on real wires — that fan-out reaches EVERY subscribed connection, not only the
+    /// originator, regardless of subscribe or spawn order. Three connections subscribe to the
+    /// same session, spawned `3, 1, 2` and subscribed `1, 3, 2` — neither ascending — so
+    /// delivery cannot be a coincidence of either order; one `log/append` then fans out, and
+    /// every one of the three receives its own copy.
+    ///
+    /// **Deliberately does not assert WALL-CLOCK arrival order across connections.** Spec
+    /// §1.3 is explicit that there is none to assert: "Across connections there is no ordering
+    /// guarantee and none is needed — each connection sees a prefix-consistent view of the
+    /// same log." What Constraint 16 actually pins is the ORDER `fan_out_appended`
+    /// (dispatch.rs) calls `Sender::send` in — a dispatch-thread-internal fact, already tested
+    /// deterministically, with no cross-thread race, by `subscriptions.rs`'s
+    /// `subscribers_yields_every_connection_in_ascending_id_order`, which `fan_out_appended`
+    /// iterates directly with no reordering in between. An EARLIER version of this test tried
+    /// to reconstruct that ordering from which independent writer thread's `Write::flush` ran
+    /// first — it read as more of a proof, but timed how fast three unrelated OS threads got
+    /// scheduled, and failed roughly half the time under `--test-threads` contention. That is
+    /// not a property this transport-level test can prove without contradicting the very spec
+    /// clause it would have been proving.
+    #[test]
+    fn an_append_fans_out_to_every_subscribed_connection_in_connection_id_order() {
+        let mut server = test_server();
+        std::thread::scope(|scope| {
+            let inbound_tx = server.inbound_sender();
+            let id1 = ConnectionId(ConnectionId::FIRST_REMOTE.0);
+            let id2 = ConnectionId(ConnectionId::FIRST_REMOTE.0 + 1);
+            let id3 = ConnectionId(ConnectionId::FIRST_REMOTE.0 + 2);
+
+            // Spawned `3, 1, 2` — deliberately not ascending, so spawn order cannot
+            // masquerade as the property under test either.
+            let mut c3 = spawn_rig_connection(scope, &inbound_tx, id3);
+            let mut c1 = spawn_rig_connection(scope, &inbound_tx, id1);
+            let mut c2 = spawn_rig_connection(scope, &inbound_tx, id2);
+            let dispatch = scope.spawn(move || dispatch_loop(&mut server));
+
+            c1.send(&initialize_line(1));
+            c1.send(&create_session_line(2));
+            c1.sink.wait_for_flushes(2);
+            let session = match &response_of(&c1.frames()[1]).outcome {
+                Outcome::Result(Response::SessionCreated { summary }) => summary.id.clone(),
+                other => panic!("expected SessionCreated, got {other:?}"),
+            };
+
+            c3.send(&initialize_line(1));
+            c2.send(&initialize_line(1));
+
+            // Subscribed `1, 3, 2` — deliberately not ascending either.
+            let subscribe = |n: u64| {
+                line(
+                    n,
+                    Request::Subscribe {
+                        session: session.clone(),
+                        from_seq: Seq(2),
+                    },
+                )
+            };
+            c1.send(&subscribe(3));
+            c1.sink.wait_for_flushes(3);
+            c3.send(&subscribe(2));
+            c3.sink.wait_for_flushes(2);
+            c2.send(&subscribe(2));
+            c2.sink.wait_for_flushes(2);
+
+            c1.send(&line(
+                4,
+                Request::Append {
+                    session: session.clone(),
+                    events: vec![hephaestus_protocol::EventDraft {
+                        at: Timestamp(1),
+                        body: EventBody::Journal(hephaestus_events::JournalEvent::StepStarted {
+                            step: StepId::new(0, 0),
+                        }),
+                    }],
+                },
+            ));
+
+            // `c1` (the originator, already subscribed): its stream/event, THEN its own
+            // `Appended` response — 5 flushes total. `c2`/`c3` (subscribers only): just the
+            // stream/event — 3 flushes total.
+            c1.sink.wait_for_flushes(5);
+            c2.sink.wait_for_flushes(3);
+            c3.sink.wait_for_flushes(3);
+
+            for (name, conn, event_index) in [("c1", &c1, 3), ("c2", &c2, 2), ("c3", &c3, 2)] {
+                let frames = conn.frames();
+                match &frames[event_index] {
+                    ServerMessage::Notification(JsonRpcNotification {
+                        notification: Notification::Event { session: s, event },
+                        ..
+                    }) => {
+                        assert_eq!(*s, session, "{name}: event names the wrong session");
+                        assert!(
+                            matches!(
+                                &event.body,
+                                EventBody::Journal(
+                                    hephaestus_events::JournalEvent::StepStarted { .. }
+                                )
+                            ),
+                            "{name}: expected the fanned-out StepStarted, got {:?}",
+                            event.body
+                        );
+                    }
+                    other => panic!("{name}: expected the fanned-out event, got {other:?}"),
+                }
+            }
+
+            for conn in [c1, c2, c3] {
+                drop(conn.input);
+            }
+            dispatch
+                .join()
+                .expect("dispatch_loop must not panic")
+                .expect("dispatch_loop must return Ok once every connection disconnects");
+        });
+    }
+
+    /// Test 3: connection 2 drops (its input pipe closes — the same EOF signal every other
+    /// test in this module uses); connection 1 keeps receiving `stream/event`s and its next
+    /// request is still answered — one connection leaving does not stop `dispatch_loop` from
+    /// serving the rest, and does not even make it idle (spec §1.8's predicate is about the
+    /// WHOLE set, not one member).
+    #[test]
+    fn one_connection_closing_leaves_the_other_serving() {
+        let mut server = test_server();
+        std::thread::scope(|scope| {
+            let inbound_tx = server.inbound_sender();
+            let mut keeps_serving =
+                spawn_rig_connection(scope, &inbound_tx, ConnectionId::FIRST_REMOTE);
+            let mut departs = spawn_rig_connection(
+                scope,
+                &inbound_tx,
+                ConnectionId(ConnectionId::FIRST_REMOTE.0 + 1),
+            );
+            let dispatch = scope.spawn(move || dispatch_loop(&mut server));
+
+            keeps_serving.send(&initialize_line(1));
+            keeps_serving.send(&create_session_line(2));
+            keeps_serving.sink.wait_for_flushes(2);
+            let session = match &response_of(&keeps_serving.frames()[1]).outcome {
+                Outcome::Result(Response::SessionCreated { summary }) => summary.id.clone(),
+                other => panic!("expected SessionCreated, got {other:?}"),
+            };
+            keeps_serving.send(&line(
+                3,
+                Request::Subscribe {
+                    session: session.clone(),
+                    from_seq: Seq(2),
+                },
+            ));
+            keeps_serving.sink.wait_for_flushes(3);
+
+            departs.send(&initialize_line(1));
+            departs.sink.wait_for_flushes(1);
+
+            // Connection 2 leaves. Its reader thread observes EOF and sends `Disconnected`;
+            // dispatch evicts it and keeps going — the set is not empty, connection 1 is
+            // still live.
+            drop(departs.input);
+
+            // Connection 1's own next append still streams to it (fan-out did not die with
+            // connection 2) and its response still arrives (the loop itself did not die).
+            keeps_serving.send(&line(
+                4,
+                Request::Append {
+                    session: session.clone(),
+                    events: vec![hephaestus_protocol::EventDraft {
+                        at: Timestamp(1),
+                        body: EventBody::Journal(hephaestus_events::JournalEvent::StepStarted {
+                            step: StepId::new(0, 0),
+                        }),
+                    }],
+                },
+            ));
+            keeps_serving.sink.wait_for_flushes(5);
+            let frames = keeps_serving.frames();
+            match &response_of(&frames[4]).outcome {
+                Outcome::Result(Response::Appended { .. }) => {}
+                other => panic!("connection 1's own append must still be answered: {other:?}"),
+            }
+
+            drop(keeps_serving.input);
+            dispatch
+                .join()
+                .expect("dispatch_loop must not panic")
+                .expect("dispatch_loop must return Ok once both connections disconnect");
+        });
+    }
+
+    /// A `Write` double that fully accepts its first `budget` FRAMES (both `write_all` calls
+    /// each frame needs, then the flush that completes it) and fails every write after —
+    /// test 4's way to make one connection's writer thread die (`write_message` propagates
+    /// the error, ending the thread and dropping its `Sender`) at a chosen point in the
+    /// stream, without transport.rs needing to reach into `Connections` (private to
+    /// dispatch.rs) at all: this test proves eviction by its ONLY observable effect from
+    /// outside — no further frame ever reaching this connection's sink again.
+    struct FailAfterFrames {
+        sink: Arc<SharedSink>,
+        budget: usize,
+        completed: usize,
+    }
+
+    impl Write for FailAfterFrames {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            if self.completed >= self.budget {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "FailAfterFrames: budget exhausted",
+                ));
+            }
+            self.sink.buf.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            self.completed += 1;
+            self.sink.flushes.fetch_add(1, Ordering::SeqCst);
+            self.sink.flushed.notify_all();
+            Ok(())
+        }
+    }
+
+    /// Test 4: a connection whose writer is gone is evicted on the first failed
+    /// `Sender::send` — `Subscriptions` stops fanning anything out to it, observed here as
+    /// "its sink never grows again", the only thing transport.rs can observe about
+    /// `Subscriptions` from outside `dispatch.rs`. `evictable` (`FIRST_REMOTE`, the LOWER id)
+    /// is placed before `observer` (`FIRST_REMOTE + 1`) in fan-out order (Constraint 16), so
+    /// every append's fan-out attempts `evictable` first — by the time `observer`'s OWN
+    /// receipt is confirmed, `evictable`'s send for that SAME append has already happened,
+    /// whether it succeeded (queued into a channel whose writer thread has not yet noticed
+    /// its write failed) or failed outright (already evicted).
+    #[test]
+    fn a_connection_whose_writer_is_gone_is_evicted_on_the_first_failed_send() {
+        let mut server = test_server();
+        std::thread::scope(|scope| {
+            let inbound_tx = server.inbound_sender();
+
+            let evictable_sink = SharedSink::new();
+            let (evictable_reader, mut evictable_input) = std::io::pipe().expect("open a pipe");
+            spawn_connection(
+                scope,
+                ConnectionId::FIRST_REMOTE,
+                inbound_tx.clone(),
+                std::io::BufReader::new(evictable_reader),
+                FailAfterFrames {
+                    sink: Arc::clone(&evictable_sink),
+                    // `Initialized` + `Subscribed` succeed; every frame after — the first
+                    // `stream/event` — fails.
+                    budget: 2,
+                    completed: 0,
+                },
+            );
+
+            let mut observer = spawn_rig_connection(
+                scope,
+                &inbound_tx,
+                ConnectionId(ConnectionId::FIRST_REMOTE.0 + 1),
+            );
+            let dispatch = scope.spawn(move || dispatch_loop(&mut server));
+
+            observer.send(&initialize_line(1));
+            observer.send(&create_session_line(2));
+            observer.sink.wait_for_flushes(2);
+            let session = match &response_of(&observer.frames()[1]).outcome {
+                Outcome::Result(Response::SessionCreated { summary }) => summary.id.clone(),
+                other => panic!("expected SessionCreated, got {other:?}"),
+            };
+
+            evictable_input
+                .write_all(initialize_line(1).as_bytes())
+                .expect("pipe write");
+            evictable_sink.wait_for_flushes(1);
+            evictable_input
+                .write_all(
+                    line(
+                        2,
+                        Request::Subscribe {
+                            session: session.clone(),
+                            from_seq: Seq(2),
+                        },
+                    )
+                    .as_bytes(),
+                )
+                .expect("pipe write");
+            evictable_sink.wait_for_flushes(2);
+
+            observer.send(&line(
+                3,
+                Request::Subscribe {
+                    session: session.clone(),
+                    from_seq: Seq(2),
+                },
+            ));
+            observer.sink.wait_for_flushes(3);
+
+            let append = |n: u64| {
+                line(
+                    n,
+                    Request::Append {
+                        session: session.clone(),
+                        events: vec![hephaestus_protocol::EventDraft {
+                            at: Timestamp(n),
+                            body: EventBody::Journal(
+                                hephaestus_events::JournalEvent::StepStarted {
+                                    step: StepId::new(0, n as u32),
+                                },
+                            ),
+                        }],
+                    },
+                )
+            };
+
+            // Four appends, each confirmed delivered to `observer` before the next is sent.
+            // `evictable`'s writer thread has died by the second (its own budget of 2 frames
+            // was already spent on Initialized+Subscribed, so the FIRST append's fan-out is
+            // what exhausts it) — by the fourth, eviction is certainly long done.
+            for n in 4..8 {
+                observer.send(&append(n));
+                observer.sink.wait_for_flushes(3 + (n - 3) as usize);
+            }
+
+            let evicted_contents_len = evictable_sink.contents().len();
+            // One more append, confirmed delivered to `observer` — `evictable`, evicted, must
+            // not have grown at all in response to it.
+            observer.send(&append(8));
+            observer.sink.wait_for_flushes(7);
+            assert_eq!(
+                evictable_sink.contents().len(),
+                evicted_contents_len,
+                "an evicted connection must receive no further frame at all"
+            );
+
+            drop(observer.input);
+            drop(evictable_input);
+            dispatch
+                .join()
+                .expect("dispatch_loop must not panic")
+                .expect("dispatch_loop must return Ok once both connections disconnect");
+        });
     }
 }

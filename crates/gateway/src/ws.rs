@@ -579,37 +579,6 @@ pub fn upgrade(
     ))
 }
 
-/// Writes the `101` for `sec_websocket_key`, then immediately sends `Close(code, reason)` and
-/// lets the connection drop — the crate's one way to refuse a request that must still complete
-/// the WebSocket handshake first (spec §2.3's `1013` busy refusal is the only caller today): a
-/// browser's `WebSocket` surfaces a failed *handshake* as a bare `error` event with no code and
-/// no body, so admitting the connection far enough to send a real close frame is what lets the
-/// reason reach `onclose`.
-///
-/// Builds its own short-lived `tungstenite::WebSocket` directly over `stream`, using
-/// [`websocket_config`] and [`close_message`] — the same primitives [`upgrade`] itself is built
-/// on, used here for exactly one frame instead of the connection's whole life (J2, security
-/// review 2026-08-23: this construction previously lived in `lib.rs` as the crate's fourth
-/// `from_raw_socket` site, duplicating this module's config and close-frame shape instead of
-/// reusing them).
-///
-/// **Precondition**, identical to [`upgrade`]'s own: the caller MUST already have admitted this
-/// request over `auth::Carrier::Subprotocol`, which is what makes echoing `hephaestus.v1` back
-/// via [`http::write_101`] correct here.
-pub(crate) fn refuse_with_close(
-    mut stream: TcpStream,
-    sec_websocket_key: &str,
-    code: CloseCode,
-    reason: &'static str,
-) {
-    let accept_key = tungstenite::handshake::derive_accept_key(sec_websocket_key.as_bytes());
-    if http::write_101(&mut stream, &accept_key).is_err() {
-        return;
-    }
-    let mut raw = WebSocket::from_raw_socket(stream, Role::Server, Some(websocket_config()));
-    let _ = raw.send(close_message(code, reason));
-}
-
 #[cfg(test)]
 mod tests {
     use std::collections::VecDeque;

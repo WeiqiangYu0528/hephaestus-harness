@@ -43,7 +43,7 @@ use hephaestus_core::RecordingApprover;
 // call.
 pub use hephaestus_core::{Clock as CoreClock, SystemClock as CoreSystemClock};
 
-use crate::controls::{ChannelApprover, ControlInbox, Inbound, LiveControls};
+use crate::controls::{ChannelApprover, ControlInbox, Inbound, InboundChannel, LiveControls};
 use crate::store::{SessionStore, StoreError};
 use crate::subscriptions::{ConnectionId, Subscriptions};
 
@@ -269,6 +269,14 @@ impl AgentIngredients for LiveIngredients {
 pub struct Connections {
     /// One entry per live connection.
     live: BTreeMap<ConnectionId, ConnectionState>,
+    /// Whether `ConnectionId::LOCAL` is CURRENTLY connected, in the sense
+    /// `transport::dispatch_loop`'s termination predicate cares about (plan Task 4, Amendment
+    /// 3) — separate from `live`'s own entry for `LOCAL`, which Fix 5 keeps permanently
+    /// present (and permanently writer-less) so `Server::handle`'s pure `Vec` contract never
+    /// regresses. Every OTHER connection's live/dead state is already exactly `live`'s map
+    /// membership; `LOCAL` alone needs a second bit, because `disconnect` refuses to evict its
+    /// entry at all. Toggled by `connect`/`disconnect` exactly when `connection == LOCAL`.
+    local_connected: bool,
 }
 
 /// One live connection's dispatch-side bookkeeping (docs/design/protocol-amendments-gui.md
@@ -307,7 +315,10 @@ impl Connections {
                 handshaken: false,
             },
         );
-        Connections { live }
+        Connections {
+            live,
+            local_connected: false,
+        }
     }
 
     /// Registers a connection that just announced itself (`Inbound::Connected`), not yet
@@ -320,7 +331,7 @@ impl Connections {
     /// ConnectionId(1)` *convention* documented on [`ConnectionId`] itself, with nothing
     /// enforcing it at the point that actually mutates the registry — and this point is
     /// reachable today: `ConnectionId`'s field is `pub`, `Inbound` is re-exported, and
-    /// `Server::connect_controls()` hands back a `pub` `Sender<Inbound>` anyone holding a
+    /// `Server::inbound_sender()` hands back a `pub`, clonable `Sender<Inbound>` anyone holding a
     /// `&mut Server` can feed a hand-built `Connected { connection: ConnectionId::LOCAL, .. }`
     /// into. Left unguarded, that overwrite resets `LOCAL`'s `handshaken` flag to `false` —
     /// so the bare server's own connection, having already completed a real `initialize`,
@@ -334,6 +345,11 @@ impl Connections {
         writer: std::sync::mpsc::Sender<ServerMessage>,
     ) {
         if connection == ConnectionId::LOCAL {
+            // The registry entry itself is still untouched (Fix 5's own guard, unchanged) —
+            // only the SEPARATE "is LOCAL live right now" bit `is_idle` reads moves, so a
+            // `serve` call driving `LOCAL` is still visible to `dispatch_loop`'s termination
+            // check even though `live`'s own `LOCAL` row never changes.
+            self.local_connected = true;
             return;
         }
         self.live.insert(
@@ -343,6 +359,29 @@ impl Connections {
                 handshaken: false,
             },
         );
+    }
+
+    /// `connection`'s own writer, cloned — the lookup every fan-out and every routed response
+    /// uses (plan Task 4). `None` for an unregistered id and, deliberately, for `LOCAL`
+    /// itself: `LOCAL` never occupies this registry (Fix 5), so its own traffic is routed by
+    /// `Server::local_writer` instead — this method is not the right place to special-case it,
+    /// because callers that only ever mean "a REAL, OTHER connection" (eviction included)
+    /// would otherwise need to re-exclude `LOCAL` themselves.
+    fn writer_of(
+        &self,
+        connection: ConnectionId,
+    ) -> Option<std::sync::mpsc::Sender<ServerMessage>> {
+        self.live.get(&connection)?.writer.clone()
+    }
+
+    /// `true` once no REAL connection remains live — `transport::dispatch_loop`'s termination
+    /// predicate (plan Task 4, Amendment 3: spec §1.8's predicate applied to the loop rather
+    /// than the turn). Not "the map is empty": `live` always keeps its permanent `LOCAL` row
+    /// (Fix 5), so a literal emptiness check could never fire. `LOCAL` counts through
+    /// `local_connected` instead, which real `Connected`/`Disconnected` traffic for `LOCAL`
+    /// still toggles even though the registry row it would otherwise occupy never changes.
+    fn is_idle(&self) -> bool {
+        !self.local_connected && self.live.keys().all(|&id| id == ConnectionId::LOCAL)
     }
 
     /// Whether `connection` has completed `initialize`. `false` if `connection` is not
@@ -396,6 +435,7 @@ impl Connections {
     /// on Fix 4's safety net one layer down to make the downgrade harmless.
     fn disconnect(&mut self, connection: ConnectionId) -> bool {
         if connection == ConnectionId::LOCAL {
+            self.local_connected = false;
             return false;
         }
         self.live.remove(&connection).is_some()
@@ -433,6 +473,25 @@ pub struct Server {
     /// control frames, `DenyingApprover` stays the served-path approver, and the capability
     /// gate keeps refusing the `Steering`/`Approvals` methods honestly.
     controls: Option<ControlInbox>,
+    /// A bare server's own persistent inbound channel (Ruling A1; plan Task 4, spec Amendment
+    /// 3) — the twin of what `ControlInbox` retains for a controls-bearing server. Every
+    /// `Server` owns exactly one inbound channel for its whole life; only WHERE it lives
+    /// differs, because a controls-bearing server's copy must sit inside the SAME turn-scoped
+    /// `Rc<RefCell<_>>` share `ControlInbox`'s deferred-queue and mid-turn polling already use.
+    /// `None` exactly when `controls` is `Some`, which owns the channel instead — the two
+    /// fields are deliberately mutually exclusive, mirroring each other's Some/None.
+    bare_inbound: Option<InboundChannel>,
+    /// Where `ConnectionId::LOCAL`'s transport-driven traffic goes, while a `transport::serve`
+    /// call is in progress for it (plan Task 4) — attached/detached alongside the control-ack
+    /// writer, by the same `Server::attach_control_writer`/`detach_control_writer` calls.
+    /// `None` for a bare `Server::handle`/`handle_emit` caller (no transport at all) and
+    /// between `serve` calls. `Connections` never gives `LOCAL` a registered writer (Fix 5 —
+    /// `Server::handle`'s pure `Vec` contract depends on that staying true), so this is the
+    /// ONLY way a fanned-out `stream/event` reaches a `serve`-driven connection instead of
+    /// `Server::handle`'s own collector: `notify_subscribers`/`StoreSink::flush_appended` fall
+    /// back to the caller's own `emit` when this is `None`, exactly reproducing today's
+    /// single-connection behaviour for every pure-`handle` test.
+    local_writer: Option<std::sync::mpsc::Sender<ServerMessage>>,
 }
 
 impl Server {
@@ -448,6 +507,8 @@ impl Server {
             ingredients: Box::new(NoProvidersConfigured),
             clock: Box::new(CoreSystemClock),
             controls: None,
+            bare_inbound: Some(InboundChannel::new()),
+            local_writer: None,
         }
     }
 
@@ -466,6 +527,8 @@ impl Server {
             ingredients,
             clock,
             controls: None,
+            bare_inbound: Some(InboundChannel::new()),
+            local_writer: None,
         }
     }
 
@@ -492,71 +555,173 @@ impl Server {
             ingredients,
             clock,
             controls: Some(ControlInbox::new()),
+            bare_inbound: None,
+            local_writer: None,
         }
     }
 
-    /// Installs a fresh inbound channel on the control inbox for one connection, returning
-    /// the `Sender` the reader thread (or a test) feeds — `None` on a bare `Server`, which
-    /// has no inbox. See [`crate::controls::ControlInbox::connect`].
-    pub fn connect_controls(&mut self) -> Option<std::sync::mpsc::Sender<Inbound>> {
-        self.controls.as_mut().map(ControlInbox::connect)
-    }
-
-    /// Attaches the writer channel's `Sender` to the control inbox for mid-turn acks —
-    /// a no-op returning `false` on a bare `Server`. See
-    /// [`crate::controls::ControlInbox::attach_writer`].
-    pub fn attach_control_writer(
-        &mut self,
-        writer: std::sync::mpsc::Sender<ServerMessage>,
-    ) -> bool {
-        match self.controls.as_mut() {
-            Some(inbox) => {
-                inbox.attach_writer(writer);
-                true
-            }
-            None => false,
+    /// A clonable sender onto the ONE inbound channel this `Server` owns for its whole life
+    /// (Ruling A1; plan Task 4, replacing `connect_controls`, which minted a fresh channel per
+    /// `serve` call and returned `None` for a bare server — one connection at a time). `Server`
+    /// itself always retains a clone (inside `ControlInbox`, or `bare_inbound` here), so the
+    /// channel outlives any single connection (spec Amendment 3):
+    /// `transport::dispatch_loop`'s termination is `Connections` becoming idle, never this
+    /// channel closing.
+    pub fn inbound_sender(&mut self) -> std::sync::mpsc::Sender<Inbound> {
+        match self.controls.as_ref() {
+            Some(inbox) => inbox.sender(),
+            None => self
+                .bare_inbound
+                .as_ref()
+                .expect("bare_inbound is Some exactly when controls is None")
+                .sender(),
         }
     }
 
-    /// Drops the control inbox's writer sender — `serve` calls this when a connection's
-    /// dispatch loop ends, because the writer thread's shutdown signal is its channel closing
-    /// and a clone left in the inbox would hold it open forever. No-op on a bare `Server`.
+    /// Attaches `writer` as BOTH `ConnectionId::LOCAL`'s fan-out sink (`local_writer`) and, on
+    /// a controls-bearing server, the mid-turn control-ack channel
+    /// ([`crate::controls::ControlInbox::attach_writer`]). `serve` calls this once, right
+    /// after `transport::spawn_connection` hands back its writer sender, so the SAME channel
+    /// `serve`'s writer thread drains carries everything for that one connection: turn events,
+    /// responses, and (when there is a running turn) mid-turn acks. Plan Task 4 widens this
+    /// method's role — it used to serve controls only — rather than retiring it:
+    /// `ControlInbox`'s own mid-turn-ack half still needs a single, explicit writer, and Task 6
+    /// is what replaces THAT half with per-connection routing (`ControlInbox::send` becoming
+    /// `send_to(connection, frame)`); the `local_writer` half is not superseded by that change,
+    /// because `LOCAL` never gets a `Connections` entry to route through instead (Fix 5).
+    pub fn attach_control_writer(&mut self, writer: std::sync::mpsc::Sender<ServerMessage>) {
+        if let Some(inbox) = self.controls.as_mut() {
+            inbox.attach_writer(writer.clone());
+        }
+        self.local_writer = Some(writer);
+    }
+
+    /// Drops both writers [`Server::attach_control_writer`] attached — `serve` calls this when
+    /// a connection's dispatch loop ends, because the writer thread's shutdown signal is its
+    /// channel closing and a clone left attached would hold it open forever. No-op on a bare
+    /// `Server` for the control-inbox half; always clears `local_writer`.
     pub(crate) fn detach_control_writer(&mut self) {
         if let Some(inbox) = self.controls.as_mut() {
             inbox.detach_writer();
         }
+        self.local_writer = None;
     }
 
-    /// The dispatch loop's blocking point on an inbox-bearing server (spec §6.4.3): pops the
-    /// deferred queue, else blocks on the reader channel. `None` when the server has no inbox
-    /// OR the connection is over (reader EOF and nothing deferred).
+    /// The dispatch loop's blocking point (spec §6.4.3; plan Task 4 makes this work for a bare
+    /// server too, not just an inbox-bearing one): pops the deferred queue on a controls-
+    /// bearing server, else blocks on this `Server`'s own persistent inbound channel. `None`
+    /// only if every `Sender` clone onto that channel has been dropped — unreachable while
+    /// `self` is alive, since it always retains one (Amendment 3).
     pub(crate) fn next_inbound(&mut self) -> Option<Inbound> {
-        self.controls.as_mut()?.next_inbound()
+        match self.controls.as_mut() {
+            Some(inbox) => inbox.next_inbound(),
+            None => self
+                .bare_inbound
+                .as_mut()
+                .expect("bare_inbound is Some exactly when controls is None")
+                .recv(),
+        }
     }
 
-    /// Dispatches one [`Inbound`] frame, whatever its variant: a connection announcing itself
-    /// is registered in `Connections`; a well-formed message routes through
-    /// [`Server::handle_emit`] as that connection; a malformed line is answered as an error
-    /// frame; a disconnect evicts the registry entry and every subscription the connection
-    /// held (`Inbound::Disconnected`'s own contract, using [`Subscriptions::drop_connection`]).
-    /// `transport::serve`'s single-connection loop drives this directly in this task, over
-    /// frames it tags `ConnectionId::LOCAL` — Task 4's `dispatch_loop` drives the same method
-    /// over N connections once `transport::spawn_connection` exists to mint them and send
-    /// `Connected`/`Disconnected` for real.
-    pub(crate) fn handle_inbound(&mut self, inbound: Inbound, emit: &mut dyn FnMut(ServerMessage)) {
+    /// `true` once the connection set is idle — `transport::dispatch_loop`'s termination
+    /// predicate (plan Task 4, spec §1.8's predicate applied to the loop, Amendment 3). See
+    /// [`Connections::is_idle`] for what "idle" means given `ConnectionId::LOCAL`'s permanent
+    /// registry row.
+    pub(crate) fn connections_idle(&self) -> bool {
+        self.connections.is_idle()
+    }
+
+    /// `connection`'s own writer (plan Task 4, resolving the Amendment 12 hazard:
+    /// `handle_inbound` used to answer every frame through whichever single `emit` closure the
+    /// caller happened to pass, regardless of which connection actually sent it). `LOCAL`
+    /// routes through `local_writer` — the fan-out slot `Connections` deliberately never gives
+    /// it (Fix 5) — every other connection through its own `Connections` registration. `None`
+    /// means nobody is listening (an unregistered connection, or `LOCAL` between `serve`
+    /// calls): the caller drops the frame rather than inventing a destination.
+    fn writer_for(
+        &self,
+        connection: ConnectionId,
+    ) -> Option<std::sync::mpsc::Sender<ServerMessage>> {
+        if connection == ConnectionId::LOCAL {
+            self.local_writer.clone()
+        } else {
+            self.connections.writer_of(connection)
+        }
+    }
+
+    /// Dispatches one [`Inbound`] frame, whatever its variant, routing every frame IT produces
+    /// to the sending connection's own writer — resolved internally via
+    /// [`Server::writer_for`], never through a caller-supplied `emit` (plan Task 4, the
+    /// Amendment 12 fix: `Malformed`'s `connection` used to be discarded via `..`, and
+    /// `Frame`'s response always left through whichever single `emit` the caller happened to
+    /// hand `handle_inbound`, which was only ever correct because `transport::serve`'s
+    /// single-connection loop made "the frame's own connection" and "whichever writer `emit`
+    /// happened to be wired to" the same thing by construction). A connection announcing
+    /// itself is registered in `Connections`; a well-formed message routes through
+    /// [`Server::handle_emit`], sending each frame it produces to `connection`'s own writer the
+    /// MOMENT it is produced (not buffered — a running turn's `stream/event`s must still reach
+    /// the wire mid-turn, exactly as before this task) and evicting `connection` from BOTH
+    /// `Connections` and `Subscriptions` on the first failed send (spec §1.11); a malformed
+    /// line is answered the same way; a disconnect evicts the registry entry and every
+    /// subscription the connection held (`Inbound::Disconnected`'s own contract, using
+    /// [`Subscriptions::drop_connection`]) — except for `LOCAL`, whose registration and
+    /// subscriptions are permanent (Fix 5, extended): a `serve` call ending must not erase the
+    /// handshake or subscriptions a LATER `serve` call on the same bare `Server` depends on
+    /// finding intact (`the_hostile_image_wire_line_is_refused_by_real_serve_and_appends_nothing`
+    /// and its siblings drive several `serve` calls over one `Server` and expect exactly this).
+    /// `transport::dispatch_loop` drives this over N connections.
+    pub(crate) fn handle_inbound(&mut self, inbound: Inbound) {
         match inbound {
             Inbound::Connected { connection, writer } => {
                 self.connections.connect(connection, writer);
             }
             Inbound::Frame { connection, msg } => {
-                self.handle_emit(connection, msg, emit);
+                // Constraint 9's discipline, applied to this seam too: nothing here holds a
+                // borrow of `self` across the `handle_emit` call below — `writer` is an owned
+                // clone, and `send_failed` is a plain local the closure captures by itself, so
+                // `handle_emit`'s own `&mut self` is the only mutable borrow of `self` in
+                // flight at any point in this arm.
+                let writer = self.writer_for(connection);
+                let mut send_failed = false;
+                match &writer {
+                    Some(tx) => {
+                        self.handle_emit(connection, msg, &mut |frame| {
+                            if tx.send(frame).is_err() {
+                                send_failed = true;
+                            }
+                        });
+                    }
+                    None => self.handle_emit(connection, msg, &mut |_frame| {}),
+                }
+                if send_failed {
+                    self.connections.disconnect(connection);
+                    if connection != ConnectionId::LOCAL {
+                        self.subs.drop_connection(connection);
+                    }
+                }
             }
-            Inbound::Malformed { id, error, .. } => {
-                emit(error_frame(id, error));
+            Inbound::Malformed {
+                connection,
+                id,
+                error,
+            } => {
+                if let Some(writer) = self.writer_for(connection)
+                    && writer.send(error_frame(id, error)).is_err()
+                {
+                    self.connections.disconnect(connection);
+                    if connection != ConnectionId::LOCAL {
+                        self.subs.drop_connection(connection);
+                    }
+                }
             }
             Inbound::Disconnected { connection } => {
                 self.connections.disconnect(connection);
-                self.subs.drop_connection(connection);
+                // `LOCAL`'s subscriptions are permanent, matching its permanent registration
+                // and handshake (Fix 5): a `serve` call's EOF must not un-subscribe a session
+                // a LATER `serve` call on the same bare `Server` is still meant to watch.
+                if connection != ConnectionId::LOCAL {
+                    self.subs.drop_connection(connection);
+                }
             }
         }
     }
@@ -667,7 +832,7 @@ impl Server {
             return;
         }
 
-        self.route(id, request, emit);
+        self.route(from, id, request, emit);
     }
 
     /// Handles the handshake itself: version check, then flips `from`'s handshake flag. That
@@ -714,7 +879,28 @@ impl Server {
     /// inbox-bearing server (server-split-plan Task 5) — a bare server's capability gate
     /// still refuses it, and while a turn runs it is consumed at the turn's seams
     /// (`controls.rs`), never here.
-    fn route(&mut self, id: RequestId, request: Request, emit: &mut dyn FnMut(ServerMessage)) {
+    ///
+    /// `from` is new in plan Task 4 and reaches exactly two arms below (`Subscribe`/
+    /// `Unsubscribe`): `dispatch_subscribe`/`dispatch_unsubscribe` used to hard-code every
+    /// subscription to `ConnectionId::LOCAL` (plan Task 2's own deliberate placeholder, "nothing
+    /// fans out yet") — safe only as long as nothing DID fan out. Task 4 is the task that makes
+    /// `Subscriptions::subscribers` an actually-consulted fan-out target
+    /// (`fan_out_appended`), so recording the REAL requesting connection stops being optional:
+    /// a `stream/subscribe` from a real connection that still landed under `LOCAL` would be
+    /// fanned out to `LOCAL`'s own sink (`emit`/`local_writer`) — nobody real — while the
+    /// actual subscriber received nothing, which is exactly what
+    /// `an_append_fans_out_to_every_subscribed_connection_in_connection_id_order` catches. The
+    /// mid-turn seam this same call will eventually ALSO be reachable from
+    /// (`subscribe_at_seam`) is plan Task 5's own, separate job — narrowing `dispatch_subscribe`
+    /// into a free function both paths share, so it has one definition. This task only fixes
+    /// which connection id the ALREADY-existing idle path records.
+    fn route(
+        &mut self,
+        from: ConnectionId,
+        id: RequestId,
+        request: Request,
+        emit: &mut dyn FnMut(ServerMessage),
+    ) {
         match request {
             Request::Initialize { .. } => {
                 unreachable!("`handle_emit` answers every `initialize` before reaching `route`")
@@ -800,9 +986,9 @@ impl Server {
             },
 
             Request::Subscribe { session, from_seq } => {
-                self.dispatch_subscribe(id, session, from_seq, emit)
+                self.dispatch_subscribe(from, id, session, from_seq, emit)
             }
-            Request::Unsubscribe { session } => self.dispatch_unsubscribe(id, session, emit),
+            Request::Unsubscribe { session } => self.dispatch_unsubscribe(from, id, session, emit),
 
             Request::SubmitTurn { session, content } => {
                 self.dispatch_submit_turn(id, session, content, emit)
@@ -900,7 +1086,14 @@ impl Server {
         // create it emits nothing, exactly as before.
         let preamble_result = {
             let clock = self.clock.as_ref();
-            let mut sink = StoreSink::new(&mut self.store, &self.subs, emit, session.clone());
+            let mut sink = StoreSink::new(
+                &mut self.store,
+                &mut self.subs,
+                &mut self.connections,
+                self.local_writer.clone(),
+                emit,
+                session.clone(),
+            );
             hephaestus_core::session::author_preamble(&mut sink, clock, prompt, &tools)
         };
 
@@ -998,7 +1191,14 @@ impl Server {
             let mut live = shared.as_ref().map(|shared| LiveControls {
                 inbox: Rc::clone(shared),
             });
-            let mut sink = StoreSink::new(&mut self.store, &self.subs, emit, session.clone());
+            let mut sink = StoreSink::new(
+                &mut self.store,
+                &mut self.subs,
+                &mut self.connections,
+                self.local_writer.clone(),
+                emit,
+                session.clone(),
+            );
             match Agent::new(&mut sink, clock, providers, tools, policy, approver, cfg) {
                 Ok(mut agent) => {
                     if let Some(live) = live.as_mut() {
@@ -1041,38 +1241,28 @@ impl Server {
         }
     }
 
-    /// THE notification fan-out helper for the non-turn paths (spec amendment 39f6d6e;
-    /// amended by §6.4.2): emits one `stream/event` per `Seq` just minted against `session`,
-    /// if and only if `session` is watched. Used by every non-sink path that mints real seqs
-    /// — `log/append`, `session/close`, and `session/resume`'s repairs — so the streaming
+    /// THE notification fan-out helper for the non-turn paths (spec amendment 39f6d6e; amended
+    /// by §6.4.2, and by plan Task 4). Used by every non-sink path that mints real seqs —
+    /// `log/append`, `session/close`, and `session/resume`'s repairs — so the streaming
     /// contract holds uniformly: a subscriber receives exactly the events appended while
-    /// subscribed, regardless of which method caused the append. The turn paths no longer
-    /// come through here: [`StoreSink`] performs the same check-and-emit at append-commit
-    /// time (spec §6.4.2). Emits nothing for an empty `seqs` or an unwatched session, without
-    /// touching the store.
+    /// subscribed, regardless of which method caused the append. The turn paths no longer come
+    /// through here: [`StoreSink`] performs the same fan-out at append-commit time (spec
+    /// §6.4.2), through the SAME [`fan_out_appended`] helper this delegates to.
     fn notify_subscribers(
-        &self,
+        &mut self,
         session: &SessionId,
         seqs: &[Seq],
         emit: &mut dyn FnMut(ServerMessage),
     ) {
-        if seqs.is_empty() || !self.subs.watched(session) {
-            return;
-        }
-        let log = self
-            .store
-            .log(session)
-            .expect("caller just minted `seqs` against this session, so it is loaded");
-        for &seq in seqs {
-            let event = log
-                .get(seq)
-                .expect("seq was just minted by the caller above")
-                .clone();
-            emit(notification(Notification::Event {
-                session: session.clone(),
-                event,
-            }));
-        }
+        fan_out_appended(
+            &mut self.store,
+            &mut self.subs,
+            &mut self.connections,
+            self.local_writer.as_ref(),
+            session,
+            seqs,
+            emit,
+        );
     }
 
     /// `log/events`: SQL-served, so it answers even for a session this process has not loaded
@@ -1156,6 +1346,7 @@ impl Server {
     /// emitting) events below `from_seq` (spec amendment 39f6d6e).
     fn dispatch_subscribe(
         &mut self,
+        from: ConnectionId,
         id: RequestId,
         session: SessionId,
         from_seq: Seq,
@@ -1177,8 +1368,10 @@ impl Server {
             Vec::new()
         };
 
-        self.subs
-            .subscribe(ConnectionId::LOCAL, session.clone(), from_seq);
+        // Records the REAL requesting connection (plan Task 4; see `route`'s own doc for why
+        // this stopped being a safe placeholder the moment fan-out started reading it for
+        // real).
+        self.subs.subscribe(from, session.clone(), from_seq);
 
         emit(ok(
             Some(id),
@@ -1200,14 +1393,101 @@ impl Server {
     /// `Session { state: Unknown }` even for a session id that does not exist.
     fn dispatch_unsubscribe(
         &mut self,
+        from: ConnectionId,
         id: RequestId,
         session: SessionId,
         emit: &mut dyn FnMut(ServerMessage),
     ) {
-        if self.subs.unsubscribe(ConnectionId::LOCAL, &session) {
+        if self.subs.unsubscribe(from, &session) {
             emit(ok(Some(id), Response::Unsubscribed { session }));
         } else {
             emit(error_data(Some(id), ErrorData::Subscription { session }));
+        }
+    }
+}
+
+/// Sends one `stream/event` per `Seq` in `seqs` to every connection subscribed to `session`
+/// (plan Task 4). Replaces the old "guard on `Subscriptions::watched`, emit once to the
+/// caller's `emit`" shape both [`Server::notify_subscribers`] and [`StoreSink::flush_appended`]
+/// used before this task — safe only while `stream/subscribe` hard-coded every subscriber to
+/// `ConnectionId::LOCAL`, so "does anyone watch" and "the caller's own connection" were the
+/// same question. They no longer are (`dispatch_subscribe` below now records the REAL
+/// requesting connection), so both callers delegate to this ONE fan-out instead of drifting
+/// apart.
+///
+/// Iterates `Subscriptions::subscribers` in ascending `ConnectionId` order (Global Constraint
+/// 16 — this order reaches the wire, because it is the order these sends happen in) and, for
+/// each connection: `LOCAL` routes through `local_writer` if a `transport::serve` call has
+/// attached one, else through `emit` — `Server::handle`'s pure `Vec` contract never attaches
+/// one, and depends on this fallback to keep working unmodified (Global Constraint 11). Every
+/// OTHER connection routes ONLY through its own registered `Sender` in `Connections`, never
+/// through `emit`, which is not its sink — evicting it from BOTH `Connections` and
+/// `Subscriptions` on the first failed send (spec §1.11) and abandoning the rest of `seqs` for
+/// that connection once evicted, rather than queuing more onto a writer that will never drain
+/// again. Touches neither the store nor either registry for an empty `seqs` or a session
+/// nobody watches.
+fn fan_out_appended(
+    store: &mut SessionStore,
+    subs: &mut Subscriptions,
+    connections: &mut Connections,
+    local_writer: Option<&std::sync::mpsc::Sender<ServerMessage>>,
+    session: &SessionId,
+    seqs: &[Seq],
+    emit: &mut dyn FnMut(ServerMessage),
+) {
+    if seqs.is_empty() || !subs.watched(session) {
+        return;
+    }
+    // Global Constraint 9's discipline, extended to this seam: every event is collected while
+    // `store` is borrowed, and that borrow ends here — nothing below sends while a store
+    // borrow is still live.
+    let events: Vec<_> = {
+        let log = store
+            .log(session)
+            .expect("caller just minted `seqs` against this session, so it is loaded");
+        seqs.iter()
+            .map(|&seq| {
+                log.get(seq)
+                    .expect("seq was just minted by the caller above")
+                    .clone()
+            })
+            .collect()
+    };
+    let targets: Vec<ConnectionId> = subs.subscribers(session).collect();
+    for connection in targets {
+        if connection == ConnectionId::LOCAL {
+            for event in &events {
+                let frame = notification(Notification::Event {
+                    session: session.clone(),
+                    event: event.clone(),
+                });
+                match local_writer {
+                    Some(writer) => {
+                        // Best-effort: a dead `local_writer` is `serve`'s own writer thread
+                        // having died, which `Server::handle_inbound`'s own routing already
+                        // detects and reacts to on the request/response path — there is
+                        // nothing further to evict here, since `LOCAL`'s registration is
+                        // permanent (Fix 5).
+                        let _ = writer.send(frame);
+                    }
+                    None => emit(frame),
+                }
+            }
+            continue;
+        }
+        for event in &events {
+            let Some(writer) = connections.writer_of(connection) else {
+                break;
+            };
+            let frame = notification(Notification::Event {
+                session: session.clone(),
+                event: event.clone(),
+            });
+            if writer.send(frame).is_err() {
+                connections.disconnect(connection);
+                subs.drop_connection(connection);
+                break;
+            }
         }
     }
 }
@@ -1577,48 +1857,54 @@ fn sessionless_sentinel() -> SessionId {
 /// nothing reads it any more.
 struct StoreSink<'a> {
     store: &'a mut SessionStore,
-    subs: &'a Subscriptions,
+    subs: &'a mut Subscriptions,
+    /// Plan Task 4: the fan-out registry, so `flush_appended` can reach every OTHER subscribed
+    /// connection's own writer, not just the turn's own `emit`. A split borrow of `Server`'s
+    /// fields exactly like `store`/`subs` above — no `RefCell`, no clone of the registry.
+    connections: &'a mut Connections,
+    /// Plan Task 4: an owned clone of `Server::local_writer`, taken once at construction —
+    /// unlike `store`/`subs`/`connections`, this field never changes for the life of one turn
+    /// (only `serve`, between calls, ever attaches or detaches it), so a clone here is simpler
+    /// than a fourth borrow with no additional cost.
+    local_writer: Option<std::sync::mpsc::Sender<ServerMessage>>,
     emit: &'a mut dyn FnMut(ServerMessage),
     session: SessionId,
 }
 
 impl<'a> StoreSink<'a> {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         store: &'a mut SessionStore,
-        subs: &'a Subscriptions,
+        subs: &'a mut Subscriptions,
+        connections: &'a mut Connections,
+        local_writer: Option<std::sync::mpsc::Sender<ServerMessage>>,
         emit: &'a mut dyn FnMut(ServerMessage),
         session: SessionId,
     ) -> Self {
         StoreSink {
             store,
             subs,
+            connections,
+            local_writer,
             emit,
             session,
         }
     }
 
     /// The append-time half of the streaming contract (spec §6.4.2): emit one `stream/event`
-    /// per just-committed `Seq`, if and only if the session is watched. Reads the events back
-    /// off the loaded log — the same read `notify_subscribers` performs — so the frames carry
-    /// exactly what the log holds.
+    /// per just-committed `Seq`, if and only if the session is watched — via
+    /// [`fan_out_appended`], the SAME fan-out `Server::notify_subscribers` uses for the
+    /// non-turn paths (plan Task 4), so the two cannot drift apart.
     fn flush_appended(&mut self, seqs: &[Seq]) {
-        if seqs.is_empty() || !self.subs.watched(&self.session) {
-            return;
-        }
-        let log = self
-            .store
-            .log(&self.session)
-            .expect("the append against this session just committed, so it is loaded");
-        for &seq in seqs {
-            let event = log
-                .get(seq)
-                .expect("seq was just minted by the append above")
-                .clone();
-            (self.emit)(notification(Notification::Event {
-                session: self.session.clone(),
-                event,
-            }));
-        }
+        fan_out_appended(
+            self.store,
+            self.subs,
+            self.connections,
+            self.local_writer.as_ref(),
+            &self.session,
+            seqs,
+            self.emit,
+        );
     }
 }
 
@@ -3712,13 +3998,10 @@ mod tests {
     fn a_second_initialize_on_one_connection_is_still_bad_frame() {
         let mut server = test_server();
         let (tx, _rx) = std::sync::mpsc::channel();
-        server.handle_inbound(
-            Inbound::Connected {
-                connection: ConnectionId(1),
-                writer: tx,
-            },
-            &mut |frame| panic!("Connected emits no frame, got {frame:?}"),
-        );
+        server.handle_inbound(Inbound::Connected {
+            connection: ConnectionId(1),
+            writer: tx,
+        });
 
         let mut first = Vec::new();
         server.handle_emit(ConnectionId(1), initialize(1), &mut |frame| {
@@ -3750,13 +4033,10 @@ mod tests {
     fn two_connections_handshake_independently() {
         let mut server = test_server();
         let (tx, _rx) = std::sync::mpsc::channel();
-        server.handle_inbound(
-            Inbound::Connected {
-                connection: ConnectionId(1),
-                writer: tx,
-            },
-            &mut |frame| panic!("Connected emits no frame, got {frame:?}"),
-        );
+        server.handle_inbound(Inbound::Connected {
+            connection: ConnectionId(1),
+            writer: tx,
+        });
 
         let mut out1 = Vec::new();
         server.handle_emit(ConnectionId(1), initialize(10), &mut |frame| {
@@ -3801,22 +4081,17 @@ mod tests {
         let session = expect_session_created(&mut server, 2);
 
         let (tx, _rx) = std::sync::mpsc::channel();
-        server.handle_inbound(
-            Inbound::Connected {
-                connection: ConnectionId(1),
-                writer: tx,
-            },
-            &mut |frame| panic!("Connected emits no frame, got {frame:?}"),
-        );
+        server.handle_inbound(Inbound::Connected {
+            connection: ConnectionId(1),
+            writer: tx,
+        });
         server.handle_emit(ConnectionId(1), initialize(3), &mut |_| {});
 
-        // `dispatch_subscribe` does not yet thread a request's own connection through — Task 2
-        // hard-codes `ConnectionId::LOCAL` there deliberately (this task's own text: "nothing
-        // fans out yet"), and making `stream/subscribe` connection-aware is Task 5's seam, not
-        // this one's. So this records connection 1's subscription directly against
-        // `Subscriptions`, exactly as a connection-aware `stream/subscribe` will once Task 5
-        // lands, to exercise the eviction half THIS task actually builds without depending on
-        // a seam this task does not touch.
+        // `dispatch_subscribe` now records the real requesting connection (plan Task 4 — see
+        // `route`'s own doc), so this could equally go through `handle_emit` with a real
+        // `Request::Subscribe`. Subscribing directly stays simpler here: this test is about
+        // eviction, not about the historical-replay machinery a real subscribe would also
+        // exercise.
         server
             .subs
             .subscribe(ConnectionId(1), session.clone(), Seq(0));
@@ -3830,12 +4105,9 @@ mod tests {
             "connection 1 must be registered before the disconnect"
         );
 
-        server.handle_inbound(
-            Inbound::Disconnected {
-                connection: ConnectionId(1),
-            },
-            &mut |frame| panic!("Disconnected emits no frame, got {frame:?}"),
-        );
+        server.handle_inbound(Inbound::Disconnected {
+            connection: ConnectionId(1),
+        });
 
         assert!(
             !server.connections.live.contains_key(&ConnectionId(1)),
@@ -4527,7 +4799,7 @@ mod tests {
     use std::sync::mpsc::Sender;
 
     /// Shared state between a test and its [`InjectingIngredients`]-built provider: the inbox
-    /// sender (filled in after `Server::connect_controls`, which cannot run until the server —
+    /// sender (filled in after `Server::inbound_sender`, which cannot run until the server —
     /// and therefore the ingredients — exists) and the control frames to inject into it from
     /// INSIDE the running turn (during step 0's `Provider::stream`, i.e. strictly before the
     /// step-1 boundary poll). This is the deterministic mid-turn injection seam: the frames
@@ -4720,9 +4992,7 @@ mod tests {
             }),
             Box::new(hephaestus_core::FixedClock::new(0)),
         );
-        let tx = server
-            .connect_controls()
-            .expect("with_controls always has an inbox");
+        let tx = server.inbound_sender();
         *injection.tx.lock().unwrap() = Some(tx);
         server.attach_control_writer(frames_tx.clone());
         // Task 10: a controls-bearing server substitutes `ChannelApprover` for the
