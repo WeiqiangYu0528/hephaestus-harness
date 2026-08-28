@@ -359,6 +359,7 @@ dependencies = [
 name = "hephaestus-gateway"
 version = "0.1.0"
 dependencies = [
+ "hephaestus-core",
  "hephaestus-events",
  "hephaestus-protocol",
  "hephaestus-server",

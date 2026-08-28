@@ -1,11 +1,17 @@
 #!/usr/bin/env python3
-"""Enforce the crate dependency graph (docs/design.md 4.2).
+"""Enforce the crate dependency graph (docs/design.md 4.2) and the `web/` import graph
+(docs/design/web-client.md §2.4, web-client-plan.md Task 1).
 
 Crate boundaries are the architecture's enforcement mechanism: a crate may only
-depend on the internal crates listed here. Run in CI and before commits.
+depend on the internal crates listed here. `web/` has no crate boundary — a browser
+bundle is one linkage unit — so its half of this script walks `web/package.json` and
+`web/src/` instead, the direct TypeScript analogue. Run in CI and before commits.
 Exit code 0 = clean, 1 = violation.
 """
 
+import json
+import os
+import re
 import sys
 import tomllib
 from pathlib import Path
@@ -50,6 +56,18 @@ DEV_ALLOWED: dict[str, set[str]] = {
     # (approval modal, Esc-interrupt, mid-turn steer) need a scripted provider that issues a
     # real `bash date` call — `EchoIngredients` never issues one.
     "tui": {"server", "core"},
+    # gateway is dev-only `core` for the SAME reason as tui above: `AgentIngredients`'s
+    # signature names `core` types that `server` does not re-export, and gateway's tests need a
+    # provider that actually proposes a tool call — `EchoIngredients`'s own provider never does.
+    # web-client-plan.md Task 2 (Amendment 4) already schedules this exact row, for
+    # `examples/scripted_daemon.rs` (gateway-crate.md §1.2). It lands here early, ahead of that
+    # task, because commit fb00eab fixed a daemon-crash bug (`Listener::run` admitting a
+    # connection without calling `Server::attach_control_writer`, so `ControlInbox::send`
+    # panicked the dispatch thread the instant a turn asked for approval) that no gateway test
+    # could otherwise catch: with no `core` edge at all, no gateway test could build an
+    # `AgentIngredients` whose provider ever requests one. `core` stays dev-only — no `gateway`
+    # runtime code may name a `core` type.
+    "gateway": {"core"},
 }
 
 # The single source of truth for allowed EXTERNAL (non-`hephaestus-`) dependencies.
@@ -129,8 +147,11 @@ EXTERNAL: dict[str, set[str]] = {
 PREFIX = "hephaestus-"
 
 
-def main() -> int:
-    root = Path(__file__).resolve().parent.parent
+def check_crates(root: Path) -> tuple[list[str], int]:
+    """The Rust half: `ALLOWED` + `DEV_ALLOWED` + `EXTERNAL` against every `crates/*/Cargo.toml`.
+    Unchanged in behaviour from before `web/`'s half existed — only lifted out of `main` so both
+    halves can be run and reported from one place (Constraint 25's single `check_boundaries.py`
+    invocation covering both languages)."""
     failures = []
     seen = set()
 
@@ -179,13 +200,331 @@ def main() -> int:
     for crate in sorted(set(EXTERNAL) - seen):
         failures.append(f"{crate}: declared in EXTERNAL map but missing from crates/")
 
-    if failures:
+    return failures, len(seen)
+
+
+# ---------------------------------------------------------------------------------------------
+# The `web/` half (web-client-plan.md Task 1; docs/design/web-client.md §2.4).
+#
+# `web/` is not a crate and has no `Cargo.toml` for the Rust half above to see — a browser
+# bundle is ONE linkage unit, so the two mechanisms above (a dependency map keyed by crate name,
+# a manifest per crate) do not apply directly. What replaces them: `WEB_EXTERNAL` reads
+# `web/package.json` the way `EXTERNAL` reads a `Cargo.toml`; `WEB_LAYERS` reads `import`
+# statements under `web/src/` the way `ALLOWED` reads `[dependencies]` tables — there is no
+# per-directory manifest to parse, so this script walks source text instead. Both are edited
+# deliberately in the same commit as any change that needs them, exactly like `ALLOWED` and
+# `EXTERNAL` above.
+# ---------------------------------------------------------------------------------------------
+
+# The allowed npm dependencies, split `dependencies` / `devDependencies` — the direct analogue
+# of `EXTERNAL`. A package present in `web/package.json` but absent from the matching set here
+# fails the check. Seeded with exactly what web-client-plan.md Task 1 installs and nothing
+# speculative: `anser` arrives in Task 11, `@playwright/test` in Task 8 — each its own deliberate
+# map edit, in its own task, exactly as this comment on the Rust `EXTERNAL` map above already
+# requires of every crate's external dependency.
+WEB_EXTERNAL: dict[str, set[str]] = {
+    "dependencies": {"react", "react-dom"},
+    "devDependencies": {
+        "typescript",
+        "vite",
+        "@vitejs/plugin-react",
+        "tailwindcss",
+        "@tailwindcss/vite",
+        "vitest",
+        "eslint",
+        "@eslint/js",
+        "typescript-eslint",
+        "eslint-plugin-react-hooks",
+        "globals",
+        "@types/react",
+        "@types/react-dom",
+        "@types/node",
+    },
+}
+
+# The import graph inside `web/src/` (Global Constraint 14). TypeScript has no crate boundary,
+# so this is `ALLOWED`'s job, done by walking `import`/`export ... from` statements instead of
+# `[dependencies]` tables.
+#
+# CORRECTION TO CONSTRAINT 14 AS WRITTEN (web-client-plan.md's own known-defect #4): the spec
+# prose says `wire/` "may import nothing local," which — read literally — a *same-layer* import
+# would also violate. `ts-rs` (Task 4) commits generated files that import EACH OTHER
+# (`import type { ToolCallId } from "./ToolCallId"` from inside another file under
+# `wire/generated/`), which is a wire -> wire edge, not a cross-layer one. Every generated file
+# would fail Constraint 14 read literally, from Task 4 onward. The rule this script actually
+# enforces, and the only one that makes the committed generated tree possible, is
+# **no CROSS-layer imports** — a layer may always import from itself; the sets below name which
+# OTHER layers it may additionally reach. Same-layer edges are never checked against these sets
+# because they are not restricted at all.
+#
+# `notported/` is listed here (Constraint 14's own table already has it as a fifth row, and
+# Amendment 8 makes the same addition to web-client.md §2.4's copy of the table) even though
+# Task 1 does not create `web/src/notported/` — that directory is Task 17's own deliverable
+# (the `NOT_PORTED` parity table). This is deliberate, not an oversight: seeding
+# `web/src/notported/README.md` here would mean Task 1 creating a file Task 17's own "Files
+# created" list claims, which Constraint 26 ("do not implement outside the task's listed
+# files") argues against just as much as leaving `ui/`'s entry below pointing at an undeclared
+# layer would. The resolution — see `_check_web_layers` below — is that a directory
+# *declared* here but *absent* on disk is never a failure; only the reverse (a real directory
+# under `web/src/` that is NOT a key of this map) is. That is intentionally asymmetric with how
+# `check_crates` treats `ALLOWED`/`EXTERNAL` above (there, `declared but missing from crates/`
+# IS a failure) — every crate in `ALLOWED` already exists on disk today, so that symmetry costs
+# nothing; `notported/` genuinely does not exist yet for sixteen more tasks, and a check that
+# fails on the untouched, unbuilt state of a fresh checkout for that long is not a check anyone
+# will keep green — it will get silenced instead, which is the actual failure mode this script
+# exists to prevent.
+WEB_LAYERS: dict[str, set[str]] = {
+    "wire": set(),
+    "projection": {"wire"},
+    "runtime": {"wire", "projection"},
+    "ui": {"wire", "projection", "runtime", "notported"},
+    "notported": set(),
+}
+
+# Constraint 14's `ui/` row narrows `runtime/` further than the table above can express: ui/ may
+# reach only "the store's read+dispatch API," not `runtime/` wholesale. Task 7 names that
+# surface `web/src/runtime/store.ts`. Listed by module STEM (extension-agnostic — survives a
+# `.ts` -> `.tsx` rename) rather than by full path.
+UI_RUNTIME_ALLOWED_MODULES: set[str] = {"store"}
+
+# `new WebSocket`, `fetch(`, and any timer that could schedule a reconnect may appear only
+# under `runtime/` (Constraint 14). Constraint 14's prose singles out "`setTimeout` used for
+# retry" rather than every `setTimeout` — but a text-level scan cannot tell a retry timer from a
+# debounce by intent, and this repo has no legitimate non-retry use of a raw timer outside
+# `runtime/` today (Constraint 17: components never construct transports or retry loops at
+# all — anything timer-shaped belongs behind the store's API, not called directly). The
+# stricter, unconditional reading is what "walking import statements is a dozen lines" (Task 1's
+# own description of this mechanism) can actually implement; `setInterval` is folded in under
+# "any timer scheduling a reconnect" for the same reason. If a later task needs a legitimate
+# non-runtime timer, that is that task's finding to raise (Constraint 26), not a loophole to
+# leave here pre-emptively.
+FORBIDDEN_OUTSIDE_RUNTIME: list[tuple[str, re.Pattern[str]]] = [
+    ("new WebSocket(", re.compile(r"\bnew\s+WebSocket\s*\(")),
+    ("fetch(", re.compile(r"\bfetch\s*\(")),
+    ("setTimeout(", re.compile(r"\bsetTimeout\s*\(")),
+    ("setInterval(", re.compile(r"\bsetInterval\s*\(")),
+]
+
+# `projection/` may not import `react` (Constraint 14) — pure, no React, no IO (spec §5.1).
+# `react-dom` is banned for the same reason even though Constraint 14's prose names only
+# `react`: the ruling's stated purpose ("no React") plainly covers both halves of the package.
+_REACT_IMPORT_RE = re.compile(r"^react(-dom)?(/.*)?$")
+
+_FROM_IMPORT_RE = re.compile(r"\bfrom\s*(['\"])((?:\\.|(?!\1).)*)\1")
+_BARE_IMPORT_RE = re.compile(r"\bimport\s*(['\"])((?:\\.|(?!\1).)*)\1")
+_DYNAMIC_IMPORT_RE = re.compile(r"\bimport\s*\(\s*(['\"])((?:\\.|(?!\1).)*)\1")
+
+
+def _strip_comments(source: str) -> str:
+    """Removes `//` and `/* */` comments while leaving string/template literal CONTENTS
+    untouched, so a `//` inside a URL string (`"wss://…"`) or a stray `/*`-looking sequence
+    inside a string is never mistaken for a comment start. A small hand-rolled state machine
+    rather than a regex, because a regex cannot track "am I inside a string" across the file.
+
+    One known, accepted gap: a comment-*looking* sequence nested inside a template literal's
+    `${…}` interpolation is not stripped, because this function treats the whole backtick span
+    as string content rather than parsing the interpolated expression as code. Narrow enough
+    (nothing in this codebase's style nests a comment inside an interpolation) to accept rather
+    than write a real tokenizer for.
+    """
+    out: list[str] = []
+    i = 0
+    n = len(source)
+    in_string: str | None = None
+    while i < n:
+        c = source[i]
+        if in_string:
+            out.append(c)
+            if c == "\\" and i + 1 < n:
+                out.append(source[i + 1])
+                i += 2
+                continue
+            if c == in_string:
+                in_string = None
+            i += 1
+            continue
+        if c in ("'", '"', "`"):
+            in_string = c
+            out.append(c)
+            i += 1
+            continue
+        if c == "/" and i + 1 < n and source[i + 1] == "/":
+            j = source.find("\n", i)
+            if j == -1:
+                break
+            i = j
+            continue
+        if c == "/" and i + 1 < n and source[i + 1] == "*":
+            j = source.find("*/", i + 2)
+            i = (j + 2) if j != -1 else n
+            continue
+        out.append(c)
+        i += 1
+    return "".join(out)
+
+
+def _import_specifiers(comment_stripped_source: str) -> list[str]:
+    """Every module specifier a file names: `import … from "x"`, `export … from "x"`, a bare
+    `import "x"` side-effect import, and dynamic `import("x")`. Deliberately does not track
+    *where* the import statement starts — `from\\s*["']` is, in valid TypeScript, unambiguous:
+    the bare identifier `from` immediately followed by a string literal with no operator between
+    them cannot appear outside an import/export-from clause, so this needs no lookbehind for the
+    statement's start at all."""
+    specifiers: list[str] = []
+    for pattern in (_FROM_IMPORT_RE, _BARE_IMPORT_RE, _DYNAMIC_IMPORT_RE):
+        specifiers.extend(m.group(2) for m in pattern.finditer(comment_stripped_source))
+    return specifiers
+
+
+def _layer_of(path: Path, web_src: Path) -> str | None:
+    """Which declared layer `path` lives under, or `None` for a file directly under
+    `web/src/` (`main.tsx`, `constants.ts`) — the composition root, exempt from the cross-layer
+    rule by construction (Constraint 14's table only ever names the four/five layer
+    directories, never `web/src/` itself), and for a path outside `web/src/` entirely."""
+    try:
+        rel = path.relative_to(web_src)
+    except ValueError:
+        return None
+    if not rel.parts:
+        return None
+    first = rel.parts[0]
+    return first if first in WEB_LAYERS else None
+
+
+def _resolve_relative_import(importer_file: Path, specifier: str, web_src: Path) -> Path:
+    """Lexically joins `specifier` against `importer_file`'s directory and normalizes `..`/`.`
+    segments — no filesystem existence check, and deliberately so: a source file routinely omits
+    the extension (`./codec` for `codec.ts`), and this only needs to know which LAYER DIRECTORY
+    the path lands in, never whether a real file sits there."""
+    if specifier.startswith("/"):
+        joined = web_src / specifier.lstrip("/")
+    else:
+        joined = importer_file.parent / specifier
+    return Path(os.path.normpath(str(joined)))
+
+
+def _module_stem_under_layer(resolved: Path, web_src: Path, layer: str) -> str | None:
+    """The first path segment of `resolved` under `web_src / layer`, extension stripped —
+    `web/src/runtime/store.ts` and a same-target `web/src/runtime/store` specifier both yield
+    `"store"`, which is what lets `UI_RUNTIME_ALLOWED_MODULES` be extension-agnostic."""
+    try:
+        rel = resolved.relative_to(web_src / layer)
+    except ValueError:
+        return None
+    if not rel.parts:
+        return None
+    first = rel.parts[0]
+    suffix = Path(first).suffix
+    return first[: -len(suffix)] if suffix else first
+
+
+def _check_web_layers(web_src: Path) -> tuple[list[str], int]:
+    failures: list[str] = []
+
+    if not web_src.is_dir():
+        return [f"{web_src}: does not exist"], 0
+
+    # The presence-side half of "declared deliberately": an ACTUAL top-level directory under
+    # `web/src/` that is not a key of `WEB_LAYERS` fails. The inverse — `notported/` declared
+    # but not yet present — is NOT a failure; see `WEB_LAYERS`'s own comment for why the two
+    # are not symmetric here the way `ALLOWED`/`EXTERNAL` are for `crates/`.
+    for entry in sorted(web_src.iterdir()):
+        if entry.is_dir() and entry.name not in WEB_LAYERS:
+            failures.append(f"{entry}: undeclared layer directory — add it to WEB_LAYERS deliberately")
+
+    files_checked = 0
+    for path in sorted(web_src.rglob("*")):
+        if not path.is_file() or path.suffix not in (".ts", ".tsx"):
+            continue
+        files_checked += 1
+        layer = _layer_of(path, web_src)
+        stripped = _strip_comments(path.read_text(encoding="utf-8"))
+
+        if layer != "runtime":
+            for label, pattern in FORBIDDEN_OUTSIDE_RUNTIME:
+                if pattern.search(stripped):
+                    failures.append(f"{path}: `{label}` may appear only under runtime/ (Constraint 14)")
+
+        for specifier in _import_specifiers(stripped):
+            if layer == "projection" and _REACT_IMPORT_RE.match(specifier):
+                failures.append(f"{path}: projection/ may not import `{specifier}` (Constraint 14)")
+
+            if not (specifier.startswith(".") or specifier.startswith("/")):
+                continue  # a bare package specifier -- governed by WEB_EXTERNAL, not WEB_LAYERS
+
+            if layer is None:
+                continue  # main.tsx / constants.ts -- the composition root, unrestricted
+
+            resolved = _resolve_relative_import(path, specifier, web_src)
+            target_layer = _layer_of(resolved, web_src)
+            if target_layer is None or target_layer == layer:
+                continue  # outside any declared layer (e.g. "../constants"), or same-layer -- always fine
+
+            if target_layer not in WEB_LAYERS[layer]:
+                failures.append(
+                    f"{path}: {layer}/ may not import {target_layer}/ "
+                    f"(allowed: {sorted(WEB_LAYERS[layer]) or 'none'})"
+                )
+                continue
+
+            if layer == "ui" and target_layer == "runtime":
+                stem = _module_stem_under_layer(resolved, web_src, "runtime")
+                if stem not in UI_RUNTIME_ALLOWED_MODULES:
+                    failures.append(
+                        f"{path}: ui/ may only import runtime/'s read+dispatch API "
+                        f"({sorted(UI_RUNTIME_ALLOWED_MODULES)}), not runtime/{stem}"
+                    )
+
+    return failures, files_checked
+
+
+def check_web(web_root: Path) -> tuple[list[str], str]:
+    """The `web/` half: `WEB_EXTERNAL` against `web/package.json`, `WEB_LAYERS` (plus the two
+    forbidden-identifier rules) against every `.ts`/`.tsx` file under `web/src/`."""
+    package_json_path = web_root / "package.json"
+    if not package_json_path.is_file():
+        return [f"{package_json_path}: does not exist"], ""
+
+    with open(package_json_path, encoding="utf-8") as f:
+        package_json = json.load(f)
+
+    failures: list[str] = []
+    dep_count = 0
+    for section, label in (("dependencies", "dependency"), ("devDependencies", "dev-dependency")):
+        declared = WEB_EXTERNAL[section]
+        present = set(package_json.get(section) or {})
+        dep_count += len(present)
+        illegal = present - declared
+        for dep in sorted(illegal):
+            failures.append(f"web/package.json: illegal {label} on {dep} (allowed: {sorted(declared) or 'none'})")
+
+    layer_failures, files_checked = _check_web_layers(web_root / "src")
+    failures.extend(layer_failures)
+
+    summary = f"{dep_count} npm dependencies, {files_checked} source files"
+    return failures, summary
+
+
+def main() -> int:
+    root = Path(__file__).resolve().parent.parent
+
+    crate_failures, crate_count = check_crates(root)
+    if crate_failures:
         print("crate boundary violations:")
-        for f in failures:
+        for f in crate_failures:
             print(f"  - {f}")
-        return 1
-    print(f"crate boundaries OK ({len(seen)} crates)")
-    return 0
+    else:
+        print(f"crate boundaries OK ({crate_count} crates)")
+
+    web_failures, web_summary = check_web(root / "web")
+    if web_failures:
+        print("web boundary violations:")
+        for f in web_failures:
+            print(f"  - {f}")
+    else:
+        print(f"web boundaries OK ({web_summary})")
+
+    return 1 if (crate_failures or web_failures) else 0
 
 
 if __name__ == "__main__":

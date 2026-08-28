@@ -3700,7 +3700,9 @@ mod tests {
         let inbound_tx = server.inbound_sender();
         let id = ConnectionId::FIRST_REMOTE;
         let (writer, _frames) = mpsc::channel::<ServerMessage>();
-        inbound_tx.send(Inbound::Disconnected { connection: id }).unwrap();
+        inbound_tx
+            .send(Inbound::Disconnected { connection: id })
+            .unwrap();
         inbound_tx
             .send(Inbound::Connected {
                 connection: id,
@@ -4008,7 +4010,10 @@ mod tests {
                     let n = client_reader
                         .read_line(&mut l)
                         .expect("read from a live connection");
-                    assert!(n > 0, "connection closed before session/create was answered");
+                    assert!(
+                        n > 0,
+                        "connection closed before session/create was answered"
+                    );
                     let msg: ServerMessage = serde_json::from_str(l.trim())
                         .unwrap_or_else(|e| panic!("bad frame {l:?}: {e}"));
                     let session = match &msg {
@@ -4086,7 +4091,9 @@ mod tests {
                 dispatch_loop(&mut server, &pending)
             }));
 
-            let frames = client.join().expect("the client thread itself must not panic");
+            let frames = client
+                .join()
+                .expect("the client thread itself must not panic");
 
             // However this turn ended -- cleanly, or via the very panic this helper exists to
             // provoke -- release every clone of this connection's writer sender that only

@@ -30,3 +30,12 @@ serde_json.workspace = true
 # crate. The workspace's only TLS stack is rustls, reached by server → core → providers →
 # ureq — pre-existing and untouched here.
 tungstenite = { version = "0.28", default-features = false, features = ["handshake"] }
+
+[dev-dependencies]
+# DEV-ONLY (scripts/check_boundaries.py's `DEV_ALLOWED["gateway"] = {"core"}`; see that row's
+# comment). Lets this crate's OWN tests build a real `AgentIngredients` whose provider proposes
+# a tool call — needed to pin the fb00eab daemon-crash fix (`Listener::run` admitting a
+# connection without `Server::attach_control_writer`, so `ControlInbox::send` panicked the
+# dispatch thread on the first approval-shaped turn). No `gateway` runtime code may name a
+# `core` type; this edge never reaches the shipped artifact (dev-dependencies don't propagate).
+hephaestus-core.workspace = true
