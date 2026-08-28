@@ -4070,6 +4070,25 @@ mod tests {
         );
         let session = expect_session_created(&mut r);
 
+        // Subscribe BEFORE submitting. Protocol plan Task 6 made `approval/request` a broadcast
+        // to `Subscriptions::subscribers(&session)` (Ruling A4) rather than a send to the single
+        // attached writer, with deliberately NO implicit self-subscribe — so a client that
+        // submits a turn without subscribing is never told about the approval its own turn is
+        // blocked on, and that turn stalls until the approval times out. Every real client
+        // (REPL, TUI, the web client) subscribes first; this test did not, which is why it began
+        // failing the moment Task 6 landed rather than because of anything in the gateway.
+        wire_send(
+            &mut w,
+            wire_msg(
+                90,
+                hephaestus_protocol::Request::Subscribe {
+                    session: session.clone(),
+                    from_seq: hephaestus_events::Seq(0),
+                },
+            ),
+        );
+        expect_subscribed(&mut r);
+
         wire_send(
             &mut w,
             wire_msg(

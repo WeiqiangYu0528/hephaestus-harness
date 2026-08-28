@@ -4142,10 +4142,51 @@ mod tests {
                     }
                 };
 
+                // Plan Task 6 (Ruling A4, spec §1.5): `request_approval` now broadcasts
+                // `approval/request` to the session's SUBSCRIBERS, not unconditionally to
+                // whichever connection `attach_control_writer` wired up — subscribing is what
+                // gives this connection anywhere to receive the notification below, on EITHER
+                // branch (with or without `attach_control_writer`; see the two tests' own docs
+                // for why that call no longer decides this connection's approval delivery at
+                // all).
                 client_writer
                     .write_all(
                         line(
                             3,
+                            Request::Subscribe {
+                                session: session.clone(),
+                                from_seq: Seq(0),
+                            },
+                        )
+                        .as_bytes(),
+                    )
+                    .expect("write subscribe");
+                loop {
+                    let mut l = String::new();
+                    let n = client_reader
+                        .read_line(&mut l)
+                        .expect("read from a live connection");
+                    assert!(
+                        n > 0,
+                        "connection closed before stream/subscribe was answered"
+                    );
+                    let msg: ServerMessage = serde_json::from_str(l.trim())
+                        .unwrap_or_else(|e| panic!("bad frame {l:?}: {e}"));
+                    let subscribed = matches!(
+                        &msg,
+                        ServerMessage::Response(r)
+                            if matches!(&r.outcome, Outcome::Result(Response::Subscribed { .. }))
+                    );
+                    frames.push(msg);
+                    if subscribed {
+                        break;
+                    }
+                }
+
+                client_writer
+                    .write_all(
+                        line(
+                            4,
                             Request::SubmitTurn {
                                 session,
                                 content: vec![ContentBlock::text("run date")],
@@ -4154,7 +4195,13 @@ mod tests {
                         .as_bytes(),
                     )
                     .expect("write submit_turn");
-                drop(client_writer);
+                // Deliberately NOT dropped here (plan Task 5, spec §1.8): this connection is
+                // the ONLY one in this rig, so an EOF now would be the WHOLE connection set
+                // going idle — a real, honest disconnect that would correctly end the turn
+                // before the approval round trip this test wants to observe. `client_writer`
+                // drops with this closure once the bounded read loop below finishes, which is
+                // late enough that it can no longer race the notification either test is
+                // looking for.
 
                 // Bounded, not `read_line`'s own unbounded block (this is defect 6's exact
                 // lesson, applied here too): pre-fix, the writer thread that would carry an
@@ -4235,26 +4282,52 @@ mod tests {
         })
     }
 
-    /// **The panic (round 3A packet, defect 1, probes A/B).** `spawn_connection` +
-    /// `dispatch_loop`, no `attach_control_writer` call -- exactly `gateway::Listener::run`'s
-    /// pre-fix admission shape -- panics the dispatch thread the instant this turn's `bash
-    /// date` call asks for approval.
+    /// **UPDATED by plan Task 6 (spec §1.5's per-connection `send_to`), strengthened rather
+    /// than weakened.** Originally (round 3A packet, defect 1, probes A/B) this pinned that
+    /// `spawn_connection` + `dispatch_loop` with no `attach_control_writer` call -- exactly
+    /// `gateway::Listener::run`'s pre-fix admission shape -- panicked the dispatch thread the
+    /// instant this turn's `bash date` call asked for approval: `ControlInbox`'s single
+    /// `writer` field carried EVERY connection's mid-turn acks back then, so a REMOTE
+    /// connection's approval request could only ever reach the wire through that ONE slot,
+    /// which nothing but `attach_control_writer` ever populated.
+    ///
+    /// Task 6 deletes that failure mode structurally, not by accident: `ControlInbox::send_to`
+    /// now routes a non-`LOCAL` connection's frames through ITS OWN entry in the turn-scoped
+    /// `Connections` share -- populated automatically by the real `Inbound::Connected`
+    /// `spawn_connection` already sends, independent of `attach_control_writer`, which is now
+    /// `ConnectionId::LOCAL`'s own dedicated slot and nobody else's (see `ControlInbox::writer`'s
+    /// own doc). `FIRST_REMOTE` here IS a gateway-shaped connection, never `LOCAL`, so it was
+    /// never reachable through `attach_control_writer` to begin with post-Task-6 -- the ONE
+    /// remaining precondition is Ruling A4's own (subscribed to the session, which
+    /// `run_one_simulated_admission` now does for both branches). This test now pins the
+    /// strengthened property directly: the approval request reaches this connection
+    /// EITHER way, proving `attach_control_writer` no longer gates it at all.
     #[test]
-    fn gateway_shaped_admission_without_attach_control_writer_panics_on_approval() {
-        let panicked = run_one_simulated_admission(false).expect_err(
-            "spawn_connection + dispatch_loop with no attached control writer must panic once \
-             the turn asks for approval -- this is probes A/B's exact failure",
+    fn gateway_shaped_admission_without_attach_control_writer_still_serves_the_approval_request() {
+        let frames = run_one_simulated_admission(false).expect(
+            "spawn_connection + dispatch_loop must not panic for a REMOTE connection even \
+             without attach_control_writer -- plan Task 6 routes it through its own \
+             `Connections` entry instead, which `attach_control_writer` was never the source \
+             of",
         );
         assert!(
-            panicked.contains("a control writer must be attached"),
-            "expected controls.rs's own panic message, got: {panicked:?}"
+            frames.iter().any(|m| matches!(
+                m,
+                ServerMessage::Notification(n)
+                    if matches!(n.notification, Notification::ApprovalRequest { .. })
+            )),
+            "expected an ApprovalRequest notification to reach a subscribed REMOTE connection \
+             even with no control writer ever attached: {frames:?}"
         );
     }
 
-    /// **The fix (round 3A packet, defect 1, probe C).** The identical input,
-    /// `attach_control_writer` called right after `spawn_connection` -- exactly
-    /// `gateway::Listener::run`'s fixed admission shape -- and the same turn instead delivers
-    /// the approval notification instead of taking the dispatch thread down.
+    /// **The fix (round 3A packet, defect 1, probe C), kept as the `attach: true` sibling of
+    /// the strengthened test above.** `gateway::Listener::run`'s actual (fixed) admission shape
+    /// -- `attach_control_writer` called right after `spawn_connection` -- also delivers the
+    /// approval notification, exactly as production does. Post-Task-6 this call is redundant
+    /// for a REMOTE connection's OWN delivery (its sibling test above proves the notification
+    /// reaches it either way), but asserting it here too costs nothing and keeps this pair
+    /// symmetric with the real admission code path.
     #[test]
     fn gateway_shaped_admission_with_attach_control_writer_serves_the_approval_request() {
         let frames = run_one_simulated_admission(true).expect(

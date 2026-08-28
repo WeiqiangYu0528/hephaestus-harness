@@ -13,7 +13,7 @@ use std::path::Path;
 use std::rc::Rc;
 
 use hephaestus_events::{
-    ContentBlock, EventBody, JournalEvent, Seq, SessionId, ShadowReplacement, SurfaceEvent,
+    ContentBlock, Event, EventBody, JournalEvent, Seq, SessionId, ShadowReplacement, SurfaceEvent,
     Timestamp, ToolOutcome, TurnId, TurnTrigger,
 };
 use hephaestus_protocol::{
@@ -43,7 +43,10 @@ use hephaestus_core::RecordingApprover;
 // call.
 pub use hephaestus_core::{Clock as CoreClock, SystemClock as CoreSystemClock};
 
-use crate::controls::{ChannelApprover, ControlInbox, Inbound, InboundChannel, LiveControls};
+use crate::controls::{
+    ChannelApprover, ControlInbox, Inbound, InboundChannel, LiveControls, PendingApproval,
+    TurnShares,
+};
 use crate::store::{SessionStore, StoreError};
 use crate::subscriptions::{ConnectionId, Subscriptions};
 
@@ -305,8 +308,9 @@ struct ConnectionState {
 
 impl Connections {
     /// Starts with exactly one entry: `ConnectionId::LOCAL`, no writer, not handshaken — see
-    /// the type's own doc comment for why.
-    fn new() -> Self {
+    /// the type's own doc comment for why. `pub(crate)` since plan Task 5:
+    /// `controls.rs`'s own tests build a turn-scoped share directly, off any real `Server`.
+    pub(crate) fn new() -> Self {
         let mut live = BTreeMap::new();
         live.insert(
             ConnectionId::LOCAL,
@@ -338,8 +342,10 @@ impl Connections {
     /// would answer its very next request `NotInitialized` (breaking Global Constraint 11's
     /// "byte-identical for a one-connection server") — and installs a writer on `LOCAL`, which
     /// under Task 4's fan-out means a frame meant for `LOCAL` is delivered twice: once via
-    /// `handle`'s own collector `emit`, once via this newly-live writer.
-    fn connect(
+    /// `handle`'s own collector `emit`, once via this newly-live writer. `pub(crate)` since
+    /// plan Task 5: `controls.rs`'s own tests build a realistic turn-scoped `Connections`
+    /// directly, off any real `Server`.
+    pub(crate) fn connect(
         &mut self,
         connection: ConnectionId,
         writer: std::sync::mpsc::Sender<ServerMessage>,
@@ -367,7 +373,9 @@ impl Connections {
     /// `Server::local_writer` instead — this method is not the right place to special-case it,
     /// because callers that only ever mean "a REAL, OTHER connection" (eviction included)
     /// would otherwise need to re-exclude `LOCAL` themselves.
-    fn writer_of(
+    /// `pub(crate)` since plan Task 6: `ControlInbox::send_to` (controls.rs) needs this same
+    /// lookup for its own per-connection routing.
+    pub(crate) fn writer_of(
         &self,
         connection: ConnectionId,
     ) -> Option<std::sync::mpsc::Sender<ServerMessage>> {
@@ -376,11 +384,14 @@ impl Connections {
 
     /// `true` once no REAL connection remains live — `transport::dispatch_loop`'s termination
     /// predicate (plan Task 4, Amendment 3: spec §1.8's predicate applied to the loop rather
-    /// than the turn). Not "the map is empty": `live` always keeps its permanent `LOCAL` row
-    /// (Fix 5), so a literal emptiness check could never fire. `LOCAL` counts through
-    /// `local_connected` instead, which real `Connected`/`Disconnected` traffic for `LOCAL`
-    /// still toggles even though the registry row it would otherwise occupy never changes.
-    fn is_idle(&self) -> bool {
+    /// than the turn), and (plan Task 5) `ControlInbox::evict`'s predicate for
+    /// `ControlEvent::Disconnected`, applied to the turn instead. Not "the map is empty":
+    /// `live` always keeps its permanent `LOCAL` row (Fix 5), so a literal emptiness check
+    /// could never fire. `LOCAL` counts through `local_connected` instead, which real
+    /// `Connected`/`Disconnected` traffic for `LOCAL` still toggles even though the registry
+    /// row it would otherwise occupy never changes. `pub(crate)` since plan Task 5, for
+    /// `ControlInbox::evict`'s own read of the same predicate.
+    pub(crate) fn is_idle(&self) -> bool {
         !self.local_connected && self.live.keys().all(|&id| id == ConnectionId::LOCAL)
     }
 
@@ -432,8 +443,9 @@ impl Connections {
     /// would hit `handshaken`/`set_handshaken`'s missing-registration case (Fix 4) instead of
     /// the entry a real `initialize` already built, quietly downgrading a handshaken
     /// connection back to a fresh one. Refused here, at the mutation site, rather than relying
-    /// on Fix 4's safety net one layer down to make the downgrade harmless.
-    fn disconnect(&mut self, connection: ConnectionId) -> bool {
+    /// on Fix 4's safety net one layer down to make the downgrade harmless. `pub(crate)` since
+    /// plan Task 6: `ControlInbox::evict` (controls.rs) needs this same eviction mid-turn.
+    pub(crate) fn disconnect(&mut self, connection: ConnectionId) -> bool {
         if connection == ConnectionId::LOCAL {
             self.local_connected = false;
             return false;
@@ -477,12 +489,27 @@ impl Connections {
 /// this task (docs/design/protocol-amendments-gui.md §1.3, plan Task 3): `Connections` starts,
 /// and until Task 4's transport seam exists stays, holding only `ConnectionId::LOCAL`.
 pub struct Server {
-    store: SessionStore,
-    subs: Subscriptions,
+    /// `Some` outside a turn; `.take()`n by `dispatch_submit_turn`/`finish_create_session`
+    /// (plan Task 5, spec §1.4) into a turn-scoped `Rc<RefCell<SessionStore>>` — the same
+    /// share `StoreSink` and `subscribe_at_seam`/`initialize_at_seam` (invoked mid-turn through
+    /// `ControlInbox::classify_mid_turn`) both borrow dynamically, since `StoreSink` already
+    /// holds an exclusive static `&mut` for the turn's whole duration and nothing else could
+    /// reach it otherwise. Restored to plain ownership (`Rc::try_unwrap`) the instant the
+    /// borrowing call returns — never left `None` outside that one synchronous call, and
+    /// `handle_emit` is not reentrant, so no OTHER `Server` method ever observes it `None`.
+    store: Option<SessionStore>,
+    /// Same discipline as `store`, for the same reason: `subscribe_at_seam`'s mid-turn call
+    /// site needs to record a subscription while `StoreSink` (held by the running `Agent`)
+    /// already borrows this turn-scoped.
+    subs: Option<Subscriptions>,
     /// Every live connection's registry entry — writer channel and per-connection handshake
     /// state. `Server::handshaken` used to live here as a single process-wide bool; it moved
     /// into `ConnectionState` (plan Task 3) because two clients handshake independently.
-    connections: Connections,
+    /// `Option`-taken for a turn's duration for the same reason as `store`/`subs` above:
+    /// `initialize_at_seam`/`subscribe_at_seam` and `ControlInbox`'s own per-connection
+    /// `send_to`/eviction (plan Task 5/6) need to reach it while `StoreSink` also holds a
+    /// turn-scoped share.
+    connections: Option<Connections>,
     /// The capability split, decided at construction (spec §6.4.6) and advertised at
     /// `initialize`; every dispatch after that consults it uniformly for
     /// `ErrorData::NotYetServed` (spec §7). Bare constructions advertise `v1_without_loop`;
@@ -529,9 +556,9 @@ impl Server {
     /// seam defaults to "fail loudly" rather than a real HTTP client.
     pub fn new(store: SessionStore) -> Self {
         Server {
-            store,
-            subs: Subscriptions::new(),
-            connections: Connections::new(),
+            store: Some(store),
+            subs: Some(Subscriptions::new()),
+            connections: Some(Connections::new()),
             capabilities: Capabilities::v1_without_loop(),
             ingredients: Box::new(NoProvidersConfigured),
             clock: Box::new(CoreSystemClock),
@@ -549,9 +576,9 @@ impl Server {
         clock: Box<dyn CoreClock>,
     ) -> Self {
         Server {
-            store,
-            subs: Subscriptions::new(),
-            connections: Connections::new(),
+            store: Some(store),
+            subs: Some(Subscriptions::new()),
+            connections: Some(Connections::new()),
             capabilities: Capabilities::v1_without_loop(),
             ingredients,
             clock,
@@ -577,16 +604,54 @@ impl Server {
         clock: Box<dyn CoreClock>,
     ) -> Self {
         Server {
-            store,
-            subs: Subscriptions::new(),
-            connections: Connections::new(),
+            store: Some(store),
+            subs: Some(Subscriptions::new()),
+            connections: Some(Connections::new()),
             capabilities: Capabilities::v1_with_controls(),
             ingredients,
             clock,
-            controls: Some(ControlInbox::new()),
+            controls: Some(ControlInbox::new(Capabilities::v1_with_controls())),
             bare_inbound: None,
             local_writer: None,
         }
+    }
+
+    /// The store outside a turn (`Option`-taken during one, see the field's own doc). Panics
+    /// only if called while it is on loan — `handle_emit` is not reentrant, so no dispatch
+    /// path can ever observe that.
+    fn store(&self) -> &SessionStore {
+        self.store
+            .as_ref()
+            .expect("store is Some whenever no turn is in progress (plan Task 5)")
+    }
+
+    /// Mutable counterpart of [`Server::store`].
+    fn store_mut(&mut self) -> &mut SessionStore {
+        self.store
+            .as_mut()
+            .expect("store is Some whenever no turn is in progress (plan Task 5)")
+    }
+
+    /// Mutable counterpart of the (unused, and so not defined) immutable `subs` accessor —
+    /// every existing call site needs `&mut Subscriptions`.
+    fn subs_mut(&mut self) -> &mut Subscriptions {
+        self.subs
+            .as_mut()
+            .expect("subs is Some whenever no turn is in progress (plan Task 5)")
+    }
+
+    /// The connection registry outside a turn — see [`Server::store`]'s doc for the pattern.
+    fn connections(&self) -> &Connections {
+        self.connections
+            .as_ref()
+            .expect("connections is Some whenever no turn is in progress (plan Task 5)")
+    }
+
+    /// Mutable counterpart of [`Server::connections`].
+    fn connections_mut(&mut self) -> &mut Connections {
+        self.connections
+            .as_mut()
+            .expect("connections is Some whenever no turn is in progress (plan Task 5)")
     }
 
     /// A clonable sender onto the ONE inbound channel this `Server` owns for its whole life
@@ -659,7 +724,7 @@ impl Server {
     /// never racing a stale `true` left over from a PRIOR `serve` call on the same `Server`.
     /// `pub(crate)`: only `transport::serve`, in this same crate, ever needs to call it.
     pub(crate) fn reset_local_handshake(&mut self) {
-        self.connections.reset_local_handshake();
+        self.connections_mut().reset_local_handshake();
     }
 
     /// The dispatch loop's blocking point (spec §6.4.3; plan Task 4 makes this work for a bare
@@ -683,7 +748,7 @@ impl Server {
     /// [`Connections::is_idle`] for what "idle" means given `ConnectionId::LOCAL`'s permanent
     /// registry row.
     pub(crate) fn connections_idle(&self) -> bool {
-        self.connections.is_idle()
+        self.connections().is_idle()
     }
 
     /// `connection`'s own writer (plan Task 4, resolving the Amendment 12 hazard:
@@ -700,7 +765,7 @@ impl Server {
         if connection == ConnectionId::LOCAL {
             self.local_writer.clone()
         } else {
-            self.connections.writer_of(connection)
+            self.connections().writer_of(connection)
         }
     }
 
@@ -741,7 +806,7 @@ impl Server {
                 if connection == ConnectionId::LOCAL {
                     self.attach_control_writer(writer.clone());
                 }
-                self.connections.connect(connection, writer);
+                self.connections_mut().connect(connection, writer);
             }
             Inbound::Frame { connection, msg } => {
                 // Constraint 9's discipline, applied to this seam too: nothing here holds a
@@ -762,9 +827,9 @@ impl Server {
                     None => self.handle_emit(connection, msg, &mut |_frame| {}),
                 }
                 if send_failed {
-                    self.connections.disconnect(connection);
+                    self.connections_mut().disconnect(connection);
                     if connection != ConnectionId::LOCAL {
-                        self.subs.drop_connection(connection);
+                        self.subs_mut().drop_connection(connection);
                     }
                 }
             }
@@ -776,14 +841,14 @@ impl Server {
                 if let Some(writer) = self.writer_for(connection)
                     && writer.send(error_frame(id, error)).is_err()
                 {
-                    self.connections.disconnect(connection);
+                    self.connections_mut().disconnect(connection);
                     if connection != ConnectionId::LOCAL {
-                        self.subs.drop_connection(connection);
+                        self.subs_mut().drop_connection(connection);
                     }
                 }
             }
             Inbound::Disconnected { connection } => {
-                self.connections.disconnect(connection);
+                self.connections_mut().disconnect(connection);
                 // `LOCAL`'s subscriptions are permanent, matching its permanent registration
                 // (Fix 5): a `serve` call's EOF must not un-subscribe a session a LATER `serve`
                 // call on the same bare `Server` is still meant to watch. The handshake is a
@@ -795,7 +860,7 @@ impl Server {
                 // requires a fresh `initialize` on every one, even though a subscription
                 // started on an earlier one is still meant to be watched.
                 if connection != ConnectionId::LOCAL {
-                    self.subs.drop_connection(connection);
+                    self.subs_mut().drop_connection(connection);
                 }
             }
         }
@@ -865,7 +930,7 @@ impl Server {
             return;
         };
 
-        if !self.connections.handshaken(from) {
+        if !self.connections().handshaken(from) {
             match request {
                 Request::Initialize {
                     protocol_version, ..
@@ -910,11 +975,10 @@ impl Server {
         self.route(from, id, request, emit);
     }
 
-    /// Handles the handshake itself: version check, then flips `from`'s handshake flag. That
-    /// flag moved off `Server` onto `ConnectionState` in plan Task 3
-    /// (docs/design/protocol-amendments-gui.md §1.3): two clients handshake independently, so
-    /// a second `initialize` on ONE connection is `BadFrame` while another connection's is
-    /// still its first.
+    /// Handles the handshake itself: thin wrapper over [`initialize_at_seam`] (plan Task 5),
+    /// which is ALSO called by `ControlInbox::classify_mid_turn` on a controls-bearing server
+    /// (spec §1.4) — one definition, so a second connection's `initialize` mid-turn cannot
+    /// drift from the idle path's.
     fn initialize(
         &mut self,
         from: ConnectionId,
@@ -922,27 +986,15 @@ impl Server {
         protocol_version: u32,
         emit: &mut dyn FnMut(ServerMessage),
     ) {
-        if protocol_version != PROTOCOL_VERSION {
-            emit(error_data(
-                Some(id),
-                ErrorData::VersionMismatch {
-                    which: VersionKind::Protocol,
-                    found: protocol_version,
-                    expected: PROTOCOL_VERSION,
-                },
-            ));
-            return;
-        }
-        self.connections.set_handshaken(from);
-        emit(ok(
-            Some(id),
-            Response::Initialized {
-                protocol_version: PROTOCOL_VERSION,
-                server_version: env!("CARGO_PKG_VERSION").to_string(),
-                schema_version: hephaestus_events::SCHEMA_VERSION,
-                capabilities: self.capabilities.clone(),
-            },
-        ));
+        let capabilities = self.capabilities.clone();
+        initialize_at_seam(
+            self.connections_mut(),
+            &capabilities,
+            from,
+            id,
+            protocol_version,
+            emit,
+        );
     }
 
     /// Routes every post-handshake, capability-cleared request. Does NOT match on
@@ -986,12 +1038,15 @@ impl Server {
                 model,
                 parent,
                 forked_from,
-            } => match self.store.create_session(&cwd, &model, parent, forked_from) {
+            } => match self
+                .store_mut()
+                .create_session(&cwd, &model, parent, forked_from)
+            {
                 Ok((session, _next_seq)) => self.finish_create_session(id, session, &cwd, emit),
                 Err(e) => emit(store_error(Some(id), e, None)),
             },
 
-            Request::ResumeSession { session } => match self.store.resume(&session) {
+            Request::ResumeSession { session } => match self.store_mut().resume(&session) {
                 Ok((_next_seq, repaired)) => {
                     // Every repair mints real seqs (crash-recovery events actually appended to
                     // the log), so a watching subscriber must see them — same streaming
@@ -1008,7 +1063,7 @@ impl Server {
                     // the single-writer server. The repair notifications above already reflect
                     // real, committed work, so they stay emitted even if the summary read
                     // that follows fails.
-                    match self.store.session_summary(&session) {
+                    match self.store_mut().session_summary(&session) {
                         Ok(summary) => {
                             emit(ok(Some(id), Response::SessionResumed { summary, repaired }));
                         }
@@ -1019,14 +1074,14 @@ impl Server {
             },
 
             Request::ListSessions { limit, cwd } => {
-                match self.store.list_sessions(limit, cwd.as_deref()) {
+                match self.store_mut().list_sessions(limit, cwd.as_deref()) {
                     Ok(sessions) => emit(ok(Some(id), Response::Sessions { sessions })),
                     Err(e) => emit(store_error(Some(id), e, None)),
                 }
             }
 
             Request::CloseSession { session, reason } => {
-                match self.store.close_session(&session, reason) {
+                match self.store_mut().close_session(&session, reason) {
                     Ok(seq) => {
                         // `close_session` appends `SessionEnded` — a real mint, so a watching
                         // subscriber must see it before the response (spec amendment 39f6d6e).
@@ -1050,7 +1105,7 @@ impl Server {
                 self.dispatch_get_events_by_seq(id, session, seqs, emit)
             }
 
-            Request::GetContext { session } => match self.store.context(&session) {
+            Request::GetContext { session } => match self.store_mut().context(&session) {
                 Ok(ctx) => emit(ok(
                     Some(id),
                     Response::Context {
@@ -1111,14 +1166,14 @@ impl Server {
         events: Vec<EventDraft>,
         emit: &mut dyn FnMut(ServerMessage),
     ) {
-        let seqs = match self.store.append(&session, &events) {
+        let seqs = match self.store_mut().append(&session, &events) {
             Ok(seqs) => seqs,
             Err(e) => return emit(store_error(Some(id), e, Some(&session))),
         };
 
         self.notify_subscribers(&session, &seqs, emit);
         let next_seq = self
-            .store
+            .store()
             .log(&session)
             .expect("`append` just succeeded against this session, so it is loaded")
             .next_seq();
@@ -1159,18 +1214,42 @@ impl Server {
         // (spec §6.4.2) — for a watched session the notification precedes the response
         // exactly as the old post-call drain ordered it, and for the (usual) unwatched
         // create it emits nothing, exactly as before.
+        //
+        // `StoreSink` holds turn-scoped `Rc<RefCell<_>>` shares even here, off any actual
+        // turn (plan Task 5): its field types are uniform across both construction sites, and
+        // this one synchronous call is the whole loan — the shares are unwrapped back into
+        // plain ownership below the instant it returns, exactly like `dispatch_submit_turn`'s
+        // (longer-lived) loan.
+        let store_share = Rc::new(RefCell::new(
+            self.store
+                .take()
+                .expect("store is Some outside a turn (plan Task 5)"),
+        ));
+        let subs_share = Rc::new(RefCell::new(
+            self.subs
+                .take()
+                .expect("subs is Some outside a turn (plan Task 5)"),
+        ));
+        let connections_share = Rc::new(RefCell::new(
+            self.connections
+                .take()
+                .expect("connections is Some outside a turn (plan Task 5)"),
+        ));
         let preamble_result = {
             let clock = self.clock.as_ref();
             let mut sink = StoreSink::new(
-                &mut self.store,
-                &mut self.subs,
-                &mut self.connections,
+                Rc::clone(&store_share),
+                Rc::clone(&subs_share),
+                Rc::clone(&connections_share),
                 self.local_writer.clone(),
                 emit,
                 session.clone(),
             );
             hephaestus_core::session::author_preamble(&mut sink, clock, prompt, &tools)
         };
+        self.store = Some(unwrap_turn_share(store_share));
+        self.subs = Some(unwrap_turn_share(subs_share));
+        self.connections = Some(unwrap_turn_share(connections_share));
 
         if let Err(sink_err) = preamble_result {
             emit(error_data(Some(id), map_sink_error(sink_err, session)));
@@ -1185,7 +1264,7 @@ impl Server {
         // corruption `session_summary`'s pairing checks exist to catch, so this goes through
         // the ordinary `store_error` path like every other fallible store call rather than
         // `.expect`ing it away.
-        match self.store.session_summary(&session) {
+        match self.store_mut().session_summary(&session) {
             Ok(summary) => emit(ok(Some(id), Response::SessionCreated { summary })),
             Err(e) => emit(store_error(Some(id), e, Some(&session))),
         }
@@ -1205,7 +1284,7 @@ impl Server {
         content: Vec<ContentBlock>,
         emit: &mut dyn FnMut(ServerMessage),
     ) {
-        let summary = match self.store.session_summary(&session) {
+        let summary = match self.store_mut().session_summary(&session) {
             Ok(summary) => summary,
             Err(e) => return emit(store_error(Some(id), e, Some(&session))),
         };
@@ -1231,6 +1310,42 @@ impl Server {
         };
 
         let clock = self.clock.as_ref();
+        // Plan Task 5: store, subs, and connections move into turn-scoped `Rc<RefCell<_>>`
+        // shares — the SAME mechanism `self.controls` already used (below) — so a mid-turn
+        // `initialize`/`stream/subscribe`, reached through `ControlInbox::classify_mid_turn`,
+        // can borrow them dynamically without a second, conflicting `&mut` alias of what
+        // `StoreSink` (built below) already holds statically for the turn's whole duration.
+        // `unwrap_turn_share` restores plain ownership once every clone (`StoreSink`'s, and —
+        // on a controls-bearing server — `TurnContext`'s) has dropped, at the bottom of this
+        // function; no `Server` method other than this one and `finish_create_session` (which
+        // does the identical dance, off any actual turn) ever observes these fields `None`.
+        let store_share = Rc::new(RefCell::new(
+            self.store
+                .take()
+                .expect("store is Some outside a turn (plan Task 5)"),
+        ));
+        let subs_share = Rc::new(RefCell::new(
+            self.subs
+                .take()
+                .expect("subs is Some outside a turn (plan Task 5)"),
+        ));
+        let connections_share = Rc::new(RefCell::new(
+            self.connections
+                .take()
+                .expect("connections is Some outside a turn (plan Task 5)"),
+        ));
+        // Bundled for `LiveControls`/`ChannelApprover` (plan Task 5) — see `TurnShares`'s own
+        // doc (controls.rs) for why they carry these rather than `ControlInbox`/`TurnContext`
+        // doing so: both are purely local to this stack frame, handed to a purely local
+        // `core::Agent`, and never stored back into `self` — so an `Rc` field on THEM costs
+        // nothing, unlike one on `ControlInbox` (a permanent `Server` field), which would make
+        // `Server` unconditionally `!Send` and break `transport::dispatch_loop`'s cross-thread
+        // spawn (Global Constraint 8).
+        let shares = TurnShares {
+            store: Rc::clone(&store_share),
+            subs: Rc::clone(&subs_share),
+            connections: Rc::clone(&connections_share),
+        };
         // The inner block scopes `sink` (and with it the reborrow of `emit`): the turn's
         // outcome is carried out of the block so the response/error below can use `emit`
         // again once the sink's borrows have ended.
@@ -1238,14 +1353,12 @@ impl Server {
         // The control seam (server-split-plan Tasks 7 and 10, spec §6.4.5): on an
         // inbox-bearing server, the turn's context — session and the session's configured
         // `DrainMode`, for §6.4.5b's drain ruling — is captured into the inbox before the
-        // turn, and the inbox is moved into a turn-scoped `Rc<RefCell<_>>` share consumed at
-        // the turn's two blocking seams: `LiveControls` (the boundary poll, wired through
-        // `Agent::set_controls`) and `ChannelApprover` (the approval wait, substituted below
-        // for the ingredients-built approver — §6.4.5a). The share is disjoint from the
-        // sink's borrows (`self.store`/`self.subs`/`emit`), so mid-turn acks travel the
-        // inbox's own writer sender rather than a second borrow of `emit`; it never crosses
-        // a thread, and it is unwrapped back into `self.controls` the moment the turn
-        // returns.
+        // turn, and the inbox itself is moved into a turn-scoped `Rc<RefCell<_>>` share
+        // consumed at the turn's two blocking seams: `LiveControls` (the boundary poll, wired
+        // through `Agent::set_controls`) and `ChannelApprover` (the approval wait, substituted
+        // below for the ingredients-built approver — §6.4.5a), each carrying its own clone of
+        // `shares` alongside. Neither share ever crosses a thread, and both are unwrapped back
+        // into plain ownership the moment the turn returns.
         let drain_mode = cfg.drain_mode;
         let shared = self.controls.take().map(|mut inbox| {
             inbox.begin_turn(session.clone(), drain_mode);
@@ -1259,17 +1372,19 @@ impl Server {
         let approver: Box<dyn Approver> = match shared.as_ref() {
             Some(shared) => Box::new(ChannelApprover {
                 inbox: Rc::clone(shared),
+                shares: shares.clone(),
             }),
             None => approver,
         };
         let outcome = {
             let mut live = shared.as_ref().map(|shared| LiveControls {
                 inbox: Rc::clone(shared),
+                shares: shares.clone(),
             });
             let mut sink = StoreSink::new(
-                &mut self.store,
-                &mut self.subs,
-                &mut self.connections,
+                Rc::clone(&store_share),
+                Rc::clone(&subs_share),
+                Rc::clone(&connections_share),
                 self.local_writer.clone(),
                 emit,
                 session.clone(),
@@ -1288,19 +1403,20 @@ impl Server {
             }
         };
         if let Some(shared) = shared {
-            // Both turn-scoped clones (the agent's `ChannelApprover`, the `LiveControls`)
-            // died with the block above, so the unwrap is total; a failure here would be a
-            // leaked clone — a defect, not a runtime condition.
-            let mut inbox = match Rc::try_unwrap(shared) {
-                Ok(cell) => cell.into_inner(),
-                Err(_) => unreachable!(
-                    "every turn-scoped Rc clone of the control inbox is dropped before the \
-                     turn's outcome is reported"
-                ),
-            };
-            inbox.end_turn();
+            // Both turn-scoped clones of the control inbox (the agent's `ChannelApprover`,
+            // the `LiveControls`) died with the block above, so the unwrap is total; a
+            // failure here would be a leaked clone — a defect, not a runtime condition.
+            let mut inbox = unwrap_turn_share(shared);
+            inbox.end_turn(&shares);
             self.controls = Some(inbox);
         }
+        drop(shares);
+        // `StoreSink`'s own clones died with the block above, and (on a controls-bearing
+        // server) `TurnContext`'s died with `end_turn`'s `self.turn.take()` just above — the
+        // try_unwrap below is total for the same reason `self.controls`'s is.
+        self.store = Some(unwrap_turn_share(store_share));
+        self.subs = Some(unwrap_turn_share(subs_share));
+        self.connections = Some(unwrap_turn_share(connections_share));
 
         match outcome {
             Ok(Ok(reason)) => emit(ok(
@@ -1329,10 +1445,27 @@ impl Server {
         seqs: &[Seq],
         emit: &mut dyn FnMut(ServerMessage),
     ) {
+        // Three disjoint field borrows, taken via direct field syntax (never through the
+        // `store_mut`/`subs_mut`/`connections_mut` helpers, which are opaque method calls the
+        // borrow checker cannot see are disjoint) so all three can be live at once for this
+        // one call — the same reason `StoreSink`'s own fields are split borrows, not a single
+        // `&mut Server`.
+        let store = self
+            .store
+            .as_mut()
+            .expect("store is Some whenever no turn is in progress (plan Task 5)");
+        let subs = self
+            .subs
+            .as_mut()
+            .expect("subs is Some whenever no turn is in progress (plan Task 5)");
+        let connections = self
+            .connections
+            .as_mut()
+            .expect("connections is Some whenever no turn is in progress (plan Task 5)");
         fan_out_appended(
-            &mut self.store,
-            &mut self.subs,
-            &mut self.connections,
+            store,
+            subs,
+            connections,
             self.local_writer.as_ref(),
             session,
             seqs,
@@ -1353,13 +1486,13 @@ impl Server {
         emit: &mut dyn FnMut(ServerMessage),
     ) {
         let events = match self
-            .store
+            .store()
             .get_events(&session, from_seq, limit, kinds.as_deref())
         {
             Ok(events) => events,
             Err(e) => return emit(store_error(Some(id), e, Some(&session))),
         };
-        let next_seq = match self.store.session_summary(&session) {
+        let next_seq = match self.store().session_summary(&session) {
             Ok(summary) => summary.next_seq,
             Err(e) => return emit(store_error(Some(id), e, Some(&session))),
         };
@@ -1380,7 +1513,7 @@ impl Server {
         seqs: Vec<Seq>,
         emit: &mut dyn FnMut(ServerMessage),
     ) {
-        let events = match self.store.get_events_by_seq(&session, &seqs) {
+        let events = match self.store().get_events_by_seq(&session, &seqs) {
             Ok(events) => events,
             Err(e) => return emit(store_error(Some(id), e, Some(&session))),
         };
@@ -1401,24 +1534,19 @@ impl Server {
             ));
         }
 
-        let next_seq = match self.store.log(&session) {
+        let next_seq = match self.store().log(&session) {
             Ok(log) => log.next_seq(),
             Err(e) => return emit(store_error(Some(id), e, Some(&session))),
         };
         emit(ok(Some(id), Response::Events { events, next_seq }));
     }
 
-    /// `stream/subscribe` (spec §6.2): snapshot `next_seq`, read the historical range
-    /// `[from_seq, snapshot)`, THEN record the subscription — reordering the design's
-    /// "subscribe, then replay" steps is safe here (unlike a threaded server) because
-    /// `handle` runs to completion before any other append can happen; what matters is that
-    /// the two reads and the state change all happen within this one synchronous call, with
-    /// nothing else able to interleave. The `Subscribed` response always precedes the
-    /// historical notifications, matching the worked example (docs/design/server-crate.md
-    /// §8.1). If `from_seq >= snapshot` — including `from_seq` beyond the end of the log —
-    /// the historical range `[from_seq, snapshot)` is empty, never inverted: the
-    /// `from_seq < snapshot` guard below is what keeps this from ever querying (let alone
-    /// emitting) events below `from_seq` (spec amendment 39f6d6e).
+    /// `stream/subscribe`, the idle path: thin wrapper over [`subscribe_at_seam`] (plan
+    /// Task 5), which is ALSO called by `ControlInbox::classify_mid_turn` on a
+    /// controls-bearing server (spec §1.4) — one definition, so a mid-turn subscribe cannot
+    /// drift from this one (Task 7's acceptance criterion 6 is inherited from that sharing,
+    /// not reimplemented). See `subscribe_at_seam`'s own doc for the snapshot/replay/record
+    /// ordering.
     fn dispatch_subscribe(
         &mut self,
         from: ConnectionId,
@@ -1427,40 +1555,18 @@ impl Server {
         from_seq: Seq,
         emit: &mut dyn FnMut(ServerMessage),
     ) {
-        let summary = match self.store.session_summary(&session) {
-            Ok(summary) => summary,
-            Err(e) => return emit(store_error(Some(id), e, Some(&session))),
-        };
-        let snapshot = summary.next_seq;
-
-        let historical = if from_seq < snapshot {
-            let limit = u32::try_from(snapshot.0 - from_seq.0).unwrap_or(u32::MAX);
-            match self.store.get_events(&session, from_seq, limit, None) {
-                Ok(events) => events,
-                Err(e) => return emit(store_error(Some(id), e, Some(&session))),
-            }
-        } else {
-            Vec::new()
-        };
-
-        // Records the REAL requesting connection (plan Task 4; see `route`'s own doc for why
-        // this stopped being a safe placeholder the moment fan-out started reading it for
-        // real).
-        self.subs.subscribe(from, session.clone(), from_seq);
-
-        emit(ok(
-            Some(id),
-            Response::Subscribed {
-                session: session.clone(),
-                from_seq,
-            },
-        ));
-        for event in historical {
-            emit(notification(Notification::Event {
-                session: session.clone(),
-                event,
-            }));
-        }
+        // No turn can be running while `route` is on the call stack (`handle_emit` is not
+        // reentrant), so there is never a pending approval to replay here — Ruling A6 (spec
+        // §1.6) only ever fires from the mid-turn call site, `ControlInbox::classify_mid_turn`.
+        let store = self
+            .store
+            .as_mut()
+            .expect("store is Some whenever no turn is in progress (plan Task 5)");
+        let subs = self
+            .subs
+            .as_mut()
+            .expect("subs is Some whenever no turn is in progress (plan Task 5)");
+        subscribe_at_seam(store, subs, from, id, session, from_seq, None, emit);
     }
 
     /// `stream/unsubscribe`. Unsubscribing a session never subscribed is refused with
@@ -1473,7 +1579,7 @@ impl Server {
         session: SessionId,
         emit: &mut dyn FnMut(ServerMessage),
     ) {
-        if self.subs.unsubscribe(from, &session) {
+        if self.subs_mut().unsubscribe(from, &session) {
             emit(ok(Some(id), Response::Unsubscribed { session }));
         } else {
             emit(error_data(Some(id), ErrorData::Subscription { session }));
@@ -1481,14 +1587,41 @@ impl Server {
     }
 }
 
-/// Sends one `stream/event` per `Seq` in `seqs` to every connection subscribed to `session`
-/// (plan Task 4). Replaces the old "guard on `Subscriptions::watched`, emit once to the
-/// caller's `emit`" shape both [`Server::notify_subscribers`] and [`StoreSink::flush_appended`]
-/// used before this task — safe only while `stream/subscribe` hard-coded every subscriber to
-/// `ConnectionId::LOCAL`, so "does anyone watch" and "the caller's own connection" were the
-/// same question. They no longer are (`dispatch_subscribe` below now records the REAL
-/// requesting connection), so both callers delegate to this ONE fan-out instead of drifting
-/// apart.
+/// The store-touching half of the fan-out (plan Task 5): reads `seqs` back out of `session`'s
+/// log. Split out of `fan_out_appended` (which still does this, then [`fan_out_events`], back
+/// to back) so a caller holding `store` behind a dynamically-checked `RefCell`
+/// ([`StoreSink::flush_appended`]) can drop THIS specific borrow before the send loop
+/// runs — Global Constraint 9: "the store borrow never spans an `emit`." `Server::
+/// notify_subscribers`'s `store` is a plain, statically-checked `&mut SessionStore` — for it
+/// this split changes nothing observable, since a plain Rust borrow was never at risk of the
+/// dynamic panic a `RefCell` is.
+fn collect_appended_events(
+    store: &mut SessionStore,
+    session: &SessionId,
+    seqs: &[Seq],
+) -> Vec<Event> {
+    let log = store
+        .log(session)
+        .expect("caller just minted `seqs` against this session, so it is loaded");
+    seqs.iter()
+        .map(|&seq| {
+            log.get(seq)
+                .expect("seq was just minted by the caller above")
+                .clone()
+        })
+        .collect()
+}
+
+/// The send half of the fan-out (plan Task 5, split from the pre-Task-5 `fan_out_appended`):
+/// sends one `stream/event` per already-collected `Event` to every connection subscribed to
+/// `session`, touching `subs`/`connections` only — never `store` (see
+/// [`collect_appended_events`]). Replaces the old "guard on `Subscriptions::watched`, emit
+/// once to the caller's `emit`" shape both [`Server::notify_subscribers`] and
+/// [`StoreSink::flush_appended`] used before Task 4 — safe only while `stream/subscribe`
+/// hard-coded every subscriber to `ConnectionId::LOCAL`, so "does anyone watch" and "the
+/// caller's own connection" were the same question. They no longer are (`dispatch_subscribe`
+/// below now records the REAL requesting connection), so both callers delegate to this ONE
+/// fan-out instead of drifting apart.
 ///
 /// Iterates `Subscriptions::subscribers` in ascending `ConnectionId` order (Global Constraint
 /// 16 — this order reaches the wire, because it is the order these sends happen in) and, for
@@ -1497,41 +1630,24 @@ impl Server {
 /// one, and depends on this fallback to keep working unmodified (Global Constraint 11). Every
 /// OTHER connection routes ONLY through its own registered `Sender` in `Connections`, never
 /// through `emit`, which is not its sink — evicting it from BOTH `Connections` and
-/// `Subscriptions` on the first failed send (spec §1.11) and abandoning the rest of `seqs` for
-/// that connection once evicted, rather than queuing more onto a writer that will never drain
-/// again. Touches neither the store nor either registry for an empty `seqs` or a session
-/// nobody watches.
-fn fan_out_appended(
-    store: &mut SessionStore,
+/// `Subscriptions` on the first failed send (spec §1.11) and abandoning the rest of `events`
+/// for that connection once evicted, rather than queuing more onto a writer that will never
+/// drain again. Touches neither registry for an empty `events` or a session nobody watches.
+fn fan_out_events(
+    events: &[Event],
     subs: &mut Subscriptions,
     connections: &mut Connections,
     local_writer: Option<&std::sync::mpsc::Sender<ServerMessage>>,
     session: &SessionId,
-    seqs: &[Seq],
     emit: &mut dyn FnMut(ServerMessage),
 ) {
-    if seqs.is_empty() || !subs.watched(session) {
+    if events.is_empty() || !subs.watched(session) {
         return;
     }
-    // Global Constraint 9's discipline, extended to this seam: every event is collected while
-    // `store` is borrowed, and that borrow ends here — nothing below sends while a store
-    // borrow is still live.
-    let events: Vec<_> = {
-        let log = store
-            .log(session)
-            .expect("caller just minted `seqs` against this session, so it is loaded");
-        seqs.iter()
-            .map(|&seq| {
-                log.get(seq)
-                    .expect("seq was just minted by the caller above")
-                    .clone()
-            })
-            .collect()
-    };
     let targets: Vec<ConnectionId> = subs.subscribers(session).collect();
     for connection in targets {
         if connection == ConnectionId::LOCAL {
-            for event in &events {
+            for event in events {
                 let frame = notification(Notification::Event {
                     session: session.clone(),
                     event: event.clone(),
@@ -1550,7 +1666,7 @@ fn fan_out_appended(
             }
             continue;
         }
-        for event in &events {
+        for event in events {
             let Some(writer) = connections.writer_of(connection) else {
                 break;
             };
@@ -1564,6 +1680,159 @@ fn fan_out_appended(
                 break;
             }
         }
+    }
+}
+
+/// `Server::notify_subscribers`'s own fan-out: collect (`collect_appended_events`), then send
+/// (`fan_out_events`), back to back, unconditionally — `store` here is a plain, statically
+/// checked `&mut SessionStore`, so nothing is gained by splitting these two calls apart the
+/// way [`StoreSink::flush_appended`] must (plan Task 5's own, separate call site, which drops
+/// its `RefCell`-backed store borrow BETWEEN the two, never spanning an `emit` with it —
+/// Global Constraint 9).
+fn fan_out_appended(
+    store: &mut SessionStore,
+    subs: &mut Subscriptions,
+    connections: &mut Connections,
+    local_writer: Option<&std::sync::mpsc::Sender<ServerMessage>>,
+    session: &SessionId,
+    seqs: &[Seq],
+    emit: &mut dyn FnMut(ServerMessage),
+) {
+    if seqs.is_empty() || !subs.watched(session) {
+        return;
+    }
+    let events = collect_appended_events(store, session, seqs);
+    fan_out_events(&events, subs, connections, local_writer, session, emit);
+}
+
+/// `Rc::try_unwrap` plus the `unreachable!` every turn-scoped share ends with (plan Task 5):
+/// every temporary clone (`StoreSink`'s, and — on a controls-bearing server — `TurnContext`'s)
+/// is dropped before this runs, so the unwrap is total; a leaked clone here is a defect, not a
+/// runtime condition. Shared by `dispatch_submit_turn` and `finish_create_session`, which run
+/// the identical take-share-restore dance for `Server::store`/`subs`/`connections`.
+fn unwrap_turn_share<T>(shared: Rc<RefCell<T>>) -> T {
+    match Rc::try_unwrap(shared) {
+        Ok(cell) => cell.into_inner(),
+        Err(_) => {
+            unreachable!("every turn-scoped Rc clone is dropped before the borrowing call returns")
+        }
+    }
+}
+
+/// `initialize`, shared by the idle path (`Server::initialize`) and the mid-turn seam
+/// (`ControlInbox::classify_mid_turn`, spec §1.4) — one definition, so a second connection's
+/// handshake mid-turn cannot drift from the idle path's answer. Touches no store: only the
+/// version check and `from`'s own handshake flag (plan Task 3's `ConnectionState`).
+pub(crate) fn initialize_at_seam(
+    connections: &mut Connections,
+    capabilities: &Capabilities,
+    from: ConnectionId,
+    id: RequestId,
+    protocol_version: u32,
+    emit: &mut dyn FnMut(ServerMessage),
+) {
+    if protocol_version != PROTOCOL_VERSION {
+        emit(error_data(
+            Some(id),
+            ErrorData::VersionMismatch {
+                which: VersionKind::Protocol,
+                found: protocol_version,
+                expected: PROTOCOL_VERSION,
+            },
+        ));
+        return;
+    }
+    connections.set_handshaken(from);
+    emit(ok(
+        Some(id),
+        Response::Initialized {
+            protocol_version: PROTOCOL_VERSION,
+            server_version: env!("CARGO_PKG_VERSION").to_string(),
+            schema_version: hephaestus_events::SCHEMA_VERSION,
+            capabilities: capabilities.clone(),
+        },
+    ));
+}
+
+/// `stream/subscribe`, shared by the idle path (`Server::dispatch_subscribe`) and the mid-turn
+/// seam (`ControlInbox::classify_mid_turn`, spec §1.4) — one definition, so Task 7's
+/// acceptance criterion 6 (no gap, no duplicate at a mid-turn subscribe) is inherited from
+/// this sharing rather than reimplemented at the second call site.
+///
+/// Snapshot `next_seq`, read the historical range `[from_seq, snapshot)`, THEN record the
+/// subscription — reordering the design's "subscribe, then replay" steps is safe here (unlike
+/// a threaded server) because both call sites run this function to completion, synchronously,
+/// on the one dispatch thread, with nothing else able to interleave; what matters is that the
+/// two reads and the state change all happen within this one call. The `Subscribed` response
+/// always precedes the historical notifications, matching the worked example
+/// (docs/design/server-crate.md §8.1). If `from_seq >= snapshot` — including `from_seq` beyond
+/// the end of the log — the historical range `[from_seq, snapshot)` is empty, never inverted:
+/// the `from_seq < snapshot` guard below is what keeps this from ever querying (let alone
+/// emitting) events below `from_seq` (spec amendment 39f6d6e).
+///
+/// **Ruling A6 (spec §1.6).** When `pending_approval` names a request for THIS session, it is
+/// replayed to `from` — the SAME `ApprovalId`, the SAME prompt — immediately after the
+/// historical range (it is live server state, not history) and after the `Subscribed`
+/// response (a client's inbound capability gate is only meaningful once its own subscription
+/// exists). `from` joins `sent_to`, the SAME set `approval/resolved` (plan Task 6) drains on
+/// every exit path — never a second, per-connection way to answer one approval. The idle call
+/// site always passes `None`: no turn is ever running while `route` is on the call stack, so
+/// there is never a pending wait to replay.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn subscribe_at_seam(
+    store: &mut SessionStore,
+    subs: &mut Subscriptions,
+    from: ConnectionId,
+    id: RequestId,
+    session: SessionId,
+    from_seq: Seq,
+    pending_approval: Option<&mut PendingApproval>,
+    emit: &mut dyn FnMut(ServerMessage),
+) {
+    let summary = match store.session_summary(&session) {
+        Ok(summary) => summary,
+        Err(e) => return emit(store_error(Some(id), e, Some(&session))),
+    };
+    let snapshot = summary.next_seq;
+
+    let historical = if from_seq < snapshot {
+        let limit = u32::try_from(snapshot.0 - from_seq.0).unwrap_or(u32::MAX);
+        match store.get_events(&session, from_seq, limit, None) {
+            Ok(events) => events,
+            Err(e) => return emit(store_error(Some(id), e, Some(&session))),
+        }
+    } else {
+        Vec::new()
+    };
+
+    // Records the REAL requesting connection (plan Task 4; see `Server::route`'s own doc for
+    // why this stopped being a safe placeholder the moment fan-out started reading it for
+    // real).
+    subs.subscribe(from, session.clone(), from_seq);
+
+    emit(ok(
+        Some(id),
+        Response::Subscribed {
+            session: session.clone(),
+            from_seq,
+        },
+    ));
+    for event in historical {
+        emit(notification(Notification::Event {
+            session: session.clone(),
+            event,
+        }));
+    }
+
+    if let Some(pending) = pending_approval
+        && pending.session == session
+    {
+        emit(notification(Notification::ApprovalRequest {
+            approval: pending.approval,
+            session: session.clone(),
+            request: pending.prompt.clone(),
+        }));
+        pending.sent_to.push(from);
     }
 }
 
@@ -1916,8 +2185,8 @@ fn sessionless_sentinel() -> SessionId {
 }
 
 /// The store-backed `EventSink` `core` writes through (core spec §3.1, Task 10 plan step 4;
-/// amended by server spec §6.4.2). Converts `core`'s `(Timestamp, EventBody)` into
-/// `EventDraft` and maps every `StoreError` into `SinkError` via
+/// amended by server spec §6.4.2, and by plan Task 5). Converts `core`'s `(Timestamp,
+/// EventBody)` into `EventDraft` and maps every `StoreError` into `SinkError` via
 /// [`store_error_to_sink_error`].
 ///
 /// **Append-time flush (spec §6.4.2):** after each committed `SessionStore::append`, the sink
@@ -1926,17 +2195,28 @@ fn sessionless_sentinel() -> SessionId {
 /// after-the-turn to at-the-append. This is what makes a turn's events reach the writer
 /// channel MID-TURN, in append order (the burst inversion tui-crate.md §10 predicted), and it
 /// enforces §6.2's ordering by construction: appends happen before the response is built, so
-/// their notifications are emitted strictly before it. The borrows are a split borrow of
-/// `Server`'s fields (`&mut store`, `&subs`, plus the `emit` parameter) — no `RefCell`, no
-/// clone of the subscription set. The old post-turn `appended` accumulator/drain is deleted;
-/// nothing reads it any more.
+/// their notifications are emitted strictly before it.
+///
+/// **`Rc<RefCell<_>>`, not a split `&mut` borrow (plan Task 5).** Before this task `store`/
+/// `subs`/`connections` were plain `&'a mut` references — sound only because nothing else
+/// needed them for the turn's duration. Task 5 gives the mid-turn seam
+/// (`ControlInbox::classify_mid_turn`, serving `initialize`/`stream/subscribe` DURING a turn)
+/// its own dynamically-checked access to the SAME store/subscriptions/connections, which a
+/// static `&mut` cannot share. **Constraint 9's discipline is held structurally here: the
+/// store borrow never spans an `emit`.** `append`/`append_batch` take `borrow_mut()` only for
+/// the commit and let that guard drop at the end of the statement, before `flush_appended`
+/// runs — which takes its OWN fresh borrows to read the just-committed events back out and
+/// fan them out. Two sequential borrows, never nested, and neither is held while `self.emit`
+/// or `fan_out_appended`'s per-connection `Sender::send` runs. There is no second thread, so
+/// there is no race; the only way to panic (`already borrowed`) is to nest a borrow by hand,
+/// which nothing in this sink does.
 struct StoreSink<'a> {
-    store: &'a mut SessionStore,
-    subs: &'a mut Subscriptions,
-    /// Plan Task 4: the fan-out registry, so `flush_appended` can reach every OTHER subscribed
-    /// connection's own writer, not just the turn's own `emit`. A split borrow of `Server`'s
-    /// fields exactly like `store`/`subs` above — no `RefCell`, no clone of the registry.
-    connections: &'a mut Connections,
+    store: Rc<RefCell<SessionStore>>,
+    subs: Rc<RefCell<Subscriptions>>,
+    /// Plan Task 4 (its own `&'a mut` promoted to `Rc<RefCell<_>>` by Task 5, for the same
+    /// reason as `store` above): the fan-out registry, so `flush_appended` can reach every
+    /// OTHER subscribed connection's own writer, not just the turn's own `emit`.
+    connections: Rc<RefCell<Connections>>,
     /// Plan Task 4: an owned clone of `Server::local_writer`, taken once at construction —
     /// unlike `store`/`subs`/`connections`, this field never changes for the life of one turn
     /// (only `serve`, between calls, ever attaches or detaches it), so a clone here is simpler
@@ -1949,9 +2229,9 @@ struct StoreSink<'a> {
 impl<'a> StoreSink<'a> {
     #[allow(clippy::too_many_arguments)]
     fn new(
-        store: &'a mut SessionStore,
-        subs: &'a mut Subscriptions,
-        connections: &'a mut Connections,
+        store: Rc<RefCell<SessionStore>>,
+        subs: Rc<RefCell<Subscriptions>>,
+        connections: Rc<RefCell<Connections>>,
         local_writer: Option<std::sync::mpsc::Sender<ServerMessage>>,
         emit: &'a mut dyn FnMut(ServerMessage),
         session: SessionId,
@@ -1969,15 +2249,28 @@ impl<'a> StoreSink<'a> {
     /// The append-time half of the streaming contract (spec §6.4.2): emit one `stream/event`
     /// per just-committed `Seq`, if and only if the session is watched — via
     /// [`fan_out_appended`], the SAME fan-out `Server::notify_subscribers` uses for the
-    /// non-turn paths (plan Task 4), so the two cannot drift apart.
+    /// non-turn paths (plan Task 4), so the two cannot drift apart. Takes fresh, short-lived
+    /// borrows (Constraint 9): none is held across `self.emit`/`Sender::send`, and `append`'s
+    /// own `borrow_mut()` has already been dropped by the time this runs.
     fn flush_appended(&mut self, seqs: &[Seq]) {
-        fan_out_appended(
-            self.store,
-            self.subs,
-            self.connections,
+        if seqs.is_empty() || !self.subs.borrow().watched(&self.session) {
+            return;
+        }
+        // Constraint 9, held for real (not just by inherited discipline — plan Task 5's own
+        // `Rc<RefCell<_>>` fields make this the first place a store borrow could ACTUALLY
+        // span an `emit` and panic): collect while `store` is borrowed, in a block whose own
+        // closing brace drops that `RefMut` — a bare `&mut *self.store.borrow_mut()` passed
+        // straight into a function call would instead keep the borrow alive for that WHOLE
+        // call, including whatever it does with `emit` internally. Only after the block ends
+        // does the send loop (`fan_out_events`, touching `subs`/`connections`, never `store`)
+        // run.
+        let events = collect_appended_events(&mut self.store.borrow_mut(), &self.session, seqs);
+        fan_out_events(
+            &events,
+            &mut self.subs.borrow_mut(),
+            &mut self.connections.borrow_mut(),
             self.local_writer.as_ref(),
             &self.session,
-            seqs,
             self.emit,
         );
     }
@@ -1986,8 +2279,11 @@ impl<'a> StoreSink<'a> {
 impl EventSink for StoreSink<'_> {
     fn append(&mut self, at: Timestamp, body: EventBody) -> Result<Seq, SinkError> {
         let draft = EventDraft { at, body };
+        // Constraint 9: `borrow_mut()` for the commit only — the guard drops at the end of
+        // this statement, before `flush_appended` (which takes its own fresh borrows) runs.
         let seqs = self
             .store
+            .borrow_mut()
             .append(&self.session, std::slice::from_ref(&draft))
             .map_err(store_error_to_sink_error)?;
         let seq = *seqs
@@ -2005,8 +2301,11 @@ impl EventSink for StoreSink<'_> {
                 body: body.clone(),
             })
             .collect();
+        // Same discipline as `append`: the commit's `borrow_mut()` ends here, before
+        // `flush_appended` takes its own.
         let seqs = self
             .store
+            .borrow_mut()
             .append(&self.session, &event_drafts)
             .map_err(store_error_to_sink_error)?;
         self.flush_appended(&seqs);
@@ -2015,6 +2314,7 @@ impl EventSink for StoreSink<'_> {
 
     fn context(&self) -> Result<hephaestus_events::ModelContext, SinkError> {
         self.store
+            .borrow()
             .context(&self.session)
             .map_err(store_error_to_sink_error)
     }
@@ -3141,6 +3441,8 @@ mod tests {
         // not from recovery.
         server
             .store
+            .as_mut()
+            .unwrap()
             .conn_for_test()
             .execute(
                 "UPDATE sessions SET parent_session = 'x', parent_seq = NULL WHERE id = ?1",
@@ -3759,6 +4061,8 @@ mod tests {
 
         server
             .store
+            .as_mut()
+            .unwrap()
             .conn_for_test()
             .execute_batch("PRAGMA query_only = ON;")
             .unwrap();
@@ -4169,14 +4473,25 @@ mod tests {
         // exercise.
         server
             .subs
+            .as_mut()
+            .unwrap()
             .subscribe(ConnectionId(1), session.clone(), Seq(0));
 
         assert!(
-            server.subs.watches(ConnectionId(1), &session),
+            server
+                .subs
+                .as_mut()
+                .unwrap()
+                .watches(ConnectionId(1), &session),
             "connection 1 must be recorded as watching before the disconnect"
         );
         assert!(
-            server.connections.live.contains_key(&ConnectionId(1)),
+            server
+                .connections
+                .as_mut()
+                .unwrap()
+                .live
+                .contains_key(&ConnectionId(1)),
             "connection 1 must be registered before the disconnect"
         );
 
@@ -4185,15 +4500,29 @@ mod tests {
         });
 
         assert!(
-            !server.connections.live.contains_key(&ConnectionId(1)),
+            !server
+                .connections
+                .as_mut()
+                .unwrap()
+                .live
+                .contains_key(&ConnectionId(1)),
             "the registry entry must be evicted"
         );
         assert!(
-            !server.subs.watches(ConnectionId(1), &session),
+            !server
+                .subs
+                .as_mut()
+                .unwrap()
+                .watches(ConnectionId(1), &session),
             "every subscription the connection held must be dropped too"
         );
         assert!(
-            server.connections.live.contains_key(&ConnectionId::LOCAL),
+            server
+                .connections
+                .as_mut()
+                .unwrap()
+                .live
+                .contains_key(&ConnectionId::LOCAL),
             "LOCAL, which never disconnected, is untouched"
         );
     }
@@ -4364,9 +4693,16 @@ mod tests {
             Server::new(SessionStore::open(&path, Box::new(FixedClock::new(2_000))).unwrap());
         server
             .store
+            .as_mut()
+            .unwrap()
             .resume(&session)
             .expect("the session loads (and repairs, if needed) from disk");
-        let log = server.store.log(&session).expect("the session is on disk");
+        let log = server
+            .store
+            .as_mut()
+            .unwrap()
+            .log(&session)
+            .expect("the session is on disk");
         assert!(
             !log.events().iter().any(|e| event_body_has_image(&e.body)),
             "no persisted event may carry a ContentBlock::Image: {:?}",
@@ -4419,7 +4755,12 @@ mod tests {
             other => panic!("expected BadFrame, got {other:?}"),
         }
 
-        let log = server.store.log(&session).expect("the session is loaded");
+        let log = server
+            .store
+            .as_mut()
+            .unwrap()
+            .log(&session)
+            .expect("the session is loaded");
         assert!(
             !log.events().iter().any(|e| event_body_has_image(&e.body)),
             "no persisted event may carry a ContentBlock::Image: {:?}",
@@ -4543,9 +4884,16 @@ mod tests {
             Server::new(SessionStore::open(&path, Box::new(FixedClock::new(2_000))).unwrap());
         server
             .store
+            .as_mut()
+            .unwrap()
             .resume(&session)
             .expect("the session loads (and repairs, if needed) from disk");
-        let log = server.store.log(&session).expect("the session is on disk");
+        let log = server
+            .store
+            .as_mut()
+            .unwrap()
+            .log(&session)
+            .expect("the session is on disk");
         assert_eq!(
             validate(log),
             Ok(()),
@@ -4643,6 +4991,8 @@ mod tests {
 
             server
                 .store
+                .as_mut()
+                .unwrap()
                 .conn_for_test()
                 .execute_batch("PRAGMA query_only = ON;")
                 .unwrap();
@@ -4674,9 +5024,16 @@ mod tests {
             Server::new(SessionStore::open(&path, Box::new(FixedClock::new(2_000))).unwrap());
         server
             .store
+            .as_mut()
+            .unwrap()
             .resume(&session)
             .expect("the session loads (and repairs, if needed) from disk");
-        let log = server.store.log(&session).expect("the session is on disk");
+        let log = server
+            .store
+            .as_mut()
+            .unwrap()
+            .log(&session)
+            .expect("the session is on disk");
         assert_eq!(
             validate(log),
             Ok(()),
@@ -4743,9 +5100,16 @@ mod tests {
             Server::new(SessionStore::open(&path, Box::new(FixedClock::new(2_000))).unwrap());
         server
             .store
+            .as_mut()
+            .unwrap()
             .resume(&session)
             .expect("the session loads (and repairs, if needed) from disk");
-        let log = server.store.log(&session).expect("the session is on disk");
+        let log = server
+            .store
+            .as_mut()
+            .unwrap()
+            .log(&session)
+            .expect("the session is on disk");
         assert_eq!(
             validate(log),
             Ok(()),
@@ -4850,7 +5214,12 @@ mod tests {
             other => panic!("expected TurnSubmitted, got {other:?}"),
         }
 
-        let log = server.store.log(&session).expect("the session is loaded");
+        let log = server
+            .store
+            .as_mut()
+            .unwrap()
+            .log(&session)
+            .expect("the session is loaded");
         let request_failed_count = log
             .events()
             .iter()
@@ -5325,7 +5694,12 @@ mod tests {
             _ => None,
         });
         assert_eq!(turn_submitted, Some(TurnEndReason::Aborted));
-        let log = server.store.log(&session).expect("loaded");
+        let log = server
+            .store
+            .as_ref()
+            .unwrap()
+            .log(&session)
+            .expect("loaded");
         let ended_reason = log
             .events()
             .iter()
@@ -5634,7 +6008,12 @@ mod tests {
 
         // The drained message is the FIRST steer's content, in step (0,1)'s prelude; the
         // second stays queued (OneAtATime) — durable in the log, not drained.
-        let log = server.store.log(&session).expect("loaded");
+        let log = server
+            .store
+            .as_mut()
+            .unwrap()
+            .log(&session)
+            .expect("loaded");
         let steer_messages: Vec<&hephaestus_events::UserMessage> = log
             .events()
             .iter()
@@ -5733,7 +6112,12 @@ mod tests {
         }
 
         // Never delivered to core: nothing was enqueued.
-        let log = server.store.log(&session).expect("loaded");
+        let log = server
+            .store
+            .as_mut()
+            .unwrap()
+            .log(&session)
+            .expect("loaded");
         assert!(
             !log.events().iter().any(|e| matches!(
                 &e.body,
@@ -5858,7 +6242,7 @@ mod tests {
     /// The single `ToolResult` outcome on `session`'s log, plus the `ApprovalDecided`
     /// decision — the durable half every Task 10 scenario asserts on.
     fn approval_log_facts(server: &Server, session: &SessionId) -> (ToolOutcome, ApprovalDecision) {
-        let log = server.store.log(session).expect("loaded");
+        let log = server.store.as_ref().unwrap().log(session).expect("loaded");
         assert_eq!(validate(log), Ok(()), "the log must validate");
         let outcome = log
             .events()
@@ -5935,6 +6319,8 @@ mod tests {
             .expect("the approval/request notification was emitted");
         let journal_policy = server
             .store
+            .as_ref()
+            .unwrap()
             .log(&session)
             .expect("loaded")
             .events()
@@ -6117,7 +6503,12 @@ mod tests {
             ),
             "a cancelled approval denies the call as Aborted: {outcome:?}"
         );
-        let log = server.store.log(&session).expect("loaded");
+        let log = server
+            .store
+            .as_ref()
+            .unwrap()
+            .log(&session)
+            .expect("loaded");
         let ended_reason = log
             .events()
             .iter()
@@ -6208,7 +6599,12 @@ mod tests {
         );
 
         // Drained into step 1's prelude of the SAME turn.
-        let log = server.store.log(&session).expect("loaded");
+        let log = server
+            .store
+            .as_mut()
+            .unwrap()
+            .log(&session)
+            .expect("loaded");
         let steer_msg = log
             .events()
             .iter()
@@ -6223,5 +6619,880 @@ mod tests {
             .expect("the steer drained into the turn");
         assert_eq!(steer_msg.step, StepId::new(0, 1));
         assert_eq!(validate(log), Ok(()));
+    }
+
+    // =====================================================================================
+    // Plan Tasks 5-7 (docs/plans/protocol-amendments-gui-plan.md): multi-client seam tests.
+    // Reuses `InjectingProvider`'s pattern (above), generalized to inject arbitrary `Inbound`
+    // values for ANY connection, not just a second control frame from the turn's own
+    // connection: Objection O2 is specifically about a SECOND connection completing
+    // `initialize`/`stream/subscribe` while the FIRST connection's turn runs.
+    // =====================================================================================
+
+    /// Generalizes `Injection` (above) to any connection and any `Inbound` variant: a queue
+    /// injected verbatim into the inbox from inside `Provider::stream`, buffered strictly
+    /// before the next boundary poll — the same deterministic, no-sleep timing guarantee,
+    /// extended because plan Tasks 5-7 must simulate a SECOND connection's own frames arriving
+    /// mid-turn.
+    #[derive(Default)]
+    struct McInjection {
+        tx: Mutex<Option<Sender<Inbound>>>,
+        queued: Mutex<Vec<Inbound>>,
+    }
+
+    /// A two-step scripted provider — a non-allowlisted `bash date` `ToolUse` (spec §6.4.6's
+    /// own worked example: harmless AND observable if it actually runs), then `EndTurn` —
+    /// injecting `McInjection`'s queue once, at the very start of step 0's stream: before the
+    /// tool call is even parsed, so everything queued is already sitting in the inbox by the
+    /// time the approval wait's first `recv_timeout` runs.
+    struct McProvider {
+        injection: Arc<McInjection>,
+        scripts: Mutex<VecDeque<Vec<Result<ProviderEvent, ProviderError>>>>,
+    }
+
+    impl Provider for McProvider {
+        fn name(&self) -> &str {
+            "multi-client"
+        }
+
+        fn shape(
+            &self,
+            _ctx: &hephaestus_events::ModelContext,
+            _params: &RequestParams,
+        ) -> Result<ShapedRequest, ProviderError> {
+            Ok(ShapedRequest {
+                body: serde_json::json!({}),
+                witness: PrefixWitness {
+                    provider: "multi-client".to_string(),
+                    model: "multi-client".to_string(),
+                    system_digest: 0,
+                    tools_digest: 0,
+                    params_digest: 0,
+                    message_digests: vec![],
+                },
+                diagnostics: ShapingDiagnostics::default(),
+            })
+        }
+
+        fn stream<'a>(
+            &'a self,
+            _request: &ShapedRequest,
+        ) -> Result<ProviderStream<'a>, ProviderError> {
+            let queued: Vec<Inbound> = self.injection.queued.lock().unwrap().drain(..).collect();
+            if !queued.is_empty() {
+                let tx = self.injection.tx.lock().unwrap();
+                let tx = tx
+                    .as_ref()
+                    .expect("the test wires the inbox sender before submitting the turn");
+                for inbound in queued {
+                    tx.send(inbound)
+                        .expect("the inbox receiver outlives the turn");
+                }
+            }
+            let script = self
+                .scripts
+                .lock()
+                .unwrap()
+                .pop_front()
+                .expect("McProvider exhausted: the turn took more steps than scripted");
+            Ok(Box::new(script.into_iter()))
+        }
+    }
+
+    /// `AgentIngredients` wiring [`McProvider`] with the served path's real policy: a
+    /// non-allowlisted `bash date` call at step 0 (`Ask`), `EndTurn` at step 1.
+    struct McIngredients {
+        injection: Arc<McInjection>,
+    }
+
+    impl AgentIngredients for McIngredients {
+        fn build(
+            &self,
+            cwd: &Path,
+            _model: &str,
+        ) -> Result<
+            (
+                Vec<Box<dyn Provider>>,
+                Vec<Box<dyn Tool>>,
+                Box<dyn Policy>,
+                Box<dyn Approver>,
+                SessionConfig,
+            ),
+            String,
+        > {
+            let usage = Some(Usage {
+                input: 10,
+                output: 5,
+                cache_read: 0,
+                cache_write: 0,
+            });
+            let cache = CacheObservation {
+                hit: false,
+                unreported: false,
+            };
+            let scripts = vec![
+                vec![
+                    Ok(ProviderEvent::ToolCallParsed {
+                        block: 0,
+                        call: ToolCallRef {
+                            id: ToolCallId::new("mc_bash"),
+                            slot: 0,
+                            name: "bash".to_string(),
+                            args: serde_json::json!({ "command": "date" }),
+                        },
+                    }),
+                    Ok(ProviderEvent::Finished {
+                        stop_reason: StopReason::ToolUse,
+                        usage,
+                        cache,
+                    }),
+                ],
+                vec![
+                    Ok(ProviderEvent::BlockFinished {
+                        block: 0,
+                        content: ContentBlock::text("done"),
+                    }),
+                    Ok(ProviderEvent::Finished {
+                        stop_reason: StopReason::EndTurn,
+                        usage,
+                        cache,
+                    }),
+                ],
+            ];
+            Ok((
+                vec![Box::new(McProvider {
+                    injection: Arc::clone(&self.injection),
+                    scripts: Mutex::new(scripts.into_iter().collect()),
+                })],
+                hephaestus_core::catalog(),
+                Box::new(AllowlistPolicy::v1()),
+                Box::new(DenyingApprover),
+                SessionConfig {
+                    cwd: cwd.to_path_buf(),
+                    params: RequestParams {
+                        model: "multi-client".to_string(),
+                        max_output_tokens: 1024,
+                        temperature: None,
+                        top_p: None,
+                        stop_sequences: vec![],
+                    },
+                    eviction_dir: cwd.join(".hephaestus-evicted"),
+                    drain_mode: DrainMode::OneAtATime,
+                },
+            ))
+        }
+    }
+
+    /// An inbox-bearing server over [`McIngredients`], `LOCAL`'s writer attached to
+    /// `local_tx` — the plan Tasks 5-7 multi-client rig, mirroring [`injecting_server`].
+    fn mc_server(
+        path: &Path,
+        injection: &Arc<McInjection>,
+        local_tx: &Sender<ServerMessage>,
+    ) -> Server {
+        let mut server = Server::with_controls(
+            SessionStore::open(path, Box::new(FixedClock::new(1_000))).unwrap(),
+            Box::new(McIngredients {
+                injection: Arc::clone(injection),
+            }),
+            Box::new(hephaestus_core::FixedClock::new(0)),
+        );
+        let tx = server.inbound_sender();
+        *injection.tx.lock().unwrap() = Some(tx);
+        // `Inbound::Connected { LOCAL, .. }`, not a bare `attach_control_writer` call: a real
+        // `transport::serve` always processes LOCAL's own `Connected` frame before anything
+        // else can run (Ruling A1), which is what marks `Connections::is_idle`'s
+        // `local_connected` bit true — the predicate plan Task 5's eviction tests need to be
+        // realistic. `handle_inbound`'s own `Connected` arm calls `attach_control_writer` for
+        // LOCAL internally, so this is a strict superset of the old direct call.
+        server.handle_inbound(Inbound::Connected {
+            connection: ConnectionId::LOCAL,
+            writer: local_tx.clone(),
+        });
+        server.set_approval_timeout(std::time::Duration::from_millis(200));
+        server
+    }
+
+    /// Registers `connection` in `Connections` with a fresh writer, returning its receiving
+    /// end — the ordinary PRE-turn path (`Server::handle_inbound`'s own `Inbound::Connected`
+    /// arm), exactly what a real `transport::spawn_connection` does the instant a connection
+    /// is accepted. Plan Tasks 5-7's tests call this BEFORE submitting the turn a second
+    /// connection later interacts with mid-turn, mirroring a real browser tab's WebSocket
+    /// upgrade completing before the human submits anything.
+    ///
+    /// Revised at plan Task 7: `classify_mid_turn`'s own `Connected` arm now registers
+    /// immediately too (a late-arriving `Connected`, not just a late-arriving `initialize`/
+    /// `stream/subscribe` frame, is now servable mid-turn — Ruling A6 needs exactly that for a
+    /// genuinely new connection), so pre-connecting here is no longer the only way a second
+    /// connection can reach the mid-turn seam. Left as the realistic default regardless: most
+    /// real callers connect once, well before any particular turn, and the pre-turn path this
+    /// helper exercises is the one that runs on every request, not the rarer one.
+    fn mc_connect(
+        server: &mut Server,
+        connection: ConnectionId,
+    ) -> std::sync::mpsc::Receiver<ServerMessage> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        server.handle_inbound(Inbound::Connected {
+            connection,
+            writer: tx,
+        });
+        rx
+    }
+
+    /// The `Seq`s of every `stream/event` notification in `frames`, in order — the projection
+    /// T5's replay tests check for gaps/duplicates, ignoring `approval/request`/`resolved` and
+    /// responses interleaved among them.
+    fn event_seqs(frames: &[ServerMessage]) -> Vec<Seq> {
+        frames
+            .iter()
+            .filter_map(|f| match f {
+                ServerMessage::Notification(JsonRpcNotification {
+                    notification: Notification::Event { event, .. },
+                    ..
+                }) => Some(event.seq),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Task 5, acceptance criterion 3 (`../claude-code/CHANGELOG.md:502`): connection 2
+    /// handshakes and subscribes WHILE connection 1's turn runs (mid-wait) — and receives the
+    /// already-appended events with no gap and no overlap at the snapshot, then the rest live.
+    #[test]
+    fn a_connection_subscribing_mid_turn_sees_the_turn_so_far_then_the_rest_live() {
+        let path = temp_db_path();
+        let injection: Arc<McInjection> = Arc::default();
+        let (local_tx, local_rx) = std::sync::mpsc::channel::<ServerMessage>();
+        let mut server = mc_server(&path, &injection, &local_tx);
+
+        server.handle(initialize(1));
+        let session = expect_session_created_with_real_cwd(&mut server, 2);
+
+        let c2 = ConnectionId::FIRST_REMOTE;
+        let c2_rx = mc_connect(&mut server, c2);
+
+        *injection.queued.lock().unwrap() = vec![
+            Inbound::Frame {
+                connection: c2,
+                msg: initialize(10),
+            },
+            Inbound::Frame {
+                connection: c2,
+                msg: msg(
+                    11,
+                    Request::Subscribe {
+                        session: session.clone(),
+                        from_seq: Seq(0),
+                    },
+                ),
+            },
+            // LOCAL answers its own approval right behind connection 2's subscribe, so the
+            // wait resolves immediately instead of idling out the 200ms rig timeout.
+            Inbound::Frame {
+                connection: ConnectionId::LOCAL,
+                msg: msg(
+                    12,
+                    Request::ApprovalResponse {
+                        approval: ApprovalId(0),
+                        decision: ApprovalDecision::AllowOnce,
+                    },
+                ),
+            },
+        ];
+
+        server.handle_emit(
+            ConnectionId::LOCAL,
+            msg(
+                3,
+                Request::SubmitTurn {
+                    session: session.clone(),
+                    content: vec![ContentBlock::text("run date")],
+                },
+            ),
+            &mut |frame| local_tx.send(frame).expect("collector alive"),
+        );
+
+        let c2_frames: Vec<ServerMessage> = c2_rx.try_iter().collect();
+        let subscribed_at = c2_frames.iter().position(|f| {
+            matches!(
+                f,
+                ServerMessage::Response(r)
+                    if matches!(&r.outcome, Outcome::Result(Response::Subscribed { .. }))
+            )
+        });
+        assert_eq!(
+            subscribed_at,
+            Some(1),
+            "Subscribed must be connection 2's SECOND frame, right after its own Initialized \
+             (spec §6.2): {c2_frames:?}"
+        );
+
+        // No gap, no duplicate, no reordering: acceptance criterion 3's whole point is that a
+        // mid-turn joiner's view has no hole where "the turn so far" meets "the rest live".
+        let seqs = event_seqs(&c2_frames);
+        let expected: Vec<Seq> = (0..seqs.len() as u64).map(Seq).collect();
+        assert_eq!(
+            seqs, expected,
+            "connection 2's Seq sequence must be contiguous from 0, historical then live: \
+             {c2_frames:?}"
+        );
+        // A real split actually happened — both halves are non-trivial, not "everything
+        // arrived live" or "everything arrived as history" by accident of timing.
+        assert!(
+            seqs.len() > 4,
+            "expected both a non-trivial historical replay and live events: {c2_frames:?}"
+        );
+
+        // Connection 2 also saw the pending approval (Ruling A6, plan Task 7) and its
+        // resolution, interleaved correctly with the replay/live split — proven fully by
+        // Task 7's own dedicated tests; sanity-checked here too since this rig already proves
+        // the turn ran one for real.
+        assert!(
+            c2_frames.iter().any(|f| matches!(
+                f,
+                ServerMessage::Notification(n)
+                    if matches!(n.notification, Notification::ApprovalRequest { .. })
+            )),
+            "connection 2 must be shown the pending approval it joined mid-wait: {c2_frames:?}"
+        );
+
+        let local_frames: Vec<ServerMessage> = local_rx.try_iter().collect();
+        let local_labels = frame_labels(&local_frames);
+        assert!(
+            local_labels.iter().any(|l| l == "resp:turn_submitted:3"),
+            "connection 1's own turn must complete: {local_labels:?}"
+        );
+    }
+
+    /// Task 5, acceptance criterion 6 (`../claude-code/CHANGELOG.md:3605`): recording the
+    /// subscription and snapshotting `next_seq` happen in one synchronous step on the one
+    /// dispatch thread, so the historical range is closed at that snapshot. Subscribes from a
+    /// NON-zero `from_seq` (mid-log, not from the start) with a live append landing in the
+    /// SAME dispatch-thread window the subscribe itself runs in, and asserts the resulting Seq
+    /// sequence is contiguous from `from_seq`, with no repeat and nothing below it.
+    #[test]
+    fn a_subscribe_at_a_turn_seam_replays_and_streams_with_no_gap_and_no_duplicate() {
+        let path = temp_db_path();
+        let injection: Arc<McInjection> = Arc::default();
+        let (local_tx, local_rx) = std::sync::mpsc::channel::<ServerMessage>();
+        let mut server = mc_server(&path, &injection, &local_tx);
+
+        server.handle(initialize(1));
+        let session = expect_session_created_with_real_cwd(&mut server, 2);
+        // LOCAL subscribes from the start too, so this session already has a real subscriber
+        // when the turn's own append-time flush runs (StoreSink::flush_appended's fan-out
+        // path, not just subscribe_at_seam's replay path) — the same fan-out both connections
+        // observe, proven not to duplicate or drop anything for either.
+        server.handle(msg(
+            3,
+            Request::Subscribe {
+                session: session.clone(),
+                from_seq: Seq(0),
+            },
+        ));
+
+        let c2 = ConnectionId::FIRST_REMOTE;
+        let c2_rx = mc_connect(&mut server, c2);
+
+        // Subscribing from Seq(2) (skipping TurnStarted/StepStarted, at minimum) — the closed
+        // `[from_seq, snapshot)` range this pins is never inverted and never includes anything
+        // below `from_seq` even when `from_seq` lands mid-log rather than at 0.
+        *injection.queued.lock().unwrap() = vec![
+            Inbound::Frame {
+                connection: c2,
+                msg: initialize(10),
+            },
+            Inbound::Frame {
+                connection: c2,
+                msg: msg(
+                    11,
+                    Request::Subscribe {
+                        session: session.clone(),
+                        from_seq: Seq(2),
+                    },
+                ),
+            },
+            Inbound::Frame {
+                connection: ConnectionId::LOCAL,
+                msg: msg(
+                    12,
+                    Request::ApprovalResponse {
+                        approval: ApprovalId(0),
+                        decision: ApprovalDecision::AllowOnce,
+                    },
+                ),
+            },
+        ];
+
+        server.handle_emit(
+            ConnectionId::LOCAL,
+            msg(
+                4,
+                Request::SubmitTurn {
+                    session: session.clone(),
+                    content: vec![ContentBlock::text("run date")],
+                },
+            ),
+            &mut |frame| local_tx.send(frame).expect("collector alive"),
+        );
+
+        let c2_frames: Vec<ServerMessage> = c2_rx.try_iter().collect();
+        let seqs = event_seqs(&c2_frames);
+        assert!(
+            seqs.iter().all(|s| s.0 >= 2),
+            "nothing below from_seq=2 may ever be replayed: {seqs:?}"
+        );
+        let mut sorted = seqs.clone();
+        sorted.sort();
+        sorted.dedup();
+        assert_eq!(
+            sorted.len(),
+            seqs.len(),
+            "no Seq may be delivered twice: {seqs:?}"
+        );
+        let mut prev: Option<u64> = None;
+        for seq in &seqs {
+            if let Some(p) = prev {
+                assert_eq!(seq.0, p + 1, "no gap allowed: {seqs:?}");
+            }
+            prev = Some(seq.0);
+        }
+        assert_eq!(
+            seqs.first(),
+            Some(&Seq(2)),
+            "must start exactly at from_seq: {seqs:?}"
+        );
+        assert!(
+            seqs.len() > 4,
+            "expected both replay and live events: {seqs:?}"
+        );
+
+        // LOCAL's own from-the-start subscription saw the identical run from 0 — the SAME
+        // fan-out, unaffected by connection 2 joining mid-turn from a different `from_seq`.
+        let local_frames: Vec<ServerMessage> = local_rx.try_iter().collect();
+        let local_seqs = event_seqs(&local_frames);
+        let mut local_sorted = local_seqs.clone();
+        local_sorted.sort();
+        local_sorted.dedup();
+        assert_eq!(
+            local_sorted.len(),
+            local_seqs.len(),
+            "LOCAL must not see any duplicate either: {local_seqs:?}"
+        );
+    }
+
+    /// Task 5, Q3's boundary (spec §1.4's last bullet) pinned so a later widening is
+    /// deliberate: a mid-turn `session/list` — NOT promoted alongside `initialize`/
+    /// `stream/subscribe` — still defers and is answered only after the turn's own response.
+    #[test]
+    fn a_mid_turn_session_list_still_defers_and_is_answered_after_the_turn() {
+        let path = temp_db_path();
+        let injection: Arc<McInjection> = Arc::default();
+        let (local_tx, local_rx) = std::sync::mpsc::channel::<ServerMessage>();
+        let mut server = mc_server(&path, &injection, &local_tx);
+
+        server.handle(initialize(1));
+        let session = expect_session_created_with_real_cwd(&mut server, 2);
+
+        *injection.queued.lock().unwrap() = vec![
+            Inbound::Frame {
+                connection: ConnectionId::LOCAL,
+                msg: msg(
+                    10,
+                    Request::ListSessions {
+                        limit: 10,
+                        cwd: None,
+                    },
+                ),
+            },
+            Inbound::Frame {
+                connection: ConnectionId::LOCAL,
+                msg: msg(
+                    11,
+                    Request::ApprovalResponse {
+                        approval: ApprovalId(0),
+                        decision: ApprovalDecision::AllowOnce,
+                    },
+                ),
+            },
+        ];
+
+        server.handle_emit(
+            ConnectionId::LOCAL,
+            msg(
+                3,
+                Request::SubmitTurn {
+                    session: session.clone(),
+                    content: vec![ContentBlock::text("run date")],
+                },
+            ),
+            &mut |frame| local_tx.send(frame).expect("collector alive"),
+        );
+
+        // The deferred `session/list` sits in the queue until popped by the ordinary dispatch
+        // loop — `next_inbound` pops deferred frames first, exactly as `serve`'s loop would.
+        match server.next_inbound() {
+            Some(Inbound::Frame {
+                connection,
+                msg: deferred,
+            }) => {
+                assert_eq!(deferred.id, Some(RequestId::Number(10)));
+                server.handle_emit(connection, deferred, &mut |frame| {
+                    local_tx.send(frame).expect("collector alive")
+                });
+            }
+            other => panic!(
+                "session/list must have been deferred, got {:?}",
+                other.map(|i| match i {
+                    Inbound::Frame { msg, .. } => format!("frame {:?}", msg.id),
+                    Inbound::Malformed { .. } => "malformed".to_string(),
+                    Inbound::Connected { .. } => "connected".to_string(),
+                    Inbound::Disconnected { .. } => "disconnected".to_string(),
+                })
+            ),
+        }
+
+        let frames: Vec<ServerMessage> = local_rx.try_iter().collect();
+        let labels = frame_labels(&frames);
+        let submitted = label_position(&labels, "resp:turn_submitted:3");
+        let listed = label_position(&labels, "resp:sessions:10");
+        assert!(
+            submitted < listed,
+            "session/list must answer strictly after the turn's own response (Q3): {labels:?}"
+        );
+    }
+
+    /// Task 5, Constraint 9 (`the store borrow never spans an emit`) — named for the STORE
+    /// specifically, not `subs`/`connections` (which `fan_out_events`'s own send-and-evict
+    /// loop legitimately holds for its whole run — nothing claims otherwise). This test
+    /// provokes the exact hazard the `Rc<RefCell<SessionStore>>` conversion introduced and
+    /// caught a real bug in this implementation the first time it was written:
+    /// `StoreSink::flush_appended` used to pass `&mut *self.store.borrow_mut()` straight into
+    /// `fan_out_appended(..)` as a call argument, which keeps that `RefMut` temporary alive for
+    /// the WHOLE call — including whatever `emit`/`Sender::send` it does internally — never
+    /// mind that `fan_out_appended`'s own inner block dropped its (different, callee-side)
+    /// borrow before its own send loop. The fix collects the events into an owned `Vec` inside
+    /// its own statement first (dropping the `RefMut` at that statement's end), THEN calls the
+    /// send half (`fan_out_events`) with no `store` parameter at all.
+    ///
+    /// **The full mid-turn seam has no public re-entry point for this**: a test driving
+    /// `Server::handle_emit` cannot reach `dispatch_submit_turn`'s own internal `Rc<RefCell<
+    /// SessionStore>>` clone to hand a hostile `emit` closure the same handle — those locals
+    /// never escape that one function's stack frame (by design: nothing else may hold a clone
+    /// once the turn returns, which is what makes `unwrap_turn_share`'s `Rc::try_unwrap`
+    /// total). So this test provokes the hazard directly against [`StoreSink`] instead, which
+    /// it CAN reach with its own `Rc::clone`: an `emit` that, when called with a just-flushed
+    /// `stream/event`, borrows the SAME `Rc<RefCell<SessionStore>>` again. If the store borrow
+    /// spanned the emit, this nested borrow would panic with `already borrowed`. It does not.
+    #[test]
+    fn the_store_borrow_never_spans_an_emit() {
+        let path = temp_db_path();
+        let store = SessionStore::open(&path, Box::new(FixedClock::new(1_000))).unwrap();
+        let store_share = Rc::new(RefCell::new(store));
+        let subs_share = Rc::new(RefCell::new(Subscriptions::new()));
+        let connections_share = Rc::new(RefCell::new(Connections::new()));
+
+        let session = store_share
+            .borrow_mut()
+            .create_session("/repo", "claude", None, None)
+            .unwrap()
+            .0;
+        // `fan_out_events` short-circuits before ever calling `emit` unless someone is
+        // watching (`Subscriptions::watched`) — LOCAL must be subscribed for the hostile
+        // `emit` below to run at all.
+        subs_share
+            .borrow_mut()
+            .subscribe(ConnectionId::LOCAL, session.clone(), Seq(0));
+        let next_seq_before_append = store_share
+            .borrow()
+            .session_summary(&session)
+            .unwrap()
+            .next_seq;
+
+        let mut reentered = false;
+        let mut observed_summary_next_seq = None;
+        {
+            let mut hostile_emit = |_frame| {
+                // The hostile re-entry: if `append`'s own `borrow_mut()` (for the commit),
+                // or `flush_appended`'s own collection borrow, were still held here, this
+                // second `.borrow()` — through a SEPARATE `Rc` clone of the IDENTICAL
+                // `RefCell<SessionStore>` — would panic with `already borrowed`.
+                observed_summary_next_seq = Some(
+                    store_share
+                        .borrow()
+                        .session_summary(&session)
+                        .unwrap()
+                        .next_seq,
+                );
+                reentered = true;
+            };
+            let mut sink = StoreSink::new(
+                Rc::clone(&store_share),
+                Rc::clone(&subs_share),
+                Rc::clone(&connections_share),
+                None,
+                &mut hostile_emit,
+                session.clone(),
+            );
+            sink.append(
+                Timestamp(1),
+                EventBody::Journal(hephaestus_events::JournalEvent::StepStarted {
+                    step: StepId::new(0, 0),
+                }),
+            )
+            .expect("append succeeds");
+        }
+
+        assert!(
+            reentered,
+            "the hostile emit must actually have run and reentered the store"
+        );
+        // No panic reaching here IS the proof — Constraint 9 held under direct provocation.
+        // The observed value is itself meaningful: the append that triggered this emit must
+        // already be visible (next_seq moved past it), since flush happens strictly after the
+        // commit.
+        assert_eq!(
+            observed_summary_next_seq,
+            Some(Seq(next_seq_before_append.0 + 1)),
+            "the reentrant read must see the just-committed append"
+        );
+    }
+
+    /// Task 5, spec §1.8 (Ruling A8), both halves: one connection leaving mid-turn does not
+    /// abort a turn another connection is still watching; the LAST one leaving does, and
+    /// `TurnEnded { reason: Aborted }` lands durably.
+    #[test]
+    fn one_connection_leaving_mid_turn_does_not_abort_the_turn_and_the_last_one_does() {
+        // ---- Half 1: connection 2 leaves; LOCAL remains; the turn completes normally. ----
+        {
+            let path = temp_db_path();
+            let injection: Arc<McInjection> = Arc::default();
+            let (local_tx, local_rx) = std::sync::mpsc::channel::<ServerMessage>();
+            let mut server = mc_server(&path, &injection, &local_tx);
+            server.handle(initialize(1));
+            let session = expect_session_created_with_real_cwd(&mut server, 2);
+
+            let c2 = ConnectionId::FIRST_REMOTE;
+            let _c2_rx = mc_connect(&mut server, c2);
+
+            *injection.queued.lock().unwrap() = vec![
+                Inbound::Disconnected { connection: c2 },
+                Inbound::Frame {
+                    connection: ConnectionId::LOCAL,
+                    msg: msg(
+                        10,
+                        Request::ApprovalResponse {
+                            approval: ApprovalId(0),
+                            decision: ApprovalDecision::AllowOnce,
+                        },
+                    ),
+                },
+            ];
+
+            server.handle_emit(
+                ConnectionId::LOCAL,
+                msg(
+                    3,
+                    Request::SubmitTurn {
+                        session: session.clone(),
+                        content: vec![ContentBlock::text("run date")],
+                    },
+                ),
+                &mut |frame| local_tx.send(frame).expect("collector alive"),
+            );
+
+            let frames: Vec<ServerMessage> = local_rx.try_iter().collect();
+            match frames.iter().find_map(|f| match f {
+                ServerMessage::Response(r) => match &r.outcome {
+                    Outcome::Result(Response::TurnSubmitted { reason, .. }) => Some(*reason),
+                    _ => None,
+                },
+                _ => None,
+            }) {
+                Some(TurnEndReason::Completed) => {}
+                other => panic!(
+                    "connection 2 leaving must not abort a turn LOCAL is still watching: \
+                     {other:?} ({frames:?})"
+                ),
+            }
+        }
+
+        // ---- Half 2: a fresh session; LOCAL is the only connection, and it disconnects
+        // mid-turn — the set is now genuinely empty, and the turn must abort durably. ----
+        {
+            let path = temp_db_path();
+            let injection: Arc<McInjection> = Arc::default();
+            let (local_tx, local_rx) = std::sync::mpsc::channel::<ServerMessage>();
+            let mut server = mc_server(&path, &injection, &local_tx);
+            server.handle(initialize(1));
+            let session = expect_session_created_with_real_cwd(&mut server, 2);
+            server.handle(msg(
+                3,
+                Request::Subscribe {
+                    session: session.clone(),
+                    from_seq: Seq(0),
+                },
+            ));
+
+            *injection.queued.lock().unwrap() = vec![Inbound::Disconnected {
+                connection: ConnectionId::LOCAL,
+            }];
+
+            server.handle_emit(
+                ConnectionId::LOCAL,
+                msg(
+                    4,
+                    Request::SubmitTurn {
+                        session: session.clone(),
+                        content: vec![ContentBlock::text("run date")],
+                    },
+                ),
+                &mut |frame| local_tx.send(frame).expect("collector alive"),
+            );
+
+            let frames: Vec<ServerMessage> = local_rx.try_iter().collect();
+            let labels = frame_labels(&frames);
+            let turn_ended = label_position(&labels, "event:turn_ended");
+            let submitted = label_position(&labels, "resp:turn_submitted:4");
+            assert!(turn_ended < submitted, "§6.2 holds even here: {labels:?}");
+            match frames.iter().find_map(|f| match f {
+                ServerMessage::Response(r) => match &r.outcome {
+                    Outcome::Result(Response::TurnSubmitted { reason, .. }) => Some(*reason),
+                    _ => None,
+                },
+                _ => None,
+            }) {
+                Some(TurnEndReason::Aborted) => {}
+                other => panic!("the last connection leaving must abort the turn: {other:?}"),
+            }
+
+            // Durable: a fresh store resume finds `TurnEnded { Aborted }`, no repairs needed —
+            // the log closed cleanly, exactly as `disconnect_mid_turn_closes_the_turn_durably`
+            // (transport.rs) already proves for the single-connection case.
+            drop(server);
+            let mut reopened =
+                Server::new(SessionStore::open(&path, Box::new(FixedClock::new(2_000))).unwrap());
+            reopened.handle(initialize(1));
+            let out = reopened.handle(msg(
+                2,
+                Request::ResumeSession {
+                    session: session.clone(),
+                },
+            ));
+            match expect_result(&out) {
+                Response::SessionResumed { repaired, .. } => {
+                    assert!(
+                        repaired.is_empty(),
+                        "a live-abort closes cleanly: {repaired:?}"
+                    );
+                }
+                other => panic!("expected SessionResumed, got {other:?}"),
+            }
+            let log = reopened
+                .store
+                .as_ref()
+                .unwrap()
+                .log(&session)
+                .expect("loaded");
+            let reasons: Vec<TurnEndReason> = log
+                .events()
+                .iter()
+                .filter_map(|e| match &e.body {
+                    EventBody::Journal(JournalEvent::TurnEnded { reason, .. }) => Some(*reason),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(reasons, vec![TurnEndReason::Aborted]);
+        }
+    }
+
+    /// Task 6, spec §1.5's wire-order block: `approval/resolved` precedes `stream/event
+    /// ApprovalDecided` on EVERY connection it reaches, not just the one that answered.
+    /// `resolved` is emitted inside `request_approval` as the wait ends; `ApprovalDecided` is
+    /// appended by `core`'s gate only after `Approver::request` returns — the ordering is
+    /// structural (one dispatch-thread statement apart), and this needs the full turn
+    /// machinery (not just `ControlInbox` in isolation) because `ApprovalDecided` is `core`'s
+    /// own append, reached only through a real `dispatch_submit_turn` call.
+    #[test]
+    fn approval_resolved_precedes_approval_decided_on_every_connection() {
+        let path = temp_db_path();
+        let injection: Arc<McInjection> = Arc::default();
+        let (local_tx, local_rx) = std::sync::mpsc::channel::<ServerMessage>();
+        let mut server = mc_server(&path, &injection, &local_tx);
+
+        server.handle(initialize(1));
+        let session = expect_session_created_with_real_cwd(&mut server, 2);
+        server.handle(msg(
+            3,
+            Request::Subscribe {
+                session: session.clone(),
+                from_seq: Seq(0),
+            },
+        ));
+
+        let c2 = ConnectionId::FIRST_REMOTE;
+        // NOT `mc_connect` here: this test needs the SAME channel registered in `Connections`
+        // (what the mid-turn fan-out/`send_to` actually writes to) AND used for the setup
+        // calls' own `emit` closure below — `mc_connect` mints its own internal channel and
+        // only hands back the receiver, which would leave THIS test using a different, unread
+        // one for the setup responses.
+        let (c2_tx, c2_rx) = std::sync::mpsc::channel::<ServerMessage>();
+        server.handle_inbound(Inbound::Connected {
+            connection: c2,
+            writer: c2_tx.clone(),
+        });
+        server.handle_emit(c2, initialize(1), &mut |frame| {
+            c2_tx.send(frame).expect("collector alive")
+        });
+        server.handle_emit(
+            c2,
+            msg(
+                2,
+                Request::Subscribe {
+                    session: session.clone(),
+                    from_seq: Seq(0),
+                },
+            ),
+            &mut |frame| c2_tx.send(frame).expect("collector alive"),
+        );
+        // Drain c2's own setup frames (Initialized/Subscribed) — `frame_labels` below only
+        // understands the turn-window response shapes, matching every other rig in this file.
+        c2_rx.try_iter().for_each(drop);
+
+        *injection.queued.lock().unwrap() = vec![Inbound::Frame {
+            connection: ConnectionId::LOCAL,
+            msg: msg(
+                10,
+                Request::ApprovalResponse {
+                    approval: ApprovalId(0),
+                    decision: ApprovalDecision::AllowOnce,
+                },
+            ),
+        }];
+
+        server.handle_emit(
+            ConnectionId::LOCAL,
+            msg(
+                4,
+                Request::SubmitTurn {
+                    session: session.clone(),
+                    content: vec![ContentBlock::text("run date")],
+                },
+            ),
+            &mut |frame| local_tx.send(frame).expect("collector alive"),
+        );
+
+        for (name, frames) in [
+            ("LOCAL", local_rx.try_iter().collect::<Vec<_>>()),
+            ("c2", c2_rx.try_iter().collect::<Vec<_>>()),
+        ] {
+            let labels = frame_labels(&frames);
+            let resolved = label_position(&labels, "notif:approval_resolved:0");
+            let decided = label_position(&labels, "event:approval_decided");
+            assert!(
+                resolved < decided,
+                "{name}: resolved must precede ApprovalDecided: {labels:?}"
+            );
+        }
     }
 }

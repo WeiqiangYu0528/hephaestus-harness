@@ -25,16 +25,20 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
 use std::time::{Duration, Instant};
 
 use hephaestus_core::{ApprovalDecision, ApprovalPrompt, Approver, ControlEvent, TurnControls};
-use hephaestus_events::{DrainMode, SessionId, SteerChannel, SteerItemId, ToolCallId};
+#[cfg(test)]
+use hephaestus_events::ToolCallId;
+use hephaestus_events::{DrainMode, SessionId, SteerChannel, SteerItemId};
 use hephaestus_protocol::{
-    ApprovalId, ApprovalPrompt as WireApprovalPrompt, ClientMessage, ErrorData, JsonRpcVersion,
-    Notification, Request, RequestId, Response, RpcError, ServerMessage,
+    ApprovalId, ApprovalPrompt as WireApprovalPrompt, Capabilities, ClientMessage, ErrorData,
+    JsonRpcVersion, Notification, Request, RequestId, Response, RpcError, ServerMessage,
 };
 
 use crate::dispatch::{
-    BLOBS_SERVED, content_has_image, error_data, image_blocks_refusal, notification, ok,
+    BLOBS_SERVED, Connections, content_has_image, error_data, image_blocks_refusal,
+    initialize_at_seam, notification, ok, subscribe_at_seam,
 };
-use crate::subscriptions::ConnectionId;
+use crate::store::SessionStore;
+use crate::subscriptions::{ConnectionId, Subscriptions};
 
 /// How long [`ChannelApprover`] blocks on the inbox for an `approval/respond` before failing
 /// closed as `ApprovalDecision::TimedOut` (spec §6.4.5a step 3). Provenance: openclaw's
@@ -143,6 +147,13 @@ impl InboundChannel {
 
 /// The running turn's captured context (spec §6.4.4: "the per-turn context"): set by
 /// `dispatch_submit_turn` when the turn's ingredients are built, cleared after the turn.
+///
+/// **Deliberately holds no `Rc` (plan Task 5) — see [`TurnShares`]'s own doc for why.**
+/// `TurnContext` lives inside `ControlInbox.turn`, which is a PERMANENT field of `Server`
+/// (`Server.controls: Option<ControlInbox>`); an `Rc` anywhere in that chain would make
+/// `Server` unconditionally `!Send` — a STATIC property of the type, independent of whether
+/// `turn` happens to be `None` at the moment `transport::dispatch_loop` is spawned onto its
+/// own thread — breaking Global Constraint 8.
 struct TurnContext {
     /// The session the running turn belongs to — a control frame naming any other session is
     /// refused with `NoActiveTurn` (spec §6.4.5b's same-session rule).
@@ -151,10 +162,37 @@ struct TurnContext {
     /// a steer whose `drain` differs is refused (`-32009 SteerRejected`), never reinterpreted.
     drain_mode: DrainMode,
     /// FIFO correlation for buffered steers (spec §6.4.5b): each accepted `turn/steer`'s
-    /// `RequestId` + channel, popped by [`LiveControls::steer_enqueued`] when `core` reports
-    /// the minted `SteerItemId` — order is preserved by construction (single thread, single
+    /// `RequestId` + channel + originating connection (plan Task 6 — `Response::Steered` is
+    /// per-connection), popped by [`LiveControls::steer_enqueued`] when `core` reports the
+    /// minted `SteerItemId` — order is preserved by construction (single thread, single
     /// queue).
-    pending_steers: VecDeque<(RequestId, SteerChannel)>,
+    pending_steers: VecDeque<(RequestId, SteerChannel, ConnectionId)>,
+}
+
+/// The three turn-scoped `Rc<RefCell<_>>` shares plan Task 5 installs, bundled so every
+/// `ControlInbox` method that needs to reach the store, the subscription set, or the
+/// connection registry mid-turn takes one `&TurnShares` parameter instead of three. Held by
+/// [`LiveControls`] and [`ChannelApprover`] — NOT by [`ControlInbox`]/[`TurnContext`] — and
+/// passed in explicitly by their `TurnControls`/`Approver` trait methods, because
+/// `LiveControls`/`ChannelApprover` are constructed fresh inside `dispatch_submit_turn`'s own
+/// stack frame and handed to a purely local `core::Agent` — never stored back into `Server` —
+/// so an `Rc` field on THEM costs nothing (see `TurnContext`'s own doc for the field it would
+/// otherwise have broken). `StoreSink` (dispatch.rs) holds its own, separate clones of the
+/// SAME three underlying `Rc`s for the identical reason: also purely local, also never stored
+/// back into `Server`.
+#[derive(Clone)]
+pub(crate) struct TurnShares {
+    /// The mirror of what `StoreSink` (dispatch.rs) holds for the SAME turn — so
+    /// `subscribe_at_seam`, reached mid-turn through [`ControlInbox::classify_mid_turn`], can
+    /// read the historical replay range without a second, conflicting `&mut` alias of the
+    /// store `StoreSink` already borrows dynamically for the turn's whole duration.
+    /// `pub(crate)`: constructed by `dispatch_submit_turn` (dispatch.rs).
+    pub(crate) store: Rc<RefCell<SessionStore>>,
+    /// See `store`'s doc for why this is `Rc<RefCell<_>>` rather than a plain reference.
+    pub(crate) subs: Rc<RefCell<Subscriptions>>,
+    /// Read by `initialize_at_seam`/`subscribe_at_seam` and by [`ControlInbox::send_to`]'s
+    /// per-connection routing and eviction (plan Task 6).
+    pub(crate) connections: Rc<RefCell<Connections>>,
 }
 
 /// Dispatch's end of the reader channel plus the deferred queue and per-turn control state
@@ -169,23 +207,40 @@ pub struct ControlInbox {
     /// (spec §6.4.4). Popped first by the dispatch loop even while idle, so ordering survives
     /// a turn boundary.
     deferred: VecDeque<Inbound>,
-    /// A clone of the writer channel's `Sender` (spec §6.4.4): mid-turn acks
-    /// (`Response::Interrupted`, `Response::Steered`, control-frame refusals) leave through
-    /// here, bypassing the `emit` closure the running turn's `StoreSink` already borrows.
+    /// A clone of `ConnectionId::LOCAL`'s writer channel `Sender` (spec §6.4.4): mid-turn
+    /// acks addressed to `LOCAL` leave through here, bypassing the `emit` closure the running
+    /// turn's `StoreSink` already borrows. Every OTHER connection's mid-turn acks route
+    /// through the turn-scoped `Connections` share instead (plan Task 6,
+    /// [`ControlInbox::send_to`]) — `LOCAL` never occupies that registry (Fix 5,
+    /// dispatch.rs), so it keeps this dedicated slot, exactly mirroring
+    /// `Server::local_writer`/`fan_out_appended`'s own LOCAL-vs-`Connections` split.
     writer: Option<Sender<ServerMessage>>,
-    /// Latched when a send on `writer` fails (writer thread dead — client hung up): the next
-    /// boundary poll reports `Disconnected` so the turn aborts at that seam (§6.4.3's
-    /// writer-death row).
-    writer_dead: bool,
-    /// Mints `ApprovalId`s, strictly increasing per connection — consumed by
+    /// This build's advertised capabilities (plan Task 5) — a `Clone`d copy of
+    /// `Server::capabilities`, because `initialize_at_seam`'s mid-turn call site
+    /// (`classify_mid_turn`) has no other way to reach it. Always `Capabilities::
+    /// v1_with_controls()` in practice (the only capabilities a controls-bearing `Server` is
+    /// ever constructed with), but carried explicitly rather than re-derived, so this cannot
+    /// silently drift from `Server::capabilities` if a future construction ever varies it.
+    capabilities: Capabilities,
+    /// Mints `ApprovalId`s, strictly increasing for the PROCESS's lifetime — not per
+    /// connection (spec §1.7, Ruling A7 — replacement text, adapted: the ruling's own draft
+    /// cites a `ControlInbox::connect` that predates plan Task 4's `Connections` registry and
+    /// no longer exists; the claim it was illustrating still does). Under multi-client attach
+    /// (protocol-amendments-gui.md §1.7) the same id is quoted to every subscribed connection
+    /// and any of them may answer it, so a per-connection counter would make two clients
+    /// disagree about which approval `ApprovalId(3)` is. Nothing on the connection path —
+    /// `Connections::connect` (dispatch.rs), a new connection's own `Inbound::Connected`
+    /// handling here, none of it — ever resets this field; this comment now says so.
+    /// `ApprovalId`'s own shape is unchanged, consumed by
     /// [`ControlInbox::request_approval`] (spec §6.4.5a step 1, server-split-plan.md Task 10).
     next_approval: u64,
-    /// The pending-approval registry spec §7 promised, landed per §6.4.5a: at most one entry
-    /// deep because approvals are serialized by construction — `Some` exactly while
+    /// The pending-approval registry spec §7 promised, landed per §6.4.5a and amended by plan
+    /// Task 6 (spec §1.5/§1.6, Rulings A4/A6): at most one entry deep because approvals are
+    /// serialized by construction — `Some` exactly while
     /// [`ControlInbox::request_approval`] blocks in its wait loop. An `approval/respond`
     /// naming anything else — idle, at a boundary, or mid-wait — is `-32007` (unknown/stale),
     /// and a wrong id never burns the real pending request.
-    pending_approval: Option<(ApprovalId, ToolCallId)>,
+    pending_approval: Option<PendingApproval>,
     /// How long an approval wait blocks before failing closed ([`APPROVAL_TIMEOUT`]).
     /// Overridable ONLY as a test seam ([`crate::dispatch::Server::set_approval_timeout`]) —
     /// the plan's timeout tests must not sleep 30 minutes; production constructions never
@@ -194,11 +249,42 @@ pub struct ControlInbox {
     /// Control events consumed during an approval wait (spec §6.4.5a step 4: a `turn/steer`
     /// is buffered for the next boundary poll; an acked `turn/interrupt` latches) — drained
     /// FIRST by [`ControlInbox::poll_turn`], before anything newly received, so pipe order
-    /// survives the wait.
+    /// survives the wait. Also where a per-connection send failure latches
+    /// `ControlEvent::Disconnected` (plan Task 6, [`ControlInbox::evict`]) when it empties the
+    /// connection set — the caller of [`ControlInbox::send_to`] is rarely the boundary poll
+    /// itself, so it cannot push straight onto a `poll_turn`-local `events` the way
+    /// `classify_mid_turn` does.
     latched: Vec<ControlEvent>,
     /// The running turn's context, `Some` exactly while `dispatch_submit_turn` is inside
     /// `Agent::run_turn` on a controls-bearing server.
     turn: Option<TurnContext>,
+}
+
+/// The pending-approval registry's one entry (spec §1.5/§1.6, Rulings A4/A6; plan Task 6).
+/// Replaces the pre-Task-6 `Option<(ApprovalId, ToolCallId)>` — the `ToolCallId` was never
+/// actually read by anything, and broadcast needs more than an id pair carries.
+pub(crate) struct PendingApproval {
+    /// This request's id — what `approval/respond` and `approval/resolved` both correlate
+    /// against. `pub(crate)`: read (never written) by [`subscribe_at_seam`] (dispatch.rs) to
+    /// replay the SAME id under Ruling A6.
+    pub(crate) approval: ApprovalId,
+    /// The session the running turn (and therefore this approval) belongs to — what
+    /// [`subscribe_at_seam`]'s Ruling A6 check matches a newly subscribing connection's
+    /// `session` argument against. `pub(crate)` for the same reason as `approval`.
+    pub(crate) session: SessionId,
+    /// The prompt every subscribed connection was sent, verbatim — replayed unchanged to a
+    /// connection that subscribes mid-wait (Ruling A6): the SAME `ApprovalId` and the SAME
+    /// prompt, never re-summarized. `pub(crate)` for the same reason as `approval`.
+    pub(crate) prompt: WireApprovalPrompt,
+    /// Every connection this request was SENT to — the set `approval/resolved` goes to on
+    /// every exit path (spec §1.5's Ruling A4). Not recomputable from `Subscriptions` at exit
+    /// time: a connection that unsubscribes while its dialog is open must still be dismissed
+    /// (spec §1.5's rejected alternative 3). A `Vec`, in the order connections were sent to
+    /// (ascending `ConnectionId`, since the broadcast walks `Subscriptions::subscribers` —
+    /// Global Constraint 16 — with a possible Ruling-A6 late-joiner appended after), never a
+    /// `HashSet`. `pub(crate)`: [`subscribe_at_seam`] (dispatch.rs) appends the Ruling-A6
+    /// late joiner directly.
+    pub(crate) sent_to: Vec<ConnectionId>,
 }
 
 impl ControlInbox {
@@ -208,12 +294,12 @@ impl ControlInbox {
     /// returned `None` rather than blocking forever); Task 4 replaces that with a channel
     /// `Server` itself always retains a `Sender` clone for, so `None` from `next_inbound` no
     /// longer means anything a caller need distinguish — see [`InboundChannel::recv`].
-    pub fn new() -> Self {
+    pub fn new(capabilities: Capabilities) -> Self {
         ControlInbox {
             channel: InboundChannel::new(),
             deferred: VecDeque::new(),
             writer: None,
-            writer_dead: false,
+            capabilities,
             next_approval: 0,
             pending_approval: None,
             approval_timeout: APPROVAL_TIMEOUT,
@@ -238,13 +324,13 @@ impl ControlInbox {
         self.channel.sender()
     }
 
-    /// Attaches the writer channel's `Sender` for mid-turn acks (spec §6.4.4). `serve` calls
-    /// this with a clone of its writer-thread sender before dispatching; a test drives the
-    /// same seam with its own collector channel. Re-attaching (a second `serve` call on the
-    /// same `Server`) replaces the previous, possibly dead, sender and clears the dead latch.
+    /// Attaches `ConnectionId::LOCAL`'s writer channel `Sender` for mid-turn acks
+    /// (spec §6.4.4). `serve` calls this with a clone of its writer-thread sender before
+    /// dispatching; a test drives the same seam with its own collector channel. Re-attaching
+    /// (a second `serve` call on the same `Server`) replaces the previous, possibly dead,
+    /// sender.
     pub fn attach_writer(&mut self, writer: Sender<ServerMessage>) {
         self.writer = Some(writer);
-        self.writer_dead = false;
     }
 
     /// Drops the attached writer sender. `serve` MUST call this (via
@@ -254,7 +340,6 @@ impl ControlInbox {
     /// deadlocking `serve` on the writer join.
     pub(crate) fn detach_writer(&mut self) {
         self.writer = None;
-        self.writer_dead = false;
     }
 
     /// The dispatch loop's one blocking point (spec §6.4.3): pops the deferred queue first —
@@ -269,7 +354,9 @@ impl ControlInbox {
     }
 
     /// Captures the running turn's context (server-split-plan.md Task 7): called by
-    /// `dispatch_submit_turn` on a controls-bearing server right before `Agent::run_turn`.
+    /// `dispatch_submit_turn` on a controls-bearing server right before `Agent::run_turn`. The
+    /// three turn-scoped shares (plan Task 5) travel separately, as [`TurnShares`], on
+    /// `LiveControls`/`ChannelApprover` — never through here; see [`TurnContext`]'s own doc.
     pub(crate) fn begin_turn(&mut self, session: SessionId, drain_mode: DrainMode) {
         self.turn = Some(TurnContext {
             session,
@@ -282,37 +369,88 @@ impl ControlInbox {
     /// `core` was delivered a `Steer` but the turn died (a `SinkError`) before the durable
     /// enqueue reported back — the request was accepted for enqueue but never became durable,
     /// so it is answered with a typed storage error rather than left dangling.
-    pub(crate) fn end_turn(&mut self) {
+    ///
+    /// **`pending_approval` is structurally `None` here, and stays that way (plan Task 6):**
+    /// every exit path out of [`ControlInbox::request_approval`]'s wait loop clears the
+    /// registry before returning, so a turn can only ever end AFTER the wait it was blocking
+    /// in has already resolved. The `debug_assert!` exists so that if approvals ever become
+    /// asynchronous, this fires loudly instead of a client's dialog silently hanging forever
+    /// (spec §1.5).
+    pub(crate) fn end_turn(&mut self, shares: &TurnShares) {
+        debug_assert!(
+            self.pending_approval.is_none(),
+            "a turn must never end with an approval still pending (spec §1.5)"
+        );
         // A latched event surviving the turn means the turn died (a `SinkError`) between the
         // wait that latched it and the boundary poll that would have consumed it. An acked
         // interrupt latch is moot once the turn is over; a latched steer's correlation entry
         // is still in `pending_steers` and is answered typed just below.
         self.latched.clear();
         if let Some(ctx) = self.turn.take() {
-            for (id, _channel) in ctx.pending_steers {
-                self.send(error_data(
-                    Some(id),
-                    ErrorData::Storage {
-                        detail: "the turn ended before this steer was durably enqueued".to_string(),
-                        io_kind: None,
-                    },
-                ));
+            for (id, _channel, connection) in ctx.pending_steers {
+                self.send_to(
+                    connection,
+                    error_data(
+                        Some(id),
+                        ErrorData::Storage {
+                            detail: "the turn ended before this steer was durably enqueued"
+                                .to_string(),
+                            io_kind: None,
+                        },
+                    ),
+                    shares,
+                );
             }
         }
     }
 
-    /// Sends one frame down the writer channel. A failed send (writer thread dead — the
-    /// client hung up) latches `writer_dead` so the next poll reports `Disconnected`
-    /// (spec §6.4.3's writer-death row); it never panics and never unwinds the turn, which
-    /// must still close durably.
-    fn send(&mut self, frame: ServerMessage) {
-        let writer = self.writer.as_ref().expect(
-            "a control writer must be attached (`serve` does this; tests call \
-             `Server::attach_control_writer`) before control frames can be acked",
-        );
-        if writer.send(frame).is_err() {
-            self.writer_dead = true;
+    /// Sends one frame to `connection`'s own writer (plan Task 6, replacing the pre-Task-6
+    /// single-writer `send`): a reply correlating one `RequestId` goes to the connection that
+    /// sent it, which `Inbound::Frame { connection, .. }` carries (plan Task 3).
+    /// `ConnectionId::LOCAL` keeps its dedicated `writer` slot (see the field's own doc); every
+    /// other connection routes through `shares.connections`. Never panics and never unwinds
+    /// the turn, which must still close durably: a failed send (or an
+    /// unregistered/already-evicted connection) evicts it — [`ControlInbox::evict`] — rather
+    /// than latching a process-wide flag, so one dead connection cannot abort a turn other
+    /// connections are still watching.
+    pub(crate) fn send_to(
+        &mut self,
+        connection: ConnectionId,
+        frame: ServerMessage,
+        shares: &TurnShares,
+    ) {
+        let sent = if connection == ConnectionId::LOCAL {
+            let writer = self.writer.as_ref().expect(
+                "a control writer must be attached (`serve` does this; tests call \
+                 `Server::attach_control_writer`) before control frames can be acked",
+            );
+            writer.send(frame).is_ok()
+        } else {
+            // Constraint 9's discipline: the clone is collected while `connections` is
+            // borrowed, and that borrow ends here — the send below never runs with a
+            // `Connections` borrow still live.
+            let writer = shares.connections.borrow().writer_of(connection);
+            writer.is_some_and(|w| w.send(frame).is_ok())
+        };
+        if !sent && self.evict(connection, shares) {
+            self.latched.push(ControlEvent::Disconnected);
         }
+    }
+
+    /// Evicts `connection` from the turn-scoped `Connections`/`Subscriptions` shares — the
+    /// mid-turn counterpart of `Server::handle_inbound`'s own eviction (dispatch.rs), and the
+    /// same asymmetry: `LOCAL`'s subscriptions are permanent (Fix 5) and are never dropped,
+    /// even though its `Connections` "is it live" bit still toggles. Returns whether the
+    /// connection set is now idle (spec Ruling A8's predicate) — the caller's cue to record
+    /// `ControlEvent::Disconnected`, either directly (a `poll_turn`-local `events`, in
+    /// [`ControlInbox::classify_mid_turn`]) or latched for the next poll (everywhere else a
+    /// send can fail, e.g. [`ControlInbox::send_to`]).
+    fn evict(&mut self, connection: ConnectionId, shares: &TurnShares) -> bool {
+        shares.connections.borrow_mut().disconnect(connection);
+        if connection != ConnectionId::LOCAL {
+            shares.subs.borrow_mut().drop_connection(connection);
+        }
+        shares.connections.borrow().is_idle()
     }
 
     /// The mid-turn half of spec §6.4.4's classification: drains everything the reader has
@@ -320,11 +458,17 @@ impl ControlInbox {
     /// rest. Returns the `ControlEvent`s for `core`'s boundary poll, in pipe order — events
     /// latched during an approval wait ([`ControlInbox::request_approval`]) first, because
     /// they arrived on the pipe before anything still sitting in the channel.
-    fn poll_turn(&mut self) -> Vec<ControlEvent> {
+    fn poll_turn(&mut self, shares: &TurnShares) -> Vec<ControlEvent> {
+        // `self.latched` is where a per-connection send failure (plan Task 6,
+        // `ControlInbox::send_to`/`evict`) records `ControlEvent::Disconnected` when it empties
+        // the connection set — there is no process-wide `writer_dead` flag to check here any
+        // more; every eviction path records its own emptiness observation at the point it
+        // happens, either straight into this poll's own `events` (`classify_mid_turn`, below)
+        // or here, into `latched`, for whichever call could not reach a live `events` vec.
         let mut events: Vec<ControlEvent> = self.latched.drain(..).collect();
         loop {
             match self.channel.try_recv() {
-                Ok(inbound) => self.classify_mid_turn(inbound, &mut events),
+                Ok(inbound) => self.classify_mid_turn(inbound, &mut events, shares),
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => {
                     // Reader EOF mid-turn (spec §6.4.3): every already-read frame was drained
@@ -336,11 +480,6 @@ impl ControlInbox {
                 }
             }
         }
-        if self.writer_dead {
-            // Writer death is the same disconnect path as reader EOF (spec §6.4.3): abort at
-            // this seam; the turn still closes durably.
-            events.push(ControlEvent::Disconnected);
-        }
         events
     }
 
@@ -348,7 +487,12 @@ impl ControlInbox {
     /// acted on here — acks and refusals go straight down the writer channel — and everything
     /// else (including malformed lines and the id-less frames `handle_emit` refuses
     /// uniformly) is deferred in arrival order.
-    fn classify_mid_turn(&mut self, inbound: Inbound, events: &mut Vec<ControlEvent>) {
+    fn classify_mid_turn(
+        &mut self,
+        inbound: Inbound,
+        events: &mut Vec<ControlEvent>,
+        shares: &TurnShares,
+    ) {
         let (connection, msg) = match inbound {
             Inbound::Frame { connection, msg } => (connection, msg),
             malformed @ Inbound::Malformed { .. } => {
@@ -364,37 +508,59 @@ impl ControlInbox {
             // spawn_connection` (Task 4) sends a real `Inbound::Disconnected` at EOF for every
             // connection, `LOCAL` included.
             //
-            // Still DEFERRED, not acted on here — `Connected`'s real effect (`Connections::
-            // connect`) and `Disconnected`'s (`Connections::disconnect` +
-            // `Subscriptions::drop_connection`) both need `self.connections`/`self.subs`, which
-            // `ControlInbox` does not hold; Task 5 is still the task that plumbs a turn-scoped
-            // shared view of them in (spec §1.4) and does the eviction itself HERE rather than
-            // waiting for the post-turn deferred-queue drain. **What Task 4 DOES add:** a
-            // `Disconnected` naming `ConnectionId::LOCAL` also pushes a `ControlEvent::
-            // Disconnected` before deferring. `LOCAL` is the only connection a running turn can
-            // belong to before Task 5's seam exists (a turn is always started by, and can only
-            // ever be driven by, whichever connection called `dispatch_submit_turn` — today
-            // always `LOCAL`, since `stream/subscribe` is the only other connection-aware seam
-            // and it does not start turns), so this is spec Ruling A8's predicate — "the
-            // connection set is now empty" — already true FOR THIS TURN'S OWN PURPOSES under
-            // Task 4's single-turn-owner reality, without yet needing Task 5's general N-way
-            // "is the WHOLE set empty" answer. Restoring this signal (lost when Task 4 made the
-            // inbound channel persistent, so a reader's own `Sender` drop no longer closes it
-            // the way `serve`'s single-connection channel used to) is what keeps
-            // `disconnect_mid_turn_closes_the_turn_durably` passing unmodified. A DIFFERENT
-            // connection disconnecting (`FIRST_REMOTE`, say) is correctly NOT this turn's
-            // business yet — Ruling A8's other half, "a browser tab closing must not kill a
-            // turn a terminal started" — and stays a pure defer, exactly as
-            // `a_disconnected_frame_mid_turn_is_deferred_not_panicked` (below) pins.
-            Inbound::Connected { .. } => {
-                self.deferred.push_back(inbound);
+            // Revised at plan Task 7 (spec §1.6, Ruling A6): this arm used to ONLY defer
+            // `Connected` until the post-turn drain, reasoning that "nothing at this seam starts
+            // a turn or answers on a connection's behalf just because it announced itself." That
+            // reasoning held for plan Task 5 alone, but Task 7 breaks it — a brand-new
+            // connection's very FIRST inbound event is always `Connected`, sent once by its
+            // reader thread before any frame (this enum variant's own doc). Deferring it made
+            // the late-joining connection Ruling A6 exists to serve structurally unreachable: it
+            // cannot answer a `stream/subscribe` sent to a connection `Connections` has never
+            // heard of, so its own `subscribe_at_seam` reply (routed through `send_to` ->
+            // `writer_of`) would silently find no writer and vanish — the caller would then
+            // block forever reading a response that was never sent.
+            //
+            // So this now does BOTH: registers immediately (`Connections::connect` is a pure
+            // registry insert, `LOCAL` already guarded there) so the seam can serve this
+            // connection right away, AND STILL defers the same frame — unlike `Disconnected`
+            // immediately below, which truly has nothing left to redo. The reason is
+            // `transport::dispatch_loop`'s own `pending: &AtomicUsize` admission counter (its
+            // own doc, "paired with `spawn_connection`'s increment"): it is decremented only
+            // when *that loop's own* top-level `next_inbound()` observes a `Connected` — which
+            // is also, not coincidentally, `ControlInbox::next_inbound`, the same method that
+            // drains this deferred queue first, before ever blocking on the channel again. A
+            // `Connected` this arm fully consumed and never re-queued would never reach that
+            // loop, `pending` would never see its matching decrement, and `dispatch_loop` would
+            // spin forever after every connection had long since disconnected (reproduced:
+            // `crates/server/tests/multi_client_e2e.rs`'s
+            // `a_connection_subscribing_mid_wait_is_sent_the_pending_approval` hangs at its own
+            // `dispatch.join()` without this). Re-registering on the eventual redelivery is a
+            // harmless overwrite with identical data (`Connections::connect`'s own doc), so
+            // deferring in addition to acting now costs nothing beyond that.
+            //
+            // Mirrors `Server::handle_inbound`'s own `Connected` arm for `LOCAL` specifically
+            // (Fix 6b): `Connections::connect` special-cases `LOCAL` into a bare liveness flag,
+            // never a retrievable writer (`Connections::connect`'s own doc), so `LOCAL`
+            // re-announcing itself mid-turn still needs its writer re-attached to `self.writer`
+            // directly — the one slot `send_to` actually reads for `LOCAL` — or a re-handshake
+            // arriving mid-turn would silently strand every response meant for it, same bug the
+            // baseline commit (`1cc93cb`) fixed for the ordinary pre-turn path.
+            Inbound::Connected { connection, writer } => {
+                if connection == ConnectionId::LOCAL {
+                    self.attach_writer(writer.clone());
+                }
+                shares
+                    .connections
+                    .borrow_mut()
+                    .connect(connection, writer.clone());
+                self.deferred
+                    .push_back(Inbound::Connected { connection, writer });
                 return;
             }
             Inbound::Disconnected { connection: gone } => {
-                if gone == ConnectionId::LOCAL {
+                if self.evict(gone, shares) {
                     events.push(ControlEvent::Disconnected);
                 }
-                self.deferred.push_back(inbound);
                 return;
             }
         };
@@ -418,12 +584,20 @@ impl ControlInbox {
                     // which is what licenses acking before the turn actually closes.
                     // Duplicate interrupts are each acked (latest-wins, idempotent while the
                     // turn is live — §6.4.4's table).
-                    self.send(ok(Some(id), Response::Interrupted { session }));
+                    self.send_to(
+                        connection,
+                        ok(Some(id), Response::Interrupted { session }),
+                        shares,
+                    );
                     events.push(ControlEvent::Interrupt);
                 } else {
                     // Naming any session other than the running turn's: that session has no
                     // active turn (§6.4.4's idle-interrupt row applies to it).
-                    self.send(error_data(Some(id), ErrorData::NoActiveTurn { session }));
+                    self.send_to(
+                        connection,
+                        error_data(Some(id), ErrorData::NoActiveTurn { session }),
+                        shares,
+                    );
                 }
             }
             Request::Steer {
@@ -441,7 +615,7 @@ impl ControlInbox {
                 // validation, mirroring `handle_emit`'s own ordering (the gate runs before
                 // anything else that request could still be refused for).
                 if !BLOBS_SERVED && content_has_image(&content) {
-                    self.send(image_blocks_refusal(Some(id)));
+                    self.send_to(connection, image_blocks_refusal(Some(id)), shares);
                     return;
                 }
                 let ctx = self
@@ -449,24 +623,34 @@ impl ControlInbox {
                     .as_mut()
                     .expect("poll_turn only runs while a turn context is captured");
                 if session != ctx.session {
-                    self.send(error_data(Some(id), ErrorData::NoActiveTurn { session }));
+                    self.send_to(
+                        connection,
+                        error_data(Some(id), ErrorData::NoActiveTurn { session }),
+                        shares,
+                    );
                 } else if drain != ctx.drain_mode {
                     // Spec §6.4.5b: refusal, not reinterpretation — the request asked for a
                     // drain mode the running session's queues were not built with.
                     let configured = ctx.drain_mode;
-                    self.send(error_data(
-                        Some(id),
-                        ErrorData::SteerRejected {
-                            session,
-                            requested: drain,
-                            configured,
-                        },
-                    ));
+                    self.send_to(
+                        connection,
+                        error_data(
+                            Some(id),
+                            ErrorData::SteerRejected {
+                                session,
+                                requested: drain,
+                                configured,
+                            },
+                        ),
+                        shares,
+                    );
                 } else {
                     // Delivered to `core` at this boundary; the ack (`Response::Steered`)
                     // waits for the durable enqueue to report the minted id back through
-                    // `steer_enqueued` — durability precedes the ack (spec §6.4.5b).
-                    ctx.pending_steers.push_back((id, channel));
+                    // `steer_enqueued` — durability precedes the ack (spec §6.4.5b). Plan
+                    // Task 6: the originating connection rides along so the ack, once
+                    // enqueued, is routed back to whoever actually sent it, not just `LOCAL`.
+                    ctx.pending_steers.push_back((id, channel, connection));
                     events.push(ControlEvent::Steer { channel, content });
                 }
             }
@@ -476,11 +660,66 @@ impl ControlInbox {
                 // boundary the registry is empty (every `request_approval` exit clears it),
                 // and during a wait the matching id is intercepted by `consume_during_wait`
                 // before classification, so only mismatches fall through to here.
-                self.send(error_data(Some(id), ErrorData::Approval { approval }));
+                self.send_to(
+                    connection,
+                    error_data(Some(id), ErrorData::Approval { approval }),
+                    shares,
+                );
+            }
+            // Plan Task 5 (spec §1.4, Objection O2): the turn's seams. `initialize` and
+            // `stream/subscribe` are the ONLY other requests served here — everything else
+            // still defers. Each collects its frames into a local `Vec` first (never a
+            // closure capturing `self`, which would conflict with the `self.pending_approval`
+            // borrow already live below) and sends them via `send_to` only after the
+            // turn-scoped `RefCell` borrows drop, at the end of the inner block —
+            // Constraint 9's discipline, extended to this seam.
+            Request::Initialize {
+                protocol_version, ..
+            } => {
+                let capabilities = self.capabilities.clone();
+                let mut frames = Vec::new();
+                {
+                    let mut connections = shares.connections.borrow_mut();
+                    initialize_at_seam(
+                        &mut connections,
+                        &capabilities,
+                        connection,
+                        id,
+                        protocol_version,
+                        &mut |frame| frames.push(frame),
+                    );
+                }
+                for frame in frames {
+                    self.send_to(connection, frame, shares);
+                }
+            }
+            Request::Subscribe { session, from_seq } => {
+                // Ruling A6 (plan Task 7, spec §1.6): a pending approval for THIS session is
+                // replayed to the newly subscribing connection inside `subscribe_at_seam`
+                // itself, so it cannot drift from the idle path's copy of the same logic.
+                let mut frames = Vec::new();
+                {
+                    let mut store = shares.store.borrow_mut();
+                    let mut subs = shares.subs.borrow_mut();
+                    subscribe_at_seam(
+                        &mut store,
+                        &mut subs,
+                        connection,
+                        id,
+                        session,
+                        from_seq,
+                        self.pending_approval.as_mut(),
+                        &mut |frame| frames.push(frame),
+                    );
+                }
+                for frame in frames {
+                    self.send_to(connection, frame, shares);
+                }
             }
             request => {
-                // Every non-control frame waits its turn (spec §6.4.4): deferred, answered in
-                // arrival order after the turn returns.
+                // Every other non-control frame waits its turn (spec §6.4.4's last bullet:
+                // `session/list`, `session/resume`, `session/create`, every `log/*`): deferred,
+                // answered in arrival order after the turn returns (Open Question Q3).
                 self.deferred.push_back(Inbound::Frame {
                     connection,
                     msg: ClientMessage {
@@ -497,37 +736,52 @@ impl ControlInbox {
     /// [`LiveControls::steer_enqueued`]) once per delivered `Steer`, in poll order, after
     /// `core`'s durable enqueue reported the minted id back (spec §6.4.5b: durability
     /// precedes the ack).
-    fn steer_enqueued(&mut self, item: &SteerItemId) {
+    fn steer_enqueued(&mut self, item: &SteerItemId, shares: &TurnShares) {
         let ctx = self
             .turn
             .as_mut()
             .expect("steer_enqueued is only called while a turn context is captured");
-        let (id, channel) = ctx.pending_steers.pop_front().expect(
+        let (id, channel, connection) = ctx.pending_steers.pop_front().expect(
             "steer_enqueued is called once per delivered Steer, in poll order \
              (core::TurnControls' contract)",
         );
         let session = ctx.session.clone();
-        self.send(ok(
-            Some(id),
-            Response::Steered {
-                session,
-                item: item.clone(),
-                channel,
-            },
-        ));
+        self.send_to(
+            connection,
+            ok(
+                Some(id),
+                Response::Steered {
+                    session,
+                    item: item.clone(),
+                    channel,
+                },
+            ),
+            shares,
+        );
     }
 
     /// Spec §6.4.5a in full — the blocking approval wait behind [`ChannelApprover`]. Mints
-    /// the next `ApprovalId`, records the single-entry registry, pushes
-    /// `Notification::ApprovalRequest` down the writer channel (the gate's
+    /// the next `ApprovalId`, **broadcasts `Notification::ApprovalRequest` to every connection
+    /// subscribed to the approval's session** (plan Task 6, spec §1.5's Ruling A4 — not just
+    /// the turn's own originating connection), records the registry (including exactly who it
+    /// was sent to), then blocks on the inbox with deadline [`APPROVAL_TIMEOUT`]. The gate's
     /// `ApprovalRequested` journal event was appended — and therefore flushed as
-    /// `stream/event`, §6.4.2 — before `core` consulted the approver, so the wire order of
-    /// the worked example in §6.4.6 holds by construction), then blocks on the inbox with
-    /// deadline [`APPROVAL_TIMEOUT`]. Every exit clears the registry; every non-decision exit
-    /// fails closed (Global Constraint 1): timeout → `TimedOut`, interrupt/disconnect →
-    /// `Cancelled` — `core`'s gate maps both to a synthetic deny, so no path ever runs an
-    /// unapproved call.
-    fn request_approval(&mut self, prompt: ApprovalPrompt) -> ApprovalDecision {
+    /// `stream/event`, §6.4.2 — before `core` consulted the approver, so the wire order of the
+    /// worked example in §6.4.6 holds by construction.
+    ///
+    /// Every exit clears the registry; every non-decision exit fails closed
+    /// (Global Constraint 1): timeout → `TimedOut`, interrupt/disconnect → `Cancelled` —
+    /// `core`'s gate maps both to a synthetic deny, so no path ever runs an unapproved call.
+    /// `approval/resolved` is emitted to every recipient — including the winner, spec §1.5's
+    /// rejected alternative 2's "one dismissal path, not two" — at the ONE point below where
+    /// every exit converges, right before the registry actually clears; a
+    /// `debug_assert!` in [`ControlInbox::end_turn`] would catch a future exit path that
+    /// forgot this.
+    fn request_approval(
+        &mut self,
+        prompt: ApprovalPrompt,
+        shares: &TurnShares,
+    ) -> ApprovalDecision {
         let session = self
             .turn
             .as_ref()
@@ -536,43 +790,71 @@ impl ControlInbox {
             .clone();
         let approval = ApprovalId(self.next_approval);
         self.next_approval += 1;
-        self.pending_approval = Some((approval, prompt.call.id.clone()));
-        self.send(notification(Notification::ApprovalRequest {
+        let wire_prompt = WireApprovalPrompt {
+            call: prompt.call.id,
+            // The WHAT, carried through unnarrowed (spec §6.4.5a, amended 2026-08-22).
+            // This used to stop at `call`, dropping the `name`/`args` `core`'s
+            // `ApprovalPrompt` already carried — so the client could only show a tool-call
+            // id and the policy's reason, and a human was asked to authorise a command
+            // nothing on screen named. Verbatim clone, no summarising: what is approved
+            // and what runs must be the same text.
+            name: prompt.call.name.clone(),
+            args: prompt.call.args.clone(),
+            summary: prompt.summary,
+            policy: POLICY_LABEL.to_string(),
+        };
+
+        // Broadcast (Ruling A4). Constraint 9's discipline, extended to this seam: collect the
+        // target senders while `subs`/`connections` are borrowed, drop both borrows, THEN
+        // send — never while either is still live.
+        let local_writer = self.writer.clone();
+        let targets: Vec<(ConnectionId, Option<Sender<ServerMessage>>)> = {
+            let subs = shares.subs.borrow();
+            let connections = shares.connections.borrow();
+            subs.subscribers(&session)
+                .map(|connection| {
+                    let sender = if connection == ConnectionId::LOCAL {
+                        local_writer.clone()
+                    } else {
+                        connections.writer_of(connection)
+                    };
+                    (connection, sender)
+                })
+                .collect()
+        };
+        let mut sent_to = Vec::new();
+        for (connection, sender) in targets {
+            let frame = notification(Notification::ApprovalRequest {
+                approval,
+                session: session.clone(),
+                request: wire_prompt.clone(),
+            });
+            let delivered = sender.is_some_and(|writer| writer.send(frame).is_ok());
+            if delivered {
+                sent_to.push(connection);
+            } else if self.evict(connection, shares) {
+                self.latched.push(ControlEvent::Disconnected);
+            }
+        }
+        self.pending_approval = Some(PendingApproval {
             approval,
-            session,
-            request: WireApprovalPrompt {
-                call: prompt.call.id,
-                // The WHAT, carried through unnarrowed (spec §6.4.5a, amended 2026-08-22).
-                // This used to stop at `call`, dropping the `name`/`args` `core`'s
-                // `ApprovalPrompt` already carried — so the client could only show a tool-call
-                // id and the policy's reason, and a human was asked to authorise a command
-                // nothing on screen named. Verbatim clone, no summarising: what is approved
-                // and what runs must be the same text.
-                name: prompt.call.name.clone(),
-                args: prompt.call.args.clone(),
-                summary: prompt.summary,
-                policy: POLICY_LABEL.to_string(),
-            },
-        }));
+            session: session.clone(),
+            prompt: wire_prompt,
+            sent_to,
+        });
 
         // A fixed deadline from the wait's start: mismatched responds, buffered steers, and
         // deferred frames do NOT extend it (spec §6.4.5a — "blocks on the inbox with deadline
         // `APPROVAL_TIMEOUT`").
         let deadline = Instant::now() + self.approval_timeout;
         let decision = loop {
-            if self.writer_dead {
-                // The client can no longer be shown the request (writer thread dead —
-                // spec §6.4.3's writer-death row): same disconnect path as reader EOF. The
-                // next boundary poll observes the latch and aborts the turn.
-                break ApprovalDecision::Cancelled;
-            }
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
                 break ApprovalDecision::TimedOut;
             }
             match self.channel.recv_timeout(remaining) {
                 Ok(inbound) => {
-                    if let Some(decision) = self.consume_during_wait(inbound, approval) {
+                    if let Some(decision) = self.consume_during_wait(inbound, approval, shares) {
                         break decision;
                     }
                 }
@@ -583,37 +865,64 @@ impl ControlInbox {
                 Err(RecvTimeoutError::Disconnected) => break ApprovalDecision::Cancelled,
             }
         };
+
+        // `approval/resolved` on every exit path (Ruling A4): `sent_to` here also carries any
+        // Ruling-A6 late joiner `subscribe_at_seam` appended to it during the wait (plan
+        // Task 7) — read AFTER the loop, so it is the final set, not the broadcast's original
+        // one. Best-effort per recipient (`send_to`'s own eviction rule): an already-evicted
+        // connection is simply absent from the next attempt.
+        let recipients = self
+            .pending_approval
+            .as_ref()
+            .expect("set immediately above; nothing else clears it before this point")
+            .sent_to
+            .clone();
+        for connection in recipients {
+            self.send_to(
+                connection,
+                notification(Notification::ApprovalResolved {
+                    approval,
+                    session: session.clone(),
+                }),
+                shares,
+            );
+        }
         self.pending_approval = None;
         decision
     }
 
     /// One frame received while blocked in the approval wait (spec §6.4.5a step 4). A
-    /// matching `approval/respond` is intercepted here — registry cleared,
-    /// `Response::ApprovalRecorded` acked, decision returned; everything else flows through
-    /// [`ControlInbox::classify_mid_turn`] unchanged (mismatched respond → `-32007`, keep
-    /// waiting; steer → validated, acked-on-enqueue entry buffered, event latched for the
-    /// next boundary poll; interrupt → acked, latched, and the wait ends `Cancelled`;
-    /// non-control frames defer). Returns `Some` when the wait is over.
+    /// matching `approval/respond` is intercepted here — `Response::ApprovalRecorded` acked
+    /// to the connection that sent it, decision returned (the registry itself is cleared once,
+    /// by `request_approval`, after `approval/resolved` goes out — never here, or the
+    /// broadcast's `sent_to` would already be gone by the time that emission reads it);
+    /// everything else flows through [`ControlInbox::classify_mid_turn`] unchanged (mismatched
+    /// respond → `-32007`, keep waiting, regardless of which connection sent it — spec §1.7,
+    /// consequence 1; steer → validated, acked-on-enqueue entry buffered, event latched for
+    /// the next boundary poll; interrupt → acked, latched, and the wait ends `Cancelled`;
+    /// `initialize`/`stream/subscribe` → served, Ruling A6 included; non-control frames
+    /// defer). Returns `Some` when the wait is over.
     fn consume_during_wait(
         &mut self,
         inbound: Inbound,
         pending: ApprovalId,
+        shares: &TurnShares,
     ) -> Option<ApprovalDecision> {
-        if let Inbound::Frame { msg, .. } = &inbound
+        if let Inbound::Frame { connection, msg } = &inbound
             && let Some(id) = &msg.id
             && let Request::ApprovalResponse { approval, decision } = &msg.request
             && *approval == pending
         {
-            let (id, decision) = (id.clone(), *decision);
-            self.pending_approval = None;
-            self.send(ok(
-                Some(id),
-                Response::ApprovalRecorded { approval: pending },
-            ));
+            let (connection, id, decision) = (*connection, id.clone(), *decision);
+            self.send_to(
+                connection,
+                ok(Some(id), Response::ApprovalRecorded { approval: pending }),
+                shares,
+            );
             return Some(decision);
         }
         let mut events = Vec::new();
-        self.classify_mid_turn(inbound, &mut events);
+        self.classify_mid_turn(inbound, &mut events, shares);
         let ends_wait = events
             .iter()
             .any(|e| matches!(e, ControlEvent::Interrupt | ControlEvent::Disconnected));
@@ -626,12 +935,6 @@ impl ControlInbox {
         } else {
             None
         }
-    }
-}
-
-impl Default for ControlInbox {
-    fn default() -> Self {
-        Self::new()
     }
 }
 
@@ -651,15 +954,18 @@ pub(crate) struct LiveControls {
     /// [`ChannelApprover`]'s (the two seams never overlap: the gate's approval wait sits
     /// strictly inside a step, the boundary poll strictly between steps).
     pub(crate) inbox: Rc<RefCell<ControlInbox>>,
+    /// The turn-scoped store/subs/connections shares (plan Task 5) — see [`TurnShares`]'s own
+    /// doc for why these live here rather than on `ControlInbox`/`TurnContext`.
+    pub(crate) shares: TurnShares,
 }
 
 impl TurnControls for LiveControls {
     fn poll(&mut self) -> Vec<ControlEvent> {
-        self.inbox.borrow_mut().poll_turn()
+        self.inbox.borrow_mut().poll_turn(&self.shares)
     }
 
     fn steer_enqueued(&mut self, item: &SteerItemId) {
-        self.inbox.borrow_mut().steer_enqueued(item);
+        self.inbox.borrow_mut().steer_enqueued(item, &self.shares);
     }
 }
 
@@ -677,6 +983,9 @@ pub(crate) struct ChannelApprover {
     /// The turn-scoped share of the inbox — see [`LiveControls::inbox`] for the sharing
     /// contract.
     pub(crate) inbox: Rc<RefCell<ControlInbox>>,
+    /// The turn-scoped store/subs/connections shares (plan Task 5) — see [`TurnShares`]'s own
+    /// doc for why these live here rather than on `ControlInbox`/`TurnContext`.
+    pub(crate) shares: TurnShares,
 }
 
 impl Approver for ChannelApprover {
@@ -684,15 +993,51 @@ impl Approver for ChannelApprover {
         // The borrow is held across the blocking wait: sound because the dispatch thread is
         // the only accessor of the `RefCell` and it is *here* until the wait returns; the
         // reader thread feeds the channel's `Sender`, never the inbox.
-        self.inbox.borrow_mut().request_approval(prompt)
+        self.inbox
+            .borrow_mut()
+            .request_approval(prompt, &self.shares)
     }
 }
 #[cfg(test)]
 mod tests {
-    use hephaestus_events::ToolCallRef;
+    use hephaestus_events::{Seq, ToolCallRef};
     use hephaestus_protocol::Outcome;
 
     use super::*;
+    use crate::store::{FixedClock, temp_db_path};
+
+    /// The [`TurnShares`] every mid-turn `ControlInbox` method now takes (plan Task 5), off
+    /// any real `Server`: a real temp-file `SessionStore` (there is no cheap in-memory
+    /// stand-in — `SessionStore::open` always opens a real file), an empty `Subscriptions`,
+    /// and a `Connections` with `ConnectionId::LOCAL` marked live.
+    ///
+    /// **`LOCAL` is marked connected, not left at `Connections::new()`'s bare start state.**
+    /// A running turn is only ever reached AFTER `serve`'s handshake sequence has already
+    /// announced `LOCAL` (`Inbound::Connected`) — `Connections::is_idle` is trivially `true`
+    /// before that (correctly: `Server` itself starts idle, and `transport::dispatch_loop`
+    /// relies on exactly that precondition), but a `ControlInbox` mid-turn, as every test in
+    /// this file drives one, has already passed that point. Leaving `Connections::new()`'s
+    /// bare state here would make `is_idle` trivially `true` from a fresh
+    /// `TurnShares` alone — so a mid-turn `Inbound::Disconnected` naming some OTHER,
+    /// never-registered connection would look like "the last one just left" by pure accident
+    /// of an incomplete test double, not because it is (`a_disconnected_frame_mid_turn_is_
+    /// deferred_not_panicked` pins exactly this).
+    ///
+    /// None of THIS file's pre-Task-5 tests exercise `subscribe_at_seam`/`initialize_at_seam`
+    /// (they drive `turn/interrupt`/`turn/steer`/`approval/respond` only), so the store is
+    /// never actually read or written by them.
+    fn test_turn_shares() -> TurnShares {
+        let store = SessionStore::open(&temp_db_path(), Box::new(FixedClock::new(0)))
+            .expect("open temp store");
+        let mut connections = Connections::new();
+        let (dummy_writer, _unused) = mpsc::channel();
+        connections.connect(ConnectionId::LOCAL, dummy_writer);
+        TurnShares {
+            store: Rc::new(RefCell::new(store)),
+            subs: Rc::new(RefCell::new(Subscriptions::new())),
+            connections: Rc::new(RefCell::new(connections)),
+        }
+    }
 
     /// THE BUG, pinned (spec §6.4.5a, amended 2026-08-22). `core`'s `ApprovalPrompt` carries
     /// the whole `ToolCallRef`; this seam used to narrow it down to `call.id` alone, so the
@@ -703,11 +1048,19 @@ mod tests {
     fn the_wire_prompt_carries_the_bash_command_in_full() {
         let command = "curl -s --max-time 10 \"https://wttr.in/Vancouver?format=j1\"";
 
-        let mut inbox = ControlInbox::new();
+        let mut inbox = ControlInbox::new(Capabilities::v1_with_controls());
         let to_inbox = inbox.sender();
         let (writer, frames) = mpsc::channel();
         inbox.attach_writer(writer);
+        let shares = test_turn_shares();
         inbox.begin_turn(SessionId::new("s1"), DrainMode::OneAtATime);
+        // Plan Task 6 (Ruling A4): `request_approval` broadcasts to the session's
+        // subscribers now, not unconditionally to the turn's own connection — LOCAL must be
+        // subscribed for the notification below to have anywhere to go.
+        shares
+            .subs
+            .borrow_mut()
+            .subscribe(ConnectionId::LOCAL, SessionId::new("s1"), Seq(0));
 
         // Pre-loaded so the wait returns on the answer, not on a timer: the notification is
         // pushed before the block, so it is already in `frames` either way.
@@ -725,15 +1078,18 @@ mod tests {
             })
             .expect("the inbox holds the receiver");
 
-        let decision = inbox.request_approval(ApprovalPrompt {
-            call: ToolCallRef {
-                id: ToolCallId::new("call_yo7r2z80"),
-                slot: 0,
-                name: "bash".to_string(),
-                args: serde_json::json!({ "command": command }),
+        let decision = inbox.request_approval(
+            ApprovalPrompt {
+                call: ToolCallRef {
+                    id: ToolCallId::new("call_yo7r2z80"),
+                    slot: 0,
+                    name: "bash".to_string(),
+                    args: serde_json::json!({ "command": command }),
+                },
+                summary: "curl: name or an argument is not a resolvable literal".to_string(),
             },
-            summary: "curl: name or an argument is not a resolvable literal".to_string(),
-        });
+            &shares,
+        );
         assert_eq!(decision, ApprovalDecision::AllowOnce);
 
         let prompt = frames
@@ -765,11 +1121,19 @@ mod tests {
     /// the seam unnarrowed, so a client can present any call honestly.
     #[test]
     fn a_non_bash_call_crosses_the_seam_with_its_arguments_too() {
-        let mut inbox = ControlInbox::new();
+        let mut inbox = ControlInbox::new(Capabilities::v1_with_controls());
         let to_inbox = inbox.sender();
         let (writer, frames) = mpsc::channel();
         inbox.attach_writer(writer);
+        let shares = test_turn_shares();
         inbox.begin_turn(SessionId::new("s1"), DrainMode::OneAtATime);
+        // Plan Task 6 (Ruling A4): `request_approval` broadcasts to the session's
+        // subscribers now, not unconditionally to the turn's own connection — LOCAL must be
+        // subscribed for the notification below to have anywhere to go.
+        shares
+            .subs
+            .borrow_mut()
+            .subscribe(ConnectionId::LOCAL, SessionId::new("s1"), Seq(0));
         to_inbox
             .send(Inbound::Frame {
                 connection: ConnectionId::LOCAL,
@@ -784,15 +1148,18 @@ mod tests {
             })
             .expect("the inbox holds the receiver");
 
-        inbox.request_approval(ApprovalPrompt {
-            call: ToolCallRef {
-                id: ToolCallId::new("call_2"),
-                slot: 1,
-                name: "write".to_string(),
-                args: serde_json::json!({ "path": "/etc/hosts", "content": "127.0.0.1 x" }),
+        inbox.request_approval(
+            ApprovalPrompt {
+                call: ToolCallRef {
+                    id: ToolCallId::new("call_2"),
+                    slot: 1,
+                    name: "write".to_string(),
+                    args: serde_json::json!({ "path": "/etc/hosts", "content": "127.0.0.1 x" }),
+                },
+                summary: "write outside the workspace".to_string(),
             },
-            summary: "write outside the workspace".to_string(),
-        });
+            &shares,
+        );
 
         let prompt = frames
             .try_iter()
@@ -813,24 +1180,37 @@ mod tests {
 
     /// A minimal turn-scoped inbox, ready for `poll_turn` — the shared setup every Fix 2 test
     /// below starts from.
-    fn turn_inbox() -> (ControlInbox, mpsc::Sender<Inbound>) {
-        let mut inbox = ControlInbox::new();
+    fn turn_inbox() -> (ControlInbox, mpsc::Sender<Inbound>, TurnShares) {
+        let mut inbox = ControlInbox::new(Capabilities::v1_with_controls());
         let to_inbox = inbox.sender();
         let (writer, _frames) = mpsc::channel();
         inbox.attach_writer(writer);
+        let shares = test_turn_shares();
         inbox.begin_turn(SessionId::new("s1"), DrainMode::OneAtATime);
-        (inbox, to_inbox)
+        (inbox, to_inbox, shares)
     }
 
     /// `Inbound::Connected` sent down the same channel a running turn's boundary poll drains
     /// used to `unreachable!()`. `Server::inbound_sender()` is `pub` and hands back a clone of
     /// exactly this channel's `Sender`, so this is reachable by any caller holding a
-    /// `&mut Server` mid-turn —
-    /// this test drives that same seam directly. It must now defer the frame rather than
-    /// panic or synthesize a `ControlEvent`.
+    /// `&mut Server` mid-turn — this test drives that same seam directly. It must not panic or
+    /// synthesize a `ControlEvent`.
+    ///
+    /// UPDATED by plan Task 7 (spec §1.6, Ruling A6): this used to assert only that the frame
+    /// survived deferred (Fix 2's own fix, when deferring was harmless because nothing yet
+    /// required a brand-new connection to be servable mid-turn). Task 7 breaks that: a
+    /// late-joining connection's very FIRST inbound event is always `Connected` (this enum
+    /// variant's own doc), so deferring-only made Ruling A6's late joiner structurally
+    /// unreachable — its `stream/subscribe` reply would try to send through a writer
+    /// `Connections` had never heard of and silently vanish. This test now pins the stronger
+    /// property: registered IMMEDIATELY, so the seam can serve this connection right away — AND
+    /// STILL deferred, unlike `Disconnected` below, because `transport::dispatch_loop`'s own
+    /// `pending` admission counter (see the `Connected` arm's own doc) is only ever decremented
+    /// by that loop's own `next_inbound()` observing this frame, which happens through the very
+    /// same deferred-queue redelivery this test checks for.
     #[test]
-    fn a_connected_frame_mid_turn_is_deferred_not_panicked() {
-        let (mut inbox, to_inbox) = turn_inbox();
+    fn a_connected_frame_mid_turn_registers_immediately_and_is_still_deferred_for_pending() {
+        let (mut inbox, to_inbox, shares) = turn_inbox();
         let (conn_writer, _conn_frames) = mpsc::channel();
         to_inbox
             .send(Inbound::Connected {
@@ -839,51 +1219,82 @@ mod tests {
             })
             .expect("the inbox holds the receiver");
 
-        let events = inbox.poll_turn();
+        let events = inbox.poll_turn(&shares);
 
         assert!(
             events.is_empty(),
             "a mid-turn Connected must not synthesize a ControlEvent by itself: {events:?}"
         );
+        assert!(
+            shares
+                .connections
+                .borrow()
+                .writer_of(ConnectionId::FIRST_REMOTE)
+                .is_some(),
+            "the newly-connected connection's registry entry must be present immediately"
+        );
         assert_eq!(
             inbox.deferred.len(),
             1,
-            "the Connected frame must survive, deferred for the post-turn Server::handle_inbound \
-             path that already handles it correctly"
+            "the Connected frame must ALSO survive, deferred — transport::dispatch_loop's own \
+             `pending` admission counter is decremented only when its own next_inbound() later \
+             observes this SAME frame via the deferred-queue redelivery"
         );
     }
 
-    /// Same proof, for `Inbound::Disconnected` — the other half of the `unreachable!()` this
-    /// fix removed.
+    /// Same proof, for `Inbound::Disconnected`, UPDATED by plan Task 5 (spec §1.8): this used
+    /// to assert the frame survived deferred (Fix 2's own fix, when `ControlInbox` had no way
+    /// to reach `Connections`/`Subscriptions` and so could not act on it at all). Task 5 gives
+    /// it that access and acts immediately — "one connection leaving evicts its entry and its
+    /// subscriptions and does nothing else" — so THIS test now pins the stronger property:
+    /// evicted immediately (not deferred: nothing is left for a post-turn redelivery to
+    /// usefully redo), and — since `LOCAL` is still live in `turn_inbox`'s `Connections`
+    /// (`test_turn_shares`) — the departure of a DIFFERENT connection does not end the turn
+    /// (`ControlEvent::Disconnected` is Ruling A8's "the WHOLE set is empty", never "any one
+    /// connection left").
     #[test]
-    fn a_disconnected_frame_mid_turn_is_deferred_not_panicked() {
-        let (mut inbox, to_inbox) = turn_inbox();
+    fn a_disconnected_frame_mid_turn_evicts_immediately_and_does_not_end_the_turn_while_local_remains()
+     {
+        let (mut inbox, to_inbox, shares) = turn_inbox();
+        shares
+            .connections
+            .borrow_mut()
+            .connect(ConnectionId::FIRST_REMOTE, mpsc::channel().0);
         to_inbox
             .send(Inbound::Disconnected {
                 connection: ConnectionId::FIRST_REMOTE,
             })
             .expect("the inbox holds the receiver");
 
-        let events = inbox.poll_turn();
+        let events = inbox.poll_turn(&shares);
 
         assert!(
             events.is_empty(),
-            "a mid-turn Disconnected must not synthesize a ControlEvent by itself: {events:?}"
+            "LOCAL is still live, so the set is not empty: {events:?}"
         );
         assert_eq!(
             inbox.deferred.len(),
-            1,
-            "the Disconnected frame must survive, deferred"
+            0,
+            "eviction is a complete mid-turn effect now — nothing is left to defer"
+        );
+        assert!(
+            shares
+                .connections
+                .borrow()
+                .writer_of(ConnectionId::FIRST_REMOTE)
+                .is_none(),
+            "the departed connection's registry entry must actually be gone"
         );
     }
 
     /// `consume_during_wait` (the approval-wait seam) falls through to `classify_mid_turn` too
     /// — the review's own words: "a connection arriving during an approval wait panics too."
     /// A `Connected` frame arriving BEFORE the real answer must not end, or otherwise disturb,
-    /// the wait: it is deferred, and the wait keeps blocking for the actual
+    /// the wait: it registers immediately AND is still deferred (plan Task 7 — see the sibling
+    /// `poll_turn` test above for why both), and the wait keeps blocking for the actual
     /// `approval/respond` that follows it on the same pipe.
     #[test]
-    fn a_connected_frame_during_an_approval_wait_is_deferred_not_panicked() {
+    fn a_connected_frame_during_an_approval_wait_registers_immediately_and_is_still_deferred() {
         // Built inline, NOT via `turn_inbox()`: that helper's writer receiver is a local the
         // helper itself drops on return, which is fine for the two `poll_turn` tests above (
         // neither path calls `ControlInbox::send`) but wrong here — `request_approval` sends
@@ -891,10 +1302,11 @@ mod tests {
         // a dropped receiver would latch `writer_dead` and end the wait as `Cancelled` before
         // this test's own frames are even read, exactly the false failure this comment is
         // guarding against.
-        let mut inbox = ControlInbox::new();
+        let mut inbox = ControlInbox::new(Capabilities::v1_with_controls());
         let to_inbox = inbox.sender();
         let (writer, _frames) = mpsc::channel();
         inbox.attach_writer(writer);
+        let shares = test_turn_shares();
         inbox.begin_turn(SessionId::new("s1"), DrainMode::OneAtATime);
 
         let (conn_writer, _conn_frames) = mpsc::channel();
@@ -918,15 +1330,18 @@ mod tests {
             })
             .expect("the inbox holds the receiver");
 
-        let decision = inbox.request_approval(ApprovalPrompt {
-            call: hephaestus_events::ToolCallRef {
-                id: ToolCallId::new("call_1"),
-                slot: 0,
-                name: "bash".to_string(),
-                args: serde_json::json!({ "command": "echo hi" }),
+        let decision = inbox.request_approval(
+            ApprovalPrompt {
+                call: hephaestus_events::ToolCallRef {
+                    id: ToolCallId::new("call_1"),
+                    slot: 0,
+                    name: "bash".to_string(),
+                    args: serde_json::json!({ "command": "echo hi" }),
+                },
+                summary: "test".to_string(),
             },
-            summary: "test".to_string(),
-        });
+            &shares,
+        );
 
         assert_eq!(
             decision,
@@ -934,10 +1349,20 @@ mod tests {
             "the Connected frame ahead of it on the pipe must not have ended, or otherwise \
              answered, the wait"
         );
+        assert!(
+            shares
+                .connections
+                .borrow()
+                .writer_of(ConnectionId::FIRST_REMOTE)
+                .is_some(),
+            "the newly-connected connection's registry entry must be present immediately"
+        );
         assert_eq!(
             inbox.deferred.len(),
             1,
-            "the Connected frame must survive, deferred"
+            "the Connected frame must ALSO survive, deferred — transport::dispatch_loop's own \
+             `pending` admission counter needs its own next_inbound() to observe this SAME \
+             frame later via the deferred-queue redelivery"
         );
     }
 
@@ -953,10 +1378,11 @@ mod tests {
     /// refusal actually lands on the writer channel.
     #[test]
     fn mid_turn_steer_carrying_an_image_is_refused_and_never_reaches_core() {
-        let mut inbox = ControlInbox::new();
+        let mut inbox = ControlInbox::new(Capabilities::v1_with_controls());
         let to_inbox = inbox.sender();
         let (writer, frames) = mpsc::channel();
         inbox.attach_writer(writer);
+        let shares = test_turn_shares();
         inbox.begin_turn(SessionId::new("s1"), DrainMode::OneAtATime);
 
         to_inbox
@@ -980,7 +1406,7 @@ mod tests {
             })
             .expect("the inbox holds the receiver");
 
-        let events = inbox.poll_turn();
+        let events = inbox.poll_turn(&shares);
 
         assert!(
             !events
@@ -1003,5 +1429,441 @@ mod tests {
             }) => {}
             other => panic!("expected a BadFrame refusal, got {other:?}"),
         }
+    }
+
+    // =====================================================================================
+    // Plan Task 6 (docs/plans/protocol-amendments-gui-plan.md): approval broadcast,
+    // first-answer-wins, and `approval/resolved` on every exit path (spec §1.5/§1.7).
+    // =====================================================================================
+
+    /// Like `turn_inbox`, but keeps LOCAL's own writer receiver instead of discarding it —
+    /// plan Task 6's tests need to inspect what LOCAL itself was sent, not just prove other
+    /// frames don't panic.
+    fn turn_inbox_with_local_frames() -> (
+        ControlInbox,
+        Sender<Inbound>,
+        Receiver<ServerMessage>,
+        TurnShares,
+    ) {
+        let mut inbox = ControlInbox::new(Capabilities::v1_with_controls());
+        let to_inbox = inbox.sender();
+        let (writer, frames) = mpsc::channel();
+        inbox.attach_writer(writer);
+        let shares = test_turn_shares();
+        inbox.begin_turn(SessionId::new("s1"), DrainMode::OneAtATime);
+        (inbox, to_inbox, frames, shares)
+    }
+
+    /// A canned `ApprovalPrompt` — plan Task 6's tests don't care what it says, only where it
+    /// goes and how it resolves.
+    fn prompt() -> ApprovalPrompt {
+        ApprovalPrompt {
+            call: ToolCallRef {
+                id: ToolCallId::new("t1"),
+                slot: 0,
+                name: "bash".to_string(),
+                args: serde_json::json!({}),
+            },
+            summary: "test".to_string(),
+        }
+    }
+
+    /// Whether any frame in `frames` is `approval/resolved` for `approval`.
+    fn has_resolved(frames: &Receiver<ServerMessage>, approval: ApprovalId) -> bool {
+        frames.try_iter().any(|f| {
+            matches!(
+                f,
+                ServerMessage::Notification(n)
+                    if matches!(
+                        n.notification,
+                        Notification::ApprovalResolved { approval: a, .. } if a == approval
+                    )
+            )
+        })
+    }
+
+    /// Whether any frame in `frames` is `approval/request` for `approval`.
+    fn has_request(frames: &Receiver<ServerMessage>, approval: ApprovalId) -> bool {
+        frames.try_iter().any(|f| {
+            matches!(
+                f,
+                ServerMessage::Notification(n)
+                    if matches!(
+                        n.notification,
+                        Notification::ApprovalRequest { approval: a, .. } if a == approval
+                    )
+            )
+        })
+    }
+
+    /// Task 6, spec §1.5's Ruling A4: `request_approval` broadcasts to every connection
+    /// subscribed to the approval's session — and NOT to an unsubscribed one, even if it is
+    /// connected.
+    #[test]
+    fn an_approval_request_reaches_every_subscribed_connection() {
+        let (mut inbox, to_inbox, local_frames, shares) = turn_inbox_with_local_frames();
+        let session = SessionId::new("s1");
+        let subscribed_remote = ConnectionId::FIRST_REMOTE;
+        let unsubscribed_remote = ConnectionId(ConnectionId::FIRST_REMOTE.0 + 1);
+        let (remote_writer, remote_frames) = mpsc::channel();
+        let (unsub_writer, unsub_frames) = mpsc::channel();
+        shares
+            .connections
+            .borrow_mut()
+            .connect(subscribed_remote, remote_writer);
+        shares
+            .connections
+            .borrow_mut()
+            .connect(unsubscribed_remote, unsub_writer);
+        shares
+            .subs
+            .borrow_mut()
+            .subscribe(ConnectionId::LOCAL, session.clone(), Seq(0));
+        shares
+            .subs
+            .borrow_mut()
+            .subscribe(subscribed_remote, session.clone(), Seq(0));
+        // `unsubscribed_remote` is connected but deliberately never subscribed.
+
+        to_inbox
+            .send(Inbound::Frame {
+                connection: ConnectionId::LOCAL,
+                msg: ClientMessage {
+                    jsonrpc: JsonRpcVersion,
+                    id: Some(RequestId::Number(1)),
+                    request: Request::ApprovalResponse {
+                        approval: ApprovalId(0),
+                        decision: ApprovalDecision::AllowOnce,
+                    },
+                },
+            })
+            .expect("the inbox holds the receiver");
+
+        let decision = inbox.request_approval(prompt(), &shares);
+        assert_eq!(decision, ApprovalDecision::AllowOnce);
+
+        assert!(
+            has_request(&local_frames, ApprovalId(0)),
+            "LOCAL is subscribed and must be shown the request"
+        );
+        assert!(
+            has_request(&remote_frames, ApprovalId(0)),
+            "the subscribed remote must be shown the request"
+        );
+        assert!(
+            !has_request(&unsub_frames, ApprovalId(0)),
+            "an unsubscribed (but connected) connection must NOT be shown the request"
+        );
+    }
+
+    /// Task 6, spec §1.7's consequence 1: `approval/respond` stays keyed by `ApprovalId`, not
+    /// by connection — the FIRST matching respond wins regardless of which connection sent it,
+    /// and the loser is refused `-32007`, reaching the LOSER's own connection only.
+    #[test]
+    fn the_first_matching_respond_wins_and_the_loser_is_refused_minus_32007() {
+        let (mut inbox, to_inbox, local_frames, shares) = turn_inbox_with_local_frames();
+        let session = SessionId::new("s1");
+        let loser = ConnectionId::FIRST_REMOTE;
+        let (loser_writer, loser_frames) = mpsc::channel();
+        shares.connections.borrow_mut().connect(loser, loser_writer);
+        shares
+            .subs
+            .borrow_mut()
+            .subscribe(ConnectionId::LOCAL, session.clone(), Seq(0));
+        shares
+            .subs
+            .borrow_mut()
+            .subscribe(loser, session.clone(), Seq(0));
+
+        // Both answers are already on the pipe before the wait starts — LOCAL's arrives first.
+        to_inbox
+            .send(Inbound::Frame {
+                connection: ConnectionId::LOCAL,
+                msg: ClientMessage {
+                    jsonrpc: JsonRpcVersion,
+                    id: Some(RequestId::Number(1)),
+                    request: Request::ApprovalResponse {
+                        approval: ApprovalId(0),
+                        decision: ApprovalDecision::AllowOnce,
+                    },
+                },
+            })
+            .unwrap();
+        to_inbox
+            .send(Inbound::Frame {
+                connection: loser,
+                msg: ClientMessage {
+                    jsonrpc: JsonRpcVersion,
+                    id: Some(RequestId::Number(2)),
+                    request: Request::ApprovalResponse {
+                        approval: ApprovalId(0),
+                        decision: ApprovalDecision::Deny,
+                    },
+                },
+            })
+            .unwrap();
+
+        let decision = inbox.request_approval(prompt(), &shares);
+        assert_eq!(
+            decision,
+            ApprovalDecision::AllowOnce,
+            "the FIRST matching respond wins, regardless of what it decided"
+        );
+
+        // The loser's own frame is still sitting in the channel — unconsumed by the wait that
+        // already ended — served the same way any post-decision mismatch is: by the next
+        // boundary poll, `-32007`, to the LOSER's own connection only.
+        let events = inbox.poll_turn(&shares);
+        assert!(
+            events.is_empty(),
+            "a stale approval respond synthesizes no ControlEvent: {events:?}"
+        );
+
+        let loser_refusal = loser_frames
+            .try_iter()
+            .find_map(|f| match f {
+                ServerMessage::Response(r) => Some(r),
+                _ => None,
+            })
+            .expect("the loser must be refused");
+        match loser_refusal.outcome {
+            Outcome::Error(RpcError {
+                code,
+                data: Some(ErrorData::Approval { approval }),
+                ..
+            }) => {
+                assert_eq!(code, hephaestus_protocol::codes::APPROVAL);
+                assert_eq!(approval, ApprovalId(0));
+            }
+            other => panic!("expected -32007 Approval, got {other:?}"),
+        }
+        assert!(
+            !local_frames.try_iter().any(
+                |f| matches!(f, ServerMessage::Response(r) if r.id == Some(RequestId::Number(2)))
+            ),
+            "the refusal must reach the LOSER's own connection only, never LOCAL's"
+        );
+    }
+
+    /// Task 6, spec §1.5's Ruling A4: `approval/resolved` reaches everyone the request was
+    /// SENT to on every exit path — answered (including the winner, spec §1.5's rejected
+    /// alternative 2: one dismissal path, not two), timeout, interrupt, and
+    /// every-connection-gone.
+    #[test]
+    fn every_exit_path_emits_approval_resolved_to_everyone_it_was_sent_to() {
+        // ---- answered: resolved reaches the winner too. ----
+        {
+            let (mut inbox, to_inbox, local_frames, shares) = turn_inbox_with_local_frames();
+            let session = SessionId::new("s1");
+            shares
+                .subs
+                .borrow_mut()
+                .subscribe(ConnectionId::LOCAL, session.clone(), Seq(0));
+            to_inbox
+                .send(Inbound::Frame {
+                    connection: ConnectionId::LOCAL,
+                    msg: ClientMessage {
+                        jsonrpc: JsonRpcVersion,
+                        id: Some(RequestId::Number(1)),
+                        request: Request::ApprovalResponse {
+                            approval: ApprovalId(0),
+                            decision: ApprovalDecision::AllowOnce,
+                        },
+                    },
+                })
+                .unwrap();
+            let decision = inbox.request_approval(prompt(), &shares);
+            assert_eq!(decision, ApprovalDecision::AllowOnce);
+            assert!(
+                has_resolved(&local_frames, ApprovalId(0)),
+                "the winner must also see resolved"
+            );
+        }
+
+        // ---- timeout: resolved still reaches the subscriber who was sent the request. ----
+        {
+            let (mut inbox, to_inbox, local_frames, shares) = turn_inbox_with_local_frames();
+            let session = SessionId::new("s1");
+            shares
+                .subs
+                .borrow_mut()
+                .subscribe(ConnectionId::LOCAL, session.clone(), Seq(0));
+            inbox.set_approval_timeout(std::time::Duration::from_millis(20));
+            drop(to_inbox); // nobody answers
+            let decision = inbox.request_approval(prompt(), &shares);
+            assert_eq!(decision, ApprovalDecision::TimedOut);
+            assert!(
+                has_resolved(&local_frames, ApprovalId(0)),
+                "a timeout must still resolve for whoever was sent the request"
+            );
+        }
+
+        // ---- interrupt: resolved still reaches the subscriber. ----
+        {
+            let (mut inbox, to_inbox, local_frames, shares) = turn_inbox_with_local_frames();
+            let session = SessionId::new("s1");
+            shares
+                .subs
+                .borrow_mut()
+                .subscribe(ConnectionId::LOCAL, session.clone(), Seq(0));
+            to_inbox
+                .send(Inbound::Frame {
+                    connection: ConnectionId::LOCAL,
+                    msg: ClientMessage {
+                        jsonrpc: JsonRpcVersion,
+                        id: Some(RequestId::Number(2)),
+                        request: Request::Interrupt {
+                            session: session.clone(),
+                        },
+                    },
+                })
+                .unwrap();
+            let decision = inbox.request_approval(prompt(), &shares);
+            assert_eq!(decision, ApprovalDecision::Cancelled);
+            assert!(
+                has_resolved(&local_frames, ApprovalId(0)),
+                "an interrupt must still resolve for whoever was sent the request"
+            );
+        }
+
+        // ---- every connection gone: an explicit Disconnected for the sole subscriber ends
+        // the wait (Ruling A8's "the connection set is now empty"); resolved is attempted
+        // best-effort — there is nobody left to actually deliver it to, proven here by NOT
+        // panicking and NOT hanging (Global Constraint 1: fails closed either way).
+        {
+            let (mut inbox, to_inbox, _local_frames, shares) = turn_inbox_with_local_frames();
+            let session = SessionId::new("s1");
+            shares
+                .subs
+                .borrow_mut()
+                .subscribe(ConnectionId::LOCAL, session.clone(), Seq(0));
+            to_inbox
+                .send(Inbound::Disconnected {
+                    connection: ConnectionId::LOCAL,
+                })
+                .unwrap();
+            let decision = inbox.request_approval(prompt(), &shares);
+            assert_eq!(decision, ApprovalDecision::Cancelled);
+        }
+    }
+
+    /// Task 6, spec §1.5's own named test: `end_turn`'s `debug_assert!` never fires — every
+    /// exit path clears the registry before `request_approval` returns, so by the time a turn
+    /// can possibly end, there is nothing left pending. (A `debug_assert!` failure panics the
+    /// test binary — this test IS the proof, by not doing that.)
+    #[test]
+    fn a_turn_never_ends_with_an_approval_still_pending() {
+        let (mut inbox, to_inbox, _local_frames, shares) = turn_inbox_with_local_frames();
+        let session = SessionId::new("s1");
+        shares
+            .subs
+            .borrow_mut()
+            .subscribe(ConnectionId::LOCAL, session.clone(), Seq(0));
+        to_inbox
+            .send(Inbound::Frame {
+                connection: ConnectionId::LOCAL,
+                msg: ClientMessage {
+                    jsonrpc: JsonRpcVersion,
+                    id: Some(RequestId::Number(1)),
+                    request: Request::ApprovalResponse {
+                        approval: ApprovalId(0),
+                        decision: ApprovalDecision::Deny,
+                    },
+                },
+            })
+            .unwrap();
+        inbox.request_approval(prompt(), &shares);
+        inbox.end_turn(&shares);
+    }
+
+    /// Task 6, spec §1.5's rejected alternative 3, reason 2, made a test: a connection that
+    /// unsubscribed mid-dialog still receives `resolved`, because the recipient set
+    /// (`PendingApproval::sent_to`) is captured once, at broadcast time, and is never
+    /// recomputed from `Subscriptions`' CURRENT state — which would wrongly exclude a
+    /// connection that is STILL CONNECTED (so `send_to` could reach it) but is no longer
+    /// subscribed.
+    ///
+    /// **No promoted mid-turn request can actually remove a subscription** (by this same
+    /// plan's own design: `stream/unsubscribe` is not one of the two seams Task 5 promotes,
+    /// so it defers like `session/list` does — Q3's boundary), which means this exact scenario
+    /// cannot be driven end-to-end through a single synchronous `request_approval` call over
+    /// the public seam. This test reproduces it directly instead: it captures a REAL `sent_to`
+    /// from a REAL broadcast (a prior `request_approval` call, resolved as `Deny` and torn
+    /// down again below), copies that shape into a second `PendingApproval` by hand, THEN
+    /// unsubscribes `watcher` from `Subscriptions` — proving the resolution loop reaches it
+    /// through `Connections` alone, exactly as `request_approval`'s own resolution step does.
+    #[test]
+    fn a_connection_that_unsubscribed_mid_dialog_still_receives_resolved() {
+        let (mut inbox, to_inbox, _local_frames, shares) = turn_inbox_with_local_frames();
+        let session = SessionId::new("s1");
+        let watcher = ConnectionId::FIRST_REMOTE;
+        let (watcher_writer, watcher_frames) = mpsc::channel();
+        shares
+            .connections
+            .borrow_mut()
+            .connect(watcher, watcher_writer);
+        shares
+            .subs
+            .borrow_mut()
+            .subscribe(watcher, session.clone(), Seq(0));
+
+        // A real broadcast, naming `watcher` in `sent_to` for real (not hand-built) — answered
+        // and torn down immediately after, purely to observe the shape `request_approval`
+        // itself would have produced.
+        to_inbox
+            .send(Inbound::Frame {
+                connection: watcher,
+                msg: ClientMessage {
+                    jsonrpc: JsonRpcVersion,
+                    id: Some(RequestId::Number(1)),
+                    request: Request::ApprovalResponse {
+                        approval: ApprovalId(0),
+                        decision: ApprovalDecision::Deny,
+                    },
+                },
+            })
+            .unwrap();
+        inbox.request_approval(prompt(), &shares);
+        watcher_frames.try_iter().for_each(drop); // drain the first round's own frames
+
+        // `watcher` leaves the session (still connected — `Connections` is untouched) exactly
+        // as spec §1.5's rejected alternative 3 describes, THEN the SAME `sent_to` shape is
+        // resolved again — reproducing `request_approval`'s own final loop directly, since
+        // nothing in the public seam can time a real unsubscribe to land strictly between a
+        // single call's broadcast and its own resolution.
+        shares.subs.borrow_mut().unsubscribe(watcher, &session);
+        assert!(
+            !shares.subs.borrow().watches(watcher, &session),
+            "test setup: watcher must actually be unsubscribed now"
+        );
+        inbox.pending_approval = Some(PendingApproval {
+            approval: ApprovalId(1),
+            session: session.clone(),
+            prompt: WireApprovalPrompt {
+                call: ToolCallId::new("t1"),
+                name: "bash".to_string(),
+                args: serde_json::json!({}),
+                summary: "test".to_string(),
+                policy: "tool-policy".to_string(),
+            },
+            sent_to: vec![watcher],
+        });
+        let recipients = inbox.pending_approval.as_ref().unwrap().sent_to.clone();
+        for connection in recipients {
+            inbox.send_to(
+                connection,
+                notification(Notification::ApprovalResolved {
+                    approval: ApprovalId(1),
+                    session: session.clone(),
+                }),
+                &shares,
+            );
+        }
+        inbox.pending_approval = None;
+
+        assert!(
+            has_resolved(&watcher_frames, ApprovalId(1)),
+            "an unsubscribed-but-still-connected watcher must still receive resolved"
+        );
     }
 }
