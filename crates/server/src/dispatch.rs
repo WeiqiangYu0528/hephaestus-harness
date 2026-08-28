@@ -440,6 +440,35 @@ impl Connections {
         }
         self.live.remove(&connection).is_some()
     }
+
+    /// Resets `ConnectionId::LOCAL`'s handshake back to "not yet initialized", touching nothing
+    /// else — not the registry entry (still absent from `live` in the way
+    /// [`Connections::connect`] keeps it), not `local_connected` (`connect`, called right after
+    /// this by every caller, sets that itself) (Fix 6, round 3B adversarial review 2026-08-28).
+    ///
+    /// **Not reachable the way [`Connections::disconnect`] is, and that is what makes it safe.**
+    /// `disconnect` deliberately refuses to clear `LOCAL`'s `handshaken` flag (see its own doc)
+    /// because `Inbound::Disconnected { connection: LOCAL }` is reachable from any caller
+    /// holding the `pub` `Server::inbound_sender()` — clearing a bare server's live handshake on
+    /// a forged wire frame is exactly what that refusal prevents, and this method must never
+    /// become reachable the same way. It exists for the opposite case: a BRAND NEW
+    /// `transport::serve` call, which is a new connection under `serve`'s own control, not the
+    /// wire's — `serve` calls this once, at its own entry (see [`Server::reset_local_handshake`]
+    /// and `serve`'s own doc).
+    ///
+    /// Without this, `handshaken(LOCAL)` stays `true` forever after the first successful
+    /// `initialize` on any `serve` call over a given `Server`, because nothing else ever clears
+    /// it (`disconnect` refuses to, by design; `connect` never touches `live`'s `LOCAL` entry
+    /// either — see its own doc) — so every subsequent `serve` call's own `initialize` request
+    /// falls into `handle_emit`'s "already completed on this connection" refusal instead of ever
+    /// completing a fresh handshake, and that call's connection can never learn
+    /// `protocol_version`/`schema_version`/`capabilities` at all.
+    fn reset_local_handshake(&mut self) {
+        self.live
+            .get_mut(&ConnectionId::LOCAL)
+            .expect("LOCAL is permanently registered and never evicted (Fix 5)")
+            .handshaken = false;
+    }
 }
 
 /// The protocol dispatcher: owns the store, the live subscription set, and the connection
@@ -589,6 +618,20 @@ impl Server {
     /// is what replaces THAT half with per-connection routing (`ControlInbox::send` becoming
     /// `send_to(connection, frame)`); the `local_writer` half is not superseded by that change,
     /// because `LOCAL` never gets a `Connections` entry to route through instead (Fix 5).
+    ///
+    /// **Also called automatically (Fix 6b, round 3B adversarial review 2026-08-28) from
+    /// [`Server::handle_inbound`]'s own `Inbound::Connected` arm, whenever `connection ==
+    /// ConnectionId::LOCAL`.** Before this, a caller driving `LOCAL` over the genuinely `pub`
+    /// seam — `inbound_sender()` plus a hand-built `Connected`/`Frame`, or `spawn_connection`
+    /// plus `dispatch_loop`, exactly as `spawn_connection`'s own doc describes and nothing
+    /// more — got every request PROCESSED (handshake state mutated, `initialize` "succeeded")
+    /// with every response silently dropped, because nothing but this method ever set
+    /// `local_writer`, and nothing on the `pub` API said a caller had to call it. Calling it a
+    /// second time here, redundantly, for the `serve` path below (which still calls this
+    /// explicitly, right after `spawn_connection`) is harmless — see
+    /// [`crate::controls::ControlInbox::attach_writer`]'s own doc ("re-attaching... replaces the
+    /// previous, possibly dead, sender"), which is exactly what happens when both calls carry
+    /// the same live sender.
     pub fn attach_control_writer(&mut self, writer: std::sync::mpsc::Sender<ServerMessage>) {
         if let Some(inbox) = self.controls.as_mut() {
             inbox.attach_writer(writer.clone());
@@ -605,6 +648,18 @@ impl Server {
             inbox.detach_writer();
         }
         self.local_writer = None;
+    }
+
+    /// Resets `ConnectionId::LOCAL`'s handshake for a brand-new `transport::serve` call (Fix 6,
+    /// round 3B adversarial review 2026-08-28) — delegates to
+    /// [`Connections::reset_local_handshake`]; see its doc for why this is safe precisely
+    /// because it is NOT reachable the way `Inbound::Disconnected` is. `serve` calls this once,
+    /// at its own entry, strictly before `spawn_connection` can hand `dispatch_loop` any frame
+    /// for the new connection — so this call's own `initialize`, if the client sends one, is
+    /// never racing a stale `true` left over from a PRIOR `serve` call on the same `Server`.
+    /// `pub(crate)`: only `transport::serve`, in this same crate, ever needs to call it.
+    pub(crate) fn reset_local_handshake(&mut self) {
+        self.connections.reset_local_handshake();
     }
 
     /// The dispatch loop's blocking point (spec §6.4.3; plan Task 4 makes this work for a bare
@@ -673,6 +728,19 @@ impl Server {
     pub(crate) fn handle_inbound(&mut self, inbound: Inbound) {
         match inbound {
             Inbound::Connected { connection, writer } => {
+                // Fix 6b (round 3B adversarial review 2026-08-28): wire LOCAL's own writer
+                // HERE, not only via `serve`'s explicit `attach_control_writer` call below, so
+                // a caller driving `LOCAL` over the bare `pub` seam (`inbound_sender()` +
+                // `spawn_connection`/`dispatch_loop`, with no `serve` in sight — exactly what
+                // `spawn_connection`'s own doc describes) cannot get this far without it. See
+                // `attach_control_writer`'s own doc for the hole this closes: before this,
+                // `writer_for(LOCAL)` fell back to `local_writer`, which only that method ever
+                // set, so every response for LOCAL was silently dropped even though the request
+                // was fully processed. Cloned, not moved: `connect` below still needs its own
+                // copy (the only one it keeps, for every OTHER connection).
+                if connection == ConnectionId::LOCAL {
+                    self.attach_control_writer(writer.clone());
+                }
                 self.connections.connect(connection, writer);
             }
             Inbound::Frame { connection, msg } => {
@@ -717,8 +785,15 @@ impl Server {
             Inbound::Disconnected { connection } => {
                 self.connections.disconnect(connection);
                 // `LOCAL`'s subscriptions are permanent, matching its permanent registration
-                // and handshake (Fix 5): a `serve` call's EOF must not un-subscribe a session
-                // a LATER `serve` call on the same bare `Server` is still meant to watch.
+                // (Fix 5): a `serve` call's EOF must not un-subscribe a session a LATER `serve`
+                // call on the same bare `Server` is still meant to watch. The handshake is a
+                // SEPARATE story (Fix 6, round 3B adversarial review 2026-08-28): it ALSO
+                // survives THIS path untouched — `disconnect` never clears it here either (see
+                // its own doc) — but, unlike a subscription, does NOT survive a fresh `serve`
+                // call: `serve` resets it at its own entry (`Server::reset_local_handshake`),
+                // because every `serve` call is a NEW logical connection and the protocol
+                // requires a fresh `initialize` on every one, even though a subscription
+                // started on an earlier one is still meant to be watched.
                 if connection != ConnectionId::LOCAL {
                     self.subs.drop_connection(connection);
                 }

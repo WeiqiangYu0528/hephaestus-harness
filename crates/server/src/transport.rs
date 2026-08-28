@@ -530,18 +530,36 @@ impl Drop for TeardownOnDrop<'_> {
 /// contract rather than an accident. Both in-repo clients close their pipe ends on exit, and
 /// stdio serving ends at process death.
 ///
-/// **Re-expressed on the three primitives (plan Task 4), same signature, same behaviour.**
-/// `serve` is `spawn_connection` plus `dispatch_loop`, called for exactly one connection tagged
+/// **Re-expressed on the three primitives (plan Task 4), same signature.** `serve` is
+/// `spawn_connection` plus `dispatch_loop`, called for exactly one connection tagged
 /// `ConnectionId::LOCAL` — the same identity `Server::handle`/`handle_emit` use, and the reason
-/// a handshake or subscription started on one `serve` call is still there on the next one over
-/// the same bare `Server` (this module's own doc explains why `LOCAL` is a permanent registry
-/// member). `ConnectionId` never reaches the wire (spec §1.2), so nothing about which id
-/// `serve` tags its own connection with is client-observable.
+/// a subscription started on one `serve` call is still there on the next one over the same bare
+/// `Server` (this module's own doc explains why `LOCAL` is a permanent registry member).
+/// **The handshake does NOT carry over the same way (Fix 6, round 3B adversarial review
+/// 2026-08-28):** every call resets it at its own entry (`server.reset_local_handshake()`,
+/// first line of the body below), because — unlike a subscription — each `serve` call is a NEW
+/// logical connection, and the protocol requires a fresh `initialize` on every one. Before this
+/// fix, `handshaken(LOCAL)` stayed `true` forever after the first `serve` call's `initialize`,
+/// so every later call's own `initialize` fell into `handle_emit`'s "already completed"
+/// refusal instead — see `Connections::reset_local_handshake`'s own doc for the full account.
+/// `ConnectionId` never reaches the wire (spec §1.2) either way, so nothing about which id
+/// `serve` tags its own connection with — or when that connection's handshake resets — is
+/// client-observable; a reconnecting client cannot tell THIS call apart from a genuinely new
+/// one, so it must not behave differently from one.
 pub fn serve<R: BufRead + Send, W: Write + Send>(
     server: &mut Server,
     input: R,
     output: W,
 ) -> Result<(), ServeError> {
+    // Fix 6 (round 3B adversarial review 2026-08-28): a fresh `serve` call is a NEW connection
+    // under THIS function's own control, not the wire's — reset LOCAL's handshake before
+    // `spawn_connection` below can hand `dispatch_loop` this call's own `initialize` request.
+    // Safe here in a way `disconnect` clearing it would not be (not reachable via a forged
+    // `Inbound::Disconnected` — see `Connections::reset_local_handshake`'s own doc) and
+    // necessary (without it, `handshaken(LOCAL)` is still `true` from a PRIOR `serve` call, and
+    // this call's own `initialize` is refused instead of completing).
+    server.reset_local_handshake();
+
     // One connection, so `pending` only ever holds 0 or 1 — see `spawn_connection`'s and
     // `dispatch_loop`'s own docs for why it still has to exist even in the N=1 case: it is what
     // lets `dispatch_loop` tell "about to receive the `Connected` this call just sent" apart
@@ -824,6 +842,50 @@ mod tests {
         }
     }
 
+    /// **Fix 6 pin (round 3B adversarial review 2026-08-28): a SECOND `serve` call over the
+    /// SAME `Server` can complete its own `initialize`, exactly like the first.** Before the
+    /// fix, `handshaken(LOCAL)` never reset between calls (`disconnect` deliberately never
+    /// clears it — see `Connections::disconnect`'s own doc), so this test's second call hit
+    /// `handle_emit`'s "already completed on this connection" refusal instead of
+    /// `Response::Initialized`. This is the ONLY place in this module that pins the
+    /// cross-`serve`-call boundary itself; every other multi-`serve`-call test below pins a
+    /// DIFFERENT property and now sends its own fresh `initialize` per call, per Fix 6's own
+    /// contract (a `serve` call is a new logical connection, not a continuation).
+    #[test]
+    fn a_second_serve_call_can_reinitialize_after_the_first_disconnects() {
+        let mut server = test_server();
+
+        // First `serve` call: a client connects, initializes, and disconnects (Cursor EOF).
+        let mut output1 = Vec::new();
+        serve(
+            &mut server,
+            Cursor::new(initialize_line(1).into_bytes()),
+            &mut output1,
+        )
+        .unwrap();
+        match &response_of(&parse_output(&output1)[0]).outcome {
+            Outcome::Result(Response::Initialized { .. }) => {}
+            other => panic!("first serve call: expected Initialized, got {other:?}"),
+        }
+
+        // Second `serve` call, same `Server`: a NEW logical connection (a browser refresh, a
+        // restarted client) — must be able to `initialize` again, not hit "already completed".
+        let mut output2 = Vec::new();
+        serve(
+            &mut server,
+            Cursor::new(initialize_line(1).into_bytes()),
+            &mut output2,
+        )
+        .unwrap();
+        match &response_of(&parse_output(&output2)[0]).outcome {
+            Outcome::Result(Response::Initialized { .. }) => {}
+            other => panic!(
+                "second serve call: expected Initialized, got {other:?} — LOCAL's handshake \
+                 from the FIRST serve call must not survive into this one"
+            ),
+        }
+    }
+
     /// Test 1 (brief): the §8.1 flow over in-memory pipes — `Initialized`, `SessionCreated`,
     /// `Appended`, in that order, with nothing else interleaved (no subscriber, so no pushed
     /// notifications).
@@ -849,12 +911,16 @@ mod tests {
         };
 
         // Now append against the freshly created session, over a second `serve` call against
-        // the same `Server` — `handle` is stateful across calls, `serve` just drives it.
-        // `session/create` already appended the session's one real `Preamble` (Task 10), so
-        // this append is a `StepStarted` instead — any other legal event proves the same
+        // the same `Server`. Fix 6 (round 3B adversarial review 2026-08-28): a second `serve`
+        // call is a NEW logical connection, not a continuation — `session/store` state persists
+        // (the session really is still there), but the HANDSHAKE does not, so this round needs
+        // its own fresh `initialize` before the append, exactly as any other new connection
+        // would. `session/create` already appended the session's one real `Preamble` (Task 10),
+        // so this append is a `StepStarted` instead — any other legal event proves the same
         // round-trip property without colliding on `AppendError::PreambleAlreadyPresent`.
-        let append_line = line(
-            3,
+        let mut input2 = initialize_line(1);
+        input2.push_str(&line(
+            2,
             Request::Append {
                 session,
                 events: vec![hephaestus_protocol::EventDraft {
@@ -864,17 +930,16 @@ mod tests {
                     }),
                 }],
             },
-        );
+        ));
         let mut output2 = Vec::new();
-        serve(
-            &mut server,
-            Cursor::new(append_line.into_bytes()),
-            &mut output2,
-        )
-        .unwrap();
+        serve(&mut server, Cursor::new(input2.into_bytes()), &mut output2).unwrap();
         let more = parse_output(&output2);
-        assert_eq!(more.len(), 1);
+        assert_eq!(more.len(), 2);
         match &response_of(&more[0]).outcome {
+            Outcome::Result(Response::Initialized { .. }) => {}
+            other => panic!("expected Initialized, got {other:?}"),
+        }
+        match &response_of(&more[1]).outcome {
             Outcome::Result(Response::Appended { .. }) => {}
             other => panic!("expected Appended, got {other:?}"),
         }
@@ -899,17 +964,19 @@ mod tests {
         };
 
         // Subscribe, then append a user message whose text embeds a raw newline — this is
-        // where a naive "just split on \n" writer would break the framing.
-        let mut input2 = String::new();
+        // where a naive "just split on \n" writer would break the framing. A second `serve`
+        // call, so (Fix 6, round 3B adversarial review 2026-08-28) a fresh `initialize` opens
+        // this round too — a `serve` call is a new logical connection, not a continuation.
+        let mut input2 = initialize_line(1);
         input2.push_str(&line(
-            3,
+            2,
             Request::Subscribe {
                 session: session.clone(),
                 from_seq: Seq(0),
             },
         ));
         input2.push_str(&line(
-            4,
+            3,
             Request::Append {
                 session,
                 events: vec![hephaestus_protocol::EventDraft {
@@ -930,11 +997,12 @@ mod tests {
         let text = String::from_utf8(output2.clone()).unwrap();
         let non_empty_lines: Vec<&str> = text.lines().filter(|l| !l.is_empty()).collect();
         let messages = parse_output(&output2);
-        // 1 `Subscribed` response + 1 historical replay of `session_started` (seq 0, nothing
-        // else exists yet) + 1 pushed `stream/event` (the preamble carrying the embedded `\n`)
-        // + 1 `Appended` response.
+        // 1 `Initialized` response (this round's own fresh handshake) + 1 `Subscribed`
+        // response + 1 historical replay of `session_started` (seq 0, nothing else exists yet)
+        // + 1 pushed `stream/event` (the preamble carrying the embedded `\n`) + 1 `Appended`
+        // response.
         assert_eq!(non_empty_lines.len(), messages.len());
-        assert_eq!(messages.len(), 4, "unexpected message count: {messages:?}");
+        assert_eq!(messages.len(), 5, "unexpected message count: {messages:?}");
     }
 
     /// Test 3 (brief): a malformed line never kills the loop. `{garbage}` is not valid JSON at
@@ -1723,17 +1791,24 @@ mod tests {
         };
         let setup_count = setup_frames.len();
 
-        // Round 2: subscribe, then submit. The provider's wait inside the turn is what makes
-        // this fail loudly (not flakily) if streaming regresses to the post-turn burst.
-        let mut input = line(
-            3,
+        // Round 2: subscribe, then submit, over a second `serve` call. Fix 6 (round 3B
+        // adversarial review 2026-08-28): a second `serve` call is a new logical connection, so
+        // this round opens with its own fresh `initialize` too — `frames` below is sliced from
+        // `setup_count` onward, and every assertion on it is either predicate-based or relative
+        // (`turn_submitted_at` vs. `frames.len() - 1`, `kind_positions` vs. `turn_submitted_at`),
+        // so the extra `Initialized` frame at the front of this round does not disturb any of
+        // them. The provider's wait inside the turn is what makes this fail loudly (not
+        // flakily) if streaming regresses to the post-turn burst.
+        let mut input = initialize_line(1);
+        input.push_str(&line(
+            2,
             Request::Subscribe {
                 session: session.clone(),
                 from_seq: Seq(0),
             },
-        );
+        ));
         input.push_str(&line(
-            4,
+            3,
             Request::SubmitTurn {
                 session: session.clone(),
                 content: vec![ContentBlock::text("stream please")],
@@ -2216,6 +2291,11 @@ mod tests {
             cv: Condvar::new(),
         });
         let (line_tx, line_rx) = mpsc::channel::<Vec<u8>>();
+        // Fix 6 (round 3B adversarial review 2026-08-28): this `serve` call (below, over
+        // `feed`) is a fresh logical connection, same as any other — its own `initialize` is
+        // now the FIRST line through the feed, so every `wait_quiescent(n)` count in this test
+        // is shifted by one to account for it.
+        line_tx.send(initialize_line(1).into_bytes()).unwrap();
         line_tx
             .send(
                 line(
@@ -2277,9 +2357,10 @@ mod tests {
                     .into_bytes(),
                 )
                 .unwrap();
-            // All 4 lines parsed and in the inbox; release step 0 so the next boundary
+            // All 5 lines parsed and in the inbox (initialize + subscribe + submit + interrupt
+            // + list_sessions — Fix 6 adds the first); release step 0 so the next boundary
             // poll consumes them.
-            state.wait_quiescent(4);
+            state.wait_quiescent(5);
             resume.open();
             sink.wait_for_substring("\"type\":\"turn_submitted\"");
             drop(line_tx);
@@ -2359,13 +2440,17 @@ mod tests {
         let sink = SharedSink::new();
         let (session, setup_count) = setup_session_over_pipes(&mut server, &sink);
 
-        let mut input = line(
+        // Fix 6 (round 3B adversarial review 2026-08-28): this `serve` call is a fresh logical
+        // connection, so it opens with its own `initialize` — `response_position` below is
+        // ID-based, so the extra frame does not disturb it.
+        let mut input = initialize_line(1);
+        input.push_str(&line(
             3,
             Request::Subscribe {
                 session: session.clone(),
                 from_seq: Seq(0),
             },
-        );
+        ));
         input.push_str(&line(
             4,
             Request::SubmitTurn {
@@ -2514,14 +2599,17 @@ mod tests {
             cv: Condvar::new(),
         });
         let state_for_provider = Arc::clone(&state);
-        // Quiescent at 3 lines = subscribe + submit + steer all parsed and in the inbox.
+        // Quiescent at 4 lines = initialize (Fix 6, round 3B adversarial review 2026-08-28:
+        // this `serve` call's own fresh handshake, first through the feed) + subscribe + submit
+        // + steer all parsed and in the inbox.
         let gate: Arc<dyn Fn() + Send + Sync> =
-            Arc::new(move || state_for_provider.wait_quiescent(3));
+            Arc::new(move || state_for_provider.wait_quiescent(4));
         let mut server = gated_controls_server(&path, gate);
         let sink = SharedSink::new();
         let (session, setup_count) = setup_session_over_pipes(&mut server, &sink);
 
         let (line_tx, line_rx) = mpsc::channel::<Vec<u8>>();
+        line_tx.send(initialize_line(1).into_bytes()).unwrap();
         line_tx
             .send(
                 line(
@@ -2739,16 +2827,24 @@ mod tests {
             })
         );
 
+        // Fix 6 (round 3B adversarial review 2026-08-28): this `serve` call is a fresh logical
+        // connection, so it opens with its own `initialize` — hence 2 messages below, not 1.
+        let mut submit_input = initialize_line(1);
+        submit_input.push_str(&hostile_line);
         let mut submit_output = Vec::new();
         serve(
             &mut server,
-            Cursor::new(hostile_line.into_bytes()),
+            Cursor::new(submit_input.into_bytes()),
             &mut submit_output,
         )
         .unwrap();
         let submit_messages = parse_output(&submit_output);
-        assert_eq!(submit_messages.len(), 1, "{submit_messages:?}");
+        assert_eq!(submit_messages.len(), 2, "{submit_messages:?}");
         match &response_of(&submit_messages[0]).outcome {
+            Outcome::Result(Response::Initialized { .. }) => {}
+            other => panic!("expected Initialized, got {other:?}"),
+        }
+        match &response_of(&submit_messages[1]).outcome {
             Outcome::Error(e) => {
                 assert_eq!(e.code, hephaestus_protocol::codes::INVALID_REQUEST);
                 match &e.data {
@@ -2762,12 +2858,13 @@ mod tests {
         }
 
         // Confirm nothing reached the events table: page the whole log back over the same real
-        // `serve` topology. `session/create` itself appends two events (a journal
-        // `SessionStarted` at Seq(0), then the real `Preamble` at Seq(1) — Task 10) — this
-        // asserts against THAT baseline structurally (no image, no turn) rather than an exact
-        // count, the same robust pattern `dispatch::tests::
-        // turn_submit_carrying_an_image_is_refused_and_appends_nothing` uses.
-        let events_line = line(
+        // `serve` topology (a third fresh connection, same reason as above — Fix 6). `session/
+        // create` itself appends two events (a journal `SessionStarted` at Seq(0), then the
+        // real `Preamble` at Seq(1) — Task 10) — this asserts against THAT baseline
+        // structurally (no image, no turn) rather than an exact count, the same robust pattern
+        // `dispatch::tests:: turn_submit_carrying_an_image_is_refused_and_appends_nothing` uses.
+        let mut events_input = initialize_line(1);
+        events_input.push_str(&line(
             4,
             Request::GetEvents {
                 session,
@@ -2775,15 +2872,19 @@ mod tests {
                 limit: 100,
                 kinds: None,
             },
-        );
+        ));
         let mut events_output = Vec::new();
         serve(
             &mut server,
-            Cursor::new(events_line.into_bytes()),
+            Cursor::new(events_input.into_bytes()),
             &mut events_output,
         )
         .unwrap();
         match &response_of(&parse_output(&events_output)[0]).outcome {
+            Outcome::Result(Response::Initialized { .. }) => {}
+            other => panic!("expected Initialized, got {other:?}"),
+        }
+        match &response_of(&parse_output(&events_output)[1]).outcome {
             Outcome::Result(Response::Events { events, .. }) => {
                 assert!(
                     !events
@@ -2837,17 +2938,21 @@ mod tests {
             other => panic!("expected SessionCreated, got {other:?}"),
         };
 
-        let submit_line = line(
+        // Fix 6 (round 3B adversarial review 2026-08-28): this `serve` call is a fresh logical
+        // connection, so it opens with its own `initialize` — `messages.last()` below still
+        // finds `TurnSubmitted` regardless, since it stays the LAST frame either way.
+        let mut submit_input = initialize_line(1);
+        submit_input.push_str(&line(
             3,
             Request::SubmitTurn {
                 session,
                 content: vec![ContentBlock::text("hello")],
             },
-        );
+        ));
         let mut submit_output = Vec::new();
         serve(
             &mut server,
-            Cursor::new(submit_line.into_bytes()),
+            Cursor::new(submit_input.into_bytes()),
             &mut submit_output,
         )
         .unwrap();
@@ -2929,13 +3034,19 @@ mod tests {
             other => panic!("expected SessionCreated, got {other:?}"),
         };
 
-        let submit_line = line(
+        // Fix 6 (round 3B adversarial review 2026-08-28): this THIRD `serve` call is a fresh
+        // logical connection too, so `SubmitTurn` needs its own `initialize` ahead of it to
+        // ever reach `dispatch_submit_turn` at all — without one it would be refused
+        // `NotInitialized` before `PanickingIngredients::build` ever ran, and this test would
+        // stop exercising Fix 3 (the panic-unwind teardown) entirely.
+        let mut submit_line = initialize_line(1);
+        submit_line.push_str(&line(
             3,
             Request::SubmitTurn {
                 session,
                 content: vec![ContentBlock::text("hi")],
             },
-        );
+        ));
 
         // The watchdog: `serve` runs on ITS OWN thread (it is about to panic inside dispatch),
         // wrapped in `catch_unwind` so that thread reports back over a channel instead of
@@ -4158,5 +4269,51 @@ mod tests {
             "expected an ApprovalRequest notification to reach the client once the control \
              writer is attached; got: {frames:?}"
         );
+    }
+
+    /// **Fix 6b pin (round 3B adversarial review 2026-08-28): the remaining `pub`-API-shaped
+    /// hole in this defect's family — LOCAL, not REMOTE.** The two tests above closed the case
+    /// where a controls-bearing server's MID-TURN ACK channel was never attached (round 3A).
+    /// This is the DIFFERENT case `Connections::writer_of`'s own doc calls out: `LOCAL` never
+    /// gets a `Connections` registry entry at all, so its ordinary RESPONSES route through
+    /// `Server::local_writer` — set only by `attach_control_writer`. Before this fix
+    /// (`Server::handle_inbound`'s `Inbound::Connected` arm, `dispatch.rs`), driving LOCAL over
+    /// this exact rig with no `attach_control_writer` call produced 0 frames: the request was
+    /// still fully PROCESSED (the handshake really did complete — a second `initialize` sent
+    /// over this same rig would answer "already completed", not `NotInitialized`) but every
+    /// response was silently dropped. `serve` itself never reproduces this — it always calls
+    /// `attach_control_writer` right after `spawn_connection` — this test drives the same
+    /// public primitives `serve` is built from directly, deliberately skipping that call, which
+    /// is exactly what a caller following only `spawn_connection`'s own doc (and nothing else)
+    /// would do.
+    #[test]
+    fn local_via_the_public_seam_without_attach_control_writer_still_gets_its_response() {
+        let mut server = test_server();
+        let pending = AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            let inbound_tx = server.inbound_sender();
+            let mut local = spawn_rig_connection(scope, &inbound_tx, &pending, ConnectionId::LOCAL);
+            // Deliberately NOT calling `server.attach_control_writer(..)` — the misuse under
+            // test.
+            let dispatch = scope.spawn(move || dispatch_loop(&mut server, &pending));
+
+            local.send(&initialize_line(1));
+            local.sink.wait_for_flushes(1);
+            match &response_of(&local.frames()[0]).outcome {
+                Outcome::Result(Response::Initialized { .. }) => {}
+                other => panic!(
+                    "expected Initialized delivered over the public seam with no \
+                     attach_control_writer call, got {other:?} -- Fix 6b \
+                     (Server::handle_inbound now wires local_writer itself when it processes \
+                     LOCAL's own Connected frame) must have regressed"
+                ),
+            }
+
+            drop(local.input);
+            dispatch
+                .join()
+                .expect("dispatch_loop must not panic")
+                .expect("dispatch_loop must return Ok once LOCAL disconnects");
+        });
     }
 }

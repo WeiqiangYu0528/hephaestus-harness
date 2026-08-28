@@ -2242,6 +2242,103 @@ boundary Amendment 14 already drew around the one degenerate edge it left open.
 (`send_to(connection, frame)`) Amendment 15's own "known second-order" note (item 1) also
 depends on.
 
+**16. `transport::serve` never reset `ConnectionId::LOCAL`'s handshake between calls — every
+reconnect after the first `initialize` failed.**
+*Section:* this plan, Task 3/4 (`Connections`'s `handshaken` state, `transport::serve`'s
+identity contract) and this plan's own Amendment 3 text ("`serve` is re-expressed over
+[`Server::inbound_sender`, `transport::spawn_connection`, `transport::dispatch_loop`] and keeps
+its signature").
+*Defect:* every `transport::serve` call tags its connection `ConnectionId::LOCAL` (by design —
+`Server::handle`'s pure `Vec` contract needs `LOCAL`'s registry row to survive forever, Fix 5).
+`Connections::disconnect` therefore refuses to evict `LOCAL`'s entry at all — it only flips the
+separate `local_connected` bit — so `handshaken(LOCAL)` never resets, no matter how many times
+`serve` is called over the same `Server`. Proven sequentially, one client at a time, three
+rounds against one daemon: `initialize` -> `Ok(Initialized)`, then `Error(-32600 "`initialize`
+was already completed on this connection")` on round 2 and round 3. A caller that legitimately
+drives `transport::serve` more than once over one `Server` — a browser refresh or a restarted
+client attaching through it, or (today) simply a second `serve` call in the same process — can
+never again obtain `Response::Initialized`, the only carrier of
+`protocol_version`/`schema_version`/`capabilities`, after the first successful handshake. Bears
+on spec §1.9 acceptance criterion 1. Nothing tested it: there was no sequential-reconnect test
+anywhere, and the multi-`serve`-call tests that DID exist (nine of them, enumerated below)
+relied on the SAME persistence to skip re-`initialize`-ing on their own later `serve` calls —
+exactly the assumption this amendment corrects.
+*The constraint that makes the fix non-trivial:* `disconnect` must NOT be the thing that clears
+`handshaken(LOCAL)`. `Server::inbound_sender()` is `pub`, `Inbound` is re-exported, and
+`ConnectionId`'s field is `pub`, so a forged `Inbound::Disconnected { connection: LOCAL }` is
+reachable from any caller holding a `&mut Server` — clearing the bare server's live handshake on
+that forged wire frame is exactly what Fix 5 (this plan's own Task 3 text) exists to prevent,
+and the fix must not reopen it.
+*Fix:* a new method, not reachable from any `Inbound` variant —
+`Connections::reset_local_handshake` (private) and `Server::reset_local_handshake`
+(`pub(crate)`) — resets ONLY `live[LOCAL].handshaken` back to `false`, touching nothing
+`connect`/`disconnect` already own. `transport::serve` calls it once, as the first line of its
+body, before `spawn_connection` can hand `dispatch_loop` any frame for the new call — a `serve`
+call is a NEW logical connection under `serve`'s own control, not the wire's, so resetting it
+there does not reopen Fix 5's hole. Pinned by
+`transport::tests::a_second_serve_call_can_reinitialize_after_the_first_disconnects` (two
+sequential `serve` calls over one `Server`, both asserting `Ok(Initialized)`) — reverting the
+one new `server.reset_local_handshake()` call reproduces the exact proven symptom
+(`Error(-32600, "already completed")` on the second call).
+*Fallout: nine existing tests encoded the bug as a feature.* Every test in
+`crates/server/src/transport.rs` that called `serve` more than once over the same `Server` and
+did NOT re-send `initialize` on its later call(s) relied on the handshake persisting across the
+boundary — `round_trips_a_session_over_pipes`'s own comment said so explicitly ("`handle` is
+stateful across calls, `serve` just drives it"). Under the corrected model each `serve` call is
+a new connection, so each now opens with its own fresh `initialize`:
+`round_trips_a_session_over_pipes`, `one_message_per_line`,
+`turn_events_stream_mid_turn_before_the_response`, `mid_turn_interrupt_end_to_end_over_pipes`,
+`mid_turn_steer_end_to_end_over_pipes`, `disconnect_mid_turn_closes_the_turn_durably`,
+`the_hostile_image_wire_line_is_refused_by_real_serve_and_appends_nothing` (its 2nd AND 3rd
+`serve` calls), `a_text_only_turn_submit_over_real_serve_is_unaffected_by_the_image_gate`, and
+`a_panicking_dispatch_lets_serve_return_rather_than_hang`. Found by running the actual suite
+after the fix, not by inspection alone — Amendment 1a's own lesson ("make the change, let the
+compiler enumerate the breaks") applied to a behavioural change instead of a compile break:
+audit by running, brief from what actually failed.
+*Lands in:* round 3B packet (2026-08-28). `crates/server/src/dispatch.rs`
+(`Connections::reset_local_handshake`, `Server::reset_local_handshake`, and a doc correction on
+`Server::handle_inbound`'s `Inbound::Disconnected` arm, which used to claim the handshake was
+permanent "matching its permanent registration" the same way the subscription is — it is not)
+and `crates/server/src/transport.rs` (`serve`'s new first line and doc, one new test, and the
+nine existing tests above).
+
+**17. The `pub` seam silently dropped every response for `ConnectionId::LOCAL` when a caller
+skipped `Server::attach_control_writer`.**
+*Section:* this plan, Task 4 (`Server::attach_control_writer`, `Connections::writer_of`,
+`transport::spawn_connection`'s own doc) and Amendment 15's item 1 (the round 3A fix — a
+DIFFERENT half of the same method).
+*Defect:* `Connections::connect` deliberately discards the writer for `LOCAL` (Fix 5 — `LOCAL`
+never occupies the `Connections` registry, so its responses route through `Server::local_writer`
+instead). `local_writer` is set ONLY by `Server::attach_control_writer`, which `transport::serve`
+calls explicitly, right after `spawn_connection` — but nothing on the `pub` API required it.
+Driving `LOCAL` over the primitives `spawn_connection`'s own doc describes —
+`Server::inbound_sender`, `transport::spawn_connection`, `transport::dispatch_loop` — with no
+`attach_control_writer` call produced 0 frames: `initialize` was fully PROCESSED (the handshake
+really did complete — a second `initialize` sent over the same rig answers "already completed",
+not `NotInitialized`) but the response was silently dropped, because `Server::writer_for(LOCAL)`
+fell back to `local_writer`, read `None`, and `handle_emit` was driven with a no-op `emit`
+closure. (REMOTE connections are unaffected by this specific hole — their responses route
+through the `Connections` registry regardless of `attach_control_writer`; only the round-3A
+mid-turn-ack half of that method mattered for them.)
+*Fix (made unrepresentable, not merely documented):* `Server::handle_inbound`'s
+`Inbound::Connected` arm now calls `self.attach_control_writer(writer.clone())` itself whenever
+`connection == ConnectionId::LOCAL`, before `Connections::connect` runs — so ANY caller sending
+`Connected { connection: LOCAL, .. }` through the `pub` `Inbound` pipeline, by any route, gets
+`local_writer` wired before that same pipeline can hand off a `Frame` for it (Ruling A1: a real
+`Connected` always precedes a connection's own `Frame`/`Malformed`/`Disconnected`).
+`transport::serve` still calls `attach_control_writer` explicitly too — redundant on that path
+now, and harmless: `ControlInbox::attach_writer`'s own doc already treats re-attaching the same
+live sender as an ordinary, supported case ("re-attaching... replaces the previous, possibly
+dead, sender"). Pinned by `transport::tests::
+local_via_the_public_seam_without_attach_control_writer_still_gets_its_response` (the exact
+repro above, over the existing `spawn_rig_connection` harness, deliberately never calling
+`attach_control_writer`) — reverting the new block in `handle_inbound` reproduces the exact
+proven symptom (a 10s `wait_for_flushes` timeout, "got 0" frames).
+*Lands in:* round 3B packet (2026-08-28). `crates/server/src/dispatch.rs`
+(`Server::handle_inbound`'s `Inbound::Connected` arm, plus a doc addition on
+`Server::attach_control_writer` recording that it is now also called automatically from there)
+and `crates/server/src/transport.rs` (one new test).
+
 ---
 
 ## After Task 20
