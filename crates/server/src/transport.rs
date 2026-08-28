@@ -39,6 +39,7 @@
 //! separately from its permanent registry row for exactly this reason.
 
 use std::io::{BufRead, Write};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::thread::{Scope, ScopedJoinHandle};
 
@@ -144,7 +145,14 @@ impl SpawnedConnection<'_> {
     /// Joins both threads and folds their results into one `ServeError`, in the precedence
     /// `serve` has always used: the reader's own error first, then the writer's — `BrokenPipe`
     /// keeps `ServeError::Io`'s documented map-to-clean-exit guidance at the caller.
-    fn join(self) -> Result<(), ServeError> {
+    ///
+    /// `pub` (round 3A packet, defect 3): `gateway::Listener::run`'s relay thread used to call
+    /// `spawn_connection` with no binding at all, so this method was never reachable from
+    /// there and every reader/writer `io::Error` for a gateway connection was silently
+    /// dropped. `ServeError` is already `pub`, so widening this one method is what lets a
+    /// second crate report what `serve` always could — the reaper thread `Listener::run` now
+    /// spawns per connection is the new caller.
+    pub fn join(self) -> Result<(), ServeError> {
         let SpawnedConnection {
             writer,
             reader,
@@ -177,10 +185,31 @@ impl SpawnedConnection<'_> {
 /// the pre-Task-4 single loop documented: the `Sender` drops before `R` is released, so a test
 /// double's `Drop` (`EofFlagged`, below) still fires only once every frame this thread read is
 /// visible to dispatch.
+///
+/// **`pending`, added for the second-client regression fix (round 3 packet, defect 2).**
+/// Incremented by one right here, before anything else this function does — before the
+/// `Connected` send below, before either thread is spawned. Paired with [`dispatch_loop`]'s own
+/// decrement, which runs only once it actually *receives* the `Connected` frame this call
+/// guarantees to enqueue. `Connections::is_idle` (`dispatch.rs`) only reflects who is
+/// currently *registered*, and registration happens inside `handle_inbound`, one full
+/// `dispatch_loop` iteration after this send — so between this send and that iteration, the
+/// connection set can read empty while a `Connected` (and, if the reader thread is fast, a
+/// `Frame` right behind it) is already sitting in the channel. `pending` closes that gap
+/// without `Server` needing to expose a non-blocking receive it does not have today: a caller
+/// admitting several connections (`gateway::Listener::run`'s relay thread) shares ONE `pending`
+/// across every `spawn_connection` call, on the SAME channel `dispatch_loop` already reads —
+/// never a second channel to select over.
 pub fn spawn_connection<'s, R, W>(
     scope: &'s Scope<'s, '_>,
     connection: ConnectionId,
     inbound_tx: mpsc::Sender<Inbound>,
+    // Deliberately NOT `&'s AtomicUsize`: `Scope<'scope, 'env>` is invariant in `'scope` (std's
+    // own doc), so tying this reference to the SAME `'s` as `scope` over-constrains it —
+    // `pending` is only ever touched synchronously, right here in this function's own body
+    // (never inside a `scope.spawn(move || ..)` closure), so an ordinary, independently-elided
+    // borrow is both sufficient and what keeps this callable from inside a `thread::scope`
+    // closure where `pending` lives in the enclosing (`'env`) frame.
+    pending: &AtomicUsize,
     input: R,
     output: W,
 ) -> SpawnedConnection<'s>
@@ -188,7 +217,38 @@ where
     R: BufRead + Send + 's,
     W: Write + Send + 's,
 {
+    // First statement, deliberately: see this function's own doc for why nothing fallible may
+    // run between "this connection is being admitted" and `pending` reflecting it.
+    pending.fetch_add(1, Ordering::AcqRel);
+
     let (frame_tx, frame_rx) = mpsc::channel::<ServerMessage>();
+
+    // Ruling A1: "first and exactly once", sent HERE — synchronously, on the caller's thread,
+    // before the reader thread (the only other source of frames for this connection) is even
+    // spawned, so no interleaving with a `Frame`/`Malformed` is possible. Best-effort: a
+    // dispatch side that has already stopped listening (unreachable in practice — `Server`
+    // always retains its own `Sender` clone, so this can only fail if `Server` itself was
+    // already dropped) is not this function's problem to report.
+    //
+    // **Sent BEFORE the writer thread is spawned, not after (round 3A packet, defect 4,
+    // PROBE J2).** `scope.spawn` is the one fallible step in this function — it panics on OS
+    // thread-spawn failure — and it used to run between the `pending` increment above and
+    // this send, contradicting the increment's own doc ("nothing fallible may run between
+    // 'this connection is being admitted' and `pending` reflecting it"). A panic there, before
+    // this fix, unwound out of `spawn_connection` having never sent `Connected` at all:
+    // `pending` stayed incremented forever with no `Connected` that could ever match it, and
+    // [`dispatch_loop`] blocked on its next receive forever waiting for one (measured: PROBE
+    // J2, "pending incremented but no `Connected` ever sent -> blocks forever"). Moving this
+    // send ahead of both thread spawns closes it: `pending`'s increment is now always matched
+    // by an already-enqueued `Connected` before either `scope.spawn` call runs, so a panic in
+    // either one unwinds this function without leaving `pending` unmatched — the connection's
+    // writer channel is simply dead on arrival (`frame_rx` dropped with the unspawned
+    // closure), which `handle_inbound` already treats as an ordinary failed send (eviction),
+    // not a hang.
+    let _ = inbound_tx.send(Inbound::Connected {
+        connection,
+        writer: frame_tx.clone(),
+    });
 
     // The writer thread: owns `W`, drains the channel, one `write_message` (flush included)
     // per frame. Exits on channel close (every `Sender` clone gone — `Connections`'s own
@@ -199,17 +259,6 @@ where
             write_message(&mut output, &frame)?;
         }
         Ok(())
-    });
-
-    // Ruling A1: "first and exactly once", sent HERE — synchronously, on the caller's thread,
-    // before the reader thread (the only other source of frames for this connection) is even
-    // spawned, so no interleaving with a `Frame`/`Malformed` is possible. Best-effort: a
-    // dispatch side that has already stopped listening (unreachable in practice — `Server`
-    // always retains its own `Sender` clone, so this can only fail if `Server` itself was
-    // already dropped) is not this function's problem to report.
-    let _ = inbound_tx.send(Inbound::Connected {
-        connection,
-        writer: frame_tx.clone(),
     });
 
     // The reader thread (spec §6.4.3): owns `R`, runs `parse_line` and NOTHING else — it
@@ -289,12 +338,92 @@ where
 
 /// The dispatch loop, on the caller's own thread — `Server` never crosses a thread boundary
 /// (spec §6.4.3; plan Task 4). Pops the deferred queue, else blocks on `Server`'s own
-/// persistent inbound channel; returns once the connection set becomes idle (this module's own
-/// doc explains why that is no longer "the channel closed"). Every frame `handle_inbound`
-/// produces is routed and, on a failed send, evicted inside `Server` itself (spec §1.11) — this
-/// loop does not need to know, or care, which connection any given frame belongs to.
-pub fn dispatch_loop(server: &mut Server) -> Result<(), ServeError> {
+/// persistent inbound channel; returns once the connection set becomes idle AND `pending` reads
+/// zero (this module's own doc explains why "the channel closed" stopped being the signal; see
+/// below for why `connections_idle()` alone stopped being sufficient too). Every frame
+/// `handle_inbound` produces is routed and, on a failed send, evicted inside `Server` itself
+/// (spec §1.11) — this loop does not need to know, or care, which connection any given frame
+/// belongs to.
+///
+/// **`pending` — round 3 packet, defect 2, "dispatch_loop drops already-queued work,
+/// deterministically".** `Connections::is_idle()` answers "is anyone CURRENTLY REGISTERED",
+/// not "is there more already queued" — and registration happens inside `handle_inbound`, a
+/// full iteration after [`spawn_connection`] enqueues `Connected`. Measured consequence before
+/// this fix: connection 1 connects then disconnects; connection 2's `Connected` AND its first
+/// `Frame` are already queued behind connection 1's `Disconnected` (not a race — reproduced by
+/// queuing all four before this loop ever ran); `connections_idle()` read `true` the instant
+/// connection 1 was evicted, and the loop returned having never looked at connection 2's
+/// already-queued frames. Every real caller in this crate now shares one `pending: AtomicUsize`
+/// between every [`spawn_connection`] call it makes and this loop: `spawn_connection`
+/// increments it before doing anything else, this loop decrements it the moment it actually
+/// *receives* (not merely handles) the matching `Connected`. `pending == 0` is therefore true
+/// only once every outstanding `spawn_connection` call has been accounted for, and the
+/// termination check below reads BOTH conjuncts, every time, never `connections_idle()` alone.
+///
+/// **The decrement saturates, it does not wrap (round 3A packet, defect 2, PROBE H).** A stray
+/// `Connected` — see the second degenerate edge below — carries no matching increment, so a
+/// plain `fetch_sub` on an already-zero `pending` wrapped `AtomicUsize` to `usize::MAX`;
+/// `pending == 0` was then never true again and this loop blocked forever (measured: PROBE H,
+/// "returned=false pending=18446744073709551615 -> WEDGED FOREVER"). The fix below floors the
+/// decrement at zero instead. This does not make a stray `Connected` free — it can still steal
+/// a decrement a REAL admission was counting on, delaying (never permanently blocking) this
+/// loop's return by however long that admission's own `Connected` takes to arrive — but a
+/// delay bounded by an already-in-flight admission is a different failure class than an
+/// unbounded wedge, and closing the delay too needs the same non-blocking receive named below.
+///
+/// **Two degenerate edges, now three** (this function takes no connection of its own, so a
+/// direct caller — today only this module's own tests — can drive it with a bare `Server` and
+/// hand-built `Inbound` values, bypassing the `pending` discipline every real caller upholds):
+/// - **Called with `pending` at 0 and the connection set already idle:** returns `Ok(())`
+///   immediately, without calling `next_inbound()` even once. This is deliberate, and is what
+///   closes the OTHER historical failure mode ("never receives a `Connected`" used to block
+///   forever, unbounded — the blocking receive below has no timeout; `Server` exposes none).
+///   The only way to never hang waiting for something that will never arrive is to not start
+///   waiting when nothing is, honestly, outstanding. Every real caller (`serve`,
+///   `gateway::Listener::run`) upholds the precondition this relies on by incrementing
+///   `pending` (via `spawn_connection`) before this function can ever be reached.
+/// - **A `Disconnected`, `Frame`, or `Malformed` arrives for a connection nobody ever admitted
+///   through `spawn_connection`** — a stray direct `send` on the `pub` `Server::inbound_sender`.
+///   None of the three touch `pending`, so this is indistinguishable, from in here, from
+///   genuine idleness: `connections_idle()` reads `true`, `pending` reads `0`, and the loop
+///   returns just after handling it. The frame is not lost — `Server` retains its own inbound
+///   `Sender` for its entire lifetime (Amendment 3), so the channel never closes, and this
+///   stray frame is simply the first thing the NEXT `dispatch_loop` call drains — but
+///   "eventually" is the best this fix gives it. **This claim does NOT extend to a stray
+///   `Connected`** — see the saturating-decrement paragraph above and the phantom-registration
+///   edge below, both of which exist precisely because a stray `Connected` is not this
+///   innocuous. Closing this edge fully needs `Server` to expose a non-blocking receive it
+///   does not have today: `InboundChannel::try_recv`/`recv_timeout` already exist
+///   (`crates/server/src/controls.rs:134,139`) but are private to that module, and
+///   `Server::next_inbound` threads through only the blocking `recv`. That is a
+///   `dispatch.rs`/`controls.rs` change, outside this fix's scope.
+/// - **A `Disconnected` for some id arrives BEFORE that id's own `Connected` does (round 3A
+///   packet, defect 4, PROBE J1)** — again only reachable via a direct, hand-built `Inbound`
+///   sequence: `spawn_connection` guarantees its `Connected` "first and exactly once", strictly
+///   before that same connection's reader thread could ever produce its own `Disconnected`, so
+///   no real caller can ever present this ordering for one id. Left unguarded, the `Connected`
+///   that follows re-registers the id in `Connections` as an ordinary live connection with
+///   nothing left that will ever send a matching real `Disconnected` for it —
+///   `connections_idle()` then never reads `true` again and this loop blocks on
+///   `next_inbound()` forever (measured: PROBE J1, "registers a phantom, blocks forever"; at
+///   commit 1f1a82d, before `dispatch_loop` existed, the identical input returned promptly).
+///   `disconnected_without_a_connect` below closes this for any ordering this ONE call
+///   observes, by refusing to hand such a `Connected` to `handle_inbound` at all. It is
+///   deliberately scoped to a single call, not `Server`'s own lifetime: closing the identical
+///   pattern across separate `dispatch_loop` calls would need a tombstone inside `Connections`
+///   itself (`dispatch.rs`), outside this fix's scope for the same reason as the edge above.
+pub fn dispatch_loop(server: &mut Server, pending: &AtomicUsize) -> Result<(), ServeError> {
+    // See "a `Disconnected` for some id arrives BEFORE that id's own `Connected` does" above.
+    // `BTreeSet`, not `HashSet` (this repo's own determinism convention) — and unneeded for
+    // determinism here regardless, since nothing about iteration order over this set is ever
+    // observed, but there is no reason to reach for the one collection type this codebase
+    // otherwise never uses.
+    let mut disconnected_without_a_connect: std::collections::BTreeSet<ConnectionId> =
+        std::collections::BTreeSet::new();
     loop {
+        if server.connections_idle() && pending.load(Ordering::Acquire) == 0 {
+            break;
+        }
         let Some(inbound) = server.next_inbound() else {
             // Unreachable while `server` is alive (it always retains a `Sender` clone,
             // Amendment 3) — kept as a graceful stop, matching `next_inbound`'s own `Option`
@@ -302,10 +431,33 @@ pub fn dispatch_loop(server: &mut Server) -> Result<(), ServeError> {
             // a panic instead of simply ending the loop.
             break;
         };
-        server.handle_inbound(inbound);
-        if server.connections_idle() {
-            break;
+        match &inbound {
+            Inbound::Connected { connection, .. } => {
+                // Paired with `spawn_connection`'s increment — see this function's own doc.
+                // Must run before `handle_inbound` consumes `inbound` by value, just below —
+                // true of every `Connected`, phantom or not: `pending` counts outstanding
+                // admissions, `disconnected_without_a_connect` guards registration, and a
+                // stray `Connected` still owes `pending` a decrement even when it owes
+                // `Connections` nothing (`fetch_update` floors at zero rather than wrapping —
+                // see this function's own doc).
+                let _ = pending.fetch_update(Ordering::AcqRel, Ordering::Acquire, |p| {
+                    Some(p.saturating_sub(1))
+                });
+                if disconnected_without_a_connect.remove(connection) {
+                    // A phantom: this exact id was reported disconnected earlier IN THIS
+                    // CALL, with nothing in between that could have been a real, matching
+                    // admission. Do not hand it to `handle_inbound` — registering it would
+                    // recreate PROBE J1's hang with no way for this loop to ever see it leave
+                    // again.
+                    continue;
+                }
+            }
+            Inbound::Disconnected { connection } => {
+                disconnected_without_a_connect.insert(*connection);
+            }
+            Inbound::Frame { .. } | Inbound::Malformed { .. } => {}
         }
+        server.handle_inbound(inbound);
     }
     Ok(())
 }
@@ -390,9 +542,24 @@ pub fn serve<R: BufRead + Send, W: Write + Send>(
     input: R,
     output: W,
 ) -> Result<(), ServeError> {
+    // One connection, so `pending` only ever holds 0 or 1 — see `spawn_connection`'s and
+    // `dispatch_loop`'s own docs for why it still has to exist even in the N=1 case: it is what
+    // lets `dispatch_loop` tell "about to receive the `Connected` this call just sent" apart
+    // from "genuinely nothing outstanding" without a non-blocking channel peek. Declared OUTSIDE
+    // the scope below, not inside the closure: `spawn_connection`'s `pending: &'s AtomicUsize`
+    // is bound to the scope's own `'s`, which outlives the closure body (the scope only returns
+    // once every spawned thread has joined) — a binding local to the closure does not.
+    let pending = AtomicUsize::new(0);
     std::thread::scope(|scope| {
         let inbound_tx = server.inbound_sender();
-        let spawned = spawn_connection(scope, ConnectionId::LOCAL, inbound_tx, input, output);
+        let spawned = spawn_connection(
+            scope,
+            ConnectionId::LOCAL,
+            inbound_tx,
+            &pending,
+            input,
+            output,
+        );
         server.attach_control_writer(spawned.writer.clone());
 
         // From here on, every `server.foo(..)` call below goes through the guard, not the raw
@@ -406,7 +573,7 @@ pub fn serve<R: BufRead + Send, W: Write + Send>(
             connection: ConnectionId::LOCAL,
         };
 
-        let dispatch_result = dispatch_loop(&mut server);
+        let dispatch_result = dispatch_loop(&mut server, &pending);
 
         // Explicit `drop(server)` (not a bare method call) is what makes the SAME teardown run
         // during a panic's unwind, at the point the panic actually passes through this frame —
@@ -2858,6 +3025,7 @@ mod tests {
     fn spawn_rig_connection<'s>(
         scope: &'s std::thread::Scope<'s, '_>,
         inbound_tx: &mpsc::Sender<Inbound>,
+        pending: &AtomicUsize,
         id: ConnectionId,
     ) -> RigConnection {
         let (reader, writer) = std::io::pipe().expect("open a pipe");
@@ -2866,6 +3034,7 @@ mod tests {
             scope,
             id,
             inbound_tx.clone(),
+            pending,
             std::io::BufReader::new(reader),
             SharedWriter(Arc::clone(&sink)),
         );
@@ -2884,15 +3053,18 @@ mod tests {
     #[test]
     fn two_pipe_pairs_against_one_server_both_handshake_and_both_subscribe() {
         let mut server = test_server();
+        let pending = AtomicUsize::new(0);
         std::thread::scope(|scope| {
             let inbound_tx = server.inbound_sender();
-            let mut a = spawn_rig_connection(scope, &inbound_tx, ConnectionId::FIRST_REMOTE);
+            let mut a =
+                spawn_rig_connection(scope, &inbound_tx, &pending, ConnectionId::FIRST_REMOTE);
             let mut b = spawn_rig_connection(
                 scope,
                 &inbound_tx,
+                &pending,
                 ConnectionId(ConnectionId::FIRST_REMOTE.0 + 1),
             );
-            let dispatch = scope.spawn(move || dispatch_loop(&mut server));
+            let dispatch = scope.spawn(move || dispatch_loop(&mut server, &pending));
 
             a.send(&initialize_line(1));
             a.send(&create_session_line(2));
@@ -2969,6 +3141,7 @@ mod tests {
     #[test]
     fn an_append_fans_out_to_every_subscribed_connection_in_connection_id_order() {
         let mut server = test_server();
+        let pending = AtomicUsize::new(0);
         std::thread::scope(|scope| {
             let inbound_tx = server.inbound_sender();
             let id1 = ConnectionId(ConnectionId::FIRST_REMOTE.0);
@@ -2977,10 +3150,10 @@ mod tests {
 
             // Spawned `3, 1, 2` — deliberately not ascending, so spawn order cannot
             // masquerade as the property under test either.
-            let mut c3 = spawn_rig_connection(scope, &inbound_tx, id3);
-            let mut c1 = spawn_rig_connection(scope, &inbound_tx, id1);
-            let mut c2 = spawn_rig_connection(scope, &inbound_tx, id2);
-            let dispatch = scope.spawn(move || dispatch_loop(&mut server));
+            let mut c3 = spawn_rig_connection(scope, &inbound_tx, &pending, id3);
+            let mut c1 = spawn_rig_connection(scope, &inbound_tx, &pending, id1);
+            let mut c2 = spawn_rig_connection(scope, &inbound_tx, &pending, id2);
+            let dispatch = scope.spawn(move || dispatch_loop(&mut server, &pending));
 
             c1.send(&initialize_line(1));
             c1.send(&create_session_line(2));
@@ -3071,16 +3244,18 @@ mod tests {
     #[test]
     fn one_connection_closing_leaves_the_other_serving() {
         let mut server = test_server();
+        let pending = AtomicUsize::new(0);
         std::thread::scope(|scope| {
             let inbound_tx = server.inbound_sender();
             let mut keeps_serving =
-                spawn_rig_connection(scope, &inbound_tx, ConnectionId::FIRST_REMOTE);
+                spawn_rig_connection(scope, &inbound_tx, &pending, ConnectionId::FIRST_REMOTE);
             let mut departs = spawn_rig_connection(
                 scope,
                 &inbound_tx,
+                &pending,
                 ConnectionId(ConnectionId::FIRST_REMOTE.0 + 1),
             );
-            let dispatch = scope.spawn(move || dispatch_loop(&mut server));
+            let dispatch = scope.spawn(move || dispatch_loop(&mut server, &pending));
 
             keeps_serving.send(&initialize_line(1));
             keeps_serving.send(&create_session_line(2));
@@ -3180,6 +3355,7 @@ mod tests {
     #[test]
     fn a_connection_whose_writer_is_gone_is_evicted_on_the_first_failed_send() {
         let mut server = test_server();
+        let pending = AtomicUsize::new(0);
         std::thread::scope(|scope| {
             let inbound_tx = server.inbound_sender();
 
@@ -3189,6 +3365,7 @@ mod tests {
                 scope,
                 ConnectionId::FIRST_REMOTE,
                 inbound_tx.clone(),
+                &pending,
                 std::io::BufReader::new(evictable_reader),
                 FailAfterFrames {
                     sink: Arc::clone(&evictable_sink),
@@ -3202,9 +3379,10 @@ mod tests {
             let mut observer = spawn_rig_connection(
                 scope,
                 &inbound_tx,
+                &pending,
                 ConnectionId(ConnectionId::FIRST_REMOTE.0 + 1),
             );
-            let dispatch = scope.spawn(move || dispatch_loop(&mut server));
+            let dispatch = scope.spawn(move || dispatch_loop(&mut server, &pending));
 
             observer.send(&initialize_line(1));
             observer.send(&create_session_line(2));
@@ -3285,5 +3463,693 @@ mod tests {
                 .expect("dispatch_loop must not panic")
                 .expect("dispatch_loop must return Ok once both connections disconnect");
         });
+    }
+
+    // -----------------------------------------------------------------------------------
+    // Round 3 packet, defect 2: "dispatch_loop drops already-queued work, deterministically".
+    // `dispatch_loop` takes no connection of its own, so these three drive it directly with a
+    // bare `Server` and hand-built `Inbound` values — the same seam `spawn_connection` uses,
+    // without a real thread or socket in the way. All three rows this fix was measured against.
+    // -----------------------------------------------------------------------------------
+
+    /// Row 1: "never receives a `Connected`" used to block forever — `next_inbound`'s underlying
+    /// receive has no timeout (`Server` exposes none). Entered with `pending` at 0 and the
+    /// connection set already idle, `dispatch_loop` must return WITHOUT calling `next_inbound`
+    /// even once — see this function's own doc for why that precondition is exactly what every
+    /// real caller (`serve`, and `gateway::Listener::run` after this packet's fix) upholds.
+    #[test]
+    fn dispatch_loop_returns_immediately_when_nothing_was_ever_admitted() {
+        let mut server = test_server();
+        let pending = AtomicUsize::new(0);
+
+        let start = std::time::Instant::now();
+        dispatch_loop(&mut server, &pending).expect("dispatch_loop must return Ok, never Err");
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(1),
+            "must return immediately rather than block waiting for a connection that will \
+             never arrive — this is the failure mode the round 3 packet measured as \"BLOCKS \
+             FOREVER (3s watchdog)\""
+        );
+    }
+
+    /// Row 2, documented on `dispatch_loop`'s own doc as a degenerate edge this fix does not
+    /// (and structurally cannot, without `Server` exposing a non-blocking receive) fully close:
+    /// a `Disconnected` sent directly through the `pub` `Server::inbound_sender()` for a
+    /// connection nobody ever admitted through `spawn_connection` carries no matching `pending`
+    /// increment, so it is indistinguishable, from in here, from genuine idleness. The loop
+    /// returns quickly — WITHOUT even looking at the stray frame, since the idle-and-`pending`
+    /// check runs before the first `next_inbound()` call — but the frame is not lost: `Server`
+    /// retains its own inbound `Sender` for its entire lifetime (Amendment 3), so the channel
+    /// never closes, and the stray frame is simply still there for whoever calls
+    /// `next_inbound`/`dispatch_loop` next, proven directly below.
+    #[test]
+    fn a_stray_disconnected_for_a_never_admitted_connection_ends_the_loop_quickly_but_is_not_lost()
+    {
+        let mut server = test_server();
+        let pending = AtomicUsize::new(0);
+        let inbound_tx = server.inbound_sender();
+        inbound_tx
+            .send(Inbound::Disconnected {
+                connection: ConnectionId::FIRST_REMOTE,
+            })
+            .expect("Server retains its own Sender clone; this send cannot fail");
+
+        let start = std::time::Instant::now();
+        dispatch_loop(&mut server, &pending).expect("dispatch_loop must return Ok, never Err");
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(1),
+            "a stray frame for an unregistered connection must not hang the loop — this is the \
+             failure mode the round 3 packet measured as \"returns in 1.3ms\""
+        );
+
+        // Round 3A packet, defect 6: this half used to call the BLOCKING `server.next_inbound()`
+        // directly on this test's own thread. `next_inbound` has no timeout — `Server` exposes
+        // none, by design (this function's own doc) — so a mutation that made `dispatch_loop`
+        // actually consume or drop the stray frame turned this "not lost" assertion into an
+        // unbounded hang instead of a clean failure: observed reporting TIMEOUT under mutation
+        // testing rather than FAIL, and plain `cargo test` (no per-test timeout at all) would
+        // simply wedge. Moved to its own thread and joined with a deadline: "the frame was
+        // lost" now fails loudly within 5s instead of hanging the suite.
+        let (result_tx, result_rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = result_tx.send(server.next_inbound());
+        });
+        match result_rx.recv_timeout(std::time::Duration::from_secs(5)) {
+            Ok(Some(Inbound::Disconnected { connection }))
+                if connection == ConnectionId::FIRST_REMOTE => {}
+            Ok(Some(_)) => panic!("the stray frame must still be queued, unchanged"),
+            Ok(None) => panic!("the stray frame must still be queued, not silently dropped"),
+            Err(_) => panic!(
+                "the stray frame must still be queued and readable within 5s -- instead \
+                 `next_inbound` never returned at all, meaning the frame was lost (consumed or \
+                 dropped) rather than merely left in place"
+            ),
+        }
+    }
+
+    /// Row 3 — the actual regression this fix closes, and the reason defect 1's fix
+    /// (`gateway::Listener::run` onto this seam) could not ship without it. Connection 1
+    /// connects then disconnects; connection 2's `Connected` AND its first frame are already
+    /// sitting in the channel BEHIND connection 1's `Disconnected` — not a race: reproduced
+    /// here by queuing all five frames before `dispatch_loop` ever runs, exactly as measured.
+    /// Before this fix, `connections_idle()` alone read `true` the instant connection 1's
+    /// `Disconnected` was handled, and the loop returned having never looked at connection 2's
+    /// already-queued frames — this test fails against that old code (verified: reverting
+    /// `dispatch_loop` to check `connections_idle()` alone reproduces "connection 2 abandoned").
+    #[test]
+    fn dispatch_loop_does_not_abandon_a_connection_queued_behind_a_departing_one() {
+        let mut server = test_server();
+        let pending = AtomicUsize::new(0);
+        let inbound_tx = server.inbound_sender();
+
+        let conn1 = ConnectionId::FIRST_REMOTE;
+        let conn2 = ConnectionId(ConnectionId::FIRST_REMOTE.0 + 1);
+        let (conn1_writer, _conn1_frames) = mpsc::channel::<ServerMessage>();
+        let (conn2_writer, conn2_frames) = mpsc::channel::<ServerMessage>();
+
+        // Connection 1: admitted (mirrors `spawn_connection`'s own increment-then-send pairing)
+        // and immediately gone.
+        pending.fetch_add(1, Ordering::AcqRel);
+        inbound_tx
+            .send(Inbound::Connected {
+                connection: conn1,
+                writer: conn1_writer,
+            })
+            .unwrap();
+        inbound_tx
+            .send(Inbound::Disconnected { connection: conn1 })
+            .unwrap();
+
+        // Connection 2: admitted (same pairing) — its `Connected` AND its first frame both
+        // already queued behind connection 1's `Disconnected`, exactly the measured scenario.
+        // `Malformed` rather than `Frame`, purely so this test needs no `ClientMessage`
+        // literal — `handle_inbound`'s `Malformed` arm still resolves `connection`'s writer the
+        // same way `Frame`'s does, so it proves the same thing: was connection 2 registered by
+        // the time its already-queued frame was dispatched?
+        pending.fetch_add(1, Ordering::AcqRel);
+        inbound_tx
+            .send(Inbound::Connected {
+                connection: conn2,
+                writer: conn2_writer,
+            })
+            .unwrap();
+        inbound_tx
+            .send(Inbound::Malformed {
+                connection: conn2,
+                id: None,
+                error: RpcError::parse_error("test frame queued behind a departing connection"),
+            })
+            .unwrap();
+        inbound_tx
+            .send(Inbound::Disconnected { connection: conn2 })
+            .unwrap();
+
+        dispatch_loop(&mut server, &pending)
+            .expect("dispatch_loop must return Ok once every connection disconnects");
+
+        conn2_frames.try_recv().expect(
+            "connection 2's already-queued frame must have been dispatched — its writer must \
+             have received the Malformed arm's error response, not silence",
+        );
+    }
+
+    // ---------------------------------------------------------------------------------------
+    // Round 3A packet, defects 2 and 4: direct probe reproductions
+    // ---------------------------------------------------------------------------------------
+    //
+    // Both drive `dispatch_loop` on its own thread with a bounded `recv_timeout` join, the same
+    // technique defect 6 (below/above) uses: the old failure mode in both cases is an unbounded
+    // hang, not a clean assertion failure, so an unbounded call on this test's own thread would
+    // just trade one hang for another.
+
+    /// PROBE H (defect 2): a stray `Connected` -- sent directly through the `pub`
+    /// `Server::inbound_sender`, carrying no matching `spawn_connection` increment -- used to
+    /// `fetch_sub` an already-exhausted `pending` straight past zero to `usize::MAX` (measured:
+    /// "returned=false pending=18446744073709551615 -> WEDGED FOREVER"). `pending` starts at 1
+    /// here (simulating the one REAL admission the loop needs to get past the trivial
+    /// already-idle check — see `dispatch_loop`'s own doc on that degenerate edge) so its
+    /// `Connected` accounts for the decrement to 0; the SECOND `Connected`, for `stray`, is the
+    /// one with nothing behind it. Without the fix, that second decrement wraps, and this test's
+    /// bound would fire instead of the assertion. Both connections then disconnect so
+    /// `connections_idle()` also reads `true` once `pending` does — otherwise this would hang on
+    /// the UNRELATED edge of a connection that never leaves, not the one under test.
+    #[test]
+    fn a_stray_connected_saturates_pending_at_zero_instead_of_wrapping() {
+        let mut server = test_server();
+        let pending = AtomicUsize::new(1);
+        let inbound_tx = server.inbound_sender();
+        let stray = ConnectionId(ConnectionId::FIRST_REMOTE.0 + 1);
+        let (writer1, _frames1) = mpsc::channel::<ServerMessage>();
+        let (writer2, _frames2) = mpsc::channel::<ServerMessage>();
+        inbound_tx
+            .send(Inbound::Connected {
+                connection: ConnectionId::FIRST_REMOTE,
+                writer: writer1,
+            })
+            .unwrap();
+        inbound_tx
+            .send(Inbound::Connected {
+                connection: stray,
+                writer: writer2,
+            })
+            .unwrap();
+        inbound_tx
+            .send(Inbound::Disconnected {
+                connection: ConnectionId::FIRST_REMOTE,
+            })
+            .unwrap();
+        inbound_tx
+            .send(Inbound::Disconnected { connection: stray })
+            .unwrap();
+
+        let (result_tx, result_rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let returned_ok = dispatch_loop(&mut server, &pending).is_ok();
+            let _ = result_tx.send((returned_ok, pending.load(Ordering::Acquire)));
+        });
+        match result_rx.recv_timeout(std::time::Duration::from_secs(5)) {
+            Ok((returned_ok, pending_value)) => {
+                assert!(returned_ok, "dispatch_loop must return Ok, never Err");
+                assert_eq!(
+                    pending_value, 0,
+                    "pending must saturate at 0, never wrap toward usize::MAX -- this is \
+                     PROBE H's exact failure mode"
+                );
+            }
+            Err(_) => panic!(
+                "dispatch_loop must return within 5s of a stray Connected -- PROBE H's old \
+                 failure was \"returned=false pending=18446744073709551615 -> WEDGED FOREVER\""
+            ),
+        }
+    }
+
+    /// PROBE J1 (defect 4): a `Disconnected` for an id, followed by a `Connected` for that SAME
+    /// id -- only reachable via a direct, hand-built `Inbound` sequence on the `pub`
+    /// `Server::inbound_sender` (`spawn_connection`'s own "first and exactly once" guarantee
+    /// makes this ordering impossible for any real caller — see `dispatch_loop`'s own doc).
+    /// Before the fix, the `Connected` re-registered a phantom connection nothing would ever
+    /// report gone again, and `connections_idle()` never read `true` again (measured: "registers
+    /// a phantom, blocks forever"; at commit 1f1a82d, before `dispatch_loop` existed, the
+    /// identical input returned promptly). `pending` starts at 1 for the same reason as the test
+    /// above: to get this call past the trivial already-idle check so it actually reaches
+    /// `next_inbound()`.
+    #[test]
+    fn a_disconnected_before_its_own_connected_does_not_register_a_phantom() {
+        let mut server = test_server();
+        let pending = AtomicUsize::new(1);
+        let inbound_tx = server.inbound_sender();
+        let id = ConnectionId::FIRST_REMOTE;
+        let (writer, _frames) = mpsc::channel::<ServerMessage>();
+        inbound_tx.send(Inbound::Disconnected { connection: id }).unwrap();
+        inbound_tx
+            .send(Inbound::Connected {
+                connection: id,
+                writer,
+            })
+            .unwrap();
+
+        let (result_tx, result_rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let result = dispatch_loop(&mut server, &pending);
+            let _ = result_tx.send(result.is_ok());
+        });
+        match result_rx.recv_timeout(std::time::Duration::from_secs(5)) {
+            Ok(returned_ok) => assert!(returned_ok, "dispatch_loop must return Ok, never Err"),
+            Err(_) => panic!(
+                "dispatch_loop must return within 5s -- PROBE J1's old failure was \"registers \
+                 a phantom, blocks forever\""
+            ),
+        }
+    }
+
+    // ---------------------------------------------------------------------------------------
+    // Round 3A packet, defect 1 (CRITICAL): the gateway admission path panicked on approval
+    // ---------------------------------------------------------------------------------------
+    //
+    // `gateway::Listener::run` composes exactly these two primitives -- `spawn_connection` then
+    // `dispatch_loop` -- and, before this packet's fix, never called
+    // `Server::attach_control_writer` on that admission path. `ControlInbox::send` is
+    // `self.writer.as_ref().expect("a control writer must be attached ...")` (controls.rs:309),
+    // so the daemon's own dispatch thread panicked the instant any turn asked for approval,
+    // taking every connected client down with it (probes A/B; probe C is the identical input
+    // plus the missing `attach_control_writer` call, which passed).
+    //
+    // This cannot be reproduced from `gateway`'s own test suite: `gateway` may not depend on
+    // `hephaestus_core` (`scripts/check_boundaries.py`'s crate graph -- CLAUDE.md's own crate
+    // table lists `server, protocol, events` as ALL it may depend on), so it has no way to
+    // script a `Provider` that proposes a tool call, and `EchoIngredients` -- the only
+    // `AgentIngredients` gateway can legally reference -- "never declares a tool call at all"
+    // (see this crate's own `dispatch::EchoProvider`). This module already depends on
+    // `hephaestus_core` and already owns both primitives `Listener::run` composes, so it is the
+    // one place able to exercise the real bug end to end: the SAME construction gateway uses,
+    // missing the SAME one call, driving a REAL approval-requesting turn.
+
+    use hephaestus_core::{
+        AllowlistPolicy, Approver, CacheObservation, DenyingApprover, Policy, PrefixWitness,
+        Provider, ProviderError, ProviderEvent, ProviderStream, RequestParams, SessionConfig,
+        ShapedRequest, ShapingDiagnostics, Tool, Usage,
+    };
+    use hephaestus_events::{Delta, StopReason};
+
+    /// Step 0: a text delta, then one non-allowlisted `bash date` call -- `AllowlistPolicy::v1`'s
+    /// own worked example (spec §6.4.6; mirrors `crates/server/tests/streaming_e2e.rs`'s
+    /// `date_turn_script`, first step) -- the shortest real path to
+    /// `ChannelApprover::request_approval`. Step 1 (any call after the first) just ends the
+    /// turn: the "panic" test below never reaches it (the panic unwinds `dispatch_loop` before
+    /// a second step could ever be requested), but the "fixed" test drives this same provider
+    /// to a REAL approval outcome (`run_one_simulated_admission` sets a short
+    /// `approval_timeout`, so the wait resolves to `TimedOut` quickly rather than `serve`ing
+    /// for the real 30-minute default) — without a distinct step 1, the orchestrator's
+    /// mandatory follow-up model call would just see the SAME `bash date` proposal again,
+    /// asking for approval forever instead of ending the turn. `AtomicBool`, not a queue: this
+    /// provider is shared as `&self` (never `&mut self` — `Provider::stream` takes `&'a self`),
+    /// and "was this the first call" is the only state either test needs.
+    struct OneShotBashProvider {
+        called: std::sync::atomic::AtomicBool,
+    }
+
+    impl OneShotBashProvider {
+        fn new() -> Self {
+            OneShotBashProvider {
+                called: std::sync::atomic::AtomicBool::new(false),
+            }
+        }
+    }
+
+    impl Provider for OneShotBashProvider {
+        fn name(&self) -> &str {
+            "one-shot-bash"
+        }
+
+        fn shape(
+            &self,
+            _ctx: &hephaestus_events::ModelContext,
+            _params: &RequestParams,
+        ) -> Result<ShapedRequest, ProviderError> {
+            Ok(ShapedRequest {
+                body: serde_json::json!({}),
+                witness: PrefixWitness {
+                    provider: "one-shot-bash".to_string(),
+                    model: "one-shot-bash".to_string(),
+                    system_digest: 0,
+                    tools_digest: 0,
+                    params_digest: 0,
+                    message_digests: vec![],
+                },
+                diagnostics: ShapingDiagnostics::default(),
+            })
+        }
+
+        fn stream<'a>(
+            &'a self,
+            _request: &ShapedRequest,
+        ) -> Result<ProviderStream<'a>, ProviderError> {
+            let usage = Some(Usage {
+                input: 10,
+                output: 5,
+                cache_read: 0,
+                cache_write: 0,
+            });
+            let cache = CacheObservation {
+                hit: false,
+                unreported: false,
+            };
+            let is_first_call = !self.called.swap(true, std::sync::atomic::Ordering::AcqRel);
+            let events: Vec<Result<ProviderEvent, ProviderError>> = if is_first_call {
+                vec![
+                    Ok(ProviderEvent::Delta {
+                        block: 0,
+                        delta: Delta::Text {
+                            text: "running date".to_string(),
+                        },
+                    }),
+                    Ok(ProviderEvent::BlockFinished {
+                        block: 0,
+                        content: ContentBlock::text("running date"),
+                    }),
+                    Ok(ProviderEvent::ToolCallParsed {
+                        block: 1,
+                        call: ToolCallRef {
+                            id: ToolCallId::new("defect1-call"),
+                            slot: 0,
+                            name: "bash".to_string(),
+                            args: serde_json::json!({ "command": "date" }),
+                        },
+                    }),
+                    Ok(ProviderEvent::Finished {
+                        stop_reason: StopReason::ToolUse,
+                        usage,
+                        cache,
+                    }),
+                ]
+            } else {
+                vec![
+                    Ok(ProviderEvent::BlockFinished {
+                        block: 0,
+                        content: ContentBlock::text("done"),
+                    }),
+                    Ok(ProviderEvent::Finished {
+                        stop_reason: StopReason::EndTurn,
+                        usage,
+                        cache,
+                    }),
+                ]
+            };
+            Ok(Box::new(events.into_iter()))
+        }
+    }
+
+    /// `AgentIngredients` wiring `OneShotBashProvider` behind the REAL served-path policy
+    /// (`AllowlistPolicy::v1`, same as production and as `crate::dispatch::EchoIngredients`) --
+    /// the ingredients-built `DenyingApprover` is what a BARE `Server` would use; a
+    /// controls-bearing one substitutes `ChannelApprover` instead (spec §6.4.5a), which is the
+    /// object both tests below are actually about.
+    struct BashApprovalIngredients;
+
+    impl crate::dispatch::AgentIngredients for BashApprovalIngredients {
+        fn build(
+            &self,
+            cwd: &Path,
+            _model: &str,
+        ) -> Result<
+            (
+                Vec<Box<dyn Provider>>,
+                Vec<Box<dyn Tool>>,
+                Box<dyn Policy>,
+                Box<dyn Approver>,
+                SessionConfig,
+            ),
+            String,
+        > {
+            Ok((
+                vec![Box::new(OneShotBashProvider::new())],
+                hephaestus_core::catalog(),
+                Box::new(AllowlistPolicy::v1()),
+                Box::new(DenyingApprover),
+                SessionConfig {
+                    cwd: cwd.to_path_buf(),
+                    params: RequestParams {
+                        model: "one-shot-bash".to_string(),
+                        max_output_tokens: 1024,
+                        temperature: None,
+                        top_p: None,
+                        stop_sequences: vec![],
+                    },
+                    eviction_dir: cwd.join(".hephaestus-evicted"),
+                    drain_mode: hephaestus_events::DrainMode::OneAtATime,
+                },
+            ))
+        }
+    }
+
+    /// Runs ONE simulated admission -- `spawn_connection` then `dispatch_loop`, the exact pair
+    /// `gateway::Listener::run` composes, never `serve` (which already calls
+    /// `attach_control_writer` itself, above) -- over a controls-bearing `Server` running
+    /// [`BashApprovalIngredients`]. `attach: false` reproduces `gateway::Listener::run`'s
+    /// PRE-fix admission shape; `attach: true` reproduces its POST-fix shape (this packet's own
+    /// one-line change, mirrored here). Returns every frame the client read before the
+    /// connection ended, or the dispatch thread's own panic payload as a `String`.
+    fn run_one_simulated_admission(attach: bool) -> Result<Vec<ServerMessage>, String> {
+        let mut server = Server::with_controls(
+            SessionStore::open(Path::new(":memory:"), Box::new(FixedClock::new(1_000))).unwrap(),
+            Box::new(BashApprovalIngredients),
+            Box::new(hephaestus_core::FixedClock::new(0)),
+        );
+        // Global Constraint 1's real default is a 30-minute, fail-closed wait
+        // (`APPROVAL_TIMEOUT`) — the same seam `server-split-plan.md` Task 10 built for exactly
+        // this ("inject a short test timeout through the... constructor, never a 30-minute
+        // test"). The "fixed" test below drives this turn to a REAL resolution (nothing ever
+        // answers the approval), so `dispatch_loop` cannot return, and this whole function's
+        // `std::thread::scope` cannot return either, until that wait resolves one way or
+        // another; without this, the fixed case would pass 30 minutes later instead of
+        // immediately. Harmless for the "panics" case: that one never reaches the wait at all.
+        server.set_approval_timeout(std::time::Duration::from_millis(200));
+        // A REAL, writable directory -- unlike `create_session_line`'s hardcoded `/repo`
+        // (fine for the other tests in this file, which never run a turn far enough to need
+        // one): `-32005 "writable root could not be resolved"` otherwise fails `SubmitTurn`
+        // before it ever reaches `OneShotBashProvider::stream`, on EITHER branch below, since
+        // the cwd is resolved before the turn's first step runs. Best-effort cleanup, same as
+        // `gateway/src/lib.rs`'s own `TempPath` test fixture -- not load-bearing for either
+        // assertion below, just tidy.
+        let cwd = std::env::temp_dir().join(format!(
+            "hephaestus-transport-defect1-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&cwd).expect("create a real, writable session cwd");
+        struct RemoveCwdOnDrop(std::path::PathBuf);
+        impl Drop for RemoveCwdOnDrop {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cwd_guard = RemoveCwdOnDrop(cwd.clone());
+        let pending = AtomicUsize::new(0);
+        // `std::io::pipe()` returns `(PipeReader, PipeWriter)`, in that order.
+        let (server_read, client_write) = std::io::pipe().expect("pipe (client -> server)");
+        let (client_read, server_write) = std::io::pipe().expect("pipe (server -> client)");
+
+        std::thread::scope(|scope| {
+            let inbound_tx = server.inbound_sender();
+            let spawned = spawn_connection(
+                scope,
+                ConnectionId::FIRST_REMOTE,
+                inbound_tx,
+                &pending,
+                std::io::BufReader::new(server_read),
+                server_write,
+            );
+            if attach {
+                // The round 3A fix, exactly as `gateway::Listener::run` now applies it: attach
+                // right after `spawn_connection` hands back this connection's own writer.
+                server.attach_control_writer(spawned.writer.clone());
+            }
+            // else: gateway's PRE-fix admission shape -- spawn, never attached.
+
+            // The "client": writes the three requests and collects every frame it reads back,
+            // on ITS OWN thread -- never `&mut server`, so joining it does not fight
+            // `thread::scope`'s own borrow rules the way joining a `dispatch_loop` thread
+            // would (a `ScopedJoinHandle`'s captured borrows stay alive for this WHOLE
+            // `thread::scope` call, not merely until `.join()`, so `dispatch_loop` runs
+            // directly below on this closure's own thread instead, and this is the thread
+            // that gets spawned in its place).
+            let client = scope.spawn(move || -> Vec<ServerMessage> {
+                let mut client_writer = client_write;
+                let mut client_reader = std::io::BufReader::new(client_read);
+                client_writer
+                    .write_all(initialize_line(1).as_bytes())
+                    .expect("write initialize");
+                client_writer
+                    .write_all(
+                        line(
+                            2,
+                            Request::CreateSession {
+                                cwd: cwd.to_string_lossy().into_owned(),
+                                model: "one-shot-bash".to_string(),
+                                parent: None,
+                                forked_from: None,
+                            },
+                        )
+                        .as_bytes(),
+                    )
+                    .expect("write create_session");
+
+                // Unbounded here is fine: the two requests above are the only thing that can
+                // produce a `Response` this early, so an EOF always means the connection ended
+                // before dispatch got that far, which is not a shape either test below expects
+                // (and `dispatch_loop` is about to start running concurrently, on the caller's
+                // own thread, below).
+                let mut frames = Vec::new();
+                let session = loop {
+                    let mut l = String::new();
+                    let n = client_reader
+                        .read_line(&mut l)
+                        .expect("read from a live connection");
+                    assert!(n > 0, "connection closed before session/create was answered");
+                    let msg: ServerMessage = serde_json::from_str(l.trim())
+                        .unwrap_or_else(|e| panic!("bad frame {l:?}: {e}"));
+                    let session = match &msg {
+                        ServerMessage::Response(r) => match &r.outcome {
+                            Outcome::Result(Response::SessionCreated { summary }) => {
+                                Some(summary.id.clone())
+                            }
+                            _ => None,
+                        },
+                        _ => None,
+                    };
+                    frames.push(msg);
+                    if let Some(session) = session {
+                        break session;
+                    }
+                };
+
+                client_writer
+                    .write_all(
+                        line(
+                            3,
+                            Request::SubmitTurn {
+                                session,
+                                content: vec![ContentBlock::text("run date")],
+                            },
+                        )
+                        .as_bytes(),
+                    )
+                    .expect("write submit_turn");
+                drop(client_writer);
+
+                // Bounded, not `read_line`'s own unbounded block (this is defect 6's exact
+                // lesson, applied here too): pre-fix, the writer thread that would carry an
+                // `ApprovalRequest` notification is still alive and still parked forever on
+                // `frame_rx.recv()` -- dispatch panicked before ever reaching `frame_tx.send`,
+                // so nothing ever closes this end and an unbounded read would hang exactly
+                // like the real daemon does. Read on a further, throwaway thread instead and
+                // bound the wait with `recv_timeout` from here.
+                let (frame_tx, frame_rx) = mpsc::channel::<ServerMessage>();
+                std::thread::spawn(move || {
+                    loop {
+                        let mut l = String::new();
+                        match client_reader.read_line(&mut l) {
+                            Ok(0) | Err(_) => return,
+                            Ok(_) => {
+                                let Ok(msg) = serde_json::from_str::<ServerMessage>(l.trim())
+                                else {
+                                    continue;
+                                };
+                                if frame_tx.send(msg).is_err() {
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                });
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+                loop {
+                    let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                    if remaining.is_zero() {
+                        break;
+                    }
+                    match frame_rx.recv_timeout(remaining) {
+                        Ok(msg) => frames.push(msg),
+                        Err(_) => break,
+                    }
+                }
+                frames
+            });
+
+            // Runs directly on this closure's own thread (never a nested `scope.spawn`) so
+            // that `server` is an ordinary, sequential `&mut` borrow here: usable again for
+            // the cleanup calls below the moment this call returns, panic or not.
+            let dispatch_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                dispatch_loop(&mut server, &pending)
+            }));
+
+            let frames = client.join().expect("the client thread itself must not panic");
+
+            // However this turn ended -- cleanly, or via the very panic this helper exists to
+            // provoke -- release every clone of this connection's writer sender that only
+            // `serve`'s own `TeardownOnDrop` guard would normally release for it (above in
+            // this same file): a panic inside `handle_inbound` never reaches the `Disconnected`
+            // already queued behind the frame that triggered it, so `Connections` keeps its
+            // own registration (and this connection's writer clone with it) forever, and — for
+            // the `attach: true` case — so does `Server`'s own `local_writer`/`ControlInbox`.
+            // Without releasing both here, `spawn_connection`'s writer thread would never see
+            // its channel's last `Sender` drop, never exit, and the `std::thread::scope` this
+            // function opened would block forever waiting for it, regardless of which branch
+            // below this reaches. Mirrors `TeardownOnDrop::drop`'s own two calls exactly (this
+            // file, above) — this helper just makes them explicit rather than RAII, since it
+            // drives `dispatch_loop` directly instead of through `serve`.
+            server.detach_control_writer();
+            server.handle_inbound(Inbound::Disconnected {
+                connection: ConnectionId::FIRST_REMOTE,
+            });
+
+            match dispatch_result {
+                Ok(_) => Ok(frames),
+                Err(payload) => Err(payload
+                    .downcast_ref::<&str>()
+                    .map(|s| s.to_string())
+                    .or_else(|| payload.downcast_ref::<String>().cloned())
+                    .unwrap_or_else(|| "panic payload was not a string".to_string())),
+            }
+        })
+    }
+
+    /// **The panic (round 3A packet, defect 1, probes A/B).** `spawn_connection` +
+    /// `dispatch_loop`, no `attach_control_writer` call -- exactly `gateway::Listener::run`'s
+    /// pre-fix admission shape -- panics the dispatch thread the instant this turn's `bash
+    /// date` call asks for approval.
+    #[test]
+    fn gateway_shaped_admission_without_attach_control_writer_panics_on_approval() {
+        let panicked = run_one_simulated_admission(false).expect_err(
+            "spawn_connection + dispatch_loop with no attached control writer must panic once \
+             the turn asks for approval -- this is probes A/B's exact failure",
+        );
+        assert!(
+            panicked.contains("a control writer must be attached"),
+            "expected controls.rs's own panic message, got: {panicked:?}"
+        );
+    }
+
+    /// **The fix (round 3A packet, defect 1, probe C).** The identical input,
+    /// `attach_control_writer` called right after `spawn_connection` -- exactly
+    /// `gateway::Listener::run`'s fixed admission shape -- and the same turn instead delivers
+    /// the approval notification instead of taking the dispatch thread down.
+    #[test]
+    fn gateway_shaped_admission_with_attach_control_writer_serves_the_approval_request() {
+        let frames = run_one_simulated_admission(true).expect(
+            "spawn_connection + dispatch_loop must not panic once the control writer is attached",
+        );
+        assert!(
+            frames.iter().any(|m| matches!(
+                m,
+                ServerMessage::Notification(n)
+                    if matches!(n.notification, Notification::ApprovalRequest { .. })
+            )),
+            "expected an ApprovalRequest notification to reach the client once the control \
+             writer is attached; got: {frames:?}"
+        );
     }
 }

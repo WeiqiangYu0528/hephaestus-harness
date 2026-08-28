@@ -2100,14 +2100,162 @@ this amendment: `dispatch.rs`'s `Connections::connect`, `Server::attach_control_
 corrected behaviour — Fix 5 landed before this pass began, and this amendment's whole content is
 bringing Task 4's prose into agreement with code that was already right.
 
+**14. `dispatch_loop`'s termination predicate trusted `Connections::is_idle()` alone — dishonest
+once a caller can admit connections concurrently with dispatch.**
+*Section:* this plan, Task 4, `transport::dispatch_loop`'s own design ("returns once the
+connection set becomes idle").
+*Defect:* `spawn_connection` sends `Inbound::Connected` before `Connections` registers anything —
+registration happens a full `dispatch_loop` iteration later, inside `handle_inbound`. Between
+those two moments, `connections_idle()` can read `true` while a `Connected` (and, if its reader
+thread is fast, that connection's first `Frame` right behind it) is already sitting in the
+channel, unread. Measured directly, deterministically (queued before `dispatch_loop` ever ran,
+not a race): connection 1 connects then disconnects; connection 2's `Connected` and its first
+frame are already queued behind connection 1's `Disconnected` — `connections_idle()` read `true`
+the instant connection 1 was evicted, and the loop returned having never looked at connection 2's
+already-queued frames. Task 4's own design did not anticipate this because nothing drove
+`dispatch_loop`/`spawn_connection` for more than one connection concurrently until `gateway`'s own
+`Listener::run` was rewired onto this seam (see the "After Task 20" note on `gui.md §8 stage 1`,
+below) — the gap was latent in the seam from the day it landed, reachable only once a caller
+actually exercises it that way.
+*Fix:* `spawn_connection` and `dispatch_loop` both gained a `pending: &AtomicUsize` parameter,
+shared by every `spawn_connection` call a caller makes against the same `dispatch_loop`.
+`spawn_connection` increments it as the very first thing it does — before its `Connected` send,
+before either thread is spawned. `dispatch_loop` decrements it the moment it actually *receives*
+(not merely handles) the matching `Connected`, and its termination check is
+`connections_idle() && pending == 0`, evaluated BEFORE each blocking receive rather than after —
+which also closes a second, independent failure mode: called with `pending` at 0 and the set
+already idle, the loop now returns immediately instead of blocking forever on a receive with no
+timeout (`Server` exposes none). One degenerate edge remains, and is documented on
+`dispatch_loop` rather than closed: a frame sent directly through the `pub`
+`Server::inbound_sender()`, for a connection nobody admitted through `spawn_connection`, carries
+no matching `pending` increment — it is not lost (`Server` retains its own inbound `Sender` for
+its whole lifetime, so the channel never closes and the next `dispatch_loop` call drains it), but
+it can still cause an early return. Closing that edge fully needs `Server` to expose a
+non-blocking receive it does not have today (`InboundChannel::try_recv`/`recv_timeout` already
+exist, `crates/server/src/controls.rs:134,139`, but are private to that module) — a
+`dispatch.rs`/`controls.rs` change, out of this fix's own scope.
+*Lands in:* round 3 packet (2026-08-28). `crates/server/src/transport.rs`: `spawn_connection`,
+`dispatch_loop`, `serve` (threads `pending` through; behaviour unchanged for the N=1 case), and
+three new tests pinning all three measured edges directly
+(`dispatch_loop_returns_immediately_when_nothing_was_ever_admitted`,
+`a_stray_disconnected_for_a_never_admitted_connection_ends_the_loop_quickly_but_is_not_lost`,
+`dispatch_loop_does_not_abandon_a_connection_queued_behind_a_departing_one`).
+
+**15. Round 3A packet: the multi-client admission fix (Amendment 14) shipped nine further
+defects, one critical.**
+*Section:* this plan, Task 4 (`transport::spawn_connection`/`dispatch_loop`) and the "After Task
+20" note on `gateway`'s `Listener::run` rewiring, both amended again by this pass.
+*Defects, fixes, and proof* (probes named are the adversarial review's own reproductions; each
+is now pinned by a test):
+1. **CRITICAL — the daemon panicked on the first turn requesting approval.** `Listener::run`'s
+   rewiring onto `spawn_connection`/`dispatch_loop` (Amendment 14) never called
+   `Server::attach_control_writer` on that path — only `transport::serve` did.
+   `ControlInbox::send` (`controls.rs:309`) is `self.writer.as_ref().expect(...)`, so
+   `ChannelApprover::request_approval` (any turn asking for approval) and `classify_mid_turn`
+   (any mid-turn `turn/interrupt`/`turn/steer`/`approval/respond`) panicked the dispatch thread,
+   taking every connected client down with it. *Fix:* the relay thread now hands each
+   connection's own writer sender to `run`'s thread over a second channel; `run` attaches it
+   before calling `dispatch_loop`. *Test:* `gateway` cannot itself construct a turn that asks
+   for approval — it may not depend on `hephaestus_core` (this plan's own crate-graph
+   boundary), and `EchoIngredients`, the only `AgentIngredients` it can legally reference,
+   never proposes a tool call — so the reproduction lives in `crates/server/src/transport.rs`'s
+   own tests instead, which already depend on `hephaestus_core` and already own both
+   primitives `Listener::run` composes:
+   `gateway_shaped_admission_without_attach_control_writer_panics_on_approval` (probes A/B) and
+   `..._with_attach_control_writer_serves_the_approval_request` (probe C). This is a gap in the
+   test surface, not only in the one fixture: no crate in this workspace's dependency graph may
+   both drive a `gateway::Listener` and construct a custom `Provider`, so a true end-to-end
+   regression test for this exact defect cannot be written anywhere today. *Known second-order,
+   recorded not fixed:* `classify_mid_turn` still ignores which connection a mid-turn frame
+   arrived on and acks through the single attached writer, so under multiplexing client B's
+   interrupt ack can reach client A's socket — the `send_to(connection, frame)` work Tasks 5/6
+   own.
+2. **`pending` underflowed to `usize::MAX` on a stray `Connected`, wedging `dispatch_loop`
+   forever** (PROBE H: "returned=false pending=18446744073709551615"). `dispatch_loop`
+   decremented `pending` unconditionally on any `Connected`, including one with no matching
+   `spawn_connection` increment. *Fix:* the decrement now saturates at zero
+   (`fetch_update` + `saturating_sub`) instead of wrapping.
+3. **Two termination edges still blocked forever** (PROBE J1, J2). J2: `spawn_connection`
+   spawned its writer thread — the one fallible step in the function — BEFORE sending
+   `Connected`, so a spawn failure there left `pending` incremented with nothing that could
+   ever match it. *Fix:* `Connected` is now sent before either thread is spawned. J1: a
+   `Disconnected` for an id arriving before that same id's own `Connected` does (reachable only
+   via a direct, hand-built `Inbound` sequence on the `pub` `Server::inbound_sender` — no real
+   caller can produce this ordering) re-registered a phantom connection nothing would ever
+   report gone again, so `connections_idle()` never read `true` again. *Fix:* `dispatch_loop`
+   now tracks, for its own call only, which ids it has seen a `Disconnected` for with no
+   intervening `Connected`, and refuses to register a `Connected` for one. Both pinned by new
+   tests in `dispatch_loop`'s own module; closing J1 fully across separate `dispatch_loop`
+   calls would need a tombstone inside `Connections` itself (`dispatch.rs`), out of this fix's
+   scope for the same reason as Amendment 14's own remaining edge.
+4. **Every reader/writer `io::Error` for a gateway connection was silently dropped.** The relay
+   thread called `spawn_connection` with no binding, so `SpawnedConnection::join` — which folds
+   both threads' `io::Error`s into one `ServeError` — was never reachable; `dispatch_loop`
+   itself always returns `Ok(())`, so `Listener::run`'s own `if let Err(e) = ... eprintln!` was
+   unreachable dead code besides. *Fix:* `SpawnedConnection::join` is now `pub`; the relay
+   thread binds `spawn_connection`'s return and joins it on a per-connection reaper thread
+   (never synchronously — that would recreate the second-client regression Amendment 14 fixed),
+   reporting any error.
+5. **Post-shutdown admissions leaked two OS threads each, unbounded** (PROBE E: "101 in
+   1.24ms, then NOTHING for 5s"; 50 held-open connections took OS threads from 8 to 108).
+   Amendment 14's relay thread is detached specifically so `run` can return at idle shutdown
+   without waiting for it — but that also means `admitted_rx` outlives `run`, so a connection
+   admitted after `run` returns still got real reader/writer threads and a real
+   `Inbound::Connected` that nothing would ever drain again. At the commit before Amendment 14,
+   the identical attempt closed immediately and cost nothing (see spec §16 Q9, corrected by
+   this same packet — Amendment 15a's sibling note in the maintainer's own round 3A report,
+   since this plan does not hold that file). *Fix:* the relay thread now probes whether `run`'s
+   own signal channel is still alive — a cheap reuse of the existing wake-up send, checked
+   rather than ignored — BEFORE calling `spawn_connection`, and drops the connection
+   immediately if not.
+6. **The stray-frame regression test could hang instead of fail.**
+   `a_stray_disconnected_for_a_never_admitted_connection_ends_the_loop_quickly_but_is_not_lost`'s
+   own "not lost" half called the blocking `Server::next_inbound()` directly; a mutation that
+   made `dispatch_loop` actually consume the frame turned a should-be FAIL into an unbounded
+   hang (TIMEOUT under mutation testing; an unbounded wedge under plain `cargo test`, which has
+   no per-test timeout). *Fix:* moved to its own thread, joined with a 5s deadline.
+7. **One spurious idle-clock reset per multi-connection dispatch.** A signal for a connection
+   serviced INSIDE a running `dispatch_loop` call stayed queued until `run`'s next loop
+   iteration, where it triggered a second, spurious `IdleClockEvent::Reset` matching no live
+   admission — delaying idle shutdown by up to one more full window than the last real
+   disconnect earned. *Fix:* the signal-channel drain that used to run only before
+   `dispatch_loop` now also runs immediately after it returns, silently absorbing anything
+   queued during the call it just finished.
+*Lands in:* round 3A packet (2026-08-28). `crates/server/src/transport.rs`
+(`spawn_connection`, `dispatch_loop`, `SpawnedConnection::join`, six new/modified tests) and
+`crates/gateway/src/lib.rs` (`Listener::run`'s relay thread and dispatch loop).
+
+**15a. Record, not fixed by the round 3A packet: a connection admitted mid-turn gets no bytes
+until the turn ends.**
+*Section:* this plan, Task 4 / `gui.md` §8 stage 1 ("both served concurrently").
+*Gap:* `Server::poll_turn` (`dispatch.rs`) defers `Inbound::Connected` into `self.deferred`
+while a turn is running, so a tab opened while an agent is mid-turn — the actual GUI case this
+plan's multi-client work is for — receives nothing at all until that turn's boundary poll
+drains the deferral, measured at 750ms for one representative turn. "Both served concurrently"
+(this plan's own Task-4-era framing, and Amendment 14's "3 and 25 concurrent clients verified"
+claim) holds for connections already live before a turn starts; it does not yet hold for one
+admitted during it.
+*Why not fixed here:* the seam is `dispatch.rs`/`controls.rs` (`poll_turn`, the deferral
+queue), not `transport.rs`/`gateway`'s `lib.rs` — this packet's own scope, and the same
+boundary Amendment 14 already drew around the one degenerate edge it left open.
+*Lands in:* unassigned — flagged for Tasks 5/6, which already own the per-connection routing
+(`send_to(connection, frame)`) Amendment 15's own "known second-order" note (item 1) also
+depends on.
+
 ---
 
 ## After Task 20
 
 Not part of this plan, and named so the boundary is a decision rather than an omission:
 
-- **gui.md §8 stage 1** — the `gateway` crate. Task 4 deletes its `1013` refusal; nothing else here
-  touches it.
+- **gui.md §8 stage 1** — the `gateway` crate. Task 4 deletes its `1013` refusal; nothing else in
+  THIS PLAN touches it. (Update, round 3 packet, 2026-08-28: `gateway::Listener::run` has since
+  been rewired, out of band from this plan, onto the `spawn_connection`/`dispatch_loop` seam Task
+  4 built — closing the regression that rewiring's absence had caused: a second admitted
+  connection served by nothing until the first's `serve` call returned. That rewiring is recorded
+  in `crates/gateway/src/lib.rs`'s own doc on `Listener::run`, not here — this plan's own scope
+  still ends at the seam, unchanged; this note exists only so a future reader of this exact
+  sentence is not misled into thinking the gateway crate still drives one connection at a time.)
 - **Stage 4** — `ts-rs` codegen and the drift test. See Amendment 7.
 - **Stage 5** — the web client, including the **fetch half** of spec §5.3's `Blobs` gate (Task 19
   pins only the placeholder half) and `GET /blob/{hash}` on the gateway origin (Ruling B3a).

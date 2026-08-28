@@ -30,35 +30,43 @@
 //! [`Listener`] itself (Tasks 11-12, this module's own item), which assembles all of the
 //! above: `Listener::bind` performs spec §6.5's daemon-side steps 1-3, and `Listener::run`
 //! performs steps 5-6, running the six-step handshake pipeline (spec §4.1: parse → fence →
-//! route → auth → serve, Amendment A16) on a transient thread per accepted socket and driving
-//! `server::transport::serve` from the dispatch thread for whichever one connection is
-//! admitted at a time (spec §2.3).
+//! route → auth → serve, Amendment A16) on a transient thread per accepted socket, then handing
+//! every admission to `server::transport::spawn_connection` on a dedicated relay thread and
+//! driving `server::transport::dispatch_loop` from the dispatch thread over however many
+//! connections are concurrently live (round 3 packet — see `Listener::run`'s own doc for why
+//! admission and dispatch are two threads now, not one synchronous step).
 //!
 //! `Listener::run` also owns the daemon's exit (Task 12, spec §6.6): it returns — a clean
-//! return, never `std::process::exit` — once `admitted_rx.recv_timeout(IDLE_TICK)` has timed
-//! out `IDLE_SHUTDOWN / IDLE_TICK` consecutive times with no admission since the last one. The
-//! "no admitted connection" half of that predicate is the loop's own `Ok`/`Err(Timeout)` split;
-//! the "no running turn" half needs no separate signal from `core`, and no change to Global
-//! Constraint 3, because dispatch cannot reach `recv_timeout` again until
-//! `server::transport::serve` returns, whatever `serve` is doing meanwhile — idle-reading the
-//! next line, or all the way through a `turn/submit`. This paragraph used to give a second,
-//! redundant reason the conjunct held — Global Constraint 4's one-admitted-connection limit (a
-//! turn cannot start without a connection) — but protocol-amendments-gui-plan.md Task 4 deleted
-//! that limit along with the busy flag and the `1013` refusal that backed it. The conjunct
-//! still holds today, on the first reason alone: `run`'s own loop still drives
-//! `server::transport::serve` for exactly one connection at a time, so dispatch still cannot
-//! reach `recv_timeout` while any turn anywhere could be running. That is a property of THIS
-//! function's own loop, not yet of real multiplexing — Task 4 built the multi-connection seam
-//! `server::transport` now exposes (`Server::inbound_sender`, `spawn_connection`,
-//! `dispatch_loop`) but did not rewire `run` to drive several admitted connections through one
-//! shared `dispatch_loop`; a second admitted connection still only ever waits in `admitted_rx`,
-//! served by nothing, until this function's current `serve` call returns
-//! (gateway-crate-plan.md's own "After Task 19" section names this as the seam being left for
-//! later, not an oversight here). The conjunct stops being implied — and must stop being
-//! treated as free — the day a LATER change does that rewiring and a turn can outlive the
-//! connection that started it, which is exactly when jcode's own failure mode — a headless
-//! mid-turn session `process::exit`-ed out from under itself at five minutes — becomes
-//! reachable here too. See `Listener::run`'s own doc for the same reasoning at the call site.
+//! return, never `std::process::exit` — once its own admission-signal channel has timed out
+//! `IDLE_SHUTDOWN / IDLE_TICK` consecutive times with no admission since the last one. The "no
+//! admitted connection" half of that predicate is the loop's own `Ok`/`Err(Timeout)` split; the
+//! "no running turn" half needs no separate signal from `core`, and no change to Global
+//! Constraint 3, because dispatch cannot reach that channel's own `recv_timeout` again until
+//! `server::transport::dispatch_loop` returns — which, by construction (round 3 packet's own
+//! defect 2 fix), it does not do while `Connections::is_idle()` is false or an admission is
+//! still in flight, i.e., while ANY connection anywhere is live, not merely the one a given
+//! turn happened to start on. This paragraph used to give a second, now-doubly-obsolete reason
+//! the conjunct held — Global Constraint 4's one-admitted-connection limit (a turn cannot start
+//! without a connection), which protocol-amendments-gui-plan.md Task 4 deleted along with the
+//! busy flag and the `1013` refusal that backed it — and, until the round 3 packet, rested on a
+//! DIFFERENT single-connection fact instead: `run`'s own loop drove
+//! `server::transport::serve` for exactly one connection at a time, so dispatch could not reach
+//! `recv_timeout` while any turn anywhere could be running. That was a property of `run`'s own
+//! loop shape, not yet of real multiplexing — Task 4 had built the multi-connection seam
+//! `server::transport` exposes (`Server::inbound_sender`, `spawn_connection`, `dispatch_loop`)
+//! without yet rewiring `run` to drive several admitted connections through one shared
+//! `dispatch_loop`, so a second admitted connection just waited in `admitted_rx`, served by
+//! nothing, until the first `serve` call returned — measured directly (round 3 packet): a real
+//! second client's WebSocket upgrade succeeded, then three seconds of silence, then, once the
+//! first client left, a stale-connection-state error, forever. The round 3 packet is the
+//! rewiring gateway-crate-plan.md's "After Task 19" section had flagged as left for later, not
+//! an oversight; it is also the moment this paragraph used to warn about — "a turn can outlive
+//! the connection that started it" — which is exactly when jcode's own failure mode — a
+//! headless mid-turn session `process::exit`-ed out from under itself at five minutes — becomes
+//! reachable here. See `Listener::run`'s own doc for the same reasoning, in full, at the call
+//! site — including what this fix does NOT independently establish (whether a turn could ever
+//! outlive EVERY connection that was ever live for it, a `dispatch.rs` question this fix does
+//! not touch either way).
 //!
 //! That discipline — `server: &mut Server` never crossing a thread boundary — is enforced by
 //! this crate alone, not by the type system (Amendment A32, review 2026-08-24, correcting
@@ -124,12 +132,15 @@ use std::fs;
 use std::io::{self, BufReader, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicUsize;
 use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use hephaestus_events::SCHEMA_VERSION;
 use hephaestus_protocol::PROTOCOL_VERSION;
+use hephaestus_protocol::ServerMessage;
+use hephaestus_server::ConnectionId;
 use hephaestus_server::Server;
 use hephaestus_server::transport;
 
@@ -450,65 +461,92 @@ impl Listener {
         self.idle_tick_probe = Some(probe);
     }
 
-    /// Runs the daemon (spec §6.5 steps 4-6, this crate's own half): starts the accept
-    /// thread (census thread 1) and then becomes the dispatch thread (census thread 2)
-    /// itself, looping on `admitted_rx.recv_timeout(self.idle_tick)` (`config::IDLE_TICK`,
-    /// 10s, unless a test overrode it — [`Listener::set_idle_tick_for_test`]) and calling
-    /// `server::transport::serve` for each admitted connection, the same call `cli::run_tui`
-    /// makes over pipes (`crates/cli/src/main.rs`).
+    /// Runs the daemon (spec §6.5 steps 4-6, this crate's own half): starts the accept thread
+    /// (census thread 1), starts the connection-admission relay thread (census thread 3 — round
+    /// 3 packet, the second-client regression fix, below), and becomes the dispatch thread
+    /// (census thread 2) itself — looping on `admitted_signal_rx.recv_timeout(self.idle_tick)`
+    /// (`config::IDLE_TICK`, 10s, unless a test overrode it —
+    /// [`Listener::set_idle_tick_for_test`]) and calling `server::transport::dispatch_loop`
+    /// once per signal.
     ///
-    /// `server` never crosses a thread boundary (Global Constraint 1): this function's own
-    /// caller's thread is dispatch, for the whole of this call. Upheld by discipline -- this
-    /// function's own single-threaded contract, the only place `server: &mut Server` is ever
-    /// named -- not by the type system: `Server` itself compiles as `Send`
-    /// (`controls: Option<ControlInbox>`, `crates/server/src/dispatch.rs:284`); the
-    /// `Rc<RefCell<ControlInbox>>` Global Constraint 1 used to cite as the reason lives only
-    /// in `LiveControls`/`ChannelApprover`, both scoped to a single `dispatch_submit_turn`
-    /// stack frame (`crates/server/src/controls.rs:523,549` -- see
-    /// `tests::server_itself_compiles_as_send` and Amendment A32). Nothing but this crate's
+    /// **Why admission and dispatch are no longer the same synchronous step.** Before this
+    /// fix, this loop read a `WsConn` directly off `admitted_rx` and called the single-
+    /// connection `server::transport::serve` on it, synchronously, before looping back to
+    /// check `admitted_rx` again — so a second client's `WsConn` just sat there, admitted but
+    /// served by nothing, for as long as `serve` was still running the first (measured: a `101`
+    /// followed by three seconds of silence, then, once the first client left, `-32600
+    /// "initialize" was already completed on this connection` forever — the second connection
+    /// was real to the WebSocket layer and invisible to `server::dispatch::Server`). Task 4
+    /// built the seam this needs — `Server::inbound_sender`, `transport::spawn_connection`,
+    /// `transport::dispatch_loop` — but nothing before this fix drove more than one connection
+    /// through it. The relay thread below is what finally does: it owns `admitted_rx` and turns
+    /// each admission into a live connection via `spawn_connection`, entirely independently of
+    /// whatever this function's own thread is doing (including sitting inside a `dispatch_loop`
+    /// call that has not returned because an earlier connection is still live) — because
+    /// `spawn_connection` needs no `&mut Server` (only a clone of its inbound `Sender`), it can
+    /// run concurrently with `dispatch_loop` without either one touching the other's state.
+    ///
+    /// `server` still never crosses a thread boundary (Global Constraint 1): this function's
+    /// own thread is dispatch, for the whole of this call, exactly as before — the relay thread
+    /// touches `scope`, `admitted_rx`, a `Sender<Inbound>` clone and the shared `pending`
+    /// counter, and NEVER `server` itself; every `dispatch_loop`/`server.foo()` call still
+    /// happens only here, on this function's own stack. Upheld by discipline — this function's
+    /// own single-threaded contract, the only place `server: &mut Server` is ever named — not
+    /// by the type system: `Server` itself compiles as `Send` (`controls: Option<ControlInbox>`,
+    /// `crates/server/src/dispatch.rs:284`); the `Rc<RefCell<ControlInbox>>` Global Constraint 1
+    /// used to cite as the reason lives only in `LiveControls`/`ChannelApprover`, both scoped to
+    /// a single `dispatch_submit_turn` stack frame (`crates/server/src/controls.rs:523,549` --
+    /// see `tests::server_itself_compiles_as_send` and Amendment A32). Nothing but this crate's
     /// own choice keeps `Server` on one thread, which is exactly why the "no running turn"
     /// conjunct below is a rule worth stating and keeping, not dead weight the compiler would
     /// flag if it were ever violated.
     ///
     /// **Idle shutdown (Task 12, spec §6.6).** The predicate: `recv_timeout` has timed out —
-    /// no connection was admitted — `self.config.idle_shutdown`-many consecutive times since
-    /// the last admission (`None` disables this entirely: `--idle-shutdown off`). Once it
-    /// fires, this function best-effort compare-and-deletes its own registry entry
+    /// no admission was signaled — `self.config.idle_shutdown`-many consecutive times since
+    /// the last one (`None` disables this entirely: `--idle-shutdown off`). Once it fires, this
+    /// function best-effort compare-and-deletes its own registry entry
     /// ([`Listener::shutdown_idle`]) and returns `Ok(())` — a clean return, never
     /// `std::process::exit` (spec §6.6's own ruling on jcode's mechanism, refused even though
     /// its 300s number is kept — see `config::IDLE_SHUTDOWN`'s own `PROVENANCE:` comment).
     ///
     /// The predicate's "no admitted connection" half is this loop's own `Ok`/`Err(Timeout)`
-    /// split, counted below. Its "no running turn" half needs no separate signal: this
-    /// function's own loop cannot reach `recv_timeout` again until `server::transport::serve`
-    /// returns, whatever `serve` is doing meanwhile — idle-reading the next line, or all the
-    /// way through a `turn/submit` — so an admitted connection blocks the idle clock
-    /// unconditionally, not only while a turn happens to be running. **Do not delete the "no
-    /// running turn" half as dead code:** under Global Constraint 4's one-admitted-connection
-    /// limit it is *implied* by "no admitted connection" today — a turn cannot start without
-    /// one, and a client that disconnects mid-turn still leaves this function blocked inside
-    /// `serve` until the turn closes durably (server-crate.md §6.4.3's disconnect row,
-    /// `crates/server/src/transport.rs:206-232`) — but it stops being implied the moment
-    /// gui.md §8 item 2 multiplexes connections and a turn can outlive the connection that
-    /// started it. Spec §6.6 states the conjunct because that is exactly when jcode's own
-    /// failure mode — a headless mid-turn session `process::exit`-ed out from under itself at
-    /// five minutes — becomes reachable here too.
+    /// split, counted below. Its "no running turn" half, again, needs no separate signal — but
+    /// the reason changed with this fix, and is worth restating precisely now that it is
+    /// finally being exercised for real (this paragraph used to warn that it would stop holding
+    /// "the moment gui.md §8 item 2 multiplexes connections"; this fix is that moment). This
+    /// function's own loop cannot reach `recv_timeout` again until `dispatch_loop` returns, and
+    /// `dispatch_loop` does not return while `Connections::is_idle()` is false OR `pending` is
+    /// nonzero (round 3 packet, defect 2 — see that function's own doc) — i.e., while ANY
+    /// connection anywhere in the set is live, or any admission is still in flight, regardless
+    /// of whether that connection is the one a given turn started on. A running turn needs a
+    /// registered connection to have started it, so as long as `dispatch.rs`'s own bookkeeping
+    /// keeps that connection (or any other) registered for the turn's duration, the set cannot
+    /// be idle and this function's own thread cannot reach `recv_timeout`. What this fix does
+    /// NOT independently establish — inherited unchanged from before, and out of this fix's own
+    /// scope (it is a `dispatch.rs` question, not a `gateway`/`transport.rs` one) — is whether a
+    /// turn could ever outlive EVERY connection that was ever live for it, leaving the set
+    /// genuinely idle while something is still running; if that is possible, the idle clock
+    /// would tick regardless of this loop's own correctness. Spec §6.6 states the conjunct
+    /// because a headless mid-turn session ticking its own idle clock down was exactly jcode's
+    /// own failure mode, at five minutes.
     ///
-    /// An admission resets the clock (the `Ok` arm below, before `serve` is even called): spec
-    /// §6.6 counts idle time since the *last* admission, not since this function started.
+    /// An admission resets the clock (the `Ok` arm below, before `dispatch_loop` is even
+    /// called): spec §6.6 counts idle time since the *last* admission, not since this function
+    /// started.
     ///
-    /// The loop below also has a `RecvTimeoutError::Disconnected` arm, documented as "returns
-    /// if the accept thread's `Sender` drops." **That arm is dead code today** (S6, security
-    /// review 2026-08-23): the `Sender` (`HandshakeContext::admitted_tx`) lives inside the same
-    /// `Arc<HandshakeContext>` this function's own `ctx` binding holds for the whole of this
-    /// call — an ordinary local variable, cloned once into `accept_ctx` but never itself dropped
-    /// early — so its strong count cannot reach zero while this function is still on the stack,
-    /// and the accept thread's own clone alone is never the last one standing either. Kept
-    /// rather than deleted because it costs nothing to leave correct-if-unreachable, and because
-    /// a future change that moves `admitted_tx` out of `HandshakeContext` (so the accept
-    /// thread's clone really would be the last one when it exits) would make it live with no
-    /// further change here — stated plainly rather than left to look like a return path this
-    /// task actually exercises.
+    /// The loop below also has a `RecvTimeoutError::Disconnected` arm. Unlike the pre-fix
+    /// version of this function, it no longer detects the ACCEPT thread's `Sender` dropping —
+    /// `admitted_signal_rx`'s matching `Sender` is held solely by the relay thread below, moved
+    /// in once and never cloned again, so it drops if and only if the relay thread's own
+    /// closure ends. Its `while let Ok(conn) = admitted_rx.recv()` loop ending on its own would
+    /// require `admitted_rx`'s `Sender` half (`HandshakeContext::admitted_tx`) to drop, which —
+    /// by the same reasoning S6 (security review 2026-08-23) applied to this loop before the
+    /// fix — cannot happen while the accept thread and its own handshake threads keep their
+    /// `Arc<HandshakeContext>` clones alive, which is for as long as the process runs. So this
+    /// arm fires, in practice, only if the relay thread's closure panics — `spawn_connection`
+    /// itself is not expected to (its own doc names no fallible step), but a genuine panic
+    /// there is exactly the case a typed `Err` return here is strictly better than an
+    /// `unreachable!()` for.
     ///
     /// **`&mut self`, not `&self` (Fix 2, adversarial review 2026-08-24, compile-tested).** A
     /// `&self` receiver here let two callers hold only a shared `&Listener` and each call `run`
@@ -560,7 +598,13 @@ impl Listener {
         // used to name: once `run` returns (idle shutdown, or any other return), THIS thread
         // and every handshake thread it spawns keep running — they hold their own
         // `try_clone`'d socket and their own `Arc<HandshakeContext>` clone, independent of
-        // `run`'s own now-dead stack frame — for as long as the process itself stays alive.
+        // `run`'s own now-dead stack frame — for as long as the process itself stays alive. The
+        // relay thread below (round 3 packet) is now IN THIS SAME POSITION and for the same
+        // reason: it is spawned detached, not joined by this function's own control flow, so
+        // that it does not block `run` from returning at idle shutdown (its own `admitted_rx`
+        // read has no timeout, and `admitted_tx` never drops for as long as the accept thread
+        // lives — see this loop's own doc on the `RecvTimeoutError::Disconnected` arm) — the
+        // trade-off is that it, too, outlives `run`.
         // Proven live, on the SAME `Listener` whose `run` had already returned via idle
         // shutdown:
         //   - `GET /healthz` keeps answering `200` with the same body, indefinitely — nothing
@@ -571,13 +615,22 @@ impl Listener {
         //     make only the first post-shutdown attempt take this path and close every later
         //     one with `1013` instead; there is no longer any admission limit for
         //     `handle_upgrade` to enforce, so every attempt behaves identically here) — and
-        //     then the connection is silently dropped with NO close frame at all:
-        //     `ctx.admitted_tx.send(WsConn { .. })` fails because `admitted_rx` died with
-        //     `run`'s stack frame, `handle_upgrade` discards the `Err`'s payload without
-        //     inspecting it, and the freshly-built `WsConn` drops right there, closing the TCP
-        //     socket out from under the client. A browser (or `wscat`) sees a `101` immediately
-        //     followed by a bare EOF — no `1013`, no code, no reason — structurally
-        //     indistinguishable from the daemon crashing mid-handshake.
+        //     `ctx.admitted_tx.send(WsConn { .. })` now SUCCEEDS, because `admitted_rx` lives
+        //     in the relay thread, which — per the paragraph just above — is now ALSO detached
+        //     and outlives `run`'s own stack frame, unlike before this fix. The relay thread
+        //     picks the connection up, mints it a `ConnectionId`, and `spawn_connection`s it for
+        //     real: real reader and writer threads, a real `Inbound::Connected` reaches
+        //     `Server`'s inbound channel. But nothing is running `dispatch_loop` to drain that
+        //     channel anymore — this function's own thread, the only one ever allowed to touch
+        //     `server`, has already returned — so the connection sits open, fully connected,
+        //     answering nothing, forever: a `101` followed by silence on an OPEN socket, not
+        //     the bare-EOF-after-`101` this crate's tests measured before this fix (S6-era
+        //     behavior). Both are instances of the same unresolved question (Fix 3, spec §16
+        //     Q9): this fix changes WHICH flavor of "indistinguishable from a live daemon that
+        //     never answers" a post-shutdown admission gets, not whether one exists. Closing it
+        //     for real needs a mechanism Q9 already surveys and none of which this crate's
+        //     current constraints allow (see that amendment) — still the maintainer's call, not
+        //     rediscovered or resolved by this fix.
         // The second bullet is the mechanism `handle_upgrade` and `ws::upgrade` implement
         // (below, and `ws.rs`); the first is `serve_health`'s. Neither is guarded by anything
         // `run` returning changes, because neither reads any state `run` owns.
@@ -617,21 +670,161 @@ impl Listener {
             .map(|window| ticks_for_window(window, self.idle_tick));
         let mut consecutive_idle_ticks: u64 = 0;
 
+        // The connection-admission relay thread (census thread 3, round 3 packet — the
+        // second-client regression fix). `pending` is `Arc`-shared, not a plain borrow: this
+        // thread is spawned detached (`thread::spawn`, not `scope.spawn`) so that it does not
+        // block THIS function from returning at idle shutdown — see the doc above the accept
+        // thread's own `thread::spawn` call for why that detachment is deliberate and what it
+        // costs. A plain `&AtomicUsize` borrowed from this function's own stack would dangle
+        // the moment `run` returns while this thread keeps running; `Arc` is what lets both
+        // outlive that boundary safely. `dispatch_loop`'s own doc explains what `pending`
+        // itself is for.
+        let pending = Arc::new(AtomicUsize::new(0));
+        let (admitted_signal_tx, admitted_signal_rx) = mpsc::channel::<()>();
+        // Round 3A packet, defect 1: carries each newly admitted connection's own writer
+        // sender to `run`'s own thread, which is the only one ever allowed to touch `server`
+        // (Global Constraint 1) and therefore the only one that can call
+        // `Server::attach_control_writer`. This relay thread deliberately never touches
+        // `server` itself — see this closure's own doc below.
+        let (attach_writer_tx, attach_writer_rx) = mpsc::channel::<mpsc::Sender<ServerMessage>>();
+        let relay_inbound_tx = server.inbound_sender();
+        let relay_pending = Arc::clone(&pending);
+        thread::spawn(move || {
+            // This thread's own scope, separate from any scope of `run`'s own (`run` no longer
+            // needs one: `dispatch_loop`, unlike `spawn_connection`, spawns no threads of its
+            // own and takes no `Scope`). Every connection's reader/writer thread pair lives as
+            // long as THIS scope does — which, like the accept thread above, is for as long as
+            // the process runs, not merely for as long as `run` does.
+            thread::scope(|scope| {
+                // `ConnectionId::FIRST_REMOTE` upward, never `LOCAL` — `LOCAL` is
+                // `server::handle`'s own bare-`Server` identity (spec §1.3), not this crate's to
+                // hand out. A plain `u64`, not an atomic: only this one thread ever touches it.
+                let mut next_id = ConnectionId::FIRST_REMOTE.0;
+                while let Ok(conn) = admitted_rx.recv() {
+                    // Round 3A packet, defect 5 (PROBE E): probe whether `run`'s own thread is
+                    // still around to ever service this connection BEFORE spawning anything
+                    // for it, not only best-effort after. `run` owns `admitted_signal_rx`; it
+                    // drops the moment `run` returns (idle shutdown racing this admission), so
+                    // this send fails exactly then. Before this check existed, a post-shutdown
+                    // admission still got real reader/writer threads and a real
+                    // `Inbound::Connected` on `Server`'s channel that nothing would ever drain
+                    // again — measured: 50 held-open post-shutdown connections leaked 100
+                    // parked-forever OS threads (+2 each), plus one orphaned `pending`
+                    // increment and one stuck `Inbound::Connected` per attempt, where at commit
+                    // 1f1a82d the identical attempt closed immediately and cost nothing.
+                    // Dropping `conn` here instead closes the socket right away — zero cost,
+                    // and a closed socket is something a client (e.g. a browser's WebSocket
+                    // auto-reconnect) can detect and retry against, unlike one that just goes
+                    // silent forever.
+                    if admitted_signal_tx.send(()).is_err() {
+                        continue;
+                    }
+                    let id = ConnectionId(next_id);
+                    next_id += 1;
+                    let spawned = transport::spawn_connection(
+                        scope,
+                        id,
+                        relay_inbound_tx.clone(),
+                        &relay_pending,
+                        BufReader::new(conn.reader),
+                        conn.writer,
+                    );
+                    // Round 3A packet, defect 1: hand this connection's own writer to `run`'s
+                    // thread so it can attach it as the mid-turn control-ack sink before
+                    // `dispatch_loop` ever runs this connection's first frame. Best-effort for
+                    // the same reason the signal above is: a failure here only means `run` has
+                    // already returned, in which case nothing will read `Server`'s inbound
+                    // channel for this connection either way.
+                    let _ = attach_writer_tx.send(spawned.writer.clone());
+                    // Second signal: guarantees `run` wakes up again once this connection is
+                    // actually live on `Server`'s inbound channel, even if the probe send above
+                    // raced `run` back to sleep having found nothing yet to do. Harmless to
+                    // send twice per admission — `run`'s own drain loop already collapses any
+                    // number of queued signals into one `dispatch_loop` call.
+                    let _ = admitted_signal_tx.send(());
+                    // Round 3A packet, defect 3: bound and joined now, on a per-connection
+                    // reaper thread. Before this fix, `spawn_connection`'s return value had no
+                    // binding at all here, so `SpawnedConnection::join` was never reachable and
+                    // every reader/writer `io::Error` for a gateway connection was silently
+                    // dropped — worse, `dispatch_loop` itself always returns `Ok(())` (it has
+                    // no error path of its own), so the `if let Err(e) = ... eprintln!` below,
+                    // on `run`'s own thread, was unreachable dead code reporting a class of
+                    // failure it could never actually see. A reaper thread per connection,
+                    // never a synchronous `.join()` right here, because this relay thread must
+                    // keep admitting later connections while earlier ones are still live —
+                    // blocking here on one connection's own EOF would recreate the
+                    // second-client regression this whole packet series exists to fix.
+                    scope.spawn(move || {
+                        if let Err(e) = spawned.join() {
+                            eprintln!("gateway: connection {id:?} ended: {e}");
+                        }
+                    });
+                }
+            });
+        });
+
         loop {
-            match admitted_rx.recv_timeout(self.idle_tick) {
-                Ok(conn) => {
-                    // An admission resets the idle clock (spec §6.6) — before `serve` is even
-                    // called, so the reset does not depend on how the connection turns out.
+            match admitted_signal_rx.recv_timeout(self.idle_tick) {
+                Ok(()) => {
+                    // Round 3A packet, defect 1: attach every newly admitted connection's own
+                    // writer as the control-ack sink BEFORE `dispatch_loop` gets a chance to
+                    // run any of its frames — this thread is the only one ever allowed to
+                    // touch `server` (Global Constraint 1), so it is the only place this call
+                    // can happen. Without it, `ControlInbox::send`'s
+                    // `self.writer.as_ref().expect(...)` (controls.rs:309) panicked this
+                    // thread the instant any turn asked for approval, or a mid-turn
+                    // `turn/steer`/`turn/interrupt`/`approval/respond` needed acking — taking
+                    // every connected client down with it. See `Server::attach_control_writer`'s
+                    // own doc for why this is a widen of an existing method, not a new one, and
+                    // this module's own doc / Task 5-6 for the known limit this does not close:
+                    // only ONE writer is attached at a time, so under multiplexing a mid-turn
+                    // ack can reach the wrong connection's socket — the `send_to(connection,
+                    // frame)` work later tasks own.
+                    while let Ok(writer) = attach_writer_rx.try_recv() {
+                        server.attach_control_writer(writer);
+                    }
+
+                    // Several admissions can queue up here while this thread was elsewhere
+                    // (idle-ticking, or inside a PRIOR `dispatch_loop` call already servicing
+                    // an earlier connection) — collapse them into the one reset/dispatch below
+                    // rather than looping once per signal. Nothing is lost by collapsing: the
+                    // work itself lives on `Server`'s own inbound channel, this signal is only
+                    // ever "wake up and drain it", and `dispatch_loop` drains everything
+                    // currently pending in one call regardless of how many signals asked for it.
+                    //
+                    // Round 3A packet, defect 7: this drain used to run HERE, before
+                    // `dispatch_loop`. A signal that arrived WHILE the PREVIOUS `dispatch_loop`
+                    // call was still running (servicing a connection admitted mid-call) stayed
+                    // queued until this point — one whole loop iteration later — so it was
+                    // drained on ITS OWN, separate trip through this `Ok(())` arm: a second,
+                    // spurious `consecutive_idle_ticks = 0` / `IdleClockEvent::Reset` matching
+                    // no admission this iteration's own `dispatch_loop` call had left to do
+                    // (which then returned at once, having nothing left to drain), delaying
+                    // idle shutdown by up to one more full window than the last real admission
+                    // earned. Moved below, after `dispatch_loop` returns: anything queued by
+                    // then arrived DURING this call and was, by `dispatch_loop`'s own
+                    // termination contract (`connections_idle() && pending == 0`), already
+                    // serviced inside it — draining it there is silent, on purpose, and is what
+                    // keeps this arm from running a second time for work already accounted for.
+                    while admitted_signal_rx.try_recv().is_ok() {}
+
+                    // An admission resets the idle clock (spec §6.6) — before `dispatch_loop`
+                    // is even called, so the reset does not depend on how any connection turns
+                    // out.
                     consecutive_idle_ticks = 0;
                     if let Some(probe) = &self.idle_tick_probe {
                         let _ = probe.send(IdleClockEvent::Reset);
                     }
 
-                    if let Err(e) =
-                        transport::serve(server, BufReader::new(conn.reader), conn.writer)
-                    {
+                    if let Err(e) = transport::dispatch_loop(server, &pending) {
                         eprintln!("gateway: connection ended: {e}");
                     }
+
+                    // See the defect 7 note above: drained HERE, not before the call, so a
+                    // signal for work `dispatch_loop` already serviced inside THIS call cannot
+                    // trigger a whole extra trip through this arm (and its own spurious Reset)
+                    // on the next iteration.
+                    while admitted_signal_rx.try_recv().is_ok() {}
                 }
                 Err(mpsc::RecvTimeoutError::Timeout) => {
                     if let Some(probe) = &self.idle_tick_probe {
@@ -649,13 +842,14 @@ impl Listener {
                     }
                 }
                 Err(mpsc::RecvTimeoutError::Disconnected) => {
-                    // Unreachable today — see this function's own doc (S6). Kept as a fail-safe
+                    // Unreachable in practice today — see this function's own doc, above, for
+                    // why (the relay thread's closure would have to panic). Kept as a fail-safe
                     // return rather than an `unreachable!()`: if it ever does fire, answering
                     // with a typed error is still strictly better than the alternative of
                     // falling through to `Ok(())`, and a panic here would be the wrong failure
                     // mode for a condition this function does not actually claim can happen.
                     return Err(GatewayError::Other(
-                        "accept thread ended unexpectedly".to_string(),
+                        "the connection-admission relay thread ended unexpectedly".to_string(),
                     ));
                 }
             }
@@ -1440,6 +1634,7 @@ fn log_rejection(peer_port: u16, check: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::BufRead;
     use std::sync::atomic::{AtomicU64, Ordering};
 
     use hephaestus_server::{SessionStore, SystemClock};
@@ -1687,6 +1882,48 @@ mod tests {
         customize_config: impl FnOnce(&mut GatewayConfig),
         customize_listener: impl FnOnce(&mut Listener),
     ) -> RunningDaemon {
+        spawn_daemon_with_server(customize_config, customize_listener, Server::new)
+    }
+
+    /// Round 3A packet, defect 1: every fixture built on [`spawn_daemon_with_listener`] only
+    /// ever exercised a BARE `Server` (`controls: None`), which is structurally incapable of
+    /// reaching `ControlInbox::send` at all — production always builds `Server::with_controls`
+    /// (server-crate.md §6.4.6, `cli::server_for`), so no test built on the bare fixture could
+    /// ever have caught `Listener::run`'s admission path forgetting to call
+    /// `Server::attach_control_writer`. This is the controls-bearing sibling: identical bind
+    /// and listener setup, but the `Server` handed to `Listener::run` is built with
+    /// `Server::with_controls` over [`hephaestus_server::EchoIngredients`] — the only
+    /// `AgentIngredients` this crate may reference at all, since it may not depend on
+    /// `hephaestus_core` (this repo's crate-dependency graph). `EchoIngredients`' own provider
+    /// never proposes a tool call, so a test built on THIS fixture can prove the admission path
+    /// itself is sound for a controls-bearing server (handshake, session lifecycle, a full
+    /// turn) but cannot reach the exact panic this defect's fix closes — see
+    /// `crates/server/src/transport.rs`'s
+    /// `gateway_shaped_admission_without_attach_control_writer_panics_on_approval` for the test
+    /// that needed a REAL approval-requesting turn instead, and why it could not live here.
+    fn spawn_daemon_with_controls_and_listener(
+        customize_config: impl FnOnce(&mut GatewayConfig),
+        customize_listener: impl FnOnce(&mut Listener),
+    ) -> RunningDaemon {
+        spawn_daemon_with_server(customize_config, customize_listener, |store| {
+            Server::with_controls(
+                store,
+                Box::new(hephaestus_server::EchoIngredients),
+                Box::new(hephaestus_server::CoreSystemClock),
+            )
+        })
+    }
+
+    /// Shared body behind [`spawn_daemon_with_listener`] and
+    /// [`spawn_daemon_with_controls_and_listener`] (round 3A packet, defect 1) — identical
+    /// bind/listener/store setup either way, differing only in how `server` itself gets built
+    /// from the fresh `SessionStore`, so every EXISTING fixture call site (bare `Server`) keeps
+    /// its own behaviour unchanged.
+    fn spawn_daemon_with_server(
+        customize_config: impl FnOnce(&mut GatewayConfig),
+        customize_listener: impl FnOnce(&mut Listener),
+        build_server: impl FnOnce(SessionStore) -> Server,
+    ) -> RunningDaemon {
         let state_dir = unique_temp_path("daemon-state");
         let cwd = unique_temp_path("daemon-cwd");
         let db = cwd.join("hephaestus.db");
@@ -1709,7 +1946,7 @@ mod tests {
         fs::create_dir_all(&cwd).expect("create the session store's parent directory");
         let store = SessionStore::open(&db, Box::new(SystemClock))
             .expect("opening a fresh SessionStore must succeed");
-        let mut server = Server::new(store);
+        let mut server = build_server(store);
 
         let (done_tx, done_rx) = mpsc::channel();
         thread::spawn(move || {
@@ -3192,5 +3429,378 @@ mod tests {
             "Drop must compare-and-delete, never blindly unlink -- a hand-substituted successor \
              record must be untouched (Fix 1, mirroring Task 12 test 5)"
         );
+    }
+
+    // -- Round 3 packet, defect 1: the second-client regression, end to end ----------------
+    //
+    // Before this fix: `Listener::run` still drove `server::transport::serve` synchronously,
+    // once per admission, so a second admitted connection just sat in `admitted_rx`, served by
+    // nothing, until the first `serve` call returned. Measured: client 2's WebSocket upgrade
+    // succeeded (a real `101`), then three seconds of silence, then -- once client 1 left --
+    // `-32600 "initialize" was already completed on this connection`, forever. This section
+    // proves the fix with two REAL clients, real TCP sockets, against one real running
+    // `Listener`, through the public API only (`client::connect`) -- no direct `Server`/
+    // `transport` access, which is exactly what a real browser tab would exercise.
+
+    /// One `ClientMessage`, wrapping `request` with a fresh numeric id -- mirrors
+    /// `crates/server/src/transport.rs`'s own test helpers of the same shape, at the wire level
+    /// instead of the in-process `Server::handle` level, since this test drives a real socket.
+    fn wire_msg(
+        id: u64,
+        request: hephaestus_protocol::Request,
+    ) -> hephaestus_protocol::ClientMessage {
+        hephaestus_protocol::ClientMessage {
+            jsonrpc: hephaestus_protocol::JsonRpcVersion,
+            id: Some(hephaestus_protocol::RequestId::Number(id)),
+            request,
+        }
+    }
+
+    /// Serializes and writes one NDJSON line -- the same wire shape `transport::spawn_connection`'s
+    /// reader thread parses on the other end.
+    fn wire_send(writer: &mut impl Write, msg: hephaestus_protocol::ClientMessage) {
+        let mut line = serde_json::to_string(&msg).expect("ClientMessage always serializes");
+        line.push('\n');
+        writer
+            .write_all(line.as_bytes())
+            .expect("write to a live connection must succeed");
+    }
+
+    /// Reads exactly one NDJSON line and decodes it as a `ServerMessage` -- a `Response` or a
+    /// pushed `stream/event` `Notification`, whichever arrives next.
+    fn wire_recv(reader: &mut impl BufRead) -> hephaestus_protocol::ServerMessage {
+        let mut line = String::new();
+        let n = reader
+            .read_line(&mut line)
+            .expect("read from a live connection must succeed");
+        assert!(
+            n > 0,
+            "connection closed (EOF) before the expected frame arrived -- this is the exact \
+             shape of the pre-fix regression: a real client left waiting on a connection that \
+             will never answer"
+        );
+        serde_json::from_str(&line)
+            .unwrap_or_else(|e| panic!("frame must decode as a ServerMessage: {e}\nline: {line}"))
+    }
+
+    /// Reads one `Response` and asserts its `Outcome::Result` is `Response::Initialized`.
+    fn expect_initialized(reader: &mut impl BufRead) {
+        match wire_recv(reader) {
+            hephaestus_protocol::ServerMessage::Response(resp) => match resp.outcome {
+                hephaestus_protocol::Outcome::Result(
+                    hephaestus_protocol::Response::Initialized { .. },
+                ) => {}
+                other => panic!("expected Initialized, got {other:?}"),
+            },
+            other => panic!("expected a Response, got {other:?}"),
+        }
+    }
+
+    /// Reads one `Response`, asserts it is `Response::SessionCreated`, and returns the new
+    /// session's id.
+    fn expect_session_created(reader: &mut impl BufRead) -> hephaestus_events::SessionId {
+        match wire_recv(reader) {
+            hephaestus_protocol::ServerMessage::Response(resp) => match resp.outcome {
+                hephaestus_protocol::Outcome::Result(
+                    hephaestus_protocol::Response::SessionCreated { summary },
+                ) => summary.id,
+                other => panic!("expected SessionCreated, got {other:?}"),
+            },
+            other => panic!("expected a Response, got {other:?}"),
+        }
+    }
+
+    /// Reads one `Response` and asserts its `Outcome::Result` is `Response::Subscribed`.
+    fn expect_subscribed(reader: &mut impl BufRead) {
+        match wire_recv(reader) {
+            hephaestus_protocol::ServerMessage::Response(resp) => match resp.outcome {
+                hephaestus_protocol::Outcome::Result(
+                    hephaestus_protocol::Response::Subscribed { .. },
+                ) => {}
+                other => panic!("expected Subscribed, got {other:?}"),
+            },
+            other => panic!("expected a Response, got {other:?}"),
+        }
+    }
+
+    /// Reads one `Response` and asserts its `Outcome::Result` is `Response::Appended`.
+    fn expect_appended(reader: &mut impl BufRead) {
+        match wire_recv(reader) {
+            hephaestus_protocol::ServerMessage::Response(resp) => match resp.outcome {
+                hephaestus_protocol::Outcome::Result(hephaestus_protocol::Response::Appended {
+                    ..
+                }) => {}
+                other => panic!("expected Appended, got {other:?}"),
+            },
+            other => panic!("expected a Response, got {other:?}"),
+        }
+    }
+
+    /// Reads one frame and asserts it is a pushed `Notification` (a `stream/event`), not a
+    /// `Response` -- the fan-out this session's other subscriber(s) receive for an append they
+    /// did not themselves send.
+    fn expect_stream_event(reader: &mut impl BufRead) {
+        match wire_recv(reader) {
+            hephaestus_protocol::ServerMessage::Notification(_) => {}
+            other => panic!("expected a pushed stream/event Notification, got {other:?}"),
+        }
+    }
+
+    /// **The proof.** Two real clients, one real running daemon, real TCP sockets, through
+    /// `client::connect` only (never `Server`/`transport` directly -- this is exactly what a
+    /// real browser tab does). Both handshake, both subscribe, one append reaches BOTH, one
+    /// leaves and the other keeps working.
+    #[test]
+    fn two_real_clients_against_one_daemon_are_both_served_concurrently() {
+        let daemon = spawn_daemon();
+        let secret = auth::Secret::from_registry_hex(&daemon.secret_hex)
+            .expect("the published secret must decode");
+        let endpoint = format!("ws://{}", daemon.addr);
+
+        // Client 1 connects and completes its handshake FIRST, so that by the time client 2
+        // connects below, `dispatch_loop` is already actively servicing client 1 -- exactly the
+        // window the pre-fix code silently dropped a second admission into (a second admitted
+        // connection "served by nothing... until this function's current `serve` call
+        // returns", per this crate's own pre-fix doc).
+        let (mut r1, mut w1) =
+            client::connect(&endpoint, &secret).expect("client 1 must connect and upgrade");
+        wire_send(
+            &mut w1,
+            wire_msg(
+                1,
+                hephaestus_protocol::Request::Initialize {
+                    protocol_version: PROTOCOL_VERSION,
+                    client: "proof-client-1".to_string(),
+                },
+            ),
+        );
+        expect_initialized(&mut r1);
+
+        // Client 2 connects and initializes WHILE client 1 is live and already served. THIS is
+        // the core proof: before this fix, `expect_initialized` below would hang (measured: 3s
+        // of silence after a real `101`), because nothing was driving `dispatch_loop` for a
+        // second connection at all.
+        let (mut r2, mut w2) =
+            client::connect(&endpoint, &secret).expect("client 2 must connect and upgrade");
+        wire_send(
+            &mut w2,
+            wire_msg(
+                1,
+                hephaestus_protocol::Request::Initialize {
+                    protocol_version: PROTOCOL_VERSION,
+                    client: "proof-client-2".to_string(),
+                },
+            ),
+        );
+        expect_initialized(&mut r2);
+
+        // Client 1 creates the session both will subscribe to.
+        wire_send(
+            &mut w1,
+            wire_msg(
+                2,
+                hephaestus_protocol::Request::CreateSession {
+                    cwd: "/proof".to_string(),
+                    model: "none".to_string(),
+                    parent: None,
+                    forked_from: None,
+                },
+            ),
+        );
+        let session = expect_session_created(&mut r1);
+
+        // Both subscribe. `from_seq: Seq(2)`: `session/create` always appends exactly
+        // `SessionStarted` then `Preamble`, so subscribing from here replays no history --
+        // matches `crates/server/src/transport.rs`'s own multi-connection tests' convention.
+        wire_send(
+            &mut w1,
+            wire_msg(
+                3,
+                hephaestus_protocol::Request::Subscribe {
+                    session: session.clone(),
+                    from_seq: hephaestus_events::Seq(2),
+                },
+            ),
+        );
+        expect_subscribed(&mut r1);
+
+        wire_send(
+            &mut w2,
+            wire_msg(
+                2,
+                hephaestus_protocol::Request::Subscribe {
+                    session: session.clone(),
+                    from_seq: hephaestus_events::Seq(2),
+                },
+            ),
+        );
+        expect_subscribed(&mut r2);
+
+        // One append, from client 1. Both subscribers must see it stream out. Client 1 (the
+        // originator, already subscribed) sees its own `stream/event` BEFORE its `Appended`
+        // response (matches `an_append_fans_out_to_every_subscribed_connection_in_connection_id_order`'s
+        // own documented ordering); client 2 sees the SAME `stream/event`, fanned out to its
+        // own, entirely separate TCP connection.
+        wire_send(
+            &mut w1,
+            wire_msg(
+                4,
+                hephaestus_protocol::Request::Append {
+                    session: session.clone(),
+                    events: vec![hephaestus_protocol::EventDraft {
+                        at: hephaestus_events::Timestamp(1),
+                        body: hephaestus_events::EventBody::Journal(
+                            hephaestus_events::JournalEvent::StepStarted {
+                                step: hephaestus_events::StepId::new(0, 0),
+                            },
+                        ),
+                    }],
+                },
+            ),
+        );
+        expect_stream_event(&mut r1);
+        expect_appended(&mut r1);
+        expect_stream_event(&mut r2);
+
+        // Client 1 leaves.
+        drop(w1);
+        drop(r1);
+
+        // Client 2 keeps working: another append -- THIS time from client 2 itself -- is still
+        // answered. One connection departing must not stop `dispatch_loop` from serving the
+        // rest (round 3 packet, defect 2 -- the same property
+        // `one_connection_closing_leaves_the_other_serving` pins at the transport layer; this
+        // is its end-to-end, real-socket counterpart through the gateway).
+        wire_send(
+            &mut w2,
+            wire_msg(
+                3,
+                hephaestus_protocol::Request::Append {
+                    session: session.clone(),
+                    events: vec![hephaestus_protocol::EventDraft {
+                        at: hephaestus_events::Timestamp(2),
+                        body: hephaestus_events::EventBody::Journal(
+                            hephaestus_events::JournalEvent::StepStarted {
+                                step: hephaestus_events::StepId::new(0, 1),
+                            },
+                        ),
+                    }],
+                },
+            ),
+        );
+        expect_stream_event(&mut r2);
+        expect_appended(&mut r2);
+    }
+
+    // -- Round 3A packet, defect 1: the fixture can now exercise a controls-bearing server --
+
+    /// Proves the STRUCTURAL half of the defect 1 fix: a controls-bearing `Server`, admitted
+    /// through the exact production `Listener::run` path (real socket, real
+    /// `client::connect`), advertises `v1_with_controls` and completes a full turn without
+    /// panicking or hanging. It cannot reproduce the exact panic this fix closes —
+    /// `ControlInbox::send`'s `self.writer.as_ref().expect(...)`, hit only once a turn actually
+    /// asks for approval — because `EchoIngredients`'s own provider never proposes a tool call,
+    /// and this crate may not depend on `hephaestus_core` to script one that does
+    /// (`scripts/check_boundaries.py`'s crate graph). That reproduction lives in
+    /// `crates/server/src/transport.rs`'s own tests instead, which already have both; see
+    /// `spawn_daemon_with_controls_and_listener`'s own doc for the full reasoning. What this
+    /// test DOES catch: any mistake in wiring the fix itself (wrong writer, wrong connection,
+    /// a type error papered over by `let _ =`, attaching before the connection is actually
+    /// registered) that would otherwise only surface once a real approval-shaped turn runs.
+    #[test]
+    fn a_controls_bearing_daemon_admits_a_real_client_and_completes_a_turn_without_panicking() {
+        let daemon = spawn_daemon_with_controls_and_listener(|_| {}, |_| {});
+        let secret = auth::Secret::from_registry_hex(&daemon.secret_hex)
+            .expect("the published secret must decode");
+        let endpoint = format!("ws://{}", daemon.addr);
+        let (mut r, mut w) =
+            client::connect(&endpoint, &secret).expect("client must connect and upgrade");
+
+        wire_send(
+            &mut w,
+            wire_msg(
+                1,
+                hephaestus_protocol::Request::Initialize {
+                    protocol_version: PROTOCOL_VERSION,
+                    client: "defect1-fixture-proof".to_string(),
+                },
+            ),
+        );
+        match wire_recv(&mut r) {
+            hephaestus_protocol::ServerMessage::Response(resp) => match resp.outcome {
+                hephaestus_protocol::Outcome::Result(
+                    hephaestus_protocol::Response::Initialized { capabilities, .. },
+                ) => {
+                    assert_eq!(
+                        capabilities,
+                        hephaestus_protocol::Capabilities::v1_with_controls(),
+                        "a Server::with_controls admitted through Listener::run must still \
+                         advertise the controls-bearing capability split over the real socket"
+                    );
+                }
+                other => panic!("expected Initialized, got {other:?}"),
+            },
+            other => panic!("expected a Response, got {other:?}"),
+        }
+
+        wire_send(
+            &mut w,
+            wire_msg(
+                2,
+                hephaestus_protocol::Request::CreateSession {
+                    cwd: "/test".to_string(),
+                    model: "echo".to_string(),
+                    parent: None,
+                    forked_from: None,
+                },
+            ),
+        );
+        let session = expect_session_created(&mut r);
+
+        wire_send(
+            &mut w,
+            wire_msg(
+                3,
+                hephaestus_protocol::Request::SubmitTurn {
+                    session,
+                    content: vec![hephaestus_events::ContentBlock::text("hello")],
+                },
+            ),
+        );
+
+        // Bounded, not `wire_recv`'s own unbounded `read_line`: if the control-writer wiring
+        // this test exercises were ever wrong in a way that wedges dispatch instead of
+        // panicking it outright, an unbounded read here would hang this test (and the suite)
+        // instead of failing it. Read on a background thread and bound the wait from here.
+        let (tx, rx) = mpsc::channel();
+        thread::spawn(move || {
+            loop {
+                let frame = wire_recv(&mut r);
+                let is_response = matches!(frame, hephaestus_protocol::ServerMessage::Response(_));
+                if tx.send(frame).is_err() || is_response {
+                    return;
+                }
+            }
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            assert!(
+                !remaining.is_zero(),
+                "turn/submit never answered within 5s on a controls-bearing daemon admitted \
+                 through the real Listener::run path"
+            );
+            match rx.recv_timeout(remaining) {
+                Ok(hephaestus_protocol::ServerMessage::Response(resp)) => {
+                    assert!(
+                        matches!(resp.id, Some(hephaestus_protocol::RequestId::Number(3))),
+                        "expected the turn/submit response (id 3), got {resp:?}"
+                    );
+                    break;
+                }
+                Ok(_) => continue, // an event notification streamed mid-turn -- keep waiting
+                Err(_) => panic!("connection ended before turn/submit ever answered"),
+            }
+        }
     }
 }
