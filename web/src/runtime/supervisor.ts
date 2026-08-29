@@ -89,6 +89,13 @@ export interface SupervisorDeps {
    * differs from the one this tab first observed. See `checkBuildStamp`'s own doc for exactly
    * what is being compared and why. */
   readonly onBuildStampMismatch?: (found: string, firstObserved: string) => void;
+  /** Task 10/11's own small necessary addition: fires once per successful handshake, carrying
+   * the full `Connected` payload -- `onStatus`'s own `ConnectionStatus` is deliberately smaller
+   * (spec §8.3) and has no room for `capabilities`/`workspace`, but `runtime/entry.ts`'s entry
+   * sequence needs both. `main.tsx` wires this to `store.dispatch({ type: "connected", connected })`.
+   * Optional so every existing caller/test of this module (Tasks 8-9) that never supplies it
+   * keeps compiling unchanged -- this is a strict widening, not a breaking change. */
+  readonly onConnected?: (connected: Connected) => void;
 }
 
 type Phase =
@@ -355,6 +362,7 @@ export class Supervisor {
     }
     this.firstSchemaVersion = connected.schemaVersion;
     this.checkBuildStamp(connected.serverVersion);
+    this.deps.onConnected?.(connected);
     this.enterLive();
   }
 

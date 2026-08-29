@@ -1,0 +1,97 @@
+// Tool-card summaries and previews (spec §5 (v2)) -- the direct port of
+// `crates/tui/src/chat.rs`'s `truncate_summary`/`args_summary`/`preview_of` (chat.rs:553-620).
+// Pure, no React, no IO (Global Constraint 14's `projection/` row).
+import type { ContentBlock } from "../wire/generated/ContentBlock";
+
+/** How many preview lines an `Ok` tool result shows on its card. PROVENANCE: ported verbatim
+ * from `crates/tui/src/chat.rs`'s `PREVIEW_LINES` -- same constant, same value, kept equal on
+ * purpose so the two renderers can be diffed by eye. */
+export const PREVIEW_LINES = 3;
+
+/** Character budget for a tool card's args summary. PROVENANCE: ported verbatim from
+ * `crates/tui/src/chat.rs`'s `SUMMARY_MAX_CHARS`. */
+export const SUMMARY_MAX_CHARS = 60;
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+/** `str::lines()`, ported: splits on `"\n"` WITHOUT yielding a trailing empty element for a
+ * string that ends in `"\n"` -- the one place `String.prototype.split` disagrees with Rust's
+ * iterator, and the mismatch that would otherwise off-by-one every line count and preview
+ * length this module computes. `"".lines()` is zero lines, not one. */
+function rustLines(text: string): string[] {
+  if (text.length === 0) {
+    return [];
+  }
+  const parts = text.split("\n");
+  if (text.endsWith("\n")) {
+    parts.pop();
+  }
+  return parts;
+}
+
+/** Truncate to [`SUMMARY_MAX_CHARS`] characters with an ellipsis, and flatten newlines so a
+ * summary is always one line (`chat.rs:620-628`'s `truncate_summary`). Counts by Unicode code
+ * point (`Array.from`, mirroring Rust's `.chars()`), not by UTF-16 code unit
+ * (`String.prototype.length`), so a summary containing astral characters truncates at the same
+ * boundary in both renderers. */
+export function truncateSummary(text: string): string {
+  const oneLine = text.replaceAll("\n", " ⏎ ");
+  const chars = Array.from(oneLine);
+  if (chars.length > SUMMARY_MAX_CHARS) {
+    return `${chars.slice(0, SUMMARY_MAX_CHARS).join("")}…`;
+  }
+  return oneLine;
+}
+
+/** The per-tool args digest a card shows (`chat.rs:630-647`'s `args_summary`): `bash` -> its
+ * `command`, `read`/`write`/`edit` -> their `path`, anything else -> compact JSON truncated to
+ * [`SUMMARY_MAX_CHARS`]. Matching is on the tool NAME, exactly as the Rust source does, because
+ * the args are opaque JSON -- an unknown name falls to the JSON arm, never throws. */
+export function argsSummary(name: string, args: unknown): string {
+  let picked: string | undefined;
+  if (name === "bash" && isRecord(args) && typeof args.command === "string") {
+    picked = args.command;
+  } else if (
+    (name === "read" || name === "write" || name === "edit") &&
+    isRecord(args) &&
+    typeof args.path === "string"
+  ) {
+    picked = args.path;
+  }
+  if (picked !== undefined) {
+    return truncateSummary(picked);
+  }
+  // `{}` / `null` args carry no information worth a summary slot (chat.rs:640-646).
+  const json = JSON.stringify(args) ?? "null"; // `JSON.stringify(undefined)` returns `undefined`.
+  if (json === "{}" || json === "null") {
+    return "";
+  }
+  return truncateSummary(json);
+}
+
+/** Joined `ContentBlock::Text` text; thinking and image blocks are excluded (`chat.rs`'s
+ * `text_of`). */
+export function textOf(blocks: readonly ContentBlock[]): string {
+  return blocks
+    .filter((b): b is Extract<ContentBlock, { type: "text" }> => b.type === "text")
+    .map((b) => b.text)
+    .join(" ");
+}
+
+/** The `Ok` outcome's preview lines (`chat.rs:649-665`'s `preview_of`): `read` digests to
+ * `"N lines"`; every other tool shows the first [`PREVIEW_LINES`] output lines plus a
+ * `"… (+N more lines)"` marker when the output is longer. */
+export function previewOf(name: string, content: readonly ContentBlock[]): string[] {
+  const text = textOf(content);
+  if (name === "read") {
+    return [`${rustLines(text).length} lines`];
+  }
+  const all = rustLines(text);
+  const preview = all.slice(0, PREVIEW_LINES);
+  if (all.length > PREVIEW_LINES) {
+    preview.push(`… (+${all.length - PREVIEW_LINES} more lines)`);
+  }
+  return preview;
+}

@@ -22,8 +22,17 @@ recovery: Recovery,
 message: string, 
 /**
  * Provider-supplied `retry-after`, verbatim. Data, never a tuned constant.
+ *
+ * `#[ts(type = "number | null")]` (bigint settlement, web-client-plan.md Task 10/11
+ * coordinator addendum): a provider's `retry-after` is a small bounded delay, nowhere
+ * near `Number.MAX_SAFE_INTEGER` — settled as `number | null` at the source. The full
+ * `"number | null"` string, not bare `"number"`: `#[ts(type = ...)]` replaces the WHOLE
+ * field type, `Option` wrapper included, rather than substituting only the inner `u64` —
+ * a bare `"number"` here silently drops the null arm and would have made a `None` value
+ * (de)serialize fine while lying to every TypeScript caller about the field's own
+ * optionality. Caught by `retry_after_ms_null_is_not_dropped_by_the_override` below.
  */
-retry_after_ms: bigint | null, 
+retry_after_ms: number | null, 
 /**
  * Where the failure originated.
  */

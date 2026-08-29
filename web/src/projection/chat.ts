@@ -1,0 +1,548 @@
+// The chat projection (Task 11, spec §5.2-§5.4): the TypeScript port of
+// `crates/tui/src/chat.rs`'s `ChatItem`, `ToolCardState`, `EchoState`, and `ChatLog`, member
+// for member. Presentation state deterministically rebuildable from the event stream (spec
+// §5.6): the log itself is never mutated here, and this module's own state (`ChatLog`) has
+// exactly the three in-place mutations spec §5.3 names -- tool-card resolution, streaming-item
+// growth/resolution, and local-echo reconciliation.
+//
+// Two deliberate divergences from `chat.rs`, both stated in spec §5.2: `ChatItem::Repairs`
+// becomes one `notice` (the repair EVENTS themselves also arrive on the subscription and
+// render through the ordinary projection below; rendering both would double them), and
+// `ChatItem::Context`/`RawEvent` are Task 17 rows, not ported at all.
+//
+// Pure, no React, no IO (Global Constraint 14's `projection/` row) -- `ui/Transcript.tsx` is
+// the one place a `ChatItem[]` becomes JSX.
+import { assertNever } from "../wire/assertNever";
+import { census } from "../wire/census";
+import { JOURNAL_KINDS } from "../wire/generated/kinds";
+import type { ContentBlock } from "../wire/generated/ContentBlock";
+import type { Event } from "../wire/generated/Event";
+import type { JournalEvent } from "../wire/generated/JournalEvent";
+import type { RpcError } from "../wire/generated/RpcError";
+import type { ShadowCause } from "../wire/generated/ShadowCause";
+import type { StepId } from "../wire/generated/StepId";
+import type { SurfaceEvent } from "../wire/generated/SurfaceEvent";
+import type { SyntheticReason } from "../wire/generated/SyntheticReason";
+import type { ToolCallId } from "../wire/generated/ToolCallId";
+import type { ToolOutcome } from "../wire/generated/ToolOutcome";
+import type { ToolResult } from "../wire/generated/ToolResult";
+import type { TurnEndReason } from "../wire/generated/TurnEndReason";
+import type { TurnId } from "../wire/generated/TurnId";
+import type { UserOrigin } from "../wire/generated/UserOrigin";
+import { argsSummary, previewOf, textOf } from "./tools";
+
+// ---------------------------------------------------------------------------------------
+// ChatImage (chat.rs's `ChatImage`) -- mime + pixel dimensions, never the bytes. Task 19's
+// blob fetch is out of this batch's scope fence (Constraint per the coordinator addendum's
+// Ruling for v1): an image block renders an INERT placeholder line, fetches nothing.
+// ---------------------------------------------------------------------------------------
+
+export interface ChatImage {
+  readonly mime: string;
+  readonly width: number;
+  readonly height: number;
+}
+
+/** `Delta`/`ContentBlock`'s image extraction, in encounter order. The hash is dropped on
+ * purpose, mirroring `chat.rs`'s `images_of`: this client never calls `blob/get` (the `Blobs`
+ * gate), so nothing downstream needs it. */
+function imagesOf(blocks: readonly ContentBlock[]): ChatImage[] {
+  const images: ChatImage[] = [];
+  for (const block of blocks) {
+    if (block.type === "image") {
+      images.push({ mime: block.mime, width: block.width, height: block.height });
+    }
+  }
+  return images;
+}
+
+/** Joined `ContentBlock::Thinking` text (`chat.rs`'s `thinking_of`). */
+function thinkingOf(blocks: readonly ContentBlock[]): string {
+  return blocks
+    .filter((b): b is Extract<ContentBlock, { type: "thinking" }> => b.type === "thinking")
+    .map((b) => b.text)
+    .join(" ");
+}
+
+// ---------------------------------------------------------------------------------------
+// ToolCardState / ToolCard (chat.rs:40-62)
+// ---------------------------------------------------------------------------------------
+
+export type ToolCardState =
+  | { readonly kind: "running" }
+  | { readonly kind: "ok"; readonly preview: readonly string[] }
+  | { readonly kind: "failed"; readonly message: string }
+  | { readonly kind: "skipped"; readonly reason: SyntheticReason; readonly message: string };
+
+export interface ToolCard {
+  readonly call: ToolCallId;
+  readonly name: string;
+  readonly summary: string;
+  readonly state: ToolCardState;
+}
+
+// ---------------------------------------------------------------------------------------
+// EchoState (chat.rs:85-95) -- the local-echo lifecycle.
+// ---------------------------------------------------------------------------------------
+
+export type EchoState = "confirmed" | "pending" | "failed";
+
+// ---------------------------------------------------------------------------------------
+// ChatItem (chat.rs:100-178) -- eleven variants, member for member. `Repairs`/`Context`/
+// `RawEvent` are the two named exclusions (see the module doc); `Error` exists for parity but
+// `pushEvent` below never constructs one itself -- it is the app layer's (Task 13/14's own
+// territory) for a failed ordinary request.
+// ---------------------------------------------------------------------------------------
+
+export type ChatItem =
+  | { readonly kind: "user"; readonly text: string; readonly echo: EchoState; readonly images: readonly ChatImage[] }
+  | {
+      readonly kind: "origin_note";
+      readonly origin: UserOrigin;
+      readonly text: string;
+      readonly images: readonly ChatImage[];
+    }
+  | {
+      readonly kind: "assistant";
+      readonly thinking: string;
+      readonly text: string;
+      readonly images: readonly ChatImage[];
+    }
+  | { readonly kind: "streaming"; readonly step: StepId; readonly thinking: string; readonly text: string }
+  | { readonly kind: "tool"; readonly card: ToolCard }
+  | { readonly kind: "session_start"; readonly tools: number }
+  | { readonly kind: "compacted"; readonly cause: ShadowCause }
+  | { readonly kind: "turn_note"; readonly turn: TurnId; readonly reason: TurnEndReason }
+  | { readonly kind: "notice"; readonly text: string }
+  | { readonly kind: "warning"; readonly text: string }
+  | { readonly kind: "error"; readonly error: RpcError };
+
+function stepEq(a: StepId, b: StepId): boolean {
+  return a.turn === b.turn && a.step === b.step;
+}
+
+function isUser(item: ChatItem): item is Extract<ChatItem, { kind: "user" }> {
+  return item.kind === "user";
+}
+
+/** `ToolOutcome` -> `ToolCardState` (chat.rs's own `match &result.outcome` inside
+ * `resolve_tool`). A free function, not inlined into `resolveTool`, specifically so every
+ * branch can `return` -- Task 11's own "Done" criterion bans a `default` arm on a closed set
+ * in this file, and TypeScript only narrows a discriminant to `never` after an exhaustive
+ * switch with no `default` when every case actually exits (`return`/`throw`), not merely
+ * `break`s out of a shared assignment. */
+function toolCardStateFrom(name: string, outcome: ToolOutcome): ToolCardState {
+  switch (outcome.status) {
+    case "ok":
+      return { kind: "ok", preview: previewOf(name, outcome.content) };
+    case "failed":
+      return { kind: "failed", message: outcome.message };
+    case "synthetic":
+      return { kind: "skipped", reason: outcome.reason, message: outcome.message };
+  }
+  return assertNever(outcome);
+}
+
+// ---------------------------------------------------------------------------------------
+// The total record over JournalEvent (Global Constraint 16(a); spec §5.4): twenty-nine keys,
+// twenty-two of them explicitly `"hidden"`. Every value is written deliberately -- adding a
+// thirtieth `JournalEvent` variant without extending this object is a TYPE ERROR (the mapped
+// type below has no room for a missing key), and `census` below re-checks the same claim at
+// RUNTIME against the generated `JOURNAL_KINDS` array (belt-and-braces, per Constraint 16(d)).
+//
+// Coordinator-addendum correction: the packet's own "23 hidden" count (derived from the
+// task text's stale six-exception list, itself inherited from the plan's pre-`RecoveryApplied`
+// wording) undercounts by one. The REAL `crates/tui/src/chat.rs` source (verified against this
+// batch's own packet, and re-derived here independently by reading every non-`_` arm of
+// `ChatLog::push_event`'s journal match) shows SEVEN explicit non-hidden arms, not six:
+// `TurnEnded` (conditionally), `ErrorOccurred`, `RetryScheduled`, `RecoveryApplied`,
+// `StreamDelta`, `RequestStarted`, `RequestFailed`. 29 - 7 = 22 hidden, not 23. This table, and
+// `pushEvent`'s switch below, are ported from the ACTUAL seven-arm source, not the packet
+// prose's six-arm summary -- see this task's completion report for the full accounting.
+// ---------------------------------------------------------------------------------------
+
+const JOURNAL_TABLE: { readonly [K in JournalEvent["type"]]: "hidden" | "shown" } = {
+  session_started: "hidden",
+  session_ended: "hidden",
+  session_hidden: "hidden",
+  turn_started: "hidden",
+  turn_ended: "shown",
+  step_started: "hidden",
+  step_ended: "hidden",
+  request_started: "shown",
+  request_finished: "hidden",
+  request_failed: "shown",
+  stream_delta: "shown",
+  tool_call_dispatched: "hidden",
+  tool_call_skipped: "hidden",
+  tool_progress: "hidden",
+  tool_call_finished: "hidden",
+  approval_requested: "hidden",
+  approval_decided: "hidden",
+  steering_enqueued: "hidden",
+  steering_drained: "hidden",
+  steering_dropped: "hidden",
+  error_occurred: "shown",
+  retry_scheduled: "shown",
+  recovery_applied: "shown",
+  compaction_started: "hidden",
+  compaction_completed: "hidden",
+  compaction_rejected: "hidden",
+  metric: "hidden",
+  child_spawned: "hidden",
+  child_settled: "hidden",
+};
+census(JOURNAL_TABLE, JOURNAL_KINDS, "chat.ts JOURNAL_TABLE");
+
+/** The count `JOURNAL_TABLE` actually carries -- exported so a test can assert `22` without
+ * re-deriving it by hand (mirroring how the Rust side derives its own count from
+ * `JournalEvent::VARIANTS`/`NAMES` rather than a hand-typed literal). */
+export const HIDDEN_JOURNAL_COUNT = Object.values(JOURNAL_TABLE).filter((v) => v === "hidden").length;
+export const SHOWN_JOURNAL_COUNT = Object.values(JOURNAL_TABLE).filter((v) => v === "shown").length;
+
+// ---------------------------------------------------------------------------------------
+// ChatLog (chat.rs:194-1225)
+// ---------------------------------------------------------------------------------------
+
+export class ChatLog {
+  private itemsArr: ChatItem[] = [];
+  /** Positions into `itemsArr` of `User` items still `pending`, oldest first (chat.rs:194's
+   * `Vec<usize>`, ported as an index array on purpose -- not the "porting hazard" the packet
+   * names (see `removeStreaming` below), which is specifically about `remove_streaming` having
+   * to fix up these indices, not about the choice of index-vs-identity itself). */
+  private pendingEchoes: number[] = [];
+
+  items(): readonly ChatItem[] {
+    return this.itemsArr;
+  }
+
+  last(): ChatItem | undefined {
+    return this.itemsArr[this.itemsArr.length - 1];
+  }
+
+  length(): number {
+    return this.itemsArr.length;
+  }
+
+  isEmpty(): boolean {
+    return this.itemsArr.length === 0;
+  }
+
+  /** Append one local item at the tail. */
+  push(item: ChatItem): void {
+    this.itemsArr.push(item);
+  }
+
+  /** INSTANT LOCAL ECHO (spec §5.3c): append `text` as a pending user item, shown immediately
+   * on submit -- before any frame leaves -- and reconciled in place when its confirming
+   * `UserMessage` event arrives ({@link ChatLog.pushEvent}). */
+  pushPendingEcho(text: string): void {
+    this.pendingEchoes.push(this.itemsArr.length);
+    this.itemsArr.push({ kind: "user", text, echo: "pending", images: [] });
+  }
+
+  hasPendingEchoes(): boolean {
+    return this.pendingEchoes.length > 0;
+  }
+
+  /** The most recently sent human message's echo state, or `null` when none has been sent yet
+   * -- the `data-echo` attribute's source of truth (spec §10.3 mechanism 3). A reverse scan,
+   * matching this class's other lookups (no `Map`, Global Constraint 9). */
+  mostRecentEchoState(): EchoState | null {
+    for (let i = this.itemsArr.length - 1; i >= 0; i--) {
+      const item = this.itemsArr[i];
+      if (item !== undefined && isUser(item)) {
+        return item.echo;
+      }
+    }
+    return null;
+  }
+
+  private setEcho(index: number, echo: EchoState): void {
+    const item = this.itemsArr[index];
+    if (item !== undefined && isUser(item)) {
+      this.itemsArr[index] = { ...item, echo };
+    }
+  }
+
+  /** Mark the OLDEST pending echo `failed` -- the in-flight submit's reply was an error.
+   * Oldest is correct because echoes confirm oldest-first (chat.rs's
+   * `fail_oldest_pending_echo`). */
+  failOldestPendingEcho(): void {
+    const index = this.pendingEchoes.shift();
+    if (index !== undefined) {
+      this.setEcho(index, "failed");
+    }
+  }
+
+  /** Mark the oldest pending echo whose text is exactly `text` `failed`, returning whether one
+   * was found. Matched BY TEXT (chat.rs's `fail_pending_echo_matching`) because a refused
+   * `turn/steer`'s echo is never the oldest pending one -- the running turn's own submit is
+   * older. */
+  failPendingEchoMatching(text: string): boolean {
+    const position = this.pendingEchoes.findIndex((index) => {
+      const item = this.itemsArr[index];
+      return item !== undefined && isUser(item) && item.text === text;
+    });
+    if (position === -1) {
+      return false;
+    }
+    const [index] = this.pendingEchoes.splice(position, 1);
+    if (index !== undefined) {
+      this.setEcho(index, "failed");
+    }
+    return true;
+  }
+
+  /** Mark EVERY pending echo `failed` -- the transport died, so neither the in-flight submit
+   * nor a queued line can ever confirm (chat.rs's `fail_all_pending_echoes`). */
+  failAllPendingEchoes(): void {
+    const indices = this.pendingEchoes;
+    this.pendingEchoes = [];
+    for (const index of indices) {
+      this.setEcho(index, "failed");
+    }
+  }
+
+  /** RECONCILE one arriving `UserMessage(origin Human | Steer)` against the pending echoes:
+   * consume the OLDEST pending echo whose text matches -- replaced in place -- instead of
+   * pushing a duplicate. No match (a resume replay, another client's message) appends normally
+   * (chat.rs's `confirm_or_push_user`). */
+  private confirmOrPushUser(text: string, images: readonly ChatImage[]): void {
+    const position = this.pendingEchoes.findIndex((index) => {
+      const item = this.itemsArr[index];
+      return item !== undefined && isUser(item) && item.echo === "pending" && item.text === text;
+    });
+    if (position === -1) {
+      this.push({ kind: "user", text, echo: "confirmed", images });
+      return;
+    }
+    const [index] = this.pendingEchoes.splice(position, 1);
+    if (index !== undefined) {
+      this.itemsArr[index] = { kind: "user", text, echo: "confirmed", images };
+    }
+  }
+
+  /** The index of `step`'s streaming item, if one exists -- a reverse scan (no `Map`, Global
+   * Constraint 9), because the live step's item is always nearest the tail. */
+  private findStreaming(step: StepId): number | undefined {
+    for (let i = this.itemsArr.length - 1; i >= 0; i--) {
+      const item = this.itemsArr[i];
+      if (item !== undefined && item.kind === "streaming" && stepEq(item.step, step)) {
+        return i;
+      }
+    }
+    return undefined;
+  }
+
+  /** Append one delta's fragments to `step`'s streaming item, creating it at the tail on the
+   * step's first delta (chat.rs's `append_delta`). */
+  private appendDelta(step: StepId, thinkingFragment: string, textFragment: string): void {
+    let index = this.findStreaming(step);
+    if (index === undefined) {
+      this.push({ kind: "streaming", step, thinking: "", text: "" });
+      index = this.itemsArr.length - 1;
+    }
+    const item = this.itemsArr[index];
+    if (item !== undefined && item.kind === "streaming") {
+      this.itemsArr[index] = {
+        ...item,
+        thinking: item.thinking + thinkingFragment,
+        text: item.text + textFragment,
+      };
+    }
+  }
+
+  /** Remove `step`'s streaming item, if any -- the ONE removal this class performs (chat.rs's
+   * `remove_streaming`). THE PORTING HAZARD the packet names: `pendingEchoes` holds POSITIONS,
+   * so a removal here has to shift every pending index past the removed slot down by one, or
+   * the echo bookkeeping silently points at the wrong item after the very next resolve. */
+  private removeStreaming(step: StepId): void {
+    const index = this.findStreaming(step);
+    if (index === undefined) {
+      return;
+    }
+    this.itemsArr.splice(index, 1);
+    this.pendingEchoes = this.pendingEchoes.map((i) => (i > index ? i - 1 : i));
+  }
+
+  /** Resolve the card for `result.call` in place -- a reverse scan for the newest still-running
+   * card with that id (chat.rs's `resolve_tool`). A result whose call was never declared
+   * becomes a `notice`, never a dropped frame. */
+  private resolveTool(result: ToolResult): void {
+    let foundIndex = -1;
+    for (let i = this.itemsArr.length - 1; i >= 0; i--) {
+      const item = this.itemsArr[i];
+      if (item !== undefined && item.kind === "tool" && item.card.call === result.call && item.card.state.kind === "running") {
+        foundIndex = i;
+        break;
+      }
+    }
+    if (foundIndex === -1) {
+      this.push({ kind: "notice", text: `tool result for undeclared call ${result.call}` });
+      return;
+    }
+    const item = this.itemsArr[foundIndex];
+    if (item === undefined || item.kind !== "tool") {
+      return; // unreachable: `foundIndex` was only ever set from a `kind === "tool"` match.
+    }
+    const state = toolCardStateFrom(item.card.name, result.outcome);
+    this.itemsArr[foundIndex] = { ...item, card: { ...item.card, state } };
+  }
+
+  /** Project one wire event into the chat (spec §5, chat.rs's `push_event`). The `SurfaceEvent`
+   * match names all five variants, no wildcard; the `JournalEvent` match names all
+   * twenty-nine, no wildcard either -- the one place this port is STRICTER than its Rust
+   * source, which keeps a `_ => {}` arm here (Global Constraint 16's whole purpose). */
+  pushEvent(event: Event): void {
+    if ("surface" in event.body) {
+      this.applySurface(event.body.surface);
+    } else {
+      this.applyJournal(event.body.journal);
+    }
+  }
+
+  private applySurface(surface: SurfaceEvent): void {
+    switch (surface.type) {
+      case "preamble":
+        this.push({ kind: "session_start", tools: surface.tools.length });
+        return;
+      case "user_message": {
+        const text = textOf(surface.content);
+        const images = imagesOf(surface.content);
+        // `Steer` joins `Human` (server-crate.md §6.4.5b): a mid-turn steer is the human's own
+        // typed line, so it reconciles against the echo the composer already put on screen.
+        if (surface.origin === "human" || surface.origin === "steer") {
+          this.confirmOrPushUser(text, images);
+        } else {
+          this.push({ kind: "origin_note", origin: surface.origin, text, images });
+        }
+        return;
+      }
+      case "assistant_message": {
+        const thinking = thinkingOf(surface.content);
+        const text = textOf(surface.content);
+        const images = imagesOf(surface.content);
+        const streaming = this.findStreaming(surface.step);
+        if (thinking.length > 0 || text.length > 0 || images.length > 0) {
+          const item: ChatItem = { kind: "assistant", thinking, text, images };
+          if (streaming !== undefined) {
+            this.itemsArr[streaming] = item;
+          } else {
+            this.push(item);
+          }
+        } else if (streaming !== undefined) {
+          // A call-only message never yields an empty Assistant item; a leftover streaming
+          // item (a bare shimmer, or ignored ToolArgs deltas) would render as a stuck cursor.
+          this.removeStreaming(surface.step);
+        }
+        // One card per declared call, in declared order.
+        for (const call of surface.calls) {
+          this.push({
+            kind: "tool",
+            card: {
+              call: call.id,
+              name: call.name,
+              summary: argsSummary(call.name, call.args),
+              state: { kind: "running" },
+            },
+          });
+        }
+        return;
+      }
+      case "tool_result":
+        this.resolveTool(surface);
+        return;
+      case "shadow":
+        // `Shadow` is how anything leaves the model's view -- rendered as a one-line notice,
+        // never a silent disappearance; the shadowed item stays exactly where it was.
+        this.push({ kind: "compacted", cause: surface.cause });
+        return;
+    }
+    // No `default` arm here (Task 11's own "Done" criterion) -- every case above returns, so
+    // `surface` narrows to `never`
+    // here on its own; a sixth `SurfaceEvent` variant with no matching case is a compile error
+    // at THIS call, not a silently-accepted fallthrough.
+    assertNever(surface);
+  }
+
+  private applyJournal(journal: JournalEvent): void {
+    switch (journal.type) {
+      case "turn_ended":
+        if (journal.reason !== "completed") {
+          this.push({ kind: "turn_note", turn: journal.turn, reason: journal.reason });
+        }
+        return;
+      case "error_occurred":
+        this.push({ kind: "warning", text: journal.error.message });
+        return;
+      case "retry_scheduled":
+        this.push({
+          kind: "warning",
+          text: `retry ${journal.attempt} in ${journal.delay_ms} ms — ${journal.error.message}`,
+        });
+        return;
+      case "recovery_applied":
+        this.push({ kind: "warning", text: `recovery: ${journal.detail}` });
+        return;
+      case "stream_delta": {
+        const delta = journal.delta;
+        switch (delta.type) {
+          case "text":
+            this.appendDelta(journal.step, "", delta.text);
+            return;
+          case "thinking":
+            this.appendDelta(journal.step, delta.text, "");
+            return;
+          case "tool_args":
+            return;
+        }
+        // No `default` arm here either -- same reasoning as `applySurface`'s tail.
+        assertNever(delta);
+        return;
+      }
+      case "request_started":
+        if (this.findStreaming(journal.step) === undefined) {
+          this.push({ kind: "streaming", step: journal.step, thinking: "", text: "" });
+        }
+        return;
+      case "request_failed":
+        // A retry re-streams the response from its beginning, so keeping the partial text
+        // would double it; the warning below is what remains on screen.
+        this.removeStreaming(journal.step);
+        this.push({ kind: "warning", text: `request failed: ${journal.error.message}` });
+        return;
+      // Every kind below is hidden from the chat view by ruling (`JOURNAL_TABLE` above is the
+      // total record proving this list is exactly the "hidden" twenty-two, and this switch
+      // names every one of them explicitly so a thirtieth variant is a compile error here too).
+      case "session_started":
+      case "session_ended":
+      case "session_hidden":
+      case "turn_started":
+      case "step_started":
+      case "step_ended":
+      case "request_finished":
+      case "tool_call_dispatched":
+      case "tool_call_skipped":
+      case "tool_progress":
+      case "tool_call_finished":
+      case "approval_requested":
+      case "approval_decided":
+      case "steering_enqueued":
+      case "steering_drained":
+      case "steering_dropped":
+      case "compaction_started":
+      case "compaction_completed":
+      case "compaction_rejected":
+      case "metric":
+      case "child_spawned":
+      case "child_settled":
+        return;
+    }
+    // No `default` arm here (Task 11's own "Done" criterion) -- every case above returns (or, for
+    // `stream_delta`, terminates via its own inner `assertNever`), so `journal` narrows to
+    // `never` here on its own; a thirtieth `JournalEvent` variant is a compile error at THIS
+    // call.
+    assertNever(journal);
+  }
+}

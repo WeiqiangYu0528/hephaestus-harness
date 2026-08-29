@@ -12,16 +12,25 @@ use ts_rs::TS;
 #[serde(tag = "metric", rename_all = "snake_case")]
 pub enum MetricSample {
     /// Token accounting for one request.
+    ///
+    /// `#[ts(type = "number")]` on all four counts below (bigint settlement,
+    /// web-client-plan.md Task 10/11 coordinator addendum): a per-request token count is
+    /// bounded by the provider's context window (thousands to low millions), nowhere near
+    /// `Number.MAX_SAFE_INTEGER` (2^53 - 1) — settled as `number` at the source.
     Tokens {
         /// The model that served the request.
         model: String,
         /// Input tokens consumed.
+        #[ts(type = "number")]
         input: u64,
         /// Output tokens produced.
+        #[ts(type = "number")]
         output: u64,
         /// Tokens served from cache.
+        #[ts(type = "number")]
         cache_read: u64,
         /// Tokens newly written to cache.
+        #[ts(type = "number")]
         cache_write: u64,
     },
     /// Cache-break instrumentation required by docs/design.md 2.7.
@@ -38,6 +47,10 @@ pub enum MetricSample {
         /// Which phase this measures.
         phase: LatencyPhase,
         /// Duration in milliseconds.
+        ///
+        /// `#[ts(type = "number")]` (bigint settlement): bounded latency, nowhere near
+        /// `Number.MAX_SAFE_INTEGER`.
+        #[ts(type = "number")]
         ms: u64,
     },
 }

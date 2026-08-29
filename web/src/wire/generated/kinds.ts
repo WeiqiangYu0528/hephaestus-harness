@@ -78,6 +78,73 @@ export const NOTIFICATION_METHODS = [
   "approval/resolved",
 ] as const;
 
+/** Mirrors `ContentBlock::NAMES` (`crates/events/src/content.rs`), declaration order. */
+export const CONTENT_BLOCK_KINDS = [
+  "text",
+  "thinking",
+  "image",
+] as const;
+
+/** Mirrors `Delta::NAMES` (`crates/events/src/journal.rs`), declaration order. */
+export const DELTA_KINDS = [
+  "text",
+  "thinking",
+  "tool_args",
+] as const;
+
+/** Mirrors `ToolOutcome::NAMES` (`crates/events/src/surface.rs`), declaration order. */
+export const TOOL_OUTCOME_KINDS = [
+  "ok",
+  "failed",
+  "synthetic",
+] as const;
+
+/** Mirrors `ShadowOp::NAMES` (`crates/events/src/surface.rs`), declaration order. */
+export const SHADOW_OP_KINDS = [
+  "replace",
+  "supersede",
+] as const;
+
+/** Mirrors `ErrorData::NAMES` (`crates/protocol/src/error.rs`), declaration order. */
+export const ERROR_DATA_KINDS = [
+  "not_initialized",
+  "bad_frame",
+  "not_yet_served",
+  "session",
+  "version_mismatch",
+  "append_rejected",
+  "recovery_failed",
+  "storage",
+  "subscription",
+  "approval",
+  "unknown_seq",
+  "no_active_turn",
+  "steer_rejected",
+  "unknown_blob",
+] as const;
+
+/** Mirrors `Response::NAMES` (`crates/protocol/src/response.rs`), declaration order. */
+export const RESPONSE_KINDS = [
+  "initialized",
+  "session_created",
+  "session_resumed",
+  "sessions",
+  "session_closed",
+  "session_deleted",
+  "appended",
+  "events",
+  "context",
+  "subscribed",
+  "unsubscribed",
+  "turn_submitted",
+  "steered",
+  "interrupted",
+  "approval_recorded",
+  "models",
+  "blob_stored",
+  "blob",
+] as const;
+
 /** Mirrors `PROTOCOL_VERSION` (`crates/protocol/src/lib.rs`) -- the client pins the
  * protocol version it speaks and never writes this number down a second time by hand
  * (Global Constraint 6). */

@@ -12,8 +12,22 @@
 import { initialState, update } from "./reducer";
 import type { AppEvent, AppState, Effect } from "./reducer";
 
-export type { AppEvent, AppState, BannerContent, ConnectionStatus } from "./reducer";
-export { attemptsOf, bannerFor } from "./reducer";
+export type { AppEvent, AppState, BannerContent, ConnectionStatus, EntryNotice, EntryState, TurnState } from "./reducer";
+export {
+  attemptsOf,
+  bannerFor,
+  echoAttribute,
+  initialState,
+  noComposerNoticeFor,
+  turnExecutionServed,
+} from "./reducer";
+export type { ChatImage, ChatItem, EchoState, ToolCard, ToolCardState } from "../projection/chat";
+export { entryNoticeFor } from "./entry";
+// `ui/` may reach `projection/` for TYPES only (Global Constraint 14's `ui/` row) -- `renderAnsi`
+// is a VALUE, so it is re-exported here, through the one module `ui/` may import values from
+// (`UI_RUNTIME_ALLOWED_MODULES`), exactly like every other pure selector on this page.
+export type { AnsiLine, AnsiSegment } from "../projection/ansi";
+export { CURSOR_CONTROL_NOTICE, renderAnsi } from "../projection/ansi";
 
 export interface Store {
   /** Referentially stable across a no-op notification tick: `useSyncExternalStore`'s

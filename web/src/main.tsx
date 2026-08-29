@@ -41,14 +41,28 @@ const secret = readSecret();
 // `location.hash`, already stripped and gone).
 let supervisor: Supervisor | null = null;
 
+/** The ONE runtime a `send_request` effect writes to -- the currently live attempt, if any.
+ * Task 9's `Supervisor` already tracks "the current attempt" internally (`this.current`); this
+ * is the same single-transport-at-a-time discipline (Global Constraint 17) applied to the one
+ * extra thing `main.tsx` itself needs a handle on: somewhere for `EffectContext.sendRequest` to
+ * call `.send` on. Set the instant a new attempt is constructed (mirroring `Supervisor`'s own
+ * "a fresh attempt is THE current one" rule) and cleared on that same attempt's close. */
+let currentRuntime: ConnectionRuntime | null = null;
+
 const store = createStore((effect) => {
-  performEffect(effect, { reconnect: () => supervisor?.retryNow() });
+  performEffect(effect, {
+    reconnect: () => supervisor?.retryNow(),
+    sendRequest: (body) => currentRuntime?.send(body),
+  });
 });
 
 /** Task 9's one production adapter from a real `ConnectionRuntime` to `Supervisor`'s narrower
  * `ConnectAttempt` seam (Global Constraint 17: one transport at a time, one construction site).
- * `onRouted`/`onBadFrame` stay the same honest no-ops Tasks 5-7 left them as -- Task 9's own
- * scope fence has no chat projection or session to hand them to yet. */
+ * Task 10/11 extend `onRouted`, a no-op through Task 9: a `stream/event` notification becomes a
+ * `stream_event` AppEvent, and a reply becomes an `rpc_reply` one -- the reducer decides whether
+ * a given reply is the entry sequence's next step or `turn/submit`'s answer (only one ordinary
+ * request is ever in flight, Global Constraint 7). `onBadFrame` stays the honest no-op it was:
+ * a rendered error banner is a later task's own file (Constraint 26). */
 function connectAttempt(sessionSecret: string): ConnectAttempt {
   const socket: Socket = openSocket(socketUrl(location), subprotocols(sessionSecret));
   const result: {
@@ -66,19 +80,39 @@ function connectAttempt(sessionSecret: string): ConnectAttempt {
     socket,
     {
       onOpen: () => result.onOpen?.(),
-      onRouted: () => {
-        // Task 9+ (the chat projection, approvals) wires real handling; nothing in this
-        // batch's scope (Tasks 5-9: the shell, the connection, the supervisor) consumes
-        // post-handshake traffic yet.
+      onRouted: (routed) => {
+        if (routed.type === "notification") {
+          if (routed.value.method === "stream/event") {
+            store.dispatch({ type: "stream_event", event: routed.value.params.event });
+          }
+          // `approval/request`/`approval/resolved` are Task 13's own territory -- unreachable
+          // from this batch's code paths (this client never advertises interest in
+          // `Approvals`), so there is nothing to dispatch for them yet.
+          return;
+        }
+        if (routed.type === "reply") {
+          store.dispatch({ type: "rpc_reply", outcome: routed.outcome });
+          return;
+        }
+        // `Stray`: a response naming an id this client never sent, or already resolved.
+        // Rendered as a banner is a later task's own file (Constraint 26); logged loudly in the
+        // meantime (Constraint 6: never silently dropped).
+        console.warn(`[hephaestus] stray response: ${String(routed.response.id)}`);
       },
       onBadFrame: () => {
         // Rendered as an error banner by a later task (Constraint 6: never dropped). Out of
         // this batch's scope fence.
       },
-      onClose: (code, reason) => result.onClose?.(code, reason),
+      onClose: (code, reason) => {
+        if (currentRuntime === runtime) {
+          currentRuntime = null;
+        }
+        result.onClose?.(code, reason);
+      },
     },
     clientIdentity(buildId),
   );
+  currentRuntime = runtime;
   result.handshake = runtime.handshake;
   result.close = () => runtime.close();
   return result;
@@ -99,6 +133,7 @@ if (secret === null) {
     isOnline: () => navigator.onLine,
     connect: () => connectAttempt(secret),
     onStatus: (status) => store.dispatch({ type: "connection_status", status }),
+    onConnected: (connected) => store.dispatch({ type: "connected", connected }),
     onNotice: (message) => {
       // No transcript/notice surface exists yet (a later task's own scope, Global Constraint
       // 26) -- `console.warn` is the honest placeholder: never silently dropped (Constraint 10).

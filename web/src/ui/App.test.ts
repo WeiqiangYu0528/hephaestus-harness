@@ -6,30 +6,52 @@
 import { describe, expect, it } from "vitest";
 
 import { DATA_ATTRIBUTES } from "../constants";
+import { initialState } from "../runtime/store";
 import type { AppState } from "../runtime/store";
 import { dataAttributesFor } from "./App";
 
-function stateWith(connection: AppState["connection"]): AppState {
-  return { connection, appliedCount: 0 };
+function stateWith(overrides: Partial<AppState>): AppState {
+  return { ...initialState(), ...overrides };
 }
 
 describe("dataAttributesFor", () => {
   it("reports the connection type and attempt count", () => {
-    const attrs = dataAttributesFor(stateWith({ type: "reconnecting", attempt: 4, retryInSeconds: 2 }));
+    const attrs = dataAttributesFor(stateWith({ connection: { type: "reconnecting", attempt: 4, retryInSeconds: 2 } }));
     expect(attrs[DATA_ATTRIBUTES.connection]).toBe("reconnecting");
     expect(attrs[DATA_ATTRIBUTES.attempts]).toBe("4");
   });
 
   it("reports zero attempts outside reconnecting", () => {
-    const attrs = dataAttributesFor(stateWith({ type: "connected" }));
+    const attrs = dataAttributesFor(stateWith({ connection: { type: "connected" } }));
     expect(attrs[DATA_ATTRIBUTES.connection]).toBe("connected");
     expect(attrs[DATA_ATTRIBUTES.attempts]).toBe("0");
   });
 
   it("declares every attribute this task's contract names, even as a placeholder", () => {
-    const attrs = dataAttributesFor(stateWith({ type: "connecting" }));
+    const attrs = dataAttributesFor(stateWith({}));
     for (const name of Object.values(DATA_ATTRIBUTES)) {
       expect(attrs).toHaveProperty(name);
     }
+  });
+
+  it("reports data-turn from the running/idle flag, never fabricated", () => {
+    expect(dataAttributesFor(stateWith({ turn: "idle" }))[DATA_ATTRIBUTES.turn]).toBe("idle");
+    expect(dataAttributesFor(stateWith({ turn: "running" }))[DATA_ATTRIBUTES.turn]).toBe("running");
+  });
+
+  it("reports data-seq-high as the honest 0 before any event has arrived", () => {
+    expect(dataAttributesFor(stateWith({ seqHigh: null }))[DATA_ATTRIBUTES.seqHigh]).toBe("0");
+  });
+
+  it("reports the real seqHigh once events have arrived", () => {
+    expect(dataAttributesFor(stateWith({ seqHigh: 7 as never }))[DATA_ATTRIBUTES.seqHigh]).toBe("7");
+  });
+
+  it("reports data-echo as none before any message has been sent", () => {
+    expect(dataAttributesFor(stateWith({}))[DATA_ATTRIBUTES.echo]).toBe("none");
+  });
+
+  it("never fabricates an approval -- Task 13 is out of this batch's scope", () => {
+    expect(dataAttributesFor(stateWith({}))[DATA_ATTRIBUTES.approval]).toBe("none");
   });
 });

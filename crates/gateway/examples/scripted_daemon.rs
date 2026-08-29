@@ -586,7 +586,26 @@ impl AgentIngredients for QueueIngredients {
         ))
     }
 
+    /// One fixed profile, matching the `model` string `build()` actually uses
+    /// (`SessionConfig.params.model`, above -- `build()`'s own `_model` argument is ignored, so
+    /// whatever `session/create { model }` names, the session that comes out always reports
+    /// `"scripted-daemon"`). Web-client-plan.md Task 10/11's own finding: this was `vec![]`
+    /// through Task 2/W4a, which made `models/list` report an empty roster unconditionally in
+    /// `--plan` mode -- the ONLY mode `web/tests/harness.ts`'s `spawnDaemon` ever runs. That
+    /// silently made the web client's entire chat-first "cold load reaches a composer" flow
+    /// (Task 10's flow 1) and "submit -> stream -> tool card" flow (Task 11's flow 2)
+    /// UNREACHABLE against this test daemon: Task 10's own entry sequence treats an empty
+    /// roster as the honest `no_provider` terminal state and creates no session at all (spec
+    /// §8.1, Constraint 10) -- which is the CORRECT client behavior, but it meant no Playwright
+    /// spec written against this daemon could ever get past that screen. A one-entry roster is
+    /// the minimal fix that makes the daemon's own advertised capability match what it can
+    /// actually do (serve a session with the model `build()` unconditionally uses).
     fn roster(&self) -> Vec<ModelProfileView> {
-        vec![]
+        vec![ModelProfileView {
+            name: "scripted-daemon".to_string(),
+            model_tag: "scripted-daemon".to_string(),
+            dialect: "anthropic".to_string(),
+            base_url: "http://127.0.0.1:0".to_string(),
+        }]
     }
 }

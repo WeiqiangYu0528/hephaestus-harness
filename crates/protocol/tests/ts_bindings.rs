@@ -36,8 +36,10 @@ use std::path::{Path, PathBuf};
 
 use ts_rs::{Config, TypeVisitor, TS};
 
-use hephaestus_events::{JournalEvent, SurfaceEvent};
-use hephaestus_protocol::{ClientMessage, Notification, Request, ServerMessage, PROTOCOL_VERSION};
+use hephaestus_events::{ContentBlock, Delta, JournalEvent, ShadowOp, SurfaceEvent, ToolOutcome};
+use hephaestus_protocol::{
+    ClientMessage, ErrorData, Notification, Request, Response, ServerMessage, PROTOCOL_VERSION,
+};
 
 /// The exact regeneration command every failure message below names verbatim (spec §3.2).
 const REGEN_CMD: &str =
@@ -166,6 +168,41 @@ fn render_kinds_ts() -> String {
         "/** Mirrors `Notification::METHODS` (`crates/protocol/src/rpc.rs`). */",
         "NOTIFICATION_METHODS",
         Notification::METHODS,
+    ));
+
+    // web-client-plan.md Task 10/11 coordinator addendum item 5: the closed sets Global
+    // Constraint 16(d) names beyond SurfaceEvent/JournalEvent. Each array below is sourced
+    // from a `NAMES` const the corresponding Rust enum now carries (mirroring
+    // `SurfaceEvent`/`JournalEvent`'s own precedent) -- never hand-listed here.
+    out.push_str(&ts_string_array(
+        "/** Mirrors `ContentBlock::NAMES` (`crates/events/src/content.rs`), declaration order. */",
+        "CONTENT_BLOCK_KINDS",
+        &ContentBlock::NAMES,
+    ));
+    out.push_str(&ts_string_array(
+        "/** Mirrors `Delta::NAMES` (`crates/events/src/journal.rs`), declaration order. */",
+        "DELTA_KINDS",
+        &Delta::NAMES,
+    ));
+    out.push_str(&ts_string_array(
+        "/** Mirrors `ToolOutcome::NAMES` (`crates/events/src/surface.rs`), declaration order. */",
+        "TOOL_OUTCOME_KINDS",
+        &ToolOutcome::NAMES,
+    ));
+    out.push_str(&ts_string_array(
+        "/** Mirrors `ShadowOp::NAMES` (`crates/events/src/surface.rs`), declaration order. */",
+        "SHADOW_OP_KINDS",
+        &ShadowOp::NAMES,
+    ));
+    out.push_str(&ts_string_array(
+        "/** Mirrors `ErrorData::NAMES` (`crates/protocol/src/error.rs`), declaration order. */",
+        "ERROR_DATA_KINDS",
+        &ErrorData::NAMES,
+    ));
+    out.push_str(&ts_string_array(
+        "/** Mirrors `Response::NAMES` (`crates/protocol/src/response.rs`), declaration order. */",
+        "RESPONSE_KINDS",
+        &Response::NAMES,
     ));
 
     out.push_str(
@@ -334,6 +371,63 @@ fn kinds_ts_journal_kinds_matches_rust_constant() {
     let actual = extract_string_array(&rendered, "JOURNAL_KINDS");
     assert_eq!(actual.len(), JournalEvent::VARIANTS);
     let expected: Vec<String> = JournalEvent::NAMES.iter().map(|s| s.to_string()).collect();
+    assert_eq!(actual, expected);
+}
+
+/// web-client-plan.md Task 10/11 coordinator addendum item 5: the six additional closed-set
+/// census arrays, each checked the same way as `SURFACE_KINDS`/`JOURNAL_KINDS` above -- length
+/// against `VARIANTS` and content against `NAMES`, in declaration order.
+#[test]
+fn kinds_ts_content_block_kinds_matches_rust_constant() {
+    let rendered = render_kinds_ts();
+    let actual = extract_string_array(&rendered, "CONTENT_BLOCK_KINDS");
+    assert_eq!(actual.len(), ContentBlock::VARIANTS);
+    let expected: Vec<String> = ContentBlock::NAMES.iter().map(|s| s.to_string()).collect();
+    assert_eq!(actual, expected);
+}
+
+#[test]
+fn kinds_ts_delta_kinds_matches_rust_constant() {
+    let rendered = render_kinds_ts();
+    let actual = extract_string_array(&rendered, "DELTA_KINDS");
+    assert_eq!(actual.len(), Delta::VARIANTS);
+    let expected: Vec<String> = Delta::NAMES.iter().map(|s| s.to_string()).collect();
+    assert_eq!(actual, expected);
+}
+
+#[test]
+fn kinds_ts_tool_outcome_kinds_matches_rust_constant() {
+    let rendered = render_kinds_ts();
+    let actual = extract_string_array(&rendered, "TOOL_OUTCOME_KINDS");
+    assert_eq!(actual.len(), ToolOutcome::VARIANTS);
+    let expected: Vec<String> = ToolOutcome::NAMES.iter().map(|s| s.to_string()).collect();
+    assert_eq!(actual, expected);
+}
+
+#[test]
+fn kinds_ts_shadow_op_kinds_matches_rust_constant() {
+    let rendered = render_kinds_ts();
+    let actual = extract_string_array(&rendered, "SHADOW_OP_KINDS");
+    assert_eq!(actual.len(), ShadowOp::VARIANTS);
+    let expected: Vec<String> = ShadowOp::NAMES.iter().map(|s| s.to_string()).collect();
+    assert_eq!(actual, expected);
+}
+
+#[test]
+fn kinds_ts_error_data_kinds_matches_rust_constant() {
+    let rendered = render_kinds_ts();
+    let actual = extract_string_array(&rendered, "ERROR_DATA_KINDS");
+    assert_eq!(actual.len(), ErrorData::VARIANTS);
+    let expected: Vec<String> = ErrorData::NAMES.iter().map(|s| s.to_string()).collect();
+    assert_eq!(actual, expected);
+}
+
+#[test]
+fn kinds_ts_response_kinds_matches_rust_constant() {
+    let rendered = render_kinds_ts();
+    let actual = extract_string_array(&rendered, "RESPONSE_KINDS");
+    assert_eq!(actual.len(), Response::VARIANTS);
+    let expected: Vec<String> = Response::NAMES.iter().map(|s| s.to_string()).collect();
     assert_eq!(actual, expected);
 }
 

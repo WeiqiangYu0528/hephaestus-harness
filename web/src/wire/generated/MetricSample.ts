@@ -14,19 +14,19 @@ model: string,
 /**
  * Input tokens consumed.
  */
-input: bigint, 
+input: number, 
 /**
  * Output tokens produced.
  */
-output: bigint, 
+output: number, 
 /**
  * Tokens served from cache.
  */
-cache_read: bigint, 
+cache_read: number, 
 /**
  * Tokens newly written to cache.
  */
-cache_write: bigint, } | { "metric": "cache_prefix", 
+cache_write: number, } | { "metric": "cache_prefix", 
 /**
  * Whether the request's prefix hit the cache.
  */
@@ -45,5 +45,8 @@ break_reason: CacheBreakReason | null, } | { "metric": "latency",
 phase: LatencyPhase, 
 /**
  * Duration in milliseconds.
+ *
+ * `#[ts(type = "number")]` (bigint settlement): bounded latency, nowhere near
+ * `Number.MAX_SAFE_INTEGER`.
  */
-ms: bigint, };
+ms: number, };

@@ -7,5 +7,15 @@
  * `events` never reads the clock; every `Timestamp` is a function argument. Not one of the
  * plan's six branded id newtypes (it correlates nothing — it is a value, not an identity) so
  * it emits as plain `number`, unbranded.
+ *
+ * `#[ts(type = "number")]` (web-client-plan.md Task 10/11 coordinator addendum, bigint
+ * settlement): `ts-rs` maps a bare `u64` to `bigint` by default (`JSON.parse` cannot produce
+ * one, so the codec would need a `bigint` reviver just to decode this field) — but a
+ * millisecond epoch timestamp is nowhere near `Number.MAX_SAFE_INTEGER` (2^53 - 1 ≈
+ * 9.007e15 ms ≈ year 287396); this field settles as `number` at the SOURCE rather than at
+ * the codec edge, unlike `RequestId` (protocol amendment: `RequestId` genuinely mixes
+ * server-chosen numeric and string ids and is normalized in `runtime/connection.ts` instead).
+ * This doc comment previously claimed "it emits as plain `number`" without the override
+ * actually being present — Global Constraint 26: the implementation is amended to match.
  */
-export type Timestamp = bigint;
+export type Timestamp = number;

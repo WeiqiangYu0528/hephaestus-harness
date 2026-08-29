@@ -170,9 +170,16 @@ message: string, } | { "type": "tool_call_finished",
  */
 call: ToolCallId, 
 /**
- * Wall-clock duration of the call.
+ * Wall-clock duration of the call, in milliseconds.
+ *
+ * `#[ts(type = "number")]` (bigint settlement, web-client-plan.md Task 10/11
+ * coordinator addendum): a tool call's wall-clock duration is bounded by
+ * `MAX_STEPS_PER_TURN` and human patience, nowhere near
+ * `Number.MAX_SAFE_INTEGER` (2^53 - 1 ms ≈ 285,616 years) — settled as `number`
+ * at the source rather than left as an opaque `bigint` the codec would need to
+ * special-case.
  */
-duration_ms: bigint, } | { "type": "approval_requested", 
+duration_ms: number, } | { "type": "approval_requested", 
 /**
  * The call awaiting approval.
  */
@@ -234,9 +241,13 @@ error: HarnessError, } | { "type": "retry_scheduled",
  */
 attempt: number, 
 /**
- * How long the harness waited before retrying.
+ * How long the harness waited before retrying, in milliseconds.
+ *
+ * `#[ts(type = "number")]` (bigint settlement, same reasoning as
+ * `ToolCallFinished::duration_ms`): a backoff delay is bounded by the recovery
+ * ladder's own ceiling, far under `Number.MAX_SAFE_INTEGER`.
  */
-delay_ms: bigint, 
+delay_ms: number, 
 /**
  * The failure that triggered the retry.
  */

@@ -160,6 +160,114 @@ pub enum ErrorData {
     },
 }
 
+impl ErrorData {
+    /// The number of members in the closed set (web-client-plan.md Task 10/11 coordinator
+    /// addendum item 5's kinds.ts census mandate).
+    pub const VARIANTS: usize = 14;
+
+    /// The wire discriminant of every member, in declaration order — the `#[serde(tag =
+    /// "kind")]` value each variant serializes as.
+    pub const NAMES: [&'static str; Self::VARIANTS] = [
+        "not_initialized",
+        "bad_frame",
+        "not_yet_served",
+        "session",
+        "version_mismatch",
+        "append_rejected",
+        "recovery_failed",
+        "storage",
+        "subscription",
+        "approval",
+        "unknown_seq",
+        "no_active_turn",
+        "steer_rejected",
+        "unknown_blob",
+    ];
+
+    /// The wire discriminant of this value. Exhaustive match, no `_` arm.
+    pub fn kind(&self) -> &'static str {
+        match self {
+            ErrorData::NotInitialized => "not_initialized",
+            ErrorData::BadFrame { .. } => "bad_frame",
+            ErrorData::NotYetServed { .. } => "not_yet_served",
+            ErrorData::Session { .. } => "session",
+            ErrorData::VersionMismatch { .. } => "version_mismatch",
+            ErrorData::AppendRejected { .. } => "append_rejected",
+            ErrorData::RecoveryFailed { .. } => "recovery_failed",
+            ErrorData::Storage { .. } => "storage",
+            ErrorData::Subscription { .. } => "subscription",
+            ErrorData::Approval { .. } => "approval",
+            ErrorData::UnknownSeq { .. } => "unknown_seq",
+            ErrorData::NoActiveTurn { .. } => "no_active_turn",
+            ErrorData::SteerRejected { .. } => "steer_rejected",
+            ErrorData::UnknownBlob { .. } => "unknown_blob",
+        }
+    }
+}
+
+#[cfg(test)]
+mod error_data_census_tests {
+    use super::*;
+
+    /// Pins `ErrorData::NAMES` against every real variant's `kind()`.
+    #[test]
+    fn kind_matches_names() {
+        let values = [
+            ErrorData::NotInitialized,
+            ErrorData::BadFrame {
+                detail: String::new(),
+            },
+            ErrorData::NotYetServed {
+                capability: Capability::Approvals,
+            },
+            ErrorData::Session {
+                session: SessionId::new("s"),
+                state: SessionErrorKind::Unknown,
+            },
+            ErrorData::VersionMismatch {
+                which: VersionKind::Protocol,
+                found: 1,
+                expected: 2,
+            },
+            ErrorData::AppendRejected {
+                session: SessionId::new("s"),
+                error: AppendError::PreambleAlreadyPresent,
+            },
+            ErrorData::RecoveryFailed {
+                session: SessionId::new("s"),
+                violations: vec![],
+            },
+            ErrorData::Storage {
+                detail: String::new(),
+                io_kind: None,
+            },
+            ErrorData::Subscription {
+                session: SessionId::new("s"),
+            },
+            ErrorData::Approval {
+                approval: ApprovalId(0),
+            },
+            ErrorData::UnknownSeq {
+                session: SessionId::new("s"),
+                seqs: vec![],
+            },
+            ErrorData::NoActiveTurn {
+                session: SessionId::new("s"),
+            },
+            ErrorData::SteerRejected {
+                session: SessionId::new("s"),
+                requested: DrainMode::OneAtATime,
+                configured: DrainMode::OneAtATime,
+            },
+            ErrorData::UnknownBlob {
+                hash: BlobHash::new("h"),
+            },
+        ];
+        let kinds: Vec<&'static str> = values.iter().map(ErrorData::kind).collect();
+        assert_eq!(kinds, ErrorData::NAMES);
+    }
+}
+
 /// What went wrong with a session, named by `ErrorData::Session`.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize, TS)]
 #[serde(rename_all = "snake_case")]

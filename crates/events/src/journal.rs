@@ -146,7 +146,15 @@ pub enum JournalEvent {
     ToolCallFinished {
         /// The call that finished.
         call: ToolCallId,
-        /// Wall-clock duration of the call.
+        /// Wall-clock duration of the call, in milliseconds.
+        ///
+        /// `#[ts(type = "number")]` (bigint settlement, web-client-plan.md Task 10/11
+        /// coordinator addendum): a tool call's wall-clock duration is bounded by
+        /// `MAX_STEPS_PER_TURN` and human patience, nowhere near
+        /// `Number.MAX_SAFE_INTEGER` (2^53 - 1 ms ≈ 285,616 years) — settled as `number`
+        /// at the source rather than left as an opaque `bigint` the codec would need to
+        /// special-case.
+        #[ts(type = "number")]
         duration_ms: u64,
     },
 
@@ -202,7 +210,12 @@ pub enum JournalEvent {
     RetryScheduled {
         /// Which attempt this is, counting from 1.
         attempt: u32,
-        /// How long the harness waited before retrying.
+        /// How long the harness waited before retrying, in milliseconds.
+        ///
+        /// `#[ts(type = "number")]` (bigint settlement, same reasoning as
+        /// `ToolCallFinished::duration_ms`): a backoff delay is bounded by the recovery
+        /// ladder's own ceiling, far under `Number.MAX_SAFE_INTEGER`.
+        #[ts(type = "number")]
         delay_ms: u64,
         /// The failure that triggered the retry.
         error: HarnessError,
@@ -400,6 +413,49 @@ pub enum Delta {
         /// its own.
         json_fragment: String,
     },
+}
+
+impl Delta {
+    /// The number of members in the closed set (web-client-plan.md Task 10/11 coordinator
+    /// addendum item 5's kinds.ts census mandate).
+    pub const VARIANTS: usize = 3;
+
+    /// The wire discriminant of every member, in declaration order — the `#[serde(tag =
+    /// "type")]` value each variant serializes as.
+    pub const NAMES: [&'static str; Self::VARIANTS] = ["text", "thinking", "tool_args"];
+
+    /// The wire discriminant of this value. Exhaustive match, no `_` arm.
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Delta::Text { .. } => "text",
+            Delta::Thinking { .. } => "thinking",
+            Delta::ToolArgs { .. } => "tool_args",
+        }
+    }
+}
+
+#[cfg(test)]
+mod delta_census_tests {
+    use super::*;
+
+    /// Pins `Delta::NAMES` against every real variant's `kind()`.
+    #[test]
+    fn kind_matches_names() {
+        let values = [
+            Delta::Text {
+                text: String::new(),
+            },
+            Delta::Thinking {
+                text: String::new(),
+            },
+            Delta::ToolArgs {
+                call: ToolCallId::new("c"),
+                json_fragment: String::new(),
+            },
+        ];
+        let kinds: Vec<&'static str> = values.iter().map(Delta::kind).collect();
+        assert_eq!(kinds, Delta::NAMES);
+    }
 }
 
 /// What triggered a turn to start.

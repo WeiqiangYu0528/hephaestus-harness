@@ -173,8 +173,13 @@ width: number,
 height: number, 
 /**
  * The decoded byte length.
+ *
+ * `#[ts(type = "number")]` (bigint settlement, web-client-plan.md Task 10/11
+ * coordinator addendum): an image this client ever renders a placeholder for is
+ * nowhere near `Number.MAX_SAFE_INTEGER` (2^53 - 1 bytes ≈ 9 petabytes) — settled
+ * as `number` at the source.
  */
-size: bigint, } | { "type": "blob", 
+size: number, } | { "type": "blob", 
 /**
  * The content address that was requested.
  */
@@ -193,8 +198,11 @@ width: number,
 height: number, 
 /**
  * The byte length of `data` once decoded.
+ *
+ * `#[ts(type = "number")]` (bigint settlement, same reasoning as
+ * `BlobStored::size`).
  */
-size: bigint, 
+size: number, 
 /**
  * The image, base64 (standard alphabet, padded) — the same encoding `blob/put` accepts.
  */

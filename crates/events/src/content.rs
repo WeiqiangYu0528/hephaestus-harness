@@ -52,6 +52,53 @@ impl ContentBlock {
     pub fn text(s: impl Into<String>) -> Self {
         ContentBlock::Text { text: s.into() }
     }
+
+    /// The number of members in the closed set. Mirrors `SurfaceEvent::VARIANTS`
+    /// (web-client-plan.md Task 10/11 coordinator addendum item 5's kinds.ts census
+    /// mandate): `ContentBlock::Image` landed in the protocol crate on 2026-08-29, so this
+    /// is 3, not the plan's stale 2.
+    pub const VARIANTS: usize = 3;
+
+    /// The wire discriminant of every member, in declaration order — the `#[serde(tag =
+    /// "type")]` value each variant serializes as.
+    pub const NAMES: [&'static str; Self::VARIANTS] = ["text", "thinking", "image"];
+
+    /// The wire discriminant of this value. Exhaustive match, no `_` arm.
+    pub fn kind(&self) -> &'static str {
+        match self {
+            ContentBlock::Text { .. } => "text",
+            ContentBlock::Thinking { .. } => "thinking",
+            ContentBlock::Image { .. } => "image",
+        }
+    }
+}
+
+#[cfg(test)]
+mod content_block_census_tests {
+    use super::*;
+
+    /// Pins `ContentBlock::NAMES` against every real variant's `kind()`, the same
+    /// discipline as `SurfaceEvent`'s `kind_matches_names` — never hand-count.
+    #[test]
+    fn kind_matches_names() {
+        let values = [
+            ContentBlock::Text {
+                text: String::new(),
+            },
+            ContentBlock::Thinking {
+                text: String::new(),
+                signature: None,
+            },
+            ContentBlock::Image {
+                hash: BlobHash::new("h"),
+                mime: "image/png".to_string(),
+                width: 1,
+                height: 1,
+            },
+        ];
+        let kinds: Vec<&'static str> = values.iter().map(ContentBlock::kind).collect();
+        assert_eq!(kinds, ContentBlock::NAMES);
+    }
 }
 
 /// A content address: lowercase hex SHA-256. A newtype rather than a `String` because a bare

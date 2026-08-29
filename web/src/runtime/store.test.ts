@@ -1,6 +1,19 @@
 import { describe, expect, it, vi } from "vitest";
 
 import { createStore } from "./store";
+import type { Event } from "../wire/generated/Event";
+import type { SessionId } from "../wire/generated/SessionId";
+
+/** A minimal, valid `stream_event` payload -- the store-level tests below only care that
+ * DISPATCHING one is a real state application, never its content. */
+function syntheticEvent(seq: number): Event {
+  return {
+    seq: seq as never,
+    session: "s1" as SessionId,
+    at: 0 as never,
+    body: { journal: { type: "child_settled", child: "c1" as never, outcome: { outcome: "closed" } as never } },
+  };
+}
 
 /** A manually-driven scheduler standing in for `requestAnimationFrame` (Global Constraint 13:
  * no jsdom, no real timers in a layer-1 test) -- captures every scheduled callback instead of
@@ -37,7 +50,7 @@ describe("createStore", () => {
     store.subscribe(listener);
 
     for (let i = 0; i < 100; i += 1) {
-      store.dispatch({ type: "stream_delta" });
+      store.dispatch({ type: "stream_event", event: syntheticEvent(i) });
     }
 
     // State was updated on every single dispatch -- the applied count equals the delivered
@@ -62,11 +75,11 @@ describe("createStore", () => {
     const listener = vi.fn();
     store.subscribe(listener);
 
-    store.dispatch({ type: "stream_delta" });
+    store.dispatch({ type: "stream_event", event: syntheticEvent(1) });
     scheduler.flush();
     expect(listener).toHaveBeenCalledTimes(1);
 
-    store.dispatch({ type: "stream_delta" });
+    store.dispatch({ type: "stream_event", event: syntheticEvent(1) });
     expect(scheduler.scheduledCount).toBe(1);
     scheduler.flush();
     expect(listener).toHaveBeenCalledTimes(2);
@@ -118,7 +131,7 @@ describe("createStore", () => {
     const unsubscribe = store.subscribe(listener);
     unsubscribe();
 
-    store.dispatch({ type: "stream_delta" });
+    store.dispatch({ type: "stream_event", event: syntheticEvent(1) });
     scheduler.flush();
 
     expect(listener).not.toHaveBeenCalled();

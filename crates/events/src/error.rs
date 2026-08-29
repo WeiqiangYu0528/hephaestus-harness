@@ -36,6 +36,16 @@ pub struct HarnessError {
     /// A human-readable description of the failure.
     pub message: String,
     /// Provider-supplied `retry-after`, verbatim. Data, never a tuned constant.
+    ///
+    /// `#[ts(type = "number | null")]` (bigint settlement, web-client-plan.md Task 10/11
+    /// coordinator addendum): a provider's `retry-after` is a small bounded delay, nowhere
+    /// near `Number.MAX_SAFE_INTEGER` — settled as `number | null` at the source. The full
+    /// `"number | null"` string, not bare `"number"`: `#[ts(type = ...)]` replaces the WHOLE
+    /// field type, `Option` wrapper included, rather than substituting only the inner `u64` —
+    /// a bare `"number"` here silently drops the null arm and would have made a `None` value
+    /// (de)serialize fine while lying to every TypeScript caller about the field's own
+    /// optionality. Caught by `retry_after_ms_null_is_not_dropped_by_the_override` below.
+    #[ts(type = "number | null")]
     pub retry_after_ms: Option<u64>,
     /// Where the failure originated.
     pub source: ErrorSource,
@@ -66,4 +76,26 @@ pub enum ErrorSource {
     },
     /// The harness itself failed, not attributable to a provider, tool, or sandbox.
     Harness,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Regression for the bigint-settlement mandate (web-client-plan.md Task 10/11
+    /// coordinator addendum item 4): `#[ts(type = "number | null")]` on `retry_after_ms`
+    /// replaces the WHOLE field type, `Option` wrapper included -- a bare `#[ts(type =
+    /// "number")]` here would silently render as non-nullable `number`, in TypeScript's own
+    /// syntax lying about a field whose Rust type is `Option<u64>` and whose wire
+    /// representation is `null` on the `None` arm. Asserted directly on `TS::decl()`'s output
+    /// rather than on the committed `web/src/wire/generated/HarnessError.ts` file, so this
+    /// keeps proving the claim even before/without a regeneration.
+    #[test]
+    fn retry_after_ms_null_is_not_dropped_by_the_override() {
+        let decl = HarnessError::decl(&ts_rs::Config::default());
+        assert!(
+            decl.contains("retry_after_ms: number | null"),
+            "expected `retry_after_ms: number | null` in HarnessError::decl(), got: {decl}"
+        );
+    }
 }

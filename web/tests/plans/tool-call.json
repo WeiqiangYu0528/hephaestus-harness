@@ -1,0 +1,18 @@
+{
+  "turns": [
+    {
+      "steps": [
+        {
+          "blocks": ["Checking the repo", " with a quick command."],
+          "tool_calls": [{ "id": "c1", "name": "bash", "args": { "command": "echo hi" } }],
+          "stop_reason": "tool_use"
+        },
+        {
+          "blocks": ["Done -- it printed hi."],
+          "stop_reason": "end_turn"
+        }
+      ],
+      "when_exhausted": "panic"
+    }
+  ]
+}

@@ -235,12 +235,16 @@ def check_crates(root: Path) -> tuple[list[str], int]:
 
 # The allowed npm dependencies, split `dependencies` / `devDependencies` — the direct analogue
 # of `EXTERNAL`. A package present in `web/package.json` but absent from the matching set here
-# fails the check. Seeded with exactly what web-client-plan.md Task 1 installs and nothing
-# speculative: `anser` arrives in Task 11, `@playwright/test` in Task 8 — each its own deliberate
-# map edit, in its own task, exactly as this comment on the Rust `EXTERNAL` map above already
+# fails the check. Seeded with exactly what web-client-plan.md Task 1 installs, plus
+# `@playwright/test` (Task 8) and `anser` (Task 11) — each landed as its own deliberate map
+# edit, in its own task, exactly as this comment on the Rust `EXTERNAL` map above already
 # requires of every crate's external dependency.
 WEB_EXTERNAL: dict[str, set[str]] = {
-    "dependencies": {"react", "react-dom"},
+    # `anser` (Task 11, spec §7.3 S6 / §11.2): ANSI-as-data, JSON mode only -- its HTML mode
+    # stays banned by lint (Global Constraint 22). A `dependencies` entry, not `devDependencies`
+    # -- `projection/ansi.ts` imports it at runtime, in the shipped bundle, not merely at build
+    # or test time.
+    "dependencies": {"react", "react-dom", "anser"},
     "devDependencies": {
         "typescript",
         "vite",

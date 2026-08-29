@@ -170,6 +170,12 @@ pub enum Response {
         /// Pixel height, read from the image's own header.
         height: u32,
         /// The decoded byte length.
+        ///
+        /// `#[ts(type = "number")]` (bigint settlement, web-client-plan.md Task 10/11
+        /// coordinator addendum): an image this client ever renders a placeholder for is
+        /// nowhere near `Number.MAX_SAFE_INTEGER` (2^53 - 1 bytes ≈ 9 petabytes) — settled
+        /// as `number` at the source.
+        #[ts(type = "number")]
         size: u64,
     },
     /// Answers `blob/get`.
@@ -183,10 +189,68 @@ pub enum Response {
         /// Pixel height recorded at ingest.
         height: u32,
         /// The byte length of `data` once decoded.
+        ///
+        /// `#[ts(type = "number")]` (bigint settlement, same reasoning as
+        /// `BlobStored::size`).
+        #[ts(type = "number")]
         size: u64,
         /// The image, base64 (standard alphabet, padded) — the same encoding `blob/put` accepts.
         data: String,
     },
+}
+
+impl Response {
+    /// The number of members in the closed set (web-client-plan.md Task 10/11 coordinator
+    /// addendum item 5's kinds.ts census mandate).
+    pub const VARIANTS: usize = 18;
+
+    /// The wire discriminant of every member, in declaration order — the `#[serde(tag =
+    /// "type")]` value each variant serializes as. Matches `response_tag_values_are_pinned`'s
+    /// 17-entry list below plus `"models"` reinserted at its declared position.
+    pub const NAMES: [&'static str; Self::VARIANTS] = [
+        "initialized",
+        "session_created",
+        "session_resumed",
+        "sessions",
+        "session_closed",
+        "session_deleted",
+        "appended",
+        "events",
+        "context",
+        "subscribed",
+        "unsubscribed",
+        "turn_submitted",
+        "steered",
+        "interrupted",
+        "approval_recorded",
+        "models",
+        "blob_stored",
+        "blob",
+    ];
+
+    /// The wire discriminant of this value. Exhaustive match, no `_` arm.
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Response::Initialized { .. } => "initialized",
+            Response::SessionCreated { .. } => "session_created",
+            Response::SessionResumed { .. } => "session_resumed",
+            Response::Sessions { .. } => "sessions",
+            Response::SessionClosed { .. } => "session_closed",
+            Response::SessionDeleted { .. } => "session_deleted",
+            Response::Appended { .. } => "appended",
+            Response::Events { .. } => "events",
+            Response::Context { .. } => "context",
+            Response::Subscribed { .. } => "subscribed",
+            Response::Unsubscribed { .. } => "unsubscribed",
+            Response::TurnSubmitted { .. } => "turn_submitted",
+            Response::Steered { .. } => "steered",
+            Response::Interrupted { .. } => "interrupted",
+            Response::ApprovalRecorded { .. } => "approval_recorded",
+            Response::Models { .. } => "models",
+            Response::BlobStored { .. } => "blob_stored",
+            Response::Blob { .. } => "blob",
+        }
+    }
 }
 
 /// One selectable model profile, as the server's configuration holds it (spec §4.2, Ruling D2:
@@ -399,6 +463,34 @@ mod tests {
                 data: "base64data".to_string(),
             },
         ]
+    }
+
+    /// Pins `Response::NAMES` against every real variant's `kind()`, in TRUE declaration
+    /// order — `all_variants()` above deliberately omits `Models` ("exercised separately"),
+    /// so this test builds its own full 18-value vec rather than patching that one, to avoid
+    /// disturbing `every_response_variant_round_trips`'s pinned length of 17.
+    #[test]
+    fn kind_matches_names() {
+        let mut variants = all_variants();
+        // `Models` is declared between `ApprovalRecorded` and `BlobStored` — insert it there
+        // so this vec is in true declaration order, matching `Response::NAMES`.
+        let blob_stored_index = variants
+            .iter()
+            .position(|v| matches!(v, Response::BlobStored { .. }))
+            .expect("all_variants() carries BlobStored");
+        variants.insert(
+            blob_stored_index,
+            Response::Models {
+                models: vec![ModelProfileView {
+                    name: "default".to_string(),
+                    model_tag: "claude-x".to_string(),
+                    dialect: "anthropic".to_string(),
+                    base_url: "http://127.0.0.1:11434".to_string(),
+                }],
+            },
+        );
+        let kinds: Vec<&'static str> = variants.iter().map(Response::kind).collect();
+        assert_eq!(kinds, Response::NAMES);
     }
 
     #[test]

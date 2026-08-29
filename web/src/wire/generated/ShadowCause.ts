@@ -16,11 +16,11 @@ model: string,
 /**
  * Token count of the shadowed content before summarization.
  */
-tokens_before: bigint, 
+tokens_before: number, 
 /**
  * Token count of the replacement after summarization.
  */
-tokens_after: bigint, } | { "cause": "oversized_output", 
+tokens_after: number, } | { "cause": "oversized_output", 
 /**
  * Where the full output was persisted.
  */
@@ -28,8 +28,8 @@ path: string,
 /**
  * Size of the evicted output, in bytes.
  */
-bytes: bigint, 
+bytes: number, 
 /**
  * Size of the evicted output, in tokens.
  */
-tokens: bigint, };
+tokens: number, };

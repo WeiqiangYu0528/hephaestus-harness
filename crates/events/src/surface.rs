@@ -234,6 +234,48 @@ pub enum ToolOutcome {
     },
 }
 
+impl ToolOutcome {
+    /// The number of members in the closed set (web-client-plan.md Task 10/11 coordinator
+    /// addendum item 5's kinds.ts census mandate).
+    pub const VARIANTS: usize = 3;
+
+    /// The wire discriminant of every member, in declaration order — the `#[serde(tag =
+    /// "status")]` value each variant serializes as.
+    pub const NAMES: [&'static str; Self::VARIANTS] = ["ok", "failed", "synthetic"];
+
+    /// The wire discriminant of this value. Exhaustive match, no `_` arm.
+    pub fn kind(&self) -> &'static str {
+        match self {
+            ToolOutcome::Ok { .. } => "ok",
+            ToolOutcome::Failed { .. } => "failed",
+            ToolOutcome::Synthetic { .. } => "synthetic",
+        }
+    }
+}
+
+#[cfg(test)]
+mod tool_outcome_census_tests {
+    use super::*;
+
+    /// Pins `ToolOutcome::NAMES` against every real variant's `kind()`.
+    #[test]
+    fn kind_matches_names() {
+        let values = [
+            ToolOutcome::Ok { content: vec![] },
+            ToolOutcome::Failed {
+                class: ErrorClass::Transport,
+                message: String::new(),
+            },
+            ToolOutcome::Synthetic {
+                reason: SyntheticReason::Denied,
+                message: String::new(),
+            },
+        ];
+        let kinds: Vec<&'static str> = values.iter().map(ToolOutcome::kind).collect();
+        assert_eq!(kinds, ToolOutcome::NAMES);
+    }
+}
+
 /// Why a tool call never ran.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize, TS)]
 #[serde(rename_all = "snake_case")]
@@ -294,6 +336,44 @@ impl ShadowOp {
             ShadowOp::Supersede { target } => SurfaceOp::Supersede { target: *target },
         }
     }
+
+    /// The number of members in the closed set (web-client-plan.md Task 10/11 coordinator
+    /// addendum item 5's kinds.ts census mandate).
+    pub const VARIANTS: usize = 2;
+
+    /// The wire discriminant of every member, in declaration order. `ShadowOp` has no
+    /// `#[serde(tag = ...)]` — it is externally tagged (`#[serde(rename_all =
+    /// "snake_case")]` alone), so the discriminant IS the single JSON object key
+    /// (`{"replace": {..}}` / `{"supersede": {..}}`), not a sibling field.
+    pub const NAMES: [&'static str; Self::VARIANTS] = ["replace", "supersede"];
+
+    /// The wire discriminant of this value. Exhaustive match, no `_` arm.
+    pub fn kind(&self) -> &'static str {
+        match self {
+            ShadowOp::Replace { .. } => "replace",
+            ShadowOp::Supersede { .. } => "supersede",
+        }
+    }
+}
+
+#[cfg(test)]
+mod shadow_op_census_tests {
+    use super::*;
+
+    /// Pins `ShadowOp::NAMES` against every real variant's `kind()`.
+    #[test]
+    fn kind_matches_names() {
+        let step = StepId::new(0, 0);
+        let range = SurfaceRange::new(step, step).expect("from == through is a valid range");
+        let values = [
+            ShadowOp::Replace { range },
+            ShadowOp::Supersede {
+                target: SurfaceKey::node(step, Lane::Results, 0),
+            },
+        ];
+        let kinds: Vec<&'static str> = values.iter().map(ShadowOp::kind).collect();
+        assert_eq!(kinds, ShadowOp::NAMES);
+    }
 }
 
 /// What renders in place of shadowed content, if anything.
@@ -332,21 +412,33 @@ pub enum ShadowCause {
         nodes_pruned: u32,
     },
     /// Old steps were summarized to reclaim context space.
+    ///
+    /// `#[ts(type = "number")]` on both token counts (bigint settlement, web-client-plan.md
+    /// Task 10/11 coordinator addendum): bounded by the provider's context window, nowhere
+    /// near `Number.MAX_SAFE_INTEGER`.
     Summary {
         /// The model used to produce the summary.
         model: String,
         /// Token count of the shadowed content before summarization.
+        #[ts(type = "number")]
         tokens_before: u64,
         /// Token count of the replacement after summarization.
+        #[ts(type = "number")]
         tokens_after: u64,
     },
     /// A tool's output was too large and was evicted from the live surface.
+    ///
+    /// `#[ts(type = "number")]` on both fields (bigint settlement): a single tool output
+    /// is bounded by the eviction threshold itself (well under a gigabyte), nowhere near
+    /// `Number.MAX_SAFE_INTEGER`.
     OversizedOutput {
         /// Where the full output was persisted.
         path: String,
         /// Size of the evicted output, in bytes.
+        #[ts(type = "number")]
         bytes: u64,
         /// Size of the evicted output, in tokens.
+        #[ts(type = "number")]
         tokens: u64,
     },
 }

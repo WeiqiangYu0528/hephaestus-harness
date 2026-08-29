@@ -11,6 +11,7 @@
     "e2e": "playwright test"
   },
   "dependencies": {
+    "anser": "2.3.5",
     "react": "19.2.8",
     "react-dom": "19.2.8"
   },
