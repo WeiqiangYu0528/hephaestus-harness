@@ -1851,16 +1851,39 @@ fn collect_appended_events(
     session: &SessionId,
     seqs: &[Seq],
 ) -> Vec<Event> {
-    let log = store
-        .log(session)
-        .expect("caller just minted `seqs` against this session, so it is loaded");
-    seqs.iter()
-        .map(|&seq| {
-            log.get(seq)
-                .expect("seq was just minted by the caller above")
-                .clone()
-        })
-        .collect()
+    match store.log(session) {
+        Ok(log) => seqs
+            .iter()
+            .map(|&seq| {
+                log.get(seq)
+                    .expect("seq was just minted by the caller above")
+                    .clone()
+            })
+            .collect(),
+        // Ruling C3's cost, surfacing at fan-out (Task 18, review Finding 1): `hide_session`
+        // restores PRIOR residency, so a session hidden while non-resident — created by an
+        // earlier process, watched via the SQL-served `stream/subscribe` — is legitimately
+        // not loaded here even though this caller just minted `seqs` against it. The mint is
+        // durable (`commit_batch` ran before the eviction), so read the rows back over the
+        // residency-free SQL path instead of panicking a daemon that is serving every other
+        // connection. Any error here would mean a just-committed seq is unreadable — that IS
+        // unreachable, and the expects say so.
+        Err(StoreError::NotLoaded(_)) => seqs
+            .iter()
+            .map(|&seq| {
+                store
+                    .get_events(session, seq, 1, None)
+                    .expect("a just-committed session is readable over SQL")
+                    .into_iter()
+                    .next()
+                    .expect("a just-minted, just-committed seq exists in SQL")
+            })
+            .collect(),
+        Err(other) => panic!(
+            "collect_appended_events: caller just minted `seqs` against this session, so the \
+             only non-resident error is NotLoaded, got {other:?}"
+        ),
+    }
 }
 
 /// The send half of the fan-out (plan Task 5, split from the pre-Task-5 `fan_out_appended`):
@@ -5605,6 +5628,73 @@ mod tests {
             },
             other => panic!("expected the response last, got {other:?}"),
         }
+    }
+
+    /// Review Finding 1 (batch 3): `session/delete` on a session that is subscribed but NOT
+    /// resident — created by an earlier process, watched via the SQL-served
+    /// `stream/subscribe` — panicked the whole daemon: `hide_session` restores prior
+    /// residency (Ruling C3), so `collect_appended_events`' "caller just minted seqs, so it
+    /// is loaded" expect was reachable from one line of client input. The fix reads the
+    /// just-committed rows back over the residency-free SQL path; this pins it in-process by
+    /// reproducing the two-process shape (create in one store, delete via a fresh server on
+    /// the same file).
+    #[test]
+    fn session_delete_on_a_subscribed_non_resident_session_streams_and_answers() {
+        let path = std::env::temp_dir().join("hephaestus-delete-non-resident-test.db");
+        let _ = std::fs::remove_file(&path);
+
+        // Process one: create the session, then drop everything — nothing stays resident.
+        let session = {
+            let mut first = echo_server(&path);
+            first.handle(initialize(1));
+            expect_session_created(&mut first, 2)
+        };
+
+        // Process two: subscribe (SQL-served, needs no residency), then delete.
+        let mut server = echo_server(&path);
+        server.handle(initialize(1));
+        server.handle(msg(
+            2,
+            Request::Subscribe {
+                session: session.clone(),
+                from_seq: Seq(0),
+            },
+        ));
+        let out = server.handle(msg(
+            3,
+            Request::DeleteSession {
+                session: session.clone(),
+            },
+        ));
+
+        // Everything already streamed at subscribe time, so the delete yields exactly the
+        // freshly-minted SessionHidden notification followed by the thin response — same
+        // ordering rule as the resident-path test above.
+        assert_eq!(out.len(), 2, "1 pushed notification + 1 response: {out:?}");
+        match &out[0] {
+            ServerMessage::Notification(n) => match &n.notification {
+                Notification::Event { session: s, event } => {
+                    assert_eq!(*s, session);
+                    assert!(
+                        matches!(event.body, EventBody::Journal(JournalEvent::SessionHidden)),
+                        "expected a SessionHidden event, got {event:?}"
+                    );
+                }
+                other => panic!("expected stream/event, got {other:?}"),
+            },
+            other => panic!("expected the notification before the response, got {other:?}"),
+        }
+        match &out[1] {
+            ServerMessage::Response(r) => match &r.outcome {
+                Outcome::Result(Response::SessionDeleted { session: s, .. }) => {
+                    assert_eq!(*s, session);
+                }
+                other => panic!("expected SessionDeleted, got {other:?}"),
+            },
+            other => panic!("expected the response last, got {other:?}"),
+        }
+
+        let _ = std::fs::remove_file(&path);
     }
 
     /// Test 2 (Ruling C4): a hidden session is omitted under the default `Exclude`, present
