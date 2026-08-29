@@ -838,7 +838,7 @@ requires its clients to "validate the response as an image" before rendering
 **Constants, with provenance:**
 
 ```rust
-/// The largest image `blob/put` accepts, DECODED. Provenance: openclaw's Control UI enforces a
+/// The largest image `blob/put` accepts, DECODED. PROVENANCE: openclaw's Control UI enforces a
 /// 12 MiB source limit on artifact downloads before decoding
 /// (openclaw/docs/gateway/clients.md:178). Rejected: no limit — the reader thread's
 /// `read_until(b'\n', &mut buf)` (transport.rs:159) grows an unbounded `Vec`, so an unbounded
@@ -863,11 +863,13 @@ resynchronises at the next `\n` — the same "one bad line must not kill the ses
 
 | Situation | Answer |
 |---|---|
-| Decoded length > `MAX_BLOB_BYTES` | `-32602 INVALID_PARAMS`, `ErrorData::BadFrame { detail }` naming the limit and the actual size |
-| `data` is not valid base64 | `-32602 INVALID_PARAMS` |
-| Header reader does not recognize the bytes | `-32602` with `ErrorData::BadFrame { detail: "unsupported image format" }` — deliberately **not** `-32005 Storage`: nothing failed, the input was wrong |
+| Decoded length > `MAX_BLOB_BYTES` | `-32600 INVALID_REQUEST`, `ErrorData::BadFrame { detail }` naming the limit and the actual size |
+| `data` is not valid base64 | `-32600 INVALID_REQUEST` |
+| Header reader does not recognize the bytes | `-32600 INVALID_REQUEST` with `ErrorData::BadFrame { detail: "unsupported image format" }` — deliberately **not** `-32005 Storage`: nothing failed, the input was wrong |
 | `blob/get` on an absent hash | `-32008 NOT_FOUND`, new `ErrorData::UnknownBlob { hash }` — the charter fits ("the thing asked for does not exist") and it is the same shape as `UnknownSeq`. Deliberately not `-32602`: the params decoded perfectly |
 | Re-putting bytes already stored | `Ok`, same hash, no second row. Dedup is silent and is the whole point of a content address; a `deduplicated: bool` would be presentation, and no caller would branch on it |
+
+Every `BadFrame` maps to `-32600 INVALID_REQUEST` via `ErrorData::code()`; a per-row `-32602` would need a second error shape for no client-visible gain — amended after review of Task 15, 2026-08-29.
 
 **The read direction has a second, better answer for exactly one transport, and it is not a
 replacement.** [web-client.md](web-client.md) §11.3 and gateway-crate.md's §2.3 item 6 both name
@@ -1893,3 +1895,58 @@ schema version to the frames themselves (a `stream/event`/`log/events` row alrea
 `Seq`; naming a schema alongside it costs a field, not a gate) and let the client decide. Not
 ruled here — it is a behaviour change to two shipped paths, made in an amendment about images
 and hiding, and (per Q9's own precedent) it should be reviewed as its own thing.
+
+**Q12 — Provenance enforcement (Global Constraint 17; CLAUDE.md's "constants cite provenance"
+rule) is a test copied per file, and `blob.rs` was never given a copy.** CLAUDE.md's own
+reasoning is that `core`'s constants "live in one module so the rule is auditable by reading one
+file" — `every_constant_has_a_provenance_comment` is that audit, and it exists in exactly two
+places, `crates/core/src/config.rs:115` and `crates/gateway/src/config.rs:116`, each an
+`include_str!` of its own file, checking only the `pub const`s *in that file*. Task 13 put
+`MAX_BLOB_BYTES` in `crates/server/src/blob.rs` — a file that holds a constant but is not a
+`config.rs` and was never given the test — so nothing reads it for a `PROVENANCE:` comment. The
+gap is not hypothetical: `blob.rs:29`'s own provenance comment carried a mixed-case
+"Provenance:", copied verbatim from this document's own §2.4 (both corrected by this review)
+exactly as Task 13 instructed, and no test in either crate caught either copy first.
+`crates/server/src/controls.rs`'s `APPROVAL_TIMEOUT` carries the identical mixed-case defect,
+independently, for the same reason. Every future constant added to a file that has never had the
+test copied into it is equally unguarded — `blob.rs` included, the next time it grows one.
+Options: (a) leave it, and rely on a reviewer copying the test into a new file's own module the
+day it grows a constant, the way each existing copy arrived; (b) one workspace-level test that
+walks every crate's source for a `pub const` and asserts a nearby `PROVENANCE:` comment, trading
+the "audit by reading one file" property CLAUDE.md states for closing the gap structurally. Not
+resolved here — a census test is exactly what this fix was told not to invent, and which of the
+two is right is a testing-infrastructure decision that outlives any one amendment.
+
+**Q13 — `probe` measures a header honestly but never sanity-checks what it measured, and a
+33-byte file can claim a four-billion-pixel image.** Ruling B4's guarantee is that every field in
+the closed surface is a fact the server *measured*, not a claim the client made — true here of
+`width`/`height`, but measured is not the same as sane, and `probe` refuses only a header it
+cannot parse or one that parses to exactly zero in either dimension (`blob.rs`'s own `BlobError`
+doc comment; Task 13's test 3 covers zero width alone). Nothing checks a nonzero claim for
+plausibility. Measured against `probe` as it ships:
+
+| Format | Header claims | Input length | `probe` time | Result |
+|---|---|---|---|---|
+| PNG | `u32::MAX` × `u32::MAX` | 33 bytes | 167ns | `Ok(BlobMeta { width: 4294967295, height: 4294967295 })` |
+| WebP (`VP8X`) | `0xFFFFFF` × `0xFFFFFF` (width/height-minus-one, both all-ones) | 30 bytes | 125ns | `Ok(BlobMeta { width: 16777216, height: 16777216 })` |
+| GIF | `65535` × `65535` | 14 bytes | 83ns | `Ok(BlobMeta { width: 65535, height: 65535 })` |
+
+Each is a physical impossibility a real encoder could never produce — a PNG whose pixel count is
+`4294967295²` is not 33 bytes under any codec — but none is refused. This is §2.4's own argument
+against an unverified value, applied to a value the server measured instead of one the client
+asserted: "a value in an append-only log that nobody verified is a value the log asserts falsely
+forever." `width`/`height` never reach the model (§2.2's table — only `mime` does), but they are
+the reason the fields exist at all: laying out the transcript, on resume, without fetching a
+byte. A client that multiplies them to size a box reads a number from this table.
+
+Three shapes for a bound, none chosen here: (a) a `width * height` ceiling — cheap and catches
+all three rows, but needs a chosen maximum with its own provenance, comfortably above any real
+pasted screenshot; (b) a bound relative to `bytes.len()` — a real image's encoded size has a
+floor relative to its claimed pixel count (no codec makes a 4-billion-pixel PNG fit in 33 bytes),
+so this catches exactly the physically-impossible case rather than picking an arbitrary ceiling,
+at the cost of a per-format compression-ratio assumption that could false-positive on a
+legitimately tiny image; (c) nothing — the blast radius of a false claim is confined to
+client-side layout math (never the model), and a client already has to clamp whatever it
+renders. Whichever it is, the decision belongs **before** Task 15 makes these values reachable
+from a client at all — today `probe` is unit-tested in isolation and nothing downstream reads
+its output.

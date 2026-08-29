@@ -1303,9 +1303,9 @@ The refusal table, all typed, implemented exactly (spec §2.4):
 
 | Situation | Answer |
 |---|---|
-| decoded length > `MAX_BLOB_BYTES` | `-32602`, `BadFrame { detail }` naming the limit **and the actual size** |
-| `data` is not valid base64 | `-32602` |
-| `probe` does not recognise the bytes | `-32602`, `BadFrame { detail: "unsupported image format" }` — **deliberately not `-32005 Storage`: nothing failed, the input was wrong** |
+| decoded length > `MAX_BLOB_BYTES` | `-32600 INVALID_REQUEST` (amended 2026-08-29), `BadFrame { detail }` naming the limit **and the actual size** |
+| `data` is not valid base64 | `-32600 INVALID_REQUEST` (amended 2026-08-29) |
+| `probe` does not recognise the bytes | `-32600 INVALID_REQUEST` (amended 2026-08-29), `BadFrame { detail: "unsupported image format" }` — **deliberately not `-32005 Storage`: nothing failed, the input was wrong** |
 | `blob/get` on an absent hash | `-32008`, `UnknownBlob { hash }` |
 | re-putting stored bytes | `Ok`, same hash, no second row — no `deduplicated: bool`, because no caller would branch on it |
 

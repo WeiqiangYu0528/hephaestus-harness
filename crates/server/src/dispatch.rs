@@ -1348,6 +1348,29 @@ impl Server {
         data: String,
         emit: &mut dyn FnMut(ServerMessage),
     ) {
+        // Finding 6 (review): refuse an oversized payload BEFORE decoding it. Base64 expands
+        // 3 bytes to 4 (rounded up for padding), so a 256 MiB base64 line would otherwise
+        // allocate ~192 MiB decoding it before the post-decode `MAX_BLOB_BYTES` check below
+        // ever runs. This bound is sound — it never refuses a legal blob, since
+        // `MAX_BLOB_BYTES * 4 / 3 + 4` is at least as large as the encoded length any
+        // `MAX_BLOB_BYTES`-sized input can produce — and cheap: `data.len()` alone, no
+        // allocation. The post-decode check remains the exact-boundary authority; this is a
+        // fast refusal for the pathological case, not a replacement for it.
+        let max_encoded_len = crate::blob::MAX_BLOB_BYTES * 4 / 3 + 4;
+        if data.len() > max_encoded_len {
+            return emit(error_data(
+                Some(id),
+                ErrorData::BadFrame {
+                    detail: format!(
+                        "base64 data is {} bytes, exceeding the {max_encoded_len}-byte \
+                         encoded-length ceiling for the {}-byte MAX_BLOB_BYTES limit",
+                        data.len(),
+                        crate::blob::MAX_BLOB_BYTES
+                    ),
+                },
+            ));
+        }
+
         let bytes = match base64::engine::general_purpose::STANDARD.decode(&data) {
             Ok(bytes) => bytes,
             Err(_) => {
@@ -5452,6 +5475,61 @@ mod tests {
         assert_eq!(expect_error_code(&out), -32600);
     }
 
+    /// Finding 6 (review): the pre-decode encoded-length refusal in `dispatch_put_blob` must
+    /// not swallow a large but LEGAL payload on its way to being cheap. This first proves a
+    /// blob just under `MAX_BLOB_BYTES` still stores — a real PNG header (`probe` only reads
+    /// the first ~24 bytes; the tail can be anything) padded out with trailing bytes — then
+    /// proves a base64 string over the ENCODED-length ceiling is refused before it is ever
+    /// base64-decoded: `data` here is deliberately not even valid base64, because the
+    /// encoded-length check must run, and refuse, before decoding is attempted at all.
+    #[test]
+    fn blob_put_refuses_an_oversized_encoded_payload_before_decoding() {
+        let mut server = test_server();
+        server.handle(initialize(1));
+
+        let mut near_max = TEST_PNG_1X1.to_vec();
+        near_max.resize(crate::blob::MAX_BLOB_BYTES - 1, 0u8);
+        let out = server.handle(msg(
+            2,
+            Request::PutBlob {
+                data: base64_encode(&near_max),
+            },
+        ));
+        match expect_result(&out) {
+            Response::BlobStored { size, .. } => {
+                assert_eq!(size, near_max.len() as u64);
+            }
+            other => panic!("expected a stored blob just under MAX_BLOB_BYTES, got {other:?}"),
+        }
+
+        let max_encoded_len = crate::blob::MAX_BLOB_BYTES * 4 / 3 + 4;
+        let oversized_encoded = "A".repeat(max_encoded_len + 1);
+        let out = server.handle(msg(
+            3,
+            Request::PutBlob {
+                data: oversized_encoded.clone(),
+            },
+        ));
+        match expect_error(&out) {
+            ErrorData::BadFrame { detail } => {
+                assert!(
+                    detail.contains(&oversized_encoded.len().to_string()),
+                    "detail must name the encoded length: {detail}"
+                );
+                assert!(
+                    detail.contains(&max_encoded_len.to_string()),
+                    "detail must name the encoded-length ceiling: {detail}"
+                );
+                assert!(
+                    detail.contains(&crate::blob::MAX_BLOB_BYTES.to_string()),
+                    "detail must still name the underlying MAX_BLOB_BYTES limit: {detail}"
+                );
+            }
+            other => panic!("expected BadFrame, got {other:?}"),
+        }
+        assert_eq!(expect_error_code(&out), -32600);
+    }
+
     /// Refusal row 3: a header the prober does not recognise (here, a structurally valid PNG
     /// with a nonsensical zero width) is `BadFrame { detail: "unsupported image format" }` —
     /// deliberately NOT `-32005 Storage`, per spec §2.4: nothing failed, the input was wrong.
@@ -5512,6 +5590,28 @@ mod tests {
             other => panic!("expected BlobStored, got {other:?}"),
         };
 
+        // Finding 9 (review): `count() == 1` alone cannot see an `INSERT OR REPLACE` that
+        // deletes and reinserts the row — the count is the same either way. Poison
+        // `created_at` with a sentinel no real clock would produce; a genuine no-op leaves it
+        // untouched, while a delete-and-reinsert would overwrite it with the store's clock.
+        const SENTINEL_CREATED_AT: i64 = -999_999;
+        let rowid_1: i64 = {
+            let conn = server.store.as_ref().unwrap().conn_for_test();
+            let rowid = conn
+                .query_row(
+                    "SELECT rowid FROM blobs WHERE hash = ?1",
+                    rusqlite::params![hash_1.as_str()],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            conn.execute(
+                "UPDATE blobs SET created_at = ?1 WHERE hash = ?2",
+                rusqlite::params![SENTINEL_CREATED_AT, hash_1.as_str()],
+            )
+            .unwrap();
+            rowid
+        };
+
         let second = server.handle(msg(
             3,
             Request::PutBlob {
@@ -5527,18 +5627,41 @@ mod tests {
             "re-putting the same bytes must mint the same hash"
         );
 
-        let count: i64 = server
-            .store
-            .as_ref()
-            .unwrap()
-            .conn_for_test()
-            .query_row(
-                "SELECT count(*) FROM blobs WHERE hash = ?1",
-                rusqlite::params![hash_1.as_str()],
-                |row| row.get(0),
-            )
-            .unwrap();
+        let (count, rowid_2, created_at_2): (i64, i64, i64) = {
+            let conn = server.store.as_ref().unwrap().conn_for_test();
+            let count = conn
+                .query_row(
+                    "SELECT count(*) FROM blobs WHERE hash = ?1",
+                    rusqlite::params![hash_1.as_str()],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            let rowid = conn
+                .query_row(
+                    "SELECT rowid FROM blobs WHERE hash = ?1",
+                    rusqlite::params![hash_1.as_str()],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            let created_at = conn
+                .query_row(
+                    "SELECT created_at FROM blobs WHERE hash = ?1",
+                    rusqlite::params![hash_1.as_str()],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            (count, rowid, created_at)
+        };
         assert_eq!(count, 1, "re-putting must not mint a second row");
+        assert_eq!(
+            rowid_1, rowid_2,
+            "re-putting the same hash must not delete and reinsert the row"
+        );
+        assert_eq!(
+            created_at_2, SENTINEL_CREATED_AT,
+            "re-putting the same hash must leave the existing row's created_at untouched — \
+             INSERT OR REPLACE would delete and reinsert, overwriting the sentinel"
+        );
     }
 
     /// Test 7: the outbound half of Global Constraint 6 — a hand-built server that does not

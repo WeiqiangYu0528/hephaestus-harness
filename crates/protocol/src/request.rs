@@ -675,6 +675,26 @@ mod tests {
         assert_eq!(keys, vec!["at", "body"]);
     }
 
+    /// Finding 4 (review): `HiddenFilter`'s wire spelling was unpinned — nothing asserted the
+    /// exact strings a client must send/match on `session/list.hidden`. Same shape as
+    /// `session_error_kinds_round_trip` (`error.rs`): serialize each variant, assert the exact
+    /// literal, then round-trip it back.
+    #[test]
+    fn hidden_filter_wire_spellings_are_pinned() {
+        let variants = [
+            (HiddenFilter::Exclude, "exclude"),
+            (HiddenFilter::Include, "include"),
+            (HiddenFilter::Only, "only"),
+        ];
+
+        for (variant, expected) in variants {
+            let json = serde_json::to_value(variant).unwrap();
+            assert_eq!(json, serde_json::Value::String(expected.to_string()));
+            let round_tripped: HiddenFilter = serde_json::from_value(json).unwrap();
+            assert_eq!(round_tripped, variant);
+        }
+    }
+
     /// `None` for `initialize`, `session/list`, `session/create`, and `approval/respond` —
     /// these structurally carry no `SessionId` (see the doc comment on `Request::session`).
     /// `Some` for every other variant. This is exhaustive over `all_variants()` deliberately:

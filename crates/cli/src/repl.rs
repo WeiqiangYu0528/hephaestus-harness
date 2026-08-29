@@ -1153,6 +1153,23 @@ mod tests {
         assert!(output.contains("turn submitted"), "{output}");
     }
 
+    /// Finding 10 (review): `--all` was the one `HiddenFilter` value this REPL had no way to
+    /// ask for — `sessions` (default) sends `Exclude`, `sessions --hidden` sends `Only`, and
+    /// now `sessions --all` must send `Include` on the wire, the same round-trip
+    /// `say_uses_turn_submit_when_served` above checks for a different verb.
+    #[test]
+    fn sessions_all_sends_the_include_hidden_filter() {
+        let mut state = v1_state();
+        let script = response_line(1, Outcome::Result(Response::Sessions { sessions: vec![] }));
+        let (result, output, sink) = run_scripted(&mut state, &script, "sessions --all\n");
+
+        assert!(result.is_ok(), "{result:?}");
+        let sent = sink.text();
+        assert!(sent.contains("\"method\":\"session/list\""), "{sent}");
+        assert!(sent.contains("\"hidden\":\"include\""), "{sent}");
+        assert!(output.contains("(no sessions)"), "{output}");
+    }
+
     // Test 8 (brief): with v1 capabilities, `say hi` sends one `log/append` carrying five
     // drafts, and the output contains the pre-core notice.
     #[test]

@@ -2235,6 +2235,88 @@ mod tests {
         assert!(summary.hidden);
     }
 
+    /// Finding 2 (review): the test above pins the END STATE of a successful `hide_session`,
+    /// but two separate transactions landing back-to-back would leave the exact same end
+    /// state — nothing there distinguishes "one transaction" from "two". Pinning atomicity
+    /// structurally means making something fail BETWEEN the `INSERT INTO events` and the
+    /// `UPDATE sessions` inside `commit_batch`, and checking that the first write did not
+    /// survive on its own.
+    ///
+    /// The sabotage: rename the `sessions` table out from under the live connection. The
+    /// `INSERT INTO events` (a different table, untouched by the rename) still succeeds; the
+    /// `UPDATE sessions ...` that follows it in the same `commit_batch` call cannot find its
+    /// target and fails. If those two statements ever ran in separate transactions, the events
+    /// insert would already be committed and would survive the later failure. Because they
+    /// share one transaction, the failed `UPDATE` rolls the whole thing back — including the
+    /// `INSERT` that, taken alone, already succeeded — and the event never lands either. That
+    /// is exactly what this test asserts: a real injection between the two statements, reached
+    /// without any new seam, so the `include_str!`-on-`commit_batch` fallback this task allows
+    /// as a last resort (the "M1 escape") was not needed.
+    #[test]
+    fn hide_session_commit_batch_is_one_transaction_not_two() {
+        let path = temp_db_path();
+        let mut store = SessionStore::open(&path, Box::new(FixedClock::new(1_000))).unwrap();
+        let (session, _) = store.create_session("/repo", "claude", None, None).unwrap();
+
+        let events_before: i64 = store
+            .conn
+            .query_row(
+                "SELECT count(*) FROM events WHERE session = ?1",
+                params![session.as_str()],
+                |row| row.get(0),
+            )
+            .unwrap();
+
+        // `sessions` is gone; `events` is not. `commit_batch`'s INSERT still succeeds, its
+        // UPDATE cannot.
+        store
+            .conn
+            .execute_batch("ALTER TABLE sessions RENAME TO sessions_renamed_away;")
+            .unwrap();
+
+        let err = store.hide_session(&session).unwrap_err();
+        match err {
+            StoreError::Poisoned { session: s, .. } => assert_eq!(s, session),
+            other => {
+                panic!("expected Poisoned (ahead-of-disk after a failed commit), got {other:?}")
+            }
+        }
+
+        // Put the table back so we can read what actually landed on disk.
+        store
+            .conn
+            .execute_batch("ALTER TABLE sessions_renamed_away RENAME TO sessions;")
+            .unwrap();
+
+        let events_after: i64 = store
+            .conn
+            .query_row(
+                "SELECT count(*) FROM events WHERE session = ?1",
+                params![session.as_str()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            events_after, events_before,
+            "the session_hidden INSERT ran inside the same transaction as the failed UPDATE \
+             sessions and must have rolled back with it — a two-transaction implementation \
+             would have let it survive on its own"
+        );
+
+        let hidden_at: Option<i64> = store
+            .conn
+            .query_row(
+                "SELECT hidden_at FROM sessions WHERE id = ?1",
+                params![session.as_str()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(
+            hidden_at.is_none(),
+            "hidden_at must not have been set by the rolled-back transaction either"
+        );
+    }
+
     /// Task 12 test 3: the common case — hiding a session that is already closed. `append`'s
     /// closed guard does not apply to `hide_session`, which is a separate narrow mutator.
     #[test]
@@ -2271,12 +2353,25 @@ mod tests {
 
         // Direction 2: not resident is loaded on demand, then evicted again — and loading (not
         // resuming) means crash recovery never runs, so the log gains EXACTLY one event.
+        //
+        // Finding 3 (review): the fixture below ends mid-turn (no `TurnEnded`) specifically so
+        // that `resume` — which runs `repair` — WOULD append something over it. That is proved
+        // below, on an independently-built second copy of the exact same fixture (same clock,
+        // same steps, so the same session id), BEFORE trusting the "`load` appended nothing but
+        // the SessionHidden itself" assertion: without that control, an already-inert fixture
+        // would make this test pass regardless of whether `load` or `resume` ran underneath
+        // `hide_session`.
         {
-            let path = temp_db_path();
-            let session = {
-                let mut store =
-                    SessionStore::open(&path, Box::new(FixedClock::new(1_000))).unwrap();
+            fn build_mid_turn_fixture(path: &Path) -> SessionId {
+                let mut store = SessionStore::open(path, Box::new(FixedClock::new(1_000))).unwrap();
                 let (session, _) = store.create_session("/repo", "claude", None, None).unwrap();
+                // Deliberately NOT just "ends mid-turn": `validate()`'s own `UnclosedTurn`
+                // exempts a turn that is the last one in the log (`in_flight_turn_is_not_a_
+                // violation`, recovery.rs's own doc comment on `LogViolation::UnclosedTurn`) —
+                // an in-flight turn is fine, not something `repair` would ever touch. What
+                // DOES survive that exemption is a call dispatched but never resulted
+                // (`LogViolation::UnansweredCall`, no such carve-out), which is exactly the
+                // structural defect this fixture needs `resume` to find and repair.
                 store
                     .append(
                         &session,
@@ -2284,12 +2379,44 @@ mod tests {
                             preamble_draft(1),
                             turn_started_draft(2, 0),
                             step_started_draft(3, StepId::new(0, 0)),
+                            assistant_message_draft(
+                                4,
+                                StepId::new(0, 0),
+                                vec![tool_call_ref("t1", 0)],
+                            ),
+                            dispatch_draft(5, "t1", StepId::new(0, 0), 0),
+                            // `t1` never answers.
                         ],
                     )
                     .unwrap();
                 session
                 // dropped: nothing resident in a fresh process
-            };
+            }
+
+            let path = temp_db_path();
+            let session = build_mid_turn_fixture(&path);
+
+            // The discriminating control: an independently-built copy of the identical
+            // fixture, run through `resume` instead of `hide_session`, must actually repair
+            // something.
+            let control_path = temp_db_path();
+            let control_session = build_mid_turn_fixture(&control_path);
+            assert_eq!(
+                control_session, session,
+                "both fixtures are built the same way off the same fixed clock — they must \
+                 mint the same session id, or this isn't actually the same fixture"
+            );
+            {
+                let mut control_store =
+                    SessionStore::open(&control_path, Box::new(FixedClock::new(1_500))).unwrap();
+                let (_, actions) = control_store.resume(&control_session).unwrap();
+                assert!(
+                    !actions.is_empty(),
+                    "the fixture must be strong enough for `resume` to actually repair \
+                     something (an unclosed turn) — otherwise the assertion below, that `load` \
+                     appends nothing beyond the SessionHidden itself, proves nothing"
+                );
+            }
 
             let mut fresh_store =
                 SessionStore::open(&path, Box::new(FixedClock::new(2_000))).unwrap();
@@ -2311,19 +2438,27 @@ mod tests {
                 "a session not resident before hide_session must be evicted again after"
             );
 
-            let event_count_after: i64 = fresh_store
-                .conn
-                .query_row(
-                    "SELECT count(*) FROM events WHERE session = ?1",
-                    params![session.as_str()],
-                    |row| row.get(0),
-                )
-                .unwrap();
+            let kinds_after: Vec<String> = {
+                let mut stmt = fresh_store
+                    .conn
+                    .prepare("SELECT kind FROM events WHERE session = ?1 ORDER BY seq")
+                    .unwrap();
+                stmt.query_map(params![session.as_str()], |row| row.get(0))
+                    .unwrap()
+                    .map(|r| r.unwrap())
+                    .collect()
+            };
             assert_eq!(
-                event_count_after,
+                kinds_after.len() as i64,
                 event_count_before + 1,
                 "load (not resume) ran: the log gained exactly one event, the session_hidden \
                  itself — no crash recovery repaired anything"
+            );
+            assert_eq!(
+                kinds_after.last().map(String::as_str),
+                Some("session_hidden"),
+                "the one event the log gained must be the SessionHidden itself, not a repair \
+                 action"
             );
         }
     }
@@ -2397,8 +2532,51 @@ mod tests {
         let bytes = b"pretend-png-bytes";
 
         store.put_blob(&hash, "image/png", 10, 20, bytes).unwrap();
+
+        let rowid_1: i64 = store
+            .conn
+            .query_row(
+                "SELECT rowid FROM blobs WHERE hash = ?1",
+                params![hash.as_str()],
+                |row| row.get(0),
+            )
+            .unwrap();
+
+        // Finding 9 (review): re-putting the same bytes must be a true no-op on the EXISTING
+        // row, not a delete-and-reinsert (`INSERT OR REPLACE`) that happens to leave the same
+        // `count() == 1` — the old assertion — and could even, by SQLite's ordinary
+        // `rowid = MAX(rowid)+1` reuse when this is the only row, coincidentally land on the
+        // same rowid too. Poison `created_at` with a sentinel no real clock would ever
+        // produce: if the second `put_blob` call is a genuine no-op (`INSERT OR IGNORE`'s
+        // conflict-does-nothing), the sentinel survives untouched; if it ever deletes and
+        // reinserts the row, `created_at` reverts to whatever the clock says instead.
+        const SENTINEL_CREATED_AT: i64 = -999_999;
+        store
+            .conn
+            .execute(
+                "UPDATE blobs SET created_at = ?1 WHERE hash = ?2",
+                params![SENTINEL_CREATED_AT, hash.as_str()],
+            )
+            .unwrap();
+
         store.put_blob(&hash, "image/png", 10, 20, bytes).unwrap();
 
+        let rowid_2: i64 = store
+            .conn
+            .query_row(
+                "SELECT rowid FROM blobs WHERE hash = ?1",
+                params![hash.as_str()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let created_at_2: i64 = store
+            .conn
+            .query_row(
+                "SELECT created_at FROM blobs WHERE hash = ?1",
+                params![hash.as_str()],
+                |row| row.get(0),
+            )
+            .unwrap();
         let count: i64 = store
             .conn
             .query_row(
@@ -2407,9 +2585,20 @@ mod tests {
                 |row| row.get(0),
             )
             .unwrap();
+
         assert_eq!(
             count, 1,
             "re-putting the same hash must not mint a second row"
+        );
+        assert_eq!(
+            rowid_1, rowid_2,
+            "re-putting the same hash must not delete and reinsert the row"
+        );
+        assert_eq!(
+            created_at_2, SENTINEL_CREATED_AT,
+            "re-putting the same hash must leave the existing row's created_at untouched — \
+             INSERT OR REPLACE would delete and reinsert, overwriting the sentinel with the \
+             clock's current value"
         );
     }
 
@@ -3157,6 +3346,78 @@ mod tests {
                 );
             }
             other => panic!("expected Inconsistent, got {other:?}"),
+        }
+    }
+
+    /// Finding 5 (review): `load`'s `hidden_at`-vs-log tripwire (the
+    /// `observed_hidden != hidden_at.is_some()` check, same style as the `next_seq`/`last_turn`/
+    /// `last_step` drift checks above) had no test forcing the two sides to disagree. Both
+    /// directions: a hidden session whose `hidden_at` was cleared underneath it, and a
+    /// never-hidden session whose `hidden_at` was set underneath it.
+    #[test]
+    fn load_rejects_hidden_at_disagreeing_with_the_log() {
+        // Direction 1: `SessionHidden` is in the log, but `hidden_at` was cleared underneath it.
+        {
+            let path = temp_db_path();
+            let session = {
+                let mut store =
+                    SessionStore::open(&path, Box::new(FixedClock::new(1_000))).unwrap();
+                let (session, _) = store.create_session("/repo", "claude", None, None).unwrap();
+                store.hide_session(&session).unwrap();
+                store
+                    .conn
+                    .execute(
+                        "UPDATE sessions SET hidden_at = NULL WHERE id = ?1",
+                        params![session.as_str()],
+                    )
+                    .unwrap();
+                session
+            };
+
+            let mut fresh_store =
+                SessionStore::open(&path, Box::new(FixedClock::new(2_000))).unwrap();
+            match fresh_store.load(&session).unwrap_err() {
+                StoreError::Inconsistent { session: s, detail } => {
+                    assert_eq!(s, session);
+                    assert!(
+                        detail.contains("hidden_at"),
+                        "expected a hidden_at detail in {detail:?}"
+                    );
+                }
+                other => panic!("expected Inconsistent, got {other:?}"),
+            }
+        }
+
+        // Direction 2 (the converse): never hidden — no `SessionHidden` event — but
+        // `hidden_at` was set underneath it.
+        {
+            let path = temp_db_path();
+            let session = {
+                let mut store =
+                    SessionStore::open(&path, Box::new(FixedClock::new(1_000))).unwrap();
+                let (session, _) = store.create_session("/repo", "claude", None, None).unwrap();
+                store
+                    .conn
+                    .execute(
+                        "UPDATE sessions SET hidden_at = 1234 WHERE id = ?1",
+                        params![session.as_str()],
+                    )
+                    .unwrap();
+                session
+            };
+
+            let mut fresh_store =
+                SessionStore::open(&path, Box::new(FixedClock::new(2_000))).unwrap();
+            match fresh_store.load(&session).unwrap_err() {
+                StoreError::Inconsistent { session: s, detail } => {
+                    assert_eq!(s, session);
+                    assert!(
+                        detail.contains("hidden_at"),
+                        "expected a hidden_at detail in {detail:?}"
+                    );
+                }
+                other => panic!("expected Inconsistent, got {other:?}"),
+            }
         }
     }
 

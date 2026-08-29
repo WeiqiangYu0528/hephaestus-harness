@@ -311,17 +311,25 @@ this spec ships the refusal loudly rather than silently queueing.
 
 ### 2.3 One connection at a time in v1
 
-> **Ruling: exactly one admitted WebSocket connection at a time. A second is admitted through
+> **Ruling: ~~exactly one admitted WebSocket connection at a time. A second is admitted through
 > the fence and the secret check, upgraded, and then closed immediately with WebSocket close
-> code `1013` (Try Again Later) and a reason naming the stage that removes the limit. Static
+> code `1013` (Try Again Later) and a reason naming the stage that removes the limit.~~ Static
 > asset requests are unaffected and stay concurrent.**
 
-Mechanism: an `AtomicBool` busy flag. The handshake thread does a
-`compare_exchange(false, true)` *after* the fence and the secret check and *before* writing the
-`101`; on failure it writes the `101` anyway and immediately sends `Close(1013, reason)`. The
-dispatch thread clears the flag when `serve` returns. `compare_exchange` makes the admission
-decision exact — no rendezvous-channel race about whether the dispatch thread happens to be
-blocked in `recv` at that instant.
+> **Amended 2026-08-27 (protocol-amendments-gui-plan.md Task 4).** The struck sentence is false:
+> Task 4 deleted the `AtomicBool` busy flag and the `1013` refusal outright, the same change
+> §2.2's amendment above records. Every connection that passes the fence and the secret check is
+> now admitted with `101` — there is no second-admission refusal left for the TUI or the browser
+> to hit. §2.2's amendment carries the full mechanism and its limit: `Listener::run` still drives
+> `server::transport::serve` for one admitted connection at a time, so admission is unconditional
+> but concurrent *service* of several admitted connections is not yet built.
+
+Mechanism (v1; superseded by the amendment above): an `AtomicBool` busy flag. The handshake
+thread does a `compare_exchange(false, true)` *after* the fence and the secret check and
+*before* writing the `101`; on failure it writes the `101` anyway and immediately sends
+`Close(1013, reason)`. The dispatch thread clears the flag when `serve` returns.
+`compare_exchange` makes the admission decision exact — no rendezvous-channel race about
+whether the dispatch thread happens to be blocked in `recv` at that instant.
 
 > **Amendment A34 (adversarial review 2026-08-24, compile-tested; applied 2026-08-25).** "One
 > at a time" is a property of *one* `Listener::run` call, and the receiver is what bounds the
@@ -764,8 +772,12 @@ because no browser is ever meant to reach it. We cannot: the browser *is* the cl
 |---|---|
 | Fence failure (Host/Origin/Sec-Fetch-Site) | `403 Forbidden`, `Connection: close`, `Content-Type: text/plain`, body `forbidden`. No detail about which check failed. Byte-for-byte deepseek's answer (`connection/src/index.ts:165-169`, and the hand-written upgrade rejection at `websocket-downlink.ts:144-153`). |
 | Missing or wrong secret on `/rpc` | `403 Forbidden`, same body. **Not `401`** — `401` invites the browser's native credential dialog, which cannot supply this credential and which the user cannot dismiss usefully. opencode returns `401` + `WWW-Authenticate: Basic realm="Secure Area"` (`authorization.ts:13-14, 48-51`) because its scheme *is* HTTP Basic; ours is not. |
-| Busy (§2.3) | `101`, then `Close(1013, …)` |
+| ~~Busy (§2.3)~~ | ~~`101`, then `Close(1013, …)`~~ |
 | Head too large / malformed / timeout | `431` / `400` / silent close |
+
+> **Amended 2026-08-27 (protocol-amendments-gui-plan.md Task 4).** The struck row is gone: Task
+> 4 deleted the busy-connection refusal (§2.2's, §2.3's amendments). A second connection is no
+> longer refused at admission — it receives `101` like the first, per §2.3's amendment above.
 
 Every rejection is counted and logged to the daemon log with the peer port, the failed check,
 and no header values. openclaw audit-logs its rejections the same way; hermes logs the reason
@@ -1700,12 +1712,15 @@ GET /rpc  Origin: https://evil.com           → 403 forbidden
 GET /rpc  Sec-WebSocket-Protocol: hephaestus.v1
                                              → 403 forbidden        ← no secret (§5.5)
 GET /rpc  (no Upgrade headers)               → 426 Upgrade Required
-second client, everything valid              → 101, then Close(1013,
-                                                  "busy: one client at a time until
-                                                   multi-client lands (gui.md §8 stage 2)")
 {"jsonrpc":"2.0","id":3,"method":"log/export","params":{…}}
                                              → -32601 method not found   (§9)
 ```
+
+> **Amended 2026-08-27 (protocol-amendments-gui-plan.md Task 4).** This trace used to include a
+> sixth line: `second client, everything valid → 101, then Close(1013, "busy: one client at a
+> time until multi-client lands (gui.md §8 stage 2)")`. Task 4 deleted that refusal (§2.2's,
+> §2.3's amendments); a second connection now gets the same `101` the first one does, so it is
+> no longer a rejection and no longer belongs in this list.
 
 ---
 
@@ -1761,8 +1776,14 @@ there (no shared test crate exists).
    empty-table `503` supplies an explicitly empty table (`assets::serve_from(&[], ..)`) or an
    explicitly empty `--assets DIR` (§7.5). A suite that is green only while `web/dist` is
    absent is a suite that cannot survive the bundle being built.
-4. **Busy refusal.** Two clients; the second gets `101` then `Close(1013)`; the first is
-   undisturbed and completes a `log/append` afterwards.
+4. ~~**Busy refusal.** Two clients; the second gets `101` then `Close(1013)`; the first is
+   undisturbed and completes a `log/append` afterwards.~~ **Deleted 2026-08-27
+   (protocol-amendments-gui-plan.md Task 4).** This was
+   `busy_refusal_leaves_the_first_client_undisturbed`; `Listener::run` now admits every
+   connection that passes the fence and the secret check, so there is no second-connection
+   refusal left to prove. `crates/gateway/tests/gateway_e2e.rs` keeps this item's number as a
+   comment marking the deletion rather than renumbering 5–8, so the test file and this list
+   stay aligned.
 5. **Registry lifecycle end to end.** `Listener::bind` → publish → probe returns `Live`
    → drop → the entry is gone. Then: hand-write a record naming a closed port, probe it, assert `Stale`,
    assert `remove_if_unchanged` deletes it.

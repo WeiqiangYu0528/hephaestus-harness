@@ -363,6 +363,20 @@ impl Client {
         }
     }
 
+    /// Finding 8 (review): the counterpart to `read_until` for a property whose failure mode
+    /// is ABSENCE, not a specific later frame — `read_until` on a predicate that never matches
+    /// blocks forever, because nothing else ever arrives to unblock it. Reads every frame up
+    /// to EOF (the server closing its write half for this connection) and returns them all, so
+    /// a caller checks membership in a bounded collection instead of waiting on a frame that
+    /// may never come.
+    fn read_to_eof(&mut self) -> Vec<ServerMessage> {
+        let mut seen = Vec::new();
+        while let Some(frame) = self.read_frame() {
+            seen.push(frame);
+        }
+        seen
+    }
+
     fn initialize_and_read(&mut self, id: u64) {
         self.send(
             id,
@@ -1365,17 +1379,29 @@ fn a_hidden_session_keeps_streaming_to_a_subscribed_connection() {
             other => panic!("expected a response, got {other:?}"),
         }
 
-        // c1 — still subscribed, never told to stop — receives the SessionHidden event as an
-        // ordinary `stream/event`, the same fan-out path any other append uses.
-        let pushed = c1.read_until(|m| {
-            matches!(m, ServerMessage::Notification(n) if matches!(&n.notification, Notification::Event { event, .. } if event.kind() == "session_hidden"))
-        });
+        // c1 — still subscribed, never told to stop — must have received the SessionHidden
+        // event as an ordinary `stream/event`, the same fan-out path any other append uses.
+        //
+        // Finding 8 (review): a `read_until` predicate match here would HANG rather than fail
+        // if this property ever regressed — nothing else would ever arrive on c1's pipe to
+        // unblock it. Bound it structurally using the harness's own deterministic ordering
+        // instead: `dispatch_loop` processes one `Inbound` at a time (`transport.rs`'s
+        // `dispatch_loop`), so `server.handle_inbound` for c2's `DeleteSession` frame — the
+        // response AND every notification it produced, c1's `SessionHidden` push included —
+        // ran and wrote to every destination pipe BEFORE the next inbound message is even
+        // looked at. Reading c2's own `SessionDeleted` response above (`deleted`) already
+        // proves that whole step completed, so whatever c1 was going to receive from this
+        // delete is already sitting in its pipe, written, when we get here. Closing c1's own
+        // write half now drives its connection to disconnect and the server to close its
+        // write half in turn — turning "nothing else arrives" into an EOF `read_to_eof` can
+        // observe, rather than a `read_until` blocking forever on a frame that never comes.
+        c1.hang_up();
+        let after_delete = c1.read_to_eof();
         assert!(
-            pushed.iter().any(|m| matches!(m, ServerMessage::Notification(n) if matches!(&n.notification, Notification::Event { event, .. } if event.kind() == "session_hidden"))),
-            "the subscribed connection must see SessionHidden: {pushed:?}"
+            after_delete.iter().any(|m| matches!(m, ServerMessage::Notification(n) if matches!(&n.notification, Notification::Event { event, .. } if event.kind() == "session_hidden"))),
+            "the subscribed connection must have received SessionHidden before EOF: {after_delete:?}"
         );
 
-        c1.hang_up();
         c2.hang_up();
         dispatch
             .join()

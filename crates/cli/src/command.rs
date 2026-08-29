@@ -26,11 +26,13 @@ pub enum Command {
         /// Model name; defaults to `none`.
         model: String,
     },
-    /// `sessions` | `ls` [`--hidden`] — list sessions. Plain lists the default (visible-only)
-    /// listing; `--hidden` lists ONLY hidden ones (`HiddenFilter::Only`, spec §3.3's "recently
-    /// deleted" view) — the REPL is the conformance tool (cli-crate.md §4.1), so `session/list`
-    /// gaining a required `hidden` filter (Task 18) needs a way to exercise all three values,
-    /// not just the default.
+    /// `sessions` | `ls` [`--hidden` | `--all`] — list sessions. Plain lists the default
+    /// (visible-only) listing (`HiddenFilter::Exclude`); `--hidden` lists ONLY hidden ones
+    /// (`HiddenFilter::Only`, spec §3.3's "recently deleted" view); `--all` lists everything,
+    /// hidden and visible (`HiddenFilter::Include`) — the REPL is the conformance tool
+    /// (cli-crate.md §4.1), so `session/list` gaining a required `hidden` filter (Task 18)
+    /// needs a way to exercise all three values, not just the default (Finding 10, review:
+    /// `--all` was the one `HiddenFilter` value this REPL had no way to ask for at all).
     Sessions {
         /// Which sessions to list.
         hidden: HiddenFilter,
@@ -177,9 +179,12 @@ pub fn parse(line: &str) -> Result<Command, ParseError> {
             Some("--hidden") => Ok(Command::Sessions {
                 hidden: HiddenFilter::Only,
             }),
+            Some("--all") => Ok(Command::Sessions {
+                hidden: HiddenFilter::Include,
+            }),
             Some(_) => Err(ParseError::MissingArgument {
                 verb: "sessions",
-                expected: "no argument, or --hidden",
+                expected: "no argument, --hidden, or --all",
             }),
         },
         "models" => Ok(Command::Models),
@@ -324,7 +329,7 @@ fn parse_wire(rest: &str) -> Result<Command, ParseError> {
 pub const HELP: &str = "\
 Commands:
   new [cwd] [model]           start a session (cwd defaults to '.', model to 'none')
-  sessions | ls [--hidden]      list sessions (--hidden lists only hidden ones)
+  sessions | ls [--hidden|--all] list sessions (--hidden: only hidden; --all: hidden and visible)
   models                       list the model roster
   resume <id>                  resume a session
   close                        close the current session
@@ -392,6 +397,18 @@ mod tests {
                 "sessions --hidden",
                 Command::Sessions {
                     hidden: HiddenFilter::Only,
+                },
+            ),
+            (
+                "sessions --all",
+                Command::Sessions {
+                    hidden: HiddenFilter::Include,
+                },
+            ),
+            (
+                "ls --all",
+                Command::Sessions {
+                    hidden: HiddenFilter::Include,
                 },
             ),
             ("models", Command::Models),
@@ -618,15 +635,15 @@ mod tests {
         );
     }
 
-    /// `sessions`/`ls` take no argument except the literal `--hidden`; anything else is
-    /// reported rather than silently ignored.
+    /// `sessions`/`ls` take no argument except the literals `--hidden` and `--all`; anything
+    /// else is reported rather than silently ignored.
     #[test]
     fn sessions_rejects_an_unrecognised_argument() {
         assert_eq!(
-            parse("sessions --all"),
+            parse("sessions --bogus"),
             Err(ParseError::MissingArgument {
                 verb: "sessions",
-                expected: "no argument, or --hidden",
+                expected: "no argument, --hidden, or --all",
             })
         );
     }
