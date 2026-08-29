@@ -5721,6 +5721,224 @@ mod tests {
         }
     }
 
+    // ---- Review-4 F1 (BLOCKING): the production resolver path is covered end to end ----
+    //
+    // `impl BlobSource for SessionStore` (store.rs) and `StoreSink::blobs` (this file) had zero
+    // test coverage before this fix: gutting either to always return `None` still passed every
+    // existing test, because nothing ever drove a real `Provider::shape` call through the real
+    // `StoreSink` seam with a hash a real blob actually sits under. This section closes that
+    // gap with a `Provider` that calls `blobs.get(hash)` itself and records exactly what came
+    // back, so a regression in the resolver is a failing assertion, not a silent `None`.
+
+    /// Records the base64 [`BlobProvingProvider::shape`] resolved through the real
+    /// `StoreSink`/`SessionStore` seam, so the test function can assert on it after the turn
+    /// completes and every borrow has dropped.
+    type RecordedBlobBase64 = Arc<Mutex<Option<String>>>;
+
+    /// A `Provider` whose only job is to prove what `blobs.get` returns through a REAL
+    /// dispatch turn: it walks every surviving `NodeBody::User` content block in `ctx`, and for
+    /// each `ContentBlock::Image` calls `blobs.get(hash)` — the exact call `shape_openai`/
+    /// `shape_anthropic` make in production — recording the resolved base64 into `recorded` and
+    /// echoing it into the shaped body so a bug that silently drops the resolution rather than
+    /// panicking is still visible in `recorded`.
+    struct BlobProvingProvider {
+        recorded: RecordedBlobBase64,
+    }
+
+    impl Provider for BlobProvingProvider {
+        fn name(&self) -> &str {
+            "blob-proving"
+        }
+
+        fn shape(
+            &self,
+            ctx: &hephaestus_events::ModelContext,
+            _params: &RequestParams,
+            blobs: &dyn hephaestus_events::BlobSource,
+        ) -> Result<ShapedRequest, ProviderError> {
+            let mut resolved: Option<String> = None;
+            for node in ctx.nodes() {
+                if let hephaestus_events::NodeBody::User { content } = node.body() {
+                    for block in content {
+                        if let ContentBlock::Image { hash, .. } = block
+                            && let Some(bytes) = blobs.get(hash)
+                        {
+                            resolved = Some(bytes.0);
+                        }
+                    }
+                }
+            }
+            *self.recorded.lock().unwrap() = resolved.clone();
+            Ok(ShapedRequest {
+                body: serde_json::json!({ "resolved_image_b64": resolved }),
+                witness: PrefixWitness {
+                    provider: "blob-proving".to_string(),
+                    model: "blob-proving".to_string(),
+                    system_digest: 0,
+                    tools_digest: 0,
+                    params_digest: 0,
+                    message_digests: vec![],
+                },
+                diagnostics: ShapingDiagnostics::default(),
+            })
+        }
+
+        fn stream<'a>(
+            &'a self,
+            _request: &ShapedRequest,
+        ) -> Result<ProviderStream<'a>, ProviderError> {
+            let script: Vec<Result<ProviderEvent, ProviderError>> = vec![
+                Ok(ProviderEvent::BlockFinished {
+                    block: 0,
+                    content: ContentBlock::text("done"),
+                }),
+                Ok(ProviderEvent::Finished {
+                    stop_reason: hephaestus_events::StopReason::EndTurn,
+                    usage: Some(Usage {
+                        input: 1,
+                        output: 1,
+                        cache_read: 0,
+                        cache_write: 0,
+                    }),
+                    cache: CacheObservation {
+                        hit: false,
+                        unreported: false,
+                    },
+                }),
+            ];
+            Ok(Box::new(script.into_iter()))
+        }
+    }
+
+    /// `AgentIngredients` wiring [`BlobProvingProvider`] — same shape as `EchoIngredients`,
+    /// plus the shared recording slot.
+    struct BlobProvingIngredients {
+        recorded: RecordedBlobBase64,
+    }
+
+    impl AgentIngredients for BlobProvingIngredients {
+        fn build(
+            &self,
+            cwd: &Path,
+            _model: &str,
+        ) -> Result<
+            (
+                Vec<Box<dyn Provider>>,
+                Vec<Box<dyn Tool>>,
+                Box<dyn Policy>,
+                Box<dyn Approver>,
+                SessionConfig,
+            ),
+            String,
+        > {
+            Ok((
+                vec![Box::new(BlobProvingProvider {
+                    recorded: Arc::clone(&self.recorded),
+                })],
+                hephaestus_core::catalog(),
+                Box::new(AllowlistPolicy::v1()),
+                Box::new(DenyingApprover),
+                SessionConfig {
+                    cwd: cwd.to_path_buf(),
+                    params: RequestParams {
+                        model: "blob-proving".to_string(),
+                        max_output_tokens: 1024,
+                        temperature: None,
+                        top_p: None,
+                        stop_sequences: vec![],
+                    },
+                    eviction_dir: cwd.join(".hephaestus-evicted"),
+                    drain_mode: hephaestus_events::DrainMode::OneAtATime,
+                },
+            ))
+        }
+
+        fn roster(&self) -> Vec<ModelProfileView> {
+            vec![]
+        }
+    }
+
+    /// The end-to-end proof: `blob/put` a real PNG over `handle`, `log/append` a `UserMessage`
+    /// carrying `ContentBlock::Image { hash, .. }` at a DIFFERENT slot than the turn's own
+    /// step-0 submission (so the two coexist at the same `StepId` with no `SurfaceKey`
+    /// collision — `run_turn` unconditionally writes the submitted `content` to
+    /// `StepId::new(0, 0)` slot 0), then `turn/submit` a plain-text turn. `BlobProvingProvider`'s
+    /// `shape` reaches the image through `ctx`, calls `blobs.get(hash)` — routed through the
+    /// real `StoreSink::blobs()` -> `SessionStore` (the exact `impl BlobSource for SessionStore`
+    /// this fix targets) — and records what came back. Gutting either to always return `None`
+    /// would make this test's final assertion fail while leaving every pre-existing test green.
+    #[test]
+    fn stored_blob_bytes_reach_a_provider_through_the_store_sink() {
+        let recorded: RecordedBlobBase64 = Arc::new(Mutex::new(None));
+        let mut server = Server::with_ingredients(
+            SessionStore::open(Path::new(":memory:"), Box::new(FixedClock::new(1_000))).unwrap(),
+            Box::new(BlobProvingIngredients {
+                recorded: Arc::clone(&recorded),
+            }),
+            Box::new(hephaestus_core::FixedClock::new(0)),
+        );
+        server.handle(initialize(1));
+        let session = expect_session_created_with_real_cwd(&mut server, 2);
+
+        let put_out = server.handle(msg(
+            3,
+            Request::PutBlob {
+                data: base64_encode(TEST_PNG_1X1),
+            },
+        ));
+        let hash = match expect_result(&put_out) {
+            Response::BlobStored { hash, .. } => hash,
+            other => panic!("expected BlobStored, got {other:?}"),
+        };
+
+        let append_out = server.handle(msg(
+            4,
+            Request::Append {
+                session: session.clone(),
+                events: vec![EventDraft {
+                    at: Timestamp(2),
+                    body: EventBody::Surface(SurfaceEvent::UserMessage(UserMessage {
+                        step: StepId::new(0, 0),
+                        slot: 1,
+                        origin: UserOrigin::Human,
+                        content: vec![ContentBlock::Image {
+                            hash: hash.clone(),
+                            mime: "image/png".to_string(),
+                            width: 1,
+                            height: 1,
+                        }],
+                    })),
+                }],
+            },
+        ));
+        match expect_result(&append_out) {
+            Response::Appended { .. } => {}
+            other => panic!("expected Appended, got {other:?}"),
+        }
+
+        let submit_out = server.handle(msg(
+            5,
+            Request::SubmitTurn {
+                session: session.clone(),
+                content: vec![ContentBlock::text("look at the image")],
+            },
+        ));
+        match expect_result(&submit_out) {
+            Response::TurnSubmitted { reason, .. } => {
+                assert_eq!(reason, TurnEndReason::Completed);
+            }
+            other => panic!("expected TurnSubmitted, got {other:?}"),
+        }
+
+        let expected_b64 = base64::engine::general_purpose::STANDARD.encode(TEST_PNG_1X1);
+        assert_eq!(
+            recorded.lock().unwrap().as_deref(),
+            Some(expected_b64.as_str()),
+            "the exact base64 of the stored PNG must reach the provider through StoreSink/\
+             SessionStore's BlobSource impl"
+        );
+    }
+
     // ---- Task 18: `session/delete` and the `HiddenFilter` listing ----
 
     /// Test 1: `session/delete` appends exactly one `SessionHidden` event, pushed as a

@@ -1092,12 +1092,26 @@ pub fn render_chat_item(item: &ChatItem, current_session: Option<&str>) -> Vec<L
             }
             lines
         }
-        ChatItem::OriginNote { origin, text } => {
+        ChatItem::OriginNote {
+            origin,
+            text,
+            images,
+        } => {
             let first = text.lines().next().unwrap_or("");
-            vec![Line::from(Span::styled(
+            let mut lines = vec![Line::from(Span::styled(
                 format!("· {}: {first}", user_origin_tag(*origin)),
                 dim(),
-            ))]
+            ))];
+            // Review-4 F6: an image-only origin note (no `first` line worth showing) must
+            // still render something — one placeholder line per image, the same convention
+            // `ChatItem::User`/`Assistant` already use (Task 19).
+            for image in images {
+                lines.push(Line::from(Span::styled(
+                    format!("[image {}×{} {}]", image.width, image.height, image.mime),
+                    dim(),
+                )));
+            }
+            lines
         }
         ChatItem::Assistant {
             thinking,
@@ -2485,10 +2499,30 @@ mod tests {
         let item = crate::chat::ChatItem::OriginNote {
             origin: UserOrigin::FollowUp,
             text: "queued follow-up".to_string(),
+            images: Vec::new(),
         };
         let lines = render_chat_item(&item, None);
         assert_eq!(lines.len(), 1);
         assert_eq!(line_text(&lines[0]), "· follow_up: queued follow-up");
+    }
+
+    /// Review-4 F6: an image-only origin note must render its image placeholder, not just an
+    /// empty labeled line.
+    #[test]
+    fn origin_note_with_an_image_renders_a_placeholder_line() {
+        let item = crate::chat::ChatItem::OriginNote {
+            origin: UserOrigin::FollowUp,
+            text: String::new(),
+            images: vec![crate::chat::ChatImage {
+                mime: "image/png".to_string(),
+                width: 800,
+                height: 600,
+            }],
+        };
+        let lines = render_chat_item(&item, None);
+        assert_eq!(lines.len(), 2);
+        assert_eq!(line_text(&lines[0]), "· follow_up: ");
+        assert_eq!(line_text(&lines[1]), "[image 800×600 image/png]");
     }
 
     #[test]

@@ -598,10 +598,16 @@ fn the_openai_coalescing_merge_handles_string_and_array_in_both_orders() {
     }
 
     // Case 4: array ∥ array — two image-bearing messages coalescing, images kept in surface
-    // order (existing message's image first, then the new one's).
+    // order (existing message's image first, then the new one's). Review-4 F3: the two
+    // images are DISTINCT hashes/mimes (`ctx_two_messages_both_images` no longer shares one
+    // hash between them), so asserting the exact data URLs in order actually pins the order
+    // — swapping the `extend` calls in `merge_openai_content` would flip them and fail here.
     {
         let ctx = ctx_two_messages_both_images();
-        let shaped = shape_openai(&ctx, &params(), &config(), &blobs()).unwrap();
+        let blobs_both = FixtureBlobs::empty()
+            .with(BlobHash::new("deadbeef"), "aW1hZ2U=")
+            .with(BlobHash::new("cafef00d"), "c2Vjb25kLWltYWdl");
+        let shaped = shape_openai(&ctx, &params(), &config(), &blobs_both).unwrap();
         let messages = shaped.body["messages"].as_array().unwrap();
         let user = messages.iter().find(|m| m["role"] == "user").unwrap();
         let parts = user["content"]
@@ -614,7 +620,15 @@ fn the_openai_coalescing_merge_handles_string_and_array_in_both_orders() {
         );
         assert_eq!(parts[0]["type"], "text");
         assert_eq!(parts[1]["type"], "image_url");
+        assert_eq!(
+            parts[1]["image_url"]["url"], "data:image/png;base64,aW1hZ2U=",
+            "the FIRST message's image must come first: {parts:?}"
+        );
         assert_eq!(parts[2]["type"], "image_url");
+        assert_eq!(
+            parts[2]["image_url"]["url"], "data:image/jpeg;base64,c2Vjb25kLWltYWdl",
+            "the SECOND message's image must come second: {parts:?}"
+        );
     }
 }
 
@@ -640,6 +654,45 @@ fn an_image_in_an_openai_tool_message_is_dropped_and_counted_unsupported() {
     assert_eq!(shaped.diagnostics.image_dropped_unresolved, 0);
 }
 
+// Review-4 F4 (BLOCKING): before this fix, `anthropic_content_blocks` treated an `assistant`-
+// position `Image` exactly like a `user`/`tool_result`-position one — resolving it and
+// embedding it as a real base64 `image` block inside `role: "assistant"` content, which
+// Anthropic's Messages API rejects outright (wire-invalid), while `image_dropped_unsupported`
+// stayed 0. providers-crate.md §4.4 rules that BOTH dialects drop and count an assistant image
+// the same way; the OpenAI dialect already did (see the test above) — only Anthropic was
+// wrong. This test proves the fix: the shaped body carries no `"type": "image"` block at all,
+// and the counter reads exactly 1.
+#[test]
+fn an_anthropic_assistant_image_is_dropped_and_counted_unsupported() {
+    let ctx = ctx_assistant_message_with_image();
+    // Deliberately registered and resolvable — proves the block is dropped because of ITS
+    // POSITION, not because the hash happens to be unresolvable (which would instead count
+    // `image_dropped_unresolved`, the wrong counter).
+    let blobs = FixtureBlobs::empty().with(BlobHash::new("assistant-image"), "c2NyZWVuc2hvdA==");
+    let shaped = shape_anthropic(&ctx, &params(), &config(), &blobs).unwrap();
+
+    let messages = shaped.body["messages"].as_array().unwrap();
+    let assistant = messages
+        .iter()
+        .find(|m| m["role"] == "assistant")
+        .expect("an assistant message");
+    let blocks = assistant["content"].as_array().unwrap();
+    assert!(
+        blocks.iter().all(|b| b["type"] != "image"),
+        "no assistant-position content block may be an image (wire-invalid at the Anthropic \
+         API): {blocks:?}"
+    );
+    assert!(
+        blocks
+            .iter()
+            .any(|b| b["type"] == "text" && b["text"] == "here's a screenshot"),
+        "the text alongside the dropped image must still be present: {blocks:?}"
+    );
+
+    assert_eq!(shaped.diagnostics.image_dropped_unsupported, 1);
+    assert_eq!(shaped.diagnostics.image_dropped_unresolved, 0);
+}
+
 // Task 16 test 7: an unresolvable hash is dropped and counted `image_dropped_unresolved` on
 // BOTH dialects — `ctx_with_image()`'s hash is never registered in the empty `FixtureBlobs`
 // used here.
@@ -660,15 +713,82 @@ fn an_unresolvable_hash_is_dropped_and_counted_unresolved_on_both_dialects() {
     let openai = shape_openai(&ctx, &params(), &config(), &FixtureBlobs::empty()).unwrap();
     let messages = openai.body["messages"].as_array().unwrap();
     let user = messages.iter().find(|m| m["role"] == "user").unwrap();
-    // The block was present, so the message still takes the array form — with only the text
-    // part surviving, since the image failed to resolve.
-    let parts = user["content"]
-        .as_array()
-        .expect("the block's presence still forces array form");
-    assert_eq!(parts.len(), 1, "only the text part survives: {parts:?}");
-    assert_eq!(parts[0]["type"], "text");
+    // Review-4 F5: the image failed to resolve and no `image_url` part survives, so the
+    // message builder now falls back to the plain STRING form (restoring the byte-identical
+    // pre-image shape) instead of forcing an array holding only a lone text part — this
+    // assertion used to read `user["content"].as_array()...`, which was the bug F5 fixes:
+    // an unresolvable hash should not be able to switch a text-only message's wire shape.
+    assert_eq!(
+        user["content"],
+        serde_json::json!("what is this a screenshot of?"),
+        "an unresolved image with no surviving image_url must fall back to the string form: \
+         {user:?}"
+    );
     assert_eq!(openai.diagnostics.image_dropped_unresolved, 1);
     assert_eq!(openai.diagnostics.image_dropped_unsupported, 0);
+}
+
+// Review-4 F5 (BLOCKING): an unresolvable hash used to switch a `user` message to the array
+// form even when nothing ends up in it worth an array — down to `"content": []` for an
+// image-only message with no text at all. These two tests pin the fix's two named cases.
+
+/// Image-only, unresolvable: `content` must come back as the plain string form — whatever
+/// `openai_join_text` already produces for empty text (the pre-image code's own behavior for
+/// a message with nothing else in it) — never `"content": []`.
+#[test]
+fn an_openai_image_only_unresolvable_message_falls_back_to_the_string_form() {
+    let ctx = ctx_image_only();
+    let shaped = shape_openai(&ctx, &params(), &config(), &FixtureBlobs::empty()).unwrap();
+    let messages = shaped.body["messages"].as_array().unwrap();
+    let user = messages.iter().find(|m| m["role"] == "user").unwrap();
+    assert_eq!(
+        user["content"],
+        serde_json::json!(""),
+        "an image-only, unresolvable message must fall back to the string form, not \
+         \"content\": []: {user:?}"
+    );
+    assert_eq!(shaped.diagnostics.image_dropped_unresolved, 1);
+    assert_eq!(shaped.diagnostics.image_dropped_unsupported, 0);
+}
+
+/// Text + unresolvable image: the fallback string must be BYTE-EQUAL to the shape of the
+/// exact same text with no image in `content` at all — proving the fallback is not merely "a
+/// string", but the SAME string the no-image code path would have produced.
+#[test]
+fn an_openai_text_plus_unresolvable_image_message_is_byte_equal_to_the_no_image_shape() {
+    let with_image = ctx_with_image();
+    let without_image = ctx_preamble_with_message(
+        "you are a coding agent",
+        &[],
+        "what is this a screenshot of?",
+    );
+
+    let shaped_with_image =
+        shape_openai(&with_image, &params(), &config(), &FixtureBlobs::empty()).unwrap();
+    let shaped_without_image =
+        shape_openai(&without_image, &params(), &config(), &FixtureBlobs::empty()).unwrap();
+
+    let user_with_image = shaped_with_image.body["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["role"] == "user")
+        .unwrap();
+    let user_without_image = shaped_without_image.body["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["role"] == "user")
+        .unwrap();
+
+    assert_eq!(
+        user_with_image["content"], user_without_image["content"],
+        "an unresolvable image alongside text must shape byte-identically to the same text \
+         with no image at all: {user_with_image:?} vs {user_without_image:?}"
+    );
+    assert!(user_with_image["content"].is_string());
+    assert_eq!(shaped_with_image.diagnostics.image_dropped_unresolved, 1);
+    assert_eq!(shaped_with_image.diagnostics.image_dropped_unsupported, 0);
 }
 
 // Task 16 test 8: shaping is still pure relative to its inputs — the same context, params, and

@@ -135,6 +135,11 @@ pub enum ChatItem {
         origin: UserOrigin,
         /// Its text content, joined (rendered as one truncated line).
         text: String,
+        /// Any `ContentBlock::Image`s the message carried (review-4 F6). Without this field
+        /// an image-only `FollowUp`/`ProjectInstructions`/`Synthetic` message rendered its
+        /// label with nothing after it — the origin note's own silent-break case, the same
+        /// gap `User`/`Assistant` were already given `images` to close (Task 19).
+        images: Vec<ChatImage>,
     },
     /// Assistant output: thinking rendered dim/italic before the text (spec §5 (v2)).
     Assistant {
@@ -372,7 +377,11 @@ impl ChatLog {
                         UserOrigin::Human | UserOrigin::Steer => {
                             self.confirm_or_push_user(text, images_of(&m.content))
                         }
-                        origin => self.push(ChatItem::OriginNote { origin, text }),
+                        origin => self.push(ChatItem::OriginNote {
+                            origin,
+                            text,
+                            images: images_of(&m.content),
+                        }),
                     }
                 }
                 SurfaceEvent::AssistantMessage(m) => {
@@ -439,6 +448,15 @@ impl ChatLog {
                         "retry {attempt} in {delay_ms} ms — {}",
                         error.message
                     )));
+                }
+                // Review-4 F7: `RecoveryApplied` used to fold silently into bookkeeping (the
+                // `_ => {}` arm below) — the ONLY client-visible surface for `core`'s recovery
+                // ladder, including a dropped-thinking recovery, was `RecoveryApplied`'s own
+                // `detail` string, and no client rendered it. Reusing `ChatItem::Warning` — the
+                // same item `ErrorOccurred`/`RetryScheduled` above already use — makes ANY
+                // fold-in visible as a one-line subdued notice instead of vanishing.
+                JournalEvent::RecoveryApplied { detail, .. } => {
+                    self.push(ChatItem::Warning(format!("recovery: {detail}")));
                 }
                 // STREAMING (spec §5.6 (v2) + server spec §6.4.2): the server flushes
                 // every event at append-commit time, so StreamDelta journal events arrive
@@ -782,9 +800,47 @@ mod tests {
                 },
                 ChatItem::OriginNote {
                     origin: UserOrigin::ProjectInstructions,
-                    text: "CLAUDE.md says…".to_string()
+                    text: "CLAUDE.md says…".to_string(),
+                    images: Vec::new(),
                 },
             ]
+        );
+    }
+
+    /// Review-4 F6: an image-only `FollowUp`/`ProjectInstructions`/`Synthetic` message used
+    /// to render `· follow_up: ` with nothing after the colon — `OriginNote` had no `images`
+    /// field at all, so `images_of`'s result was simply discarded. `OriginNote` now carries
+    /// `images` exactly like `User`/`Assistant` do (Task 19), so an image-only follow-up
+    /// still shows something.
+    #[test]
+    fn image_only_follow_up_projects_an_origin_note_carrying_the_image() {
+        let mut chat = ChatLog::new();
+        chat.push_event(&event(EventBody::Surface(SurfaceEvent::UserMessage(
+            UserMessage {
+                step: StepId::new(0, 0),
+                slot: 0,
+                origin: UserOrigin::FollowUp,
+                content: vec![ContentBlock::Image {
+                    hash: BlobHash::new("deadbeef"),
+                    mime: "image/png".to_string(),
+                    width: 800,
+                    height: 600,
+                }],
+            },
+        ))));
+        assert_eq!(
+            chat.items(),
+            &[ChatItem::OriginNote {
+                origin: UserOrigin::FollowUp,
+                text: String::new(),
+                images: vec![ChatImage {
+                    mime: "image/png".to_string(),
+                    width: 800,
+                    height: 600,
+                }],
+            }],
+            "an image-only follow-up must carry its image, not render nothing: {:?}",
+            chat.items()
         );
     }
 
@@ -1044,6 +1100,28 @@ mod tests {
                 ChatItem::Warning("retry 2 in 500 ms — provider overloaded".to_string()),
                 ChatItem::Warning("request failed: provider overloaded".to_string()),
             ]
+        );
+    }
+
+    /// Review-4 F7: `JournalEvent::RecoveryApplied` used to fold silently into the "everything
+    /// else is bookkeeping" catch-all — no client rendered it, so `core`'s recovery ladder
+    /// (including a dropped-thinking recovery) had no user-visible surface at all, despite
+    /// providers-crate.md §4.4 saying it is "worth an alert". This test is that surface: a
+    /// `RecoveryApplied` event must now project to a one-line `ChatItem::Warning`, the same
+    /// item `ErrorOccurred`/`RetryScheduled` already use above — the §4.4 sentence has
+    /// somewhere to point since this fix.
+    #[test]
+    fn recovery_applied_is_not_silent() {
+        let mut chat = ChatLog::new();
+        chat.push_event(&event(EventBody::Journal(JournalEvent::RecoveryApplied {
+            recovery: Recovery::Rotate,
+            detail: "switched provider".to_string(),
+        })));
+        assert_eq!(
+            chat.items(),
+            &[ChatItem::Warning("recovery: switched provider".to_string())],
+            "RecoveryApplied must not be silent: {:?}",
+            chat.items()
         );
     }
 

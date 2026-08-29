@@ -483,6 +483,60 @@ pub fn ctx_tool_result_with_image() -> ModelContext {
     log.finish()
 }
 
+/// A `user` message carrying ONLY an `Image` — no text at all. Review-4 F5: pairs with
+/// `FixtureBlobs::empty()` (the hash is never registered) to exercise the "image-only,
+/// unresolvable" failure case the OpenAI message builder's string fallback targets: with
+/// nothing to resolve and no text either, `content` must still come back as the plain string
+/// form (whatever `openai_join_text` already produces for empty text), never `"content": []`.
+pub fn ctx_image_only() -> ModelContext {
+    let step = StepId::new(0, 0);
+    let mut log = Log::new();
+    log.push(preamble("you are a coding agent", vec![]));
+    log.push(EventBody::Surface(SurfaceEvent::UserMessage(UserMessage {
+        step,
+        slot: 0,
+        origin: UserOrigin::Human,
+        content: vec![ContentBlock::Image {
+            hash: BlobHash::new("deadbeef"),
+            mime: "image/png".to_string(),
+            width: 10,
+            height: 10,
+        }],
+    })));
+    log.finish()
+}
+
+/// A plain `AssistantMessage` (no tool calls) carrying text alongside an `Image` — review-4
+/// F4: a well-behaved provider never emits an `Image` in the `assistant` position
+/// (providers-crate.md §4.4), but a malformed or imported log can still contain one
+/// structurally. Hash `"assistant-image"`, never pre-registered in any test's `FixtureBlobs` —
+/// this fixture proves the block is dropped and counted BEFORE resolution is ever attempted,
+/// not merely because the hash happens to be unresolvable.
+pub fn ctx_assistant_message_with_image() -> ModelContext {
+    let step = StepId::new(0, 0);
+    let mut log = Log::new();
+    log.push(preamble("you are a coding agent", vec![]));
+    log.push(user_message(step, 0, UserOrigin::Human, "what do you see?"));
+    log.push(EventBody::Surface(SurfaceEvent::AssistantMessage(
+        AssistantMessage {
+            step,
+            content: vec![
+                ContentBlock::text("here's a screenshot"),
+                ContentBlock::Image {
+                    hash: BlobHash::new("assistant-image"),
+                    mime: "image/png".to_string(),
+                    width: 20,
+                    height: 15,
+                },
+            ],
+            calls: vec![],
+            stop_reason: StopReason::EndTurn,
+            source_deltas: vec![],
+        },
+    )));
+    log.finish()
+}
+
 /// One `Image` block for the OpenAI coalescing-merge fixtures below — same hash for every
 /// caller (`"deadbeef"`, resolved by the tests' own `FixtureBlobs`); only the surrounding text
 /// and message order vary between the four fixtures.
@@ -492,6 +546,20 @@ fn image_block() -> ContentBlock {
         mime: "image/png".to_string(),
         width: 4,
         height: 4,
+    }
+}
+
+/// A SECOND, distinct image block — review-4 F3: `ctx_two_messages_both_images` used to give
+/// both its messages `image_block()`'s own hash, so a bug that swapped the two images' order
+/// through the coalescing merge (`extend`ing the new message's parts before the existing
+/// one's, say) still passed every assertion — both images resolved to the same bytes either
+/// way. A distinct hash/mime here makes the order load-bearing.
+fn second_image_block() -> ContentBlock {
+    ContentBlock::Image {
+        hash: BlobHash::new("cafef00d"),
+        mime: "image/jpeg".to_string(),
+        width: 8,
+        height: 8,
     }
 }
 
@@ -536,7 +604,9 @@ pub fn ctx_two_messages_text_then_image() -> ModelContext {
 
 /// Two consecutive prelude `UserMessage`s, BOTH carrying text and an image — the array∥array
 /// coalescing case, exercising "images kept in surface order" (protocol-amendments-gui.md
-/// §2.6).
+/// §2.6). The two images are DISTINCT (`image_block()` vs `second_image_block()`, review-4
+/// F3): sharing one hash let a swapped-order bug through the coalescing merge pass silently,
+/// since both images resolved to identical bytes either way.
 pub fn ctx_two_messages_both_images() -> ModelContext {
     let step = StepId::new(0, 0);
     let mut log = Log::new();
@@ -551,7 +621,7 @@ pub fn ctx_two_messages_both_images() -> ModelContext {
         step,
         slot: 1,
         origin: UserOrigin::FollowUp,
-        content: vec![ContentBlock::text("second"), image_block()],
+        content: vec![ContentBlock::text("second"), second_image_block()],
     })));
     log.finish()
 }

@@ -246,11 +246,31 @@ fn hoist_thinking(blocks: Vec<Value>) -> Vec<Value> {
     thinking.into_iter().chain(rest).collect()
 }
 
+/// Where `anthropic_content_blocks` is feeding its output — review-4 F4: an `Image` is valid
+/// Anthropic wire content in a `user` message or inside `tool_result.content`, but NOT inside
+/// `assistant` content — Anthropic's API rejects a base64 image block there, and
+/// providers-crate.md §4.4 rules that a well-behaved provider never emits one in that position
+/// anyway (an assistant only ever consumes images; it does not produce them). Before this fix
+/// `anthropic_content_blocks` had no way to tell the two apart, so an `Assistant`-position
+/// `Image` — reachable from an imported or hand-edited log, same as `Thinking` with no
+/// signature — was embedded as a real base64 block, producing a wire-invalid request.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ContentPosition {
+    /// `user` content, or the content nested inside a `tool_result` block — Anthropic accepts
+    /// a real image at both.
+    Resolvable,
+    /// `assistant` content — an `Image` here is dropped and counted
+    /// `image_dropped_unsupported`, the same counter (and the same reasoning) `openai_
+    /// join_text` already uses for the OpenAI-compatible `assistant`/`tool` positions.
+    Assistant,
+}
+
 /// Maps `content` into Anthropic content-block JSON, in ENCOUNTER order — dropping empty text
 /// and unsigned thinking (counted). Thinking is not hoisted here; hoisting happens once per
 /// finished coalesced message (`hoist_thinking`).
 fn anthropic_content_blocks(
     content: &[ContentBlock],
+    position: ContentPosition,
     diagnostics: &mut ShapingDiagnostics,
     blobs: &dyn BlobSource,
 ) -> Vec<Value> {
@@ -286,6 +306,14 @@ fn anthropic_content_blocks(
             // base64 on every request. The rolling breakpoint (marker 3 below, `shape_anthropic`)
             // covers it once the message falls outside the current step, so it is paid once per
             // session rather than once per turn — recorded here, not solved.
+            ContentBlock::Image { .. } if position == ContentPosition::Assistant => {
+                // Review-4 F4: Anthropic's wire has no `image` block inside `assistant`
+                // content — sending one produces a wire-invalid request, not merely an
+                // unwise one. Dropped and counted `image_dropped_unsupported`, unconditionally
+                // (never `image_dropped_unresolved`: this is not about whether the bytes
+                // exist, `user`/`tool_result` positions still resolve those normally).
+                diagnostics.image_dropped_unsupported += 1;
+            }
             ContentBlock::Image { hash, mime, .. } => match blobs.get(hash) {
                 Some(bytes) => {
                     blocks.push(json!({
@@ -319,14 +347,15 @@ fn anthropic_node_blocks(
     match body {
         NodeBody::User { content } => (
             "user",
-            anthropic_content_blocks(content, diagnostics, blobs),
+            anthropic_content_blocks(content, ContentPosition::Resolvable, diagnostics, blobs),
         ),
         NodeBody::ToolResult {
             call,
             content,
             is_error,
         } => {
-            let inner = anthropic_content_blocks(content, diagnostics, blobs);
+            let inner =
+                anthropic_content_blocks(content, ContentPosition::Resolvable, diagnostics, blobs);
             let block = json!({
                 "type": "tool_result",
                 "tool_use_id": call.as_str(),
@@ -336,7 +365,8 @@ fn anthropic_node_blocks(
             ("user", vec![block])
         }
         NodeBody::Assistant { content, calls } => {
-            let mut blocks = anthropic_content_blocks(content, diagnostics, blobs);
+            let mut blocks =
+                anthropic_content_blocks(content, ContentPosition::Assistant, diagnostics, blobs);
             for call in calls {
                 blocks.push(json!({
                     "type": "tool_use",
@@ -568,7 +598,31 @@ fn openai_user_content(
             },
         }
     }
-    Value::Array(parts)
+
+    // Review-4 F5: `has_image` only asks whether `content` NAMED an image, not whether one
+    // actually made it into `parts` — an unresolvable hash still took this branch, so a
+    // message that was really just text (its only image dropped above) used to switch to the
+    // array form anyway, down to `"content": []` when there was no text either. Falling back
+    // to the plain string form here, in exactly this one failure case, restores the
+    // byte-identical pre-image shape. Recomputed from `content` directly rather than calling
+    // `openai_join_text` again: `Thinking`/`Image` were already counted once in the loop
+    // above, and calling it again would double-count them.
+    let has_image_url = parts
+        .iter()
+        .any(|part| part.get("type").and_then(Value::as_str) == Some("image_url"));
+    if has_image_url {
+        Value::Array(parts)
+    } else {
+        let text = content
+            .iter()
+            .filter_map(|block| match block {
+                ContentBlock::Text { text } if !text.is_empty() => Some(text.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        json!(text)
+    }
 }
 
 /// Splits an already-shaped OpenAI `content` value back into its plain text (the whole string,
@@ -624,6 +678,17 @@ fn merge_openai_content(existing: Value, new: Value) -> Value {
         (false, false) => format!("{existing_text}\n{new_text}"),
     };
 
+    // Review-4 F9: this is where the merge's interleaving guarantee is weaker than a single
+    // message's. `openai_user_content` (the single-message path, above) walks `content` in
+    // ENCOUNTER order and can interleave text and image parts however the log actually orders
+    // them. This merge cannot: it has already reduced each side to one joined text string
+    // plus a flat list of image parts (`openai_content_text_and_parts`), so all it can do is
+    // put the one merged text part first and APPEND every image after it, existing side's
+    // images before the new side's. A `[text, image, text, image]` node re-shaped through two
+    // coalesced messages comes out as `[text+text, image, image]` — plan-sanctioned (spec
+    // §2.6: the coalescing merge is defined in terms of joined text plus appended images, not
+    // as a re-interleaving), but worth naming here since it is easy to mistake for a bug when
+    // read next to `openai_user_content`'s own ordering.
     let mut parts = Vec::new();
     if !merged_text.is_empty() {
         parts.push(json!({"type": "text", "text": merged_text}));

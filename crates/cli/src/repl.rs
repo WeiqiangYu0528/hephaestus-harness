@@ -252,9 +252,17 @@ fn require_session<W: Write>(state: &ReplState, output: &mut W) -> Option<Sessio
     }
 }
 
-/// Acts on one parsed `Command`, returning `Ok(true)` for `quit` (the only way `run`'s loop
-/// ends besides EOF) and `Ok(false)` otherwise. `Err` propagates a fatal `ClientError` — see
-/// `is_fatal`.
+/// Review-4 F10 PROVENANCE: mirrors `hephaestus_server::blob::MAX_BLOB_BYTES`
+/// (`crates/server/src/blob.rs`) — the server's own authority on the limit, enforced there
+/// against the DECODED bytes (`dispatch_put_blob`). Duplicated here, not imported: `cli` may
+/// not reach into `server`'s blob-ingest internals for this — the REPL is `blob/put`'s
+/// CLIENT-side conformance tool (cli-crate.md §4.1), and its own local pre-check exists purely
+/// to avoid reading and base64-encoding a file the server will refuse anyway (a 100 MB file
+/// otherwise costs ~677 MB of RSS — the read plus the base64 blow-up — before the server's
+/// own check ever runs). A drift between this copy and the server's real constant only makes
+/// this local refusal fire at the wrong size; the server's own check remains the actual limit.
+const MAX_BLOB_BYTES: u64 = 12 * 1024 * 1024;
+
 /// Minimal standard-alphabet base64 encoder (RFC 4648, padded) for `blob put`'s wire payload —
 /// `PutBlob { data: String }`. Hand-rolled rather than a `base64` dependency: Global Constraint
 /// 14 changes this plan's crate external-dependency boundaries in exactly one declared place —
@@ -286,6 +294,9 @@ fn base64_encode(bytes: &[u8]) -> String {
     out
 }
 
+/// Acts on one parsed `Command`, returning `Ok(true)` for `quit` (the only way `run`'s loop
+/// ends besides EOF) and `Ok(false)` otherwise. `Err` propagates a fatal `ClientError` — see
+/// `is_fatal`.
 fn dispatch<W: Write, CR: BufRead, CW: Write>(
     conn: &mut Connection<CR, CW>,
     state: &mut ReplState,
@@ -820,6 +831,26 @@ fn dispatch<W: Write, CR: BufRead, CW: Write>(
         // `blob/put` (Task 19; the REPL is the conformance tool for a `Blobs` method nothing
         // else in this crate calls — cli-crate.md §4.1, spec Ruling B3a).
         Command::BlobPut { path } => {
+            // Review-4 F10: refuse an oversized file BEFORE reading it — reading, then
+            // base64-encoding, a 100 MB file costs on the order of 677 MB of RSS before the
+            // server's own `MAX_BLOB_BYTES` check ever gets a chance to refuse it. A cheap
+            // `stat` names both sizes and stops here instead.
+            match std::fs::metadata(&path) {
+                Ok(metadata) if metadata.len() > MAX_BLOB_BYTES => {
+                    let _ = writeln!(
+                        output,
+                        "{ERR}{path} is {} bytes, exceeding the {MAX_BLOB_BYTES}-byte blob \
+                         limit — refusing before reading it",
+                        metadata.len()
+                    );
+                    return Ok(false);
+                }
+                Ok(_) => {}
+                Err(io_error) => {
+                    let _ = writeln!(output, "{ERR}cannot read {path}: {io_error}");
+                    return Ok(false);
+                }
+            }
             let bytes = match std::fs::read(&path) {
                 Ok(bytes) => bytes,
                 Err(io_error) => {
@@ -1785,5 +1816,53 @@ mod tests {
             let event: Event = serde_json::from_str(line).expect("line decodes as an Event");
             assert_eq!(event.seq.0, i as u64, "seq must ascend from 0 with no gaps");
         }
+    }
+
+    /// Review-4 F10: `blob put` on a file over `MAX_BLOB_BYTES` must refuse LOCALLY, naming
+    /// both the file's actual size and the limit, before ever calling `std::fs::read` — proven
+    /// here by never wiring a server reply at all (`Connection::new`'s reader is an empty
+    /// `Cursor`): if `dispatch` reached `send`, this test would hang or panic trying to decode
+    /// a reply that was never scripted, rather than merely being slow. The file is created
+    /// SPARSE (`File::set_len`, no actual write) so this test costs no real disk or memory
+    /// for the oversized content — the whole point of the fix is that this file's bytes are
+    /// never read.
+    #[test]
+    fn blob_put_refuses_an_oversized_file_before_reading_it() {
+        let mut state = v1_state();
+        let clock = FixedClock::new(1_700_000_000_000);
+        let mut conn = Connection::new(Cursor::new(Vec::new()), Vec::new());
+        let mut output = SharedBuf::default();
+
+        let dir = TempDir::new("blob-put-oversized");
+        let path = dir.path().join("oversized.bin");
+        let file = std::fs::File::create(&path).expect("create sparse temp file");
+        let oversized_len = MAX_BLOB_BYTES + 1;
+        file.set_len(oversized_len).expect("set sparse file length");
+        drop(file);
+
+        let result = dispatch(
+            &mut conn,
+            &mut state,
+            &clock,
+            &mut output,
+            Command::BlobPut {
+                path: path.to_string_lossy().into_owned(),
+            },
+        );
+
+        assert!(result.is_ok(), "{result:?}");
+        assert!(
+            !result.unwrap(),
+            "an oversized blob put is a local refusal, not `quit`"
+        );
+        let text = output.text();
+        assert!(
+            text.contains(&oversized_len.to_string()),
+            "expected the file's actual size named: {text}"
+        );
+        assert!(
+            text.contains(&MAX_BLOB_BYTES.to_string()),
+            "expected the limit named: {text}"
+        );
     }
 }

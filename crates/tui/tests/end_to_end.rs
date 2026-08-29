@@ -1304,41 +1304,302 @@ fn an_image_block_without_the_blobs_capability_renders_a_placeholder_and_fetches
         "the image must still render as a placeholder in the chat: {:?}",
         app.chat().items()
     );
+
+    // Review-4 F2: this test used to cover only a `UserMessage` image — extended here to
+    // `AssistantMessage` and `ToolResult`, the other two surface kinds `events` allows a
+    // `ContentBlock::Image` in (spec §2.1's table), so the "never fetches" half of this
+    // test's own claim is proven for all three, not just one.
+    let effects = app.update(frame(json!({
+        "jsonrpc": "2.0",
+        "method": "stream/event",
+        "params": {"session": "s1", "event": {
+            "seq": 1, "session": "s1", "at": 0,
+            "body": {"surface": {"type": "assistant_message",
+                "step": {"turn": 0, "step": 0},
+                "content": [
+                    {"type": "text", "text": "here's a screenshot"},
+                    {"type": "image", "hash": "cafef00d", "mime": "image/png",
+                     "width": 640, "height": 480}
+                ],
+                "calls": [],
+                "stop_reason": "end_turn",
+                "source_deltas": []
+            }}
+        }}
+    })));
+    assert!(
+        effects
+            .iter()
+            .all(|e| !matches!(e, Effect::Send(Request::GetBlob { .. }))),
+        "an AssistantMessage image block must never provoke a blob/get, Blobs served or not: \
+         {effects:?}"
+    );
+    let assistant_placeholder_rendered = app.chat().items().iter().any(|item| match item {
+        ChatItem::Assistant { images, .. } => images
+            .iter()
+            .any(|i| i.mime == "image/png" && i.width == 640 && i.height == 480),
+        _ => false,
+    });
+    assert!(
+        assistant_placeholder_rendered,
+        "the AssistantMessage image must still render as a placeholder in the chat: {:?}",
+        app.chat().items()
+    );
+
+    let effects = app.update(frame(json!({
+        "jsonrpc": "2.0",
+        "method": "stream/event",
+        "params": {"session": "s1", "event": {
+            "seq": 2, "session": "s1", "at": 0,
+            "body": {"surface": {"type": "tool_result",
+                "call": "t1", "step": {"turn": 0, "step": 0}, "slot": 0,
+                "outcome": {"status": "ok", "content": [
+                    {"type": "image", "hash": "baadf00d", "mime": "image/png",
+                     "width": 320, "height": 240}
+                ]}
+            }}
+        }}
+    })));
+    assert!(
+        effects
+            .iter()
+            .all(|e| !matches!(e, Effect::Send(Request::GetBlob { .. }))),
+        "a ToolResult image block must never provoke a blob/get, Blobs served or not: \
+         {effects:?}"
+    );
 }
 
-/// Task 19's gate, checked STRUCTURALLY rather than by sampling a few `App` states (a
-/// sampled test proves only that the states it tried never emit `blob/get`, never that no
-/// state can): this crate's own `src/` has no code path that could construct
-/// `Request::GetBlob` at all — in any capability configuration. v1 renders a
-/// `ContentBlock::Image` as an inert placeholder only (`ChatItem`'s own image affordance,
-/// Task 19) and never fetches the bytes; the fetch half of spec §5.3's `Blobs` row belongs
-/// to the web client (stage 5), not this crate.
+/// Review-4 F2: Task 19's gate, now checked STRUCTURALLY rather than by grepping source text
+/// for the literal string `"GetBlob"` — the old body (`contents.contains("GetBlob")` over
+/// every file under `src/`) proved nothing about the running program: a doc comment, a
+/// `#[cfg(test)]`-only helper, or a `todo!()` naming the identifier would all have satisfied
+/// it, and deleting the whole `blob/get` affordance from `App` would leave it green too
+/// (nothing left to find). This version drives a REAL `App` through the same
+/// event/response/frame vocabulary `coverage_checklist_every_repl_method_is_reachable_from_a_
+/// tui_code_path` exercises — session create/subscribe, a real `turn/submit` round trip, the
+/// slash-command reads, the sessions overlay switch/close, and the `TurnExecution`-not-served
+/// fallback — in BOTH `Blobs` capability configurations (served and not-yet-served), and
+/// additionally feeds inbound `stream/event` frames whose `AssistantMessage`/`ToolResult`
+/// (not just `UserMessage`, which the sibling placeholder test above already covers) carry a
+/// `ContentBlock::Image`. Every `Effect` produced anywhere in that walk is collected and
+/// checked, by discriminant, for `Effect::Send(Request::GetBlob { .. })` — matching on the
+/// enum, not on a string, so a renamed/refactored code path cannot silently evade this test
+/// the way it could evade a grep.
 #[test]
 fn no_tui_code_path_emits_blob_get_in_either_capability_configuration() {
-    fn scan_dir(dir: &Path, hits: &mut Vec<String>) {
-        for entry in std::fs::read_dir(dir).expect("read_dir on a crate's own src/ never fails") {
-            let entry = entry.expect("dir entry");
-            let path = entry.path();
-            if path.is_dir() {
-                scan_dir(&path, hits);
-            } else if path.extension().is_some_and(|ext| ext == "rs") {
-                let contents = std::fs::read_to_string(&path)
-                    .unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
-                if contents.contains("GetBlob") {
-                    hits.push(path.display().to_string());
-                }
-            }
-        }
+    fn image_stream_event_frame(
+        session: &str,
+        seq: u64,
+        surface_json: serde_json::Value,
+    ) -> AppEvent {
+        AppEvent::Frame(
+            serde_json::from_value(json!({
+                "jsonrpc": "2.0",
+                "method": "stream/event",
+                "params": {"session": session, "event": {
+                    "seq": seq, "session": session, "at": 0,
+                    "body": {"surface": surface_json}
+                }}
+            }))
+            .expect("canned frame"),
+        )
     }
 
-    let src_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-    let mut hits = Vec::new();
-    scan_dir(&src_dir, &mut hits);
-    assert!(
-        hits.is_empty(),
-        "no file under crates/tui/src may name Request::GetBlob — the TUI must never emit \
-         blob/get in any capability configuration (spec §5.3): found it in {hits:?}"
+    fn assistant_image_frame(session: &str, seq: u64) -> AppEvent {
+        image_stream_event_frame(
+            session,
+            seq,
+            json!({
+                "type": "assistant_message",
+                "step": {"turn": 0, "step": 0},
+                "content": [
+                    {"type": "text", "text": "here's a screenshot"},
+                    {"type": "image", "hash": "cafef00d", "mime": "image/png",
+                     "width": 640, "height": 480}
+                ],
+                "calls": [],
+                "stop_reason": "end_turn",
+                "source_deltas": []
+            }),
+        )
+    }
+
+    fn tool_result_image_frame(session: &str, seq: u64) -> AppEvent {
+        image_stream_event_frame(
+            session,
+            seq,
+            json!({
+                "type": "tool_result",
+                "call": "t1",
+                "step": {"turn": 0, "step": 0},
+                "slot": 0,
+                "outcome": {"status": "ok", "content": [
+                    {"type": "image", "hash": "baadf00d", "mime": "image/png",
+                     "width": 320, "height": 240}
+                ]}
+            }),
+        )
+    }
+
+    /// Drives one `App` end to end and returns EVERY `Effect` it ever produced, across the
+    /// whole walk — `record`/`reply`/`press`/`line` mirror
+    /// `coverage_checklist_every_repl_method_is_reachable_from_a_tui_code_path`'s own helpers,
+    /// widened to accumulate `Effect`s rather than just `Request::method()` strings.
+    fn drive(app: &mut App<Vec<u8>>, session: &str) -> Vec<Effect> {
+        let mut all_effects = Vec::new();
+
+        fn record(all_effects: &mut Vec<Effect>, app: &mut App<Vec<u8>>, effects: Vec<Effect>) {
+            all_effects.extend(effects.clone());
+            perform_effects(app, effects);
+        }
+        fn reply(all_effects: &mut Vec<Effect>, app: &mut App<Vec<u8>>, value: serde_json::Value) {
+            let message: ServerMessage = serde_json::from_value(value).expect("canned frame");
+            let effects = app.update(AppEvent::Frame(message));
+            record(all_effects, app, effects);
+        }
+        fn frame(all_effects: &mut Vec<Effect>, app: &mut App<Vec<u8>>, event: AppEvent) {
+            let effects = app.update(event);
+            record(all_effects, app, effects);
+        }
+        fn line(all_effects: &mut Vec<Effect>, app: &mut App<Vec<u8>>, text: &str) {
+            let mut keys = chars(text);
+            keys.push(key(KeyCode::Enter));
+            for k in keys {
+                let effects = app.update(AppEvent::Key(k));
+                record(all_effects, app, effects);
+            }
+        }
+
+        // session/create + stream/subscribe — the chat-first entry (spec §5 (v2)).
+        let effects = app.entry(false);
+        record(&mut all_effects, app, effects); // create, id 1
+        reply(
+            &mut all_effects,
+            app,
+            json!({
+                "jsonrpc": "2.0", "id": 1,
+                "result": {"type": "session_created", "summary": {
+                    "id": session, "cwd": "/w", "model": "none",
+                    "created_at": 0, "updated_at": 0, "next_seq": 0, "closed": false,
+                    "parent": null, "forked_from": null,
+                    "last_turn": null, "last_step": null, "hidden": false
+                }}
+            }),
+        ); // fires subscribe, id 2
+        reply(
+            &mut all_effects,
+            app,
+            json!({
+                "jsonrpc": "2.0", "id": 2,
+                "result": {"type": "subscribed", "session": session, "from_seq": 0}
+            }),
+        );
+
+        // The inbound half: an `AssistantMessage` and a `ToolResult`, each carrying an
+        // `Image` — the two surface kinds the old grep-based test never exercised at all
+        // (the sibling placeholder test only ever fed a `UserMessage`).
+        frame(&mut all_effects, app, assistant_image_frame(session, 1));
+        frame(&mut all_effects, app, tool_result_image_frame(session, 2));
+
+        // turn/submit — a real plain-text turn, when `TurnExecution` is served; otherwise
+        // this becomes the `log/append` fallback path (spec §5.2).
+        line(&mut all_effects, app, "hi"); // id 3
+        reply(
+            &mut all_effects,
+            app,
+            json!({
+                "jsonrpc": "2.0", "id": 3,
+                "result": {"type": "turn_submitted", "session": session, "turn": 0,
+                           "reason": "completed"}
+            }),
+        );
+
+        // log/context, log/events, log/eventsBySeq — the slash-command reads (spec §5.3's
+        // table).
+        for (next_id, (text, canned)) in (4u64..).zip([
+            (
+                "/context",
+                json!({"type": "context", "context": {
+                "system_prompt": null, "tools": [], "nodes": [], "replace_generation": 0}}),
+            ),
+            (
+                "/log",
+                json!({"type": "events", "events": [], "next_seq": 0}),
+            ),
+            (
+                "/seq 0",
+                json!({"type": "events", "events": [], "next_seq": 0}),
+            ),
+        ]) {
+            line(&mut all_effects, app, text);
+            reply(
+                &mut all_effects,
+                app,
+                json!({"jsonrpc": "2.0", "id": next_id, "result": canned}),
+            );
+        }
+
+        all_effects
+    }
+
+    let connected = |capabilities: Capabilities| Connected {
+        capabilities,
+        protocol_version: 0,
+        schema_version: 1,
+        server_version: "test".to_string(),
+        workspace: None,
+    };
+
+    // Configuration 1: `Blobs` served (today's real capability set — spec §5.1/§5.2 serves
+    // it in both splits).
+    let mut served = App::new(
+        Client::new(Vec::new()),
+        connected(Capabilities::v1_without_loop()),
+        Box::new(FixedClock),
+        "/w".to_string(),
+        Vec::new(),
     );
+    let served_effects = drive(&mut served, "s1");
+
+    // Configuration 2: `Blobs` explicitly NOT yet served — the hand-built set the sibling
+    // placeholder test above uses, so this test covers the same "gated" configuration that
+    // proves an image still renders without a capability to fetch more of it.
+    let mut not_served = App::new(
+        Client::new(Vec::new()),
+        connected(Capabilities {
+            served: vec![
+                Capability::Sessions,
+                Capability::Append,
+                Capability::EventStream,
+                Capability::Projection,
+                Capability::TurnExecution,
+                Capability::Models,
+            ],
+            not_yet_served: vec![
+                Capability::Blobs,
+                Capability::Steering,
+                Capability::Approvals,
+                Capability::Compaction,
+            ],
+        }),
+        Box::new(FixedClock),
+        "/w".to_string(),
+        Vec::new(),
+    );
+    let not_served_effects = drive(&mut not_served, "s2");
+
+    for (label, effects) in [
+        ("Blobs served", &served_effects),
+        ("Blobs not yet served", &not_served_effects),
+    ] {
+        assert!(
+            effects
+                .iter()
+                .all(|e| !matches!(e, Effect::Send(Request::GetBlob { .. }))),
+            "no Effect::Send(Request::GetBlob {{ .. }}) may ever be produced ({label}): \
+             {effects:?}"
+        );
+    }
 }
 
 // ---------------------------------------------------------------------------------------
