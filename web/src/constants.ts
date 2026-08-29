@@ -36,3 +36,46 @@ export const DATA_ATTRIBUTES = {
    * exists (a later task). */
   seqHigh: "data-seq-high",
 } as const;
+
+// ---------------------------------------------------------------------------------------
+// Task 9: the reconnect supervisor's ladder, jitter, and timeouts (spec §4.4 R1-R8).
+// `runtime/supervisor.ts` is the one place these are read.
+// ---------------------------------------------------------------------------------------
+
+/** PROVENANCE: t3code's reconnect ladder (`../t3code/.../supervisor.ts:32`, clamped at
+ * `:104-106`): 3s, 4s, 8s, then a 16s cap held forever (R2). This client keeps t3code's
+ * numbers unchanged; what it does NOT keep is t3code's determinism -- `runtime/supervisor.ts`
+ * multiplies each step by a full-jitter factor (`random() * delay`) before scheduling it,
+ * because t3code assumes one client per environment and a browser tab does not: N tabs woken
+ * by the same `online` event must not all retry in lockstep against the same daemon. Index
+ * `i` (0-based attempt-1) beyond this array's length clamps to the last element (R2's "then
+ * 16s forever") -- `runtime/supervisor.ts`'s `ladderDelayMs` implements the clamp, not this
+ * array itself, so the array stays exactly four elements long, matching the ladder as stated. */
+export const RECONNECT_LADDER_MS: readonly number[] = [3000, 4000, 8000, 16000];
+
+/** PROVENANCE: spec §4.4 R3, porting t3code's own 30s live-reset window
+ * (`../t3code/.../supervisor.ts:36`) unchanged: a connection that stays live for at least this
+ * long has its ladder reset to the first step on its next failure. Without this a link that
+ * flaps slower than this window still degrades to the 16s cap permanently (R3's own stated
+ * rationale) -- this is the threshold that keeps a merely-flaky link from being treated as
+ * catastrophically broken. */
+export const LIVE_RESET_MS = 30_000;
+
+/** PROVENANCE: NONE -- no incident or peer-harness default measures this one; the bound is
+ * chosen, not measured (`MAX_STEPS_PER_TURN`'s precedent, `crates/core/src/config.rs:42-48`).
+ * Reasoning: it matches `LIVE_RESET_MS`'s own window rather than inventing a second unrelated
+ * number, it is comfortably longer than any ordinary request this protocol defines should ever
+ * take under normal load, and it is short enough that a genuinely wedged request surfaces as a
+ * notice within one reconnect-ladder cycle instead of hanging silently forever. Applies to
+ * every ordinary request EXCEPT the methods named in `REQUEST_DEADLINE_EXEMPT_METHODS` below --
+ * a turn is unbounded by design (spec §4.4's "Deliberately not built" section), so `turn/submit`
+ * must never be cancelled merely because it ran long. Expiry is a notice only (R7): it never
+ * tears down the socket, which stays reported `live`. */
+export const REQUEST_DEADLINE_MS = 30_000;
+
+/** PROVENANCE: NONE -- not a measured value, a closed list. The one wire method whose own
+ * contract is "unbounded" (a turn may run arbitrarily long): `REQUEST_DEADLINE_MS` must never
+ * apply to it. A plain array, not a `Set` (Global Constraint 9): this is checked with
+ * `.includes`, never iterated to produce an order, so a `Set`'s own determinism question never
+ * arises here -- the array form is simpler and equally correct. */
+export const REQUEST_DEADLINE_EXEMPT_METHODS: readonly string[] = ["turn/submit"];

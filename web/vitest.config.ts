@@ -2,7 +2,7 @@ import { execFileSync } from "node:child_process";
 import { dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { defineConfig } from "vitest/config";
+import { configDefaults, defineConfig } from "vitest/config";
 
 // Layer 1 (spec §10.1) has no DOM by ruling: Vitest drives `runtime/` and `projection/` with
 // canned frames, never a browser — which is also why `WEB_EXTERNAL` carries no jsdom and no
@@ -38,5 +38,11 @@ process.env.VITE_BUILD_ID = `${shortGitRev()}-${Date.now()}`;
 export default defineConfig({
   test: {
     environment: "node",
+    // `web/tests/` is Task 8's Playwright suite, not Vitest's: Vitest's own DEFAULT `include`
+    // pattern (`**/*.{test,spec}.?(c|m)[jt]s?(x)`) would otherwise also match
+    // `tests/e2e/*.spec.ts` and try to run Playwright's `test`/`expect` API through Vitest's
+    // runner, which is not what either tool is for. Excluded wholesale (not just `e2e/**`) so a
+    // future non-`.spec.ts` file added under `tests/` never needs a second exclusion entry.
+    exclude: [...configDefaults.exclude, "tests/**"],
   },
 });

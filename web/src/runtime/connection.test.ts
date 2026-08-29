@@ -59,6 +59,36 @@ describe("ConnectionRuntime handshake", () => {
     expect(params.client).toBe("hephaestus-web/test-build");
   });
 
+  // Task 9's own regression test for a real gap this module shipped with: a SUCCESSFUL
+  // `Initialized` reply's own `protocol_version` field was never compared against
+  // `PROTOCOL_VERSION` -- only the error path was. `--protocol-version N`
+  // (`crates/gateway/examples/scripted_daemon.rs`) changes only what a real daemon REPORTS,
+  // not its gate, so this exact case (success envelope, mismatched claimed version) is real and
+  // reachable, and `tests/e2e/connection.spec.ts`'s flow 10 is what first caught it missing.
+  it("a SUCCESSFUL reply whose own protocol_version differs still yields VersionMismatch, never Connected", async () => {
+    const { socket } = fakeSocket();
+    const closeSpy = vi.spyOn(socket, "close");
+    const runtime = new ConnectionRuntime(socket, fakeCallbacks(), "test-build");
+    socket.onopen?.();
+
+    deliver(socket, {
+      jsonrpc: "2.0",
+      id: 1,
+      result: {
+        type: "initialized",
+        protocol_version: PROTOCOL_VERSION + 1,
+        server_version: "9.9.9",
+        schema_version: 1,
+        capabilities: { served: [], not_yet_served: [] },
+        workspace: null,
+      },
+    });
+
+    const outcome = await runtime.handshake;
+    expect(outcome).toEqual({ type: "version_mismatch", found: PROTOCOL_VERSION + 1, expected: PROTOCOL_VERSION });
+    expect(closeSpy).toHaveBeenCalledTimes(1);
+  });
+
   it("a reply reporting a different protocol_version yields VersionMismatch, schedules nothing, and closes the socket exactly once", async () => {
     const { socket } = fakeSocket();
     const closeSpy = vi.spyOn(socket, "close");

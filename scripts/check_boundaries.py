@@ -256,6 +256,12 @@ WEB_EXTERNAL: dict[str, set[str]] = {
         "@types/react",
         "@types/react-dom",
         "@types/node",
+        # web-client-plan.md Task 8, exactly as this map's own comment already predicted:
+        # the Playwright test runner (`web/playwright.config.ts`, `web/tests/**`). Installed
+        # WITH the chromium browser binary only (`npx playwright install chromium`) -- the
+        # embedded-bundle path Task 8's harness drives needs exactly one browser engine, never
+        # firefox/webkit, so this repo never downloads either.
+        "@playwright/test",
     },
 }
 

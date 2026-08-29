@@ -43,9 +43,59 @@ export default tseslint.config(
   },
   {
     // Vite's and Vitest's own config files run under Node, not the browser.
-    files: ["vite.config.ts", "vitest.config.ts"],
+    files: ["vite.config.ts", "vitest.config.ts", "playwright.config.ts"],
     languageOptions: {
       globals: globals.node,
+    },
+  },
+  {
+    // Every file under `web/tests/` runs under Node, not the browser (harness.ts/
+    // global-setup.ts spawn a real process; the specs drive a real Playwright `Page`).
+    files: ["tests/**/*.{ts,tsx}"],
+    languageOptions: {
+      globals: globals.node,
+    },
+    rules: {
+      // `react-hooks/rules-of-hooks` false-positives on Playwright's OWN fixture API, whose
+      // second parameter is conventionally named `use` (`tests/harness.ts`'s `daemon` fixture:
+      // `async ({}, use) => { ... await use(handle); ... }`) -- the rule pattern-matches on the
+      // identifier name alone and cannot tell a Playwright fixture from a React hook. Nothing
+      // under `web/tests/` is a React component or hook, so the whole `react-hooks` rule set is
+      // inert here by construction; this just stops it from producing a false positive.
+      "react-hooks/rules-of-hooks": "off",
+    },
+  },
+  {
+    // Task 8, Constraint 23: the Playwright SPECS have NO sleeps. `page.waitForTimeout` and a
+    // bare `setTimeout` used to wait out an application state are banned -- five OTHER
+    // mechanisms replace them (the approver blocking the turn, a keep-polling scripted
+    // provider, Playwright's own auto-retrying assertions against `data-*`, real external
+    // wakeups, and a real process kill for transport loss), and a spec reaching for a sixth is
+    // a plan defect to raise, not a lint exception to add. Scoped to `tests/e2e/**` -- the specs
+    // themselves -- and deliberately NOT `tests/harness.ts`/`tests/global-setup.ts`: the
+    // harness's own bounded-deadline "signal, then kill" teardown (spec §10.2's own words) is a
+    // process-lifecycle escalation racing a real `exit` event against a hard deadline, not a
+    // test polling for application state with a sleep -- see `harness.ts`'s own comment on its
+    // one `setTimeout` call for why that one case is not the anti-pattern this rule exists to
+    // catch. `setTimeout` for a RETRY is separately banned everywhere outside `src/runtime/` by
+    // `scripts/check_boundaries.py`'s `FORBIDDEN_OUTSIDE_RUNTIME` (a Python-side check that
+    // never walks `web/tests/`, since it sits outside `web/src/` entirely) -- this rule is what
+    // makes the discipline visible to `eslint .` for the one directory that script cannot see.
+    files: ["tests/e2e/**/*.{ts,tsx}"],
+    rules: {
+      "no-restricted-syntax": [
+        "error",
+        {
+          selector: "CallExpression[callee.property.name='waitForTimeout']",
+          message:
+            "page.waitForTimeout is banned under web/tests/e2e/ (Global Constraint 23): drive the exchange, don't wait it out. See spec §10.3's five mechanisms.",
+        },
+        {
+          selector: "CallExpression[callee.name='setTimeout']",
+          message:
+            "a bare setTimeout is banned under web/tests/e2e/ (Global Constraint 23): drive the exchange, don't wait it out. See spec §10.3's five mechanisms.",
+        },
+      ],
     },
   },
   {

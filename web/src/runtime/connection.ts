@@ -41,7 +41,20 @@ export type HandshakeOutcome =
   | { readonly type: "connected"; readonly connected: Connected }
   | { readonly type: "version_mismatch"; readonly found: number; readonly expected: number }
   | { readonly type: "rejected"; readonly error: RpcError }
-  | { readonly type: "malformed"; readonly detail: string };
+  | { readonly type: "malformed"; readonly detail: string }
+  /** Task 9's own fix for a real gap this module shipped with: before this variant existed, a
+   * socket close arriving before ANY frame did (the wire shape a fenced/auth-refused connection
+   * actually produces -- `crates/gateway/src/lib.rs`'s `handshake` writes a `403` and drops the
+   * TCP stream before ever calling `ws::upgrade`, so the browser's `WebSocket` never fires
+   * `onopen` at all) left `handshake` pending FOREVER: `settleHandshake` was only ever called
+   * from `handleLine`, which a closed-with-no-frame socket never reaches. `openedBeforeClose`
+   * is `runtime/supervisor.ts`'s one piece of evidence for telling "refused before the WS layer
+   * ever admitted us" (auth/fence-shaped, `false`) apart from "admitted, then dropped"
+   * (transport-shaped, `true`) -- see that module's own doc for why this is a HONEST heuristic,
+   * not a certain classification: the WebSocket API gives JavaScript no visibility into the
+   * HTTP status code a rejected upgrade actually received, by design (every browser hides it),
+   * so `false` here can equally mean "wrong secret" or "no daemon listening at all". */
+  | { readonly type: "closed"; readonly openedBeforeClose: boolean; readonly code: number; readonly reason: string };
 
 /** The minimal surface `ConnectionRuntime` needs from a socket -- deliberately NOT the real DOM
  * `WebSocket` type (whose `onmessage`/`onclose` carry full `MessageEvent`/`CloseEvent` objects
@@ -109,6 +122,12 @@ function versionMismatchFromError(error: RpcError): { found: number; expected: n
  * is simpler than a general pub/sub and cannot leak a second one by accident (Global
  * Constraint 17: components never construct a second runtime). */
 export interface ConnectionCallbacks {
+  /** Fires the instant the raw socket opens, before `initialize` is written -- optional because
+   * `connection.test.ts` (Task 6) predates this hook and its `fakeCallbacks()` fixture does not
+   * supply one. `runtime/supervisor.ts` is the one real consumer: it is what lets the
+   * supervisor distinguish its own "connecting" phase (no TCP/WS admission yet) from
+   * "handshaking" (admitted, `initialize` in flight) without polling. */
+  onOpen?(): void;
   onRouted(routed: Routed): void;
   onBadFrame(raw: string, detail: string): void;
   onClose(code: number, reason: string): void;
@@ -129,6 +148,10 @@ export class ConnectionRuntime {
   private handshakeSettled = false;
   private resolveHandshake!: (outcome: HandshakeOutcome) => void;
   readonly handshake: Promise<HandshakeOutcome>;
+  /** Whether the raw socket ever reached `onopen` -- `HandshakeOutcome`'s `closed` variant's
+   * `openedBeforeClose` field, tracked here because it is this class's `socket.onopen`/
+   * `socket.onclose` wiring that observes both events in the first place. */
+  private socketOpened = false;
 
   constructor(socket: Socket, callbacks: ConnectionCallbacks, buildId: string) {
     this.socket = socket;
@@ -139,6 +162,8 @@ export class ConnectionRuntime {
     });
 
     socket.onopen = () => {
+      this.socketOpened = true;
+      this.callbacks.onOpen?.();
       // The first and only frame on the wire until its answer arrives (server-crate.md §5.2) --
       // nothing else has a reference to `this.slot` yet, so nothing else can send first.
       this.slot.send({
@@ -150,6 +175,18 @@ export class ConnectionRuntime {
       this.handleLine(event.data);
     };
     socket.onclose = (event) => {
+      // A close arriving before ANY frame did (a fenced/auth-refused connection's own shape --
+      // see `HandshakeOutcome`'s `closed` variant doc) would otherwise leave `handshake` pending
+      // forever: `handleLine` is the only other caller of `settleHandshake`, and a socket that
+      // never delivered a message never reaches it.
+      if (!this.handshakeSettled) {
+        this.settleHandshake({
+          type: "closed",
+          openedBeforeClose: this.socketOpened,
+          code: event.code,
+          reason: event.reason,
+        });
+      }
       this.callbacks.onClose(event.code, event.reason);
     };
   }
@@ -235,6 +272,23 @@ export class ConnectionRuntime {
       this.settleHandshake({
         type: "malformed",
         detail: `unexpected response variant to initialize: ${response.type}`,
+      });
+      return;
+    }
+    // Task 9's own fix for a real gap: the ONLY version check this module had before was on
+    // the ERROR path (`versionMismatchFromError`, above) -- a SUCCESSFUL `Initialized` reply's
+    // own `protocol_version` field was accepted unconditionally, with nothing comparing it
+    // against this build's `PROTOCOL_VERSION`. `crates/gateway/examples/scripted_daemon.rs`'s
+    // `--protocol-version N` flag exists precisely to exercise this: it changes only what
+    // `initialize` REPORTS (`Server::set_reported_protocol_version`), not the gate that decides
+    // whether the exchange succeeds at all -- so a mismatch reachable through THIS flag can only
+    // ever be caught here, never on the error path. Global Constraint 6 makes no exception for
+    // "the request was otherwise accepted": a mismatch is a typed, terminal state either way.
+    if (response.protocol_version !== PROTOCOL_VERSION) {
+      this.settleHandshake({
+        type: "version_mismatch",
+        found: response.protocol_version,
+        expected: PROTOCOL_VERSION,
       });
       return;
     }
