@@ -347,6 +347,14 @@ pub struct Listener {
     /// Test-only observation hook for the idle clock (Task 12) — `None` on every production
     /// path. See [`Listener::set_idle_tick_probe_for_test`].
     idle_tick_probe: Option<mpsc::Sender<IdleClockEvent>>,
+    /// The wire-side observer for `--method-log PATH` (web-client-plan.md Task 2/W4a's flow
+    /// 18): called once per received frame that carries a `method` string, in arrival order,
+    /// by every admitted connection's own reader thread (`transport::spawn_connection`'s own
+    /// doc). `None` unless [`Listener::set_method_log`] is called before [`Listener::run`] —
+    /// no production `hephaestus serve`/`gui` path sets one; only
+    /// `crates/gateway/examples/scripted_daemon.rs` does, for its own test-only flag. `Arc`
+    /// because `run`'s relay thread clones it into every `spawn_connection` call it makes.
+    method_log: Option<transport::MethodLogObserver>,
 }
 
 impl Listener {
@@ -425,6 +433,7 @@ impl Listener {
             registry_removed: false,
             idle_tick: config::IDLE_TICK,
             idle_tick_probe: None,
+            method_log: None,
         })
     }
 
@@ -459,6 +468,21 @@ impl Listener {
     /// path calls this.
     pub fn set_idle_tick_probe_for_test(&mut self, probe: mpsc::Sender<IdleClockEvent>) {
         self.idle_tick_probe = Some(probe);
+    }
+
+    /// Installs the wire-side observer for `--method-log PATH` (web-client-plan.md
+    /// Task 2/W4a's flow 18): `observer` is called once, synchronously, on the admitting
+    /// connection's own reader thread, for every received frame that carries a `method`
+    /// string — served or refused alike (unknown method, invalid params, wrong `jsonrpc`) —
+    /// in that connection's own arrival order (`transport::spawn_connection`'s own doc on the
+    /// parameter this threads into). Must be called before [`Listener::run`], whose relay
+    /// thread reads `self.method_log` once and clones it into every connection it admits from
+    /// then on. `observer` must do its own synchronization if it holds shared state (e.g. a
+    /// file): several connections' reader threads may call it concurrently. No production
+    /// `hephaestus serve`/`gui` path calls this; it exists for dev/test daemons
+    /// (`crates/gateway/examples/scripted_daemon.rs`).
+    pub fn set_method_log(&mut self, observer: impl Fn(&str) + Send + Sync + 'static) {
+        self.method_log = Some(Arc::new(observer));
     }
 
     /// Runs the daemon (spec §6.5 steps 4-6, this crate's own half): starts the accept thread
@@ -701,6 +725,7 @@ impl Listener {
         let (attach_writer_tx, attach_writer_rx) = mpsc::channel::<mpsc::Sender<ServerMessage>>();
         let relay_inbound_tx = server.inbound_sender();
         let relay_pending = Arc::clone(&pending);
+        let relay_method_log = self.method_log.clone();
         thread::spawn(move || {
             // This thread's own scope, separate from any scope of `run`'s own (`run` no longer
             // needs one: `dispatch_loop`, unlike `spawn_connection`, spawns no threads of its
@@ -740,6 +765,7 @@ impl Listener {
                         &relay_pending,
                         BufReader::new(conn.reader),
                         conn.writer,
+                        relay_method_log.clone(),
                     );
                     // Round 3A packet, defect 1: hand this connection's own writer to `run`'s
                     // thread so it can attach it as the mid-turn control-ack sink before

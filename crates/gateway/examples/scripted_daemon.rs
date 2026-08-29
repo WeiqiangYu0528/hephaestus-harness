@@ -28,32 +28,20 @@
 //! `--db PATH --listen ws://127.0.0.1:PORT [--plan FILE] [--echo] [--protocol-version N]
 //! [--method-log PATH] [--assets DIR]`
 //!
-//! ## Two flags accepted but not yet wired — reported, not invented
+//! ## Two flags, wired through deliberate seams (web-client-plan.md Task 2/W4a)
 //!
-//! `--protocol-version N` and `--method-log PATH` are PARSED and VALIDATED so a caller's argv
-//! never fails for using them, but neither changes this process's behavior yet:
+//! Task 2 landed both flags PARSED and VALIDATED but not yet wired (see this file's git
+//! history for that report). W4a added the two seams they needed:
 //!
-//! - What `initialize` reports as `protocol_version` is decided entirely inside
-//!   `hephaestus_server::dispatch::initialize_at_seam` (`pub(crate)`), which hardcodes
-//!   `hephaestus_protocol::PROTOCOL_VERSION`. No public method on `Server` overrides it (the
-//!   nearest precedent, `Server::set_approval_timeout`, has no analogue here).
-//! - Which methods this process *receives* is decided entirely inside
-//!   `Listener::run`'s own accept/handshake/dispatch wiring — the one piece of this crate that
-//!   turns an admitted `TcpStream` into the `(WsReader, WsWriter)` pair
-//!   `server::transport::spawn_connection` consumes. That wiring lives behind private helpers
-//!   (`handshake`, `HandshakeContext`, `fence::decide`, `auth::check`, `ws::upgrade`) that a
-//!   caller outside this crate — this file included, since an `example` links the crate the
-//!   same way an external consumer does — cannot see or wrap.
-//!
-//! Both are PROVENANCE: NONE placeholders for a seam Task 2's own file list (`crates/gateway/
-//! examples/scripted_daemon.rs`, `crates/gateway/tests/scripted_daemon.rs`,
-//! `crates/gateway/Cargo.toml`, `scripts/check_boundaries.py`) does not include a way to add:
-//! making either flag work needs either a new `crates/server` public method (out of this
-//! task's `crates/gateway/**` scope) or a nontrivial change to `Listener::run`'s own internal
-//! wiring, which several rounds of adversarial security review have already hardened and which
-//! this task's brief did not ask this change to touch. Reported to the coordinator rather than
-//! guessed at (Global Constraint 26) — see the Task 2 completion report for the two candidate
-//! fixes.
+//! - `--protocol-version N` overrides only what `initialize` reports, via
+//!   [`hephaestus_server::Server::set_reported_protocol_version`] — a dev/test-only setter
+//!   that does NOT touch the handshake gate: a stale client is still refused against the real
+//!   `PROTOCOL_VERSION`, unchanged.
+//! - `--method-log PATH` records every method this process *receives*, via
+//!   [`hephaestus_gateway::Listener::set_method_log`] — an observer `Listener::run`'s
+//!   connection-admission relay thread clones into every `server::transport::spawn_connection`
+//!   call it makes, so it sees every frame every admitted connection's reader thread parses,
+//!   in that connection's own arrival order.
 
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
@@ -95,13 +83,14 @@ fn run(args: &[String]) -> Result<(), String> {
     let echo = has_flag(args, "--echo");
     let assets_dir = flag_value(args, "--assets").map(PathBuf::from);
 
-    // Accepted for argv compatibility with the Task 2 flag grammar; not yet wired to an
-    // effect. See this file's own doc comment for exactly why and what would need to change.
-    if let Some(raw) = flag_value(args, "--protocol-version") {
-        raw.parse::<u32>()
-            .map_err(|_| format!("--protocol-version {raw:?} must be a whole number"))?;
-    }
-    let _method_log = flag_value(args, "--method-log"); // validated as present, unused — see doc above.
+    let reported_protocol_version = match flag_value(args, "--protocol-version") {
+        Some(raw) => Some(
+            raw.parse::<u32>()
+                .map_err(|_| format!("--protocol-version {raw:?} must be a whole number"))?,
+        ),
+        None => None,
+    };
+    let method_log_path = flag_value(args, "--method-log").map(PathBuf::from);
 
     if echo == plan_path.is_some() {
         return Err("exactly one of --echo or --plan FILE is required".to_string());
@@ -133,6 +122,10 @@ fn run(args: &[String]) -> Result<(), String> {
     };
 
     let mut listener = Listener::bind(config).map_err(|e| e.to_string())?;
+
+    if let Some(path) = method_log_path {
+        listener.set_method_log(method_log_observer(path)?);
+    }
 
     // `Listener::bind` deliberately exposes no getter for the secret it minted (Global
     // Constraint 6 — a getter here is a leak waiting for a `dbg!`). Read it back the same way
@@ -183,8 +176,30 @@ fn run(args: &[String]) -> Result<(), String> {
         )
     };
     server.set_workspace(cwd);
+    if let Some(protocol_version) = reported_protocol_version {
+        server.set_reported_protocol_version(protocol_version);
+    }
 
     listener.run(&mut server).map_err(|e| e.to_string())
+}
+
+/// Builds `--method-log PATH`'s observer: opens (creates/truncates) `path` once, then appends
+/// one line per received method, flushing after every write so the harness can read the file
+/// back immediately after driving frames (Task 2 test 6's own requirement). The `Mutex<File>`
+/// is what makes this safe to hand to `Listener::set_method_log`, which may call it from
+/// several connections' reader threads concurrently (`Listener::set_method_log`'s own doc).
+fn method_log_observer(path: PathBuf) -> Result<impl Fn(&str) + Send + Sync + 'static, String> {
+    let file = std::fs::File::create(&path)
+        .map_err(|e| format!("creating --method-log file {}: {e}", path.display()))?;
+    let file = Mutex::new(file);
+    Ok(move |method: &str| {
+        let mut file = file.lock().expect("the method-log mutex is never poisoned");
+        // Best-effort, matching this file's other fire-and-forget IO (e.g. `handle_upgrade`'s
+        // own `admitted_tx.send`): a write failure here must not take a connection's reader
+        // thread down mid-parse.
+        let _ = writeln!(file, "{method}");
+        let _ = file.flush();
+    })
 }
 
 // ---------------------------------------------------------------------------------------

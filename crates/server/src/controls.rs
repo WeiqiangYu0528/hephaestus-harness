@@ -30,7 +30,8 @@ use hephaestus_events::ToolCallId;
 use hephaestus_events::{DrainMode, SessionId, SteerChannel, SteerItemId};
 use hephaestus_protocol::{
     ApprovalId, ApprovalPrompt as WireApprovalPrompt, Capabilities, Capability, ClientMessage,
-    ErrorData, JsonRpcVersion, Notification, Request, RequestId, Response, RpcError, ServerMessage,
+    ErrorData, JsonRpcVersion, Notification, PROTOCOL_VERSION, Request, RequestId, Response,
+    RpcError, ServerMessage,
 };
 
 use crate::dispatch::{
@@ -227,6 +228,12 @@ pub struct ControlInbox {
     /// has no other way to reach it. `None` until
     /// [`crate::dispatch::Server::set_workspace`] sets one (plan Task 9, gui.md §7.6).
     workspace: Option<String>,
+    /// A mirror of `Server::reported_protocol_version`, for the identical reason `workspace`
+    /// above mirrors `Server::workspace`: `initialize_at_seam`'s mid-turn call site
+    /// (`classify_mid_turn`) has no other way to reach it. `PROTOCOL_VERSION` until
+    /// [`crate::dispatch::Server::set_reported_protocol_version`] overrides it (dev/test
+    /// daemons only -- web-client-plan.md Task 2/W4a).
+    reported_protocol_version: u32,
     /// Mints `ApprovalId`s, strictly increasing for the PROCESS's lifetime — not per
     /// connection (spec §1.7, Ruling A7 — replacement text, adapted: the ruling's own draft
     /// cites a `ControlInbox::connect` that predates plan Task 4's `Connections` registry and
@@ -306,6 +313,7 @@ impl ControlInbox {
             writer: None,
             capabilities,
             workspace: None,
+            reported_protocol_version: PROTOCOL_VERSION,
             next_approval: 0,
             pending_approval: None,
             approval_timeout: APPROVAL_TIMEOUT,
@@ -318,6 +326,13 @@ impl ControlInbox {
     /// `pub(crate)`: only [`crate::dispatch::Server::set_workspace`] ever calls this.
     pub(crate) fn set_workspace(&mut self, workspace: String) {
         self.workspace = Some(workspace);
+    }
+
+    /// Mirrors `Server::reported_protocol_version` into this inbox — see the field's own doc
+    /// for why. `pub(crate)`: only
+    /// [`crate::dispatch::Server::set_reported_protocol_version`] ever calls this.
+    pub(crate) fn set_reported_protocol_version(&mut self, protocol_version: u32) {
+        self.reported_protocol_version = protocol_version;
     }
 
     /// Overrides [`APPROVAL_TIMEOUT`] — a TEST seam only (server-split-plan.md Task 10: "inject
@@ -706,6 +721,7 @@ impl ControlInbox {
                         connection,
                         id,
                         protocol_version,
+                        self.reported_protocol_version,
                         &mut |frame| frames.push(frame),
                     );
                 }

@@ -627,6 +627,15 @@ pub struct Server {
     /// §7.6, spec §4.6, plan Amendment 4). `None` on every constructor here — no IO in a
     /// constructor — and set once, after construction, by [`Server::set_workspace`].
     workspace: Option<PathBuf>,
+    /// What `initialize` reports as `Response::Initialized.protocol_version`. `PROTOCOL_VERSION`
+    /// on every constructor here, overridable only by [`Server::set_reported_protocol_version`]
+    /// (a dev/test seam for `crates/gateway/examples/scripted_daemon.rs`'s `--protocol-version`,
+    /// web-client-plan.md Task 2/W4a flow 10). Changes ONLY the reported value: the handshake
+    /// gate inside `initialize_at_seam` still compares the CLIENT's claimed `protocol_version`
+    /// against the real `PROTOCOL_VERSION` unchanged, so a genuinely stale client is refused
+    /// exactly as before. No gate logic change, no `PROTOCOL_VERSION` bump, no protocol change
+    /// of any kind.
+    reported_protocol_version: u32,
 }
 
 impl Server {
@@ -645,6 +654,7 @@ impl Server {
             bare_inbound: Some(InboundChannel::new()),
             local_writer: None,
             workspace: None,
+            reported_protocol_version: PROTOCOL_VERSION,
         }
     }
 
@@ -666,6 +676,7 @@ impl Server {
             bare_inbound: Some(InboundChannel::new()),
             local_writer: None,
             workspace: None,
+            reported_protocol_version: PROTOCOL_VERSION,
         }
     }
 
@@ -695,6 +706,7 @@ impl Server {
             bare_inbound: None,
             local_writer: None,
             workspace: None,
+            reported_protocol_version: PROTOCOL_VERSION,
         }
     }
 
@@ -729,6 +741,25 @@ impl Server {
     /// this.
     pub fn set_capabilities(&mut self, capabilities: Capabilities) {
         self.capabilities = capabilities;
+    }
+
+    /// Overrides ONLY what `initialize` reports as `Response::Initialized.protocol_version` —
+    /// a dev/test seam for daemons that need to exercise a client's version-mismatch handling
+    /// deliberately (`crates/gateway/examples/scripted_daemon.rs`'s `--protocol-version`,
+    /// web-client-plan.md Task 2/W4a flow 10). Mirrored into the control inbox (when present),
+    /// the same reason [`Server::set_workspace`] mirrors `workspace`: `classify_mid_turn`'s
+    /// mid-turn `initialize_at_seam` call answers the identical value the idle path would.
+    ///
+    /// Does NOT change the version this build accepts: `initialize_at_seam`'s own gate still
+    /// compares the CLIENT's claimed `protocol_version` against the real `PROTOCOL_VERSION`
+    /// unchanged, so a genuinely stale client is refused exactly as before. No gate logic
+    /// change, no `PROTOCOL_VERSION` bump, no protocol change of any kind — this is purely what
+    /// the success reply's `protocol_version` field says. No production path calls this.
+    pub fn set_reported_protocol_version(&mut self, protocol_version: u32) {
+        if let Some(inbox) = self.controls.as_mut() {
+            inbox.set_reported_protocol_version(protocol_version);
+        }
+        self.reported_protocol_version = protocol_version;
     }
 
     /// The store outside a turn (`Option`-taken during one, see the field's own doc). Panics
@@ -1109,6 +1140,7 @@ impl Server {
     ) {
         let capabilities = self.capabilities.clone();
         let workspace = self.workspace_string();
+        let reported_protocol_version = self.reported_protocol_version;
         initialize_at_seam(
             self.connections_mut(),
             &capabilities,
@@ -1116,6 +1148,7 @@ impl Server {
             from,
             id,
             protocol_version,
+            reported_protocol_version,
             emit,
         );
     }
@@ -2026,6 +2059,11 @@ fn unwrap_turn_share<T>(shared: Rc<RefCell<T>>) -> T {
 /// (`ControlInbox::classify_mid_turn`, spec §1.4) — one definition, so a second connection's
 /// handshake mid-turn cannot drift from the idle path's answer. Touches no store: only the
 /// version check and `from`'s own handshake flag (plan Task 3's `ConnectionState`).
+// One more parameter than clippy's default threshold, added by W4a's `reported_protocol_version`
+// override (see the parameter's own doc): every existing parameter here is already load-bearing
+// and grouping any subset into a struct would only rename this same list, not shorten it. Same
+// precedent as `subscribe_at_seam`, a few lines below.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn initialize_at_seam(
     connections: &mut Connections,
     capabilities: &Capabilities,
@@ -2033,6 +2071,7 @@ pub(crate) fn initialize_at_seam(
     from: ConnectionId,
     id: RequestId,
     protocol_version: u32,
+    reported_protocol_version: u32,
     emit: &mut dyn FnMut(ServerMessage),
 ) {
     if protocol_version != PROTOCOL_VERSION {
@@ -2050,7 +2089,11 @@ pub(crate) fn initialize_at_seam(
     emit(ok(
         Some(id),
         Response::Initialized {
-            protocol_version: PROTOCOL_VERSION,
+            // `reported_protocol_version` is `PROTOCOL_VERSION` on every production path
+            // (`Server::set_reported_protocol_version` is a dev/test-only seam, see its own
+            // doc) — the gate check just above is UNCHANGED and still compares the client's
+            // claim against the real `PROTOCOL_VERSION`, never this reported value.
+            protocol_version: reported_protocol_version,
             server_version: env!("CARGO_PKG_VERSION").to_string(),
             schema_version: hephaestus_events::SCHEMA_VERSION,
             capabilities: capabilities.clone(),

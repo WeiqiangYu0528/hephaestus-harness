@@ -49,7 +49,7 @@
 
 use std::io::{BufRead, Write};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::mpsc;
+use std::sync::{Arc, mpsc};
 use std::thread::{Scope, ScopedJoinHandle};
 
 use hephaestus_protocol::{ClientMessage, Request, RequestId, RpcError, ServerMessage};
@@ -57,6 +57,11 @@ use hephaestus_protocol::{ClientMessage, Request, RequestId, RpcError, ServerMes
 use crate::controls::Inbound;
 use crate::dispatch::Server;
 use crate::subscriptions::ConnectionId;
+
+/// The `--method-log` observer type [`spawn_connection`] accepts — named (clippy's
+/// `type_complexity` lint) so both this crate and `gateway::Listener::set_method_log` share one
+/// spelling rather than repeating the trait object inline (web-client-plan.md Task 2/W4a).
+pub type MethodLogObserver = Arc<dyn Fn(&str) + Send + Sync>;
 
 /// What can go wrong serving a connection: only IO, since a malformed line is handled inline
 /// (see [`read_message`]) rather than aborting the loop.
@@ -288,6 +293,15 @@ pub fn spawn_connection<'s, R, W>(
     pending: &AtomicUsize,
     input: R,
     output: W,
+    // The wire-side half of Task 18's coverage checklist (web-client-plan.md Task 2/W4a's
+    // `--method-log`): called once, synchronously, in this connection's own reader thread, for
+    // every line that carries a `method` string — REGARDLESS of whether that line goes on to
+    // become a served `Inbound::Frame` or a refused `Inbound::Malformed` (unknown method,
+    // invalid params, wrong `jsonrpc`). `None` on every production path except a caller that
+    // explicitly wires one (`gateway::Listener::set_method_log`); `transport::serve` itself
+    // always passes `None`. `Arc`, not `Box`, because a listener admitting several connections
+    // clones the SAME observer into every `spawn_connection` call.
+    method_log: Option<MethodLogObserver>,
 ) -> SpawnedConnection<'s>
 where
     R: BufRead + Send + 's,
@@ -401,7 +415,12 @@ where
                 continue;
             }
 
-            let (id, parsed) = parse_line(text);
+            let (id, method, parsed) = parse_line(text);
+            if let Some(observer) = method_log.as_deref()
+                && let Some(method) = method.as_deref()
+            {
+                observer(method);
+            }
             let inbound = match parsed {
                 Ok(msg) => Inbound::Frame { connection, msg },
                 Err(error) => Inbound::Malformed {
@@ -675,6 +694,7 @@ pub fn serve<R: BufRead + Send, W: Write + Send>(
             &pending,
             input,
             output,
+            None,
         );
         server.attach_control_writer(spawned.writer.clone());
 
@@ -775,16 +795,23 @@ pub fn write_message<W: Write>(w: &mut W, msg: &ServerMessage) -> std::io::Resul
 /// either, so both orderings land on `-32600` for a batch; this is purely about which text the
 /// client reads.
 pub fn read_message(line: &str) -> Result<ClientMessage, RpcError> {
-    parse_line(line).1
+    parse_line(line).2
 }
 
 /// The shared implementation behind [`read_message`]: also recovers the `id`, which
 /// `read_message`'s signature (fixed by the protocol design) has no room to return but [`serve`]
-/// needs to attach to the error frame it writes.
-fn parse_line(line: &str) -> (Option<RequestId>, Result<ClientMessage, RpcError>) {
+/// needs to attach to the error frame it writes, and the raw `method` string, which
+/// [`spawn_connection`]'s `--method-log` observer needs regardless of whether the line goes on
+/// to decode cleanly (web-client-plan.md Task 2/W4a). `method` is `Some` from the point this
+/// function can read a `method` key as a JSON string onward — i.e. for every return below
+/// EXCEPT the two earliest failures (unparseable JSON; no `method` key at all), which never had
+/// a method string to report in the first place.
+fn parse_line(
+    line: &str,
+) -> (Option<RequestId>, Option<String>, Result<ClientMessage, RpcError>) {
     let value: serde_json::Value = match serde_json::from_str(line) {
         Ok(v) => v,
-        Err(e) => return (None, Err(RpcError::parse_error(e.to_string()))),
+        Err(e) => return (None, None, Err(RpcError::parse_error(e.to_string()))),
     };
 
     let id = value
@@ -800,6 +827,7 @@ fn parse_line(line: &str) -> (Option<RequestId>, Result<ClientMessage, RpcError>
         None => {
             return (
                 id,
+                None,
                 Err(RpcError::invalid_request(
                     "envelope carries no `method` string: either a malformed shape or a JSON \
                      array (this protocol version accepts no batches, spec §5.1)",
@@ -807,6 +835,7 @@ fn parse_line(line: &str) -> (Option<RequestId>, Result<ClientMessage, RpcError>
             );
         }
     };
+    let method = method.to_string();
 
     // The Task 1 ruling: probe `jsonrpc` structurally, BEFORE the known-method check below. A
     // missing or non-`"2.0"` version is `-32600` — the version field is the outermost
@@ -817,17 +846,18 @@ fn parse_line(line: &str) -> (Option<RequestId>, Result<ClientMessage, RpcError>
     if !jsonrpc_is_2_0 {
         return (
             id,
+            Some(method),
             Err(RpcError::invalid_request("envelope is not JSON-RPC 2.0")),
         );
     }
 
-    if !Request::is_known_method(method) {
-        return (id, Err(RpcError::method_not_found(method)));
+    if !Request::is_known_method(&method) {
+        return (id, Some(method.clone()), Err(RpcError::method_not_found(&method)));
     }
 
     match serde_json::from_value::<ClientMessage>(value) {
-        Ok(msg) => (id, Ok(msg)),
-        Err(e) => (id, Err(RpcError::invalid_params(e.to_string()))),
+        Ok(msg) => (id, Some(method), Ok(msg)),
+        Err(e) => (id, Some(method), Err(RpcError::invalid_params(e.to_string()))),
     }
 }
 
@@ -3411,6 +3441,7 @@ mod tests {
             pending,
             std::io::BufReader::new(reader),
             SharedWriter(Arc::clone(&sink)),
+            None,
         );
         RigConnection {
             input: writer,
@@ -3748,6 +3779,7 @@ mod tests {
                     budget: 2,
                     completed: 0,
                 },
+                None,
             );
 
             let mut observer = spawn_rig_connection(
@@ -4342,6 +4374,7 @@ mod tests {
                 &pending,
                 std::io::BufReader::new(server_read),
                 server_write,
+                None,
             );
             if attach {
                 // The round 3A fix, exactly as `gateway::Listener::run` now applies it: attach

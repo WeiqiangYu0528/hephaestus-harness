@@ -316,6 +316,7 @@ fn spawn_client<'s>(
         pending,
         BufReader::new(server_read),
         server_write,
+        None,
     );
     Client {
         writer: Some(client_write),

@@ -133,6 +133,13 @@ struct Daemon {
 
 impl Daemon {
     fn spawn(mode: Mode) -> Daemon {
+        Daemon::spawn_with_extra_args(mode, &[])
+    }
+
+    /// [`Daemon::spawn`], plus arbitrary extra argv appended after the mode flags — Test 5
+    /// (`--protocol-version`) and Test 6 (`--method-log`) each need one more flag the base
+    /// fixture has no field for, and neither is common enough to earn its own parameter.
+    fn spawn_with_extra_args(mode: Mode, extra_args: &[&std::ffi::OsStr]) -> Daemon {
         let cwd_dir = unique_temp_path("cwd", "dir");
         let state_dir = unique_temp_path("state", "dir");
         std::fs::create_dir_all(&cwd_dir).expect("create the daemon's cwd directory");
@@ -163,6 +170,7 @@ impl Daemon {
                     .arg(plan_path.as_ref().expect("set above"));
             }
         }
+        command.args(extra_args);
 
         let mut child = command.spawn().expect("spawn scripted_daemon");
 
@@ -298,6 +306,14 @@ fn send_request(ws: &mut WebSocket<TcpStream>, id: u64, request: Request) {
     };
     let text = serde_json::to_string(&message).expect("ClientMessage always serializes");
     ws.send(Message::text(text)).expect("send the request frame");
+}
+
+/// Sends `text` verbatim as a WebSocket text frame — for lines `Request` has no variant to
+/// build (an unknown method, Test 6's own "refused methods still carry a method string" case),
+/// where `send_request`'s typed `ClientMessage` cannot express the frame at all.
+fn send_raw(ws: &mut WebSocket<TcpStream>, text: &str) {
+    ws.send(Message::text(text.to_string()))
+        .expect("send the raw frame");
 }
 
 fn read_one_message(ws: &mut WebSocket<TcpStream>) -> ServerMessage {
@@ -681,39 +697,147 @@ fn keep_polling_plus_turn_interrupt_ends_the_turn_aborted_never_max_steps() {
 }
 
 // =========================================================================================
-// Test 5 — `--protocol-version N` (NOT YET WIRED — see scripted_daemon.rs's own doc comment)
+// Test 5 — `--protocol-version N` overrides only what `initialize` reports (web-client-plan.md
+// Task 2/W4a: wired through `hephaestus_server::Server::set_reported_protocol_version`)
 // =========================================================================================
 
 #[test]
-#[ignore = "blocked: initialize's reported protocol_version is decided inside \
-            hephaestus_server::dispatch::initialize_at_seam (pub(crate)), which hardcodes \
-            hephaestus_protocol::PROTOCOL_VERSION with no public override on Server; wiring \
-            --protocol-version needs a new crates/server seam, out of Task 2's \
-            crates/gateway/** scope. See the Task 2 completion report."]
 fn protocol_version_override_changes_only_what_initialize_reports() {
-    panic!(
-        "--protocol-version has no effect yet — remove #[ignore] only once a hephaestus-server \
-         seam exists to wire it (see this test's #[ignore] reason)"
+    let plain = Daemon::spawn(Mode::Echo);
+    let mut plain_ws = connect_ws(&plain);
+    let plain_response = call(
+        &mut plain_ws,
+        1,
+        Request::Initialize {
+            protocol_version: hephaestus_protocol::PROTOCOL_VERSION,
+            client: "scripted-daemon-test".to_string(),
+        },
     );
+
+    let overridden = Daemon::spawn_with_extra_args(
+        Mode::Echo,
+        &[std::ffi::OsStr::new("--protocol-version"), std::ffi::OsStr::new("999")],
+    );
+    let mut overridden_ws = connect_ws(&overridden);
+    // The client still claims the REAL protocol version: the override changes only what a
+    // conforming handshake gets told back, never the gate a stale client is refused by.
+    let overridden_response = call(
+        &mut overridden_ws,
+        1,
+        Request::Initialize {
+            protocol_version: hephaestus_protocol::PROTOCOL_VERSION,
+            client: "scripted-daemon-test".to_string(),
+        },
+    );
+
+    match (plain_response, overridden_response) {
+        (
+            Response::Initialized {
+                protocol_version: plain_pv,
+                server_version: plain_sv,
+                schema_version: plain_sch,
+                capabilities: plain_caps,
+                workspace: plain_workspace,
+            },
+            Response::Initialized {
+                protocol_version: over_pv,
+                server_version: over_sv,
+                schema_version: over_sch,
+                capabilities: over_caps,
+                workspace: over_workspace,
+            },
+        ) => {
+            assert_eq!(plain_pv, hephaestus_protocol::PROTOCOL_VERSION);
+            assert_eq!(
+                over_pv, 999,
+                "--protocol-version 999 must make initialize report 999"
+            );
+            assert_eq!(plain_sv, over_sv, "server_version must be unaffected");
+            assert_eq!(plain_sch, over_sch, "schema_version must be unaffected");
+            assert_eq!(plain_caps, over_caps, "capabilities must be unaffected");
+            assert!(
+                plain_workspace.is_some() && over_workspace.is_some(),
+                "both daemons must still echo a workspace (each daemon's own cwd, so the \
+                 VALUES legitimately differ — only presence is compared here)"
+            );
+        }
+        other => panic!("expected (Initialized, Initialized), got {other:?}"),
+    }
+
+    // "changes nothing else": ordinary post-handshake traffic on the overridden daemon still
+    // works exactly as it does on an unmodified one.
+    create_session_and_subscribe(&mut overridden_ws);
 }
 
 // =========================================================================================
-// Test 6 — `--method-log PATH` (NOT YET WIRED — see scripted_daemon.rs's own doc comment)
+// Test 6 — `--method-log PATH` records every received method exactly once, in arrival order
+// (web-client-plan.md Task 2/W4a: wired through `hephaestus_gateway::Listener::set_method_log`)
 // =========================================================================================
 
 #[test]
-#[ignore = "blocked: which methods this process receives is decided entirely inside \
-            Listener::run's own private accept/handshake/dispatch wiring (handshake, \
-            HandshakeContext, fence::decide, auth::check, ws::upgrade), none of which an \
-            example — linking this crate the same way an external consumer does — can see or \
-            wrap. Wiring --method-log needs either a new crates/server observer seam or a \
-            nontrivial change to Listener::run's own internals; out of Task 2's stated file \
-            list. See the Task 2 completion report."]
 fn method_log_records_every_received_method_exactly_once_in_arrival_order() {
-    panic!(
-        "--method-log has no effect yet — remove #[ignore] only once a seam exists to wire it \
-         (see this test's #[ignore] reason)"
+    let log_path = unique_temp_path("method-log", "txt");
+    let daemon = Daemon::spawn_with_extra_args(
+        Mode::Echo,
+        &[std::ffi::OsStr::new("--method-log"), log_path.as_os_str()],
     );
+    let mut ws = connect_ws(&daemon);
+
+    // Frame 1: a known, served method.
+    call(
+        &mut ws,
+        1,
+        Request::Initialize {
+            protocol_version: hephaestus_protocol::PROTOCOL_VERSION,
+            client: "scripted-daemon-test".to_string(),
+        },
+    );
+
+    // Frame 2: an UNKNOWN method — `Request` has no variant for it, so this is sent as a raw
+    // frame, exactly the "refused methods still carry a method string" case the requirement
+    // names. Refused with a `method_not_found` error, but the method string still reaches the
+    // log: `parse_line` recovers `method` before it ever checks `Request::is_known_method`.
+    send_raw(
+        &mut ws,
+        r#"{"jsonrpc":"2.0","id":2,"method":"totally/unknown","params":{}}"#,
+    );
+    loop {
+        match read_frame(&mut ws) {
+            Frame::Response {
+                id: RequestId::Number(2),
+                ..
+            } => break,
+            Frame::Response { .. } | Frame::Notification(_) => continue,
+        }
+    }
+
+    // Frame 3: a second known, served method.
+    call(
+        &mut ws,
+        3,
+        Request::CreateSession {
+            cwd: session_cwd(),
+            model: "scripted-daemon".to_string(),
+            parent: None,
+            forked_from: None,
+        },
+    );
+
+    // Every read above blocked on this connection's own response, which dispatch can only send
+    // AFTER the reader thread's `parse_line` call already ran (and, with it, the method-log
+    // write) for that same frame — so the file is guaranteed fully written by this point, with
+    // no daemon shutdown or extra synchronization needed.
+    let contents = std::fs::read_to_string(&log_path).expect("read the method-log file");
+    let lines: Vec<&str> = contents.lines().collect();
+    assert_eq!(
+        lines,
+        vec!["initialize", "totally/unknown", "session/create"],
+        "expected every received method exactly once, in arrival order"
+    );
+
+    drop(ws);
+    drop(daemon);
+    let _ = std::fs::remove_file(&log_path);
 }
 
 // =========================================================================================
