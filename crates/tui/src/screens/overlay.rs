@@ -337,7 +337,7 @@ mod tests {
             "id": id, "cwd": cwd, "model": "none",
             "created_at": 0, "updated_at": updated_at, "next_seq": 0, "closed": closed,
             "parent": null, "forked_from": null,
-            "last_turn": last_turn, "last_step": null
+            "last_turn": last_turn, "last_step": null, "hidden": false
         })
     }
 

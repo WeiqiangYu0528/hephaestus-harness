@@ -599,6 +599,7 @@ fn full_lifecycle_streams_controls_and_closes_cleanly() {
         Request::ListSessions {
             limit: 10,
             cwd: None,
+            hidden: hephaestus_protocol::HiddenFilter::Exclude,
         },
     );
     let mut post2 = Vec::new();

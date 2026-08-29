@@ -12,16 +12,23 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
+use base64::Engine as _;
 use hephaestus_events::{
-    ContentBlock, Event, EventBody, JournalEvent, Seq, SessionId, ShadowReplacement, SurfaceEvent,
-    Timestamp, ToolOutcome, TurnId, TurnTrigger,
+    BlobHash, ContentBlock, Event, EventBody, JournalEvent, Seq, SessionId, ShadowReplacement,
+    SurfaceEvent, Timestamp, ToolOutcome, TurnId, TurnTrigger,
 };
 use hephaestus_protocol::{
-    Capabilities, ClientMessage, ContextView, ErrorData, EventDraft, JsonRpcNotification,
-    JsonRpcResponse, JsonRpcVersion, ModelProfileView, Notification, Outcome, PROTOCOL_VERSION,
-    RepairAction, Request, RequestId, Response, RpcError, ServerMessage, SessionErrorKind,
-    VersionKind,
+    Capabilities, Capability, ClientMessage, ContextView, ErrorData, EventDraft,
+    JsonRpcNotification, JsonRpcResponse, JsonRpcVersion, ModelProfileView, Notification, Outcome,
+    PROTOCOL_VERSION, RepairAction, Request, RequestId, Response, RpcError, ServerMessage,
+    SessionErrorKind, VersionKind,
 };
+// `HiddenFilter` is named directly only inside this module's own tests (fixture literals for
+// `Request::ListSessions { hidden, .. }`) — production code just threads the `hidden` field
+// through without naming its type — so, like `RecordingApprover` below, the import is
+// `cfg(test)`-gated to avoid warning as unused in a non-test build.
+#[cfg(test)]
+use hephaestus_protocol::HiddenFilter;
 
 use hephaestus_core::{
     Agent, AgentConfig, AllowlistPolicy, Approver, CacheObservation, DenyingApprover, Dialect,
@@ -708,6 +715,16 @@ impl Server {
         self.workspace = Some(workspace);
     }
 
+    /// Overrides this server's advertised capabilities — a TEST seam only, the same style as
+    /// `set_approval_timeout`. Used to hand-build a server that does not serve a capability the
+    /// real splits always serve (e.g. `Blobs`, served in both `v1_without_loop` and
+    /// `v1_with_controls` since Task 15), so the capability-gated refusal paths stay provably
+    /// reachable even though no real construction ever produces them. No production path calls
+    /// this.
+    pub fn set_capabilities(&mut self, capabilities: Capabilities) {
+        self.capabilities = capabilities;
+    }
+
     /// The store outside a turn (`Option`-taken during one, see the field's own doc). Panics
     /// only if called while it is on loan — `handle_emit` is not reentrant, so no dispatch
     /// path can ever observe that.
@@ -1054,12 +1071,18 @@ impl Server {
         }
 
         // Fix 1 (CRITICAL, adversarial review 2026-08-25): reject any inbound request whose
-        // content carries a `ContentBlock::Image` while this build does not accept one — see
-        // the block comment above `BLOBS_SERVED` for why. This covers `turn/submit`,
-        // `log/append`, and an idle `turn/steer` (which reaches here too, since mid-turn
-        // `turn/steer` never does — `controls.rs`'s `classify_mid_turn` answers it with the
-        // identical refusal at that separate entry point).
-        if !BLOBS_SERVED && request_carries_image(&request) {
+        // content carries a `ContentBlock::Image` while this build does not serve `Blobs`. This
+        // covers `turn/submit`, `log/append`, and an idle `turn/steer` (which reaches here too,
+        // since mid-turn `turn/steer` never does — `controls.rs`'s `classify_mid_turn` answers
+        // it with the identical refusal at that separate entry point).
+        //
+        // Task 15 deleted the `BLOBS_SERVED` stopgap now that `Capability::Blobs` exists: this
+        // reads `self.capabilities` the same way the generic gate just above does. `Blobs` is
+        // served in both real splits (spec §5.2), so this now always passes for a real
+        // `Server` — the expected end state, not a dead branch: a hand-built capability set
+        // that genuinely omits `Blobs` (`Server::set_capabilities`, a test seam) is still
+        // caught here.
+        if !self.capabilities.serves(Capability::Blobs) && request_carries_image(&request) {
             emit(image_blocks_refusal(Some(id)));
             return;
         }
@@ -1167,8 +1190,11 @@ impl Server {
                 Err(e) => emit(store_error(Some(id), e, Some(&session))),
             },
 
-            Request::ListSessions { limit, cwd } => {
-                match self.store_mut().list_sessions(limit, cwd.as_deref()) {
+            Request::ListSessions { limit, cwd, hidden } => {
+                match self
+                    .store_mut()
+                    .list_sessions(limit, cwd.as_deref(), hidden)
+                {
                     Ok(sessions) => emit(ok(Some(id), Response::Sessions { sessions })),
                     Err(e) => emit(store_error(Some(id), e, None)),
                 }
@@ -1185,6 +1211,23 @@ impl Server {
                     Err(e) => emit(store_error(Some(id), e, Some(&session))),
                 }
             }
+
+            // Task 18 (spec §3.3/§3.4, Ruling C5): `session/delete` hides a session — it does
+            // NOT close it, and `session/close` does not hide one; the two are orthogonal.
+            // Hiding does not unsubscribe (a hidden session keeps streaming to anyone watching
+            // it) and does not affect the projection (`SessionHidden` is a journal event;
+            // `project()` is journal-blind — spec §3.4's two stated consequences).
+            Request::DeleteSession { session } => match self.store_mut().hide_session(&session) {
+                Ok(seq) => {
+                    // Same ordering rule as `close_session`: the `SessionHidden` event is a
+                    // real mint, so a watching subscriber must see it before the response
+                    // (spec §6.2 — a subscriber never sees a response citing a `Seq` it has
+                    // not been shown).
+                    self.notify_subscribers(&session, &[seq], emit);
+                    emit(ok(Some(id), Response::SessionDeleted { session, seq }));
+                }
+                Err(e) => emit(store_error(Some(id), e, Some(&session))),
+            },
 
             Request::Append { session, events } => self.dispatch_append(id, session, events, emit),
 
@@ -1256,6 +1299,9 @@ impl Server {
                  build — it stays not_yet_served, blocked on spec §4.2a, in both capability \
                  splits (spec §6.4.6)"
             ),
+
+            Request::PutBlob { data } => self.dispatch_put_blob(id, data, emit),
+            Request::GetBlob { hash } => self.dispatch_get_blob(id, hash, emit),
         }
     }
 
@@ -1286,6 +1332,108 @@ impl Server {
                 session,
                 seqs,
                 next_seq,
+            },
+        ));
+    }
+
+    /// `blob/put` (Task 15, spec §2.4, Ruling B3/B4). Session-less: a blob is content-
+    /// addressed, not scoped to any session. Every field in the response is DERIVED FROM THE
+    /// BYTES — the request carries no `mime`/`width`/`height` for the client to claim in the
+    /// first place, so there is nothing to ignore, only something to measure. Order matches
+    /// spec §2.4's refusal table exactly: decode, then the size check, then the header probe,
+    /// then store.
+    fn dispatch_put_blob(
+        &mut self,
+        id: RequestId,
+        data: String,
+        emit: &mut dyn FnMut(ServerMessage),
+    ) {
+        let bytes = match base64::engine::general_purpose::STANDARD.decode(&data) {
+            Ok(bytes) => bytes,
+            Err(_) => {
+                return emit(error_data(
+                    Some(id),
+                    ErrorData::BadFrame {
+                        detail: "data is not valid base64".to_string(),
+                    },
+                ));
+            }
+        };
+
+        if bytes.len() > crate::blob::MAX_BLOB_BYTES {
+            return emit(error_data(
+                Some(id),
+                ErrorData::BadFrame {
+                    detail: format!(
+                        "decoded blob is {} bytes, exceeding the {}-byte MAX_BLOB_BYTES limit",
+                        bytes.len(),
+                        crate::blob::MAX_BLOB_BYTES
+                    ),
+                },
+            ));
+        }
+
+        let meta = match crate::blob::probe(&bytes) {
+            Ok(meta) => meta,
+            Err(_) => {
+                return emit(error_data(
+                    Some(id),
+                    ErrorData::BadFrame {
+                        detail: "unsupported image format".to_string(),
+                    },
+                ));
+            }
+        };
+
+        // Content-addressed: re-putting bytes already stored under this hash is `Ok`, same
+        // hash, no second row (`SessionStore::put_blob`'s own `INSERT OR IGNORE`) — dedup is
+        // silent, spec §2.4's last refusal-table row.
+        let hash = crate::blob::content_address(&bytes);
+        let size = bytes.len() as u64;
+        if let Err(e) =
+            self.store_mut()
+                .put_blob(&hash, &meta.mime, meta.width, meta.height, &bytes)
+        {
+            return emit(store_error(Some(id), e, None));
+        }
+
+        emit(ok(
+            Some(id),
+            Response::BlobStored {
+                hash,
+                mime: meta.mime,
+                width: meta.width,
+                height: meta.height,
+                size,
+            },
+        ));
+    }
+
+    /// `blob/get`: answers with exactly the bytes `blob/put` stored, base64 re-encoded — how a
+    /// resumed session renders a `ContentBlock::Image` it finds in its history.
+    fn dispatch_get_blob(
+        &mut self,
+        id: RequestId,
+        hash: BlobHash,
+        emit: &mut dyn FnMut(ServerMessage),
+    ) {
+        let blob = match self.store_mut().get_blob(&hash) {
+            Ok(Some(blob)) => blob,
+            Ok(None) => {
+                return emit(error_data(Some(id), ErrorData::UnknownBlob { hash }));
+            }
+            Err(e) => return emit(store_error(Some(id), e, None)),
+        };
+
+        emit(ok(
+            Some(id),
+            Response::Blob {
+                hash,
+                mime: blob.mime,
+                width: blob.width,
+                height: blob.height,
+                size: blob.size,
+                data: base64::engine::general_purpose::STANDARD.encode(&blob.bytes),
             },
         ));
     }
@@ -2037,27 +2185,23 @@ pub(crate) fn notification(notification: Notification) -> ServerMessage {
 // affordance." Applied here to the INBOUND half, which nothing in the plan gated (see this
 // plan's Amendments, "The inbound/outbound asymmetry in Constraint 15").
 
-/// STOPGAP for plan Task 15 (docs/design/protocol-amendments-gui.md §5.1, §5.3): whether this
-/// build may accept an inbound `ContentBlock::Image`. Hardcoded `false` because there is
-/// nothing yet to consult — `Capability::Blobs` does not exist in `protocol::rpc` yet (Task 15
-/// is what adds it), the `blobs` table that would hold the bytes an `Image` names does not
-/// exist (Task 12), and there is no ingest validation deriving real `mime`/`width`/`height`
-/// from real bytes (Task 13). Every prior "add the vocabulary, bump, emit later" precedent
-/// (Global Constraint 15 — e.g. `Response::Steered`/`Interrupted`/`ApprovalRecorded`, added and
-/// bumped five tasks before anything emitted them) was a SERVER -> CLIENT type a client cannot
-/// forge by hand; `ContentBlock::Image` is this plan's first INBOUND vocabulary item, so that
-/// precedent does not transfer — a client can put one in front of dispatch today, at will,
-/// forever, in an append-only log.
-///
-/// **Task 15 MUST delete this constant** and change its two call sites — [`request_carries_image`]
-/// below (used by `Server::handle_emit`), and `ControlInbox::classify_mid_turn`'s `Steer` arm
-/// in `controls.rs`, which reaches the log by a path `handle_emit` never sees (mid-turn
-/// steering never re-enters dispatch) — to read `self.capabilities.serves(Capability::Blobs)`,
-/// the same call every other capability gate in this file already makes. That call will always
-/// answer `true` once Task 15 lands (spec §5.2: `Blobs` is served in both capability splits),
-/// which is the expected end state; this constant exists only for the interval between today
-/// and Task 15, during which "never" is the one honest answer.
-pub(crate) const BLOBS_SERVED: bool = false;
+// Task 15 deleted the `BLOBS_SERVED` stopgap that used to live here. Both its call sites
+// (`Server::handle_emit` above, and `ControlInbox::classify_mid_turn`'s `Steer` arm in
+// `controls.rs`, which reaches the log by a path `handle_emit` never sees) now read
+// `self.capabilities.serves(Capability::Blobs)` — the same call every other capability gate in
+// this file already makes. `Blobs` is served in both real capability splits (spec §5.2), so
+// that call always answers `true` for a real `Server`; the gate stays in place, dormant, for a
+// hand-built capability set that genuinely omits `Blobs` (`Server::set_capabilities`, a test
+// seam) — see `turn_submit_carrying_an_image_is_refused_and_appends_nothing` and its two
+// siblings below, and `transport.rs`'s `the_hostile_image_wire_line_is_refused_...` test.
+//
+// What this means going forward, stated once so nobody has to re-derive it: a `Capability::
+// Blobs`-serving build now accepts a `ContentBlock::Image` structurally, with no ingest
+// validation against its `hash`/`mime`/`width`/`height` at `turn/submit`/`log/append` time —
+// exactly as with every other client-supplied field. `blob/put` is what makes those four
+// values trustworthy (Ruling B4), and Task 15 only obliges a client to have gone through it,
+// not the server to have checked. A client that fabricates one anyway is trusted the same way
+// this protocol already trusts a client's other unchecked claims.
 
 /// `true` if any block in `content` is a `ContentBlock::Image`. Exhaustive match, no wildcard
 /// (Global Constraint 2's `ContentBlock` half): a fourth variant must be considered here, not
@@ -2133,6 +2277,7 @@ fn request_carries_image(request: &Request) -> bool {
         | Request::ResumeSession { .. }
         | Request::ListSessions { .. }
         | Request::CloseSession { .. }
+        | Request::DeleteSession { .. }
         | Request::GetEvents { .. }
         | Request::GetEventsBySeq { .. }
         | Request::GetContext { .. }
@@ -2141,20 +2286,25 @@ fn request_carries_image(request: &Request) -> bool {
         | Request::ListModels {}
         | Request::Interrupt { .. }
         | Request::Compact { .. }
-        | Request::ApprovalResponse { .. } => false,
+        | Request::ApprovalResponse { .. }
+        // Neither structurally carries a `ContentBlock`: `PutBlob.data` is a base64 `String`,
+        // and `GetBlob.hash` is a `BlobHash`. Pasting an image is `blob/put`'s whole job, not
+        // something this gate needs to intercept.
+        | Request::PutBlob { .. }
+        | Request::GetBlob { .. } => false,
     }
 }
 
-/// The typed refusal for a request whose content carries a `ContentBlock::Image` while
-/// [`BLOBS_SERVED`] is `false`. `BadFrame` rather than `NotYetServed`: there is no
-/// `Capability::Blobs` to name yet (see `BLOBS_SERVED`'s own doc), and `NotYetServed{capability}`
-/// would have to lie about which capability is missing — the METHOD itself
-/// (`TurnExecution`/`Steering`/`Append`) IS served; only this one block type inside it is
-/// refused. `BadFrame` already carries exactly this "well-formed request, this build cannot
-/// honor it" meaning at this file's other business-rule refusal (`handle_emit`'s "`initialize`
-/// was already completed on this connection"). `pub(crate)` because `controls.rs`'s mid-turn
-/// `Steer` arm answers with the identical refusal — the wire shape must not drift between the
-/// idle and mid-turn paths, the same reasoning `ok`/`error_data` already carry.
+/// The typed refusal for a request whose content carries a `ContentBlock::Image` while this
+/// build does not serve `Capability::Blobs`. `BadFrame` rather than `NotYetServed`: the METHOD
+/// itself (`TurnExecution`/`Steering`/`Append`) IS served; only this one block type inside it is
+/// refused, and `NotYetServed{capability}` would have to name a capability the method itself
+/// does not require. `BadFrame` already carries exactly this "well-formed request, this build
+/// cannot honor it" meaning at this file's other business-rule refusal (`handle_emit`'s
+/// "`initialize` was already completed on this connection"). `pub(crate)` because
+/// `controls.rs`'s mid-turn `Steer` arm answers with the identical refusal — the wire shape
+/// must not drift between the idle and mid-turn paths, the same reasoning `ok`/`error_data`
+/// already carry.
 pub(crate) fn image_blocks_refusal(id: Option<RequestId>) -> ServerMessage {
     error_data(
         id,
@@ -2209,6 +2359,7 @@ fn describe(data: &ErrorData) -> String {
             "steer rejected: requested drain {requested:?}, but the running session is \
              configured {configured:?}"
         ),
+        ErrorData::UnknownBlob { hash } => format!("unknown blob {hash:?}"),
     }
 }
 
@@ -2275,6 +2426,12 @@ fn map_store_error(err: StoreError, session: Option<&SessionId>) -> ErrorData {
         StoreError::Io(e) => ErrorData::Storage {
             detail,
             io_kind: Some(format!("{:?}", e.kind())),
+        },
+        // Task 18: `session/delete` on an already-hidden session. Mirrors `SessionClosed`
+        // exactly — the request asked for a state transition that cannot happen.
+        StoreError::SessionHidden(session) => ErrorData::Session {
+            session,
+            state: SessionErrorKind::Hidden,
         },
     }
 }
@@ -2455,6 +2612,7 @@ fn store_error_to_sink_error(err: StoreError) -> SinkError {
         | StoreError::DbSchemaVersion { .. }
         | StoreError::EventSchemaVersion { .. }
         | StoreError::SessionExists(_)
+        | StoreError::SessionHidden(_)
         | StoreError::Recovery(_) => SinkError::Storage {
             kind: StorageFailure::Unavailable,
             detail,
@@ -3006,6 +3164,14 @@ mod tests {
         }
     }
 
+    /// The numeric JSON-RPC `code` of the one response's error outcome.
+    fn expect_error_code(out: &[ServerMessage]) -> i32 {
+        match &only_response(out).outcome {
+            Outcome::Error(e) => e.code,
+            Outcome::Result(r) => panic!("expected an error, got {r:?}"),
+        }
+    }
+
     fn expect_result(out: &[ServerMessage]) -> Response {
         match &only_response(out).outcome {
             Outcome::Result(r) => r.clone(),
@@ -3104,6 +3270,7 @@ mod tests {
             Request::ListSessions {
                 limit: 10,
                 cwd: None,
+                hidden: HiddenFilter::Exclude,
             },
         ));
         assert_eq!(expect_error(&out), ErrorData::NotInitialized);
@@ -3149,6 +3316,7 @@ mod tests {
             request: Request::ListSessions {
                 limit: 10,
                 cwd: None,
+                hidden: HiddenFilter::Exclude,
             },
         });
         let response = only_response(&out);
@@ -4215,6 +4383,7 @@ mod tests {
             Request::ListSessions {
                 limit: 10,
                 cwd: None,
+                hidden: HiddenFilter::Exclude,
             },
         ));
         match expect_result(&list_out) {
@@ -4673,6 +4842,7 @@ mod tests {
                 Request::ListSessions {
                     limit: 10,
                     cwd: None,
+                    hidden: HiddenFilter::Exclude,
                 },
             ),
             &mut |frame| out_local.push(frame),
@@ -4850,6 +5020,7 @@ mod tests {
                 Request::ListSessions {
                     limit: 10,
                     cwd: None,
+                    hidden: HiddenFilter::Exclude,
                 },
             ),
             &mut |frame| out.push(frame),
@@ -4876,6 +5047,7 @@ mod tests {
                 Request::ListSessions {
                     limit: 10,
                     cwd: None,
+                    hidden: HiddenFilter::Exclude,
                 },
             ),
             &mut |frame| out.push(frame),
@@ -4897,11 +5069,23 @@ mod tests {
     /// ever calls `self.ingredients.build(..)`/`Agent::run_turn`. Proven durably: the log is
     /// RELOADED FROM DISK afterward (the same technique `submit_turn_appends_a_turn` uses) and
     /// found to hold no turn at all — not just "no image", no `TurnStarted`, nothing.
+    ///
+    /// Task 15 deleted the `BLOBS_SERVED` stopgap: `Capability::Blobs` now exists and is served
+    /// in both real splits, so `echo_server`'s default `v1_without_loop()` would no longer
+    /// refuse this — that IS the intended end state (a client that skips `blob/put` and hand-
+    /// crafts `ContentBlock::Image` is trusted the same way every other client-supplied field
+    /// is). This test hand-removes `Blobs` from the server's advertised set afterward, so it
+    /// keeps proving the gate exists for a build that genuinely does not serve it.
     #[test]
     fn turn_submit_carrying_an_image_is_refused_and_appends_nothing() {
         let path = temp_db_path();
         let session = {
             let mut server = echo_server(&path);
+            server
+                .capabilities
+                .served
+                .retain(|c| *c != Capability::Blobs);
+            server.capabilities.not_yet_served.push(Capability::Blobs);
             server.handle(initialize(1));
             let session = expect_session_created_with_real_cwd(&mut server, 2);
 
@@ -4963,9 +5147,18 @@ mod tests {
     /// (`turn/submit`, `turn/steer`, `log/append`). `log/append` is the most direct path: a
     /// client controls `EventBody` completely, so this is also the path that proves the gate
     /// walks INTO a surface body rather than only checking a bare `Vec<ContentBlock>`.
+    ///
+    /// Task 15: same `Blobs`-removed hand-built capability set as
+    /// `turn_submit_carrying_an_image_is_refused_and_appends_nothing`, for the same reason —
+    /// `test_server()`'s default now serves `Blobs`.
     #[test]
     fn log_append_carrying_an_image_inside_a_user_message_is_refused_and_appends_nothing() {
         let mut server = test_server();
+        server
+            .capabilities
+            .served
+            .retain(|c| *c != Capability::Blobs);
+        server.capabilities.not_yet_served.push(Capability::Blobs);
         server.handle(initialize(1));
         let session = expect_session_created(&mut server, 2);
 
@@ -5010,6 +5203,9 @@ mod tests {
     /// An idle `turn/steer` (no turn running) carrying an image is refused by the SAME gate,
     /// before it ever reaches `route`'s existing `NoActiveTurn` answer — proving the gate runs
     /// uniformly ahead of routing rather than being bolted onto one call site.
+    ///
+    /// Task 15: same `Blobs`-removed hand-built capability set as the two tests above —
+    /// `Server::with_controls`'s default `v1_with_controls()` now serves `Blobs` too.
     #[test]
     fn idle_turn_steer_carrying_an_image_is_refused_by_the_image_gate_not_no_active_turn() {
         // `with_controls`, not `test_server()`: `Steering` is `not_yet_served` on a bare
@@ -5023,6 +5219,11 @@ mod tests {
             Box::new(NoProvidersConfigured),
             Box::new(hephaestus_core::FixedClock::new(0)),
         );
+        server
+            .capabilities
+            .served
+            .retain(|c| *c != Capability::Blobs);
+        server.capabilities.not_yet_served.push(Capability::Blobs);
         server.handle(initialize(1));
         let session = expect_session_created(&mut server, 2);
 
@@ -5065,6 +5266,670 @@ mod tests {
             session: SessionId::new("s1"),
             content: vec![ContentBlock::text("hello")],
         }));
+    }
+
+    // ---- Task 15: `blob/put` and `blob/get` on the wire ----
+
+    /// A fully valid, standards-conformant 1x1 grayscale PNG (real IDAT, real CRCs) — the same
+    /// bytes `blob.rs`'s own tests use, copied here rather than shared: `blob::tests` is a
+    /// private module, so this file cannot reach it, and 67 bytes is cheap to duplicate.
+    const TEST_PNG_1X1: &[u8] = &[
+        0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44,
+        0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x00, 0x00, 0x00, 0x00, 0x3a,
+        0x7e, 0x9b, 0x55, 0x00, 0x00, 0x00, 0x0a, 0x49, 0x44, 0x41, 0x54, 0x78, 0xda, 0x63, 0x60,
+        0x00, 0x00, 0x00, 0x02, 0x00, 0x01, 0xe5, 0x27, 0xde, 0xfc, 0x00, 0x00, 0x00, 0x00, 0x49,
+        0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
+    ];
+
+    /// Same as `TEST_PNG_1X1` but IHDR's width field is zero — a structurally valid PNG (CRCs
+    /// recomputed to match) with a nonsensical dimension, so `blob::probe` refuses it the same
+    /// way it refuses an unrecognised signature (`BlobError`'s own doc: one refusal for both).
+    const TEST_PNG_ZERO_WIDTH: &[u8] = &[
+        0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44,
+        0x52, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x08, 0x00, 0x00, 0x00, 0x00, 0xd5,
+        0xbc, 0xf0, 0x6b, 0x00, 0x00, 0x00, 0x08, 0x49, 0x44, 0x41, 0x54, 0x78, 0xda, 0x03, 0x00,
+        0x00, 0x00, 0x00, 0x01, 0x6f, 0xdd, 0xc9, 0x91, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e,
+        0x44, 0xae, 0x42, 0x60, 0x82,
+    ];
+
+    fn base64_encode(bytes: &[u8]) -> String {
+        base64::engine::general_purpose::STANDARD.encode(bytes)
+    }
+
+    /// Test 1: every field in `BlobStored` is measured from the bytes, never taken from the
+    /// client — proven by the fact the request carries no such fields to begin with (`data`
+    /// alone), so the response can only have come from `blob::probe`/`content_address`.
+    #[test]
+    fn blob_put_derives_every_field_from_the_bytes() {
+        let mut server = test_server();
+        server.handle(initialize(1));
+
+        let out = server.handle(msg(
+            2,
+            Request::PutBlob {
+                data: base64_encode(TEST_PNG_1X1),
+            },
+        ));
+        match expect_result(&out) {
+            Response::BlobStored {
+                hash,
+                mime,
+                width,
+                height,
+                size,
+            } => {
+                assert_eq!(hash, crate::blob::content_address(TEST_PNG_1X1));
+                assert_eq!(mime, "image/png");
+                assert_eq!(width, 1);
+                assert_eq!(height, 1);
+                assert_eq!(size, TEST_PNG_1X1.len() as u64);
+            }
+            other => panic!("expected BlobStored, got {other:?}"),
+        }
+    }
+
+    /// Test 2: `blob/put` then `blob/get` round-trips the exact bytes, and everything `put`
+    /// measured comes back unchanged.
+    #[test]
+    fn blob_put_then_get_round_trips_the_exact_bytes() {
+        let mut server = test_server();
+        server.handle(initialize(1));
+
+        let put_out = server.handle(msg(
+            2,
+            Request::PutBlob {
+                data: base64_encode(TEST_PNG_1X1),
+            },
+        ));
+        let hash = match expect_result(&put_out) {
+            Response::BlobStored { hash, .. } => hash,
+            other => panic!("expected BlobStored, got {other:?}"),
+        };
+
+        let get_out = server.handle(msg(3, Request::GetBlob { hash: hash.clone() }));
+        match expect_result(&get_out) {
+            Response::Blob {
+                hash: got_hash,
+                mime,
+                width,
+                height,
+                size,
+                data,
+            } => {
+                assert_eq!(got_hash, hash);
+                assert_eq!(mime, "image/png");
+                assert_eq!(width, 1);
+                assert_eq!(height, 1);
+                assert_eq!(size, TEST_PNG_1X1.len() as u64);
+                assert_eq!(
+                    base64::engine::general_purpose::STANDARD
+                        .decode(&data)
+                        .unwrap(),
+                    TEST_PNG_1X1
+                );
+            }
+            other => panic!("expected Blob, got {other:?}"),
+        }
+    }
+
+    /// Refusal row 1: decoded length over `MAX_BLOB_BYTES` is a typed `BadFrame`, naming both
+    /// the limit and the actual size. Spec §2.4's prose says `-32602`; the actual, already-
+    /// established `ErrorData::code()` mapping (`error.rs`) sends EVERY `BadFrame` — including
+    /// this codebase's existing "initialize already completed" and inbound-image refusals — to
+    /// `codes::INVALID_REQUEST` (`-32600`), reserving `-32602 INVALID_PARAMS` exclusively for a
+    /// structural envelope-level decode failure with no typed `ErrorData` at all (`RpcError::
+    /// invalid_params`, `transport.rs`). This test asserts the real, uniform code rather than
+    /// the spec's literal number — see the coordinator's final report for the noted amendment.
+    #[test]
+    fn blob_put_refuses_a_decoded_payload_over_max_blob_bytes() {
+        let mut server = test_server();
+        server.handle(initialize(1));
+
+        let oversized = vec![0u8; crate::blob::MAX_BLOB_BYTES + 1];
+        let out = server.handle(msg(
+            2,
+            Request::PutBlob {
+                data: base64_encode(&oversized),
+            },
+        ));
+        match expect_error(&out) {
+            ErrorData::BadFrame { detail } => {
+                assert!(
+                    detail.contains(&crate::blob::MAX_BLOB_BYTES.to_string()),
+                    "detail must name the limit: {detail}"
+                );
+                assert!(
+                    detail.contains(&oversized.len().to_string()),
+                    "detail must name the actual size: {detail}"
+                );
+            }
+            other => panic!("expected BadFrame, got {other:?}"),
+        }
+        assert_eq!(expect_error_code(&out), -32600);
+    }
+
+    /// Refusal row 2: `data` that is not valid base64 is a typed `BadFrame` — see the code
+    /// note on `blob_put_refuses_a_decoded_payload_over_max_blob_bytes` above for why this
+    /// asserts `-32600`, not the spec prose's literal `-32602`.
+    #[test]
+    fn blob_put_refuses_invalid_base64() {
+        let mut server = test_server();
+        server.handle(initialize(1));
+
+        let out = server.handle(msg(
+            2,
+            Request::PutBlob {
+                data: "not valid base64!! @@@@".to_string(),
+            },
+        ));
+        match expect_error(&out) {
+            ErrorData::BadFrame { .. } => {}
+            other => panic!("expected BadFrame, got {other:?}"),
+        }
+        assert_eq!(expect_error_code(&out), -32600);
+    }
+
+    /// Refusal row 3: a header the prober does not recognise (here, a structurally valid PNG
+    /// with a nonsensical zero width) is `BadFrame { detail: "unsupported image format" }` —
+    /// deliberately NOT `-32005 Storage`, per spec §2.4: nothing failed, the input was wrong.
+    /// Asserts `-32600` (see the code note two tests above) rather than the spec prose's
+    /// literal `-32602`.
+    #[test]
+    fn blob_put_refuses_an_unsupported_image_format() {
+        let mut server = test_server();
+        server.handle(initialize(1));
+
+        let out = server.handle(msg(
+            2,
+            Request::PutBlob {
+                data: base64_encode(TEST_PNG_ZERO_WIDTH),
+            },
+        ));
+        match expect_error(&out) {
+            ErrorData::BadFrame { detail } => {
+                assert_eq!(detail, "unsupported image format");
+            }
+            other => panic!("expected BadFrame, got {other:?}"),
+        }
+        assert_eq!(expect_error_code(&out), -32600);
+    }
+
+    /// Refusal row 4: `blob/get` on a hash the `blobs` table does not hold is `-32008
+    /// UnknownBlob` — deliberately NOT `-32602`, since the params decoded perfectly.
+    #[test]
+    fn blob_get_on_an_absent_hash_is_unknown_blob() {
+        let mut server = test_server();
+        server.handle(initialize(1));
+
+        let hash = hephaestus_events::BlobHash::new("does-not-exist");
+        let out = server.handle(msg(2, Request::GetBlob { hash: hash.clone() }));
+        match expect_error(&out) {
+            ErrorData::UnknownBlob { hash: got } => assert_eq!(got, hash),
+            other => panic!("expected UnknownBlob, got {other:?}"),
+        }
+        assert_eq!(expect_error_code(&out), -32008);
+    }
+
+    /// Refusal-table row 5 (not actually a refusal): re-putting bytes already stored is `Ok`,
+    /// the same hash, and mints no second row — dedup is silent.
+    #[test]
+    fn blob_put_is_idempotent_and_mints_no_second_row() {
+        let path = temp_db_path();
+        let mut server = echo_server(&path);
+        server.handle(initialize(1));
+
+        let first = server.handle(msg(
+            2,
+            Request::PutBlob {
+                data: base64_encode(TEST_PNG_1X1),
+            },
+        ));
+        let hash_1 = match expect_result(&first) {
+            Response::BlobStored { hash, .. } => hash,
+            other => panic!("expected BlobStored, got {other:?}"),
+        };
+
+        let second = server.handle(msg(
+            3,
+            Request::PutBlob {
+                data: base64_encode(TEST_PNG_1X1),
+            },
+        ));
+        let hash_2 = match expect_result(&second) {
+            Response::BlobStored { hash, .. } => hash,
+            other => panic!("expected BlobStored (idempotent, not an error), got {other:?}"),
+        };
+        assert_eq!(
+            hash_1, hash_2,
+            "re-putting the same bytes must mint the same hash"
+        );
+
+        let count: i64 = server
+            .store
+            .as_ref()
+            .unwrap()
+            .conn_for_test()
+            .query_row(
+                "SELECT count(*) FROM blobs WHERE hash = ?1",
+                rusqlite::params![hash_1.as_str()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, 1, "re-putting must not mint a second row");
+    }
+
+    /// Test 7: the outbound half of Global Constraint 6 — a hand-built server that does not
+    /// advertise `Blobs` refuses `blob/put`/`blob/get` with `-32000 NotYetServed`, never
+    /// `-32601 MethodNotFound` (the method is real; this build just doesn't serve it).
+    #[test]
+    fn a_blob_method_on_a_build_that_did_not_advertise_blobs_is_minus_32000() {
+        let mut server = test_server();
+        server
+            .capabilities
+            .served
+            .retain(|c| *c != Capability::Blobs);
+        server.capabilities.not_yet_served.push(Capability::Blobs);
+        server.handle(initialize(1));
+
+        let out = server.handle(msg(
+            2,
+            Request::PutBlob {
+                data: base64_encode(TEST_PNG_1X1),
+            },
+        ));
+        match expect_error(&out) {
+            ErrorData::NotYetServed { capability } => assert_eq!(capability, Capability::Blobs),
+            other => panic!("expected NotYetServed, got {other:?}"),
+        }
+        assert_eq!(expect_error_code(&out), -32000);
+
+        let out = server.handle(msg(
+            3,
+            Request::GetBlob {
+                hash: hephaestus_events::BlobHash::new("whatever"),
+            },
+        ));
+        match expect_error(&out) {
+            ErrorData::NotYetServed { capability } => assert_eq!(capability, Capability::Blobs),
+            other => panic!("expected NotYetServed, got {other:?}"),
+        }
+    }
+
+    // ---- Task 18: `session/delete` and the `HiddenFilter` listing ----
+
+    /// Test 1: `session/delete` appends exactly one `SessionHidden` event, pushed as a
+    /// `stream/event` to a watching subscriber BEFORE the thin `SessionDeleted` response
+    /// (spec §6.2's ordering) — the same shape `close_and_resume_notify_subscribers` already
+    /// proves for `session/close`.
+    #[test]
+    fn session_delete_appends_session_hidden_and_answers_thin() {
+        let mut server = test_server();
+        server.handle(initialize(1));
+        let session = expect_session_created(&mut server, 2);
+        server.handle(msg(
+            3,
+            Request::Subscribe {
+                session: session.clone(),
+                from_seq: Seq(0),
+            },
+        ));
+
+        let out = server.handle(msg(
+            4,
+            Request::DeleteSession {
+                session: session.clone(),
+            },
+        ));
+        assert_eq!(out.len(), 2, "1 pushed notification + 1 response");
+        match &out[0] {
+            ServerMessage::Notification(n) => match &n.notification {
+                Notification::Event { session: s, event } => {
+                    assert_eq!(*s, session);
+                    assert!(
+                        matches!(event.body, EventBody::Journal(JournalEvent::SessionHidden)),
+                        "expected a SessionHidden event, got {event:?}"
+                    );
+                }
+                other => panic!("expected stream/event, got {other:?}"),
+            },
+            other => panic!("expected the notification before the response, got {other:?}"),
+        }
+        match &out[1] {
+            ServerMessage::Response(r) => match &r.outcome {
+                Outcome::Result(Response::SessionDeleted { session: s, seq }) => {
+                    assert_eq!(*s, session);
+                    // session_started(0), preamble(1), session_hidden(2).
+                    assert_eq!(*seq, Seq(2));
+                }
+                other => panic!("expected SessionDeleted, got {other:?}"),
+            },
+            other => panic!("expected the response last, got {other:?}"),
+        }
+    }
+
+    /// Test 2 (Ruling C4): a hidden session is omitted under the default `Exclude`, present
+    /// under `Include`, and the ONLY thing returned under `Only`.
+    #[test]
+    fn a_hidden_session_is_omitted_by_default_included_on_request_and_alone_under_only() {
+        let mut server = test_server();
+        server.handle(initialize(1));
+        let visible = expect_session_created(&mut server, 2);
+        let hidden = expect_session_created(&mut server, 3);
+        server.handle(msg(
+            4,
+            Request::DeleteSession {
+                session: hidden.clone(),
+            },
+        ));
+
+        let exclude_out = server.handle(msg(
+            5,
+            Request::ListSessions {
+                limit: 10,
+                cwd: None,
+                hidden: HiddenFilter::Exclude,
+            },
+        ));
+        match expect_result(&exclude_out) {
+            Response::Sessions { sessions } => {
+                let ids: Vec<_> = sessions.iter().map(|s| s.id.clone()).collect();
+                assert!(ids.contains(&visible), "{ids:?}");
+                assert!(!ids.contains(&hidden), "{ids:?}");
+            }
+            other => panic!("expected Sessions, got {other:?}"),
+        }
+
+        let include_out = server.handle(msg(
+            6,
+            Request::ListSessions {
+                limit: 10,
+                cwd: None,
+                hidden: HiddenFilter::Include,
+            },
+        ));
+        match expect_result(&include_out) {
+            Response::Sessions { sessions } => {
+                let ids: Vec<_> = sessions.iter().map(|s| s.id.clone()).collect();
+                assert!(ids.contains(&visible), "{ids:?}");
+                assert!(ids.contains(&hidden), "{ids:?}");
+            }
+            other => panic!("expected Sessions, got {other:?}"),
+        }
+
+        let only_out = server.handle(msg(
+            7,
+            Request::ListSessions {
+                limit: 10,
+                cwd: None,
+                hidden: HiddenFilter::Only,
+            },
+        ));
+        match expect_result(&only_out) {
+            Response::Sessions { sessions } => {
+                let ids: Vec<_> = sessions.iter().map(|s| s.id.clone()).collect();
+                assert_eq!(ids, vec![hidden.clone()]);
+            }
+            other => panic!("expected Sessions, got {other:?}"),
+        }
+    }
+
+    /// Test 3: hiding an already-hidden session mirrors `SessionClosed` exactly — `-32001`
+    /// with `state: Hidden`, not idempotent success.
+    #[test]
+    fn deleting_an_already_hidden_session_is_minus_32001_with_state_hidden() {
+        let mut server = test_server();
+        server.handle(initialize(1));
+        let session = expect_session_created(&mut server, 2);
+        server.handle(msg(
+            3,
+            Request::DeleteSession {
+                session: session.clone(),
+            },
+        ));
+
+        let out = server.handle(msg(
+            4,
+            Request::DeleteSession {
+                session: session.clone(),
+            },
+        ));
+        match expect_error(&out) {
+            ErrorData::Session { session: s, state } => {
+                assert_eq!(s, session);
+                assert_eq!(state, SessionErrorKind::Hidden);
+            }
+            other => panic!("expected Session{{Hidden}}, got {other:?}"),
+        }
+        match &only_response(&out).outcome {
+            Outcome::Error(e) => assert_eq!(e.code, -32001),
+            _ => unreachable!(),
+        }
+    }
+
+    /// Test 4: the common case — hiding a session that is already closed.
+    #[test]
+    fn session_delete_on_a_closed_session_succeeds() {
+        let mut server = test_server();
+        server.handle(initialize(1));
+        let session = expect_session_created(&mut server, 2);
+        server.handle(msg(
+            3,
+            Request::CloseSession {
+                session: session.clone(),
+                reason: SessionEndReason::Closed,
+            },
+        ));
+
+        let out = server.handle(msg(
+            4,
+            Request::DeleteSession {
+                session: session.clone(),
+            },
+        ));
+        match expect_result(&out) {
+            Response::SessionDeleted { session: s, .. } => assert_eq!(s, session),
+            other => panic!("expected SessionDeleted, got {other:?}"),
+        }
+    }
+
+    /// Test 5 (Ruling C5): `session/delete` and `session/close` are orthogonal — all four
+    /// combinations of open/closed x visible/hidden are reachable, and neither request ever
+    /// causes the OTHER property to change.
+    #[test]
+    fn session_delete_does_not_close_and_session_close_does_not_hide() {
+        fn summary_of(
+            server: &mut Server,
+            id: u64,
+            session: &SessionId,
+        ) -> hephaestus_protocol::SessionSummary {
+            match expect_result(&server.handle(msg(
+                id,
+                Request::ListSessions {
+                    limit: 10,
+                    cwd: None,
+                    hidden: HiddenFilter::Include,
+                },
+            ))) {
+                Response::Sessions { sessions } => sessions
+                    .into_iter()
+                    .find(|s| &s.id == session)
+                    .expect("session present under Include"),
+                other => panic!("expected Sessions, got {other:?}"),
+            }
+        }
+
+        let mut server = test_server();
+        server.handle(initialize(1));
+
+        // open + visible: the baseline — neither request sent.
+        let open_visible = expect_session_created(&mut server, 2);
+        let summary = summary_of(&mut server, 3, &open_visible);
+        assert!(
+            !summary.closed && !summary.hidden,
+            "baseline must be open and visible: {summary:?}"
+        );
+
+        // open + hidden: delete alone.
+        let open_hidden = expect_session_created(&mut server, 4);
+        server.handle(msg(
+            5,
+            Request::DeleteSession {
+                session: open_hidden.clone(),
+            },
+        ));
+        let summary = summary_of(&mut server, 6, &open_hidden);
+        assert!(
+            !summary.closed && summary.hidden,
+            "delete alone must not close: {summary:?}"
+        );
+
+        // closed + visible: close alone.
+        let closed_visible = expect_session_created(&mut server, 7);
+        server.handle(msg(
+            8,
+            Request::CloseSession {
+                session: closed_visible.clone(),
+                reason: SessionEndReason::Closed,
+            },
+        ));
+        let summary = summary_of(&mut server, 9, &closed_visible);
+        assert!(
+            summary.closed && !summary.hidden,
+            "close alone must not hide: {summary:?}"
+        );
+
+        // closed + hidden: a client that wants both sends both, in that order (spec §3.4).
+        let both = expect_session_created(&mut server, 10);
+        server.handle(msg(
+            11,
+            Request::DeleteSession {
+                session: both.clone(),
+            },
+        ));
+        server.handle(msg(
+            12,
+            Request::CloseSession {
+                session: both.clone(),
+                reason: SessionEndReason::Closed,
+            },
+        ));
+        let summary = summary_of(&mut server, 13, &both);
+        assert!(
+            summary.closed && summary.hidden,
+            "delete then close must leave both true: {summary:?}"
+        );
+    }
+
+    /// Test 7 (spec §3.4's soft-delete property, re-asserted at the protocol layer — T12's
+    /// `resuming_a_hidden_session_gives_bit_identical_context` pins the same fact at the store
+    /// layer): `log/context` before and after `session/delete` + `session/resume` is
+    /// bit-identical. `SessionHidden` is a journal event; `project()` is journal-blind.
+    #[test]
+    fn a_hidden_session_resumes_with_bit_identical_context() {
+        let mut server = test_server();
+        server.handle(initialize(1));
+        let session = expect_session_created(&mut server, 2);
+
+        let context_before = match expect_result(&server.handle(msg(
+            3,
+            Request::GetContext {
+                session: session.clone(),
+            },
+        ))) {
+            Response::Context { context } => context,
+            other => panic!("expected Context, got {other:?}"),
+        };
+
+        server.handle(msg(
+            4,
+            Request::DeleteSession {
+                session: session.clone(),
+            },
+        ));
+        server.handle(msg(
+            5,
+            Request::ResumeSession {
+                session: session.clone(),
+            },
+        ));
+
+        let context_after = match expect_result(&server.handle(msg(
+            6,
+            Request::GetContext {
+                session: session.clone(),
+            },
+        ))) {
+            Response::Context { context } => context,
+            other => panic!("expected Context, got {other:?}"),
+        };
+
+        assert_eq!(
+            context_before, context_after,
+            "hiding then resuming must not change the model-visible context at all"
+        );
+    }
+
+    /// Test 9 (Open Question Q5's cost, pinned rather than discovered): `hide_session` loads a
+    /// non-resident session on demand (Ruling C3), so a structurally corrupt session is
+    /// refused there — the same `Inconsistent` tripwire
+    /// `resume_with_half_written_lineage_is_a_typed_error_not_a_panic` proves for `resume`,
+    /// reached instead through `session/delete`'s on-demand load.
+    #[test]
+    fn a_corrupt_session_cannot_be_hidden() {
+        let path = temp_db_path();
+        let session = {
+            let mut server =
+                Server::new(SessionStore::open(&path, Box::new(FixedClock::new(1_000))).unwrap());
+            server.handle(initialize(1));
+            let session = expect_session_created(&mut server, 2);
+            // Corrupt `next_seq` — a mismatch `load` itself checks (unlike the
+            // `parent_session`/`parent_seq` pairing `resume_with_half_written_lineage_is_a_
+            // typed_error_not_a_panic` corrupts, which only `finish_summary`/`session_summary`
+            // check, not `load`). `hide_session` calls `load`, never `session_summary`, so the
+            // corruption must be one `load` itself would catch.
+            server
+                .store
+                .as_mut()
+                .unwrap()
+                .conn_for_test()
+                .execute(
+                    "UPDATE sessions SET next_seq = 99 WHERE id = ?1",
+                    rusqlite::params![session.as_str()],
+                )
+                .unwrap();
+            session
+            // `server` drops here — nothing resident in a fresh process, so `hide_session`
+            // below must call `load` itself and hit the corruption there.
+        };
+
+        let mut server =
+            Server::new(SessionStore::open(&path, Box::new(FixedClock::new(2_000))).unwrap());
+        server.handle(initialize(1));
+
+        let out = server.handle(msg(
+            2,
+            Request::DeleteSession {
+                session: session.clone(),
+            },
+        ));
+        match &only_response(&out).outcome {
+            Outcome::Error(e) => {
+                assert_eq!(
+                    e.code, -32005,
+                    "expected the Storage/-32005 category, got {e:?}"
+                );
+                match &e.data {
+                    Some(ErrorData::Storage { detail, .. }) => {
+                        assert!(
+                            detail.contains("next_seq"),
+                            "expected a next_seq detail in {detail:?}"
+                        );
+                    }
+                    other => panic!("expected Storage error data, got {other:?}"),
+                }
+            }
+            other => panic!("expected an error (not a panic), got {other:?}"),
+        }
     }
 
     // ---- Task 10: server wiring ----
@@ -5863,6 +6728,7 @@ mod tests {
                 Request::ListSessions {
                     limit: 10,
                     cwd: None,
+                    hidden: HiddenFilter::Exclude,
                 },
             ),
         ];
@@ -7349,6 +8215,7 @@ mod tests {
                     Request::ListSessions {
                         limit: 10,
                         cwd: None,
+                        hidden: HiddenFilter::Exclude,
                     },
                 ),
             },

@@ -298,6 +298,7 @@ mod tests {
             forked_from: None,
             last_turn: None,
             last_step: None,
+            hidden: false,
         }
     }
 

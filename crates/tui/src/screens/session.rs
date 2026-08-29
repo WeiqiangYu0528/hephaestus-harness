@@ -15,7 +15,7 @@ use std::io::Write;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use hephaestus_events::Seq;
-use hephaestus_protocol::Request;
+use hephaestus_protocol::{HiddenFilter, Request};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout};
 use ratatui::style::{Color, Modifier, Style};
@@ -192,6 +192,7 @@ fn dispatch_command<W: Write>(app: &mut App<W>, line: &str) -> Vec<Effect> {
             let effects = app.issue_request(Request::ListSessions {
                 limit: LIST_LIMIT,
                 cwd: None,
+                hidden: HiddenFilter::Exclude,
             });
             if !effects.is_empty() {
                 app.ui_mut().overlay = Some(OverlayState::default());
@@ -722,6 +723,7 @@ mod tests {
             forked_from: None,
             last_turn: None,
             last_step: None,
+            hidden: false,
         }
     }
 
@@ -1482,7 +1484,8 @@ mod tests {
                 effects.as_slice(),
                 [Effect::Send(Request::ListSessions {
                     limit: LIST_LIMIT,
-                    cwd: None
+                    cwd: None,
+                    hidden: HiddenFilter::Exclude
                 })]
             ),
             "{effects:?}"

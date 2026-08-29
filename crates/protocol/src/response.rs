@@ -3,8 +3,8 @@
 use serde::{Deserialize, Serialize};
 
 use hephaestus_events::{
-    Event, ParentLink, Seq, SessionId, SteerChannel, SteerItemId, StepId, Timestamp, ToolCallId,
-    TurnEndReason, TurnId,
+    BlobHash, Event, ParentLink, Seq, SessionId, SteerChannel, SteerItemId, StepId, Timestamp,
+    ToolCallId, TurnEndReason, TurnId,
 };
 
 use crate::rpc::{ApprovalId, Capabilities};
@@ -65,6 +65,14 @@ pub enum Response {
     SessionClosed {
         /// The closed session.
         session: SessionId,
+    },
+    /// Answers `session/delete` (Task 18). Thin, per server-crate.md §6.4.7's precedent: the
+    /// durable evidence is the `SessionHidden` event on the stream, not a second copy here.
+    SessionDeleted {
+        /// The session that was hidden.
+        session: SessionId,
+        /// The `Seq` minted for the `SessionHidden` event.
+        seq: Seq,
     },
     /// Answers `log/append`.
     Appended {
@@ -148,6 +156,36 @@ pub enum Response {
         /// The roster, default first.
         models: Vec<ModelProfileView>,
     },
+    /// Answers `blob/put` (Task 15, spec §2.4, Ruling B4). Every field is DERIVED FROM THE
+    /// BYTES, never taken from the client: what the client then writes into
+    /// `ContentBlock::Image` is what the server measured, not what it claimed.
+    BlobStored {
+        /// The content address: lowercase hex sha-256 of the decoded bytes.
+        hash: BlobHash,
+        /// The media type, read from the image's own header.
+        mime: String,
+        /// Pixel width, read from the image's own header.
+        width: u32,
+        /// Pixel height, read from the image's own header.
+        height: u32,
+        /// The decoded byte length.
+        size: u64,
+    },
+    /// Answers `blob/get`.
+    Blob {
+        /// The content address that was requested.
+        hash: BlobHash,
+        /// The media type recorded at ingest.
+        mime: String,
+        /// Pixel width recorded at ingest.
+        width: u32,
+        /// Pixel height recorded at ingest.
+        height: u32,
+        /// The byte length of `data` once decoded.
+        size: u64,
+        /// The image, base64 (standard alphabet, padded) — the same encoding `blob/put` accepts.
+        data: String,
+    },
 }
 
 /// One selectable model profile, as the server's configuration holds it (spec §4.2, Ruling D2:
@@ -196,6 +234,10 @@ pub struct SessionSummary {
     /// Highest step opened; `None` before the first `StepStarted`. Distinct from `last_turn`
     /// because a turn can be open with no step in it yet.
     pub last_step: Option<StepId>,
+    /// Whether `session/delete` hid this session (Task 18). Present on every summary, not only
+    /// under `HiddenFilter::Include`, so a client rendering a mixed list does not have to infer
+    /// it from which query it ran.
+    pub hidden: bool,
 }
 
 /// What crash recovery appended, so a UI can report what it healed (spec §4).
@@ -271,6 +313,7 @@ mod tests {
             forked_from: None,
             last_turn: Some(TurnId(1)),
             last_step: Some(StepId::new(1, 0)),
+            hidden: false,
         }
     }
 
@@ -299,6 +342,10 @@ mod tests {
             },
             Response::SessionClosed {
                 session: SessionId::new("s1"),
+            },
+            Response::SessionDeleted {
+                session: SessionId::new("s1"),
+                seq: Seq(3),
             },
             Response::Appended {
                 session: SessionId::new("s1"),
@@ -335,13 +382,32 @@ mod tests {
             Response::ApprovalRecorded {
                 approval: ApprovalId(3),
             },
+            Response::BlobStored {
+                hash: BlobHash::new("abc123"),
+                mime: "image/png".to_string(),
+                width: 10,
+                height: 20,
+                size: 1234,
+            },
+            Response::Blob {
+                hash: BlobHash::new("abc123"),
+                mime: "image/png".to_string(),
+                width: 10,
+                height: 20,
+                size: 1234,
+                data: "base64data".to_string(),
+            },
         ]
     }
 
     #[test]
     fn every_response_variant_round_trips() {
         let variants = all_variants();
-        assert_eq!(variants.len(), 14, "Response has 14 variants");
+        assert_eq!(
+            variants.len(),
+            17,
+            "Response has 17 variants (Models is exercised separately)"
+        );
         let json = serde_json::to_string(&variants).unwrap();
         let round_tripped: Vec<Response> = serde_json::from_str(&json).unwrap();
         assert_eq!(round_tripped, variants);
@@ -389,6 +455,7 @@ mod tests {
             "session_resumed",
             "sessions",
             "session_closed",
+            "session_deleted",
             "appended",
             "events",
             "context",
@@ -398,6 +465,8 @@ mod tests {
             "steered",
             "interrupted",
             "approval_recorded",
+            "blob_stored",
+            "blob",
         ];
         let variants = all_variants();
         assert_eq!(variants.len(), expected_tags.len());

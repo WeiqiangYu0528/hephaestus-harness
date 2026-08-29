@@ -1272,3 +1272,115 @@ fn a_subscribe_at_a_turn_seam_replays_and_streams_with_no_gap_and_no_duplicate()
     });
     let _ = std::fs::remove_file(&path);
 }
+
+// ---------------------------------------------------------------------------------------
+// Task 18 (protocol-amendments-gui-plan.md, spec §3.4, Ruling C5): `session/delete` does not
+// unsubscribe. A hidden session keeps streaming to anyone watching it — hiding is a property
+// of one listing, not of the session's liveness.
+// ---------------------------------------------------------------------------------------
+
+/// `c1` subscribes to a session; `c2` hides it (`session/delete`). `c1` must still receive the
+/// `SessionHidden` event as an ordinary `stream/event` notification — the same fan-out any
+/// other append gets — proving that hiding does not touch the subscription at all.
+#[test]
+fn a_hidden_session_keeps_streaming_to_a_subscribed_connection() {
+    let path = unique_temp_path("hidden-keeps-streaming");
+    let mut server = no_turn_server(&path);
+    let pending = AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        let inbound_tx = server.inbound_sender();
+        let mut c1 = spawn_client(scope, &inbound_tx, &pending, ConnectionId::FIRST_REMOTE);
+        let mut c2 = spawn_client(
+            scope,
+            &inbound_tx,
+            &pending,
+            ConnectionId(ConnectionId::FIRST_REMOTE.0 + 1),
+        );
+        let pending_ref = &pending;
+        let dispatch = scope.spawn(move || dispatch_loop(&mut server, pending_ref));
+
+        c1.initialize_and_read(1);
+        c2.initialize_and_read(1);
+
+        c1.send(
+            2,
+            Request::CreateSession {
+                cwd: std::env::temp_dir().to_string_lossy().into_owned(),
+                model: "claude".to_string(),
+                parent: None,
+                forked_from: None,
+            },
+        );
+        let session = match c1.read_frame() {
+            Some(ServerMessage::Response(r)) => match r.outcome {
+                Outcome::Result(Response::SessionCreated { summary }) => summary.id,
+                other => panic!("expected SessionCreated, got {other:?}"),
+            },
+            other => panic!("expected a response, got {other:?}"),
+        };
+
+        // c1 subscribes and drains the response plus the replay of the two events
+        // `session/create` already minted (`SessionStarted`, `Preamble`) — the same
+        // response-then-replay barrier `a_reconnect_from_the_last_rendered_seq_replays_
+        // nothing_already_seen` documents.
+        c1.send(
+            3,
+            Request::Subscribe {
+                session: session.clone(),
+                from_seq: Seq(0),
+            },
+        );
+        c1.send(
+            10,
+            Request::GetEvents {
+                session: session.clone(),
+                from_seq: Seq(0),
+                limit: 100,
+                kinds: None,
+            },
+        );
+        let sub = c1.read_until(
+            |m| matches!(m, ServerMessage::Response(r) if r.id == Some(RequestId::Number(10))),
+        );
+        assert!(
+            matches!(&sub[0], ServerMessage::Response(_)),
+            "Subscribed must be first"
+        );
+
+        // c2 hides the session c1 is watching.
+        c2.send(
+            4,
+            Request::DeleteSession {
+                session: session.clone(),
+            },
+        );
+        let deleted = c2.read_until(
+            |m| matches!(m, ServerMessage::Response(r) if r.id == Some(RequestId::Number(4))),
+        );
+        match &deleted.last().expect("at least one frame").clone() {
+            ServerMessage::Response(r) => match &r.outcome {
+                Outcome::Result(Response::SessionDeleted { .. }) => {}
+                other => panic!("expected SessionDeleted, got {other:?}"),
+            },
+            other => panic!("expected a response, got {other:?}"),
+        }
+
+        // c1 — still subscribed, never told to stop — receives the SessionHidden event as an
+        // ordinary `stream/event`, the same fan-out path any other append uses.
+        let pushed = c1.read_until(|m| {
+            matches!(m, ServerMessage::Notification(n) if matches!(&n.notification, Notification::Event { event, .. } if event.kind() == "session_hidden"))
+        });
+        assert!(
+            pushed.iter().any(|m| matches!(m, ServerMessage::Notification(n) if matches!(&n.notification, Notification::Event { event, .. } if event.kind() == "session_hidden"))),
+            "the subscribed connection must see SessionHidden: {pushed:?}"
+        );
+
+        c1.hang_up();
+        c2.hang_up();
+        dispatch
+            .join()
+            .expect("dispatch_loop must not panic")
+            .expect("dispatch_loop must return Ok once every connection disconnects");
+    });
+    let _ = std::fs::remove_file(&path);
+}

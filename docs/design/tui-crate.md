@@ -976,16 +976,19 @@ boundary. Accepted and recorded: the alternative — using ratatui's re-export �
 dependency from the `EXTERNAL` map, and the map's whole point is that no dependency is hidden.
 A version bump touches both lines of `Cargo.toml` at once.
 
-**Q5 — The picker wants `session/delete`, and the protocol has no such method.** `close` ends a
-session; nothing removes one from `session/list`, so the picker's list only grows. Deliberately
-**not** proposed here: destructive removal of an append-only log is a decision about the
-event-sourcing philosophy (the log is the truth — does truth get deleted?), not about UI
-convenience. Recorded as the first gap candidate under §11's measurement: a real client surfaced a question
-the protocol cannot answer, and the answer needs a ruling, not a method bolted on by a UI spec.
-*Measured (Task 10, 2026-08-21): still open, and v1 never needed it* — the picker shipped with
-`c` close and no delete affordance, and the layer-2 suite exercised the full screen flow
-without wanting one. The gap stands as recorded; the ruling it needs is still an
-event-sourcing decision, not a UI one.
+> **Q5 — The picker wants `session/delete`, and the protocol has no such method. → RULED
+> 2026-08-23: soft delete.** This spec was right to refuse the question — the answer needed an
+> event-sourcing decision, not a UI one — and right to record it rather than bolt a method on.
+> gui.md §7.4 supplies the decision: **the log is the truth, and truth does not get deleted.**
+> `session/delete` appends a `JournalEvent::SessionHidden`; the row, every event,
+> `session/resume`, `log/context` and `log/export` are all unchanged; `session/list` takes a
+> `HiddenFilter { Exclude | Include | Only }` and excludes hidden sessions by default.
+> Deletion of the *file* remains the user's, with `rm`. Two prior measurements stand as recorded:
+> the picker shipped with `c` close and no delete affordance (Task 10, 2026-08-21) and the
+> layer-2 suite never wanted one — so this closes a gap the TUI *found*, for a client that
+> actually feels it, which is what §11's measurement discipline was for. The TUI's picker gains
+> the affordance when it wants it; nothing here obliges it to. Spec:
+> [protocol-amendments-gui.md](protocol-amendments-gui.md) §3.
 
 **Q6 — Remote (`serve`-driven) clients have no model roster. → RULED 2026-08-23:
 `models/list`.** The restraint was right: what a server advertises about its configuration is a

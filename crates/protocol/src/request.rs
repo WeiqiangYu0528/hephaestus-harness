@@ -9,8 +9,8 @@
 use serde::{Deserialize, Serialize};
 
 use hephaestus_events::{
-    ApprovalDecision, CompactionStrategy, ContentBlock, DrainMode, EventBody, ParentLink, Seq,
-    SessionEndReason, SessionId, SteerChannel, SurfaceRange, Timestamp,
+    ApprovalDecision, BlobHash, CompactionStrategy, ContentBlock, DrainMode, EventBody, ParentLink,
+    Seq, SessionEndReason, SessionId, SteerChannel, SurfaceRange, Timestamp,
 };
 
 use crate::rpc::{ApprovalId, Capability};
@@ -53,6 +53,12 @@ pub enum Request {
         limit: u32,
         /// Restricts the listing to sessions with this working directory.
         cwd: Option<String>,
+        /// Whether hidden sessions (`session/delete`) are listed (Task 18, spec §3.3). A
+        /// REQUIRED field, no `#[serde(default)]`: a client that omits it should break loudly
+        /// pre-1.0, the same stance `ListSessions` gaining this field is itself an instance of
+        /// (contrast `Initialized.workspace`, server -> client, where absence honestly means
+        /// "never told").
+        hidden: HiddenFilter,
     },
     /// Closes a session.
     #[serde(rename = "session/close")]
@@ -61,6 +67,17 @@ pub enum Request {
         session: SessionId,
         /// Why the session is being closed.
         reason: SessionEndReason,
+    },
+    /// Hides a session from `session/list`'s default listing (Task 18, spec §3.3). A SOFT
+    /// delete: appends `JournalEvent::SessionHidden`; the row and every event survive, and
+    /// `session/resume` still works (gui.md §7.4). Ruling C5: does not close the session, and
+    /// `session/close` does not hide one — the two are orthogonal. Hiding does not unsubscribe
+    /// (a hidden session keeps streaming to anyone watching it) and does not affect the
+    /// projection (`SessionHidden` is a journal event; `project()` is journal-blind).
+    #[serde(rename = "session/delete")]
+    DeleteSession {
+        /// The session to hide.
+        session: SessionId,
     },
 
     /// Appends one or more events to a session's log.
@@ -166,6 +183,43 @@ pub enum Request {
         /// The decision made.
         decision: ApprovalDecision,
     },
+
+    /// Stores one image and returns the content address the client puts in a
+    /// `ContentBlock::Image` (Task 15, spec §2.4, Ruling B3). Session-less: a blob is
+    /// content-addressed, not scoped to any one session.
+    #[serde(rename = "blob/put")]
+    PutBlob {
+        /// The image, base64 (standard alphabet, padded). Decoded length must not exceed
+        /// `blob::MAX_BLOB_BYTES`.
+        data: String,
+    },
+    /// Fetches one stored image by content address — how a resumed session renders.
+    #[serde(rename = "blob/get")]
+    GetBlob {
+        /// The content address to fetch.
+        hash: BlobHash,
+    },
+}
+
+/// Which sessions `session/list` returns, with respect to `session/delete` (Task 12; the
+/// filtering method itself, `session/delete`, lands in Task 18). Landed here rather than
+/// `response.rs` — a coordinator ruling — because it is a *request* parameter, not part of
+/// anything the server hands back.
+///
+/// Ruling C4: a three-valued filter, not a boolean. With `hidden: bool` on `SessionSummary` and
+/// a `limit`, an `include`-style listing could return `limit` visible sessions and zero hidden
+/// ones — the filter and the limit interact, and a "recently deleted" view becomes impossible
+/// without paging the whole table client-side. `Only` costs one enum variant and removes the
+/// interaction.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HiddenFilter {
+    /// The default listing: hidden sessions are omitted.
+    Exclude,
+    /// Everything, hidden and visible.
+    Include,
+    /// ONLY hidden sessions — a "recently deleted" view.
+    Only,
 }
 
 /// An event minus the fields the single writer owns. A client cannot express a `Seq` — the
@@ -186,7 +240,8 @@ impl Request {
             Request::CreateSession { .. }
             | Request::ResumeSession { .. }
             | Request::ListSessions { .. }
-            | Request::CloseSession { .. } => Some(Capability::Sessions),
+            | Request::CloseSession { .. }
+            | Request::DeleteSession { .. } => Some(Capability::Sessions),
             Request::Append { .. } => Some(Capability::Append),
             Request::GetEvents { .. } | Request::GetEventsBySeq { .. } => {
                 Some(Capability::EventStream)
@@ -200,6 +255,7 @@ impl Request {
             Request::Steer { .. } | Request::Interrupt { .. } => Some(Capability::Steering),
             Request::Compact { .. } => Some(Capability::Compaction),
             Request::ApprovalResponse { .. } => Some(Capability::Approvals),
+            Request::PutBlob { .. } | Request::GetBlob { .. } => Some(Capability::Blobs),
         }
     }
 
@@ -210,7 +266,9 @@ impl Request {
     /// `session/create` mints a brand-new session (the id first exists in the response,
     /// `Response::SessionCreated`), and `approval/respond` is keyed by `ApprovalId`, whose
     /// session-scoping the server resolves server-side. `models/list` is likewise session-
-    /// agnostic: it is asked *before* any session exists (spec §4.1). Exhaustive, no `_` arm.
+    /// agnostic: it is asked *before* any session exists (spec §4.1). `blob/put`/`blob/get`
+    /// (Task 15) are session-agnostic too: a blob is content-addressed, not scoped to any one
+    /// session (spec §2.4). Exhaustive, no `_` arm.
     pub fn session(&self) -> Option<&SessionId> {
         match self {
             Request::Initialize { .. } => None,
@@ -218,6 +276,7 @@ impl Request {
             Request::ResumeSession { session } => Some(session),
             Request::ListSessions { .. } => None,
             Request::CloseSession { session, .. } => Some(session),
+            Request::DeleteSession { session } => Some(session),
             Request::Append { session, .. } => Some(session),
             Request::GetEvents { session, .. } => Some(session),
             Request::GetEventsBySeq { session, .. } => Some(session),
@@ -230,6 +289,10 @@ impl Request {
             Request::Interrupt { session } => Some(session),
             Request::Compact { session, .. } => Some(session),
             Request::ApprovalResponse { .. } => None,
+            // Neither names a session: a blob is content-addressed, not session-scoped — the
+            // same shape as `models/list` (spec §2.4).
+            Request::PutBlob { .. } => None,
+            Request::GetBlob { .. } => None,
         }
     }
 
@@ -241,6 +304,7 @@ impl Request {
             Request::ResumeSession { .. } => "session/resume",
             Request::ListSessions { .. } => "session/list",
             Request::CloseSession { .. } => "session/close",
+            Request::DeleteSession { .. } => "session/delete",
             Request::Append { .. } => "log/append",
             Request::GetEvents { .. } => "log/events",
             Request::GetEventsBySeq { .. } => "log/eventsBySeq",
@@ -253,6 +317,8 @@ impl Request {
             Request::Interrupt { .. } => "turn/interrupt",
             Request::Compact { .. } => "turn/compact",
             Request::ApprovalResponse { .. } => "approval/respond",
+            Request::PutBlob { .. } => "blob/put",
+            Request::GetBlob { .. } => "blob/get",
         }
     }
 
@@ -266,6 +332,7 @@ impl Request {
         "session/resume",
         "session/list",
         "session/close",
+        "session/delete",
         "log/append",
         "log/events",
         "log/eventsBySeq",
@@ -278,6 +345,8 @@ impl Request {
         "turn/interrupt",
         "turn/compact",
         "approval/respond",
+        "blob/put",
+        "blob/get",
     ];
 
     /// Membership in [`Request::METHODS`]. Transport uses this to tell `-32601` (no such
@@ -330,6 +399,7 @@ mod tests {
                 Request::ListSessions {
                     limit: 10,
                     cwd: Some("/repo".to_string()),
+                    hidden: HiddenFilter::Exclude,
                 },
                 "session/list",
             ),
@@ -339,6 +409,12 @@ mod tests {
                     reason: SessionEndReason::Closed,
                 },
                 "session/close",
+            ),
+            (
+                Request::DeleteSession {
+                    session: SessionId::new("s1"),
+                },
+                "session/delete",
             ),
             (
                 Request::Append {
@@ -425,13 +501,25 @@ mod tests {
                 },
                 "approval/respond",
             ),
+            (
+                Request::PutBlob {
+                    data: "base64-would-go-here".to_string(),
+                },
+                "blob/put",
+            ),
+            (
+                Request::GetBlob {
+                    hash: BlobHash::new("abc123"),
+                },
+                "blob/get",
+            ),
         ]
     }
 
     #[test]
     fn every_request_variant_round_trips() {
         let variants = all_variants();
-        assert_eq!(variants.len(), 17, "Request has 17 variants");
+        assert_eq!(variants.len(), 20, "Request has 20 variants");
         let requests: Vec<Request> = variants.into_iter().map(|(r, _)| r).collect();
         let json = serde_json::to_string(&requests).unwrap();
         let round_tripped: Vec<Request> = serde_json::from_str(&json).unwrap();
@@ -521,15 +609,30 @@ mod tests {
             Request::ListModels {}.capability(),
             Some(Capability::Models)
         );
+        assert_eq!(
+            Request::PutBlob {
+                data: "x".to_string()
+            }
+            .capability(),
+            Some(Capability::Blobs)
+        );
+        assert_eq!(
+            Request::GetBlob {
+                hash: BlobHash::new("h")
+            }
+            .capability(),
+            Some(Capability::Blobs)
+        );
 
         // Every other method lands in the served set (docs/design/server-crate.md §5.3):
-        // `Sessions`, `Append`, `EventStream`, `Projection`, `Models`.
+        // `Sessions`, `Append`, `EventStream`, `Projection`, `Models`, `Blobs`.
         let served: BTreeSet<Capability> = [
             Capability::Sessions,
             Capability::Append,
             Capability::EventStream,
             Capability::Projection,
             Capability::Models,
+            Capability::Blobs,
         ]
         .into_iter()
         .collect();
@@ -585,6 +688,8 @@ mod tests {
             "session/create",
             "approval/respond",
             "models/list",
+            "blob/put",
+            "blob/get",
         ]
         .into_iter()
         .collect();

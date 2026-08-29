@@ -23,8 +23,8 @@ use hephaestus_events::{
     UserMessage, UserOrigin,
 };
 use hephaestus_protocol::{
-    ApprovalId, Capabilities, Capability, ErrorData, EventDraft, ModelProfileView, Notification,
-    Request, Response, RpcError, ServerMessage, SessionSummary,
+    ApprovalId, Capabilities, Capability, ErrorData, EventDraft, HiddenFilter, ModelProfileView,
+    Notification, Request, Response, RpcError, ServerMessage, SessionSummary,
 };
 
 use crate::app_event::AppEvent;
@@ -381,6 +381,7 @@ impl<W: Write> App<W> {
             let effects = self.issue_request(Request::ListSessions {
                 limit: LIST_LIMIT,
                 cwd: None,
+                hidden: HiddenFilter::Exclude,
             });
             if !effects.is_empty() {
                 self.pending_intent = Some(PendingIntent::ContinueFromList);
@@ -1336,6 +1337,7 @@ impl<W: Write> App<W> {
             PendingIntent::RefreshSessions => Some(Request::ListSessions {
                 limit: LIST_LIMIT,
                 cwd: None,
+                hidden: HiddenFilter::Exclude,
             }),
             PendingIntent::ContinueFromList => match self.continue_choice.take() {
                 // The stash was computed by the `Sessions` arm; either way the chain ends
@@ -1602,6 +1604,18 @@ impl<W: Write> App<W> {
                     )),
                 }
             }
+            // Task 15 lands `blob/put`/`blob/get` on the wire, but no TUI affordance issues
+            // either request yet (spec §3.5: the picker/composer gain paste-an-image support
+            // "when it wants it; nothing here obliges it to" — the same stance already taken
+            // for `session/delete`). Matched by name, like `Models` above, so a real caller
+            // arriving later is a compile error here, not a silent gap — not a `_` arm.
+            Response::BlobStored { .. } => {}
+            Response::Blob { .. } => {}
+            // Task 18 lands `session/delete` on the wire, but the picker gains no delete
+            // affordance in this task (spec §3.5, tui-crate.md §12 Q5): "The TUI's picker
+            // gains the affordance when it wants it; nothing here obliges it to." Matched by
+            // name for the same reason as `BlobStored`/`Blob` above.
+            Response::SessionDeleted { .. } => {}
         }
     }
 }
@@ -1774,6 +1788,7 @@ mod tests {
             forked_from: None,
             last_turn: last_turn.map(TurnId),
             last_step: None,
+            hidden: false,
         }
     }
 
@@ -1816,7 +1831,7 @@ mod tests {
             "id": id, "cwd": cwd, "model": "none",
             "created_at": 0, "updated_at": updated_at, "next_seq": 0, "closed": closed,
             "parent": null, "forked_from": null,
-            "last_turn": null, "last_step": null
+            "last_turn": null, "last_step": null, "hidden": false
         })
     }
 
@@ -1957,7 +1972,8 @@ mod tests {
                 effects.as_slice(),
                 [Effect::Send(Request::ListSessions {
                     limit: LIST_LIMIT,
-                    cwd: None
+                    cwd: None,
+                    hidden: HiddenFilter::Exclude
                 })]
             ),
             "{effects:?}"
@@ -2983,7 +2999,7 @@ mod tests {
                 "id": "s2", "cwd": "/w", "model": "haiku",
                 "created_at": 0, "updated_at": 0, "next_seq": 0, "closed": false,
                 "parent": null, "forked_from": null,
-                "last_turn": null, "last_step": null}}
+                "last_turn": null, "last_step": null, "hidden": false}}
         })));
         assert!(
             matches!(
@@ -3136,7 +3152,8 @@ mod tests {
                 "summary": {
                     "id": "s9", "cwd": "/w", "model": "retired-model",
                     "created_at": 0, "updated_at": 0, "next_seq": 3, "closed": false,
-                    "parent": null, "forked_from": null, "last_turn": null, "last_step": null
+                    "parent": null, "forked_from": null, "last_turn": null, "last_step": null,
+                    "hidden": false
                 },
                 "repaired": []
             }

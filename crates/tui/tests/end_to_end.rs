@@ -911,7 +911,7 @@ fn coverage_checklist_every_repl_method_is_reachable_from_a_tui_code_path() {
             "id": id, "cwd": "/w", "model": "none",
             "created_at": 0, "updated_at": updated_at, "next_seq": 0, "closed": false,
             "parent": null, "forked_from": null,
-            "last_turn": null, "last_step": null
+            "last_turn": null, "last_step": null, "hidden": false
         })
     }
 
@@ -1137,7 +1137,9 @@ fn coverage_checklist_every_repl_method_is_reachable_from_a_tui_code_path() {
 
     // Spec §11.2's list, plus `models/list` — the 2026-08 protocol-amendments-gui-plan.md
     // Task 10 addition (spec §4.1's Ruling D1): the roster's own wire fetch, alongside
-    // `initialize`, both before the loop this checklist otherwise walks.
+    // `initialize`, both before the loop this checklist otherwise walks. Task 18 adds
+    // `session/delete`, which the REPL can call (`delete <session>`) but which lands in
+    // `repl_only` below, not directly in the reached/TUI comparison.
     let repl_list: BTreeSet<String> = [
         "initialize",
         "models/list",
@@ -1145,6 +1147,7 @@ fn coverage_checklist_every_repl_method_is_reachable_from_a_tui_code_path() {
         "session/list",
         "session/resume",
         "session/close",
+        "session/delete",
         "log/append",
         "turn/submit",
         "log/context",
@@ -1156,15 +1159,29 @@ fn coverage_checklist_every_repl_method_is_reachable_from_a_tui_code_path() {
     .into_iter()
     .map(str::to_string)
     .collect();
+    // Methods the REPL exercises as the conformance tool (cli-crate.md §4.1) but the TUI
+    // deliberately has no affordance for — spec §3.5: "The TUI's picker gains the affordance
+    // when it wants it; nothing here obliges it to." `session/delete` lands here in Task 18;
+    // Task 19 adds `blob/put` + `blob/get` here (protocol-amendments-gui-plan.md).
+    let repl_only: BTreeSet<String> = ["session/delete"].into_iter().map(str::to_string).collect();
     assert_eq!(
-        reached, repl_list,
-        "every REPL method is reachable from a v2 TUI code path, and the TUI puts NOTHING \
-         beyond the REPL's list on the single in-flight slot (the approval/steer/interrupt \
+        reached,
+        &repl_list - &repl_only,
+        "every REPL method the TUI is EXPECTED to reach is reached, and the TUI puts NOTHING \
+         beyond that set on the single in-flight slot (the approval/steer/interrupt \
          affordances ride `Effect::SendControl`, off the slot — section (7) proves them \
          against a controls-bearing server; compaction still has no path at all — \
          spec §4 (amended), §11.2)"
     );
-    // And the list is a subset of the protocol's own census, so a renamed method cannot
+    // `repl_only` itself must name real protocol methods — a typo'd or removed method would
+    // otherwise silently narrow what this checklist actually proves.
+    for method in &repl_only {
+        assert!(
+            Request::METHODS.contains(&method.as_str()),
+            "{method} is not a protocol method"
+        );
+    }
+    // And the reached set is a subset of the protocol's own census, so a renamed method cannot
     // silently satisfy the checklist.
     for method in &reached {
         assert!(
@@ -1258,7 +1275,8 @@ fn the_startup_effect_sequence_is_handshake_then_models_list_then_create_then_su
             "summary": {
                 "id": "s1", "cwd": "/w", "model": "none",
                 "created_at": 0, "updated_at": 0, "next_seq": 0, "closed": false,
-                "parent": null, "forked_from": null, "last_turn": null, "last_step": null
+                "parent": null, "forked_from": null, "last_turn": null, "last_step": null,
+                "hidden": false
             }
         }
     });

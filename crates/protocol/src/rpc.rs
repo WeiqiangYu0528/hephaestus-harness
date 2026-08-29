@@ -254,6 +254,11 @@ pub enum Capability {
     /// negotiation exists — widening that hole to a second method would make "every method is
     /// gated" false.
     Models,
+    /// `blob/put`, `blob/get` (Task 15, spec §2.4/§5.2). One capability covering both: splitting
+    /// them across `Append` (a write) and `EventStream` (a read) would spread one client-facing
+    /// affordance — paste an image — across two capability checks, so a client could not grey
+    /// out one button with one test.
+    Blobs,
 }
 
 impl Capabilities {
@@ -293,6 +298,11 @@ impl Capabilities {
                 // depends on neither the store nor the control inbox, so a build with any
                 // `ingredients` at all can honestly serve it.
                 Capability::Models,
+                // `Blobs` (spec §5.1/§5.2, Task 15): served in BOTH splits — neither
+                // `blob/put` nor `blob/get` depends on the control inbox, and a build with the
+                // `blobs` table (i.e. any build, since `DB_SCHEMA_VERSION` fails closed) can
+                // serve them.
+                Capability::Blobs,
             ],
             not_yet_served: vec![
                 Capability::Steering,
@@ -327,6 +337,9 @@ impl Capabilities {
                 // `Models` (spec §5.1/§5.2, Task 9): served in BOTH splits, same reasoning as
                 // `v1_without_loop`'s copy of this comment.
                 Capability::Models,
+                // `Blobs` (Task 15): served in BOTH splits, same reasoning as
+                // `v1_without_loop`'s copy of this comment.
+                Capability::Blobs,
             ],
             not_yet_served: vec![Capability::Compaction],
         }
@@ -591,6 +604,7 @@ mod tests {
                 Capability::Projection,
                 Capability::TurnExecution,
                 Capability::Models,
+                Capability::Blobs,
             ]
         );
         assert_eq!(
@@ -612,6 +626,7 @@ mod tests {
             Capability::Approvals,
             Capability::Compaction,
             Capability::Models,
+            Capability::Blobs,
         ]
         .into_iter()
         .collect();
@@ -665,10 +680,10 @@ mod tests {
         assert_eq!(with.not_yet_served, vec![Capability::Compaction]);
     }
 
-    /// Spec §5.1's table (Task 9): `Models` is new and served in BOTH splits, and adding it
-    /// must not break either split's disjoint-and-covering partition of `Capability`'s full
-    /// set (the same census discipline `v1_with_controls_partitions_the_same_universe` above
-    /// already applies).
+    /// Spec §5.1's table (Task 9, extended by Task 15): `Models` and `Blobs` are both served in
+    /// BOTH splits, and adding either must not break either split's disjoint-and-covering
+    /// partition of `Capability`'s full set (the same census discipline
+    /// `v1_with_controls_partitions_the_same_universe` above already applies).
     #[test]
     fn capabilities_partition_the_same_universe() {
         for caps in [
@@ -679,6 +694,43 @@ mod tests {
                 caps.serves(Capability::Models),
                 "Models must be served in every split"
             );
+            assert!(
+                caps.serves(Capability::Blobs),
+                "Blobs must be served in every split"
+            );
+            let served: BTreeSet<Capability> = caps.served.iter().copied().collect();
+            let not_yet: BTreeSet<Capability> = caps.not_yet_served.iter().copied().collect();
+            assert!(served.is_disjoint(&not_yet));
+        }
+    }
+
+    /// Task 15's own named test: `Blobs` is served in both splits (spec §5.1/§5.2), and the two
+    /// splits still partition the SAME `Capability` universe disjointly and completely with it
+    /// added — a new capability that is served in one split and merely present via
+    /// `not_yet_served` in the other would still pass a naive `serves()` check while silently
+    /// widening one split's universe relative to the other's.
+    #[test]
+    fn blobs_capability_is_served_in_both_splits_and_the_splits_still_partition() {
+        let with = Capabilities::v1_with_controls();
+        let without = Capabilities::v1_without_loop();
+
+        assert!(with.serves(Capability::Blobs));
+        assert!(without.serves(Capability::Blobs));
+
+        let universe = |caps: &Capabilities| -> BTreeSet<Capability> {
+            caps.served
+                .iter()
+                .chain(caps.not_yet_served.iter())
+                .copied()
+                .collect()
+        };
+        assert_eq!(
+            universe(&with),
+            universe(&without),
+            "both splits must partition the same capability universe, Blobs included"
+        );
+
+        for caps in [&with, &without] {
             let served: BTreeSet<Capability> = caps.served.iter().copied().collect();
             let not_yet: BTreeSet<Capability> = caps.not_yet_served.iter().copied().collect();
             assert!(served.is_disjoint(&not_yet));

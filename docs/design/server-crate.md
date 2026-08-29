@@ -101,7 +101,8 @@ CREATE TABLE sessions (
   parent_seq          INTEGER,
   forked_from_session TEXT,               -- fork lineage (design.md 4.4)
   forked_from_seq     INTEGER,
-  closed_at           INTEGER
+  closed_at           INTEGER,
+  hidden_at           INTEGER             -- session/delete (Task 12); NULL = visible
 ) STRICT;
 
 CREATE TABLE events (
@@ -124,6 +125,16 @@ CREATE INDEX events_kind    ON events(session, kind, seq);
 CREATE VIEW metrics AS
   SELECT session, seq, at, json_extract(body, '$.journal.sample.metric') AS metric, body
   FROM events WHERE kind = 'metric';
+
+CREATE TABLE blobs (
+  hash       TEXT    NOT NULL PRIMARY KEY,  -- lowercase hex sha-256 of `bytes`
+  mime       TEXT    NOT NULL,              -- derived from the bytes at ingest, never asserted
+  width      INTEGER NOT NULL,
+  height     INTEGER NOT NULL,
+  size       INTEGER NOT NULL,              -- length(bytes); a cache, like sessions.next_seq
+  bytes      BLOB    NOT NULL,
+  created_at INTEGER NOT NULL
+) STRICT;
 ```
 
 Notes that matter:
@@ -154,6 +165,22 @@ Notes that matter:
   summaries for sessions that are **not resident** — that is the whole point of `NotLoaded`.
   So: maintained in the same `UPDATE` as `next_seq`, inside the same transaction, with the
   same style of load-time tripwire (§2.4).
+- **`sessions.hidden_at`** (Task 12) is the same kind of denormalised cache, for the same
+  reason: `session/list` is SQL-only and serves non-resident sessions, so it cannot read the
+  log to learn whether `SessionHidden` was appended. `load` asserts the column and the log
+  agree, the same tripwire style as `next_seq`.
+- **The `blobs` table** (Task 12, protocol-amendments-gui.md §2.3) has four things worth
+  stating up front:
+  - **No `session` column and no foreign key.** A blob is content-addressed, so one screenshot
+    pasted into three sessions is one row — a `session` column would defeat deduplication and
+    would be a lie the moment a session is forked (design.md 4.4).
+  - **`STRICT` but *with* a rowid** — no `WITHOUT ROWID`, unlike `events`. `blobs` rows run up
+    to `MAX_BLOB_BYTES`, and `WITHOUT ROWID` would put megabyte payloads in the index B-tree.
+  - **Append-only, like events.** No `blob/delete`, no GC (Open Question Q8). Reclaiming space
+    remains the user's, with `rm` on the file.
+  - **`size` is denormalised** for the same reason `sessions.next_seq` is: read by
+    `list`-shaped queries that must not load the payload. `length(bytes)` is the truth and the
+    ingest path asserts they agree.
 
 ### 2.2 Two version gates, both fail-closed
 
@@ -166,6 +193,13 @@ Neither has migrations pre-1.0 (design.md 4.5). A mismatch is refused outright w
 and expected values — dsh's `SESSION_FORMAT_VERSION` stance. They are separate because they
 change for different reasons: adding an index bumps one, adding a journal variant bumps the
 other, and conflating them would force spurious rejections.
+
+Task 12 (the `blobs` table plus `JournalEvent::SessionHidden`) is the first change that bumps
+**both** constants in the same commit: a new table is the SQL shape
+(`DB_SCHEMA_VERSION` 1 → 2), and a new journal variant is the event vocabulary
+(`events::SCHEMA_VERSION` 1 → 2, landed by Task 11). That is the design working as intended,
+not a conflation — the two bumps still guard independent things and either could in principle
+land alone; this change simply happens to touch both.
 
 ### 2.3 Append: the single writer
 
@@ -494,6 +528,7 @@ method is unknown and make capability negotiation a lie — hence the dedicated 
 | `session/resume` | `Sessions` | it *does* the loading | served |
 | `session/list` | `Sessions` | no — SQL only | served |
 | `session/close` | `Sessions` | **yes** — it appends | served |
+| `session/delete` | `Sessions` | no — it loads on demand | served |
 | `log/append` | `Append` | **yes** | served |
 | `log/events` | `EventStream` | no — SQL only | served |
 | `log/eventsBySeq` | `EventStream` | **yes** — uses `EventLog::get` | served |
@@ -503,6 +538,22 @@ method is unknown and make capability negotiation a lie — hence the dedicated 
 | `turn/steer`, `turn/interrupt` | `Steering` | **yes** | served under the §6.4 split (amended 2026-08-22) |
 | `turn/compact` | `Compaction` | **yes** | **not served** — blocked on §4.2a |
 | `approval/respond` | `Approvals` | **yes** | served under the §6.4 split (amended 2026-08-22) |
+| `blob/put` | `Blobs` | no — session-less, content-addressed | served |
+| `blob/get` | `Blobs` | no — session-less, content-addressed | served |
+
+*(Table amended for Task 18: `session/delete`'s residency cell — "no — it loads on demand" —
+is the first cell in this table that is neither a flat yes/no/SQL-only. `hide_session` (Ruling
+C3) loads the session via `SessionStore::load` if it is not already resident, appends
+`SessionHidden`, and evicts it again afterward if it was not resident before the call.
+Requiring residency first would force a client through `session/resume` — which runs crash
+recovery — just to hide a session, so a structurally corrupt session could never be hidden at
+all without first being repaired (Open Question Q5's cost, accepted on purpose).)*
+
+*(Table amended for Task 15: `blob/put`/`blob/get` land session-less — a blob is content-
+addressed, not scoped to any one session — and `Blobs` is served in BOTH capability splits from
+the start, unlike every capability above it: neither method depends on the control inbox, and a
+build with the `blobs` table (i.e. any build, since `DB_SCHEMA_VERSION` fails closed) can serve
+them honestly. See protocol-amendments-gui.md §2.4/§5.2.)*
 
 *(Table amended 2026-08-22: the last four rows originally all read "not served". `turn/submit`
 flipped with core-crate-plan.md Task 10; `Steering` and `Approvals` flip with the §6.4

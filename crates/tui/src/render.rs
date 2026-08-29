@@ -247,6 +247,7 @@ pub fn capability_tag(capability: Capability) -> &'static str {
         Capability::Approvals => "approvals",
         Capability::Compaction => "compaction",
         Capability::Models => "models",
+        Capability::Blobs => "blobs",
     }
 }
 
@@ -271,6 +272,7 @@ fn session_error_kind_tag(kind: SessionErrorKind) -> &'static str {
         SessionErrorKind::Closed => "closed",
         SessionErrorKind::Poisoned => "poisoned",
         SessionErrorKind::NotLoaded => "not_loaded",
+        SessionErrorKind::Hidden => "hidden",
     }
 }
 
@@ -763,6 +765,11 @@ pub fn render_error(error: &RpcError, current_session: Option<&str>) -> Vec<Line
             }
             lines
         }
+        // Task 15: same shape as `UnknownSeq` — "the thing asked for does not exist".
+        ErrorData::UnknownBlob { hash } => vec![
+            header(error.code, "unknown_blob"),
+            detail(format!("hash: {}", hash.as_str())),
+        ],
     }
 }
 

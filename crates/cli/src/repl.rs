@@ -329,7 +329,7 @@ fn dispatch<W: Write, CR: BufRead, CW: Write>(
             // predecessor explaining it, are retired.
         }
 
-        Command::Sessions => {
+        Command::Sessions { hidden } => {
             let resp = send(
                 conn,
                 output,
@@ -337,6 +337,7 @@ fn dispatch<W: Write, CR: BufRead, CW: Write>(
                 Request::ListSessions {
                     limit: 50,
                     cwd: None,
+                    hidden,
                 },
             )?;
             if let Some(Response::Sessions { sessions }) = resp {
@@ -447,6 +448,31 @@ fn dispatch<W: Write, CR: BufRead, CW: Write>(
             if let Some(Response::SessionClosed { session }) = resp {
                 let _ = writeln!(output, "session {} closed", session.as_str());
                 state.clear_session();
+            }
+        }
+
+        // Task 18 (spec §3.3/§3.4, Ruling C5): `delete` hides a session — a SOFT delete,
+        // orthogonal to `close`. Unlike `Close`, this can name any session id (not only the
+        // one the REPL is sitting on: hiding is a listing property), so it does not go through
+        // `require_session` and does not touch `state`'s current session or subscription —
+        // hiding does not unsubscribe and does not close.
+        Command::Delete { session } => {
+            let session_id = SessionId::new(session);
+            let resp = send(
+                conn,
+                output,
+                Some(session_id.as_str()),
+                Request::DeleteSession {
+                    session: session_id.clone(),
+                },
+            )?;
+            if let Some(Response::SessionDeleted { session, seq }) = resp {
+                let _ = writeln!(
+                    output,
+                    "session {} hidden (seq {})",
+                    session.as_str(),
+                    seq.0
+                );
             }
         }
 
@@ -967,7 +993,7 @@ mod tests {
         let json = format!(
             r#"{{"id":"{id}","cwd":"/w","model":"none","created_at":0,"updated_at":0,
                 "next_seq":1,"closed":false,"parent":null,"forked_from":null,
-                "last_turn":{last_turn_json},"last_step":null}}"#
+                "last_turn":{last_turn_json},"last_step":null,"hidden":false}}"#
         );
         serde_json::from_str(&json).expect("well-formed SessionSummary fixture")
     }

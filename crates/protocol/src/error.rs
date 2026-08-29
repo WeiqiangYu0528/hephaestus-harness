@@ -3,7 +3,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use hephaestus_events::{AppendError, DrainMode, LogViolation, Seq, SessionId};
+use hephaestus_events::{AppendError, BlobHash, DrainMode, LogViolation, Seq, SessionId};
 
 use crate::rpc::{ApprovalId, Capability};
 
@@ -149,6 +149,14 @@ pub enum ErrorData {
         /// The `DrainMode` the running session was configured with.
         configured: DrainMode,
     },
+    /// `blob/get` naming a hash the `blobs` table does not hold (Task 15, spec §2.4). The
+    /// `NOT_FOUND` charter fits — "the session exists; the thing asked for does not" — here,
+    /// the *thing* asked for. Deliberately NOT `-32602`: the params decoded perfectly, the
+    /// hash just names nothing.
+    UnknownBlob {
+        /// The hash that was requested.
+        hash: BlobHash,
+    },
 }
 
 /// What went wrong with a session, named by `ErrorData::Session`.
@@ -168,6 +176,10 @@ pub enum SessionErrorKind {
     /// asking". Conflating them pushes clients into speculative resumes — and `session/resume`
     /// runs crash recovery, so a client auto-retrying a READ would mutate the log.
     NotLoaded,
+    /// `session/delete` on a session already hidden (Task 18). Mirrors `Closed` exactly: the
+    /// request asked for a state transition that cannot happen, and idempotent success would
+    /// claim an effect that did not occur (server-crate.md §6.4.4's stance).
+    Hidden,
 }
 
 /// Which version disagreed, named by `ErrorData::VersionMismatch`.
@@ -198,6 +210,7 @@ impl ErrorData {
             ErrorData::Approval { .. } => codes::APPROVAL,
             ErrorData::UnknownSeq { .. } | ErrorData::NoActiveTurn { .. } => codes::NOT_FOUND,
             ErrorData::SteerRejected { .. } => codes::STEER_REJECTED,
+            ErrorData::UnknownBlob { .. } => codes::NOT_FOUND,
         }
     }
 }
@@ -318,6 +331,9 @@ mod tests {
                 requested: DrainMode::All,
                 configured: DrainMode::OneAtATime,
             },
+            ErrorData::UnknownBlob {
+                hash: BlobHash::new("abc123"),
+            },
         ]
     }
 
@@ -420,6 +436,15 @@ mod tests {
             }
             .code(),
             -32009
+        );
+        // Task 15: `UnknownBlob` reuses the existing `NOT_FOUND` category — same charter as
+        // `UnknownSeq` ("the thing asked for does not exist"), deliberately not a new code.
+        assert_eq!(
+            ErrorData::UnknownBlob {
+                hash: BlobHash::new("abc123"),
+            }
+            .code(),
+            -32008
         );
     }
 
@@ -565,6 +590,7 @@ mod tests {
             (SessionErrorKind::Closed, "closed"),
             (SessionErrorKind::Poisoned, "poisoned"),
             (SessionErrorKind::NotLoaded, "not_loaded"),
+            (SessionErrorKind::Hidden, "hidden"),
         ];
 
         let mut seen_strings = std::collections::BTreeSet::new();
@@ -666,6 +692,12 @@ mod tests {
                     session: sample_session(),
                     requested: DrainMode::All,
                     configured: DrainMode::OneAtATime,
+                },
+            ),
+            (
+                "unknown_blob",
+                ErrorData::UnknownBlob {
+                    hash: BlobHash::new("abc123"),
                 },
             ),
         ];

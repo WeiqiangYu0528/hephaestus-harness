@@ -470,7 +470,7 @@ mod tests {
         let json = format!(
             r#"{{"id":"s1","cwd":"/w","model":"none","created_at":0,"updated_at":0,
                 "next_seq":0,"closed":false,"parent":null,"forked_from":null,
-                "last_turn":{last_turn_json},"last_step":null}}"#
+                "last_turn":{last_turn_json},"last_step":null,"hidden":false}}"#
         );
         serde_json::from_str(&json).expect("well-formed SessionSummary fixture")
     }

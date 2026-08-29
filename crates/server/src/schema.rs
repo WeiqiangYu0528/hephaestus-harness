@@ -11,7 +11,14 @@ use crate::store::StoreError;
 ///
 /// Bumped 0 -> 1: added `sessions.last_turn`/`last_step_turn`/`last_step_step` (docs/plans/
 /// cli-crate-plan.md Task 1a).
-pub const DB_SCHEMA_VERSION: u32 = 1;
+///
+/// Bumped 1 -> 2: added the `blobs` table and `sessions.hidden_at` (protocol-amendments-gui-plan.md
+/// Task 12, spec §2.3/§3.3). The first delta to bump both `DB_SCHEMA_VERSION` and
+/// `events::SCHEMA_VERSION` in the same change — a new table plus a new `JournalEvent` variant
+/// (`SessionHidden`) — which server-crate.md §2.2's two-gate design predicted rather than
+/// conflated: one constant versions the SQL shape, the other the event vocabulary, and this
+/// change happens to touch both.
+pub const DB_SCHEMA_VERSION: u32 = 2;
 
 /// Exactly the DDL in docs/design/server-crate.md §2.1 (plus the Task 1a `last_turn`/
 /// `last_step_*` columns). Applied inside one transaction.
@@ -27,6 +34,26 @@ pub const DB_SCHEMA_VERSION: u32 = 1;
 /// but not yet spoken into and hands the next client an ordinal already in use. `last_step_turn`
 /// and `last_step_step` are `NULL` together (a lineage-style pair; a half-written pair is
 /// `StoreError::Inconsistent`, not a fabricated default).
+///
+/// `sessions.hidden_at` (Task 12) is a denormalised cache for exactly the reason `last_turn`
+/// is: `session/list` is SQL-only and serves non-resident sessions, so it cannot read the log
+/// to find out whether `SessionHidden` was appended — `json_extract` over `events.body` would
+/// put event-vocabulary knowledge into SQL, the second-definition hazard that keeps the
+/// projection out of SQL (server-crate.md §3). NULL means visible; `load` asserts the column
+/// and the log agree, the same tripwire style as `next_seq`.
+///
+/// The `blobs` table (Task 12, spec §2.3) has four things worth stating up front:
+/// - **No `session` column and no foreign key.** A blob is content-addressed, so one
+///   screenshot pasted into three sessions is one row — a `session` column would defeat
+///   deduplication and would be a lie the moment a session is forked (design.md 4.4).
+/// - **`STRICT` but *with* a rowid** — no `WITHOUT ROWID`, unlike `events`. `blobs` rows run up
+///   to `MAX_BLOB_BYTES`, and `WITHOUT ROWID` would put megabyte payloads in the index B-tree.
+///   The two tables differ for a reason, and the reason is payload size.
+/// - **Append-only, like events.** No `blob/delete`, no GC (Global Constraint 3, Open Question
+///   Q8). Reclaiming space remains the user's, with `rm` on the file.
+/// - **`size` is denormalised** for the same reason `sessions.next_seq` is: it is read by
+///   `list`-shaped queries that must not load the payload. `length(bytes)` is the truth and the
+///   ingest path asserts they agree.
 pub const DDL: &str = "
 CREATE TABLE meta (
   key   TEXT PRIMARY KEY,
@@ -48,7 +75,8 @@ CREATE TABLE sessions (
   closed_at           INTEGER,
   last_turn           INTEGER,
   last_step_turn      INTEGER,
-  last_step_step      INTEGER
+  last_step_step      INTEGER,
+  hidden_at           INTEGER
 ) STRICT;
 
 CREATE TABLE events (
@@ -71,6 +99,16 @@ CREATE INDEX events_kind    ON events(session, kind, seq);
 CREATE VIEW metrics AS
   SELECT session, seq, at, json_extract(body, '$.journal.sample.metric') AS metric, body
   FROM events WHERE kind = 'metric';
+
+CREATE TABLE blobs (
+  hash       TEXT    NOT NULL PRIMARY KEY,  -- lowercase hex sha-256 of `bytes`
+  mime       TEXT    NOT NULL,              -- derived from the bytes at ingest, never asserted
+  width      INTEGER NOT NULL,
+  height     INTEGER NOT NULL,
+  size       INTEGER NOT NULL,              -- length(bytes); a cache, like sessions.next_seq
+  bytes      BLOB    NOT NULL,
+  created_at INTEGER NOT NULL
+) STRICT;
 ";
 
 /// Applies pragmas, creates the schema if absent, and checks `DB_SCHEMA_VERSION`.

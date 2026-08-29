@@ -70,18 +70,34 @@ pub use view::*;
 /// `Response::Initialized` gains `workspace: Option<String>`. Five deltas, one bump — a client
 /// built before this change has no arm for `models/list`, no `Models` capability to check
 /// before calling it, and no `workspace` field to read off the handshake.
-pub const PROTOCOL_VERSION: u32 = 6;
+///
+/// 6 -> 7 (protocol-amendments-gui-plan.md Task 12): `SessionSummary` gains `hidden: bool`, and
+/// `HiddenFilter` lands in `request.rs` (not yet on `Request::ListSessions` -- Task 18 adds the
+/// field). A summary gains a field nothing yet lets a client set, but Global Constraint 15's
+/// ruling is explicit: adding a vocabulary item that nothing yet emits IS the change, and the
+/// bump is never deferred until something uses it.
+///
+/// 7 -> 8 (protocol-amendments-gui-plan.md Task 15): `blob/put`/`blob/get`
+/// (`Request::PutBlob`/`GetBlob`), `Response::BlobStored`/`Blob`, `ErrorData::UnknownBlob`
+/// (`-32008`), and `Capability::Blobs` (served in both splits). A client built before this
+/// change has no arm for either method, no `Blobs` capability to check before calling them,
+/// and no way to decode `UnknownBlob`'s typed `data`.
+/// 8 -> 9 (protocol-amendments-gui-plan.md Task 18): `session/delete`
+/// (`Request::DeleteSession`), `Response::SessionDeleted`, `SessionErrorKind::Hidden`, and
+/// `Request::ListSessions` gains a REQUIRED `hidden: HiddenFilter` field — a breaking wire
+/// change for any client that omits it, the intended cost of adding it pre-1.0 with no N-1
+/// window (server-crate.md §5.2). A client built before this change has no way to hide a
+/// session, no `Hidden` state to decode, and would fail to encode `ListSessions` at all.
+pub const PROTOCOL_VERSION: u32 = 9;
 
 #[cfg(test)]
 mod tests {
     #[test]
-    fn protocol_version_is_six() {
-        // `PROTOCOL_VERSION` is a wire fact, not an implementation detail. This bump (5 -> 6,
-        // `models/list`/`Response::Models`/`ModelProfileView`/`Capability::Models`/
-        // `Response::Initialized.workspace` — protocol-amendments-gui-plan.md Task 9) was
-        // deliberate: a client built before this change has no arm for `models/list`, no
-        // `Models` capability to check before calling it, and no `workspace` field to read
-        // off the handshake.
-        assert_eq!(crate::PROTOCOL_VERSION, 6);
+    fn protocol_version_is_nine() {
+        // `PROTOCOL_VERSION` is a wire fact, not an implementation detail. This bump (8 -> 9,
+        // `session/delete`/`SessionErrorKind::Hidden`/`ListSessions.hidden` —
+        // protocol-amendments-gui-plan.md Task 18) was deliberate: a client built before this
+        // change cannot even encode a conforming `session/list` request anymore.
+        assert_eq!(crate::PROTOCOL_VERSION, 9);
     }
 }

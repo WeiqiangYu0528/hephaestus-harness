@@ -14,6 +14,8 @@
 
 use std::fmt;
 
+use hephaestus_protocol::HiddenFilter;
+
 /// A parsed REPL command (docs/design/cli-crate.md §4).
 #[derive(Clone, PartialEq, Debug)]
 pub enum Command {
@@ -24,8 +26,15 @@ pub enum Command {
         /// Model name; defaults to `none`.
         model: String,
     },
-    /// `sessions` | `ls` — list sessions.
-    Sessions,
+    /// `sessions` | `ls` [`--hidden`] — list sessions. Plain lists the default (visible-only)
+    /// listing; `--hidden` lists ONLY hidden ones (`HiddenFilter::Only`, spec §3.3's "recently
+    /// deleted" view) — the REPL is the conformance tool (cli-crate.md §4.1), so `session/list`
+    /// gaining a required `hidden` filter (Task 18) needs a way to exercise all three values,
+    /// not just the default.
+    Sessions {
+        /// Which sessions to list.
+        hidden: HiddenFilter,
+    },
     /// `models` — list the model roster (`models/list`, spec §4.2). The REPL is the
     /// conformance tool (cli-crate.md §4.1): a method no client exercises is a method nothing
     /// pins, and `models/list` had no REPL verb before this (Task 9).
@@ -37,6 +46,14 @@ pub enum Command {
     },
     /// `close` — close the current session.
     Close,
+    /// `delete <id>` — hide a session (`session/delete`, Task 18: a SOFT delete, spec §3.3).
+    /// Named `delete` on the wire but not necessarily current: unlike `close`, this can name
+    /// ANY session id, not just the one the REPL is sitting on — hiding is a listing property,
+    /// not tied to being "on" a session (spec §3.4's orthogonality with `close`).
+    Delete {
+        /// The session id to hide.
+        session: String,
+    },
     /// `say <text>` — submit a turn.
     Say {
         /// The message text, taken verbatim from the rest of the line.
@@ -153,7 +170,18 @@ pub fn parse(line: &str) -> Result<Command, ParseError> {
             let model = parts.next().unwrap_or("none").to_string();
             Ok(Command::New { cwd, model })
         }
-        "sessions" | "ls" => Ok(Command::Sessions),
+        "sessions" | "ls" => match first_token(rest) {
+            None => Ok(Command::Sessions {
+                hidden: HiddenFilter::Exclude,
+            }),
+            Some("--hidden") => Ok(Command::Sessions {
+                hidden: HiddenFilter::Only,
+            }),
+            Some(_) => Err(ParseError::MissingArgument {
+                verb: "sessions",
+                expected: "no argument, or --hidden",
+            }),
+        },
         "models" => Ok(Command::Models),
         "resume" => {
             let session = first_token(rest).ok_or(ParseError::MissingArgument {
@@ -165,6 +193,15 @@ pub fn parse(line: &str) -> Result<Command, ParseError> {
             })
         }
         "close" => Ok(Command::Close),
+        "delete" => {
+            let session = first_token(rest).ok_or(ParseError::MissingArgument {
+                verb: "delete",
+                expected: "a session id",
+            })?;
+            Ok(Command::Delete {
+                session: session.to_string(),
+            })
+        }
         "say" => {
             if rest.is_empty() {
                 return Err(ParseError::MissingArgument {
@@ -287,10 +324,11 @@ fn parse_wire(rest: &str) -> Result<Command, ParseError> {
 pub const HELP: &str = "\
 Commands:
   new [cwd] [model]           start a session (cwd defaults to '.', model to 'none')
-  sessions | ls                list sessions
+  sessions | ls [--hidden]      list sessions (--hidden lists only hidden ones)
   models                       list the model roster
   resume <id>                  resume a session
   close                        close the current session
+  delete <id>                  hide a session (soft delete; session/resume still works)
   say <text>                   submit a turn
   context | ctx                 render the current context
   log [from] [limit] [kind…]    fetch events (from defaults to 0, limit to 50)
@@ -338,8 +376,24 @@ mod tests {
                     model: "gpt-4".to_string(),
                 },
             ),
-            ("sessions", Command::Sessions),
-            ("ls", Command::Sessions),
+            (
+                "sessions",
+                Command::Sessions {
+                    hidden: HiddenFilter::Exclude,
+                },
+            ),
+            (
+                "ls",
+                Command::Sessions {
+                    hidden: HiddenFilter::Exclude,
+                },
+            ),
+            (
+                "sessions --hidden",
+                Command::Sessions {
+                    hidden: HiddenFilter::Only,
+                },
+            ),
             ("models", Command::Models),
             (
                 "resume abc123",
@@ -348,6 +402,12 @@ mod tests {
                 },
             ),
             ("close", Command::Close),
+            (
+                "delete abc123",
+                Command::Delete {
+                    session: "abc123".to_string(),
+                },
+            ),
             (
                 "say hi",
                 Command::Say {
@@ -547,6 +607,26 @@ mod tests {
             Err(ParseError::MissingArgument {
                 verb: "raw",
                 expected: "a json line",
+            })
+        );
+        assert_eq!(
+            parse("delete"),
+            Err(ParseError::MissingArgument {
+                verb: "delete",
+                expected: "a session id",
+            })
+        );
+    }
+
+    /// `sessions`/`ls` take no argument except the literal `--hidden`; anything else is
+    /// reported rather than silently ignored.
+    #[test]
+    fn sessions_rejects_an_unrecognised_argument() {
+        assert_eq!(
+            parse("sessions --all"),
+            Err(ParseError::MissingArgument {
+                verb: "sessions",
+                expected: "no argument, or --hidden",
             })
         );
     }

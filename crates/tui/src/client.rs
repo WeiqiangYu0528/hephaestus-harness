@@ -461,6 +461,7 @@ mod tests {
             // 50: the REPL's session/list default (cli repl.rs `Sessions` arm).
             limit: 50,
             cwd: None,
+            hidden: hephaestus_protocol::HiddenFilter::Exclude,
         }
     }
 

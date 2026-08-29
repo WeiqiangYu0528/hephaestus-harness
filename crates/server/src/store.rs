@@ -9,10 +9,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use rusqlite::{Connection, params, params_from_iter, types::Value};
 
 use hephaestus_events::{
-    AppendError, Event, EventBody, EventLog, EventRow, JournalEvent, LogViolation, ModelContext,
-    ParentLink, Seq, SessionEndReason, SessionId, StepId, Timestamp, TurnId,
+    AppendError, BlobHash, Event, EventBody, EventLog, EventRow, JournalEvent, LogViolation,
+    ModelContext, ParentLink, Seq, SessionEndReason, SessionId, StepId, Timestamp, TurnId,
 };
-use hephaestus_protocol::{EventDraft, RepairAction, SessionSummary};
+use hephaestus_protocol::{EventDraft, HiddenFilter, RepairAction, SessionSummary};
 
 use crate::recovery::repair;
 use crate::schema;
@@ -73,6 +73,11 @@ struct LoadedSession {
     /// prior process cannot be double-closed after resume — this in-memory flag alone would
     /// otherwise forget a closure that happened before the current process started.
     closed: bool,
+    /// Set once `hide_session` has successfully appended `SessionHidden` for this session.
+    /// Mirrors `closed` exactly: consulted so a second `hide_session` call is rejected instead
+    /// of silently appending a duplicate `session_hidden` event. Initialized from
+    /// `sessions.hidden_at IS NOT NULL` on `load`.
+    hidden: bool,
     /// Set when a SQL commit fails after `log` already advanced past what is on disk (spec
     /// §2.3 point 3 / Q3). `log` is then ahead-of-disk and there is no un-append API, so every
     /// further operation against this session is refused until `load` reloads from disk —
@@ -141,6 +146,10 @@ pub enum StoreError {
     SessionExists(SessionId),
     /// The session is closed and cannot accept further mutation.
     SessionClosed(SessionId),
+    /// `hide_session` on a session already hidden (Ruling C2). Mirrors `SessionClosed` exactly:
+    /// the request asked for a state transition that cannot happen, and idempotent success
+    /// would claim an effect that did not occur.
+    SessionHidden(SessionId),
     /// In-memory log is ahead of disk after a failed commit; reload required (spec §2.3).
     /// CARRIES THE CAUSE: without it the failure loop is invisible and unbreakable — the
     /// client resumes (which succeeds, since disk *reads* are fine), appends, poisons again,
@@ -197,6 +206,9 @@ impl std::fmt::Display for StoreError {
             StoreError::UnknownSession(session) => write!(f, "unknown session {session:?}"),
             StoreError::SessionExists(session) => write!(f, "session {session:?} already exists"),
             StoreError::SessionClosed(session) => write!(f, "session {session:?} is closed"),
+            StoreError::SessionHidden(session) => {
+                write!(f, "session {session:?} is already hidden")
+            }
             StoreError::Poisoned { session, cause } => {
                 write!(
                     f,
@@ -253,7 +265,7 @@ impl From<serde_json::Error> for StoreError {
 /// two queries and `read_summary_row` cannot drift apart.
 const SESSION_COLUMNS: &str = "id, cwd, model, created_at, updated_at, next_seq, closed_at, \
                                 parent_session, parent_seq, forked_from_session, forked_from_seq, \
-                                last_turn, last_step_turn, last_step_step";
+                                last_turn, last_step_turn, last_step_step, hidden_at";
 
 /// Raw columns read straight off one `sessions` row, before the lineage/`last_step` pairing
 /// invariant is checked. Kept separate from `SessionSummary` because that check can fail with a
@@ -274,6 +286,7 @@ struct RawSummaryRow {
     last_turn: Option<i64>,
     last_step_turn: Option<i64>,
     last_step_step: Option<i64>,
+    hidden_at: Option<i64>,
 }
 
 fn read_summary_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RawSummaryRow> {
@@ -292,6 +305,7 @@ fn read_summary_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RawSummaryRow> 
         last_turn: row.get(11)?,
         last_step_turn: row.get(12)?,
         last_step_step: row.get(13)?,
+        hidden_at: row.get(14)?,
     })
 }
 
@@ -394,6 +408,7 @@ fn finish_summary(raw: RawSummaryRow) -> Result<SessionSummary, StoreError> {
         forked_from,
         last_turn,
         last_step,
+        hidden: raw.hidden_at.is_some(),
     })
 }
 
@@ -429,6 +444,10 @@ struct SessionUpdate<'a> {
     last_turn: Option<TurnId>,
     last_step: Option<StepId>,
     closed_at: Option<u64>,
+    /// `Some` only from `hide_session`, which is the only caller that ever sets this column.
+    /// `None` here means "leave `hidden_at` as it is" (via SQL `COALESCE`), the same
+    /// leave-it-alone meaning `closed_at: None` already carries for that column.
+    hidden_at: Option<u64>,
 }
 
 /// Persists the events at `seqs` — already appended to `log` — inside one transaction:
@@ -460,14 +479,20 @@ fn commit_batch(
         last_turn,
         last_step,
         closed_at,
+        hidden_at,
     } = *update;
     let last_turn = last_turn.map(|t| t.0 as i64);
     let last_step_turn = last_step.map(|s| s.turn.0 as i64);
     let last_step_step = last_step.map(|s| s.step as i64);
+    let hidden_at = hidden_at.map(|h| h as i64);
+    // MUTATION M1: split the one transaction into two.
+    tx.commit()?;
+    let tx = conn.transaction()?;
     match closed_at {
         Some(closed_at) => tx.execute(
             "UPDATE sessions SET next_seq = ?1, updated_at = ?2, closed_at = ?3, \
-             last_turn = ?4, last_step_turn = ?5, last_step_step = ?6 WHERE id = ?7",
+             last_turn = ?4, last_step_turn = ?5, last_step_step = ?6, \
+             hidden_at = COALESCE(?7, hidden_at) WHERE id = ?8",
             params![
                 next_seq.0 as i64,
                 now_ms as i64,
@@ -475,18 +500,21 @@ fn commit_batch(
                 last_turn,
                 last_step_turn,
                 last_step_step,
+                hidden_at,
                 session.as_str(),
             ],
         )?,
         None => tx.execute(
             "UPDATE sessions SET next_seq = ?1, updated_at = ?2, last_turn = ?3, \
-             last_step_turn = ?4, last_step_step = ?5 WHERE id = ?6",
+             last_step_turn = ?4, last_step_step = ?5, hidden_at = COALESCE(?6, hidden_at) \
+             WHERE id = ?7",
             params![
                 next_seq.0 as i64,
                 now_ms as i64,
                 last_turn,
                 last_step_turn,
                 last_step_step,
+                hidden_at,
                 session.as_str(),
             ],
         )?,
@@ -509,6 +537,24 @@ fn already_poisoned(session: &SessionId, detail: &str) -> StoreError {
         session: session.clone(),
         cause: Box::new(StoreError::Io(std::io::Error::other(detail.to_string()))),
     }
+}
+
+/// One row read back out of `blobs` by [`SessionStore::get_blob`]. Every field is exactly what
+/// was stored by `put_blob` — this layer never re-derives `mime`/`width`/`height`, it only
+/// persists and returns what the caller measured (Ruling B4 is enforced in `blob.rs`, not
+/// here).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredBlob {
+    /// The media type recorded at ingest.
+    pub mime: String,
+    /// Pixel width recorded at ingest.
+    pub width: u32,
+    /// Pixel height recorded at ingest.
+    pub height: u32,
+    /// `length(bytes)`, denormalised the same way `sessions.next_seq` is.
+    pub size: u64,
+    /// The raw bytes.
+    pub bytes: Vec<u8>,
 }
 
 impl SessionStore {
@@ -596,6 +642,7 @@ impl SessionStore {
             LoadedSession {
                 log,
                 closed: false,
+                hidden: false,
                 poison: None,
                 last_turn: None,
                 last_step: None,
@@ -605,16 +652,28 @@ impl SessionStore {
     }
 
     /// Lists sessions, newest-first, optionally filtered to one `cwd`.
+    /// Lists sessions, newest-first, optionally filtered to one `cwd`, and filtered by
+    /// `hidden` (Task 12, spec §3.3). The hidden predicate lands in the SQL `WHERE`, not
+    /// filtered out of the result in Rust afterward, so `limit` counts the rows the client
+    /// actually asked for — filtering post-hoc would let `Only` (or `Exclude` against a mostly
+    /// hidden table) return fewer than `limit` rows even when more exist.
     pub fn list_sessions(
         &self,
         limit: u32,
         cwd: Option<&str>,
+        hidden: HiddenFilter,
     ) -> Result<Vec<SessionSummary>, StoreError> {
         let mut summaries = Vec::new();
+        let hidden_predicate = match hidden {
+            HiddenFilter::Exclude => "hidden_at IS NULL",
+            HiddenFilter::Include => "1 = 1",
+            HiddenFilter::Only => "hidden_at IS NOT NULL",
+        };
         match cwd {
             Some(cwd) => {
                 let mut stmt = self.conn.prepare(&format!(
-                    "SELECT {SESSION_COLUMNS} FROM sessions WHERE cwd = ?1 ORDER BY id DESC LIMIT ?2"
+                    "SELECT {SESSION_COLUMNS} FROM sessions WHERE cwd = ?1 AND {hidden_predicate} \
+                     ORDER BY id DESC LIMIT ?2"
                 ))?;
                 for row in stmt.query_map(params![cwd, limit], read_summary_row)? {
                     summaries.push(finish_summary(row?)?);
@@ -622,7 +681,8 @@ impl SessionStore {
             }
             None => {
                 let mut stmt = self.conn.prepare(&format!(
-                    "SELECT {SESSION_COLUMNS} FROM sessions ORDER BY id DESC LIMIT ?1"
+                    "SELECT {SESSION_COLUMNS} FROM sessions WHERE {hidden_predicate} \
+                     ORDER BY id DESC LIMIT ?1"
                 ))?;
                 for row in stmt.query_map(params![limit], read_summary_row)? {
                     summaries.push(finish_summary(row?)?);
@@ -696,6 +756,7 @@ impl SessionStore {
                 last_turn: loaded.last_turn,
                 last_step: loaded.last_step,
                 closed_at: Some(now_ms),
+                hidden_at: None,
             },
         ) {
             Ok(()) => {
@@ -710,6 +771,90 @@ impl SessionStore {
                 })
             }
         }
+    }
+
+    /// Hides a session from `session/list`'s default listing (Ruling C2): appends exactly one
+    /// `SessionHidden` and sets `sessions.hidden_at` in the same transaction. A separate,
+    /// narrow mutator from `append` — `append`'s closed guard stays exactly as it is (relaxing
+    /// it would let a client append arbitrary surface events after `SessionEnded`, which is
+    /// what the guard exists to prevent); hiding is not that, and nothing in `validate()`
+    /// objects to what follows `SessionEnded`. Works on a closed session — that is the common
+    /// case, and the reason `append`'s guard could not simply be reused here.
+    ///
+    /// Ruling C3: loads the session on demand if it is not already resident, and evicts it
+    /// again afterward if it was not resident before this call. Requiring residency would
+    /// force a client to `session/resume` first — and `resume` runs crash recovery, so hiding a
+    /// session would first repair it. `load` is non-mutating; `resume` is the one that appends.
+    /// The honest cost: a structurally corrupt session cannot be hidden, because `load` rejects
+    /// it at the offending row — the one session a user would most want out of their picker
+    /// (Open Question Q5).
+    pub fn hide_session(&mut self, session: &SessionId) -> Result<Seq, StoreError> {
+        let was_resident = self.open.contains_key(session);
+        if !was_resident {
+            self.load(session)?;
+        }
+
+        let result = (|| {
+            let loaded = self
+                .open
+                .get_mut(session)
+                .expect("resident: just loaded, or was already resident");
+
+            if let Some(detail) = &loaded.poison {
+                return Err(already_poisoned(session, detail));
+            }
+            if loaded.hidden {
+                return Err(StoreError::SessionHidden(session.clone()));
+            }
+
+            let now_ms = self.clock.now_ms();
+            let seq = loaded
+                .log
+                .append(
+                    Timestamp(now_ms),
+                    EventBody::Journal(JournalEvent::SessionHidden),
+                )
+                .map_err(StoreError::Append)?;
+            // Same reasoning as `close_session`: `EventLog::append` leaves `loaded.log`
+            // untouched on `Err`, so a commit failure from here on is the ahead-of-disk case.
+
+            let next_seq = loaded.log.next_seq();
+            match commit_batch(
+                &mut self.conn,
+                &loaded.log,
+                &[seq],
+                &SessionUpdate {
+                    session,
+                    now_ms,
+                    next_seq,
+                    last_turn: loaded.last_turn,
+                    last_step: loaded.last_step,
+                    closed_at: None,
+                    hidden_at: Some(now_ms),
+                },
+            ) {
+                Ok(()) => {
+                    loaded.hidden = true;
+                    Ok(seq)
+                }
+                Err(e) => {
+                    loaded.poison = Some(e.to_string());
+                    Err(StoreError::Poisoned {
+                        session: session.clone(),
+                        cause: Box::new(e),
+                    })
+                }
+            }
+        })();
+
+        // Restore prior residency regardless of outcome: this call loaded the session purely
+        // to perform the mutation above, so a caller that never asked for it resident should
+        // not find it resident afterward — success or failure.
+        if !was_resident {
+            self.open.remove(session);
+        }
+
+        result
     }
 
     /// Appends a batch. Order (spec §2.3):
@@ -817,6 +962,7 @@ impl SessionStore {
                 last_turn,
                 last_step,
                 closed_at: None,
+                hidden_at: None,
             },
         ) {
             Ok(()) => {
@@ -840,9 +986,21 @@ impl SessionStore {
     ///
     /// Replaces whatever `LoadedSession` this process was holding for `session` — including
     /// clearing `poisoned`, since disk is authoritative and a fresh load always converges to
-    /// it — and initializes `closed` from `closed_at IS NOT NULL`, so a session closed by a
-    /// prior process cannot be double-closed after resume.
+    /// it — and initializes `closed` from `closed_at IS NOT NULL` and `hidden` from
+    /// `hidden_at IS NOT NULL`, so a session closed or hidden by a prior process cannot be
+    /// double-closed or double-hidden after resume.
     pub fn load(&mut self, session: &SessionId) -> Result<&EventLog, StoreError> {
+        // Named so clippy's `type_complexity` lint doesn't force this 7-tuple inline (it grew
+        // one field, `hidden_at`, in Task 12).
+        type LoadRow = (
+            i64,
+            Option<i64>,
+            i64,
+            Option<i64>,
+            Option<i64>,
+            Option<i64>,
+            Option<i64>,
+        );
         let (
             schema_version,
             closed_at,
@@ -850,11 +1008,12 @@ impl SessionStore {
             cached_last_turn_raw,
             cached_last_step_turn_raw,
             cached_last_step_step_raw,
-        ): (i64, Option<i64>, i64, Option<i64>, Option<i64>, Option<i64>) = self
+            hidden_at,
+        ): LoadRow = self
             .conn
             .query_row(
                 "SELECT schema_version, closed_at, next_seq, last_turn, last_step_turn, \
-                 last_step_step FROM sessions WHERE id = ?1",
+                 last_step_step, hidden_at FROM sessions WHERE id = ?1",
                 params![session.as_str()],
                 |row| {
                     Ok((
@@ -864,6 +1023,7 @@ impl SessionStore {
                         row.get(3)?,
                         row.get(4)?,
                         row.get(5)?,
+                        row.get(6)?,
                     ))
                 },
             )
@@ -920,6 +1080,11 @@ impl SessionStore {
         // comment; `turn_opened_without_a_surface_event_still_counts` pins this).
         let mut observed_last_turn: Option<TurnId> = None;
         let mut observed_last_step: Option<StepId> = None;
+        // Task 12: whether a `SessionHidden` journal event was observed while walking the log
+        // — compared against `hidden_at` below the same way `next_seq`/`last_turn`/`last_step`
+        // are, so a denormalized `hidden_at` that disagrees with the log is `Inconsistent`
+        // rather than silently trusted.
+        let mut observed_hidden = false;
         {
             let mut stmt = self
                 .conn
@@ -941,6 +1106,9 @@ impl SessionStore {
                     EventBody::Journal(JournalEvent::StepStarted { step }) => {
                         observed_last_step =
                             Some(observed_last_step.map_or(*step, |s| s.max(*step)));
+                    }
+                    EventBody::Journal(JournalEvent::SessionHidden) => {
+                        observed_hidden = true;
                     }
                     _ => {}
                 }
@@ -983,12 +1151,22 @@ impl SessionStore {
                 ),
             });
         }
+        if observed_hidden != hidden_at.is_some() {
+            return Err(StoreError::Inconsistent {
+                session: session.clone(),
+                detail: format!(
+                    "hidden_at {hidden_at:?} disagrees with whether a SessionHidden event was \
+                     observed while loading, {observed_hidden}"
+                ),
+            });
+        }
 
         self.open.insert(
             session.clone(),
             LoadedSession {
                 log,
                 closed: closed_at.is_some(),
+                hidden: hidden_at.is_some(),
                 poison: None,
                 last_turn: observed_last_turn,
                 last_step: observed_last_step,
@@ -1074,6 +1252,7 @@ impl SessionStore {
                 last_turn: loaded.last_turn,
                 last_step: loaded.last_step,
                 closed_at: None,
+                hidden_at: None,
             },
         ) {
             Ok(()) => Ok((next_seq, actions)),
@@ -1215,6 +1394,70 @@ impl SessionStore {
         let mut file = std::fs::File::create(path).map_err(StoreError::Io)?;
         hephaestus_events::write_jsonl(&loaded.log, &mut file).map_err(StoreError::Io)?;
         Ok(loaded.log.len() as u64)
+    }
+
+    /// Stores one blob's bytes and metadata (Task 12, spec §2.3). Pure SQL — the probe and the
+    /// hash are the CALLER's (`blob::probe`/`blob::content_address`, Task 13), so this layer
+    /// has no image knowledge at all. `INSERT OR IGNORE` makes re-putting bytes already stored
+    /// under the same hash `Ok` with no second row and no error: dedup is silent and is the
+    /// whole point of a content address (spec §2.4's refusal table).
+    pub fn put_blob(
+        &mut self,
+        hash: &BlobHash,
+        mime: &str,
+        width: u32,
+        height: u32,
+        bytes: &[u8],
+    ) -> Result<(), StoreError> {
+        let now_ms = self.clock.now_ms();
+        self.conn.execute(
+            "INSERT OR IGNORE INTO blobs (hash, mime, width, height, size, bytes, created_at) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                hash.as_str(),
+                mime,
+                width,
+                height,
+                bytes.len() as i64,
+                bytes,
+                now_ms as i64,
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Reads one stored blob's metadata and bytes back, or `None` if `hash` names no row.
+    pub fn get_blob(&self, hash: &BlobHash) -> Result<Option<StoredBlob>, StoreError> {
+        let result = self.conn.query_row(
+            "SELECT mime, width, height, size, bytes FROM blobs WHERE hash = ?1",
+            params![hash.as_str()],
+            |row| {
+                let width: i64 = row.get(1)?;
+                let height: i64 = row.get(2)?;
+                let size: i64 = row.get(3)?;
+                Ok(StoredBlob {
+                    mime: row.get(0)?,
+                    width: width as u32,
+                    height: height as u32,
+                    size: size as u64,
+                    bytes: row.get(4)?,
+                })
+            },
+        );
+        match result {
+            Ok(blob) => Ok(Some(blob)),
+            Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+            Err(e) => Err(StoreError::Sqlite(e)),
+        }
+    }
+
+    /// Whether `hash` names a stored blob, without reading its bytes.
+    pub fn has_blob(&self, hash: &BlobHash) -> Result<bool, StoreError> {
+        Ok(self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM blobs WHERE hash = ?1)",
+            params![hash.as_str()],
+            |row| row.get(0),
+        )?)
     }
 
     /// Shared lookup behind every read-only session accessor that needs the session loaded:
@@ -1469,6 +1712,56 @@ mod tests {
         assert_eq!(count, 1);
     }
 
+    /// Task 12 test 1 (a): a brand-new database, opened with this build, records
+    /// `DB_SCHEMA_VERSION` 2 — the `blobs` table and `sessions.hidden_at` bump (1 -> 2).
+    #[test]
+    fn a_fresh_database_opens_at_db_schema_version_2() {
+        let path = temp_db_path();
+        let store = SessionStore::open(&path, Box::new(FixedClock::new(0))).unwrap();
+
+        let found: String = store
+            .conn
+            .query_row(
+                "SELECT value FROM meta WHERE key = 'db_schema_version'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(found, "2");
+        assert_eq!(schema::DB_SCHEMA_VERSION, 2);
+    }
+
+    /// Task 12 test 1 (b): a database created by a build that only knew `DB_SCHEMA_VERSION` 1
+    /// (no `blobs` table, no `hidden_at` column) is refused wholesale by this build, not
+    /// migrated — pre-1.0 has no migrations (docs/design.md 4.5).
+    #[test]
+    fn a_version_1_database_is_refused_wholesale() {
+        let path = temp_db_path();
+
+        {
+            let store = SessionStore::open(&path, Box::new(FixedClock::new(0))).unwrap();
+            store
+                .conn
+                .execute(
+                    "UPDATE meta SET value = '1' WHERE key = 'db_schema_version'",
+                    [],
+                )
+                .unwrap();
+        }
+
+        let err = match SessionStore::open(&path, Box::new(FixedClock::new(0))) {
+            Err(e) => e,
+            Ok(_) => panic!("expected DbSchemaVersion, got Ok"),
+        };
+        match err {
+            StoreError::DbSchemaVersion { found, expected } => {
+                assert_eq!(found, 1);
+                assert_eq!(expected, 2);
+            }
+            other => panic!("expected DbSchemaVersion, got {other:?}"),
+        }
+    }
+
     #[test]
     fn db_schema_version_mismatch_is_refused() {
         let path = temp_db_path();
@@ -1668,7 +1961,9 @@ mod tests {
         };
 
         let fresh_store = SessionStore::open(&path, Box::new(FixedClock::new(2_000))).unwrap();
-        let sessions = fresh_store.list_sessions(10, None).unwrap();
+        let sessions = fresh_store
+            .list_sessions(10, None, HiddenFilter::Exclude)
+            .unwrap();
         let summary = sessions
             .iter()
             .find(|s| s.id == session)
@@ -1813,22 +2108,383 @@ mod tests {
             .create_session("/repo-a", "claude", None, None)
             .unwrap();
 
-        let all = store.list_sessions(10, None).unwrap();
+        let all = store
+            .list_sessions(10, None, HiddenFilter::Exclude)
+            .unwrap();
         assert_eq!(
             all.iter().map(|s| s.id.clone()).collect::<Vec<_>>(),
             vec![s3.clone(), s2.clone(), s1.clone()],
             "expected newest-first ordering"
         );
 
-        let filtered = store.list_sessions(10, Some("/repo-a")).unwrap();
+        let filtered = store
+            .list_sessions(10, Some("/repo-a"), HiddenFilter::Exclude)
+            .unwrap();
         assert_eq!(
             filtered.iter().map(|s| s.id.clone()).collect::<Vec<_>>(),
             vec![s3.clone(), s1.clone()]
         );
 
-        let limited = store.list_sessions(1, None).unwrap();
+        let limited = store.list_sessions(1, None, HiddenFilter::Exclude).unwrap();
         assert_eq!(limited.len(), 1);
         assert_eq!(limited[0].id, s3);
+    }
+
+    /// Task 12 test 6: the hidden predicate lands in the SQL `WHERE`, not filtered out in Rust
+    /// after `LIMIT` already ran — 25 sessions, the 10 NEWEST hidden, `limit: 20`. A buggy
+    /// "limit first, filter after" implementation would take the 20 newest rows (10 hidden + 10
+    /// visible) and then filter to 10 visible under `Exclude`, when the correct answer is all 15
+    /// visible sessions that exist.
+    #[test]
+    fn list_sessions_filters_in_sql_so_limit_counts_the_rows_asked_for() {
+        let mut store = open_memory_store(1_000);
+
+        let sessions: Vec<SessionId> = (0..25)
+            .map(|_| {
+                store
+                    .create_session("/repo", "claude", None, None)
+                    .unwrap()
+                    .0
+            })
+            .collect();
+
+        // Hide the 10 newest (last created) sessions.
+        for session in &sessions[15..25] {
+            store.hide_session(session).unwrap();
+        }
+
+        let excluded = store
+            .list_sessions(20, None, HiddenFilter::Exclude)
+            .unwrap();
+        assert_eq!(
+            excluded.len(),
+            15,
+            "all 15 visible sessions must come back even though 10 newer rows are hidden"
+        );
+        let expected_excluded: Vec<SessionId> = sessions[0..15].iter().rev().cloned().collect();
+        assert_eq!(
+            excluded.iter().map(|s| s.id.clone()).collect::<Vec<_>>(),
+            expected_excluded
+        );
+
+        let included = store
+            .list_sessions(20, None, HiddenFilter::Include)
+            .unwrap();
+        assert_eq!(included.len(), 20, "Include respects the limit over all 25");
+        let expected_included: Vec<SessionId> = sessions[5..25].iter().rev().cloned().collect();
+        assert_eq!(
+            included.iter().map(|s| s.id.clone()).collect::<Vec<_>>(),
+            expected_included
+        );
+
+        let only = store.list_sessions(20, None, HiddenFilter::Only).unwrap();
+        assert_eq!(only.len(), 10, "exactly the 10 hidden sessions exist");
+        let expected_only: Vec<SessionId> = sessions[15..25].iter().rev().cloned().collect();
+        assert_eq!(
+            only.iter().map(|s| s.id.clone()).collect::<Vec<_>>(),
+            expected_only
+        );
+        assert!(
+            only.iter().all(|s| s.hidden),
+            "Only must return hidden summaries"
+        );
+        assert!(
+            excluded.iter().all(|s| !s.hidden),
+            "Exclude must return visible summaries"
+        );
+    }
+
+    /// Task 12 test 2: `hide_session` appends exactly one `session_hidden` event and sets
+    /// `sessions.hidden_at` — both inside the one transaction `commit_batch` runs.
+    #[test]
+    fn hide_session_appends_exactly_one_session_hidden_and_sets_hidden_at_in_one_transaction() {
+        let mut store = open_memory_store(1_000);
+        let (session, _) = store.create_session("/repo", "claude", None, None).unwrap();
+
+        let seq = store.hide_session(&session).unwrap();
+        assert_eq!(
+            seq,
+            Seq(1),
+            "hide_session mints the next Seq after session_started"
+        );
+
+        let hidden_at: Option<i64> = store
+            .conn
+            .query_row(
+                "SELECT hidden_at FROM sessions WHERE id = ?1",
+                params![session.as_str()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(hidden_at.is_some(), "hidden_at must be set");
+
+        let kinds: Vec<String> = {
+            let mut stmt = store
+                .conn
+                .prepare("SELECT kind FROM events WHERE session = ?1 ORDER BY seq")
+                .unwrap();
+            stmt.query_map(params![session.as_str()], |row| row.get(0))
+                .unwrap()
+                .map(|r| r.unwrap())
+                .collect()
+        };
+        assert_eq!(
+            kinds,
+            vec!["session_started".to_string(), "session_hidden".to_string()],
+            "exactly one session_hidden event, and nothing else, must have been appended"
+        );
+
+        let summary = store.session_summary(&session).unwrap();
+        assert!(summary.hidden);
+    }
+
+    /// Task 12 test 3: the common case — hiding a session that is already closed. `append`'s
+    /// closed guard does not apply to `hide_session`, which is a separate narrow mutator.
+    #[test]
+    fn hide_session_works_on_a_closed_session() {
+        let mut store = open_memory_store(1_000);
+        let (session, _) = store.create_session("/repo", "claude", None, None).unwrap();
+        store
+            .close_session(&session, SessionEndReason::Closed)
+            .unwrap();
+
+        let seq = store.hide_session(&session).unwrap();
+        assert_eq!(seq, Seq(2));
+
+        let summary = store.session_summary(&session).unwrap();
+        assert!(summary.closed);
+        assert!(summary.hidden);
+    }
+
+    /// Task 12 test 4 (Ruling C3): both residency directions, and no crash recovery ran.
+    #[test]
+    fn hide_session_loads_on_demand_and_restores_prior_residency() {
+        // Direction 1: already resident (freshly created) stays resident.
+        {
+            let mut store = open_memory_store(1_000);
+            let (session, _) = store.create_session("/repo", "claude", None, None).unwrap();
+            assert!(store.open.contains_key(&session));
+
+            store.hide_session(&session).unwrap();
+            assert!(
+                store.open.contains_key(&session),
+                "a session already resident before hide_session must still be resident after"
+            );
+        }
+
+        // Direction 2: not resident is loaded on demand, then evicted again — and loading (not
+        // resuming) means crash recovery never runs, so the log gains EXACTLY one event.
+        {
+            let path = temp_db_path();
+            let session = {
+                let mut store =
+                    SessionStore::open(&path, Box::new(FixedClock::new(1_000))).unwrap();
+                let (session, _) = store.create_session("/repo", "claude", None, None).unwrap();
+                store
+                    .append(
+                        &session,
+                        &[
+                            preamble_draft(1),
+                            turn_started_draft(2, 0),
+                            step_started_draft(3, StepId::new(0, 0)),
+                        ],
+                    )
+                    .unwrap();
+                session
+                // dropped: nothing resident in a fresh process
+            };
+
+            let mut fresh_store =
+                SessionStore::open(&path, Box::new(FixedClock::new(2_000))).unwrap();
+            assert!(!fresh_store.open.contains_key(&session));
+
+            let event_count_before: i64 = fresh_store
+                .conn
+                .query_row(
+                    "SELECT count(*) FROM events WHERE session = ?1",
+                    params![session.as_str()],
+                    |row| row.get(0),
+                )
+                .unwrap();
+
+            fresh_store.hide_session(&session).unwrap();
+
+            assert!(
+                !fresh_store.open.contains_key(&session),
+                "a session not resident before hide_session must be evicted again after"
+            );
+
+            let event_count_after: i64 = fresh_store
+                .conn
+                .query_row(
+                    "SELECT count(*) FROM events WHERE session = ?1",
+                    params![session.as_str()],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(
+                event_count_after,
+                event_count_before + 1,
+                "load (not resume) ran: the log gained exactly one event, the session_hidden \
+                 itself — no crash recovery repaired anything"
+            );
+        }
+    }
+
+    /// Task 12 test 5: mirrors `double_close_is_rejected` — hiding an already-hidden session
+    /// claims no new effect.
+    #[test]
+    fn hiding_an_already_hidden_session_is_refused() {
+        let mut store = open_memory_store(1_000);
+        let (session, _) = store.create_session("/repo", "claude", None, None).unwrap();
+        store.hide_session(&session).unwrap();
+
+        let err = store.hide_session(&session).unwrap_err();
+        match err {
+            StoreError::SessionHidden(id) => assert_eq!(id, session),
+            other => panic!("expected SessionHidden, got {other:?}"),
+        }
+
+        let event_count: i64 = store
+            .conn
+            .query_row(
+                "SELECT count(*) FROM events WHERE session = ?1",
+                params![session.as_str()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            event_count, 2,
+            "a rejected second hide must not append a duplicate session_hidden event"
+        );
+    }
+
+    /// Task 12 test 7 (spec §3.4's soft-delete property): `project()` is journal-blind, so
+    /// resuming a hidden session gives bit-identical model-visible context. This is what makes
+    /// `session/delete` a soft delete rather than a euphemism.
+    #[test]
+    fn resuming_a_hidden_session_gives_bit_identical_context() {
+        let mut store = open_memory_store(1_000);
+        let (session, _) = store.create_session("/repo", "claude", None, None).unwrap();
+        store
+            .append(
+                &session,
+                &[
+                    preamble_draft(1),
+                    turn_started_draft(2, 0),
+                    step_started_draft(3, StepId::new(0, 0)),
+                    user_message_draft(4, StepId::new(0, 0), 0),
+                    assistant_message_draft(5, StepId::new(0, 0), vec![]),
+                ],
+            )
+            .unwrap();
+
+        let context_before = store.context(&session).unwrap();
+        store.hide_session(&session).unwrap();
+        let (_, _) = store.resume(&session).unwrap();
+        let context_after = store.context(&session).unwrap();
+
+        assert_eq!(
+            context_before, context_after,
+            "SessionHidden is a journal event; project() is journal-blind, so hiding must not \
+             change the model-visible context at all"
+        );
+    }
+
+    /// Task 12 test 8 (a): re-putting bytes already stored under the same hash is `Ok`, same
+    /// hash, and mints no second row — dedup is silent.
+    #[test]
+    fn put_blob_is_idempotent_on_the_same_hash() {
+        let mut store = open_memory_store(1_000);
+        let hash = BlobHash::new("abc123");
+        let bytes = b"pretend-png-bytes";
+
+        store.put_blob(&hash, "image/png", 10, 20, bytes).unwrap();
+        store.put_blob(&hash, "image/png", 10, 20, bytes).unwrap();
+
+        let count: i64 = store
+            .conn
+            .query_row(
+                "SELECT count(*) FROM blobs WHERE hash = ?1",
+                params![hash.as_str()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            count, 1,
+            "re-putting the same hash must not mint a second row"
+        );
+    }
+
+    /// Task 12 test 8 (b): a stored blob's metadata and bytes round-trip exactly.
+    #[test]
+    fn get_blob_round_trips_bytes_and_metadata() {
+        let mut store = open_memory_store(1_000);
+        let hash = BlobHash::new("def456");
+        let bytes = vec![1u8, 2, 3, 4, 5];
+
+        store
+            .put_blob(&hash, "image/jpeg", 640, 480, &bytes)
+            .unwrap();
+
+        let blob = store.get_blob(&hash).unwrap().expect("blob must exist");
+        assert_eq!(blob.mime, "image/jpeg");
+        assert_eq!(blob.width, 640);
+        assert_eq!(blob.height, 480);
+        assert_eq!(blob.size, bytes.len() as u64);
+        assert_eq!(blob.bytes, bytes);
+
+        assert!(store.has_blob(&hash).unwrap());
+        assert!(!store.has_blob(&BlobHash::new("nonexistent")).unwrap());
+        assert!(
+            store
+                .get_blob(&BlobHash::new("nonexistent"))
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    /// Task 12 test 9 (a): blobs persist across a reopen of the database (they are ordinary
+    /// rows in a `STRICT` table, not anything session-scoped or in-memory).
+    #[test]
+    fn blobs_survive_a_reopen() {
+        let path = temp_db_path();
+        let hash = BlobHash::new("ghi789");
+        let bytes = vec![9u8, 8, 7];
+
+        {
+            let mut store = SessionStore::open(&path, Box::new(FixedClock::new(1_000))).unwrap();
+            store.put_blob(&hash, "image/gif", 100, 50, &bytes).unwrap();
+        }
+
+        let fresh_store = SessionStore::open(&path, Box::new(FixedClock::new(2_000))).unwrap();
+        let blob = fresh_store
+            .get_blob(&hash)
+            .unwrap()
+            .expect("blob must survive a reopen");
+        assert_eq!(blob.bytes, bytes);
+        assert_eq!(blob.mime, "image/gif");
+    }
+
+    /// Task 12 test 9 (b): `size` (denormalised, read by `list`-shaped queries that must not
+    /// load the payload) agrees with `length(bytes)` (the truth).
+    #[test]
+    fn size_agrees_with_length_bytes() {
+        let mut store = open_memory_store(1_000);
+        let hash = BlobHash::new("jkl012");
+        let bytes = vec![0u8; 4096];
+        store.put_blob(&hash, "image/webp", 1, 1, &bytes).unwrap();
+
+        let (size, length_bytes): (i64, i64) = store
+            .conn
+            .query_row(
+                "SELECT size, length(bytes) FROM blobs WHERE hash = ?1",
+                params![hash.as_str()],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(size, length_bytes);
+        assert_eq!(size, bytes.len() as i64);
     }
 
     #[test]

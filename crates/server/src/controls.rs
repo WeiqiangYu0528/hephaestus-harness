@@ -29,13 +29,13 @@ use hephaestus_core::{ApprovalDecision, ApprovalPrompt, Approver, ControlEvent, 
 use hephaestus_events::ToolCallId;
 use hephaestus_events::{DrainMode, SessionId, SteerChannel, SteerItemId};
 use hephaestus_protocol::{
-    ApprovalId, ApprovalPrompt as WireApprovalPrompt, Capabilities, ClientMessage, ErrorData,
-    JsonRpcVersion, Notification, Request, RequestId, Response, RpcError, ServerMessage,
+    ApprovalId, ApprovalPrompt as WireApprovalPrompt, Capabilities, Capability, ClientMessage,
+    ErrorData, JsonRpcVersion, Notification, Request, RequestId, Response, RpcError, ServerMessage,
 };
 
 use crate::dispatch::{
-    BLOBS_SERVED, Connections, content_has_image, error_data, image_blocks_refusal,
-    initialize_at_seam, notification, ok, subscribe_at_seam,
+    Connections, content_has_image, error_data, image_blocks_refusal, initialize_at_seam,
+    notification, ok, subscribe_at_seam,
 };
 use crate::store::SessionStore;
 use crate::subscriptions::{ConnectionId, Subscriptions};
@@ -620,13 +620,19 @@ impl ControlInbox {
             } => {
                 // Fix 1 (CRITICAL, adversarial review 2026-08-25): mid-turn `turn/steer` never
                 // reaches `Server::handle_emit`/`route` — it is consumed entirely here — so
-                // dispatch.rs's inbound `ContentBlock::Image` gate (see `BLOBS_SERVED`'s own
-                // doc) has to be re-applied at this second entry point, or a steered image
-                // would bypass it on its way to `core` and a durable
-                // `JournalEvent::SteeringEnqueued`. Checked first, before any session/drain
-                // validation, mirroring `handle_emit`'s own ordering (the gate runs before
-                // anything else that request could still be refused for).
-                if !BLOBS_SERVED && content_has_image(&content) {
+                // dispatch.rs's inbound `ContentBlock::Image` gate has to be re-applied at this
+                // second entry point, or a steered image would bypass it on its way to `core`
+                // and a durable `JournalEvent::SteeringEnqueued`. Checked first, before any
+                // session/drain validation, mirroring `handle_emit`'s own ordering (the gate
+                // runs before anything else that request could still be refused for).
+                //
+                // Task 15 deleted the `BLOBS_SERVED` stopgap now that `Capability::Blobs`
+                // exists: this reads `self.capabilities` the same way every other capability
+                // gate in this file does. `Blobs` is served in both splits (spec §5.2), so this
+                // now always passes — that is the correct end state, not a dead branch left
+                // behind: a future build that somehow does not serve `Blobs` would still be
+                // caught here.
+                if !self.capabilities.serves(Capability::Blobs) && content_has_image(&content) {
                     self.send_to(connection, image_blocks_refusal(Some(id)), shares);
                     return;
                 }
@@ -1385,14 +1391,29 @@ mod tests {
     // `Server::handle_emit` at all, so it needs its own proof ----
 
     /// A mid-turn `turn/steer` carrying a `ContentBlock::Image` must be refused by the SAME
-    /// gate `handle_emit` uses (`BLOBS_SERVED`/`content_has_image`/`image_blocks_refusal`,
-    /// `dispatch.rs`) — checked here because `classify_mid_turn` consumes `Steer` entirely
-    /// itself and never re-enters dispatch. Proven two ways: no `ControlEvent::Steer` reaches
-    /// `core` (so no `JournalEvent::SteeringEnqueued` can ever be minted for it), and the
-    /// refusal actually lands on the writer channel.
+    /// gate `handle_emit` uses (`content_has_image`/`image_blocks_refusal`, `dispatch.rs`) —
+    /// checked here because `classify_mid_turn` consumes `Steer` entirely itself and never
+    /// re-enters dispatch. Proven two ways: no `ControlEvent::Steer` reaches `core` (so no
+    /// `JournalEvent::SteeringEnqueued` can ever be minted for it), and the refusal actually
+    /// lands on the writer channel.
+    ///
+    /// Task 15 deleted the `BLOBS_SERVED` stopgap: `Capability::Blobs` is served in BOTH real
+    /// splits now, so this test's own gate would never fire against either
+    /// `Capabilities::v1_with_controls()` or `v1_without_loop()` directly. It hand-builds a
+    /// capability set with `Blobs` moved to `not_yet_served` instead — Global Constraint 6's
+    /// outbound-half precedent (`an_unadvertised_approval_request_is_refused_and_never_prompts`)
+    /// applied here to the inbound half: a build that genuinely does not serve `Blobs` must
+    /// still refuse an image, and this is the only way to construct one.
     #[test]
     fn mid_turn_steer_carrying_an_image_is_refused_and_never_reaches_core() {
-        let mut inbox = ControlInbox::new(Capabilities::v1_with_controls());
+        let mut capabilities_without_blobs = Capabilities::v1_with_controls();
+        capabilities_without_blobs
+            .served
+            .retain(|c| *c != Capability::Blobs);
+        capabilities_without_blobs
+            .not_yet_served
+            .push(Capability::Blobs);
+        let mut inbox = ControlInbox::new(capabilities_without_blobs);
         let to_inbox = inbox.sender();
         let (writer, frames) = mpsc::channel();
         inbox.attach_writer(writer);

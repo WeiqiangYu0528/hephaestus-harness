@@ -745,8 +745,8 @@ mod tests {
         UserMessage, UserOrigin,
     };
     use hephaestus_protocol::{
-        JsonRpcNotification, JsonRpcResponse, JsonRpcVersion, Notification, Outcome,
-        PROTOCOL_VERSION, Request, Response,
+        Capabilities, Capability, HiddenFilter, JsonRpcNotification, JsonRpcResponse,
+        JsonRpcVersion, Notification, Outcome, PROTOCOL_VERSION, Request, Response,
     };
 
     use super::*;
@@ -2214,6 +2214,7 @@ mod tests {
             Request::ListSessions {
                 limit: 10,
                 cwd: None,
+                hidden: HiddenFilter::Exclude,
             },
         ));
         input.push_str(&line(
@@ -2360,6 +2361,7 @@ mod tests {
                         Request::ListSessions {
                             limit: 10,
                             cwd: None,
+                            hidden: HiddenFilter::Exclude,
                         },
                     )
                     .into_bytes(),
@@ -2796,6 +2798,15 @@ mod tests {
     /// `log/events` over the SAME real connection — the wire-level equivalent of
     /// `dispatch::tests::turn_submit_carrying_an_image_is_refused_and_appends_nothing`'s
     /// reload-from-disk — finds no image anywhere in the log and no turn ever started.
+    ///
+    /// Task 15 deleted the `BLOBS_SERVED` stopgap: `Capability::Blobs` now exists and is
+    /// served in both real splits, so `test_server()`'s default `v1_without_loop()` would no
+    /// longer refuse this on its own — that IS the intended end state (a client that skips
+    /// `blob/put` and hand-crafts `ContentBlock::Image` is trusted the same way every other
+    /// client-supplied field is). This test uses `Server::set_capabilities` (a test seam) to
+    /// hand-remove `Blobs` after setup, so it keeps proving the gate exists for a build that
+    /// genuinely does not serve it — mirroring
+    /// `dispatch::tests::turn_submit_carrying_an_image_is_refused_and_appends_nothing`'s own fix.
     #[test]
     fn the_hostile_image_wire_line_is_refused_by_real_serve_and_appends_nothing() {
         let mut server = test_server();
@@ -2813,6 +2824,17 @@ mod tests {
             Outcome::Result(Response::SessionCreated { summary }) => summary.id.clone(),
             other => panic!("expected SessionCreated, got {other:?}"),
         };
+
+        // `test_server()` builds via `Server::new`, which defaults to `v1_without_loop()` —
+        // mirrored here rather than fetched, since `Server` has no capabilities getter.
+        let mut capabilities_without_blobs = Capabilities::v1_without_loop();
+        capabilities_without_blobs
+            .served
+            .retain(|c| *c != Capability::Blobs);
+        capabilities_without_blobs
+            .not_yet_served
+            .push(Capability::Blobs);
+        server.set_capabilities(capabilities_without_blobs);
 
         let hostile_line = format!(
             "{}\n",

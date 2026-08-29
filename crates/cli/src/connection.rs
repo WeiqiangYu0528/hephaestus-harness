@@ -481,6 +481,7 @@ mod tests {
         Request::ListSessions {
             limit: 10,
             cwd: None,
+            hidden: hephaestus_protocol::HiddenFilter::Exclude,
         }
     }
 
