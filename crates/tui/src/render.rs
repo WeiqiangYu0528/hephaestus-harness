@@ -1041,7 +1041,7 @@ pub(crate) fn cwd_basename(cwd: &str) -> &str {
 /// `current_session` feeds `render_error`'s resume-hint suppression, unchanged from v1.
 pub fn render_chat_item(item: &ChatItem, current_session: Option<&str>) -> Vec<Line<'static>> {
     match item {
-        ChatItem::User { text, echo } => {
+        ChatItem::User { text, echo, images } => {
             // The accent "❯" gutter with bold text (spec §5 (v2)): the user's own words
             // read as the strongest thing on screen. Continuations indent to the gutter's
             // column.
@@ -1056,6 +1056,23 @@ pub fn render_chat_item(item: &ChatItem, current_session: Option<&str>) -> Vec<L
                     ]));
                 } else {
                     lines.push(Line::from(Span::styled(format!("  {l}"), body)));
+                }
+            }
+            // An image-only message must not render as an empty bubble
+            // (protocol-amendments-gui.md §2.7's silent-break list, Task 19): each attached
+            // image gets its own placeholder line, the gutter leading the first one when
+            // there was no text at all. Never the bytes — this client never calls `blob/get`
+            // (spec §5.3's `Blobs` gate).
+            for image in images {
+                let placeholder =
+                    format!("[image {}×{} {}]", image.width, image.height, image.mime);
+                if lines.is_empty() {
+                    lines.push(Line::from(vec![
+                        gutter.clone(),
+                        Span::styled(placeholder, dim()),
+                    ]));
+                } else {
+                    lines.push(Line::from(Span::styled(format!("  {placeholder}"), dim())));
                 }
             }
             if lines.is_empty() {
@@ -1082,7 +1099,11 @@ pub fn render_chat_item(item: &ChatItem, current_session: Option<&str>) -> Vec<L
                 dim(),
             ))]
         }
-        ChatItem::Assistant { thinking, text } => {
+        ChatItem::Assistant {
+            thinking,
+            text,
+            images,
+        } => {
             let mut lines = Vec::new();
             // Thinking renders dim/italic inline before the text (spec §5 (v2), kept).
             for l in thinking.lines() {
@@ -1094,6 +1115,14 @@ pub fn render_chat_item(item: &ChatItem, current_session: Option<&str>) -> Vec<L
             // Assistant text is plain high-contrast, through the markdown-lite pass
             // (spec §5 (v2); grammar in `render_markdown_lite`'s doc).
             lines.extend(render_markdown_lite(text));
+            // Unreachable from a well-behaved provider (Ruling B1), but an image-only item
+            // still must not render empty (Task 19, same reasoning as the `User` arm above).
+            for image in images {
+                lines.push(Line::from(Span::styled(
+                    format!("[image {}×{} {}]", image.width, image.height, image.mime),
+                    dim(),
+                )));
+            }
             lines
         }
         // A response still streaming (spec §5.6 (v2): the projection is presentation
@@ -1881,6 +1910,7 @@ mod tests {
         let item = crate::chat::ChatItem::Assistant {
             thinking: thinking.to_string(),
             text: String::new(),
+            images: Vec::new(),
         };
         let lines = render_chat_item(&item, None);
         assert_eq!(lines.len(), 1, "the renderer emits ONE unwrapped line");
@@ -2380,6 +2410,7 @@ mod tests {
         let item = crate::chat::ChatItem::User {
             text: "fix the failing test\nthen run clippy".to_string(),
             echo: EchoState::Confirmed,
+            images: Vec::new(),
         };
         let lines = render_chat_item(&item, None);
         assert_eq!(line_text(&lines[0]), "❯ fix the failing test");
@@ -2396,6 +2427,34 @@ mod tests {
         );
     }
 
+    // Task 19: the silent-break fix (protocol-amendments-gui.md §2.7 — `ChatItem::{User,
+    // Assistant}` carrying only `text: String` would render an image-only message as an
+    // empty "❯ " bubble). An image-only message must still show something.
+    #[test]
+    fn an_image_only_user_message_is_not_an_empty_bubble() {
+        let item = crate::chat::ChatItem::User {
+            text: String::new(),
+            echo: EchoState::Confirmed,
+            images: vec![crate::chat::ChatImage {
+                mime: "image/png".to_string(),
+                width: 1024,
+                height: 640,
+            }],
+        };
+        let lines = render_chat_item(&item, None);
+        assert_eq!(
+            lines.len(),
+            1,
+            "one line: the gutter leading the placeholder, not a bare empty gutter"
+        );
+        assert_eq!(line_text(&lines[0]), "❯ [image 1024×640 image/png]");
+        assert_eq!(
+            lines[0].spans[0].style.fg,
+            Some(ACCENT),
+            "the accent gutter still leads even with no text at all"
+        );
+    }
+
     // The local-echo markers (spec §5.6 (v2)): pending gets a dim "…", failed gets a red
     // honest "not delivered"; the text itself renders identically to a confirmed item.
     #[test]
@@ -2403,6 +2462,7 @@ mod tests {
         let pending = crate::chat::ChatItem::User {
             text: "run the tests".to_string(),
             echo: EchoState::Pending,
+            images: Vec::new(),
         };
         let lines = render_chat_item(&pending, None);
         assert_eq!(line_text(&lines[0]), "❯ run the tests …");
@@ -2412,6 +2472,7 @@ mod tests {
         let failed = crate::chat::ChatItem::User {
             text: "run the tests".to_string(),
             echo: EchoState::Failed,
+            images: Vec::new(),
         };
         let lines = render_chat_item(&failed, None);
         assert_eq!(line_text(&lines[0]), "❯ run the tests ✗ not delivered");
@@ -2435,6 +2496,7 @@ mod tests {
         let item = crate::chat::ChatItem::Assistant {
             thinking: "the fixture is stale".to_string(),
             text: "on it".to_string(),
+            images: Vec::new(),
         };
         let lines = render_chat_item(&item, None);
         assert_eq!(line_text(&lines[0]), "the fixture is stale");
@@ -2678,6 +2740,7 @@ mod tests {
             &crate::chat::ChatItem::Assistant {
                 thinking: "the test needs a fixture".to_string(),
                 text: "running:\n```sh\ncargo test".to_string(),
+                images: Vec::new(),
             },
             None,
         );

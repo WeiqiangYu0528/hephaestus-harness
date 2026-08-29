@@ -1,8 +1,8 @@
 //! `ModelContext` → wire request body, for both dialects (spec §4.1–§4.2).
 
 use hephaestus_events::{
-    ContentBlock, ContextNode, ErrorClass, ModelContext, NodeBody, StepId, SystemPrompt,
-    ToolSchemaSnapshot,
+    BlobSource, ContentBlock, ContextNode, ErrorClass, ModelContext, NodeBody, StepId,
+    SystemPrompt, ToolSchemaSnapshot,
 };
 use serde_json::{Value, json};
 
@@ -252,6 +252,7 @@ fn hoist_thinking(blocks: Vec<Value>) -> Vec<Value> {
 fn anthropic_content_blocks(
     content: &[ContentBlock],
     diagnostics: &mut ShapingDiagnostics,
+    blobs: &dyn BlobSource,
 ) -> Vec<Value> {
     let mut blocks = Vec::new();
     for block in content {
@@ -276,13 +277,34 @@ fn anthropic_content_blocks(
             } => {
                 diagnostics.thinking_dropped_unsigned += 1;
             }
-            // Interim (protocol-amendments-gui.md §2.6, spec §2.7 row 4): Anthropic's dialect
-            // DOES define an image encoding, but this crate cannot resolve `hash` to bytes yet
-            // — `shape()` gaining a `BlobSource` resolver is Task 16. Drop and count rather
-            // than emit a request the wire would reject with a hash where bytes belong.
-            ContentBlock::Image { .. } => {
-                diagnostics.image_dropped_unsupported += 1;
-            }
+            // Ruling B6 (protocol-amendments-gui.md §2.6): Anthropic accepts an image both in a
+            // user message and inside `tool_result.content` — this one function feeds both
+            // (`anthropic_node_blocks` below), so neither position needs a special case.
+            // Dimensions are NOT sent; Anthropic derives them from the bytes itself.
+            //
+            // Cache note (Global Constraint 5): an image inside settled history is re-sent as
+            // base64 on every request. The rolling breakpoint (marker 3 below, `shape_anthropic`)
+            // covers it once the message falls outside the current step, so it is paid once per
+            // session rather than once per turn — recorded here, not solved.
+            ContentBlock::Image { hash, mime, .. } => match blobs.get(hash) {
+                Some(bytes) => {
+                    blocks.push(json!({
+                        "type": "image",
+                        "source": {
+                            "type": "base64",
+                            "media_type": mime,
+                            "data": bytes.as_str(),
+                        },
+                    }));
+                }
+                None => {
+                    // The log says this block is model-visible; the blob table has no bytes for
+                    // its hash. That is a database inconsistency, not an ordinary content drop
+                    // (protocol-amendments-gui.md §2.6) — counted separately from
+                    // `image_dropped_unsupported` so it is worth an alert on its own.
+                    diagnostics.image_dropped_unresolved += 1;
+                }
+            },
         }
     }
     blocks
@@ -292,15 +314,19 @@ fn anthropic_content_blocks(
 fn anthropic_node_blocks(
     body: &NodeBody,
     diagnostics: &mut ShapingDiagnostics,
+    blobs: &dyn BlobSource,
 ) -> (&'static str, Vec<Value>) {
     match body {
-        NodeBody::User { content } => ("user", anthropic_content_blocks(content, diagnostics)),
+        NodeBody::User { content } => (
+            "user",
+            anthropic_content_blocks(content, diagnostics, blobs),
+        ),
         NodeBody::ToolResult {
             call,
             content,
             is_error,
         } => {
-            let inner = anthropic_content_blocks(content, diagnostics);
+            let inner = anthropic_content_blocks(content, diagnostics, blobs);
             let block = json!({
                 "type": "tool_result",
                 "tool_use_id": call.as_str(),
@@ -310,7 +336,7 @@ fn anthropic_node_blocks(
             ("user", vec![block])
         }
         NodeBody::Assistant { content, calls } => {
-            let mut blocks = anthropic_content_blocks(content, diagnostics);
+            let mut blocks = anthropic_content_blocks(content, diagnostics, blobs);
             for call in calls {
                 blocks.push(json!({
                     "type": "tool_use",
@@ -332,11 +358,15 @@ struct WorkingMessage {
     max_step: StepId,
 }
 
-/// `ModelContext` → Anthropic Messages request body (spec §4.1).
+/// `ModelContext` → Anthropic Messages request body (spec §4.1). `blobs` resolves any
+/// `ContentBlock::Image`'s hash to bytes (Ruling B6, protocol-amendments-gui.md §2.6) — an
+/// argument like `ctx`/`params`, so shaping stays pure relative to its inputs and a fixture
+/// `BlobSource` keeps this function's tests offline.
 pub fn shape_anthropic(
     ctx: &ModelContext,
     params: &RequestParams,
     config: &ProviderConfig,
+    blobs: &dyn BlobSource,
 ) -> Result<ShapedRequest, ProviderError> {
     if ctx.nodes().is_empty() {
         return Err(invalid_request(
@@ -391,7 +421,7 @@ pub fn shape_anthropic(
         let Some(step) = node_step(node) else {
             continue;
         };
-        let (role, blocks) = anthropic_node_blocks(node.body(), &mut diagnostics);
+        let (role, blocks) = anthropic_node_blocks(node.body(), &mut diagnostics, blobs);
         if blocks.is_empty() {
             // A message whose blocks all dropped is itself dropped; the coalescing rule is
             // re-applied naturally since we never pushed a message for it.
@@ -492,11 +522,125 @@ fn openai_join_text(content: &[ContentBlock], diagnostics: &mut ShapingDiagnosti
     parts.join("\n")
 }
 
-/// `ModelContext` → OpenAI-compatible chat-completions request body (spec §4.2).
+/// Builds one `user` message's OpenAI-compatible `content` value: the plain `String` this
+/// dialect has always emitted when `content` carries no image — byte-for-byte, because most
+/// local servers this dialect exists to reach (llama.cpp, vLLM, Ollama, LM Studio) accept only
+/// that form (protocol-amendments-gui.md §2.6) — or an array of parts, in encounter order, the
+/// moment `content` carries at least one `Image` block, resolved or not. Whether the message
+/// gets the array form depends on the block being PRESENT, not on whether it resolves: an
+/// unresolvable image still marks this a message that "actually contains an image" for the
+/// purpose of this rule, and is dropped from the resulting array and counted separately.
+fn openai_user_content(
+    content: &[ContentBlock],
+    diagnostics: &mut ShapingDiagnostics,
+    blobs: &dyn BlobSource,
+) -> Value {
+    let has_image = content
+        .iter()
+        .any(|block| matches!(block, ContentBlock::Image { .. }));
+    if !has_image {
+        return json!(openai_join_text(content, diagnostics));
+    }
+
+    let mut parts = Vec::new();
+    for block in content {
+        match block {
+            ContentBlock::Text { text } => {
+                if !text.is_empty() {
+                    parts.push(json!({"type": "text", "text": text}));
+                }
+            }
+            ContentBlock::Thinking { .. } => {
+                diagnostics.thinking_dropped_unsupported += 1;
+            }
+            ContentBlock::Image { hash, mime, .. } => match blobs.get(hash) {
+                Some(bytes) => {
+                    parts.push(json!({
+                        "type": "image_url",
+                        "image_url": {
+                            "url": format!("data:{mime};base64,{}", bytes.as_str()),
+                        },
+                    }));
+                }
+                None => {
+                    diagnostics.image_dropped_unresolved += 1;
+                }
+            },
+        }
+    }
+    Value::Array(parts)
+}
+
+/// Splits an already-shaped OpenAI `content` value back into its plain text (the whole string,
+/// or the joined `text` fields of an array's `"type": "text"` parts) and its non-text parts (in
+/// this dialect, only `image_url`), in encounter order. The inverse half of
+/// `merge_openai_content`'s job: two already-built messages, one combined text, every part kept.
+fn openai_content_text_and_parts(content: &Value) -> (String, Vec<Value>) {
+    match content {
+        Value::String(text) => (text.clone(), Vec::new()),
+        Value::Array(items) => {
+            let mut text_pieces = Vec::new();
+            let mut other = Vec::new();
+            for item in items {
+                if item.get("type").and_then(Value::as_str) == Some("text") {
+                    if let Some(text) = item.get("text").and_then(Value::as_str) {
+                        text_pieces.push(text.to_string());
+                    }
+                } else {
+                    other.push(item.clone());
+                }
+            }
+            (text_pieces.join("\n"), other)
+        }
+        // `shape_openai` only ever builds `content` as a `String` or an array of parts; nothing
+        // else reaches this function.
+        _ => (String::new(), Vec::new()),
+    }
+}
+
+/// The coalescing merge (spec §2.6): joins two consecutive `user` nodes' already-shaped
+/// `content` values into one. String ∥ string is BYTE-IDENTICAL to before this task — same
+/// empty-side handling, same `"\n"` join — because that is the one shape every local server this
+/// dialect exists to reach still gets (protocol-amendments-gui.md §2.6's regression this whole
+/// ruling exists to prevent). The moment either side is an array, the result is always an array:
+/// the combined text becomes one leading part (joined exactly as the string∥string case joins
+/// it), and every image part from both sides follows, in surface order — existing message
+/// first, then the new one.
+fn merge_openai_content(existing: Value, new: Value) -> Value {
+    if let (Value::String(existing_text), Value::String(new_text)) = (&existing, &new) {
+        let merged = match (existing_text.is_empty(), new_text.is_empty()) {
+            (true, _) => new_text.clone(),
+            (false, true) => existing_text.clone(),
+            (false, false) => format!("{existing_text}\n{new_text}"),
+        };
+        return json!(merged);
+    }
+
+    let (existing_text, existing_parts) = openai_content_text_and_parts(&existing);
+    let (new_text, new_parts) = openai_content_text_and_parts(&new);
+    let merged_text = match (existing_text.is_empty(), new_text.is_empty()) {
+        (true, _) => new_text,
+        (false, true) => existing_text,
+        (false, false) => format!("{existing_text}\n{new_text}"),
+    };
+
+    let mut parts = Vec::new();
+    if !merged_text.is_empty() {
+        parts.push(json!({"type": "text", "text": merged_text}));
+    }
+    parts.extend(existing_parts);
+    parts.extend(new_parts);
+    Value::Array(parts)
+}
+
+/// `ModelContext` → OpenAI-compatible chat-completions request body (spec §4.2). `blobs`
+/// resolves any `ContentBlock::Image`'s hash to bytes (Ruling B6, protocol-amendments-gui.md
+/// §2.6), the same seam `shape_anthropic` takes.
 pub fn shape_openai(
     ctx: &ModelContext,
     params: &RequestParams,
     config: &ProviderConfig,
+    blobs: &dyn BlobSource,
 ) -> Result<ShapedRequest, ProviderError> {
     if ctx.nodes().is_empty() {
         return Err(invalid_request(
@@ -523,27 +667,18 @@ pub fn shape_openai(
         };
         match node.body() {
             NodeBody::User { content } => {
-                let text = openai_join_text(content, &mut diagnostics);
+                let new_content = openai_user_content(content, &mut diagnostics, blobs);
                 let coalesce = entries.last().is_some_and(|(value, _)| {
                     value.get("role").and_then(Value::as_str) == Some("user")
                 });
                 if coalesce {
                     if let Some((last_value, last_step)) = entries.last_mut() {
-                        let existing = last_value
-                            .get("content")
-                            .and_then(Value::as_str)
-                            .unwrap_or_default()
-                            .to_string();
-                        let merged = match (existing.is_empty(), text.is_empty()) {
-                            (true, _) => text,
-                            (false, true) => existing,
-                            (false, false) => format!("{existing}\n{text}"),
-                        };
-                        last_value["content"] = json!(merged);
+                        let existing_content = last_value["content"].take();
+                        last_value["content"] = merge_openai_content(existing_content, new_content);
                         *last_step = Some(last_step.map_or(step, |s: StepId| s.max(step)));
                     }
                 } else {
-                    entries.push((json!({"role": "user", "content": text}), Some(step)));
+                    entries.push((json!({"role": "user", "content": new_content}), Some(step)));
                 }
             }
             NodeBody::Assistant { content, calls } => {

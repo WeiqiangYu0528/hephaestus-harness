@@ -1,7 +1,7 @@
 //! The trait `core` holds: two pure/impure phases over a closed-surface context (design.md 1.6).
 
 use crate::{ProviderError, ProviderEvent, RequestParams, ShapedRequest};
-use hephaestus_events::{ErrorClass, ModelContext};
+use hephaestus_events::{BlobSource, ErrorClass, ModelContext};
 
 /// A normalized provider stream. Boxed so `Provider` stays object-safe: `core` holds
 /// `Vec<Box<dyn Provider>>` for `Recovery::Rotate` / `FallBack` (design.md 4.3).
@@ -19,12 +19,16 @@ pub trait Provider {
     /// The configured provider name, for `ErrorSource::Provider { name }`.
     fn name(&self) -> &str;
 
-    /// Pure. `&ModelContext` is the ONLY context input, which is how the closed-surface
-    /// invariant crosses this crate boundary by type (events §3.2 mechanism 5).
+    /// Pure *relative to its inputs*: `&ModelContext` is the ONLY context input, which is how
+    /// the closed-surface invariant crosses this crate boundary by type (events §3.2 mechanism
+    /// 5), and `blobs` is an argument like `ctx`/`params`, not a hidden side channel — a
+    /// `ContentBlock::Image` carries a content address, not bytes, and `providers` may not open
+    /// a database to resolve one (protocol-amendments-gui.md §2.6, Ruling B6).
     fn shape(
         &self,
         ctx: &ModelContext,
         params: &RequestParams,
+        blobs: &dyn BlobSource,
     ) -> Result<ShapedRequest, ProviderError>;
 
     /// Opens the stream. Terminality contract in spec §3.1: zero or more `Ok`, then exactly one

@@ -16,13 +16,53 @@
 #![allow(dead_code)]
 
 use hephaestus_events::{
-    AssistantMessage, BlobHash, ContentBlock, ErrorClass, EventBody, EventLog, JournalEvent, Lane,
-    ModelContext, Preamble, SessionId, Shadow, ShadowCause, ShadowOp, ShadowReplacement, StepId,
-    StopReason, SurfaceEvent, SurfaceKey, SystemPrompt, Timestamp, ToolCallId, ToolCallRef,
-    ToolOutcome, ToolResult, ToolSchemaSnapshot, UserMessage, UserOrigin, project,
+    AssistantMessage, BlobBytes, BlobHash, BlobSource, ContentBlock, ErrorClass, EventBody,
+    EventLog, JournalEvent, Lane, ModelContext, Preamble, SessionId, Shadow, ShadowCause, ShadowOp,
+    ShadowReplacement, StepId, StopReason, SurfaceEvent, SurfaceKey, SystemPrompt, Timestamp,
+    ToolCallId, ToolCallRef, ToolOutcome, ToolResult, ToolSchemaSnapshot, UserMessage, UserOrigin,
+    project,
 };
 use hephaestus_providers::{ProviderError, ProviderEvent};
+use std::collections::BTreeMap;
 use std::io::Read;
+
+// ---------------------------------------------------------------------------------------
+// `BlobSource` fixture (Task 16, protocol-amendments-gui.md §2.6). Coordinator ruling: this
+// fixture lands ONCE here, shared by `shape.rs` and `end_to_end.rs` — `core`'s `MemorySink` and
+// `server`'s production `SessionStore` each have their own real implementor; a production crate
+// does not export a test fixture.
+// ---------------------------------------------------------------------------------------
+
+/// A `BlobSource` that resolves exactly the hashes it was given, and nothing else — no
+/// filesystem, no network, the same discipline `fixture()` above already keeps for SSE bytes.
+/// `BTreeMap`, not `HashMap` (Global Constraint 16: no `HashMap` anywhere in this codebase, not
+/// only where iteration order would currently matter).
+#[derive(Default)]
+pub struct FixtureBlobs(BTreeMap<BlobHash, BlobBytes>);
+
+impl FixtureBlobs {
+    /// An empty resolver: every hash is unresolved. What every test exercising the
+    /// `image_dropped_unresolved` path uses.
+    pub fn empty() -> Self {
+        Self::default()
+    }
+
+    /// Registers `hash` so `get(hash)` resolves to `base64`. The caller supplies base64
+    /// pre-encoded, as a short hand-written literal: `providers`' tests may not depend on a
+    /// `base64` crate any more than the crate itself may (Global Constraint 14 changes external
+    /// dependencies in exactly one place in this plan, `server`) — `BlobBytes` carries base64
+    /// text for exactly this reason (see its own doc comment in `hephaestus_events`).
+    pub fn with(mut self, hash: BlobHash, base64: impl Into<String>) -> Self {
+        self.0.insert(hash, BlobBytes(base64.into()));
+        self
+    }
+}
+
+impl BlobSource for FixtureBlobs {
+    fn get(&self, hash: &BlobHash) -> Option<BlobBytes> {
+        self.0.get(hash).cloned()
+    }
+}
 
 // ---------------------------------------------------------------------------------------
 // Fixture-replay harness (Task 4). Dialect-agnostic: used by both `normalize_anthropic.rs`
@@ -363,8 +403,11 @@ pub fn ctx_with_thinking() -> ModelContext {
 }
 
 /// A `UserMessage` carrying text alongside an `Image` — protocol-amendments-gui.md §2.6's
-/// shaping fixture. Both dialects must drop the image and count it (Task 11 is interim: no
-/// `BlobSource` resolver yet), while leaving the text block shaped exactly as it always was.
+/// shaping fixture. The hash `"deadbeef"` is deliberately never registered in any
+/// `FixtureBlobs` this module builds, so a test that shapes this context with an EMPTY resolver
+/// exercises `image_dropped_unresolved` on both dialects; a test that wants the RESOLVED path
+/// instead builds its own `FixtureBlobs::empty().with(BlobHash::new("deadbeef"), ...)` and
+/// passes that.
 pub fn ctx_with_image() -> ModelContext {
     let step = StepId::new(0, 0);
     let mut log = Log::new();
@@ -382,6 +425,133 @@ pub fn ctx_with_image() -> ModelContext {
                 height: 10,
             },
         ],
+    })));
+    log.finish()
+}
+
+/// A single tool call whose `ToolResult` carries text alongside an `Image` (hash
+/// `"toolresult-image"`, also never pre-registered) — protocol-amendments-gui.md §2.6: Anthropic
+/// accepts an image inside `tool_result.content` with no special case, and the OpenAI-compatible
+/// `tool` message has no image representation at all, so the same fixture drives both dialects'
+/// tests for this position.
+pub fn ctx_tool_result_with_image() -> ModelContext {
+    let step = StepId::new(0, 0);
+    let call = ToolCallId::new("toolu_img1");
+    let mut log = Log::new();
+    log.push(preamble(
+        "you are a coding agent",
+        vec![tool_schema("view")],
+    ));
+    log.push(user_message(step, 0, UserOrigin::Human, "what do you see?"));
+    log.push(EventBody::Surface(SurfaceEvent::AssistantMessage(
+        AssistantMessage {
+            step,
+            content: vec![ContentBlock::text("let me look")],
+            calls: vec![ToolCallRef {
+                id: call.clone(),
+                slot: 0,
+                name: "view".to_string(),
+                args: serde_json::json!({}),
+            }],
+            stop_reason: StopReason::ToolUse,
+            source_deltas: vec![],
+        },
+    )));
+    log.push(dispatched(
+        call.clone(),
+        step,
+        0,
+        "view",
+        serde_json::json!({}),
+    ));
+    log.push(EventBody::Surface(SurfaceEvent::ToolResult(ToolResult {
+        call,
+        step,
+        slot: 0,
+        outcome: ToolOutcome::Ok {
+            content: vec![
+                ContentBlock::text("here is the screenshot"),
+                ContentBlock::Image {
+                    hash: BlobHash::new("toolresult-image"),
+                    mime: "image/png".to_string(),
+                    width: 20,
+                    height: 15,
+                },
+            ],
+        },
+    })));
+    log.finish()
+}
+
+/// One `Image` block for the OpenAI coalescing-merge fixtures below — same hash for every
+/// caller (`"deadbeef"`, resolved by the tests' own `FixtureBlobs`); only the surrounding text
+/// and message order vary between the four fixtures.
+fn image_block() -> ContentBlock {
+    ContentBlock::Image {
+        hash: BlobHash::new("deadbeef"),
+        mime: "image/png".to_string(),
+        width: 4,
+        height: 4,
+    }
+}
+
+/// Two prelude `UserMessage`s in one step: the FIRST carries text + an image (shapes to the
+/// OpenAI array form), the SECOND is plain text (shapes to a string) — protocol-amendments-gui.md
+/// §2.6's coalescing merge, array∥string order. Used by
+/// `the_openai_coalescing_merge_handles_string_and_array_in_both_orders`.
+pub fn ctx_two_messages_image_then_text() -> ModelContext {
+    let step = StepId::new(0, 0);
+    let mut log = Log::new();
+    log.push(preamble("you are a coding agent", vec![]));
+    log.push(EventBody::Surface(SurfaceEvent::UserMessage(UserMessage {
+        step,
+        slot: 0,
+        origin: UserOrigin::Human,
+        content: vec![ContentBlock::text("look at this"), image_block()],
+    })));
+    log.push(user_message(
+        step,
+        1,
+        UserOrigin::FollowUp,
+        "and read this too",
+    ));
+    log.finish()
+}
+
+/// The same two messages as `ctx_two_messages_image_then_text`, in the OPPOSITE order:
+/// plain-text first, image-bearing second — the string∥array case.
+pub fn ctx_two_messages_text_then_image() -> ModelContext {
+    let step = StepId::new(0, 0);
+    let mut log = Log::new();
+    log.push(preamble("you are a coding agent", vec![]));
+    log.push(user_message(step, 0, UserOrigin::Human, "read this too"));
+    log.push(EventBody::Surface(SurfaceEvent::UserMessage(UserMessage {
+        step,
+        slot: 1,
+        origin: UserOrigin::FollowUp,
+        content: vec![ContentBlock::text("look at this"), image_block()],
+    })));
+    log.finish()
+}
+
+/// Two consecutive prelude `UserMessage`s, BOTH carrying text and an image — the array∥array
+/// coalescing case, exercising "images kept in surface order" (protocol-amendments-gui.md
+/// §2.6).
+pub fn ctx_two_messages_both_images() -> ModelContext {
+    let step = StepId::new(0, 0);
+    let mut log = Log::new();
+    log.push(preamble("you are a coding agent", vec![]));
+    log.push(EventBody::Surface(SurfaceEvent::UserMessage(UserMessage {
+        step,
+        slot: 0,
+        origin: UserOrigin::Human,
+        content: vec![ContentBlock::text("first"), image_block()],
+    })));
+    log.push(EventBody::Surface(SurfaceEvent::UserMessage(UserMessage {
+        step,
+        slot: 1,
+        origin: UserOrigin::FollowUp,
+        content: vec![ContentBlock::text("second"), image_block()],
     })));
     log.finish()
 }

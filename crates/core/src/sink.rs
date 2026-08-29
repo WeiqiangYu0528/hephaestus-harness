@@ -7,7 +7,8 @@
 use std::time::Duration;
 
 use hephaestus_events::{
-    AppendError, EventBody, EventLog, ModelContext, Seq, SessionId, Timestamp, project,
+    AppendError, BlobHash, BlobSource, EventBody, EventLog, ModelContext, Seq, SessionId,
+    Timestamp, project,
 };
 
 /// The only way `core` writes. `server` implements this over `SessionStore`, which is what
@@ -30,6 +31,26 @@ pub trait EventSink {
     /// The projection `providers::Provider::shape` consumes. Re-projected from the durable
     /// log every call — `core` must never cache a context across appends.
     fn context(&self) -> Result<ModelContext, SinkError>;
+
+    /// The blob resolver `providers::Provider::shape` uses to turn a `ContentBlock::Image`'s
+    /// hash into bytes it can put on the wire. A `core`-defined seam a layer above implements
+    /// — the same direction as `context()` — because `core` opens no database and `events` has
+    /// no clock or hasher to have produced the bytes in the first place
+    /// (protocol-amendments-gui.md §2.6, Ruling B6).
+    fn blobs(&self) -> &dyn BlobSource;
+}
+
+/// A `BlobSource` that resolves nothing. `MemorySink` and the turn-scoped
+/// `InstantRecordingSink` test double (`step.rs`) have no session storage behind them, so this
+/// is what every offline test's `shape()` call resolves against — the fixture `BlobSource` used
+/// by tests that actually exercise image resolution lives in `providers/tests/`, not here
+/// (Constraint 23: a production crate does not export a test fixture).
+struct NoBlobs;
+
+impl BlobSource for NoBlobs {
+    fn get(&self, _hash: &BlobHash) -> Option<hephaestus_events::BlobBytes> {
+        None
+    }
 }
 
 /// Why not `AppendError`: that type is exclusively a vocabulary of log-invariant violations,
@@ -149,6 +170,11 @@ impl EventSink for MemorySink {
             return Err(err);
         }
         Ok(project(&self.log))
+    }
+
+    fn blobs(&self) -> &dyn BlobSource {
+        const NO_BLOBS: NoBlobs = NoBlobs;
+        &NO_BLOBS
     }
 }
 

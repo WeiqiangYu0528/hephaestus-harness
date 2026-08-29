@@ -77,6 +77,41 @@ impl BlobHash {
     }
 }
 
+/// The base64-encoded form of the bytes behind a `BlobHash`, as handed back by a
+/// [`BlobSource`]. **Pre-encoded, not raw `Vec<u8>` — deliberately.** Every consumer of this
+/// trait wants base64 on the wire (`providers::shape_anthropic`'s `source.data`,
+/// `shape_openai`'s `data:` URL), and the only implementor, `server::SessionStore`, already
+/// depends on `base64` for `blob/put`/`blob/get`'s own wire encoding (server-crate.md §5.3).
+/// Handing back raw bytes here would force `providers` to carry its own base64 dependency just
+/// to re-encode them — and Global Constraint 14 changes this plan's crate external-dependency
+/// boundaries in exactly one place (`server` gaining `sha2`/`base64`), not here. `events` gains
+/// no dependency either: this is a `String` field, the same treatment the wire protocol already
+/// gives `PutBlob`/`GetBlob`'s `data`.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct BlobBytes(pub String);
+
+impl BlobBytes {
+    /// Borrows the base64 text.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+/// Resolves a [`BlobHash`] to the bytes it addresses. Defined here, beside `ContentBlock`,
+/// because it is part of what an `Image` block *means* — but `events` still opens no database
+/// and holds no bytes itself, for the same reason it holds no clock: every constructor here
+/// stays a pure function of its arguments. `get` is implemented by whoever actually holds the
+/// bytes (`server::SessionStore`) and reaches `providers::Provider::shape` the way a
+/// `ModelContext` does — as data `core` hands over, via `core::EventSink::blobs()`
+/// (protocol-amendments-gui.md §2.6, Ruling B6).
+pub trait BlobSource {
+    /// The bytes stored under `hash`, or `None` if this source has none for it. An unresolvable
+    /// hash is not this trait's error to report — the caller (`shape()`) decides what "no bytes
+    /// for this hash" means for its own dialect (protocol-amendments-gui.md §2.6: it is counted
+    /// as `image_dropped_unresolved`, never silently substituted).
+    fn get(&self, hash: &BlobHash) -> Option<BlobBytes>;
+}
+
 /// The frozen system prompt (docs/design.md 2.7). Opaque string; assembly lives in `core`.
 #[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
 #[serde(transparent)]

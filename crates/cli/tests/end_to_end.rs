@@ -178,6 +178,103 @@ fn full_session_over_real_pipes() {
     let _ = std::fs::remove_file(&export_path);
 }
 
+/// A minimal, structurally valid 1x1 PNG — the same bytes `server::dispatch`'s own
+/// `blob/put` tests use, so this crate's e2e round trip proves the same real ingest path
+/// (`server::blob::probe`) rather than a byte string this crate invented and hoped would pass.
+const TEST_PNG_1X1: &[u8] = &[
+    0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
+    0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x00, 0x00, 0x00, 0x00, 0x3a, 0x7e, 0x9b,
+    0x55, 0x00, 0x00, 0x00, 0x0a, 0x49, 0x44, 0x41, 0x54, 0x78, 0xda, 0x63, 0x60, 0x00, 0x00, 0x00,
+    0x02, 0x00, 0x01, 0xe5, 0x27, 0xde, 0xfc, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae,
+    0x42, 0x60, 0x82,
+];
+
+/// Task 19 test 4: `blob put <path>` then `blob get <hash>`, over the real topology (a real
+/// `Server`, a real temp-file `SessionStore`) — the REPL is the conformance tool for a `Blobs`
+/// method the TUI never calls (Ruling B3a), so this is the one place in the whole workspace
+/// that proves `blob/put`'s stored hash actually resolves via `blob/get` end to end, through
+/// this crate's own base64 encoder (`repl::base64_encode`) and the server's real decoder.
+#[test]
+fn repl_blob_put_then_get_round_trips_over_the_wire() {
+    let db_path = unique_temp_path("blob-round-trip", "db");
+    let image_path = unique_temp_path("blob-round-trip-image", "png");
+    std::fs::write(&image_path, TEST_PNG_1X1).expect("write the fixture image");
+
+    let mut harness = start_server(&db_path);
+    let mut output: Vec<u8> = Vec::new();
+
+    let capabilities = repl::handshake(&mut harness.conn, &mut output).expect("handshake");
+    assert!(
+        capabilities.serves(hephaestus_protocol::Capability::Blobs),
+        "this harness's server advertises Blobs served, like every real build does"
+    );
+    let mut state = ReplState::new(capabilities);
+    let clock = FixedClock::new(1_700_000_000_000);
+
+    let script = format!("blob put {}\nquit\n", image_path.display());
+    let result = run_step(&mut harness, &mut state, &clock, &script, &mut output);
+    assert!(result.is_ok(), "{result:?}");
+
+    let text = String::from_utf8(output).expect("utf8 output");
+    assert!(
+        text.contains("stored ") && text.contains("image/png 1x1"),
+        "expected a `stored <hash> — image/png 1x1, N bytes` line: {text}"
+    );
+    let hash = text
+        .find("stored ")
+        .map(|at| &text[at + "stored ".len()..])
+        .and_then(|rest| rest.split_whitespace().next())
+        .unwrap_or_else(|| panic!("missing the stored hash in: {text}"))
+        .to_string();
+    let stored_size: u64 = text
+        .find("image/png 1x1, ")
+        .map(|at| &text[at + "image/png 1x1, ".len()..])
+        .and_then(|rest| rest.split_whitespace().next())
+        .and_then(|n| n.parse().ok())
+        .unwrap_or_else(|| panic!("missing the byte count in: {text}"));
+    assert_eq!(
+        stored_size,
+        TEST_PNG_1X1.len() as u64,
+        "the server-reported size must match the fixture's real byte length: {text}"
+    );
+
+    shut_down_and_assert_clean(harness);
+
+    // A SECOND connection against the SAME database — `blob/get` fetches by content address,
+    // not by session, so the hash from the `put` above must resolve here even though nothing
+    // ties this connection to the one that stored it (spec §2.3: blobs are content-addressed,
+    // not scoped to any one session).
+    let mut harness = start_server(&db_path);
+    let mut output: Vec<u8> = Vec::new();
+    let capabilities = repl::handshake(&mut harness.conn, &mut output).expect("handshake");
+    let mut state = ReplState::new(capabilities);
+    let script = format!("blob get {hash}\nquit\n");
+    let result = run_step(&mut harness, &mut state, &clock, &script, &mut output);
+    assert!(result.is_ok(), "{result:?}");
+
+    let text = String::from_utf8(output).expect("utf8 output");
+    // Ruling B3a: the metadata and the byte count, never the bytes — the fixture's own base64
+    // (`aGVsbG8=`-style short strings never appear at this size, but the point stands
+    // structurally) must not appear anywhere in this output.
+    assert!(
+        text.contains(&format!("blob {hash} — image/png 1x1, {stored_size} bytes")),
+        "expected the SAME metadata `blob/put` reported: {text}"
+    );
+    // Ruling B3a: the metadata and the byte count, never the bytes. Checked against the
+    // fixture's OWN known base64 encoding (computed independently, not via this crate's
+    // encoder) rather than a generic "data" substring check, which would misfire on an
+    // unrelated word like "database".
+    const TEST_PNG_1X1_BASE64: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAAAAAA6fptVAAAACklEQVR42mNgAAAAAgAB5Sfe/AAAAABJRU5ErkJggg==";
+    assert!(
+        !text.contains(TEST_PNG_1X1_BASE64),
+        "the REPL must never print the base64 payload for `blob get`: {text}"
+    );
+
+    shut_down_and_assert_clean(harness);
+    remove_db(&db_path);
+    let _ = std::fs::remove_file(&image_path);
+}
+
 /// Test 11 (brief): `watch` then `say` — the `··` notification lines for the turn's appended
 /// events must appear in the output BEFORE the `turn submitted` response line. Pins the
 /// server's streaming contract (server spec §6.2) from the client side, through a REAL

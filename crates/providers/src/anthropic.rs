@@ -1,6 +1,6 @@
 //! The Anthropic Messages `Provider` (spec §5.2, Task 6 endpoint/header table).
 
-use hephaestus_events::ModelContext;
+use hephaestus_events::{BlobSource, ModelContext};
 
 /// The `anthropic-version` header value every Anthropic request carries — streaming POSTs
 /// (Task 6 endpoint/header table) and the model-listing GET (provider-wiring spec §3.9) alike.
@@ -43,8 +43,9 @@ impl<T: Transport> Provider for AnthropicProvider<T> {
         &self,
         ctx: &ModelContext,
         params: &RequestParams,
+        blobs: &dyn BlobSource,
     ) -> Result<ShapedRequest, ProviderError> {
-        shape_anthropic(ctx, params, &self.config)
+        shape_anthropic(ctx, params, &self.config, blobs)
     }
 
     fn stream<'a>(&'a self, request: &ShapedRequest) -> Result<ProviderStream<'a>, ProviderError> {

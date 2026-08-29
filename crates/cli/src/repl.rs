@@ -7,7 +7,7 @@
 
 use std::io::{BufRead, Write};
 
-use hephaestus_events::{ContentBlock, Seq, SessionEndReason, SessionId, Timestamp};
+use hephaestus_events::{BlobHash, ContentBlock, Seq, SessionEndReason, SessionId, Timestamp};
 use hephaestus_protocol::{
     Capabilities, Capability, Notification, Outcome, Request, Response, ServerMessage,
 };
@@ -255,6 +255,37 @@ fn require_session<W: Write>(state: &ReplState, output: &mut W) -> Option<Sessio
 /// Acts on one parsed `Command`, returning `Ok(true)` for `quit` (the only way `run`'s loop
 /// ends besides EOF) and `Ok(false)` otherwise. `Err` propagates a fatal `ClientError` — see
 /// `is_fatal`.
+/// Minimal standard-alphabet base64 encoder (RFC 4648, padded) for `blob put`'s wire payload —
+/// `PutBlob { data: String }`. Hand-rolled rather than a `base64` dependency: Global Constraint
+/// 14 changes this plan's crate external-dependency boundaries in exactly one declared place —
+/// `server` gaining `sha2`/`base64` for blob ingest/export (protocol-amendments-gui.md §2.4,
+/// Task 13/15) — and `cli` is not named there. Encode-only: `blob get`'s `data` field is never
+/// decoded by this crate (Ruling B3a — the REPL prints metadata and the byte count, never the
+/// bytes), so there is nothing here for a decoder to do.
+fn base64_encode(bytes: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = chunk[0];
+        let b1 = *chunk.get(1).unwrap_or(&0);
+        let b2 = *chunk.get(2).unwrap_or(&0);
+        let n = (u32::from(b0) << 16) | (u32::from(b1) << 8) | u32::from(b2);
+        out.push(ALPHABET[((n >> 18) & 0x3f) as usize] as char);
+        out.push(ALPHABET[((n >> 12) & 0x3f) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            ALPHABET[((n >> 6) & 0x3f) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            ALPHABET[(n & 0x3f) as usize] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
 fn dispatch<W: Write, CR: BufRead, CW: Write>(
     conn: &mut Connection<CR, CW>,
     state: &mut ReplState,
@@ -783,6 +814,72 @@ fn dispatch<W: Write, CR: BufRead, CW: Write>(
                 return Ok(false);
             }
             let _ = writeln!(output, "exported {total} events → {path}");
+        }
+
+        // `blob put <path>` — reads a local file, base64-encodes it, and stores it via
+        // `blob/put` (Task 19; the REPL is the conformance tool for a `Blobs` method nothing
+        // else in this crate calls — cli-crate.md §4.1, spec Ruling B3a).
+        Command::BlobPut { path } => {
+            let bytes = match std::fs::read(&path) {
+                Ok(bytes) => bytes,
+                Err(io_error) => {
+                    let _ = writeln!(output, "{ERR}cannot read {path}: {io_error}");
+                    return Ok(false);
+                }
+            };
+            let data = base64_encode(&bytes);
+            let resp = send(
+                conn,
+                output,
+                state.session().map(SessionId::as_str),
+                Request::PutBlob { data },
+            )?;
+            if let Some(Response::BlobStored {
+                hash,
+                mime,
+                width,
+                height,
+                size,
+            }) = resp
+            {
+                // The four values the server DERIVED FROM THE BYTES (Ruling B4), printed
+                // verbatim — the REPL never echoes back what it decided to send, only what
+                // came back.
+                let _ = writeln!(
+                    output,
+                    "stored {} — {mime} {width}x{height}, {size} bytes",
+                    hash.as_str()
+                );
+            }
+        }
+
+        // `blob get <hash>` — fetches one stored blob's metadata and byte count. Ruling B3a:
+        // prints the derived values and the byte count, **never the bytes** — `data` is
+        // destructured out with `..` below and deliberately never touched.
+        Command::BlobGet { hash } => {
+            let resp = send(
+                conn,
+                output,
+                state.session().map(SessionId::as_str),
+                Request::GetBlob {
+                    hash: BlobHash::new(hash),
+                },
+            )?;
+            if let Some(Response::Blob {
+                hash,
+                mime,
+                width,
+                height,
+                size,
+                ..
+            }) = resp
+            {
+                let _ = writeln!(
+                    output,
+                    "blob {} — {mime} {width}x{height}, {size} bytes",
+                    hash.as_str()
+                );
+            }
         }
 
         Command::Raw { line } => {

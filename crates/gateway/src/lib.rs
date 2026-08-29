@@ -3842,6 +3842,7 @@ mod tests {
             &self,
             _ctx: &hephaestus_events::ModelContext,
             _params: &hephaestus_core::RequestParams,
+            _blobs: &dyn hephaestus_events::BlobSource,
         ) -> Result<hephaestus_core::ShapedRequest, hephaestus_core::ProviderError> {
             Ok(hephaestus_core::ShapedRequest {
                 body: serde_json::json!({}),

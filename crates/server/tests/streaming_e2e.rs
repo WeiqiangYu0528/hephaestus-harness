@@ -78,6 +78,7 @@ impl Provider for ScriptedProvider {
         &self,
         _ctx: &hephaestus_events::ModelContext,
         _params: &RequestParams,
+        _blobs: &dyn hephaestus_events::BlobSource,
     ) -> Result<ShapedRequest, ProviderError> {
         Ok(ShapedRequest {
             body: serde_json::json!({}),

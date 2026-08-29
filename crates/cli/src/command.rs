@@ -96,6 +96,19 @@ pub enum Command {
         /// The raw line, taken verbatim from the rest of the line.
         line: String,
     },
+    /// `blob put <path>` — reads a local file, base64-encodes it, and stores it via `blob/put`
+    /// (Task 19, spec Ruling B3a: the REPL is the conformance tool for a `Blobs` method the
+    /// TUI never calls).
+    BlobPut {
+        /// Local filesystem path to read.
+        path: String,
+    },
+    /// `blob get <hash>` — fetches one stored blob's metadata and byte count via `blob/get`.
+    /// Never prints the bytes (Ruling B3a).
+    BlobGet {
+        /// The content address to fetch.
+        hash: String,
+    },
     /// `wire on|off` — echo every frame both directions.
     Wire {
         /// Whether wire echoing is enabled.
@@ -244,6 +257,7 @@ pub fn parse(line: &str) -> Result<Command, ParseError> {
                 line: rest.to_string(),
             })
         }
+        "blob" => parse_blob(rest),
         "wire" => parse_wire(rest),
         "help" => Ok(Command::Help),
         "quit" => Ok(Command::Quit),
@@ -325,6 +339,42 @@ fn parse_wire(rest: &str) -> Result<Command, ParseError> {
     }
 }
 
+/// `blob put <path>` / `blob get <hash>` — a two-word verb, the same shape as `wire on|off`:
+/// the sub-verb picks the arm, the rest of the line is that arm's one argument.
+fn parse_blob(rest: &str) -> Result<Command, ParseError> {
+    let (sub, sub_rest) = match rest.split_once(char::is_whitespace) {
+        Some((sub, sub_rest)) => (sub, sub_rest.trim_start()),
+        None => (rest, ""),
+    };
+    match sub {
+        "put" => {
+            let path = first_token(sub_rest).ok_or(ParseError::MissingArgument {
+                verb: "blob put",
+                expected: "a file path",
+            })?;
+            Ok(Command::BlobPut {
+                path: path.to_string(),
+            })
+        }
+        "get" => {
+            let hash = first_token(sub_rest).ok_or(ParseError::MissingArgument {
+                verb: "blob get",
+                expected: "a content hash",
+            })?;
+            Ok(Command::BlobGet {
+                hash: hash.to_string(),
+            })
+        }
+        "" => Err(ParseError::MissingArgument {
+            verb: "blob",
+            expected: "put <path> or get <hash>",
+        }),
+        other => Err(ParseError::Unknown {
+            verb: format!("blob {other}"),
+        }),
+    }
+}
+
 /// The `help` text, including the `rlwrap hephaestus repl` note for line editing (spec §5.4).
 pub const HELP: &str = "\
 Commands:
@@ -342,6 +392,8 @@ Commands:
   wait [n]                       block until n notifications arrive (default 1)
   export <path>                  export the session log
   raw <json>                     send a raw JSON-RPC line verbatim
+  blob put <path>                store a local image, print its hash/mime/dimensions/size
+  blob get <hash>                fetch a stored image's metadata and byte count (never the bytes)
   wire on|off                    echo every frame both directions
   help                           this text
   quit                           exit
@@ -463,6 +515,18 @@ mod tests {
                     line: "{\"a\":1}".to_string(),
                 },
             ),
+            (
+                "blob put ./screenshot.png",
+                Command::BlobPut {
+                    path: "./screenshot.png".to_string(),
+                },
+            ),
+            (
+                "blob get 9f2b",
+                Command::BlobGet {
+                    hash: "9f2b".to_string(),
+                },
+            ),
             ("wire on", Command::Wire { on: true }),
             ("wire off", Command::Wire { on: false }),
             ("help", Command::Help),
@@ -472,6 +536,39 @@ mod tests {
         for (input, expected) in cases {
             assert_eq!(parse(input), Ok(expected), "input: {input:?}");
         }
+    }
+
+    // Task 19 test 5: the parser table gains `blob put`/`blob get`, plus an unknown-argument
+    // case — `blob` followed by neither `put` nor `get`.
+    #[test]
+    fn blob_requires_put_or_get_and_rejects_anything_else() {
+        assert_eq!(
+            parse("blob"),
+            Err(ParseError::MissingArgument {
+                verb: "blob",
+                expected: "put <path> or get <hash>",
+            })
+        );
+        assert_eq!(
+            parse("blob put"),
+            Err(ParseError::MissingArgument {
+                verb: "blob put",
+                expected: "a file path",
+            })
+        );
+        assert_eq!(
+            parse("blob get"),
+            Err(ParseError::MissingArgument {
+                verb: "blob get",
+                expected: "a content hash",
+            })
+        );
+        assert_eq!(
+            parse("blob delete somehash"),
+            Err(ParseError::Unknown {
+                verb: "blob delete".to_string(),
+            })
+        );
     }
 
     #[test]

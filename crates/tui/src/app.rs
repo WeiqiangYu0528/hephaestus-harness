@@ -2163,7 +2163,7 @@ mod tests {
             .items()
             .iter()
             .filter_map(|i| match i {
-                ChatItem::User { text, echo } => Some((text.clone(), *echo)),
+                ChatItem::User { text, echo, .. } => Some((text.clone(), *echo)),
                 _ => None,
             })
             .collect()

@@ -14,7 +14,7 @@ use hephaestus_providers::{
     AnthropicProvider, OpenAiProvider, Provider, ProviderConfig, ProviderEvent, RequestParams,
     TransportConfig, UreqTransport, attribute_cache_break,
 };
-use support::{assert_terminality, ctx_preamble_with_message};
+use support::{FixtureBlobs, assert_terminality, ctx_preamble_with_message};
 
 /// Returns `None` and prints why when the gate is closed. Live tests call this first and
 /// `return` on `None` — a missing key is not a test failure, and a silent skip is not a pass.
@@ -158,7 +158,9 @@ fn live_anthropic_one_turn() {
         stop_sequences: vec![],
     };
 
-    let shaped = provider.shape(&ctx, &params).expect("shape succeeds");
+    let shaped = provider
+        .shape(&ctx, &params, &FixtureBlobs::empty())
+        .expect("shape succeeds");
     let events: Vec<_> = provider.stream(&shaped).expect("stream opens").collect();
 
     asserts_one_tool_call_shape(&events);
@@ -184,14 +186,18 @@ fn live_anthropic_cache_prefix_hits_on_second_request() {
         stop_sequences: vec![],
     };
 
-    let shaped_first = provider.shape(&ctx, &params).expect("shape succeeds");
+    let shaped_first = provider
+        .shape(&ctx, &params, &FixtureBlobs::empty())
+        .expect("shape succeeds");
     let events_first: Vec<_> = provider
         .stream(&shaped_first)
         .expect("first stream opens")
         .collect();
     asserts_one_tool_call_shape(&events_first);
 
-    let shaped_second = provider.shape(&ctx, &params).expect("shape succeeds");
+    let shaped_second = provider
+        .shape(&ctx, &params, &FixtureBlobs::empty())
+        .expect("shape succeeds");
     assert_eq!(
         shaped_second.witness, shaped_first.witness,
         "shaping the same context+params twice must witness identically"
@@ -245,7 +251,9 @@ fn live_openai_compatible_one_turn() {
         stop_sequences: vec![],
     };
 
-    let shaped = provider.shape(&ctx, &params).expect("shape succeeds");
+    let shaped = provider
+        .shape(&ctx, &params, &FixtureBlobs::empty())
+        .expect("shape succeeds");
     let events: Vec<_> = provider.stream(&shaped).expect("stream opens").collect();
 
     asserts_one_tool_call_shape(&events);

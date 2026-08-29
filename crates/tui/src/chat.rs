@@ -94,6 +94,23 @@ pub enum EchoState {
     Failed,
 }
 
+/// One image attached to a chat item — mime and pixel dimensions, never the bytes. `events`
+/// never puts bytes in `ChatItem` any more than it puts them in `ContentBlock::Image` itself
+/// (§2.7's `hash` field is dropped here on purpose): the chat view renders an inert
+/// `"[image WxH mime]"` placeholder and the `Blobs` gate means this client never calls
+/// `blob/get` to fetch anything more (spec §5.3, Task 19). Carried alongside `text` on
+/// `ChatItem::User`/`Assistant` so an image-only message has something to render instead of an
+/// empty bubble (protocol-amendments-gui.md §2.7's silent-break list).
+#[derive(Clone, PartialEq, Debug)]
+pub struct ChatImage {
+    /// The media type, e.g. `"image/png"`.
+    pub mime: String,
+    /// Pixel width.
+    pub width: u32,
+    /// Pixel height.
+    pub height: u32,
+}
+
 /// One item in the chat view (spec §5 (v2)). Data, not lines: rendering happens at draw
 /// time in `render.rs`, so this model stays free of widget types — the same discipline as
 /// `transcript.rs`.
@@ -106,6 +123,10 @@ pub enum ChatItem {
         /// Local-echo delivery state (spec §5.6 (v2): presentation state, see
         /// [`EchoState`]). Event-projected items are born `Confirmed`.
         echo: EchoState,
+        /// Any `ContentBlock::Image`s the message carried (Task 19). Always empty for a
+        /// locally-echoed item — v1's composer cannot attach one — and filled in once the
+        /// confirming event arrives, if it carried any.
+        images: Vec<ChatImage>,
     },
     /// A non-human `UserMessage` (steer / follow-up / project instructions / synthetic) —
     /// a dim one-liner labeled by origin (spec §5 (v2)).
@@ -121,6 +142,11 @@ pub enum ChatItem {
         thinking: String,
         /// Joined `ContentBlock::Text` text ("" when none).
         text: String,
+        /// Any `ContentBlock::Image`s the message carried (Task 19). Unreachable from a
+        /// well-behaved v1 provider (Ruling B1: an assistant never emits `Image`), but the
+        /// field exists so a malformed or imported log still renders something rather than
+        /// an empty bubble.
+        images: Vec<ChatImage>,
     },
     /// An assistant response STILL STREAMING (spec §5.6 (v2): the chat projection is
     /// presentation state, deterministically rebuildable from the stream — so an item may
@@ -235,6 +261,7 @@ impl ChatLog {
         self.items.push(ChatItem::User {
             text: text.into(),
             echo: EchoState::Pending,
+            images: Vec::new(),
         });
     }
 
@@ -296,9 +323,9 @@ impl ChatLog {
     /// consume the OLDEST pending echo whose text matches — replaced in place, so ordering
     /// is stable and the echo becomes the event-backed item — instead of pushing a
     /// duplicate. No match (a resume replay, another client's message) appends normally.
-    fn confirm_or_push_user(&mut self, text: String) {
+    fn confirm_or_push_user(&mut self, text: String, images: Vec<ChatImage>) {
         let matched = self.pending_echoes.iter().position(|&index| {
-            matches!(&self.items[index], ChatItem::User { text: t, echo: EchoState::Pending } if *t == text)
+            matches!(&self.items[index], ChatItem::User { text: t, echo: EchoState::Pending, .. } if *t == text)
         });
         match matched {
             Some(position) => {
@@ -306,11 +333,13 @@ impl ChatLog {
                 self.items[index] = ChatItem::User {
                     text,
                     echo: EchoState::Confirmed,
+                    images,
                 };
             }
             None => self.push(ChatItem::User {
                 text,
                 echo: EchoState::Confirmed,
+                images,
             }),
         }
     }
@@ -340,21 +369,32 @@ impl ChatLog {
                         // is — the user's message — rather than as a dim origin note about
                         // a mechanism. An unmatched one (a replay, another client) appends
                         // normally, exactly like an unmatched `Human`.
-                        UserOrigin::Human | UserOrigin::Steer => self.confirm_or_push_user(text),
+                        UserOrigin::Human | UserOrigin::Steer => {
+                            self.confirm_or_push_user(text, images_of(&m.content))
+                        }
                         origin => self.push(ChatItem::OriginNote { origin, text }),
                     }
                 }
                 SurfaceEvent::AssistantMessage(m) => {
                     let thinking = thinking_of(&m.content);
                     let text = text_of(&m.content);
+                    let images = images_of(&m.content);
                     // RESOLVE the step's streaming item (spec §5.6 (v2)): the deltas and
                     // the final message carry the same content (server spec §6.4.2), so
                     // replacing in place is visually seamless — and replay-from-0 (which
                     // folds the same deltas then the same message) lands on the identical
                     // final ChatLog as live arrival.
                     let streaming = self.find_streaming(m.step);
-                    if !thinking.is_empty() || !text.is_empty() {
-                        let item = ChatItem::Assistant { thinking, text };
+                    // An image-only message must still yield an item, not an empty bubble
+                    // (protocol-amendments-gui.md §2.7's silent-break list) — unreachable from
+                    // a well-behaved provider (Ruling B1) but structurally possible from an
+                    // imported or hand-edited log.
+                    if !thinking.is_empty() || !text.is_empty() || !images.is_empty() {
+                        let item = ChatItem::Assistant {
+                            thinking,
+                            text,
+                            images,
+                        };
                         match streaming {
                             Some(index) => self.items[index] = item,
                             None => self.push(item),
@@ -524,16 +564,13 @@ impl ChatLog {
     }
 }
 
-/// Joined `ContentBlock::Text` text; thinking blocks are excluded (they render separately).
+/// Joined `ContentBlock::Text` text; thinking and image blocks are excluded (they render
+/// separately — thinking via `thinking_of`, images via `images_of` below, Task 19).
 fn text_of(blocks: &[ContentBlock]) -> String {
     blocks
         .iter()
         .filter_map(|b| match b {
             ContentBlock::Text { text } => Some(text.as_str()),
-            // Contributes no text here either — an image-only message therefore renders as
-            // an empty bubble today. Known and named, not fixed by this task: `ChatItem`'s own
-            // image affordance is Task 19 (spec §2.7's "also changed, without a compile error
-            // to force it" list).
             ContentBlock::Thinking { .. } | ContentBlock::Image { .. } => None,
         })
         .collect::<Vec<_>>()
@@ -550,6 +587,30 @@ fn thinking_of(blocks: &[ContentBlock]) -> String {
         })
         .collect::<Vec<_>>()
         .join(" ")
+}
+
+/// Every `ContentBlock::Image` in `blocks`, in encounter order — `ChatItem`'s own affordance
+/// (Task 19, protocol-amendments-gui.md §2.7's silent-break list), so `text_of` returning ""
+/// no longer means the item has nothing to show. The hash is dropped here on purpose: this
+/// client never calls `blob/get` (spec §5.3's `Blobs` gate), so nothing downstream of this
+/// function needs it.
+fn images_of(blocks: &[ContentBlock]) -> Vec<ChatImage> {
+    blocks
+        .iter()
+        .filter_map(|b| match b {
+            ContentBlock::Image {
+                mime,
+                width,
+                height,
+                ..
+            } => Some(ChatImage {
+                mime: mime.clone(),
+                width: *width,
+                height: *height,
+            }),
+            ContentBlock::Text { .. } | ContentBlock::Thinking { .. } => None,
+        })
+        .collect()
 }
 
 /// Truncate to [`SUMMARY_MAX_CHARS`] characters with an ellipsis, and flatten newlines so a
@@ -717,6 +778,7 @@ mod tests {
                 ChatItem::User {
                     text: "fix the failing test".to_string(),
                     echo: EchoState::Confirmed,
+                    images: Vec::new(),
                 },
                 ChatItem::OriginNote {
                     origin: UserOrigin::ProjectInstructions,
@@ -754,7 +816,8 @@ mod tests {
             chat.items()[0],
             ChatItem::Assistant {
                 thinking: "the test needs a fixture".to_string(),
-                text: "on it".to_string()
+                text: "on it".to_string(),
+                images: Vec::new(),
             }
         );
         assert_eq!(
@@ -1053,6 +1116,7 @@ mod tests {
             &[ChatItem::User {
                 text: "run the tests".to_string(),
                 echo: EchoState::Pending,
+                images: Vec::new(),
             }]
         );
 
@@ -1062,6 +1126,7 @@ mod tests {
             &[ChatItem::User {
                 text: "run the tests".to_string(),
                 echo: EchoState::Confirmed,
+                images: Vec::new(),
             }],
             "reconciled in place — one item, event-backed"
         );
@@ -1081,10 +1146,12 @@ mod tests {
                 ChatItem::User {
                     text: "same text".to_string(),
                     echo: EchoState::Confirmed,
+                    images: Vec::new(),
                 },
                 ChatItem::User {
                     text: "same text".to_string(),
                     echo: EchoState::Pending,
+                    images: Vec::new(),
                 },
             ],
             "the OLDEST matching echo confirmed first"
@@ -1098,6 +1165,7 @@ mod tests {
             ChatItem::User {
                 text: "older history line".to_string(),
                 echo: EchoState::Confirmed,
+                images: Vec::new(),
             }
         );
     }
@@ -1114,6 +1182,7 @@ mod tests {
             ChatItem::User {
                 text: "first".to_string(),
                 echo: EchoState::Failed,
+                images: Vec::new(),
             }
         );
         chat.fail_all_pending_echoes();
@@ -1122,6 +1191,7 @@ mod tests {
             ChatItem::User {
                 text: "second".to_string(),
                 echo: EchoState::Failed,
+                images: Vec::new(),
             }
         );
         assert!(!chat.has_pending_echoes());
@@ -1299,6 +1369,7 @@ mod tests {
             ChatItem::Assistant {
                 thinking: String::new(),
                 text: "on it".to_string(),
+                images: Vec::new(),
             },
             "the streaming item's index now holds the event-backed Assistant item"
         );
@@ -1381,6 +1452,7 @@ mod tests {
                 ChatItem::Assistant {
                     thinking: String::new(),
                     text: "looking".to_string(),
+                    images: Vec::new(),
                 },
                 ChatItem::Streaming {
                     step: step1,
@@ -1398,10 +1470,12 @@ mod tests {
                 ChatItem::Assistant {
                     thinking: String::new(),
                     text: "looking".to_string(),
+                    images: Vec::new(),
                 },
                 ChatItem::Assistant {
                     thinking: String::new(),
                     text: "found it".to_string(),
+                    images: Vec::new(),
                 },
             ],
             "two request cycles → two items, each resolved"
@@ -1435,6 +1509,7 @@ mod tests {
                 ChatItem::User {
                     text: "queued line".to_string(),
                     echo: EchoState::Pending,
+                    images: Vec::new(),
                 },
                 ChatItem::Warning("request failed: provider overloaded".to_string()),
             ],
@@ -1447,6 +1522,7 @@ mod tests {
             ChatItem::User {
                 text: "queued line".to_string(),
                 echo: EchoState::Confirmed,
+                images: Vec::new(),
             }
         );
     }

@@ -142,7 +142,7 @@ pub fn run_step<'a>(
 ) -> Result<StepOutcome, StepError> {
     let ctx = sink.context().map_err(StepError::Sink)?;
     let shaped = provider
-        .shape(&ctx, &cfg.params)
+        .shape(&ctx, &cfg.params, sink.blobs())
         .map_err(StepError::Provider)?;
 
     let request_model = shaped.witness.model.clone();
@@ -634,6 +634,10 @@ mod tests {
         fn context(&self) -> Result<hephaestus_events::ModelContext, SinkError> {
             self.inner.context()
         }
+
+        fn blobs(&self) -> &dyn hephaestus_events::BlobSource {
+            self.inner.blobs()
+        }
     }
 
     fn tool_context<'a>(
@@ -711,6 +715,7 @@ mod tests {
             &self,
             _ctx: &ModelContext,
             _params: &RequestParams,
+            _blobs: &dyn hephaestus_events::BlobSource,
         ) -> Result<ShapedRequest, ProviderError> {
             Ok(ShapedRequest {
                 body: serde_json::json!({}),

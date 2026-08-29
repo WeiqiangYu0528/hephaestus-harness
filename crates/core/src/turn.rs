@@ -755,6 +755,7 @@ mod tests {
             &self,
             _ctx: &ModelContext,
             _params: &RequestParams,
+            _blobs: &dyn hephaestus_events::BlobSource,
         ) -> Result<ShapedRequest, ProviderError> {
             Ok(ShapedRequest {
                 body: serde_json::json!({}),
@@ -1592,6 +1593,7 @@ mod tests {
             &self,
             _ctx: &ModelContext,
             _params: &RequestParams,
+            _blobs: &dyn hephaestus_events::BlobSource,
         ) -> Result<ShapedRequest, ProviderError> {
             Ok(ShapedRequest {
                 body: serde_json::json!({}),

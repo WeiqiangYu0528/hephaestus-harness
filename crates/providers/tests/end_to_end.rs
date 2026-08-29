@@ -13,7 +13,7 @@ use hephaestus_providers::{
     AnthropicProvider, BlockKind, CacheObservation, OpenAiProvider, Provider, ProviderConfig,
     ProviderError, ProviderEvent, RequestParams, Transport, Usage, into_terminal_stream,
 };
-use support::{ctx_two_tool_turn, fixture};
+use support::{FixtureBlobs, ctx_two_tool_turn, fixture};
 
 fn params() -> RequestParams {
     RequestParams {
@@ -194,7 +194,9 @@ fn anthropic_end_to_end_worked_example() {
     let transport = FixtureTransport::new(fixture("anthropic/two_tools.sse"));
     let provider = AnthropicProvider::new(anthropic_config(), &transport);
 
-    let shaped = provider.shape(&ctx, &params()).expect("shape succeeds");
+    let shaped = provider
+        .shape(&ctx, &params(), &FixtureBlobs::empty())
+        .expect("shape succeeds");
 
     // Task 3's shaping expectations for this context (see tests/shape.rs
     // `anthropic_coalesces_tool_results_into_one_user_message` /
@@ -345,7 +347,9 @@ fn anthropic_headers_and_url() {
 
     let transport = FixtureTransport::new(fixture("anthropic/text_only.sse"));
     let provider = AnthropicProvider::new(config, &transport);
-    let shaped = provider.shape(&ctx, &params()).unwrap();
+    let shaped = provider
+        .shape(&ctx, &params(), &FixtureBlobs::empty())
+        .unwrap();
     let _events: Vec<_> = provider.stream(&shaped).unwrap().collect();
 
     let captured = transport.captured.borrow();
@@ -388,7 +392,9 @@ fn openai_headers_and_url() {
 
     let transport = FixtureTransport::new(fixture("openai/text_only.sse"));
     let provider = OpenAiProvider::new(config, &transport);
-    let shaped = provider.shape(&ctx, &params()).unwrap();
+    let shaped = provider
+        .shape(&ctx, &params(), &FixtureBlobs::empty())
+        .unwrap();
     let _events: Vec<_> = provider.stream(&shaped).unwrap().collect();
 
     let captured = transport.captured.borrow();
@@ -420,7 +426,9 @@ fn pre_stream_error_folds_into_a_one_item_stream() {
             class: ErrorClass::Auth,
         },
     );
-    let shaped = provider.shape(&ctx, &params()).unwrap();
+    let shaped = provider
+        .shape(&ctx, &params(), &FixtureBlobs::empty())
+        .unwrap();
 
     let result = provider.stream(&shaped);
     assert!(result.is_err(), "the transport failure must surface as Err");
@@ -467,7 +475,9 @@ fn dropping_the_stream_mid_message_is_clean() {
         dropped: dropped.clone(),
     };
     let provider = AnthropicProvider::new(anthropic_config(), &transport);
-    let shaped = provider.shape(&ctx, &params()).unwrap();
+    let shaped = provider
+        .shape(&ctx, &params(), &FixtureBlobs::empty())
+        .unwrap();
     let mut stream = provider.stream(&shaped).unwrap();
 
     let first = stream.next().expect("first event");
@@ -501,8 +511,12 @@ fn both_dialects_over_the_same_context() {
     let anthropic = AnthropicProvider::new(anthropic_config(), anthropic_transport);
     let openai = OpenAiProvider::new(openai_config(), openai_transport);
 
-    let anthropic_shaped = anthropic.shape(&ctx, &params()).unwrap();
-    let openai_shaped = openai.shape(&ctx, &params()).unwrap();
+    let anthropic_shaped = anthropic
+        .shape(&ctx, &params(), &FixtureBlobs::empty())
+        .unwrap();
+    let openai_shaped = openai
+        .shape(&ctx, &params(), &FixtureBlobs::empty())
+        .unwrap();
 
     let anthropic_ids = anthropic_tool_call_ids(&anthropic_shaped.body);
     let openai_ids = openai_tool_call_ids(&openai_shaped.body);

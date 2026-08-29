@@ -362,7 +362,10 @@ reason.
 ### 4.1 `ModelContext` → Anthropic Messages
 
 `shape()` walks `ctx.nodes()`, which events guarantees is sorted ascending by `SurfaceKey`, and
-is a pure function of `(ctx, params, config)`.
+is pure *relative to its inputs*: `(ctx, params, config, blobs)`. `blobs: &dyn BlobSource`
+(events-crate.md §3.1, Ruling B6) resolves a `ContentBlock::Image`'s hash to bytes — an argument
+like the other three, not a hidden side channel, so a fixture `BlobSource` keeps every shaping
+test offline (protocol-amendments-gui.md §2.6).
 
 **Top level.**
 
@@ -406,9 +409,17 @@ Two things fall out for free, and both are load-bearing:
 | `Text { text }` | `{"type":"text","text":…}`; an empty string is **dropped** (Anthropic rejects empty text blocks) |
 | `Thinking { text, signature: Some(sig) }` | `{"type":"thinking","thinking":…,"signature":sig}`, hoisted to the front of its **coalesced message** (not its node) — that is the unit Anthropic validates. Multiple hoisted blocks keep their encounter order, and the non-thinking blocks keep theirs. |
 | `Thinking { text, signature: None }` | **dropped and counted** — Anthropic rejects unsigned thinking. §10 Q2 is RULED: the drop is real, and it is measured. |
+| `Image { hash, mime, .. }` | `{"type":"image","source":{"type":"base64","media_type":mime,"data": <base64 of the resolved bytes>}}` — dimensions are **not** sent, Anthropic derives them. A hash `blobs` cannot resolve is **dropped and counted** as `image_dropped_unresolved` (§4.4) rather than sent as a hash where bytes belong. Accepted both in a `user` message and inside `tool_result.content` — the same function (`anthropic_content_blocks`) feeds both, so neither position needs a special case (protocol-amendments-gui.md §2.6, Ruling B6). |
 
 A message whose blocks all dropped is itself dropped, and if that would leave two same-role
 messages adjacent they coalesce, so the invariant survives.
+
+**Cache note (recorded, not solved).** An image inside settled history is re-sent as base64 on
+every request — `events.body` holds only the hash, so nothing is cached client-side across
+requests. On this dialect the rolling breakpoint (marker 3 below) covers an image-bearing
+message once it falls outside the current step, so the base64 cost is paid once per session
+rather than once per turn; the equivalent OpenAI-compatible cost (§4.2) is paid per request,
+because that dialect's caching is automatic and unaddressable.
 
 **Every drop is counted** into `ShapingDiagnostics` (§4.4). A silent divergence between what
 the log says is model-visible and what the wire carries is exactly the thing a research platform
@@ -474,6 +485,8 @@ Same walk, different shape. The differences that matter:
 | Tool results | `tool_result` blocks in a `user` message | one `{"role":"tool","tool_call_id":…,"content":…}` message **per result** — no coalescing |
 | Error results | `is_error: true` | no field; the error text is the content, prefixed `Error: ` |
 | Thinking in history | `thinking` block with signature | **dropped and counted** — no portable representation (§4.4, §10 Q2) |
+| Image in a `user` message | n/a (Anthropic always accepts one) | `content` becomes an **array of parts** — `[{"type":"text",…},{"type":"image_url","image_url":{"url":"data:<mime>;base64,<data>"}}]` — **only when the message actually contains an image.** With no image, `content` stays the plain `String` it has always been, byte for byte: most local servers this dialect exists to reach (llama.cpp, vLLM, Ollama, LM Studio) accept only the string form, and emitting the array unconditionally would break every one of them for a feature they were not asked for. An unresolvable hash is dropped from the array and counted `image_dropped_unresolved` (§4.4) — the block's mere presence, not its resolution, decides the array form. |
+| Image in an assistant or `tool` message | n/a | **dropped and counted** `image_dropped_unsupported` (§4.4) — an assistant `Image` is unreachable in v1 (Ruling B1) and a `{"role":"tool"}` message's `content` has no image representation at all |
 | Cache control | explicit breakpoints | none — caching is automatic and unaddressable |
 | Usage | always present | only with `stream_options: {"include_usage": true}`, which we always send |
 
@@ -481,9 +494,18 @@ So the coalescing rule applies **only to the Anthropic dialect**. The OpenAI wir
 message-per-node for tool results and permits consecutive `user` messages, so consecutive `User`
 nodes are still coalesced (fewer messages, same meaning) but `ToolResult` nodes are not.
 
-`content` for a `tool` message is a plain string: the node's `Text` blocks joined with `\n`.
-Non-text blocks in a tool result do not exist in v1 (events `ContentBlock` has no image variant;
-events §10 Q4).
+`content` for a `tool` message is a plain string: the node's `Text` blocks joined with `\n`; an
+`Image` block there is dropped and counted `image_dropped_unsupported` (protocol-amendments-gui.md
+§2.6) rather than represented, because this dialect gives a tool message no image form at all.
+
+**The `user`-message coalescing merge handles string∥array, in either order.** Two consecutive
+`User` nodes coalesce (above); before this task the merge only ever joined two strings. Now,
+if EITHER side being merged is an array, the result is always an array: the combined text is
+joined into one leading part exactly as the string∥string case joins it, and every image part
+from both sides follows, in surface order (the existing message's images, then the new
+message's) — this is the line protocol-amendments-gui.md §2.6 calls out as "where the change
+actually bites." String∥string still merges to a plain string, byte-identical to before this
+task — the regression the whole ruling exists to prevent.
 
 **Field names are pinned by test, because the obvious modern choice is the wrong one here.**
 The output-limit field is `max_tokens`, **not** `max_completion_tokens`: the latter is OpenAI's
@@ -546,6 +568,15 @@ pub struct ShapingDiagnostics {
     /// `Thinking` blocks dropped because the target dialect has no representation for them at
     /// all (§4.2, the OpenAI-compatible path). Non-zero here means a session crossed dialects.
     pub thinking_dropped_unsupported: u32,
+    /// `Image` blocks dropped because the target position cannot represent one — an
+    /// OpenAI-compatible `tool` message, or an assistant message (Ruling B1). Non-zero means a
+    /// session with images crossed dialects or was imported.
+    pub image_dropped_unsupported: u32,
+    /// `Image` blocks dropped because the `BlobSource` had no bytes for the hash. Non-zero
+    /// means the blob table and the log disagree — a copied `.db` missing rows, or a
+    /// hand-edited jsonl import. This one should always be zero and is worth an alert, not
+    /// just a count.
+    pub image_dropped_unresolved: u32,
 }
 
 impl ShapingDiagnostics {
@@ -1177,8 +1208,14 @@ Recorded rather than discovered later.
    kilobytes; this is not worth a `Read` impl.
 3. **No connection reuse across turns.** One `ureq::Agent` per `Provider` gives pooling within a
    process, which is all a single-session CLI needs.
-4. **No images.** `events::ContentBlock` has no image variant (events §10 Q4), so neither wire
-   format needs one. When that changes, both shaping tables gain a row and nothing else moves.
+4. ~~**No images.**~~ **Images, input-only** (amended 2026-08-23). `events::ContentBlock` gained
+   `Image { hash, mime, width, height }`; both shaping tables gained a row, and one thing else
+   moved that the original prediction missed — `shape()` takes a `BlobSource` resolver, because
+   the block carries a content address and this crate may not open a database. The
+   OpenAI-compatible `user` message switches to the array content form **only** when an image
+   is present, so text-only requests to local servers are byte-identical to before. The model
+   may see an image and may not emit one: `Delta` gained no variant and the normalizers are
+   untouched. protocol-amendments-gui.md §2.6.
 5. **`Delta::Thinking` is normalized but unreachable in v1**, since `RequestParams` cannot
    request extended thinking (§2.1). The path is implemented and fixture-tested so enabling
    thinking is a params change, not a normalizer change.

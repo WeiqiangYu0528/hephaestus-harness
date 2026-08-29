@@ -2,7 +2,7 @@
 
 mod support;
 
-use hephaestus_events::{CacheBreakReason, ErrorClass};
+use hephaestus_events::{BlobHash, CacheBreakReason, ErrorClass};
 use hephaestus_providers::{
     CacheObservation, ProviderConfig, RequestParams, ShapingDiagnostics, attribute_cache_break,
     digest_json, fnv1a_64, shape_anthropic, shape_openai,
@@ -35,7 +35,7 @@ fn config() -> ProviderConfig {
 #[test]
 fn anthropic_preamble_shape() {
     let ctx = ctx_preamble_with_message("be helpful", &["read", "write"], "hi");
-    let shaped = shape_anthropic(&ctx, &params(), &config()).unwrap();
+    let shaped = shape_anthropic(&ctx, &params(), &config(), &FixtureBlobs::empty()).unwrap();
 
     let system = shaped.body["system"].as_array().unwrap();
     assert_eq!(system.len(), 1);
@@ -52,7 +52,7 @@ fn anthropic_preamble_shape() {
 #[test]
 fn anthropic_empty_catalog_omits_tools() {
     let ctx = ctx_preamble_with_message("be helpful", &[], "hi");
-    let shaped = shape_anthropic(&ctx, &params(), &config()).unwrap();
+    let shaped = shape_anthropic(&ctx, &params(), &config(), &FixtureBlobs::empty()).unwrap();
     assert!(shaped.body.get("tools").is_none());
 }
 
@@ -66,7 +66,7 @@ fn anthropic_empty_catalog_omits_tools() {
 #[test]
 fn anthropic_coalesces_tool_results_into_one_user_message() {
     let ctx = ctx_two_tool_turn();
-    let shaped = shape_anthropic(&ctx, &params(), &config()).unwrap();
+    let shaped = shape_anthropic(&ctx, &params(), &config(), &FixtureBlobs::empty()).unwrap();
     let messages = shaped.body["messages"].as_array().unwrap();
 
     assert_eq!(messages.len(), 3);
@@ -84,7 +84,7 @@ fn anthropic_coalesces_tool_results_into_one_user_message() {
 #[test]
 fn anthropic_coalesces_results_then_prelude() {
     let ctx = ctx_results_then_next_step_prelude();
-    let shaped = shape_anthropic(&ctx, &params(), &config()).unwrap();
+    let shaped = shape_anthropic(&ctx, &params(), &config(), &FixtureBlobs::empty()).unwrap();
     let messages = shaped.body["messages"].as_array().unwrap();
 
     let last = messages.last().unwrap();
@@ -99,7 +99,7 @@ fn anthropic_coalesces_results_then_prelude() {
 #[test]
 fn anthropic_coalesces_consecutive_preludes() {
     let ctx = ctx_multi_prelude();
-    let shaped = shape_anthropic(&ctx, &params(), &config()).unwrap();
+    let shaped = shape_anthropic(&ctx, &params(), &config(), &FixtureBlobs::empty()).unwrap();
     let messages = shaped.body["messages"].as_array().unwrap();
 
     assert_eq!(messages.len(), 1);
@@ -112,7 +112,7 @@ fn anthropic_coalesces_consecutive_preludes() {
 #[test]
 fn anthropic_assistant_tool_use_blocks_in_slot_order() {
     let ctx = ctx_two_tool_turn();
-    let shaped = shape_anthropic(&ctx, &params(), &config()).unwrap();
+    let shaped = shape_anthropic(&ctx, &params(), &config(), &FixtureBlobs::empty()).unwrap();
     let messages = shaped.body["messages"].as_array().unwrap();
     let assistant = &messages[1];
     assert_eq!(assistant["role"], "assistant");
@@ -130,7 +130,7 @@ fn anthropic_assistant_tool_use_blocks_in_slot_order() {
 #[test]
 fn anthropic_drops_unsigned_thinking_keeps_signed() {
     let ctx = ctx_with_thinking();
-    let shaped = shape_anthropic(&ctx, &params(), &config()).unwrap();
+    let shaped = shape_anthropic(&ctx, &params(), &config(), &FixtureBlobs::empty()).unwrap();
     let messages = shaped.body["messages"].as_array().unwrap();
     let blocks = messages[0]["content"].as_array().unwrap();
 
@@ -141,32 +141,79 @@ fn anthropic_drops_unsigned_thinking_keeps_signed() {
     assert_eq!(shaped.diagnostics.thinking_dropped_unsupported, 0);
 }
 
+// Task 16 test 1 (protocol-amendments-gui.md §2.6, Ruling B6): a resolvable image in a user
+// message becomes a base64 `image` source block, with no dimensions — Anthropic derives them.
 #[test]
-fn anthropic_drops_image_and_counts_it() {
-    // Task 11 is interim (protocol-amendments-gui.md §2.7 row 4): Anthropic's dialect DOES
-    // define an image encoding, but this crate has no `BlobSource` resolver yet (Task 16), so
-    // even here the block is dropped and counted rather than encoded. The text block beside it
-    // must still shape normally.
+fn an_anthropic_user_message_with_an_image_emits_a_base64_source_block() {
     let ctx = ctx_with_image();
-    let shaped = shape_anthropic(&ctx, &params(), &config()).unwrap();
+    let blobs = FixtureBlobs::empty().with(BlobHash::new("deadbeef"), "ZmFrZS1pbWFnZS1ieXRlcw==");
+    let shaped = shape_anthropic(&ctx, &params(), &config(), &blobs).unwrap();
     let messages = shaped.body["messages"].as_array().unwrap();
     let blocks = messages[0]["content"].as_array().unwrap();
+
     assert_eq!(
         blocks.len(),
-        1,
-        "the image must not appear in the shaped body: {blocks:?}"
+        2,
+        "text block plus the resolved image: {blocks:?}"
     );
     assert_eq!(blocks[0]["type"], "text");
     assert_eq!(blocks[0]["text"], "what is this a screenshot of?");
+    assert_eq!(blocks[1]["type"], "image");
+    assert_eq!(blocks[1]["source"]["type"], "base64");
+    assert_eq!(blocks[1]["source"]["media_type"], "image/png");
+    assert_eq!(blocks[1]["source"]["data"], "ZmFrZS1pbWFnZS1ieXRlcw==");
+    assert!(
+        blocks[1]["source"].get("width").is_none() && blocks[1].get("width").is_none(),
+        "Anthropic derives dimensions from the bytes; shaping must not send them: {blocks:?}"
+    );
+    assert!(
+        blocks[1]["source"].get("height").is_none() && blocks[1].get("height").is_none(),
+        "Anthropic derives dimensions from the bytes; shaping must not send them: {blocks:?}"
+    );
 
-    assert_eq!(shaped.diagnostics.image_dropped_unsupported, 1);
+    assert_eq!(shaped.diagnostics.image_dropped_unsupported, 0);
+    assert_eq!(shaped.diagnostics.image_dropped_unresolved, 0);
+}
+
+// Task 16 test 2: Anthropic accepts an image inside `tool_result.content` with no special case —
+// the same `anthropic_content_blocks` function feeds both positions.
+#[test]
+fn an_anthropic_tool_result_may_carry_an_image() {
+    let ctx = ctx_tool_result_with_image();
+    let blobs = FixtureBlobs::empty().with(BlobHash::new("toolresult-image"), "dG9vbC1yZXN1bHQ=");
+    let shaped = shape_anthropic(&ctx, &params(), &config(), &blobs).unwrap();
+    let messages = shaped.body["messages"].as_array().unwrap();
+    let tool_result_message = messages
+        .iter()
+        .find(|m| {
+            m["content"]
+                .as_array()
+                .is_some_and(|blocks| blocks.iter().any(|b| b["type"] == "tool_result"))
+        })
+        .expect("a message carrying the tool_result block");
+    let tool_result = tool_result_message["content"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|b| b["type"] == "tool_result")
+        .unwrap();
+    let inner = tool_result["content"].as_array().unwrap();
+
+    assert_eq!(
+        inner.len(),
+        2,
+        "text plus image inside the tool_result: {inner:?}"
+    );
+    assert_eq!(inner[0]["type"], "text");
+    assert_eq!(inner[1]["type"], "image");
+    assert_eq!(inner[1]["source"]["data"], "dG9vbC1yZXN1bHQ=");
     assert_eq!(shaped.diagnostics.image_dropped_unresolved, 0);
 }
 
 #[test]
 fn anthropic_drops_empty_text_block() {
     let ctx = ctx_user_message_with_empty_text();
-    let shaped = shape_anthropic(&ctx, &params(), &config()).unwrap();
+    let shaped = shape_anthropic(&ctx, &params(), &config(), &FixtureBlobs::empty()).unwrap();
     let messages = shaped.body["messages"].as_array().unwrap();
     assert_eq!(messages.len(), 1);
     let blocks = messages[0]["content"].as_array().unwrap();
@@ -177,7 +224,7 @@ fn anthropic_drops_empty_text_block() {
 #[test]
 fn anthropic_error_result_sets_is_error() {
     let ctx = ctx_with_error_result();
-    let shaped = shape_anthropic(&ctx, &params(), &config()).unwrap();
+    let shaped = shape_anthropic(&ctx, &params(), &config(), &FixtureBlobs::empty()).unwrap();
     let messages = shaped.body["messages"].as_array().unwrap();
     let last = messages.last().unwrap();
     let block = &last["content"].as_array().unwrap()[0];
@@ -190,7 +237,7 @@ fn anthropic_breakpoints_empty_catalog() {
     // The existing tool-less fixture, kept for PLACEMENT: two markers (system + rolling), and
     // the rolling one is not on a message of the highest step.
     let ctx = ctx_results_then_next_step_prelude();
-    let shaped = shape_anthropic(&ctx, &params(), &config()).unwrap();
+    let shaped = shape_anthropic(&ctx, &params(), &config(), &FixtureBlobs::empty()).unwrap();
     let body = serde_json::to_string(&shaped.body).unwrap();
     let marker_count = body.matches("cache_control").count();
     assert_eq!(
@@ -226,7 +273,7 @@ fn anthropic_breakpoints_with_tools() {
     // The configuration every real request has: tool catalog, system prompt, and settled
     // history all present at once — all three cache_control markers.
     let ctx = ctx_tools_then_next_step_prelude();
-    let shaped = shape_anthropic(&ctx, &params(), &config()).unwrap();
+    let shaped = shape_anthropic(&ctx, &params(), &config(), &FixtureBlobs::empty()).unwrap();
     let body = serde_json::to_string(&shaped.body).unwrap();
     let marker_count = body.matches("cache_control").count();
     assert_eq!(
@@ -251,7 +298,8 @@ fn anthropic_no_rolling_breakpoint_on_first_request() {
     // Every node in the opening turn is in the highest (only) step, so there is no settled
     // history yet and no rolling marker — with tools present, and without.
     let with_tools = ctx_two_tool_turn();
-    let shaped = shape_anthropic(&with_tools, &params(), &config()).unwrap();
+    let shaped =
+        shape_anthropic(&with_tools, &params(), &config(), &FixtureBlobs::empty()).unwrap();
     let body = serde_json::to_string(&shaped.body).unwrap();
     assert_eq!(
         body.matches("cache_control").count(),
@@ -261,7 +309,8 @@ fn anthropic_no_rolling_breakpoint_on_first_request() {
     assert!(shaped.witness.message_digests.is_empty());
 
     let without_tools = ctx_preamble_with_message("be helpful", &[], "hi");
-    let shaped = shape_anthropic(&without_tools, &params(), &config()).unwrap();
+    let shaped =
+        shape_anthropic(&without_tools, &params(), &config(), &FixtureBlobs::empty()).unwrap();
     let body = serde_json::to_string(&shaped.body).unwrap();
     assert_eq!(
         body.matches("cache_control").count(),
@@ -277,7 +326,7 @@ fn anthropic_breakpoint_message_spans_steps() {
     // the PRIOR assistant message, not on the coalesced one, because the coalesced message
     // belongs to the current (later) step.
     let ctx = ctx_results_then_next_step_prelude();
-    let shaped = shape_anthropic(&ctx, &params(), &config()).unwrap();
+    let shaped = shape_anthropic(&ctx, &params(), &config(), &FixtureBlobs::empty()).unwrap();
     let messages = shaped.body["messages"].as_array().unwrap();
 
     let coalesced = messages.last().unwrap();
@@ -299,14 +348,14 @@ fn anthropic_breakpoint_message_spans_steps() {
 #[test]
 fn anthropic_empty_context_is_invalid_request() {
     let ctx = ctx_empty();
-    let err = shape_anthropic(&ctx, &params(), &config()).unwrap_err();
+    let err = shape_anthropic(&ctx, &params(), &config(), &FixtureBlobs::empty()).unwrap_err();
     assert_eq!(err.class, ErrorClass::InvalidRequest);
 }
 
 #[test]
 fn anthropic_empty_system_string_omits_system() {
     let ctx = ctx_empty_system_prompt_with_message("hi");
-    let shaped = shape_anthropic(&ctx, &params(), &config()).unwrap();
+    let shaped = shape_anthropic(&ctx, &params(), &config(), &FixtureBlobs::empty()).unwrap();
     assert!(shaped.body.get("system").is_none());
 }
 
@@ -315,17 +364,18 @@ fn preamble_only_context_does_not_panic() {
     // A preamble with no nodes at all: `InvalidRequest`, not a panic, in both dialects.
     let ctx = ctx_preamble_only("be helpful", &["read"]);
 
-    let anthropic_err = shape_anthropic(&ctx, &params(), &config()).unwrap_err();
+    let anthropic_err =
+        shape_anthropic(&ctx, &params(), &config(), &FixtureBlobs::empty()).unwrap_err();
     assert_eq!(anthropic_err.class, ErrorClass::InvalidRequest);
 
-    let openai_err = shape_openai(&ctx, &params(), &config()).unwrap_err();
+    let openai_err = shape_openai(&ctx, &params(), &config(), &FixtureBlobs::empty()).unwrap_err();
     assert_eq!(openai_err.class, ErrorClass::InvalidRequest);
 }
 
 #[test]
 fn anthropic_sets_stream_true() {
     let ctx = ctx_two_tool_turn();
-    let shaped = shape_anthropic(&ctx, &params(), &config()).unwrap();
+    let shaped = shape_anthropic(&ctx, &params(), &config(), &FixtureBlobs::empty()).unwrap();
     assert_eq!(shaped.body["stream"], true);
 }
 
@@ -335,7 +385,7 @@ fn anthropic_thinking_hoisted_per_coalesced_message() {
     // first, in encounter order — the wire validates hoisting at the message level, not the
     // node level.
     let ctx = ctx_two_adjacent_assistants_with_thinking();
-    let shaped = shape_anthropic(&ctx, &params(), &config()).unwrap();
+    let shaped = shape_anthropic(&ctx, &params(), &config(), &FixtureBlobs::empty()).unwrap();
     let messages = shaped.body["messages"].as_array().unwrap();
     assert_eq!(
         messages.len(),
@@ -362,7 +412,7 @@ fn anthropic_thinking_hoisted_per_coalesced_message() {
 #[test]
 fn openai_system_is_first_message() {
     let ctx = ctx_two_tool_turn();
-    let shaped = shape_openai(&ctx, &params(), &config()).unwrap();
+    let shaped = shape_openai(&ctx, &params(), &config(), &FixtureBlobs::empty()).unwrap();
     let messages = shaped.body["messages"].as_array().unwrap();
     assert_eq!(messages[0]["role"], "system");
     assert_eq!(messages[0]["content"], "you are a coding agent");
@@ -371,7 +421,7 @@ fn openai_system_is_first_message() {
 #[test]
 fn openai_tool_arguments_are_a_json_string() {
     let ctx = ctx_two_tool_turn();
-    let shaped = shape_openai(&ctx, &params(), &config()).unwrap();
+    let shaped = shape_openai(&ctx, &params(), &config(), &FixtureBlobs::empty()).unwrap();
     let messages = shaped.body["messages"].as_array().unwrap();
     let assistant = messages.iter().find(|m| m["role"] == "assistant").unwrap();
     let tool_calls = assistant["tool_calls"].as_array().unwrap();
@@ -387,7 +437,7 @@ fn openai_tool_arguments_are_a_json_string() {
 #[test]
 fn openai_tool_results_are_separate_messages() {
     let ctx = ctx_two_tool_turn();
-    let shaped = shape_openai(&ctx, &params(), &config()).unwrap();
+    let shaped = shape_openai(&ctx, &params(), &config(), &FixtureBlobs::empty()).unwrap();
     let messages = shaped.body["messages"].as_array().unwrap();
     let roles: Vec<&str> = messages
         .iter()
@@ -399,7 +449,7 @@ fn openai_tool_results_are_separate_messages() {
 #[test]
 fn openai_error_result_is_prefixed() {
     let ctx = ctx_with_error_result();
-    let shaped = shape_openai(&ctx, &params(), &config()).unwrap();
+    let shaped = shape_openai(&ctx, &params(), &config(), &FixtureBlobs::empty()).unwrap();
     let messages = shaped.body["messages"].as_array().unwrap();
     let tool_message = messages.iter().find(|m| m["role"] == "tool").unwrap();
     let content = tool_message["content"].as_str().unwrap();
@@ -409,34 +459,241 @@ fn openai_error_result_is_prefixed() {
 #[test]
 fn openai_drops_all_thinking() {
     let ctx = ctx_with_thinking();
-    let shaped = shape_openai(&ctx, &params(), &config()).unwrap();
+    let shaped = shape_openai(&ctx, &params(), &config(), &FixtureBlobs::empty()).unwrap();
     assert_eq!(shaped.diagnostics.thinking_dropped_unsupported, 2);
     assert_eq!(shaped.diagnostics.thinking_dropped_unsigned, 0);
 }
 
+// Task 16 test 3 — THE MOST IMPORTANT TEST IN THIS BATCH (protocol-amendments-gui.md §2.6): a
+// `user` message with no image must shape BYTE-IDENTICAL to before this task, because most
+// local servers this dialect exists to reach (llama.cpp, vLLM, Ollama, LM Studio) accept only
+// the plain-string `content` form.
+//
+// GOLDEN CAPTURE: this exact string was captured 2026-08-29, BEFORE any of Task 16's shape.rs
+// changes landed, by temporarily reverting `AnthropicProvider`/`OpenAiProvider::shape` to call
+// the pre-Task-16 3-argument `shape_openai(ctx, params, config)` and running
+// `shape_openai(&ctx_two_tool_turn(), &params(), &config())` through
+// `serde_json::to_string(&shaped.body)` with a throwaway `panic!`-and-`--nocapture` test. The
+// two argument-count reverts were undone immediately afterward; no behavioral line of
+// `shape_openai` was touched before this string was captured. If this test is ever "fixed" by
+// re-capturing the golden AFTER a behavior change, it stops pinning anything — see CLAUDE.md's
+// test-first rule.
 #[test]
-fn openai_drops_image_and_counts_it() {
-    // Final for this call site (protocol-amendments-gui.md §2.7 row 5): `openai_join_text` is
-    // a plain-string join at every position it feeds — `user`, `assistant`, `tool`. The
-    // array-form `image_url` path for a `user` message that actually carries an image lives in
-    // the message builder, a change Task 11 does not make.
+fn an_openai_user_message_without_an_image_is_byte_identical_to_today() {
+    const GOLDEN: &str = r#"{"max_tokens":4096,"messages":[{"content":"you are a coding agent","role":"system"},{"content":"fix the failing test","role":"user"},{"content":"let me check","role":"assistant","tool_calls":[{"function":{"arguments":"{\"path\":\"test.rs\"}","name":"read"},"id":"toolu_01ABCdef","type":"function"},{"function":{"arguments":"{\"cmd\":\"cargo test\"}","name":"bash"},"id":"call_xyz","type":"function"}]},{"content":"fn test() { ... }","role":"tool","tool_call_id":"toolu_01ABCdef"},{"content":"test failed: assertion","role":"tool","tool_call_id":"call_xyz"}],"model":"claude-x","stream":true,"stream_options":{"include_usage":true},"temperature":0.699999988079071,"tools":[{"function":{"description":"the read tool","name":"read","parameters":{"properties":{},"type":"object"}},"type":"function"},{"function":{"description":"the bash tool","name":"bash","parameters":{"properties":{},"type":"object"}},"type":"function"}]}"#;
+
+    let ctx = ctx_two_tool_turn();
+    let shaped = shape_openai(&ctx, &params(), &config(), &FixtureBlobs::empty()).unwrap();
+    let actual = serde_json::to_string(&shaped.body).unwrap();
+    assert_eq!(
+        actual, GOLDEN,
+        "OpenAI text-only shaping must not have moved a byte"
+    );
+
+    // No image anywhere in this fixture: every `content` field stays a plain string, never an
+    // array, and both new counters stay at zero.
+    for message in shaped.body["messages"].as_array().unwrap() {
+        if let Some(content) = message.get("content") {
+            assert!(
+                content.is_string() || content.is_null(),
+                "a text-only message's content must stay a string (or null for tool-call-only \
+                 assistant messages), never an array: {content:?}"
+            );
+        }
+    }
+    assert_eq!(shaped.diagnostics.image_dropped_unsupported, 0);
+    assert_eq!(shaped.diagnostics.image_dropped_unresolved, 0);
+}
+
+// Task 16 test 4: a resolvable image in a `user` message switches `content` to the array form.
+#[test]
+fn an_openai_user_message_with_an_image_becomes_an_array_of_parts() {
     let ctx = ctx_with_image();
-    let shaped = shape_openai(&ctx, &params(), &config()).unwrap();
+    let blobs = FixtureBlobs::empty().with(BlobHash::new("deadbeef"), "ZmFrZS1pbWFnZS1ieXRlcw==");
+    let shaped = shape_openai(&ctx, &params(), &config(), &blobs).unwrap();
     let messages = shaped.body["messages"].as_array().unwrap();
     let user = messages
         .iter()
         .find(|m| m["role"] == "user")
         .expect("a user message");
-    assert_eq!(user["content"], "what is this a screenshot of?");
+    let parts = user["content"]
+        .as_array()
+        .expect("an image-bearing user message must shape to an array");
+
+    assert_eq!(parts.len(), 2, "text part plus image part: {parts:?}");
+    assert_eq!(parts[0]["type"], "text");
+    assert_eq!(parts[0]["text"], "what is this a screenshot of?");
+    assert_eq!(parts[1]["type"], "image_url");
+    assert_eq!(
+        parts[1]["image_url"]["url"],
+        "data:image/png;base64,ZmFrZS1pbWFnZS1ieXRlcw=="
+    );
+    assert_eq!(shaped.diagnostics.image_dropped_unsupported, 0);
+    assert_eq!(shaped.diagnostics.image_dropped_unresolved, 0);
+}
+
+// Task 16 test 5: the coalescing merge at the OpenAI user-message join must handle string∥array
+// in either order (protocol-amendments-gui.md §2.6 — "this is where the change actually
+// bites"). Built directly against `merge_openai_content` via two `UserOrigin`s in one step so
+// `shape_openai`'s own coalescing loop drives the merge, not a hand-rolled call.
+#[test]
+fn the_openai_coalescing_merge_handles_string_and_array_in_both_orders() {
+    let blobs = || FixtureBlobs::empty().with(BlobHash::new("deadbeef"), "aW1hZ2U=");
+
+    // Case 1: string ∥ string — byte-identical to the pre-Task-16 merge.
+    {
+        let ctx = ctx_multi_prelude();
+        let shaped = shape_openai(&ctx, &params(), &config(), &FixtureBlobs::empty()).unwrap();
+        let messages = shaped.body["messages"].as_array().unwrap();
+        let user_messages: Vec<_> = messages.iter().filter(|m| m["role"] == "user").collect();
+        assert_eq!(
+            user_messages.len(),
+            1,
+            "all three preludes coalesce into one user message: {messages:?}"
+        );
+        let content = &user_messages[0]["content"];
+        assert!(
+            content.is_string(),
+            "string ∥ string must merge to a string: {content:?}"
+        );
+        assert_eq!(content, "start the task\nactually wait\ngo ahead now");
+    }
+
+    // Case 2: array ∥ string — an image-bearing prelude followed by a plain-text one.
+    {
+        let ctx = ctx_two_messages_image_then_text();
+        let shaped = shape_openai(&ctx, &params(), &config(), &blobs()).unwrap();
+        let messages = shaped.body["messages"].as_array().unwrap();
+        let user = messages.iter().find(|m| m["role"] == "user").unwrap();
+        let parts = user["content"]
+            .as_array()
+            .expect("array ∥ string merges to an array");
+        assert_eq!(
+            parts.len(),
+            2,
+            "one merged text part, one image part: {parts:?}"
+        );
+        assert_eq!(parts[0]["type"], "text");
+        assert_eq!(parts[0]["text"], "look at this\nand read this too");
+        assert_eq!(parts[1]["type"], "image_url");
+    }
+
+    // Case 3: string ∥ array — the same two messages in the opposite order.
+    {
+        let ctx = ctx_two_messages_text_then_image();
+        let shaped = shape_openai(&ctx, &params(), &config(), &blobs()).unwrap();
+        let messages = shaped.body["messages"].as_array().unwrap();
+        let user = messages.iter().find(|m| m["role"] == "user").unwrap();
+        let parts = user["content"]
+            .as_array()
+            .expect("string ∥ array merges to an array");
+        assert_eq!(
+            parts.len(),
+            2,
+            "one merged text part, one image part: {parts:?}"
+        );
+        assert_eq!(parts[0]["type"], "text");
+        assert_eq!(parts[0]["text"], "read this too\nlook at this");
+        assert_eq!(parts[1]["type"], "image_url");
+    }
+
+    // Case 4: array ∥ array — two image-bearing messages coalescing, images kept in surface
+    // order (existing message's image first, then the new one's).
+    {
+        let ctx = ctx_two_messages_both_images();
+        let shaped = shape_openai(&ctx, &params(), &config(), &blobs()).unwrap();
+        let messages = shaped.body["messages"].as_array().unwrap();
+        let user = messages.iter().find(|m| m["role"] == "user").unwrap();
+        let parts = user["content"]
+            .as_array()
+            .expect("array ∥ array merges to an array");
+        assert_eq!(
+            parts.len(),
+            3,
+            "one merged text part, then both images in surface order: {parts:?}"
+        );
+        assert_eq!(parts[0]["type"], "text");
+        assert_eq!(parts[1]["type"], "image_url");
+        assert_eq!(parts[2]["type"], "image_url");
+    }
+}
+
+// Task 16 test 6: a `{"role": "tool"}` message has no image representation at all — an `Image`
+// inside a `ToolResult` is dropped and counted `image_dropped_unsupported`, unconditionally
+// (unlike the `user` position, where the same absence is `image_dropped_unresolved`).
+#[test]
+fn an_image_in_an_openai_tool_message_is_dropped_and_counted_unsupported() {
+    let ctx = ctx_tool_result_with_image();
+    let blobs = FixtureBlobs::empty().with(BlobHash::new("toolresult-image"), "dG9vbC1yZXN1bHQ=");
+    let shaped = shape_openai(&ctx, &params(), &config(), &blobs).unwrap();
+    let messages = shaped.body["messages"].as_array().unwrap();
+    let tool_message = messages
+        .iter()
+        .find(|m| m["role"] == "tool")
+        .expect("a tool message");
+    let content = tool_message["content"]
+        .as_str()
+        .expect("a tool message's content is always a plain string, even with a resolvable image");
+    assert_eq!(content, "here is the screenshot");
 
     assert_eq!(shaped.diagnostics.image_dropped_unsupported, 1);
     assert_eq!(shaped.diagnostics.image_dropped_unresolved, 0);
 }
 
+// Task 16 test 7: an unresolvable hash is dropped and counted `image_dropped_unresolved` on
+// BOTH dialects — `ctx_with_image()`'s hash is never registered in the empty `FixtureBlobs`
+// used here.
+#[test]
+fn an_unresolvable_hash_is_dropped_and_counted_unresolved_on_both_dialects() {
+    let ctx = ctx_with_image();
+
+    let anthropic = shape_anthropic(&ctx, &params(), &config(), &FixtureBlobs::empty()).unwrap();
+    let anthropic_blocks = anthropic.body["messages"][0]["content"].as_array().unwrap();
+    assert_eq!(
+        anthropic_blocks.len(),
+        1,
+        "only the text block survives: {anthropic_blocks:?}"
+    );
+    assert_eq!(anthropic.diagnostics.image_dropped_unresolved, 1);
+    assert_eq!(anthropic.diagnostics.image_dropped_unsupported, 0);
+
+    let openai = shape_openai(&ctx, &params(), &config(), &FixtureBlobs::empty()).unwrap();
+    let messages = openai.body["messages"].as_array().unwrap();
+    let user = messages.iter().find(|m| m["role"] == "user").unwrap();
+    // The block was present, so the message still takes the array form — with only the text
+    // part surviving, since the image failed to resolve.
+    let parts = user["content"]
+        .as_array()
+        .expect("the block's presence still forces array form");
+    assert_eq!(parts.len(), 1, "only the text part survives: {parts:?}");
+    assert_eq!(parts[0]["type"], "text");
+    assert_eq!(openai.diagnostics.image_dropped_unresolved, 1);
+    assert_eq!(openai.diagnostics.image_dropped_unsupported, 0);
+}
+
+// Task 16 test 8: shaping is still pure relative to its inputs — the same context, params, and
+// fixture `BlobSource` shape to byte-identical requests, twice, even through the new resolver
+// path.
+#[test]
+fn shape_is_still_pure_given_its_inputs() {
+    let ctx = ctx_with_image();
+    let blobs = FixtureBlobs::empty().with(BlobHash::new("deadbeef"), "ZmFrZS1pbWFnZS1ieXRlcw==");
+
+    let anthropic_first = shape_anthropic(&ctx, &params(), &config(), &blobs).unwrap();
+    let anthropic_second = shape_anthropic(&ctx, &params(), &config(), &blobs).unwrap();
+    assert_eq!(anthropic_first.body, anthropic_second.body);
+    assert_eq!(anthropic_first.diagnostics, anthropic_second.diagnostics);
+
+    let openai_first = shape_openai(&ctx, &params(), &config(), &blobs).unwrap();
+    let openai_second = shape_openai(&ctx, &params(), &config(), &blobs).unwrap();
+    assert_eq!(openai_first.body, openai_second.body);
+    assert_eq!(openai_first.diagnostics, openai_second.diagnostics);
+}
+
 #[test]
 fn openai_sets_stream_options_include_usage() {
     let ctx = ctx_two_tool_turn();
-    let shaped = shape_openai(&ctx, &params(), &config()).unwrap();
+    let shaped = shape_openai(&ctx, &params(), &config(), &FixtureBlobs::empty()).unwrap();
     assert_eq!(shaped.body["stream"], true);
     assert_eq!(shaped.body["stream_options"]["include_usage"], true);
 }
@@ -446,7 +703,7 @@ fn openai_field_names_are_max_tokens_and_stop() {
     let ctx = ctx_two_tool_turn();
     let mut params_with_stop = params();
     params_with_stop.stop_sequences = vec!["STOP".to_string()];
-    let shaped = shape_openai(&ctx, &params_with_stop, &config()).unwrap();
+    let shaped = shape_openai(&ctx, &params_with_stop, &config(), &FixtureBlobs::empty()).unwrap();
 
     assert!(shaped.body.get("max_tokens").is_some());
     assert!(shaped.body.get("stop").is_some());
@@ -463,7 +720,7 @@ fn openai_field_names_are_max_tokens_and_stop() {
 #[test]
 fn openai_tool_only_assistant_content_is_null() {
     let ctx = ctx_tool_call_only_assistant();
-    let shaped = shape_openai(&ctx, &params(), &config()).unwrap();
+    let shaped = shape_openai(&ctx, &params(), &config(), &FixtureBlobs::empty()).unwrap();
     let messages = shaped.body["messages"].as_array().unwrap();
     let assistant = messages.iter().find(|m| m["role"] == "assistant").unwrap();
     assert!(
@@ -482,7 +739,7 @@ fn openai_tool_only_assistant_content_is_null() {
 fn tool_use_id_round_trips_at_specific_json_paths() {
     let ctx = ctx_two_tool_turn();
 
-    let anthropic = shape_anthropic(&ctx, &params(), &config()).unwrap();
+    let anthropic = shape_anthropic(&ctx, &params(), &config(), &FixtureBlobs::empty()).unwrap();
     let messages = anthropic.body["messages"].as_array().unwrap();
     let assistant_blocks = messages[1]["content"].as_array().unwrap();
     let result_blocks = messages[2]["content"].as_array().unwrap();
@@ -491,7 +748,7 @@ fn tool_use_id_round_trips_at_specific_json_paths() {
     assert_eq!(assistant_blocks[2]["id"], "call_xyz");
     assert_eq!(result_blocks[1]["tool_use_id"], "call_xyz");
 
-    let openai = shape_openai(&ctx, &params(), &config()).unwrap();
+    let openai = shape_openai(&ctx, &params(), &config(), &FixtureBlobs::empty()).unwrap();
     let messages = openai.body["messages"].as_array().unwrap();
     let assistant = messages.iter().find(|m| m["role"] == "assistant").unwrap();
     let tool_calls = assistant["tool_calls"].as_array().unwrap();
@@ -512,8 +769,8 @@ fn witness_is_stable_across_identical_contexts() {
     let ctx_a = ctx_preamble_with_message("be helpful", &["read", "write"], "hi");
     let ctx_b = ctx_preamble_with_message("be helpful", &["read", "write"], "hi");
 
-    let shaped_a = shape_anthropic(&ctx_a, &params(), &config()).unwrap();
-    let shaped_b = shape_anthropic(&ctx_b, &params(), &config()).unwrap();
+    let shaped_a = shape_anthropic(&ctx_a, &params(), &config(), &FixtureBlobs::empty()).unwrap();
+    let shaped_b = shape_anthropic(&ctx_b, &params(), &config(), &FixtureBlobs::empty()).unwrap();
 
     assert_eq!(shaped_a.witness, shaped_b.witness);
     assert_eq!(
@@ -525,15 +782,20 @@ fn witness_is_stable_across_identical_contexts() {
 #[test]
 fn witness_changes_component_wise() {
     let base = ctx_preamble_with_message("be helpful", &["read"], "hi");
-    let base_witness = shape_anthropic(&base, &params(), &config())
+    let base_witness = shape_anthropic(&base, &params(), &config(), &FixtureBlobs::empty())
         .unwrap()
         .witness;
 
     // Only the system prompt differs.
     let different_prompt = ctx_preamble_with_message("be very helpful", &["read"], "hi");
-    let prompt_witness = shape_anthropic(&different_prompt, &params(), &config())
-        .unwrap()
-        .witness;
+    let prompt_witness = shape_anthropic(
+        &different_prompt,
+        &params(),
+        &config(),
+        &FixtureBlobs::empty(),
+    )
+    .unwrap()
+    .witness;
     assert_ne!(prompt_witness.system_digest, base_witness.system_digest);
     assert_eq!(prompt_witness.tools_digest, base_witness.tools_digest);
     assert_eq!(prompt_witness.params_digest, base_witness.params_digest);
@@ -548,9 +810,14 @@ fn witness_changes_component_wise() {
             input_schema: serde_json::json!({"type": "object", "properties": {}}),
         }],
     );
-    let tool_witness = shape_anthropic(&different_tool_description, &params(), &config())
-        .unwrap()
-        .witness;
+    let tool_witness = shape_anthropic(
+        &different_tool_description,
+        &params(),
+        &config(),
+        &FixtureBlobs::empty(),
+    )
+    .unwrap()
+    .witness;
     assert_ne!(tool_witness.tools_digest, base_witness.tools_digest);
     assert_eq!(tool_witness.system_digest, base_witness.system_digest);
     assert_eq!(tool_witness.params_digest, base_witness.params_digest);
@@ -558,7 +825,7 @@ fn witness_changes_component_wise() {
     // Only the temperature differs.
     let mut hotter_params = params();
     hotter_params.temperature = Some(1.0);
-    let params_witness = shape_anthropic(&base, &hotter_params, &config())
+    let params_witness = shape_anthropic(&base, &hotter_params, &config(), &FixtureBlobs::empty())
         .unwrap()
         .witness;
     assert_ne!(params_witness.params_digest, base_witness.params_digest);
@@ -568,9 +835,10 @@ fn witness_changes_component_wise() {
     // Only `ProviderConfig::name` differs.
     let mut other_provider = config();
     other_provider.name = "a-different-provider".to_string();
-    let provider_witness = shape_anthropic(&base, &params(), &other_provider)
-        .unwrap()
-        .witness;
+    let provider_witness =
+        shape_anthropic(&base, &params(), &other_provider, &FixtureBlobs::empty())
+            .unwrap()
+            .witness;
     assert_ne!(provider_witness.provider, base_witness.provider);
     assert_eq!(provider_witness.system_digest, base_witness.system_digest);
     assert_eq!(provider_witness.tools_digest, base_witness.tools_digest);
@@ -585,12 +853,22 @@ fn witness_changes_component_wise() {
 fn witness_message_digests_extend_under_growth() {
     // Shape a context, append a turn, reshape: the earlier `message_digests` must be a
     // `starts_with` prefix of the later one. The false-positive regression test.
-    let before = shape_anthropic(&ctx_n_turns(2), &params(), &config())
-        .unwrap()
-        .witness;
-    let after = shape_anthropic(&ctx_n_turns(3), &params(), &config())
-        .unwrap()
-        .witness;
+    let before = shape_anthropic(
+        &ctx_n_turns(2),
+        &params(),
+        &config(),
+        &FixtureBlobs::empty(),
+    )
+    .unwrap()
+    .witness;
+    let after = shape_anthropic(
+        &ctx_n_turns(3),
+        &params(),
+        &config(),
+        &FixtureBlobs::empty(),
+    )
+    .unwrap()
+    .witness;
 
     assert!(!before.message_digests.is_empty());
     assert!(
@@ -619,12 +897,22 @@ fn witness_message_digests_extend_under_growth() {
 fn witness_message_digests_diverge_under_compaction() {
     // A `Shadow` rewriting an early step's visible content breaks the prefix relation at that
     // index. The true positive.
-    let before = shape_anthropic(&ctx_n_turns(3), &params(), &config())
-        .unwrap()
-        .witness;
-    let after = shape_anthropic(&ctx_n_turns_with_step_0_rewritten(3), &params(), &config())
-        .unwrap()
-        .witness;
+    let before = shape_anthropic(
+        &ctx_n_turns(3),
+        &params(),
+        &config(),
+        &FixtureBlobs::empty(),
+    )
+    .unwrap()
+    .witness;
+    let after = shape_anthropic(
+        &ctx_n_turns_with_step_0_rewritten(3),
+        &params(),
+        &config(),
+        &FixtureBlobs::empty(),
+    )
+    .unwrap()
+    .witness;
 
     assert_ne!(before.message_digests[0], after.message_digests[0]);
     assert!(!after.message_digests.starts_with(&before.message_digests));
@@ -647,13 +935,19 @@ fn dropped_content_does_not_move_a_digest() {
     // A `Shadow` whose only effect is a content-shaping drop (an unsigned thinking block)
     // leaves every digest byte-identical: the shaped bytes never changed. The finding that
     // forced the redesign.
-    let plain = shape_anthropic(&ctx_n_turns(3), &params(), &config())
-        .unwrap()
-        .witness;
+    let plain = shape_anthropic(
+        &ctx_n_turns(3),
+        &params(),
+        &config(),
+        &FixtureBlobs::empty(),
+    )
+    .unwrap()
+    .witness;
     let shadowed = shape_anthropic(
         &ctx_n_turns_with_dropped_content_shadow(3),
         &params(),
         &config(),
+        &FixtureBlobs::empty(),
     )
     .unwrap()
     .witness;
@@ -666,13 +960,19 @@ fn dropped_content_does_not_move_a_digest() {
 fn witness_excludes_post_breakpoint_messages() {
     // A change confined to the current (highest) step moves no digest in the vector, because
     // the current step is never part of the cacheable region.
-    let base = shape_anthropic(&ctx_n_turns(2), &params(), &config())
-        .unwrap()
-        .witness;
+    let base = shape_anthropic(
+        &ctx_n_turns(2),
+        &params(),
+        &config(),
+        &FixtureBlobs::empty(),
+    )
+    .unwrap()
+    .witness;
     let changed = shape_anthropic(
         &ctx_n_turns_with_current_step_changed(2),
         &params(),
         &config(),
+        &FixtureBlobs::empty(),
     )
     .unwrap()
     .witness;
@@ -897,11 +1197,11 @@ fn attribute_cache_break_table() {
 fn clean_shaping_reports_no_divergence() {
     let ctx = ctx_two_tool_turn();
 
-    let anthropic = shape_anthropic(&ctx, &params(), &config()).unwrap();
+    let anthropic = shape_anthropic(&ctx, &params(), &config(), &FixtureBlobs::empty()).unwrap();
     assert!(anthropic.diagnostics.is_clean());
     assert_eq!(anthropic.diagnostics.detail(), None);
 
-    let openai = shape_openai(&ctx, &params(), &config()).unwrap();
+    let openai = shape_openai(&ctx, &params(), &config(), &FixtureBlobs::empty()).unwrap();
     assert!(openai.diagnostics.is_clean());
     assert_eq!(openai.diagnostics.detail(), None);
 }
@@ -910,7 +1210,7 @@ fn clean_shaping_reports_no_divergence() {
 fn divergence_detail_names_counts_and_reason() {
     let ctx = ctx_with_thinking();
 
-    let anthropic = shape_anthropic(&ctx, &params(), &config()).unwrap();
+    let anthropic = shape_anthropic(&ctx, &params(), &config(), &FixtureBlobs::empty()).unwrap();
     let detail = anthropic
         .diagnostics
         .detail()
@@ -921,7 +1221,7 @@ fn divergence_detail_names_counts_and_reason() {
         "expected the reason in {detail}"
     );
 
-    let openai = shape_openai(&ctx, &params(), &config()).unwrap();
+    let openai = shape_openai(&ctx, &params(), &config(), &FixtureBlobs::empty()).unwrap();
     let detail = openai
         .diagnostics
         .detail()
@@ -937,7 +1237,7 @@ fn divergence_detail_names_counts_and_reason() {
 fn shaping_diagnostics_are_not_clean_when_an_image_is_dropped() {
     let ctx = ctx_with_image();
 
-    let anthropic = shape_anthropic(&ctx, &params(), &config()).unwrap();
+    let anthropic = shape_anthropic(&ctx, &params(), &config(), &FixtureBlobs::empty()).unwrap();
     assert!(!anthropic.diagnostics.is_clean());
     let detail = anthropic
         .diagnostics
@@ -949,7 +1249,7 @@ fn shaping_diagnostics_are_not_clean_when_an_image_is_dropped() {
         "expected the reason in {detail}"
     );
 
-    let openai = shape_openai(&ctx, &params(), &config()).unwrap();
+    let openai = shape_openai(&ctx, &params(), &config(), &FixtureBlobs::empty()).unwrap();
     assert!(!openai.diagnostics.is_clean());
     let detail = openai
         .diagnostics
@@ -964,12 +1264,10 @@ fn shaping_diagnostics_are_not_clean_when_an_image_is_dropped() {
 
 #[test]
 fn shaping_diagnostics_are_not_clean_when_an_image_is_unresolved() {
-    // `image_dropped_unresolved` — the `BlobSource` had no bytes for the hash — has no way to
-    // happen through `shape_anthropic`/`shape_openai` yet: both dialects only ever increment
-    // `image_dropped_unsupported` today (Task 16 gives `unresolved` its first real producer).
-    // Until then, this is the only tripwire on this counter's contribution to `is_clean()` and
-    // `detail()` — constructed directly, the shape `docs/design/protocol-amendments-gui.md`
-    // §2.6 documents on the field itself.
+    // `image_dropped_unresolved` now has a real producer through both dialects
+    // (`an_unresolvable_hash_is_dropped_and_counted_unresolved_on_both_dialects`); this test
+    // stays as a direct, implementation-independent check on `is_clean()`/`detail()`'s own
+    // handling of the field, the shape `docs/design/protocol-amendments-gui.md` §2.6 documents.
     let diagnostics = ShapingDiagnostics {
         image_dropped_unresolved: 1,
         ..Default::default()

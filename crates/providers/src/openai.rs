@@ -1,7 +1,7 @@
 //! The generic OpenAI-compatible chat-completions `Provider` (spec §5.3, Task 6 endpoint/header
 //! table).
 
-use hephaestus_events::ModelContext;
+use hephaestus_events::{BlobSource, ModelContext};
 
 use crate::normalize::OpenAiNormalizer;
 use crate::provider::{Provider, ProviderStream, serialize_body};
@@ -33,8 +33,9 @@ impl<T: Transport> Provider for OpenAiProvider<T> {
         &self,
         ctx: &ModelContext,
         params: &RequestParams,
+        blobs: &dyn BlobSource,
     ) -> Result<ShapedRequest, ProviderError> {
-        shape_openai(ctx, params, &self.config)
+        shape_openai(ctx, params, &self.config, blobs)
     }
 
     fn stream<'a>(&'a self, request: &ShapedRequest) -> Result<ProviderStream<'a>, ProviderError> {

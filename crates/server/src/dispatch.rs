@@ -14,8 +14,8 @@ use std::rc::Rc;
 
 use base64::Engine as _;
 use hephaestus_events::{
-    BlobHash, ContentBlock, Event, EventBody, JournalEvent, Seq, SessionId, ShadowReplacement,
-    SurfaceEvent, Timestamp, ToolOutcome, TurnId, TurnTrigger,
+    BlobBytes, BlobHash, BlobSource, ContentBlock, Event, EventBody, JournalEvent, Seq, SessionId,
+    ShadowReplacement, SurfaceEvent, Timestamp, ToolOutcome, TurnId, TurnTrigger,
 };
 use hephaestus_protocol::{
     Capabilities, Capability, ClientMessage, ContextView, ErrorData, EventDraft,
@@ -156,6 +156,7 @@ impl Provider for EchoProvider {
         &self,
         _ctx: &hephaestus_events::ModelContext,
         _params: &RequestParams,
+        _blobs: &dyn hephaestus_events::BlobSource,
     ) -> Result<ShapedRequest, ProviderError> {
         Ok(ShapedRequest {
             body: serde_json::json!({}),
@@ -2627,6 +2628,23 @@ impl EventSink for StoreSink<'_> {
             .context(&self.session)
             .map_err(store_error_to_sink_error)
     }
+
+    fn blobs(&self) -> &dyn BlobSource {
+        self
+    }
+}
+
+/// `StoreSink` cannot hand back a plain `&dyn BlobSource` pointing INTO its
+/// `Rc<RefCell<SessionStore>>` — a `Ref` guard cannot outlive the call that produced it, and
+/// `blobs()`'s signature returns a reference borrowed from `&self`, not an owned guard. So
+/// `StoreSink` implements the trait itself, taking the (short-lived, per-call) borrow inside
+/// `get`, and `blobs()` above just returns `self`. `SessionStore` is still the implementor
+/// Ruling B6 names; this is the same `Rc<RefCell<_>>` adapter pattern `append`/`context` above
+/// already use (Constraint 9: borrow, use, drop — never held across a return).
+impl BlobSource for StoreSink<'_> {
+    fn get(&self, hash: &BlobHash) -> Option<BlobBytes> {
+        self.store.borrow().get(hash)
+    }
 }
 
 /// THE `StoreError` → `SinkError` mapping (Task 10 plan step 4). Exhaustive, no `_` arm, same
@@ -2921,6 +2939,7 @@ mod tests {
             &self,
             _ctx: &hephaestus_events::ModelContext,
             _params: &RequestParams,
+            _blobs: &dyn hephaestus_events::BlobSource,
         ) -> Result<ShapedRequest, ProviderError> {
             Ok(ShapedRequest {
                 body: serde_json::json!({}),
@@ -3042,6 +3061,7 @@ mod tests {
             &self,
             _ctx: &hephaestus_events::ModelContext,
             _params: &RequestParams,
+            _blobs: &dyn hephaestus_events::BlobSource,
         ) -> Result<ShapedRequest, ProviderError> {
             Ok(ShapedRequest {
                 body: serde_json::json!({}),
@@ -6589,6 +6609,7 @@ mod tests {
             &self,
             _ctx: &hephaestus_events::ModelContext,
             _params: &RequestParams,
+            _blobs: &dyn hephaestus_events::BlobSource,
         ) -> Result<ShapedRequest, ProviderError> {
             Ok(ShapedRequest {
                 body: serde_json::json!({}),
@@ -7981,6 +8002,7 @@ mod tests {
             &self,
             _ctx: &hephaestus_events::ModelContext,
             _params: &RequestParams,
+            _blobs: &dyn hephaestus_events::BlobSource,
         ) -> Result<ShapedRequest, ProviderError> {
             Ok(ShapedRequest {
                 body: serde_json::json!({}),

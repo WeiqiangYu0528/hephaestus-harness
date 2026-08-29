@@ -6,11 +6,13 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use base64::Engine as _;
 use rusqlite::{Connection, params, params_from_iter, types::Value};
 
 use hephaestus_events::{
-    AppendError, BlobHash, Event, EventBody, EventLog, EventRow, JournalEvent, LogViolation,
-    ModelContext, ParentLink, Seq, SessionEndReason, SessionId, StepId, Timestamp, TurnId,
+    AppendError, BlobBytes, BlobHash, BlobSource, Event, EventBody, EventLog, EventRow,
+    JournalEvent, LogViolation, ModelContext, ParentLink, Seq, SessionEndReason, SessionId, StepId,
+    Timestamp, TurnId,
 };
 use hephaestus_protocol::{EventDraft, HiddenFilter, RepairAction, SessionSummary};
 
@@ -1448,6 +1450,17 @@ impl SessionStore {
         }
     }
 
+    /// Resolves `hash` to base64, for [`BlobSource::get`]. `Err` and "no such row" both become
+    /// `None`: the trait's flat `Option` return gives shaping nowhere else to put a distinct
+    /// storage failure, and either way the honest answer at this seam is the same — shaping
+    /// counts it as `image_dropped_unresolved` and moves on (protocol-amendments-gui.md §2.6).
+    fn resolve_blob_base64(&self, hash: &BlobHash) -> Option<BlobBytes> {
+        let blob = self.get_blob(hash).ok()??;
+        Some(BlobBytes(
+            base64::engine::general_purpose::STANDARD.encode(&blob.bytes),
+        ))
+    }
+
     /// Whether `hash` names a stored blob, without reading its bytes.
     pub fn has_blob(&self, hash: &BlobHash) -> Result<bool, StoreError> {
         Ok(self.conn.query_row(
@@ -1488,6 +1501,15 @@ impl SessionStore {
         } else {
             StoreError::UnknownSession(session.clone())
         })
+    }
+}
+
+/// `server::SessionStore` is the one implementor named by Ruling B6
+/// (protocol-amendments-gui.md §2.6): the bytes a `ContentBlock::Image` addresses live in this
+/// crate's own `blobs` table, and nowhere `events` or `providers` may reach directly.
+impl BlobSource for SessionStore {
+    fn get(&self, hash: &BlobHash) -> Option<BlobBytes> {
+        self.resolve_blob_base64(hash)
     }
 }
 

@@ -39,7 +39,7 @@ use hephaestus_events::{
     Seq, StopReason, SurfaceEvent, SyntheticReason, ToolCallId, ToolCallRef, ToolOutcome,
     TurnEndReason, UserOrigin,
 };
-use hephaestus_protocol::{ApprovalId, Capabilities, Request, ServerMessage};
+use hephaestus_protocol::{ApprovalId, Capabilities, Capability, Request, ServerMessage};
 use hephaestus_server::{
     AgentIngredients, CoreSystemClock, EchoIngredients, Server, SessionStore, SystemClock, serve,
 };
@@ -684,7 +684,7 @@ fn turn_events_render_live_mid_turn_before_the_turn_submitted_response() {
     assert!(
         matches!(
             harness.app.chat().last(),
-            Some(ChatItem::User { text, echo: EchoState::Pending }) if text == "run a turn"
+            Some(ChatItem::User { text, echo: EchoState::Pending, .. }) if text == "run a turn"
         ),
         "the echo is pending until its event confirms it: {:?}",
         harness.app.chat().last()
@@ -720,7 +720,7 @@ fn turn_events_render_live_mid_turn_before_the_turn_submitted_response() {
             mid_turn_confirmed_user = items
                 .iter()
                 .filter(
-                    |i| matches!(i, ChatItem::User { text, echo: EchoState::Confirmed } if text == "run a turn"),
+                    |i| matches!(i, ChatItem::User { text, echo: EchoState::Confirmed, .. } if text == "run a turn"),
                 )
                 .count();
             mid_turn_assistant_done = items
@@ -1155,6 +1155,8 @@ fn coverage_checklist_every_repl_method_is_reachable_from_a_tui_code_path() {
         "log/eventsBySeq",
         "stream/subscribe",
         "stream/unsubscribe",
+        "blob/put",
+        "blob/get",
     ]
     .into_iter()
     .map(str::to_string)
@@ -1162,8 +1164,15 @@ fn coverage_checklist_every_repl_method_is_reachable_from_a_tui_code_path() {
     // Methods the REPL exercises as the conformance tool (cli-crate.md §4.1) but the TUI
     // deliberately has no affordance for — spec §3.5: "The TUI's picker gains the affordance
     // when it wants it; nothing here obliges it to." `session/delete` lands here in Task 18;
-    // Task 19 adds `blob/put` + `blob/get` here (protocol-amendments-gui-plan.md).
-    let repl_only: BTreeSet<String> = ["session/delete"].into_iter().map(str::to_string).collect();
+    // Task 19 adds `blob/put` + `blob/get` here: the REPL's `blob put`/`blob get` verbs are
+    // the conformance path for a `Blobs` method (protocol-amendments-gui-plan.md Task 19,
+    // Ruling B3a), and the TUI never calls `blob/get` in any configuration — see
+    // `no_tui_code_path_emits_blob_get_in_either_capability_configuration` for the structural
+    // half of that claim; this checklist is the "and it never appears in a real TUI run" half.
+    let repl_only: BTreeSet<String> = ["session/delete", "blob/put", "blob/get"]
+        .into_iter()
+        .map(str::to_string)
+        .collect();
     assert_eq!(
         reached,
         &repl_list - &repl_only,
@@ -1194,6 +1203,142 @@ fn coverage_checklist_every_repl_method_is_reachable_from_a_tui_code_path() {
     // every effect, `WriteExportFile` included), so unlike its old namesake this file is
     // genuinely written — an empty file, since the canned page carried no events.
     let _ = std::fs::remove_file(&export_path);
+}
+
+// ---------------------------------------------------------------------------------------
+// (6.4) The `Blobs` gate (protocol-amendments-gui-plan.md Task 19, spec §5.3)
+// ---------------------------------------------------------------------------------------
+
+/// spec §5.3's named test, and the second application of Global Constraint 6 ("the capability
+/// that gates an affordance gates every inbound datum whose only use is that affordance"): a
+/// `stream/event` carrying a `ContentBlock::Image` arrives under `EventStream`, which IS
+/// served here — the event itself is legitimate — but `Blobs` is deliberately NOT advertised.
+/// The chat still renders the image as an inert placeholder (`ChatItem::User::images`), and
+/// nothing this update produces is a `blob/get` — there is no capability configuration in
+/// which fetching the bytes would be legitimate here, since v1 never fetches them at all (see
+/// `no_tui_code_path_emits_blob_get_in_either_capability_configuration`, right below).
+#[test]
+fn an_image_block_without_the_blobs_capability_renders_a_placeholder_and_fetches_nothing() {
+    fn frame(value: serde_json::Value) -> AppEvent {
+        AppEvent::Frame(serde_json::from_value(value).expect("canned frame"))
+    }
+
+    let connected = Connected {
+        capabilities: Capabilities {
+            served: vec![
+                Capability::Sessions,
+                Capability::Append,
+                Capability::EventStream,
+                Capability::Projection,
+                Capability::TurnExecution,
+                Capability::Models,
+            ],
+            not_yet_served: vec![
+                Capability::Blobs,
+                Capability::Steering,
+                Capability::Approvals,
+                Capability::Compaction,
+            ],
+        },
+        protocol_version: 0,
+        schema_version: 1,
+        server_version: "test".to_string(),
+        workspace: None,
+    };
+    let mut app = App::new(
+        Client::new(Vec::new()),
+        connected,
+        Box::new(FixedClock),
+        "/w".to_string(),
+        Vec::new(),
+    );
+
+    let effects = app.entry(false);
+    perform_effects(&mut app, effects); // session/create, id 1
+    let effects = app.update(frame(json!({
+        "jsonrpc": "2.0", "id": 1,
+        "result": {"type": "session_created", "summary": {
+            "id": "s1", "cwd": "/w", "model": "none",
+            "created_at": 0, "updated_at": 0, "next_seq": 0, "closed": false,
+            "parent": null, "forked_from": null,
+            "last_turn": null, "last_step": null, "hidden": false
+        }}
+    })));
+    perform_effects(&mut app, effects); // stream/subscribe, id 2
+    let effects = app.update(frame(json!({
+        "jsonrpc": "2.0", "id": 2,
+        "result": {"type": "subscribed", "session": "s1", "from_seq": 0}
+    })));
+    perform_effects(&mut app, effects);
+
+    let effects = app.update(frame(json!({
+        "jsonrpc": "2.0",
+        "method": "stream/event",
+        "params": {"session": "s1", "event": {
+            "seq": 0, "session": "s1", "at": 0,
+            "body": {"surface": {"type": "user_message",
+                "step": {"turn": 0, "step": 0}, "slot": 0, "origin": "human",
+                "content": [
+                    {"type": "text", "text": "check this out"},
+                    {"type": "image", "hash": "deadbeef", "mime": "image/png",
+                     "width": 800, "height": 600}
+                ]}}
+        }}
+    })));
+
+    assert!(
+        effects
+            .iter()
+            .all(|e| !matches!(e, Effect::Send(Request::GetBlob { .. }))),
+        "an image block must never provoke a blob/get, Blobs served or not: {effects:?}"
+    );
+
+    let placeholder_rendered = app.chat().items().iter().any(|item| match item {
+        ChatItem::User { images, .. } => images
+            .iter()
+            .any(|i| i.mime == "image/png" && i.width == 800 && i.height == 600),
+        _ => false,
+    });
+    assert!(
+        placeholder_rendered,
+        "the image must still render as a placeholder in the chat: {:?}",
+        app.chat().items()
+    );
+}
+
+/// Task 19's gate, checked STRUCTURALLY rather than by sampling a few `App` states (a
+/// sampled test proves only that the states it tried never emit `blob/get`, never that no
+/// state can): this crate's own `src/` has no code path that could construct
+/// `Request::GetBlob` at all — in any capability configuration. v1 renders a
+/// `ContentBlock::Image` as an inert placeholder only (`ChatItem`'s own image affordance,
+/// Task 19) and never fetches the bytes; the fetch half of spec §5.3's `Blobs` row belongs
+/// to the web client (stage 5), not this crate.
+#[test]
+fn no_tui_code_path_emits_blob_get_in_either_capability_configuration() {
+    fn scan_dir(dir: &Path, hits: &mut Vec<String>) {
+        for entry in std::fs::read_dir(dir).expect("read_dir on a crate's own src/ never fails") {
+            let entry = entry.expect("dir entry");
+            let path = entry.path();
+            if path.is_dir() {
+                scan_dir(&path, hits);
+            } else if path.extension().is_some_and(|ext| ext == "rs") {
+                let contents = std::fs::read_to_string(&path)
+                    .unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
+                if contents.contains("GetBlob") {
+                    hits.push(path.display().to_string());
+                }
+            }
+        }
+    }
+
+    let src_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut hits = Vec::new();
+    scan_dir(&src_dir, &mut hits);
+    assert!(
+        hits.is_empty(),
+        "no file under crates/tui/src may name Request::GetBlob — the TUI must never emit \
+         blob/get in any capability configuration (spec §5.3): found it in {hits:?}"
+    );
 }
 
 // ---------------------------------------------------------------------------------------
@@ -1504,6 +1649,7 @@ impl Provider for ScriptedProvider {
         &self,
         ctx: &ModelContext,
         _params: &RequestParams,
+        _blobs: &dyn hephaestus_events::BlobSource,
     ) -> Result<ShapedRequest, ProviderError> {
         if let WhenExhausted::KeepPolling {
             end_when_context_mentions: Some(needle),
@@ -2024,7 +2170,7 @@ fn enter_mid_turn_steers_the_running_turn_and_the_drain_reconciles_the_echo() {
     assert!(
         matches!(
             harness.app.chat().last(),
-            Some(ChatItem::User { text, echo: EchoState::Pending }) if text == STEER
+            Some(ChatItem::User { text, echo: EchoState::Pending, .. }) if text == STEER
         ),
         "the local echo rendered immediately: {:?}",
         harness.app.chat().last()
