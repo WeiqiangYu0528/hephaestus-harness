@@ -15,9 +15,32 @@
 import type { ReactElement } from "react";
 
 import type { AnsiLine, ChatImage, ChatItem } from "../runtime/store";
-import { renderAnsi } from "../runtime/store";
+import { escapedNoticeFor, renderAnsi, sanitize, turnNoteText } from "../runtime/store";
 import type { ShadowCause } from "../wire/generated/ShadowCause";
 import { ToolCard } from "./ToolCard";
+
+/** Task 12 (spec §7.3): assistant/user message text is `prose` -- S1/S3(-ZWJ) still apply (a
+ * bidi override or a covert zero-width channel is exactly as much a lie in a chat message as in
+ * a tool argument), but S4/S5 do not (`\r`/ESC stay untouched for `renderAnsi` below to own, and
+ * ordinary non-ASCII prose is the expected case, not a warning -- see `sanitize.ts`'s own header
+ * doc for why competing with `renderAnsi` for the same bytes would be actively wrong here). The
+ * sanitizer runs FIRST, so `renderAnsi`'s CSI/color parsing sees the same bytes it always did;
+ * escaping a bidi/zero-width codepoint never forms or breaks a `\x1b[...m` sequence, since
+ * neither is a character an SGR grammar consumes. */
+function ProseText({ text }: { readonly text: string }): ReactElement {
+  const { text: safe, flags } = sanitize(text, "prose");
+  const notice = escapedNoticeFor(flags);
+  return (
+    <>
+      <AnsiText text={safe} />
+      {notice !== null ? (
+        <p role="note" data-sanitize-flag="escaped">
+          {notice}
+        </p>
+      ) : null}
+    </>
+  );
+}
 
 /** An `INERT placeholder` line per image (coordinator addendum's Ruling for v1, Task 10/11
  * batch): name/dimensions only, no `<img>`, no fetch -- this client never calls `blob/get`
@@ -83,7 +106,7 @@ type Renderers = { readonly [K in ChatItem["kind"]]: (item: Extract<ChatItem, { 
 const RENDER: Renderers = {
   user: (item) => (
     <div role="listitem" data-chat-kind="user" data-echo={item.echo}>
-      <strong>you</strong> <AnsiText text={item.text} />
+      <strong>you</strong> <ProseText text={item.text} />
       {item.echo === "pending" ? <span aria-hidden="true"> …</span> : null}
       {item.echo === "failed" ? <span role="alert"> (not delivered)</span> : null}
       <ImagePlaceholders images={item.images} />
@@ -91,7 +114,7 @@ const RENDER: Renderers = {
   ),
   origin_note: (item) => (
     <div role="listitem" data-chat-kind="origin_note">
-      <em>[{item.origin}]</em> <AnsiText text={item.text} />
+      <em>[{item.origin}]</em> <ProseText text={item.text} />
       <ImagePlaceholders images={item.images} />
     </div>
   ),
@@ -99,10 +122,12 @@ const RENDER: Renderers = {
     <div role="listitem" data-chat-kind="assistant">
       {item.thinking.length > 0 ? (
         <p>
-          <em>{item.thinking}</em>
+          <em>
+            <ProseText text={item.thinking} />
+          </em>
         </p>
       ) : null}
-      <AnsiText text={item.text} />
+      <ProseText text={item.text} />
       <ImagePlaceholders images={item.images} />
     </div>
   ),
@@ -110,10 +135,12 @@ const RENDER: Renderers = {
     <div role="listitem" data-chat-kind="streaming" aria-busy="true">
       {item.thinking.length > 0 ? (
         <p>
-          <em>{item.thinking}</em>
+          <em>
+            <ProseText text={item.thinking} />
+          </em>
         </p>
       ) : null}
-      {item.text.length > 0 ? <AnsiText text={item.text} /> : <span aria-hidden="true">…</span>}
+      {item.text.length > 0 ? <ProseText text={item.text} /> : <span aria-hidden="true">…</span>}
     </div>
   ),
   tool: (item) => (
@@ -127,28 +154,33 @@ const RENDER: Renderers = {
     </div>
   ),
   compacted: (item) => (
+    // `strict` (Task 12): `causeText` embeds a server-authored model name or filesystem path
+    // for two of its three causes.
     <div role="listitem" data-chat-kind="compacted">
-      context compacted ({causeText(item.cause)})
+      context compacted ({sanitize(causeText(item.cause), "strict").text})
     </div>
   ),
   turn_note: (item) => (
-    <div role="listitem" data-chat-kind="turn_note">
-      turn ended: {item.reason}
+    <div role="listitem" data-chat-kind="turn_note" data-turn-end-reason={item.reason}>
+      {turnNoteText(item.reason)}
     </div>
   ),
   notice: (item) => (
     <div role="listitem" data-chat-kind="notice">
-      {item.text}
+      {sanitize(item.text, "strict").text}
     </div>
   ),
   warning: (item) => (
+    // `strict` (Task 12): every one of these strings originates from a journal event's own
+    // server-authored `error`/`detail` field -- "every error message" is one of Task 12's own
+    // named `strict` surfaces, verbatim.
     <div role="listitem" data-chat-kind="warning">
-      <span role="alert">{item.text}</span>
+      <span role="alert">{sanitize(item.text, "strict").text}</span>
     </div>
   ),
   error: (item) => (
     <div role="listitem" data-chat-kind="error">
-      <span role="alert">{item.error.message}</span>
+      <span role="alert">{sanitize(item.error.message, "strict").text}</span>
     </div>
   ),
 };

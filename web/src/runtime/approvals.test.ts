@@ -1,0 +1,335 @@
+import { describe, expect, it } from "vitest";
+
+import {
+  ARGUMENT_BLOCK_STYLE,
+  answerFront,
+  argumentLines,
+  decisionForKey,
+  decisionForKeyEvent,
+  decisionLabel,
+  dismissDecided,
+  initialApprovalQueue,
+  requestApproval,
+  resolveApproval,
+  wrap,
+} from "./approvals";
+import type { ApprovalQueue, KeyModifiers, PendingApproval } from "./approvals";
+import type { ApprovalDecision } from "../wire/generated/ApprovalDecision";
+import type { ApprovalId } from "../wire/generated/ApprovalId";
+import type { ApprovalPrompt } from "../wire/generated/ApprovalPrompt";
+import type { SessionId } from "../wire/generated/SessionId";
+import type { ToolCallId } from "../wire/generated/ToolCallId";
+
+function approvalId(n: number): ApprovalId {
+  return n as ApprovalId;
+}
+
+function sessionId(id: string): SessionId {
+  return id as SessionId;
+}
+
+function prompt(call: string, name = "bash", args: unknown = { command: "date" }): ApprovalPrompt {
+  return { call: call as ToolCallId, name, args, summary: "not on the v1 allowlist", policy: "tool-policy" };
+}
+
+function pending(approval: number, call: string): PendingApproval {
+  return { approval: approvalId(approval), session: sessionId("s1"), prompt: prompt(call) };
+}
+
+describe("requestApproval (the inbound gate, request side)", () => {
+  it("refuses loudly and never queues when Approvals is unserved", () => {
+    const outcome = requestApproval(initialApprovalQueue(), approvalId(0), sessionId("s1"), prompt("toolu_9"), false);
+    expect(outcome.queue).toEqual([]);
+    expect(outcome.banner).not.toBeNull();
+    expect(outcome.banner).toContain("Approvals");
+    expect(outcome.banner).toContain("without advertising");
+  });
+
+  it("queues at the tail when Approvals is served", () => {
+    const outcome = requestApproval(initialApprovalQueue(), approvalId(0), sessionId("s1"), prompt("toolu_9"), true);
+    expect(outcome.banner).toBeNull();
+    expect(outcome.queue).toEqual([pending(0, "toolu_9")]);
+  });
+
+  it("a second request queues behind the first rather than overwriting it", () => {
+    const first = requestApproval(initialApprovalQueue(), approvalId(0), sessionId("s1"), prompt("toolu_9"), true);
+    const second = requestApproval(first.queue, approvalId(1), sessionId("s1"), prompt("toolu_10"), true);
+    expect(second.queue).toEqual([pending(0, "toolu_9"), pending(1, "toolu_10")]);
+  });
+});
+
+describe("resolveApproval (the inbound gate, resolved side)", () => {
+  it("refuses loudly and changes NO dialog state when Approvals is unserved", () => {
+    const queue: ApprovalQueue = [pending(0, "toolu_9")];
+    const outcome = resolveApproval(queue, approvalId(0), false);
+    expect(outcome.banner).not.toBeNull();
+    expect(outcome.banner).toContain("Approvals");
+    expect(outcome.queue).toEqual(queue);
+    expect(outcome.wasOpen).toBe(false);
+  });
+
+  it("dismisses exactly the matching id when Approvals is served, and reports it was open", () => {
+    const queue: ApprovalQueue = [pending(0, "toolu_9"), pending(1, "toolu_10")];
+    const outcome = resolveApproval(queue, approvalId(0), true);
+    expect(outcome.queue).toEqual([pending(1, "toolu_10")]);
+    expect(outcome.wasOpen).toBe(true);
+    expect(outcome.banner).toBeNull();
+  });
+
+  it("dismissing a QUEUED (not-yet-open) id is silent -- wasOpen is false", () => {
+    const queue: ApprovalQueue = [pending(0, "toolu_9"), pending(1, "toolu_10")];
+    const outcome = resolveApproval(queue, approvalId(1), true);
+    expect(outcome.queue).toEqual([pending(0, "toolu_9")]);
+    expect(outcome.wasOpen).toBe(false);
+  });
+
+  it("an unknown id is a silent no-op, never a banner or a throw", () => {
+    const queue: ApprovalQueue = [pending(0, "toolu_9")];
+    const outcome = resolveApproval(queue, approvalId(99), true);
+    expect(outcome.queue).toEqual(queue);
+    expect(outcome.wasOpen).toBe(false);
+    expect(outcome.banner).toBeNull();
+  });
+});
+
+describe("dismissDecided (an ApprovalDecided journal event, case (b) of spec §7.5)", () => {
+  it("removes the matching call and reports whether it was the open (front) one", () => {
+    const queue: ApprovalQueue = [pending(0, "toolu_9"), pending(1, "toolu_10")];
+    const front = dismissDecided(queue, "toolu_9" as ToolCallId);
+    expect(front.queue).toEqual([pending(1, "toolu_10")]);
+    expect(front.wasOpen).toBe(true);
+
+    const queued = dismissDecided(queue, "toolu_10" as ToolCallId);
+    expect(queued.queue).toEqual([pending(0, "toolu_9")]);
+    expect(queued.wasOpen).toBe(false);
+  });
+
+  it("an unknown call is a silent no-op", () => {
+    const queue: ApprovalQueue = [pending(0, "toolu_9")];
+    const outcome = dismissDecided(queue, "toolu_unknown" as ToolCallId);
+    expect(outcome.queue).toEqual(queue);
+    expect(outcome.wasOpen).toBe(false);
+  });
+});
+
+describe("answerFront", () => {
+  it("null on an empty queue", () => {
+    expect(answerFront(initialApprovalQueue())).toBeNull();
+  });
+
+  it("pops the front and opens the next merely by index 0 changing", () => {
+    const queue: ApprovalQueue = [pending(0, "toolu_9"), pending(1, "toolu_10")];
+    const outcome = answerFront(queue);
+    expect(outcome).not.toBeNull();
+    expect(outcome?.approval).toEqual(approvalId(0));
+    expect(outcome?.queue).toEqual([pending(1, "toolu_10")]);
+  });
+});
+
+describe("decisionLabel", () => {
+  it("covers all five ApprovalDecision values with a distinct label", () => {
+    const decisions: ApprovalDecision[] = ["allow_once", "allow_always", "deny", "cancelled", "timed_out"];
+    const labels = decisions.map(decisionLabel);
+    expect(new Set(labels).size).toBe(5);
+    expect(decisionLabel("allow_once")).toBe("allowed once");
+    expect(decisionLabel("allow_always")).toBe("allowed always");
+    expect(decisionLabel("deny")).toBe("denied");
+    expect(decisionLabel("cancelled")).toBe("cancelled");
+    expect(decisionLabel("timed_out")).toBe("timed out");
+  });
+});
+
+describe("decisionForKey (the four-key vocabulary, Constraint 2's outbound half)", () => {
+  it("maps a/A/d/Escape and nothing else", () => {
+    expect(decisionForKey("a")).toBe("allow_once");
+    expect(decisionForKey("A")).toBe("allow_always");
+    expect(decisionForKey("d")).toBe("deny");
+    expect(decisionForKey("Escape")).toBe("deny");
+  });
+
+  it("every other key is a quiet no-op, including Enter and the D/Ctrl+Enter variants", () => {
+    for (const key of ["Enter", "D", "Tab", " ", "Backspace", "1", "y", "n", "Y", "N"]) {
+      expect(decisionForKey(key)).toBeNull();
+    }
+  });
+});
+
+// THE EXHAUSTIVE KEY×MODIFIER SWEEP (Global Constraint 2:
+// `approvals_unserved_produces_no_approval_effect_for_any_key`, `app.rs:2157`, restated for a
+// browser's own modifier vocabulary): swept over every letter, digit, and a representative set
+// of special keys, crossed with every one of the eight Ctrl/Meta/Alt modifier combinations --
+// proving "no key on EITHER path" rather than "not these four keys we happened to think of".
+const NO_MODIFIERS: KeyModifiers = { ctrl: false, meta: false, alt: false };
+const ALL_MODIFIER_COMBINATIONS: readonly KeyModifiers[] = [
+  { ctrl: false, meta: false, alt: false },
+  { ctrl: true, meta: false, alt: false },
+  { ctrl: false, meta: true, alt: false },
+  { ctrl: false, meta: false, alt: true },
+  { ctrl: true, meta: true, alt: false },
+  { ctrl: true, meta: false, alt: true },
+  { ctrl: false, meta: true, alt: true },
+  { ctrl: true, meta: true, alt: true },
+];
+const ALL_LETTERS = Array.from({ length: 26 }, (_, i) => String.fromCharCode(97 + i)); // a..z
+const ALL_DIGITS = Array.from({ length: 10 }, (_, i) => String(i));
+const SPECIAL_KEYS = [
+  "Enter",
+  "Tab",
+  " ",
+  "Backspace",
+  "Delete",
+  "ArrowUp",
+  "ArrowDown",
+  "ArrowLeft",
+  "ArrowRight",
+  "Home",
+  "End",
+  "PageUp",
+  "PageDown",
+  "F1",
+  "Shift",
+  "Control",
+  "Meta",
+  "Alt",
+  "CapsLock",
+  "Insert",
+];
+const EVERY_SWEPT_KEY = [
+  ...ALL_LETTERS,
+  ...ALL_LETTERS.map((l) => l.toUpperCase()),
+  ...ALL_DIGITS,
+  ...SPECIAL_KEYS,
+  "Escape",
+];
+
+describe("decisionForKeyEvent (the exhaustive key×modifier sweep)", () => {
+  it("with no modifiers: ONLY a/A/d/Escape produce a decision -- every other swept key is null", () => {
+    const decisionKeys = new Set(["a", "A", "d", "Escape"]);
+    for (const key of EVERY_SWEPT_KEY) {
+      const decision = decisionForKeyEvent(key, NO_MODIFIERS);
+      if (decisionKeys.has(key)) {
+        expect(decision, `${key} with no modifiers`).not.toBeNull();
+      } else {
+        expect(decision, `${key} with no modifiers`).toBeNull();
+      }
+    }
+  });
+
+  it("with ANY of Ctrl/Meta/Alt held, EVERY key -- including a/A/d/Escape -- produces no decision", () => {
+    const modifiedCombinations = ALL_MODIFIER_COMBINATIONS.filter((m) => m.ctrl || m.meta || m.alt);
+    for (const modifiers of modifiedCombinations) {
+      for (const key of [...EVERY_SWEPT_KEY, "a", "A", "d", "Escape"]) {
+        expect(decisionForKeyEvent(key, modifiers), `${key} with ${JSON.stringify(modifiers)}`).toBeNull();
+      }
+    }
+  });
+
+  it("Ctrl+C specifically produces no decision, leaving the browser's own copy untouched", () => {
+    expect(decisionForKeyEvent("c", { ctrl: true, meta: false, alt: false })).toBeNull();
+    expect(decisionForKeyEvent("c", { ctrl: false, meta: true, alt: false })).toBeNull();
+  });
+
+  it("Shift is NOT blocked -- Shift+a (event.key 'A') still allows-always, exactly like a bare 'A'", () => {
+    // Shift is not modeled in KeyModifiers at all (by design, see the function's own doc): a
+    // real keyboard's Shift+a already arrives as `event.key === "A"`, which `decisionForKey`
+    // maps on its own. This test exists to make that omission a DELIBERATE, checked fact.
+    expect(decisionForKeyEvent("A", NO_MODIFIERS)).toBe("allow_always");
+  });
+});
+
+/** The reassembly property `wrap` actually promises (the TUI's `wrap_never_drops_a_character`,
+ * restated for a wrapper that also hard-splits mid-token): every NON-WHITESPACE character of the
+ * input appears, in order, somewhere in the output -- word-wrapping only ever changes how much
+ * horizontal whitespace separates tokens, never which tokens exist. Collapsing all whitespace on
+ * both sides before comparing is what makes this robust to a hard-split line boundary landing
+ * where the original text had no space at all. */
+function nonWhitespace(text: string): string {
+  return text.replace(/\s+/g, "");
+}
+
+describe("wrap (S7: nothing truncates)", () => {
+  it("reassembles to the original text verbatim -- the whole-bash-command property", () => {
+    const command = 'curl -s --max-time 10 "https://wttr.in/Vancouver?format=j1"';
+    const lines = wrap(command, 20);
+    expect(nonWhitespace(lines.join(""))).toBe(nonWhitespace(command));
+    for (const line of lines) {
+      expect(Array.from(line).length).toBeLessThanOrEqual(20);
+    }
+  });
+
+  it("a very long command's tail is still present after wrapping (never ellipsised)", () => {
+    const long = `bash -c ${"x".repeat(450)}`;
+    const lines = wrap(long, 40);
+    expect(nonWhitespace(lines.join(""))).toBe(nonWhitespace(long));
+    expect(lines.join("\n")).toContain("x".repeat(10)); // the tail survived, unabridged
+    expect(lines.some((l) => l.includes("…"))).toBe(false);
+  });
+
+  it("hard-splits a single token wider than the whole width (a URL, a base64 blob)", () => {
+    const url = "https://example.com/" + "a".repeat(100);
+    const lines = wrap(url, 20);
+    expect(lines.length).toBeGreaterThan(1);
+    expect(lines.join("")).toBe(url);
+    for (const line of lines) {
+      expect(Array.from(line).length).toBeLessThanOrEqual(20);
+    }
+  });
+
+  it("preserves a blank line rather than dropping it", () => {
+    expect(wrap("", 20)).toEqual([""]);
+  });
+});
+
+describe("argumentLines (the WHAT, per tool, spec §7.2 item 2)", () => {
+  it("bash shows its whole command, wrapped", () => {
+    const lines = argumentLines("bash", { command: "echo hi" }, 40);
+    expect(lines.join(" ")).toBe("echo hi");
+  });
+
+  it("read/write/edit show their path", () => {
+    expect(argumentLines("read", { path: "/etc/hosts" }, 40).join(" ")).toBe("/etc/hosts");
+    expect(argumentLines("write", { path: "/tmp/x" }, 40).join(" ")).toBe("/tmp/x");
+    expect(argumentLines("edit", { path: "/tmp/y" }, 40).join(" ")).toBe("/tmp/y");
+  });
+
+  // Test 9: a malformed bash call (missing "command") degrades to pretty JSON, never an empty
+  // box -- honest for a tool this client cannot summarize any other way.
+  it("a bash call whose command key is missing degrades to pretty JSON, not an empty box", () => {
+    const lines = argumentLines("bash", { notCommand: "oops" }, 60);
+    const rendered = lines.join("\n");
+    expect(rendered.length).toBeGreaterThan(0);
+    expect(rendered).toContain("notCommand");
+    expect(rendered).toContain("oops");
+  });
+
+  it("a bash call whose command is not a string also degrades to pretty JSON", () => {
+    const lines = argumentLines("bash", { command: 42 }, 60);
+    expect(lines.join("\n")).toContain("42");
+  });
+
+  it("an unknown tool name falls back to pretty JSON, never throws", () => {
+    const lines = argumentLines("some_future_tool", { anything: [1, 2, 3] }, 60);
+    expect(lines.join("\n")).toContain("anything");
+  });
+});
+
+describe("ARGUMENT_BLOCK_STYLE (the CSS ruling, asserted against the style object itself)", () => {
+  it("wraps and never ellipsises or clamps -- the two unconditionally-forbidden properties", () => {
+    expect(ARGUMENT_BLOCK_STYLE.whiteSpace).toBe("pre-wrap");
+    expect(ARGUMENT_BLOCK_STYLE.overflowWrap).toBe("anywhere");
+    expect("textOverflow" in ARGUMENT_BLOCK_STYLE).toBe(false);
+    expect("WebkitLineClamp" in ARGUMENT_BLOCK_STYLE).toBe(false);
+    expect("webkitLineClamp" in ARGUMENT_BLOCK_STYLE).toBe(false);
+  });
+
+  it("the ruling read literally: a maxHeight is only ever paired with a REAL scrollbar", () => {
+    // "no max-height WITHOUT a visible scrollbar" forbids the COMBINATION, not maxHeight alone --
+    // if this object ever declares one, `overflow`/`overflowY` must be "auto" or "scroll" (never
+    // "hidden"/"visible", which would silently clip with no way to reach the rest).
+    const style: Record<string, unknown> = ARGUMENT_BLOCK_STYLE;
+    if ("maxHeight" in style) {
+      const overflow = style.overflowY ?? style.overflow;
+      expect(["auto", "scroll"]).toContain(overflow);
+    }
+  });
+});

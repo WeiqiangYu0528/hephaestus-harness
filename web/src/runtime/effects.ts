@@ -18,6 +18,13 @@ export interface EffectContext {
    * `onRouted` callback, exactly the way `Client::send` and `Client::route` are two separate
    * calls in `crates/tui/src/client.rs` rather than one blocking round trip. */
   sendRequest(body: RequestBody): void;
+  /** Writes one CONTROL request to the wire (Task 13/14's own small necessary widening of this
+   * file -- neither task's own file list names `runtime/effects.ts`, but Constraint 20's
+   * `send_control` `Effect` variant has nowhere else to be carried out): `main.tsx` wires this
+   * to `ConnectionRuntime.sendControl`, which never refuses on an occupied slot (Global
+   * Constraint 7). The reply arrives later as a `control_reply` `AppEvent`, routed by method
+   * name rather than by which of `Slot`'s two internal lists actually matched it. */
+  sendControl(body: RequestBody): void;
 }
 
 export function performEffect(effect: Effect, context: EffectContext): void {
@@ -27,6 +34,9 @@ export function performEffect(effect: Effect, context: EffectContext): void {
       return;
     case "send_request":
       context.sendRequest(effect.body);
+      return;
+    case "send_control":
+      context.sendControl(effect.body);
       return;
     default:
       assertNever(effect);

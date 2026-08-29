@@ -6,11 +6,13 @@ import { ConnectionRuntime, clientIdentity, openSocket, socketUrl, subprotocols 
 import type { Socket } from "./runtime/connection";
 import { performEffect } from "./runtime/effects";
 import { readSecret } from "./runtime/secret";
+import { isControlMethod } from "./runtime/slot";
 import { createStore } from "./runtime/store";
 import type { ConnectAttempt } from "./runtime/supervisor";
 import { Supervisor, realClock } from "./runtime/supervisor";
 import { wireWakeups } from "./runtime/wakeups";
 import { App } from "./ui/App";
+import { assertNever } from "./wire/assertNever";
 
 // The build stamp (spec §2.3): the short git rev plus the Vite build timestamp, computed once
 // in `vite.config.ts` and exposed here via Vite's ordinary `import.meta.env.VITE_*` mechanism.
@@ -53,6 +55,12 @@ const store = createStore((effect) => {
   performEffect(effect, {
     reconnect: () => supervisor?.retryNow(),
     sendRequest: (body) => currentRuntime?.send(body),
+    // Task 13/14's own small necessary widening of this file (neither task's own file list
+    // names `main.tsx`, but Constraint 17 -- "components never construct transports... one
+    // construction site" -- leaves this composition root as the only place that can reach
+    // `ConnectionRuntime.sendControl` at all): the CONTROL path's send, never refused by an
+    // occupied slot (Global Constraint 7).
+    sendControl: (body) => currentRuntime?.sendControl(body),
   });
 });
 
@@ -82,16 +90,42 @@ function connectAttempt(sessionSecret: string): ConnectAttempt {
       onOpen: () => result.onOpen?.(),
       onRouted: (routed) => {
         if (routed.type === "notification") {
-          if (routed.value.method === "stream/event") {
-            store.dispatch({ type: "stream_event", event: routed.value.params.event });
+          switch (routed.value.method) {
+            case "stream/event":
+              store.dispatch({ type: "stream_event", event: routed.value.params.event });
+              return;
+            case "approval/request":
+              store.dispatch({
+                type: "approval_request",
+                approval: routed.value.params.approval,
+                session: routed.value.params.session,
+                request: routed.value.params.request,
+              });
+              return;
+            case "approval/resolved":
+              store.dispatch({
+                type: "approval_resolved_notification",
+                approval: routed.value.params.approval,
+                session: routed.value.params.session,
+              });
+              return;
+            default:
+              assertNever(routed.value);
           }
-          // `approval/request`/`approval/resolved` are Task 13's own territory -- unreachable
-          // from this batch's code paths (this client never advertises interest in
-          // `Approvals`), so there is nothing to dispatch for them yet.
           return;
         }
         if (routed.type === "reply") {
-          store.dispatch({ type: "rpc_reply", outcome: routed.outcome });
+          // Task 13/14's own small necessary widening of this file: a reply's `pending.method`
+          // is how a CONTROL reply is told apart from an ORDINARY one -- `Slot.route` (Global
+          // Constraint 7) already matched the main slot or the control list before handing this
+          // back, but it does not itself carry which list matched, only the method name that
+          // was in it. `isControlMethod` is `client.rs:1150-1152`'s own three-method set,
+          // already ported to `runtime/slot.ts` for `Slot` itself to use the same way.
+          if (isControlMethod(routed.pending.method)) {
+            store.dispatch({ type: "control_reply", method: routed.pending.method, outcome: routed.outcome });
+          } else {
+            store.dispatch({ type: "rpc_reply", outcome: routed.outcome });
+          }
           return;
         }
         // `Stray`: a response naming an id this client never sent, or already resolved.

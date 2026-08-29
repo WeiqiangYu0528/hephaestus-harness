@@ -20,6 +20,7 @@ export {
   initialState,
   noComposerNoticeFor,
   turnExecutionServed,
+  turnNoteText,
 } from "./reducer";
 export type { ChatImage, ChatItem, EchoState, ToolCard, ToolCardState } from "../projection/chat";
 export { entryNoticeFor } from "./entry";
@@ -28,6 +29,25 @@ export { entryNoticeFor } from "./entry";
 // (`UI_RUNTIME_ALLOWED_MODULES`), exactly like every other pure selector on this page.
 export type { AnsiLine, AnsiSegment } from "../projection/ansi";
 export { CURSOR_CONTROL_NOTICE, renderAnsi } from "../projection/ansi";
+// Task 12's own small necessary widening of this file (the same shape as `renderAnsi`'s row
+// above, and the same precedent Task 9's `SupervisorDeps` widening set for this exact
+// situation): `sanitize`/`NON_ASCII_WARNING`/`escapedNoticeFor` are VALUES `ui/ToolCard.tsx` and
+// `ui/ApprovalTakeover.tsx` both need to call, and `Sanitized`/`SanitizeFlags`/`SanitizeProfile`
+// are the types the approval panel's props are branded with (Task 13's own ruling) -- neither
+// task's own file list names `runtime/store.ts`, but Constraint 14's `ui/` row leaves no other
+// legal path for a `projection/` VALUE to reach `ui/` at all.
+export type { SanitizeFlags, SanitizeProfile, Sanitized } from "../projection/sanitize";
+export { NON_ASCII_WARNING, escapedNoticeFor, mergeSanitizeFlags, sanitize } from "../projection/sanitize";
+// Task 13's own approval-queue domain: `ui/ApprovalTakeover.tsx` needs the queue's own type and
+// every pure decision/rendering helper `runtime/approvals.ts` computes -- re-exported here for
+// the same Constraint-14 reason as the `sanitize` row above (this file is the only legal path a
+// `runtime/` VALUE has into `ui/`).
+export type { ApprovalQueue, PendingApproval } from "./approvals";
+export { ARGUMENT_BLOCK_STYLE, argumentLines, decisionForKey, decisionForKeyEvent, decisionLabel, singleArgumentText, wrap } from "./approvals";
+export type { KeyModifiers } from "./approvals";
+// Task 14's own steering/interrupt domain, the same shape again.
+export { ONE_TURN_AT_A_TIME_PLACEHOLDER, escapeIntent, steeringServed } from "./steering";
+export type { EscapeIntent } from "./steering";
 
 export interface Store {
   /** Referentially stable across a no-op notification tick: `useSyncExternalStore`'s

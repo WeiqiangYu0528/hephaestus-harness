@@ -65,7 +65,15 @@ function isApprovalIdShaped(value: unknown): value is ApprovalId {
 function isApprovalPromptShaped(value: unknown): value is ApprovalPrompt {
   return (
     isRecord(value) &&
-    typeof value.call === "number" &&
+    // BUG FOUND DURING TASK 13 (this codec accepted no consumer of `approval/request` before
+    // now, so this branch had never actually been exercised end to end): `call` is a
+    // `ToolCallId` (`wire/generated/ToolCallId.ts`'s `string & { brand }`), not a number --
+    // `ApprovalId` is the numeric one. The wrong check silently turned every real
+    // `approval/request` frame into a `BadFrame` that nothing renders yet (Constraint 26: a
+    // defect in an already-landed file, fixed here because it makes this task's own deliverable
+    // structurally non-functional, and reported in the completion report rather than left for a
+    // reviewer to rediscover).
+    typeof value.call === "string" &&
     typeof value.name === "string" &&
     "args" in value &&
     typeof value.summary === "string" &&

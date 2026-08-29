@@ -51,7 +51,20 @@ describe("dataAttributesFor", () => {
     expect(dataAttributesFor(stateWith({}))[DATA_ATTRIBUTES.echo]).toBe("none");
   });
 
-  it("never fabricates an approval -- Task 13 is out of this batch's scope", () => {
+  it("reports data-approval as none before any request has arrived", () => {
     expect(dataAttributesFor(stateWith({}))[DATA_ATTRIBUTES.approval]).toBe("none");
+  });
+
+  it("reports data-approval as open once a request is queued (Task 13's own small necessary widening of this file)", () => {
+    const state = stateWith({
+      approvals: [
+        {
+          approval: 0 as never,
+          session: "s1" as never,
+          prompt: { call: "toolu_1" as never, name: "bash", args: { command: "date" }, summary: "s", policy: "p" },
+        },
+      ],
+    });
+    expect(dataAttributesFor(state)[DATA_ATTRIBUTES.approval]).toBe("open");
   });
 });

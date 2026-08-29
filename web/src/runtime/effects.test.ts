@@ -4,7 +4,7 @@ import { performEffect } from "./effects";
 import type { EffectContext } from "./effects";
 
 function context(overrides: Partial<EffectContext> = {}): EffectContext {
-  return { reconnect: vi.fn(), sendRequest: vi.fn(), ...overrides };
+  return { reconnect: vi.fn(), sendRequest: vi.fn(), sendControl: vi.fn(), ...overrides };
 }
 
 describe("performEffect", () => {
@@ -19,5 +19,12 @@ describe("performEffect", () => {
     const body = { method: "models/list" as const, params: {} };
     performEffect({ type: "send_request", body }, context({ sendRequest }));
     expect(sendRequest).toHaveBeenCalledWith(body);
+  });
+
+  it("calls context.sendControl(body) for a `send_control` effect, Task 13/14's own addition", () => {
+    const sendControl = vi.fn();
+    const body = { method: "turn/interrupt" as const, params: { session: "s1" as never } };
+    performEffect({ type: "send_control", body }, context({ sendControl }));
+    expect(sendControl).toHaveBeenCalledWith(body);
   });
 });

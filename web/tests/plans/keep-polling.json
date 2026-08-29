@@ -1,0 +1,12 @@
+{
+  "turns": [
+    {
+      "steps": [],
+      "when_exhausted": {
+        "keep_polling": {
+          "end_when_context_mentions": "STEER-NEEDLE-7f3a2b"
+        }
+      }
+    }
+  ]
+}

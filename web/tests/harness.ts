@@ -168,14 +168,29 @@ export interface DaemonHandle {
 
 /** Spawns a fresh `scripted_daemon` against a brand-new temp database and `HEPH_STATE_DIR`,
  * parses its listening line, and returns a handle. `plan` defaults to `plans/echo.json`
- * (`{"turns": []}` -- Task 8's own milestone needs no session, let alone a turn). */
-export async function spawnDaemon(options?: { readonly plan?: string; readonly protocolVersion?: number }): Promise<DaemonHandle> {
+ * (`{"turns": []}` -- Task 8's own milestone needs no session, let alone a turn).
+ *
+ * `echo`: Task 13's own small necessary widening of this file (`web-client-plan.md`'s own file
+ * list does not name `tests/harness.ts` for Task 12/13/14, but flow 5 -- "an approval/request
+ * against a server that never advertised Approvals" -- has no other way to reach a REAL
+ * `v1_without_loop` daemon: `scripted_daemon`'s `--plan FILE` mode is `Server::with_controls`
+ * unconditionally, so it always advertises `v1_with_controls`, and only `--echo`
+ * (`Server::with_ingredients`, `crates/server/src/dispatch.rs`'s `EchoIngredients`) advertises
+ * the pre-split set this flow needs). Mutually exclusive with `plan`, mirroring
+ * `scripted_daemon`'s own `--echo`/`--plan` exclusivity. */
+export async function spawnDaemon(options?: {
+  readonly plan?: string;
+  readonly protocolVersion?: number;
+  readonly echo?: boolean;
+}): Promise<DaemonHandle> {
   const plan = options?.plan ?? DEFAULT_PLAN;
+  const echo = options?.echo ?? false;
   const dbPath = uniqueTempPath("db", "db");
   const stateDir = uniqueTempPath("state", "dir");
   mkdirSync(stateDir, { recursive: true });
 
-  const args = ["--db", dbPath, "--listen", "ws://127.0.0.1:0", "--plan", plan];
+  const modeArgs = echo ? ["--echo"] : ["--plan", plan];
+  const args = ["--db", dbPath, "--listen", "ws://127.0.0.1:0", ...modeArgs];
   if (options?.protocolVersion !== undefined) {
     args.push("--protocol-version", String(options.protocolVersion));
   }
@@ -204,7 +219,7 @@ export async function spawnDaemon(options?: { readonly plan?: string; readonly p
       await stopDaemon(child);
       child = spawn(
         SCRIPTED_DAEMON_BINARY,
-        ["--db", dbPath, "--listen", `ws://127.0.0.1:${capturedPort}`, "--plan", plan],
+        ["--db", dbPath, "--listen", `ws://127.0.0.1:${capturedPort}`, ...modeArgs],
         {
           cwd: REPO_ROOT,
           env: { ...process.env, HEPH_STATE_DIR: stateDir },
