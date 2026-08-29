@@ -15,20 +15,19 @@ const DATE_APPROVAL_PLAN = join(HERE, "..", "plans", "date-approval.json");
  * present in the arguments block only if nothing truncated it (S7). */
 const LONG_TAIL = "x".repeat(300);
 
+/** `date-approval.json`'s own scripted `bash` command opens with FOUR REAL TAB CHARACTERS
+ * between `date` and its trailing `#` comment -- the exact shape `wrap()` used to collapse into
+ * a single ASCII space (F4's own finding) before it was removed from the render path. Kept here
+ * as a real substring (not stripped, not re-derived) so the assertion below (F4 fix) is an
+ * EXACT, byte-for-byte containment check rather than the old whitespace-collapsed comparator:
+ * it can only pass if every one of the four tabs actually reached the DOM untouched. */
+const DATE_COMMAND_TAB_PREFIX = "date\t\t\t\t# ";
+
 async function submitAnything(page: import("@playwright/test").Page, text = "run the command"): Promise<void> {
   const composer = page.getByRole("textbox", { name: "message" });
   await expect(composer).toBeVisible();
   await composer.fill(text);
   await composer.press("Enter");
-}
-
-/** Strips whitespace (including the real newlines `wrap()`'s hard-split inserts every 100
- * columns, `ARGUMENT_WRAP_WIDTH`) before comparing -- the reassembly property this task's own
- * layer-1 suite proves against `wrap` directly (`approvals.test.ts`'s `nonWhitespace`), restated
- * here because a real wrapped `<pre>` breaks a naive contiguous-substring check across a line
- * a human would still read as one unbroken run of the same character. */
-function nonWhitespace(text: string): string {
-  return text.replace(/\s+/g, "");
 }
 
 test.describe("flow 3: allow -- the whole bash command reassembles verbatim", () => {
@@ -50,12 +49,17 @@ test.describe("flow 3: allow -- the whole bash command reassembles verbatim", ()
       // The WHAT, prominent: the tool name.
       await expect(page.locator('[data-approval-role="tool-name"]')).toContainText("bash");
 
-      // The arguments, in full: the tail survives, unabridged and un-ellipsised (S7). Checked
-      // whitespace-collapsed, since `wrap()` hard-splits a 300-character token onto several
-      // real lines at `ARGUMENT_WRAP_WIDTH` -- a human still reads it as one unbroken run.
+      // The arguments, in full: the tail survives, unabridged and un-ellipsised (S7), AND the
+      // leading whitespace survives EXACTLY (F4 fix, adversarial review 2026-08-29) -- the
+      // render path no longer calls `wrap()` at all (`ARGUMENT_BLOCK_STYLE`'s CSS does the only
+      // wrapping now, with zero rewriting), so both checks below are EXACT, byte-for-byte
+      // containment against the real DOM text, never a whitespace-collapsed comparator.
       const args = page.locator('[data-approval-role="arguments"]');
       await expect
-        .poll(async () => nonWhitespace((await args.textContent()) ?? ""))
+        .poll(async () => (await args.textContent()) ?? "")
+        .toContain(DATE_COMMAND_TAB_PREFIX); // all FOUR tabs, untouched -- wrap() used to collapse them to one space.
+      await expect
+        .poll(async () => (await args.textContent()) ?? "")
         .toContain(LONG_TAIL);
       await expect(args).not.toContainText("…");
 
@@ -70,6 +74,55 @@ test.describe("flow 3: allow -- the whole bash command reassembles verbatim", ()
       await expect(page.getByRole("textbox", { name: "message" })).toBeVisible();
 
       // The tool genuinely ran: the card resolves ok.
+      const card = page.locator('[data-tool-name="bash"]');
+      await expect(card).toHaveAttribute("data-tool-state", "ok");
+      await expect(root).toHaveAttribute("data-turn", "idle");
+    } finally {
+      await daemon.stop();
+    }
+  });
+});
+
+// F2 fix (HIGH, adversarial review 2026-08-29, batch W6): the key×modifier sweep
+// (`runtime/approvals.test.ts`'s `decisionForKeyEvent` describe) proves the PURE decision
+// function, but nothing previously proved `ApprovalTakeover`'s REAL `document.addEventListener`
+// listener actually reads `ctrlKey`/`metaKey`/`altKey` off a genuine `KeyboardEvent` -- a
+// mutation hardcoding those three modifiers to `false` inside the handler (this finding's own
+// example: `ApprovalTakeover.tsx:119`) survived every layer-1 test AND every existing e2e flow,
+// because none of them ever pressed a modified key against a REAL takeover. Ctrl+A/Cmd+A would
+// have answered the approval as "allow once" the instant that mutation landed.
+test.describe("flow 3b: modifier keys never answer a real takeover (F2)", () => {
+  test("Control+a and Meta+a are no-ops against the mounted takeover; a bare a still answers it", async ({ page }) => {
+    const daemon = await spawnDaemon({ plan: DATE_APPROVAL_PLAN });
+    try {
+      await page.goto(daemonUrl(daemon));
+      const root = page.locator("[data-conn]");
+      await expect(root).toHaveAttribute("data-conn", "connected");
+
+      await submitAnything(page);
+      await expect(root).toHaveAttribute("data-approval", "open");
+      const dialog = page.getByRole("dialog", { name: "approval required" });
+      await expect(dialog).toBeVisible();
+
+      // Ctrl+A ("select all" on most platforms) must not be read as "allow once" merely
+      // because `event.key` reports the same letter a bare `a` keypress would.
+      await page.keyboard.press("Control+a");
+      await expect(root).toHaveAttribute("data-approval", "open");
+      await expect(dialog).toBeVisible();
+
+      // Cmd+A (macOS "select all") -- the same claim, the other modifier.
+      await page.keyboard.press("Meta+a");
+      await expect(root).toHaveAttribute("data-approval", "open");
+      await expect(dialog).toBeVisible();
+
+      // A bare `a`, no modifiers, DOES answer it -- proving the listener is genuinely wired up
+      // (this test would pass VACUOUSLY if the takeover simply never read ANY key at all).
+      await page.keyboard.press("a");
+      await expect(root).toHaveAttribute("data-approval", "none");
+      await expect(dialog).toHaveCount(0);
+
+      // The tool genuinely ran (allow_once): finish the flow honestly rather than leaving a
+      // dangling turn.
       const card = page.locator('[data-tool-name="bash"]');
       await expect(card).toHaveAttribute("data-tool-state", "ok");
       await expect(root).toHaveAttribute("data-turn", "idle");

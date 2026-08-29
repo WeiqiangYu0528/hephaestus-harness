@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import { ONE_TURN_AT_A_TIME_PLACEHOLDER, escapeIntent, shouldSteer, steeringServed } from "./steering";
+import { ONE_TURN_AT_A_TIME_PLACEHOLDER, escapeIntent, shouldSteer, steeringServed, turnRunningPlaceholder } from "./steering";
 import type { Connected } from "./connection";
 import type { Capability } from "../wire/generated/Capability";
 
@@ -54,5 +54,23 @@ describe("escapeIntent (spec §6.3's table, web's inverted last-two order)", () 
 describe("ONE_TURN_AT_A_TIME_PLACEHOLDER", () => {
   it("states the v1 rule outright", () => {
     expect(ONE_TURN_AT_A_TIME_PLACEHOLDER).toContain("one turn at a time");
+  });
+});
+
+// F9 fix (design, adversarial review 2026-08-29): "it shows the queued line, the elapsed time,
+// and the rule." A pure function of the ONE fact `state.turnRunningSince` carries -- never
+// `Date.now()` (which `ui/Composer.tsx`'s render may not call at all, `react-hooks/purity`'s
+// own rule) -- so both branches are deterministic and testable with no clock at all.
+describe("turnRunningPlaceholder (F9: the rule plus when the turn started)", () => {
+  it("falls back to the bare rule sentence when nothing is known yet", () => {
+    expect(turnRunningPlaceholder(null)).toBe(ONE_TURN_AT_A_TIME_PLACEHOLDER);
+  });
+
+  it("names when the turn started, alongside the rule, when a start time is known", () => {
+    const startedAt = new Date("2026-08-29T15:04:12Z").getTime();
+    const placeholder = turnRunningPlaceholder(startedAt);
+    expect(placeholder).toContain(ONE_TURN_AT_A_TIME_PLACEHOLDER);
+    expect(placeholder).toContain(new Date(startedAt).toLocaleTimeString());
+    expect(placeholder).not.toBe(ONE_TURN_AT_A_TIME_PLACEHOLDER); // strictly more informative.
   });
 });

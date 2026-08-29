@@ -108,6 +108,37 @@ export interface AppState {
    * (`fail_pending_echo_matching`, matched by text, never "oldest") rather than the running
    * turn's own, older submit. */
   readonly steersInFlight: readonly string[];
+  /** F9 fix (design, adversarial review 2026-08-29): whether a turn is ACTUALLY running on the
+   * session right now, per the event stream's own `TurnStarted`/`TurnEnded` journal frames --
+   * `true` between the two, regardless of which CLIENT started it. Before this field existed,
+   * `data-turn` and every steer/interrupt decision were derived from `turn` alone (this
+   * client's own slot occupancy), which diverges the instant another connected tab starts a
+   * turn on the same session (fan-out): this tab would show idle, offer no Stop button, and let
+   * `Esc` do nothing, even though a turn genuinely IS running. `turnIsRunning` below is the
+   * single source of truth every caller should read instead of `turn` directly -- it ORs this
+   * field with `turn === "running"` so THIS client's own optimistic local echo (set the instant
+   * ITS OWN submit is dispatched, before any journal event could possibly have streamed back)
+   * keeps working exactly as before. */
+  readonly turnRunning: boolean;
+  /** The epoch-ms `Event.at` of the `TurnStarted` journal event that set {@link turnRunning}
+   * `true` -- `null` whenever it is `false`. A wire-sourced timestamp, never `Date.now()`
+   * (Global Constraint 20: the reducer stays pure) -- `ui/Composer.tsx` is where "elapsed since
+   * then" gets computed against a real clock, at RENDER time, which is a presentation concern,
+   * not reducer state. */
+  readonly turnRunningSince: number | null;
+}
+
+/** THE single source of truth for "is a turn running right now" (F9 fix): the union of this
+ * client's OWN optimistic slot occupancy (`turn === "running"`, true the instant THIS client's
+ * own `turn/submit` is dispatched, before any event could have streamed back) and the
+ * event-stream-derived {@link AppState.turnRunning} (true for ANY running turn on the session,
+ * including one started by another connected client). Every caller that used to read `turn`
+ * directly for a "is a turn happening" decision (`shouldSteer`'s condition, `interrupt_turn`'s
+ * gate, `data-turn`, the Stop button) now reads this instead -- `turn` alone stays reachable for
+ * the one thing it is still authoritative for: whether THIS client's own ordinary slot is free
+ * to send another `turn/submit` (the queue-vs-submit branch). */
+export function turnIsRunning(state: Pick<AppState, "turn" | "turnRunning">): boolean {
+  return state.turn === "running" || state.turnRunning;
 }
 
 export type AppEvent =
@@ -206,6 +237,19 @@ export function approvalsServed(connected: Connected | null): boolean {
   return connected !== null && connected.capabilities.served.includes("approvals");
 }
 
+/** F6 fix (MEDIUM, adversarial review 2026-08-29): `ui/App.tsx`'s Stop-button gate
+ * (`state.turn === "running" && steeringServed(state.connected)`) used to be computed inline in
+ * JSX, which no layer-1 test could reach at all -- every e2e steering flow runs `--plan` (where
+ * `Steering` is ALWAYS served), so the `steeringServed` half of the condition was pinned by
+ * nothing; a mutation deleting it (or hardcoding it `true`) survived every existing test.
+ * Extracted here, named, and exported, exactly like every other `*Served`/gate predicate in this
+ * file, so both halves of the AND are independently testable with no DOM at all. Uses
+ * {@link turnIsRunning} (F9), not `state.turn` alone, so a bystander tab correctly offers Stop
+ * for a turn another client started, provided Steering is still served. */
+export function canStopButton(state: Pick<AppState, "turn" | "turnRunning" | "connected">): boolean {
+  return turnIsRunning(state) && steeringServed(state.connected);
+}
+
 /** The one honest sentence `ui/EmptyState.tsx` renders in place of a composer when
  * `TurnExecution` is unserved -- distinct from `runtime/entry.ts`'s three sentences (Constraint
  * 10: no two different missing facts share a sentence). `null` when a composer should render
@@ -267,6 +311,8 @@ export function initialState(): AppState {
     seqHigh: null,
     approvals: initialApprovalQueue(),
     answeredApprovals: [],
+    turnRunning: false,
+    turnRunningSince: null,
     queuedSubmit: null,
     steersInFlight: [],
   };
@@ -295,8 +341,29 @@ export function update(state: AppState, event: AppEvent): [AppState, Effect[]] {
     case "connected": {
       const applied = { ...state, connected: event.connected, appliedCount: state.appliedCount + 1 };
       if (state.entry.kind !== "idle") {
-        // A reconnect's own re-entry handling is Task 16's (out of this batch's scope fence);
-        // this batch runs the entry sequence exactly once per tab.
+        // A RECONNECT (a reconnect's own full re-entry handling is Task 16's, out of this
+        // batch's scope fence; this batch runs the entry sequence exactly once per tab).
+        //
+        // F1 fix (HIGH, adversarial review 2026-08-29): Global Constraint 2's inbound half
+        // binds a RECONNECT exactly as it binds an ordinary `approval/request` -- a new
+        // handshake that no longer serves Approvals must not leave an armed takeover behind
+        // it. Before this fix, `state.approvals` survived this branch UNCONDITIONALLY:
+        // server advertises Approvals -> a request opens (queues) a takeover -> the socket
+        // drops -> the reconnect handshake advertises v1_without_loop -> this case overwrote
+        // `state.connected` alone, so `ApprovalTakeover` stayed mounted with its
+        // document-level listener armed against a peer that no longer advertises the
+        // capability its own keys write to the wire (the tui §10 hole, from the other side).
+        // Every surviving queued approval is failed here, loudly, exactly like a fresh
+        // unadvertised `approval/request` would be refused.
+        if (!approvalsServed(event.connected) && state.approvals.length > 0) {
+          for (const pending of state.approvals) {
+            state.chat.push({
+              kind: "warning",
+              text: `the reconnected server no longer advertises the Approvals capability — approval ${String(pending.approval)} was never answered and is now closed`,
+            });
+          }
+          return [{ ...applied, approvals: [] }, []];
+        }
         return [applied, []];
       }
       const [entryState, requests] = start(event.connected);
@@ -352,6 +419,44 @@ export function update(state: AppState, event: AppEvent): [AppState, Effect[]] {
       const seqHigh = state.seqHigh === null || seq > state.seqHigh ? seq : state.seqHigh;
       let approvals = state.approvals;
       const body = event.event.body;
+      let turnRunning = state.turnRunning;
+      let turnRunningSince = state.turnRunningSince;
+      let turn = state.turn;
+      let queuedSubmit = state.queuedSubmit;
+      const drainEffects: Effect[] = [];
+
+      // F9 fix (design, adversarial review 2026-08-29): `state.turn` conflated slot occupancy
+      // with "a turn is running" -- diverging the instant ANOTHER client starts a turn on the
+      // same session (fan-out). `TurnStarted`/`TurnEnded` are journal events on the SAME
+      // subscription every connected client of a session receives, so they are the honest
+      // source of truth for "is a turn running right now," independent of who started it.
+      if ("journal" in body) {
+        if (body.journal.type === "turn_started") {
+          turnRunning = true;
+          turnRunningSince = event.event.at;
+        } else if (body.journal.type === "turn_ended") {
+          turnRunning = false;
+          turnRunningSince = null;
+          // THE NEW DRAIN (F9): a submit that queued because ANOTHER client's turn was
+          // running (branch 3 of `submit_turn`, below, now keys on `turnIsRunning`) never put
+          // anything on the wire, so THIS client's own slot (`turn`) may still be "idle" --
+          // unlike the `rpc_reply` drain above, which only fires when OUR OWN `turn/submit`
+          // reply lands. Both drains are mutually exclusive in practice (a queued line implies
+          // either our own slot is busy, drained by `rpc_reply`, or it is not, drained here --
+          // never both at once), and neither re-enters `submit_turn`'s own branch, for the same
+          // "do not echo twice" reason `app.rs:1295-1330`'s own comment states.
+          if (queuedSubmit !== null && turn === "idle" && state.entry.kind === "ready") {
+            const text = queuedSubmit;
+            queuedSubmit = null;
+            turn = "running";
+            drainEffects.push(
+              ...requestEffects([
+                { method: "turn/submit", params: { session: state.entry.summary.id, content: textContent(text) } },
+              ]),
+            );
+          }
+        }
+      }
       // Case (b) of spec §7.5's "two clients, one approval": `orchestrator::gate` appends
       // `ApprovalDecided` after consulting the approver, naming every terminal decision --
       // including `Cancelled`/`TimedOut`, which this client never SENDS itself but must still
@@ -361,16 +466,34 @@ export function update(state: AppState, event: AppEvent): [AppState, Effect[]] {
       // reducer inspects the same event `chat.pushEvent` just folded, rather than `chat.ts`
       // growing a second export for it.
       if ("journal" in body && body.journal.type === "approval_decided") {
-        const outcome = dismissDecided(approvals, body.journal.call);
-        approvals = outcome.queue;
-        if (outcome.wasOpen) {
+        // F5 fix (MEDIUM, adversarial review 2026-08-29): protocol-amendments-gui.md §5.3's
+        // rule -- "the capability that gates an affordance gates EVERY inbound datum whose
+        // only use is that affordance" -- binds `ApprovalDecided` exactly like it binds
+        // `approval/resolved` (already gated just below, in the `approval_resolved_
+        // notification` case). This call used to have NO guard at all: a server that never
+        // advertised Approvals could dismiss a takeover this client is showing merely by
+        // appending a journal event, exactly the hole Constraint 2's own request-side gate
+        // exists to close from the other direction.
+        if (!approvalsServed(state.connected)) {
           state.chat.push({
-            kind: "notice",
-            text: `this approval was decided elsewhere: ${decisionLabel(body.journal.decision)}`,
+            kind: "warning",
+            text: `server sent an ApprovalDecided journal event for ${String(body.journal.call)} without advertising the Approvals capability — refusing to dismiss`,
           });
+        } else {
+          const outcome = dismissDecided(approvals, body.journal.call);
+          approvals = outcome.queue;
+          if (outcome.wasOpen) {
+            state.chat.push({
+              kind: "notice",
+              text: `this approval was decided elsewhere: ${decisionLabel(body.journal.decision)}`,
+            });
+          }
         }
       }
-      return [{ ...state, approvals, seqHigh, appliedCount: state.appliedCount + 1 }, []];
+      return [
+        { ...state, approvals, seqHigh, turn, turnRunning, turnRunningSince, queuedSubmit, appliedCount: state.appliedCount + 1 },
+        drainEffects,
+      ];
     }
 
     // `App::submit_line`'s three-way branch (`app.rs:822-868`), ported branch for branch, in
@@ -390,8 +513,10 @@ export function update(state: AppState, event: AppEvent): [AppState, Effect[]] {
       }
       const session = state.entry.summary.id;
 
-      // Branch 2 (`:832-836`): MID-TURN STEERING.
-      if (shouldSteer(state.connected, state.turn === "running", true)) {
+      // Branch 2 (`:832-836`): MID-TURN STEERING. `turnIsRunning` (F9), not `state.turn` alone
+      // -- a turn another client started makes steering the right move here too, provided
+      // Steering is served, even though THIS client's own slot has nothing outstanding.
+      if (shouldSteer(state.connected, turnIsRunning(state), true)) {
         state.chat.pushPendingEcho(event.text);
         return [
           { ...applied, steersInFlight: [...state.steersInFlight, event.text] },
@@ -402,11 +527,14 @@ export function update(state: AppState, event: AppEvent): [AppState, Effect[]] {
         ];
       }
 
-      // Branch 3 (`:838-857`): the slot is occupied by `turn/submit` itself, and `Steering` is
-      // either unserved or there is no session to steer -- the FIRST queues visibly and echoes
-      // once; a SECOND is refused with a notice and echoes NOTHING (it will never be sent, so an
-      // echo would be a lie).
-      if (state.turn === "running") {
+      // Branch 3 (`:838-857`): a turn is running -- either OUR OWN slot is occupied by
+      // `turn/submit`, or another client's turn is (F9's `turnIsRunning`, not `state.turn`
+      // alone: queuing here, rather than blindly sending into a turn we know is occupied
+      // elsewhere, is what makes "the queue is visible or it does not exist" (spec §8.2) true
+      // for the bystander case too) -- and `Steering` is either unserved or there is no session
+      // to steer. The FIRST queues visibly and echoes once; a SECOND is refused with a notice
+      // and echoes NOTHING (it will never be sent, so an echo would be a lie).
+      if (turnIsRunning(state)) {
         if (state.queuedSubmit === null) {
           state.chat.pushPendingEcho(event.text);
           return [{ ...applied, queuedSubmit: event.text }, []];
@@ -431,9 +559,11 @@ export function update(state: AppState, event: AppEvent): [AppState, Effect[]] {
     // never a request -- when it is not (Global Constraint 2's outbound half).
     case "interrupt_turn": {
       const applied = { ...state, appliedCount: state.appliedCount + 1 };
-      if (state.turn !== "running") {
+      if (!turnIsRunning(state)) {
         // `ui/Composer.tsx`'s own `escapeIntent` only dispatches this while a turn is running;
         // kept as a defensive no-op rather than a throw for a direct layer-1 dispatch.
+        // `turnIsRunning` (F9), not `state.turn` alone -- Esc should interrupt a turn another
+        // client started too, provided Steering is served (checked next).
         return [applied, []];
       }
       if (!steeringServed(state.connected)) {
@@ -482,6 +612,19 @@ export function update(state: AppState, event: AppEvent): [AppState, Effect[]] {
     // takeover up.
     case "approval_decide": {
       const applied = { ...state, appliedCount: state.appliedCount + 1 };
+      // F1 fix (HIGH, adversarial review 2026-08-29): Global Constraint 2's outbound half --
+      // "no approval/respond is constructible when Approvals is unserved" -- had NO guard
+      // here at all. This gate stands independently of whatever cleared (or failed to clear)
+      // the queue on a capability downgrade above: a keypress reaching this reducer case is
+      // the one place that actually puts an `ApprovalResponse` frame on the wire, so this is
+      // the last line of defense even if the queue were somehow still populated.
+      if (!approvalsServed(state.connected)) {
+        state.chat.push({
+          kind: "warning",
+          text: "this connection no longer advertises the Approvals capability — refusing to answer (Global Constraint 2)",
+        });
+        return [applied, []];
+      }
       const outcome = answerFront(state.approvals);
       if (outcome === null) {
         return [applied, []]; // nothing open to answer -- unreachable through the UI.

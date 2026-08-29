@@ -16,10 +16,12 @@ export type { AppEvent, AppState, BannerContent, ConnectionStatus, EntryNotice, 
 export {
   attemptsOf,
   bannerFor,
+  canStopButton,
   echoAttribute,
   initialState,
   noComposerNoticeFor,
   turnExecutionServed,
+  turnIsRunning,
   turnNoteText,
 } from "./reducer";
 export type { ChatImage, ChatItem, EchoState, ToolCard, ToolCardState } from "../projection/chat";
@@ -46,7 +48,7 @@ export type { ApprovalQueue, PendingApproval } from "./approvals";
 export { ARGUMENT_BLOCK_STYLE, argumentLines, decisionForKey, decisionForKeyEvent, decisionLabel, singleArgumentText, wrap } from "./approvals";
 export type { KeyModifiers } from "./approvals";
 // Task 14's own steering/interrupt domain, the same shape again.
-export { ONE_TURN_AT_A_TIME_PLACEHOLDER, escapeIntent, steeringServed } from "./steering";
+export { ONE_TURN_AT_A_TIME_PLACEHOLDER, escapeIntent, steeringServed, turnRunningPlaceholder } from "./steering";
 export type { EscapeIntent } from "./steering";
 
 export interface Store {

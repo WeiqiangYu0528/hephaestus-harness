@@ -196,8 +196,14 @@ census(JOURNAL_TABLE, JOURNAL_KINDS, "chat.ts JOURNAL_TABLE");
 
 /** The count `JOURNAL_TABLE` actually carries -- exported so a test can assert `22` without
  * re-deriving it by hand (mirroring how the Rust side derives its own count from
- * `JournalEvent::VARIANTS`/`NAMES` rather than a hand-typed literal). */
+ * `JournalEvent::VARIANTS`/`NAMES` rather than a hand-typed literal).
+ *
+ * PROVENANCE: NONE -- a DERIVED count (`Object.values(JOURNAL_TABLE).filter(...).length`), not
+ * a hand-chosen threshold; it moves automatically with `JOURNAL_TABLE` itself, so there is
+ * nothing here to measure or tune independently. */
 export const HIDDEN_JOURNAL_COUNT = Object.values(JOURNAL_TABLE).filter((v) => v === "hidden").length;
+/** PROVENANCE: NONE -- see {@link HIDDEN_JOURNAL_COUNT}'s own doc; the same derived-count
+ * reasoning applies here, for the complementary "shown" partition. */
 export const SHOWN_JOURNAL_COUNT = Object.values(JOURNAL_TABLE).filter((v) => v === "shown").length;
 
 // ---------------------------------------------------------------------------------------

@@ -27,7 +27,10 @@ export interface AnsiLine {
 
 /** Appended as a final synthetic line when {@link renderAnsi} stripped at least one
  * cursor-control sequence (spec §11.2), so the honest caveat travels with the text it
- * qualifies rather than living in a tooltip nobody opens. */
+ * qualifies rather than living in a tooltip nobody opens.
+ *
+ * PROVENANCE: NONE -- a fixed disclosure sentence (Constraint 10: one honest fact, one wording),
+ * not a measured or tunable value; there is nothing to measure. */
 export const CURSOR_CONTROL_NOTICE =
   "this output used terminal cursor control; the rendering is approximate";
 

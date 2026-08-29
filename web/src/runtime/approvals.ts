@@ -255,19 +255,9 @@ export function argumentLines(name: string, args: unknown, width: number): strin
     .flatMap((line) => wrap(line, width));
 }
 
-/** Spec §7.2's CSS ruling, as data: the exact style object `ui/ApprovalTakeover.tsx`'s
- * arguments block applies, exported so `approvals.test.ts` can assert the ruling directly
- * against the OBJECT -- no DOM, no computed style, per Global Constraint 13. Read literally:
- * "no max-height WITHOUT a visible scrollbar" forbids the COMBINATION, not `maxHeight` alone --
- * `maxHeight` paired with `overflowY: "auto"` (a real scrollbar the instant content overflows)
- * is exactly the "scrolling container" the ruling asks for, and is what makes "the last
- * character is reachable BY SCROLLING" (this task's own Done criterion) a real interaction a
- * Playwright test can drive, rather than an unbounded box nobody ever needs to scroll.
- * `text-overflow: ellipsis` and `-webkit-line-clamp` stay absent unconditionally -- there is no
- * safe pairing for either; both exist ONLY to hide text. */
-export const ARGUMENT_BLOCK_STYLE = {
-  whiteSpace: "pre-wrap",
-  overflowWrap: "anywhere",
-  overflowY: "auto",
-  maxHeight: "16em",
-} as const;
+// `ARGUMENT_BLOCK_STYLE` moved to `../constants.ts` (F8 fix, adversarial review 2026-08-29):
+// its own `maxHeight: "16em"` is exactly the kind of numeric/threshold value Global Constraint
+// 8 requires to live in the one auditable constants module, and it was the literal offender the
+// review named ("ARGUMENT_BLOCK_STYLE's maxHeight:16em live outside constants.ts"). Re-exported
+// here, unchanged, so every existing import site in this module's own tree keeps working.
+export { ARGUMENT_BLOCK_STYLE } from "../constants";

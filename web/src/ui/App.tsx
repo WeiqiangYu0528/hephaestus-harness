@@ -13,7 +13,7 @@ import type { ReactElement } from "react";
 
 import { DATA_ATTRIBUTES } from "../constants";
 import type { AppState, Store } from "../runtime/store";
-import { attemptsOf, echoAttribute, entryNoticeFor, noComposerNoticeFor, steeringServed } from "../runtime/store";
+import { attemptsOf, canStopButton, echoAttribute, entryNoticeFor, noComposerNoticeFor, turnIsRunning } from "../runtime/store";
 import type { ApprovalDecision } from "../wire/generated/ApprovalDecision";
 import { ApprovalTakeover } from "./ApprovalTakeover";
 import { Composer } from "./Composer";
@@ -26,7 +26,11 @@ export function dataAttributesFor(state: AppState): Record<string, string> {
   return {
     [DATA_ATTRIBUTES.connection]: state.connection.type,
     [DATA_ATTRIBUTES.attempts]: String(attemptsOf(state.connection)),
-    [DATA_ATTRIBUTES.turn]: state.turn,
+    // F9 fix (design, adversarial review 2026-08-29): `turnIsRunning`, not the raw slot flag
+    // `state.turn` -- a turn another connected client started must render "running" here too
+    // (it is derived from the event stream's own `TurnStarted`/`TurnEnded`, not from whether
+    // THIS tab happens to have its own `turn/submit` outstanding).
+    [DATA_ATTRIBUTES.turn]: turnIsRunning(state) ? "running" : "idle",
     [DATA_ATTRIBUTES.echo]: echoAttribute(state.chat),
     // Task 13's own small necessary widening of this file (neither task's file list names
     // `ui/App.tsx`, but Constraint 23 mechanism 3 lists `data-approval` as one of the hooks
@@ -69,8 +73,9 @@ export function App({ store }: AppProps): ReactElement {
             <EmptyState notice={noComposerNotice} />
           ) : (
             <Composer
-              running={state.turn === "running"}
-              canStop={state.turn === "running" && steeringServed(state.connected)}
+              running={turnIsRunning(state)}
+              canStop={canStopButton(state)}
+              turnRunningSince={state.turnRunningSince}
               onSubmit={(text) => store.dispatch({ type: "submit_turn", text })}
               onInterrupt={() => store.dispatch({ type: "interrupt_turn" })}
             />

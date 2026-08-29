@@ -76,7 +76,9 @@ export interface SanitizeResult {
 }
 
 /** S5's exact sentence (Constraint 10: one honest fact, one wording, never re-composed at each
- * call site) -- the single line a renderer shows for the whole string when `flags.nonAscii`. */
+ * call site) -- the single line a renderer shows for the whole string when `flags.nonAscii`.
+ *
+ * PROVENANCE: NONE -- a fixed disclosure sentence, not a measured or tunable value. */
 export const NON_ASCII_WARNING =
   "this text contains characters that are not plain ASCII — check them before allowing";
 

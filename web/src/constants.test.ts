@@ -10,7 +10,8 @@
 // assignment is deleted, reordered after config evaluation, or the two configs' formats
 // diverge — `import.meta.env.VITE_BUILD_ID` reads `undefined` here and this test fails, in this
 // toolchain, instead of only being caught by a human staring at a production `dist/build-id`.
-import { readFileSync } from "node:fs";
+import { readFileSync, readdirSync, statSync } from "node:fs";
+import { join, relative, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { describe, expect, it } from "vitest";
@@ -136,5 +137,90 @@ describe("every constant in constants.ts carries a PROVENANCE: comment", () => {
       "",
     ].join("\n");
     expect(missingProvenance(fixture)).toEqual([]);
+  });
+});
+
+// ---------------------------------------------------------------------------------------
+// F8 fix (adversarial review 2026-08-29, batch W6): the census above only ever read
+// `constants.ts` -- Task 8's own text asked for "one auditable module," but nothing enforced
+// a constant actually LIVING there. Two real offenders shipped in this exact batch outside
+// this file (`runtime/approvals.ts`'s `ARGUMENT_BLOCK_STYLE` and `ui/ApprovalTakeover.tsx`'s
+// now-deleted `ARGUMENT_WRAP_WIDTH`, both found in review) with zero provenance coverage,
+// because the OLD test never looked at either file. Widened here to scan every top-level
+// `export const` under `web/src` (excluding `*.test.ts` and the `@generated` `wire/generated/`
+// tree, Global Constraint 15's own carve-out -- generated code is never hand-edited, so a
+// provenance comment on it would be meaningless) -- "the next offender is caught
+// automatically," the review's own words, regardless of which file it lands in.
+// ---------------------------------------------------------------------------------------
+
+const SRC_ROOT = fileURLToPath(new URL(".", import.meta.url));
+
+/** Every `.ts`/`.tsx` file under `SRC_ROOT`, excluding `*.test.ts` and anything under a
+ * `generated/` directory -- a plain recursive walk (no glob dependency: Global Constraint 13's
+ * "no jsdom, no testing-library" neighbours a similar "no extra dependency for something three
+ * lines of `node:fs` already does" instinct). */
+function sourceFilesUnder(dir: string): string[] {
+  const found: string[] = [];
+  for (const entry of readdirSync(dir)) {
+    const full = join(dir, entry);
+    const stats = statSync(full);
+    if (stats.isDirectory()) {
+      if (entry === "generated") {
+        continue;
+      }
+      found.push(...sourceFilesUnder(full));
+      continue;
+    }
+    if ((entry.endsWith(".ts") || entry.endsWith(".tsx")) && !entry.endsWith(".test.ts") && !entry.endsWith(".test.tsx")) {
+      found.push(full);
+    }
+  }
+  return found;
+}
+
+describe("every export const under web/src carries a PROVENANCE: comment (F8's widened census)", () => {
+  it("has no offenders anywhere in the real, on-disk source tree", () => {
+    const files = sourceFilesUnder(SRC_ROOT);
+    // The same zero-guard as the narrow test above, restated for the whole tree: a refactor
+    // that somehow left no file with an `export const` anywhere would make this test vacuously
+    // pass for the wrong reason.
+    let totalDeclarations = 0;
+    const offenders: string[] = [];
+    for (const file of files) {
+      const source = readFileSync(file, "utf8");
+      const declarations = exportedConstDeclarations(source);
+      totalDeclarations += declarations.length;
+      for (const name of missingProvenance(source)) {
+        offenders.push(`${relative(SRC_ROOT, file)}: ${name}`);
+      }
+    }
+    expect(totalDeclarations).toBeGreaterThan(0);
+    expect(offenders).toEqual([]);
+  });
+
+  it("the walk actually reaches subdirectories, not just this file (the gap the review found)", () => {
+    // `missingProvenance` itself is already proven (above) to catch a bare, uncommented
+    // constant wherever it is asked to look; what was actually missing before this fix was the
+    // WALK ever asking it to look anywhere but `constants.ts`. This proves the walk really
+    // does descend into `runtime/` and `projection/` -- the two directories that shipped a
+    // real offender in this exact batch (`ARGUMENT_BLOCK_STYLE`'s `maxHeight: "16em"`,
+    // `runtime/approvals.ts`, and the now-deleted `ARGUMENT_WRAP_WIDTH`,
+    // `ui/ApprovalTakeover.tsx`) with zero provenance coverage under the old, narrow census.
+    const relativePaths = sourceFilesUnder(SRC_ROOT).map((f) => relative(SRC_ROOT, f));
+    expect(relativePaths).toContain(join("runtime", "approvals.ts"));
+    expect(relativePaths).toContain(join("projection", "chat.ts"));
+    expect(relativePaths.some((p) => p.includes(`generated${sep}`))).toBe(false);
+  });
+
+  it("catches a synthetic offender the way the real one shipped -- a constant with no comment, in a non-constants.ts-shaped file", () => {
+    // The exact shape of the review's own finding, reproduced as a fixture rather than by
+    // mutating a real file: a numeric/threshold value living in an ordinary module with no
+    // `PROVENANCE:` marker at all.
+    const fixture = [
+      '/** The wrapped argument block\'s max height before it scrolls. */',
+      'export const ARGUMENT_WRAP_WIDTH = 100;',
+      "",
+    ].join("\n");
+    expect(missingProvenance(fixture)).toEqual(["ARGUMENT_WRAP_WIDTH"]);
   });
 });

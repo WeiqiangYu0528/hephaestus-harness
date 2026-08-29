@@ -17,7 +17,33 @@ export function steeringServed(connected: Connected | null): boolean {
  * `Steering` happens to be served -- queuing is the v1 floor every server gets; steering is the
  * capability layered on top of it. Named once here so `ui/Composer.tsx` never re-composes the
  * sentence at a second call site. */
+// PROVENANCE: NONE -- a fixed rule sentence, not a measured or tunable value.
 export const ONE_TURN_AT_A_TIME_PLACEHOLDER = "one turn at a time (v1)";
+
+/** F9 fix (design, adversarial review 2026-08-29): "it shows the queued line, the elapsed time,
+ * and the rule" -- the composer's placeholder already states the rule
+ * ({@link ONE_TURN_AT_A_TIME_PLACEHOLDER}); this adds WHEN the running turn started, so a
+ * bystander tab watching another client's turn (or this client's own) is told something about
+ * duration rather than just that one is running.
+ *
+ * Deliberately NOT a live-ticking "elapsed Ns" counter: computing one would need `Date.now()` at
+ * render time, which `ui/Composer.tsx`'s own render is a React component render function and may
+ * not do (`react-hooks/purity`'s own rule: "Cannot call impure function during render" -- the
+ * same reasoning that keeps `setInterval`/`setTimeout` confined to `runtime/`, Constraint 14's
+ * forbidden-identifier rule, `scripts/check_boundaries.py`'s `FORBIDDEN_OUTSIDE_RUNTIME`). A
+ * clock-start TIMESTAMP, by contrast, is a pure function of the one fact this client actually
+ * has -- `state.turnRunningSince`, itself sourced from the wire's own `Event.at`, never a local
+ * clock read (Global Constraint 20: the reducer stays pure) -- and a human reading "running
+ * since 3:04:12 PM" beside their own wall clock gets the same information a fabricated "Ns"
+ * counter would have given, honestly, with no impure call anywhere in the render path.
+ * `turnRunningSince === null` (nothing known yet) falls back to the bare rule sentence --
+ * Constraint 10's "no fabricated number" rather than inventing a start time out of nothing. */
+export function turnRunningPlaceholder(turnRunningSince: number | null): string {
+  if (turnRunningSince === null) {
+    return ONE_TURN_AT_A_TIME_PLACEHOLDER;
+  }
+  return `${ONE_TURN_AT_A_TIME_PLACEHOLDER} — running since ${new Date(turnRunningSince).toLocaleTimeString()}`;
+}
 
 /** `App::submit_line`'s own mid-turn guard (`app.rs:832-835`), ported as a standalone predicate:
  * a submit becomes a `turn/steer` only with ALL THREE of a running turn, the capability, and a

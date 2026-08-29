@@ -14,24 +14,24 @@
 import type { ReactElement } from "react";
 import { useEffect } from "react";
 
+import { ARGUMENT_BLOCK_STYLE, TAKEOVER_KEYDOWN_LISTENER_OPTIONS } from "../constants";
 import type { PendingApproval, Sanitized } from "../runtime/store";
-import { ARGUMENT_BLOCK_STYLE, decisionForKeyEvent, escapedNoticeFor, NON_ASCII_WARNING, mergeSanitizeFlags, sanitize, singleArgumentText, wrap } from "../runtime/store";
+import { decisionForKeyEvent, escapedNoticeFor, NON_ASCII_WARNING, mergeSanitizeFlags, sanitize, singleArgumentText } from "../runtime/store";
 import type { ApprovalDecision } from "../wire/generated/ApprovalDecision";
 
-/** How many columns the wrapped argument block targets. PROVENANCE: NONE -- not a measured
- * value; a fixed, generous column count that reads comfortably on a typical composer-width
- * panel without depending on a live DOM measurement this layer cannot perform anyway (Global
- * Constraint 13: no jsdom at layer 1, and `wrap`'s own contract needs a concrete number
- * regardless of viewport). The CSS (`ARGUMENT_BLOCK_STYLE`'s `overflow-wrap: anywhere`) is what
- * keeps a narrower real viewport correct regardless of this constant's exact value. */
-const ARGUMENT_WRAP_WIDTH = 100;
-
 /** Every server-authored string this panel renders, pre-sanitized -- the structural brand
- * boundary described in this file's header doc. `argumentLines` is plural because the WHAT
- * (spec §7.2 item 2) is wrapped, never a single unbroken string. */
+ * boundary described in this file's header doc. `argumentText` is the WHOLE, UN-WRAPPED
+ * argument (spec §7.2 item 2, F4/F3 fix, adversarial review 2026-08-29): the render path no
+ * longer calls `wrap()` at all -- `ARGUMENT_BLOCK_STYLE`'s `white-space: pre-wrap` +
+ * `overflow-wrap: anywhere` already wraps at the viewport with ZERO rewriting, whereas `wrap()`
+ * (which splits on `/\s+/` and rejoins with single ASCII spaces) silently collapsed tabs,
+ * dropped indentation, and rewrote U+00A0 to a plain space -- exactly the text a human is
+ * approving. A single `Sanitized` field (rather than an array of wrapped `Sanitized` lines)
+ * also removes the `as Sanitized[]` cast that used to punch through the brand here: `sanitize`
+ * is the only producer of a `Sanitized` value, and nothing downstream re-casts one. */
 export interface ApprovalPanelProps {
   readonly toolName: Sanitized;
-  readonly argumentLines: readonly Sanitized[];
+  readonly argumentText: Sanitized;
   readonly summary: Sanitized;
   readonly policy: Sanitized;
   readonly callId: Sanitized;
@@ -46,7 +46,7 @@ export interface ApprovalPanelProps {
  * decisions in a row the layout reserves so they can never be pushed off screen. */
 export function ApprovalPanel({
   toolName,
-  argumentLines,
+  argumentText,
   summary,
   policy,
   callId,
@@ -66,9 +66,13 @@ export function ApprovalPanel({
       {/* 2. The arguments, in full: wrapped, scrollable, never truncated or ellipsised (S7). No
           `max-height` without a scrollbar, no `text-overflow`, no `-webkit-line-clamp` --
           `ARGUMENT_BLOCK_STYLE` is the object those three absences are asserted against
-          directly, with no DOM, in `runtime/approvals.test.ts`. */}
+          directly, with no DOM, in `runtime/approvals.test.ts`. `argumentText` is rendered
+          EXACTLY as `sanitize` produced it (F4 fix): no `wrap()` pass sits between them, so
+          every tab, every U+00A0, and every original newline reaches the DOM byte-for-byte --
+          `white-space: pre-wrap` is what turns that untouched text into a wrapped, scrollable
+          block with no rewriting at all. */}
       <pre data-approval-role="arguments" style={ARGUMENT_BLOCK_STYLE}>
-        {argumentLines.join("\n")}
+        {argumentText}
       </pre>
       {nonAsciiWarning ? (
         <p role="note" data-sanitize-flag="non-ascii">
@@ -126,8 +130,14 @@ export function ApprovalTakeover({ pending, queuedCount, onDecide }: ApprovalTak
       event.stopPropagation();
       onDecide(decision);
     }
-    document.addEventListener("keydown", handleKeyDown, { capture: true });
-    return () => document.removeEventListener("keydown", handleKeyDown, { capture: true });
+    // `TAKEOVER_KEYDOWN_LISTENER_OPTIONS` (F7 fix, adversarial review 2026-08-29): pulled out
+    // as a named, exported constant (`constants.ts`) specifically so `{ capture: true }`
+    // surviving here is a fact `approvals.test.ts` can assert with NO DOM at all (Global
+    // Constraint 13) -- a literal inline `{ capture: true }` at both call sites below is
+    // exactly the shape a `capture: true` -> `capture: false` mutation (M18) can flip with no
+    // test noticing, since nothing previously read this options object as data.
+    document.addEventListener("keydown", handleKeyDown, TAKEOVER_KEYDOWN_LISTENER_OPTIONS);
+    return () => document.removeEventListener("keydown", handleKeyDown, TAKEOVER_KEYDOWN_LISTENER_OPTIONS);
   }, [onDecide]);
 
   const toolName = sanitize(pending.prompt.name, "strict");
@@ -135,13 +145,17 @@ export function ApprovalTakeover({ pending, queuedCount, onDecide }: ApprovalTak
   const policy = sanitize(pending.prompt.policy, "strict");
   const callId = sanitize(pending.prompt.call, "strict");
   const rawArgument = singleArgumentText(pending.prompt.name, pending.prompt.args);
-  // Sanitize BEFORE wrapping (`runtime/approvals.ts`'s `singleArgumentText` doc): wrapping after
-  // sanitizing means a marker's own characters count toward the line width like any other text,
-  // and a marker never gets split across two wrapped lines.
+  // Sanitize ONLY -- no `wrap()` pass (F4/F3 fix, adversarial review 2026-08-29): the render
+  // path used to wrap AFTER sanitizing (so a marker's own characters counted toward the line
+  // width and never split across two wrapped lines), but `wrap()`'s `/\s+/`-split-and-rejoin
+  // silently collapsed tabs, dropped indentation, and rewrote U+00A0 to a plain ASCII space --
+  // exactly the text a human is approving, and exactly the character S5's own warning tells
+  // them to "check" after it has already been rewritten out from under them. `sanitize` alone
+  // preserves every one of S2's protected whitespace characters (`\t`, `\n`) and every
+  // codepoint it does not explicitly escape or flag verbatim; `ARGUMENT_BLOCK_STYLE`'s
+  // `white-space: pre-wrap` + `overflow-wrap: anywhere` do the ONLY wrapping that happens now,
+  // at render time, with zero rewriting.
   const sanitizedArgument = sanitize(rawArgument, "strict");
-  const argumentLines = sanitizedArgument.text
-    .split("\n")
-    .flatMap((line) => wrap(line, ARGUMENT_WRAP_WIDTH)) as Sanitized[];
 
   const flags = mergeSanitizeFlags([toolName.flags, summary.flags, policy.flags, callId.flags, sanitizedArgument.flags]);
 
@@ -152,7 +166,7 @@ export function ApprovalTakeover({ pending, queuedCount, onDecide }: ApprovalTak
     <section role="dialog" aria-modal="true" aria-label="approval required" data-approval-open="true">
       <ApprovalPanel
         toolName={toolName.text}
-        argumentLines={argumentLines}
+        argumentText={sanitizedArgument.text}
         summary={summary.text}
         policy={policy.text}
         callId={callId.text}

@@ -11,8 +11,10 @@ import {
   initialApprovalQueue,
   requestApproval,
   resolveApproval,
+  singleArgumentText,
   wrap,
 } from "./approvals";
+import { sanitize } from "../projection/sanitize";
 import type { ApprovalQueue, KeyModifiers, PendingApproval } from "./approvals";
 import type { ApprovalDecision } from "../wire/generated/ApprovalDecision";
 import type { ApprovalId } from "../wire/generated/ApprovalId";
@@ -331,5 +333,53 @@ describe("ARGUMENT_BLOCK_STYLE (the CSS ruling, asserted against the style objec
       const overflow = style.overflowY ?? style.overflow;
       expect(["auto", "scroll"]).toContain(overflow);
     }
+  });
+});
+
+// F4/F3 fix (adversarial review 2026-08-29, batch W6): `ui/ApprovalTakeover.tsx`'s render path
+// no longer calls `wrap()` at all -- `singleArgumentText` then `sanitize(_, "strict")` is the
+// WHOLE composition now, and `ARGUMENT_BLOCK_STYLE`'s CSS (asserted above) does 100% of the
+// wrapping, at render time, with zero rewriting. Unlike `wrap()`'s own tests above (a real
+// word-wrapper, whose contract legitimately changes how much whitespace separates tokens at a
+// wrap point -- `nonWhitespace` is the CORRECT comparator for THAT contract), this composition
+// has no excuse to touch whitespace at all, so every assertion below is an EXACT, byte-for-byte
+// comparison -- the ABSOLUTE requirement the review's own fix text states, restated here against
+// the actual render-path function rather than against `wrap()`, which never appears in it. Every
+// case names a whitespace character `wrap()`'s old `/\s+/`-split-and-rejoin used to mangle: a
+// tab, a run of indentation spaces, and U+00A0 (which JavaScript's `\s` matches, and which
+// `wrap()` silently rewrote to a plain ASCII space -- the exact character S5's own warning tells
+// a human to "check," now gone from the screen before they can).
+describe("the render path's exact preservation (F4: singleArgumentText -> sanitize, no wrap)", () => {
+  function renderedArgumentText(name: string, args: unknown): string {
+    return sanitize(singleArgumentText(name, args), "strict").text;
+  }
+
+  it("preserves a literal TAB between arguments, byte for byte", () => {
+    const command = "printf\t'a\tb'";
+    expect(renderedArgumentText("bash", { command })).toBe(command);
+  });
+
+  it("preserves multi-line indentation exactly -- no line is re-flowed or re-spaced", () => {
+    const command = "bash -c 'if true; then\n    echo indented\nfi'";
+    expect(renderedArgumentText("bash", { command })).toBe(command);
+  });
+
+  it("preserves U+00A0 (non-breaking space) as itself, never rewritten to an ASCII space", () => {
+    const command = `echo${"\u00A0"}hello`; // U+00A0 between the tokens, NOT a plain ASCII " ".
+    const rendered = renderedArgumentText("bash", { command });
+    expect(rendered).toBe(command);
+    expect(rendered).toContain("\u00A0");
+    expect(rendered).not.toBe("echo hello"); // the ASCII-space-rewritten shape `wrap()` used to produce.
+  });
+
+  it("a command with no attack-table characters at all reassembles byte-for-byte, including its exact spacing", () => {
+    const command = 'curl -s   --max-time 10  "https://wttr.in/Vancouver?format=j1"'; // irregular spacing, on purpose.
+    expect(renderedArgumentText("bash", { command })).toBe(command);
+  });
+
+  it("a very long single token (a URL) survives unbroken -- CSS wraps it, this function never hard-splits it", () => {
+    const url = "https://example.com/" + "a".repeat(300);
+    const command = `curl ${url}`;
+    expect(renderedArgumentText("bash", { command })).toBe(command);
   });
 });

@@ -92,3 +92,198 @@ test.describe("flow 7: steer mid-turn", () => {
     }
   });
 });
+
+// F6 fix (MEDIUM, adversarial review 2026-08-29, batch W6): `ui/App.tsx`'s Stop-button gate
+// (`canStopButton` -- `runtime/reducer.ts`, extracted from this task's own review finding) was
+// pinned by NOTHING: every steering e2e flow above runs `--plan` (`Server::with_controls`,
+// ALWAYS `v1_with_controls`), so the `steeringServed` half of the gate was never once false in
+// any covering test -- a mutation deleting it, or hardcoding it `true`, survived every existing
+// test (confirmed by hand against `canStopButton` in `reducer.test.ts`, then reverted). The
+// ONLY real daemon mode that advertises `v1_without_loop` (Steering unserved) is `--echo`
+// (`tests/harness.ts`'s own doc on `spawnDaemon`'s `echo` option).
+//
+// TIMING NOTE (this repo's own documented finding, `tests/e2e/chat.spec.ts`'s header doc,
+// restated here): a trivial one-step turn against this local daemon completes in low
+// single-digit milliseconds -- faster than a second Playwright/CDP round trip can reliably
+// observe `data-turn="running"` as a stable, catchable state. The assertions below are written
+// to need NONE of that timing: `canStopButton` is `turnIsRunning(state) && steeringServed(...)`,
+// and `steeringServed` is `false` UNCONDITIONALLY for an echo-mode connection, independent of
+// whether `turn` happens to be "running" or has already settled back to "idle" by the time an
+// assertion runs -- so "no Stop button, ever" is a real, non-racy invariant to check at any
+// point in the flow, not a race won by luck. The `turn/interrupt`/`turn/steer` wire-capture
+// checks below are the same kind of proof, one level stronger: they hold across the WHOLE test,
+// regardless of exactly when Escape lands relative to the turn's own lifecycle.
+test.describe("flow: Steering unserved -- no Stop button, Esc never interrupts, queuing stays honest (F6)", () => {
+  test("against an echo-mode daemon (v1_without_loop): no Stop button ever, and no control frame is ever sent", async ({
+    page,
+  }) => {
+    const daemon = await spawnDaemon({ echo: true });
+    try {
+      // Every outgoing WebSocket frame, captured for the whole test -- the strongest possible
+      // proof that neither `turn/interrupt` nor `turn/steer` EVER reaches the wire, regardless
+      // of exactly when Escape or a second Enter lands relative to the turn's own lifecycle
+      // (this file's own header doc: `chat.spec.ts`'s documented timing finding applies here
+      // too, and this is how the earlier tests in THIS file already handle it).
+      const sentFrames: string[] = [];
+      page.on("websocket", (ws) => {
+        ws.on("framesent", (frame) => {
+          if (typeof frame.payload === "string") {
+            sentFrames.push(frame.payload);
+          }
+        });
+      });
+
+      await page.goto(daemonUrl(daemon));
+      const root = page.locator("[data-conn]");
+      await expect(root).toHaveAttribute("data-conn", "connected");
+
+      const composer = page.getByRole("textbox", { name: "message" });
+      await composer.fill("hello");
+      await composer.press("Enter");
+
+      // NO Stop button at any point -- a non-racy invariant (see this describe block's own
+      // header doc): `canStopButton` is `false` unconditionally here, whether `turn` is
+      // "running" or has already settled to "idle" by the time this assertion runs.
+      await expect(page.getByRole("button", { name: /stop/i })).toHaveCount(0);
+
+      // Escape reaches the composer regardless of the turn's exact state at the moment it is
+      // pressed, and produces no interrupt -- proven at the WIRE level, not by trying to catch
+      // the turn mid-flight.
+      await composer.press("Escape");
+
+      await expect(root).toHaveAttribute("data-turn", "idle");
+      await expect(page.locator('[data-chat-kind="assistant"]').first()).toContainText("done");
+
+      // Still no Stop button, now that the turn has settled either way.
+      await expect(page.getByRole("button", { name: /stop/i })).toHaveCount(0);
+
+      // A second message, sent after the first has certainly settled on THIS fast a daemon
+      // (the timing note above), completes as an ordinary submit -- confirmed exactly once,
+      // never duplicated, and the composer never became un-editable while a turn ran (spec
+      // §8.2: "typing is always allowed").
+      await expect(composer).toBeEditable();
+      await composer.fill("second message");
+      await composer.press("Enter");
+      const secondRow = page.locator('[data-chat-kind="user"]', { hasText: "second message" });
+      await expect(secondRow).toHaveCount(1);
+      await expect(secondRow).toHaveAttribute("data-echo", "confirmed");
+      await expect(root).toHaveAttribute("data-turn", "idle");
+
+      // THE WIRE-LEVEL PROOF (Constraint 2's outbound half): across this ENTIRE flow --
+      // Escape pressed, two turns submitted and completed -- neither control method this
+      // capability split does not serve was EVER written to the wire.
+      expect(sentFrames.some((f) => f.includes('"turn/interrupt"'))).toBe(false);
+      expect(sentFrames.some((f) => f.includes('"turn/steer"'))).toBe(false);
+    } finally {
+      await daemon.stop();
+    }
+  });
+});
+
+// F7 fix (LOW-MEDIUM, adversarial review 2026-08-29, batch W6): M21 (a mutation that binds
+// Cmd/Ctrl+Enter to submit, turning it into an accidental chord) survived every existing test --
+// nothing previously pressed a MODIFIED Enter against a real composer. Task 13's own ruling
+// (`ui/Composer.tsx`'s header doc, restated in `ui/ApprovalTakeover.tsx`'s too) is that
+// `⌘/Ctrl+Enter` stays DELIBERATELY UNBOUND, specifically so the approval takeover (and this
+// composer) cannot be answered or submitted by a chord -- `handleKeyDown`'s own comment: the
+// default browser behaviour for a modified Enter that matches no branch is the SAME newline a
+// plain Enter would insert if the handler did nothing, which is what this test proves actually
+// happens, live, rather than merely reading the source and trusting the comment.
+//
+// The keyboard-OWNERSHIP-ORDER half of the review's own note ("the overlay-ordering half waits
+// for T15") is NOT covered here either: `ui/ApprovalTakeover.test.ts`'s own comment records the
+// same deferral for the takeover's side of that ordering, and neither an overlay nor a model
+// picker exists in this client yet (Task 15's scope) for a composer-vs-overlay race to even be
+// constructible today.
+test.describe("flow: Cmd/Ctrl+Enter stays unbound in the composer (F7)", () => {
+  test("Meta+Enter and Control+Enter do not submit; the draft and the turn are both untouched", async ({ page }) => {
+    const daemon = await spawnDaemon({ echo: true });
+    try {
+      await page.goto(daemonUrl(daemon));
+      const root = page.locator("[data-conn]");
+      await expect(root).toHaveAttribute("data-conn", "connected");
+
+      const composer = page.getByRole("textbox", { name: "message" });
+      await composer.fill("first line");
+      await composer.press("Meta+Enter");
+
+      // No submit happened: the turn never starts, the draft is UNTOUCHED (never cleared the
+      // way a real submit clears it), and no chat item appeared -- this app's own contract for
+      // a modified Enter it does not intercept. (Whether the BROWSER also inserts a literal
+      // newline for a Cmd-held Enter is a platform/OS detail outside this app's control --
+      // observed empirically to vary, which is exactly why this assertion targets what the
+      // APP does, not what the OS's key-to-character mapping happens to do.)
+      await expect(root).toHaveAttribute("data-turn", "idle");
+      await expect(composer).toHaveValue(/^first line\n*$/);
+      await expect(page.locator('[data-chat-kind="user"]')).toHaveCount(0);
+
+      // Control+Enter -- the same claim, the other platform's modifier.
+      await composer.press("Control+Enter");
+      await expect(root).toHaveAttribute("data-turn", "idle");
+      await expect(composer).toHaveValue(/^first line\n*$/);
+      await expect(page.locator('[data-chat-kind="user"]')).toHaveCount(0);
+
+      // A bare Enter, no modifiers, DOES submit -- proving the composer is genuinely wired up
+      // (this test would pass VACUOUSLY if Enter submitted nothing at all).
+      await composer.press("Enter");
+      await expect(page.locator('[data-chat-kind="user"]')).toHaveCount(1);
+      await expect(root).toHaveAttribute("data-turn", "idle");
+    } finally {
+      await daemon.stop();
+    }
+  });
+});
+
+// F9 fix (design, adversarial review 2026-08-29, batch W6): the actual multi-CLIENT scenario --
+// two browser contexts subscribed to the SAME session, one starts a turn, the other is a
+// bystander. `runtime/reducer.test.ts`'s own suite already pins the underlying mechanism with
+// canned journal frames (no wire, no timing at all -- the REQUIRED fallback per this finding's
+// own note, "otherwise pin at layer 1... and record the e2e as future work"). This is the ONE
+// live attempt at the real thing, driven entirely by Constraint 23's own mechanisms (no sleep):
+// `keep-polling.json`'s scripted provider runs until steered or interrupted, so there is no
+// race to catch a fast-completing turn here the way `chat.spec.ts`'s/this file's OWN earlier
+// tests had to work around for a single-step echo turn.
+test.describe("flow: a second browser context observes another client's turn (F9)", () => {
+  test("a bystander tab shows the turn running, offers Stop, and its Stop ends the OTHER tab's turn too", async ({
+    page,
+    browser,
+  }) => {
+    const daemon = await spawnDaemon({ plan: KEEP_POLLING_PLAN });
+    const context2 = await browser.newContext();
+    try {
+      const page2 = await context2.newPage();
+      await page.goto(daemonUrl(daemon));
+      await page2.goto(daemonUrl(daemon));
+
+      const root1 = page.locator("[data-conn]");
+      const root2 = page2.locator("[data-conn]");
+      await expect(root1).toHaveAttribute("data-conn", "connected");
+      await expect(root2).toHaveAttribute("data-conn", "connected");
+
+      // Tab 1 starts a turn that runs until steered or interrupted.
+      const composer1 = page.getByRole("textbox", { name: "message" });
+      await composer1.fill("keep working forever");
+      await composer1.press("Enter");
+      await expect(root1).toHaveAttribute("data-turn", "running");
+
+      // TAB 2 -- a bystander that sent nothing itself -- correctly shows the turn running too,
+      // via the event stream's own TurnStarted (F9's whole point), and offers a Stop button
+      // for a turn IT never started (Steering is served in `--plan` mode).
+      await expect(root2).toHaveAttribute("data-turn", "running");
+      const stop2 = page2.getByRole("button", { name: /stop/i });
+      await expect(stop2).toBeVisible();
+
+      // Tab 2's Stop interrupts the turn -- ending it for BOTH tabs, since it is the same
+      // session's one running turn regardless of which connection asked to stop it.
+      await stop2.click();
+
+      await expect(root2).toHaveAttribute("data-turn", "idle");
+      await expect(root1).toHaveAttribute("data-turn", "idle");
+      const turnNote1 = page.locator('[data-chat-kind="turn_note"]').last();
+      await expect(turnNote1).toContainText("you stopped it");
+    } finally {
+      await context2.close();
+      await daemon.stop();
+    }
+  });
+});

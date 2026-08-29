@@ -12,17 +12,22 @@
 import type { KeyboardEvent, ReactElement } from "react";
 import { useState } from "react";
 
-import { ONE_TURN_AT_A_TIME_PLACEHOLDER } from "../runtime/store";
+import { turnRunningPlaceholder } from "../runtime/store";
 import { StopButton } from "./StopButton";
 
 export interface ComposerProps {
-  /** `state.turn === "running"` -- the only fact this component needs about the slot. */
+  /** `turnIsRunning(state)` (F9 fix) -- true whenever a turn is genuinely running, whether THIS
+   * client's own slot is occupied or another connected client started it. */
   readonly running: boolean;
-  /** `running && steeringServed(connected)` -- precomputed by `ui/App.tsx` (Constraint 14: this
-   * component never imports `Connected`/`Capabilities` itself). Gates the Stop button AND
-   * whether `Esc` mid-turn actually sends anything (the reducer's own `interrupt_turn` case
-   * re-checks this independently; this boolean only decides what the UI *offers*). */
+  /** `canStopButton(state)` -- precomputed by `ui/App.tsx` (Constraint 14: this component never
+   * imports `Connected`/`Capabilities` itself). Gates the Stop button AND whether `Esc` mid-turn
+   * actually sends anything (the reducer's own `interrupt_turn` case re-checks this
+   * independently; this boolean only decides what the UI *offers*). */
   readonly canStop: boolean;
+  /** `state.turnRunningSince` (F9 fix): the epoch-ms `TurnStarted` timestamp, or `null` when
+   * nothing is known -- used only to compute the placeholder's elapsed-time suffix, at RENDER
+   * time (`Date.now()` belongs here, not in the pure reducer). */
+  readonly turnRunningSince: number | null;
   /** Enter (no modifiers): dispatches `submit_turn` -- steer, queue, or ordinary submit, all
    * decided by the reducer (spec §6.3's table). */
   readonly onSubmit: (text: string) => void;
@@ -30,7 +35,7 @@ export interface ComposerProps {
   readonly onInterrupt: () => void;
 }
 
-export function Composer({ running, canStop, onSubmit, onInterrupt }: ComposerProps): ReactElement {
+export function Composer({ running, canStop, turnRunningSince, onSubmit, onInterrupt }: ComposerProps): ReactElement {
   const [text, setText] = useState("");
 
   function submit(): void {
@@ -91,7 +96,7 @@ export function Composer({ running, canStop, onSubmit, onInterrupt }: ComposerPr
         value={text}
         onChange={(event) => setText(event.target.value)}
         onKeyDown={handleKeyDown}
-        placeholder={running ? ONE_TURN_AT_A_TIME_PLACEHOLDER : undefined}
+        placeholder={running ? turnRunningPlaceholder(turnRunningSince) : undefined}
         autoFocus
         aria-label="message"
       />

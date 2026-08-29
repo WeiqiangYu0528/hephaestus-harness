@@ -5,10 +5,12 @@ import {
   approvalsServed,
   attemptsOf,
   bannerFor,
+  canStopButton,
   echoAttribute,
   initialState,
   noComposerNoticeFor,
   turnExecutionServed,
+  turnIsRunning,
   turnNoteText,
   update,
 } from "./reducer";
@@ -20,6 +22,7 @@ import type { Event } from "../wire/generated/Event";
 import type { SessionId } from "../wire/generated/SessionId";
 import type { SessionSummary } from "../wire/generated/SessionSummary";
 import type { ToolCallId } from "../wire/generated/ToolCallId";
+import type { TurnEndReason } from "../wire/generated/TurnEndReason";
 
 function sessionId(value: string): SessionId {
   return value as SessionId;
@@ -408,6 +411,74 @@ describe("approval_request / approval_resolved_notification (Global Constraint 2
   });
 });
 
+// F1 fix (HIGH, adversarial review 2026-08-29, batch W6): a capability downgrade on reconnect
+// used to leave an armed takeover that answers on the wire. Scenario, verbatim from the
+// finding: server advertises Approvals -> approval/request opens a takeover -> the socket
+// drops -> the reconnect handshake advertises v1_without_loop -> `case "connected"` used to
+// overwrite `state.connected` unconditionally while `state.approvals` survived untouched, so
+// `ApprovalTakeover` stayed mounted with its document-level listener armed, and the next
+// a/A/d/Esc wrote `approval/respond` to a peer that never advertised the capability (Constraint
+// 2 outbound violation; the tui §10 hole, from the other side).
+describe("capability downgrade on reconnect does not leave an armed approval takeover (F1)", () => {
+  it("end to end: request -> downgrade reconnect -> a keypress never reaches the wire", () => {
+    // 1. Server advertises Approvals; a request opens (queues) a takeover.
+    const withControls = { ...readyState(), connected: connectedWithControls() };
+    const [afterRequest] = update(withControls, {
+      type: "approval_request",
+      approval: 0 as ApprovalId,
+      session: sessionId("s1"),
+      request: approvalPrompt(),
+    });
+    expect(afterRequest.approvals).toHaveLength(1);
+
+    // 2. The socket drops and reconnects; the new handshake advertises v1_without_loop (no
+    // Approvals). `entry.kind` is already "ready" (not "idle"), so this is the RECONNECT path,
+    // not the first-connection path.
+    const [afterDowngrade] = update(afterRequest, { type: "connected", connected: connected() });
+
+    // THE FIX'S FIRST HALF: the surviving queued approval must be failed/cleared, not left
+    // armed -- a takeover with nothing behind it cannot answer on the wire regardless of what
+    // the (now-unreachable) component does with it.
+    expect(afterDowngrade.approvals).toEqual([]);
+    const said = afterDowngrade.chat.items().map((i) => (i.kind === "warning" ? i.text : "")).join(" ");
+    expect(said).toContain("Approvals");
+
+    // 3. THE PROBE (the finding's own wording): even if a keypress somehow still reached the
+    // reducer with an approval decision, it must produce NO `send_control` effect -- proven
+    // directly against the post-downgrade state, so this assertion stands on its own even if
+    // step 2's clearing were somehow incomplete (defense in depth, the fix's second half).
+    const [, decideEffects] = update(afterDowngrade, { type: "approval_decide", decision: "allow_once" });
+    expect(decideEffects).toEqual([]);
+  });
+
+  it("approval_decide is gated on approvalsServed directly, even if the queue was never cleared", () => {
+    // A contrived state that should not arise once the "connected" case above clears the queue
+    // on downgrade -- constructed directly to prove `approval_decide` ALSO refuses on its own
+    // (Global Constraint 2's outbound half: "no approval/respond is constructible when
+    // Approvals is unserved"), independent of whatever else failed to clear the queue.
+    const seeded: AppState = {
+      ...readyState(), // base fixture: `connected()` does NOT serve Approvals.
+      approvals: [{ approval: 0 as ApprovalId, session: sessionId("s1"), prompt: approvalPrompt() }],
+    };
+    const [state, effects] = update(seeded, { type: "approval_decide", decision: "allow_once" });
+    expect(effects).toEqual([]);
+    const said = state.chat.items().map((i) => (i.kind === "warning" ? i.text : "")).join(" ");
+    expect(said).toContain("Approvals");
+  });
+
+  it("a reconnect that KEEPS Approvals served does not touch a surviving queue", () => {
+    const withControls = { ...readyState(), connected: connectedWithControls() };
+    const [afterRequest] = update(withControls, {
+      type: "approval_request",
+      approval: 0 as ApprovalId,
+      session: sessionId("s1"),
+      request: approvalPrompt(),
+    });
+    const [afterReconnect] = update(afterRequest, { type: "connected", connected: connectedWithControls() });
+    expect(afterReconnect.approvals).toEqual(afterRequest.approvals); // untouched -- still served.
+  });
+});
+
 // Test (4): each of a/A/d sends the matching ApprovalDecision on the CONTROL path while
 // turn/submit still occupies the slot -- `every_key_answers_on_the_control_path_without_
 // touching_the_slot`, ported. `decisionForKey`'s own mapping (a/A/d/Escape) is pinned in
@@ -435,10 +506,19 @@ describe("approval_decide (the control path, off the slot)", () => {
 
 // Test (7): an ApprovalDecided journal event for the OPEN call closes the takeover with the
 // "decided elsewhere" notice (spec §7.5's case (b)).
+//
+// F5 fix (MEDIUM, adversarial review 2026-08-29): `reducer.ts`'s `dismissDecided` call had NO
+// `approvalsServed` guard -- protocol-amendments-gui.md §5.3's rule ("the capability that gates
+// an affordance gates EVERY inbound datum whose only use is that affordance") binds
+// `ApprovalDecided` exactly like it binds `approval/resolved`. Every fixture below now uses
+// `connectedWithControls()` (flipped from the base `readyState()`, which does NOT serve
+// Approvals) so these tests actually exercise the SERVED path -- under the base fixture, the
+// gate added below would refuse and neither test's assertions would have anything to observe.
 describe("stream_event carrying an ApprovalDecided journal event (spec §7.5's case (b))", () => {
   it("closes the open takeover and renders a decided-elsewhere notice naming the decision", () => {
     const seeded: AppState = {
       ...readyState(),
+      connected: connectedWithControls(),
       approvals: [{ approval: 0 as ApprovalId, session: sessionId("s1"), prompt: approvalPrompt({ call: "toolu_9" as ToolCallId }) }],
     };
     const [state] = update(seeded, { type: "stream_event", event: approvalDecidedEvent("toolu_9", "timed_out") });
@@ -451,6 +531,7 @@ describe("stream_event carrying an ApprovalDecided journal event (spec §7.5's c
   it("a decision for a QUEUED (not open) call is silently removed -- no notice", () => {
     const seeded: AppState = {
       ...readyState(),
+      connected: connectedWithControls(),
       approvals: [
         { approval: 0 as ApprovalId, session: sessionId("s1"), prompt: approvalPrompt({ call: "toolu_9" as ToolCallId }) },
         { approval: 1 as ApprovalId, session: sessionId("s1"), prompt: approvalPrompt({ call: "toolu_10" as ToolCallId }) },
@@ -459,6 +540,29 @@ describe("stream_event carrying an ApprovalDecided journal event (spec §7.5's c
     const [state] = update(seeded, { type: "stream_event", event: approvalDecidedEvent("toolu_10", "cancelled") });
     expect(state.approvals).toEqual([seeded.approvals[0]]);
     expect(state.chat.items().some((i) => i.kind === "notice")).toBe(false);
+  });
+
+  // THE NEW UNSERVED COUNTER-CASE (F5's own fix text): mirrors
+  // `an unadvertised approval/resolved is refused and dismisses nothing` exactly, for the
+  // JOURNAL-event dismissal path instead of the notification path.
+  it("an unadvertised ApprovalDecided is refused with a banner and dismisses NOTHING", () => {
+    const seeded: AppState = {
+      ...readyState(), // base fixture: does NOT serve Approvals.
+      approvals: [{ approval: 0 as ApprovalId, session: sessionId("s1"), prompt: approvalPrompt({ call: "toolu_9" as ToolCallId }) }],
+    };
+    const [state] = update(seeded, { type: "stream_event", event: approvalDecidedEvent("toolu_9", "timed_out") });
+
+    // The takeover is UNCHANGED -- still open, still exactly the same entry.
+    expect(state.approvals).toEqual(seeded.approvals);
+
+    // Refused LOUDLY, naming the capability -- mirrors the notification-side gate exactly.
+    const warnings = state.chat.items().map((i) => (i.kind === "warning" ? i.text : "")).join(" ");
+    expect(warnings).toContain("Approvals");
+
+    // And no "decided elsewhere" notice -- the gate fires before the dismissal logic that
+    // would have produced one.
+    const notices = state.chat.items().map((i) => (i.kind === "notice" ? i.text : "")).join(" ");
+    expect(notices).not.toContain("decided elsewhere");
   });
 });
 
@@ -659,5 +763,165 @@ describe("turnNoteText (spec §8.3: Aborted and Interrupted must not share wordi
     const reasons: Array<Parameters<typeof turnNoteText>[0]> = ["completed", "aborted", "interrupted", "error", "max_steps"];
     const sentences = reasons.map(turnNoteText);
     expect(new Set(sentences).size).toBe(reasons.length);
+  });
+});
+
+// F9 fix (design, adversarial review 2026-08-29): `state.turn` conflated slot occupancy with
+// turn-running, diverging the instant ANOTHER connected client starts a turn on the same
+// session (fan-out): this tab would show idle, offer no Stop button, and let `Esc` do nothing,
+// even though a turn genuinely IS running. Fixed by deriving a NEW `turnRunning` field from the
+// event stream's own `TurnStarted`/`TurnEnded` journal frames (every subscribed client receives
+// them, regardless of who started the turn), while keeping `turn` itself as this client's own
+// slot-occupancy flag. `turnIsRunning` is the union of the two -- THIS client's own optimistic
+// local echo keeps working exactly as before (`turn === "running"` alone), and a bystander's
+// view is now honest too (`turnRunning` alone, event-sourced).
+function turnStartedEvent(seq: number, at = 1000): Event {
+  return {
+    seq: seq as never,
+    session: sessionId("s1"),
+    at: at as never,
+    body: { journal: { type: "turn_started", turn: 0 as never, trigger: "user" as never } },
+  };
+}
+
+function turnEndedEvent(seq: number, reason: TurnEndReason = "completed"): Event {
+  return {
+    seq: seq as never,
+    session: sessionId("s1"),
+    at: 2000 as never,
+    body: { journal: { type: "turn_ended", turn: 0 as never, reason } },
+  };
+}
+
+describe("turnIsRunning / turnRunning (F9: derived from TurnStarted/TurnEnded, not slot occupancy)", () => {
+  it("a bystander tab (its own slot idle) correctly reports running once TurnStarted streams in", () => {
+    const bystander = readyState(); // turn: "idle" -- this tab sent nothing itself.
+    expect(turnIsRunning(bystander)).toBe(false);
+
+    const [afterStart] = update(bystander, { type: "stream_event", event: turnStartedEvent(1, 12345) });
+    expect(afterStart.turn).toBe("idle"); // OUR OWN slot is still untouched.
+    expect(afterStart.turnRunning).toBe(true);
+    expect(turnIsRunning(afterStart)).toBe(true); // the union is what callers actually read.
+    expect(afterStart.turnRunningSince).toBe(12345);
+
+    const [afterEnd] = update(afterStart, { type: "stream_event", event: turnEndedEvent(2) });
+    expect(afterEnd.turnRunning).toBe(false);
+    expect(afterEnd.turnRunningSince).toBeNull();
+    expect(turnIsRunning(afterEnd)).toBe(false);
+  });
+
+  it("this client's OWN optimistic submit still reports running immediately, before any event streams back", () => {
+    // The exact scenario an ALREADY-PASSING test elsewhere in this file relies on: `turn`
+    // flips the instant `submit_turn` is dispatched, well before a `TurnStarted` event could
+    // possibly have arrived. `turnIsRunning` must not regress that.
+    const [afterSubmit] = update(readyState(), { type: "submit_turn", text: "hello" });
+    expect(afterSubmit.turn).toBe("running");
+    expect(afterSubmit.turnRunning).toBe(false); // no event streamed back yet.
+    expect(turnIsRunning(afterSubmit)).toBe(true); // still true, via the slot half of the union.
+  });
+
+  it("a bystander with Steering served STEERS on submit_turn, even though its own slot is idle", () => {
+    const bystander = { ...readyState(), connected: connectedWithControls() };
+    const [running] = update(bystander, { type: "stream_event", event: turnStartedEvent(1) });
+    expect(running.turn).toBe("idle"); // still idle -- this tab did not start the turn.
+
+    const [state, effects] = update(running, { type: "submit_turn", text: "steer me" });
+    expect(effects).toEqual([
+      {
+        type: "send_control",
+        body: {
+          method: "turn/steer",
+          params: { session: sessionId("s1"), channel: "steer", drain: "one_at_a_time", content: [{ type: "text", text: "steer me" }] },
+        },
+      },
+    ]);
+    expect(state.turn).toBe("idle"); // the slot stays untouched -- steering never occupies it.
+  });
+
+  it("a bystander with Steering UNSERVED queues visibly on submit_turn instead of blindly sending", () => {
+    const bystander = readyState(); // base fixture: no `steering` served.
+    const [running] = update(bystander, { type: "stream_event", event: turnStartedEvent(1) });
+
+    const [state, effects] = update(running, { type: "submit_turn", text: "queued line" });
+    expect(effects).toEqual([]); // nothing goes on the wire -- would be deferred blindly otherwise.
+    expect(state.queuedSubmit).toBe("queued line");
+    expect(state.chat.items()).toEqual([{ kind: "user", text: "queued line", echo: "pending", images: [] }]);
+  });
+
+  it("Esc interrupts a turn another client started, provided Steering is served", () => {
+    const bystander = { ...readyState(), connected: connectedWithControls() };
+    const [running] = update(bystander, { type: "stream_event", event: turnStartedEvent(1) });
+    expect(running.turn).toBe("idle");
+
+    const [state, effects] = update(running, { type: "interrupt_turn" });
+    expect(effects).toEqual([
+      { type: "send_control", body: { method: "turn/interrupt", params: { session: sessionId("s1") } } },
+    ]);
+    expect(state.chat.items().some((i) => i.kind === "notice" && i.text.includes("interrupting"))).toBe(true);
+  });
+
+  it("a submit that queued because ANOTHER client's turn was running drains on TurnEnded, not on our own rpc_reply", () => {
+    const bystander = readyState();
+    const [running] = update(bystander, { type: "stream_event", event: turnStartedEvent(1) });
+    const [queued] = update(running, { type: "submit_turn", text: "queued while bystander" });
+    expect(queued.turn).toBe("idle"); // never sent -- our own slot was never touched.
+    expect(queued.queuedSubmit).toBe("queued while bystander");
+
+    const [drained, effects] = update(queued, { type: "stream_event", event: turnEndedEvent(2) });
+    expect(drained.queuedSubmit).toBeNull();
+    expect(drained.turn).toBe("running"); // the drained line now occupies OUR OWN slot.
+    expect(effects).toEqual([
+      {
+        type: "send_request",
+        body: {
+          method: "turn/submit",
+          params: { session: sessionId("s1"), content: [{ type: "text", text: "queued while bystander" }] },
+        },
+      },
+    ]);
+    // Still exactly one echo for the queued line -- the drain must not echo it a second time.
+    const echoes = drained.chat.items().filter((i) => i.kind === "user" && i.text === "queued while bystander");
+    expect(echoes).toHaveLength(1);
+  });
+
+  it("TurnEnded does not double-drain when OUR OWN slot already occupies the queued submit's turn", () => {
+    // The ordinary (non-bystander) case: our own submit occupies the slot, so `turn ===
+    // "running"` already; TurnEnded firing (our own turn ending, streamed) must not ALSO try
+    // to drain here -- `rpc_reply`'s own drain (already pinned elsewhere in this file) owns
+    // that case, and this path's `turn === "idle"` guard is what keeps the two from racing.
+    const running: AppState = { ...readyState(), turn: "running" };
+    running.chat.pushPendingEcho("in flight");
+    const [queued] = update(running, { type: "submit_turn", text: "second" });
+    expect(queued.queuedSubmit).toBe("second");
+
+    const [afterEnd, effects] = update(queued, { type: "stream_event", event: turnEndedEvent(1) });
+    // `turn` was "running" (our own slot), not "idle" -- this path's guard leaves the queue
+    // alone; `rpc_reply` (not exercised in this test) is what actually drains it.
+    expect(afterEnd.queuedSubmit).toBe("second");
+    expect(effects).toEqual([]);
+  });
+});
+
+describe("canStopButton (F6: the Stop-button gate, extracted and independently testable)", () => {
+  it("is false with no turn running at all, even with Steering served", () => {
+    const idle = { ...readyState(), connected: connectedWithControls(), turn: "idle" as const };
+    expect(canStopButton(idle)).toBe(false);
+  });
+
+  it("is false while a turn runs but Steering is UNSERVED -- the exact mutation this finding names", () => {
+    const running: AppState = { ...readyState(), turn: "running" }; // base fixture: no steering.
+    expect(canStopButton(running)).toBe(false);
+  });
+
+  it("is true only when BOTH a turn is running AND Steering is served", () => {
+    const running: AppState = { ...readyState(), connected: connectedWithControls(), turn: "running" };
+    expect(canStopButton(running)).toBe(true);
+  });
+
+  it("is true for a BYSTANDER tab too, once TurnStarted streams in (F9)", () => {
+    const bystander = { ...readyState(), connected: connectedWithControls() };
+    const [running] = update(bystander, { type: "stream_event", event: turnStartedEvent(1) });
+    expect(running.turn).toBe("idle");
+    expect(canStopButton(running)).toBe(true);
   });
 });

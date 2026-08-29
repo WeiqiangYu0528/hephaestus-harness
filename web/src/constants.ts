@@ -79,3 +79,46 @@ export const REQUEST_DEADLINE_MS = 30_000;
  * `.includes`, never iterated to produce an order, so a `Set`'s own determinism question never
  * arises here -- the array form is simpler and equally correct. */
 export const REQUEST_DEADLINE_EXEMPT_METHODS: readonly string[] = ["turn/submit"];
+
+// ---------------------------------------------------------------------------------------
+// Task 13: the approval takeover's own numeric/threshold and structural constants (F8 fix,
+// adversarial review 2026-08-29, batch W6). Both lived in `runtime/approvals.ts` and
+// `ui/ApprovalTakeover.tsx` respectively -- outside this file, unreached by the provenance
+// census below until that census was widened to scan every `export const` under `web/src`
+// (this file's own test, `constants.test.ts`) rather than only this module.
+// ---------------------------------------------------------------------------------------
+
+/** Spec §7.2's CSS ruling, as data: the exact style object `ui/ApprovalTakeover.tsx`'s
+ * arguments block applies, exported so `runtime/approvals.test.ts` can assert the ruling
+ * directly against the OBJECT -- no DOM, no computed style, per Global Constraint 13. Read
+ * literally: "no max-height WITHOUT a visible scrollbar" forbids the COMBINATION, not
+ * `maxHeight` alone -- `maxHeight` paired with `overflowY: "auto"` (a real scrollbar the
+ * instant content overflows) is exactly the "scrolling container" the ruling asks for, and is
+ * what makes "the last character is reachable BY SCROLLING" (Task 13's own Done criterion) a
+ * real interaction a Playwright test can drive, rather than an unbounded box nobody ever needs
+ * to scroll. `text-overflow: ellipsis` and `-webkit-line-clamp` stay absent unconditionally --
+ * there is no safe pairing for either; both exist ONLY to hide text.
+ *
+ * PROVENANCE: NONE for `"16em"` specifically -- not a measured value; a fixed, generous height
+ * (roughly 16 lines of body text) chosen so an ordinary command fits with no scrolling at all
+ * and only a genuinely long one needs it, the same "chosen, not measured" bound
+ * `MAX_STEPS_PER_TURN` documents (`crates/core/src/config.rs:42-48`). */
+export const ARGUMENT_BLOCK_STYLE = {
+  whiteSpace: "pre-wrap",
+  overflowWrap: "anywhere",
+  overflowY: "auto",
+  maxHeight: "16em",
+} as const;
+
+/** The takeover's document-level keydown listener options (`ui/ApprovalTakeover.tsx`'s own
+ * ruling, Task 13: "a DOCUMENT-level listener in the CAPTURE phase, so it is checked before any
+ * other handler in the tree could see the key"). Pulled out as a named, exported constant (F7
+ * fix, adversarial review 2026-08-29) specifically so `capture: true` surviving here is a fact
+ * a layer-1 test can assert with no DOM at all -- an inline object literal at the
+ * `addEventListener`/`removeEventListener` call sites is exactly the shape a
+ * `capture: true` -> `capture: false` mutation can flip with nothing noticing, since nothing
+ * previously read this options object as data (M18, the review's own mutation).
+ *
+ * PROVENANCE: NONE -- `capture` is a correctness requirement (the keyboard-ownership ordering
+ * ruling above), not a tuned value; there is nothing to measure. */
+export const TAKEOVER_KEYDOWN_LISTENER_OPTIONS = { capture: true } as const;
