@@ -5,9 +5,10 @@
 //! instead of a cheap cache hit.
 
 use serde::{Deserialize, Serialize};
+use ts_rs::TS;
 
 /// One numeric observation the harness made.
-#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize, TS)]
 #[serde(tag = "metric", rename_all = "snake_case")]
 pub enum MetricSample {
     /// Token accounting for one request.
@@ -42,7 +43,7 @@ pub enum MetricSample {
 }
 
 /// Why a cache prefix broke.
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize, TS)]
 #[serde(rename_all = "snake_case")]
 pub enum CacheBreakReason {
     /// The first request in the session; there was no prior prefix to hit.
@@ -64,7 +65,7 @@ pub enum CacheBreakReason {
 }
 
 /// Which phase a `Latency` sample measures.
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize, TS)]
 #[serde(rename_all = "snake_case")]
 pub enum LatencyPhase {
     /// Time from request start to the first streamed token.

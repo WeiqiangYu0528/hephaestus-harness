@@ -5,6 +5,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
+use ts_rs::TS;
 
 use crate::content::{BlobHash, ContentBlock};
 use crate::event::{Event, EventBody};
@@ -467,7 +468,7 @@ fn collect_content_blobs(content: &[ContentBlock], hashes: &mut Vec<BlobHash>) {
 /// (docs/design/server-crate.md §5.6) so a client can match on a specific variant instead of
 /// string-matching `Display`. Renaming a variant or field here is a protocol change, not a
 /// refactor.
-#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize, TS)]
 #[serde(tag = "error", rename_all = "snake_case")]
 pub enum AppendError {
     /// A second `Preamble` was appended; a log may have at most one.

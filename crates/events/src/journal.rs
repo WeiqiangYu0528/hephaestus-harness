@@ -5,6 +5,7 @@
 //! (docs/design.md 2.7 / 3.10) become durable data.
 
 use serde::{Deserialize, Serialize};
+use ts_rs::TS;
 
 use crate::content::ContentBlock;
 use crate::error::{HarnessError, Recovery};
@@ -14,7 +15,7 @@ use crate::surface::{StopReason, SyntheticReason};
 use crate::surface_key::SurfaceRange;
 
 /// Log-only events. Never model-visible; `project()` ignores every one of them.
-#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize, TS)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum JournalEvent {
     /// Opens a session's log; without it there is no record of what model or working
@@ -113,7 +114,12 @@ pub enum JournalEvent {
         slot: u16,
         /// The tool's name, as issued by the model.
         name: String,
-        /// The tool's arguments, opaque to `events`.
+        /// The tool's arguments, opaque to `events`. `unknown`, never `any` — same rule as
+        /// `ToolCallRef.args` (spec §3.4 rule 1); this is the fourth opaque field in the
+        /// closure, found by grepping for `serde_json::Value` rather than trusting the task
+        /// text's own three-field list (`ToolCallRef.args`, `ApprovalPrompt.args`,
+        /// `ToolSchemaSnapshot.input_schema`) to be exhaustive.
+        #[ts(type = "unknown")]
         args: serde_json::Value,
     },
     /// Records a tool call that never ran.
@@ -251,6 +257,50 @@ pub enum JournalEvent {
 }
 
 impl JournalEvent {
+    /// The number of members in the closed set. Mirrors `SurfaceEvent::VARIANTS`
+    /// (`crates/events/src/surface.rs`). 28 -> 29 (web-client-plan.md's own coordinator
+    /// addendum, 2026-08-29): the protocol amendments added one variant since the plan text
+    /// was written — `kinds_are_unique_and_snake_case` is the census that would have caught a
+    /// silent drift here.
+    pub const VARIANTS: usize = 29;
+
+    /// The wire discriminant of every member, in declaration order — mirrors
+    /// `SurfaceEvent::NAMES`. `JournalEvent` had `kind()` and a census
+    /// (`kinds_are_unique_and_snake_case`) but no name list until web-client-plan.md Task 3:
+    /// `ts-rs`'s exhaustiveness table (Global Constraint 16d) needs the same fixed-length,
+    /// declaration-order array `SurfaceEvent` already exposes.
+    pub const NAMES: [&'static str; Self::VARIANTS] = [
+        "session_started",
+        "session_ended",
+        "session_hidden",
+        "turn_started",
+        "turn_ended",
+        "step_started",
+        "step_ended",
+        "request_started",
+        "request_finished",
+        "request_failed",
+        "stream_delta",
+        "tool_call_dispatched",
+        "tool_call_skipped",
+        "tool_progress",
+        "tool_call_finished",
+        "approval_requested",
+        "approval_decided",
+        "steering_enqueued",
+        "steering_drained",
+        "steering_dropped",
+        "error_occurred",
+        "retry_scheduled",
+        "recovery_applied",
+        "compaction_started",
+        "compaction_completed",
+        "compaction_rejected",
+        "metric",
+        "child_spawned",
+        "child_settled",
+    ];
+
     /// Stable string for the SQLite `kind` column. Exhaustive match, no `_` arm.
     pub fn kind(&self) -> &'static str {
         match self {
@@ -320,7 +370,7 @@ impl JournalEvent {
 }
 
 /// Links a session to another it was spawned from or forked from (docs/design.md 2.9).
-#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize, TS)]
 pub struct ParentLink {
     /// The other session.
     pub session: SessionId,
@@ -329,7 +379,7 @@ pub struct ParentLink {
 }
 
 /// One streamed fragment of a response.
-#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize, TS)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Delta {
     /// A fragment of assistant text.
@@ -353,7 +403,7 @@ pub enum Delta {
 }
 
 /// What triggered a turn to start.
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize, TS)]
 #[serde(rename_all = "snake_case")]
 pub enum TurnTrigger {
     /// The human typed a new message.
@@ -367,7 +417,7 @@ pub enum TurnTrigger {
 }
 
 /// Why a turn ended.
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize, TS)]
 #[serde(rename_all = "snake_case")]
 pub enum TurnEndReason {
     /// The turn ran to normal completion.
@@ -384,7 +434,7 @@ pub enum TurnEndReason {
 }
 
 /// Why a session ended.
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize, TS)]
 #[serde(rename_all = "snake_case")]
 pub enum SessionEndReason {
     /// The session was closed normally.
@@ -396,7 +446,7 @@ pub enum SessionEndReason {
 }
 
 /// A decision on a pending tool-call approval.
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize, TS)]
 #[serde(rename_all = "snake_case")]
 pub enum ApprovalDecision {
     /// Approved for this call only.
@@ -412,7 +462,7 @@ pub enum ApprovalDecision {
 }
 
 /// Which channel a steering item arrived on.
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize, TS)]
 #[serde(rename_all = "snake_case")]
 pub enum SteerChannel {
     /// Submitted while the assistant was mid-turn.
@@ -422,7 +472,7 @@ pub enum SteerChannel {
 }
 
 /// How a batch of steering items should be drained onto the surface.
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize, TS)]
 #[serde(rename_all = "snake_case")]
 pub enum DrainMode {
     /// Drain every pending item at once.
@@ -432,7 +482,7 @@ pub enum DrainMode {
 }
 
 /// Which compaction strategy was used.
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize, TS)]
 #[serde(rename_all = "snake_case")]
 pub enum CompactionStrategy {
     /// Old steps were dropped outright.
@@ -442,7 +492,7 @@ pub enum CompactionStrategy {
 }
 
 /// How a child session settled.
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize, TS)]
 #[serde(rename_all = "snake_case")]
 pub enum ChildOutcome {
     /// The child completed successfully.
@@ -657,6 +707,21 @@ mod tests {
         let events = all_variants();
         let kinds: Vec<&'static str> = events.iter().map(JournalEvent::kind).collect();
 
+        // `JournalEvent::VARIANTS`/`NAMES` (web-client-plan.md Task 3), mirroring
+        // `SurfaceEvent::VARIANTS`/`NAMES` (`crates/events/src/surface.rs`): `NAMES` must have
+        // exactly `VARIANTS` entries and equal `all_variants().map(kind)` in declaration order —
+        // the direct analogue of `kind_matches_names` (`surface.rs`), extended onto this
+        // existing census rather than duplicated into a parallel test.
+        assert_eq!(
+            JournalEvent::NAMES.len(),
+            JournalEvent::VARIANTS,
+            "NAMES must have exactly VARIANTS entries"
+        );
+        assert_eq!(
+            kinds, JournalEvent::NAMES,
+            "NAMES must equal all_variants().map(kind) in declaration order"
+        );
+
         let mut sorted = kinds.clone();
         sorted.sort_unstable();
         sorted.dedup();
@@ -732,6 +797,27 @@ mod tests {
         // `server`, not here.
         let json = serde_json::to_string(&TurnEndReason::Interrupted).unwrap();
         assert_eq!(json, "\"interrupted\"");
+    }
+
+    /// Test 3 (web-client-plan.md Task 3): `TS::decl()` for `JournalEvent`, the largest closed
+    /// set in the closure (29 variants), must still be narrowable by its `"type"` tag.
+    #[test]
+    fn journal_event_decl_is_narrowable_by_type() {
+        let decl = JournalEvent::decl(&ts_rs::Config::default());
+        assert!(
+            decl.contains("type"),
+            "JournalEvent::decl() must be narrowable by its \"type\" tag, got: {decl}"
+        );
+    }
+
+    /// Same discipline for `Delta` (`JournalEvent::StreamDelta`'s payload).
+    #[test]
+    fn delta_decl_is_narrowable_by_type() {
+        let decl = Delta::decl(&ts_rs::Config::default());
+        assert!(
+            decl.contains("type"),
+            "Delta::decl() must be narrowable by its \"type\" tag, got: {decl}"
+        );
     }
 
     #[test]

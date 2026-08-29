@@ -4,10 +4,11 @@
 //! or OpenAI block shapes.
 
 use serde::{Deserialize, Serialize};
+use ts_rs::TS;
 
 /// A block of content within a message: rendered text, the model's private reasoning, or an
 /// image the human supplied.
-#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize, TS)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ContentBlock {
     /// Plain text, shown to or produced by the model.
@@ -57,7 +58,10 @@ impl ContentBlock {
 /// string at this position invites a path or a URL, and neither is a content address — the
 /// property that makes a blob deduplicable and a session copyable is that the name IS the
 /// bytes.
-#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Serialize, Deserialize)]
+///
+/// Not one of the plan's six named branded newtypes; left as plain `string` here — same
+/// deliberate scope decision as `SteerItemId` (`crate::ids`).
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Serialize, Deserialize, TS)]
 #[serde(transparent)]
 pub struct BlobHash(String);
 
@@ -113,24 +117,29 @@ pub trait BlobSource {
 }
 
 /// The frozen system prompt (docs/design.md 2.7). Opaque string; assembly lives in `core`.
-#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize, TS)]
 #[serde(transparent)]
 pub struct SystemPrompt(pub String);
 
 /// One tool exactly as advertised to the provider. `input_schema` is opaque JSON: `events`
 /// must not interpret it, and must not depend on `hephaestus-tools`.
-#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize, TS)]
 pub struct ToolSchemaSnapshot {
     /// The tool's name, as advertised to the provider.
     pub name: String,
     /// The tool's description, as advertised to the provider.
     pub description: String,
-    /// The tool's JSON input schema, opaque to `events`.
+    /// The tool's JSON input schema, opaque to `events`. `unknown`, never `any` (spec §3.4 rule
+    /// 1): `ts-rs` has no `TS` impl for `serde_json::Value` with `serde-json-impl` off (this
+    /// workspace's `default-features = false`), so this field-level override is required
+    /// regardless — and `unknown` is also the semantically honest choice, forcing a narrowing
+    /// at every render seam rather than letting a malformed schema flow through untyped.
+    #[ts(type = "unknown")]
     pub input_schema: serde_json::Value,
 }
 
 /// Central error classification (docs/design.md 4.3). Budgets and backoff live in `core`.
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize, TS)]
 #[serde(rename_all = "snake_case")]
 pub enum ErrorClass {
     /// The provider rejected the request for exceeding a rate limit.

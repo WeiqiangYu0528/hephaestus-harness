@@ -7,11 +7,12 @@
 //! `ModelContext`, and there is deliberately no way back.
 
 use serde::{Deserialize, Serialize};
+use ts_rs::TS;
 
 use hephaestus_events::{ModelContext, NodeBody, Seq, SurfaceKey, ToolSchemaSnapshot};
 
 /// The projection on the wire.
-#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize, TS)]
 pub struct ContextView {
     /// The frozen system prompt, or `None` if no preamble has been appended yet.
     pub system_prompt: Option<String>,
@@ -24,7 +25,7 @@ pub struct ContextView {
 }
 
 /// One node on the model-visible surface, as it survives projection.
-#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize, TS)]
 pub struct ContextNodeView {
     /// This node's coordinate on the model-visible surface.
     pub key: SurfaceKey,

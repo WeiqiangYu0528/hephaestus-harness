@@ -10,6 +10,7 @@
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
+use ts_rs::TS;
 
 use crate::content::{ContentBlock, SystemPrompt, ToolSchemaSnapshot};
 use crate::ids::{Seq, ToolCallId};
@@ -49,7 +50,7 @@ pub struct ContextNode {
 /// `ShadowCause`, `"metric"` on `MetricSample`). `NodeBody` is wire format via
 /// `Response::Context`, so renaming a variant or a field is a `PROTOCOL_VERSION` change, not a
 /// refactor — accepted at version 0 with no compatibility promises (docs/design.md 4.5).
-#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize, TS)]
 #[serde(tag = "role", rename_all = "snake_case")]
 pub enum NodeBody {
     /// A message attributed to the human, or synthesized on their behalf.

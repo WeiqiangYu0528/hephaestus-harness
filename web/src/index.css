@@ -1,0 +1,4 @@
+/* Tailwind v4's Vite plugin (`@tailwindcss/vite`, wired in `vite.config.ts`) does nothing
+   without a stylesheet that pulls it in — this is that stylesheet, imported once from
+   `main.tsx`. No `tailwind.config.js`: v4's content detection is automatic (gui.md §2.5). */
+@import "tailwindcss";

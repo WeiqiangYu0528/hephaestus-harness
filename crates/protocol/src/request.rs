@@ -7,6 +7,7 @@
 //! `method_names_match_the_spec_table`.
 
 use serde::{Deserialize, Serialize};
+use ts_rs::TS;
 
 use hephaestus_events::{
     ApprovalDecision, BlobHash, CompactionStrategy, ContentBlock, DrainMode, EventBody, ParentLink,
@@ -16,7 +17,7 @@ use hephaestus_events::{
 use crate::rpc::{ApprovalId, Capability};
 
 /// Client → server request payload, flattened into `ClientMessage`.
-#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize, TS)]
 #[serde(tag = "method", content = "params")]
 pub enum Request {
     /// The handshake: negotiates the protocol version and identifies the client.
@@ -211,7 +212,7 @@ pub enum Request {
 /// ones — the filter and the limit interact, and a "recently deleted" view becomes impossible
 /// without paging the whole table client-side. `Only` costs one enum variant and removes the
 /// interaction.
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize, TS)]
 #[serde(rename_all = "snake_case")]
 pub enum HiddenFilter {
     /// The default listing: hidden sessions are omitted.
@@ -224,7 +225,7 @@ pub enum HiddenFilter {
 
 /// An event minus the fields the single writer owns. A client cannot express a `Seq` — the
 /// protocol-level restatement of "the writer mints every `Seq`" (Global Constraint 3).
-#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize, TS)]
 pub struct EventDraft {
     /// When this event happened, supplied by the caller.
     pub at: Timestamp,

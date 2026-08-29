@@ -5,12 +5,13 @@
 //! other tuned constant lives here.
 
 use serde::{Deserialize, Serialize};
+use ts_rs::TS;
 
 use crate::content::ErrorClass;
 use crate::ids::ToolCallId;
 
 /// The five recoveries named in docs/design.md 4.3.
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize, TS)]
 #[serde(rename_all = "snake_case")]
 pub enum Recovery {
     /// The same request was attempted again.
@@ -26,7 +27,7 @@ pub enum Recovery {
 }
 
 /// A failure observed by the harness, and how it responded.
-#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize, TS)]
 pub struct HarnessError {
     /// How the failure is classified.
     pub class: ErrorClass,
@@ -41,7 +42,7 @@ pub struct HarnessError {
 }
 
 /// Where a `HarnessError` originated.
-#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize, TS)]
 #[serde(tag = "source", rename_all = "snake_case")]
 pub enum ErrorSource {
     /// The model provider rejected or failed the request.

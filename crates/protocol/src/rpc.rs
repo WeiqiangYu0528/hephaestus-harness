@@ -2,6 +2,7 @@
 //! the v1 capability split (docs/design/server-crate.md §5.1, §5.2).
 
 use serde::{Deserialize, Serialize};
+use ts_rs::TS;
 
 use hephaestus_events::{Event, SessionId, ToolCallId};
 
@@ -18,7 +19,14 @@ use crate::response::Response;
 /// renders as JSON `null` — not the literal `"2.0"` this type exists to guarantee. A derived
 /// `Serialize` here would silently produce `"jsonrpc":null` on every envelope and break the
 /// very invariant the hand-written `Deserialize` enforces on the way back in.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+///
+/// `#[ts(type = "\"2.0\"")]` (web-client-plan.md Task 3): the hand-written `Serialize` above
+/// emits the literal string `"2.0"`, not the `null` a derived `Serialize` would produce for a
+/// fieldless unit struct (see that impl's own doc comment) — so a bare `#[derive(TS)]` would
+/// emit a lying `type JsonRpcVersion = null` no client could actually decode against. The
+/// override names the exact literal type the wire carries.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, TS)]
+#[ts(type = "\"2.0\"")]
 pub struct JsonRpcVersion;
 
 impl JsonRpcVersion {
@@ -46,7 +54,7 @@ impl<'de> Deserialize<'de> for JsonRpcVersion {
 }
 
 /// A JSON-RPC request identifier: either form JSON-RPC 2.0 permits.
-#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Serialize, Deserialize, TS)]
 #[serde(untagged)]
 pub enum RequestId {
     /// A numeric id.
@@ -56,7 +64,7 @@ pub enum RequestId {
 }
 
 /// Client → server.
-#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize, TS)]
 pub struct ClientMessage {
     /// Must be the literal `"2.0"`.
     pub jsonrpc: JsonRpcVersion,
@@ -77,7 +85,7 @@ pub struct ClientMessage {
 /// Untagged: discrimination is by shape alone (a response carries `id` + `result`/`error`, a
 /// notification carries `method` + `params` and no `id`). This is the one deliberately fragile
 /// spot in the envelope — see `server_message_untagged_discrimination`.
-#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize, TS)]
 #[serde(untagged)]
 pub enum ServerMessage {
     /// The answer to one `ClientMessage`.
@@ -87,7 +95,7 @@ pub enum ServerMessage {
 }
 
 /// The answer to one client request.
-#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize, TS)]
 pub struct JsonRpcResponse {
     /// Must be the literal `"2.0"`.
     pub jsonrpc: JsonRpcVersion,
@@ -103,7 +111,7 @@ pub struct JsonRpcResponse {
 /// Deliberately NOT adjacently tagged like `Request`/`Notification`: its default (externally
 /// tagged) representation produces exactly JSON-RPC's `{"result": …}` / `{"error": …}` shape
 /// once flattened into `JsonRpcResponse`.
-#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize, TS)]
 #[serde(rename_all = "snake_case")]
 pub enum Outcome {
     /// The request succeeded.
@@ -113,7 +121,7 @@ pub enum Outcome {
 }
 
 /// A server-pushed notification: no `id`, because nothing answers it.
-#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize, TS)]
 pub struct JsonRpcNotification {
     /// Must be the literal `"2.0"`.
     pub jsonrpc: JsonRpcVersion,
@@ -124,7 +132,7 @@ pub struct JsonRpcNotification {
 }
 
 /// Server-pushed events, framed as JSON-RPC notifications (docs/design/server-crate.md §5.4).
-#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize, TS)]
 #[serde(tag = "method", content = "params")]
 pub enum Notification {
     /// One event appended to a subscribed session's log.
@@ -194,7 +202,7 @@ impl Notification {
 /// asked to authorise — a user approving `curl …` saw only a tool-call id and the policy's
 /// reason text. An approval prompt that cannot name the command is worse than no prompt: it
 /// trains a human to say yes to nothing in particular.
-#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize, TS)]
 pub struct ApprovalPrompt {
     /// The call awaiting approval — the correlation handle `approval/respond` is answered
     /// against, NOT something a human can read a command out of.
@@ -205,7 +213,10 @@ pub struct ApprovalPrompt {
     /// The call's arguments, **verbatim** — byte for byte what would be executed if the human
     /// says yes. The other half of the WHAT, and the thing actually being authorised. Servers
     /// must not summarise, elide, or truncate here: what a human approves and what runs have
-    /// to be the same text.
+    /// to be the same text. `unknown`, never `any` (spec §3.4 rule 1, same as
+    /// `hephaestus_events::ToolCallRef.args`) — a malformed `args` must force a narrowing at
+    /// the approval panel, not silently render as an empty command.
+    #[ts(type = "unknown")]
     pub args: serde_json::Value,
     /// A human-readable summary of why the policy stopped this call — the WHY. Secondary to
     /// `name`/`args`: it explains the question, it does not answer "what would run".
@@ -215,12 +226,16 @@ pub struct ApprovalPrompt {
 }
 
 /// Identifies one approval request, correlating a prompt with its eventual response.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Serialize, Deserialize)]
+///
+/// Branded `number`, not `string` — same divergence as `hephaestus_events::Seq`/`TurnId`
+/// (`#[serde(transparent)]` over a `u64`).
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Serialize, Deserialize, TS)]
 #[serde(transparent)]
+#[ts(type = "number & { readonly __brand: \"ApprovalId\" }")]
 pub struct ApprovalId(pub u64);
 
 /// What this build serves, advertised at `initialize` (docs/design/server-crate.md §5.2).
-#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize, TS)]
 pub struct Capabilities {
     /// Capabilities this build serves.
     pub served: Vec<Capability>,
@@ -230,7 +245,7 @@ pub struct Capabilities {
 }
 
 /// One capability named in docs/design/server-crate.md §5.3.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug, Serialize, Deserialize)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug, Serialize, Deserialize, TS)]
 #[serde(rename_all = "snake_case")]
 pub enum Capability {
     /// `session/create`, `session/resume`, `session/list`, `session/close`.
@@ -806,5 +821,24 @@ mod tests {
     #[test]
     fn invalid_request_uses_the_standard_code() {
         assert_eq!(RpcError::invalid_request("x").code, codes::INVALID_REQUEST);
+    }
+
+    /// Test 3 (web-client-plan.md Task 3): `Notification` is adjacently tagged
+    /// (`tag = "method", content = "params"`) — its `TS::decl()` must be narrowable by both
+    /// keys, so a `serde-compat`-off regression (the landmine spec §3.4 names) fails here.
+    #[test]
+    fn notification_decl_is_narrowable_by_method_and_params() {
+        let decl = Notification::decl(&ts_rs::Config::default());
+        assert!(decl.contains("method"), "got: {decl}");
+        assert!(decl.contains("params"), "got: {decl}");
+    }
+
+    /// Numeric-newtype divergence (Task 3, coordinator addendum item 6): `ApprovalId` wraps a
+    /// `u64`, so it is branded `number & {__brand}`, not `string & {__brand}`.
+    #[test]
+    fn approval_id_is_branded_number_not_string() {
+        let decl = ApprovalId::decl(&ts_rs::Config::default());
+        assert!(decl.contains("__brand"), "got: {decl}");
+        assert!(decl.contains("number"), "got: {decl}");
     }
 }

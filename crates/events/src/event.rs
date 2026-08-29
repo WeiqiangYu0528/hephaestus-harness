@@ -2,6 +2,7 @@
 //! (`Surface`, `Journal`) `EventLog` enforces invariants over.
 
 use serde::{Deserialize, Serialize};
+use ts_rs::TS;
 
 use crate::ids::{Seq, SessionId, StepId, Timestamp, TurnId};
 use crate::journal::JournalEvent;
@@ -10,7 +11,7 @@ use crate::surface::SurfaceEvent;
 /// One entry in a session's event log: a minted `Seq`, the session it belongs to, when it
 /// happened, and its payload. `Seq` is never caller-chosen — only `EventLog` mints one, via
 /// `append`.
-#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize, TS)]
 #[serde(deny_unknown_fields)]
 pub struct Event {
     /// This event's position in the log.
@@ -54,7 +55,7 @@ impl Event {
 ///
 /// Externally tagged on purpose: a human reading a jsonl export sees at a glance which
 /// lines touched the model.
-#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize, TS)]
 #[serde(rename_all = "snake_case")]
 pub enum EventBody {
     /// An event from the closed set that put bytes in front of the model.

@@ -5,10 +5,19 @@
 //! not accidentally interchangeable with each other or with a bare `String`/`u64`.
 
 use serde::{Deserialize, Serialize};
+use ts_rs::TS;
 
 /// A monotonically-assigned, log-wide event sequence number.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Serialize, Deserialize)]
+///
+/// `#[ts(type = "...")]` (web-client-plan.md Task 3, spec §3.4 rule 2): branded `number`, not
+/// `string` — the plan's six-newtype table says `string & {__brand}` for all of them, but `Seq`
+/// wraps a `u64` on the wire (`#[serde(transparent)]` emits the bare integer), and a lying
+/// `string` brand would make every `Seq` literal in a hand-written test fail to typecheck
+/// against the real wire shape. Branded so a `Seq` stays structurally distinct from a `TurnId`
+/// or an `ApprovalId` even though all three are `number` underneath.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Serialize, Deserialize, TS)]
 #[serde(transparent)]
+#[ts(type = "number & { readonly __brand: \"Seq\" }")]
 pub struct Seq(pub u64);
 
 impl Seq {
@@ -23,14 +32,17 @@ impl Seq {
 
 /// A point in time, in milliseconds since the Unix epoch, SUPPLIED by the caller.
 ///
-/// `events` never reads the clock; every `Timestamp` is a function argument.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Serialize, Deserialize)]
+/// `events` never reads the clock; every `Timestamp` is a function argument. Not one of the
+/// plan's six branded id newtypes (it correlates nothing — it is a value, not an identity) so
+/// it emits as plain `number`, unbranded.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Serialize, Deserialize, TS)]
 #[serde(transparent)]
 pub struct Timestamp(pub u64);
 
 /// Identifies one session's event log.
-#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Serialize, Deserialize, TS)]
 #[serde(transparent)]
+#[ts(type = "string & { readonly __brand: \"SessionId\" }")]
 pub struct SessionId(String);
 
 impl SessionId {
@@ -46,8 +58,9 @@ impl SessionId {
 }
 
 /// Identifies one tool call, correlating its request with its result.
-#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Serialize, Deserialize, TS)]
 #[serde(transparent)]
+#[ts(type = "string & { readonly __brand: \"ToolCallId\" }")]
 pub struct ToolCallId(String);
 
 impl ToolCallId {
@@ -63,7 +76,12 @@ impl ToolCallId {
 }
 
 /// Identifies one steering item submitted by the user.
-#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Serialize, Deserialize)]
+///
+/// Not one of the plan's six named branded newtypes (web-client-plan.md Task 3 names
+/// `SessionId`, `ToolCallId`, `Seq`, `StepId`, `TurnId`, `ApprovalId`); left as plain `string`
+/// here rather than branded on this task's own initiative — see this crate's completion report
+/// for the follow-up this leaves open.
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Serialize, Deserialize, TS)]
 #[serde(transparent)]
 pub struct SteerItemId(String);
 
@@ -80,15 +98,25 @@ impl SteerItemId {
 }
 
 /// Identifies one turn within a session, in turn order.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Serialize, Deserialize)]
+///
+/// Branded `number`, not `string` — same divergence as `Seq` (`#[serde(transparent)]` over a
+/// `u32`), recorded here rather than silently emitting a lying `string & {__brand}`.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Serialize, Deserialize, TS)]
 #[serde(transparent)]
+#[ts(type = "number & { readonly __brand: \"TurnId\" }")]
 pub struct TurnId(pub u32);
 
 /// Identifies one step within a turn, in step order.
 ///
 /// `Ord` is derived over the fields in declaration order, so steps compare by
 /// `(turn, step)`: every step of an earlier turn precedes every step of a later one.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Serialize, Deserialize)]
+///
+/// A second divergence from the plan's six-newtype table: `StepId` is a COMPOSITE struct
+/// (`{ turn, step }`), not a single wrapped scalar, so there is no one primitive to brand —
+/// it emits as an ordinary TypeScript interface, `{ turn: TurnId, step: number }`. This is not
+/// a gap: a two-field record is already structurally distinct from a bare `number`/`string`
+/// without a `__brand` marker, which is the whole point branding buys the scalar newtypes.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Serialize, Deserialize, TS)]
 pub struct StepId {
     /// The turn this step belongs to.
     pub turn: TurnId,
@@ -158,5 +186,35 @@ mod tests {
     #[test]
     fn seq_next_is_monotonic() {
         assert_eq!(Seq::ZERO.next(), Seq(1));
+    }
+
+    /// Test 4 (web-client-plan.md Task 3): `SessionId::decl()` contains `__brand` — the
+    /// generated TypeScript keeps `SessionId` structurally distinct from a bare `string` (and
+    /// from every other branded id), so a `TurnId` can never be passed where a `SessionId` was
+    /// expected even though both are strings/numbers underneath.
+    #[test]
+    fn session_id_decl_is_branded() {
+        let decl = SessionId::decl(&ts_rs::Config::default());
+        assert!(
+            decl.contains("__brand"),
+            "SessionId::decl() must carry a __brand marker, got: {decl}"
+        );
+    }
+
+    /// The numeric divergence from the plan's six-newtype table (Task 3, coordinator addendum
+    /// item 6): `Seq`, `TurnId`, and `ApprovalId` (`protocol::rpc`) all wrap an integer, so they
+    /// are branded `number & {__brand}`, never a lying `string & {__brand}`.
+    #[test]
+    fn numeric_newtypes_are_branded_number_not_string() {
+        for (name, decl) in [
+            ("Seq", Seq::decl(&ts_rs::Config::default())),
+            ("TurnId", TurnId::decl(&ts_rs::Config::default())),
+        ] {
+            assert!(decl.contains("__brand"), "{name}::decl() must carry a __brand marker, got: {decl}");
+            assert!(
+                decl.contains("number"),
+                "{name}::decl() must brand `number`, not `string` (it wraps an integer), got: {decl}"
+            );
+        }
     }
 }

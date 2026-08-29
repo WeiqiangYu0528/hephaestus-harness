@@ -2,13 +2,14 @@
 //! `events` taxonomy on the wire (docs/design/server-crate.md §5.6).
 
 use serde::{Deserialize, Serialize};
+use ts_rs::TS;
 
 use hephaestus_events::{AppendError, BlobHash, DrainMode, LogViolation, Seq, SessionId};
 
 use crate::rpc::{ApprovalId, Capability};
 
 /// One JSON-RPC error response payload.
-#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize, TS)]
 pub struct RpcError {
     /// Routing category. See `codes` and `ErrorData::code`.
     pub code: i32,
@@ -58,7 +59,7 @@ pub mod codes {
 
 /// The typed value behind `RpcError::data` — the full taxonomy the numeric `code` only
 /// coarsely routes (docs/design/server-crate.md §5.6).
-#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize, TS)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ErrorData {
     /// A method other than `initialize` arrived before the handshake completed.
@@ -160,7 +161,7 @@ pub enum ErrorData {
 }
 
 /// What went wrong with a session, named by `ErrorData::Session`.
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize, TS)]
 #[serde(rename_all = "snake_case")]
 pub enum SessionErrorKind {
     /// No session with that id exists.
@@ -183,7 +184,7 @@ pub enum SessionErrorKind {
 }
 
 /// Which version disagreed, named by `ErrorData::VersionMismatch`.
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize, TS)]
 #[serde(rename_all = "snake_case")]
 pub enum VersionKind {
     /// `PROTOCOL_VERSION`.
@@ -567,6 +568,17 @@ mod tests {
             }
             other => panic!("wrong variant: {other:?}"),
         }
+    }
+
+    /// Test 3 (web-client-plan.md Task 3): `ErrorData::decl()` must be narrowable by its
+    /// `"kind"` tag.
+    #[test]
+    fn error_data_decl_is_narrowable_by_kind() {
+        let decl = ErrorData::decl(&ts_rs::Config::default());
+        assert!(
+            decl.contains("kind"),
+            "ErrorData::decl() must be narrowable by its \"kind\" tag, got: {decl}"
+        );
     }
 
     #[test]

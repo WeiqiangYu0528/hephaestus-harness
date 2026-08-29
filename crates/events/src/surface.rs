@@ -5,6 +5,7 @@
 //! operation itself is the payload.
 
 use serde::{Deserialize, Serialize};
+use ts_rs::TS;
 
 use crate::content::{ContentBlock, ErrorClass, SystemPrompt, ToolSchemaSnapshot};
 use crate::ids::{Seq, StepId, ToolCallId};
@@ -13,7 +14,7 @@ use crate::surface_key::{Lane, SurfaceKey, SurfaceOp, SurfaceRange};
 /// THE CLOSED SET. Adding a variant extends what the model can see and requires updating
 /// `NAMES`, `VARIANTS`, `kind()`, `op()`, the census test, and docs/design/events-crate.md
 /// §3.1 in the same change. Deliberately NOT `#[non_exhaustive]`.
-#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize, TS)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum SurfaceEvent {
     /// The frozen system prompt and tool schemas, appended once at session start.
@@ -89,7 +90,7 @@ impl SurfaceEvent {
 
 /// The frozen system prompt and the tool schemas advertised alongside it. Exists so a
 /// session's cache prefix is recorded exactly once, verbatim.
-#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize, TS)]
 pub struct Preamble {
     /// The system prompt, opaque to `events`.
     pub system_prompt: SystemPrompt,
@@ -100,7 +101,7 @@ pub struct Preamble {
 /// A message attributed to the human, or synthesized on their behalf. Exists so every
 /// origin of user-visible input — typed, steered, follow-up, injected instructions, or
 /// synthetic — is recorded uniformly.
-#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize, TS)]
 pub struct UserMessage {
     /// The step this message belongs to.
     pub step: StepId,
@@ -113,7 +114,7 @@ pub struct UserMessage {
 }
 
 /// Where a `UserMessage` came from.
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize, TS)]
 #[serde(rename_all = "snake_case")]
 pub enum UserOrigin {
     /// Typed directly by the human.
@@ -130,7 +131,7 @@ pub enum UserOrigin {
 
 /// The model's own turn: its content and the tool calls it issued. Exists so the
 /// assistant's output is recorded exactly as produced, once per step.
-#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize, TS)]
 pub struct AssistantMessage {
     /// The step this message belongs to.
     pub step: StepId,
@@ -147,7 +148,7 @@ pub struct AssistantMessage {
 
 /// One tool call as issued by the model, referenced (not owned) by the assistant message
 /// that produced it.
-#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize, TS)]
 pub struct ToolCallRef {
     /// Identifies this call, correlating it with its eventual `ToolResult`.
     pub id: ToolCallId,
@@ -155,12 +156,15 @@ pub struct ToolCallRef {
     pub slot: u16,
     /// The tool's name, as issued by the model.
     pub name: String,
-    /// The tool's arguments, opaque to `events`.
+    /// The tool's arguments, opaque to `events`. Test 5 (web-client-plan.md Task 3): `unknown`,
+    /// never `any` — a malformed `args` must not reach the approval panel as `undefined`
+    /// rendering an empty command (spec §3.4 rule 1).
+    #[ts(type = "unknown")]
     pub args: serde_json::Value,
 }
 
 /// Why the model stopped generating.
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize, TS)]
 #[serde(rename_all = "snake_case")]
 pub enum StopReason {
     /// The model finished its turn normally.
@@ -181,7 +185,7 @@ pub enum StopReason {
 
 /// The outcome of one tool call, paired to it by `ToolCallId`. Exists so every issued
 /// call — including ones that never ran — has a matching result on the surface.
-#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize, TS)]
 pub struct ToolResult {
     /// The call this result answers.
     pub call: ToolCallId,
@@ -205,7 +209,7 @@ impl ToolResult {
 }
 
 /// What happened when a tool call was (or wasn't) run.
-#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize, TS)]
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum ToolOutcome {
     /// The tool ran and returned content.
@@ -231,7 +235,7 @@ pub enum ToolOutcome {
 }
 
 /// Why a tool call never ran.
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize, TS)]
 #[serde(rename_all = "snake_case")]
 pub enum SyntheticReason {
     /// The user steered the conversation away before the call could run.
@@ -256,7 +260,7 @@ pub enum SyntheticReason {
 /// A shadowing operation: a compaction replace or a single-node supersede. Exists so
 /// pruning, summarization, and output eviction leave an auditable record instead of
 /// silently rewriting history.
-#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize, TS)]
 pub struct Shadow {
     /// The shadowing operation itself: the payload of this event.
     pub op: ShadowOp,
@@ -267,7 +271,7 @@ pub struct Shadow {
 }
 
 /// The shadowing operation: which prior surface content is affected, and how.
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize, TS)]
 #[serde(rename_all = "snake_case")]
 pub enum ShadowOp {
     /// Replaces a whole-step range of prior nodes (compaction).
@@ -293,7 +297,7 @@ impl ShadowOp {
 }
 
 /// What renders in place of shadowed content, if anything.
-#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize, TS)]
 #[serde(tag = "as", rename_all = "snake_case")]
 pub enum ShadowReplacement {
     /// Replaces shadowed content with a summarizing user-attributed message.
@@ -319,7 +323,7 @@ pub enum ShadowReplacement {
 }
 
 /// Why a shadow happened.
-#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize, TS)]
 #[serde(tag = "cause", rename_all = "snake_case")]
 pub enum ShadowCause {
     /// Old steps were pruned to reclaim context space.
@@ -839,6 +843,58 @@ mod tests {
         // build here before it can go uncounted. A separate `all` array with a length
         // assertion added nothing — its count could drift from the match above without
         // either failing.
+    }
+
+    /// Test 3 (web-client-plan.md Task 3), one per closed set: `TS::decl()` for `SurfaceEvent`
+    /// must contain its adjacently-tagged discriminant key (`"type"`), so a non-narrowable
+    /// emission (the `serde-compat`-off landmine, spec §3.4) fails here rather than three tasks
+    /// later when the web client tries to `switch` on it.
+    #[test]
+    fn surface_event_decl_is_narrowable_by_type() {
+        let decl = SurfaceEvent::decl(&ts_rs::Config::default());
+        assert!(
+            decl.contains("type"),
+            "SurfaceEvent::decl() must be narrowable by its \"type\" tag, got: {decl}"
+        );
+    }
+
+    /// Same discipline, `ToolOutcome`'s tag is `"status"`, not `"type"`.
+    #[test]
+    fn tool_outcome_decl_is_narrowable_by_status() {
+        let decl = ToolOutcome::decl(&ts_rs::Config::default());
+        assert!(
+            decl.contains("status"),
+            "ToolOutcome::decl() must be narrowable by its \"status\" tag, got: {decl}"
+        );
+    }
+
+    /// `ShadowOp` carries no `#[serde(tag = ..)]` at all — it is externally tagged, so its two
+    /// variants ("replace", "supersede") are narrowable by WHICH KEY is present, not by a
+    /// shared tag field's value. The smoke test's job is the same either way: prove the
+    /// emission still names both variants (i.e. `serde-compat` read the enum's shape) instead
+    /// of collapsing to something un-narrowable.
+    #[test]
+    fn shadow_op_decl_names_both_variants() {
+        let decl = ShadowOp::decl(&ts_rs::Config::default());
+        assert!(decl.contains("replace"), "got: {decl}");
+        assert!(decl.contains("supersede"), "got: {decl}");
+    }
+
+    /// Test 5 (web-client-plan.md Task 3): `ToolCallRef::decl()` contains `unknown` (the
+    /// override on `args`) and does NOT contain `any` — an `any` here would let a malformed
+    /// tool-call argument reach a render seam as `undefined`, the exact scar spec §3.4 rule 1
+    /// names.
+    #[test]
+    fn tool_call_ref_args_is_unknown_not_any() {
+        let decl = ToolCallRef::decl(&ts_rs::Config::default());
+        assert!(
+            decl.contains("unknown"),
+            "ToolCallRef::decl() must contain `unknown` for `args`, got: {decl}"
+        );
+        assert!(
+            !decl.contains("args: any") && !decl.contains("args:any"),
+            "ToolCallRef::decl() must not type `args` as `any`, got: {decl}"
+        );
     }
 
     #[test]

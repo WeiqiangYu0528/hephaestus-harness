@@ -80,8 +80,25 @@ DEV_ALLOWED: dict[str, set[str]] = {
 # slip through a map with no entry for it — see the `not declared` failure below, mirroring
 # `ALLOWED`'s own "declared deliberately" discipline.
 EXTERNAL: dict[str, set[str]] = {
-    "events": {"serde", "serde_json"},
-    "protocol": {"serde", "serde_json"},
+    # ts-rs generates the TypeScript mirror of this crate's wire vocabulary (web-client-plan.md
+    # Task 3, spec §3.1): `Event`, `EventBody`, `SurfaceEvent` and its five bodies, all
+    # twenty-nine `JournalEvent` variants, `ContentBlock`, `Delta`, `ToolOutcome`, and the id
+    # newtypes. `default-features = false, features = ["serde-compat"]` (root `Cargo.toml`) is
+    # not optional: WITHOUT `serde-compat`, ts-rs ignores this crate's `#[serde(tag = ...,
+    # rename_all = ...)]` attributes outright and silently emits a non-narrowable shape for
+    # every discriminated union here — the landmine `TS::decl()` smoke tests exist to catch.
+    # WHAT IT COSTS (`cargo tree -p hephaestus-events -e normal`, checked at add time): four new
+    # crates beyond what `serde`'s own derive machinery already pulls in — `thiserror` +
+    # `thiserror-impl` (ts-rs's own error type) and `ts-rs-macros` (proc-macro: reuses the
+    # already-present `syn`/`quote`/`proc-macro2`, adds only `termcolor` and, cfg(windows) only,
+    # `winapi-util`). No async runtime, no IO, nothing that touches Global Constraint 6.
+    "events": {"serde", "serde_json", "ts-rs"},
+    # Same dependency, same reasoning, same feature set as `events`' row above: the whole
+    # client API surface (`ClientMessage`, `ServerMessage`, `Request`, `Response`,
+    # `Notification`, `RpcError`, `ErrorData`, `Capability`, `Capabilities`, `SessionSummary`,
+    # `ApprovalPrompt`, `ContextView`) needs the identical derive, and `protocol` already
+    # depends on `events` (`ALLOWED`), so the drift test can live here and see both.
+    "protocol": {"serde", "serde_json", "ts-rs"},
     "providers": {"serde", "serde_json", "ureq"},
     "tools": {"serde", "serde_json", "regex"},
     "sandbox": set(),

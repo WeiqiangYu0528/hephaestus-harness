@@ -1,0 +1,42 @@
+{
+  "compilerOptions": {
+    "target": "ES2023",
+    "lib": ["ES2023", "DOM", "DOM.Iterable"],
+    "module": "ESNext",
+    "moduleResolution": "Bundler",
+    "moduleDetection": "force",
+    "jsx": "react-jsx",
+
+    /* Only Vite's own ambient types (`import.meta.env`, `import.meta.hot`, asset-url imports)
+       are pulled in automatically. Deliberately NOT "node": this project mixes browser source
+       (`src/`) with a couple of Node-run config files (`vite.config.ts`, `vitest.config.ts`),
+       and globally merging `@types/node` would retype `setTimeout`'s return value from `number`
+       (DOM) to `NodeJS.Timeout` everywhere — silently wrong for `runtime/`'s reconnect timer
+       (Constraint 14). The config files still typecheck: they reach `node:*` module types
+       through their own explicit `import ... from "node:fs"` (etc.) specifiers, which resolve
+       via `@types/node` regardless of this array — only *global* ambient augmentations (like a
+       bare `Buffer` or `process`) are what `types` gates. */
+    "types": ["vite/client"],
+
+    /* Global Constraint 21, verbatim. */
+    "strict": true,
+    "noUncheckedIndexedAccess": true,
+    "exactOptionalPropertyTypes": true,
+    "noImplicitReturns": true,
+
+    /* Requires every type-only import/export to say so explicitly (`import type { X }`) rather
+       than leaving the compiler to infer it — which is what lets a later task's Python-side
+       "types only" check (Constraint 14's ui/ -> wire/ and ui/ -> projection/ rows) be a
+       textual check on the `type` keyword instead of a real type-checker. Supersedes
+       `isolatedModules` (Vite transpiles per-file and needs that guarantee regardless). */
+    "verbatimModuleSyntax": true,
+
+    "esModuleInterop": true,
+    "forceConsistentCasingInFileNames": true,
+    "skipLibCheck": true,
+    "resolveJsonModule": true,
+
+    "noEmit": true
+  },
+  "include": ["src", "vite.config.ts", "vitest.config.ts"]
+}

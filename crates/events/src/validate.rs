@@ -13,6 +13,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
+use ts_rs::TS;
 
 use crate::event::Event;
 use crate::ids::{Seq, SteerItemId, StepId, ToolCallId, TurnId};
@@ -28,7 +29,7 @@ use crate::surface::{SurfaceEvent, ToolOutcome, ToolResult};
 /// 4.5, no compatibility promises).** This rides the JSON-RPC `error.data` field verbatim
 /// (docs/design/server-crate.md §5.6) alongside `AppendError`. Renaming a variant or field
 /// here is a protocol change, not a refactor.
-#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize, TS)]
 #[serde(tag = "violation", rename_all = "snake_case")]
 pub enum LogViolation {
     /// No `SurfaceEvent::Preamble` anywhere in the log. `append` allows a journal-only log

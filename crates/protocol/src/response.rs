@@ -1,6 +1,7 @@
 //! `Response`: the server's success payloads (docs/design/server-crate.md §5.5).
 
 use serde::{Deserialize, Serialize};
+use ts_rs::TS;
 
 use hephaestus_events::{
     BlobHash, Event, ParentLink, Seq, SessionId, SteerChannel, SteerItemId, StepId, Timestamp,
@@ -14,7 +15,7 @@ use crate::view::ContextView;
 ///
 /// Internally tagged (`tag = "type"`) per Global Constraint 14 — an "alternative of one
 /// concept" enum, unlike `Request`/`Notification`'s JSON-RPC method/params shape.
-#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize, TS)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Response {
     /// Answers `initialize`.
@@ -193,7 +194,7 @@ pub enum Response {
 /// string). A **hand-built DTO with exactly these four fields and no blanket conversion from
 /// `hephaestus_core::ingredients::ProviderProfile`** (Ruling D3): that omission is what stops
 /// `api_key` from ever crossing this seam by accident, however `ProviderProfile` grows.
-#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, TS)]
 pub struct ModelProfileView {
     /// THE SELECTION KEY: exactly what `session/create { model }` accepts, and what
     /// `SessionSummary::model` will read back. The default profile's key is its own model tag;
@@ -209,7 +210,7 @@ pub struct ModelProfileView {
 }
 
 /// A summary of one session, as returned by `session/list`.
-#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize, TS)]
 pub struct SessionSummary {
     /// The session's id.
     pub id: SessionId,
@@ -241,7 +242,7 @@ pub struct SessionSummary {
 }
 
 /// What crash recovery appended, so a UI can report what it healed (spec §4).
-#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize, TS)]
 #[serde(tag = "repair", rename_all = "snake_case")]
 pub enum RepairAction {
     /// A synthetic `ToolResult` was appended for a call that never answered.
@@ -577,6 +578,17 @@ mod tests {
         assert!(
             resumed_json.get("summary").is_some(),
             "SessionResumed must carry `summary`: {resumed_json}"
+        );
+    }
+
+    /// Test 3 (web-client-plan.md Task 3): `Response::decl()` must be narrowable by its `"type"`
+    /// tag.
+    #[test]
+    fn response_decl_is_narrowable_by_type() {
+        let decl = Response::decl(&ts_rs::Config::default());
+        assert!(
+            decl.contains("type"),
+            "Response::decl() must be narrowable by its \"type\" tag, got: {decl}"
         );
     }
 

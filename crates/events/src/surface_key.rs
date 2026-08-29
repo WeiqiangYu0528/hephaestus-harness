@@ -5,11 +5,12 @@
 //! illegal compaction cut unrepresentable.
 
 use serde::{Deserialize, Serialize};
+use ts_rs::TS;
 
 use crate::ids::StepId;
 
 /// Ordering band within a step. Derived `Ord` follows declaration order.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Serialize, Deserialize)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Serialize, Deserialize, TS)]
 #[serde(rename_all = "snake_case")]
 pub enum Lane {
     /// Content that must appear before the assistant's turn (e.g. injected context).
@@ -45,7 +46,7 @@ impl Lane {
 /// Total order over the model-visible surface.
 ///
 /// Derived `Ord`: `Preamble` < every `Node`; `Node`s compare by `(step, lane, slot)`.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Serialize, Deserialize)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Serialize, Deserialize, TS)]
 #[serde(rename_all = "snake_case")]
 pub enum SurfaceKey {
     /// The system prompt / cache prefix. Unshadowable structurally against `Replace` (a
@@ -100,7 +101,7 @@ impl SurfaceKey {
 /// type comes into existence: an inverted range (`from > through`) makes `contains()` always
 /// false, i.e. a compaction cut that silently shadows nothing. Derived `Deserialize` or `pub`
 /// fields would each reopen that hole.
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, TS)]
 pub struct SurfaceRange {
     /// First step included in the range.
     from: StepId,
