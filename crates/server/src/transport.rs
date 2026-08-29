@@ -13,6 +13,15 @@
 //! to parse before it ever becomes a `ClientMessage`, classifying structurally via
 //! `Request::is_known_method` (spec §6.3).
 //!
+//! **The reader's own line-length cap (Task 14, spec §2.4, Open Question Q9).** The reader
+//! thread refuses — WITHOUT fully buffering — any single line over [`MAX_FRAME_BYTES`], and
+//! resynchronises at the next `\n`, the same "one bad line must not kill the session" invariant
+//! every other malformed-line case already documents. This is layered BELOW, and distinct from,
+//! `dispatch::dispatch_put_blob`'s pre-decode encoded-length check (review-3 Finding 6): that
+//! check refuses an oversized `blob/put` payload's `data` field after the line has already been
+//! parsed into a `ClientMessage`; this cap refuses an oversized LINE before it is ever buffered
+//! in full, for every method, not only `blob/put` (Q9's named cost).
+//!
 //! **Three primitives, and `serve` is one connection's worth of them (plan Task 4):**
 //! [`spawn_connection`] starts one connection's reader/writer thread pair and announces it on
 //! `Server`'s inbound channel; [`dispatch_loop`] drains that channel on the caller's own
@@ -174,6 +183,73 @@ impl SpawnedConnection<'_> {
     }
 }
 
+/// The largest single NDJSON line the reader thread will fully buffer before refusing it (Task
+/// 14, spec §2.4, Open Question Q9 — reviewed as its own change rather than folded into
+/// Amendment B). PROVENANCE, spec §2.4's derivation, copied not paraphrased: base64 inflates
+/// `crate::blob::MAX_BLOB_BYTES` (12 MiB) by 4/3 (16 MiB) for the wire encoding, plus slack for
+/// the JSON-RPC envelope around it; 20 MiB is that with room to spare.
+///
+/// **Layered below `dispatch::dispatch_put_blob`'s pre-decode encoded-length check** (review-3
+/// Finding 6, `dispatch.rs`'s own `max_encoded_len` comment there) — cited, not duplicated: that
+/// check refuses an oversized `blob/put` payload's `data` field after the line has already been
+/// parsed into a `ClientMessage`; this cap refuses an oversized LINE, before it is ever buffered
+/// in full, for every method, `blob/put` included but not exclusively.
+///
+/// **Q9's honest cost:** this cap applies to *every* method, so a pathologically large
+/// `log/append` batch that works today would start being refused. That is almost certainly
+/// right — an unbounded allocation reachable from one line of input is a defect under a
+/// listener — but it is a behaviour change to a shipped path, which is why Q9 asked for it to be
+/// reviewed on its own rather than folded into the image amendment.
+pub const MAX_FRAME_BYTES: usize = 20 * 1024 * 1024;
+
+/// Like `BufRead::read_until(b'\n', buf)`, but refuses to grow `buf` past `cap` bytes (Task 14).
+/// Once appending the next chunk would push `buf` over `cap`, this stops copying bytes into
+/// `buf` for the REST of the line — it does not stop reading them: every byte up to the
+/// terminating `\n` (or EOF) is still consumed from `input` and counted, so the line is fully
+/// resynchronised past and its true length is still reported, but `buf` itself never holds more
+/// than `cap` bytes. This is what makes an over-cap line refusable WITHOUT an unbounded
+/// allocation — the entire point (Task 14's own text).
+///
+/// Returns `(total_bytes_read, over_cap)`: `total_bytes_read` matches what `read_until` would
+/// have returned (0 only at genuine EOF with nothing left to read), and `over_cap` is `true`
+/// exactly when `buf` does not hold the whole line. Same contract as `read_until` otherwise:
+/// callers clear `buf` before each call.
+fn read_line_capped<R: BufRead + ?Sized>(
+    input: &mut R,
+    buf: &mut Vec<u8>,
+    cap: usize,
+) -> std::io::Result<(usize, bool)> {
+    let mut total = 0usize;
+    let mut over_cap = false;
+    loop {
+        let available = input.fill_buf()?;
+        if available.is_empty() {
+            // Genuine EOF: nothing left, on this call or any future one.
+            return Ok((total, over_cap));
+        }
+        let (chunk, found_newline) = match available.iter().position(|&b| b == b'\n') {
+            Some(pos) => (&available[..=pos], true),
+            None => (available, false),
+        };
+        let chunk_len = chunk.len();
+        if !over_cap {
+            if buf.len() + chunk_len <= cap {
+                buf.extend_from_slice(chunk);
+            } else {
+                // From here on this line is over cap: stop copying into `buf` (the point of
+                // this function), but keep consuming and counting below so the line is still
+                // fully resynchronised past and its true length still reported.
+                over_cap = true;
+            }
+        }
+        total += chunk_len;
+        input.consume(chunk_len);
+        if found_newline {
+            return Ok((total, over_cap));
+        }
+    }
+}
+
 /// Spawns one connection's reader and writer thread pair onto `scope`, and announces it on
 /// `inbound_tx` (spec §1.3's Ruling A1; plan Task 4). Sends `Inbound::Connected { connection,
 /// writer }` synchronously, on the CALLER's own thread, before either spawned thread starts —
@@ -268,19 +344,41 @@ where
         let mut buf: Vec<u8> = Vec::new();
         let result = loop {
             buf.clear();
-            // `read_until` rather than `read_line`: `read_line` requires the bytes to be
-            // valid UTF-8 and returns `Err(InvalidData)` otherwise, which would kill the
-            // whole session over one mangled line — the exact "one bad line must not
+            // `read_line_capped` (Task 14), not `read_until`/`read_line`: `read_line` requires
+            // the bytes to be valid UTF-8 and returns `Err(InvalidData)` otherwise, which would
+            // kill the whole session over one mangled line — the exact "one bad line must not
             // kill the session" invariant this module documents. Reading raw bytes and
-            // validating them ourselves (strictly, spec §6.3 — never `from_utf8_lossy`)
-            // keeps the stream recoverable: a non-UTF-8 line becomes a normal `-32700`
-            // and the next line still reads fine.
-            let bytes_read = match input.read_until(b'\n', &mut buf) {
-                Ok(n) => n,
-                Err(e) => break Err(e),
-            };
+            // validating them ourselves (strictly, spec §6.3 — never `from_utf8_lossy`) keeps
+            // the stream recoverable: a non-UTF-8 line becomes a normal `-32700` and the next
+            // line still reads fine. `read_line_capped` additionally refuses to buffer a line
+            // past `MAX_FRAME_BYTES` — see its own doc and `MAX_FRAME_BYTES`'s.
+            let (bytes_read, over_cap) =
+                match read_line_capped(&mut input, &mut buf, MAX_FRAME_BYTES) {
+                    Ok(result) => result,
+                    Err(e) => break Err(e),
+                };
             if bytes_read == 0 {
                 break Ok(());
+            }
+            if over_cap {
+                // Refused WITHOUT being buffered — `buf` holds at most `MAX_FRAME_BYTES` bytes
+                // of this line, never the whole oversized line (`read_line_capped`'s own
+                // guarantee). `bytes_read` is the line's true length regardless, so the client
+                // is told exactly how far over the cap it went. `read_line_capped` already
+                // consumed through the terminating `\n` (or EOF), so the NEXT iteration starts
+                // a fresh line — resynchronised, same as every other refused line here.
+                let inbound = Inbound::Malformed {
+                    connection,
+                    id: None,
+                    error: RpcError::frame_too_large(format!(
+                        "line is {bytes_read} bytes, exceeding the {MAX_FRAME_BYTES}-byte \
+                         MAX_FRAME_BYTES limit"
+                    )),
+                };
+                if inbound_tx.send(inbound).is_err() {
+                    break Ok(());
+                }
+                continue;
             }
             let text = match std::str::from_utf8(&buf) {
                 Ok(text) => text,
@@ -1067,6 +1165,135 @@ mod tests {
             Outcome::Error(e) => assert_eq!(e.code, hephaestus_protocol::codes::PARSE_ERROR),
             other => panic!("expected a parse error, got {other:?}"),
         }
+    }
+
+    /// Task 14, test 1: a line over `MAX_FRAME_BYTES` is refused `-32700`, carrying a typed
+    /// `BadFrame` detail that names BOTH the cap and the line's actual size — not just the
+    /// generic "line was not valid JSON" text `RpcError::parse_error` would give it.
+    #[test]
+    fn a_line_over_the_cap_is_refused_with_parse_error_naming_the_limit() {
+        let mut server = test_server();
+        let mut input = "x".repeat(MAX_FRAME_BYTES + 1);
+        input.push('\n');
+        let actual_line_len = input.len(); // includes the trailing `\n` `read_line_capped` counts
+
+        let mut output = Vec::new();
+        serve(&mut server, Cursor::new(input.into_bytes()), &mut output).unwrap();
+
+        let messages = parse_output(&output);
+        assert_eq!(messages.len(), 1, "{messages:?}");
+        let response = response_of(&messages[0]);
+        assert_eq!(response.id, None, "an over-cap line cannot recover an id");
+        match &response.outcome {
+            Outcome::Error(e) => {
+                assert_eq!(e.code, hephaestus_protocol::codes::PARSE_ERROR);
+                match &e.data {
+                    Some(hephaestus_protocol::ErrorData::BadFrame { detail }) => {
+                        assert!(
+                            detail.contains(&MAX_FRAME_BYTES.to_string()),
+                            "detail must name the limit: {detail}"
+                        );
+                        assert!(
+                            detail.contains(&actual_line_len.to_string()),
+                            "detail must name the actual size: {detail}"
+                        );
+                    }
+                    other => panic!("expected a BadFrame detail, got {other:?}"),
+                }
+            }
+            other => panic!("expected a parse error, got {other:?}"),
+        }
+    }
+
+    /// Task 14, test 2: the reader resynchronises at the `\n` terminating an over-cap line —
+    /// the valid request right behind it is still answered normally, exactly as
+    /// `malformed_line_is_not_fatal` already proves for the three pre-existing envelope errors.
+    #[test]
+    fn the_reader_resynchronises_at_the_next_newline_after_an_over_cap_line() {
+        let mut server = test_server();
+        let mut input = "x".repeat(MAX_FRAME_BYTES + 1);
+        input.push('\n');
+        input.push_str(&initialize_line(1));
+
+        let mut output = Vec::new();
+        serve(&mut server, Cursor::new(input.into_bytes()), &mut output).unwrap();
+
+        let messages = parse_output(&output);
+        assert_eq!(messages.len(), 2, "{messages:?}");
+        match &response_of(&messages[0]).outcome {
+            Outcome::Error(e) => assert_eq!(e.code, hephaestus_protocol::codes::PARSE_ERROR),
+            other => panic!("expected a parse error for the over-cap line, got {other:?}"),
+        }
+        match &response_of(&messages[1]).outcome {
+            Outcome::Result(Response::Initialized { .. }) => {}
+            other => panic!("expected Initialized, got {other:?}"),
+        }
+    }
+
+    /// A `Read` that manufactures `remaining` bytes of `fill` on demand, then one `\n`, then
+    /// EOF — so Task 14's test 3 can drive `read_line_capped` with a line far larger than any
+    /// cap without ever allocating the whole thing up front (that allocation is exactly what
+    /// this test exists to prove `read_line_capped` never performs).
+    struct Repeat {
+        remaining: usize,
+        newline_sent: bool,
+        fill: u8,
+    }
+
+    impl std::io::Read for Repeat {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            if buf.is_empty() {
+                return Ok(0);
+            }
+            if self.remaining == 0 {
+                if self.newline_sent {
+                    return Ok(0);
+                }
+                self.newline_sent = true;
+                buf[0] = b'\n';
+                return Ok(1);
+            }
+            let n = buf.len().min(self.remaining);
+            buf[..n].fill(self.fill);
+            self.remaining -= n;
+            Ok(n)
+        }
+    }
+
+    /// Task 14, test 3: the over-cap line is refused WITHOUT being fully buffered. `HUGE` is
+    /// generated on the fly by [`Repeat`] rather than allocated up front, and `CAP` is far
+    /// smaller than any one `BufReader` chunk, so if `read_line_capped` ever copied an over-cap
+    /// chunk into `buf` regardless, `buf.len()` would jump straight past `CAP` by a whole
+    /// chunk's width — this asserts it never does, while still proving every one of `HUGE`'s
+    /// bytes was read and counted (the resynchronisation Task 14's test 2 relies on, at the
+    /// unit level).
+    #[test]
+    fn the_over_cap_line_is_not_fully_buffered() {
+        const HUGE: usize = 32 * 1024 * 1024;
+        const CAP: usize = 16;
+        let mut input = std::io::BufReader::new(Repeat {
+            remaining: HUGE,
+            newline_sent: false,
+            fill: b'x',
+        });
+        let mut buf: Vec<u8> = Vec::new();
+        let (total, over_cap) =
+            read_line_capped(&mut input, &mut buf, CAP).expect("a Repeat reader never errors");
+
+        assert!(
+            over_cap,
+            "a {HUGE}-byte line must be reported over a {CAP}-byte cap"
+        );
+        assert_eq!(
+            total,
+            HUGE + 1,
+            "every byte of the over-cap line (plus its newline) must still be counted"
+        );
+        assert!(
+            buf.len() <= CAP,
+            "the over-cap line must not be buffered past the cap: buf.len() = {}",
+            buf.len()
+        );
     }
 
     /// Amendment 71cfefe / spec §6.3: expectation DELIBERATELY changed from `-32600` to

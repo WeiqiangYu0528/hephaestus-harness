@@ -1652,9 +1652,19 @@ Three constants, all fail-closed, none with an N-1 window:
 | Amendment | `PROTOCOL_VERSION` | `SCHEMA_VERSION` | `DB_SCHEMA_VERSION` |
 |---|---|---|---|
 | **A** multi-client | **yes** — `Notification::ApprovalResolved` | no — the event vocabulary is untouched | no |
-| **B** image | **yes** — `blob/put`, `blob/get`, `Capability::Blobs`, `Response::BlobStored`/`Blob`, `ErrorData::UnknownBlob`, and `ContentBlock::Image` riding inside every `EventBody` on the wire | **yes** — a `ContentBlock` variant | **yes** — the `blobs` table |
-| **C** delete | **yes** — `session/delete`, `Response::SessionDeleted`, `ListSessions.hidden`, `HiddenFilter`, `SessionSummary.hidden`, `SessionErrorKind::Hidden` | **yes** — `JournalEvent::SessionHidden` | **yes** — `sessions.hidden_at` |
+| **B** image | **yes (×2, amended: actual landing order differed)** — `ContentBlock::Image` riding inside every `EventBody` on the wire landed in Task 11's shared commit with C's event-vocabulary half; `blob/put`, `blob/get`, `Capability::Blobs`, `Response::BlobStored`/`Blob`, `ErrorData::UnknownBlob` landed separately, later, in Task 15 — two `PROTOCOL_VERSION` bumps for one amendment letter, not the one this row implies | **yes** — a `ContentBlock` variant | **yes** — the `blobs` table |
+| **C** delete | **yes (×3, amended: actual landing order differed)** — `JournalEvent::SessionHidden` landed in Task 11's shared commit with B's event-vocabulary half; `SessionSummary.hidden`/`HiddenFilter` landed separately in Task 12; `session/delete`, `Response::SessionDeleted`, `SessionErrorKind::Hidden`, `ListSessions.hidden` landed separately again in Task 18 — three `PROTOCOL_VERSION` bumps for one amendment letter | **yes** — `JournalEvent::SessionHidden` | **yes** — `sessions.hidden_at` |
 | **D** models | **yes** — `models/list`, `Response::Models`, `ModelProfileView`, `Capability::Models` | no | no |
+
+*(Amended 2026-08-29, Task 20 — the version-cost measurement this section predicted, checked
+against the real constants: `PROTOCOL_VERSION` landed at **9**, not the 7 this table's
+one-bump-per-letter shape implies (2, plus one bump per amendment × 4 = 6, landing at 8 — the
+table itself undercounts by one even on its own terms, since it never states the starting value
+of 2 explicitly; measured against the real history in `protocol/src/lib.rs`'s own bump log, the
+actual count is 7 bumps from 2, landing at 9). `SCHEMA_VERSION` and `DB_SCHEMA_VERSION` each
+landed at exactly **2**, matching this table's two-yes-rows-become-one-bump prediction (§6.2)
+precisely — the batching ruling held. See docs/experiments/README.md's GUI row for the full
+accounting.)*
 
 Note that A bumps `PROTOCOL_VERSION` for a *single additive notification*. That is the
 constant's own rule — "bumped on ANY change to the protocol vocabulary" — and this repo has
@@ -1715,9 +1725,16 @@ misread on those two paths rather than a refusal. Whether to gate them is not ru
 
 ## 7. Order of landing
 
-gui.md §8 orders the work: **1** gateway, **2** multi-client, **3** `ts-rs`, **4** web client,
-**5** TUI discover-or-start, **6** image, **7** `session/delete` + `models/list`, **8** diffs,
-**9** Electron. The four amendments here are stages 2, 6 and 7.
+*(Amended 2026-08-29, Task 20, plan Amendment 5 — the list and stage numbers below were
+pre-amendment; gui.md §8 was amended the same day this document was first written and now
+carries its own renumbering table, with the ruling that citing plans and specs "correct their
+own citations as they go" rather than gui.md renumbering everything downstream. This is that
+correction.)*
+
+gui.md §8 orders the work, current numbering: **1** gateway, **2** multi-client, **3**
+`models/list` + workspace root, **4** `ts-rs` codegen, **5** web client, **6** TUI
+discover-or-start, **7** `ContentBlock::Image`, **8** `session/delete`, **9** diffs, **10**
+Electron. The four amendments here are stages **2, 3, 7 and 8**.
 
 > **Ruling: all four are independent. None blocks another, and none needs another to be
 > testable.** A, C and D touch disjoint code. B touches the closed surface, but nothing in A, C
@@ -1747,10 +1764,19 @@ Three couplings that are real but soft:
    `gateway`, not a change to it. Nothing in A requires the gateway to exist first; the gateway
    requires A to exist before its own §2.3 stops being true.
 
-One thing genuinely depends on this document: **gui.md §8 stage 3, the `ts-rs` codegen and its
-drift test, should land after whichever of these four lands last**, or it commits generated
-TypeScript for a protocol that is about to change four times. That is a note for stage 3, not a
-change to this order.
+*(Amended 2026-08-23 — protocol-amendments-gui-plan.md Amendment 7: the paragraph below
+originally said codegen "should land after whichever of these four lands last," which
+contradicts gui.md §8's own amended ordering — codegen is stage 4 there, and two of the four
+amendments here (image at stage 7, `session/delete` at stage 8) land AFTER it. Replaced with
+the ruling gui.md §8's own "Codegen ordering" note already lands: codegen happens once, early,
+and is regenerated as this document's changes land, not deferred until they are all done.)*
+
+Stage 4's `ts-rs` codegen commits TypeScript for a protocol that this plan changes **twice
+more** (stages 7 and 8), so the drift test must be written to make a regeneration a
+one-command, reviewed change rather than a manual sync — that is the drift test's job and it is
+the reason gui.md §4.2 committed the output. Stage 5's web client pins `PROTOCOL_VERSION` and
+will be refused at `initialize` by any daemon built after stages 7 or 8 until its bindings are
+regenerated; that refusal is the mechanism working.
 
 ---
 
@@ -1859,6 +1885,15 @@ almost certainly right — an unbounded allocation reachable from one line of in
 under a listener — but it is a behaviour change to a shipped path, made in an amendment about
 images, and it should be reviewed as its own thing rather than absorbed.
 
+**→ CLOSED (2026-08-29, Task 20 — reviewed as its own thing, exactly as asked).** `MAX_FRAME_BYTES
+= 20 * 1024 * 1024` caps the reader's own line growth in `transport::read_line_capped`, refusing
+without buffering (`-32700`, a `BadFrame` naming both numbers) and resynchronising at the next
+`\n`. Layered BELOW, and distinct from, `dispatch_put_blob`'s pre-decode encoded-length check
+(review-3 Finding 6): that check refuses an oversized `blob/put` payload after the line has
+already been parsed; this cap refuses an oversized LINE before it is ever buffered, for every
+method. The honest cost this question named is now paid, not hidden: a pathologically large
+`log/append` batch over 20 MiB is refused today where it was not before.
+
 **Q10 — `session/create` needs a `cwd`, and a browser has no filesystem.** Amendment D closes
 half of `session/create`'s parameter gap — a remote client can now learn which `model` strings
 the server accepts. The other half is untouched: `CreateSession { cwd, model, … }`
@@ -1878,6 +1913,13 @@ capability-gated), so if this is added I would expect it to be a `workspace/desc
 under a capability rather than a field — which makes it a slightly larger change than
 web-client.md §12.2 estimates, and a decision for whoever amends gui.md §7.1 rather than for
 either of us.
+
+**→ CLOSED, same day (protocol-amendments-gui-plan.md Task 9).** gui.md §7.1 and §7.6 were
+amended the same day this question was raised: `Initialized` gains `workspace: Option<String>`
+(a field, not a `workspace/describe` method — the smaller of the two shapes this entry
+considered), and `models/list` was moved earlier in gui.md §8's order of work so the web client
+cannot ship unable to perform its first action. The measurement this write-up asked for worked
+as intended.
 
 **Q11 — `log/events` and `stream/subscribe` do not gate on `SCHEMA_VERSION`.** §6.2's batching
 ruling is measured, not just argued, as of the 2026-08-25 correction above: six of eight tested

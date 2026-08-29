@@ -553,11 +553,16 @@ impl Connections {
     }
 }
 
-/// The protocol dispatcher: owns the store, the live subscription set, and the connection
-/// registry (docs/design/server-crate.md §6.1 — one dispatcher owning all three is
-/// sufficient; no bus, no shared state). Still served over one connection in production as of
-/// this task (docs/design/protocol-amendments-gui.md §1.3, plan Task 3): `Connections` starts,
-/// and until Task 4's transport seam exists stays, holding only `ConnectionId::LOCAL`.
+/// The protocol dispatcher — serves **N connections from one dispatch thread**
+/// (docs/design/server-crate.md §6.1, amended 2026-08-23;
+/// docs/design/protocol-amendments-gui.md §1). This one thread owns the store, the
+/// `Subscriptions` set and the `Connections` registry, so after each append it pushes a
+/// `stream/event` to each subscribed connection's writer channel directly. No bus, no shared
+/// state, no `Arc<Mutex<_>>` — "N connections" means N reader threads, N writer threads and N
+/// map entries here, not N things running at once. One turn still runs at a time, server-wide
+/// (docs/design/gui.md §3.6). `transport::spawn_connection`/`dispatch_loop` are what actually
+/// admit more than `ConnectionId::LOCAL` in production (`gateway::Listener::run`'s per-project
+/// daemon); `serve`/`serve_stdio` still exercise the N=1 case.
 pub struct Server {
     /// `Some` outside a turn; `.take()`n by `dispatch_submit_turn`/`finish_create_session`
     /// (plan Task 5, spec §1.4) into a turn-scoped `Rc<RefCell<SessionStore>>` — the same

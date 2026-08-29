@@ -501,6 +501,7 @@ pub struct Capabilities {
 pub enum Capability {
     Sessions, Append, EventStream, Projection,           // v1: served
     TurnExecution, Steering, Approvals, Compaction,      // v1: not_yet_served
+    Models, Blobs,                                       // added later, both splits (below)
 }
 
 impl Capabilities {
@@ -514,6 +515,12 @@ outright — not narrowed to `not_yet_served`, REMOVED, the first deletion `PROT
 own doc block has tracked (`crates/protocol/src/lib.rs`, 2 → 3). This enum, the method table
 below, and the `Request`/`Response` shapes in the rest of §5.3 and in §5.5 all drop their
 `Export`-shaped entries together. See §10 Q7 for the ruling in full.)*
+
+*(`Models` and `Blobs` added: `models/list` (protocol-amendments-gui-plan.md Task 9,
+`PROTOCOL_VERSION` 5 → 6) and `blob/put`/`blob/get` (Task 15) each needed a capability the
+original `served`/`not_yet_served` split above did not name. Both are served in BOTH
+capability splits from the start — see §5.3's rows for why neither depends on the control
+inbox.)*
 
 An unserved method must **not** answer `-32601 MethodNotFound`. The method exists in this
 protocol version; only this build does not serve it. Conflating the two would tell a client the
@@ -534,6 +541,7 @@ method is unknown and make capability negotiation a lie — hence the dedicated 
 | `log/eventsBySeq` | `EventStream` | **yes** — uses `EventLog::get` | served |
 | `log/context` | `Projection` | **yes** — projects the in-memory log | served |
 | `stream/subscribe`, `stream/unsubscribe` | `EventStream` | no | served |
+| `models/list` | `Models` | no — asked before any session exists | served (both splits, Task 9) |
 | `turn/submit` | `TurnExecution` | **yes** | served (core Task 10) |
 | `turn/steer`, `turn/interrupt` | `Steering` | **yes** | served under the §6.4 split (amended 2026-08-22) |
 | `turn/compact` | `Compaction` | **yes** | **not served** — blocked on §4.2a |
@@ -554,6 +562,16 @@ addressed, not scoped to any one session — and `Blobs` is served in BOTH capab
 the start, unlike every capability above it: neither method depends on the control inbox, and a
 build with the `blobs` table (i.e. any build, since `DB_SCHEMA_VERSION` fails closed) can serve
 them honestly. See protocol-amendments-gui.md §2.4/§5.2.)*
+
+*(Table amended for Task 9: `models/list` is session-less for the same reason `blob/put`/
+`blob/get` are — a client needs a model string BEFORE `session/create` can be called at all
+(`{ cwd, model }`), so the method must be answerable with no session in play — and is served in
+BOTH capability splits from the start, for the same reason `Blobs` is. Its response,
+`ModelProfileView`, is a **hand-built DTO with four named fields and no `From<ProviderProfile>`
+impl**, so a field added to `ProviderProfile` (`crates/core/src/ingredients.rs:50-73`, whose
+`api_key` lives at `:60`) can never widen this response by accident (spec Ruling D3) —
+`api_key` never crosses this seam. The named tripwire is
+`models_list_never_carries_a_credential` and it is not optional.)*
 
 *(Table amended 2026-08-22: the last four rows originally all read "not served". `turn/submit`
 flipped with core-crate-plan.md Task 10; `Steering` and `Approvals` flip with the §6.4
@@ -859,6 +877,17 @@ v1 serves **one client per process**. That removes an entire concurrency layer: 
 thread owns the `SessionStore`, so after each append it can push a `stream/event` notification
 straight to the subscribers it also owns. No bus, no shared state, no `Arc<Mutex<_>>`.
 
+*(Amended 2026-08-23: superseded — see §10 Q1. A `Server` now serves **N connections from one
+dispatch thread** (protocol-amendments-gui.md §1). The dispatch thread owns the `SessionStore`,
+the `Subscriptions` set and the `Connections` registry, so after each append it pushes a
+`stream/event` to each subscribed connection's writer channel directly. No bus, no shared
+state, no `Arc<Mutex<_>>` — "N connections" means N reader threads, N writer threads and N map
+entries, not N things running at once. One turn still runs at a time, server-wide (gui.md
+§3.6). The diagram below is therefore the N=1 case: `transport::spawn_connection` generalises
+"reader thread" and "writer thread" to one pair per connection, and `transport::dispatch_loop`
+generalises "dispatch thread" to drain every connection's frames off the same `Connections`-
+and `Subscriptions`-owning thread.)*
+
 Headless research runs (design.md 2.2) are served by **a second process against a second
 database file** — and event sourcing is what makes that safe rather than a fudge: a session is
 a self-contained append-only log, so copying the file copies the whole truth, and a replay run
@@ -936,6 +965,12 @@ is unchanged and now holds by construction: every frame a request causes — its
 and then its response — travels through one ordered channel to one writer thread, so a
 subscriber still never sees a response citing a `Seq` it has not been shown, and `subscribe`'s
 response-before-historical exception (§8.1) is likewise preserved verbatim.)*
+
+*(Amended 2026-08-23: the contract is now stated **per connection**. The notifications a
+connection receives are exactly the events appended to the sessions **it** subscribed to while
+it was subscribed. Steps 1–3 are unchanged and run per connection inside one synchronous
+`subscribe_at_seam` call, which is also what a mid-turn subscribe uses — so the no-gap /
+no-duplicate property has one implementation, not two. protocol-amendments-gui.md §1.)*
 
 ### 6.3 Classifying a bad line
 
@@ -1057,10 +1092,18 @@ Consequences, stated so they cannot be missed:
 **Channel types: `std::sync::mpsc::channel` (unbounded), both hops.** Rejected:
 `sync_channel` (bounded) for dispatch→writer — a full channel would block the dispatch thread
 mid-turn on a slow-reading client, recreating the §6.1 deadlock one layer down. Unbounded is
-safe here because v1 is one local client (Q1): the reader thread guarantees the client can
-never be blocked *writing* to us (transport.rs's old precondition 2 dissolves), and a client
-that stops reading costs memory in our process, not liveness. No `tokio`, no async — two
-threads, two channels, per CLAUDE.md's no-async-runtime invariant.
+*(amended 2026-08-23: the "one local client (Q1) makes the memory bound acceptable" clause here
+is superseded by §10 Q1 — see the pointer below)* safe here regardless: the reader thread
+guarantees a connection's own client can never be blocked *writing* to us (transport.rs's old
+precondition 2 dissolves), and a client that stops reading costs memory in our process, not
+liveness. No `tokio`, no async — two threads, two channels, per CLAUDE.md's no-async-runtime
+invariant.
+
+*(Amended 2026-08-23: unbounded is still correct here for the reason above — a bounded channel
+would block dispatch mid-turn. What changed is the *bound*: with N connections the memory cost
+is per connection and is unbounded in session size, not just in time. Measured, not solved:
+gui.md §5.6, protocol-amendments-gui.md §1.11. **Do not bound this channel without re-deriving
+the deadlock argument above.**)*
 
 **Shutdown and error paths, exhaustively:**
 
@@ -1070,6 +1113,12 @@ threads, two channels, per CLAUDE.md's no-async-runtime invariant.
 | Reader EOF mid-turn (client disconnected) | The control inbox reports `Disconnected` (§6.4.4): a blocked approval wait returns `Cancelled`, and the turn **aborts at the next step boundary**, appending `TurnEnded { reason: Aborted }` durably. Already-read frames are then drained normally (a half-closed client may still be reading), then shutdown as above. **Rejected: finish the turn and discard** — spends a whole model turn plus tool executions for nobody, and a pending approval would sit until timeout. **Rejected: kill the turn non-cooperatively** — there is no safe way to kill a thread, and even the cooperative equivalent of "stop without closing the turn" would manufacture a crash-window log (§4.1) needing repair on resume when a clean `TurnEnded` was one append away. |
 | Writer write error (`BrokenPipe` etc.) | Writer exits. Dispatch's next emit `send` fails → same disconnect path as reader-EOF-mid-turn: abort at next seam, durable close, stop. `serve` maps `EPIPE` to a clean return per transport.rs's existing `ServeError::Io` guidance. |
 | Dispatch done | Drops the writer sender — the writer's `recv` `Err` is its shutdown signal, after draining every queued frame. No sentinel message, no flag. |
+
+*(Amended 2026-08-23: the "Reader EOF mid-turn" and "Writer write error" rows' predicate is now
+"**the connection set became empty**", not "this connection's reader hit EOF". One connection
+leaving evicts its `Connections` entry and its subscriptions and does nothing else —
+`serve_stdio`'s behaviour is bit-for-bit unchanged, its connection set having exactly one
+member. protocol-amendments-gui.md §1.8.)*
 
 `serve<R, W>` keeps its signature plus `R: BufRead + Send`, `W: Write + Send`, and uses
 `std::thread::scope` so borrowed readers/writers still work. **Termination contract,
@@ -1090,6 +1139,20 @@ thread, no concurrent turns (Q1 stands).
 | **Chosen: one inbound channel; dispatch-side classification; control consumed at the turn's seams** | The reader stays protocol-ignorant. Dispatch owns a `ControlInbox` (new `crates/server/src/controls.rs`): the inbound `Receiver`, a `VecDeque` of deferred non-control frames, a clone of the writer `Sender`, and the per-turn context (pending `ApprovalId`, the session's `DrainMode`). While a turn runs, the turn's two natural blocking points pull from the inbox — the approval wait (§6.4.5a) and the step-boundary poll (§6.4.5b–c). Control frames are acted on there; every other frame is deferred and served in arrival order after the turn. Ordering between control and non-control frames is thus exactly pipe order, observable in one place. |
 | **Rejected: reader-side classification onto three side channels + an atomic interrupt flag** | The reader gains protocol knowledge it otherwise doesn't need; ordering between a control frame and the non-control frame before it becomes a cross-channel race; the idle path forces dispatch to poll multiple channels with no `select` in `std::sync::mpsc`; and the atomic flag is redundant once the inbox exists — an `Interrupt` frame on the one channel wakes a blocked `recv_timeout` just as well. |
 | **Rejected: run the turn on its own thread, keep dispatch free** | Requires `SessionStore`/`Server` behind `Arc<Mutex<_>>` — the exact "single writer as a convention, not a type" regression §2.3 forbids — or a second store connection (two writers, §6.1 forbids). And it buys nothing: the turn's seams are precisely where control input is *consumable* anyway; between seams the loop is inside a provider stream or a tool, where a steer could not legally take effect regardless. Latency between seams is bounded by the provider/tool timeouts `core` already owns and is honest: an interrupt takes effect at the next step boundary, and a running `bash` completes (or hits `EXEC_TIMEOUT`) first. |
+
+*(Amended 2026-08-23: two more frames are consumed at the seams — `initialize` and
+`stream/subscribe` — because with N connections a five-minute turn would otherwise leave a
+newly attached client unable to complete its handshake, and therefore unable to be shown the
+approval that turn is blocked on. Both are served from a turn-scoped `Rc<RefCell<_>>` share of
+the store and the subscription set, through narrow functions the ordinary dispatch path also
+calls. Everything else still defers. protocol-amendments-gui.md §1.4.
+
+A third frame is ALSO consumed immediately at this seam, for a reason this amendment did not
+originally cover: `Inbound::Connected` itself. A brand-new connection cannot reach
+`initialize`/`stream/subscribe` at all if its own registration is deferred, so it is registered
+immediately AND still redelivered via the deferred queue afterward, solely so
+`transport::dispatch_loop`'s `pending` admission counter — a mechanism entirely private to that
+loop — still sees it.)*
 
 **Validation, ruled per frame** (all typed, none silent):
 
@@ -1163,6 +1226,16 @@ supplies `ChannelApprover` (in `server::controls`), which on `request(prompt)`:
    for the next boundary poll; a `turn/interrupt` or `Disconnected` emits its ack, latches in
    the inbox, and returns `Cancelled` — the gate denies the call as `Aborted`, and the latched
    interrupt ends the turn at the next boundary. Non-control frames defer as always.
+
+*(Amended 2026-08-23: steps 5–6, protocol-amendments-gui.md §1.5 — multi-connection broadcast.)*
+
+5. The `approval/request` notification goes to **every connection subscribed to the session**,
+   not only the one that submitted the turn; the `ApprovalId` is process-scoped, so any of them
+   may answer and the first matching `approval/respond` wins.
+6. Every exit of the wait — answered, `TimedOut`, `Cancelled` — emits one
+   `Notification::ApprovalResolved { approval, session }` to the same set. Turn completion
+   cannot leave a request pending (the registry is cleared on every break path); `end_turn`
+   asserts it.
 
 **(b) Steering — enqueue into the queues `core` already has.** `SteeringQueues`
 (`steering.rs:45-155`) and its durable `SteeringEnqueued`-then-drain contract exist and are
@@ -1308,6 +1381,9 @@ keyed by `ApprovalId`. On a build without the §6.4 split's control inbox the re
 absent, `Approvals` is advertised `not_yet_served`, and `approval/respond` is refused by the
 capability gate exactly as this section originally specified.)*
 
+*(Amended 2026-08-23: the shape held again. Multi-client added one notification —
+`approval/resolved` — and changed no request, no response, and no existing notification.)*
+
 ---
 
 ## 8. Worked examples
@@ -1439,14 +1515,19 @@ Small, and each lands naturally here rather than in `events`:
 
 ## 10. Open questions
 
-**Q1 — One client per process, or many? → RULED: one.**
-This deletes the event bus and all shared state (§6.1). Multi-client would cost a
-`Subscriptions` registry behind a lock and an `Arc<Event>` fan-out — not hard, but concurrency
-bought before a second client exists. Headless research runs use a second process against a
-second database *copy*, which event sourcing makes safe rather than a fudge: a session is a
-self-contained append-only log, so copying the file copies the whole truth and a replay run
-cannot perturb the original. Revisit when the TUI and the REPL want to watch one live session
-at once — that, not headless runs, is the real trigger.
+**Q1 — One client per process, or many? → RULED: one. → SUPERSEDED 2026-08-23: many.**
+The original ruling stands as written for the world it was written in, and it named its own
+revisit trigger — "when the TUI and the REPL want to watch one live session at once". gui.md
+§3.5 makes that trigger arrive by turning the TUI into a client of a discover-or-start daemon,
+because `SessionStore` is a single non-`Sync` writer and two processes cannot open one
+`hephaestus.db`. The amendment is
+[protocol-amendments-gui.md](protocol-amendments-gui.md) §1: a connection dimension on
+`Subscriptions` (`BTreeMap<(SessionId, ConnectionId), Seq>`), connection lifecycle as an
+inbound frame rather than a shared registry, approval broadcast with first-answer-wins and an
+`approval/resolved` notification, and pending-approval-on-attach. What Q1 declined to buy is
+*still* not bought: no bus, no `Arc<Mutex<_>>`, no async runtime, one dispatch thread. The
+headless-research-run answer is unchanged — a second process against a second database copy,
+which event sourcing makes safe.
 
 **Q2 — Typed envelope or JSON-RPC 2.0? → RULED: JSON-RPC 2.0.**
 One envelope style across both surfaces of design.md 3.6: the extension API must be JSON-RPC

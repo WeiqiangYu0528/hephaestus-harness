@@ -3,6 +3,7 @@
 
 use std::cell::Cell;
 use std::collections::BTreeMap;
+use std::io::Write;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -1388,11 +1389,62 @@ impl SessionStore {
     /// Exports a session's log as JSONL (docs/design.md 3.1) and returns the number of events
     /// written. `events::write_jsonl`'s `io::Result` maps to `StoreError::Io`, preserving the
     /// `ErrorKind` so dispatch can carry it in `detail` rather than flattening it to a string.
+    ///
+    /// **Task 17, Ruling B5: a blob prologue precedes the events, in the SAME file.** Every
+    /// blob `loaded.log` references (`EventLog::referenced_blobs`) is written first, one
+    /// `{"blob": {...}}` line per hash, sorted by hash (that method's own `BTreeSet`) so two
+    /// exports of the same session are byte-identical (Global Constraint 16). A session with no
+    /// images writes zero prologue lines — byte-identical to `write_jsonl`'s own untouched
+    /// output, so every existing `jq` recipe over an export still reads. `write_jsonl` itself
+    /// stays exactly as it was; only this function's own body changed.
     pub fn export_jsonl(&self, session: &SessionId, path: &Path) -> Result<u64, StoreError> {
         let loaded = self.loaded(session)?;
         let mut file = std::fs::File::create(path).map_err(StoreError::Io)?;
+        self.write_blob_prologue(&loaded.log, &mut file)?;
         hephaestus_events::write_jsonl(&loaded.log, &mut file).map_err(StoreError::Io)?;
         Ok(loaded.log.len() as u64)
+    }
+
+    /// The blob-prologue half of [`Self::export_jsonl`], split out only so that method's own
+    /// doc stays about the export as a whole. See its doc for the ordering/determinism
+    /// rationale; the only thing added here is the one failure mode unique to writing bytes
+    /// this layer already has in the `blobs` table: a hash `loaded.log` references but this
+    /// store has no row for. `blobs` is append-only (Global Constraint 3) and every reference
+    /// is put via `blob/put` before it can ever reach the log (Global Constraint 6, the
+    /// `Blobs`-capability gate), so this should be unreachable outside a hand-edited database —
+    /// `StoreError::Inconsistent` names it rather than silently writing a short prologue.
+    fn write_blob_prologue<W: Write>(&self, log: &EventLog, w: &mut W) -> Result<(), StoreError> {
+        for hash in log.referenced_blobs() {
+            let blob = self
+                .get_blob(&hash)?
+                .ok_or_else(|| StoreError::Inconsistent {
+                    session: log.session().clone(),
+                    detail: format!(
+                        "log references blob {} which is not in the blobs table (blobs are \
+                     append-only and never deleted — this should be unreachable)",
+                        hash.as_str()
+                    ),
+                })?;
+            let line = serde_json::json!({
+                "blob": {
+                    "hash": hash.as_str(),
+                    "mime": blob.mime,
+                    "width": blob.width,
+                    "height": blob.height,
+                    "size": blob.size,
+                    "data": base64::engine::general_purpose::STANDARD.encode(&blob.bytes),
+                }
+            });
+            serde_json::to_string(&line)
+                .map_err(|e| {
+                    StoreError::Io(std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+                })
+                .and_then(|text| {
+                    w.write_all(text.as_bytes()).map_err(StoreError::Io)?;
+                    w.write_all(b"\n").map_err(StoreError::Io)
+                })?;
+        }
+        Ok(())
     }
 
     /// Stores one blob's bytes and metadata (Task 12, spec §2.3). Pure SQL — the probe and the
@@ -1615,6 +1667,50 @@ mod tests {
                 content: vec![ContentBlock::text("hi")],
             })),
         }
+    }
+
+    /// A `UserMessage` carrying one `ContentBlock::Image`, for Task 17's export/import tests.
+    fn image_user_message_draft(
+        at: u64,
+        step: StepId,
+        hash: BlobHash,
+        mime: String,
+        width: u32,
+        height: u32,
+    ) -> EventDraft {
+        EventDraft {
+            at: Timestamp(at),
+            body: EventBody::Surface(SurfaceEvent::UserMessage(UserMessage {
+                step,
+                slot: 0,
+                origin: UserOrigin::Human,
+                content: vec![ContentBlock::Image {
+                    hash,
+                    mime,
+                    width,
+                    height,
+                }],
+            })),
+        }
+    }
+
+    /// A minimal, `blob::probe`-recognisable 1x1 PNG (signature + a complete 13-byte IHDR
+    /// declaring width=height=1; `probe_png` never reads past IHDR, so the CRC that would
+    /// normally follow is omitted, exactly as that function's own doc explains a CRC guards
+    /// against bit-rot, not a crafted input). `seed` is appended as trailing bytes purely so
+    /// distinct calls hash to distinct `BlobHash`es — Task 17's determinism test needs several.
+    fn one_pixel_png(seed: &str) -> Vec<u8> {
+        let mut bytes = vec![
+            0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, // signature
+            0x00, 0x00, 0x00, 0x0d, // IHDR chunk length: 13
+            0x49, 0x48, 0x44, 0x52, // "IHDR"
+            0x00, 0x00, 0x00, 0x01, // width = 1
+            0x00, 0x00, 0x00, 0x01, // height = 1
+            0x08, 0x00, 0x00, 0x00,
+            0x00, // bit depth, color type, compression, filter, interlace
+        ];
+        bytes.extend_from_slice(seed.as_bytes());
+        bytes
     }
 
     fn tool_call_ref(id: &str, slot: u16) -> ToolCallRef {
@@ -3678,10 +3774,145 @@ mod tests {
         assert_eq!(count, 4, "session_started + the 3 appended drafts");
 
         let file = std::fs::File::open(&export_path).unwrap();
-        let reloaded =
+        let (reloaded, blobs) =
             hephaestus_events::read_jsonl(session.clone(), std::io::BufReader::new(file)).unwrap();
 
         assert_eq!(reloaded.events(), store.log(&session).unwrap().events());
+        assert!(blobs.is_empty(), "this fixture carries no images");
+    }
+
+    /// Task 17, test 4: a session with no images exports byte-identical to what
+    /// `write_jsonl` alone always produced — zero prologue lines, not an empty-but-present
+    /// prologue marker. Every existing `jq` recipe over an export, and
+    /// `export_jsonl_round_trips` above, must keep working unmodified.
+    #[test]
+    fn an_export_with_no_images_is_byte_identical_to_today() {
+        let mut store = open_memory_store(1_000);
+        let (session, _) = store.create_session("/repo", "claude", None, None).unwrap();
+        store
+            .append(
+                &session,
+                &[
+                    preamble_draft(1),
+                    step_started_draft(2, StepId::new(0, 0)),
+                    user_message_draft(3, StepId::new(0, 0), 0),
+                ],
+            )
+            .unwrap();
+
+        let export_path = temp_db_path().with_file_name("export_no_images.jsonl");
+        store.export_jsonl(&session, &export_path).unwrap();
+
+        let via_export_jsonl = std::fs::read(&export_path).unwrap();
+
+        let mut via_write_jsonl_directly = Vec::new();
+        hephaestus_events::write_jsonl(store.log(&session).unwrap(), &mut via_write_jsonl_directly)
+            .unwrap();
+
+        assert_eq!(
+            via_export_jsonl, via_write_jsonl_directly,
+            "no images referenced => zero prologue lines => byte-identical to write_jsonl alone"
+        );
+        assert!(
+            !String::from_utf8(via_export_jsonl)
+                .unwrap()
+                .contains("\"blob\""),
+            "no prologue line at all, not an empty one"
+        );
+    }
+
+    /// Task 17, test 5: two exports of the same session (same blobs, same log) are
+    /// byte-identical — the prologue's order is deterministic (`EventLog::referenced_blobs`'s
+    /// `BTreeSet`, Global Constraint 16), not incidentally stable.
+    #[test]
+    fn the_prologue_order_is_deterministic() {
+        let mut store = open_memory_store(1_000);
+        let (session, _) = store.create_session("/repo", "claude", None, None).unwrap();
+
+        let hashes = ["3-hash", "1-hash", "2-hash"];
+        let mut drafts = vec![preamble_draft(1)];
+        for (i, hash) in hashes.iter().enumerate() {
+            let bytes = one_pixel_png(hash);
+            let meta = crate::blob::probe(&bytes).unwrap();
+            let content_hash = crate::blob::content_address(&bytes);
+            store
+                .put_blob(&content_hash, &meta.mime, meta.width, meta.height, &bytes)
+                .unwrap();
+            drafts.push(image_user_message_draft(
+                2 + i as u64,
+                StepId::new(0, i as u32),
+                content_hash,
+                meta.mime,
+                meta.width,
+                meta.height,
+            ));
+        }
+        store.append(&session, &drafts).unwrap();
+
+        let path1 = temp_db_path().with_file_name("export1.jsonl");
+        let path2 = temp_db_path().with_file_name("export2.jsonl");
+        store.export_jsonl(&session, &path1).unwrap();
+        store.export_jsonl(&session, &path2).unwrap();
+
+        let bytes1 = std::fs::read(&path1).unwrap();
+        let bytes2 = std::fs::read(&path2).unwrap();
+        assert_eq!(
+            bytes1, bytes2,
+            "two exports of the same session must be byte-identical"
+        );
+    }
+
+    /// Task 17, test 2: an export carrying images round-trips through `read_jsonl` — the
+    /// decoded blob bytes come back identical, and the replayed `EventLog` is identical to the
+    /// original (the prologue's `data` matches what `blob/put` originally stored, and every
+    /// `ContentBlock::Image` reference resolves).
+    #[test]
+    fn an_export_with_images_round_trips_through_read_jsonl() {
+        let mut store = open_memory_store(1_000);
+        let (session, _) = store.create_session("/repo", "claude", None, None).unwrap();
+
+        let bytes = one_pixel_png("only-image");
+        let meta = crate::blob::probe(&bytes).unwrap();
+        let hash = crate::blob::content_address(&bytes);
+        store
+            .put_blob(&hash, &meta.mime, meta.width, meta.height, &bytes)
+            .unwrap();
+        store
+            .append(
+                &session,
+                &[
+                    preamble_draft(1),
+                    image_user_message_draft(
+                        2,
+                        StepId::new(0, 0),
+                        hash.clone(),
+                        meta.mime.clone(),
+                        meta.width,
+                        meta.height,
+                    ),
+                ],
+            )
+            .unwrap();
+
+        let export_path = temp_db_path().with_file_name("export_with_image.jsonl");
+        store.export_jsonl(&session, &export_path).unwrap();
+
+        let file = std::fs::File::open(&export_path).unwrap();
+        let (reloaded, blobs) =
+            hephaestus_events::read_jsonl(session.clone(), std::io::BufReader::new(file)).unwrap();
+
+        assert_eq!(reloaded.events(), store.log(&session).unwrap().events());
+        assert_eq!(blobs.len(), 1);
+        assert_eq!(blobs[0].hash, hash);
+        assert_eq!(blobs[0].mime, meta.mime);
+        assert_eq!(blobs[0].width, meta.width);
+        assert_eq!(blobs[0].height, meta.height);
+        assert_eq!(blobs[0].size, bytes.len() as u64);
+        assert_eq!(
+            blobs[0].data,
+            base64::engine::general_purpose::STANDARD.encode(&bytes),
+            "the prologue's data must be exactly what blob/put originally stored"
+        );
     }
 
     #[test]

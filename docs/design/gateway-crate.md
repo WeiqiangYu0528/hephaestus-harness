@@ -1813,8 +1813,12 @@ lifecycle must be provable before a browser depends on it.
 Verified against the code, and listed because each is a thing that looks like it should have to
 change:
 
-- **`Server::handle_emit`** (`crates/server/src/dispatch.rs:418`) and every dispatch arm — no
-  branch on transport, no connection parameter.
+- **`Server::handle_emit`** and every dispatch arm — no branch on transport. *(True as of this
+  crate's own change; superseded 2026-08-25 by an UNRELATED, later plan —
+  protocol-amendments-gui-plan.md Task 3 gave `handle_emit` a leading `from: ConnectionId`
+  parameter, for the per-connection handshake gate. server-crate.md §6.4.1 carries that
+  amendment; this bullet is a snapshot of what THIS crate's own change left alone, not an
+  ongoing claim about the signature.)*
 - **`serve` / `serve_stdio` / `write_message` / `read_message` / `parse_line`**
   (`transport.rs:108`, `:271`, `:291`, `:334`, `:341`) — byte for byte (§10). The `serve_stdio`
   doc paragraph about `log/export` is deleted because its subject is (§9.3).

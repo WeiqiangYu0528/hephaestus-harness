@@ -5,11 +5,15 @@
 //! here either produces a value `server` can hand to its own I/O (`EventRow`, `to_row`,
 //! `row_to_event`) or takes a caller-supplied `Read`/`Write` (`write_jsonl`, `read_jsonl`).
 
+use std::collections::BTreeSet;
 use std::io::{BufRead, Write};
 
+use serde::{Deserialize, Serialize};
+
+use crate::content::BlobHash;
 use crate::event::{Event, EventBody};
 use crate::ids::{Seq, SessionId, Timestamp};
-use crate::log::{AppendError, EventLog};
+use crate::log::{self, AppendError, EventLog};
 use crate::surface_key::SurfaceKey;
 
 /// Column-shaped view of one [`Event`] for the SQLite layer in `server`:
@@ -113,12 +117,34 @@ pub fn write_jsonl<W: Write>(log: &EventLog, w: &mut W) -> std::io::Result<()> {
     Ok(())
 }
 
+/// One line of a jsonl export's blob prologue (Ruling B5, Task 17), decoded. `events` has no
+/// blobs table of its own to put these in (`events` never touches a disk, Global Constraint 6)
+/// — [`read_jsonl`] hands them back to the caller (`SessionStore`, the only real importer)
+/// alongside the `EventLog`, for it to store.
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DecodedBlob {
+    /// This blob's content address. `events` has no hasher (Constraint 14) to verify it
+    /// matches `data` once decoded — that check, like the address itself, is `server`'s job.
+    pub hash: BlobHash,
+    /// The media type, exactly as `blob/put` measured it at ingest.
+    pub mime: String,
+    /// Pixel width, measured from the bytes at ingest.
+    pub width: u32,
+    /// Pixel height, measured from the bytes at ingest.
+    pub height: u32,
+    /// The DECODED byte length — not `data`'s own (necessarily longer) base64 length.
+    pub size: u64,
+    /// The blob's bytes, base64-encoded exactly as `blob/get` would hand them back.
+    pub data: String,
+}
+
 /// Failure decoding or replaying one line of a jsonl export. Line numbers are 1-based.
 #[derive(Debug)]
 pub enum JsonlError {
     /// The underlying reader failed.
     Io(std::io::Error),
-    /// A line failed to parse as an `Event`.
+    /// A line failed to parse as an `Event` or a blob-prologue line.
     Decode {
         /// The line that failed to parse.
         line: usize,
@@ -132,6 +158,16 @@ pub enum JsonlError {
         /// The invariant it violated.
         source: AppendError,
     },
+    /// An event referenced a `BlobHash` no earlier blob-prologue line carried (Ruling B5: "a
+    /// missing hash is loud"). Always a PRIOR line relative to `line`, never the same one — a
+    /// blob line and an event line are mutually exclusive per line, so what's missing is
+    /// always a WHOLE prologue entry, never a same-line detail.
+    MissingBlob {
+        /// The event line that referenced the missing blob.
+        line: usize,
+        /// The hash no prologue line carried.
+        hash: BlobHash,
+    },
 }
 
 impl std::fmt::Display for JsonlError {
@@ -144,6 +180,12 @@ impl std::fmt::Display for JsonlError {
             JsonlError::Append { line, source } => {
                 write!(f, "line {line}: rejected by append: {source}")
             }
+            JsonlError::MissingBlob { line, hash } => {
+                write!(
+                    f,
+                    "line {line}: references blob {hash:?}, which no earlier blob-prologue line carried"
+                )
+            }
         }
     }
 }
@@ -154,29 +196,79 @@ impl std::error::Error for JsonlError {
             JsonlError::Io(e) => Some(e),
             JsonlError::Decode { source, .. } => Some(source),
             JsonlError::Append { source, .. } => Some(source),
+            JsonlError::MissingBlob { .. } => None,
         }
     }
 }
 
-/// Rebuilds an `EventLog` from a jsonl export, one line per `Event`. Every line goes through
+/// Rebuilds an `EventLog` from a jsonl export, one line per `Event` — PLUS every blob-prologue
+/// line the export carries (Ruling B5), returned separately for the caller to store (`events`
+/// has no blobs table, Constraint 6). Every event line still goes through
 /// `EventLog::append_event`, so a corrupt or hand-edited export cannot produce a log that
 /// violates any append invariant — decoding a line is not enough to make it durable.
-pub fn read_jsonl<R: BufRead>(session: SessionId, r: R) -> Result<EventLog, JsonlError> {
-    let mut log = EventLog::new(session);
+///
+/// **A blob line is recognised by the presence of a `"blob"` key, checked BEFORE decoding
+/// either shape** (server-crate.md §5.1's technique for `ServerMessage`, applied here): serde's
+/// `untagged` would otherwise report a useless "data did not match any variant" on a line that
+/// is neither. `Event` is `#[serde(deny_unknown_fields)]` and carries no `blob` field, so the
+/// two shapes cannot collide — a legitimate `Event` line whose body happens to contain the
+/// *string* `"blob"` somewhere still decodes as an `Event`, because the key this checks for is
+/// a TOP-LEVEL object key, not a substring anywhere in the line.
+///
+/// **Missing-hash checking is per-line, not a post-pass**: every event line's own image
+/// references are checked against the hashes decoded so far, the moment that line is read.
+/// Ruling B5's "blobs first" ordering means every legitimate export already satisfies this by
+/// construction; a hand-edited or truncated one is caught at the FIRST line that needed a hash
+/// nothing earlier provided, named precisely by `JsonlError::MissingBlob`, never a silent hole.
+pub fn read_jsonl<R: BufRead>(
+    session: SessionId,
+    r: R,
+) -> Result<(EventLog, Vec<DecodedBlob>), JsonlError> {
+    let mut event_log = EventLog::new(session);
+    let mut blobs: Vec<DecodedBlob> = Vec::new();
+    let mut known_hashes: BTreeSet<BlobHash> = BTreeSet::new();
     for (index, line) in r.lines().enumerate() {
         let line_number = index + 1;
         let line = line.map_err(JsonlError::Io)?;
-        let event: Event = serde_json::from_str(&line).map_err(|source| JsonlError::Decode {
+        let value: serde_json::Value =
+            serde_json::from_str(&line).map_err(|source| JsonlError::Decode {
+                line: line_number,
+                source,
+            })?;
+
+        if let Some(blob_value) = value.get("blob") {
+            let decoded: DecodedBlob =
+                serde_json::from_value(blob_value.clone()).map_err(|source| {
+                    JsonlError::Decode {
+                        line: line_number,
+                        source,
+                    }
+                })?;
+            known_hashes.insert(decoded.hash.clone());
+            blobs.push(decoded);
+            continue;
+        }
+
+        let event: Event = serde_json::from_value(value).map_err(|source| JsonlError::Decode {
             line: line_number,
             source,
         })?;
-        log.append_event(event)
+        for hash in log::body_referenced_blobs(&event.body) {
+            if !known_hashes.contains(&hash) {
+                return Err(JsonlError::MissingBlob {
+                    line: line_number,
+                    hash,
+                });
+            }
+        }
+        event_log
+            .append_event(event)
             .map_err(|source| JsonlError::Append {
                 line: line_number,
                 source,
             })?;
     }
-    Ok(log)
+    Ok((event_log, blobs))
 }
 
 #[cfg(test)]
@@ -523,10 +615,84 @@ mod tests {
         let mut buf: Vec<u8> = Vec::new();
         write_jsonl(&log, &mut buf).unwrap();
 
-        let read_back = read_jsonl(log.session().clone(), buf.as_slice()).unwrap();
+        let (read_back, blobs) = read_jsonl(log.session().clone(), buf.as_slice()).unwrap();
 
         assert_eq!(read_back.events(), log.events());
         assert_eq!(project(&read_back), project(&log));
+        assert!(blobs.is_empty(), "the mixed-log fixture carries no images");
+    }
+
+    /// Task 17, test 6: the presence of a top-level `"blob"` KEY is what `read_jsonl` checks,
+    /// not the substring `"blob"` occurring anywhere in the line. `write_jsonl` never emits a
+    /// prologue itself (that's `SessionStore::export_jsonl`'s job) — this drives `read_jsonl`
+    /// directly against a plain `Event` line whose own text just happens to contain the word.
+    #[test]
+    fn a_blob_line_is_recognised_by_its_key_before_decoding() {
+        let mut log = EventLog::new(SessionId::new("s1"));
+        let mut clock = Clock::new();
+        clock.append(&mut log, preamble_body());
+        clock.append(
+            &mut log,
+            EventBody::Surface(SurfaceEvent::UserMessage(UserMessage {
+                step: StepId::new(0, 0),
+                slot: 0,
+                origin: UserOrigin::Human,
+                content: vec![ContentBlock::text(
+                    "this text mentions blob but carries no such top-level key",
+                )],
+            })),
+        );
+
+        let mut buf: Vec<u8> = Vec::new();
+        write_jsonl(&log, &mut buf).unwrap();
+        let text = String::from_utf8(buf).unwrap();
+        assert!(
+            text.contains("blob"),
+            "fixture must actually contain the substring \"blob\": {text}"
+        );
+
+        let (read_back, blobs) = read_jsonl(log.session().clone(), text.as_bytes()).unwrap();
+        assert_eq!(read_back.events(), log.events());
+        assert!(blobs.is_empty(), "no line here is a blob-prologue line");
+    }
+
+    /// Task 17, test 3: an event referencing a `BlobHash` no earlier blob-prologue line
+    /// carried is `JsonlError::MissingBlob`, loud, not silently dropped or replayed with a
+    /// dangling reference (Ruling B5: "a missing hash is loud", the same stance as
+    /// `SeqOutOfOrder`). `write_jsonl` itself never writes a prologue (unchanged), so this
+    /// drives `read_jsonl` against exactly the malformed shape a hand-edited or truncated
+    /// export would produce: an `Image` reference with nothing ahead of it that decoded it.
+    #[test]
+    fn a_prologue_missing_a_referenced_hash_is_missing_blob_not_a_silent_hole() {
+        let mut log = EventLog::new(SessionId::new("s1"));
+        let mut clock = Clock::new();
+        clock.append(&mut log, preamble_body());
+        clock.append(
+            &mut log,
+            EventBody::Surface(SurfaceEvent::UserMessage(UserMessage {
+                step: StepId::new(0, 0),
+                slot: 0,
+                origin: UserOrigin::Human,
+                content: vec![ContentBlock::Image {
+                    hash: BlobHash::new("missing-hash"),
+                    mime: "image/png".to_string(),
+                    width: 1,
+                    height: 1,
+                }],
+            })),
+        );
+
+        let mut buf: Vec<u8> = Vec::new();
+        write_jsonl(&log, &mut buf).unwrap();
+
+        let err = read_jsonl(log.session().clone(), buf.as_slice()).unwrap_err();
+        match err {
+            JsonlError::MissingBlob { hash, line } => {
+                assert_eq!(hash, BlobHash::new("missing-hash"));
+                assert_eq!(line, 2, "the preamble is line 1; the image is line 2");
+            }
+            other => panic!("expected MissingBlob, got {other:?}"),
+        }
     }
 
     #[test]

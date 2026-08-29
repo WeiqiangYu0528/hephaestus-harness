@@ -82,11 +82,14 @@ all the same mechanism — a different projection, or a different event, over th
 | `gateway` | The network edge: blocking WebSocket listener, Host/Origin fence + per-boot secret, per-project daemon registry, embedded web bundle — it *drives* `server::transport::serve`, it does not live inside `server` | server, protocol, events |
 | `cli` | `hephaestus` binary: REPL + TUI clients, and both halves of the daemon (start one, attach to one) | server, protocol, events, tui, gateway |
 
-The script pins internal (`ALLOWED`), external (`EXTERNAL`), and dev-only (`DEV_ALLOWED` —
-currently just `tui`'s test-only `server` + `core` edges, for its layer-2 end-to-end suite)
+The script pins internal (`ALLOWED`), external (`EXTERNAL`), and dev-only (`DEV_ALLOWED`)
 dependencies. Adding any dependency means editing that map deliberately in the same commit, or
-the check fails. `gateway` has no `DEV_ALLOWED` row today; web-client-plan.md Task 2 adds
-`{"core"}` for `examples/scripted_daemon.rs` (gateway-crate.md §1.2).
+the check fails. Two crates have a `DEV_ALLOWED` row today: `tui`'s test-only `server` + `core`
+edges for its layer-2 end-to-end suite, and `gateway`'s test-only `core` edge — scheduled for
+`examples/scripted_daemon.rs` (web-client-plan.md Task 2, gateway-crate.md §1.2) but landed
+early, ahead of that task, to fix a daemon-crash bug no gateway test could otherwise catch
+(`scripts/check_boundaries.py`'s own comment on the row has the incident). No `hephaestus`
+crate's non-test code may name a `core` type through either edge.
 
 ### The closed surface (`crates/events`)
 
@@ -157,6 +160,12 @@ degraded case: broken transcripts poison the log and the cache.
 `server::dispatch::Server::handle` is a pure `(state, frame) -> Vec<frames>` function: no IO,
 no threads, so the whole protocol is testable without a socket. `transport.rs` is only NDJSON
 framing. `SessionStore` is the single writer and the only holder of the `rusqlite::Connection`.
+A `Server` serves **N connections from one dispatch thread**, not one client per process — that
+ruling was reopened and superseded 2026-08-23 (`docs/design/server-crate.md` §10 Q1,
+`docs/design/protocol-amendments-gui.md` §1): "N connections" means N reader threads, N writer
+threads and N entries in two `BTreeMap`s, never N things running at once, and `handle`'s pure
+`(state, frame) -> Vec<frames>` contract and `SessionStore`'s single-writer property are
+unchanged by it.
 
 Capabilities are advertised at `initialize` as served vs. `not_yet_served`, and **which split
 a `Server` advertises is decided by how it was constructed** (`docs/design/server-crate.md`
@@ -168,7 +177,10 @@ at the step-boundary poll) and `Approvals` (`ChannelApprover` blocks the gate on
 `Server::new`/`with_ingredients` — the pure-`handle` testing path — has no inbox, keeps
 `DenyingApprover` as its served-path approver, and honestly still advertises those two
 `not_yet_served`. `Compaction` is not served in either split (blocked on spec §4.2a, not on
-threading).
+threading). `Blobs` (`blob/put`/`blob/get`) and `Models` (`models/list`) are neither of the
+above: both are served in BOTH capability splits unconditionally, since neither depends on the
+control inbox — a blob is content-addressed and session-less, and the model roster is asked
+before any session exists.
 
 ## Invariants and conventions
 

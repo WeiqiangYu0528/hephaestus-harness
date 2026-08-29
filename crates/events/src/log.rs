@@ -6,10 +6,11 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
+use crate::content::{BlobHash, ContentBlock};
 use crate::event::{Event, EventBody};
 use crate::ids::{Seq, SessionId, StepId, Timestamp, ToolCallId};
 use crate::journal::JournalEvent;
-use crate::surface::{ShadowOp, ShadowReplacement, SurfaceEvent};
+use crate::surface::{ShadowOp, ShadowReplacement, SurfaceEvent, ToolOutcome};
 use crate::surface_key::{Lane, SurfaceKey, SurfaceRange};
 
 /// In-memory materialization of one session's log plus the indexes needed to reject
@@ -125,6 +126,29 @@ impl EventLog {
         self.events
             .iter()
             .filter_map(|e| e.body.as_surface().map(|s| (e.seq, s)))
+    }
+
+    /// Every `BlobHash` a `ContentBlock::Image` anywhere in this log points to (Task 17, spec
+    /// §2.5's Ruling B5) — what a jsonl export's blob prologue must carry so the export is a
+    /// complete, portable session rather than a manifest. A `BTreeSet`, not a `Vec`, so the
+    /// prologue's line order is deterministic (Global Constraint 16): two exports of the same
+    /// session are byte-identical, and iteration order never depends on append order.
+    ///
+    /// Walks the same four surface bodies `server::dispatch`'s own image-gate walk already
+    /// established as the closed surface's complete list for `ContentBlock` (its
+    /// `content_has_image`/`surface_has_image` — `UserMessage.content`,
+    /// `AssistantMessage.content`, a successful `ToolResult`'s `ToolOutcome::Ok.content`, and
+    /// **both** arms of a `Shadow`'s `ShadowReplacement` — plus `journal_has_image`'s one
+    /// journal exception, `JournalEvent::SteeringEnqueued.content` (the only `JournalEvent`
+    /// variant `events` lets a `ContentBlock` ride in, so a durable steering record cannot
+    /// smuggle an image nothing else references). `events` still never touches a disk — this
+    /// only ever reads `self.events`, already in memory.
+    pub fn referenced_blobs(&self) -> BTreeSet<BlobHash> {
+        let mut hashes = BTreeSet::new();
+        for event in &self.events {
+            hashes.extend(body_referenced_blobs(&event.body));
+        }
+        hashes
     }
 
     /// The `Seq` the next `append` will mint.
@@ -374,6 +398,68 @@ impl EventLog {
     }
 }
 
+/// Every `BlobHash` one event body references, in encounter order (duplicates possible; the
+/// only caller that cares about dedup, [`EventLog::referenced_blobs`], collects into a
+/// `BTreeSet` itself). `pub(crate)` rather than private: `storage::read_jsonl` calls this
+/// per-line, checking each event's own references against the blob prologue AS IT GOES, so a
+/// missing hash is caught as `JsonlError::MissingBlob` at the first line that needed it — not
+/// discovered only after this whole function's own dedup pass would have hidden which line
+/// first asked for it.
+pub(crate) fn body_referenced_blobs(body: &EventBody) -> Vec<BlobHash> {
+    let mut hashes = Vec::new();
+    match body {
+        EventBody::Surface(surface) => collect_surface_blobs(surface, &mut hashes),
+        EventBody::Journal(journal) => {
+            // The one `JournalEvent` variant `events` lets a `ContentBlock` ride in
+            // (`server::dispatch::journal_has_image`'s own doc records why it is exactly
+            // one) — a client-supplied `log/append` could otherwise plant an `Image` as a
+            // durable steering record, referencing a blob no prologue would ever carry.
+            if let JournalEvent::SteeringEnqueued { content, .. } = journal {
+                collect_content_blobs(content, &mut hashes);
+            }
+        }
+    }
+    hashes
+}
+
+/// The `SurfaceEvent` half of [`body_referenced_blobs`]. Exhaustive match, no wildcard (Global
+/// Constraint 2's `SurfaceEvent` half): every one of the five closed-surface variants is named,
+/// so a sixth would be a compile error here exactly as everywhere else this rule is enforced.
+/// `Preamble` carries no `ContentBlock` at all (spec §2.1's table), hence nothing to collect.
+fn collect_surface_blobs(surface: &SurfaceEvent, hashes: &mut Vec<BlobHash>) {
+    match surface {
+        SurfaceEvent::Preamble(_) => {}
+        SurfaceEvent::UserMessage(m) => collect_content_blobs(&m.content, hashes),
+        SurfaceEvent::AssistantMessage(m) => collect_content_blobs(&m.content, hashes),
+        SurfaceEvent::ToolResult(r) => match &r.outcome {
+            ToolOutcome::Ok { content } => collect_content_blobs(content, hashes),
+            ToolOutcome::Failed { .. } | ToolOutcome::Synthetic { .. } => {}
+        },
+        // Global Constraint 4 (Ruling B2) makes "no `Shadow` replacement carries an `Image`" a
+        // CONVENTION, enforced by a named test (`no_shadow_replacement_carries_an_image`, Task
+        // 11) rather than the type system — nothing here relies on that convention holding, so
+        // BOTH arms are walked regardless, exactly as the task's own test 1 requires (Objection
+        // O1 made structural: three surface bodies plus `Shadow` is four, not three).
+        SurfaceEvent::Shadow(s) => match &s.replacement {
+            ShadowReplacement::User { content } | ShadowReplacement::ToolResult { content } => {
+                collect_content_blobs(content, hashes)
+            }
+        },
+    }
+}
+
+/// The `ContentBlock` leaf both walks above bottom out at. Exhaustive match, no wildcard
+/// (Global Constraint 2's `ContentBlock` half): a new content variant is a compile error here,
+/// not a silently-uncollected blob reference.
+fn collect_content_blobs(content: &[ContentBlock], hashes: &mut Vec<BlobHash>) {
+    for block in content {
+        match block {
+            ContentBlock::Text { .. } | ContentBlock::Thinking { .. } => {}
+            ContentBlock::Image { hash, .. } => hashes.push(hash.clone()),
+        }
+    }
+}
+
 /// Everything `EventLog::append`/`append_event` can reject an append for.
 ///
 /// **Wire format, frozen at the current `SCHEMA_VERSION` / `PROTOCOL_VERSION` (docs/design.md
@@ -564,7 +650,8 @@ impl std::error::Error for AppendError {}
 mod tests {
     use super::*;
     use crate::content::{ContentBlock, SystemPrompt};
-    use crate::ids::StepId;
+    use crate::ids::{SteerItemId, StepId};
+    use crate::journal::{DrainMode, SteerChannel};
     use crate::surface::{
         AssistantMessage, Preamble, Shadow, ShadowCause, StopReason, SyntheticReason, ToolCallRef,
         ToolOutcome, ToolResult, UserMessage, UserOrigin,
@@ -695,6 +782,134 @@ mod tests {
             replacement,
             cause: ShadowCause::Pruning { nodes_pruned: 1 },
         }))
+    }
+
+    fn image_block(hash: &BlobHash) -> ContentBlock {
+        ContentBlock::Image {
+            hash: hash.clone(),
+            mime: "image/png".to_string(),
+            width: 1,
+            height: 1,
+        }
+    }
+
+    /// Task 17, test 1 (Objection O1 made structural): `referenced_blobs` must walk every one
+    /// of the four `ContentBlock`-bearing surface bodies — `UserMessage`, `AssistantMessage`, a
+    /// successful `ToolResult`, and BOTH arms of a `Shadow`'s `ShadowReplacement` (not just
+    /// one, which is exactly the bug gui.md §7.2's first draft would have shipped: it counted
+    /// three bodies and missed that `Shadow` is a fourth) — plus the one journal exception,
+    /// `JournalEvent::SteeringEnqueued`. Six distinct hashes go in, all six come back out,
+    /// nothing else does.
+    #[test]
+    fn referenced_blobs_walks_every_surface_body_and_the_journal() {
+        let mut log = log_with_preamble();
+
+        let user_hash = BlobHash::new("user-hash");
+        let assistant_hash = BlobHash::new("assistant-hash");
+        let tool_result_hash = BlobHash::new("tool-result-hash");
+        let supersede_hash = BlobHash::new("supersede-hash");
+        let replace_hash = BlobHash::new("replace-hash");
+        let steering_hash = BlobHash::new("steering-hash");
+
+        // UserMessage.content
+        log.append(
+            Timestamp(1),
+            EventBody::Surface(SurfaceEvent::UserMessage(UserMessage {
+                step: StepId::new(0, 0),
+                slot: 0,
+                origin: UserOrigin::Human,
+                content: vec![image_block(&user_hash)],
+            })),
+        )
+        .unwrap();
+
+        // AssistantMessage.content, dispatching the call whose ToolResult carries the next
+        // image.
+        log.append(
+            Timestamp(2),
+            EventBody::Surface(SurfaceEvent::AssistantMessage(AssistantMessage {
+                step: StepId::new(0, 0),
+                content: vec![image_block(&assistant_hash)],
+                calls: vec![tool_call_ref("t1", 0)],
+                stop_reason: StopReason::ToolUse,
+                source_deltas: vec![],
+            })),
+        )
+        .unwrap();
+        log.append(Timestamp(3), tool_call_dispatched_body("t1", 0, 0, 0))
+            .unwrap();
+
+        // ToolResult via ToolOutcome::Ok.
+        log.append(
+            Timestamp(4),
+            EventBody::Surface(SurfaceEvent::ToolResult(ToolResult {
+                call: ToolCallId::new("t1"),
+                step: StepId::new(0, 0),
+                slot: 0,
+                outcome: ToolOutcome::Ok {
+                    content: vec![image_block(&tool_result_hash)],
+                },
+            })),
+        )
+        .unwrap();
+
+        // Shadow::Supersede, the `ShadowReplacement::ToolResult` arm — supersedes the
+        // `ToolResult` above (a `Lane::Results` target requires this arm, per
+        // `ReplacementRoleMismatch`).
+        let results_target = SurfaceKey::node(StepId::new(0, 0), Lane::Results, 0);
+        log.append(
+            Timestamp(5),
+            shadow_supersede_body(
+                results_target,
+                ShadowReplacement::ToolResult {
+                    content: vec![image_block(&supersede_hash)],
+                },
+            ),
+        )
+        .unwrap();
+
+        // Shadow::Replace, the `ShadowReplacement::User` arm — replaces a run of plain
+        // user-message steps (`Replace` always requires `User`, per `ReplacementRoleMismatch`).
+        for step in 1..5u32 {
+            log.append(Timestamp(10 + step as u64), user_message_body(0, step, 0))
+                .unwrap();
+        }
+        let range = SurfaceRange::new(StepId::new(0, 1), StepId::new(0, 4)).unwrap();
+        log.append(
+            Timestamp(20),
+            shadow_replace_body(
+                range,
+                ShadowReplacement::User {
+                    content: vec![image_block(&replace_hash)],
+                },
+            ),
+        )
+        .unwrap();
+
+        // JournalEvent::SteeringEnqueued — the one journal event `events` lets a
+        // `ContentBlock` ride in.
+        log.append(
+            Timestamp(21),
+            EventBody::Journal(JournalEvent::SteeringEnqueued {
+                item: SteerItemId::new("i1"),
+                channel: SteerChannel::Steer,
+                drain: DrainMode::OneAtATime,
+                content: vec![image_block(&steering_hash)],
+            }),
+        )
+        .unwrap();
+
+        let expected: BTreeSet<BlobHash> = [
+            user_hash,
+            assistant_hash,
+            tool_result_hash,
+            supersede_hash,
+            replace_hash,
+            steering_hash,
+        ]
+        .into_iter()
+        .collect();
+        assert_eq!(log.referenced_blobs(), expected);
     }
 
     #[test]

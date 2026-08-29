@@ -235,6 +235,23 @@ impl RpcError {
         }
     }
 
+    /// Envelope-level: the raw NDJSON line exceeded the reader's frame-length cap before it was
+    /// ever fully buffered, let alone parsed (Task 14, spec §2.4; `server::transport`'s
+    /// `MAX_FRAME_BYTES`, the only caller). Coded `-32700` like [`Self::parse_error`] — the
+    /// oversized line never became parseable JSON, semantically, and this fires earlier than
+    /// even the UTF-8 check — rather than through [`Self::from_data`]'s `data.code()`
+    /// derivation, which maps `ErrorData::BadFrame` to `-32600` for every other caller (see
+    /// `ErrorData::code`). No new variant: this reuses `BadFrame`'s existing `detail` field so a
+    /// client tells "too big" apart from "not JSON" without matching `message` text.
+    pub fn frame_too_large(detail: impl Into<String>) -> Self {
+        let detail = detail.into();
+        RpcError {
+            code: codes::PARSE_ERROR,
+            message: detail.clone(),
+            data: Some(ErrorData::BadFrame { detail }),
+        }
+    }
+
     /// Envelope-level: a malformed request — bad shape, a batch, a client notification, or a
     /// method sent before `initialize`.
     pub fn invalid_request(detail: impl Into<String>) -> Self {
