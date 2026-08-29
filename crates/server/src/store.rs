@@ -485,9 +485,6 @@ fn commit_batch(
     let last_step_turn = last_step.map(|s| s.turn.0 as i64);
     let last_step_step = last_step.map(|s| s.step as i64);
     let hidden_at = hidden_at.map(|h| h as i64);
-    // MUTATION M1: split the one transaction into two.
-    tx.commit()?;
-    let tx = conn.transaction()?;
     match closed_at {
         Some(closed_at) => tx.execute(
             "UPDATE sessions SET next_seq = ?1, updated_at = ?2, closed_at = ?3, \
