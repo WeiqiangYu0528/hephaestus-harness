@@ -22,15 +22,30 @@
 //! discipline that earns (gateway-crate.md §1.2): "every parse ... is over `&[u8]` or `&str`
 //! with std's own bounds," `unsafe` never reached for even though it would avoid a bounds
 //! check.
+//!
+//! **`base64` is not used anywhere in this file, or anywhere else in `server`, yet.** Task 13
+//! added it to `crates/server/Cargo.toml` alongside `sha2` in one commit (Global Constraint 14)
+//! because spec §2.4's dependency table names both together, but only `sha2` has a caller so
+//! far, here in [`content_address`]. `base64` backs `blob/put`/`blob/get`'s wire encoding,
+//! which is Task 15's. An unused-but-declared dependency is not something `cargo clippy` or
+//! `scripts/check_boundaries.py` flags, so this is silent rather than enforced until Task 15
+//! gives it a caller.
 
 use hephaestus_events::BlobHash;
 use sha2::{Digest, Sha256};
 
-/// The largest image `blob/put` accepts, DECODED. Provenance: openclaw's Control UI enforces a
+/// The largest image `blob/put` accepts, DECODED. PROVENANCE: openclaw's Control UI enforces a
 /// 12 MiB source limit on artifact downloads before decoding
 /// (openclaw/docs/gateway/clients.md:178). Rejected: no limit — the reader thread's
 /// `read_until(b'\n', &mut buf)` (transport.rs:159) grows an unbounded `Vec`, so an unbounded
 /// blob is an unbounded allocation reachable from one line of input.
+///
+/// **Not yet enforced.** Nothing in this crate checks a decoded blob's length against this
+/// constant today — [`probe`] reads only the header bytes each format needs and never refuses
+/// based on the whole slice's length, so a blob larger than this happily probes `Ok`. The check
+/// belongs to `blob/put` (protocol-amendments-gui-plan.md Task 15), which sees the decoded
+/// length before anything is stored; it is not `probe`'s job, because `probe`'s contract is
+/// "read the header," not "enforce a policy."
 pub const MAX_BLOB_BYTES: usize = 12 * 1024 * 1024;
 
 /// Bound on how many bytes of a candidate JPEG [`probe`] will examine hunting for its
