@@ -26,8 +26,8 @@ use hephaestus_events::{
     UserOrigin,
 };
 use hephaestus_protocol::{
-    Capabilities, Capability, ContextView, ErrorData, Notification, RepairAction, RpcError,
-    SessionErrorKind, SessionSummary,
+    Capabilities, Capability, ContextView, ErrorData, ModelProfileView, Notification, RepairAction,
+    RpcError, SessionErrorKind, SessionSummary,
 };
 
 /// What the REPL sent — only printed with `wire on`.
@@ -194,6 +194,30 @@ pub fn render_sessions(sessions: &[SessionSummary]) -> String {
             out.push_str("  closed");
         }
         out.push('\n');
+    }
+    out
+}
+
+/// Renders `models/list`'s roster (protocol-amendments-gui.md §4.2), one line per profile in
+/// the order the server sent it — **the FIRST line is the default** (spec §4.2's "order is the
+/// answer"). The REPL is the conformance tool (cli-crate.md §4.1: a method no client exercises
+/// is a method nothing pins), so this renders every field the wire carries — `name` is the
+/// `session/create { model }` value, `model_tag`/`dialect`/`base_url` disambiguate it.
+pub fn render_models(models: &[ModelProfileView]) -> String {
+    if models.is_empty() {
+        return "(no provider configured — no models)\n".to_string();
+    }
+
+    let mut out = String::new();
+    for (index, m) in models.iter().enumerate() {
+        out.push_str(&format!(
+            "{}{}  model_tag={}  dialect={}  base_url={}\n",
+            m.name,
+            if index == 0 { " (default)" } else { "" },
+            m.model_tag,
+            m.dialect,
+            m.base_url,
+        ));
     }
     out
 }
@@ -511,6 +535,7 @@ fn capability_tag(c: Capability) -> &'static str {
         Capability::Steering => "steering",
         Capability::Approvals => "approvals",
         Capability::Compaction => "compaction",
+        Capability::Models => "models",
     }
 }
 
@@ -698,6 +723,38 @@ mod tests {
     use hephaestus_protocol::{ApprovalId, ApprovalPrompt, ContextNodeView, VersionKind};
 
     use super::*;
+
+    // --- `models/list`, spec §4.2 (Task 9) ---------------------------------------------
+
+    #[test]
+    fn render_models_marks_the_first_entry_default_and_renders_every_field() {
+        let models = vec![
+            ModelProfileView {
+                name: "sonnet".to_string(),
+                model_tag: "claude-sonnet-4-5".to_string(),
+                dialect: "anthropic".to_string(),
+                base_url: "https://api.anthropic.com".to_string(),
+            },
+            ModelProfileView {
+                name: "local".to_string(),
+                model_tag: "qwen3:8b".to_string(),
+                dialect: "openai".to_string(),
+                base_url: "http://127.0.0.1:11434".to_string(),
+            },
+        ];
+        let rendered = render_models(&models);
+        assert_eq!(
+            rendered,
+            "sonnet (default)  model_tag=claude-sonnet-4-5  dialect=anthropic  \
+             base_url=https://api.anthropic.com\n\
+             local  model_tag=qwen3:8b  dialect=openai  base_url=http://127.0.0.1:11434\n"
+        );
+    }
+
+    #[test]
+    fn render_models_renders_the_honest_empty_roster() {
+        assert_eq!(render_models(&[]), "(no provider configured — no models)\n");
+    }
 
     // --- ContentBlock::Image, spec §2.7 rows 6 and 7 -----------------------------------
 

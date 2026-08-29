@@ -834,11 +834,16 @@ impl Clock for FixedClock {
 /// flow, `session/list` behind `/sessions` (and `--continue`), `session/resume` +
 /// `stream/unsubscribe` behind the overlay's switch chain (and `--continue`),
 /// `session/close` behind the overlay's `c`, `log/events`/`log/eventsBySeq` behind
-/// `/log`/`/seq`, `log/append` on the fallback say arm. `/model` (tui-crate.md §5.8) adds
-/// NO protocol method: a model switch rides the same
+/// `/log`/`/seq`, `log/append` on the fallback say arm. `/model` itself (tui-crate.md §5.8)
+/// adds NO protocol method: a model switch rides the same
 /// `stream/unsubscribe` → `session/create` → `stream/subscribe` chain as `/new` (a
-/// session's model is fixed at its start, so a switch IS a new session), and the picker
-/// itself is local `RunOptions` data — so the set equality below needs no new entry.
+/// session's model is fixed at its start, so a switch IS a new session), and the picker's
+/// rows are read from the roster already sitting in `App::models`.
+///
+/// **`models/list` IS a new entry (protocol-amendments-gui-plan.md Task 10, spec §4.1's
+/// Ruling D1):** since the roster stopped being local `RunOptions` data, `run` fetches it
+/// itself via `Client::fetch_models` — a second blocking pre-thread round trip, exactly
+/// alongside `initialize` below, before the loop this checklist otherwise walks even starts.
 #[test]
 fn coverage_checklist_every_repl_method_is_reachable_from_a_tui_code_path() {
     let mut reached: BTreeSet<String> = BTreeSet::new();
@@ -863,6 +868,23 @@ fn coverage_checklist_every_repl_method_is_reachable_from_a_tui_code_path() {
             .handshake(&mut reader)
             .expect("handshake against the canned reply");
         reached.insert("initialize".to_string());
+    }
+
+    // `models/list` — sent by `Client::fetch_models`, the SECOND (and last) request that
+    // exists before the loop does (spec §4.1's Ruling D1, Task 10): right after `initialize`,
+    // strictly before `App::new`/`App::entry` ever run.
+    {
+        let reply = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "result": {"type": "models", "models": []}
+        });
+        let mut reader = Cursor::new(format!("{reply}\n").into_bytes());
+        let mut client = Client::new(Vec::new());
+        client
+            .fetch_models(&mut reader)
+            .expect("fetch_models against the canned reply");
+        reached.insert("models/list".to_string());
     }
 
     /// Record every emitted `Send`'s wire method, then perform the effects through the
@@ -911,6 +933,7 @@ fn coverage_checklist_every_repl_method_is_reachable_from_a_tui_code_path() {
         protocol_version: 0,
         schema_version: 1,
         server_version: "test".to_string(),
+        workspace: None,
     };
 
     // The served walk: today's capability set (`TurnExecution` served).
@@ -1112,9 +1135,12 @@ fn coverage_checklist_every_repl_method_is_reachable_from_a_tui_code_path() {
     );
     line(&mut reached, &mut fallback, "hi"); // log/append, id 3
 
-    // Spec §11.2's list, verbatim.
+    // Spec §11.2's list, plus `models/list` — the 2026-08 protocol-amendments-gui-plan.md
+    // Task 10 addition (spec §4.1's Ruling D1): the roster's own wire fetch, alongside
+    // `initialize`, both before the loop this checklist otherwise walks.
     let repl_list: BTreeSet<String> = [
         "initialize",
+        "models/list",
         "session/create",
         "session/list",
         "session/resume",
@@ -1151,6 +1177,100 @@ fn coverage_checklist_every_repl_method_is_reachable_from_a_tui_code_path() {
     // every effect, `WriteExportFile` included), so unlike its old namesake this file is
     // genuinely written — an empty file, since the canned page carried no events.
     let _ = std::fs::remove_file(&export_path);
+}
+
+// ---------------------------------------------------------------------------------------
+// (6.5) The startup sequence, over canned replies (protocol-amendments-gui-plan.md Task 10)
+// ---------------------------------------------------------------------------------------
+
+/// Task 10 test 1: `run`'s startup order is `initialize` → `models/list` → `session/create`
+/// → `stream/subscribe`, and never two requests outstanding at once
+/// (tui-crate-plan.md Global Constraint 2). Proven with ONE `Client`, driven exactly the way
+/// `run` drives it: `handshake`, then `fetch_models` (both blocking, pre-`App`), then
+/// `App::entry`'s first request, then the `SessionCreated` reply's own next request — the
+/// in-flight slot is asserted empty between every pre-`App` round trip, and `Effect::Send`
+/// singletons (never a `Vec` of more than one) stand in for "nothing else was outstanding"
+/// once the app exists.
+#[test]
+fn the_startup_effect_sequence_is_handshake_then_models_list_then_create_then_subscribe() {
+    let mut client = Client::new(Vec::new());
+
+    // 1. `initialize`.
+    let init_reply = json!({
+        "jsonrpc": "2.0", "id": 1,
+        "result": {
+            "type": "initialized", "protocol_version": 0, "server_version": "test",
+            "schema_version": 1, "capabilities": {"served": ["sessions"], "not_yet_served": []}
+        }
+    });
+    let mut reader = Cursor::new(format!("{init_reply}\n").into_bytes());
+    let connected = client
+        .handshake(&mut reader)
+        .expect("handshake against the canned reply");
+    assert!(
+        client.in_flight().is_none(),
+        "the slot is empty between the two pre-App round trips"
+    );
+
+    // 2. `models/list` — the second pre-`App` round trip, before `App::entry` ever runs.
+    let models_reply = json!({
+        "jsonrpc": "2.0", "id": 2,
+        "result": {"type": "models", "models": []}
+    });
+    let mut reader = Cursor::new(format!("{models_reply}\n").into_bytes());
+    let models = client
+        .fetch_models(&mut reader)
+        .expect("fetch_models against the canned reply");
+    assert!(
+        client.in_flight().is_none(),
+        "the slot is empty once models/list answers"
+    );
+
+    let mut app = App::new(
+        client,
+        connected,
+        Box::new(FixedClock),
+        "/w".to_string(),
+        models,
+    );
+
+    // 3. `session/create` — `App::entry`'s only request (spec §5 (v2)).
+    let effects = app.entry(false);
+    assert!(
+        matches!(
+            effects.as_slice(),
+            [Effect::Send(Request::CreateSession { .. })]
+        ),
+        "entry issues exactly one request, session/create: {effects:?}"
+    );
+    perform_effects(&mut app, effects);
+    assert!(
+        app.client_mut().in_flight().is_some(),
+        "session/create now occupies the slot"
+    );
+
+    // 4. `stream/subscribe` — fired only once `SessionCreated` answers, never queued
+    // alongside it.
+    let created_reply = json!({
+        "jsonrpc": "2.0", "id": 3,
+        "result": {
+            "type": "session_created",
+            "summary": {
+                "id": "s1", "cwd": "/w", "model": "none",
+                "created_at": 0, "updated_at": 0, "next_seq": 0, "closed": false,
+                "parent": null, "forked_from": null, "last_turn": null, "last_step": null
+            }
+        }
+    });
+    let message: ServerMessage = serde_json::from_value(created_reply).unwrap();
+    let effects = app.update(AppEvent::Frame(message));
+    assert!(
+        matches!(
+            effects.as_slice(),
+            [Effect::Send(Request::Subscribe { .. })]
+        ),
+        "session/create's reply fires exactly one next request, stream/subscribe: {effects:?}"
+    );
 }
 
 // ---------------------------------------------------------------------------------------
@@ -1485,6 +1605,10 @@ impl AgentIngredients for QueueIngredients {
                 drain_mode: DrainMode::OneAtATime,
             },
         ))
+    }
+
+    fn roster(&self) -> Vec<hephaestus_protocol::ModelProfileView> {
+        vec![]
     }
 }
 

@@ -156,6 +156,10 @@ impl AgentIngredients for QueueIngredients {
             },
         ))
     }
+
+    fn roster(&self) -> Vec<hephaestus_protocol::ModelProfileView> {
+        vec![]
+    }
 }
 
 /// One turn's script: step 0 streams a delta, then a non-allowlisted `bash date` call

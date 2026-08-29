@@ -49,8 +49,8 @@ use hephaestus_gateway::registry::{self, DaemonRecord, Discovery, RegistryError}
 use hephaestus_gateway::{GatewayConfig, GatewayError, Listener};
 use hephaestus_server::SystemClock as StoreClock;
 use hephaestus_server::{
-    AgentConfig, CoreSystemClock, Dialect, LiveIngredients, NoProvidersConfigured, ProviderProfile,
-    Server, SessionStore, serve, serve_stdio,
+    AgentConfig, CoreSystemClock, LiveIngredients, NoProvidersConfigured, Server, SessionStore,
+    serve, serve_stdio,
 };
 
 /// Where `--db` points when the flag is omitted.
@@ -543,12 +543,18 @@ fn load_config(config_flag: Option<&Path>) -> Result<Option<AgentConfig>, ExitCo
 /// no-config case already handled (hint printed) by `load_config` before this is called; on
 /// such a build every `turn/submit` fails loudly, while the control methods still answer
 /// their typed idle errors (`NoActiveTurn` / `-32007`) rather than a false `not_yet_served`.
-fn server_for(store: SessionStore, cfg: Option<AgentConfig>) -> Server {
+fn server_for(store: SessionStore, cfg: Option<AgentConfig>, workspace: PathBuf) -> Server {
     let ingredients: Box<dyn hephaestus_server::AgentIngredients> = match cfg {
         Some(cfg) => Box::new(LiveIngredients::new(cfg)),
         None => Box::new(NoProvidersConfigured),
     };
-    Server::with_controls(store, ingredients, Box::new(CoreSystemClock))
+    let mut server = Server::with_controls(store, ingredients, Box::new(CoreSystemClock));
+    // gui.md §7.6, spec §4.6 (Task 9): every production server echoes its own project
+    // directory on `Response::Initialized.workspace` — the canonicalized process cwd, the
+    // same value the TUI already resolves for `session/create` (`hephaestus_tui::run`'s own
+    // cwd, kept separate — the TUI ignores this field, it has a filesystem of its own).
+    server.set_workspace(workspace);
+    server
 }
 
 /// Bound on any single message this process prints to stderr before a `--listen` value has
@@ -634,6 +640,12 @@ fn run_serve(args: &[String]) -> ExitCode {
 /// client per invocation (server spec §6.1). Byte-identical to `run_serve`'s body before plan
 /// Task 14 added `--listen`; the completion criterion is exactly that identity, so nothing in
 /// this function's body may change without also breaking that promise.
+///
+/// Amended by protocol-amendments-gui-plan.md Task 9: `server_for` now also needs the
+/// canonicalized process cwd, resolved here the same way `run_serve_ws` already does, so this
+/// server can echo it on `Response::Initialized.workspace` (gui.md §7.6). This is the one
+/// deliberate exception to the identity claim above — it changes what the server ADVERTISES,
+/// not the stdio framing or dispatch behavior the claim is actually about.
 fn run_serve_stdio(db_path: &Path, config_flag: Option<PathBuf>) -> ExitCode {
     let store = match open_store(db_path) {
         Ok(store) => store,
@@ -643,7 +655,14 @@ fn run_serve_stdio(db_path: &Path, config_flag: Option<PathBuf>) -> ExitCode {
         Ok(cfg) => cfg,
         Err(code) => return code,
     };
-    let mut server = server_for(store, cfg);
+    let workspace = match canonical_cwd() {
+        Ok(cwd) => cwd,
+        Err(e) => {
+            eprintln!("{e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let mut server = server_for(store, cfg, workspace);
     match serve_stdio(&mut server) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
@@ -694,6 +713,9 @@ fn run_serve_ws(bind: SocketAddr, args: &[String]) -> ExitCode {
         }
     };
 
+    // `cwd` is about to move into `config` below; `workspace` is the same canonicalized path,
+    // kept around for `server_for` (gui.md §7.6, spec §4.6, Task 9).
+    let workspace = cwd.clone();
     let config = GatewayConfig {
         bind,
         cwd,
@@ -730,7 +752,7 @@ fn run_serve_ws(bind: SocketAddr, args: &[String]) -> ExitCode {
         Ok(cfg) => cfg,
         Err(code) => return code,
     };
-    let mut server = server_for(store, cfg);
+    let mut server = server_for(store, cfg, workspace);
 
     // Step 6, printed here rather than after step 5 (Amendment A2): the ONLY line this daemon
     // ever writes to stdout (Amendment A3).
@@ -1274,6 +1296,13 @@ fn run_repl(db_path: &Path, config_flag: Option<PathBuf>) -> ExitCode {
         Ok(cfg) => cfg,
         Err(code) => return code,
     };
+    let workspace = match canonical_cwd() {
+        Ok(cwd) => cwd,
+        Err(e) => {
+            eprintln!("{e}");
+            return ExitCode::FAILURE;
+        }
+    };
 
     let (a_read, a_write) = match std::io::pipe() {
         Ok(pipe) => pipe,
@@ -1295,7 +1324,7 @@ fn run_repl(db_path: &Path, config_flag: Option<PathBuf>) -> ExitCode {
     // `cfg` moves in already-loaded; the thread only builds the `Server` from it, never touches
     // argv/env/fs itself.
     let server_thread = std::thread::spawn(move || {
-        let mut server = server_for(store, cfg);
+        let mut server = server_for(store, cfg, workspace);
         serve(&mut server, BufReader::new(a_read), b_write)
     });
 
@@ -1328,8 +1357,10 @@ fn run_repl(db_path: &Path, config_flag: Option<PathBuf>) -> ExitCode {
 
 /// `hephaestus tui [--db PATH] [--config PATH] [--continue]`: the `repl` topology verbatim
 /// (tui-crate.md §7) — same store, same config loading, same two pipes, same server thread —
-/// with `hephaestus_tui::run` in the REPL's seat. `--continue` and the model roster
-/// ([`model_roster`]) are passed through as `RunOptions` (tui-crate.md §5 (v2), §5.8).
+/// with `hephaestus_tui::run` in the REPL's seat. `--continue` is passed through as
+/// `RunOptions` (tui-crate.md §5 (v2)); the model roster is no longer this binary's to
+/// resolve — since Task 10, `hephaestus_tui::run` fetches it itself via `models/list`, the
+/// same way every other client would (spec §4.1's Ruling D1; tui-crate.md §12 Q6, amended).
 /// The TUI performs its own handshake, owns the terminal (raw mode + alternate screen),
 /// and on return has already restored the terminal and dropped the write half — which EOFs
 /// the server's reader exactly as `shut_down` does — so all that is left here is joining
@@ -1348,9 +1379,13 @@ fn run_tui(db_path: &Path, config_flag: Option<PathBuf>, continue_session: bool)
         Ok(cfg) => cfg,
         Err(code) => return code,
     };
-    // Resolve the roster from a borrow BEFORE `cfg` moves into the server thread below —
-    // the config is needed twice (server + roster), but only as plain data.
-    let models = model_roster(cfg.as_ref());
+    let workspace = match canonical_cwd() {
+        Ok(cwd) => cwd,
+        Err(e) => {
+            eprintln!("{e}");
+            return ExitCode::FAILURE;
+        }
+    };
 
     let (a_read, a_write) = match std::io::pipe() {
         Ok(pipe) => pipe,
@@ -1370,19 +1405,19 @@ fn run_tui(db_path: &Path, config_flag: Option<PathBuf>, continue_session: bool)
     // The crate's one server thread (Global Constraint 7; the TUI's own two threads —
     // reader and input — are spawned inside `hephaestus_tui::run`, tui-crate.md §3). `cfg`
     // moves in already-loaded, exactly as in `run_repl`; `server_for` builds the real
-    // `LiveIngredients` from it (provider-wiring plan Task 4).
+    // `LiveIngredients` from it (provider-wiring plan Task 4). `workspace` is this same
+    // process's canonicalized cwd — the TUI resolves its OWN copy for `session/create`
+    // inside `hephaestus_tui::run`, independently; this one only reaches
+    // `Response::Initialized.workspace` (gui.md §7.6), which the TUI ignores (Task 10).
     let server_thread = std::thread::spawn(move || {
-        let mut server = server_for(store, cfg);
+        let mut server = server_for(store, cfg, workspace);
         serve(&mut server, BufReader::new(a_read), b_write)
     });
 
     let exit = match hephaestus_tui::run(
         BufReader::new(b_read),
         a_write,
-        hephaestus_tui::RunOptions {
-            continue_session,
-            models,
-        },
+        hephaestus_tui::RunOptions { continue_session },
     ) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
@@ -1391,48 +1426,6 @@ fn run_tui(db_path: &Path, config_flag: Option<PathBuf>, continue_session: bool)
         }
     };
     join_server(server_thread, exit)
-}
-
-/// Builds the TUI's model roster from the loaded config (tui-crate.md §5.8): the TUI never
-/// opens `hephaestus.toml` itself — it speaks only the wire — so this binary resolves the
-/// roster once at startup and passes it in as plain data. Empty when no provider is
-/// configured (the status bar then says `no provider`). Otherwise the FIRST entry is the
-/// DEFAULT `[provider]` profile, named by its own model tag (the natural `/model` argument
-/// for it — `core::resolve_profile` rule 1 accepts the default's tag); then each
-/// `[models.<name>]` entry in `BTreeMap` order (deterministic — workspace rule), named by
-/// its key (rule 2).
-fn model_roster(cfg: Option<&AgentConfig>) -> Vec<hephaestus_tui::ModelChoice> {
-    let Some(cfg) = cfg else {
-        return Vec::new();
-    };
-    let mut roster = vec![hephaestus_tui::ModelChoice {
-        name: cfg.provider.model.clone(),
-        model_tag: cfg.provider.model.clone(),
-        endpoint: endpoint_label(&cfg.provider),
-    }];
-    for (name, profile) in &cfg.models {
-        roster.push(hephaestus_tui::ModelChoice {
-            name: name.clone(),
-            model_tag: profile.model.clone(),
-            endpoint: endpoint_label(profile),
-        });
-    }
-    roster
-}
-
-/// The short human endpoint label a `ModelChoice` carries: `"{dialect} · {host}"`, e.g.
-/// `"openai · 127.0.0.1:11434"` — the dialect word plus `base_url` with its scheme stripped
-/// (a plain `split_once("://")`; the label is cosmetic, so no url crate — tui-crate.md §5.8).
-fn endpoint_label(profile: &ProviderProfile) -> String {
-    let dialect = match profile.dialect {
-        Dialect::Openai => "openai",
-        Dialect::Anthropic => "anthropic",
-    };
-    let host = profile
-        .base_url
-        .split_once("://")
-        .map_or(profile.base_url.as_str(), |(_, host)| host);
-    format!("{dialect} · {host}")
 }
 
 /// Drops the client's writer half (EOFs the server's reader, letting `serve` return), joins
@@ -1500,63 +1493,6 @@ mod tests {
     fn config_flag_with_no_value_is_none() {
         let args: Vec<String> = vec!["--config".to_string()];
         assert_eq!(config_path(&args), None);
-    }
-
-    /// A config with one named profile, built as a struct literal (mirrors
-    /// `server::dispatch::tests::openai_agent_config` — no need to name a TOML string here).
-    fn roster_config() -> AgentConfig {
-        let default = ProviderProfile {
-            dialect: hephaestus_server::Dialect::Openai,
-            base_url: "http://127.0.0.1:11434".to_string(),
-            model: "qwen3.8:27b-mlx".to_string(),
-            api_key: String::new(),
-            max_output_tokens: 4_096,
-            temperature: None,
-            top_p: None,
-            stop_sequences: vec![],
-        };
-        let gpt = ProviderProfile {
-            dialect: hephaestus_server::Dialect::Anthropic,
-            base_url: "https://api.example.com".to_string(),
-            model: "gpt-5.2".to_string(),
-            ..default.clone()
-        };
-        AgentConfig {
-            provider: default,
-            models: [("gpt".to_string(), gpt)].into_iter().collect(),
-            timeouts: hephaestus_server::Timeouts::default(),
-        }
-    }
-
-    /// No config → empty roster (the TUI's status bar shows `no provider`, tui-crate.md §5.7).
-    #[test]
-    fn model_roster_empty_without_config() {
-        assert!(model_roster(None).is_empty());
-    }
-
-    /// Roster shape (tui-crate.md §5.8): default profile FIRST, named by its own model tag;
-    /// then each `[models.<name>]` entry in `BTreeMap` order, named by its key.
-    #[test]
-    fn model_roster_default_first_then_named() {
-        let cfg = roster_config();
-        let roster = model_roster(Some(&cfg));
-
-        assert_eq!(roster.len(), 2);
-        assert_eq!(roster[0].name, "qwen3.8:27b-mlx");
-        assert_eq!(roster[0].model_tag, "qwen3.8:27b-mlx");
-        assert_eq!(roster[0].endpoint, "openai · 127.0.0.1:11434");
-        assert_eq!(roster[1].name, "gpt");
-        assert_eq!(roster[1].model_tag, "gpt-5.2");
-        assert_eq!(roster[1].endpoint, "anthropic · api.example.com");
-    }
-
-    /// `endpoint_label` leaves a scheme-less `base_url` intact — `split_once` finding no
-    /// `"://"` falls back to the whole string, never an empty host.
-    #[test]
-    fn endpoint_label_without_scheme_keeps_whole_url() {
-        let mut profile = roster_config().provider;
-        profile.base_url = "127.0.0.1:11434".to_string();
-        assert_eq!(endpoint_label(&profile), "openai · 127.0.0.1:11434");
     }
 
     fn argv(parts: &[&str]) -> Vec<String> {

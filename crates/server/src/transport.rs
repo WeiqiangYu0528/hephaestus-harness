@@ -1739,6 +1739,10 @@ mod tests {
                 },
             ))
         }
+
+        fn roster(&self) -> Vec<hephaestus_protocol::ModelProfileView> {
+            vec![]
+        }
     }
 
     /// THE streaming inversion, server-side (server-split-plan Task 4's test-first demand;
@@ -2103,6 +2107,10 @@ mod tests {
                     drain_mode: DrainMode::OneAtATime,
                 },
             ))
+        }
+
+        fn roster(&self) -> Vec<hephaestus_protocol::ModelProfileView> {
+            vec![]
         }
     }
 
@@ -3000,6 +3008,10 @@ mod tests {
                 "PanickingIngredients::build: deliberate dispatch-thread panic (Fix 3 probe, \
                  adversarial review 2026-08-25)"
             )
+        }
+
+        fn roster(&self) -> Vec<hephaestus_protocol::ModelProfileView> {
+            vec![]
         }
     }
 
@@ -4012,6 +4024,10 @@ mod tests {
                     drain_mode: hephaestus_events::DrainMode::OneAtATime,
                 },
             ))
+        }
+
+        fn roster(&self) -> Vec<hephaestus_protocol::ModelProfileView> {
+            vec![]
         }
     }
 

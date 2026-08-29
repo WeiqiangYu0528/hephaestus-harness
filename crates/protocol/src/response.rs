@@ -27,6 +27,19 @@ pub enum Response {
         schema_version: u32,
         /// What this build serves.
         capabilities: Capabilities,
+        /// The daemon's project directory (gui.md §7.6, spec §4.6), a canonicalized absolute
+        /// path. `None` on a build that was never told one (a bare `Server::handle` test
+        /// server); `Some(path)` in production, set by `cli::server_for` from the
+        /// canonicalized process cwd. `Option` rather than a fabricated default:
+        /// `session/create` records this string in `SessionStarted { cwd, .. }` — a lie in the
+        /// log, permanently (web-client.md §6.1's rejected-options table). Not
+        /// capability-gated (plan Amendment 4): the gating rule binds affordances, and this is
+        /// an identity fact about the server with no action attached — if a later `Initialized`
+        /// field DOES carry an affordance, this field is not a precedent for leaving it
+        /// ungated. `#[serde(default)]` so a pre-this-field fixture (a raw JSON literal
+        /// predating this field, scattered across this workspace's own tests) still decodes.
+        #[serde(default)]
+        workspace: Option<String>,
     },
     /// Answers `session/create`.
     SessionCreated {
@@ -124,6 +137,37 @@ pub enum Response {
         /// The approval that was answered.
         approval: ApprovalId,
     },
+    /// Answers `models/list` (spec §4.2, Ruling D1). **The FIRST entry is the default** — the
+    /// `[provider]` profile a session created with an empty model string resolves to
+    /// (provider-wiring.md §3.8 rule 1). There is deliberately no `default` field and no
+    /// `is_default` flag: two sources for one fact is how a superseded tool result came to
+    /// disagree with what it replaced (`ShadowReplacement`'s doc, `events::surface`). Order is
+    /// the answer; a client that re-sorts loses it, and that is the client's decision to make
+    /// knowingly.
+    Models {
+        /// The roster, default first.
+        models: Vec<ModelProfileView>,
+    },
+}
+
+/// One selectable model profile, as the server's configuration holds it (spec §4.2, Ruling D2:
+/// carry the parts, never a rendered label — a server must not decide a client's presentation
+/// string). A **hand-built DTO with exactly these four fields and no blanket conversion from
+/// `hephaestus_core::ingredients::ProviderProfile`** (Ruling D3): that omission is what stops
+/// `api_key` from ever crossing this seam by accident, however `ProviderProfile` grows.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct ModelProfileView {
+    /// THE SELECTION KEY: exactly what `session/create { model }` accepts, and what
+    /// `SessionSummary::model` will read back. The default profile's key is its own model tag;
+    /// a named profile's key is its `[models.<name>]` table name (provider-wiring.md §3.8).
+    pub name: String,
+    /// The exact model tag the endpoint is sent — shown for disambiguation when two profiles
+    /// point at the same family.
+    pub model_tag: String,
+    /// The wire dialect: `"openai"` or `"anthropic"`.
+    pub dialect: String,
+    /// Origin only, e.g. `"http://127.0.0.1:11434"`.
+    pub base_url: String,
 }
 
 /// A summary of one session, as returned by `session/list`.
@@ -191,6 +235,7 @@ mod tests {
     use hephaestus_events::{EventBody, JournalEvent, SessionEndReason};
 
     use super::*;
+    use crate::request::Request;
     use crate::rpc::Capabilities;
 
     fn sample_event() -> Event {
@@ -237,6 +282,7 @@ mod tests {
                 server_version: "0.1.0".to_string(),
                 schema_version: 0,
                 capabilities: Capabilities::v1_without_loop(),
+                workspace: None,
             },
             Response::SessionCreated {
                 summary: sample_session_summary(),
@@ -462,6 +508,42 @@ mod tests {
         assert!(
             resumed_json.get("summary").is_some(),
             "SessionResumed must carry `summary`: {resumed_json}"
+        );
+    }
+
+    /// T9 test 1 (spec §4.2's wire shape, both directions): `models/list` sends `params: {}`
+    /// (not absent — an empty struct, not a unit variant), and `Response::Models` carries
+    /// exactly the four `ModelProfileView` fields per entry.
+    #[test]
+    fn models_list_serde_shape() {
+        let request_json = serde_json::to_value(Request::ListModels {}).unwrap();
+        assert_eq!(
+            request_json,
+            serde_json::json!({"method": "models/list", "params": {}})
+        );
+        let round_tripped: Request = serde_json::from_value(request_json).unwrap();
+        assert_eq!(round_tripped, Request::ListModels {});
+
+        let response = Response::Models {
+            models: vec![ModelProfileView {
+                name: "sonnet".to_string(),
+                model_tag: "claude-sonnet-4-5".to_string(),
+                dialect: "anthropic".to_string(),
+                base_url: "https://api.anthropic.com".to_string(),
+            }],
+        };
+        let value = serde_json::to_value(&response).unwrap();
+        assert_eq!(
+            value,
+            serde_json::json!({
+                "type": "models",
+                "models": [{
+                    "name": "sonnet",
+                    "model_tag": "claude-sonnet-4-5",
+                    "dialect": "anthropic",
+                    "base_url": "https://api.anthropic.com",
+                }]
+            })
         );
     }
 }

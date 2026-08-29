@@ -225,6 +225,10 @@ impl AgentIngredients for GatedIngredients {
             },
         ))
     }
+
+    fn roster(&self) -> Vec<hephaestus_protocol::ModelProfileView> {
+        vec![]
+    }
 }
 
 /// A no-turn `AgentIngredients` — `turn/submit` is never exercised by the tests that use this,
@@ -249,6 +253,10 @@ impl AgentIngredients for NoTurnIngredients {
         Err(format!(
             "no turn is expected in this test (model {model:?})"
         ))
+    }
+
+    fn roster(&self) -> Vec<hephaestus_protocol::ModelProfileView> {
+        vec![]
     }
 }
 

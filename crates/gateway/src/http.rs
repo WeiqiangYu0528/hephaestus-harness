@@ -19,7 +19,8 @@
 //! pure function of bytes and there is nothing to test that isn't one.
 //!
 //! Hand-rolled `str` splitting, no `httparse`: this follows `endpoint_label`'s no-url-crate
-//! precedent (tui-crate.md §5.8, `crates/cli/src/main.rs:435-445`). This is deliberately not
+//! precedent (tui-crate.md §5.8; the function lives in `crates/tui/src/render.rs` since
+//! protocol plan Task 10 moved it out of `cli`). This is deliberately not
 //! the security-sensitive parser — that is the RFC 6455 frame codec in `ws.rs`, which is why
 //! *that* module's dependency (`tungstenite`) exists at all (spec §1.2).
 

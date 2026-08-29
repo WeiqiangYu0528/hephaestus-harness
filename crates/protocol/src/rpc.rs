@@ -249,6 +249,11 @@ pub enum Capability {
     Approvals,
     /// `turn/compact`.
     Compaction,
+    /// `models/list` (spec §4.2/§5.2). Its own capability rather than `Request::capability() ->
+    /// None`: `None` is reserved for `initialize`, the one method that runs before capability
+    /// negotiation exists — widening that hole to a second method would make "every method is
+    /// gated" false.
+    Models,
 }
 
 impl Capabilities {
@@ -284,6 +289,10 @@ impl Capabilities {
                 Capability::EventStream,
                 Capability::Projection,
                 Capability::TurnExecution,
+                // `Models` (spec §5.1/§5.2, Task 9): served in BOTH splits — `models/list`
+                // depends on neither the store nor the control inbox, so a build with any
+                // `ingredients` at all can honestly serve it.
+                Capability::Models,
             ],
             not_yet_served: vec![
                 Capability::Steering,
@@ -315,6 +324,9 @@ impl Capabilities {
                 Capability::TurnExecution,
                 Capability::Steering,
                 Capability::Approvals,
+                // `Models` (spec §5.1/§5.2, Task 9): served in BOTH splits, same reasoning as
+                // `v1_without_loop`'s copy of this comment.
+                Capability::Models,
             ],
             not_yet_served: vec![Capability::Compaction],
         }
@@ -578,6 +590,7 @@ mod tests {
                 Capability::EventStream,
                 Capability::Projection,
                 Capability::TurnExecution,
+                Capability::Models,
             ]
         );
         assert_eq!(
@@ -598,6 +611,7 @@ mod tests {
             Capability::Steering,
             Capability::Approvals,
             Capability::Compaction,
+            Capability::Models,
         ]
         .into_iter()
         .collect();
@@ -649,6 +663,26 @@ mod tests {
         assert!(with.serves(Capability::Approvals));
         assert!(!with.serves(Capability::Compaction));
         assert_eq!(with.not_yet_served, vec![Capability::Compaction]);
+    }
+
+    /// Spec §5.1's table (Task 9): `Models` is new and served in BOTH splits, and adding it
+    /// must not break either split's disjoint-and-covering partition of `Capability`'s full
+    /// set (the same census discipline `v1_with_controls_partitions_the_same_universe` above
+    /// already applies).
+    #[test]
+    fn capabilities_partition_the_same_universe() {
+        for caps in [
+            Capabilities::v1_without_loop(),
+            Capabilities::v1_with_controls(),
+        ] {
+            assert!(
+                caps.serves(Capability::Models),
+                "Models must be served in every split"
+            );
+            let served: BTreeSet<Capability> = caps.served.iter().copied().collect();
+            let not_yet: BTreeSet<Capability> = caps.not_yet_served.iter().copied().collect();
+            assert!(served.is_disjoint(&not_yet));
+        }
     }
 
     /// Task 10 acceptance criterion: `Compaction` remains `not_yet_served` even though

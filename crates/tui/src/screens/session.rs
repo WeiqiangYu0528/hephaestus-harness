@@ -301,7 +301,14 @@ fn model_command<W: Write>(app: &mut App<W>, name: Option<String>) -> Vec<Effect
                 let listed = app
                     .models()
                     .iter()
-                    .map(|m| format!("  {}  ·  {}  ·  {}", m.name, m.model_tag, m.endpoint))
+                    .map(|m| {
+                        format!(
+                            "  {}  ·  {}  ·  {}",
+                            m.name,
+                            m.model_tag,
+                            render::endpoint_label(&m.dialect, &m.base_url)
+                        )
+                    })
                     .collect::<Vec<_>>()
                     .join("\n");
                 app.push_notice(format!(
@@ -377,7 +384,9 @@ fn models_text<W: Write>(app: &App<W>) -> String {
         };
         text.push_str(&format!(
             "{gutter}{}  ·  {}  ·  {}{marks}",
-            choice.name, choice.model_tag, choice.endpoint
+            choice.name,
+            choice.model_tag,
+            render::endpoint_label(&choice.dialect, &choice.base_url)
         ));
     }
     text
@@ -641,6 +650,7 @@ mod tests {
             protocol_version: 0,
             schema_version: 1,
             server_version: "test".to_string(),
+            workspace: None,
         }
     }
 
@@ -657,22 +667,25 @@ mod tests {
     }
 
     /// The three-choice roster fixture (tui-crate.md §5.8), config order, default first.
-    fn roster() -> Vec<crate::ModelChoice> {
+    fn roster() -> Vec<hephaestus_protocol::ModelProfileView> {
         vec![
-            crate::ModelChoice {
+            hephaestus_protocol::ModelProfileView {
                 name: "sonnet".to_string(),
                 model_tag: "claude-sonnet-4-5".to_string(),
-                endpoint: "anthropic · api.anthropic.com".to_string(),
+                dialect: "anthropic".to_string(),
+                base_url: "https://api.anthropic.com".to_string(),
             },
-            crate::ModelChoice {
+            hephaestus_protocol::ModelProfileView {
                 name: "haiku".to_string(),
                 model_tag: "claude-haiku-4-5".to_string(),
-                endpoint: "anthropic · api.anthropic.com".to_string(),
+                dialect: "anthropic".to_string(),
+                base_url: "https://api.anthropic.com".to_string(),
             },
-            crate::ModelChoice {
+            hephaestus_protocol::ModelProfileView {
                 name: "local".to_string(),
                 model_tag: "qwen3:8b".to_string(),
-                endpoint: "openai · 127.0.0.1:11434".to_string(),
+                dialect: "openai".to_string(),
+                base_url: "http://127.0.0.1:11434".to_string(),
             },
         ]
     }
@@ -1546,7 +1559,7 @@ mod tests {
     }
 
     // /model (no args) opens the picker modal on the ACTIVE row (tui-crate.md §5.8) —
-    // locally: the roster is RunOptions data, no request goes out.
+    // locally: the roster already sits in `App::models`, no request goes out.
     #[test]
     fn slash_model_opens_the_picker_on_the_active_row() {
         let mut app = app_with_roster("haiku");

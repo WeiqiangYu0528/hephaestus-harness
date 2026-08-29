@@ -3,16 +3,17 @@
 //!
 //! Unlike `cli`'s `Connection`, a [`Client`] never blocks reading for an answer: decoded
 //! frames are FED to [`Client::route`] (by the reader thread of Task 3, via the app-event
-//! channel), and routing is a pure function over the slot state — no IO. The one sanctioned
-//! exception is [`Client::handshake`], which runs before any thread exists (spec §3.2: one
-//! request, one response, nothing else can be on the wire) and therefore reads the transport
-//! directly, exactly once.
+//! channel), and routing is a pure function over the slot state — no IO. The sanctioned
+//! exceptions are [`Client::handshake`] and [`Client::fetch_models`] (protocol-amendments-
+//! gui-plan.md Task 10), which run in that order before any thread exists (spec §3.2/§4.1:
+//! one request, one response, nothing else can be on the wire) and therefore read the
+//! transport directly, each exactly once.
 
 use std::io::{BufRead, Write};
 
 use hephaestus_protocol::{
-    Capabilities, ClientMessage, JsonRpcResponse, JsonRpcVersion, Notification, Outcome,
-    PROTOCOL_VERSION, Request, RequestId, Response, RpcError, ServerMessage,
+    Capabilities, ClientMessage, JsonRpcResponse, JsonRpcVersion, ModelProfileView, Notification,
+    Outcome, PROTOCOL_VERSION, Request, RequestId, Response, RpcError, ServerMessage,
 };
 
 /// The crate's error type — typed, never a panic (spec §3.2; the REPL's handshake panic is
@@ -43,9 +44,10 @@ pub enum TuiError {
         /// Wire method of the request that was refused.
         refused: &'static str,
     },
-    /// The `initialize` round-trip got anything other than `Response::Initialized`: an RPC
-    /// error (e.g. a `-32002` version rejection renders as what it is), a stray id, a wrong
-    /// response variant, or a notification before the answer (spec §3.2).
+    /// Either of the two blocking pre-thread round trips — `initialize` or `models/list`
+    /// (spec §3.2/§4.1, Task 10) — got anything other than its expected `Response` variant: an
+    /// RPC error (e.g. a `-32002` version rejection renders as what it is), a stray id, a
+    /// wrong response variant, or a notification before the answer.
     Handshake {
         /// What actually came back, rendered.
         detail: String,
@@ -103,6 +105,12 @@ pub struct Connected {
     pub schema_version: u32,
     /// The server build's own version string.
     pub server_version: String,
+    /// The daemon's project directory (gui.md §7.6, spec §4.6). The TUI keeps using its own
+    /// process cwd for `session/create` and ignores this — it has a filesystem; the field
+    /// exists for clients that do not (stage 5, e.g. the browser client). Kept here anyway,
+    /// rather than dropped at the handshake, because a field no client reads is a field
+    /// nothing pins (cli-crate.md §4.1's rule, applied to this crate too).
+    pub workspace: Option<String>,
 }
 
 /// The classification of one decoded server frame — the result of [`Client::route`].
@@ -321,6 +329,7 @@ impl<W: Write> Client<W> {
                         server_version,
                         schema_version,
                         capabilities,
+                        workspace,
                     }),
                 ..
             } => Ok(Connected {
@@ -328,6 +337,7 @@ impl<W: Write> Client<W> {
                 protocol_version,
                 schema_version,
                 server_version,
+                workspace,
             }),
             Routed::Reply {
                 outcome: Ok(other), ..
@@ -351,11 +361,52 @@ impl<W: Write> Client<W> {
             }),
         }
     }
+
+    /// The second blocking pre-thread round trip (spec §4.1's Ruling D1; Task 10): sends
+    /// `Request::ListModels {}` and reads exactly one frame from `reader`, expecting
+    /// `Response::Models`. Called once, right after [`Client::handshake`] and before
+    /// `App::entry` ever runs — `App::default_model` needs real roster data the first time it
+    /// is asked, which is too early for the ordinary request/response loop. Same error
+    /// discipline as `handshake`: any unexpected reply is [`TuiError::Handshake`], never a
+    /// panic — this crate is built for the skew case throughout, not only at `initialize`.
+    pub fn fetch_models<R: BufRead>(
+        &mut self,
+        reader: &mut R,
+    ) -> Result<Vec<ModelProfileView>, TuiError> {
+        self.send(Request::ListModels {})?;
+        let message = read_one_frame(reader)?;
+        match self.route(message) {
+            Routed::Reply {
+                outcome: Ok(Response::Models { models }),
+                ..
+            } => Ok(models),
+            Routed::Reply {
+                outcome: Ok(other), ..
+            } => Err(TuiError::Handshake {
+                detail: format!("unexpected response variant to models/list: {other:?}"),
+            }),
+            Routed::Reply {
+                outcome: Err(error),
+                ..
+            } => Err(TuiError::Handshake {
+                detail: format!("server rejected models/list: {error}"),
+            }),
+            Routed::Notification(note) => Err(TuiError::Handshake {
+                detail: format!("a notification arrived before the models/list response: {note:?}"),
+            }),
+            Routed::Stray { response } => Err(TuiError::Handshake {
+                detail: format!(
+                    "a response with a stray id arrived instead of the models/list answer: {:?}",
+                    response.id
+                ),
+            }),
+        }
+    }
 }
 
 /// Reads one NDJSON frame from `reader` — the sole blocking read in this module, reachable
-/// only from [`Client::handshake`] (spec §3.2: before any thread exists). Blank or
-/// whitespace-only lines are NDJSON filler, skipped not errored (mirrors cli
+/// only from [`Client::handshake`]/[`Client::fetch_models`] (spec §3.2/§4.1: before any thread
+/// exists). Blank or whitespace-only lines are NDJSON filler, skipped not errored (mirrors cli
 /// `connection.rs::read_one` and the server's `transport.rs` rule). Strict UTF-8, never
 /// lossy.
 fn read_one_frame<R: BufRead>(reader: &mut R) -> Result<ServerMessage, TuiError> {

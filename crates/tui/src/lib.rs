@@ -42,34 +42,20 @@ use crate::app_event::AppEvent;
 use crate::client::{Client, TuiError};
 use crate::input::{CrosstermInput, InputSource};
 
-/// One selectable model, as the binary learned it from the config file (tui-crate.md §5.8):
-/// the TUI itself never opens `hephaestus.toml` — it speaks only the wire (spec §2.1) — so
-/// `cli` resolves the roster once at startup and passes it in as plain data.
-#[derive(Clone, PartialEq, Eq, Debug)]
-pub struct ModelChoice {
-    /// The selection key: what `/model <name>` matches and what `session/create` sends as
-    /// the session's `model` string — the profile's name in the config file (the default
-    /// profile's key is its model tag).
-    pub name: String,
-    /// The exact model tag the endpoint is sent (shown in the picker for disambiguation).
-    pub model_tag: String,
-    /// A short human label for the endpoint, e.g. `"openai · 127.0.0.1:11434"`.
-    pub endpoint: String,
-}
-
 /// What the binary tells [`run`] about how to enter (spec §5 (v2)) — an options struct so
 /// the next flag extends a field rather than a signature.
+///
+/// The model roster is no longer part of this (Task 10, tui-crate.md §12 Q6 amended): it used
+/// to travel here as one plain-data struct `cli` resolved from the config file, which meant a
+/// client on the far end of a socket could never learn it. `run` now fetches the roster
+/// itself via `models/list` (spec §4.1's Ruling D1), the same way every other client would —
+/// see [`hephaestus_protocol::ModelProfileView`], which [`crate::app::App`] stores.
 #[derive(Clone, PartialEq, Eq, Debug, Default)]
 pub struct RunOptions {
     /// `--continue`: instead of creating a fresh session, resume the most recent open
     /// session whose cwd matches the process cwd (falling back to create when none
     /// matches) — spec §5 (v2).
     pub continue_session: bool,
-    /// The models this build can actually serve, in config order, default first — empty
-    /// when no provider is configured (the status bar then says `no provider`,
-    /// spec §5.7). Entry `session/create` uses the first entry's `name`, `/model` picks
-    /// among the rest (tui-crate.md §5.8).
-    pub models: Vec<ModelChoice>,
 }
 
 /// What one loop pass decided: keep going, or tear the machine down. Returned by [`step`]
@@ -227,14 +213,16 @@ pub fn run<R: BufRead + Send + 'static, W: Write>(
         .display()
         .to_string();
 
-    let RunOptions {
-        continue_session,
-        models,
-    } = options;
+    let RunOptions { continue_session } = options;
     let mut client = Client::new(writer);
     let connected = client.handshake(&mut reader)?;
-    // The roster rides into the app as plain data (tui-crate.md §5.8): the TUI never
-    // opens the config file (spec §2.1) — `cli` resolved it and `RunOptions` carried it.
+    // The SECOND blocking pre-thread round trip (spec §4.1's Ruling D1; Task 10):
+    // `models/list`, right after the handshake and before `session/create` — `App::entry`'s
+    // `default_model()` needs real roster data the first time it is ever called, so this
+    // cannot wait for the ordinary request/response loop. One request in flight at a time
+    // (plan Global Constraint 2) falls out of both calls being plain, sequential, blocking
+    // function calls with no thread yet in existence to race them.
+    let models = client.fetch_models(&mut reader)?;
     let mut app = App::new(client, connected, Box::new(SystemClock), cwd, models);
 
     let mut terminal = setup_terminal()?;
@@ -306,6 +294,7 @@ mod tests {
             protocol_version: 0,
             schema_version: 1,
             server_version: "test".to_string(),
+            workspace: None,
         }
     }
 

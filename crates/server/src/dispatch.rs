@@ -9,7 +9,7 @@
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use hephaestus_events::{
@@ -18,14 +18,16 @@ use hephaestus_events::{
 };
 use hephaestus_protocol::{
     Capabilities, ClientMessage, ContextView, ErrorData, EventDraft, JsonRpcNotification,
-    JsonRpcResponse, JsonRpcVersion, Notification, Outcome, PROTOCOL_VERSION, RepairAction,
-    Request, RequestId, Response, RpcError, ServerMessage, SessionErrorKind, VersionKind,
+    JsonRpcResponse, JsonRpcVersion, ModelProfileView, Notification, Outcome, PROTOCOL_VERSION,
+    RepairAction, Request, RequestId, Response, RpcError, ServerMessage, SessionErrorKind,
+    VersionKind,
 };
 
 use hephaestus_core::{
-    Agent, AgentConfig, AllowlistPolicy, Approver, CacheObservation, DenyingApprover, EventSink,
-    Policy, PrefixWitness, Provider, ProviderError, ProviderEvent, ProviderStream, RequestParams,
-    SessionConfig, ShapedRequest, ShapingDiagnostics, SinkError, StorageFailure, Tool, Usage,
+    Agent, AgentConfig, AllowlistPolicy, Approver, CacheObservation, DenyingApprover, Dialect,
+    EventSink, Policy, PrefixWitness, Provider, ProviderError, ProviderEvent, ProviderStream,
+    RequestParams, SessionConfig, ShapedRequest, ShapingDiagnostics, SinkError, StorageFailure,
+    Tool, Usage,
 };
 // `RecordingApprover` is now purely a test double: the production seam (`EchoIngredients`)
 // wires `DenyingApprover` (core spec §3.2/§6, amendment 98514da). Only `EmptyResponseIngredients`
@@ -79,6 +81,12 @@ pub trait AgentIngredients: Send + Sync {
         ),
         String,
     >;
+
+    /// The model roster this build can serve, **default first** (provider-wiring.md §3.8's
+    /// resolution order, rendered). Empty when no provider is configured — the honest empty
+    /// state (tui-crate.md §5.7), never a fabricated list. Answers `models/list`
+    /// (protocol-amendments-gui.md §4.3, plan Task 9).
+    fn roster(&self) -> Vec<ModelProfileView>;
 }
 
 /// The default `AgentIngredients`: every `turn/submit` fails with a clear, honest message
@@ -113,6 +121,13 @@ impl AgentIngredients for NoProvidersConfigured {
              question (.superpowers/sdd/core-task-10-report.md); Server::with_ingredients is \
              the seam a real config loader supplies"
         ))
+    }
+
+    /// The honest empty roster (spec §4.3): a build where every `turn/submit` fails loudly
+    /// advertises an honest empty roster too, so a client renders the no-provider notice
+    /// instead of being offered a model that can never run — never a fabricated list.
+    fn roster(&self) -> Vec<ModelProfileView> {
+        vec![]
     }
 }
 
@@ -218,6 +233,17 @@ impl AgentIngredients for EchoIngredients {
             },
         ))
     }
+
+    /// One entry, so `crates/cli`'s integration tests can exercise `models/list` without
+    /// naming a `core` type — `EchoIngredients` is their only production-shaped ingredient.
+    fn roster(&self) -> Vec<ModelProfileView> {
+        vec![ModelProfileView {
+            name: "echo".to_string(),
+            model_tag: "echo".to_string(),
+            dialect: "openai".to_string(),
+            base_url: "http://echo.invalid".to_string(),
+        }]
+    }
 }
 
 /// A real `AgentIngredients` backed by a dialect provider, built from an `AgentConfig`
@@ -256,6 +282,42 @@ impl AgentIngredients for LiveIngredients {
         String,
     > {
         hephaestus_core::build_agent_parts(&self.config, cwd, model)
+    }
+
+    /// The default `[provider]` profile first, named by its own model tag (the natural
+    /// `/model` argument for it — `core::resolve_profile` rule 1 accepts the default's tag),
+    /// then `config.models` in `BTreeMap` key order — deterministic by construction
+    /// (`core::ingredients` chose `BTreeMap` for exactly this, Global Constraint 16).
+    fn roster(&self) -> Vec<ModelProfileView> {
+        let mut roster = vec![profile_view(
+            self.config.provider.model.clone(),
+            &self.config.provider,
+        )];
+        for (name, profile) in &self.config.models {
+            roster.push(profile_view(name.clone(), profile));
+        }
+        roster
+    }
+}
+
+/// Builds one [`ModelProfileView`] from a `core::ProviderProfile`, by hand — never a
+/// `From`/struct-update impl (Ruling D3): every field is named here explicitly, so
+/// `ProviderProfile` growing a new field (or `api_key` itself) cannot silently widen this view.
+fn profile_view(name: String, profile: &hephaestus_core::ProviderProfile) -> ModelProfileView {
+    ModelProfileView {
+        name,
+        model_tag: profile.model.clone(),
+        dialect: dialect_tag(profile.dialect).to_string(),
+        base_url: profile.base_url.clone(),
+    }
+}
+
+/// `Dialect`'s wire tag for `ModelProfileView::dialect` (spec §4.2). Exhaustive, no `_` arm —
+/// same discipline the workspace applies to every closed enum this project matches on.
+fn dialect_tag(dialect: Dialect) -> &'static str {
+    match dialect {
+        Dialect::Openai => "openai",
+        Dialect::Anthropic => "anthropic",
     }
 }
 
@@ -548,6 +610,10 @@ pub struct Server {
     /// back to the caller's own `emit` when this is `None`, exactly reproducing today's
     /// single-connection behaviour for every pure-`handle` test.
     local_writer: Option<std::sync::mpsc::Sender<ServerMessage>>,
+    /// The daemon's project directory, echoed in `Response::Initialized.workspace` (gui.md
+    /// §7.6, spec §4.6, plan Amendment 4). `None` on every constructor here — no IO in a
+    /// constructor — and set once, after construction, by [`Server::set_workspace`].
+    workspace: Option<PathBuf>,
 }
 
 impl Server {
@@ -565,6 +631,7 @@ impl Server {
             controls: None,
             bare_inbound: Some(InboundChannel::new()),
             local_writer: None,
+            workspace: None,
         }
     }
 
@@ -585,6 +652,7 @@ impl Server {
             controls: None,
             bare_inbound: Some(InboundChannel::new()),
             local_writer: None,
+            workspace: None,
         }
     }
 
@@ -613,7 +681,31 @@ impl Server {
             controls: Some(ControlInbox::new(Capabilities::v1_with_controls())),
             bare_inbound: None,
             local_writer: None,
+            workspace: None,
         }
+    }
+
+    /// The daemon's project directory as a `String`, for `Response::Initialized.workspace`
+    /// (spec §4.6) — `None` until [`Server::set_workspace`] is called.
+    fn workspace_string(&self) -> Option<String> {
+        self.workspace
+            .as_ref()
+            .map(|path| path.to_string_lossy().into_owned())
+    }
+
+    /// Sets the daemon's project directory, echoed in every `Response::Initialized.workspace`
+    /// from this point on (gui.md §7.6, spec §4.6, plan Amendment 4). No IO happens in any
+    /// constructor above — `cli::server_for` calls this once, immediately after construction,
+    /// with the canonicalized process cwd (the same value the TUI already passes to
+    /// `session/create`). Mirrored into the control inbox (when present) so
+    /// `classify_mid_turn`'s mid-turn `initialize_at_seam` call — a second connection's
+    /// handshake arriving while a turn is running — answers the identical value the idle path
+    /// would, the same reason `ControlInbox::capabilities` mirrors `Server::capabilities`.
+    pub fn set_workspace(&mut self, workspace: PathBuf) {
+        if let Some(inbox) = self.controls.as_mut() {
+            inbox.set_workspace(workspace.to_string_lossy().into_owned());
+        }
+        self.workspace = Some(workspace);
     }
 
     /// The store outside a turn (`Option`-taken during one, see the field's own doc). Panics
@@ -987,9 +1079,11 @@ impl Server {
         emit: &mut dyn FnMut(ServerMessage),
     ) {
         let capabilities = self.capabilities.clone();
+        let workspace = self.workspace_string();
         initialize_at_seam(
             self.connections_mut(),
             &capabilities,
+            workspace,
             from,
             id,
             protocol_version,
@@ -1119,6 +1213,15 @@ impl Server {
                 self.dispatch_subscribe(from, id, session, from_seq, emit)
             }
             Request::Unsubscribe { session } => self.dispatch_unsubscribe(from, id, session, emit),
+
+            // Asked *before* any session exists (spec §4.1's Ruling D1): no store access, no
+            // session — just the ingredients this build was constructed with.
+            Request::ListModels {} => emit(ok(
+                Some(id),
+                Response::Models {
+                    models: self.ingredients.roster(),
+                },
+            )),
 
             Request::SubmitTurn { session, content } => {
                 self.dispatch_submit_turn(id, session, content, emit)
@@ -1726,6 +1829,7 @@ fn unwrap_turn_share<T>(shared: Rc<RefCell<T>>) -> T {
 pub(crate) fn initialize_at_seam(
     connections: &mut Connections,
     capabilities: &Capabilities,
+    workspace: Option<String>,
     from: ConnectionId,
     id: RequestId,
     protocol_version: u32,
@@ -1750,6 +1854,7 @@ pub(crate) fn initialize_at_seam(
             server_version: env!("CARGO_PKG_VERSION").to_string(),
             schema_version: hephaestus_events::SCHEMA_VERSION,
             capabilities: capabilities.clone(),
+            workspace,
         },
     ));
 }
@@ -2033,6 +2138,7 @@ fn request_carries_image(request: &Request) -> bool {
         | Request::GetContext { .. }
         | Request::Subscribe { .. }
         | Request::Unsubscribe { .. }
+        | Request::ListModels {}
         | Request::Interrupt { .. }
         | Request::Compact { .. }
         | Request::ApprovalResponse { .. } => false,
@@ -2470,6 +2576,131 @@ mod tests {
         let _: Box<dyn AgentIngredients> = Box::new(LiveIngredients::new(openai_agent_config()));
     }
 
+    /// Task 9 test 4 — Ruling D3's named tripwire, placed here because this is where
+    /// `ProviderProfile` is visible. Every profile in the config carries a credential; the
+    /// serialized `Response::Models` must not, and a `ModelProfileView` entry must carry
+    /// EXACTLY the four public keys — so a fifth field (or `api_key` itself) cannot be added
+    /// without this test noticing.
+    #[test]
+    fn models_list_never_carries_a_credential() {
+        const TRIPWIRE: &str = "hephaestus-tripwire-DO-NOT-LEAK";
+        let mut cfg = openai_agent_config();
+        cfg.provider.api_key = TRIPWIRE.to_string();
+        let mut named = cfg.provider.clone();
+        named.model = "other-tag".to_string();
+        named.api_key = TRIPWIRE.to_string();
+        cfg.models.insert("other".to_string(), named);
+
+        let response = Response::Models {
+            models: LiveIngredients::new(cfg).roster(),
+        };
+        let json = serde_json::to_string(&response).unwrap();
+        assert!(
+            !json.contains(TRIPWIRE),
+            "a credential from ProviderProfile leaked into the models/list wire body: {json}"
+        );
+
+        let value: serde_json::Value = serde_json::from_str(&json).unwrap();
+        for entry in value["models"].as_array().expect("models is an array") {
+            let mut keys: Vec<&str> = entry
+                .as_object()
+                .expect("each roster entry is an object")
+                .keys()
+                .map(String::as_str)
+                .collect();
+            keys.sort_unstable();
+            assert_eq!(
+                keys,
+                ["base_url", "dialect", "model_tag", "name"],
+                "ModelProfileView must serialize exactly four keys, no more (Ruling D2/D3)"
+            );
+        }
+    }
+
+    /// Task 9 test 5: a build with no providers configured advertises an HONEST EMPTY roster
+    /// — `Models { models: [] }`, never an error — the same honesty mechanism as
+    /// `Enforcement::Unenforced` (tui-crate.md §5.7).
+    #[test]
+    fn no_provider_configured_advertises_an_empty_roster() {
+        let mut server = test_server();
+        server.handle(initialize(1));
+        let out = server.handle(msg(2, Request::ListModels {}));
+        match expect_result(&out) {
+            Response::Models { models } => assert!(
+                models.is_empty(),
+                "NoProvidersConfigured must advertise an empty roster, got {models:?}"
+            ),
+            other => panic!("expected Models, got {other:?}"),
+        }
+    }
+
+    /// Task 9 test 6: the default `[provider]` profile is first (named by its own model tag,
+    /// which is what `core::resolve_profile` rule 1 accepts), then `config.models` in
+    /// `BTreeMap` key order — inserted here in reverse to prove the order comes from the map,
+    /// not from insertion (Global Constraint 16).
+    #[test]
+    fn the_default_profile_is_first_then_named_profiles_in_btreemap_order() {
+        let mut cfg = openai_agent_config();
+        for name in ["zeta", "alpha", "mid"] {
+            let mut profile = cfg.provider.clone();
+            profile.model = format!("{name}-tag");
+            cfg.models.insert(name.to_string(), profile);
+        }
+        let default_tag = cfg.provider.model.clone();
+        let roster = LiveIngredients::new(cfg).roster();
+        let names: Vec<&str> = roster.iter().map(|m| m.name.as_str()).collect();
+        assert_eq!(
+            names,
+            [default_tag.as_str(), "alpha", "mid", "zeta"],
+            "default first, then BTreeMap key order"
+        );
+    }
+
+    /// Task 9 test 7: `Response::Initialized.workspace` is `None` on a bare server (no IO in
+    /// a constructor — nothing fabricated) and `Some(path)` once `set_workspace` ran, the way
+    /// `cli::server_for` calls it (gui.md §7.6, plan Amendment 4).
+    #[test]
+    fn initialized_carries_the_workspace_when_set_and_none_when_not() {
+        let mut bare = test_server();
+        match expect_result(&bare.handle(initialize(1))) {
+            Response::Initialized { workspace, .. } => assert_eq!(
+                workspace, None,
+                "a server never told a workspace must not invent one"
+            ),
+            other => panic!("expected Initialized, got {other:?}"),
+        }
+
+        let mut told = test_server();
+        told.set_workspace(PathBuf::from("/repo/project"));
+        match expect_result(&told.handle(initialize(1))) {
+            Response::Initialized { workspace, .. } => {
+                assert_eq!(workspace.as_deref(), Some("/repo/project"));
+            }
+            other => panic!("expected Initialized, got {other:?}"),
+        }
+    }
+
+    /// Task 9 test 8: `models/list` is answered against a store with ZERO sessions — no
+    /// session parameter, no residency requirement, no store access (spec §4.1 Ruling D1:
+    /// asked *before* a session exists).
+    #[test]
+    fn models_list_needs_no_session_and_no_residency() {
+        let path = std::env::temp_dir().join("hephaestus-models-no-session-test.db");
+        let _ = std::fs::remove_file(&path);
+        let mut server = echo_server(&path);
+        server.handle(initialize(1));
+        // Deliberately NO session/create, NO session/resume before asking.
+        let out = server.handle(msg(2, Request::ListModels {}));
+        match expect_result(&out) {
+            Response::Models { models } => {
+                assert_eq!(models.len(), 1, "EchoIngredients advertises one entry");
+                assert_eq!(models[0].name, "echo");
+            }
+            other => panic!("expected Models, got {other:?}"),
+        }
+        let _ = std::fs::remove_file(&path);
+    }
+
     /// A `Provider` that always answers an empty, keepalive-only 200 — zero content, zero
     /// calls, `StopReason::EndTurn` — the anomaly `run_step` normalizes into
     /// `ErrorClass::Transport` (core spec §8.4). Used by the FOLD-IN test guarding the
@@ -2553,6 +2784,10 @@ mod tests {
                     drain_mode: DrainMode::OneAtATime,
                 },
             ))
+        }
+
+        fn roster(&self) -> Vec<ModelProfileView> {
+            vec![]
         }
     }
 
@@ -2714,6 +2949,10 @@ mod tests {
                     drain_mode: DrainMode::OneAtATime,
                 },
             ))
+        }
+
+        fn roster(&self) -> Vec<ModelProfileView> {
+            vec![]
         }
     }
 
@@ -5404,6 +5643,10 @@ mod tests {
                 },
             ))
         }
+
+        fn roster(&self) -> Vec<ModelProfileView> {
+            vec![]
+        }
     }
 
     /// An inbox-bearing server over [`InjectingIngredients`], connected and with its writer
@@ -6780,6 +7023,10 @@ mod tests {
                     drain_mode: DrainMode::OneAtATime,
                 },
             ))
+        }
+
+        fn roster(&self) -> Vec<ModelProfileView> {
+            vec![]
         }
     }
 

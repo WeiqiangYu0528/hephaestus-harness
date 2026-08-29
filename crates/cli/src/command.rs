@@ -26,6 +26,10 @@ pub enum Command {
     },
     /// `sessions` | `ls` — list sessions.
     Sessions,
+    /// `models` — list the model roster (`models/list`, spec §4.2). The REPL is the
+    /// conformance tool (cli-crate.md §4.1): a method no client exercises is a method nothing
+    /// pins, and `models/list` had no REPL verb before this (Task 9).
+    Models,
     /// `resume <id>` — resume a session.
     Resume {
         /// The session id to resume.
@@ -150,6 +154,7 @@ pub fn parse(line: &str) -> Result<Command, ParseError> {
             Ok(Command::New { cwd, model })
         }
         "sessions" | "ls" => Ok(Command::Sessions),
+        "models" => Ok(Command::Models),
         "resume" => {
             let session = first_token(rest).ok_or(ParseError::MissingArgument {
                 verb: "resume",
@@ -283,6 +288,7 @@ pub const HELP: &str = "\
 Commands:
   new [cwd] [model]           start a session (cwd defaults to '.', model to 'none')
   sessions | ls                list sessions
+  models                       list the model roster
   resume <id>                  resume a session
   close                        close the current session
   say <text>                   submit a turn
@@ -334,6 +340,7 @@ mod tests {
             ),
             ("sessions", Command::Sessions),
             ("ls", Command::Sessions),
+            ("models", Command::Models),
             (
                 "resume abc123",
                 Command::Resume {

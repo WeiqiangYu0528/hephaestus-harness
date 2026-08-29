@@ -23,11 +23,10 @@ use hephaestus_events::{
     UserMessage, UserOrigin,
 };
 use hephaestus_protocol::{
-    ApprovalId, Capabilities, Capability, ErrorData, EventDraft, Notification, Request, Response,
-    RpcError, ServerMessage, SessionSummary,
+    ApprovalId, Capabilities, Capability, ErrorData, EventDraft, ModelProfileView, Notification,
+    Request, Response, RpcError, ServerMessage, SessionSummary,
 };
 
-use crate::ModelChoice;
 use crate::app_event::AppEvent;
 use crate::chat::{ChatItem, ChatLog};
 use crate::client::{Client, Connected, Pending, Routed};
@@ -259,12 +258,13 @@ pub struct App<W: Write> {
     /// entry creates the session here, `/new` creates here, and `--continue` matches
     /// against it. Injected rather than read from `std::env` so tests stay hermetic.
     cwd: String,
-    /// The model roster, in config order, default first — plain data from
-    /// [`crate::RunOptions`] (tui-crate.md §5.8: the TUI never opens `hephaestus.toml`;
-    /// `cli` resolves the roster once and passes it in). Empty when no provider is
-    /// configured. Entry and `/new` create with the first entry's name; `/model` picks
-    /// among all of them.
-    models: Vec<ModelChoice>,
+    /// The model roster, default first — fetched over the wire via `models/list`, right
+    /// after the handshake and before `App::new` is ever called (spec §4.1's Ruling D1;
+    /// tui-crate.md §12 Q6, amended by Task 10): the TUI never opens `hephaestus.toml` and,
+    /// since Task 10, never receives the roster as in-process data either — it asks the
+    /// server like every other client. Empty when no provider is configured. Entry and
+    /// `/new` create with the first entry's name; `/model` picks among all of them.
+    models: Vec<ModelProfileView>,
     /// The one screen's UI state (spec §5 (v2): chat-first, no picker screen): editor,
     /// scroll, subscription bookkeeping, and the `/sessions` overlay.
     ui: SessionState,
@@ -333,17 +333,17 @@ pub struct App<W: Write> {
 
 impl<W: Write> App<W> {
     /// Builds the app in its start state: empty session screen, no session, idle turn,
-    /// empty transcript and chat. `connected` comes from `Client::handshake` (spec §3.2),
-    /// which `run` performs before constructing the `App`; `cwd` is the canonicalized
-    /// process working directory `run` resolved (spec §5 (v2)); `models` is the roster
-    /// `cli` resolved from the config file, passed through [`crate::RunOptions`]
-    /// (tui-crate.md §5.8). Tests build canned ones.
+    /// empty transcript and chat. `connected` comes from `Client::handshake` (spec §3.2) and
+    /// `models` from `Client::fetch_models` (spec §4.1's Ruling D1, Task 10) — both blocking
+    /// pre-thread round trips `run` performs before constructing the `App`; `cwd` is the
+    /// canonicalized process working directory `run` resolved (spec §5 (v2)). Tests build
+    /// canned ones.
     pub fn new(
         client: Client<W>,
         connected: Connected,
         clock: Box<dyn Clock>,
         cwd: String,
-        models: Vec<ModelChoice>,
+        models: Vec<ModelProfileView>,
     ) -> Self {
         App {
             client,
@@ -441,9 +441,10 @@ impl<W: Write> App<W> {
         &self.cwd
     }
 
-    /// The model roster, config order, default first — empty when no provider is
-    /// configured (tui-crate.md §5.8).
-    pub fn models(&self) -> &[ModelChoice] {
+    /// The model roster, default first — empty when no provider is configured
+    /// (tui-crate.md §5.8), fetched over the wire via `models/list` (spec §4.1's Ruling D1,
+    /// Task 10).
+    pub fn models(&self) -> &[ModelProfileView] {
         &self.models
     }
 
@@ -670,7 +671,7 @@ impl<W: Write> App<W> {
     /// `/new`. Picking the choice the current session already runs is a local notice, no
     /// wire traffic; while a request is in flight the chain's first request is refused
     /// with the standard notice (spec §3.1) and nothing is stashed.
-    pub fn switch_model(&mut self, choice: &ModelChoice) -> Vec<Effect> {
+    pub fn switch_model(&mut self, choice: &ModelProfileView) -> Vec<Effect> {
         if let Some(summary) = &self.session
             && (summary.model == choice.name || summary.model == choice.model_tag)
         {
@@ -1542,6 +1543,12 @@ impl<W: Write> App<W> {
             // exists (spec §3.2) and nothing re-sends `initialize` — so there is nothing to
             // do that a stray-id banner would not already have done.
             Response::Initialized { .. } => {}
+            // `Models` cannot arrive here either, for the identical reason (spec §4.1's
+            // Ruling D1, Task 10): `Client::fetch_models` sends the ONLY `models/list` this
+            // client ever issues, in the same pre-thread, pre-App-loop window as `initialize`
+            // — `App::models` is already populated by `App::new`'s constructor argument by
+            // the time this match is ever reachable.
+            Response::Models { .. } => {}
             // The §6.4 control-frame answers (server-crate.md §6.4.7), all three thin by
             // ruling — the durable evidence travels on the event stream, not in a second
             // copy here. Each arrives through the CONTROL path of §3.1-narrowed, typically
@@ -1613,7 +1620,7 @@ pub fn is_control_method(method: &str) -> bool {
 /// exactly equals `model` (tui-crate.md §5.8). Names win over tags so a config that names
 /// one profile after another's tag still resolves by name. One matcher for every asker:
 /// `/model <name>`'s lookup, the picker's active-row mark, and `/status`'s active marker.
-pub fn roster_index(models: &[ModelChoice], model: &str) -> Option<usize> {
+pub fn roster_index(models: &[ModelProfileView], model: &str) -> Option<usize> {
     models
         .iter()
         .position(|m| m.name == model)
@@ -1700,6 +1707,7 @@ mod tests {
             protocol_version: 0,
             schema_version: 1,
             server_version: "test".to_string(),
+            workspace: None,
         }
     }
 
@@ -1714,22 +1722,25 @@ mod tests {
     }
 
     /// A three-choice roster fixture (tui-crate.md §5.8), config order, default first.
-    fn roster() -> Vec<ModelChoice> {
+    fn roster() -> Vec<ModelProfileView> {
         vec![
-            ModelChoice {
+            ModelProfileView {
                 name: "sonnet".to_string(),
                 model_tag: "claude-sonnet-4-5".to_string(),
-                endpoint: "anthropic · api.anthropic.com".to_string(),
+                dialect: "anthropic".to_string(),
+                base_url: "https://api.anthropic.com".to_string(),
             },
-            ModelChoice {
+            ModelProfileView {
                 name: "haiku".to_string(),
                 model_tag: "claude-haiku-4-5".to_string(),
-                endpoint: "anthropic · api.anthropic.com".to_string(),
+                dialect: "anthropic".to_string(),
+                base_url: "https://api.anthropic.com".to_string(),
             },
-            ModelChoice {
+            ModelProfileView {
                 name: "local".to_string(),
                 model_tag: "qwen3:8b".to_string(),
-                endpoint: "openai · 127.0.0.1:11434".to_string(),
+                dialect: "openai".to_string(),
+                base_url: "http://127.0.0.1:11434".to_string(),
             },
         ]
     }
@@ -3093,6 +3104,55 @@ mod tests {
             bare.model_display().as_deref(),
             Some(NO_MODEL),
             "an empty roster resolves to the placeholder — the ONLY `no provider` case"
+        );
+    }
+
+    /// T10 Ruling D5 (spec §4.4): a resumed session may name a model the roster no longer
+    /// contains, and the client renders the RAW string — the config can change between
+    /// sessions, the log cannot, and substituting "unknown" would hide what the session
+    /// actually ran under. Proven through the real `Response::SessionResumed` reply (not
+    /// `App::set_session` directly), so the resumed-specific code path is what is pinned.
+    #[test]
+    fn a_resumed_session_naming_an_absent_model_renders_the_raw_string() {
+        let mut app = app_with_roster();
+        // No current session and not subscribed: `switch_session` issues `ResumeSession`
+        // directly and chains `PendingIntent::SubscribeCurrent` (the same path
+        // `switch_session_chains_unsubscribe_resume_subscribe` exercises from a session).
+        let effects = app.switch_session(SessionId::new("s9"));
+        assert!(
+            matches!(
+                effects.as_slice(),
+                [Effect::Send(Request::ResumeSession { session })]
+                    if session == &SessionId::new("s9")
+            ),
+            "{effects:?}"
+        );
+        perform(&mut app, &effects);
+
+        let effects = app.update(frame(json!({
+            "jsonrpc": "2.0", "id": 1,
+            "result": {
+                "type": "session_resumed",
+                "summary": {
+                    "id": "s9", "cwd": "/w", "model": "retired-model",
+                    "created_at": 0, "updated_at": 0, "next_seq": 3, "closed": false,
+                    "parent": null, "forked_from": null, "last_turn": null, "last_step": null
+                },
+                "repaired": []
+            }
+        })));
+        assert!(
+            matches!(
+                effects.as_slice(),
+                [Effect::Send(Request::Subscribe { .. })]
+            ),
+            "the resume reply chains the subscribe, same as any other resumed session: \
+             {effects:?}"
+        );
+        assert_eq!(
+            app.model_display().as_deref(),
+            Some("retired-model"),
+            "the raw string, not \"unknown\" or the roster default"
         );
     }
 

@@ -3953,6 +3953,10 @@ mod tests {
                 },
             ))
         }
+
+        fn roster(&self) -> Vec<hephaestus_protocol::ModelProfileView> {
+            vec![]
+        }
     }
 
     /// INTENDED to pin the defect 1 fix directly. The sibling

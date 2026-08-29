@@ -222,6 +222,11 @@ pub struct ControlInbox {
     /// ever constructed with), but carried explicitly rather than re-derived, so this cannot
     /// silently drift from `Server::capabilities` if a future construction ever varies it.
     capabilities: Capabilities,
+    /// A mirror of `Server::workspace`, for the identical reason `capabilities` above mirrors
+    /// `Server::capabilities`: `initialize_at_seam`'s mid-turn call site (`classify_mid_turn`)
+    /// has no other way to reach it. `None` until
+    /// [`crate::dispatch::Server::set_workspace`] sets one (plan Task 9, gui.md §7.6).
+    workspace: Option<String>,
     /// Mints `ApprovalId`s, strictly increasing for the PROCESS's lifetime — not per
     /// connection (spec §1.7, Ruling A7 — replacement text, adapted: the ruling's own draft
     /// cites a `ControlInbox::connect` that predates plan Task 4's `Connections` registry and
@@ -300,12 +305,19 @@ impl ControlInbox {
             deferred: VecDeque::new(),
             writer: None,
             capabilities,
+            workspace: None,
             next_approval: 0,
             pending_approval: None,
             approval_timeout: APPROVAL_TIMEOUT,
             latched: Vec::new(),
             turn: None,
         }
+    }
+
+    /// Mirrors `Server::workspace` into this inbox — see the field's own doc for why.
+    /// `pub(crate)`: only [`crate::dispatch::Server::set_workspace`] ever calls this.
+    pub(crate) fn set_workspace(&mut self, workspace: String) {
+        self.workspace = Some(workspace);
     }
 
     /// Overrides [`APPROVAL_TIMEOUT`] — a TEST seam only (server-split-plan.md Task 10: "inject
@@ -677,12 +689,14 @@ impl ControlInbox {
                 protocol_version, ..
             } => {
                 let capabilities = self.capabilities.clone();
+                let workspace = self.workspace.clone();
                 let mut frames = Vec::new();
                 {
                     let mut connections = shares.connections.borrow_mut();
                     initialize_at_seam(
                         &mut connections,
                         &capabilities,
+                        workspace,
                         connection,
                         id,
                         protocol_version,

@@ -490,6 +490,7 @@ mod tests {
             server_version: "0.1.0-dev".to_string(),
             schema_version: 0,
             capabilities: Capabilities::v1_without_loop(),
+            workspace: None,
         }
     }
 

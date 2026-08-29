@@ -112,6 +112,15 @@ pub enum Request {
         session: SessionId,
     },
 
+    /// Lists the model profiles this build can serve (spec §4.2, Ruling D1: a method, not a
+    /// handshake field — a roster is deployment-scoped, `Capabilities` is version-scoped, and
+    /// nothing riding on `initialize` can be capability-gated). No parameters: the roster is a
+    /// property of the server, not of anything the client holds. An empty struct rather than a
+    /// unit variant so `params` is `{}` and not absent, matching every other adjacently-tagged
+    /// method.
+    #[serde(rename = "models/list")]
+    ListModels {},
+
     // ---- seams: real methods, `-32000 NotYetServed` until `core` lands (spec §7) ----
     /// Submits a new turn.
     #[serde(rename = "turn/submit")]
@@ -186,6 +195,7 @@ impl Request {
             Request::Subscribe { .. } | Request::Unsubscribe { .. } => {
                 Some(Capability::EventStream)
             }
+            Request::ListModels {} => Some(Capability::Models),
             Request::SubmitTurn { .. } => Some(Capability::TurnExecution),
             Request::Steer { .. } | Request::Interrupt { .. } => Some(Capability::Steering),
             Request::Compact { .. } => Some(Capability::Compaction),
@@ -199,7 +209,8 @@ impl Request {
     /// `session/create` and `approval/respond`, which structurally carry no `SessionId`:
     /// `session/create` mints a brand-new session (the id first exists in the response,
     /// `Response::SessionCreated`), and `approval/respond` is keyed by `ApprovalId`, whose
-    /// session-scoping the server resolves server-side. Exhaustive, no `_` arm.
+    /// session-scoping the server resolves server-side. `models/list` is likewise session-
+    /// agnostic: it is asked *before* any session exists (spec §4.1). Exhaustive, no `_` arm.
     pub fn session(&self) -> Option<&SessionId> {
         match self {
             Request::Initialize { .. } => None,
@@ -213,6 +224,7 @@ impl Request {
             Request::GetContext { session } => Some(session),
             Request::Subscribe { session, .. } => Some(session),
             Request::Unsubscribe { session } => Some(session),
+            Request::ListModels {} => None,
             Request::SubmitTurn { session, .. } => Some(session),
             Request::Steer { session, .. } => Some(session),
             Request::Interrupt { session } => Some(session),
@@ -235,6 +247,7 @@ impl Request {
             Request::GetContext { .. } => "log/context",
             Request::Subscribe { .. } => "stream/subscribe",
             Request::Unsubscribe { .. } => "stream/unsubscribe",
+            Request::ListModels {} => "models/list",
             Request::SubmitTurn { .. } => "turn/submit",
             Request::Steer { .. } => "turn/steer",
             Request::Interrupt { .. } => "turn/interrupt",
@@ -259,6 +272,7 @@ impl Request {
         "log/context",
         "stream/subscribe",
         "stream/unsubscribe",
+        "models/list",
         "turn/submit",
         "turn/steer",
         "turn/interrupt",
@@ -373,6 +387,7 @@ mod tests {
                 },
                 "stream/unsubscribe",
             ),
+            (Request::ListModels {}, "models/list"),
             (
                 Request::SubmitTurn {
                     session: SessionId::new("s1"),
@@ -416,7 +431,7 @@ mod tests {
     #[test]
     fn every_request_variant_round_trips() {
         let variants = all_variants();
-        assert_eq!(variants.len(), 16, "Request has 16 variants");
+        assert_eq!(variants.len(), 17, "Request has 17 variants");
         let requests: Vec<Request> = variants.into_iter().map(|(r, _)| r).collect();
         let json = serde_json::to_string(&requests).unwrap();
         let round_tripped: Vec<Request> = serde_json::from_str(&json).unwrap();
@@ -502,14 +517,19 @@ mod tests {
             .capability(),
             Some(Capability::Approvals)
         );
+        assert_eq!(
+            Request::ListModels {}.capability(),
+            Some(Capability::Models)
+        );
 
         // Every other method lands in the served set (docs/design/server-crate.md §5.3):
-        // `Sessions`, `Append`, `EventStream`, `Projection`.
+        // `Sessions`, `Append`, `EventStream`, `Projection`, `Models`.
         let served: BTreeSet<Capability> = [
             Capability::Sessions,
             Capability::Append,
             Capability::EventStream,
             Capability::Projection,
+            Capability::Models,
         ]
         .into_iter()
         .collect();
@@ -564,6 +584,7 @@ mod tests {
             "session/list",
             "session/create",
             "approval/respond",
+            "models/list",
         ]
         .into_iter()
         .collect();

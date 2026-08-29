@@ -56,7 +56,7 @@ pub struct DiscoveredSource {
     /// Short human name: `"ollama"`, `"anthropic"`, or `"openai"`.
     pub name: String,
     /// Host label for printing — the base URL with its scheme stripped, the same cosmetic
-    /// rule as `cli`'s `endpoint_label`.
+    /// rule as `tui`'s `endpoint_label` (moved from `cli` by protocol plan Task 10).
     pub host: String,
     /// How many models this source contributed after curation and the per-source cap.
     pub model_count: usize,
@@ -271,7 +271,8 @@ fn is_openai_chat_model(id: &str) -> bool {
     chars.next() == Some('o') && chars.next().is_some_and(|c| c.is_ascii_digit())
 }
 
-/// `base_url` minus its scheme — `cli`'s `endpoint_label` host rule, duplicated here because
+/// `base_url` minus its scheme — `tui`'s `endpoint_label` host rule (moved from `cli` by
+/// protocol plan Task 10), duplicated here because
 /// the label is part of discovery's own report.
 fn host_of(base_url: &str) -> String {
     base_url

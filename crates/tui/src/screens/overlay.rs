@@ -279,6 +279,7 @@ mod tests {
                 protocol_version: 0,
                 schema_version: 1,
                 server_version: "test".to_string(),
+                workspace: None,
             },
             Box::new(FixedClock),
             "/w/hephaestus".to_string(),

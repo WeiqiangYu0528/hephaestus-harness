@@ -1,10 +1,12 @@
 //! The `/model` picker — a modal list over the session screen (tui-crate.md §5.8),
 //! mirroring the `/sessions` overlay's shape (spec §5 (v2)).
 //!
-//! One row per roster [`ModelChoice`]: `name  ·  model_tag  ·  endpoint`, with the ACTIVE
-//! session's choice marked (the session's model string matched against name, then tag —
-//! `app::roster_index`). Unlike the sessions overlay the rows are LOCAL data — the roster
-//! arrived in `RunOptions` at startup — so opening the picker sends nothing. Keys: `↑`/`↓`
+//! One row per roster [`hephaestus_protocol::ModelProfileView`]: `name  ·  model_tag  ·
+//! endpoint` (the endpoint label built by [`crate::render::endpoint_label`], Ruling D2), with
+//! the ACTIVE session's choice marked (the session's model string matched against name, then
+//! tag — `app::roster_index`). Unlike the sessions overlay the rows are LOCAL data — the
+//! roster was fetched once, over the wire via `models/list`, before the app even started
+//! (spec §4.1's Ruling D1, Task 10) — so opening the picker sends nothing. Keys: `↑`/`↓`
 //! select, `Enter` switches — a NEW session in the process cwd, because a session's model
 //! is fixed at its start (the one-Preamble cache-prefix invariant) — `Esc` closes. The
 //! empty-roster case never reaches this module: `/model` refuses it with the honest
@@ -136,7 +138,9 @@ pub fn draw<W: Write>(frame: &mut Frame<'_>, app: &App<W>, area: Rect) {
                 Span::styled(
                     format!(
                         "{}  ·  {}  ·  {}{active_tag}",
-                        choice.name, choice.model_tag, choice.endpoint
+                        choice.name,
+                        choice.model_tag,
+                        crate::render::endpoint_label(&choice.dialect, &choice.base_url)
                     ),
                     style,
                 ),
@@ -156,11 +160,10 @@ mod tests {
     use super::*;
     use crossterm::event::KeyModifiers;
     use hephaestus_events::{SessionId, Timestamp};
-    use hephaestus_protocol::{Capabilities, Request, SessionSummary};
+    use hephaestus_protocol::{Capabilities, ModelProfileView, Request, SessionSummary};
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
 
-    use crate::ModelChoice;
     use crate::app::Clock;
     use crate::app_event::AppEvent;
     use crate::client::{Client, Connected};
@@ -173,22 +176,25 @@ mod tests {
     }
 
     /// The three-choice roster fixture (tui-crate.md §5.8), config order, default first.
-    fn roster() -> Vec<ModelChoice> {
+    fn roster() -> Vec<ModelProfileView> {
         vec![
-            ModelChoice {
+            ModelProfileView {
                 name: "sonnet".to_string(),
                 model_tag: "claude-sonnet-4-5".to_string(),
-                endpoint: "anthropic · api.anthropic.com".to_string(),
+                dialect: "anthropic".to_string(),
+                base_url: "https://api.anthropic.com".to_string(),
             },
-            ModelChoice {
+            ModelProfileView {
                 name: "haiku".to_string(),
                 model_tag: "claude-haiku-4-5".to_string(),
-                endpoint: "anthropic · api.anthropic.com".to_string(),
+                dialect: "anthropic".to_string(),
+                base_url: "https://api.anthropic.com".to_string(),
             },
-            ModelChoice {
+            ModelProfileView {
                 name: "local".to_string(),
                 model_tag: "qwen3:8b".to_string(),
-                endpoint: "openai · 127.0.0.1:11434".to_string(),
+                dialect: "openai".to_string(),
+                base_url: "http://127.0.0.1:11434".to_string(),
             },
         ]
     }
@@ -219,6 +225,7 @@ mod tests {
                 protocol_version: 0,
                 schema_version: 1,
                 server_version: "test".to_string(),
+                workspace: None,
             },
             Box::new(FixedClock),
             "/w".to_string(),

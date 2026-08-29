@@ -47,10 +47,19 @@ pub fn handshake<R: BufRead, W: Write>(
             server_version,
             schema_version,
             capabilities,
+            workspace,
         }) => {
             let _ = writeln!(
                 output,
                 "connected: protocol {protocol_version}, schema {schema_version}, server {server_version}"
+            );
+            // The REPL is the conformance tool (cli-crate.md §4.1): a field no client reads is
+            // a field nothing pins, so `workspace` (gui.md §7.6) gets a banner line even though
+            // this crate's own `session/create` never needs it (it has a real filesystem).
+            let _ = writeln!(
+                output,
+                "workspace: {}",
+                workspace.as_deref().unwrap_or("none")
             );
             let _ = write!(output, "{}", render::render_capabilities(&capabilities));
             if !capabilities.serves(Capability::TurnExecution) {
@@ -332,6 +341,15 @@ fn dispatch<W: Write, CR: BufRead, CW: Write>(
             )?;
             if let Some(Response::Sessions { sessions }) = resp {
                 let _ = write!(output, "{}", render::render_sessions(&sessions));
+            }
+        }
+
+        Command::Models => {
+            // Sessionless, like `session/list` (spec §4.1's Ruling D1) — asked before any
+            // session exists, so there is no `session_hint` for the error path either.
+            let resp = send(conn, output, None, Request::ListModels {})?;
+            if let Some(Response::Models { models }) = resp {
+                let _ = write!(output, "{}", render::render_models(&models));
             }
         }
 

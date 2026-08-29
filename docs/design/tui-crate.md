@@ -604,11 +604,22 @@ roster, part of the §5 v2 family. Four rulings:
 > `hephaestus.toml`, exactly as it never opens a store — the types are defined in `tui`, filled
 > by `cli`, and the dependency answer of §2.1 does not change. The `hephaestus tui` line gains
 > `[--config PATH]`, the same flag `repl`/`serve` already take.
+>
+> **Amended 2026-08-23 (§12 Q6, protocol-amendments-gui-plan.md Task 10): the roster is now
+> fetched over the wire, not passed in-process.** `RunOptions.models`, `ModelChoice`, and
+> `cli::model_roster` retire; `tui::run` calls `Client::fetch_models` — a second blocking
+> pre-thread round trip, right after `Client::handshake` and before `App::entry` — sending
+> `models/list` and storing the `Vec<ModelProfileView { name, model_tag, dialect, base_url }>`
+> it answers with. The TUI still never opens `hephaestus.toml`: it asks the server, exactly
+> like every other client would, which is the point Q6 raised and this closes.
+> `endpoint_label` (the `"{dialect} · {host}"` cosmetic string) moves into `tui::render`,
+> because `ModelProfileView` carries only the parts (Ruling D2, protocol-amendments-gui.md
+> §4.2) — the rendered label is the client's to build.
 
 *Amended by provider-wiring §3.9 (2026-08-21):* the roster `cli` fills is usually
 **discovered** rather than authored — with no config file, the discovery ladder's found models
-populate the same `Vec<ModelChoice>` — so nothing in this section changes when the config was
-synthesized instead of written.
+populate the same roster — so nothing in this section changes when the config was synthesized
+instead of written.
 
 > **Ruling 2 — `/model` is an overlay, `/model <name>` is direct.** Bare `/model` opens a modal
 > picker in the same overlay pattern as `/sessions` (§5.1), with the active session's model
@@ -643,10 +654,12 @@ converge on picker-as-dialog, the same shape §5.1 chose for sessions. For the s
 half, codex's provenance-tracked Custom-vs-Model prompt handling is the citation: a change of
 what the model runs under must be explicit and attributed, never silent (reports/codex.md §4).
 
-One gap is recorded rather than papered over: a `serve`-driven **remote** client has no
-roster — `RunOptions.models` is in-process plumbing, and the protocol has no method that lists
-model profiles. Recorded as §12 Q6; today the remote client's `/model` roster is simply empty,
-which renders as the honest §5.7 state, not a fabricated list.
+One gap was recorded rather than papered over, and has since closed: a `serve`-driven
+**remote** client used to have no roster — `RunOptions.models` was in-process plumbing, and the
+protocol had no method that listed model profiles. Recorded as §12 Q6, ruled by
+protocol-amendments-gui.md §4: `models/list` answers it, and every client — including this one
+— now fetches the roster the same way (§5.8 Ruling 1, amended). A build with no provider
+configured still renders the honest §5.7 empty state, never a fabricated list.
 
 ---
 
@@ -974,11 +987,16 @@ the protocol cannot answer, and the answer needs a ruling, not a method bolted o
 without wanting one. The gap stands as recorded; the ruling it needs is still an
 event-sourcing decision, not a UI one.
 
-**Q6 — Remote (`serve`-driven) clients have no model roster.** §5.8's roster travels as
-`RunOptions.models` — in-process data `cli` hands to `tui::run` — so a client on the far end of
-`hephaestus serve` cannot know which `[models.<name>]` profiles the server's config holds. The
-protocol answer would be a `models/list` method or an `initialize` extension carrying the
-roster; neither is proposed here, because the question of what a server advertises about its
-configuration belongs to a protocol ruling, not a UI spec — the same restraint as Q5. Until
-then a remote client's roster is honestly empty (§5.7), never fabricated. Second gap candidate
-under §11's measurement discipline.
+**Q6 — Remote (`serve`-driven) clients have no model roster. → RULED 2026-08-23:
+`models/list`.** The restraint was right: what a server advertises about its configuration is a
+protocol ruling, not a UI one. gui.md §7.1 makes it, and
+[protocol-amendments-gui.md](protocol-amendments-gui.md) §4 specifies it — a `models/list`
+method under a new `Models` capability, returning `Vec<ModelProfileView { name, model_tag,
+dialect, base_url }>` with the default first and **never** an `api_key`. It is a method rather
+than an `initialize` field for a reason this spec's own §10 supplied: capability gating binds
+both directions, and nothing riding on the handshake can be gated. **§5.8 Ruling 1 is amended
+with it:** the roster no longer reaches the TUI as `RunOptions.models` in-process data — the
+TUI asks the server, like every other client, and `cli::model_roster`, `RunOptions.models` and
+`ModelChoice` retire. `endpoint_label` moves here, because the rendered label is the client's.
+Everything §5.8 rules about the *surface* — overlay picker, `/model <name>` direct, new-session
+switch, roster name in the status bar, honest empty state — is unchanged.

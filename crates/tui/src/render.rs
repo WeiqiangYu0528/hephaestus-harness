@@ -246,7 +246,21 @@ pub fn capability_tag(capability: Capability) -> &'static str {
         Capability::Steering => "steering",
         Capability::Approvals => "approvals",
         Capability::Compaction => "compaction",
+        Capability::Models => "models",
     }
+}
+
+/// The short human endpoint label a [`hephaestus_protocol::ModelProfileView`] renders as:
+/// `"{dialect} · {host}"`, e.g. `"openai · 127.0.0.1:11434"` — the dialect word plus
+/// `base_url` with its scheme stripped (a plain `split_once("://")`; the label is cosmetic,
+/// so no url crate). Moved here from `cli::main` (Ruling D2, Task 10): the rendered label is
+/// the client's to build, not the server's to decide — `ModelProfileView` carries only
+/// `dialect`/`base_url`, and a browser client wants a different label than this one.
+pub fn endpoint_label(dialect: &str, base_url: &str) -> String {
+    let host = base_url
+        .split_once("://")
+        .map_or(base_url, |(_, host)| host);
+    format!("{dialect} · {host}")
 }
 
 /// `SessionErrorKind`'s wire tag.
@@ -1477,6 +1491,30 @@ mod tests {
     use ratatui::backend::TestBackend;
     use ratatui::text::Text;
     use ratatui::widgets::Paragraph;
+
+    use super::endpoint_label;
+
+    #[test]
+    fn endpoint_label_strips_the_scheme() {
+        assert_eq!(
+            endpoint_label("openai", "http://127.0.0.1:11434"),
+            "openai · 127.0.0.1:11434"
+        );
+        assert_eq!(
+            endpoint_label("anthropic", "https://api.anthropic.com"),
+            "anthropic · api.anthropic.com"
+        );
+    }
+
+    /// `endpoint_label` leaves a scheme-less `base_url` intact — `split_once` finding no
+    /// `"://"` falls back to the whole string, never an empty host.
+    #[test]
+    fn endpoint_label_without_scheme_keeps_whole_url() {
+        assert_eq!(
+            endpoint_label("openai", "127.0.0.1:11434"),
+            "openai · 127.0.0.1:11434"
+        );
+    }
 
     use super::*;
 
