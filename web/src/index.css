@@ -4,71 +4,240 @@
 @import "tailwindcss";
 
 /* ===========================================================================================
-   DESIGN TOKENS -- the forge (batch W-UI, visual design pass).
+   SEMANTIC TOKEN LAYER — docs/plans/ui-redesign-plan.md (T1; the plan's role table is binding,
+   value for value).
 
-   Subject: Hephaestus, the smith-god's coding-agent harness -- a developer's workbench, not a
-   showcase page. The palette is drawn from the forge floor itself (iron, soot, slag, quenching
-   water) rather than the generic "near-black canvas + one neon accent" AI-tool default: the
-   base is a warm, sooty iron-charcoal (never a cool neutral or true #000), surfaces step up in
-   warmth as they come "closer to the fire" (panel -> raised -> active), and there is no single
-   hero accent -- the ember (the one live/in-motion signal, see `.ember-dot` below) and the five
-   ruled session-status colours (the temper-colour chart, see the `[data-status-dot]` rules)
-   divide the work between them on purpose, so colour carries real distinctions rather than
-   decorating one arbitrary brand hue.
+   The web client's visual identity is Claude Dark (dark, the default, on `:root`) with
+   Classical as its light twin. Every value below traces to one of the two source systems in
+   the repo root — `Claude Dark Design System/tokens/*.css` and `Classical/styles.css` — or to
+   the plan table's two recorded extensions (`--bad` light; `--good` light = accent-700).
+   Nothing here is invented.
+
+   The light theme is applied TWICE, verbatim, so a future `data-theme` attribute wins in both
+   directions with no toggle UI existing yet (the attribute is the seam a later `/theme`
+   command uses):
+     - `@media (prefers-color-scheme: light)` guarded as `:root:not([data-theme="dark"])`
+       (OS-follows default, but an explicit dark pin beats the OS), and
+     - `:root[data-theme="light"]` (an explicit light pin beats a dark OS).
+   The two light blocks MUST stay identical — edit them together.
+
+   Components use the semantic utilities the `@theme` block below derives from these tokens
+   (`bg-surface-card text-body border-rule` …) and never a raw hex — see `web/src/ui/README.md`.
    =========================================================================================== */
-@theme {
-  /* Type roles (gui.md's own ruling: system stacks only, no external font fetch -- the bundle
-     serves offline). Three roles, used with restraint (frontend-design skill):
-     - display: a classical serif for the wordmark and section eyebrows only ("HEPHAESTUS", "approval
-       required", empty-state headings) -- grounded in the subject (a Greek god's name, an
-       inscription cut in bronze), never body text. "New York" is Apple's own serif (macOS
-       10.15+); every fallback is an honest, widely-available serif, so a non-Mac still gets a
-       real serif rather than silently downgrading to the body sans.
-     - body: the platform sans, for every sentence a person reads for hours.
-     - mono: for anything that IS code or tool output (tool cards, argument blocks, the approval
-       command) -- semantically load-bearing, not a stylistic default. */
-  --font-display: "New York", "Iowan Old Style", "Palatino Linotype", Palatino, Georgia, "Times New Roman", serif;
-  --font-body: -apple-system, BlinkMacSystemFont, "SF Pro Text", system-ui, "Segoe UI", Roboto, sans-serif;
-  --font-mono: ui-monospace, "SF Mono", Menlo, Monaco, "Cascadia Code", "Roboto Mono", monospace;
 
-  /* Neutrals: the forge floor. Warm, sooty steps -- each one a little closer to the fire, never
-     a cool/blue-black and never pure #000/#fff. */
-  --color-forge-950: #17130f; /* the floor: app background */
-  --color-forge-900: #1d1812; /* banners / recessed surfaces */
-  --color-forge-800: #241d15; /* anvil: panels, cards, the sidebar */
-  --color-forge-700: #322818; /* a panel raised toward the fire: hover/active rows */
-  --color-forge-600: #453722; /* slag: hairline borders, dividers */
-  --color-forge-500: #5c4b30; /* stronger border, disabled text */
-  --color-forge-400: #7d6a49; /* dimmer cinder: tertiary text (paths, ids) */
-  --color-forge-300: #a08e6c; /* cinder: secondary/muted text */
-  --color-forge-100: #ece3d3; /* ash-white: primary text */
+/* -- Claude Dark (the identity, the default) ------------------------------------------------ */
+:root {
+  color-scheme: dark;
 
-  /* The ember -- the one signature accent (see `.ember-dot`'s own doc below), and the primary
-     interactive colour (links, the send button, focus). Warm and slightly desaturated on
-     purpose -- a coal's glow, not a neon brand orange. */
-  --color-ember: #d9702f;
-  --color-ember-bright: #f5a35c;
-  --color-ember-dim: #6e3416;
+  /* surfaces — "paper at night": page, raised card, inset well, ~4% lightness apart, so
+     hierarchy comes from the 1px rule between them, not from contrast (Claude Dark readme). */
+  --surface-page: #131210;
+  --surface-card: #1a1917;
+  --surface-well: #1e1c19;
 
-  /* Quench -- water hitting hot steel: the ONE affirmative colour, reserved for a tool call
-     that finished cleanly. Deliberately not one of the five ruled session-status hues (a tool
-     card's own ok/failed/skipped/running vocabulary is a different, narrower question than
-     "how is the session doing"), and deliberately a green-teal rather than a generic UI green,
-     so it still reads as "the forge," not a dashboard. */
-  --color-quench: #4f9d78;
+  /* ink — warm off-white at three strengths */
+  --text-body: #e7e3da;
+  --text-strong: #f5f2eb;
+  --text-muted: #a29b8f;
 
-  /* The five ruled session-status colours (spec §6.2, t3code provenance -- hard pin, not this
-     batch's to rename): amber approval, indigo input, sky working, red failed, nothing ready.
-     Chosen as the blacksmith's own TEMPER-COLOUR CHART -- the sequence oxide takes across a
-     heated blade, in order of rising heat: pale straw/gold, then purple, then blue, then the
-     dull red of scale on overheated, ruined steel. That real vocabulary already lines up with
-     the ruled names almost exactly (amber~straw, indigo~temper-purple, sky~temper-blue,
-     red~burnt scale) -- applied here, not invented, and desaturated to mineral tones rather
-     than the bright/neon versions a generic status-dot palette would reach for. */
-  --color-status-amber: #d1a13f;
-  --color-status-indigo: #8577c9;
-  --color-status-sky: #5ea0c4;
-  --color-status-red: #bb4a3a;
+  /* the one accent — terracotta */
+  --accent: #e08a5e;
+  --accent-hover: #f0a47c;
+
+  /* status — olive and rose, deliberately not saturated green/red */
+  --good: #b3be7a;
+  --bad: #e08585;
+
+  /* lines — elevation IS the rule, never a shadow */
+  --rule: #2c2a26;
+  --rule-strong: #423e38;
+
+  /* tinted fills — the house pattern: state colour mixed over the raised surface
+     (`Claude Dark Design System/tokens/semantic.css`); borders take the full-strength colour */
+  --tint-accent: color-mix(in srgb, var(--accent) 12%, #1a1917);
+  --tint-good: color-mix(in srgb, var(--good) 14%, #1a1917);
+  --tint-bad: color-mix(in srgb, var(--bad) 14%, #1a1917);
+
+  /* selection — Claude Dark's own `--selection` */
+  --selection: #3a322a;
+
+  /* structural per-theme variation rides tokens, not TSX conditionals (plan §Architecture):
+     the primary/Send button is solid terracotta with page-dark text in Claude Dark … */
+  --btn-primary-bg: var(--accent);
+  --btn-primary-fg: #131210; /* Claude Dark `--text-on-accent`: the page colour */
+  --btn-primary-border: transparent;
+
+  /* … and prose is start-aligned (Classical justifies) */
+  --prose-align: start;
+
+  /* motion — short, plain ease, no bounce (Claude Dark tokens/motion.css: .15s/.2s/.3s);
+     150ms hover / 200ms state / 300ms reveals; nothing scales or lifts on hover */
+  --dur-fast: 150ms;
+  --dur-base: 200ms;
+  --dur-slow: 300ms;
+  --ease: ease;
+}
+
+/* -- Classical (the light twin) — OS preference, unless pinned dark ------------------------- */
+/* KEEP IN STEP with the `:root[data-theme="light"]` block below: same values, verbatim. */
+@media (prefers-color-scheme: light) {
+  :root:not([data-theme="dark"]) {
+    color-scheme: light;
+
+    --surface-page: #f3f2f2;
+    --surface-card: transparent; /* Classical cards are bordered, unfilled */
+    --surface-well: #eae9e9;
+
+    --text-body: #201f1d;
+    --text-strong: #201f1d; /* weight does the work in light */
+    --text-muted: color-mix(in srgb, #201f1d 55%, transparent);
+
+    --accent: #b68235;
+    --accent-hover: #a06f24; /* accent-600: one ramp step past the base */
+
+    --good: #7d5411; /* accent-700 — Classical is mono; status stays in the ramp */
+    --bad: #8c3b2e; /* plan table's deliberate extension: deep madder, stroke/text only, never fill */
+
+    --rule: color-mix(in srgb, #201f1d 16%, transparent); /* Classical `--color-divider` */
+    --rule-strong: color-mix(in srgb, #201f1d 45%, transparent);
+
+    --tint-accent: #fff3e4; /* accent-100 */
+    --tint-good: #fff3e4; /* mono palette: same as the accent tint */
+    --tint-bad: color-mix(in srgb, #8c3b2e 10%, transparent);
+
+    --selection: color-mix(in srgb, var(--accent) 30%, transparent);
+
+    --btn-primary-bg: transparent; /* Classical never fills a button */
+    --btn-primary-fg: var(--accent);
+    --btn-primary-border: var(--accent);
+
+    --prose-align: justify;
+
+    /* type + radii twins (the dark values live in the `@theme` block below) */
+    --font-display: "Cormorant Garamond", ui-serif, Georgia, serif;
+    --font-body: "Lora", Georgia, serif;
+    --radius-card: 4px;
+    --radius-control: 4px;
+    --radius-chip: 2px;
+  }
+}
+
+/* -- Classical, explicitly pinned — wins over a dark OS ------------------------------------- */
+/* KEEP IN STEP with the media-query block above: same values, verbatim. */
+:root[data-theme="light"] {
+  color-scheme: light;
+
+  --surface-page: #f3f2f2;
+  --surface-card: transparent; /* Classical cards are bordered, unfilled */
+  --surface-well: #eae9e9;
+
+  --text-body: #201f1d;
+  --text-strong: #201f1d; /* weight does the work in light */
+  --text-muted: color-mix(in srgb, #201f1d 55%, transparent);
+
+  --accent: #b68235;
+  --accent-hover: #a06f24; /* accent-600: one ramp step past the base */
+
+  --good: #7d5411; /* accent-700 — Classical is mono; status stays in the ramp */
+  --bad: #8c3b2e; /* plan table's deliberate extension: deep madder, stroke/text only, never fill */
+
+  --rule: color-mix(in srgb, #201f1d 16%, transparent); /* Classical `--color-divider` */
+  --rule-strong: color-mix(in srgb, #201f1d 45%, transparent);
+
+  --tint-accent: #fff3e4; /* accent-100 */
+  --tint-good: #fff3e4; /* mono palette: same as the accent tint */
+  --tint-bad: color-mix(in srgb, #8c3b2e 10%, transparent);
+
+  --selection: color-mix(in srgb, var(--accent) 30%, transparent);
+
+  --btn-primary-bg: transparent; /* Classical never fills a button */
+  --btn-primary-fg: var(--accent);
+  --btn-primary-border: var(--accent);
+
+  --prose-align: justify;
+
+  /* type + radii twins (the dark values live in the `@theme` block below) */
+  --font-display: "Cormorant Garamond", ui-serif, Georgia, serif;
+  --font-body: "Lora", Georgia, serif;
+  --radius-card: 4px;
+  --radius-control: 4px;
+  --radius-chip: 2px;
+}
+
+/* ===========================================================================================
+   TAILWIND UTILITY MAPPING — one `@theme` derives every utility class from the semantic layer
+   above, so components write `bg-surface-card text-body border-rule rounded-card font-label`
+   and the theme swap needs no component change. `static` so every variable is emitted even
+   before T2–T4 use it.
+
+   `--font-*` and `--radius-*` are defined HERE (their Tailwind namespace key IS the semantic
+   token; a self-referencing `var()` would be a cycle) with the Claude Dark values; the two
+   light blocks above override them.
+   =========================================================================================== */
+@theme static {
+  /* type roles: display serif for the wordmark/headings/big numbers, body for prose, mono
+     (`--font-label`) for eyebrows/badges/data values — stacks verbatim from
+     `Claude Dark Design System/tokens/typography.css` (fallbacks included), with
+     "Source Serif 4" self-hosted via @fontsource (imported in `main.tsx`). */
+  --font-display:
+    "Source Serif 4", ui-serif, "Iowan Old Style", "Palatino Linotype", Palatino, Georgia,
+    "Times New Roman", serif;
+  --font-body:
+    ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial,
+    sans-serif;
+  --font-label:
+    ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, "Liberation Mono", monospace;
+  --font-mono:
+    ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, "Liberation Mono", monospace;
+
+  /* radii — 8/6/4 (Claude Dark tokens/radius-shadow.css); the light twin flattens to 4/4/2 */
+  --radius-card: 8px;
+  --radius-control: 6px;
+  --radius-chip: 4px;
+
+  /* semantic colour utilities — every one a reference into the token layer above */
+  --color-surface-page: var(--surface-page);
+  --color-surface-card: var(--surface-card);
+  --color-surface-well: var(--surface-well);
+  --color-body: var(--text-body);
+  --color-strong: var(--text-strong);
+  --color-muted: var(--text-muted);
+  --color-accent: var(--accent);
+  --color-accent-hover: var(--accent-hover);
+  --color-good: var(--good);
+  --color-bad: var(--bad);
+  --color-rule: var(--rule);
+  --color-rule-strong: var(--rule-strong);
+  --color-tint-accent: var(--tint-accent);
+  --color-tint-good: var(--tint-good);
+  --color-tint-bad: var(--tint-bad);
+
+  /* -----------------------------------------------------------------------------------------
+     DEPRECATED ALIASES — the old forge/ember/quench/temper vocabulary, re-pointed at the
+     nearest semantic role so the 15 existing components keep rendering coherently until T2–T4
+     restyle them. New code must NOT use these.
+     ----------------------------------------------------------------------------------------- */
+  --color-forge-950: var(--surface-page); /* legacy: remove in T5 */
+  --color-forge-900: var(--surface-well); /* legacy: remove in T5 (was: recessed surfaces) */
+  --color-forge-800: var(--surface-card); /* legacy: remove in T5 (was: panels, cards, sidebar) */
+  --color-forge-700: var(--surface-well); /* legacy: remove in T5 (was: hover/active rows — Claude Dark's `--surface-hover` is the well) */
+  --color-forge-600: var(--rule); /* legacy: remove in T5 (was: hairline borders) */
+  --color-forge-500: var(--text-muted); /* legacy: remove in T5 (was: "stronger border, disabled text" — 24 of its 27 uses are text, and `--rule-strong` would be illegible as text, so the text role wins) */
+  --color-forge-400: var(--text-muted); /* legacy: remove in T5 (was: tertiary text) */
+  --color-forge-300: var(--text-muted); /* legacy: remove in T5 (was: secondary/muted text) */
+  --color-forge-200: var(--text-body); /* legacy: remove in T5 */
+  --color-forge-100: var(--text-body); /* legacy: remove in T5 (was: primary text) */
+  --color-ember: var(--accent); /* legacy: remove in T5 */
+  --color-ember-bright: var(--accent-hover); /* legacy: remove in T5 */
+  --color-ember-dim: var(--tint-accent); /* legacy: remove in T5 (was: the coal's dark edge — the accent tint is the nearest in-system dark accent) */
+  --color-quench: var(--good); /* legacy: remove in T5 (was: the one affirmative colour) */
+  /* the four ruled session-status hues (`runtime/reducer.ts` SESSION_STATUS_COLOR — data, not
+     class names), each folded onto the semantic role nearest its meaning so the dots stay
+     distinct until T2 restyles the sidebar/status bar: */
+  --color-status-amber: var(--accent); /* legacy: remove in T5 (approval required → the attention colour) */
+  --color-status-indigo: var(--good); /* legacy: remove in T5 (input needed → "ready for you", the mockups' ready-badge colour) */
+  --color-status-sky: var(--accent-hover); /* legacy: remove in T5 (working → the accent family's lighter "live" step) */
+  --color-status-red: var(--bad); /* legacy: remove in T5 (failed) */
 }
 
 @layer base {
@@ -78,39 +247,60 @@
     height: 100%;
   }
   body {
-    @apply bg-forge-950 text-forge-100 font-body antialiased;
-    /* A faint, fixed radial hint of forge-light from the upper-left -- the only "atmosphere" in
-       this design (frontend-design skill's own restraint rule: spend boldness in one place).
-       Fixed, not scrolling, and low-contrast enough to never compete with content. */
-    background-image: radial-gradient(ellipse 900px 480px at 18% -8%, color-mix(in srgb, var(--color-ember) 7%, transparent), transparent);
-    background-repeat: no-repeat;
+    background: var(--surface-page);
+    color: var(--text-body);
+    font-family: var(--font-body);
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
   }
-  /* Visible keyboard focus everywhere (quality floor) -- one consistent ember ring rather than
-     the browser default, restored (never suppressed) on every focusable element. */
+  /* Claude Dark base.css: `<b>` carries the load-bearing term in strong ink (in the light twin
+     `--text-strong` equals the body ink and weight alone does the work). */
+  b,
+  strong {
+    color: var(--text-strong);
+  }
+  /* Visible keyboard focus everywhere, one consistent accent ring (both systems agree on this
+     exact rule), restored — never suppressed — on every focusable element. */
   :focus-visible {
-    outline: 2px solid var(--color-ember-bright);
+    outline: 2px solid var(--accent);
     outline-offset: 2px;
   }
   ::selection {
-    background: color-mix(in srgb, var(--color-ember) 35%, transparent);
+    background: var(--selection);
+  }
+}
+
+/* prefers-reduced-motion collapses every duration (both systems carry this same rule). */
+@media (prefers-reduced-motion: reduce) {
+  :root {
+    --dur-fast: 0.01ms;
+    --dur-base: 0.01ms;
+    --dur-slow: 0.01ms;
+  }
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    transition-duration: 0.01ms !important;
   }
 }
 
 @layer components {
-  /* THE SIGNATURE ELEMENT -- the forge ember (frontend-design skill: "pick ONE"; coordinator
-     addendum's own candidate list). Marks anything genuinely happening RIGHT NOW: a tool card's
-     `running` state (`ui/ToolCard.tsx`) and a streaming assistant turn's cursor
-     (`ui/Transcript.tsx`). A small radial-gradient coal with a slow breathing glow -- the one
-     piece of motion and the one gradient in the whole design, everything else stays flat and
-     disciplined so this reads as deliberate rather than decorative. Chosen over the other two
-     candidates (the approval takeover's own treatment, the transcript's gutter rhythm) because
-     it is the most LITERAL embodiment of the subject -- a forge's one constant is the coal that
-     is still lit -- and because it recurs in exactly the two places something is actually
-     mid-flight, giving it real meaning rather than merely decorating one screen. */
+  /* legacy: remove in T5 — the forge-era "ember dot" (running tool cards in `ui/ToolCard.tsx`,
+     the streaming cursor in `ui/Transcript.tsx`), re-pointed at the accent role so it stays
+     coherent until T3 restyles those components per the state-is-tint grammar (which has no
+     glow and no gradient). */
   .ember-dot {
     @apply inline-block h-2.5 w-2.5 shrink-0 rounded-full align-middle;
-    background: radial-gradient(circle at 32% 28%, var(--color-ember-bright), var(--color-ember) 55%, var(--color-ember-dim) 100%);
-    box-shadow: 0 0 0 1px color-mix(in srgb, var(--color-ember-dim) 70%, transparent), 0 0 7px 1px color-mix(in srgb, var(--color-ember) 65%, transparent);
+    background: radial-gradient(
+      circle at 32% 28%,
+      var(--accent-hover),
+      var(--accent) 55%,
+      var(--tint-accent) 100%
+    );
+    box-shadow:
+      0 0 0 1px color-mix(in srgb, var(--accent) 40%, transparent),
+      0 0 7px 1px color-mix(in srgb, var(--accent) 55%, transparent);
     animation: ember-breathe 1.8s ease-in-out infinite;
   }
   @keyframes ember-breathe {
@@ -131,20 +321,17 @@
     }
   }
 
-  /* The five ruled session-status dots (`data-status-dot`, `runtime/reducer.ts`'s
-     `SESSION_STATUS_COLOR` -- out of this batch's scope to rename, restyled around here per the
-     temper-colour provenance in the `@theme` block above). A plain CSS attribute-selector map,
-     not Tailwind arbitrary classes, because the colour name arrives as runtime DATA (a string
+  /* legacy: remove in T5 — the five ruled session-status dots (`data-status-dot`,
+     `runtime/reducer.ts`'s SESSION_STATUS_COLOR). A plain CSS attribute-selector map, not
+     Tailwind arbitrary classes, because the colour name arrives as runtime DATA (a string
      already written to the DOM by `ui/Sidebar.tsx`/`ui/StatusBar.tsx`), not as source text
-     Tailwind's build-time scanner could ever see. */
+     Tailwind's build-time scanner could ever see. Colours ride the deprecated status aliases
+     above; the glow goes with them when T2 restyles the components that render these. */
   [data-status-dot] {
     /* `shrink-0` is load-bearing, not decorative: `ui/Sidebar.tsx`'s row places this dot inside
-       a `flex` line alongside several text nodes competing for a narrow 256px rail -- without
-       it the flex algorithm's default `flex-shrink: 1` squeezes an 8px circle down to a sliver
-       (this batch's own second-iteration finding, caught by zooming into a screenshot, not by
-       any test -- a flex child's shrink is invisible to `getComputedStyle` on the RULE, only on
-       the rendered box). */
-    @apply inline-block h-2 w-2 shrink-0 rounded-full align-middle mr-1.5;
+       a `flex` line alongside several text nodes competing for a narrow rail — without it the
+       flex algorithm's default `flex-shrink: 1` squeezes an 8px circle down to a sliver. */
+    @apply mr-1.5 inline-block h-2 w-2 shrink-0 rounded-full align-middle;
   }
   [data-status-dot="amber"] {
     background: var(--color-status-amber);
@@ -163,24 +350,22 @@
     box-shadow: 0 0 5px 0 color-mix(in srgb, var(--color-status-red) 55%, transparent);
   }
 
-  /* The sanitizer's escape/warning notices (hard pin: "visible, distinct, never hidden" --
-     `projection/sanitize.ts`'s `escapedNoticeFor`/`NON_ASCII_WARNING`, rendered by
-     `ui/Transcript.tsx`, `ui/ToolCard.tsx`, `ui/ApprovalTakeover.tsx` via
-     `[data-sanitize-flag]`). A flagged, bordered strip in the status-red family with a mono
-     face -- these notices literally name `⟨U+xxxx⟩` codepoints, so a monospace rendering is
-     where those markers read most clearly, never folded quietly into ordinary prose styling. */
+  /* The sanitizer's escape/warning notices (hard pin: "visible, distinct, never hidden" —
+     `projection/sanitize.ts`'s `escapedNoticeFor`/`NON_ASCII_WARNING`, rendered via
+     `[data-sanitize-flag]`). Failure grammar: `--tint-bad` fill, `--bad` border and text, in
+     the mono label face — these notices literally name `⟨U+xxxx⟩` codepoints, so a monospace
+     rendering is where those markers read most clearly. */
   [data-sanitize-flag] {
-    @apply mt-1.5 rounded-sm border px-2 py-1 text-xs font-mono;
-    border-color: color-mix(in srgb, var(--color-status-red) 55%, transparent);
-    background: color-mix(in srgb, var(--color-status-red) 14%, transparent);
-    color: var(--color-status-red);
+    @apply mt-1.5 border px-2 py-1 text-xs;
+    border-radius: var(--radius-chip);
+    font-family: var(--font-label);
+    border-color: color-mix(in srgb, var(--bad) 55%, transparent);
+    background: var(--tint-bad);
+    color: var(--bad);
   }
 
   /* `anser`'s own decoration vocabulary (`projection/ansi.ts`'s `AnsiSegment.decorations`,
-     rendered as `ansi-<name>` classes by `ui/Transcript.tsx`'s `AnsiText`) -- these classes
-     already existed before this batch but matched no CSS rule at all (part of the "one
-     className in the whole of ui/" starting state), so ANSI bold/underline/etc. from tool
-     output has been silently inert until now. */
+     rendered as `ansi-<name>` classes by `ui/Transcript.tsx`'s `AnsiText`). */
   .ansi-bold {
     font-weight: 700;
   }
@@ -216,9 +401,9 @@
     }
   }
 
-  /* A slim, iron-dark scrollbar for the transcript/argument blocks -- WebKit only (this bundle
-     targets Chromium per `playwright.config.ts`), purely cosmetic, never load-bearing for any
-     assertion. */
+  /* legacy: remove in T5 — a slim scrollbar for the transcript/argument blocks (class name is
+     forge-era; the styling itself already rides the semantic tokens). WebKit only (this bundle
+     targets Chromium per `playwright.config.ts`), purely cosmetic, never load-bearing. */
   .forge-scroll::-webkit-scrollbar {
     width: 10px;
   }
@@ -226,8 +411,8 @@
     background: transparent;
   }
   .forge-scroll::-webkit-scrollbar-thumb {
-    background: var(--color-forge-600);
+    background: var(--rule-strong);
     border-radius: 999px;
-    border: 2px solid var(--color-forge-800);
+    border: 2px solid var(--surface-page);
   }
 }

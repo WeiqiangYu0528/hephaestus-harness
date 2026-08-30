@@ -1,6 +1,19 @@
 import { StrictMode } from "react";
 import { createRoot } from "react-dom/client";
 
+// Self-hosted webfonts (docs/plans/ui-redesign-plan.md, T1): the daemon serves offline, so the
+// two design systems' display/body faces ship as @fontsource woff2 bundles rather than a
+// runtime fonts.googleapis.com request. Source Serif 4 is Claude Dark's display serif;
+// Cormorant Garamond (headings) + Lora (body, incl. italic) are the Classical light twin's
+// pair. Exactly the weights the plan names — nothing speculative.
+import "@fontsource/source-serif-4/400.css";
+import "@fontsource/source-serif-4/600.css";
+import "@fontsource/source-serif-4/700.css";
+import "@fontsource/cormorant-garamond/400.css";
+import "@fontsource/cormorant-garamond/600.css";
+import "@fontsource/lora/400.css";
+import "@fontsource/lora/400-italic.css";
+import "@fontsource/lora/600.css";
 import "./index.css";
 import { fetchBlob } from "./runtime/blobs";
 import { ConnectionRuntime, clientIdentity, openSocket, socketUrl, subprotocols } from "./runtime/connection";

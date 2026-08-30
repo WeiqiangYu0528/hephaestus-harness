@@ -244,7 +244,19 @@ WEB_EXTERNAL: dict[str, set[str]] = {
     # stays banned by lint (Global Constraint 22). A `dependencies` entry, not `devDependencies`
     # -- `projection/ansi.ts` imports it at runtime, in the shipped bundle, not merely at build
     # or test time.
-    "dependencies": {"react", "react-dom", "anser"},
+    # The three `@fontsource/*` packages (ui-redesign-plan.md T1): self-hosted woff2 webfonts
+    # for the Claude Dark / Classical token layer -- the daemon serves offline, so no runtime
+    # fonts.googleapis.com request is allowed anywhere in `web/src`. `dependencies`, not
+    # `devDependencies`: `main.tsx` imports their CSS at runtime, in the shipped bundle
+    # (Vite inlines the @font-face rules and copies the woff2 files into `web/dist`).
+    "dependencies": {
+        "react",
+        "react-dom",
+        "anser",
+        "@fontsource/source-serif-4",
+        "@fontsource/cormorant-garamond",
+        "@fontsource/lora",
+    },
     "devDependencies": {
         "typescript",
         "vite",
