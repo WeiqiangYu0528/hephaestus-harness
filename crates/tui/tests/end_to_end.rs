@@ -812,7 +812,7 @@ impl Clock for FixedClock {
 }
 
 /// Spec §11.2's measurement, as a test that walks the list, not prose: every protocol
-/// method the REPL exercises — `initialize`, `session/create|list|resume|close`,
+/// method the REPL exercises — `initialize`, `session/create|list|resume|close|delete`,
 /// `log/append` (fallback arm), `turn/submit`, `log/context|events|eventsBySeq`,
 /// `stream/subscribe|unsubscribe` — is reachable from a v2 TUI code path. Each method is
 /// reached by driving the actual path (the chat-first entry, keys through the screen and
@@ -821,21 +821,26 @@ impl Clock for FixedClock {
 /// also pins that no SLOT-BOUND request beyond the REPL's list exists in a TUI code path
 /// (spec §4; plan Global Constraint 4).
 ///
-/// *(Amended twice. 2026-08-22 (a): the server began SERVING `Steering`/`Approvals` — the
-/// §6.4 split landed, tui spec §4's amendment. 2026-08-22 (b): the client affordances landed
-/// too, so `approval/respond`, `turn/steer` and `turn/interrupt` DO now exist in TUI code
-/// paths — but every one of them is an `Effect::SendControl`, which by construction never
-/// touches the single in-flight slot this checklist measures (spec §3.1 narrowed;
+/// *(Amended three times. 2026-08-22 (a): the server began SERVING `Steering`/`Approvals` —
+/// the §6.4 split landed, tui spec §4's amendment. 2026-08-22 (b): the client affordances
+/// landed too, so `approval/respond`, `turn/steer` and `turn/interrupt` DO now exist in TUI
+/// code paths — but every one of them is an `Effect::SendControl`, which by construction
+/// never touches the single in-flight slot this checklist measures (spec §3.1 narrowed;
 /// server-crate.md §6.4.4). They are therefore deliberately absent from the walk below and
 /// from its set, and are proven end to end — against a real controls-bearing server — by
-/// section (7) instead. `log/compact` is still emitted by no path at all.)*
+/// section (7) instead. `log/compact` is still emitted by no path at all. Batch E8
+/// (2026-08-30, gui.md §8 item 8's UI half): `session/delete` moves from `repl_only` (it sat
+/// there, unreached, from Task 18) into the walked-and-reached set, DELIBERATELY — the
+/// overlay's `d` key (tui-crate.md §12 Q5, ruled+landed gui.md §7.4) is the mechanism firing,
+/// mirroring `c` close exactly.)*
 ///
 /// The v2 routes (spec §5 (v2)): `session/create` + `stream/subscribe` live on the entry
 /// flow, `session/list` behind `/sessions` (and `--continue`), `session/resume` +
 /// `stream/unsubscribe` behind the overlay's switch chain (and `--continue`),
-/// `session/close` behind the overlay's `c`, `log/events`/`log/eventsBySeq` behind
-/// `/log`/`/seq`, `log/append` on the fallback say arm. `/model` itself (tui-crate.md §5.8)
-/// adds NO protocol method: a model switch rides the same
+/// `session/close` behind the overlay's `c`, `session/delete` behind the overlay's `d`
+/// (batch E8), `log/events`/`log/eventsBySeq` behind `/log`/`/seq`, `log/append` on the
+/// fallback say arm. `/model` itself (tui-crate.md §5.8) adds NO protocol method: a model
+/// switch rides the same
 /// `stream/unsubscribe` → `session/create` → `stream/subscribe` chain as `/new` (a
 /// session's model is fixed at its start, so a switch IS a new session), and the picker's
 /// rows are read from the roster already sitting in `App::models`.
@@ -1100,6 +1105,29 @@ fn coverage_checklist_every_repl_method_is_reachable_from_a_tui_code_path() {
         }),
     );
 
+    // session/delete — d on the overlay's selected row (batch E8, gui.md §8 item 8's UI
+    // half, tui-crate.md §12 Q5 ruled+landed gui.md §7.4): the exact `c` close mechanism
+    // above, mirrored key for key, so this method moves from `repl_only` (below) into the
+    // set this checklist actually walks. Its reply's intent re-issues session/list too
+    // (already recorded), same as close's.
+    press(&mut reached, &mut app, vec![key(KeyCode::Char('d'))]); // hide s2, id 15
+    reply(
+        &mut reached,
+        &mut app,
+        json!({
+            "jsonrpc": "2.0", "id": 15,
+            "result": {"type": "session_deleted", "session": "s2", "seq": 1}
+        }),
+    ); // fires session/list, id 16
+    reply(
+        &mut reached,
+        &mut app,
+        json!({
+            "jsonrpc": "2.0", "id": 16,
+            "result": {"type": "sessions", "sessions": [summary_json("s2", 200)]}
+        }),
+    );
+
     // log/append — the fallback say arm (spec §5.2): a fresh app whose handshake reported
     // TurnExecution not yet served, entered the same chat-first way.
     let mut fallback = App::new(
@@ -1137,9 +1165,12 @@ fn coverage_checklist_every_repl_method_is_reachable_from_a_tui_code_path() {
 
     // Spec §11.2's list, plus `models/list` — the 2026-08 protocol-amendments-gui-plan.md
     // Task 10 addition (spec §4.1's Ruling D1): the roster's own wire fetch, alongside
-    // `initialize`, both before the loop this checklist otherwise walks. Task 18 adds
-    // `session/delete`, which the REPL can call (`delete <session>`) but which lands in
-    // `repl_only` below, not directly in the reached/TUI comparison.
+    // `initialize`, both before the loop this checklist otherwise walks. Task 18 landed
+    // `session/delete` on the wire with the REPL's `delete <session>` verb only — the TUI put
+    // no affordance on it then, so it sat in `repl_only` below. Batch E8 (gui.md §8 item 8's
+    // UI half) gives the overlay's `d` key that affordance DELIBERATELY: the walk above now
+    // drives it (the "session/delete — d on the overlay's selected row" block), so the
+    // method moves out of `repl_only` and into the set this checklist proves reachable.
     let repl_list: BTreeSet<String> = [
         "initialize",
         "models/list",
@@ -1163,13 +1194,15 @@ fn coverage_checklist_every_repl_method_is_reachable_from_a_tui_code_path() {
     .collect();
     // Methods the REPL exercises as the conformance tool (cli-crate.md §4.1) but the TUI
     // deliberately has no affordance for — spec §3.5: "The TUI's picker gains the affordance
-    // when it wants it; nothing here obliges it to." `session/delete` lands here in Task 18;
-    // Task 19 adds `blob/put` + `blob/get` here: the REPL's `blob put`/`blob get` verbs are
-    // the conformance path for a `Blobs` method (protocol-amendments-gui-plan.md Task 19,
-    // Ruling B3a), and the TUI never calls `blob/get` in any configuration — see
+    // when it wants it; nothing here obliges it to." `session/delete` held this slot from
+    // Task 18 until batch E8 gave the overlay's `d` key the affordance (see above) — it is
+    // REMOVED from this set now, not left here redundantly, since the walk above reaches it
+    // for real. Task 19 adds `blob/put` + `blob/get` here: the REPL's `blob put`/`blob get`
+    // verbs are the conformance path for a `Blobs` method (protocol-amendments-gui-plan.md
+    // Task 19, Ruling B3a), and the TUI never calls `blob/get` in any configuration — see
     // `no_tui_code_path_emits_blob_get_in_either_capability_configuration` for the structural
     // half of that claim; this checklist is the "and it never appears in a real TUI run" half.
-    let repl_only: BTreeSet<String> = ["session/delete", "blob/put", "blob/get"]
+    let repl_only: BTreeSet<String> = ["blob/put", "blob/get"]
         .into_iter()
         .map(str::to_string)
         .collect();

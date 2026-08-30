@@ -384,7 +384,10 @@ renumbered for a rename). `↑`/`↓` select, `Enter` switches — `stream/unsub
 current session, then `session/resume`, then subscribe, sequential per §3.1 — `n` creates a
 fresh session in the same cwd, `Esc` closes the overlay. `c` still closes the selected
 session, carried over from v1: the ruling names only Enter/`n`/`Esc`, but §11's coverage
-checklist keeps `session/close` reachable, and the overlay remains its home. Rows show relative updated time, turn
+checklist keeps `session/close` reachable, and the overlay remains its home. `d` hides the
+selected session (batch E8, 2026-08-30 — §12 Q5's ruled+landed candidate, gui.md §7.4): a
+soft delete, not a confirm-gated action — the same one-way, modal-free shape as `c` — and the
+row simply drops off the refreshed list, recoverable via the REPL's `sessions --all`. Rows show relative updated time, turn
 count, cwd basename, and the short session id — **never a bare id column, and never the string
 "model none"**: the absence of a provider is said once, in the status bar, not stamped on every
 row. Closed sessions render dimmed. Resuming still renders repairs the way the REPL does (cli
@@ -786,7 +789,7 @@ anything other than completion, and the status bar returns to `idle`.
    │ ▸ 2m ago    4 turns   hephaestus     01JD8…         │
    │   3d ago    0 turns   scratch        01JC4…         │
    │                                                     │
-   │   Enter switch · n new · c close · Esc dismiss      │
+   │   Enter switch · n new · c close · d hide · Esc dismiss │
    └─────────────────────────────────────────────────────┘
 ```
 
@@ -926,13 +929,16 @@ as:
    the already-specified §6.1 split falsifies "client-agnostic" and gets recorded, not
    patched around.
 2. **The coverage checklist**: every protocol method the REPL exercises is reachable from the
-   TUI — `initialize`, `session/create|list|resume|close`, `log/append` (fallback arm),
+   TUI — `initialize`, `session/create|list|resume|close|delete`, `log/append` (fallback arm),
    `turn/submit`, `log/context|events|eventsBySeq`, `stream/subscribe|unsubscribe` — as
    a test that walks the list, not prose. *(List amended 2026-08-23: `export` dropped —
    `log/export` left the protocol (gateway-crate.md §9); `/export` now exercises
-   `log/events` like every other paging client, already named here. See
-   `crates/tui/tests/end_to_end.rs`'s `coverage_checklist_every_repl_method_is_reachable_from_a_tui_code_path`,
-   whose 12-method list this describes verbatim.)*
+   `log/events` like every other paging client, already named here. Amended again 2026-08-30
+   (batch E8, gui.md §8 item 8's UI half): `session/delete` joins the list, DELIBERATELY —
+   the overlay's `d` key (§12 Q5, ruled+landed below) is the mechanism, mirroring `c` close.
+   See `crates/tui/tests/end_to_end.rs`'s
+   `coverage_checklist_every_repl_method_is_reachable_from_a_tui_code_path`, whose 13-method
+   list this describes verbatim.)*
 3. **Any protocol gap found is written into §12** the way cli spec §10 Q1 recorded `last_turn`:
    what a client needed to ask, and why the protocol could not answer. §12 Q5 already holds a
    candidate found at spec time.
@@ -945,7 +951,8 @@ steering/approvals/compaction request exists while those capabilities are `not_y
 One gap surfaced during implementation, and it was client-side, not protocol: the handshake as
 planned returned only `Capabilities`, discarding the `initialized` reply's
 protocol/schema/server versions — fixed by `Client::handshake` returning `Connected` (§3.2),
-no wire change. Q5's `session/delete` candidate stayed open and unexercised (§12).
+no wire change. Q5's `session/delete` candidate stayed open and unexercised until batch E8
+(2026-08-30) gave the overlay's `d` key the affordance — see §12 Q5's own closure below.
 
 ---
 
@@ -989,6 +996,16 @@ A version bump touches both lines of `Cargo.toml` at once.
 > actually feels it, which is what §11's measurement discipline was for. The TUI's picker gains
 > the affordance when it wants it; nothing here obliges it to. Spec:
 > [protocol-amendments-gui.md](protocol-amendments-gui.md) §3.
+>
+> **Ruled+landed, 2026-08-30 (batch E8, gui.md §8 item 8's UI half):** the picker DID want it.
+> The overlay's `d` key hides the selected session — `Request::DeleteSession`, the exact `c`
+> close shape (no confirm modal, list stays open and refreshes) — and §11's coverage checklist
+> now walks and reaches `session/delete` deliberately instead of parking it in `repl_only`.
+> Hiding the currently active session is not special-cased: `session/delete` is a pure listing
+> property (gui.md §7.4), so unlike `session/close` there is nothing for
+> `Response::SessionDeleted` to reconcile in `App` state either way. gui.md §133 rules the web
+> client never calls this method; that ruling is unaffected and unre-decided by this TUI-side
+> landing.
 
 **Q6 — Remote (`serve`-driven) clients have no model roster. → RULED 2026-08-23:
 `models/list`.** The restraint was right: what a server advertises about its configuration is a

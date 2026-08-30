@@ -20,10 +20,11 @@ import type { TuiAffordance } from "./affordances";
 
 /** PROVENANCE: NONE -- not a measured value, a closed list walked from tui-crate.md §5.3/§5.5/
  * §5.1/§5.2/§5.8 and web-client.md §9's own two tables (this file's header doc). Twenty-eight
- * of the forty-four affordances: the twenty-six web-client.md §9 names directly,
- * plus the mouse-support inversion (§9: "the inversion row is included, labelled as one"), plus
- * `/model` moved in from `NOT_PORTED` per Amendment 3 (see this file's own header doc). Each
- * value names the web form -- the SAME column §9's own table carries. */
+ * of the forty-five affordances (batch E8 added `key:overlay-d-delete` to `NOT_PORTED` below,
+ * widening the denominator without touching this table): the twenty-six web-client.md §9 names
+ * directly, plus the mouse-support inversion (§9: "the inversion row is included, labelled as
+ * one"), plus `/model` moved in from `NOT_PORTED` per Amendment 3 (see this file's own header
+ * doc). Each value names the web form -- the SAME column §9's own table carries. */
 export const PORTED = {
   // --- generated slash commands (5 of the 11 -- the rest are NOT_PORTED below) ---
   "/sessions": "the always-visible sidebar, §6.2",
@@ -63,10 +64,12 @@ export const PORTED = {
 } as const satisfies Partial<Record<TuiAffordance, string>>;
 
 /** PROVENANCE: NONE -- not a measured value, a closed list; same source as `PORTED` above.
- * Sixteen of the forty-four affordances: web-client.md §9's seventeen rows, minus `/model`
- * (moved to `PORTED` above). Each value is the REASON -- never empty (`tables.test.ts`'s own
- * runtime assertion), because an empty string would be a row without one (Task 17's own text,
- * quoting gui.md §4.3: "turns drift into a reviewed decision"). */
+ * Seventeen of the forty-five affordances: web-client.md §9's seventeen rows, minus `/model`
+ * (moved to `PORTED` above), plus `key:overlay-d-delete` (batch E8, gui.md §8 item 8's UI
+ * half -- the TUI overlay's new `d` = hide key, deliberately NOT ported per gui.md §133's
+ * ruling). Each value is the REASON -- never empty (`tables.test.ts`'s own runtime assertion),
+ * because an empty string would be a row without one (Task 17's own text, quoting gui.md §4.3:
+ * "turns drift into a reviewed decision"). */
 export const NOT_PORTED = {
   // --- generated slash commands (6 of the 11) ---
   "/context": "inspector, not in gui.md §1.4's slice",
@@ -75,7 +78,13 @@ export const NOT_PORTED = {
   "/export": "`log/export` takes a client-supplied server-side path; gui.md §6.2 blocks it until it is streamed or path-restricted, and a browser should never have it regardless",
   "/wire": "inspector; not in the slice. `/log` and `/seq` are absent for the same reason",
   "/quit": "a tab has no terminal to restore",
-  // --- key affordances (5) ---
+  // --- key affordances (6) ---
+  // gui.md §133's ruling, verbatim-ish: "The web client does not call it: `session/delete`
+  // is bucketed `NEVER` in web-client.md §10.4's partition, deliberately and by name" — the
+  // TUI overlay's own `d` = hide affordance (batch E8, gui.md §8 item 8's UI half) does not
+  // change that; see `web/src/runtime/methods.ts`'s `NEVER` bucket for the protocol-method
+  // half of the same ruling.
+  "key:overlay-d-delete": "gui.md §133's ruling: the web client never calls `session/delete` (bucketed `NEVER` in web-client.md §10.4's partition, deliberately and by name) — the append-only log's soft-delete affordance is the TUI picker's alone",
   "key:alt-left-right": "the browser textarea owns editing; re-implementing readline over it fights the platform",
   "key:kill-to-eol": "same as word-wise cursor motion -- the textarea owns editing",
   "key:history-up-down": "collides with cursor movement in a multiline composer; browser undo covers the recovery case",

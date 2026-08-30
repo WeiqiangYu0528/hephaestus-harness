@@ -1611,10 +1611,17 @@ impl<W: Write> App<W> {
             // arriving later is a compile error here, not a silent gap — not a `_` arm.
             Response::BlobStored { .. } => {}
             Response::Blob { .. } => {}
-            // Task 18 lands `session/delete` on the wire, but the picker gains no delete
-            // affordance in this task (spec §3.5, tui-crate.md §12 Q5): "The TUI's picker
-            // gains the affordance when it wants it; nothing here obliges it to." Matched by
-            // name for the same reason as `BlobStored`/`Blob` above.
+            // Batch E8 (gui.md §8 item 8's UI half) lands the overlay's `d` = hide affordance
+            // (`overlay::handle_key`, tui-crate.md §12 Q5 — ruled+landed gui.md §7.4). This
+            // reply still needs no reconciliation here, active session or not: unlike
+            // `Response::SessionClosed` above, `session/delete` is a pure listing property —
+            // it appends `SessionHidden` and nothing else (protocol's own doc on
+            // `Request::DeleteSession`: "does not touch state's current session or
+            // subscription — hiding does not unsubscribe and does not close"). The refreshed
+            // `session/list` the overlay's `RefreshSessions` intent re-issues (excluding
+            // hidden sessions by default) is the only user-visible consequence. Matched by
+            // name, not `_`, so a future field addition here is a compile error, not a
+            // silent gap.
             Response::SessionDeleted { .. } => {}
         }
     }

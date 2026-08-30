@@ -7,8 +7,10 @@
 //! newest-first; closed sessions sit dimmed at the bottom. Keys: `↑`/`↓` select, `Enter`
 //! switches (unsubscribe-if-watching → resume → subscribe, via the intent chain in
 //! `app.rs`), `n` creates a fresh session in the process cwd, `c` closes the selected
-//! session (then refreshes the list), `Esc` closes the overlay. The v1 cwd/model
-//! create-prompt flow is DELETED (spec §5 (v2)).
+//! session (then refreshes the list), `d` hides the selected session (then refreshes the
+//! list — tui-crate.md §12 Q5, ruled+landed gui.md §7.4: a soft delete, `session/list`
+//! excludes it by default and `sessions --all` still shows it), `Esc` closes the overlay.
+//! The v1 cwd/model create-prompt flow is DELETED (spec §5 (v2)).
 
 use std::io::Write;
 
@@ -132,6 +134,26 @@ pub fn handle_key<W: Write>(app: &mut App<W>, key: KeyEvent) -> Vec<Effect> {
             }
             effects
         }
+        KeyCode::Char('d') => {
+            let Some(target) = selected_session(app) else {
+                return Vec::new();
+            };
+            // Hide the selected session, then refresh the (still-open) overlay — the exact
+            // `c` close precedent above, mirrored key for key: no confirm modal (`c` is
+            // equally one-way and modal-free), the row simply drops out of the default
+            // listing on the refreshed reply. Unlike `c`, this never ends the session —
+            // `session/delete` is a soft delete (gui.md §7.4's event-sourcing ruling: the
+            // log is the truth, and truth does not get deleted; `session/list` merely
+            // excludes hidden sessions by default, recoverable via the REPL's
+            // `sessions --all`) — so hiding the CURRENTLY ACTIVE row is not special-cased
+            // here either: `Response::SessionDeleted` below touches no current-session
+            // state, active row or not, because there is nothing for it to reconcile.
+            let effects = app.issue_request(Request::DeleteSession { session: target });
+            if !effects.is_empty() {
+                app.set_pending_intent(PendingIntent::RefreshSessions);
+            }
+            effects
+        }
         _ => Vec::new(),
     }
 }
@@ -240,7 +262,7 @@ pub fn draw<W: Write>(frame: &mut Frame<'_>, app: &App<W>, area: Rect) {
         }
         lines.push(Line::default());
         lines.push(Line::from(Span::styled(
-            "  ↑/↓ select · Enter switch · n new · c close session · Esc close",
+            "  ↑/↓ select · Enter switch · n new · c close · d hide · Esc close",
             dim,
         )));
     }
@@ -341,6 +363,20 @@ mod tests {
         })
     }
 
+    /// The typed counterpart of [`summary_json`] — for installing a session as CURRENT via
+    /// `App::set_session`, which takes a `SessionSummary`, not the raw JSON the overlay's
+    /// canned `session/list` replies use.
+    fn summary_json_typed(
+        id: &str,
+        cwd: &str,
+        updated_at: u64,
+        last_turn: Option<u32>,
+        closed: bool,
+    ) -> SessionSummary {
+        serde_json::from_value(summary_json(id, cwd, updated_at, last_turn, closed))
+            .expect("well-formed SessionSummary fixture")
+    }
+
     /// An app with the overlay open and three canned sessions installed (list issued via
     /// `/sessions` and answered).
     fn app_with_overlay() -> App<Vec<u8>> {
@@ -417,6 +453,8 @@ mod tests {
         assert!(scratch < heph && heph < closed, "{all}");
         // The key footer and exactly one selection marker.
         assert!(all.contains("Enter switch"), "{all}");
+        assert!(all.contains("c close"), "{all}");
+        assert!(all.contains("d hide"), "{all}");
         assert_eq!(rows.iter().filter(|r| r.contains('▸')).count(), 1, "{all}");
         // The raw "model none" column of v1 is gone.
         assert!(!all.contains("none"), "{all}");
@@ -512,6 +550,108 @@ mod tests {
         );
     }
 
+    // d hides the SELECTED session and then refreshes the list; the overlay stays open —
+    // the exact `c` close shape (tui-crate.md §12 Q5, ruled+landed gui.md §7.4).
+    #[test]
+    fn d_hides_the_selected_session_then_refreshes_the_list() {
+        let mut app = app_with_overlay();
+        let effects = app.update(key(KeyCode::Char('d')));
+        assert!(
+            matches!(
+                effects.as_slice(),
+                [Effect::Send(Request::DeleteSession { session })]
+                    if session == &SessionId::new("01JC4BBBB")
+            ),
+            "{effects:?}"
+        );
+        assert!(app.ui().overlay.is_some(), "the overlay stays open");
+        perform(&mut app, &effects);
+        let effects = app.update(frame_event(json!({
+            "jsonrpc": "2.0", "id": 2,
+            "result": {"type": "session_deleted", "session": "01JC4BBBB", "seq": 99}
+        })));
+        assert!(
+            matches!(
+                effects.as_slice(),
+                [Effect::Send(Request::ListSessions { .. })]
+            ),
+            "the delete reply triggers the list refresh: {effects:?}"
+        );
+    }
+
+    // Hiding the CURRENTLY ACTIVE session is not special-cased: unlike `session/close`,
+    // `session/delete` is purely a listing property (gui.md §7.4; protocol's own doc on
+    // `DeleteSession`: "does not touch state's current session or subscription — hiding
+    // does not unsubscribe and does not close"). The active session, its turn state, and
+    // its subscription flag are all untouched before and after the reply lands.
+    #[test]
+    fn d_on_the_active_session_leaves_current_session_state_untouched() {
+        let mut app = app();
+        app.set_session(summary_json_typed(
+            "01JD8AAAA",
+            "/w/hephaestus",
+            NOW_MS - 2 * HOUR_MS,
+            Some(2),
+            false,
+        ));
+        let mut effects = Vec::new();
+        for c in "/sessions".chars() {
+            effects.extend(app.update(key(KeyCode::Char(c))));
+        }
+        effects.extend(app.update(key(KeyCode::Enter)));
+        perform(&mut app, &effects);
+        let effects = app.update(frame_event(json!({
+            "jsonrpc": "2.0", "id": 1,
+            "result": {"type": "sessions", "sessions": [
+                summary_json("01JB2CCCC", "/w/other", NOW_MS - 3 * DAY_MS, Some(7), true),
+                summary_json("01JC4BBBB", "/w/scratch", NOW_MS - 30 * MINUTE_MS, None, false),
+                summary_json("01JD8AAAA", "/w/hephaestus", NOW_MS - 2 * HOUR_MS, Some(2), false),
+            ]}
+        })));
+        assert!(effects.is_empty());
+        // Display order: scratch (30m) newest, hephaestus (2h) next, closed row last — so
+        // the active row ("01JD8AAAA") is index 1.
+        assert!(app.update(key(KeyCode::Down)).is_empty());
+        let subscribed_before = app.ui().subscribed;
+        let effects = app.update(key(KeyCode::Char('d')));
+        assert!(
+            matches!(
+                effects.as_slice(),
+                [Effect::Send(Request::DeleteSession { session })]
+                    if session == &SessionId::new("01JD8AAAA")
+            ),
+            "hiding the active row sends the same request as any other row: {effects:?}"
+        );
+        assert_eq!(
+            app.session().map(|s| s.id.clone()),
+            Some(SessionId::new("01JD8AAAA")),
+            "the request alone must not touch the active session"
+        );
+        perform(&mut app, &effects);
+        let effects = app.update(frame_event(json!({
+            "jsonrpc": "2.0", "id": 2,
+            "result": {"type": "session_deleted", "session": "01JD8AAAA", "seq": 42}
+        })));
+        assert!(
+            matches!(
+                effects.as_slice(),
+                [Effect::Send(Request::ListSessions { .. })]
+            ),
+            "the reply still only refreshes the list: {effects:?}"
+        );
+        assert_eq!(
+            app.session().map(|s| s.id.clone()),
+            Some(SessionId::new("01JD8AAAA")),
+            "session/delete never reconciles current-session state, active row or not \
+             (contrast Response::SessionClosed, which clears it)"
+        );
+        assert_eq!(
+            app.ui().subscribed,
+            subscribed_before,
+            "the subscription flag is untouched too"
+        );
+    }
+
     // An empty overlay: every session key is a quiet no-op, never a panic.
     #[test]
     fn empty_overlay_keys_are_quiet_no_ops() {
@@ -519,6 +659,7 @@ mod tests {
         app.ui_mut().overlay = Some(OverlayState::default());
         assert!(app.update(key(KeyCode::Enter)).is_empty());
         assert!(app.update(key(KeyCode::Char('c'))).is_empty());
+        assert!(app.update(key(KeyCode::Char('d'))).is_empty());
         assert!(app.update(key(KeyCode::Up)).is_empty());
         assert!(app.update(key(KeyCode::Down)).is_empty());
         // The modal owns the keyboard: typed characters do NOT reach the composer.

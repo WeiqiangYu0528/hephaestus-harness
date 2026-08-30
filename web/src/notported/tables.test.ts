@@ -1,8 +1,9 @@
 // web-client-plan.md Task 17: the tests spec §9 asks for, in the order its "Tests first" list
 // names them -- (1)/(2) the two `@ts-expect-error` compile-time fixtures, (3) the runtime
 // re-assertion of both properties, (4) every reason non-empty, plus the arithmetic this task's
-// own report has to state precisely (28 PORTED + 16 NOT_PORTED = 44, the whole
-// `ALL_TUI_AFFORDANCES` set).
+// own report has to state precisely (28 PORTED + 17 NOT_PORTED = 45, the whole
+// `ALL_TUI_AFFORDANCES` set -- batch E8 added `key:overlay-d-delete` to `NOT_PORTED`, widening
+// 44 to 45).
 import { describe, expect, it } from "vitest";
 
 import { ALL_TUI_AFFORDANCES, TUI_BEHAVIOR_AFFORDANCES, TUI_KEY_AFFORDANCES } from "./affordances";
@@ -14,14 +15,14 @@ describe("the partition arithmetic (Task 17's own report obligation)", () => {
     const portedCount = Object.keys(PORTED).length;
     const notPortedCount = Object.keys(NOT_PORTED).length;
     expect(portedCount).toBe(28);
-    expect(notPortedCount).toBe(16);
+    expect(notPortedCount).toBe(17);
     expect(portedCount + notPortedCount).toBe(ALL_TUI_AFFORDANCES.length);
-    expect(ALL_TUI_AFFORDANCES.length).toBe(44);
+    expect(ALL_TUI_AFFORDANCES.length).toBe(45);
   });
 
-  it("slash + key + behavior affordances sum to the whole set (11 + 11 + 22 = 44)", () => {
+  it("slash + key + behavior affordances sum to the whole set (11 + 12 + 22 = 45)", () => {
     expect(TUI_SLASH_COMMANDS.length).toBe(11);
-    expect(TUI_KEY_AFFORDANCES.length).toBe(11);
+    expect(TUI_KEY_AFFORDANCES.length).toBe(12);
     expect(TUI_BEHAVIOR_AFFORDANCES.length).toBe(22);
     expect(TUI_SLASH_COMMANDS.length + TUI_KEY_AFFORDANCES.length + TUI_BEHAVIOR_AFFORDANCES.length).toBe(
       ALL_TUI_AFFORDANCES.length,

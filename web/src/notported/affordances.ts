@@ -35,7 +35,11 @@ export const TUI_KEY_AFFORDANCES = [
   "key:overlay-enter-switch",
   "key:overlay-n-new",
   "key:overlay-c-close",
-  // Not ported (§9's not-ported table).
+  // Not ported (§9's not-ported table). `key:overlay-d-delete` joins this half, not the
+  // ported half above: batch E8 (gui.md §8 item 8's UI half) gave the TUI overlay a `d` =
+  // hide row, but gui.md §133's ruling is that the web client never calls `session/delete` —
+  // `NOT_PORTED` below cites it.
+  "key:overlay-d-delete",
   "key:alt-left-right",
   "key:kill-to-eol",
   "key:history-up-down",
