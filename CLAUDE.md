@@ -40,7 +40,7 @@ HEPH_LIVE_PROVIDER_TESTS=1 ANTHROPIC_API_KEY=... cargo test -p hephaestus-provid
 Running the binary:
 
 ```bash
-cargo run -p hephaestus-cli -- [--db PATH] [--config PATH] [--continue]  # THE DEFAULT: the ratatui coding agent
+cargo run -p hephaestus-cli -- [--db PATH] [--config PATH] [--continue] [--no-daemon]  # THE DEFAULT: the ratatui coding agent, attached to this directory's daemon
 cargo run -p hephaestus-cli -- repl [--db PATH] [--config PATH]   # the line-based protocol REPL (conformance tool)
 cargo run -p hephaestus-cli -- serve [--db PATH] [--config PATH]  # NDJSON JSON-RPC on stdin/stdout
 cargo run -p hephaestus-cli -- serve --listen ws://127.0.0.1:PORT [--db PATH] [--config PATH] [--assets DIR] [--dev-origin URL] [--idle-shutdown off|SECONDS]  # daemon over WebSocket (gateway-crate.md §8.1)
@@ -58,6 +58,17 @@ A bare `hephaestus` (or one carrying only flags) runs the TUI — the interactiv
 product, and no peer harness makes you name it (cli-crate.md §6, amended 2026-08-22). `tui`
 remains an explicit alias; a first argument that is neither a flag nor a known verb is still an
 error, so a typo'd `hephaestus serv` never silently opens a UI.
+
+**Since 2026-08-30 (gateway-crate.md §8.3, gui.md §8 item 6) a bare `hephaestus` — and the `tui`
+alias — no longer runs its own in-process server: it runs `gui`'s discover-or-start loop, then
+attaches to this directory's daemon over the WebSocket, refusing *before* connecting if the
+registry record's protocol or schema version does not match this build.** `hephaestus_tui::run`
+needed no change to accept a socket instead of two `std::io::pipe()` halves, which is the
+measurement that landed with it (`crates/tui/` was untouched). `--no-daemon` is the named escape
+hatch back to the old in-process pipes, verbatim, and starts no daemon and writes no registry
+entry. One consequence is a recorded gap, not a feature: an attaching client's `--config` is
+silently ignored when a daemon is already running, because `DaemonRecord` carries `db` but not
+`config` (gateway-crate.md §16 Q12).
 
 `--db` defaults to `./hephaestus.db`. With no config at all, providers are discovered: a
 running Ollama at 127.0.0.1:11434, then `ANTHROPIC_API_KEY`, then `OPENAI_API_KEY` — models
@@ -242,9 +253,11 @@ rules in short form.)
   implementation. TUI (implemented — docs/design/tui-crate.md) has graduated all the way out:
   its hypothesis is confirmed — the end-to-end suite passed against unchanged `protocol` and
   `server` crates — and the result is recorded in the experiments README (2026-08-21). The
-  **GUI client (web + daemon)** experiment is *partially* answered: gui.md §8 items 1–5 have
-  run and their results are recorded in the same README (2026-08-29 and 2026-08-30); items 6–9
-  have not, so nothing there may be cited as settled for the whole GUI.
+  **GUI client (web + daemon)** experiment is *partially* answered: gui.md §8 items **1 through 7**
+  have run and their results are recorded in the same README (three result blocks, 2026-08-29 and
+  2026-08-30). Item **8's UI half** has not (`session/delete` is bucketed `NEVER` in
+  `web/src/runtime/methods.ts` by a written decision), and items **9 (diffs) and 10 (Electron)**
+  have not started — so nothing there may be cited as settled for those three.
 
 ## Where the docs are
 

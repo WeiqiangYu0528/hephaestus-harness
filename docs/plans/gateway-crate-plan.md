@@ -1345,6 +1345,39 @@ transport abstraction was wrong somewhere*".
 **Done:** `cargo test --workspace` green; `git diff --stat` for this task lists no file under
 `crates/tui/src/`; gateway-crate.md §8.3 is marked implemented with the date.
 
+### Task 18 — landed 2026-08-30, commit `5ad6777` (batch G1)
+
+**The measurement assertion passed, and it is the point of the task.** `git diff --stat` for
+`5ad6777` lists **exactly three files** — `crates/cli/src/main.rs`,
+`crates/cli/tests/end_to_end.rs`, `docs/design/gateway-crate.md` — and **zero lines under
+`crates/tui/`**. `hephaestus_tui::run` took a WebSocket read/write pair in place of two
+`std::io::pipe()` halves with no change to its signature and none to its body, exactly as step 3
+predicted. This is the second independent measurement of tui-crate.md §2.1 (the first was the
+TUI's own layer-2 suite); spec §8.3 is marked implemented, and the record is in
+`docs/experiments/README.md`'s GUI row.
+
+**The tests landed** in `crates/cli/tests/end_to_end.rs`, against real daemon processes, real
+sockets, and temp `HEPH_STATE_DIR`/db with deadlined reads:
+
+- `bare_hephaestus_second_invocation_attaches_to_the_same_daemon` (test 1)
+- `no_daemon_flag_writes_no_registry_entry` (test 2)
+- `daemon_death_mid_session_eofs_the_attach_transport` (test 3)
+- `bare_hephaestus_refuses_a_protocol_version_mismatch_before_connecting` (test 4)
+- `bare_hephaestus_refuses_a_foreign_record_different_db` (test 5)
+- `bare_hephaestus_refuses_a_foreign_record_colliding_key_different_cwd` (test 5, the cwd half)
+- `bare_hephaestus_recovers_from_a_sigkilled_daemons_stale_registry_record` — **beyond the brief**:
+  the stale hard-link recovery the web client's Playwright harness had already hit independently
+  (web-client-plan.md W7), now pinned here too
+
+1858 tests green at landing; scoped clippy clean; boundaries green.
+
+**The finding this task was told to report rather than paper over, reported.** The paragraph above
+predicted the config divergence and it is real: `run_attach` hands `config_flag` to `spawn_daemon`
+alone — the *start* arm — so an attaching client's `--config` is **silently ignored** whenever a
+daemon is already `Live`, and `DaemonRecord` has no `config` field to compare against. Written up
+as gateway-crate.md §16 **Q12** and in the experiments row's gap list (Task 19, batch G4). Not
+fixed here: the fix is a ruling about what configuration *identity* means, not a patch.
+
 ## Task 19: The experiment record
 
 **Files:** `docs/experiments/README.md` (the **GUI client (web + daemon)** row),
@@ -1385,6 +1418,43 @@ verify the crate-table row and the "Running the binary" lines still match realit
 **Done:** the experiments row reads as a **result, not a stub**; no doc references a task or
 behaviour that shipped differently; `cargo test --workspace`, `cargo clippy --all-targets -- -D
 warnings`, and `python3 scripts/check_boundaries.py` all green.
+
+### Task 19 — landed 2026-08-30 (batch G4), documentation only
+
+**All four checklist items answered, in `docs/experiments/README.md`'s GUI row, as a
+`Result (gateway + TUI attach + images, 2026-08-30)` block appended beside the two existing result
+blocks** — the row's hypothesis, measurement and "known before starting" text were not touched, per
+this task's own instruction. Item (1) the additions ledger: the removal held with zero additions
+across Tasks 1–19, and the ledger now also carries the two dev-only `server` seams (harness
+affordances, no wire shape changed) and `build_id` — the one *post-measurement* protocol addition,
+`PROTOCOL_VERSION` 9 → 10, whose write-up the row **cites** at web-client.md §4.2 and
+protocol-amendments-gui.md Q14 rather than restating. Item (2) the transparency claim: Task 16's
+layer-2 test 1 passes, and the §14 "unchanged" list is reported with `parse_line`'s W4a 2-tuple →
+3-tuple widening **named** instead of glossed as unchanged. Item (3) the seam claim: held, with
+`5ad6777`'s file list as the proof. Item (4) the gaps: config divergence (new — §16 Q12), the
+stale record on signal (§16 Q13), the fresh-secret-on-restart cost (cross-referenced to
+web-client.md §4.4, not duplicated), Q3 as an observation rather than a verdict, Q5's two retry
+distributions, Q1's second instance, Q7's still-open recommendation, and the ready-line contract as
+resolved.
+
+**Also landed by this task.** `docs/design/gateway-crate.md` §16 gained **Q12** (config divergence)
+and **Q13** (stale record on `SIGKILL`/`SIGTERM`), each stating the question for a ruling rather
+than inventing an answer; §8.3 was already marked implemented by Task 18 and needed no change, and
+§4.2's blob-route text was verified consistent with what batch G2b shipped. `docs/design/
+web-client.md` closed its §13 **Q5** with the maintainer's confirmation — blocked state plus manual
+reload prompt, with openclaw's guarded, operator-initiated auto-reload recorded as a possible
+future refinement and **not adopted** — and §4.2's two paragraphs were reconciled so neither still
+names an item as awaiting a ruling. `docs/plans/web-client-plan.md`'s "After Task 19" list has
+items 6 and 7 struck with their landing commits. `CLAUDE.md`'s "Running the binary" section now
+says that a bare `hephaestus` attaches to this directory's daemon with `--no-daemon` as the
+fallback, and its experiments bullet carries the current item coverage.
+
+**Gate deviation, stated rather than hidden.** This batch is documentation-only — zero code
+changes — so the Rust half of the Done criterion (`cargo test --workspace`, `cargo clippy`) was
+**not run**; it was green at `cc1c7b7`, the commit this batch's docs describe. What was run:
+`npm --prefix web run check` and `python3 scripts/check_boundaries.py`, both green, plus `rg`
+spot-checks that no doc claims Task 18, item 7, Q5 or the build stamp shipped differently from the
+tree.
 
 ---
 
@@ -2509,15 +2579,29 @@ those sections).
 
 ## After Task 19
 
-Not part of this plan, and named so their absence is a decision:
+Not part of this plan, and named so their absence is a decision. *Dispositions added 2026-08-30
+(Task 19, batch G4): what has since landed is annotated in place rather than deleted, so the
+reservation and its outcome read together.*
 
-- **Multi-client** (gui.md §8 item 2, protocol-amendments-gui.md Amendment A) — deletes this
-  crate's `1013` refusal and the `AtomicBool` behind it. The seam is left exactly where §1.2 and
-  §1.3 of that spec need it: a connection id on `Inbound` and a connection axis on `Subscriptions`
-  (`crates/server/src/subscriptions.rs:12-16`), neither of which this plan touches.
-- **`GET /blob/{hash}`** (gui.md §8 item 7) — reserved from the SPA fallback by Task 4, answered by
-  nothing until `ContentBlock::Image` lands (protocol-amendments-gui.md Ruling B3a; web-client.md
-  §2.3 item 6).
+- **~~Multi-client~~ (gui.md §8 item 2, protocol-amendments-gui.md Amendment A) — LANDED
+  2026-08-29 under protocol-amendments-gui-plan.md Task 4.** ~~Deletes this crate's `1013` refusal
+  and the `AtomicBool` behind it.~~ It did exactly that — `grep -c AtomicBool
+  crates/gateway/src/lib.rs` is now `0`, and every remaining `1013` mention is a historical note in
+  a doc comment — as a deletion in `gateway` rather than a change to it, and the
+  seam was where this bullet said it would be: a connection id on `Inbound` and a connection axis
+  on `Subscriptions` (`crates/server/src/subscriptions.rs`), neither of which this plan touched.
+  §2.3 carries the amendment; one clause of it survives for a different reason than the one it
+  gave (`Listener::run` still drives one admitted connection at a time — concurrent service is a
+  later task, named there).
+- **~~`GET /blob/{hash}`~~ (gui.md §8 item 7) — LANDED 2026-08-30, commit `d014eb7` (batch G2b).**
+  ~~Reserved from the SPA fallback by Task 4, answered by nothing until `ContentBlock::Image`
+  lands~~ (protocol-amendments-gui.md Ruling B3a; web-client.md §2.3 item 6). The reservation did
+  its job: the route was never answerable with `index.html`, and when the answer arrived it was a
+  `Route::Blob` gated on `Carrier::Bearer` — the carrier `/healthz` already used, no new header
+  vocabulary. The one thing this bullet did not anticipate is what blocked it for a batch: the
+  gateway's HTTP threads had no path to `SessionStore`, ruled by the coordinator as a read-only
+  `hephaestus_server::BlobReader` (`SQLITE_OPEN_READ_ONLY`, WAL, content-addressed immutability),
+  with server-crate.md §2.3 carrying the single-writer exception and spec §4.2 the full account.
 - **Backpressure** (gui.md §5.6, spec §2.5) — an inherited, named gap, not solved here. The fix is
   codex's (bound the gateway's outbound queue and *disconnect* the slow client rather than block or
   grow, `codex-rs/app-server/src/transport.rs:156-168`), and it is not v1's because taking it means

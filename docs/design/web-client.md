@@ -17,14 +17,16 @@ rediscovers — *its v1 UX was built and rejected on first real use, and §5 rec
 The `gateway` crate — listener, auth, embedded assets — is specced separately. §2.3 states only
 the contract this client needs from it, in both directions.
 
-Status: **implemented** (gui.md §8 item 5, landed 2026-08-30). Every objection in
+Status: **implemented** (gui.md §8 item 5, landed 2026-08-30; item 7's client half and the
+`GET /blob/{hash}` accelerator landed the same day — §11.3). Every objection in
 [§12](#12-objections) is closed; [§13](#13-open-questions)'s Q1 and Q7 are struck and Q2–Q6, Q8
 carry their disposition. §4.2's build-stamp comparison is **ruled** (maintainer, 2026-08-30, batch
-G3) — the section below records the ruling and the `build_id` field it added. One item still
-**awaits the maintainer** and is marked as such where the code depends on it: §13 Q5's provisional
-fatal-and-reload *shape* — confirmed in code (batch G3) but not yet in this section's own text,
-which lands in a later batch. Sections amended after the fact carry a dated parenthetical rather
-than being silently rewritten.
+G3) — the section below records the ruling and the `build_id` field it added. §13 Q5's
+fatal-and-reload *shape* is **ruled** as well (maintainer, 2026-08-30, batch G4): the blocked state
+with a manual reload prompt is confirmed as shipped, and §4.2 and §13 Q5 both carry it. **Nothing
+in this spec is now awaiting a ruling with code depending on it** — which was the standing
+condition both items were held under. Sections amended after the fact carry a dated parenthetical
+rather than being silently rewritten.
 
 ---
 
@@ -563,14 +565,20 @@ status "after a model switch, reconnect, or failed org check").
 > batch's job, per the same "recorded gap" discipline `PROTOCOL_VERSION`'s own doc comment states
 > for every other addition beyond a pre-registered list.
 
-**§13 Q5's ruling, and the shape it shipped in.** Q5 is answered — a `schema_version` change
-observed across a reconnect is fatal — and the implementation is at
-`web/src/runtime/supervisor.ts`'s `handleConnected`: on any connection after the first, a changed
-`schema_version` enters the **blocked** state (§4.4 R4) with an honest terminal notice naming
-both numbers, rather than calling `location.reload()` on the user's behalf. That choice — a human
-presses reload; the client never discards their composer text for them — is Task 9's, is marked
-`PROVISIONAL` in the source, and is the **second** item awaiting the maintainer's confirmation.
-Confirmed, it belongs in this section as a ruling; changed, the code changes with it.
+**§13 Q5's ruling, and the shape it shipped in — CONFIRMED (maintainer, 2026-08-30, batch G4).**
+Q5 is answered — a `schema_version` change observed across a reconnect is fatal — and the
+implementation is at `web/src/runtime/supervisor.ts`'s `handleConnected`: on any connection after
+the first, a changed `schema_version` enters the **blocked** state (§4.4 R4) with an honest
+terminal notice naming both numbers and a **manual reload prompt**, rather than calling
+`location.reload()` on the user's behalf. That choice — a human presses reload; the client never
+discards their composer text for them — was Task 9's narrowing of the 2026-08-23 ruling, and the
+maintainer has now confirmed the narrowing **as** the ruling: a terminal blocked state plus a
+manual prompt, never an automatic reload over a half-typed draft. The source says `CONFIRMED`
+where it said `PROVISIONAL` (`web/src/runtime/supervisor.ts`), and §13 Q5 carries the confirmation
+together with the peer evidence behind it — including the one refinement that was considered and
+**not adopted**. *(This paragraph called it "the **second** item awaiting the maintainer's
+confirmation" until 2026-08-30, batch G4. The first was the build-stamp comparison ruled directly
+above; neither is open now, so this section no longer names anything as awaited.)*
 
 ### 4.3 The slot, and the control bypass
 
@@ -1851,12 +1859,14 @@ the ruling stands as written, on better evidence than the comment it came from.
 
 ## 13. Open questions
 
-**Q1 — Where does the daemon's working directory come from?** §6.1 derives it from an existing
-**Status, 2026-08-30 (Task 19).** Q1 and Q7 are **struck** — both were answered by protocol
-changes that landed before this client. Q2 has a measurement behind it and stays deferred. Q3, Q4,
-Q6 and Q8 stay open, each for a stated reason. Q5 is ruled but its *implementation shape* awaits
-the maintainer, alongside §4.2's build-stamp comparison — those two are the only things in this
-spec that code depends on and no ruling covers.
+**Status, 2026-08-30 (Task 19; amended the same day by batch G4).** Q1 and Q7 are **struck** — both
+were answered by protocol changes that landed before this client. Q2 has a measurement behind it
+and stays deferred. Q3, Q4, Q6 and Q8 stay open, each for a stated reason. Q5 is **closed**: the
+ruling and the shape it shipped in are both confirmed (see Q5 below), and §4.2's build-stamp
+comparison was ruled in batch G3. Nothing in this spec is now awaiting a ruling with code depending
+on it. *(This paragraph opened with a truncated duplicate of Q1's heading — "§6.1 derives it from
+an existing" — left behind when Q1 was struck on 2026-08-30; removed here. Q1's real, struck entry
+is immediately below and was never affected.)*
 
 **~~Q1 — Where does the daemon's working directory come from?~~ — STRUCK (2026-08-30).**
 ~~§6.1 derives it from an existing
@@ -1931,15 +1941,35 @@ the tab, refuse to reconnect, show a manual reload control — was offered and n
 losing a half-typed prompt to a background daemon upgrade turns out to bite, that is the fallback,
 and it is a presentation change, not a re-ruling.
 
-> **AWAITING THE MAINTAINER — the ruling is settled, the shipped *shape* is not.** Task 9
-> implemented the fatal half exactly as ruled, and then took the narrower alternative above for
-> the second half: a changed `schema_version` on a reconnect enters the **blocked** state with a
-> terminal notice naming both numbers, and a human presses reload. The client never calls
-> `location.reload()` on the user's behalf, precisely because of the cost this section records —
-> discarding a half-typed prompt without being asked. The source marks it `PROVISIONAL`
-> (`web/src/runtime/supervisor.ts`), and §4.2 carries the same note. **Either the maintainer
-> confirms this and §4.2 gains the ruling, or the forced reload is restored — but it must not
-> stay unruled with code depending on it.**
+> **CONFIRMED (maintainer, 2026-08-30, batch G4) — the ruling stands, and the shipped *shape* is
+> now the ruled shape.** Task 9 implemented the fatal half exactly as ruled, and then took the
+> narrower alternative above for the second half: a changed `schema_version` on a reconnect enters
+> the **blocked** state with a terminal notice naming both numbers and a **manual reload prompt**,
+> and a human presses reload. The client never calls `location.reload()` on the user's behalf,
+> precisely because of the cost this section records — discarding a half-typed prompt without
+> being asked. **The maintainer confirms that narrowing as the ruling: blocked state plus manual
+> prompt, not a forced reload.** The source says `CONFIRMED` where it said `PROVISIONAL`
+> (`web/src/runtime/supervisor.ts`), and §4.2 carries the same confirmation. The condition this
+> entry was held under — "it must not stay unruled with code depending on it" — is discharged.
+>
+> **The peer evidence, and the one refinement considered and NOT adopted.** openclaw is the single
+> harness in this project's research corpus that solves this problem in a shipped browser client,
+> and what it does mostly *agrees* with the shape confirmed here: an ordinary build mismatch seen
+> on its own handshake sets a `controlUiRefreshRequired` flag for the operator to act on
+> (`../openclaw/ui/src/app/overlays.ts:343-357`, comparing `hello.server.buildId` via
+> `controlUiBuildDiffersFrom`) — a prompt, not a navigation. It auto-reloads in exactly one place:
+> `reloadControlUiIfStale` (`../openclaw/ui/src/build-info.ts:19-30`), reached from one call site,
+> `announceVerifiedUpdateInstall` (`../openclaw/ui/src/app/update-success-notice.ts:36-46`) — i.e.
+> only after **the operator themselves** ran a verified update install, and even there it is
+> *guarded*: the outcome the navigation would destroy is written to storage first, so the reloaded
+> document can still report that the update finished. That guarded, operator-initiated auto-reload
+> is the refinement available to this client if a manual prompt ever proves too passive — reload
+> automatically, but only when the human asked for the change and nothing unsent is lost.
+> **Recorded as a possible future refinement; not adopted.** This client has no
+> operator-initiated upgrade path for such a reload to hang off (gui.md §2.4: the bundle and the
+> binary are one artifact, upgraded from outside the tab), so taking it today would mean inventing
+> the trigger as well as the mechanism — and the case it would improve, a background daemon
+> upgrade, is precisely the case openclaw *also* answers with a prompt.
 
 **Q6 — Virtualisation versus find-in-page.** §9's `NOT_PORTED` row for scrollback search rests on
 the browser's own find working, which stops being true the moment the transcript is virtualised.

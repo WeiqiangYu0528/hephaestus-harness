@@ -1777,19 +1777,35 @@ that shipped differently; the full Constraint 25 gate is green.
 
 ## After Task 19
 
-Not part of this plan:
+Not part of this plan. *Dispositions added 2026-08-30 (batch G4), per this file's own closing
+rule: what has since landed is annotated in place rather than deleted, so the reservation and its
+outcome can be read together.*
 
-- **gui.md §8 item 6** — TUI discover-or-start-then-attach. Deliberately after the daemon has been
-  exercised by a second client, not before.
-- **gui.md §8 item 7** — `ContentBlock::Image` + the BLOB table. The day it lands, Task 11's
-  `ContentBlock` total record fails `tsc` and **that failure is the notification** (spec §11.3).
-  What this client needs that day is already reserved: `GET /blob/{hash}` on the same origin,
-  behind the same auth fence (gateway-crate.md §4.2's reserved route,
-  protocol-amendments-gui.md Ruling B3a), then `<img>` sized from the recorded `width`/`height`,
-  plus paste-to-attach. **The client stays wire-only**: the bytes come over HTTP from the daemon it
-  is already talking to, never from a file input path. Note protocol-amendments-gui.md §5.3's
-  binding: an image block arriving without the `Blobs` capability renders an inert placeholder and
-  **fetches nothing**.
+- **~~gui.md §8 item 6~~ — TUI discover-or-start-then-attach. LANDED 2026-08-30, commit `5ad6777`
+  (gateway-crate-plan.md Task 18), not by this plan.** ~~Deliberately after the daemon has been
+  exercised by a second client, not before.~~ The sequencing held exactly as written — the daemon
+  had already been exercised by this client's Playwright suite before the TUI attached to one —
+  and the payoff is measured: `crates/tui/` was untouched by that commit. gateway-crate.md §8.3 is
+  marked implemented; the measurement is recorded in `docs/experiments/README.md`'s GUI row.
+- **~~gui.md §8 item 7~~ — `ContentBlock::Image` + the BLOB table. COMPLETE 2026-08-30 across both
+  halves: the protocol half landed 2026-08-29 (protocol plan), the client half in commit `a803737`
+  (batch G2) and `GET /blob/{hash}` in commit `d014eb7` (batch G2b).** ~~The day it lands, Task 11's
+  `ContentBlock` total record fails `tsc` and **that failure is the notification** (spec §11.3).~~
+  **That prediction inverted** — the variant landed *before* this client, so the build never broke
+  and the client shipped a three-variant total record from day one; spec §11.3 records the
+  inversion. What this client needed was reserved and is now served: `GET /blob/{hash}` on the same
+  origin, behind the same auth fence (gateway-crate.md §4.2, no longer a *reserved* route but an
+  implemented one; protocol-amendments-gui.md Ruling B3a), then `<img>` sized from the recorded
+  `width`/`height`, plus paste-to-attach. **The client stayed wire-only**: the bytes come over HTTP
+  from the daemon it is already talking to, never from a file input path — `web/src/runtime/
+  blobs.ts` is the one permitted `fetch(` site. protocol-amendments-gui.md §5.3's binding holds as
+  written: an image block arriving without the `Blobs` capability renders an inert placeholder and
+  **fetches nothing**. One seam had to be ruled to get there and is recorded rather than assumed:
+  the gateway's HTTP threads had no path to `SessionStore`, and the coordinator ruled a read-only
+  `hephaestus_server::BlobReader` (`SQLITE_OPEN_READ_ONLY`, WAL, content-addressed immutability),
+  with server-crate.md §2.3 carrying the single-writer exception. `blob/put`/`blob/get` moved
+  `NEVER` → `SLOT_BOUND` in `web/src/runtime/methods.ts` (11 + 3 + 6 = 20), which is Task 18's
+  partition mechanism doing its job.
 - **gui.md §8 item 8** — `session/delete`. Adds a method to `Request::METHODS`, so Task 18's
   partition fails until someone puts it in a bucket. That is the design.
 - **gui.md §8 item 9** — diffs, behind their own spec. The seam is named in spec §11.1 and
@@ -2051,3 +2067,9 @@ stamp's determinism, three Playwright flows that landed substituted, weakened or
 the `NOT_PORTED` row that expired into `PORTED` exactly as designed. The result is recorded in
 `docs/experiments/README.md`'s **GUI client (web + daemon)** row, which is honest about what did
 not hold and explicit that gui.md §8 items 6–9 have not run.*
+
+*Amended 2026-08-30, same day (batch G4): items **6 and 7** ran hours later, under
+`gateway-crate-plan.md` Task 18 and batches G2/G2b respectively, so the sentence above is true only
+as of its own writing. The "After Task 19" list carries each item's disposition in place, and the
+experiments row carries a second result block with the current coverage: items 1–7 have run, item
+8's UI half has not, and items 9 and 10 have not started.*

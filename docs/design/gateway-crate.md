@@ -2256,3 +2256,74 @@ hatch — a `--force` that accepts the ambiguity a human has now confirmed is in
 alternate flattening scheme that does not lose information (e.g. hashing, or escaping a literal
 `-` before flattening `/`), or is a permanent refusal the correct v1 answer for a situation that
 is rare in absolute terms even though the character that causes it is not?
+
+**Q12 — An attaching client's `--config` is silently ignored when a daemon is already `Live`, and
+`DaemonRecord` has no field that could catch it. → OPEN. Surfaced by plan Task 18 (2026-08-30) and
+recorded in the experiments README's GUI row by plan Task 19; held by the maintainer, as a §6.2
+record-shape ruling and secondarily a cli-crate.md §4 one.**
+
+`run_attach` (`crates/cli/src/main.rs`) hands `config_path(args)` to **`spawn_daemon` only** — the
+*start* arm of §6.5's discover-or-start loop. On the *attach* arm there is nothing to hand it to:
+the daemon that is already running built its ingredients from whatever `--config` its own
+invocation carried, and the second `hephaestus --config other.toml` in that directory attaches to
+it and says nothing. The user gets a working TUI running under a configuration they did not ask
+for, with no warning and no error.
+
+**This is the first observable configuration-identity mismatch in this design, and §6.2's record
+is the reason it is unobservable.** `DaemonRecord` carries `cwd`, `db`, `endpoint`, `secret`,
+`pid`, `started_at`, `protocol_version`, `schema_version` and `server_version`
+(`crates/gateway/src/registry.rs`). Every one of those exists so a mismatch can be *refused before
+a socket is opened* — §8.3's table and `version_gate` do exactly that for the two version fields,
+and §6.4's `Foreign` classification does it for `cwd` and `db`. There is **no `config` field**, so
+there is no comparison to make and nothing to refuse on. The db divergence a `Foreign` record
+already catches is the same class of problem; the config divergence is the one instance of it the
+record cannot see.
+
+It is also Q1's sharpest instance so far, and worth reading beside it: **Q1's inert flag does
+nothing, and this one does something the operator did not ask for.**
+
+*The question, stated for the ruling:* should `DaemonRecord` gain the config path (or a hash of
+the resolved configuration, since the path alone does not capture `HEPH_OPENAI_*` overlays or a
+file edited since startup) so an attaching client can refuse the way it already refuses a version
+or `db` mismatch; should a mismatch merely *warn* and attach; or is "the daemon owns its
+configuration, and a second client's `--config` is meaningless by construction" the correct v1
+answer, in which case the flag should say so rather than be accepted in silence? Note that any
+answer that compares more than a path has to decide what configuration *identity* means, which is
+a wider ruling than this one field.
+
+**Q13 — A `SIGKILL`ed or `SIGTERM`ed daemon leaves its registry record behind; recovery is by the
+next client's compare-and-delete, not by cleanup. → OPEN as a recorded, accepted gap rather than a
+defect. Surfaced by plan Task 18's own test suite and, independently and first, by the web
+client's Playwright harness (web-client-plan.md W7); recorded 2026-08-30 by plan Task 19; held by
+the maintainer alongside Q9 and Q10, which it compounds.**
+
+`impl Drop for Listener` (`crates/gateway/src/lib.rs`) delegates to `shutdown_idle`, whose
+`registry_removed` guard performs the compare-and-delete on an ordinary exit — Amendment A33's
+closure of the ordinary leak. **A signal bypasses `Drop` entirely**, so a daemon killed with
+`SIGKILL` (uncatchable) or `SIGTERM` (uncaught — this crate installs no handler, and Global
+Constraint 9 refuses the `libc` dependency that a portable one would want) leaves a record naming
+a pid that no longer exists.
+
+The design already recovers from it: §6.5's discover-or-start loop probes, classifies `Stale`, and
+compare-and-deletes before starting a fresh daemon. That path is now pinned by
+`bare_hephaestus_recovers_from_a_sigkilled_daemons_stale_registry_record`
+(`crates/cli/tests/end_to_end.rs`) and by `gui_recovers_from_a_genuinely_stale_registry_record`
+in the same file — and it was hit for real, before either test existed, by the web client's
+Playwright harness, which now clears its own state directory between runs. So the *mechanism* is
+sound and measured. What is recorded here is that it is a **recovery discipline, not cleanup**:
+every client that touches this directory must implement it correctly, and the two independent
+places it has already been rediscovered are the evidence that "the next client will handle it" is
+a real obligation rather than an implementation detail.
+
+It compounds two questions already open. **Q9** is the case where the record's socket still
+answers after `run` returned, so the leaked record does not even classify as `Stale`. **Q10** is
+the inverse — a *live* daemon that is merely paused classifies as `Stale` and gets its record
+deleted out from under it. Q13 is the third route to the same family: **the record does not
+describe reality, and only a client's probe can tell.**
+
+*The question, stated for the ruling:* is next-client compare-and-delete the accepted v1 answer
+(it is what shipped, it is tested, and it costs nothing until a client gets it wrong), or does the
+daemon owe a signal handler — which means either a `libc` dependency Global Constraint 9 refuses
+by name, or a self-pipe over `std::io` — to make the ordinary `SIGTERM` case clean up after
+itself? `SIGKILL` is uncatchable either way, so no answer removes the recovery path; the question
+is only whether the common case should stop relying on it.
