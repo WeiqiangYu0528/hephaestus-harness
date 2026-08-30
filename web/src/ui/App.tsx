@@ -32,6 +32,7 @@ import { BuildStampBanner } from "./BuildStampBanner";
 import { Composer } from "./Composer";
 import { ConnectionBanner } from "./ConnectionBanner";
 import { EmptyState } from "./EmptyState";
+import { modelChipHandlers } from "./ModelChip";
 import { ShortcutSheet } from "./ShortcutSheet";
 import { Sidebar, sidebarHandlers } from "./Sidebar";
 import { StatusBar } from "./StatusBar";
@@ -111,6 +112,15 @@ export function App({ store }: AppProps): ReactElement {
   const activeId = state.entry.kind === "ready" ? state.entry.summary.id : null;
   const activeStatus = sessionStatus(state);
   const sidebar = sidebarHandlers(store);
+  const modelChip = modelChipHandlers(store);
+  // `ui/ModelChip.tsx`'s own gate (Constraint 2): an empty roster here renders no chip at all --
+  // the only `entry.kind` a non-empty roster is ever attached to is `"ready"` (`runtime/entry.ts`'s
+  // `start()` refuses an unserved `Models` capability, or an empty `models/list` reply, before
+  // `entry.kind` can become `"ready"` at all), so this mirrors `imageContext`'s own pattern just
+  // above: the one place that reads `AppState.entry` directly, handing `Composer` an already-
+  // narrowed prop instead of a raw `EntryState` (Constraint 14).
+  const models = state.entry.kind === "ready" ? state.entry.models : [];
+  const currentModelName = state.entry.kind === "ready" ? state.entry.summary.model : "";
   // gui.md §8 item 7 (batch G2): `ui/Transcript.tsx` never imports `Connected`/`Capabilities`/
   // `AppState.blobObjectUrls` itself (Constraint 14) -- this is the one place that reads both
   // and hands the component a narrow, already-decided context instead.
@@ -180,6 +190,9 @@ export function App({ store }: AppProps): ReactElement {
                   onSubmit={handleSubmit}
                   onInterrupt={() => store.dispatch({ type: "interrupt_turn" })}
                   onAttachImage={(image) => store.dispatch({ type: "paste_image", ...image })}
+                  models={models}
+                  currentModelName={currentModelName}
+                  onSwitchModel={modelChip.onSwitchModel}
                 />
               )}
             </>

@@ -107,6 +107,17 @@ test.describe("design screenshots", () => {
     await page.screenshot({ path: join(OUT_DIR, "08-shortcut-sheet.png") });
   });
 
+  test("the model chip, closed and with its popover open", async ({ page, daemon }) => {
+    await page.goto(daemonUrl(daemon));
+    await expect(page.locator("[data-conn]")).toHaveAttribute("data-conn", "connected");
+    const chip = page.locator("[data-model-chip]");
+    await expect(chip).toBeVisible();
+    await page.screenshot({ path: join(OUT_DIR, "09-model-chip-closed.png") });
+    await chip.click();
+    await expect(page.locator("[data-model-menu]")).toBeVisible();
+    await page.screenshot({ path: join(OUT_DIR, "10-model-chip-open.png") });
+  });
+
   // NOT CAPTURED, with a note (addendum's own allowance: "or skip with a note"): the no-provider
   // / no-workspace honest-empty screens (`ui/EmptyState.tsx` via `runtime/entry.ts`'s
   // `entryNoticeFor`) depend on how the DAEMON itself was started (its own cwd, its own provider

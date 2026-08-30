@@ -13,6 +13,8 @@ import type { ClipboardEvent, KeyboardEvent, ReactElement } from "react";
 import { useState } from "react";
 
 import { turnRunningPlaceholder } from "../runtime/store";
+import type { ModelProfileView } from "../wire/generated/ModelProfileView";
+import { ModelChip } from "./ModelChip";
 import { StopButton } from "./StopButton";
 
 /** What a pasted image resolves to before it ever reaches the reducer (gui.md §8 item 7, batch
@@ -95,9 +97,30 @@ export interface ComposerProps {
    * (`runtime/reducer.ts`'s own case), not this component's -- it always calls this the instant
    * it has a decoded image, regardless of connection/capability state. */
   readonly onAttachImage: (image: PastedImage) => void;
+  /** `ui/ModelChip.tsx`'s own gate (Constraint 2): the roster `runtime/entry.ts` fetched at
+   * entry, verbatim -- an empty array (unreachable in practice once `entry.kind === "ready"`,
+   * `ModelChip`'s own doc explains why) renders no chip at all, never a placeholder one. */
+  readonly models: readonly ModelProfileView[];
+  /** `state.entry.summary.model` verbatim (Constraint 10) -- the ONLY place this client reads
+   * "what model is this session on," threaded down from `ui/App.tsx`. */
+  readonly currentModelName: string;
+  /** The confirm strip's own "start new session" button -- dispatches the SAME `switch_model`
+   * `AppEvent` `/model <name>` already produces (`ui/ModelChip.tsx`'s `modelChipHandlers`),
+   * never a second path. */
+  readonly onSwitchModel: (name: string) => void;
 }
 
-export function Composer({ running, canStop, turnRunningSince, onSubmit, onInterrupt, onAttachImage }: ComposerProps): ReactElement {
+export function Composer({
+  running,
+  canStop,
+  turnRunningSince,
+  onSubmit,
+  onInterrupt,
+  onAttachImage,
+  models,
+  currentModelName,
+  onSwitchModel,
+}: ComposerProps): ReactElement {
   const [text, setText] = useState("");
 
   function handlePaste(event: ClipboardEvent<HTMLTextAreaElement>): void {
@@ -171,30 +194,36 @@ export function Composer({ running, canStop, turnRunningSince, onSubmit, onInter
         event.preventDefault();
         submit();
       }}
-      className="flex items-end gap-2 border-t border-forge-600 bg-forge-900 p-3"
+      className="flex flex-col gap-2.5 border-t border-forge-600 bg-forge-900 p-3"
     >
-      {/* The "zero keystrokes of ceremony" Done criterion (Task 10) means the composer IS the
-          landing focus target -- unaffected by Task 13's "no autofocus" ruling, which binds the
-          APPROVAL TAKEOVER's own buttons only (a different component, rendered instead of this
-          one, never alongside it). */}
-      <textarea
-        value={text}
-        onChange={(event) => setText(event.target.value)}
-        onKeyDown={handleKeyDown}
-        onPaste={handlePaste}
-        placeholder={running ? turnRunningPlaceholder(turnRunningSince) : undefined}
-        autoFocus
-        aria-label="message"
-        rows={1}
-        className="forge-scroll max-h-40 min-h-[2.5rem] flex-1 resize-none rounded-sm border border-forge-600 bg-forge-800 px-3 py-2 text-sm text-forge-100 placeholder:text-forge-500 focus-visible:border-ember"
-      />
-      <button
-        type="submit"
-        className="h-10 shrink-0 rounded-sm bg-ember px-4 text-sm font-medium text-forge-950 hover:bg-ember-bright disabled:opacity-40"
-      >
-        Send
-      </button>
-      {canStop ? <StopButton onStop={onInterrupt} /> : null}
+      <div className="flex items-end gap-2">
+        {/* The "zero keystrokes of ceremony" Done criterion (Task 10) means the composer IS the
+            landing focus target -- unaffected by Task 13's "no autofocus" ruling, which binds the
+            APPROVAL TAKEOVER's own buttons only (a different component, rendered instead of this
+            one, never alongside it). */}
+        <textarea
+          value={text}
+          onChange={(event) => setText(event.target.value)}
+          onKeyDown={handleKeyDown}
+          onPaste={handlePaste}
+          placeholder={running ? turnRunningPlaceholder(turnRunningSince) : undefined}
+          autoFocus
+          aria-label="message"
+          rows={1}
+          className="forge-scroll max-h-40 min-h-[2.5rem] flex-1 resize-none rounded-sm border border-forge-600 bg-forge-800 px-3 py-2 text-sm text-forge-100 placeholder:text-forge-500 focus-visible:border-ember"
+        />
+        <button
+          type="submit"
+          className="h-10 shrink-0 rounded-sm bg-ember px-4 text-sm font-medium text-forge-950 hover:bg-ember-bright disabled:opacity-40"
+        >
+          Send
+        </button>
+        {canStop ? <StopButton onStop={onInterrupt} /> : null}
+      </div>
+      {/* The tray's lower row (the approved design's own placement) -- `ModelChip` itself
+          returns `null` on an empty roster (Constraint 2), so this row simply does not exist
+          at all in that case, rather than rendering an empty gap. */}
+      <ModelChip models={models} currentModelName={currentModelName} onSwitchModel={onSwitchModel} />
     </form>
   );
 }
