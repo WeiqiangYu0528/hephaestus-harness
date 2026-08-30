@@ -252,8 +252,20 @@ export class ChatLog {
     return this.itemsArr.length === 0;
   }
 
-  /** Append one local item at the tail. */
+  /** Append one local item at the tail -- EXCEPT a `notice` whose text is identical to the
+   * CURRENT last item's, which does nothing (Fix 2a, the live no-provider-daemon report: a
+   * client re-sending the same request against a still-provider-less daemon was stacking one
+   * identical notice line per send, forever, with nothing to collapse them). Scoped to
+   * `notice` only: `warning` carries per-event detail callers rely on seeing every occurrence
+   * of (spec §5.4), and every other kind already has its own in-place resolution mechanism
+   * (tool-card resolution, streaming growth, echo reconciliation) that a blanket tail-dedup
+   * would only get in the way of. A DIFFERENT text always appends normally, even at the tail
+   * -- this is exact-text dedup, never kind-based throttling. */
   push(item: ChatItem): void {
+    const last = this.itemsArr[this.itemsArr.length - 1];
+    if (item.kind === "notice" && last?.kind === "notice" && last.text === item.text) {
+      return;
+    }
     this.itemsArr.push(item);
   }
 

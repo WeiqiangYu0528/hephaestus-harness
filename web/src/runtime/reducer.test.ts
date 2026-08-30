@@ -1658,6 +1658,30 @@ describe("reattachment (spec §4.5 item 5, §4.6): initialize (already done) -> 
   });
 });
 
+describe("Fix 2b: retry_entry -- the no-provider banner's 'Check again' button reuses the T16 reconnect-restart path", () => {
+  it("from no_provider, restarts the entry sequence exactly like a reconnect that never reached ready", () => {
+    const noProvider: AppState = { ...readyState(), entry: { kind: "no_provider" } };
+    const [after, effects] = update(noProvider, { type: "retry_entry" });
+    expect(effects).toEqual([{ type: "send_request", body: { method: "models/list", params: {} } }]);
+    expect(after.entry).toEqual({ kind: "awaiting_models" });
+    expect(after.pendingIntent).toBeNull();
+  });
+
+  it("is a no-op with no connected handshake to restart against", () => {
+    const noHandshake: AppState = { ...initialState(), entry: { kind: "no_provider" } };
+    expect(noHandshake.connected).toBeNull();
+    const [after, effects] = update(noHandshake, { type: "retry_entry" });
+    expect(effects).toEqual([]);
+    expect(after.entry).toEqual({ kind: "no_provider" });
+  });
+
+  it("is a no-op once the entry sequence has already reached ready (honesty over convenience, Constraint 10)", () => {
+    const [after, effects] = update(readyState(), { type: "retry_entry" });
+    expect(effects).toEqual([]);
+    expect(after.entry).toEqual(readyState().entry);
+  });
+});
+
 describe("Global Constraint 7 extended to the sidebar/new/model chains: the entry sequence itself counts as slot-busy", () => {
   it("switch_session/new_session/close_session all refuse while the entry sequence is still in flight", () => {
     const midEntry: AppState = { ...initialState(), entry: { kind: "awaiting_sessions", models: [model()] } };

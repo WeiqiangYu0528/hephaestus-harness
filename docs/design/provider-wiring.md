@@ -495,6 +495,23 @@ providers exactly as before, and discovery never runs, never overrides, and neve
 an explicit config. Discovery is a fallback *author* of the config the user would have
 written, not a second configuration system.
 
+**Reopened, 2026-08-30: discovery also re-runs post-startup, not just once at process start.**
+The maintainer hit this live: a daemon started before `ollama serve` (or before a key was
+exported into ITS own environment) stayed provider-less for its ENTIRE life under the original
+ruling above, because `cli`'s `load_config` ran this ladder exactly once, at startup. "Run
+Ollama locally" in the no-provider hint was therefore a lie of omission the moment the process
+was already up — starting Ollama afterward changed nothing until the next restart, and every
+repeated `turn/submit` (or `models/list`) just stacked another identical error. The fix:
+`hephaestus_server::dispatch`'s `models/list` handler re-runs this SAME ladder
+(`discover_config`, unchanged) immediately before answering, but only when the CURRENT roster
+is empty (`RediscoveringNoProviders`, `cli`'s production no-config `AgentIngredients` — see
+`crates/server/src/dispatch.rs`'s `AgentIngredients::rediscover`). Nothing above changes: the
+ladder, the ordering, the synthesis rule, and "explicit beats discovered" all still hold
+exactly as written — an explicitly-configured build (`LiveIngredients`) never has an empty
+roster, so it is never even consulted. This is a dispatch-side calling change only; `discover`/
+`discover_config` themselves gained no new parameter and no new behavior (see this module's own
+doc, `crates/core/src/discovery.rs`, for the full rationale).
+
 > **Ruling: the discovery ladder, in order; every source found is merged into one synthesized
 > `AgentConfig`.**
 >

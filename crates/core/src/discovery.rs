@@ -17,6 +17,22 @@
 //! Like the rest of `core`, this module reads no file and no environment variable itself
 //! (`ingredients.rs`'s discipline): the environment arrives as an injected lookup function
 //! and the network as the [`Transport`] seam, so every test here is a pure fixture test.
+//!
+//! **This ladder now also runs post-startup, 2026-08-30 (provider-wiring.md §3.9's own
+//! amendment).** Originally `cli` ran [`discover`]/[`discover_config`] exactly once, at process
+//! startup (`load_config`): a daemon that started before `ollama serve`, or before a key was
+//! exported into ITS environment, stayed provider-less for its entire life, so the startup
+//! hint's "run Ollama locally" was a lie of omission once the process was already up, and every
+//! later `turn/submit` (or `models/list`) just stacked another identical error. The fix does
+//! not touch this module at all — `discover`/`discover_config` are unchanged, still pure
+//! fixture-tested functions of an injected env/transport — it lives entirely on the calling
+//! side, in `hephaestus_server::dispatch`: `RediscoveringNoProviders` (`cli`'s production
+//! no-config `AgentIngredients`) calls `discover_config` again from
+//! `AgentIngredients::rediscover`, which dispatch's `models/list` handler runs immediately
+//! before answering whenever the current roster is empty. Explicit configuration is untouched
+//! by this: `LiveIngredients`'s roster is never empty, so a configured daemon never re-probes
+//! — explicit still beats discovered, discovery just gets more than one chance when nothing
+//! was ever configured.
 
 use std::collections::BTreeMap;
 

@@ -160,6 +160,48 @@ describe("tool-card resolution", () => {
   });
 });
 
+describe("notice dedup (Fix 2a: a still-provider-less daemon must not stack one identical notice per send)", () => {
+  it("appending a notice whose text equals the current last item's text does nothing", () => {
+    const log = new ChatLog();
+    log.push({ kind: "notice", text: "no provider is configured" });
+    log.push({ kind: "notice", text: "no provider is configured" });
+    log.push({ kind: "notice", text: "no provider is configured" });
+    expect(log.items()).toEqual([{ kind: "notice", text: "no provider is configured" }]);
+  });
+
+  it("a DIFFERENT notice text still appends normally", () => {
+    const log = new ChatLog();
+    log.push({ kind: "notice", text: "no provider is configured" });
+    log.push({ kind: "notice", text: "still checking…" });
+    expect(log.items()).toEqual([
+      { kind: "notice", text: "no provider is configured" },
+      { kind: "notice", text: "still checking…" },
+    ]);
+  });
+
+  it("the same text appends again once a DIFFERENT item has intervened -- this is tail dedup, not a permanent ban on the text", () => {
+    const log = new ChatLog();
+    log.push({ kind: "notice", text: "no provider is configured" });
+    log.push({ kind: "notice", text: "still checking…" });
+    log.push({ kind: "notice", text: "no provider is configured" });
+    expect(log.items()).toEqual([
+      { kind: "notice", text: "no provider is configured" },
+      { kind: "notice", text: "still checking…" },
+      { kind: "notice", text: "no provider is configured" },
+    ]);
+  });
+
+  it("a warning with the same text as the last notice is NOT deduped -- scoped to notice/notice only", () => {
+    const log = new ChatLog();
+    log.push({ kind: "notice", text: "same text" });
+    log.push({ kind: "warning", text: "same text" });
+    expect(log.items()).toEqual([
+      { kind: "notice", text: "same text" },
+      { kind: "warning", text: "same text" },
+    ]);
+  });
+});
+
 describe("streaming", () => {
   it("test 5: Delta::ToolArgs changes nothing", () => {
     const log = new ChatLog();

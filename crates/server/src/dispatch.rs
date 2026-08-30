@@ -6,6 +6,18 @@
 //! `handle` remains as the `Vec` collector over it — the pure-function testing story
 //! (spec §6.4.1) — while `transport::serve` passes a closure over its writer-thread channel
 //! so frames leave the process the moment they exist (spec §6.4.2/§6.4.3).
+//!
+//! **One exception, 2026-08-30 (provider-wiring.md §3.9, reopened):** `models/list` on a
+//! provider-less build (`AgentIngredients::roster` currently empty) re-runs provider discovery
+//! before answering, through `AgentIngredients::rediscover` — the one call site in this file
+//! that may block on real network IO. It runs only when nothing was ever configured (an
+//! explicitly-configured build's roster is never empty, so this is never even reached), the
+//! probes are the same short-timeout ones `cli` already issues at startup
+//! (`hephaestus_core::discovery_transport`), and every ingredients test double — including
+//! [`NoProvidersConfigured`] itself — keeps the trait's default `rediscover` (a no-op,
+//! `None`), so every existing `handle` test in this module stays exactly as pure as this doc's
+//! first paragraph claims. Only [`RediscoveringNoProviders`], `cli`'s production no-config
+//! ingredients, overrides it.
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
@@ -34,7 +46,7 @@ use hephaestus_core::{
     Agent, AgentConfig, AllowlistPolicy, Approver, CacheObservation, DenyingApprover, Dialect,
     EventSink, Policy, PrefixWitness, Provider, ProviderError, ProviderEvent, ProviderStream,
     RequestParams, SessionConfig, ShapedRequest, ShapingDiagnostics, SinkError, StorageFailure,
-    Tool, Usage,
+    Tool, Transport, Usage, discover_config, discovery_transport,
 };
 // `RecordingApprover` is now purely a test double: the production seam (`EchoIngredients`)
 // wires `DenyingApprover` (core spec §3.2/§6, amendment 98514da). Only `EmptyResponseIngredients`
@@ -94,6 +106,31 @@ pub trait AgentIngredients: Send + Sync {
     /// state (tui-crate.md §5.7), never a fabricated list. Answers `models/list`
     /// (protocol-amendments-gui.md §4.3, plan Task 9).
     fn roster(&self) -> Vec<ModelProfileView>;
+
+    /// Re-runs discovery, for dispatch's `models/list` handler to call immediately before
+    /// answering — but ONLY when [`roster`](AgentIngredients::roster) is currently empty
+    /// (provider-wiring.md §3.9's discovery ladder, reopened 2026-08-30 to also run
+    /// post-startup). Before this, discovery ran exactly once, at `cli` startup: a daemon
+    /// started before `ollama serve` (or before a key was exported into ITS environment)
+    /// stayed provider-less for its whole life, so "run Ollama locally" in the no-provider
+    /// hint was a lie of omission once the process was already up, and every repeated
+    /// `models/list` (or `turn/submit`) just stacked another identical error.
+    ///
+    /// `Some` swaps dispatch's ingredients for the returned build; the SAME `models/list` call
+    /// answers with the fresh roster from it. `None` means discovery still finds nothing right
+    /// now. An explicitly-configured build's roster is never empty (`LiveIngredients::roster`
+    /// always carries at least the default profile), so this is never even consulted once a
+    /// provider is configured — explicit still beats discovered, discovery just gets another
+    /// chance when nothing was ever configured.
+    ///
+    /// Default: never rediscovers. Every ingredients type in this file's own tests, and
+    /// [`NoProvidersConfigured`] itself, keep this default — only [`RediscoveringNoProviders`]
+    /// (`cli`'s production no-config build) overrides it, so `Server::handle`'s documented
+    /// "no IO" testing story (this file's module doc) is unaffected everywhere except that one
+    /// production type.
+    fn rediscover(&self) -> Option<Box<dyn AgentIngredients>> {
+        None
+    }
 }
 
 /// The default `AgentIngredients`: every `turn/submit` fails with a clear, honest message
@@ -135,6 +172,110 @@ impl AgentIngredients for NoProvidersConfigured {
     /// instead of being offered a model that can never run — never a fabricated list.
     fn roster(&self) -> Vec<ModelProfileView> {
         vec![]
+    }
+
+    // `rediscover` is deliberately left at the trait default (never rediscovers): this type
+    // is also the seam every pure-`handle` unit test in this module builds servers on
+    // (`test_server()` and friends), and those must never start doing real network IO.
+    // `RediscoveringNoProviders`, just below, is `cli`'s production stand-in that DOES.
+}
+
+/// The injectable environment-lookup seam [`RediscoveringNoProviders`] re-probes against —
+/// its own named alias so `clippy::type_complexity` has nothing to flag about repeating this
+/// `Box<dyn Fn(&str) -> Option<String> + Send + Sync>` shape between the struct field and its
+/// test-injection constructor.
+type EnvLookup = Box<dyn Fn(&str) -> Option<String> + Send + Sync>;
+
+/// `cli`'s production provider-less `AgentIngredients` (server-crate.md/CLAUDE.md's
+/// zero-config discovery paragraph, provider-wiring.md §3.9 amended 2026-08-30): identical to
+/// [`NoProvidersConfigured`] — every `turn/submit` fails loudly, the roster is honestly empty
+/// — except it ALSO re-runs the discovery ladder in [`AgentIngredients::rediscover`], so a
+/// daemon started with no provider picks one up the moment a client asks `models/list` again,
+/// instead of staying provider-less for the daemon's whole life. This is the bug this type
+/// fixes: discovery previously ran only once, at `cli` startup (`load_config`), so starting
+/// Ollama — or exporting a key into the ALREADY-RUNNING daemon's environment, which cannot
+/// happen for a key but is exactly the Ollama case — changed nothing until the next restart.
+///
+/// `NoProvidersConfigured` itself is deliberately left untouched (its own doc, just above):
+/// this type exists ONLY for `cli::server_for`'s "no explicit config, and discovery found
+/// nothing at startup" branch — the daemon that spec §3.9's own hint ("run Ollama locally,
+/// set a key, or write the file") is talking to.
+pub struct RediscoveringNoProviders {
+    /// The environment lookup `rediscover` re-probes against — real (`std::env::var`) in
+    /// production ([`RediscoveringNoProviders::new`]); a fixed table in tests, the same
+    /// injectable-env seam `core::discover` itself is tested with
+    /// (`crates/core/src/discovery.rs`'s `env_of`).
+    env: EnvLookup,
+    /// The transport `rediscover` re-probes over — a real short-timeout
+    /// [`discovery_transport`] in production; a scripted fixture in tests, mirroring
+    /// `core::discovery`'s own `FakeTransport`.
+    transport: Box<dyn Transport + Send + Sync>,
+}
+
+impl RediscoveringNoProviders {
+    /// The production build: the real environment and a real short-timeout discovery
+    /// transport — the same thin real-IO wrapper shape as `cli::config::load` over
+    /// `load_with_env` (this crate has no direct `env`/`Transport` access of its own to wrap
+    /// otherwise; `hephaestus_core::discover_config` is the injectable core it wraps).
+    pub fn new() -> Self {
+        RediscoveringNoProviders {
+            env: Box::new(|key| std::env::var(key).ok()),
+            transport: Box::new(discovery_transport()),
+        }
+    }
+
+    /// Test/injection constructor — the same injectable-env/`Transport` seam
+    /// `core::discover` itself is tested with, so this type's re-discovery path is provable
+    /// without real IO. `#[cfg(test)]`: this module's own tests are the only callers, and
+    /// `crates/cli` cannot reach it anyway (boundary-restricted off `hephaestus-core`, and
+    /// this is not re-exported for production use).
+    #[cfg(test)]
+    fn with_env_and_transport(env: EnvLookup, transport: Box<dyn Transport + Send + Sync>) -> Self {
+        RediscoveringNoProviders { env, transport }
+    }
+}
+
+impl Default for RediscoveringNoProviders {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl AgentIngredients for RediscoveringNoProviders {
+    fn build(
+        &self,
+        _cwd: &Path,
+        model: &str,
+    ) -> Result<
+        (
+            Vec<Box<dyn Provider>>,
+            Vec<Box<dyn Tool>>,
+            Box<dyn Policy>,
+            Box<dyn Approver>,
+            SessionConfig,
+        ),
+        String,
+    > {
+        Err(format!(
+            "no provider is configured for model {model:?} — start Ollama, set \
+             ANTHROPIC_API_KEY or OPENAI_API_KEY, or write ./hephaestus.toml, then ask \
+             models/list again"
+        ))
+    }
+
+    /// The honest empty roster, exactly as [`NoProvidersConfigured::roster`] — see that doc.
+    fn roster(&self) -> Vec<ModelProfileView> {
+        vec![]
+    }
+
+    /// Runs the SAME ladder `cli`'s startup `load_config` runs (`hephaestus_core::discover_config`,
+    /// provider-wiring.md §3.9), over this instance's own env/transport. Warnings (a keyed
+    /// source whose listing failed) are dropped here rather than surfaced: this is a quiet
+    /// background retry on an existing connection, not the one-time startup report `cli`
+    /// already prints to stderr before any client could be connected to hear about it.
+    fn rediscover(&self) -> Option<Box<dyn AgentIngredients>> {
+        let (cfg, _warnings) = discover_config(self.env.as_ref(), self.transport.as_ref());
+        cfg.map(|cfg| Box::new(LiveIngredients::new(cfg)) as Box<dyn AgentIngredients>)
     }
 }
 
@@ -1325,12 +1466,25 @@ impl Server {
 
             // Asked *before* any session exists (spec §4.1's Ruling D1): no store access, no
             // session — just the ingredients this build was constructed with.
-            Request::ListModels {} => emit(ok(
-                Some(id),
-                Response::Models {
-                    models: self.ingredients.roster(),
-                },
-            )),
+            //
+            // Fix, 2026-08-30 (provider-wiring.md §3.9's discovery ladder, reopened): when the
+            // CURRENT roster is empty — provider-less — re-run discovery before answering
+            // (`AgentIngredients::rediscover`'s own doc has the full rationale). A configured
+            // build's roster is never empty, so this never touches one: explicit still beats
+            // discovered, discovery just gets to run more than once now.
+            Request::ListModels {} => {
+                if self.ingredients.roster().is_empty()
+                    && let Some(fresh) = self.ingredients.rediscover()
+                {
+                    self.ingredients = fresh;
+                }
+                emit(ok(
+                    Some(id),
+                    Response::Models {
+                        models: self.ingredients.roster(),
+                    },
+                ))
+            }
 
             Request::SubmitTurn { session, content } => {
                 self.dispatch_submit_turn(id, session, content, emit)
@@ -2795,11 +2949,11 @@ mod tests {
 
     use hephaestus_core::{Dialect, ProviderProfile, Timeouts};
     use hephaestus_events::{
-        ApprovalDecision, AssistantMessage, CompactionStrategy, ContentBlock, DrainMode, EventBody,
-        JournalEvent, Lane, LatencyPhase, MetricSample, Preamble, SessionEndReason, SteerChannel,
-        SteerItemId, StepId, StopReason, SurfaceEvent, SurfaceKey, SurfaceRange, SyntheticReason,
-        SystemPrompt, Timestamp, ToolCallId, ToolCallRef, ToolOutcome, TurnEndReason, TurnId,
-        TurnTrigger, UserMessage, UserOrigin, validate,
+        ApprovalDecision, AssistantMessage, CompactionStrategy, ContentBlock, DrainMode, ErrorClass,
+        EventBody, JournalEvent, Lane, LatencyPhase, MetricSample, Preamble, SessionEndReason,
+        SteerChannel, SteerItemId, StepId, StopReason, SurfaceEvent, SurfaceKey, SurfaceRange,
+        SyntheticReason, SystemPrompt, Timestamp, ToolCallId, ToolCallRef, ToolOutcome,
+        TurnEndReason, TurnId, TurnTrigger, UserMessage, UserOrigin, validate,
     };
     use hephaestus_protocol::{ApprovalId, Capability, RepairAction};
 
@@ -2930,6 +3084,184 @@ mod tests {
                 "NoProvidersConfigured must advertise an empty roster, got {models:?}"
             ),
             other => panic!("expected Models, got {other:?}"),
+        }
+    }
+
+    /// A `Transport` whose per-URL response table can be edited BETWEEN `models/list` calls —
+    /// `core::discovery`'s own `FakeTransport` (`crates/core/src/discovery.rs`) scripts one
+    /// fixed shape per test; the tests below need the SAME server's SECOND re-probe to see a
+    /// source the FIRST one could not (the maintainer starting Ollama in between), so the
+    /// table itself has to be mutable through a handle the test keeps.
+    #[derive(Clone)]
+    struct ScriptedDiscoveryTransport {
+        responses: Arc<Mutex<BTreeMap<String, String>>>,
+    }
+
+    impl ScriptedDiscoveryTransport {
+        fn new() -> Self {
+            ScriptedDiscoveryTransport {
+                responses: Arc::new(Mutex::new(BTreeMap::new())),
+            }
+        }
+
+        fn set(&self, url: &str, body: &str) {
+            self.responses
+                .lock()
+                .unwrap()
+                .insert(url.to_string(), body.to_string());
+        }
+    }
+
+    impl Transport for ScriptedDiscoveryTransport {
+        fn post_sse(
+            &self,
+            _url: &str,
+            _headers: &[(&str, String)],
+            _body: &[u8],
+            _provider: &str,
+        ) -> Result<Box<dyn std::io::BufRead + Send>, ProviderError> {
+            panic!("discovery must never POST");
+        }
+
+        fn get_json(
+            &self,
+            url: &str,
+            _headers: &[(&str, String)],
+            provider: &str,
+        ) -> Result<String, ProviderError> {
+            self.responses
+                .lock()
+                .unwrap()
+                .get(url)
+                .cloned()
+                .ok_or_else(|| ProviderError {
+                    class: ErrorClass::Transport,
+                    provider: provider.to_string(),
+                    message: "connection refused".to_string(),
+                    status: None,
+                    retry_after_ms: None,
+                })
+        }
+    }
+
+    /// An env lookup over a fixed table — `core::discovery`'s own `env_of` shape
+    /// (`crates/core/src/discovery.rs`): no test in this workspace reads the real environment.
+    fn fake_env(pairs: &[(&str, &str)]) -> EnvLookup {
+        let table: BTreeMap<String, String> = pairs
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
+        Box::new(move |key: &str| table.get(key).cloned())
+    }
+
+    /// Fix 1, test 1 (the maintainer's live-bug report): a provider-less daemon's
+    /// `models/list` re-probes discovery before answering (`AgentIngredients::rediscover`) but
+    /// STAYS honestly empty while nothing is reachable — proving the re-probe never fabricates
+    /// a roster, and answers cleanly, when discovery finds nothing on repeated calls.
+    #[test]
+    fn provider_less_daemon_answers_models_list_empty_while_rediscovery_still_fails() {
+        let ingredients = RediscoveringNoProviders::with_env_and_transport(
+            fake_env(&[]),
+            Box::new(ScriptedDiscoveryTransport::new()),
+        );
+        let mut server = Server::with_ingredients(
+            SessionStore::open(Path::new(":memory:"), Box::new(FixedClock::new(1_000))).unwrap(),
+            Box::new(ingredients),
+            Box::new(hephaestus_core::FixedClock::new(0)),
+        );
+        server.handle(initialize(1));
+
+        for id in 2..=3 {
+            let out = server.handle(msg(id, Request::ListModels {}));
+            match expect_result(&out) {
+                Response::Models { models } => assert!(
+                    models.is_empty(),
+                    "still nothing reachable — must stay the honest empty roster, got \
+                     {models:?}"
+                ),
+                other => panic!("expected Models, got {other:?}"),
+            }
+        }
+    }
+
+    /// Fix 1, test 2: the SAME server, once a fake discovery source starts answering BETWEEN
+    /// two `models/list` calls (a local Ollama starting is exactly this — the daemon's own
+    /// environment does not change, only what is reachable at `127.0.0.1:11434` does),
+    /// rebuilds its ingredients from the fresh roster — proving dispatch actually SWAPS
+    /// `self.ingredients`, not just reads a fresh roster once and discards it — and the
+    /// rebuilt ingredients can build real per-turn parts for a subsequent session, where the
+    /// old `RediscoveringNoProviders` could only ever return its hard `Err`.
+    ///
+    /// Stops at `build()` succeeding rather than driving a real turn to completion: this
+    /// crate's own test suite never opens a real socket (every other test drives a fake
+    /// `Provider`), and `LiveIngredients::build` is documented LAZY — no IO until
+    /// `Provider::stream` is called — so `build()` returning `Ok` is exactly the seam that
+    /// used to fail hard, and is as far as a hermetic test can honestly prove.
+    #[test]
+    fn provider_less_daemon_rediscovers_and_serves_once_a_source_appears() {
+        let transport = ScriptedDiscoveryTransport::new();
+        let ingredients = RediscoveringNoProviders::with_env_and_transport(
+            fake_env(&[]),
+            Box::new(transport.clone()),
+        );
+        let mut server = Server::with_ingredients(
+            SessionStore::open(Path::new(":memory:"), Box::new(FixedClock::new(1_000))).unwrap(),
+            Box::new(ingredients),
+            Box::new(hephaestus_core::FixedClock::new(0)),
+        );
+        server.handle(initialize(1));
+
+        let still_nothing = server.handle(msg(2, Request::ListModels {}));
+        match expect_result(&still_nothing) {
+            Response::Models { models } => assert!(models.is_empty(), "nothing reachable yet"),
+            other => panic!("expected Models, got {other:?}"),
+        }
+
+        // The maintainer's own repro: `ollama serve` starts, in the daemon's own environment,
+        // AFTER the daemon was already running and had already answered empty once.
+        transport.set(
+            "http://127.0.0.1:11434/v1/models",
+            r#"{"data":[{"id":"qwen3:8b"}]}"#,
+        );
+
+        let now_live = server.handle(msg(3, Request::ListModels {}));
+        let models = match expect_result(&now_live) {
+            Response::Models { models } => models,
+            other => panic!("expected Models, got {other:?}"),
+        };
+        assert_eq!(
+            models,
+            vec![ModelProfileView {
+                name: "qwen3:8b".to_string(),
+                model_tag: "qwen3:8b".to_string(),
+                dialect: "openai".to_string(),
+                base_url: "http://127.0.0.1:11434".to_string(),
+            }],
+            "the roster must reflect the freshly discovered source, not the old empty one"
+        );
+
+        // `session/create` against the newly discovered model, then the exact seam
+        // `dispatch_submit_turn` calls (line-for-line: `self.ingredients.build(cwd, model)`,
+        // this file's own `Request::SubmitTurn` handler) — proving a subsequent session AND
+        // turn construction genuinely work now, not just that `roster()` looks different.
+        let out = server.handle(msg(
+            4,
+            Request::CreateSession {
+                cwd: "/repo".to_string(),
+                model: "qwen3:8b".to_string(),
+                parent: None,
+                forked_from: None,
+            },
+        ));
+        match expect_result(&out) {
+            Response::SessionCreated { summary } => assert_eq!(summary.model, "qwen3:8b"),
+            other => panic!("expected SessionCreated, got {other:?}"),
+        }
+        match server.ingredients.build(Path::new("/repo"), "qwen3:8b") {
+            Ok(_) => {}
+            Err(e) => panic!(
+                "the rebuilt ingredients must build real per-turn parts now, got Err({e})"
+            ),
         }
     }
 

@@ -61,7 +61,7 @@ use hephaestus_gateway::registry::{self, DaemonRecord, Discovery, RegistryError}
 use hephaestus_gateway::{GatewayConfig, GatewayError, Listener};
 use hephaestus_server::SystemClock as StoreClock;
 use hephaestus_server::{
-    AgentConfig, CoreSystemClock, LiveIngredients, NoProvidersConfigured, Server, SessionStore,
+    AgentConfig, CoreSystemClock, LiveIngredients, RediscoveringNoProviders, Server, SessionStore,
     serve, serve_stdio,
 };
 
@@ -520,7 +520,7 @@ fn print_help() {
 /// `discovered:` lines, discovery warnings, and the no-provider hint all land on a normal
 /// stderr. A `--config` the user pointed at (or the default `./hephaestus.toml`, if present
 /// but broken) that fails to parse is a mistake worth stopping for, not a silent fallback
-/// to discovery or `NoProvidersConfigured` — that's why this returns `Err(ExitCode::FAILURE)`
+/// to discovery or `RediscoveringNoProviders` — that's why this returns `Err(ExitCode::FAILURE)`
 /// instead of degrading.
 fn load_config(config_flag: Option<&Path>) -> Result<Option<AgentConfig>, ExitCode> {
     let outcome = config::load_or_discover(
@@ -568,14 +568,18 @@ fn load_config(config_flag: Option<&Path>) -> Result<Option<AgentConfig>, ExitCo
 /// production server runs under `serve`'s reader/writer split, so every `hephaestus`
 /// subcommand (`serve`, `repl`, `tui`) honestly advertises `v1_with_controls` — `Steering`
 /// and `Approvals` served, `Compaction` not. The ingredients are a real `LiveIngredients`
-/// when `cfg` is `Some` (a provider was configured), otherwise `NoProvidersConfigured` — the
-/// no-config case already handled (hint printed) by `load_config` before this is called; on
-/// such a build every `turn/submit` fails loudly, while the control methods still answer
-/// their typed idle errors (`NoActiveTurn` / `-32007`) rather than a false `not_yet_served`.
+/// when `cfg` is `Some` (a provider was configured), otherwise `RediscoveringNoProviders` —
+/// the no-config case already handled (hint printed) by `load_config` before this is called;
+/// on such a build every `turn/submit` fails loudly UNTIL a `models/list` re-discovery finds a
+/// provider (`RediscoveringNoProviders::rediscover`, provider-wiring.md §3.9 amended
+/// 2026-08-30 — fixes a daemon started with no provider staying provider-less forever, since
+/// discovery previously ran only here, once, at startup), while the control methods always
+/// answer their typed idle errors (`NoActiveTurn` / `-32007`) rather than a false
+/// `not_yet_served`.
 fn server_for(store: SessionStore, cfg: Option<AgentConfig>, workspace: PathBuf) -> Server {
     let ingredients: Box<dyn hephaestus_server::AgentIngredients> = match cfg {
         Some(cfg) => Box::new(LiveIngredients::new(cfg)),
-        None => Box::new(NoProvidersConfigured),
+        None => Box::new(RediscoveringNoProviders::new()),
     };
     let mut server = Server::with_controls(store, ingredients, Box::new(CoreSystemClock));
     // gui.md §7.6, spec §4.6 (Task 9): every production server echoes its own project

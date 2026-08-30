@@ -209,7 +209,14 @@ export function App({ store }: AppProps): ReactElement {
             // nothing ever reads. No `ApprovalTakeover` branch here: an approval cannot exist
             // without a session, and none of these three states has one.
             <>
-              <EmptyState notice={entryNotice} compact />
+              <EmptyState
+                notice={entryNotice}
+                compact
+                // Fix 2b: "Check again" only for `no_provider` -- `no_workspace`/`failed` have
+                // no daemon-side re-probe to retry (`runtime/reducer.ts`'s own `retry_entry`
+                // doc). Reuses the T16 reconnect-restart path, not a new sequence.
+                onCheckAgain={state.entry.kind === "no_provider" ? () => store.dispatch({ type: "retry_entry" }) : undefined}
+              />
               <Transcript items={state.chat.items()} imageContext={imageContext} />
               {composer}
             </>

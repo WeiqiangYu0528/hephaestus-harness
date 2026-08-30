@@ -76,7 +76,12 @@ listed live from each (docs/design/provider-wiring.md §3.9). `./hephaestus.toml
 `HEPH_OPENAI_*` override discovery: explicit beats discovered, and within explicit config the
 `HEPH_OPENAI_BASE_URL` / `HEPH_OPENAI_MODEL` / `HEPH_OPENAI_API_KEY` overlay follows
 env > file > default (the default `[provider]` profile only). Only when discovery also finds
-nothing does the server start with no provider configured. Named `[models.<name>]` tables in
+nothing does the server start with no provider configured — and even then it keeps trying:
+`models/list` on such a daemon re-runs discovery before answering (`AgentIngredients::rediscover`,
+`crates/server/src/dispatch.rs`, provider-wiring.md §3.9 reopened 2026-08-30), so starting
+Ollama (or exporting a key) after the daemon is already up is picked up the next time anything
+asks for the roster, not only on the next restart. A daemon started WITH an explicit config
+never re-probes — explicit still beats discovered. Named `[models.<name>]` tables in
 `hephaestus.toml` define the `/model` roster (discovered models fill it the same way); a
 session's model is fixed at creation — `/model` starts a new session.
 The REPL has no line editing by design — run it under `rlwrap` for history.
@@ -189,8 +194,12 @@ degraded case: broken transcripts poison the log and the cache.
 ### Server and client
 
 `server::dispatch::Server::handle` is a pure `(state, frame) -> Vec<frames>` function: no IO,
-no threads, so the whole protocol is testable without a socket. `transport.rs` is only NDJSON
-framing. `SessionStore` is the single writer and the only holder of the `rusqlite::Connection`.
+no threads, so the whole protocol is testable without a socket. One narrow exception, 2026-08-30:
+`models/list` on a provider-less production build (`RediscoveringNoProviders`) may run one
+bounded local re-discovery probe before answering (`AgentIngredients::rediscover`'s own doc,
+`crates/server/src/dispatch.rs`) — every ingredients type in this crate's own tests keeps the
+trait's default no-op, so every existing `handle` test stays exactly as pure as this sentence
+claims. `transport.rs` is only NDJSON framing. `SessionStore` is the single writer and the only holder of the `rusqlite::Connection`.
 A `Server` serves **N connections from one dispatch thread**, not one client per process — that
 ruling was reopened and superseded 2026-08-23 (`docs/design/server-crate.md` §10 Q1,
 `docs/design/protocol-amendments-gui.md` §1): "N connections" means N reader threads, N writer

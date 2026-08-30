@@ -17,9 +17,17 @@ export interface EmptyStateProps {
    * (`noComposerNotice`, still this component's sole caller when the pane truly has nothing
    * else to show, still centered exactly as before -- `compact` defaults to `false`). */
   readonly compact?: boolean;
+  /** Fix 2b: renders a "Check again" button beside the sentence, dispatching
+   * `{ type: "retry_entry" }` (`runtime/reducer.ts`). `undefined` -- the default, at every call
+   * site except `ui/App.tsx`'s `no_provider` one -- renders no button at all: `no_workspace`/
+   * `failed` have nothing a click could fix, and the OTHER call site (`noComposerNotice`) is
+   * not about a provider at all. `ui/App.tsx` is the one place that decides which
+   * `EntryNotice` this is, mirroring how it already narrows `models`/`currentModelName`
+   * (Constraint 14: this component itself never inspects `EntryState`). */
+  readonly onCheckAgain?: (() => void) | undefined;
 }
 
-export function EmptyState({ notice, compact = false }: EmptyStateProps): ReactElement {
+export function EmptyState({ notice, compact = false, onCheckAgain }: EmptyStateProps): ReactElement {
   return (
     <section
       aria-label="empty-state"
@@ -33,6 +41,15 @@ export function EmptyState({ notice, compact = false }: EmptyStateProps): ReactE
       <div className={compact ? undefined : "max-w-md text-center"}>
         <span aria-hidden="true" className="mb-4 inline-block h-2.5 w-2.5 rounded-full bg-forge-500" />
         <p className="text-balance text-forge-300">{notice.sentence}</p>
+        {onCheckAgain !== undefined ? (
+          <button
+            type="button"
+            onClick={onCheckAgain}
+            className="mt-3 rounded-sm border border-forge-500/60 px-2 py-1 text-xs font-medium tracking-wide text-forge-300 uppercase hover:bg-forge-500/10"
+          >
+            Check again
+          </button>
+        ) : null}
       </div>
     </section>
   );

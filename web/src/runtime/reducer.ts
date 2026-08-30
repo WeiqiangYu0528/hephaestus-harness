@@ -316,6 +316,15 @@ export type AppEvent =
   | { readonly type: "control_reply"; readonly method: string; readonly outcome: Outcome }
   /** The Retry-now button's intent (spec §8.4's `cannot_connect` sentence). */
   | { readonly type: "retry_now" }
+  /** Fix 2b: the no-provider banner's "Check again" button (`ui/EmptyState.tsx`) -- pairs with
+   * the daemon-side fix (`AgentIngredients::rediscover`, server-crate.md) that makes retrying
+   * actually useful: starting Ollama after the daemon is already up now changes what
+   * `models/list` answers, but only once something asks again. Deliberately NOT a new
+   * sequence: this reuses the EXACT reconnect-time restart the `"connected"` case below already
+   * runs when `entry.kind !== "ready"` (Task 16) -- `start(state.connected)` -- triggered by a
+   * click instead of a fresh handshake. A no-op when there is no handshake to restart against
+   * (`state.connected === null`) or the sequence has already reached `"ready"`. */
+  | { readonly type: "retry_entry" }
   /** A sidebar row click, or `Enter` on the (Task 17-deferred) session switcher (spec §6.2):
    * `stream/unsubscribe` -> `session/resume` -> `stream/subscribe`, sequential
    * (`crates/tui/src/app.rs:558-579`, ported). Switching to the session already on screen is a
@@ -1651,6 +1660,22 @@ export function update(state: AppState, event: AppEvent): [AppState, Effect[]] {
         return [applied, []];
       }
       return [{ ...applied, connection: { type: "connecting" } }, [{ type: "reconnect" }]];
+    }
+
+    case "retry_entry": {
+      const applied = { ...state, appliedCount: state.appliedCount + 1 };
+      if (state.connected === null || state.entry.kind === "ready") {
+        // Honesty over convenience (Constraint 10), same stance as `retry_now` just above:
+        // nothing to restart without a handshake, and a `"ready"` sequence has nothing left to
+        // retry (the button that dispatches this only ever renders for `entry.kind ===
+        // "no_provider"`, but this reducer never trusts the UI alone to enforce that).
+        return [applied, []];
+      }
+      // The EXACT restart the `"connected"` case below runs for a reconnect that never reached
+      // `"ready"` (Task 16) -- `start()` re-issues `models/list` fresh, and this time
+      // `AgentIngredients::rediscover` (server-crate.md) may answer with a real roster.
+      const [entryState, requests] = start(state.connected);
+      return [{ ...applied, entry: entryState, pendingIntent: null }, requestEffects(requests)];
     }
 
     case "switch_session": {
