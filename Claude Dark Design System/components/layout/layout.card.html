@@ -1,0 +1,32 @@
+<!-- @dsCard group="Components" viewport="700x560" name="Layout" subtitle="" -->
+<!DOCTYPE html><html lang="en"><head><meta charset="UTF-8"><link rel="stylesheet" href="../../styles.css">
+<script src="https://unpkg.com/react@18.3.1/umd/react.development.js" integrity="sha384-hD6/rw4ppMLGNu3tX5cjIb+uRZ7UkRJ6BPkLpg4hAu/6onKUg4lLsHAs9EBPT82L" crossorigin="anonymous"></script>
+<script src="https://unpkg.com/react-dom@18.3.1/umd/react-dom.development.js" integrity="sha384-u6aeetuaXnQ38mYT8rp6sbXaQe3NL9t+IBXmnYxwkUI2Hw4bsp2Wvmx4yRQF1uAm" crossorigin="anonymous"></script>
+<script src="https://unpkg.com/@babel/standalone@7.29.0/babel.min.js" integrity="sha384-m08KidiNqLdpJqLq95G/LEi8Qvjl/xUYll3QILypMoQ65QorJ9Lvtp2RXYGBFj1y" crossorigin="anonymous"></script>
+<script src="../../_ds_bundle.js"></script>
+<style>body{padding:16px}.row{display:flex;flex-wrap:wrap;gap:12px;align-items:flex-start}.lbl{font:500 10.5px var(--font-label);text-transform:uppercase;letter-spacing:.06em;color:var(--text-muted);margin-bottom:6px}</style>
+</head><body><div id="root"></div><script type="text/babel">
+const { Sidebar, Hero, Section, Subhead, Grid, Card, Shell, Footer, Callout } = window.ClaudeDarkDesignSystem_2f5b4d;
+const items=[{id:'hook',label:'01 · Why a new FS?'},{id:'arch',label:'02 · Read path'},{id:'chunks',label:'03 · Chunk size'},{id:'repl',label:'04 · Replication'}];
+ReactDOM.createRoot(document.getElementById('root')).render(
+  <div style={{position:'relative',height:520,overflow:'hidden',border:'1px solid var(--border-subtle)',borderRadius:8}}>
+    <div style={{position:'absolute',inset:0,transform:'scale(.62)',transformOrigin:'top left',width:'161%',height:'161%'}}>
+      <Sidebar brand={"GFS\nInteractive Notes"} items={items} done={['hook']} current="arch" />
+      <div style={{marginLeft:'var(--sidebar-w)'}}>
+        <Hero kicker="Interactive companion · Lecture 3" title="The Google File System, from first principles"
+          subs={["A failure simulator, a read path you click through step by step, and a split-brain you can trigger yourself. Built to be played with, not read."]}
+          sources={<>Sourced from <code className="inline">l-gfs.txt</code> and Ghemawat et al., <i>The Google File System</i> (SOSP ’03).</>} />
+        <Shell>
+          <Section first id="hook" eyebrow="01 — Why does Google need its own filesystem?" title="Component failure is the norm, not the exception"
+            lede="GFS runs on thousands of ordinary machines — not because Google couldn’t afford better, but because at that scale something is always broken.">
+            <Grid cols={2}><Card>Few, huge files — millions of files, each often 100 MB or larger.</Card><Card>Appends, not overwrites — once written, files are mostly read and appended to.</Card></Grid>
+            <Subhead>Traditional assumptions, thrown out</Subhead>
+            <Callout><b>From the paper:</b> fault tolerance and automatic recovery aren’t nice-to-haves here — they’re the entire point.</Callout>
+          </Section>
+          <Footer>Built from <code className="inline">l-gfs.txt</code> and the GFS paper (SOSP ’03).</Footer>
+        </Shell>
+      </div>
+    </div>
+  </div>
+);
+</script></body></html>

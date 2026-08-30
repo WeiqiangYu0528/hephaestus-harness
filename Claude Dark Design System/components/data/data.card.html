@@ -1,0 +1,41 @@
+<!-- @dsCard group="Components" viewport="700x430" name="Data" subtitle="" -->
+<!DOCTYPE html><html lang="en"><head><meta charset="UTF-8"><link rel="stylesheet" href="../../styles.css">
+<script src="https://unpkg.com/react@18.3.1/umd/react.development.js" integrity="sha384-hD6/rw4ppMLGNu3tX5cjIb+uRZ7UkRJ6BPkLpg4hAu/6onKUg4lLsHAs9EBPT82L" crossorigin="anonymous"></script>
+<script src="https://unpkg.com/react-dom@18.3.1/umd/react-dom.development.js" integrity="sha384-u6aeetuaXnQ38mYT8rp6sbXaQe3NL9t+IBXmnYxwkUI2Hw4bsp2Wvmx4yRQF1uAm" crossorigin="anonymous"></script>
+<script src="https://unpkg.com/@babel/standalone@7.29.0/babel.min.js" integrity="sha384-m08KidiNqLdpJqLq95G/LEi8Qvjl/xUYll3QILypMoQ65QorJ9Lvtp2RXYGBFj1y" crossorigin="anonymous"></script>
+<script src="../../_ds_bundle.js"></script>
+<style>body{padding:16px}.row{display:flex;flex-wrap:wrap;gap:12px;align-items:flex-start}.lbl{font:500 10.5px var(--font-label);text-transform:uppercase;letter-spacing:.06em;color:var(--text-muted);margin-bottom:6px}</style>
+</head><body><div id="root"></div><script type="text/babel">
+const { StatCard, StatRow, StatGrid, BarChart, DataTable, CodeBlock, Tok, PullQuote } = window.ClaudeDarkDesignSystem_2f5b4d;
+ReactDOM.createRoot(document.getElementById('root')).render(
+  <div>
+    <StatRow>
+      <StatCard label="Chunk size" value="64 MB" />
+      <StatCard label="Chunks for 16 TB" value="250,000" />
+      <StatCard label="Metadata at the master" value="16 MB" tone="good" />
+      <StatCard label="Metadata at 1 MB chunks" value="1.0 GB" tone="bad" />
+    </StatRow>
+    <div style={{display:'grid',gridTemplateColumns:'1fr 1fr',gap:20,alignItems:'start'}}>
+      <div>
+        <div className="lbl">BarChart</div>
+        <BarChart labelWidth={150} rows={[{label:'Serial crawl',value:9.2,display:'9.2 s'},{label:'One goroutine per page',value:1.1,display:'1.1 s'},{label:'Unbounded fan-out',value:2.6,display:'2.6 s',tone:'bad'}]} />
+        <div className="lbl" style={{marginTop:16}}>StatGrid — small</div>
+        <StatGrid cols={3}>
+          <StatCard size="sm" label="Chunkservers" value="227" />
+          <StatCard size="sm" label="Files" value="737 k" />
+          <StatCard size="sm" label="Used space" value="18 TB" />
+        </StatGrid>
+      </div>
+      <div>
+        <div className="lbl">CodeBlock</div>
+        <CodeBlock label="crawler.go — one goroutine per page">
+{''}<Tok kind="kw">for</Tok>{' _, u := '}<Tok kind="kw">range</Tok>{' urls {\n  '}<Tok kind="kw">go</Tok>{' '}<Tok kind="fn">fetch</Tok>{'(u, &wg)  '}<Tok kind="cmt">// wg.Wait() below</Tok>{'\n}'}
+        </CodeBlock>
+        <div className="lbl">DataTable</div>
+        <DataTable rowHeaders columns={['','Write','Record append']} rows={[['Serial success','defined','defined interspersed'],['Concurrent success','consistent but undefined','defined interspersed'],['Failure','inconsistent','inconsistent']]} />
+        <PullQuote cite="Ghemawat, Gobioff & Leung (SOSP ’03)">Component failures are the norm rather than the exception.</PullQuote>
+      </div>
+    </div>
+  </div>
+);
+</script></body></html>

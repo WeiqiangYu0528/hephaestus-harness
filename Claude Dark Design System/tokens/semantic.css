@@ -1,0 +1,29 @@
+/* Semantic aliases — prefer these in components. */
+:root{
+  --surface-page: var(--bg);
+  --surface-card: var(--bg-raise);
+  --surface-well: var(--code-bg);      /* code, insets, hover fill */
+  --surface-hover: var(--code-bg);
+
+  --text-body: var(--ink);
+  --text-strong: var(--ink-strong);
+  --text-muted: var(--ink-muted);
+  --text-accent: var(--accent);
+  --text-on-accent: var(--bg);
+
+  --border-subtle: var(--rule);
+  --border-strong: var(--rule-strong);
+  --border-focus: var(--accent);
+
+  --state-good: var(--good);
+  --state-bad: var(--bad);
+
+  /* tinted fills: the house pattern is color-mix over the raised surface */
+  --tint-accent: color-mix(in srgb, var(--accent) 12%, var(--bg-raise));
+  --tint-good: color-mix(in srgb, var(--good) 14%, var(--bg-raise));
+  --tint-bad: color-mix(in srgb, var(--bad) 14%, var(--bg-raise));
+
+  --font-display: var(--font-serif); /* headings + big numbers */
+  --font-ui: var(--font-sans);
+  --font-label: var(--font-mono);    /* eyebrows, labels, data */
+}

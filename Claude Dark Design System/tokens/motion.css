@@ -1,0 +1,18 @@
+/* Motion — short, linear-ish, no bounce. Transforms are rare and tiny. */
+:root{
+  --dur-fast: .15s; /* @kind other */
+  --dur-base: .2s; /* @kind other */
+  --dur-slow: .3s; /* @kind other */
+  --dur-move: .55s; /* @kind other */
+  --ease: ease; /* @kind other */
+  --ease-linear: linear; /* @kind other */
+  --lift-press: scale(1.06); /* @kind other */
+}
+@media (prefers-reduced-motion: reduce){
+  :root{
+    --dur-fast:.01ms; /* @kind other */
+    --dur-base:.01ms; /* @kind other */
+    --dur-slow:.01ms; /* @kind other */
+    --dur-move:.01ms; /* @kind other */
+  }
+}

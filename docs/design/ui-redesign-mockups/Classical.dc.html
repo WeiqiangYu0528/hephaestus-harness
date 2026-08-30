@@ -1,0 +1,110 @@
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Cormorant+Garamond:wght@400;600&family=Lora:ital,wght@0,400;0,600;1,400&display=swap">
+  <style>
+    body { margin: 0; font-family: "Lora", system-ui, serif; background: #f3f2f2; }
+    a { color: #b68235; text-underline-offset: 3px; } a:hover { color: #a06f24; }
+    .heading { font-family: "Cormorant Garamond", system-ui, serif; font-weight: 600; letter-spacing: -0.015em; }
+    .mono { font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace; }
+  </style>
+</helmet>
+<div style="width: 1280px; height: 860px; background: #f3f2f2; display: flex; overflow: hidden; color: #201f1d; font-size: 15px; line-height: 1.55;">
+
+  <div style="width: 264px; flex-shrink: 0; border-right: 1px solid rgba(32,31,29,0.16); display: flex; flex-direction: column;">
+    <div class="heading" style="font-size: 22px; padding: 22px 20px 14px 20px;">Hephaestus</div>
+    <div class="heading" style="margin: 0 16px 18px 16px; border: 1px solid rgba(32,31,29,0.16); border-radius: 4px; padding: 9px 14px; font-size: 14px; text-align: center;">+ New session</div>
+    <div style="display: flex; flex-direction: column;">
+      <div style="border-left: 2px solid #b68235; padding: 11px 16px 11px 15px; display: flex; flex-direction: column; gap: 3px;">
+        <span style="font-size: 14px; font-weight: 600;">harness-research</span>
+        <span style="font-size: 11px; color: rgba(32,31,29,0.55); font-feature-settings: 'tnum';">just now · 3 turns · a41c09e2</span>
+      </div>
+      <div style="height: 1px; background: rgba(32,31,29,0.16); margin: 0 16px;"></div>
+      <div style="padding: 11px 16px 11px 17px; display: flex; flex-direction: column; gap: 3px;">
+        <span style="font-size: 14px; color: rgba(32,31,29,0.7);">hephaestus</span>
+        <span style="font-size: 11px; color: rgba(32,31,29,0.45); font-feature-settings: 'tnum';">2h ago · 11 turns</span>
+      </div>
+      <div style="height: 1px; background: rgba(32,31,29,0.16); margin: 0 16px;"></div>
+      <div style="padding: 11px 16px 11px 17px; display: flex; flex-direction: column; gap: 3px;">
+        <span style="font-size: 14px; color: rgba(32,31,29,0.7);">knowledge_base</span>
+        <span style="font-size: 11px; color: rgba(32,31,29,0.45); font-feature-settings: 'tnum';">yesterday · 5 turns</span>
+      </div>
+      <div style="height: 1px; background: rgba(32,31,29,0.16); margin: 0 16px;"></div>
+    </div>
+  </div>
+
+  <div style="flex: 1; display: flex; flex-direction: column; min-width: 0;">
+    <div style="display: flex; align-items: center; gap: 27.6px; padding: 13.8px 27.6px; border-bottom: 1px solid rgba(32,31,29,0.16);">
+      <span class="heading" style="font-size: 19px; margin-right: auto;">harness-research</span>
+      <span style="display: inline-flex; align-items: center; border: 1px solid #b68235; color: #b68235; border-radius: 3px; padding: 3px 10px; font-size: 11px; letter-spacing: 0.02em;">ready</span>
+      <span style="font-size: 14px; color: rgba(32,31,29,0.7);">Status</span>
+      <span style="font-size: 14px; color: rgba(32,31,29,0.7);">Help</span>
+    </div>
+
+    <div style="flex: 1; overflow: hidden; display: flex; justify-content: center;">
+      <div style="width: 690px; padding: 27.6px 0; display: flex; flex-direction: column; gap: 18.4px;">
+        <div style="font-size: 11px; color: rgba(32,31,29,0.55);">Session started · model local · 6 tools</div>
+
+        <div style="align-self: flex-end; max-width: 76%; display: flex; flex-direction: column; gap: 4.6px; align-items: flex-end;">
+          <span style="font-size: 10px; letter-spacing: 0.1em; text-transform: uppercase; color: #b68235;">You</span>
+          <div style="border: 1px solid rgba(32,31,29,0.16); border-radius: 4px; padding: 9.2px 13.8px; font-size: 15px;">run the suite and fix whatever fails</div>
+        </div>
+
+        <div style="border-left: 1px solid rgba(32,31,29,0.16); padding-left: 13.8px; display: flex; flex-direction: column; gap: 4.6px;">
+          <span style="font-size: 10px; letter-spacing: 0.1em; text-transform: uppercase; color: rgba(32,31,29,0.55); font-feature-settings: 'tnum';">Thought for 12 s</span>
+          <span style="font-size: 13px; font-style: italic; color: rgba(32,31,29,0.55);">Five crates in the workspace — nextest first, then bisect the failures…</span>
+        </div>
+
+        <div style="text-align: justify; font-size: 15px;">Running the suite first — then I'll take the failures one by one.</div>
+
+        <div style="display: flex; flex-direction: column; gap: 9.2px; padding: 13.8px; border: 1px solid rgba(32,31,29,0.16); border-radius: 4px;">
+          <div style="display: flex; justify-content: space-between; align-items: center;">
+            <span style="font-size: 10px; letter-spacing: 0.1em; text-transform: uppercase; color: #b68235;">Run 01 — Bash</span>
+            <span style="display: inline-flex; align-items: center; background: #fff3e4; color: #5a3b0a; border-radius: 3px; padding: 3px 10px; font-size: 11px; font-feature-settings: 'tnum';">running · 12 s</span>
+          </div>
+          <span class="mono" style="font-size: 13px;">cargo nextest run</span>
+        </div>
+
+        <div style="display: flex; flex-direction: column; gap: 9.2px; padding: 13.8px; border: 1px solid rgba(32,31,29,0.16); border-radius: 4px;">
+          <div style="display: flex; justify-content: space-between; align-items: center;">
+            <span style="font-size: 10px; letter-spacing: 0.1em; text-transform: uppercase; color: #b68235;">Run 02 — Bash</span>
+            <span style="font-size: 11px; color: rgba(32,31,29,0.5); font-feature-settings: 'tnum';">exit 0 · 2 m 21 s</span>
+          </div>
+          <span style="font-size: 14px; font-feature-settings: 'tnum';"><span style="font-weight: 600;">1878</span> passed · <span style="font-weight: 600; color: #7d5411;">2</span> failed</span>
+        </div>
+
+        <div style="display: flex; justify-content: space-between; align-items: center; padding: 9.2px 13.8px; border: 1px solid rgba(32,31,29,0.16); border-radius: 4px;">
+          <span class="mono" style="font-size: 12px;">web/src/runtime/reducer.ts</span>
+          <span style="font-size: 12px; font-feature-settings: 'tnum';"><span style="color: #7d5411; font-weight: 600;">+34</span> <span style="color: rgba(32,31,29,0.5);">−12</span></span>
+        </div>
+
+        <div style="text-align: justify; font-size: 15px;">Both failures were the stale turn-count guard; fixed, and the suite is green.</div>
+      </div>
+    </div>
+
+    <div style="display: flex; justify-content: center; border-top: 1px solid rgba(32,31,29,0.16);">
+      <div style="width: 690px; padding: 13.8px 0 18.4px 0; display: flex; flex-direction: column; gap: 9.2px;">
+        <div style="display: flex; align-items: flex-end; gap: 9.2px;">
+          <div style="flex: 1; border: 1px solid rgba(32,31,29,0.16); border-radius: 4px; padding: 10px 12px; min-height: 36px; font-size: 14px; font-style: italic; color: rgba(32,31,29,0.45);">Ask the agent anything…</div>
+          <div class="heading" style="border: 1px solid #b68235; color: #b68235; border-radius: 4px; padding: 9.2px 16.5px; font-size: 14px; flex-shrink: 0;">Send</div>
+        </div>
+        <div style="display: flex; align-items: center; gap: 9.2px;">
+          <span style="display: inline-flex; align-items: center; gap: 6px; border: 1px solid #b68235; color: #b68235; border-radius: 3px; padding: 3px 10px; font-size: 11px;">local · qwen3.8:27b-mlx ▾</span>
+          <span style="font-size: 11px; color: rgba(32,31,29,0.45);">model — fixed for this session</span>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+</x-dc>
+<script data-dc-script data-props='{"$preview": {"width": 1280, "height": 860}}'>
+class Component extends DCLogic {}
+</script>
+</body>
+</html>

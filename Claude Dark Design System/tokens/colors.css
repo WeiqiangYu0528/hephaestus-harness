@@ -1,0 +1,36 @@
+/* Base palette — warm dark "paper at night". Every value copied from the source artifacts. */
+:root{
+  color-scheme: dark;
+
+  /* surfaces */
+  --bg:#131210;         /* page */
+  --bg-raise:#1A1917;   /* cards, boxes, chips */
+  --code-bg:#1E1C19;    /* code, wells, inset panels */
+
+  /* ink */
+  --ink:#E7E3DA;        /* body */
+  --ink-strong:#F5F2EB; /* headings, emphasis, values */
+  --ink-muted:#A29B8F;  /* secondary, labels, captions */
+
+  /* lines */
+  --rule:#2C2A26;
+  --rule-strong:#423E38;
+
+  /* accent — terracotta */
+  --accent:#E08A5E;
+  --accent-hover:#F0A47C;
+
+  /* semantic status */
+  --good:#B3BE7A;
+  --bad:#E08585;
+
+  /* selection */
+  --selection:#3A322A;
+
+  /* syntax */
+  --code-kw:#E08A5E;
+  --code-fn:#8AB4D6;
+  --code-str:#B3BE7A;
+  --code-cmt:var(--ink-muted);
+  --code-num:#C99FD1;
+}

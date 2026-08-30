@@ -1,0 +1,34 @@
+<!-- @dsCard group="Components" viewport="700x420" name="Learning" subtitle="" -->
+<!DOCTYPE html><html lang="en"><head><meta charset="UTF-8"><link rel="stylesheet" href="../../styles.css">
+<script src="https://unpkg.com/react@18.3.1/umd/react.development.js" integrity="sha384-hD6/rw4ppMLGNu3tX5cjIb+uRZ7UkRJ6BPkLpg4hAu/6onKUg4lLsHAs9EBPT82L" crossorigin="anonymous"></script>
+<script src="https://unpkg.com/react-dom@18.3.1/umd/react-dom.development.js" integrity="sha384-u6aeetuaXnQ38mYT8rp6sbXaQe3NL9t+IBXmnYxwkUI2Hw4bsp2Wvmx4yRQF1uAm" crossorigin="anonymous"></script>
+<script src="https://unpkg.com/@babel/standalone@7.29.0/babel.min.js" integrity="sha384-m08KidiNqLdpJqLq95G/LEi8Qvjl/xUYll3QILypMoQ65QorJ9Lvtp2RXYGBFj1y" crossorigin="anonymous"></script>
+<script src="../../_ds_bundle.js"></script>
+<style>body{padding:16px}.row{display:flex;flex-wrap:wrap;gap:12px;align-items:flex-start}.lbl{font:500 10.5px var(--font-label);text-transform:uppercase;letter-spacing:.06em;color:var(--text-muted);margin-bottom:6px}</style>
+</head><body><div id="root"></div><script type="text/babel">
+const { MCQ, FlipCard, PrincipleCard, Accordion, Grid } = window.ClaudeDarkDesignSystem_2f5b4d;
+function Demo(){
+  const [pick,setPick]=React.useState(1); const [flip,setFlip]=React.useState(true); const [open,setOpen]=React.useState(['primary']);
+  return <div style={{display:'grid',gridTemplateColumns:'1fr 1fr',gap:18,alignItems:'start'}}>
+    <div>
+      <div className="lbl">MCQ — answered</div>
+      <MCQ question="Two servers both believe they are leader for term 7. What must have gone wrong?"
+        options={['A server voted twice in one term','Nothing — that is legal in Raft','The network partitioned']} correct={0} chosen={pick}
+        explanation="One vote per server per term makes two majorities in a single term impossible; a partition alone cannot cause it."
+        onChoose={setPick} />
+      <div className="lbl" style={{marginTop:16}}>Accordion</div>
+      <Accordion items={[{id:'primary',title:'The primary crashes mid-write',body:<ol style={{margin:'6px 0 0',paddingLeft:20}}><li>The lease expires — no new one is granted.</li><li>The coordinator promotes a replica.</li><li>Clients retry and get the new primary.</li></ol>},{id:'net',title:'The network partitions the primary'}]} openIds={open} onToggle={(id)=>setOpen(o=>o.includes(id)?o.filter(x=>x!==id):[...o,id])} />
+    </div>
+    <div>
+      <div className="lbl">FlipCard — front / flipped</div>
+      <Grid cols={2}>
+        <FlipCard height={150} front="Why 64 MB chunks?" back="Keeps master metadata in RAM and cuts client round trips." />
+        <FlipCard height={150} flipped={flip} onFlip={()=>setFlip(f=>!f)} flag="Gotcha" front="Does record append guarantee no duplicates?" back="No. It guarantees at-least-once, so readers must tolerate duplicates and padding." />
+      </Grid>
+      <div className="lbl" style={{marginTop:16}}>PrincipleCard</div>
+      <PrincipleCard title="Separate control flow from data flow" tags={['GFS','MapReduce','Raft']}>Ask the coordinator where the bytes are; never move the bytes through it. One metadata server can then serve thousands of data movers.</PrincipleCard>
+    </div>
+  </div>;
+}
+ReactDOM.createRoot(document.getElementById('root')).render(<Demo/>);
+</script></body></html>

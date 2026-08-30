@@ -1,0 +1,12 @@
+<!-- @dsCard group="Brand" viewport="700x170" name="Interaction states" subtitle="Hover fills with the well colour; selection turns accent" -->
+<!DOCTYPE html><html lang="en"><head><meta charset="UTF-8"><link rel="stylesheet" href="../styles.css">
+<style>body{padding:16px;font:400 var(--fs-xs)/var(--lh-ui) var(--font-ui)}.sw{border-radius:6px;border:1px solid var(--border-subtle)}.n{font:500 10.5px var(--font-label);color:var(--text-muted);text-transform:uppercase;letter-spacing:.05em}.v{font:500 11px var(--font-label);color:var(--text-muted)}.t{font:600 12.5px var(--font-ui);color:var(--text-strong)}.grid{display:grid;gap:10px}</style>
+</head><body><div style="display:flex;gap:12px;flex-wrap:wrap;align-items:center">
+<button style="font:600 var(--fs-xs) var(--font-sans);background:var(--accent);color:var(--bg);border:1px solid var(--accent);border-radius:6px;padding:9px 15px">Solid · rest</button>
+<button style="font:600 var(--fs-xs) var(--font-sans);background:var(--accent-hover);color:var(--bg);border:1px solid var(--accent-hover);border-radius:6px;padding:9px 15px">Solid · hover</button>
+<button style="font:600 var(--fs-xs) var(--font-sans);background:transparent;color:var(--ink);border:1px solid var(--rule);border-radius:6px;padding:9px 15px">Ghost · rest</button>
+<button style="font:600 var(--fs-xs) var(--font-sans);background:var(--code-bg);color:var(--ink);border:1px solid var(--rule-strong);border-radius:6px;padding:9px 15px">Ghost · hover</button>
+<button style="font:600 var(--fs-xs) var(--font-sans);background:var(--code-bg);color:var(--accent);border:1px solid var(--accent);border-radius:6px;padding:9px 15px">Ghost · active</button>
+<button style="font:600 var(--fs-xs) var(--font-sans);background:var(--accent);color:var(--bg);border:1px solid var(--accent);border-radius:6px;padding:9px 15px;opacity:.4">Disabled</button>
+</div>
+<div class="v" style="margin-top:10px">No press-down transform on buttons. Focus is <code class="inline">2px solid var(--accent)</code> with 2px offset. Disabled is opacity .4 — never a greyed palette.</div></body></html>

@@ -1,0 +1,13 @@
+/* Corners, borders, elevation. Almost everything is a 1px rule; shadow is reserved for floating UI. */
+:root{
+  --radius: 8px;        /* cards, panels, code blocks */
+  --radius-sm: 6px;     /* buttons, inputs, small chips */
+  --radius-xs: 4px;     /* inline code, badges */
+  --radius-pill: 999px; /* tags, pills, chips */
+
+  --border-width: 1px;
+  --border-width-strong: 2px;  /* emphasised node boxes */
+  --border-accent: 3px;        /* callout left edge */
+
+  --shadow-float: 0 8px 24px rgba(0,0,0,.18); /* toast only */
+}

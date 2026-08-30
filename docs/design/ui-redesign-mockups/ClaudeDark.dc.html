@@ -1,0 +1,115 @@
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Source+Serif+4:opsz,wght@8..60,400;8..60,600;8..60,700&display=swap">
+  <style>
+    body { margin: 0; font-family: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; background: #131210; }
+    a { color: #E08A5E; } a:hover { color: #F0A47C; }
+    .serif { font-family: "Source Serif 4", ui-serif, "Iowan Old Style", Palatino, Georgia, serif; }
+    .mono { font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace; }
+  </style>
+</helmet>
+<div style="width: 1280px; height: 860px; background: #131210; display: flex; overflow: hidden; color: #E7E3DA; font-size: 15px; line-height: 1.45;">
+
+  <div style="width: 240px; flex-shrink: 0; border-right: 1px solid #2C2A26; display: flex; flex-direction: column;">
+    <div class="serif" style="font-size: 21px; font-weight: 600; letter-spacing: -0.014em; color: #F5F2EB; padding: 22px 20px 16px 20px;">Hephaestus</div>
+    <div style="margin: 0 16px 20px 16px; border: 1px solid #423E38; border-radius: 6px; padding: 8px 14px; font-size: 13px; color: #E7E3DA; text-align: center;">+ New session</div>
+    <div class="mono" style="font-size: 12px; letter-spacing: 0.09em; text-transform: uppercase; color: #A29B8F; padding: 0 20px 8px 20px;">Sessions</div>
+    <div style="display: flex; flex-direction: column; gap: 8px; padding: 0 12px;">
+      <div style="background: #312720; border: 1px solid #E08A5E; border-radius: 8px; padding: 10px 12px; display: flex; flex-direction: column; gap: 4px;">
+        <span style="font-size: 13px; font-weight: 600; color: #F5F2EB;">harness-research</span>
+        <span class="mono" style="font-size: 11px; color: #A29B8F;">just now · 3 turns · a41c09e2</span>
+      </div>
+      <div style="background: #1A1917; border: 1px solid #2C2A26; border-radius: 8px; padding: 10px 12px; display: flex; flex-direction: column; gap: 4px;">
+        <span style="font-size: 13px; color: #E7E3DA;">hephaestus</span>
+        <span class="mono" style="font-size: 11px; color: #A29B8F;">2h ago · 11 turns</span>
+      </div>
+      <div style="background: #1A1917; border: 1px solid #2C2A26; border-radius: 8px; padding: 10px 12px; display: flex; flex-direction: column; gap: 4px;">
+        <span style="font-size: 13px; color: #E7E3DA;">knowledge_base</span>
+        <span class="mono" style="font-size: 11px; color: #A29B8F;">yesterday · 5 turns</span>
+      </div>
+    </div>
+  </div>
+
+  <div style="flex: 1; display: flex; flex-direction: column; min-width: 0;">
+    <div style="display: flex; align-items: center; justify-content: space-between; padding: 14px 28px; border-bottom: 1px solid #2C2A26;">
+      <span class="serif" style="font-size: 19px; font-weight: 600; letter-spacing: -0.014em; color: #F5F2EB;">harness-research</span>
+      <div style="display: flex; align-items: center; gap: 16px;">
+        <span class="mono" style="background: #2F3025; border: 1px solid #B3BE7A; color: #B3BE7A; border-radius: 999px; padding: 3px 12px; font-size: 11px; letter-spacing: 0.05em; text-transform: uppercase;">ready</span>
+        <span class="mono" style="font-size: 12px; letter-spacing: 0.05em; text-transform: uppercase; color: #A29B8F;">status · help</span>
+      </div>
+    </div>
+
+    <div style="flex: 1; overflow: hidden; display: flex; justify-content: center;">
+      <div style="width: 700px; padding: 24px 0; display: flex; flex-direction: column; gap: 16px;">
+        <div class="mono" style="font-size: 12px; letter-spacing: 0.09em; text-transform: uppercase; color: #A29B8F;">Turn 03 — run the suite</div>
+
+        <div style="align-self: flex-end; max-width: 76%; background: #1A1917; border: 1px solid #2C2A26; border-radius: 8px; padding: 10px 16px; font-size: 15px;">run the suite and fix whatever fails</div>
+
+        <div style="display: flex; flex-direction: column; gap: 4px;">
+          <span class="mono" style="font-size: 12px; letter-spacing: 0.05em; text-transform: uppercase; color: #A29B8F;">⌄ thought for 12 s</span>
+          <span style="font-size: 13px; color: #A29B8F; line-height: 1.7;">Five crates in the workspace — nextest first, then bisect the failures…</span>
+        </div>
+
+        <div style="font-size: 15px; line-height: 1.7;">Running the suite <b style="color: #F5F2EB;">first</b> — then I'll take the failures one by one.</div>
+
+        <div style="background: #312720; border: 1px solid #E08A5E; border-radius: 8px; padding: 16px; display: flex; flex-direction: column; gap: 10px;">
+          <div style="display: flex; justify-content: space-between; align-items: center;">
+            <span class="mono" style="font-size: 12px; letter-spacing: 0.09em; text-transform: uppercase; color: #A29B8F;">01 — bash</span>
+            <span class="mono" style="font-size: 11px; letter-spacing: 0.05em; text-transform: uppercase; color: #E08A5E;">▶ running · 12 s</span>
+          </div>
+          <div class="mono" style="background: #1E1C19; border-radius: 4px; padding: 8px 12px; font-size: 13px; color: #E7E3DA;"><span style="color: #A29B8F;">$</span> cargo nextest run</div>
+        </div>
+
+        <div style="background: #2F3025; border: 1px solid #B3BE7A; border-radius: 8px; padding: 16px; display: flex; flex-direction: column; gap: 12px;">
+          <div style="display: flex; justify-content: space-between; align-items: center;">
+            <span class="mono" style="font-size: 12px; letter-spacing: 0.09em; text-transform: uppercase; color: #A29B8F;">02 — bash</span>
+            <span class="mono" style="font-size: 11px; letter-spacing: 0.05em; text-transform: uppercase; color: #B3BE7A;">✓ exit 0 · 2 m 21 s</span>
+          </div>
+          <div style="display: flex; gap: 32px;">
+            <div style="display: flex; flex-direction: column; gap: 2px;">
+              <span class="serif" style="font-size: 22px; font-weight: 700; color: #F5F2EB;">1878</span>
+              <span class="mono" style="font-size: 11px; letter-spacing: 0.05em; text-transform: uppercase; color: #A29B8F;">passed</span>
+            </div>
+            <div style="display: flex; flex-direction: column; gap: 2px;">
+              <span class="serif" style="font-size: 22px; font-weight: 700; color: #E08585;">2</span>
+              <span class="mono" style="font-size: 11px; letter-spacing: 0.05em; text-transform: uppercase; color: #A29B8F;">failed</span>
+            </div>
+          </div>
+        </div>
+
+        <div style="background: #1A1917; border: 1px solid #2C2A26; border-radius: 8px; padding: 12px 16px; display: flex; justify-content: space-between; align-items: center;">
+          <span class="mono" style="font-size: 12px; color: #E7E3DA;">web/src/runtime/reducer.ts</span>
+          <span class="mono" style="font-size: 12px;"><span style="color: #B3BE7A;">+34</span> <span style="color: #E08585;">−12</span></span>
+        </div>
+
+        <div style="font-size: 15px; line-height: 1.7;">Both failures were the stale <b style="color: #F5F2EB;">turn-count guard</b>; fixed, and the suite is green.</div>
+      </div>
+    </div>
+
+    <div style="display: flex; justify-content: center; border-top: 1px solid #2C2A26;">
+      <div style="width: 700px; padding: 16px 0 20px 0; display: flex; flex-direction: column; gap: 10px;">
+        <div style="background: #1A1917; border: 1px solid #2C2A26; border-radius: 8px; padding: 12px 14px; display: flex; align-items: flex-end; gap: 12px;">
+          <span style="flex: 1; font-size: 14px; color: #A29B8F;">Ask the agent anything…</span>
+          <div style="background: #E08A5E; color: #131210; border-radius: 6px; padding: 8px 18px; font-size: 13px; font-weight: 600; flex-shrink: 0;">Send</div>
+        </div>
+        <div style="display: flex; align-items: center; gap: 12px;">
+          <span class="mono" style="display: inline-flex; align-items: center; gap: 7px; background: #1A1917; border: 1px solid #423E38; border-radius: 999px; padding: 4px 12px; font-size: 11px; color: #E7E3DA;">local · qwen3.8:27b-mlx ⌄</span>
+          <span class="mono" style="font-size: 11px; color: #A29B8F;">model — fixed for this session</span>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+</x-dc>
+<script data-dc-script data-props='{"$preview": {"width": 1280, "height": 860}}'>
+class Component extends DCLogic {}
+</script>
+</body>
+</html>

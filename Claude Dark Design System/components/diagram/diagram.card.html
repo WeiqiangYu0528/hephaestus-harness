@@ -1,0 +1,35 @@
+<!-- @dsCard group="Components" viewport="700x400" name="Diagram" subtitle="" -->
+<!DOCTYPE html><html lang="en"><head><meta charset="UTF-8"><link rel="stylesheet" href="../../styles.css">
+<script src="https://unpkg.com/react@18.3.1/umd/react.development.js" integrity="sha384-hD6/rw4ppMLGNu3tX5cjIb+uRZ7UkRJ6BPkLpg4hAu/6onKUg4lLsHAs9EBPT82L" crossorigin="anonymous"></script>
+<script src="https://unpkg.com/react-dom@18.3.1/umd/react-dom.development.js" integrity="sha384-u6aeetuaXnQ38mYT8rp6sbXaQe3NL9t+IBXmnYxwkUI2Hw4bsp2Wvmx4yRQF1uAm" crossorigin="anonymous"></script>
+<script src="https://unpkg.com/@babel/standalone@7.29.0/babel.min.js" integrity="sha384-m08KidiNqLdpJqLq95G/LEi8Qvjl/xUYll3QILypMoQ65QorJ9Lvtp2RXYGBFj1y" crossorigin="anonymous"></script>
+<script src="../../_ds_bundle.js"></script>
+<style>body{padding:16px}.row{display:flex;flex-wrap:wrap;gap:12px;align-items:flex-start}.lbl{font:500 10.5px var(--font-label);text-transform:uppercase;letter-spacing:.06em;color:var(--text-muted);margin-bottom:6px}</style>
+</head><body><div id="root"></div><script type="text/babel">
+const { SeqDiagram, NodeBox, Chip, ChipRow, Badge, StatusGrid, EventLog } = window.ClaudeDarkDesignSystem_2f5b4d;
+ReactDOM.createRoot(document.getElementById('root')).render(
+  <div style={{display:'grid',gridTemplateColumns:'1.2fr 1fr',gap:20,alignItems:'start'}}>
+    <div>
+      <div className="lbl">SeqDiagram — three columns, packet in flight</div>
+      <SeqDiagram laneWidth={46}
+        columns={[[<NodeBox key="m" label="GFS master" sub="/foo/bar → chunk 2ef0" state="hot" />],[<NodeBox key="c" label="GFS client" sub="inside the application" />],[<NodeBox key="s" label="Chunkserver" sub="chunk 2ef0 → Linux file" state="broken" />]]}
+        packets={[{show:true,pos:80},{show:true,pos:40,lost:true}]} />
+      <div className="lbl">NodeBox states</div>
+      <div className="row">
+        <NodeBox label="S1" sub="follower" style={{minWidth:110}} />
+        <NodeBox label="S2" sub="leader · term 7" state="hot" style={{minWidth:110}} />
+        <NodeBox label="S3" sub="unreachable" state="broken" style={{minWidth:110}} />
+        <NodeBox label="S4" sub="committed" state="good" strong style={{minWidth:110}} />
+      </div>
+    </div>
+    <div>
+      <div className="lbl">Chip + Badge</div>
+      <ChipRow><Chip tone="accent">C1 writes “A”</Chip><Chip tone="info">C2 writes “B”</Chip><Chip sub="term 7">S2</Chip></ChipRow>
+      <div className="row" style={{marginBottom:16}}><Badge>primary</Badge><Badge tone="bad">primary</Badge><Badge tone="good">committed</Badge><Badge outline>gotcha</Badge></div>
+      <div className="lbl">StatusGrid + EventLog</div>
+      <StatusGrid count={80} cols={20} failed={[3,17,29,44,58,71]} />
+      <EventLog maxHeight={90} lines={[<span key="1"><b style={{color:'var(--state-bad)'}}>cs-0031</b> disk sector unreadable</span>,<span key="2"><b style={{color:'var(--state-bad)'}}>cs-0104</b> stopped answering heartbeats</span>,<span key="3"><b style={{color:'var(--state-bad)'}}>cs-0212</b> power supply fault</span>]} />
+    </div>
+  </div>
+);
+</script></body></html>
