@@ -17,9 +17,11 @@
 // `crates/` (plus the workspace manifest/lockfile), the cargo build is skipped outright --
 // `npm run build` still always runs, so `web/dist` itself is never stale.
 import { execFileSync } from "node:child_process";
-import { existsSync, readdirSync, statSync } from "node:fs";
+import { existsSync, readFileSync, readdirSync, statSync } from "node:fs";
 import { join } from "node:path";
 
+// @ts-expect-error -- plain .mjs module, shared with vite.config.ts and vitest.config.ts.
+import { computeBuildId } from "../scripts/build-id.mjs";
 import { REPO_ROOT, SCRIPTED_DAEMON_BINARY } from "./harness";
 
 const WEB_DIR = join(REPO_ROOT, "web");
@@ -65,8 +67,27 @@ function scriptedDaemonIsUpToDate(): boolean {
   return binaryMtime > newestSource;
 }
 
+/** `dist/` is exactly the artifact a fresh `npm run build` would produce iff the committed
+ * stamp on disk equals the stamp computed from today's inputs — `computeBuildId()` digests the
+ * rev plus every dirty/untracked byte under `web/`, so "same stamp" means "same inputs" (see
+ * scripts/build-id.mjs). Skipping the rebuild keeps `dist/`'s mtimes untouched, which is what
+ * keeps `crates/gateway/build.rs` from re-embedding and cargo from rebuilding gateway -> cli
+ * on the next workspace test run. PROVENANCE: the 20+ minute gate this caused is documented in
+ * scripts/build-id.mjs. */
+function distIsCurrent(): boolean {
+  const buildIdFile = join(WEB_DIR, "dist", "build-id");
+  if (!existsSync(buildIdFile)) {
+    return false;
+  }
+  return readFileSync(buildIdFile, "utf8").trim() === computeBuildId();
+}
+
 export default function globalSetup(): void {
-  execFileSync("npm", ["run", "build"], { cwd: WEB_DIR, stdio: "inherit" });
+  if (distIsCurrent()) {
+    console.log("[global-setup] dist/build-id matches computeBuildId() -- skipping npm run build");
+  } else {
+    execFileSync("npm", ["run", "build"], { cwd: WEB_DIR, stdio: "inherit" });
+  }
 
   if (scriptedDaemonIsUpToDate()) {
     console.log("[global-setup] scripted_daemon is newer than web/dist and crates/ -- skipping cargo build");

@@ -12,8 +12,9 @@
 // artifact rather than a fact about the test harness.
 //
 // Three things are asserted, each catching a different way this could regress:
-//   1. `dist/build-id` exists, is one non-empty line, and looks like `<rev>-<epoch-ms>`
-//      (spec §2.3) — catches the write step (`vite.config.ts`'s `closeBundle` hook) silently
+//   1. `dist/build-id` exists, is one non-empty line, and looks like `<rev>` or
+//      `<rev>-dirty.<hash>` (scripts/build-id.mjs; a Task 19-recorded divergence from spec
+//      §2.3's `<rev>-<epoch-ms>`) — catches the write step (`vite.config.ts`'s `closeBundle` hook) silently
 //      not running or writing garbage.
 //   2. `dist/index.html` and at least one file under `dist/assets/` exist — catches a build
 //      that produced no usable bundle at all.
@@ -46,8 +47,8 @@ if (lines.length !== 1) {
   fail(`dist/build-id must be exactly one non-empty line, found ${lines.length}: ${JSON.stringify(rawBuildId)}`);
 }
 const buildId = lines[0];
-if (!/^[0-9a-f]{4,40}-\d+$|^unknown-\d+$/.test(buildId)) {
-  fail(`dist/build-id's content ${JSON.stringify(buildId)} does not look like "<short-git-rev>-<epoch-ms>"`);
+if (!/^(?:[0-9a-f]{4,40}(?:-dirty\.[0-9a-f]{12})?|unknown)$/.test(buildId)) {
+  fail(`dist/build-id's content ${JSON.stringify(buildId)} does not look like "<short-git-rev>" or "<short-git-rev>-dirty.<12 hex>" (see scripts/build-id.mjs)`);
 }
 
 const indexHtmlPath = join(distDir, "index.html");

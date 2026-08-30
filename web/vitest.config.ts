@@ -1,8 +1,7 @@
-import { execFileSync } from "node:child_process";
-import { dirname } from "node:path";
-import { fileURLToPath } from "node:url";
-
 import { configDefaults, defineConfig } from "vitest/config";
+
+// @ts-expect-error -- plain .mjs module, shared with vite.config.ts and tests/global-setup.ts.
+import { computeBuildId } from "./scripts/build-id.mjs";
 
 // Layer 1 (spec §10.1) has no DOM by ruling: Vitest drives `runtime/` and `projection/` with
 // canned frames, never a browser — which is also why `WEB_EXTERNAL` carries no jsdom and no
@@ -18,22 +17,7 @@ import { configDefaults, defineConfig } from "vitest/config";
 // here, at config-evaluation time, before `defineConfig` runs — exactly what `vite.config.ts`
 // does for the real build — is what makes the test honest: it fails the moment this wiring
 // breaks, rather than only when someone inspects a shipped `dist/build-id` by hand.
-//
-// Duplicated from `vite.config.ts`'s `shortGitRev`/`BUILD_ID` rather than extracted to a shared
-// module: it is eight lines with two callers, both config files Task 1 already owns, and a
-// third file split across two callers is not a file this task's list names (Global
-// Constraint 26).
-function shortGitRev(): string {
-  try {
-    return execFileSync("git", ["rev-parse", "--short", "HEAD"], {
-      cwd: dirname(fileURLToPath(import.meta.url)),
-      encoding: "utf8",
-    }).trim();
-  } catch {
-    return "unknown";
-  }
-}
-process.env.VITE_BUILD_ID = `${shortGitRev()}-${Date.now()}`;
+process.env.VITE_BUILD_ID = computeBuildId();
 
 export default defineConfig({
   test: {
