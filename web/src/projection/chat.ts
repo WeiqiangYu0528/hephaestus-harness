@@ -262,6 +262,21 @@ export class ChatLog {
     return this.pendingEchoes.length > 0;
   }
 
+  /** Whether the TAIL item (not a reverse scan past intervening items, unlike
+   * {@link mostRecentEchoState}) is a pending echo of exactly `text` -- the composer's own
+   * signal for "did this submission actually go somewhere" (web-client-plan.md coordinator
+   * addendum item 11, batch W8): an ordinary submit, a mid-turn steer, and the FIRST queued
+   * line each push one of these as their very next action; a refusal (not connected, no
+   * session yet, or a SECOND queued line) pushes a `notice` instead, or nothing at all, so the
+   * tail is never a matching pending echo in those cases. Checking the tail specifically --
+   * not `mostRecentEchoState()`, which scans backward PAST a refusal's own notice straight to
+   * an OLDER still-pending echo (the first queued line) and would misreport a refused second
+   * queue attempt as accepted -- is what makes this test correctly. */
+  tailIsPendingEcho(text: string): boolean {
+    const tail = this.last();
+    return tail !== undefined && isUser(tail) && tail.echo === "pending" && tail.text === text;
+  }
+
   /** The most recently sent human message's echo state, or `null` when none has been sent yet
    * -- the `data-echo` attribute's source of truth (spec §10.3 mechanism 3). A reverse scan,
    * matching this class's other lookups (no `Map`, Global Constraint 9). */

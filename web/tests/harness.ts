@@ -11,7 +11,7 @@
 import { spawn } from "node:child_process";
 import type { ChildProcessByStdio } from "node:child_process";
 import type { Readable } from "node:stream";
-import { mkdirSync, rmSync } from "node:fs";
+import { mkdirSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -164,6 +164,11 @@ export interface DaemonHandle {
   readonly secret: string;
   readonly dbPath: string;
   readonly stateDir: string;
+  /** `--method-log PATH`'s destination (web-client-plan.md Task 18, layer 2), or `null` when
+   * `spawnDaemon` was not asked for one -- `crates/gateway/examples/scripted_daemon.rs`'s own
+   * `method_log_observer` records every method a real admitted connection's reader thread
+   * parses, in arrival order, one per line. Read it back with {@link readMethodLog}. */
+  readonly methodLogPath: string | null;
   /** Kills the daemon on the SAME recorded port -- Task 16's transport-loss flow (out of this
    * batch's own scope; exposed here because Task 8's own text asks for it). If the OS refuses
    * to re-bind the identical port while the old socket lingers in `TIME_WAIT`, that is a
@@ -189,17 +194,29 @@ export async function spawnDaemon(options?: {
   readonly plan?: string;
   readonly protocolVersion?: number;
   readonly echo?: boolean;
+  /** Task 18's own small necessary widening of this file (the plan's file list names
+   * `tests/harness.ts` for this task directly: "surface the `--method-log` path"): when `true`,
+   * a fresh temp path is minted and passed as `--method-log PATH`, and the handle's own
+   * {@link DaemonHandle.methodLogPath} carries it so `coverage.spec.ts` can read it back with
+   * {@link readMethodLog}. `false`/omitted matches every other spec's daemon exactly (no flag,
+   * `methodLogPath: null`) -- this is opt-in, not a default every spec now pays a file-IO cost
+   * for. */
+  readonly methodLog?: boolean;
 }): Promise<DaemonHandle> {
   const plan = options?.plan ?? DEFAULT_PLAN;
   const echo = options?.echo ?? false;
   const dbPath = uniqueTempPath("db", "db");
   const stateDir = uniqueTempPath("state", "dir");
   mkdirSync(stateDir, { recursive: true });
+  const methodLogPath = options?.methodLog === true ? uniqueTempPath("method-log", "log") : null;
 
   const modeArgs = echo ? ["--echo"] : ["--plan", plan];
   const args = ["--db", dbPath, "--listen", "ws://127.0.0.1:0", ...modeArgs];
   if (options?.protocolVersion !== undefined) {
     args.push("--protocol-version", String(options.protocolVersion));
+  }
+  if (methodLogPath !== null) {
+    args.push("--method-log", methodLogPath);
   }
 
   let child = spawn(SCRIPTED_DAEMON_BINARY, args, {
@@ -222,6 +239,7 @@ export async function spawnDaemon(options?: {
     },
     dbPath,
     stateDir,
+    methodLogPath,
     async restart() {
       await stopDaemon(child);
       // Task 16's own finding, reproduced live while wiring `reconnect.spec.ts`'s restart
@@ -260,7 +278,14 @@ export async function spawnDaemon(options?: {
       for (let attempt = 1; attempt <= maxAttempts; attempt++) {
         child = spawn(
           SCRIPTED_DAEMON_BINARY,
-          ["--db", dbPath, "--listen", `ws://127.0.0.1:${capturedPort}`, ...modeArgs],
+          [
+            "--db",
+            dbPath,
+            "--listen",
+            `ws://127.0.0.1:${capturedPort}`,
+            ...modeArgs,
+            ...(methodLogPath !== null ? ["--method-log", methodLogPath] : []),
+          ],
           {
             cwd: REPO_ROOT,
             env: { ...process.env, HEPH_STATE_DIR: stateDir },
@@ -291,6 +316,13 @@ export async function spawnDaemon(options?: {
       } catch {
         // Ignored -- see `removeDbAndSiblings`'s own doc for the same rationale.
       }
+      if (methodLogPath !== null) {
+        try {
+          rmSync(methodLogPath, { force: true });
+        } catch {
+          // Ignored -- see `removeDbAndSiblings`'s own doc for the same rationale.
+        }
+      }
     },
   };
   return handle;
@@ -298,6 +330,22 @@ export async function spawnDaemon(options?: {
 
 export function daemonUrl(handle: Pick<DaemonHandle, "port" | "secret">): string {
   return `http://127.0.0.1:${handle.port}/#k=${handle.secret}`;
+}
+
+/** Task 18's layer 2: reads `handle.methodLogPath` back -- one method per line, in the arrival
+ * order `crates/gateway/examples/scripted_daemon.rs`'s own `method_log_observer` wrote them
+ * (flushed after every write, so a synchronous read immediately after driving the exchange sees
+ * everything sent so far). The trailing blank line every `writeln!`-produced file ends with is
+ * dropped, not counted as an empty method. Throws if `spawnDaemon` was never asked for a log --
+ * reading one that does not exist is a test bug this harness should surface immediately, not
+ * paper over with an empty array that would make `coverage.spec.ts`'s own subset assertion
+ * vacuously true. */
+export function readMethodLog(handle: Pick<DaemonHandle, "methodLogPath">): readonly string[] {
+  if (handle.methodLogPath === null) {
+    throw new Error("readMethodLog: spawnDaemon was not called with { methodLog: true }");
+  }
+  const raw = readFileSync(handle.methodLogPath, "utf8");
+  return raw.split("\n").filter((line) => line.length > 0);
 }
 
 /** Task 16's own named entry point for `handle.restart()` (the coordinator addendum: "T8's

@@ -276,6 +276,57 @@ describe("echo reconciliation", () => {
       { kind: "warning", text: "request failed: boom" },
     ]);
   });
+
+  // web-client-plan.md coordinator addendum item 11 (batch W8): the Composer bug this pins --
+  // `ui/Composer.tsx` used to clear its draft unconditionally on Enter, even when the
+  // submission was refused and nothing reached the wire. `tailIsPendingEcho` is the signal
+  // `ui/App.tsx`'s `handleSubmit` reads to decide whether to clear; these tests pin the SIGNAL
+  // itself (layer 1, no DOM -- Global Constraint 23/spec §10.1) so a mutation to it fails here
+  // rather than only being catchable by a Playwright assertion on a live textarea.
+  describe("tailIsPendingEcho -- the composer's accept/refuse signal (coordinator addendum item 11)", () => {
+    it("is true right after an ordinary submit's pending echo", () => {
+      const log = new ChatLog();
+      log.pushPendingEcho("hello");
+      expect(log.tailIsPendingEcho("hello")).toBe(true);
+    });
+
+    it("is true for the FIRST queued line (queuing pushes a pending echo too)", () => {
+      const log = new ChatLog();
+      log.pushPendingEcho("first queued line");
+      expect(log.tailIsPendingEcho("first queued line")).toBe(true);
+    });
+
+    it("is false when a SECOND queue attempt is refused with a notice instead of an echo", () => {
+      const log = new ChatLog();
+      log.pushPendingEcho("first queued line"); // accepted
+      log.push({ kind: "notice", text: "a line is already queued — wait for the in-flight request (one turn at a time, v1)" });
+      expect(log.tailIsPendingEcho("second line that got refused")).toBe(false);
+    });
+
+    it("is false when nothing was pushed at all (refused before any chat mutation)", () => {
+      const log = new ChatLog();
+      expect(log.tailIsPendingEcho("never sent")).toBe(false);
+    });
+
+    it("does NOT fall back to an older still-pending echo the way mostRecentEchoState would", () => {
+      // The exact bug `mostRecentEchoState()` alone would produce: a refusal notice sits on
+      // top of an OLDER pending echo (the first queued line) -- `mostRecentEchoState()` scans
+      // past the notice and reports "pending" (true-ish), which would wrongly tell the
+      // composer the SECOND, refused submission was accepted. `tailIsPendingEcho` must report
+      // `false` for the second text because the TAIL item is the notice, not a matching echo.
+      const log = new ChatLog();
+      log.pushPendingEcho("first queued line");
+      log.push({ kind: "notice", text: "a line is already queued — wait for the in-flight request (one turn at a time, v1)" });
+      expect(log.mostRecentEchoState()).toBe("pending"); // sanity: the OLD API still says this
+      expect(log.tailIsPendingEcho("second line that got refused")).toBe(false);
+    });
+
+    it("is false when the tail echo is pending but for DIFFERENT text (never confuses two drafts)", () => {
+      const log = new ChatLog();
+      log.pushPendingEcho("actual text sent");
+      expect(log.tailIsPendingEcho("a different draft")).toBe(false);
+    });
+  });
 });
 
 describe("Shadow", () => {

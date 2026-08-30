@@ -29,8 +29,13 @@ export interface ComposerProps {
    * time (`Date.now()` belongs here, not in the pure reducer). */
   readonly turnRunningSince: number | null;
   /** Enter (no modifiers): dispatches `submit_turn` -- steer, queue, or ordinary submit, all
-   * decided by the reducer (spec §6.3's table). */
-  readonly onSubmit: (text: string) => void;
+   * decided by the reducer (spec §6.3's table). Returns whether the line actually went
+   * somewhere -- `true` for a steer, the first queued line, or an ordinary submit (all three
+   * push a pending echo); `false` for a refusal (not connected, no session yet, or a SECOND
+   * queued line, none of which echo anything) -- coordinator addendum item 11 (batch W8):
+   * this component clears the draft ONLY on `true`, so a refused submission's text survives
+   * instead of vanishing into a request that never left the composer. */
+  readonly onSubmit: (text: string) => boolean;
   /** `Esc` mid-turn, or the Stop button: dispatches `interrupt_turn`. */
   readonly onInterrupt: () => void;
 }
@@ -43,8 +48,14 @@ export function Composer({ running, canStop, turnRunningSince, onSubmit, onInter
     if (trimmed.length === 0) {
       return;
     }
-    onSubmit(trimmed);
-    setText("");
+    // Coordinator addendum item 11 (batch W8, fixing a W7 report): clear the draft ONLY when
+    // `onSubmit` says the line was actually accepted (echoed or queued) -- a refused submit
+    // (disconnected, no session yet, or a second line queued while one is already waiting)
+    // must leave the draft exactly as typed, so the human never has to retype it.
+    const accepted = onSubmit(trimmed);
+    if (accepted) {
+      setText("");
+    }
   }
 
   function handleKeyDown(event: KeyboardEvent<HTMLTextAreaElement>): void {

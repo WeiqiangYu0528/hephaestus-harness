@@ -6,6 +6,8 @@
 // just data).
 import type { ReactElement } from "react";
 
+import { NOT_PORTED, PORTED } from "../notported/tables";
+
 export interface Shortcut {
   readonly keys: string;
   readonly does: string;
@@ -32,10 +34,27 @@ export const SHORTCUTS: readonly Shortcut[] = [
   { keys: "d / Esc", does: "deny (approval takeover only)" },
 ];
 
+/** `Object.entries` order over a plain-string-keyed object IS insertion order in JS, but Global
+ * Constraint 9 forbids leaning on that for anything rendered regardless (it wants an EXPLICIT
+ * comparator, not an implicit guarantee that survives only until someone reorders the source
+ * object) -- so both tables below are sorted here, once, by the exported helper `tables.test.ts`
+ * also exercises, rather than mapped over in whatever order `PORTED`/`NOT_PORTED` happen to
+ * declare their keys. */
+export function sortedTableEntries<T extends Record<string, string>>(table: T): readonly (readonly [string, string])[] {
+  return Object.entries(table).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+}
+
 export interface ShortcutSheetProps {
   readonly onClose: () => void;
 }
 
+/** web-client-plan.md Task 17 (spec §9): this sheet is the browser's `--keys` -- both parity
+ * tables printed where a human looking for "what happened to the TUI's X" can actually find
+ * them, not only readers of `web/src/notported/tables.ts`'s own source (jcode's own `--keys`
+ * precedent, `../jcode/crates/jcode-desktop2/src/cli.rs:413-436`, ported to a browser panel
+ * rather than a CLI flag since this client has no CLI to print from). Extends the EXISTING
+ * sheet T15 built (ShortcutSheet.tsx) rather than a second, competing panel -- the coordinator
+ * addendum's own instruction. */
 export function ShortcutSheet({ onClose }: ShortcutSheetProps): ReactElement {
   return (
     <div role="dialog" aria-label="keyboard shortcuts" data-testid="shortcut-sheet">
@@ -50,6 +69,28 @@ export function ShortcutSheet({ onClose }: ShortcutSheetProps): ReactElement {
           </div>
         ))}
       </dl>
+      <section aria-label="ported from the TUI">
+        <h2>ported from the TUI</h2>
+        <dl data-testid="ported-table">
+          {sortedTableEntries(PORTED).map(([affordance, webForm]) => (
+            <div key={affordance}>
+              <dt>{affordance}</dt>
+              <dd>{webForm}</dd>
+            </div>
+          ))}
+        </dl>
+      </section>
+      <section aria-label="not ported from the TUI">
+        <h2>not ported</h2>
+        <dl data-testid="not-ported-table">
+          {sortedTableEntries(NOT_PORTED).map(([affordance, reason]) => (
+            <div key={affordance}>
+              <dt>{affordance}</dt>
+              <dd>{reason}</dd>
+            </div>
+          ))}
+        </dl>
+      </section>
     </div>
   );
 }

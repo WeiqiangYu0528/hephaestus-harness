@@ -1,0 +1,111 @@
+// web-client-plan.md Task 17: the `PORTED`/`NOT_PORTED` tables (web-client.md §9's ruling).
+// Content walked from tui-crate.md §5.3's command list, §5.5's deferral list, and
+// §5.1/§5.2/§5.8's affordances, exactly as web-client.md §9's own two tables enumerate them --
+// with ONE row moved against that draft: `/model` (`web-client.md §9`'s own anticipation --
+// "Returns with `models/list`" -- landed before this client, Amendment 3), so it is PORTED here,
+// not NOT_PORTED. This is the row expiring as designed, not a contradiction (Task 17's own
+// text).
+//
+// `PORTED` names each affordance's web form; `NOT_PORTED` names each one's reason. The
+// `Exclude`/`Record` shape below is what makes BOTH failure modes a compile error:
+//   - an entry present in both tables is an EXCESS PROPERTY on `NOT_PORTED`'s `Record`
+//     (`Exclude<TuiAffordance, keyof typeof PORTED>` no longer contains that key), and
+//   - an entry present in NEITHER table fails `NOT_PORTED`'s `Record` for the opposite reason
+//     (a required key is simply missing).
+// `tables.test.ts` re-asserts both at RUNTIME (a loosened annotation -- `Record<string, string>`
+// -- would still typecheck, so the type-level brace alone is not enough; Global Constraint
+// 16(d)'s belt-and-braces, ported from the closed-surface census pattern to this table).
+import { ALL_TUI_AFFORDANCES } from "./affordances";
+import type { TuiAffordance } from "./affordances";
+
+/** PROVENANCE: NONE -- not a measured value, a closed list walked from tui-crate.md §5.3/§5.5/
+ * §5.1/§5.2/§5.8 and web-client.md §9's own two tables (this file's header doc). Twenty-eight
+ * of the forty-four affordances: the twenty-six web-client.md §9 names directly,
+ * plus the mouse-support inversion (§9: "the inversion row is included, labelled as one"), plus
+ * `/model` moved in from `NOT_PORTED` per Amendment 3 (see this file's own header doc). Each
+ * value names the web form -- the SAME column §9's own table carries. */
+export const PORTED = {
+  // --- generated slash commands (5 of the 11 -- the rest are NOT_PORTED below) ---
+  "/sessions": "the always-visible sidebar, §6.2",
+  "/new": "survives as a command, §6.4",
+  "/status": "status-bar popover, §6.4",
+  "/model": "the model-picker chain in the status popover (Amendment 3 landed `models/list` before this client; §9's own draft anticipated exactly this row expiring)",
+  "/help": "shortcut sheet, §6.4",
+  // --- key affordances (6) ---
+  "key:enter-send": "same, §6.3",
+  "key:esc-close-overlay": "same, §6.3",
+  "key:esc-interrupt": "same, plus a visible Stop button",
+  "key:overlay-enter-switch": "sidebar row click, same three-request chain",
+  "key:overlay-n-new": "/new and the sidebar button",
+  "key:overlay-c-close": "sidebar close action",
+  // --- behaviour affordances (17) ---
+  "behavior:chat-first-entry": "same, §6.1 -- no gate screen",
+  "behavior:continue-resume": "the default on load, §6.1",
+  "behavior:mid-turn-steer": "submit while running, when Steering is served",
+  "behavior:approval-modal-args-first": "composer takeover, §7",
+  "behavior:chat-item-projection": "§5.2",
+  "behavior:tool-cards-in-place": "§5.3a",
+  "behavior:stream-delta-accumulation": "§5.3b",
+  "behavior:local-echo-reconciliation": "§5.3c",
+  "behavior:thinking-dimmed": "§5.2",
+  "behavior:journal-hidden-default": "§5.4",
+  "behavior:shadow-one-line-notice": "§5.4",
+  "behavior:preamble-session-started": "§5.2",
+  "behavior:spinner-elapsed": "status bar, §6.2",
+  "behavior:token-totals": "status bar",
+  "behavior:capability-gating-both-directions": "§7.4",
+  "behavior:no-provider-notice": "§8.1",
+  // The inversion (tui-crate.md §5.5 defers mouse support because "mouse capture also breaks
+  // terminal-native select-and-copy, a real cost for zero benefit today" -- a browser has no
+  // such cost, so pointer interaction is ported here, with the TUI's own reasoning named so a
+  // reader can see it was checked, not skipped).
+  "behavior:mouse-support": "ordinary pointer interaction (click, drag-select, native copy) works throughout -- the TUI defers this because mouse capture there breaks terminal-native select-and-copy (tui-crate.md §5.5); a browser pays no such cost",
+} as const satisfies Partial<Record<TuiAffordance, string>>;
+
+/** PROVENANCE: NONE -- not a measured value, a closed list; same source as `PORTED` above.
+ * Sixteen of the forty-four affordances: web-client.md §9's seventeen rows, minus `/model`
+ * (moved to `PORTED` above). Each value is the REASON -- never empty (`tables.test.ts`'s own
+ * runtime assertion), because an empty string would be a row without one (Task 17's own text,
+ * quoting gui.md §4.3: "turns drift into a reviewed decision"). */
+export const NOT_PORTED = {
+  // --- generated slash commands (6 of the 11) ---
+  "/context": "inspector, not in gui.md §1.4's slice",
+  "/log": "inspector; the REPL keeps the conformance-tool job (cli-crate.md §4.1)",
+  "/seq": "inspector; the provenance walk is the REPL's",
+  "/export": "`log/export` takes a client-supplied server-side path; gui.md §6.2 blocks it until it is streamed or path-restricted, and a browser should never have it regardless",
+  "/wire": "inspector; not in the slice. `/log` and `/seq` are absent for the same reason",
+  "/quit": "a tab has no terminal to restore",
+  // --- key affordances (5) ---
+  "key:alt-left-right": "the browser textarea owns editing; re-implementing readline over it fights the platform",
+  "key:kill-to-eol": "same as word-wise cursor motion -- the textarea owns editing",
+  "key:history-up-down": "collides with cursor movement in a multiline composer; browser undo covers the recovery case",
+  "key:pgup-pgdn": "native scrolling; binding them would steal a key the platform owns",
+  "key:bracketed-paste": "terminal-only concept",
+  // --- behaviour affordances (5) ---
+  "behavior:log-append-fallback": "a wire-only client must not mint event drafts; the composer is capability-gated instead (§6.4, Global Constraint 3)",
+  "behavior:configurable-themes": "one deliberate palette first (design.md 1.7). The palette follows prefers-color-scheme; that is not a theme system",
+  "behavior:split-panes": "design.md 4.4's linear ruling and gui.md §4.4; §3.6 makes it pointless before concurrent turns exist",
+  // Load-bearing beyond bookkeeping (Task 17's own text): the EXPIRY CONDITION lives in the
+  // reason string itself, so this row cannot silently keep being true once virtualisation
+  // lands -- a reader (or a future task) sees the condition, not just the current verdict.
+  "behavior:search-in-scrollback": "the browser's own find works on the rendered transcript -- while v1 does not virtualise. If virtualisation lands, this row's reason expires and the row must be re-decided (spec §13 Q6)",
+  "behavior:streaming-markdown": "plain text with pre-wrap, per §11.2 -- and it removes the HTML sink §7.3 S6 bans (Global Constraint 22)",
+} as const satisfies Record<Exclude<TuiAffordance, keyof typeof PORTED>, string>;
+
+/** The runtime belt to the type-level `Exclude`/`Record` brace above (Global Constraint 16(d)'s
+ * pattern, applied here rather than to a `SurfaceEvent`/`JournalEvent`-shaped closed set): a
+ * loosened annotation on either table (`Record<string, string>`) would still typecheck, so
+ * these checks re-derive both properties from the VALUES at runtime, independent of whatever
+ * the type annotations currently say. `tables.test.ts` is what actually calls this and asserts
+ * on it -- kept here, alongside the tables, so it travels with them if either changes shape. */
+export function partitionInvariants(): { readonly overlap: readonly string[]; readonly missing: readonly string[]; readonly emptyReasons: readonly string[] } {
+  const portedKeys = new Set(Object.keys(PORTED));
+  const notPortedKeys = new Set(Object.keys(NOT_PORTED));
+  const overlap = [...portedKeys].filter((k) => notPortedKeys.has(k));
+  const missing = ALL_TUI_AFFORDANCES.filter((a) => !portedKeys.has(a) && !notPortedKeys.has(a));
+  const emptyReasons = [
+    ...Object.entries(PORTED).filter(([, v]) => v.trim().length === 0).map(([k]) => `PORTED.${k}`),
+    ...Object.entries(NOT_PORTED).filter(([, v]) => v.trim().length === 0).map(([k]) => `NOT_PORTED.${k}`),
+  ];
+  return { overlap, missing, emptyReasons };
+}

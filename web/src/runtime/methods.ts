@@ -1,0 +1,128 @@
+// web-client-plan.md Task 18: the protocol-coverage checklist, from both ends (spec §10.4, as
+// amended by Amendment 3). `crates/tui/tests/end_to_end.rs:1082-1099` asserts SET EQUALITY over
+// a thirteen-method list for the REPL/TUI; this client's own list is different in both
+// directions (Amendment 3's own table), and the ruling is stronger than set equality: it is a
+// PARTITION. `SLOT_BOUND ∪ CONTROL ∪ NEVER` must equal `REQUEST_METHODS` (`wire/generated/
+// kinds.ts`, itself sourced from `Request::METHODS`, `crates/protocol/src/request.rs`), and the
+// three buckets must be pairwise disjoint -- strictly stronger than set equality, because it
+// breaks the day a method is ADDED to the protocol without anyone deciding which bucket it goes
+// in (items 7/8's `blob/put`/`blob/get`/`session/delete` are exactly that: each one a decision,
+// not a default, per this module's own `partitionInvariants` catching an unbucketed addition).
+import { REQUEST_METHODS } from "../wire/generated/kinds";
+
+/** PROVENANCE: NONE -- not a measured value, a closed list (Amendment 3's own table): the nine
+ * methods reachable from a client code path that occupy the SINGLE in-flight ordinary slot
+ * (Global Constraint 7) -- `initialize` (the connection handshake, `runtime/connection.ts`),
+ * `models/list` + `session/list` + `session/create` + `stream/subscribe` (the entry sequence,
+ * `runtime/entry.ts`), and `session/resume` + `stream/unsubscribe` + `session/close` +
+ * `turn/submit` (the switch/new/close/submit chains, `runtime/reducer.ts`). */
+export const SLOT_BOUND = [
+  "initialize",
+  "models/list",
+  "session/create",
+  "session/list",
+  "session/resume",
+  "session/close",
+  "stream/subscribe",
+  "stream/unsubscribe",
+  "turn/submit",
+] as const;
+
+/** PROVENANCE: NONE -- not a measured value, a closed list (Amendment 3's own table): the three
+ * methods that ride `Effect.send_control` (`runtime/effects.ts`) rather than the ordinary slot
+ * -- they never touch it, by construction (Global Constraint 7), and are proven end to end
+ * against a controls-bearing server by `runtime/steering.test.ts` and `runtime/
+ * approvals.test.ts` rather than by this module's own layer-1 walk (which only claims the
+ * SLOT_BOUND nine, mirroring `end_to_end.rs`'s own "amended twice" note: a control method is
+ * structurally excluded from the slot-bound measurement by matching on the effect VARIANT, not
+ * the method string). */
+export const CONTROL = ["approval/respond", "turn/steer", "turn/interrupt"] as const;
+
+/** PROVENANCE: NONE -- not a measured value, a closed list (Amendment 3's own table): every
+ * `Request::METHODS` entry no web-client code path ever reaches. `log/append` is absent from
+ * both this list and the wire itself is NOT the reason it is here -- it is absent because
+ * Constraint 3 forbids a wire-only client from minting event drafts (the fallback `say` arm the
+ * TUI keeps is a `NOT_PORTED` row, `notported/tables.ts`); the other four inspectors
+ * (`log/events`, `log/eventsBySeq`, `log/context`, plus `turn/compact`, which has no path in
+ * ANY client yet) are absent because spec §6.4 dropped them and cli-crate.md §4.1 keeps the
+ * REPL as the conformance tool. `session/delete`, `blob/put`, `blob/get` are gui.md §8 items
+ * 7/8 -- deliberately after this client (`runtime/reducer.ts`'s own `close_session` doc: "No
+ * delete (gui.md §8 item 8, after this client)"). */
+export const NEVER = [
+  "log/append",
+  "log/events",
+  "log/eventsBySeq",
+  "log/context",
+  "turn/compact",
+  "session/delete",
+  "blob/put",
+  "blob/get",
+] as const;
+
+/** The whole bucket set, keyed by name -- one place both `partitionInvariants()` and a test
+ * fixture walk to check an arbitrary bucket assignment against an arbitrary universe. */
+export type BucketName = "SLOT_BOUND" | "CONTROL" | "NEVER";
+
+export interface PartitionCheck {
+  /** Every method that landed in MORE than one bucket, and which ones -- an entry here is what
+   * makes the union fail to be a partition (buckets not pairwise disjoint). */
+  readonly overlaps: readonly { readonly method: string; readonly buckets: readonly string[] }[];
+  /** Every method in `universe` that landed in NO bucket at all -- naming it is the point (Task
+   * 18's own "Tests first" list, item 3: "naming it, because that message is the one a future
+   * implementer reads"). */
+  readonly unbucketed: readonly string[];
+  /** Every bucketed method that is NOT actually in `universe` -- a bucket naming a typo'd or
+   * removed method would otherwise silently narrow what the partition actually covers (mirrors
+   * `end_to_end.rs`'s own belt-and-braces: "`repl_only` itself must name real protocol
+   * methods"). */
+  readonly phantom: readonly string[];
+}
+
+/** Checks an arbitrary `buckets` assignment against an arbitrary `universe` for the two
+ * failure modes a partition (as opposed to a mere set equality) must rule out: overlap (a
+ * method in more than one bucket) and omission (a `universe` method in no bucket), plus the
+ * belt-and-braces phantom check (a bucket naming something outside `universe` at all). Generic
+ * over both arguments -- not hard-coded to `SLOT_BOUND`/`CONTROL`/`NEVER`/`REQUEST_METHODS` --
+ * so `methods.test.ts` can prove each failure mode is actually CAUGHT (not vacuous) against a
+ * synthetic fixture, the same "prove, do not assert" discipline `constants.test.ts`'s own
+ * `missingProvenance` fixtures already use, before trusting the one call below that checks the
+ * REAL production data. */
+export function checkPartition(buckets: Readonly<Record<string, readonly string[]>>, universe: readonly string[]): PartitionCheck {
+  const bucketsOf = new Map<string, string[]>();
+  for (const [bucketName, methods] of Object.entries(buckets)) {
+    for (const method of methods) {
+      const existing = bucketsOf.get(method);
+      if (existing === undefined) {
+        bucketsOf.set(method, [bucketName]);
+      } else {
+        existing.push(bucketName);
+      }
+    }
+  }
+
+  const overlaps = [...bucketsOf.entries()]
+    .filter(([, names]) => names.length > 1)
+    .map(([method, names]) => ({ method, buckets: names }));
+
+  const universeSet = new Set(universe);
+  const unbucketed = universe.filter((method) => !bucketsOf.has(method));
+  const phantom = [...bucketsOf.keys()].filter((method) => !universeSet.has(method));
+
+  return { overlaps, unbucketed, phantom };
+}
+
+/** The real production partition: `SLOT_BOUND ∪ CONTROL ∪ NEVER` against `REQUEST_METHODS`
+ * (spec §10.4's Ruling, quoted in this module's header doc). Clean (`overlaps`/`unbucketed`/
+ * `phantom` all empty) is the assertion Task 18 exists to keep true. */
+export function partitionInvariants(): PartitionCheck {
+  return checkPartition({ SLOT_BOUND, CONTROL, NEVER }, REQUEST_METHODS);
+}
+
+/** The union of `SLOT_BOUND` and `CONTROL` -- what a real wire session may legitimately emit
+ * (layer 2's own assertion, `web/tests/e2e/coverage.spec.ts`: the `--method-log`'s set must be
+ * a subset of exactly this union, "the same property proven on the wire rather than in the
+ * reducer"). Exported rather than recomputed at each call site so the Playwright spec and this
+ * module's own tests read the identical set. */
+export function reachableOnTheWire(): ReadonlySet<string> {
+  return new Set<string>([...SLOT_BOUND, ...CONTROL]);
+}

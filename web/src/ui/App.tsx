@@ -112,13 +112,23 @@ export function App({ store }: AppProps): ReactElement {
     store.dispatch({ type: "approval_decide", decision });
   }
 
-  function handleSubmit(text: string): void {
+  /** Returns whether `text` was actually accepted (coordinator addendum item 11, batch W8) --
+   * `ui/Composer.tsx`'s own signal for whether to clear the draft. A slash command always
+   * clears (unaffected by this fix: a command is never "queued" or "refused" in the
+   * submit_turn sense -- it either dispatches once or is rejected as unknown/dropped, and
+   * either way there is nothing left for the human to usefully resubmit verbatim). A plain
+   * message dispatches `submit_turn` and then reads `state.chat` -- mutated IN PLACE by the
+   * reducer (the module doc on `AppState.chat`: "the object identity changes only via a fresh
+   * ChatLog"), so checking it immediately after the synchronous `dispatch` call above sees
+   * the reducer's own decision for exactly this text, with no extra store API needed. */
+  function handleSubmit(text: string): boolean {
     const parsed = parseCommand(text);
     if (parsed.kind === "not_a_command") {
       store.dispatch({ type: "submit_turn", text });
-      return;
+      return state.chat.tailIsPendingEcho(text);
     }
     dispatchCommand(parsed, store, (panel) => (panel === "status" ? setStatusOpen(true) : setHelpOpen(true)));
+    return true;
   }
 
   return (

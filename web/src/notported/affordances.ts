@@ -1,0 +1,91 @@
+// web-client-plan.md Task 17: `TuiAffordance`, the closed set `tables.ts`'s `PORTED`/
+// `NOT_PORTED` partition (web-client.md §9's ruling). Three kinds of member, one generated and
+// two hand-declared:
+//
+//   - Slash commands (`TuiSlashCommand`, `tui-commands.generated.ts`) -- GENERATED from
+//     `Command` (`crates/tui/src/command.rs`) by `crates/tui/tests/web_parity.rs` under Task 4's
+//     drift discipline. Adding or renaming a TUI slash command breaks the generated file's own
+//     drift test AND (via `ALL_TUI_AFFORDANCES`/`TuiAffordance` below) breaks `tables.ts`'s
+//     `Record`s if the new command is not sorted into one of the two tables.
+//   - Key affordances (`TuiKeyAffordance`, `TUI_KEY_AFFORDANCES` below) -- hand-declared,
+//     because a ratatui keymap is not a machine-readable set (§9's own words).
+//   - Behaviour affordances (`TuiBehaviorAffordance`, `TUI_BEHAVIOR_AFFORDANCES` below) --
+//     hand-declared, for the same reason: rendering/protocol behaviours tui-crate.md §5.1,
+//     §5.2, §5.8 describe in prose, not in any enum this repo could generate from.
+//
+// `ALL_TUI_AFFORDANCES` is the SINGLE source of both the runtime array (what `tables.test.ts`'s
+// runtime census checks against, mirroring `wire/census.ts`'s pattern for every OTHER closed
+// set in this codebase) and the `TuiAffordance` TYPE (`(typeof ALL_TUI_AFFORDANCES)[number]`) --
+// one array, not a hand-typed union kept in sync with a hand-typed array by discipline alone,
+// which is exactly the kind of dual-maintenance risk Global Constraint 16 exists to remove.
+import { TUI_SLASH_COMMANDS } from "./tui-commands.generated";
+
+/** PROVENANCE: NONE -- not a measured value, a closed list. Key bindings tui-crate.md
+ * §5.1/§5.2/§5.3/§5.5 name, ported or not. Declared by hand (§9: "a ratatui keymap is not a
+ * machine-readable set") -- each member below is named in either `tables.ts`'s `PORTED` or
+ * `NOT_PORTED`, and `tables.test.ts`'s runtime census fails loudly if one is ever added here
+ * without a matching table entry. */
+export const TUI_KEY_AFFORDANCES = [
+  // Ported (web-client.md §9's ported table, rows: "Enter sends", "Esc closes the open
+  // overlay", "Esc interrupts a running turn", "overlay Enter switch chain", "overlay n new",
+  // "overlay c close").
+  "key:enter-send",
+  "key:esc-close-overlay",
+  "key:esc-interrupt",
+  "key:overlay-enter-switch",
+  "key:overlay-n-new",
+  "key:overlay-c-close",
+  // Not ported (§9's not-ported table).
+  "key:alt-left-right",
+  "key:kill-to-eol",
+  "key:history-up-down",
+  "key:pgup-pgdn",
+  "key:bracketed-paste",
+] as const;
+export type TuiKeyAffordance = (typeof TUI_KEY_AFFORDANCES)[number];
+
+/** PROVENANCE: NONE -- not a measured value, a closed list. Rendering, protocol, and
+ * lifecycle behaviours tui-crate.md §5.1/§5.2/§5.4/§5.5/§5.7/§5.8 name, ported or not --
+ * declared by hand for the same reason `TUI_KEY_AFFORDANCES` is. */
+export const TUI_BEHAVIOR_AFFORDANCES = [
+  // Ported (§9's ported table, in the doc's own row order).
+  "behavior:chat-first-entry",
+  "behavior:continue-resume",
+  "behavior:mid-turn-steer",
+  "behavior:approval-modal-args-first",
+  "behavior:chat-item-projection",
+  "behavior:tool-cards-in-place",
+  "behavior:stream-delta-accumulation",
+  "behavior:local-echo-reconciliation",
+  "behavior:thinking-dimmed",
+  "behavior:journal-hidden-default",
+  "behavior:shadow-one-line-notice",
+  "behavior:preamble-session-started",
+  "behavior:spinner-elapsed",
+  "behavior:token-totals",
+  "behavior:capability-gating-both-directions",
+  "behavior:no-provider-notice",
+  // The inversion (§9: "one deferral inverts, and the inversion is a row too") -- mouse
+  // support is DEFERRED in the TUI (tui-crate.md §5.5: mouse capture breaks terminal-native
+  // select-and-copy) but PORTED here, because a browser has no such cost.
+  "behavior:mouse-support",
+  // Not ported (§9's not-ported table).
+  "behavior:log-append-fallback",
+  "behavior:configurable-themes",
+  "behavior:split-panes",
+  "behavior:search-in-scrollback",
+  "behavior:streaming-markdown",
+] as const;
+export type TuiBehaviorAffordance = (typeof TUI_BEHAVIOR_AFFORDANCES)[number];
+
+/** PROVENANCE: NONE -- not a measured value, a derived closed list (the concatenation of the
+ * three above). The whole closed set, one array (see this file's own header doc for why a
+ * single array, rather than a hand-typed union plus a hand-typed array, is what removes the
+ * dual-maintenance risk). Order is GENERATED-then-hand-declared, never alphabetical or
+ * object-key order (Global Constraint 9) -- irrelevant to `Record`/`Exclude` correctness, which
+ * is structural, but kept deterministic anyway since this array is also what
+ * `tables.test.ts`'s runtime census walks. */
+export const ALL_TUI_AFFORDANCES = [...TUI_SLASH_COMMANDS, ...TUI_KEY_AFFORDANCES, ...TUI_BEHAVIOR_AFFORDANCES] as const;
+
+/** The closed set `tables.ts`'s `PORTED`/`NOT_PORTED` partition (web-client.md §9's ruling). */
+export type TuiAffordance = (typeof ALL_TUI_AFFORDANCES)[number];

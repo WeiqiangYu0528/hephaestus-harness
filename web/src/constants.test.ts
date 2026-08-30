@@ -155,10 +155,23 @@ describe("every constant in constants.ts carries a PROVENANCE: comment", () => {
 
 const SRC_ROOT = fileURLToPath(new URL(".", import.meta.url));
 
-/** Every `.ts`/`.tsx` file under `SRC_ROOT`, excluding `*.test.ts` and anything under a
- * `generated/` directory -- a plain recursive walk (no glob dependency: Global Constraint 13's
+/** Every `.ts`/`.tsx` file under `SRC_ROOT`, excluding `*.test.ts`, anything under a
+ * `generated/` directory, and any individual `*.generated.ts`/`*.generated.tsx` file living
+ * OUTSIDE such a directory -- a plain recursive walk (no glob dependency: Global Constraint 13's
  * "no jsdom, no testing-library" neighbours a similar "no extra dependency for something three
- * lines of `node:fs` already does" instinct). */
+ * lines of `node:fs` already does" instinct).
+ *
+ * Task 17 (web-client-plan.md) landed `notported/tui-commands.generated.ts` -- a
+ * `// @generated ... DO NOT EDIT BY HAND` file (the same Constraint 15 discipline as the
+ * `wire/generated/` tree) that sits directly in `notported/`, not inside a `generated/`
+ * directory, because it is Task 17's ONE committed generated file rather than a whole mirrored
+ * tree (`crates/tui/tests/web_parity.rs`'s own module doc: "narrowed to ONE committed file").
+ * The directory-only exclusion above predates that file and does not see it, which is a real
+ * gap in this test found while finishing Task 17/18, not by design -- the same "generated code
+ * is never hand-edited, so a provenance comment on it would be meaningless" reasoning this
+ * file's own comment already states for `wire/generated/` applies identically here; the fix is
+ * to recognize the `*.generated.ts` naming convention as well as the directory convention,
+ * rather than to hand-add a `PROVENANCE:` comment a future regeneration would silently erase. */
 function sourceFilesUnder(dir: string): string[] {
   const found: string[] = [];
   for (const entry of readdirSync(dir)) {
@@ -171,7 +184,13 @@ function sourceFilesUnder(dir: string): string[] {
       found.push(...sourceFilesUnder(full));
       continue;
     }
-    if ((entry.endsWith(".ts") || entry.endsWith(".tsx")) && !entry.endsWith(".test.ts") && !entry.endsWith(".test.tsx")) {
+    if (
+      (entry.endsWith(".ts") || entry.endsWith(".tsx")) &&
+      !entry.endsWith(".test.ts") &&
+      !entry.endsWith(".test.tsx") &&
+      !entry.endsWith(".generated.ts") &&
+      !entry.endsWith(".generated.tsx")
+    ) {
       found.push(full);
     }
   }
