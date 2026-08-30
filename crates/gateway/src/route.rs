@@ -19,17 +19,24 @@
 //!
 //! # The `/blob/{hash}` ruling
 //!
-//! `/blob/{hash}` is reserved and answered by nothing in v1: it is listed in the table so it
-//! is withheld from the SPA fallback from day one, before `ContentBlock::Image` gives it a
-//! handler (gui.md §8 item 7; protocol-amendments-gui.md Ruling B3a) — a route that stage 1
-//! answers with `index.html` is a bug waiting for a schedule. Spec §4.2 reserves the route but
-//! does not name the status code a caller should answer it with; this plan rules **`404`, not
-//! `503`**. `503` is spec §7.1's reserved meaning for "the bundle was never built" — a
-//! whole-crate condition — and `/blob/{hash}` is not that; it is a route that does not exist
-//! *yet*, which is what `404` already means, and unlike `503` a client cannot mistake it for a
-//! missing asset it should retry. [`Route::Reserved`] carries no status code itself (this
-//! module returns a [`Route`], never a response), but `404` is the ruling a caller must follow
-//! when it answers one.
+//! **Implemented (coordinator ruling, batch G2b, 2026-08-30).** `/blob/{hash}` — exactly one
+//! path segment after `/blob/`, non-empty — is [`Route::Blob`], carrying the hash borrowed
+//! straight from `path`; its `GET`/`HEAD` answer is `crate::lib`'s `serve_blob` against a
+//! `hephaestus_server::BlobReader` (a known hash: `200` + the stored `mime` + an immutable
+//! `Cache-Control`; an unknown hash: `404`, the SAME status this route answered for EVERY hash
+//! before this batch, so an unresolvable image costs a caller nothing it didn't already pay).
+//! Every other method on an exact `/blob/{hash}` path is [`Route::MethodNotAllowed`] with
+//! `Allow: GET, HEAD` — mirroring the fallback asset table's own `Allow` value, since this is
+//! the same "read one thing" shape.
+//!
+//! The BARE `/blob` path, an EMPTY hash (`/blob/`), and any DEEPER descendant
+//! (`/blob/{hash}/more`) all stay [`Route::Reserved`] → `404` (never the SPA fallback, never
+//! `503` — `503` is spec §7.1's reserved meaning for "the bundle was never built," a
+//! whole-crate condition this is not): none of those names a single content address, and this
+//! module has no business inventing one to try. `Route::Reserved` and `Route::Blob` are
+//! therefore two different things a `/blob`-prefixed path can resolve to, split by shape alone
+//! (one segment, non-empty) — never by whether a `BlobReader` actually has bytes for it, which
+//! this module cannot know and does not ask.
 //!
 //! # Determinism
 //!
@@ -52,11 +59,19 @@
 
 use crate::auth::Carrier;
 
-/// The outcome of routing one request through the §4.2 table — which of the six behaviors the
-/// caller must now answer with. `route.rs` decides only this; the actual bytes on the wire are
-/// `http.rs`'s response writers (Task 3) and `assets.rs`'s lookup (Task 8).
+/// The outcome of routing one request through the §4.2 table — which of the seven behaviors
+/// the caller must now answer with. `route.rs` decides only this; the actual bytes on the wire
+/// are `http.rs`'s response writers (Task 3), `assets.rs`'s lookup (Task 8), and (batch G2b)
+/// `lib.rs`'s `serve_blob` against a `hephaestus_server::BlobReader`.
+///
+/// Carries a lifetime because [`Route::Blob`] borrows its hash straight out of the request
+/// path (`route`'s own `path: &'a str` argument) rather than allocating a `String` for every
+/// request — the same zero-copy shape `assets::Asset<'a>` already uses for the same reason.
+/// Every other variant is lifetime-inert; `Route<'a>` still derives `Copy` because `&'a str`
+/// is `Copy` too, so every existing call site that relied on copying a `Route` by value
+/// (`auth_carrier`, then the `match` in `handshake`) needs no change beyond the added `<'_>`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Route {
+pub enum Route<'a> {
     /// `GET /rpc` with a valid `Upgrade: websocket` header: perform the `101` handshake, then
     /// apply spec §2.3's one-connection-at-a-time admission decision.
     Upgrade,
@@ -70,10 +85,21 @@ pub enum Route {
     /// after that check, it does not perform it.
     Health,
 
-    /// `/blob/{hash}`, every method: reserved and answered by nothing in v1. This plan's
-    /// ruling is `404` — see the module doc's "The `/blob/{hash}` ruling" section — never the
-    /// SPA fallback and never `503` (that status is spec §7.1's, for a bundle that was never
-    /// built, a different condition entirely).
+    /// `GET`/`HEAD /blob/{hash}` — exactly one non-empty path segment after `/blob/` (batch
+    /// G2b; see the module doc's "The `/blob/{hash}` ruling" section). `hash` is the raw,
+    /// still-percent-decoded-by-`http.rs` segment, borrowed from the request path — this module
+    /// does not validate it as a real content address (lowercase hex sha-256): an invalid or
+    /// unknown hash reaches `BlobReader::get_blob`, which answers `None`, which `lib.rs` turns
+    /// into `404` — the existing-asset-lookup pattern, not a new one.
+    Blob {
+        /// The path segment between `/blob/` and the end of the path.
+        hash: &'a str,
+    },
+
+    /// `/blob` (bare, or with an empty or multi-segment remainder): reserved and answered by
+    /// nothing. This plan's ruling is `404` — see the module doc — never the SPA fallback and
+    /// never `503` (that status is spec §7.1's, for a bundle that was never built, a different
+    /// condition entirely).
     Reserved,
 
     /// `GET`/`HEAD` on any path not matched above: a static-asset request. Whether the asset
@@ -89,10 +115,10 @@ pub enum Route {
     },
 }
 
-impl Route {
+impl<'a> Route<'a> {
     /// Which [`Carrier`] — if any — a request must satisfy before this route may be served
-    /// (Amendment A16, M3b). Exhaustive over all six variants with no wildcard arm, so a
-    /// seventh `Route` variant is a compile error here rather than an unauthenticated route
+    /// (Amendment A16, M3b). Exhaustive over all seven variants with no wildcard arm, so an
+    /// eighth `Route` variant is a compile error here rather than an unauthenticated route
     /// at runtime.
     ///
     /// - [`Route::Upgrade`] and [`Route::UpgradeRequired`] are both `/rpc`, and `/rpc`'s one
@@ -100,29 +126,31 @@ impl Route {
     ///   trying to open a WebSocket already sends. Both outcomes belong to the same route and
     ///   the same carrier; they differ only in whether the client also remembered the
     ///   `Upgrade` header itself.
-    /// - [`Route::Health`] is `/healthz`, whose carrier is [`Carrier::Bearer`] (spec §6.4,
-    ///   Amendment A10).
+    /// - [`Route::Health`] and [`Route::Blob`] both carry [`Carrier::Bearer`] (spec §6.4,
+    ///   Amendment A10; batch G2b for `Blob`) — the exact carrier `web/src/runtime/blobs.ts`
+    ///   already sends (`Authorization: Bearer <secret hex>`), no new header vocabulary. An
+    ///   `<img src>` cannot carry a header at all, which is why the client fetches the bytes
+    ///   itself under this carrier and hands the caller an object URL, rather than pointing
+    ///   the browser at the bare path.
     /// - [`Route::Asset`] is `None` — spec §5.3's one explicit exception: static assets are
     ///   never checked, because gating them would force the secret into the URL before the
     ///   page could even load (spec §5.3's own reasoning for why that is refused).
-    /// - [`Route::Reserved`] (`/blob/...`) is `None`, deliberately, not by omission: `/blob`
-    ///   is neither `/rpc` nor `/healthz`, so neither carrier is the *natural* one, and in v1
-    ///   it is "answered by nothing" (this module's own doc) — a fixed `404` with no body
-    ///   worth protecting, the same category `Asset` is in, not the category `Upgrade` and
-    ///   `Health` are in.
+    /// - [`Route::Reserved`] (`/blob` bare, empty, or multi-segment) is `None`, deliberately,
+    ///   not by omission: a fixed `404` with no body worth protecting, the same category
+    ///   `Asset` is in, not the category `Upgrade`/`Health`/`Blob` are in.
     /// - [`Route::MethodNotAllowed`] is `None`. This single variant is what `/rpc`'s
-    ///   non-`GET` methods, `/healthz`'s non-`GET`/`HEAD` methods, *and* every unmatched
-    ///   path's non-`GET`/`HEAD` methods all collapse into (see `route`'s own `match` above)
-    ///   — the type has already erased which family produced it, carrying only the `Allow`
-    ///   string. There is no single carrier that is correct for all three origins, and
-    ///   picking one arbitrarily would silently misgate the other two the moment this variant
-    ///   is reused for them — exactly the accident this method exists to make impossible. A
+    ///   non-`GET` methods, `/healthz`'s and `/blob/{hash}`'s non-`GET`/`HEAD` methods, *and*
+    ///   every unmatched path's non-`GET`/`HEAD` methods all collapse into (see `route`'s own
+    ///   `match` above) — the type has already erased which family produced it, carrying only
+    ///   the `Allow` string. There is no single carrier that is correct for every origin, and
+    ///   picking one arbitrarily would silently misgate the others the moment this variant is
+    ///   reused for them — exactly the accident this method exists to make impossible. A
     ///   `405` carries no data beyond a header name, so `None` costs nothing here that
     ///   `Asset`'s already-unauthenticated `405` does not already cost.
     pub fn auth_carrier(self) -> Option<Carrier> {
         match self {
             Route::Upgrade | Route::UpgradeRequired => Some(Carrier::Subprotocol),
-            Route::Health => Some(Carrier::Bearer),
+            Route::Health | Route::Blob { .. } => Some(Carrier::Bearer),
             Route::Reserved | Route::Asset | Route::MethodNotAllowed { .. } => None,
         }
     }
@@ -160,7 +188,12 @@ const TABLE: &[(&str, Exact)] = &[("/rpc", Exact::Rpc), ("/healthz", Exact::Heal
 /// module parses no headers itself, so the fact must be handed in. It is ignored for every
 /// path but `/rpc`. Neither argument is case-normalized: both are compared byte-for-byte, so
 /// `"get"` is not `"GET"` (RFC 7231 §4.1) and `/RPC` is not `/rpc`.
-pub fn route(method: &str, path: &str, has_upgrade_headers: bool) -> Route {
+///
+/// The returned [`Route`] borrows `hash` (for [`Route::Blob`]) out of `path`, so it cannot
+/// outlive the caller's own copy of the request path — true of every real caller (`path` lives
+/// on `head.path` for the whole handshake) and asserted structurally by the lifetime itself,
+/// never by a runtime check.
+pub fn route<'a>(method: &str, path: &'a str, has_upgrade_headers: bool) -> Route<'a> {
     if let Some((_, kind)) = TABLE.iter().find(|(table_path, _)| *table_path == path) {
         return match kind {
             Exact::Rpc => match method {
@@ -175,14 +208,26 @@ pub fn route(method: &str, path: &str, has_upgrade_headers: bool) -> Route {
         };
     }
 
-    // The single fallback (Global Constraint 7). The `/blob` namespace — the bare path and
-    // every descendant — is reserved from the SPA fallback before it exists (module doc);
-    // everything else is a static-asset request whose existence this module does not check
-    // (Task 8).
-    if path == "/blob" || path.starts_with("/blob/") {
+    // The `/blob` namespace (Global Constraint 7 fallback, batch G2b): exactly one non-empty
+    // segment after `/blob/` is a real, servable `Route::Blob`; the bare path, an empty
+    // segment, and every deeper descendant stay `Route::Reserved` — see the module doc's "The
+    // `/blob/{hash}` ruling" section for why this module does not try to validate the segment
+    // as a real content address, only its SHAPE.
+    if let Some(rest) = path.strip_prefix("/blob/") {
+        if rest.is_empty() || rest.contains('/') {
+            return Route::Reserved;
+        }
+        return match method {
+            "GET" | "HEAD" => Route::Blob { hash: rest },
+            _ => Route::MethodNotAllowed { allow: "GET, HEAD" },
+        };
+    }
+    if path == "/blob" {
         return Route::Reserved;
     }
 
+    // The single fallback (Global Constraint 7): everything else is a static-asset request
+    // whose existence this module does not check (Task 8).
     match method {
         "GET" | "HEAD" => Route::Asset,
         _ => Route::MethodNotAllowed { allow: "GET, HEAD" },
@@ -200,7 +245,7 @@ mod tests {
         method: &'static str,
         path: &'static str,
         upgrade: bool,
-        expect: Route,
+        expect: Route<'static>,
     }
 
     const TABLE_DRIVEN: &[Row] = &[
@@ -274,39 +319,40 @@ mod tests {
             upgrade: false,
             expect: Route::MethodNotAllowed { allow: "GET, HEAD" },
         },
-        // --- /blob/{hash}: reserved for every method (this plan's ruling is 404, never the
-        // SPA fallback and never 503 — see the module doc). ---
+        // --- /blob/{hash}: implemented (batch G2b). GET/HEAD serve the blob (Route::Blob);
+        // every other method is 405 Allow: GET, HEAD, the same shape the asset fallback uses. ---
         Row {
             method: "GET",
             path: "/blob/abc123",
             upgrade: false,
-            expect: Route::Reserved,
+            expect: Route::Blob { hash: "abc123" },
         },
         Row {
             method: "HEAD",
             path: "/blob/abc123",
             upgrade: false,
-            expect: Route::Reserved,
+            expect: Route::Blob { hash: "abc123" },
         },
         Row {
             method: "POST",
             path: "/blob/abc123",
             upgrade: false,
-            expect: Route::Reserved,
+            expect: Route::MethodNotAllowed { allow: "GET, HEAD" },
         },
         Row {
             method: "PUT",
             path: "/blob/abc123",
             upgrade: false,
-            expect: Route::Reserved,
+            expect: Route::MethodNotAllowed { allow: "GET, HEAD" },
         },
         Row {
             method: "DELETE",
             path: "/blob/abc123",
             upgrade: false,
-            expect: Route::Reserved,
+            expect: Route::MethodNotAllowed { allow: "GET, HEAD" },
         },
-        // A nested descendant is still under the reserved namespace.
+        // A nested descendant is still under the reserved namespace — it is not one path
+        // segment, so it never becomes a `Route::Blob`.
         Row {
             method: "GET",
             path: "/blob/abc123/extra",
@@ -462,6 +508,15 @@ mod tests {
     #[test]
     fn auth_carrier_is_bearer_for_health() {
         assert_eq!(Route::Health.auth_carrier(), Some(Carrier::Bearer));
+    }
+
+    #[test]
+    fn auth_carrier_is_bearer_for_blob() {
+        // Batch G2b: the same carrier as `/healthz`, no new header vocabulary.
+        assert_eq!(
+            Route::Blob { hash: "abc123" }.auth_carrier(),
+            Some(Carrier::Bearer)
+        );
     }
 
     #[test]

@@ -1,5 +1,19 @@
 //! `SessionStore`: the single writer that owns the `rusqlite::Connection` and turns
 //! `events`/`protocol` types into rows (docs/design/server-crate.md §2.3).
+//!
+//! **The single-WRITER invariant is unchanged by [`BlobReader`], below — the one deliberate
+//! exception (coordinator ruling, batch G2b, 2026-08-30).** `BlobReader` opens a SEPARATE
+//! connection to the same database file with `SQLITE_OPEN_READ_ONLY`: it holds no in-memory
+//! session state, mints no `Seq`, and cannot write — a statement that tries is refused by
+//! SQLite itself, not merely by convention (see that type's own tests). It is safe precisely
+//! because of two facts already true of this database: it runs `journal_mode = WAL`
+//! (`schema::initialize`), which is SQLite's own mechanism for admitting any number of
+//! concurrent readers alongside the one writer; and `blobs` rows are immutable by
+//! construction — content-addressed, so the row's name IS the bytes (`schema.rs`'s DDL) — so a
+//! second connection can never observe a half-written row or race a mutation the way it could
+//! against `sessions`/`events`. `BlobReader` is `gateway`'s one path to blob bytes from an HTTP
+//! handshake thread that must never touch `SessionStore` itself; everything else about a
+//! session — residency, poisoning, the append path — stays exactly as single-writer as before.
 
 use std::cell::Cell;
 use std::collections::BTreeMap;
@@ -8,7 +22,7 @@ use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use base64::Engine as _;
-use rusqlite::{Connection, params, params_from_iter, types::Value};
+use rusqlite::{Connection, OpenFlags, params, params_from_iter, types::Value};
 
 use hephaestus_events::{
     AppendError, BlobBytes, BlobHash, BlobSource, Event, EventBody, EventLog, EventRow,
@@ -555,6 +569,53 @@ pub struct StoredBlob {
     pub size: u64,
     /// The raw bytes.
     pub bytes: Vec<u8>,
+}
+
+/// A narrow, read-only accessor for the `blobs` table — the ONE deliberate exception to
+/// `SessionStore`'s single-writer property (this module's own doc, coordinator ruling batch
+/// G2b, 2026-08-30). Opens its OWN connection to the same database file, `SQLITE_OPEN_READ_ONLY`:
+/// no sessions, no events, no writes — [`BlobReader::get_blob`] is the entire surface, on
+/// purpose, the narrowest this seam could be.
+///
+/// `gateway` is this type's one caller: its per-connection HTTP handshake threads
+/// (`crates/gateway/src/lib.rs`'s `handshake`) have no path to the `SessionStore` that
+/// `Listener::run`'s own thread holds as a bare `&mut Server` for the WebSocket path alone
+/// (Global Constraint 1 — `server` never leaves that one thread), and `BlobReader` answers
+/// `GET /blob/{hash}` without ever touching it.
+pub struct BlobReader {
+    conn: Connection,
+}
+
+impl BlobReader {
+    /// Opens a READ-ONLY connection to the database at `path` — the SAME file a `SessionStore`
+    /// writes. `SQLITE_OPEN_READ_ONLY` carries no `CREATE` flag: a database that does not exist
+    /// yet is refused, not silently brought into existence — a `BlobReader` only ever reads a
+    /// database some `SessionStore::open` already created. A connection that cannot be opened
+    /// this way (missing file, permissions, a directory instead of a file) is an honest
+    /// `StoreError`, never a panic and never a lazily-retried `Option`.
+    pub fn open(path: &Path) -> Result<Self, StoreError> {
+        let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        Ok(Self { conn })
+    }
+
+    /// The bytes and stored `mime` for `hash`, or `None` if no row names it. Serves `mime`
+    /// exactly as `put_blob` stored it — never sniffed, never re-derived — the same as-stored
+    /// discipline `SessionStore::get_blob`'s own `StoredBlob::mime` doc states; this method is
+    /// deliberately narrower than that one, returning a plain tuple rather than the full
+    /// `StoredBlob` (`width`/`height`/`size` are not this route's business — `gateway` serves
+    /// bytes and a `Content-Type`, nothing else).
+    pub fn get_blob(&self, hash: &BlobHash) -> Result<Option<(Vec<u8>, String)>, StoreError> {
+        let result = self.conn.query_row(
+            "SELECT bytes, mime FROM blobs WHERE hash = ?1",
+            params![hash.as_str()],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        );
+        match result {
+            Ok(row) => Ok(Some(row)),
+            Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+            Err(e) => Err(StoreError::Sqlite(e)),
+        }
+    }
 }
 
 impl SessionStore {
@@ -2768,6 +2829,85 @@ mod tests {
             .expect("blob must survive a reopen");
         assert_eq!(blob.bytes, bytes);
         assert_eq!(blob.mime, "image/gif");
+    }
+
+    // -----------------------------------------------------------------------------------
+    // BlobReader (batch G2b: the one deliberate exception to the single-writer property —
+    // see this module's own doc, above `SessionStore`).
+    // -----------------------------------------------------------------------------------
+
+    /// Reads back exactly what `put_blob` wrote, through a SEPARATE read-only connection —
+    /// proving the seam actually reaches real bytes on disk, not merely that it compiles.
+    #[test]
+    fn blob_reader_reads_what_put_blob_wrote() {
+        let path = temp_db_path();
+        let hash = BlobHash::new("blobreader-roundtrip");
+        let bytes = vec![1u8, 2, 3, 4, 5];
+
+        {
+            let mut store = SessionStore::open(&path, Box::new(FixedClock::new(1_000))).unwrap();
+            store
+                .put_blob(&hash, "image/png", 10, 20, &bytes)
+                .unwrap();
+        }
+
+        let reader = BlobReader::open(&path).unwrap();
+        let (read_bytes, mime) = reader
+            .get_blob(&hash)
+            .unwrap()
+            .expect("blob must be visible through BlobReader");
+        assert_eq!(read_bytes, bytes);
+        assert_eq!(mime, "image/png");
+    }
+
+    /// `None` for a hash that names no row — the same "unknown ⇒ `None`, never an error" shape
+    /// `SessionStore::get_blob` has.
+    #[test]
+    fn blob_reader_returns_none_for_an_unknown_hash() {
+        let path = temp_db_path();
+        {
+            let _ = SessionStore::open(&path, Box::new(FixedClock::new(1_000))).unwrap();
+        }
+        let reader = BlobReader::open(&path).unwrap();
+        assert!(
+            reader
+                .get_blob(&BlobHash::new("nonexistent"))
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    /// PROVEN, not asserted by naming alone: a write attempted through `BlobReader`'s own
+    /// connection is refused by SQLite itself (`SQLITE_READONLY`), the fact the whole seam's
+    /// safety argument rests on (this module's own doc). Reaches the private `conn` field
+    /// directly — legal from this file's own `mod tests` — because `BlobReader` exposes no
+    /// public write method to call instead; the point of this test is that there is nothing to
+    /// call, so it must attack the connection underneath one layer down.
+    #[test]
+    fn blob_reader_connection_refuses_a_write() {
+        let path = temp_db_path();
+        {
+            let _ = SessionStore::open(&path, Box::new(FixedClock::new(1_000))).unwrap();
+        }
+        let reader = BlobReader::open(&path).unwrap();
+        let result = reader.conn.execute(
+            "INSERT INTO blobs (hash, mime, width, height, size, bytes, created_at) \
+             VALUES ('x', 'image/png', 1, 1, 0, x'', 0)",
+            [],
+        );
+        assert!(
+            result.is_err(),
+            "a write through BlobReader's own connection must be refused, not silently applied"
+        );
+    }
+
+    /// `BlobReader::open` against a database file that does not exist yet is an honest error
+    /// (`SQLITE_OPEN_READ_ONLY` carries no `CREATE` flag) — never a panic, never a freshly
+    /// created empty database.
+    #[test]
+    fn blob_reader_open_refuses_a_missing_database() {
+        let path = temp_db_path(); // minted, never created by anything in this test
+        assert!(BlobReader::open(&path).is_err());
     }
 
     /// Task 12 test 9 (b): `size` (denormalised, read by `list`-shaped queries that must not

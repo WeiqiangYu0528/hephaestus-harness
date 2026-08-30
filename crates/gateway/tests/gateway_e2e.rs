@@ -1038,3 +1038,199 @@ fn client_half_round_trip() {
         other => panic!("expected a successful Initialized reply, got {other:?}"),
     }
 }
+
+// =========================================================================================
+// Test 9: `GET /blob/{hash}` over a real socket (batch G2b, coordinator ruling 2026-08-30).
+// =========================================================================================
+
+/// The exact bytes `crates/server/src/blob.rs`'s own `PNG_1X1` fixture uses: a real,
+/// standards-conformant 1x1 grayscale PNG (67 bytes) — the same known-good input that crate's
+/// own `probe()` tests pin, reused here rather than re-derived.
+const PNG_1X1: &[u8] = &[
+    0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
+    0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x00, 0x00, 0x00, 0x00, 0x3a, 0x7e, 0x9b,
+    0x55, 0x00, 0x00, 0x00, 0x0a, 0x49, 0x44, 0x41, 0x54, 0x78, 0xda, 0x63, 0x60, 0x00, 0x00, 0x00,
+    0x02, 0x00, 0x01, 0xe5, 0x27, 0xde, 0xfc, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae,
+    0x42, 0x60, 0x82,
+];
+
+/// RFC 4648 standard-alphabet base64, padded — hand-rolled because this crate carries no
+/// `base64` dependency at all (`scripts/check_boundaries.py`'s `EXTERNAL` map has no row for
+/// `gateway`; adding one only to base64-encode one 67-byte test fixture is not worth the
+/// boundary-map edit). Only ever called with [`PNG_1X1`] in this file.
+fn base64_encode(bytes: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = chunk[0];
+        let b1 = chunk.get(1).copied().unwrap_or(0);
+        let b2 = chunk.get(2).copied().unwrap_or(0);
+        out.push(ALPHABET[(b0 >> 2) as usize] as char);
+        out.push(ALPHABET[(((b0 & 0x03) << 4) | (b1 >> 4)) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            ALPHABET[(((b1 & 0x0f) << 2) | (b2 >> 6)) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            ALPHABET[(b2 & 0x3f) as usize] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+/// A raw HTTP/1.1 request for `path` against `host`, carrying `Authorization: Bearer
+/// <secret_hex>` when `secret_hex` is `Some` — `GET /blob/{hash}`'s carrier
+/// (`Carrier::Bearer`, spec §6.4, the exact one `/healthz` already uses and
+/// `web/src/runtime/blobs.ts` already sends). Deliberately separate from [`http_get`], which
+/// carries no `Authorization` header at all and always uses the good `Host`.
+fn http_get_with_bearer(addr: SocketAddr, path: &str, host: &str, secret_hex: Option<&str>) -> Vec<u8> {
+    let mut request = format!("GET {path} HTTP/1.1\r\nHost: {host}\r\n");
+    if let Some(hex) = secret_hex {
+        request.push_str(&format!("Authorization: Bearer {hex}\r\n"));
+    }
+    request.push_str("\r\n");
+    send_and_read_to_close(addr, &request, IO_DEADLINE)
+}
+
+/// A raw HTTP/1.1 `HEAD` request, otherwise identical to [`http_get_with_bearer`].
+fn http_head_with_bearer(addr: SocketAddr, path: &str, host: &str, secret_hex: Option<&str>) -> Vec<u8> {
+    let mut request = format!("HEAD {path} HTTP/1.1\r\nHost: {host}\r\n");
+    if let Some(hex) = secret_hex {
+        request.push_str(&format!("Authorization: Bearer {hex}\r\n"));
+    }
+    request.push_str("\r\n");
+    send_and_read_to_close(addr, &request, IO_DEADLINE)
+}
+
+/// A response's header block as text (everything before the body), for substring assertions
+/// against individual header lines without depending on the exact order the writer emits them
+/// in. Deliberately decodes ONLY the header bytes, never the whole response
+/// (`status_line`/`response_body`, above, decode/slice the full buffer, which panics on a
+/// binary PNG body — every assertion in this file's own `blob_route_over_a_real_socket` test
+/// uses this function or `blob_status_line` instead of those two for exactly that reason).
+fn response_headers(response: &[u8]) -> &str {
+    let pos = find_double_crlf(response).expect("response has a header terminator");
+    std::str::from_utf8(&response[..pos]).expect("response head is UTF-8")
+}
+
+/// The status line alone (e.g. `"HTTP/1.1 200 OK"`), decoded from the header bytes only — safe
+/// against a binary (PNG) body, unlike [`status_line`] above.
+fn blob_status_line(response: &[u8]) -> &str {
+    response_headers(response).lines().next().unwrap_or("")
+}
+
+/// gateway-crate.md §4.2's `/blob/{hash}` ruling, end to end: a real `blob/put` over the real
+/// wire protocol stores real bytes; `GET`/`HEAD /blob/{hash}` then serves them back over a raw
+/// socket — known hash `200` with the stored `mime`, an immutable `Cache-Control`, and
+/// byte-identical bytes; unknown hash `404`; missing/wrong `Authorization` and a wrong `Host`
+/// all `403`, identical to `fence_over_a_real_socket`'s own refusal shape.
+#[test]
+fn blob_route_over_a_real_socket() {
+    let daemon = spawn_daemon();
+    let secret_hex = daemon.secret.to_registry_hex();
+    let good_host = format!("127.0.0.1:{}", daemon.addr.port());
+
+    // Store one real blob through the real wire protocol — the same path a real client uses,
+    // and the only source of truth this test trusts for what `mime`/bytes SHOULD come back.
+    // `initialize` first: `Blobs` is served unconditionally (CLAUDE.md), but nothing is served
+    // before `initialize` at all (spec §4.1's own "no request before initialize" refusal).
+    let mut ws = connect_ws(daemon.addr, &good_upgrade_request(daemon.addr, &secret_hex));
+    let _ = expect_result(call(
+        &mut ws,
+        1,
+        Request::Initialize {
+            protocol_version: PROTOCOL_VERSION,
+            client: "gateway-e2e-blob-route".to_string(),
+        },
+    ));
+    let stored = expect_result(call(
+        &mut ws,
+        2,
+        Request::PutBlob {
+            data: base64_encode(PNG_1X1),
+        },
+    ));
+    let (hash, mime) = match stored {
+        Response::BlobStored {
+            hash,
+            mime,
+            width,
+            height,
+            size,
+        } => {
+            assert_eq!(width, 1, "PNG_1X1 is 1x1");
+            assert_eq!(height, 1, "PNG_1X1 is 1x1");
+            assert_eq!(size, PNG_1X1.len() as u64);
+            (hash, mime)
+        }
+        other => panic!("expected BlobStored, got {other:?}"),
+    };
+    assert_eq!(mime, "image/png", "probe() must read PNG_1X1's own mime");
+    let path = format!("/blob/{}", hash.as_str());
+
+    // Known hash, GET: 200, the stored mime, the immutable Cache-Control (batch G2b's own
+    // ruling — content-addressed bytes never change under this hash), byte-identical body.
+    let response = http_get_with_bearer(daemon.addr, &path, &good_host, Some(&secret_hex));
+    assert_eq!(blob_status_line(&response), "HTTP/1.1 200 OK");
+    let headers = response_headers(&response);
+    assert!(
+        headers.contains("Content-Type: image/png\r\n"),
+        "headers: {headers}"
+    );
+    assert!(
+        headers.contains("Cache-Control: public, max-age=31536000, immutable\r\n"),
+        "headers: {headers}"
+    );
+    assert_eq!(
+        response_body(&response),
+        PNG_1X1,
+        "the served bytes must be byte-identical to what blob/put stored"
+    );
+
+    // Known hash, HEAD: the same headers, no body (spec §4.2's generic HEAD convention).
+    let response = http_head_with_bearer(daemon.addr, &path, &good_host, Some(&secret_hex));
+    assert_eq!(blob_status_line(&response), "HTTP/1.1 200 OK");
+    let headers = response_headers(&response);
+    assert!(
+        headers.contains("Cache-Control: public, max-age=31536000, immutable\r\n"),
+        "headers: {headers}"
+    );
+    assert!(
+        response_body(&response).is_empty(),
+        "HEAD must carry no body"
+    );
+
+    // Unknown hash: 404 — the SAME status this whole namespace answered with before this
+    // batch (route.rs's own doc), never the SPA fallback and never 503.
+    let response = http_get_with_bearer(
+        daemon.addr,
+        "/blob/0000000000000000000000000000000000000000000000000000000000000000",
+        &good_host,
+        Some(&secret_hex),
+    );
+    assert_eq!(blob_status_line(&response), "HTTP/1.1 404 Not Found");
+
+    // Missing Authorization: 403, identical body to the fence's own refusal shape.
+    let response = http_get_with_bearer(daemon.addr, &path, &good_host, None);
+    assert_eq!(
+        response, FORBIDDEN_RESPONSE,
+        "a missing Authorization header must be refused"
+    );
+
+    // Wrong Bearer secret: 403.
+    let wrong_secret = "f".repeat(64);
+    let response = http_get_with_bearer(daemon.addr, &path, &good_host, Some(&wrong_secret));
+    assert_eq!(
+        response, FORBIDDEN_RESPONSE,
+        "a wrong Bearer secret must be refused"
+    );
+
+    // Wrong Host: 403 — the SAME Host/Origin fence every other route sits behind (spec §4.1
+    // step 4 runs before routing, so `/blob/{hash}` gets no exemption `/rpc`/`/healthz` do
+    // not also get).
+    let response = http_get_with_bearer(daemon.addr, &path, "evil.com", Some(&secret_hex));
+    assert_eq!(response, FORBIDDEN_RESPONSE, "Host: evil.com must be refused");
+}

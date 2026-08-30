@@ -137,9 +137,10 @@ use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use hephaestus_events::SCHEMA_VERSION;
+use hephaestus_events::{BlobHash, SCHEMA_VERSION};
 use hephaestus_protocol::PROTOCOL_VERSION;
 use hephaestus_protocol::ServerMessage;
+use hephaestus_server::BlobReader;
 use hephaestus_server::ConnectionId;
 use hephaestus_server::Server;
 use hephaestus_server::transport;
@@ -594,12 +595,32 @@ impl Listener {
         let limiter = Arc::new(HandshakeLimiter::new());
         let (admitted_tx, admitted_rx) = mpsc::channel::<WsConn>();
 
+        // `Route::Blob`'s seam (batch G2b, coordinator ruling 2026-08-30): opened HERE, not in
+        // `bind`, because `bind` runs before any real caller has opened the `SessionStore` that
+        // creates this database file — `cli::main` and `scripted_daemon.rs` both call
+        // `Listener::bind` first, `SessionStore::open` second, `listener.run` third (their own
+        // source is the evidence: neither reorders those three calls). `BlobReader::open`
+        // carries no `CREATE` flag (`SQLITE_OPEN_READ_ONLY`), so calling it any earlier than
+        // this would refuse the ordinary "fresh project, no `hephaestus.db` yet" case that
+        // every other test in this crate already exercises against `bind` alone. By the time
+        // `run` is called for real, the database is guaranteed to exist (the caller's own
+        // `SessionStore::open` already created and schema-initialized it) — a test that calls
+        // `run` without ever opening a store first is testing something no production path
+        // does, and gets this same honest error instead of a silent panic.
+        let blob_reader = BlobReader::open(&self.config.db).map_err(|e| {
+            GatewayError::Other(format!(
+                "opening a read-only blob reader for {}: {e}",
+                self.config.db.display()
+            ))
+        })?;
+
         let ctx = Arc::new(HandshakeContext {
             secret: Arc::clone(&self.secret),
             fence: self.fence.clone(),
             assets_dir: self.config.assets_dir.clone(),
             cwd: cwd_string(&self.config),
             admitted_tx,
+            blob_reader: Mutex::new(blob_reader),
         });
 
         let accept_tcp = self
@@ -1093,6 +1114,17 @@ struct HandshakeContext {
     assets_dir: Option<PathBuf>,
     cwd: String,
     admitted_tx: mpsc::Sender<WsConn>,
+    /// `Route::Blob`'s one seam into stored bytes (batch G2b, coordinator ruling
+    /// 2026-08-30) — see `run`'s own doc, where this field is built, for why it is
+    /// constructed there rather than in `bind` (the database does not exist yet at `bind`
+    /// time: every real caller opens the `SessionStore` — which creates it — strictly
+    /// AFTER `bind` returns and strictly BEFORE `run` is called). `Mutex`, not a second
+    /// `Arc`, because `hephaestus_server::BlobReader` wraps a bare `rusqlite::Connection`,
+    /// which is `Send` but not `Sync` (the same reason `SessionStore` itself is not `Sync`,
+    /// server-crate.md §2.3) — contention is irrelevant here (blob `GET`s are rare and their
+    /// own bytes large next to the lock hold time), so a plain `Mutex` costs nothing worth
+    /// avoiding.
+    blob_reader: Mutex<BlobReader>,
 }
 
 /// Why [`read_head`] could not hand back a parsed [`RequestHead`] — the four classifications
@@ -1276,6 +1308,9 @@ fn handshake(mut stream: TcpStream, peer_port: u16, ctx: &HandshakeContext) {
         Route::Health => {
             serve_health(&mut stream, &head.method, &ctx.cwd);
         }
+        Route::Blob { hash } => {
+            serve_blob(&mut stream, &head.method, hash, &ctx.blob_reader);
+        }
         Route::Upgrade => {
             handle_upgrade(stream, &head, leftover, peer_port, ctx);
         }
@@ -1341,6 +1376,42 @@ fn serve_health(w: &mut dyn Write, method: &str, cwd: &str) {
         http::write_200_head(w, "application/json", "no-cache", bytes.len())
     } else {
         http::write_200(w, "application/json", "no-cache", &bytes)
+    };
+    let _ = result;
+}
+
+/// `Route::Blob { hash }` (batch G2b, coordinator ruling 2026-08-30): a known hash serves its
+/// stored bytes with the stored `mime` — never sniffed, never re-derived, exactly as
+/// `hephaestus_server::BlobReader::get_blob`'s own doc states — and an immutable
+/// `Cache-Control`: `/blob/{hash}` is content-addressed, so this exact hash can never later
+/// name different bytes (the same reasoning `assets.rs`'s `cache_control_for` already applies
+/// to `/assets/`). An unknown hash, or a read failure, answers plain `404` — the SAME status
+/// every hash under `/blob/` answered before this batch (`route.rs`'s own "The `/blob/{hash}`
+/// ruling" doc), so this route never grows a NEW failure mode, only a success case it did not
+/// have before. A read failure is logged, not surfaced: the caller cannot act on which SQLite
+/// error occurred, and `serve_health`/every other best-effort writer in this file already
+/// treats a response-write failure as unloggable-by-return-value for the same reason.
+fn serve_blob(w: &mut dyn Write, method: &str, hash: &str, blob_reader: &Mutex<BlobReader>) {
+    let found = {
+        let reader = blob_reader
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        reader.get_blob(&BlobHash::new(hash))
+    };
+    let result = match found {
+        Ok(Some((bytes, mime))) => {
+            const IMMUTABLE: &str = "public, max-age=31536000, immutable";
+            if method == "HEAD" {
+                http::write_200_head(w, &mime, IMMUTABLE, bytes.len())
+            } else {
+                http::write_200(w, &mime, IMMUTABLE, &bytes)
+            }
+        }
+        Ok(None) => http::write_404(w),
+        Err(e) => {
+            eprintln!("gateway: blob reader error for hash {hash:?}: {e}");
+            http::write_404(w)
+        }
     };
     let _ = result;
 }
@@ -2379,6 +2450,12 @@ mod tests {
         let secret = Secret::mint().expect("mint");
         let secret_hex = secret.to_registry_hex();
         let (admitted_tx, _admitted_rx) = mpsc::channel();
+        // A `HandshakeContext` built by hand (not through `Listener::bind`/`run`) needs its own
+        // real database for `blob_reader` (batch G2b) — `SessionStore::open` creates it, then
+        // is dropped immediately: this test exercises the `/rpc` upgrade path, never
+        // `Route::Blob`, so nothing else here ever touches it.
+        let db_path = unique_temp_path("handshake-thread-blob-db");
+        drop(SessionStore::open(&db_path, Box::new(SystemClock)).expect("open a fresh store"));
         let ctx = HandshakeContext {
             secret: Arc::new(secret),
             fence: FenceConfig {
@@ -2388,6 +2465,7 @@ mod tests {
             assets_dir: None,
             cwd: "test".to_string(),
             admitted_tx,
+            blob_reader: Mutex::new(BlobReader::open(&db_path).expect("open blob reader")),
         };
 
         let mut client = TcpStream::connect(addr).expect("connect");

@@ -1,0 +1,9 @@
+# Repo-local override, 2026-08-30: rustc-wrapper disabled. The 15-28 min workspace gates
+# were traced (process sampling, this session) to macOS Gatekeeper assessing every FRESHLY
+# BUILT test binary on first execution — near-zero-CPU stalls in nextest's list phase —
+# not to compilation. sccache added no value on top of warm local incremental builds and
+# muddied the diagnosis, so it stays off here. Warm, pre-assessed gate: 2m21s (1874 tests).
+# Permanent fix for the assessment toll: System Settings > Privacy & Security > Developer
+# Tools > enable the terminal app.
+[build]
+rustc-wrapper = ""

@@ -627,7 +627,9 @@ takes that as a third, precomputed argument rather than parsing headers itself; 
 | `/rpc` | anything else | `405`, `Allow: GET` |
 | `/healthz` | `GET`, `HEAD` | `200 application/json` — the probe body (§6.4). Auth-gated like everything else. |
 | `/healthz` | anything else | `405`, `Allow: GET, HEAD` |
-| `/blob/{hash}` | — | **Reserved, not served in v1.** `ContentBlock::Image`'s content-addressed bytes are gui.md §8 item 7; protocol-amendments-gui.md Ruling B3a names this route as the browser-only accelerator beside `blob/get`. It is listed here so it is reserved from the SPA fallback from day one, exactly as openclaw reserves its namespaces (`src/gateway/control-ui-routing.ts:65-97`) — an item-7 route that stage 1 answers with `index.html` is a bug waiting for a schedule. This reserves the whole `/blob` namespace, including the bare path with no trailing slash and no hash — a plain `GET /blob` is the plain GET of that namespace and must never reach the SPA fallback. |
+| `/blob/{hash}` | `GET`, `HEAD` | **Implemented (batch G2b, coordinator ruling 2026-08-30).** A known hash: `200`, the stored `mime`, `Cache-Control: public, max-age=31536000, immutable`, the exact bytes `blob/put` stored. An unknown hash: `404` — the SAME status this route answered every hash with before this batch. Auth-gated on `Carrier::Bearer`, the exact carrier `/healthz` already checks. The bare path, an empty hash (`/blob/`), and any deeper descendant (`/blob/{hash}/more`) stay reserved and answer `404`, never the SPA fallback — see below. |
+| `/blob/{hash}` | anything else | `405`, `Allow: GET, HEAD`. |
+| `/blob` (bare, empty hash, or a nested descendant) | — | **Reserved, not served.** `ContentBlock::Image`'s content-addressed bytes are gui.md §8 item 7; protocol-amendments-gui.md Ruling B3a names `/blob/{hash}` as the browser-only accelerator beside `blob/get`. This is listed here so it is reserved from the SPA fallback, exactly as openclaw reserves its namespaces (`src/gateway/control-ui-routing.ts:65-97`) — a route that stage 1 answers with `index.html` is a bug waiting for a schedule. Only a single, non-empty path segment after `/blob/` resolves to a real `Route::Blob`; everything else in this namespace — the bare path, an empty segment, a multi-segment descendant — stays reserved and never falls through to the SPA. |
 | everything else | `GET`, `HEAD` | static assets (§7) |
 | everything else | anything else | `405`, `Allow: GET, HEAD`. deepseek's fallback does the same (`packages/host/frontend-static/src/index.ts:101-105`). |
 
@@ -642,24 +644,41 @@ reserved from the fallback in the same change.
 `method` is matched case-sensitively — `"get"` is not `"GET"` (RFC 7231 §4.1) — and so is
 `path`, as an opaque string; neither is normalized before the table lookup.
 
-**Still reserved after gui.md §8 item 7 (batch G2) — a blocker found, not a task skipped.**
-Serving `/blob/{hash}` for real needs two things: the auth half is trivial (a `Route::Blob`
-carrier of `Carrier::Bearer`, the exact carrier `/healthz` already checks, no new header), but
-the DATA half has no seam. §4.1's handshake thread (one per accepted TCP connection, per
-[`crates/gateway/src/lib.rs`]'s `handshake` function) runs with an `Arc<HandshakeContext>` that
-carries the secret, the fence, the assets dir, and the admission channel — never a reference to
-the `Server`/`SessionStore` §2.1's own `Listener::run` holds, because `run` holds it as a bare
-`&mut Server` on `run`'s OWN thread for exactly as long as that call lasts, and `SessionStore`'s
-own doc (server-crate.md §2.3) states plainly: "NOT `Clone`, NOT `Sync`... there is nothing to
-share." Reaching it from a handshake thread means deciding one of: a second, read-only
-`SessionStore`/connection opened against the same `config.db` path (available on `GatewayConfig`
-already, but a second connection contradicts that same doc's "the only holder" wording without a
-deliberate amendment); or a synchronous request/reply relay into `run`'s own thread (a new
-primitive alongside the already-intricate accept/admission/relay choreography §4.1 and this
-crate's own `run` body document at length). Either is a real design decision this batch's own
-file list (route.rs, http.rs) has no authority to make unilaterally — recorded here as a STOP,
-not built. Until it is decided, `/blob/{hash}` keeps answering `404` and every image in
-`web/` renders the inert placeholder (web-client.md §11.3's own update).
+**Implemented (batch G2b, coordinator ruling 2026-08-30) — the STOP recorded after gui.md §8
+item 7 (batch G2) is resolved, not routed around.** That batch found the auth half trivial (a
+`Route::Blob` carrier of `Carrier::Bearer`, the exact carrier `/healthz` already checks, no new
+header) but the DATA half had no seam: §4.1's handshake thread runs with an
+`Arc<HandshakeContext>` that carried the secret, the fence, the assets dir, and the admission
+channel — never a reference to the `Server`/`SessionStore` §2.1's own `Listener::run` holds,
+because `run` holds it as a bare `&mut Server` on `run`'s OWN thread for exactly as long as that
+call lasts, and `SessionStore`'s own doc (server-crate.md §2.3) states plainly: "NOT `Clone`,
+NOT `Sync`... there is nothing to share." That batch's own file list (route.rs, http.rs) had no
+authority to decide a seam unilaterally, so it stopped rather than pick one.
+
+The coordinator ruling picked the first of the two options that STOP named — **a second,
+read-only connection** — and named the evidence that makes it safe rather than a
+"contradiction... without a deliberate amendment": the database runs `journal_mode = WAL`
+(`schema.rs`'s `initialize`), which is precisely SQLite's own mechanism for admitting any number
+of concurrent readers beside the one writer, and `blobs` rows are immutable by
+construction — content-addressed, so a reader can never observe a half-written row or race a
+mutation. `hephaestus_server::BlobReader` (server-crate.md §2.3's own amendment) is that
+connection: `SQLITE_OPEN_READ_ONLY`, no sessions, no events, no writes — a write attempted
+through it is refused by SQLite itself. `SessionStore`'s single-writer property is genuinely
+unchanged, not merely unbroken by construction of this one caller: a `BlobReader` is a second
+*reader*, never a second writer, which is the exact case WAL mode exists to admit.
+
+The wiring: `HandshakeContext` gained a `blob_reader: Mutex<BlobReader>` field (`Mutex` because
+`BlobReader` wraps a bare `rusqlite::Connection`, `Send` but not `Sync` — the same reason
+`SessionStore` itself is not `Sync`; blob `GET`s are rare and their own bytes large next to the
+lock hold time, so contention is irrelevant). It is opened in `Listener::run`, not
+`Listener::bind` as first suggested: `bind` runs strictly BEFORE any real caller
+(`cli::main`, `scripted_daemon.rs`) opens the `SessionStore` that creates the database file at
+all, so a `BlobReader::open` at `bind` time would refuse the ordinary "fresh project, no
+`hephaestus.db` yet" case every other test in this crate already exercises. By the time `run`
+is called, both real callers have already opened a `SessionStore` against the same path, so the
+file, schema, and WAL/SHM siblings are guaranteed to exist. `Route::Blob { hash }` joins the
+route table (`route.rs`'s own doc carries the shape ruling: exactly one non-empty path segment
+after `/blob/`); `lib.rs`'s `serve_blob` answers it against `ctx.blob_reader`.
 
 ---
 
@@ -1883,8 +1902,12 @@ change:
   `Disconnected` path as a closed pipe (server-crate.md §6.4.3).
 - **`hephaestus_tui::run`'s signature** — §8.3's payoff.
 - **`hephaestus serve` with no flags** — the default is `stdio://` (§8.1).
-- **`GET /blob/{hash}`** — reserved in §4.2's table, answered by nothing. It arrives with
-  `ContentBlock::Image` (gui.md §8 item 7) and protocol-amendments-gui.md Ruling B3a.
+- **`GET /blob/{hash}`** — reserved in §4.2's table, answered by nothing, as of THIS crate's own
+  change. It arrives with `ContentBlock::Image` (gui.md §8 item 7) and protocol-amendments-gui.md
+  Ruling B3a. *(Superseded 2026-08-30 by batch G2b, an UNRELATED, later change: `Route::Blob` is
+  now real, backed by `hephaestus_server::BlobReader` — see §4.2's own "Implemented" section for
+  the seam that unblocked it. This bullet is a snapshot of what THIS crate's own change left
+  alone, not an ongoing claim about the route.)*
 
 Protocol deltas in this change, stated honestly and in full: **`log/export`, `Response::Exported`
 and `Capability::Export` are removed, and `PROTOCOL_VERSION` goes 2 → 3** (§9.3). Nothing is

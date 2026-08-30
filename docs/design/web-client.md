@@ -1118,7 +1118,7 @@ The rule is general, and applies in both directions to every capability:
 | `Approvals` | no `approval/respond` is constructible | `approval/request` refused with a banner |
 | `Compaction` | no affordance at all — still `not_yet_served` (server-crate.md §6.4.6) | — |
 | `Models` | no `/model` command, no roster in the status popover, and — when the roster is empty or the capability unserved — no session is created at all (§6.1, §8.1) | — |
-| `Blobs` | no `blob/get`, ever (its read path is the `GET /blob/{hash}` HTTP accelerator, not the RPC method — Ruling B3a); `blob/put` IS constructible, for paste-to-attach (§11.3's update, batch G2) | an image block renders `<img>` when served AND the accelerator resolves it, else the **inert placeholder** — today that accelerator is unbuilt (§11.3's update), so every image renders the placeholder regardless of what this capability advertises |
+| `Blobs` | no `blob/get`, ever (its read path is the `GET /blob/{hash}` HTTP accelerator, not the RPC method — Ruling B3a); `blob/put` IS constructible, for paste-to-attach (§11.3's update, batch G2) | an image block renders a real, sized `<img>` when served AND the accelerator resolves it (`GET /blob/{hash}` is real as of batch G2b — §11.3's own update), else the **inert placeholder**; every real daemon serves `Blobs` unconditionally (CLAUDE.md), so the placeholder branch is reachable only against an unserved connection, proven at the unit level (`reducer.test.ts`), not by an e2e |
 | `Export` | moot: `/export` is dropped outright (§6.4), and `gateway-crate.md` §9 deleted `log/export`, `Response::Exported` and `Capability::Export` from the protocol outright — the enum has no such variant today | — |
 
 ### 7.5 Two clients, one approval
@@ -1686,6 +1686,31 @@ vocabulary needed. Until a seam is decided (a dedicated read connection, a synch
 into `run`'s own thread, or something else — each a real design question for gateway-crate.md,
 not a default), the route answers `404` exactly as §2.3 item 6 left it, and every image in this
 client renders the inert placeholder regardless of what `Capability::Blobs` advertises.
+
+**Built, batch G2b (coordinator ruling, 2026-08-30): the seam was a second, read-only
+connection — `hephaestus_server::BlobReader`.** The database already runs `journal_mode = WAL`
+(SQLite's own mechanism for admitting concurrent readers beside the one writer) and `blobs` rows
+are immutable by construction (content-addressed), so a `BlobReader` opened
+`SQLITE_OPEN_READ_ONLY` against the SAME `config.db` path is a second *reader*, never a second
+writer — `SessionStore`'s single-writer property (server-crate.md §2.3, now carrying this exact
+amendment) is genuinely unchanged, not routed around. `HandshakeContext` carries it as
+`blob_reader: Mutex<BlobReader>`, opened in `Listener::run` (not `bind` — the database does not
+exist yet at `bind` time; see gateway-crate.md §4.2's own "Implemented" section for why).
+`Route::Blob { hash }` is real: a known hash serves `200` with the stored `mime` and
+`Cache-Control: public, max-age=31536000, immutable`; an unknown hash serves the SAME `404` this
+route always answered. Auth is exactly what this section predicted:
+`Carrier::Bearer`, no new header vocabulary — `web/src/runtime/blobs.ts` (above) needed no
+change at all, since it already sent `Authorization: Bearer <secret hex>` for a route that did
+not yet exist. Proven with a real `blob/put` over the real wire protocol, then a real `GET`/
+`HEAD /blob/{hash}` over a raw socket, byte-identical bytes and mime round-tripping
+(`crates/gateway/tests/gateway_e2e.rs`'s `blob_route_over_a_real_socket`), and — the client-side
+proof this section's own placeholder-only claim above no longer covers — a Playwright e2e
+(`web/tests/e2e/blob.spec.ts`) that pastes a real image, submits it, and asserts a real, sized
+`<img data-chat-image="served">` actually renders with the bytes having actually arrived over
+the network, not merely that the reducer decided to render one. The unserved case (an
+`img data-chat-image="placeholder"`, no fetch attempted) stays proven at the unit level only —
+every real daemon serves `Blobs` unconditionally (CLAUDE.md), so there is no real daemon
+configuration left for an e2e test to exercise that path against.
 
 ---
 

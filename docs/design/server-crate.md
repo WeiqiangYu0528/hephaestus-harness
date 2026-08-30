@@ -208,6 +208,25 @@ every mutation takes `&mut self`. **Single-writer is therefore a property of the
 convention** — the same technique as `ModelContext`'s absent constructor. There is no lock to
 forget to take because there is nothing to share.
 
+**The one deliberate exception (coordinator ruling, batch G2b, 2026-08-30): `BlobReader`.**
+`gateway`'s per-connection HTTP handshake threads need to answer `GET /blob/{hash}` (§2.3's
+own item 6) without ever reaching the `SessionStore` that `Listener::run`'s own thread holds as
+a bare `&mut Server` for the WebSocket path alone — the batch that shipped the client half
+(gui.md §8 item 7) found no seam and STOPPED rather than route around this doc's own words.
+`BlobReader` (`crates/server/src/store.rs`) is that seam, and it does not weaken the invariant
+above: it opens a SEPARATE connection to the same database file with
+`SQLITE_OPEN_READ_ONLY` — no sessions, no events, no writes (a write attempted through it is
+refused by SQLite itself, proven by `store::tests::blob_reader_connection_refuses_a_write`) —
+and it is safe alongside `SessionStore`'s own writer connection for two reasons already true of
+this database, not a new relaxation invented for this batch: it runs `journal_mode = WAL`
+(`schema::initialize`), which is SQLite's own mechanism for admitting any number of concurrent
+readers beside the one writer; and `blobs` rows are immutable by construction —
+content-addressed, so the row's name IS the bytes — so a second connection can never observe a
+half-written row or race a mutation the way it could against `sessions`/`events`. Every other
+claim in this section — no lock, nothing to share, single writer by type — is unchanged: a
+`BlobReader` cannot write, so it is not a second writer, only a second reader, which WAL mode
+was always built to admit.
+
 Append order, per batch:
 
 1. For each event, `EventLog::append(at, body)` on the in-memory log. This runs all sixteen
