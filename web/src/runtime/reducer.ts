@@ -1154,6 +1154,7 @@ export function update(state: AppState, event: AppEvent): [AppState, Effect[]] {
       let lastTurnEndReason = state.lastTurnEndReason;
       let tokens = state.tokens;
       let blobsRequested = state.blobsRequested;
+      let pendingIntent = state.pendingIntent;
       const drainEffects: Effect[] = [];
 
       // gui.md §8 item 7 (batch G2): a NEW image entering the chat projection gets ONE
@@ -1203,6 +1204,38 @@ export function update(state: AppState, event: AppEvent): [AppState, Effect[]] {
               ...requestEffects([
                 { method: "turn/submit", params: { session: state.entry.summary.id, content: textContent(text) } },
               ]),
+            );
+          } else if (
+            // Coordinator finding (live-Ollama drive, 2026-08-30): the sidebar's turn count
+            // never updated after a finished turn -- `AppState.sessions` (the sidebar's own
+            // source of truth) is only ever refreshed by a switch/close/new chain, never by a
+            // turn simply finishing, so an active session's row kept reading a stale count until
+            // the human happened to navigate. Fixed here, on the SAME journal frame the drain
+            // above already reacts to, rather than a new event -- but ONLY when the drain above
+            // did NOT just fire (never race it: a drained `turn/submit` re-occupies the slot the
+            // instant it is dispatched, and this refresh must not also try to use it) and the
+            // ordinary slot is genuinely free (`isOrdinarySlotBusy`, the same check every other
+            // switch/new/model/close action in this file already gates on) -- a turn ending on
+            // one session while THIS client is mid-chain on another, or still has its own
+            // `turn/submit` outstanding, means a fresher list is not this reducer's to fetch
+            // right now. Also gated to the ACTIVE session by `event.event.session`: a stray
+            // `TurnEnded` naming a session other than the one on screen must not spend this
+            // client's one ordinary slot refreshing a list nothing on screen needs yet.
+            //
+            // Reuses the EXACT SAME `session/list` request (and `awaiting_refresh_sessions`
+            // pendingIntent) `advanceIntent`'s own `awaiting_close` arm already sends -- no
+            // second refresh shape, no second reply-handling path: the reply lands through that
+            // same, already-tested `advanceIntent` case. Honesty over freshness: a skipped
+            // refresh here is caught by the next switch/close/new (or the next `TurnEnded` this
+            // session actually gets), never retried on a timer.
+            queuedSubmit === null &&
+            state.entry.kind === "ready" &&
+            event.event.session === state.entry.summary.id &&
+            !isOrdinarySlotBusy(state)
+          ) {
+            pendingIntent = { kind: "awaiting_refresh_sessions" };
+            drainEffects.push(
+              ...requestEffects([{ method: "session/list", params: { limit: 50, cwd: null, hidden: "exclude" } }]),
             );
           }
         }
@@ -1264,6 +1297,7 @@ export function update(state: AppState, event: AppEvent): [AppState, Effect[]] {
           lastTurnEndReason,
           tokens,
           blobsRequested,
+          pendingIntent,
           appliedCount: state.appliedCount + 1,
         },
         drainEffects,

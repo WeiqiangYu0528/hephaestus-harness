@@ -51,6 +51,27 @@ describe("modelChipFacts -- Constraint 2's gate, and the roster row facts", () =
   });
 });
 
+// Coordinator finding (live-Ollama drive, 2026-08-30): an Ollama-discovered model's row rendered
+// a redundant second line -- "qwen3.8:27b-mlx · qwen3.8:27b-mlx · openai" -- because a discovered
+// `ModelProfileView` has no `[models.<name>]` table name of its own, so its `name` IS its
+// `model_tag` verbatim (`ModelProfileView.name`'s own doc: "the default profile's key is its own
+// model tag"), and the row's first line already renders `name`. `detail` is the row's own second
+// line, derived once here rather than re-derived (or, worse, left to duplicate itself) at render
+// time: `tag · dialect` for a NAMED profile, where the tag actually disambiguates something the
+// name does not already say -- just `dialect` alone when they are identical, since repeating the
+// same string right under itself states nothing new.
+describe("ModelRowFacts.detail -- the popover row's own second line, never the name repeated as its own tag", () => {
+  it("renders `tag · dialect` for a named profile, where the tag differs from the name", () => {
+    const roster = [model({ name: "local", model_tag: "qwen3.8:27b-mlx", dialect: "openai" })];
+    expect(modelChipFacts(roster, "local").rows[0]?.detail).toBe("qwen3.8:27b-mlx · openai");
+  });
+
+  it("renders just the dialect when tag === name (an Ollama-discovered model) -- no redundant repeat", () => {
+    const roster = [model({ name: "qwen3.8:27b-mlx", model_tag: "qwen3.8:27b-mlx", dialect: "openai" })];
+    expect(modelChipFacts(roster, "qwen3.8:27b-mlx").rows[0]?.detail).toBe("openai");
+  });
+});
+
 describe("modelRowBadge -- both conditions independent, per InContext.dc.html's own combined case", () => {
   it("renders nothing for neither", () => {
     expect(modelRowBadge({ isCurrent: false, isDefault: false })).toBe("");

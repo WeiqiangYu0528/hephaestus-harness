@@ -27,6 +27,14 @@ export interface ModelRowFacts {
   readonly name: string;
   readonly tag: string;
   readonly dialect: string;
+  /** The row's own second line (coordinator finding, live-Ollama drive, 2026-08-30): `"tag ·
+   * dialect"` for a NAMED `[models.<name>]` profile, where `tag` disambiguates something `name`
+   * (already the row's first line) does not already say -- just `dialect` alone when `tag ===
+   * name`, which is exactly the shape a discovered Ollama model's `ModelProfileView` has
+   * (`ModelProfileView.name`'s own doc: an unnamed profile's key IS its own model tag). Repeating
+   * the identical string right under itself ("qwen3.8:27b-mlx · qwen3.8:27b-mlx · openai") states
+   * nothing new -- derived once here so the render side never has to re-decide it. */
+  readonly detail: string;
   /** The row this session is actually running -- matched the same way
    * `runtime/reducer.ts`'s own `switch_model` "already on X" check does (`state.entry.summary.model`
    * against BOTH `.name` and `.model_tag`), so a row visually marked "current" is guaranteed to be
@@ -58,6 +66,7 @@ export function modelChipFacts(models: readonly ModelProfileView[], currentName:
       name: m.name,
       tag: m.model_tag,
       dialect: m.dialect,
+      detail: m.model_tag === m.name ? m.dialect : `${m.model_tag} · ${m.dialect}`,
       isCurrent: m.name === currentName || m.model_tag === currentName,
       isDefault: i === 0,
     })),
@@ -250,9 +259,7 @@ export function ModelChip({ models, currentModelName, onSwitchModel }: ModelChip
                   <span className="font-mono text-[13px] text-forge-100">
                     {row.name} {badge !== "" ? <span className="text-[11px] text-forge-400">{badge}</span> : null}
                   </span>
-                  <span className="truncate font-mono text-[11px] text-forge-400">
-                    {row.tag} · {row.dialect}
-                  </span>
+                  <span className="truncate font-mono text-[11px] text-forge-400">{row.detail}</span>
                 </div>
               </div>
             );

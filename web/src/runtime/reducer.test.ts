@@ -930,6 +930,73 @@ describe("turnIsRunning / turnRunning (F9: derived from TurnStarted/TurnEnded, n
   });
 });
 
+// Coordinator finding (live-Ollama drive, 2026-08-30): the sidebar's turn count never updated
+// after a finished turn -- the active session's row still read "0 turns" until a switch/close/
+// new refetch. Fixed by having `TurnEnded` itself ask for a fresh `session/list`, reusing the
+// EXACT SAME request `close_session`'s own refresh already sends (`advanceIntent`'s
+// `awaiting_close` arm) and the same `awaiting_refresh_sessions` pendingIntent tracking, so the
+// reply lands through the already-tested `advanceIntent` path rather than a second one -- only
+// when the slot is genuinely free (no `pendingIntent`, no in-flight `turn/submit`, no
+// mid-entry-sequence step) and the drain above did not just re-occupy it. Never for a queued
+// drain, and never for a `TurnEnded` naming a session other than the one on screen (a bystander
+// tab's OWN active session refreshes on ITS OWN `TurnEnded`, not on a stray frame for another
+// session) -- honesty over freshness: a skipped refresh here is caught by the next natural
+// switch/close/new list fetch, never retried.
+describe("TurnEnded refreshes the sidebar's session/list (finding 1: stale turn count)", () => {
+  it("TurnEnded while idle with nothing queued sends exactly one session/list, tracked the same way close_session's own refresh is", () => {
+    const [next, effects] = update(readyState(), { type: "stream_event", event: turnEndedEvent(1) });
+    expect(effects).toEqual([
+      { type: "send_request", body: { method: "session/list", params: { limit: 50, cwd: null, hidden: "exclude" } } },
+    ]);
+    expect(next.pendingIntent).toEqual({ kind: "awaiting_refresh_sessions" });
+
+    // The reply lands through the SAME `advanceIntent` arm `close_session`'s own refresh uses --
+    // no second reply-handling path invented for this one.
+    const rows = [summary({ id: sessionId("s1"), last_turn: 3 as never })];
+    const [afterList] = update(next, { type: "rpc_reply", outcome: { ok: true, value: { type: "sessions", sessions: rows } } });
+    expect(afterList.sessions).toEqual(rows);
+    expect(afterList.pendingIntent).toBeNull();
+  });
+
+  it("a queued drain takes priority -- TurnEnded with a queued submit sends only the drain's turn/submit, never a list request too", () => {
+    const bystander = readyState();
+    const [running] = update(bystander, { type: "stream_event", event: turnStartedEvent(1) });
+    const [queued] = update(running, { type: "submit_turn", text: "queued while bystander" });
+
+    const [drained, effects] = update(queued, { type: "stream_event", event: turnEndedEvent(2) });
+    expect(drained.queuedSubmit).toBeNull();
+    expect(effects).toEqual([
+      {
+        type: "send_request",
+        body: { method: "turn/submit", params: { session: sessionId("s1"), content: [{ type: "text", text: "queued while bystander" }] } },
+      },
+    ]);
+    // No competing session/list request alongside the drain, and nothing stashed to chase one.
+    expect(drained.pendingIntent).toBeNull();
+  });
+
+  it("TurnEnded for a session other than the one on screen (a stray fan-out frame) sends nothing", () => {
+    const foreign: Event = { ...turnEndedEvent(1), session: sessionId("s2") };
+    const [next, effects] = update(readyState(), { type: "stream_event", event: foreign });
+    expect(effects).toEqual([]);
+    expect(next.pendingIntent).toBeNull();
+  });
+
+  it("skips the refresh when the slot is already busy with an unrelated chain (pendingIntent set)", () => {
+    const busy: AppState = { ...readyState(), pendingIntent: { kind: "awaiting_close" } };
+    const [next, effects] = update(busy, { type: "stream_event", event: turnEndedEvent(1) });
+    expect(effects).toEqual([]);
+    expect(next.pendingIntent).toEqual({ kind: "awaiting_close" });
+  });
+
+  it("skips the refresh when OUR OWN slot is busy with an in-flight turn/submit", () => {
+    const running: AppState = { ...readyState(), turn: "running" };
+    const [next, effects] = update(running, { type: "stream_event", event: turnEndedEvent(1) });
+    expect(effects).toEqual([]);
+    expect(next.pendingIntent).toBeNull();
+  });
+});
+
 describe("canStopButton (F6: the Stop-button gate, extracted and independently testable)", () => {
   it("is false with no turn running at all, even with Steering served", () => {
     const idle = { ...readyState(), connected: connectedWithControls(), turn: "idle" as const };
