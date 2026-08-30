@@ -19,6 +19,7 @@ import type { ContentBlock } from "../wire/generated/ContentBlock";
 import type { Event } from "../wire/generated/Event";
 import type { JournalEvent } from "../wire/generated/JournalEvent";
 import type { RpcError } from "../wire/generated/RpcError";
+import type { Seq } from "../wire/generated/Seq";
 import type { ShadowCause } from "../wire/generated/ShadowCause";
 import type { StepId } from "../wire/generated/StepId";
 import type { SurfaceEvent } from "../wire/generated/SurfaceEvent";
@@ -217,6 +218,16 @@ export class ChatLog {
    * names (see `removeStreaming` below), which is specifically about `remove_streaming` having
    * to fix up these indices, not about the choice of index-vs-identity itself). */
   private pendingEchoes: number[] = [];
+  /** Task 16's own watermark (spec §4.6): the highest `Seq` this log has ever applied, `null`
+   * before the first event. `pushEvent` below drops any event whose `seq` is not GREATER than
+   * this -- belt-and-braces against a duplicate reaching the view even if a future server ever
+   * emits one, and what makes this class idempotent under replay (applying a whole log twice
+   * yields one transcript, item for item -- this task's headline assertion). Kept as the log's
+   * OWN state, not threaded through from `runtime/reducer.ts`'s `seqHigh` field, so `ChatLog` is
+   * correct in isolation: a `chat.test.ts` case never has to construct a reducer `AppState` just
+   * to prove the dedup, mirroring t3code's own one-comparison-per-event scheme
+   * (`../t3code/packages/client-runtime/src/state/threads.ts:342`). */
+  private highWaterSeq: Seq | null = null;
 
   items(): readonly ChatItem[] {
     return this.itemsArr;
@@ -401,6 +412,16 @@ export class ChatLog {
    * twenty-nine, no wildcard either -- the one place this port is STRICTER than its Rust
    * source, which keeps a `_ => {}` arm here (Global Constraint 16's whole purpose). */
   pushEvent(event: Event): void {
+    // THE WATERMARK (spec §4.6, Task 16): dropped BEFORE either projection sees it, so a
+    // duplicate never reaches `applySurface`/`applyJournal` at all -- not even as a no-op that
+    // still runs their side effects (a `tool_result` re-resolving an already-resolved card, a
+    // `stream_delta` re-appending an already-flushed fragment, would both be observable
+    // corruption, not merely a wasted call). `<=`, not `<`: a re-delivered event carries the
+    // SAME `seq` as one already applied, never a fresh one.
+    if (this.highWaterSeq !== null && event.seq <= this.highWaterSeq) {
+      return;
+    }
+    this.highWaterSeq = event.seq;
     if ("surface" in event.body) {
       this.applySurface(event.body.surface);
     } else {

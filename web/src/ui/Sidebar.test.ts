@@ -1,0 +1,119 @@
+import { describe, expect, it } from "vitest";
+
+import { cwdBasename, relativeTime, sidebarHandlers, sidebarRowFields, sortSessionsForDisplay } from "./Sidebar";
+import type { SessionId } from "../wire/generated/SessionId";
+import type { SessionSummary } from "../wire/generated/SessionSummary";
+
+function summary(overrides: Partial<SessionSummary> = {}): SessionSummary {
+  return {
+    id: "abcdefgh12345" as SessionId,
+    cwd: "/home/me/project",
+    model: "m",
+    created_at: 0 as never,
+    updated_at: 0 as never,
+    next_seq: 0 as never,
+    closed: false,
+    parent: null,
+    forked_from: null,
+    last_turn: null,
+    last_step: null,
+    hidden: false,
+    ...overrides,
+  };
+}
+
+describe("relativeTime (overlay.rs:737-748, ported)", () => {
+  it("under a minute reads 'just now'", () => {
+    expect(relativeTime(1000, 1000)).toBe("just now");
+    expect(relativeTime(1000 + 59_000, 1000)).toBe("just now");
+  });
+
+  it("buckets minutes, hours, days", () => {
+    expect(relativeTime(5 * 60_000, 0)).toBe("5m ago");
+    expect(relativeTime(3 * 3_600_000, 0)).toBe("3h ago");
+    expect(relativeTime(2 * 86_400_000, 0)).toBe("2d ago");
+  });
+
+  it("a future timestamp (clock skew) reads 'just now', never negative time", () => {
+    expect(relativeTime(1000, 5000)).toBe("just now");
+  });
+});
+
+describe("cwdBasename (overlay.rs:750-757, ported)", () => {
+  it("returns the last path segment", () => {
+    expect(cwdBasename("/home/me/project")).toBe("project");
+  });
+
+  it("strips a trailing slash before taking the basename", () => {
+    expect(cwdBasename("/home/me/project/")).toBe("project");
+  });
+
+  it("a cwd of '/' (no basename) shows as itself", () => {
+    expect(cwdBasename("/")).toBe("/");
+  });
+});
+
+describe("sidebarRowFields -- set equality against SessionSummary (Task 15 test 1)", () => {
+  it("every rendered fact traces back to a SessionSummary field, nothing invented", () => {
+    const s = summary({ last_turn: 3 as never, closed: false });
+    const fields = sidebarRowFields(s, 10_000);
+    expect(fields).toEqual({
+      relativeTime: relativeTime(10_000, s.updated_at),
+      turns: 4,
+      cwd: cwdBasename(s.cwd),
+      shortId: s.id.slice(0, 8),
+      closed: false,
+    });
+    // Set-equality over the KEYS: exactly these five, nothing else.
+    expect(Object.keys(fields).sort()).toEqual(["closed", "cwd", "relativeTime", "shortId", "turns"].sort());
+  });
+
+  it("last_turn: null renders as 0 turns, never a fabricated count", () => {
+    expect(sidebarRowFields(summary({ last_turn: null }), 0).turns).toBe(0);
+  });
+
+  it("the short id is never the full id", () => {
+    const s = summary({ id: "0123456789abcdef" as SessionId });
+    expect(sidebarRowFields(s, 0).shortId).toBe("01234567");
+    expect(sidebarRowFields(s, 0).shortId).not.toBe(s.id);
+  });
+
+  it("carries the closed flag through unchanged", () => {
+    expect(sidebarRowFields(summary({ closed: true }), 0).closed).toBe(true);
+  });
+});
+
+describe("sortSessionsForDisplay (overlay.rs:636-642, ported independently of the reducer's own sort)", () => {
+  it("open sessions lead, newest-first; closed sessions follow, also newest-first", () => {
+    const older = summary({ id: "s-older" as SessionId, updated_at: 1 as never, closed: false });
+    const newer = summary({ id: "s-newer" as SessionId, updated_at: 2 as never, closed: false });
+    const closedNewer = summary({ id: "s-closed-newer" as SessionId, updated_at: 5 as never, closed: true });
+    const closedOlder = summary({ id: "s-closed-older" as SessionId, updated_at: 3 as never, closed: true });
+
+    const sorted = sortSessionsForDisplay([older, closedOlder, newer, closedNewer]);
+    expect(sorted.map((s) => s.id)).toEqual(["s-newer", "s-older", "s-closed-newer", "s-closed-older"]);
+  });
+
+  it("is stable: same-timestamp rows keep the server's own order", () => {
+    const a = summary({ id: "a" as SessionId, updated_at: 1 as never });
+    const b = summary({ id: "b" as SessionId, updated_at: 1 as never });
+    expect(sortSessionsForDisplay([a, b]).map((s) => s.id)).toEqual(["a", "b"]);
+    expect(sortSessionsForDisplay([b, a]).map((s) => s.id)).toEqual(["b", "a"]);
+  });
+});
+
+describe("sidebarHandlers", () => {
+  it("wires switch/new/close to the store's dispatch API with the right AppEvent shapes", () => {
+    const dispatched: unknown[] = [];
+    const store = { getSnapshot: () => { throw new Error("unused"); }, subscribe: () => () => {}, dispatch: (e: unknown) => dispatched.push(e) };
+    const handlers = sidebarHandlers(store);
+    handlers.onSwitch("s2" as SessionId);
+    handlers.onNew();
+    handlers.onClose("s3" as SessionId);
+    expect(dispatched).toEqual([
+      { type: "switch_session", target: "s2" },
+      { type: "new_session" },
+      { type: "close_session", target: "s3" },
+    ]);
+  });
+});

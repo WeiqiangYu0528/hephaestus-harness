@@ -14,7 +14,7 @@ import { assertNever } from "../wire/assertNever";
 import type { Connected } from "./connection";
 import { ChatLog } from "../projection/chat";
 import type { ChatItem, EchoState } from "../projection/chat";
-import { advance, initialEntryState, start } from "./entry";
+import { advance, entryNoticeFor, initialEntryState, start } from "./entry";
 import type { EntryNotice, EntryState } from "./entry";
 import {
   answerFront,
@@ -27,12 +27,18 @@ import {
 import type { ApprovalQueue } from "./approvals";
 import { shouldSteer, steeringServed } from "./steering";
 import type { Outcome, RequestBody } from "./slot";
+import { resolveModel } from "./commands";
 import type { ApprovalDecision } from "../wire/generated/ApprovalDecision";
 import type { ApprovalId } from "../wire/generated/ApprovalId";
 import type { ApprovalPrompt } from "../wire/generated/ApprovalPrompt";
 import type { ContentBlock } from "../wire/generated/ContentBlock";
+import type { ErrorData } from "../wire/generated/ErrorData";
 import type { Event } from "../wire/generated/Event";
+import type { ModelProfileView } from "../wire/generated/ModelProfileView";
+import type { RpcError } from "../wire/generated/RpcError";
+import type { Seq } from "../wire/generated/Seq";
 import type { SessionId } from "../wire/generated/SessionId";
+import type { SessionSummary } from "../wire/generated/SessionSummary";
 import type { TurnEndReason } from "../wire/generated/TurnEndReason";
 
 /** The three failure states plus the two "things are fine" states a connection can be in.
@@ -55,6 +61,38 @@ export function attemptsOf(status: ConnectionStatus): number {
 /** Whether a running turn currently occupies the single ordinary-request slot (Global
  * Constraint 7). `data-turn`'s source of truth. */
 export type TurnState = "idle" | "running";
+
+/** Task 15/16's own multi-step chains -- `crates/tui/src/app.rs`'s `PendingIntent` enum, ported
+ * (`app.rs:152-177`; the coordinator's own codegraph excerpt). Unlike the Rust source, this port
+ * spells out EVERY step a chain waits on as its own variant (mirroring `runtime/entry.ts`'s own
+ * `awaiting_*` states) rather than reusing one "the next reply resumes here" catch-all -- so a
+ * reply that does not match the step currently awaited is a defensive no-op, the same discipline
+ * `entry.ts`'s `advance` already uses, rather than a routing table that has to remember which
+ * response variant belongs to which intent. `ContinueFromList` is not ported: this client's
+ * entry sequence (`runtime/entry.ts`) already does the `--continue` walk once, unconditionally,
+ * as its OWN state machine -- a second one here would duplicate it. */
+export type PendingIntent =
+  | { readonly kind: "awaiting_unsubscribe_for_resume"; readonly target: SessionId }
+  | { readonly kind: "awaiting_unsubscribe_for_create"; readonly model: string; readonly isModelSwitch: boolean }
+  | { readonly kind: "awaiting_resume"; readonly fromSeq: Seq }
+  | { readonly kind: "awaiting_create"; readonly isModelSwitch: boolean }
+  | { readonly kind: "awaiting_subscribe"; readonly fromSeq: Seq }
+  /** Task 16's reattach step 1 (spec §4.5 item 5): unlike `awaiting_resume` above, this does
+   * NOT install a fresh session (`installSessionForSwitch`) -- reattaching to the SAME session
+   * after a transport drop must preserve chat/turn/approvals exactly, never reset them the way
+   * switching sessions does. */
+  | { readonly kind: "awaiting_reattach_resume" }
+  | { readonly kind: "awaiting_reattach_subscribe" }
+  | { readonly kind: "awaiting_close" }
+  | { readonly kind: "awaiting_refresh_sessions" };
+
+/** The five-state session status vocabulary (spec §6.2, gui.md §4.4; t3code's
+ * `Sidebar.logic.ts:475-499`, the precedent this port keeps verbatim down to the resolution
+ * order -- t3code's own comment: "the ordering is the design"). `monitoring` is deliberately
+ * left out: nothing in this harness backgrounds a session (spec §6.2's correction to gui.md
+ * §4.4). Applies in full only to the ACTIVE session -- a sidebar row for any OTHER session
+ * renders none of this (spec §6.2's own ruling; see `ui/Sidebar.tsx`). */
+export type SessionStatus = "approval" | "input" | "working" | "failed" | "ready";
 
 export interface AppState {
   readonly connection: ConnectionStatus;
@@ -126,6 +164,46 @@ export interface AppState {
    * then" gets computed against a real clock, at RENDER time, which is a presentation concern,
    * not reducer state. */
   readonly turnRunningSince: number | null;
+  /** Task 15's own sidebar source of truth: the last `session/list` reply's rows, sorted
+   * (`sortSessions` below, `overlay.rs:53-59` ported: open sessions newest-first by
+   * `updated_at`, closed sessions after them, also newest-first). Populated by the entry
+   * sequence's own first fetch AND by every `awaiting_refresh_sessions` step thereafter (a
+   * close, Task 18's future delete) -- never invented client-side (Constraint 10: rows render
+   * only what `SessionSummary` states). Empty before the first reply ever lands. */
+  readonly sessions: readonly SessionSummary[];
+  /** Task 15/16's own multi-step chain in progress, if any -- `null` whenever the ordinary slot
+   * is free of a switch/new/model/close/reattach step (it may still be occupied by `turn/submit`,
+   * tracked separately by {@link AppState.turn}; Global Constraint 7 guarantees the two are
+   * never both non-idle at once, since both occupy the SAME slot). */
+  readonly pendingIntent: PendingIntent | null;
+  /** Stashed the instant a `/model` switch's chain actually starts, consumed by the
+   * `awaiting_create` step to push the "this is a new session" notice into the fresh transcript
+   * (Global Constraint 4) -- `App::model_switch`, ported (`app.rs:869`'s own comment: "consumed
+   * by the `SessionCreated` arm"). `null` for a plain `/new`/sidebar-new chain, which carries no
+   * such notice. */
+  readonly modelSwitch: string | null;
+  /** How the ACTIVE session's most recent turn ended, or `null` before any turn on it has ever
+   * ended -- part of the five-state vocabulary's `failed` bucket (spec §6.2: "the last turn
+   * ended non-Completed"). Reset to `null` whenever a different session is installed (switch/
+   * new/model) -- a stale failure from a session no longer on screen must not paint the new
+   * one's row red. NOT reset merely because a fresh turn STARTS on the same session (the
+   * ordering `approval > input > working > failed > ready` already lets `working` outrank a
+   * stale `failed` while one is running; see {@link sessionStatus}). */
+  readonly lastTurnEndReason: TurnEndReason | null;
+  /** Whether the most recent ordinary/control reply (on the ACTIVE session) was an RPC error --
+   * the other half of the `failed` bucket (spec §6.2: "or the last request errored"). Reset to
+   * `false` on the next successful reply and whenever a different session is installed, for the
+   * same reason {@link lastTurnEndReason} is. */
+  readonly lastRequestFailed: boolean;
+  /** Task 15's own token accumulation (`app.rs:1002-1003`, ported): `input += input + cache_read
+   * + cache_write`, `output += output`, folded from every `metric { metric: "tokens" }` journal
+   * event on the active session. `null` until the first sample -- Global Constraint 10's "no
+   * fabricated number": a `0` would claim a fact ("zero tokens spent") this client does not yet
+   * know, whereas `null` honestly says "no sample yet." Reset to `null` on a session switch, for
+   * the same reason the turn-outcome fields above are. Deliberately never rendered in the
+   * transcript (`token_metrics_accumulate_and_do_not_render_in_chat`, `app.rs:2585`, ported) --
+   * `ui/StatusBar.tsx` is the one place these numbers may surface. */
+  readonly tokens: { readonly input: number; readonly output: number } | null;
 }
 
 /** THE single source of truth for "is a turn running right now" (F9 fix): the union of this
@@ -182,7 +260,29 @@ export type AppEvent =
    * never reach `rpc_reply`). */
   | { readonly type: "control_reply"; readonly method: string; readonly outcome: Outcome }
   /** The Retry-now button's intent (spec §8.4's `cannot_connect` sentence). */
-  | { readonly type: "retry_now" };
+  | { readonly type: "retry_now" }
+  /** A sidebar row click, or `Enter` on the (Task 17-deferred) session switcher (spec §6.2):
+   * `stream/unsubscribe` -> `session/resume` -> `stream/subscribe`, sequential
+   * (`crates/tui/src/app.rs:558-579`, ported). Switching to the session already on screen is a
+   * quiet no-op, exactly like the Rust source. */
+  | { readonly type: "switch_session"; readonly target: SessionId }
+  /** The sidebar's "new" action, or `/new` (spec §6.4): the roster-default model, in the process
+   * cwd, via the same unsubscribe-if-watching -> create -> subscribe chain as a model switch. */
+  | { readonly type: "new_session" }
+  /** The sidebar's close action (spec §6.2): `session/close`, which keeps the list open and
+   * refreshes it (`overlay.rs:117-134`, ported) -- never navigates away. No delete (gui.md §8
+   * item 8, after this client). */
+  | { readonly type: "close_session"; readonly target: SessionId }
+  /** `/model <name>` (spec §6.4, Constraint 4): resolved against the roster HERE (not by the
+   * caller) so `commands.test.ts`'s `resolveModel` and this reducer's own "no such model" notice
+   * share one lookup. A session's model is fixed at creation, so this is a NEW session in the
+   * process cwd -- the same chain {@link AppEvent}'s `new_session` runs, with the "this is a new
+   * session" notice stashed for the fresh transcript. */
+  | { readonly type: "switch_model"; readonly name: string }
+  /** `runtime/commands.ts`'s `"dropped"`/`"unknown"` classifications, forwarded here so the one
+   * chat-mutating side effect (`ChatLog.push`) stays inside the reducer (Global Constraint 20) --
+   * `ui/App.tsx` never mutates `state.chat` itself. */
+  | { readonly type: "command_rejected"; readonly text: string };
 
 /** What `update` hands back as data, for `runtime/effects.ts`'s `performEffect` to carry out.
  * `send_control` is Task 13/14's own addition -- the CONTROL path's analogue of `send_request`,
@@ -315,6 +415,12 @@ export function initialState(): AppState {
     turnRunningSince: null,
     queuedSubmit: null,
     steersInFlight: [],
+    sessions: [],
+    pendingIntent: null,
+    modelSwitch: null,
+    lastTurnEndReason: null,
+    lastRequestFailed: false,
+    tokens: null,
   };
 }
 
@@ -333,41 +439,480 @@ function textContent(text: string): ContentBlock[] {
   return [{ type: "text", text }];
 }
 
+/** Replaces `summary` in `sessions` (matched by id) or appends it -- the sidebar's own upsert
+ * for a session this client just created, resumed, or reattached to. `session/list` is not the
+ * ONLY way a `SessionSummary` becomes known to this client: `session/create`/`session/resume`
+ * each hand back the WHOLE summary for exactly this reason (their own generated doc comments:
+ * "a client that just created a session needs `last_turn` before it can append"), and the
+ * sidebar must show the active row even before any `session/list` ever mentions it -- a brand
+ * new session, in a brand new database, is never returned by the `session/list` call that ran
+ * BEFORE it existed. */
+function upsertSession(sessions: readonly SessionSummary[], summary: SessionSummary): SessionSummary[] {
+  const index = sessions.findIndex((s) => s.id === summary.id);
+  if (index === -1) {
+    return [...sessions, summary];
+  }
+  const next = [...sessions];
+  next[index] = summary;
+  return next;
+}
+
+/** `crates/tui/src/screens/overlay.rs:53-59`'s `sort_sessions`, ported: open sessions
+ * newest-first by `updated_at`, closed sessions after them (also newest-first), dimmed at the
+ * bottom. A STABLE sort (`Array.prototype.toSorted`'s own contract) so same-timestamp rows keep
+ * the server's own order, exactly like the Rust source's comment states. */
+function sortedSessions(sessions: readonly SessionSummary[]): SessionSummary[] {
+  return [...sessions].sort((a, b) => {
+    if (a.closed !== b.closed) {
+      return a.closed ? 1 : -1;
+    }
+    return b.updated_at - a.updated_at;
+  });
+}
+
+/** `app.rs:1054-1071`'s narrow no-provider predicate (Global Constraint's own inherited finding,
+ * ported verbatim): `-32005` alone cannot discriminate the no-provider case (it is
+ * `ErrorData::Storage`'s WHOLE family), so this matches the DATA SHAPE plus a `detail`
+ * substring, and the caller applies it ONLY to a `turn/submit` reply -- never a blanket match on
+ * the code, which would swallow every real storage failure into a friendly notice. */
+export function isNoProvider(error: RpcError): boolean {
+  const data: ErrorData | null = error.data;
+  return data !== null && data.kind === "storage" && data.detail.includes("no provider");
+}
+
+/** Every per-session field a fresh session view resets (`App::set_session`, `app.rs:795-814`,
+ * ported): transcript/chat/tokens/turn/queue/approvals-adjacent bookkeeping, EXCEPT the composer
+ * draft, which this function never touches at all -- `ui/Composer.tsx` owns its own `text` state
+ * independently of the store, so "preserving" it is simply never reaching in to clear it
+ * (`set_session_preserves_the_composer_draft`, `app.rs:2870`, ported as this task's own test).
+ * `models` carries over from whatever entry state existed before (a switch/new/model chain can
+ * only ever start from `entry.kind === "ready"`, which already has one). */
+function installSessionForSwitch(state: AppState, summary: SessionSummary, models: readonly ModelProfileView[]): AppState {
+  return {
+    ...state,
+    entry: { kind: "ready", models, summary },
+    turn: "idle",
+    queuedSubmit: null,
+    chat: new ChatLog(),
+    seqHigh: null,
+    steersInFlight: [],
+    turnRunning: false,
+    turnRunningSince: null,
+    lastTurnEndReason: null,
+    lastRequestFailed: false,
+    tokens: null,
+    pendingIntent: null,
+  };
+}
+
+/** Whether `runtime/entry.ts`'s own first-connect sequence has an ordinary request in flight --
+ * every `awaiting_*` kind names one; `idle` (nothing started yet), the terminal notices, and
+ * `ready` (the sequence finished) do not. A sidebar/`/new`/`/model`/close action racing this
+ * sequence is exactly as illegal under Global Constraint 7 as racing `turn/submit` -- this
+ * helper is what makes {@link isOrdinarySlotBusy} see it too, even though the entry sequence
+ * tracks its own in-flight step in `entry.kind` rather than in `pendingIntent`. */
+function entrySequenceInFlight(entry: EntryState): boolean {
+  switch (entry.kind) {
+    case "awaiting_models":
+    case "awaiting_sessions":
+    case "awaiting_create":
+    case "awaiting_resume":
+    case "awaiting_subscribe":
+      return true;
+    case "idle":
+    case "ready":
+    case "no_workspace":
+    case "no_provider":
+    case "failed":
+      return false;
+    default:
+      return assertNever(entry);
+  }
+}
+
+/** Whether the single ordinary-request slot (Global Constraint 7) is already occupied by
+ * something OTHER than the control methods -- `turn/submit` (`state.turn`), a switch/new/
+ * model/close/reattach chain step (`state.pendingIntent`), or the first-connect entry sequence
+ * itself. Every sidebar/`/new`/`/model`/close action checks this before issuing its own first
+ * request, mirroring `App::issue_request`'s own refuse-rather-than-queue stance for anything
+ * that is not a submit. */
+function isOrdinarySlotBusy(state: Pick<AppState, "turn" | "pendingIntent" | "entry">): boolean {
+  return state.turn === "running" || state.pendingIntent !== null || entrySequenceInFlight(state.entry);
+}
+
+/** `App::switch_session` (`app.rs:819-840`) and `App::create_session_chain`
+ * (`app.rs:874-`, both ported): the shared "unsubscribe the current session if watching, then
+ * `nextStep`" shape every sidebar/`/new`/`/model` action starts from. `nextStep` is either a
+ * `session/resume` (switch) or a `session/create` (new/model) request, decided by the caller;
+ * `whenUnsubscribed`/`whenNotSubscribed` are the two `PendingIntent`s to install depending on
+ * whether an unsubscribe actually had to go on the wire first. */
+function startChain(
+  state: AppState,
+  nextStep: RequestBody,
+  whenUnsubscribed: PendingIntent,
+  whenNotSubscribed: PendingIntent,
+): [AppState, Effect[]] {
+  if (isOrdinarySlotBusy(state)) {
+    // Global Constraint 7: only one ordinary request in flight. `issue_request`'s own refusal
+    // (`app.rs:738-808`), ported: refused with a notice and nothing is stashed -- unlike a
+    // submit, this is never queued (there is no "queued switch" concept in this spec).
+    state.chat.push({
+      kind: "notice",
+      text: "a request is already in flight — try again once it finishes (one request at a time, v1)",
+    });
+    return [state, []];
+  }
+  if (state.entry.kind === "ready") {
+    const session = state.entry.summary.id;
+    const effects = requestEffects([{ method: "stream/unsubscribe", params: { session } }]);
+    return [{ ...state, pendingIntent: whenUnsubscribed }, effects];
+  }
+  const effects = requestEffects([nextStep]);
+  return [{ ...state, pendingIntent: whenNotSubscribed }, effects];
+}
+
+/** `App::switch_session`'s own no-op guard: switching to the session already on screen does
+ * nothing (`app.rs:820-822`). */
+function switchSession(state: AppState, target: SessionId): [AppState, Effect[]] {
+  if (state.entry.kind === "ready" && state.entry.summary.id === target) {
+    return [state, []];
+  }
+  return startChain(
+    state,
+    { method: "session/resume", params: { session: target } },
+    { kind: "awaiting_unsubscribe_for_resume", target },
+    { kind: "awaiting_resume", fromSeq: 0 as Seq },
+  );
+}
+
+/** `App::create_session_chain` (`/new`, the sidebar's "new", and `/model` switches alike): the
+ * process cwd, always `connected.workspace` verbatim -- the one place this reducer originates a
+ * `cwd` string, mirroring `runtime/entry.ts`'s own `session/create` step. */
+function createSessionChain(state: AppState, model: string, isModelSwitch: boolean): [AppState, Effect[]] {
+  const cwd = state.connected?.workspace ?? "";
+  return startChain(
+    state,
+    { method: "session/create", params: { cwd, model, parent: null, forked_from: null } },
+    { kind: "awaiting_unsubscribe_for_create", model, isModelSwitch },
+    { kind: "awaiting_create", isModelSwitch },
+  );
+}
+
+/** The roster-default model for a plain `/new`/sidebar-new chain (`App::default_model`,
+ * ported): the FIRST entry of whatever roster `models/list` returned at entry -- "default
+ * first" is that response's own documented order (`generated/Response.ts`'s own doc comment on
+ * `Response::Models`), so no re-sorting happens here. `""` when the roster is somehow empty
+ * (unreachable in practice: `entry.kind === "ready"` implies a non-empty roster, since
+ * `runtime/entry.ts`'s own `start` short-circuits an empty one to `no_provider` before a session
+ * can ever exist) -- an honest, harmless fallback rather than a thrown exception mid-chain. */
+function defaultModel(models: readonly ModelProfileView[]): string {
+  return models[0]?.name ?? "";
+}
+
+/** Advances a `PendingIntent` chain by one reply -- the switch/new/model/close/reattach analogue
+ * of `runtime/entry.ts`'s own `advance`, kept as a SEPARATE function (not folded into `advance`
+ * itself) because it mutates session-scoped `AppState` fields `entry.ts` has no business
+ * touching, and because a reply that fails mid-chain renders the RPC error and abandons the
+ * chain here -- `entry.ts`'s own failure path is a different, terminal `EntryState`, which would
+ * be the wrong shape for a chain that starts only once a session already exists. */
+function advanceIntent(state: AppState, intent: PendingIntent, outcome: Outcome): [AppState, Effect[]] {
+  if (!outcome.ok) {
+    state.chat.push({ kind: "error", error: outcome.error });
+    return [{ ...state, pendingIntent: null }, []];
+  }
+  const response = outcome.value;
+  const models = state.entry.kind === "ready" ? state.entry.models : [];
+
+  switch (intent.kind) {
+    case "awaiting_unsubscribe_for_resume": {
+      if (response.type !== "unsubscribed") {
+        return [state, []];
+      }
+      const effects = requestEffects([{ method: "session/resume", params: { session: intent.target } }]);
+      return [{ ...state, pendingIntent: { kind: "awaiting_resume", fromSeq: 0 as Seq } }, effects];
+    }
+    case "awaiting_unsubscribe_for_create": {
+      if (response.type !== "unsubscribed") {
+        return [state, []];
+      }
+      const cwd = state.connected?.workspace ?? "";
+      const effects = requestEffects([
+        { method: "session/create", params: { cwd, model: intent.model, parent: null, forked_from: null } },
+      ]);
+      return [{ ...state, pendingIntent: { kind: "awaiting_create", isModelSwitch: intent.isModelSwitch } }, effects];
+    }
+    case "awaiting_resume": {
+      if (response.type !== "session_resumed") {
+        return [state, []];
+      }
+      const next = installSessionForSwitch(state, response.summary, models);
+      if (response.repaired.length > 0) {
+        pushRepairNotice(next.chat, response.repaired.length);
+      }
+      const effects = requestEffects([
+        { method: "stream/subscribe", params: { session: response.summary.id, from_seq: intent.fromSeq } },
+      ]);
+      return [
+        { ...next, pendingIntent: { kind: "awaiting_subscribe", fromSeq: intent.fromSeq }, sessions: sortedSessions(upsertSession(state.sessions, response.summary)) },
+        effects,
+      ];
+    }
+    case "awaiting_create": {
+      if (response.type !== "session_created") {
+        return [state, []];
+      }
+      const next = installSessionForSwitch(state, response.summary, models);
+      if (intent.isModelSwitch) {
+        next.chat.push({ kind: "notice", text: `switched to ${state.modelSwitch ?? response.summary.model} — this is a new session (a session's model is fixed at creation)` });
+      }
+      const effects = requestEffects([
+        { method: "stream/subscribe", params: { session: response.summary.id, from_seq: 0 as Seq } },
+      ]);
+      return [
+        {
+          ...next,
+          pendingIntent: { kind: "awaiting_subscribe", fromSeq: 0 as Seq },
+          modelSwitch: null,
+          sessions: sortedSessions(upsertSession(state.sessions, response.summary)),
+        },
+        effects,
+      ];
+    }
+    case "awaiting_subscribe": {
+      if (response.type !== "subscribed") {
+        return [state, []];
+      }
+      return [{ ...state, pendingIntent: null }, []];
+    }
+    case "awaiting_reattach_resume": {
+      if (response.type !== "session_resumed") {
+        return [state, []];
+      }
+      // Reattach preserves the transcript -- unlike `installSessionForSwitch`, only `entry`'s
+      // own summary is refreshed (Task 16, spec §4.5/§4.6).
+      const refreshedEntry: AppState["entry"] = { kind: "ready", models, summary: response.summary };
+      if (response.repaired.length > 0) {
+        pushRepairNotice(state.chat, response.repaired.length);
+      }
+      const fromSeq = ((state.seqHigh ?? -1) + 1) as Seq;
+      const effects = requestEffects([
+        { method: "stream/subscribe", params: { session: response.summary.id, from_seq: fromSeq } },
+      ]);
+      return [
+        {
+          ...state,
+          entry: refreshedEntry,
+          pendingIntent: { kind: "awaiting_reattach_subscribe" },
+          sessions: sortedSessions(upsertSession(state.sessions, response.summary)),
+        },
+        effects,
+      ];
+    }
+    case "awaiting_reattach_subscribe": {
+      if (response.type !== "subscribed") {
+        return [state, []];
+      }
+      return [{ ...state, pendingIntent: null }, []];
+    }
+    case "awaiting_close": {
+      if (response.type !== "session_closed") {
+        return [state, []];
+      }
+      const effects = requestEffects([{ method: "session/list", params: { limit: 50, cwd: null, hidden: "exclude" } }]);
+      return [{ ...state, pendingIntent: { kind: "awaiting_refresh_sessions" } }, effects];
+    }
+    case "awaiting_refresh_sessions": {
+      if (response.type !== "sessions") {
+        return [state, []];
+      }
+      return [{ ...state, sessions: sortedSessions(response.sessions), pendingIntent: null }, []];
+    }
+    default:
+      return assertNever(intent);
+  }
+}
+
+/** Spec §8.3's crash-repair notice: ONE notice summarizing the count -- the repair EVENTS
+ * themselves render through the ordinary projection once the subscribe's replay reaches them
+ * (synthetic `ToolResult`s as `⊘` cards, `TurnEnded { Interrupted }` as a turn note); rendering
+ * both the array and the events would double them (Task 15's own ruling). `plural` kept inline
+ * rather than a shared helper -- this is the only call site in this file that needs one. */
+function pushRepairNotice(chat: ChatLog, count: number): void {
+  chat.push({
+    kind: "notice",
+    text: `resumed with ${count} repair${count === 1 ? "" : "s"} applied while this session was reopened (spec §8.3)`,
+  });
+}
+
+/** spec §6.2's five-state resolution order, t3code's, verbatim (`Sidebar.logic.ts:475-499`):
+ * approval -> input -> working -> failed -> ready. "input" is web-client.md §6.2's own
+ * correction to gui.md §4.4: "idle with a failed echo or an unanswered notice" -- read here as
+ * the most recent local echo having failed, OR the app currently showing one of `runtime/
+ * entry.ts`'s/`noComposerNoticeFor`'s honest-empty notices (both are, in effect, "something is
+ * unresolved and needs the human," which is exactly what distinguishes `input` from a plain
+ * `ready`). */
+export function sessionStatus(
+  state: Pick<AppState, "approvals" | "turn" | "turnRunning" | "connected" | "entry" | "chat" | "lastTurnEndReason" | "lastRequestFailed">,
+): SessionStatus {
+  if (state.approvals.length > 0) {
+    return "approval";
+  }
+  const running = turnIsRunning(state);
+  const idle = !running;
+  if (idle && (echoAttribute(state.chat) === "failed" || entryNoticeFor(state.entry) !== null || noComposerNoticeFor(state.connected, state.entry) !== null)) {
+    return "input";
+  }
+  if (running) {
+    return "working";
+  }
+  if ((state.lastTurnEndReason !== null && state.lastTurnEndReason !== "completed") || state.lastRequestFailed) {
+    return "failed";
+  }
+  return "ready";
+}
+
+/** Colour is reserved for act-now/in-motion/broken (spec §6.2): amber approval, indigo input,
+ * sky working, red failed, nothing for ready. A total record (Constraint 16(a)'s style) rather
+ * than a `switch`, since `SessionStatus` has no generated `kinds.ts` array to census against --
+ * it is this file's own closed vocabulary, not a wire type.
+ *
+ * PROVENANCE: t3code's own convention (`../t3code/apps/web/src/components/Sidebar.tsx:811-866`),
+ * named colours rather than hex values on purpose -- `ui/StatusBar.tsx`/`ui/Sidebar.tsx` map
+ * each name to this app's own CSS custom properties, so a theme change never needs to touch this
+ * file. Not a numeric threshold (Global Constraint 8 is about backoff/timeout budgets), but the
+ * provenance census scans every `export const` under `web/src` regardless (F8 fix), so this
+ * carries the comment for that reason alone. */
+export const SESSION_STATUS_COLOR: { readonly [K in SessionStatus]: string | null } = {
+  approval: "amber",
+  input: "indigo",
+  working: "sky",
+  failed: "red",
+  ready: null,
+};
+
+/** Transport loss (Task 16, spec §4.5): "the client fails everything that can no longer
+ * complete, keeps everything the user typed, and never queues a send across the gap." Called
+ * from the `connection_status` case the instant a previously-`connected` status stops being
+ * `connected` -- never from a `connected` -> `connected` no-op transition, and never before the
+ * FIRST connection (there is nothing to fail yet). */
+function applyTransportLoss(state: AppState): AppState {
+  // (2) Every pending local echo is marked failed -- `ChatLog::fail_all_pending_echoes`
+  // (`chat.rs:287-293`), ported: "leaving them pending would imply delivery." A failed echo
+  // STAYS on screen (Constraint 10: never a silent drop).
+  state.chat.failAllPendingEchoes();
+
+  // (4) The pending approval panel closes with a notice -- its `ApprovalId` is dead the instant
+  // the connection is (minted per connection, server-crate.md §6.4.5a). The server's OWN
+  // fail-safe still resolves what it was waiting on (30-minute timeout -> deny).
+  for (const pending of state.approvals) {
+    state.chat.push({
+      kind: "warning",
+      text: `the connection dropped — approval ${String(pending.approval)} was never answered locally and is now closed`,
+    });
+  }
+
+  // A switch/new/model/close/reattach chain mid-flight cannot complete either -- the same
+  // "resolves to Disconnected, never silently retried" treatment as the in-flight turn below.
+  let pendingIntentNotice: string | null = null;
+  if (state.pendingIntent !== null) {
+    pendingIntentNotice = "the connection dropped before that action finished — try again once reconnected";
+  }
+
+  // (1) The in-flight ORDINARY request resolves to a typed Disconnected outcome and is
+  // rendered -- never left spinning, never silently retried (a retried `turn/submit` after an
+  // unseen partial turn would double a turn). This client never fabricates a wire-shaped
+  // `RpcError` for a purely local disconnect (Constraint 10: no invented fact) -- an honest
+  // chat notice stands in its place instead.
+  let turnNotice: string | null = null;
+  if (state.turn === "running") {
+    turnNotice = "the connection dropped before turn/submit answered — nothing was sent twice; try again once reconnected";
+  }
+
+  if (turnNotice !== null) {
+    state.chat.push({ kind: "warning", text: turnNotice });
+  }
+  if (pendingIntentNotice !== null) {
+    state.chat.push({ kind: "warning", text: pendingIntentNotice });
+  }
+
+  return {
+    ...state,
+    turn: "idle",
+    queuedSubmit: null,
+    approvals: [],
+    pendingIntent: null,
+  };
+}
+
 export function update(state: AppState, event: AppEvent): [AppState, Effect[]] {
   switch (event.type) {
-    case "connection_status":
-      return [{ ...state, connection: event.status, appliedCount: state.appliedCount + 1 }, []];
+    case "connection_status": {
+      // Task 16 (spec §4.5): transport loss is diagnosed HERE, at the transition, not by
+      // reading `state.connection.type` reactively wherever a decision needs it -- comparing
+      // the OLD status against the new one is what tells "still connecting for the first time"
+      // (no session existed to fail anything for yet) apart from "was live, now is not" (a real
+      // drop). `event.status.type === state.connection.type` (a same-status re-dispatch, which
+      // `runtime/supervisor.ts` never actually does but a defensive equality check costs
+      // nothing) is deliberately not special-cased: `applyTransportLoss` is only ever entered
+      // from the `state.connection.type === "connected"` guard below, so a same-status
+      // "connecting" -> "connecting" tick never reaches it either way.
+      const wasConnected = state.connection.type === "connected";
+      const stillConnected = event.status.type === "connected";
+      const applied = { ...state, connection: event.status, appliedCount: state.appliedCount + 1 };
+      if (wasConnected && !stillConnected) {
+        return [applyTransportLoss(applied), []];
+      }
+      return [applied, []];
+    }
 
     case "connected": {
       const applied = { ...state, connected: event.connected, appliedCount: state.appliedCount + 1 };
-      if (state.entry.kind !== "idle") {
-        // A RECONNECT (a reconnect's own full re-entry handling is Task 16's, out of this
-        // batch's scope fence; this batch runs the entry sequence exactly once per tab).
-        //
-        // F1 fix (HIGH, adversarial review 2026-08-29): Global Constraint 2's inbound half
-        // binds a RECONNECT exactly as it binds an ordinary `approval/request` -- a new
-        // handshake that no longer serves Approvals must not leave an armed takeover behind
-        // it. Before this fix, `state.approvals` survived this branch UNCONDITIONALLY:
-        // server advertises Approvals -> a request opens (queues) a takeover -> the socket
-        // drops -> the reconnect handshake advertises v1_without_loop -> this case overwrote
-        // `state.connected` alone, so `ApprovalTakeover` stayed mounted with its
-        // document-level listener armed against a peer that no longer advertises the
-        // capability its own keys write to the wire (the tui §10 hole, from the other side).
-        // Every surviving queued approval is failed here, loudly, exactly like a fresh
-        // unadvertised `approval/request` would be refused.
-        if (!approvalsServed(event.connected) && state.approvals.length > 0) {
-          for (const pending of state.approvals) {
-            state.chat.push({
-              kind: "warning",
-              text: `the reconnected server no longer advertises the Approvals capability — approval ${String(pending.approval)} was never answered and is now closed`,
-            });
-          }
-          return [{ ...applied, approvals: [] }, []];
-        }
-        return [applied, []];
+      if (state.entry.kind === "idle") {
+        const [entryState, requests] = start(event.connected);
+        return [{ ...applied, entry: entryState }, requestEffects(requests)];
       }
-      const [entryState, requests] = start(event.connected);
-      return [{ ...applied, entry: entryState }, requestEffects(requests)];
+
+      // A RECONNECT (spec §4.5/§4.6, Task 16).
+      //
+      // F1 fix (HIGH, adversarial review 2026-08-29), unchanged by this task: Global
+      // Constraint 2's inbound half binds a RECONNECT exactly as it binds an ordinary
+      // `approval/request` -- a new handshake that no longer serves Approvals must not leave
+      // an armed takeover behind it. `applyTransportLoss` (above) already closed any takeover
+      // that was open AT THE MOMENT of the drop; this covers the narrower remaining case of an
+      // approval that somehow re-opened between the drop and this reconnect (unreachable
+      // through this client's own code today, since nothing re-opens an approval without a
+      // server notification this client is not yet subscribed to receive -- kept as a second,
+      // independent guard for the same reason `approvals.ts`'s own gate is checked at both the
+      // request AND the keypress sites).
+      let next = applied;
+      if (!approvalsServed(event.connected) && state.approvals.length > 0) {
+        for (const pending of state.approvals) {
+          state.chat.push({
+            kind: "warning",
+            text: `the reconnected server no longer advertises the Approvals capability — approval ${String(pending.approval)} was never answered and is now closed`,
+          });
+        }
+        next = { ...next, approvals: [] };
+      }
+
+      if (state.entry.kind !== "ready") {
+        // Never fully attached before the drop (the entry sequence itself was mid-flight) --
+        // nothing to reattach TO, so the honest move is to restart the entry sequence clean,
+        // exactly like a first connect.
+        const [entryState, requests] = start(event.connected);
+        return [{ ...next, entry: entryState, pendingIntent: null }, requestEffects(requests)];
+      }
+
+      // REATTACHMENT (spec §4.5 item 5, §4.6): `session/resume { session }` ->
+      // `stream/subscribe { session, from_seq: highestSeqSeen + 1 }`, sequential, each on the
+      // slot -- `initialize` already happened (the handshake that produced THIS `connected`
+      // event). `from_seq` is computed at the `awaiting_reattach_resume` step itself (from the
+      // same `state.seqHigh`, which `applyTransportLoss` never touches, falling back to genesis
+      // when `null` -- unreachable once `entry.kind === "ready"`, but guarded defensively) --
+      // see `advanceIntent`'s own `awaiting_reattach_resume` arm.
+      const target = state.entry.summary.id;
+      const effects = requestEffects([{ method: "session/resume", params: { session: target } }]);
+      return [{ ...next, pendingIntent: { kind: "awaiting_reattach_resume" } }, effects];
     }
 
     case "rpc_reply": {
@@ -382,10 +927,32 @@ export function update(state: AppState, event: AppEvent): [AppState, Effect[]] {
         // itself (Constraint 7) -- its own confirming `UserMessage` arrives separately, over
         // the subscription, and reconciles the pending echo there; a failed reply fails it
         // instead (chat.rs's `fail_oldest_pending_echo`).
+        let lastRequestFailed = false;
         if (!event.outcome.ok) {
+          lastRequestFailed = true;
+          if (isNoProvider(event.outcome.error)) {
+            // THE HONEST NO-PROVIDER NOTICE (spec §8.1, Task 15): a friendly inline notice --
+            // what happened, that the session and its event log remain real and valid, and the
+            // three ways in -- never an error wall. This client never claims the message was
+            // logged (`dispatch_submit_turn` rejects BEFORE any append, per the server's own
+            // ingredients-build failure path), so it says nothing about the log at all rather
+            // than asserting a fact it cannot see.
+            state.chat.push({
+              kind: "notice",
+              text:
+                "no model provider is configured, so this turn could not start — the session and its " +
+                "history are still here. Run Ollama locally, set ANTHROPIC_API_KEY or OPENAI_API_KEY, " +
+                "or write a hephaestus.toml, then try again.",
+            });
+          } else {
+            // Every OTHER `RpcError` -- including a storage-class error whose detail does not
+            // say "no provider" -- keeps its typed rendering with the recovery hint (spec
+            // §8.1's own contrast: "every other RpcError keeps its typed rendering").
+            state.chat.push({ kind: "error", error: event.outcome.error });
+          }
           state.chat.failOldestPendingEcho();
         }
-        const afterTurn = { ...applied, turn: "idle" as const };
+        const afterTurn = { ...applied, turn: "idle" as const, lastRequestFailed };
         const queued = state.queuedSubmit;
         if (queued === null) {
           return [afterTurn, []];
@@ -409,8 +976,27 @@ export function update(state: AppState, event: AppEvent): [AppState, Effect[]] {
           ]),
         ];
       }
+      if (state.pendingIntent !== null) {
+        return advanceIntent(applied, state.pendingIntent, event.outcome);
+      }
       const [entryState, requests] = advance(state.entry, state.connected, event.outcome);
-      return [{ ...applied, entry: entryState }, requestEffects(requests)];
+      // The entry sequence's OWN `session/list` step (`runtime/entry.ts`'s `awaiting_sessions`)
+      // is Task 15's sidebar's first-ever data too -- captured here, alongside `entryState`,
+      // rather than making `entry.ts` know about the sidebar at all (Constraint 26: that
+      // module's file list is closed; this reducer is the one place both concerns meet). A
+      // `session/create`/`session/resume` reply (the entry sequence's OWN fallback-to-create,
+      // or its `--continue` resume) carries a summary `session/list` could never have mentioned
+      // yet (see `upsertSession`'s own doc) -- upserted here for the same reason.
+      let sessions = state.sessions;
+      if (event.outcome.ok) {
+        const response = event.outcome.value;
+        if (response.type === "sessions") {
+          sessions = sortedSessions(response.sessions);
+        } else if (response.type === "session_created" || response.type === "session_resumed") {
+          sessions = sortedSessions(upsertSession(state.sessions, response.summary));
+        }
+      }
+      return [{ ...applied, entry: entryState, sessions }, requestEffects(requests)];
     }
 
     case "stream_event": {
@@ -423,6 +1009,8 @@ export function update(state: AppState, event: AppEvent): [AppState, Effect[]] {
       let turnRunningSince = state.turnRunningSince;
       let turn = state.turn;
       let queuedSubmit = state.queuedSubmit;
+      let lastTurnEndReason = state.lastTurnEndReason;
+      let tokens = state.tokens;
       const drainEffects: Effect[] = [];
 
       // F9 fix (design, adversarial review 2026-08-29): `state.turn` conflated slot occupancy
@@ -437,6 +1025,8 @@ export function update(state: AppState, event: AppEvent): [AppState, Effect[]] {
         } else if (body.journal.type === "turn_ended") {
           turnRunning = false;
           turnRunningSince = null;
+          // spec §6.2's `failed` bucket, half one: "the last turn ended non-Completed."
+          lastTurnEndReason = body.journal.reason;
           // THE NEW DRAIN (F9): a submit that queued because ANOTHER client's turn was
           // running (branch 3 of `submit_turn`, below, now keys on `turnIsRunning`) never put
           // anything on the wire, so THIS client's own slot (`turn`) may still be "idle" --
@@ -490,8 +1080,31 @@ export function update(state: AppState, event: AppEvent): [AppState, Effect[]] {
           }
         }
       }
+      // Task 15's own token accumulation (`app.rs:1002-1003`, ported): `input += input +
+      // cache_read + cache_write`, `output += output`, folded from a `metric { metric:
+      // "tokens" }` journal event -- the two other `MetricSample` shapes (`cache_prefix`,
+      // `latency`) carry nothing this accumulator reads. `null` until the first sample
+      // (Constraint 10: no fabricated zero); never rendered in the transcript
+      // (`token_metrics_accumulate_and_do_not_render_in_chat`, ported) -- this block only ever
+      // touches `tokens`, never `state.chat`.
+      if ("journal" in body && body.journal.type === "metric" && body.journal.sample.metric === "tokens") {
+        const sample = body.journal.sample;
+        const before = tokens ?? { input: 0, output: 0 };
+        tokens = { input: before.input + sample.input + sample.cache_read + sample.cache_write, output: before.output + sample.output };
+      }
       return [
-        { ...state, approvals, seqHigh, turn, turnRunning, turnRunningSince, queuedSubmit, appliedCount: state.appliedCount + 1 },
+        {
+          ...state,
+          approvals,
+          seqHigh,
+          turn,
+          turnRunning,
+          turnRunningSince,
+          queuedSubmit,
+          lastTurnEndReason,
+          tokens,
+          appliedCount: state.appliedCount + 1,
+        },
         drainEffects,
       ];
     }
@@ -508,6 +1121,21 @@ export function update(state: AppState, event: AppEvent): [AppState, Effect[]] {
     // real gap for T16 to close, not silently invented around.
     case "submit_turn": {
       const applied = { ...state, appliedCount: state.appliedCount + 1 };
+      // Task 16 (spec §4.5 item 3): "a submit attempted while disconnected is refused visibly.
+      // It is not queued for delivery on reconnect." Checked FIRST, ahead of every other branch
+      // below -- a disconnected client has no slot to occupy, no turn to steer, and nothing to
+      // queue toward, so none of those branches' own wire-facing effects may run. THE GAP this
+      // task closes (see the comment this branch replaces, formerly right here): a bare
+      // `state.connection.type !== "connected"` gate is honest ONLY now that `readyState()`'s
+      // own test fixture (and every real path into `entry.kind === "ready"`) actually reflects a
+      // live connection -- `applyTransportLoss` (Task 16) is what keeps that true from here on.
+      if (state.connection.type !== "connected") {
+        state.chat.push({
+          kind: "notice",
+          text: "not connected — nothing was sent. Your message stays in the composer; try again once reconnected.",
+        });
+        return [applied, []];
+      }
       if (state.entry.kind !== "ready") {
         return [applied, []]; // no session yet -- the composer should not be visible either.
       }
@@ -571,6 +1199,15 @@ export function update(state: AppState, event: AppEvent): [AppState, Effect[]] {
           kind: "notice",
           text: "this server does not serve steering — a running turn cannot be interrupted (tui-crate.md §4)",
         });
+        return [applied, []];
+      }
+      // Task 16: a control frame requires a live transport just as much as an ordinary one does
+      // -- `turnRunning` can still read `true` here (frozen at its last known value by
+      // `applyTransportLoss`, which deliberately does not fabricate a change to it), so this
+      // guard is what stops a stale "running" belief from constructing a `turn/interrupt` this
+      // client has no socket to send it on.
+      if (state.connection.type !== "connected") {
+        state.chat.push({ kind: "notice", text: "not connected — cannot interrupt right now." });
         return [applied, []];
       }
       if (state.entry.kind !== "ready") {
@@ -705,6 +1342,72 @@ export function update(state: AppState, event: AppEvent): [AppState, Effect[]] {
         return [applied, []];
       }
       return [{ ...applied, connection: { type: "connecting" } }, [{ type: "reconnect" }]];
+    }
+
+    case "switch_session": {
+      const applied = { ...state, appliedCount: state.appliedCount + 1 };
+      return switchSession(applied, event.target);
+    }
+
+    case "new_session": {
+      const applied = { ...state, appliedCount: state.appliedCount + 1 };
+      if (state.entry.kind !== "ready") {
+        return [applied, []]; // no roster/workspace confirmed yet -- nothing to create against.
+      }
+      return createSessionChain(applied, defaultModel(state.entry.models), false);
+    }
+
+    case "close_session": {
+      const applied = { ...state, appliedCount: state.appliedCount + 1 };
+      if (isOrdinarySlotBusy(applied)) {
+        state.chat.push({
+          kind: "notice",
+          text: "a request is already in flight — try again once it finishes (one request at a time, v1)",
+        });
+        return [applied, []];
+      }
+      // `overlay.rs:117-134`, ported: NO `stream/unsubscribe` first, deliberately -- a closed
+      // session can never append again, so a leftover server-side subscription is inert, and
+      // skipping it keeps this a two-step chain under the one-request rule. Closing the
+      // ACTIVE session is not special-cased here: it still just closes and refreshes the list --
+      // `entry`/`chat`/`turn` are left exactly as they were (the same "no navigating away"
+      // ruling spec §6.2 states), so a human closing the session they are looking at sees its
+      // row move to the dimmed tail without the transcript underneath it changing at all.
+      const effects = requestEffects([{ method: "session/close", params: { session: event.target, reason: "closed" } }]);
+      return [{ ...applied, pendingIntent: { kind: "awaiting_close" } }, effects];
+    }
+
+    case "switch_model": {
+      const applied = { ...state, appliedCount: state.appliedCount + 1 };
+      if (state.entry.kind !== "ready") {
+        return [applied, []]; // no session yet -- `/model` has nothing to compare against.
+      }
+      const roster = state.entry.models;
+      const target = resolveModel(roster, event.name);
+      if (target === null) {
+        const names = roster.map((m) => m.name).join(", ") || "(none)";
+        state.chat.push({ kind: "notice", text: `no such model "${event.name}" — roster is: ${names}` });
+        return [applied, []];
+      }
+      // Picking the choice the current session already runs is a local notice, no wire traffic
+      // (`App::switch_model`, `app.rs:858-864`, ported).
+      if (state.entry.summary.model === target.name || state.entry.summary.model === target.model_tag) {
+        state.chat.push({ kind: "notice", text: `already on ${target.name}` });
+        return [applied, []];
+      }
+      const [next, effects] = createSessionChain(applied, target.name, true);
+      // Stashed only when the chain actually started (Constraint 7: a request attempted while
+      // the slot is occupied is refused with the standard notice and nothing is stashed --
+      // `startChain`/`createSessionChain` return `effects` empty in that case, and `issue_request`
+      // has no equivalent here since `requestEffects` never fails to construct an effect list;
+      // the real refusal is Task 14's existing occupied-slot handling elsewhere in this file).
+      return [effects.length > 0 ? { ...next, modelSwitch: target.name } : next, effects];
+    }
+
+    case "command_rejected": {
+      const applied = { ...state, appliedCount: state.appliedCount + 1 };
+      state.chat.push({ kind: "notice", text: event.text });
+      return [applied, []];
     }
 
     default:

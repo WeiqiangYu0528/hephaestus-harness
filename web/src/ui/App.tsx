@@ -10,15 +10,29 @@
 // Playwright's territory (`web/tests/e2e/entry.spec.ts`, `chat.spec.ts`, `approvals.spec.ts`,
 // `steering.spec.ts`).
 import type { ReactElement } from "react";
+import { useState } from "react";
 
 import { DATA_ATTRIBUTES } from "../constants";
-import type { AppState, Store } from "../runtime/store";
-import { attemptsOf, canStopButton, echoAttribute, entryNoticeFor, noComposerNoticeFor, turnIsRunning } from "../runtime/store";
+import type { AppState, ParsedCommand, Store } from "../runtime/store";
+import {
+  attemptsOf,
+  canStopButton,
+  echoAttribute,
+  entryNoticeFor,
+  noComposerNoticeFor,
+  parseCommand,
+  sessionStatus,
+  turnIsRunning,
+} from "../runtime/store";
 import type { ApprovalDecision } from "../wire/generated/ApprovalDecision";
 import { ApprovalTakeover } from "./ApprovalTakeover";
 import { Composer } from "./Composer";
 import { ConnectionBanner } from "./ConnectionBanner";
 import { EmptyState } from "./EmptyState";
+import { ShortcutSheet } from "./ShortcutSheet";
+import { Sidebar, sidebarHandlers } from "./Sidebar";
+import { StatusBar } from "./StatusBar";
+import { StatusPopover } from "./StatusPopover";
 import { Transcript } from "./Transcript";
 import { useStore } from "./useStore";
 
@@ -26,6 +40,9 @@ export function dataAttributesFor(state: AppState): Record<string, string> {
   return {
     [DATA_ATTRIBUTES.connection]: state.connection.type,
     [DATA_ATTRIBUTES.attempts]: String(attemptsOf(state.connection)),
+    // Task 15's own status vocabulary -- "none" before any session is active, the same honest
+    // default `DATA_ATTRIBUTES.echo`/`.approval` already use below.
+    [DATA_ATTRIBUTES.sessionStatus]: state.entry.kind === "ready" ? sessionStatus(state) : "none",
     // F9 fix (design, adversarial review 2026-08-29): `turnIsRunning`, not the raw slot flag
     // `state.turn` -- a turn another connected client started must render "running" here too
     // (it is derived from the event stream's own `TurnStarted`/`TurnEnded`, not from whether
@@ -46,19 +63,71 @@ export interface AppProps {
   readonly store: Store;
 }
 
+/** Classifies one composer submission and carries out the non-wire halves itself (Task 15,
+ * spec §6.4): `"ui"` never reaches the store at all -- opening a panel that is otherwise
+ * always-visible (`sessions`, already the sidebar) or already reachable (`status`/`help`, the
+ * two buttons `ui/StatusBar.tsx` renders) is presentation state, not application state a
+ * layer-1 test over the wire needs to see. Every OTHER kind becomes exactly one `AppEvent`, so
+ * `runtime/reducer.ts` stays the one place a chat item is ever pushed (Global Constraint 20). */
+function dispatchCommand(parsed: ParsedCommand, store: Store, openPanel: (panel: "status" | "help") => void): void {
+  switch (parsed.kind) {
+    case "not_a_command":
+      return; // unreachable from `handleSubmit` below -- kept exhaustive regardless.
+    case "new":
+      store.dispatch({ type: "new_session" });
+      return;
+    case "model":
+      store.dispatch({ type: "switch_model", name: parsed.name });
+      return;
+    case "ui":
+      if (parsed.target !== "sessions") {
+        openPanel(parsed.target);
+      }
+      return;
+    case "dropped":
+      store.dispatch({
+        type: "command_rejected",
+        text: `the /${parsed.name} command was dropped in this client (docs/design/web-client.md §6.4)`,
+      });
+      return;
+    case "unknown":
+      store.dispatch({ type: "command_rejected", text: `unknown command: ${parsed.raw}` });
+      return;
+  }
+}
+
 export function App({ store }: AppProps): ReactElement {
   const state = useStore(store);
   const entryNotice = entryNoticeFor(state.entry);
   const noComposerNotice = noComposerNoticeFor(state.connected, state.entry);
   const pending = state.approvals[0];
+  const [statusOpen, setStatusOpen] = useState(false);
+  const [helpOpen, setHelpOpen] = useState(false);
+
+  const activeId = state.entry.kind === "ready" ? state.entry.summary.id : null;
+  const activeStatus = sessionStatus(state);
+  const sidebar = sidebarHandlers(store);
 
   function decide(decision: ApprovalDecision): void {
     store.dispatch({ type: "approval_decide", decision });
   }
 
+  function handleSubmit(text: string): void {
+    const parsed = parseCommand(text);
+    if (parsed.kind === "not_a_command") {
+      store.dispatch({ type: "submit_turn", text });
+      return;
+    }
+    dispatchCommand(parsed, store, (panel) => (panel === "status" ? setStatusOpen(true) : setHelpOpen(true)));
+  }
+
   return (
     <div {...dataAttributesFor(state)}>
       <ConnectionBanner status={state.connection} onRetry={() => store.dispatch({ type: "retry_now" })} />
+      <Sidebar sessions={state.sessions} activeId={activeId} activeStatus={activeStatus} {...sidebar} />
+      <StatusBar status={activeId !== null ? activeStatus : null} onOpenStatus={() => setStatusOpen(true)} onOpenHelp={() => setHelpOpen(true)} />
+      {statusOpen ? <StatusPopover connected={state.connected} onClose={() => setStatusOpen(false)} /> : null}
+      {helpOpen ? <ShortcutSheet onClose={() => setHelpOpen(false)} /> : null}
       {entryNotice !== null ? (
         <EmptyState notice={entryNotice} />
       ) : (
@@ -76,7 +145,7 @@ export function App({ store }: AppProps): ReactElement {
               running={turnIsRunning(state)}
               canStop={canStopButton(state)}
               turnRunningSince={state.turnRunningSince}
-              onSubmit={(text) => store.dispatch({ type: "submit_turn", text })}
+              onSubmit={handleSubmit}
               onInterrupt={() => store.dispatch({ type: "interrupt_turn" })}
             />
           )}

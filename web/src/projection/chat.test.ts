@@ -117,9 +117,9 @@ function metric(seqNum = 0): Event {
 describe("ChatLog.pushEvent -- a canned turn burst", () => {
   it("test 1: yields user text, assistant text, and cards in declared order", () => {
     const log = new ChatLog();
-    log.pushEvent(preamble(2));
-    log.pushEvent(userMessage("human", "hello"));
-    log.pushEvent(assistantMessage(step(0, 0), "sure, let me check", [call("c1", "bash"), call("c2", "read")]));
+    log.pushEvent(preamble(2, 0));
+    log.pushEvent(userMessage("human", "hello", 1));
+    log.pushEvent(assistantMessage(step(0, 0), "sure, let me check", [call("c1", "bash"), call("c2", "read")], "", 2));
 
     expect(log.items()).toEqual([
       { kind: "session_start", tools: 2 },
@@ -134,8 +134,8 @@ describe("ChatLog.pushEvent -- a canned turn burst", () => {
 describe("tool-card resolution", () => {
   it("test 2: a ToolResult flips exactly that card and no other, including when two cards share a name", () => {
     const log = new ChatLog();
-    log.pushEvent(assistantMessage(step(0, 0), "", [call("c1", "bash"), call("c2", "bash")]));
-    log.pushEvent(toolResult("c1", step(0, 0), { status: "ok", content: [{ type: "text", text: "done" }] }));
+    log.pushEvent(assistantMessage(step(0, 0), "", [call("c1", "bash"), call("c2", "bash")], "", 0));
+    log.pushEvent(toolResult("c1", step(0, 0), { status: "ok", content: [{ type: "text", text: "done" }] }, 1));
 
     const items = log.items();
     expect(items[0]).toMatchObject({ kind: "tool", card: { call: "c1", state: { kind: "ok" } } });
@@ -150,9 +150,9 @@ describe("tool-card resolution", () => {
 
   it("test 4: failed and synthetic results render their message and reason", () => {
     const log = new ChatLog();
-    log.pushEvent(assistantMessage(step(0, 0), "", [call("c1", "bash"), call("c2", "bash")]));
-    log.pushEvent(toolResult("c1", step(0, 0), { status: "failed", class: "tool_failure", message: "boom" }));
-    log.pushEvent(toolResult("c2", step(0, 0), { status: "synthetic", reason: "denied", message: "policy denied it" }));
+    log.pushEvent(assistantMessage(step(0, 0), "", [call("c1", "bash"), call("c2", "bash")], "", 0));
+    log.pushEvent(toolResult("c1", step(0, 0), { status: "failed", class: "tool_failure", message: "boom" }, 1));
+    log.pushEvent(toolResult("c2", step(0, 0), { status: "synthetic", reason: "denied", message: "policy denied it" }, 2));
 
     const items = log.items();
     expect(items[0]).toMatchObject({ card: { state: { kind: "failed", message: "boom" } } });
@@ -163,37 +163,37 @@ describe("tool-card resolution", () => {
 describe("streaming", () => {
   it("test 5: Delta::ToolArgs changes nothing", () => {
     const log = new ChatLog();
-    log.pushEvent(requestStarted(step(0, 0)));
-    log.pushEvent(streamDeltaToolArgs(step(0, 0)));
+    log.pushEvent(requestStarted(step(0, 0), 0));
+    log.pushEvent(streamDeltaToolArgs(step(0, 0), 1));
     expect(log.items()).toEqual([{ kind: "streaming", step: step(0, 0), thinking: "", text: "" }]);
   });
 
   it("test 6: RequestFailed removes the streaming item WHOLE and leaves a warning", () => {
     const log = new ChatLog();
-    log.pushEvent(requestStarted(step(0, 0)));
-    log.pushEvent(streamDeltaText(step(0, 0), "partial"));
-    log.pushEvent(requestFailed(step(0, 0), "timed out"));
+    log.pushEvent(requestStarted(step(0, 0), 0));
+    log.pushEvent(streamDeltaText(step(0, 0), "partial", 1));
+    log.pushEvent(requestFailed(step(0, 0), "timed out", 2));
 
     expect(log.items()).toEqual([{ kind: "warning", text: "request failed: timed out" }]);
   });
 
   it("accumulates text and thinking deltas in place, growing the same item", () => {
     const log = new ChatLog();
-    log.pushEvent(streamDeltaThinking(step(0, 0), "hm"));
-    log.pushEvent(streamDeltaText(step(0, 0), "he"));
-    log.pushEvent(streamDeltaText(step(0, 0), "llo"));
+    log.pushEvent(streamDeltaThinking(step(0, 0), "hm", 0));
+    log.pushEvent(streamDeltaText(step(0, 0), "he", 1));
+    log.pushEvent(streamDeltaText(step(0, 0), "llo", 2));
     expect(log.items()).toEqual([{ kind: "streaming", step: step(0, 0), thinking: "hm", text: "hello" }]);
   });
 
   it("test 11: replay equivalence -- deltas plus the AssistantMessage equal the AssistantMessage alone", () => {
     const withDeltas = new ChatLog();
-    withDeltas.pushEvent(requestStarted(step(0, 0)));
-    withDeltas.pushEvent(streamDeltaThinking(step(0, 0), "thinking"));
-    withDeltas.pushEvent(streamDeltaText(step(0, 0), "final"));
-    withDeltas.pushEvent(assistantMessage(step(0, 0), "final", [], "thinking"));
+    withDeltas.pushEvent(requestStarted(step(0, 0), 0));
+    withDeltas.pushEvent(streamDeltaThinking(step(0, 0), "thinking", 1));
+    withDeltas.pushEvent(streamDeltaText(step(0, 0), "final", 2));
+    withDeltas.pushEvent(assistantMessage(step(0, 0), "final", [], "thinking", 3));
 
     const messageOnly = new ChatLog();
-    messageOnly.pushEvent(assistantMessage(step(0, 0), "final", [], "thinking"));
+    messageOnly.pushEvent(assistantMessage(step(0, 0), "final", [], "thinking", 0));
 
     expect(withDeltas.items()).toEqual(messageOnly.items());
   });
@@ -268,9 +268,9 @@ describe("echo reconciliation", () => {
   it("the porting hazard: removeStreaming shifts pending-echo indices so a later resolve targets the right item", () => {
     const log = new ChatLog();
     log.pushPendingEcho("echo"); // index 0
-    log.pushEvent(requestStarted(step(0, 0))); // index 1 -- will be removed
-    log.pushEvent(requestFailed(step(0, 0), "boom")); // removes index 1, adds a warning at 1
-    log.pushEvent(userMessage("human", "echo")); // must still resolve index 0, not a stale index
+    log.pushEvent(requestStarted(step(0, 0), 0)); // index 1 -- will be removed
+    log.pushEvent(requestFailed(step(0, 0), "boom", 1)); // removes index 1, adds a warning at 1
+    log.pushEvent(userMessage("human", "echo", 2)); // must still resolve index 0, not a stale index
     expect(log.items()).toEqual([
       { kind: "user", text: "echo", echo: "confirmed", images: [] },
       { kind: "warning", text: "request failed: boom" },
@@ -281,8 +281,8 @@ describe("echo reconciliation", () => {
 describe("Shadow", () => {
   it("test 9: renders as a one-line notice; the shadowed item stays exactly where it was", () => {
     const log = new ChatLog();
-    log.pushEvent(userMessage("human", "keep me"));
-    log.pushEvent(shadow());
+    log.pushEvent(userMessage("human", "keep me", 0));
+    log.pushEvent(shadow(1));
     expect(log.items()).toEqual([
       { kind: "user", text: "keep me", echo: "confirmed", images: [] },
       { kind: "compacted", cause: { cause: "pruning", nodes_pruned: 3 } },
@@ -293,9 +293,9 @@ describe("Shadow", () => {
 describe("hidden journal events", () => {
   it("a TurnEnded with reason Completed is silent; a non-Completed reason renders a turn_note", () => {
     const log = new ChatLog();
-    log.pushEvent(turnEnded(0, "completed"));
+    log.pushEvent(turnEnded(0, "completed", 0));
     expect(log.items()).toEqual([]);
-    log.pushEvent(turnEnded(0, "aborted"));
+    log.pushEvent(turnEnded(0, "aborted", 1));
     expect(log.items()).toEqual([{ kind: "turn_note", turn: 0, reason: "aborted" }]);
   });
 
@@ -312,5 +312,67 @@ describe("test 8: the JournalEvent census", () => {
     expect(HIDDEN_JOURNAL_COUNT).toBe(22);
     expect(SHOWN_JOURNAL_COUNT).toBe(7);
     expect(HIDDEN_JOURNAL_COUNT + SHOWN_JOURNAL_COUNT).toBe(JOURNAL_KINDS.length);
+  });
+});
+
+// ---------------------------------------------------------------------------------------
+// Task 16's own watermark (spec §4.6): `pushEvent` drops any event whose `seq` is not GREATER
+// than the highest it has ever applied -- belt-and-braces idempotence under replay.
+// ---------------------------------------------------------------------------------------
+
+describe("the watermark (Task 16, spec §4.6)", () => {
+  it("test: a duplicated event is dropped and the transcript is unchanged", () => {
+    const log = new ChatLog();
+    log.pushEvent(preamble(2, 0));
+    log.pushEvent(userMessage("human", "hello", 1));
+    const before = log.items();
+
+    // The exact same event, re-delivered (a reattach's replay overlapping the tail, or a
+    // hypothetical future duplicate emission) -- dropped, not re-applied.
+    log.pushEvent(userMessage("human", "hello", 1));
+
+    expect(log.items()).toEqual(before);
+    expect(log.length()).toBe(2);
+  });
+
+  it("an event whose seq is BELOW the watermark (an out-of-order replay tail) is also dropped", () => {
+    const log = new ChatLog();
+    log.pushEvent(preamble(0, 5));
+    log.pushEvent(userMessage("human", "later", 6));
+    // seq 3 arriving after seq 6 was already applied -- strictly less than the watermark, still
+    // dropped (the rule is "`seq` must be greater than the watermark," not merely "not equal").
+    log.pushEvent(userMessage("human", "should not appear", 3));
+    expect(log.items()).toEqual([{ kind: "session_start", tools: 0 }, { kind: "user", text: "later", echo: "confirmed", images: [] }]);
+  });
+
+  it("test: applying the whole event log twice yields one transcript, item for item", () => {
+    const log = new ChatLog();
+    const wholeLog: Event[] = [
+      preamble(1, 0),
+      userMessage("human", "hello", 1),
+      assistantMessage(step(0, 0), "hi there", [], "", 2),
+      turnEnded(0, "completed", 3),
+    ];
+
+    for (const e of wholeLog) {
+      log.pushEvent(e);
+    }
+    const onceApplied = log.items();
+
+    // The SAME log, from the top, again -- exactly what a reattach whose `from_seq` undershoots
+    // (or a second subscription replaying from genesis) would deliver.
+    for (const e of wholeLog) {
+      log.pushEvent(e);
+    }
+
+    expect(log.items()).toEqual(onceApplied);
+  });
+
+  it("an ordinary, strictly-increasing stream is unaffected by the watermark (no false positives)", () => {
+    const log = new ChatLog();
+    log.pushEvent(preamble(0, 0));
+    log.pushEvent(userMessage("human", "one", 1));
+    log.pushEvent(userMessage("human", "two", 2));
+    expect(log.items().map((i) => (i.kind === "user" ? i.text : i.kind))).toEqual(["session_start", "one", "two"]);
   });
 });

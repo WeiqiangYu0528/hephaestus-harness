@@ -8,17 +8,21 @@ import {
   canStopButton,
   echoAttribute,
   initialState,
+  isNoProvider,
   noComposerNoticeFor,
+  sessionStatus,
   turnExecutionServed,
   turnIsRunning,
   turnNoteText,
   update,
 } from "./reducer";
-import type { AppEvent, AppState } from "./reducer";
+import type { AppEvent, AppState, SessionStatus } from "./reducer";
 import type { ApprovalDecision } from "../wire/generated/ApprovalDecision";
 import type { ApprovalId } from "../wire/generated/ApprovalId";
 import type { ApprovalPrompt } from "../wire/generated/ApprovalPrompt";
 import type { Event } from "../wire/generated/Event";
+import type { ModelProfileView } from "../wire/generated/ModelProfileView";
+import type { RpcError } from "../wire/generated/RpcError";
 import type { SessionId } from "../wire/generated/SessionId";
 import type { SessionSummary } from "../wire/generated/SessionSummary";
 import type { ToolCallId } from "../wire/generated/ToolCallId";
@@ -96,6 +100,12 @@ function readyState(): AppState {
   };
   return {
     ...initialState(),
+    // Task 16's own fix for the gap `runtime/reducer.ts`'s `submit_turn` doc used to name
+    // explicitly: before Task 16, `state.connection.type` was never checked at all, so this
+    // fixture's own default (`"connecting"`, from `initialState()`) never mattered. It matters
+    // now -- a disconnected `readyState()` would make EVERY existing submit/interrupt test in
+    // this file fail its own disconnected guard, which is not what any of them are testing.
+    connection: { type: "connected" },
     connected: connected(),
     entry: { kind: "ready", models: [], summary },
   };
@@ -166,11 +176,19 @@ describe("update", () => {
     expect(effects).toEqual([{ type: "send_request", body: { method: "models/list", params: {} } }]);
   });
 
-  it("connected does not re-run the entry sequence once it has already progressed (Task 16's own concern)", () => {
+  it("Task 16: a reconnect while the entry sequence was mid-flight (never reached ready) restarts it clean", () => {
+    // Resolved (Task 16's own concern, named in this test's old title): a `connected` event
+    // arriving while `entry.kind` is progressed-but-not-`ready` is a RECONNECT whose original
+    // in-flight request died with the old connection (`applyTransportLoss` never touches
+    // `entry` -- there is nothing yet to reattach TO). Leaving it as an inert no-op, as this
+    // test used to pin, would strand the tab in `awaiting_models` forever with no event able to
+    // advance it: nothing schedules a retry of an entry-sequence request. Restarting from
+    // `start()` -- exactly like a first connect -- is the honest recovery.
     const progressed = { ...initialState(), entry: { kind: "awaiting_models" as const } };
     const [state, effects] = update(progressed, { type: "connected", connected: connected() });
     expect(state.entry).toEqual({ kind: "awaiting_models" });
-    expect(effects).toEqual([]);
+    expect(effects).toEqual([{ type: "send_request", body: { method: "models/list", params: {} } }]);
+    expect(state.pendingIntent).toBeNull();
   });
 
   it("submit_turn while ready pushes a pending echo immediately and sends turn/submit", () => {
@@ -214,7 +232,13 @@ describe("update", () => {
       outcome: { ok: false, error: { code: -1, message: "no active turn", data: null } },
     });
     expect(failState.turn).toBe("idle");
-    expect(failState.chat.items()).toEqual([{ kind: "user", text: "hello", echo: "failed", images: [] }]);
+    // Task 15's own addition: every OTHER `RpcError` (i.e. not the narrow no-provider shape)
+    // keeps its typed rendering (spec §8.1), alongside the failed echo.
+    expect(failState.chat.items()).toEqual([
+      { kind: "user", text: "hello", echo: "failed", images: [] },
+      { kind: "error", error: { code: -1, message: "no active turn", data: null } },
+    ]);
+    expect(failState.lastRequestFailed).toBe(true);
   });
 });
 
@@ -923,5 +947,526 @@ describe("canStopButton (F6: the Stop-button gate, extracted and independently t
     const [running] = update(bystander, { type: "stream_event", event: turnStartedEvent(1) });
     expect(running.turn).toBe("idle");
     expect(canStopButton(running)).toBe(true);
+  });
+});
+
+// =========================================================================================
+// Task 15/16: sidebar, status vocabulary, commands, honest states, reconnect/rehydration.
+// =========================================================================================
+
+function model(overrides: Partial<ModelProfileView> = {}): ModelProfileView {
+  return { name: "default", model_tag: "gpt-4o", dialect: "openai", base_url: "http://x", ...overrides };
+}
+
+function summary(overrides: Partial<SessionSummary> = {}): SessionSummary {
+  return {
+    id: sessionId("s1"),
+    cwd: "/repo",
+    model: "m",
+    created_at: 0 as never,
+    updated_at: 0 as never,
+    next_seq: 0 as never,
+    closed: false,
+    parent: null,
+    forked_from: null,
+    last_turn: null,
+    last_step: null,
+    hidden: false,
+    ...overrides,
+  };
+}
+
+function metricTokensEvent(
+  seq: number,
+  sample: { input: number; output: number; cache_read: number; cache_write: number },
+): Event {
+  return {
+    seq: seq as never,
+    session: sessionId("s1"),
+    at: 0 as never,
+    body: { journal: { type: "metric", sample: { metric: "tokens", model: "m", ...sample } } },
+  };
+}
+
+function storageError(detail: string): RpcError {
+  return { code: -32005, message: "storage error", data: { kind: "storage", detail, io_kind: null } };
+}
+
+describe("isNoProvider (app.rs:1390-1395's narrow predicate, ported)", () => {
+  it("matches Storage errors whose detail contains 'no provider'", () => {
+    expect(isNoProvider(storageError("no provider configured"))).toBe(true);
+  });
+
+  it("does NOT match a Storage error with a different detail (test 7's first negative)", () => {
+    expect(isNoProvider(storageError("disk full"))).toBe(false);
+  });
+
+  it("does NOT match a non-Storage ErrorData shape carrying the same words", () => {
+    const error: RpcError = { code: -1, message: "no provider", data: { kind: "subscription", session: sessionId("s1") } };
+    expect(isNoProvider(error)).toBe(false);
+  });
+
+  it("does NOT match a plain error with no data at all", () => {
+    expect(isNoProvider({ code: -1, message: "no provider configured", data: null })).toBe(false);
+  });
+});
+
+describe("the no-provider notice (spec §8.1, Task 15 test 6)", () => {
+  it("turn/submit's own no-provider error renders the friendly notice and NOT a plain error", () => {
+    const running = { ...readyState(), turn: "running" as const };
+    running.chat.pushPendingEcho("hi");
+    const [state] = update(running, {
+      type: "rpc_reply",
+      outcome: { ok: false, error: storageError("no provider configured") },
+    });
+    expect(state.chat.items()).toEqual([
+      { kind: "user", text: "hi", echo: "failed", images: [] },
+      {
+        kind: "notice",
+        text:
+          "no model provider is configured, so this turn could not start — the session and its " +
+          "history are still here. Run Ollama locally, set ANTHROPIC_API_KEY or OPENAI_API_KEY, " +
+          "or write a hephaestus.toml, then try again.",
+      },
+    ]);
+    // The notice names all three routes.
+    const text = (state.chat.items()[1] as { text: string }).text;
+    for (const route of ["Ollama", "ANTHROPIC_API_KEY", "OPENAI_API_KEY", "hephaestus.toml"]) {
+      expect(text).toContain(route);
+    }
+    // The app returns to a usable composer: the session is untouched, still `ready`.
+    expect(state.entry.kind).toBe("ready");
+    expect(state.turn).toBe("idle");
+  });
+
+  it("test 7: a storage-class error on turn/submit whose detail does not say 'no provider' takes the generic rendering", () => {
+    const running = { ...readyState(), turn: "running" as const };
+    const [state] = update(running, { type: "rpc_reply", outcome: { ok: false, error: storageError("disk full") } });
+    expect(state.chat.items()).toEqual([{ kind: "error", error: storageError("disk full") }]);
+  });
+
+  it("test 7: a storage-class 'no provider' error on a method OTHER than turn/submit still takes the generic rendering", () => {
+    // The predicate is applied ONLY at the turn/submit reply site (`rpc_reply`'s `turn ===
+    // "running"` branch) -- a chain step (session/create etc.) failing with the exact same
+    // shape renders through `advanceIntent`'s own generic error path instead.
+    const chaining = { ...readyState(), pendingIntent: { kind: "awaiting_create" as const, isModelSwitch: false } };
+    const [state] = update(chaining, { type: "rpc_reply", outcome: { ok: false, error: storageError("no provider configured") } });
+    expect(state.chat.items()).toEqual([{ kind: "error", error: storageError("no provider configured") }]);
+  });
+});
+
+describe("crash-repair notice (spec §8.3, Task 15 test 8)", () => {
+  it("a SessionResumed with repairs renders exactly ONE notice, not one per repair", () => {
+    const target = sessionId("s2");
+    const awaitingResume = switchSessionInto(readyState(), target);
+    const [state] = update(awaitingResume, {
+      type: "rpc_reply",
+      outcome: {
+        ok: true,
+        value: {
+          type: "session_resumed",
+          summary: summary({ id: target }),
+          repaired: [
+            { repair: "synthetic_result", call: "c1" as ToolCallId, seq: 0 as never },
+            { repair: "undispatched_call", call: "c2" as ToolCallId, skip_seq: 1 as never, result_seq: 2 as never },
+            { repair: "turn_interrupted", turn: 0 as never, seq: 3 as never },
+          ],
+        },
+      },
+    });
+    const notices = state.chat.items().filter((i) => i.kind === "notice");
+    expect(notices).toHaveLength(1);
+    expect((notices[0] as { text: string }).text).toContain("3 repairs");
+  });
+});
+
+/** Drives `state` through BOTH legs of a `switch_session` that precede the resume's own reply
+ * (the unsubscribe, then its `unsubscribed` answer), landing on `pendingIntent: "awaiting_resume"`
+ * -- so a test can hand the THIRD leg's own reply (`session_resumed`) to `update` directly,
+ * without re-deriving the intermediate `pendingIntent` shapes by hand at every call site. */
+function switchSessionInto(state: AppState, target: SessionId): AppState {
+  const [afterUnsub] = update(state, { type: "switch_session", target });
+  const [afterUnsubReply] = update(afterUnsub, {
+    type: "rpc_reply",
+    outcome: { ok: true, value: { type: "unsubscribed", session: sessionId("s1") } },
+  });
+  return afterUnsubReply;
+}
+
+describe("switch_session (spec §6.2, the three-request chain)", () => {
+  it("emits stream/unsubscribe -> session/resume -> stream/subscribe, sequential, nothing pipelined", () => {
+    const target = sessionId("s2");
+    let state = readyState();
+
+    const [afterUnsub, unsubEffects] = update(state, { type: "switch_session", target });
+    expect(unsubEffects).toEqual([{ type: "send_request", body: { method: "stream/unsubscribe", params: { session: sessionId("s1") } } }]);
+    state = afterUnsub;
+
+    const [afterResume, resumeEffects] = update(state, {
+      type: "rpc_reply",
+      outcome: { ok: true, value: { type: "unsubscribed", session: sessionId("s1") } },
+    });
+    expect(resumeEffects).toEqual([{ type: "send_request", body: { method: "session/resume", params: { session: target } } }]);
+    state = afterResume;
+
+    const [afterSubscribe, subscribeEffects] = update(state, {
+      type: "rpc_reply",
+      outcome: { ok: true, value: { type: "session_resumed", summary: summary({ id: target }), repaired: [] } },
+    });
+    expect(subscribeEffects).toEqual([
+      { type: "send_request", body: { method: "stream/subscribe", params: { session: target, from_seq: 0 } } },
+    ]);
+    expect(afterSubscribe.entry).toEqual({ kind: "ready", models: [], summary: summary({ id: target }) });
+    state = afterSubscribe;
+
+    const [afterDone, doneEffects] = update(state, {
+      type: "rpc_reply",
+      outcome: { ok: true, value: { type: "subscribed", session: target, from_seq: 0 as never } },
+    });
+    expect(doneEffects).toEqual([]);
+    expect(afterDone.pendingIntent).toBeNull();
+  });
+
+  it("switching to the session already on screen is a quiet no-op", () => {
+    const [state, effects] = update(readyState(), { type: "switch_session", target: sessionId("s1") });
+    expect(effects).toEqual([]);
+    expect(state.entry).toEqual(readyState().entry);
+  });
+
+  it("test 10: switching sessions resets chat/turn/queue/tokens but the reducer never touches a composer field (there is none — the draft lives in ui/Composer.tsx's own React state, untouched by any AppState transition)", () => {
+    const before = readyState();
+    before.chat.push({ kind: "notice", text: "old session's own history" });
+    const dirtied: AppState = { ...before, queuedSubmit: "leftover", tokens: { input: 5, output: 5 }, lastTurnEndReason: "error" };
+    const [afterUnsub] = update(dirtied, { type: "switch_session", target: sessionId("s2") });
+    const [afterUnsubReply] = update(afterUnsub, {
+      type: "rpc_reply",
+      outcome: { ok: true, value: { type: "unsubscribed", session: sessionId("s1") } },
+    });
+    const [afterResume] = update(afterUnsubReply, {
+      type: "rpc_reply",
+      outcome: { ok: true, value: { type: "session_resumed", summary: summary({ id: sessionId("s2") }), repaired: [] } },
+    });
+    expect(afterResume.chat.items()).toEqual([]);
+    expect(afterResume.queuedSubmit).toBeNull();
+    expect(afterResume.tokens).toBeNull();
+    expect(afterResume.lastTurnEndReason).toBeNull();
+    // `AppState` has no composer field at all -- grep-proof: the type itself has nothing named
+    // "composer"/"draft", so there is nothing this transition COULD have cleared.
+    expect(Object.keys(afterResume)).not.toContain("composer");
+  });
+
+  it("a request already in flight refuses a switch with a notice, per Global Constraint 7", () => {
+    const busy = { ...readyState(), turn: "running" as const };
+    const [state, effects] = update(busy, { type: "switch_session", target: sessionId("s2") });
+    expect(effects).toEqual([]);
+    expect(state.pendingIntent).toBeNull();
+    expect(state.chat.items().some((i) => i.kind === "notice" && i.text.includes("already in flight"))).toBe(true);
+  });
+});
+
+describe("close_session (spec §6.2: keeps the list open and refreshes it)", () => {
+  it("session/close then session/list, and the sidebar's own list updates from the reply", () => {
+    let state = readyState();
+    const [afterClose, closeEffects] = update(state, { type: "close_session", target: sessionId("s2") });
+    expect(closeEffects).toEqual([
+      { type: "send_request", body: { method: "session/close", params: { session: sessionId("s2"), reason: "closed" } } },
+    ]);
+    state = afterClose;
+
+    const [afterClosedReply, listEffects] = update(state, {
+      type: "rpc_reply",
+      outcome: { ok: true, value: { type: "session_closed", session: sessionId("s2") } },
+    });
+    expect(listEffects).toEqual([
+      { type: "send_request", body: { method: "session/list", params: { limit: 50, cwd: null, hidden: "exclude" } } },
+    ]);
+    state = afterClosedReply;
+
+    const rows = [summary({ id: sessionId("s2"), closed: true, updated_at: 5 as never }), summary({ id: sessionId("s1"), updated_at: 10 as never })];
+    const [afterList] = update(state, { type: "rpc_reply", outcome: { ok: true, value: { type: "sessions", sessions: rows } } });
+    // Sorted: open first (newest by updated_at), closed after.
+    expect(afterList.sessions.map((s) => s.id)).toEqual([sessionId("s1"), sessionId("s2")]);
+    expect(afterList.pendingIntent).toBeNull();
+    // Closing does not navigate away: the active session's own entry is untouched.
+    expect(afterList.entry).toEqual(readyState().entry);
+  });
+});
+
+describe("/model switching (spec §6.4, Constraint 4's new-session chain)", () => {
+  it("test 5: picking the ALREADY-active model is a local notice, no wire traffic", () => {
+    const state = { ...readyState(), entry: { kind: "ready" as const, models: [model({ name: "default" })], summary: summary({ model: "default" }) } };
+    const [next, effects] = update(state, { type: "switch_model", name: "default" });
+    expect(effects).toEqual([]);
+    expect(next.chat.items()).toEqual([{ kind: "notice", text: "already on default" }]);
+    expect(next.pendingIntent).toBeNull();
+  });
+
+  it("test 5: a DIFFERENT model runs the three-request chain, and the new transcript carries the new-session notice", () => {
+    const roster = [model({ name: "default", model_tag: "gpt-4o" }), model({ name: "local", model_tag: "llama3" })];
+    let state: AppState = { ...readyState(), entry: { kind: "ready", models: roster, summary: summary({ model: "default" }) } };
+
+    const [afterUnsub, unsubEffects] = update(state, { type: "switch_model", name: "local" });
+    expect(unsubEffects).toEqual([{ type: "send_request", body: { method: "stream/unsubscribe", params: { session: sessionId("s1") } } }]);
+    expect(afterUnsub.modelSwitch).toBe("local");
+    state = afterUnsub;
+
+    const [afterCreateReq, createEffects] = update(state, {
+      type: "rpc_reply",
+      outcome: { ok: true, value: { type: "unsubscribed", session: sessionId("s1") } },
+    });
+    expect(createEffects).toEqual([
+      { type: "send_request", body: { method: "session/create", params: { cwd: "/repo", model: "local", parent: null, forked_from: null } } },
+    ]);
+    state = afterCreateReq;
+
+    const newSummary = summary({ id: sessionId("s3"), model: "local" });
+    const [afterCreated] = update(state, { type: "rpc_reply", outcome: { ok: true, value: { type: "session_created", summary: newSummary } } });
+    expect(afterCreated.entry).toEqual({ kind: "ready", models: roster, summary: newSummary });
+    expect(afterCreated.modelSwitch).toBeNull();
+    expect(afterCreated.chat.items()).toEqual([
+      { kind: "notice", text: "switched to local — this is a new session (a session's model is fixed at creation)" },
+    ]);
+  });
+
+  it("resolves by model_tag too, and an unknown name is an honest notice naming the roster", () => {
+    const roster = [model({ name: "default", model_tag: "gpt-4o" })];
+    const state: AppState = { ...readyState(), entry: { kind: "ready", models: roster, summary: summary({ model: "other" }) } };
+    const [byTag] = update(state, { type: "switch_model", name: "gpt-4o" });
+    expect(byTag.pendingIntent).not.toBeNull();
+
+    const [unknown, effects] = update(state, { type: "switch_model", name: "nonexistent" });
+    expect(effects).toEqual([]);
+    expect(unknown.chat.items()).toEqual([{ kind: "notice", text: 'no such model "nonexistent" — roster is: default' }]);
+  });
+});
+
+describe("/new and dropped/unknown commands", () => {
+  it("new_session runs the roster-default model's chain", () => {
+    const roster = [model({ name: "first" }), model({ name: "second" })];
+    const state: AppState = { ...readyState(), entry: { kind: "ready", models: roster, summary: summary() } };
+    const [, effects] = update(state, { type: "new_session" });
+    expect(effects).toEqual([{ type: "send_request", body: { method: "stream/unsubscribe", params: { session: sessionId("s1") } } }]);
+  });
+
+  it("command_rejected pushes an honest notice naming the command", () => {
+    const [state] = update(readyState(), { type: "command_rejected", text: "the `/export` command was dropped in this client" });
+    expect(state.chat.items()).toEqual([{ kind: "notice", text: "the `/export` command was dropped in this client" }]);
+  });
+});
+
+describe("token metrics (Task 15 test 9, app.rs:1002-1003/2585 ported)", () => {
+  it("input += input + cache_read + cache_write; output += output; absent until the first sample; never rendered in chat", () => {
+    let state = readyState();
+    expect(state.tokens).toBeNull();
+
+    [state] = update(state, { type: "stream_event", event: metricTokensEvent(1, { input: 10, output: 5, cache_read: 2, cache_write: 3 }) });
+    expect(state.tokens).toEqual({ input: 15, output: 5 });
+
+    [state] = update(state, { type: "stream_event", event: metricTokensEvent(2, { input: 1, output: 1, cache_read: 0, cache_write: 0 }) });
+    expect(state.tokens).toEqual({ input: 16, output: 6 });
+
+    // Never rendered in the transcript.
+    expect(state.chat.items()).toEqual([]);
+  });
+});
+
+describe("sessionStatus (spec §6.2, t3code's resolution order verbatim)", () => {
+  const base = readyState();
+
+  function withApproval(): AppState {
+    return { ...base, approvals: [{ approval: 0 as never, session: sessionId("s1"), prompt: approvalPrompt() }] };
+  }
+  function withFailedEcho(): AppState {
+    const s = readyState();
+    s.chat.pushPendingEcho("x");
+    s.chat.failOldestPendingEcho();
+    return s;
+  }
+  function withUnansweredNotice(): AppState {
+    return { ...base, entry: { kind: "no_provider" } };
+  }
+  function working(): AppState {
+    return { ...base, turn: "running" as const };
+  }
+  function bystanderWorking(): AppState {
+    return { ...base, turnRunning: true };
+  }
+  function failedTurn(): AppState {
+    return { ...base, lastTurnEndReason: "error" };
+  }
+  function failedRequest(): AppState {
+    return { ...base, lastRequestFailed: true };
+  }
+  function ready(): AppState {
+    return base;
+  }
+
+  const cases: readonly [string, AppState, SessionStatus][] = [
+    ["approval alone", withApproval(), "approval"],
+    ["approval outranks working", { ...working(), approvals: withApproval().approvals }, "approval"],
+    ["approval outranks failed", { ...failedTurn(), approvals: withApproval().approvals }, "approval"],
+    ["failed echo alone -> input", withFailedEcho(), "input"],
+    ["unanswered notice alone -> input", withUnansweredNotice(), "input"],
+    // web-client.md §6.2's own definition is "IDLE with a failed echo" -- `idle` is part of
+    // `input`'s own truth condition, not merely a resolution-order tiebreak against `working`.
+    // A failed echo while ANOTHER client's turn is running is therefore `working`, not `input`:
+    // the session genuinely is not idle, even though THIS client's own last send failed.
+    ["working outranks a failed echo when the session is NOT idle (a bystander's turn running elsewhere)", { ...bystanderWorking(), chat: withFailedEcho().chat }, "working"],
+    ["input outranks failed", { ...failedTurn(), chat: withFailedEcho().chat }, "input"],
+    ["working alone (own slot)", working(), "working"],
+    ["working alone (bystander, event-sourced)", bystanderWorking(), "working"],
+    ["working outranks a stale failed reason", { ...working(), lastTurnEndReason: "error" }, "working"],
+    ["failed: the last turn ended non-Completed", failedTurn(), "failed"],
+    ["failed: the last request errored", failedRequest(), "failed"],
+    ["ready: nothing pending, idle, last turn completed", ready(), "ready"],
+  ];
+
+  for (const [label, state, expected] of cases) {
+    it(`${label} -> ${expected}`, () => {
+      expect(sessionStatus(state)).toBe(expected);
+    });
+  }
+});
+
+// =========================================================================================
+// Task 16: reconnect and rehydration, end to end.
+// =========================================================================================
+
+describe("transport loss (spec §4.5): fails everything that can no longer complete, keeps everything typed, queues nothing", () => {
+  it("test 1: fails the in-flight turn/submit as Disconnected (a notice, never a fabricated RpcError) and schedules no retry", () => {
+    const running = { ...readyState(), turn: "running" as const };
+    running.chat.pushPendingEcho("in flight");
+    const [state, effects] = update(running, { type: "connection_status", status: { type: "reconnecting", attempt: 1, retryInSeconds: 3 } });
+    expect(state.turn).toBe("idle");
+    expect(effects).toEqual([]);
+    expect(state.chat.items()).toEqual([
+      { kind: "user", text: "in flight", echo: "failed", images: [] },
+      { kind: "warning", text: expect.stringContaining("connection dropped") as unknown as string },
+    ]);
+  });
+
+  it("test 2: fails ALL pending echoes, removes none", () => {
+    const state = readyState();
+    state.chat.pushPendingEcho("one");
+    state.chat.pushPendingEcho("two");
+    const [after] = update(state, { type: "connection_status", status: { type: "offline" } });
+    expect(after.chat.items()).toEqual([
+      { kind: "user", text: "one", echo: "failed", images: [] },
+      { kind: "user", text: "two", echo: "failed", images: [] },
+    ]);
+  });
+
+  it("test 5: the takeover closes with a notice", () => {
+    const withApproval: AppState = {
+      ...readyState(),
+      approvals: [{ approval: 0 as never, session: sessionId("s1"), prompt: approvalPrompt() }],
+    };
+    const [after] = update(withApproval, { type: "connection_status", status: { type: "reconnecting", attempt: 1, retryInSeconds: 3 } });
+    expect(after.approvals).toEqual([]);
+    expect(after.chat.items().some((i) => i.kind === "warning" && i.text.includes("approval"))).toBe(true);
+  });
+
+  it("a mid-chain switch/close/model action also fails honestly rather than hanging forever", () => {
+    const chaining = { ...readyState(), pendingIntent: { kind: "awaiting_resume" as const, fromSeq: 0 as never } };
+    const [after] = update(chaining, { type: "connection_status", status: { type: "reconnecting", attempt: 1, retryInSeconds: 3 } });
+    expect(after.pendingIntent).toBeNull();
+    expect(after.chat.items().some((i) => i.kind === "warning")).toBe(true);
+  });
+
+  it("a plain connecting -> connecting (or any non-connected -> non-connected) tick is not treated as a loss", () => {
+    const running = { ...readyState(), connection: { type: "reconnecting" as const, attempt: 1, retryInSeconds: 3 }, turn: "running" as const };
+    running.chat.pushPendingEcho("still pending");
+    const [after] = update(running, { type: "connection_status", status: { type: "reconnecting", attempt: 2, retryInSeconds: 4 } });
+    expect(after.turn).toBe("running");
+    expect(after.chat.items()).toEqual([{ kind: "user", text: "still pending", echo: "pending", images: [] }]);
+  });
+
+  it("test 3/4: the composer's contents are not part of AppState at all, so nothing here can touch them; a submit while disconnected is refused and NOTHING is queued", () => {
+    const disconnected = { ...readyState(), connection: { type: "offline" as const } };
+    const [afterSubmit, effects] = update(disconnected, { type: "submit_turn", text: "hello" });
+    expect(effects).toEqual([]);
+    expect(afterSubmit.queuedSubmit).toBeNull();
+    expect(afterSubmit.chat.items().some((i) => i.kind === "notice" && i.text.includes("not connected"))).toBe(true);
+
+    // Driving a reconnect afterwards observes zero sends for that refused line: reconnecting
+    // never replays a queue that was never populated.
+    const [reconnected] = update(afterSubmit, { type: "connected", connected: connected() });
+    expect(reconnected.pendingIntent).toEqual({ kind: "awaiting_reattach_resume" });
+  });
+});
+
+describe("reattachment (spec §4.5 item 5, §4.6): initialize (already done) -> session/resume -> stream/subscribe { from_seq: highestSeqSeen + 1 }", () => {
+  it("test 6: the reattach sequence is exactly resume -> subscribe with from_seq = highestSeqSeen + 1", () => {
+    const seenUpTo = { ...readyState(), seqHigh: 41 };
+    const [afterConnected, resumeEffects] = update(seenUpTo, { type: "connected", connected: connected() });
+    expect(resumeEffects).toEqual([{ type: "send_request", body: { method: "session/resume", params: { session: sessionId("s1") } } }]);
+    expect(afterConnected.pendingIntent).toEqual({ kind: "awaiting_reattach_resume" });
+
+    const [afterResume, subscribeEffects] = update(afterConnected, {
+      type: "rpc_reply",
+      outcome: { ok: true, value: { type: "session_resumed", summary: summary(), repaired: [] } },
+    });
+    expect(subscribeEffects).toEqual([
+      { type: "send_request", body: { method: "stream/subscribe", params: { session: sessionId("s1"), from_seq: 42 } } },
+    ]);
+    expect(afterResume.pendingIntent).toEqual({ kind: "awaiting_reattach_subscribe" });
+
+    const [done, doneEffects] = update(afterResume, {
+      type: "rpc_reply",
+      outcome: { ok: true, value: { type: "subscribed", session: sessionId("s1"), from_seq: 42 as never } },
+    });
+    expect(doneEffects).toEqual([]);
+    expect(done.pendingIntent).toBeNull();
+  });
+
+  it("reattach preserves the transcript -- unlike a switch, it never resets chat/turn/tokens", () => {
+    const seenUpTo = { ...readyState(), seqHigh: 5 };
+    seenUpTo.chat.push({ kind: "notice", text: "kept across the drop" });
+    const withTokens: AppState = { ...seenUpTo, tokens: { input: 3, output: 4 } };
+
+    const [afterConnected] = update(withTokens, { type: "connected", connected: connected() });
+    const [afterResume] = update(afterConnected, {
+      type: "rpc_reply",
+      outcome: { ok: true, value: { type: "session_resumed", summary: summary(), repaired: [] } },
+    });
+    expect(afterResume.chat.items()).toEqual([{ kind: "notice", text: "kept across the drop" }]);
+    expect(afterResume.tokens).toEqual({ input: 3, output: 4 });
+  });
+
+  it("a reconnect whose entry never reached ready restarts the entry sequence instead of reattaching", () => {
+    const midEntry: AppState = { ...initialState(), entry: { kind: "awaiting_sessions", models: [model()] } };
+    const [after, effects] = update(midEntry, { type: "connected", connected: connected() });
+    expect(effects).toEqual([{ type: "send_request", body: { method: "models/list", params: {} } }]);
+    expect(after.entry).toEqual({ kind: "awaiting_models" });
+  });
+});
+
+describe("Global Constraint 7 extended to the sidebar/new/model chains: the entry sequence itself counts as slot-busy", () => {
+  it("switch_session/new_session/close_session all refuse while the entry sequence is still in flight", () => {
+    const midEntry: AppState = { ...initialState(), entry: { kind: "awaiting_sessions", models: [model()] } };
+    const [afterSwitch, switchEffects] = update(midEntry, { type: "switch_session", target: sessionId("s9") });
+    expect(switchEffects).toEqual([]);
+    expect(afterSwitch.chat.items().some((i) => i.kind === "notice" && i.text.includes("already in flight"))).toBe(true);
+
+    const [, closeEffects] = update(midEntry, { type: "close_session", target: sessionId("s9") });
+    expect(closeEffects).toEqual([]);
+
+    const [, newEffects] = update(midEntry, { type: "new_session" });
+    expect(newEffects).toEqual([]);
+  });
+});
+
+describe("the sidebar's own upsert: a brand-new session appears even before session/list ever mentions it", () => {
+  it("the entry sequence's own session/create reply seeds state.sessions with the just-created session", () => {
+    const [afterModels] = update(
+      { ...initialState(), connected: connected(), entry: { kind: "awaiting_models" } },
+      { type: "rpc_reply", outcome: { ok: true, value: { type: "models", models: [model()] } } },
+    );
+    expect(afterModels.entry.kind).toBe("awaiting_sessions");
+    const [afterList] = update(afterModels, { type: "rpc_reply", outcome: { ok: true, value: { type: "sessions", sessions: [] } } });
+    expect(afterList.sessions).toEqual([]);
+    const created = summary({ id: sessionId("fresh") });
+    const [afterCreate] = update(afterList, { type: "rpc_reply", outcome: { ok: true, value: { type: "session_created", summary: created } } });
+    expect(afterCreate.sessions).toEqual([created]);
   });
 });

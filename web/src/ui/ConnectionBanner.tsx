@@ -25,7 +25,12 @@ export function ConnectionBanner({ status, onRetry }: ConnectionBannerProps): Re
     return null;
   }
   return (
-    <div role="status" aria-live="polite">
+    // `data-testid` (Task 16's own small necessary addition): `role="status"` alone is no
+    // longer unique on the page once `ui/ToolCard.tsx`'s cards and `ui/StatusBar.tsx` both also
+    // render `role="status"` for their own, unrelated reasons -- `reconnect.spec.ts` needs a
+    // selector that names THIS banner specifically, without depending on its rendered sentence
+    // text (Constraint 23 mechanism 3: target roles/data attributes, never scrape copy).
+    <div role="status" aria-live="polite" data-testid="connection-banner">
       <span>{content.sentence}</span>
       {content.showRetry ? (
         <button type="button" onClick={onRetry}>

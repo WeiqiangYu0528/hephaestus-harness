@@ -35,6 +35,9 @@ export const DATA_ATTRIBUTES = {
   /** The highest `Seq` this client has applied. Static `"0"` until a chat log/projection
    * exists (a later task). */
   seqHigh: "data-seq-high",
+  /** Task 15's own five-state session status (`sessionStatus`) for the ACTIVE session --
+   * `"none"` before any session is active, matching every other honest-empty default above. */
+  sessionStatus: "data-session-status",
 } as const;
 
 // ---------------------------------------------------------------------------------------

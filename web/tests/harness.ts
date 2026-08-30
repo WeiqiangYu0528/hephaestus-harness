@@ -32,6 +32,13 @@ export const DEFAULT_PLAN = join(HERE, "plans", "echo.json");
  * accept thread; short enough that a genuinely wedged process does not stall the whole run. */
 const GRACEFUL_SHUTDOWN_DEADLINE_MS = 2000;
 
+/** How long `restart()` waits between a failed rebind attempt and the next one (Task 16's own
+ * finding, `restart`'s own doc comment). PROVENANCE: NONE -- not a measured OS TIME_WAIT
+ * duration (which is typically tens of SECONDS, far longer than this suite could afford to
+ * wait per restart); short enough that five attempts finish well inside a single test's own
+ * timeout, and long enough that consecutive attempts are not a busy-loop. */
+const RESTART_RETRY_BACKOFF_MS = 200;
+
 let counter = 0;
 
 /** A fresh, collision-free path -- no `tempfile` dependency, mirroring
@@ -217,18 +224,64 @@ export async function spawnDaemon(options?: {
     stateDir,
     async restart() {
       await stopDaemon(child);
-      child = spawn(
-        SCRIPTED_DAEMON_BINARY,
-        ["--db", dbPath, "--listen", `ws://127.0.0.1:${capturedPort}`, ...modeArgs],
-        {
-          cwd: REPO_ROOT,
-          env: { ...process.env, HEPH_STATE_DIR: stateDir },
-          stdio: ["ignore", "pipe", "pipe"],
-        },
-      );
-      const relisten = await waitForListeningLine(child);
-      port = relisten.port;
-      secret = relisten.secret;
+      // Task 16's own finding, reproduced live while wiring `reconnect.spec.ts`'s restart
+      // flow -- NOT a TCP `TIME_WAIT`/`SO_REUSEADDR` race (this doc's own text used to guess
+      // that; a manual repro proved otherwise): `Listener::bind` publishes its registry record
+      // with `hard_link` (`crates/gateway/src/registry.rs`'s `publish`, spec §6.3's own
+      // mutual-exclusion mechanism), which fails `EEXIST` -- and `bind` surfaces that as
+      // `GatewayError::DaemonExists` ("a daemon for this project is already running",
+      // `crates/gateway/src/lib.rs:271`) -- whenever a record from a PRIOR boot is still
+      // sitting in `daemons/`. A plain `SIGTERM` kill does not run Rust's `Drop` (this process
+      // never unwinds; it is simply terminated), so the FIRST boot's record survives it. This
+      // is real for a production restart too (`hephaestus serve --listen` killed and relaunched
+      // in the same project directory hits the identical `DaemonExists` refusal) -- the fix
+      // belongs in `gateway` (a stale-record liveness check ahead of `publish`, which `cli`'s
+      // own `gui` discover-or-start loop has via `registry::discover`+`probe`, but which bare
+      // `Listener::bind` -- what `scripted_daemon` and a raw `serve --listen` both call --
+      // does not), which is a Rust change this batch may not make. This harness works around
+      // it the way `stop()` already tears down `stateDir` wholesale: deleting ONLY the
+      // `daemons/` subdirectory this daemon's own registry record lives under, the instant
+      // `stopDaemon` has confirmed the old process is actually gone -- never a Rust change,
+      // never a sleep, and scoped to state THIS handle's own process tree owns exclusively
+      // (`stateDir` is unique per `spawnDaemon` call, never shared across tests).
+      try {
+        rmSync(join(stateDir, "daemons"), { recursive: true, force: true });
+      } catch {
+        // Best-effort, matching `removeDbAndSiblings`'s own rationale.
+      }
+      // A bounded, backed-off retry of the spawn ALSO stays, defensively, for any remaining
+      // OS-level scheduling jitter (a genuinely transient port-rebind race is not impossible
+      // even after the `DaemonExists` cause above is removed) -- this harness's own resilience
+      // in setting up its fixture, never a disguised wait for the APPLICATION's own state to
+      // change (Constraint 23's actual target, and why this file is the one exempted from the
+      // `setTimeout` ban that binds `tests/e2e/**`).
+      const maxAttempts = 5;
+      let lastError: unknown = null;
+      for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+        child = spawn(
+          SCRIPTED_DAEMON_BINARY,
+          ["--db", dbPath, "--listen", `ws://127.0.0.1:${capturedPort}`, ...modeArgs],
+          {
+            cwd: REPO_ROOT,
+            env: { ...process.env, HEPH_STATE_DIR: stateDir },
+            stdio: ["ignore", "pipe", "pipe"],
+          },
+        );
+        try {
+          const relisten = await waitForListeningLine(child);
+          port = relisten.port;
+          secret = relisten.secret;
+          return;
+        } catch (error) {
+          lastError = error;
+          if (attempt < maxAttempts) {
+            await new Promise((resolve) => setTimeout(resolve, RESTART_RETRY_BACKOFF_MS));
+          }
+        }
+      }
+      throw lastError instanceof Error
+        ? lastError
+        : new Error(`restart() exhausted ${maxAttempts} attempts rebinding port ${capturedPort}`);
     },
     async stop() {
       await stopDaemon(child);
@@ -245,6 +298,34 @@ export async function spawnDaemon(options?: {
 
 export function daemonUrl(handle: Pick<DaemonHandle, "port" | "secret">): string {
   return `http://127.0.0.1:${handle.port}/#k=${handle.secret}`;
+}
+
+/** Task 16's own named entry point for `handle.restart()` (the coordinator addendum: "T8's
+ * harness exports restart()") -- a thin, explicit re-export rather than a new mechanism, kept
+ * as its own function so a reconnect spec reads `restartDaemon(daemon)` the way the plan's own
+ * text names it, and so THIS doc comment has one obvious home for a real finding this task
+ * uncovered while wiring `web/tests/e2e/reconnect.spec.ts`'s own "kill mid-turn, restart,
+ * reconnect" flow:
+ *
+ * **A restart mints a BRAND NEW per-boot secret** (`crates/gateway/src/auth.rs:89`'s
+ * `Secret::mint`, which always reads fresh bytes from `/dev/urandom` -- nothing about a restart
+ * on the same port, same db, or same cwd changes that). `main.tsx` reads its own secret from
+ * `location.hash` exactly ONCE, at page load (Global Constraint 1: the client never re-reads a
+ * host/port/secret from anywhere else, ever), so a tab that was already open when the daemon
+ * restarts has NO way to learn the new secret -- clicking the in-page "Retry now" button after
+ * a restart reconnects with the STALE secret and is refused every time
+ * (`runtime/supervisor.ts`'s `enterBlocked`, R4: no retry ever scheduled for an auth refusal).
+ * This is not a client-side bug to route around: it is the SAME thing that is true of a real
+ * `hephaestus serve` restart against a real human's already-open tab, and the real recovery
+ * path is a fresh navigation to the URL a re-run of `hephaestus gui` prints (a NEW secret in the
+ * hash) -- never a same-tab reconnect. `reconnect.spec.ts`'s own restart flow exercises BOTH
+ * halves: the honest, permanent "cannot_connect" a stale-secret Retry produces, and the fresh
+ * `page.goto(daemonUrl(daemon))` that actually recovers. Flagged here, rather than silently
+ * worked around, because the task's own packet named a literal "click Retry" mechanism for this
+ * flow that this finding makes impossible as stated (the standing preamble's own instruction:
+ * "if a scripted-daemon plan file cannot produce a needed flow, STOP and report"). */
+export async function restartDaemon(handle: DaemonHandle): Promise<void> {
+  await handle.restart();
 }
 
 export interface HephaestusFixtures {

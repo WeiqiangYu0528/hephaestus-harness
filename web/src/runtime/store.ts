@@ -11,8 +11,14 @@
 // projection (spec §4.6's idempotence claim), which is why only the former ever happens.
 import { initialState, update } from "./reducer";
 import type { AppEvent, AppState, Effect } from "./reducer";
+// Task 15's `ui/StatusBar.tsx`/`ui/StatusPopover.tsx` need the handshake's own `Connected` shape
+// (capabilities, versions, workspace) to render the status popover -- re-exported here as a
+// TYPE (Constraint 14's `ui/` row: "wire/ for TYPES only" extends, by the same reasoning, to
+// this one non-`wire/` type `ui/` needs; `runtime/connection.ts` itself stays off-limits to
+// `ui/` for anything else, per `UI_RUNTIME_ALLOWED_MODULES`).
+export type { Connected } from "./connection";
 
-export type { AppEvent, AppState, BannerContent, ConnectionStatus, EntryNotice, EntryState, TurnState } from "./reducer";
+export type { AppEvent, AppState, BannerContent, ConnectionStatus, EntryNotice, EntryState, SessionStatus, TurnState } from "./reducer";
 export {
   attemptsOf,
   bannerFor,
@@ -20,10 +26,18 @@ export {
   echoAttribute,
   initialState,
   noComposerNoticeFor,
+  SESSION_STATUS_COLOR,
+  sessionStatus,
   turnExecutionServed,
   turnIsRunning,
   turnNoteText,
 } from "./reducer";
+// Task 15's own sidebar/status/commands domain: `ui/Sidebar.tsx`, `ui/StatusBar.tsx`,
+// `ui/StatusPopover.tsx`, and `ui/App.tsx` (the composer's own `/`-command interception) all
+// need `runtime/commands.ts`'s pure classifier -- re-exported here for the same Constraint-14
+// reason as every other `runtime/` value `ui/` reaches (this file is the only legal path).
+export type { ParsedCommand } from "./commands";
+export { parseCommand, resolveModel } from "./commands";
 export type { ChatImage, ChatItem, EchoState, ToolCard, ToolCardState } from "../projection/chat";
 export { entryNoticeFor } from "./entry";
 // `ui/` may reach `projection/` for TYPES only (Global Constraint 14's `ui/` row) -- `renderAnsi`
