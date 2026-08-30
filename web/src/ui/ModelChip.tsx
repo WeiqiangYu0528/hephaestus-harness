@@ -231,8 +231,11 @@ export function ModelChip({ models, currentModelName, onSwitchModel }: ModelChip
           role="menu"
           aria-label="model"
           // No shadow (elevation is the rule, not the shadow) -- the popover separates from
-          // the page by its 1px `--rule` border alone, on the raised card surface.
-          className="absolute bottom-full left-0 z-20 mb-2 w-96 overflow-hidden rounded-card border border-rule bg-surface-card"
+          // the page by its 1px `--rule` border alone. `bg-surface-page`, not `bg-surface-card`,
+          // deliberately -- the same `ui/StatusPopover.tsx` reasoning: Classical's
+          // `--surface-card` is transparent, and a see-through floating panel over the transcript
+          // would be illegible in exactly one theme.
+          className="absolute bottom-full left-0 z-20 mb-2 w-96 overflow-hidden rounded-card border border-rule bg-surface-page"
         >
           <div className="border-b border-rule px-3.5 py-2.5">
             <span className="font-display text-xs tracking-wide text-strong">model</span>{" "}

@@ -97,8 +97,11 @@ export function SettingsSheet({ theme, onThemeChange, onClose }: SettingsSheetPr
       data-testid="settings-sheet"
       // Same shell as `ShortcutSheet.tsx`: no shadow (elevation is the 1px rule), a ruled card
       // on the raised surface, fixed to the same corner the other two panels use (they are
-      // mutually exclusive, so the position is never contested).
-      className="slim-scroll fixed inset-y-6 right-4 z-20 w-96 overflow-y-auto rounded-card border border-rule bg-surface-card p-5"
+      // mutually exclusive, so the position is never contested). `bg-surface-page`, not
+      // `bg-surface-card`, deliberately -- the same `ui/StatusPopover.tsx` reasoning: Classical's
+      // `--surface-card` is transparent, and a see-through floating panel over the transcript
+      // would be illegible in exactly one theme.
+      className="slim-scroll fixed inset-y-6 right-4 z-20 w-96 overflow-y-auto rounded-card border border-rule bg-surface-page p-5"
     >
       <div className="mb-4 flex items-center justify-between">
         <span className="font-display text-base text-strong">Settings</span>

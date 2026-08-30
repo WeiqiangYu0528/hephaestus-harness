@@ -16,4 +16,7 @@ is `web/src/index.css`. Components use the semantic utilities only (`bg-surface-
 `rounded-chip`, …) plus the non-utility tokens (`--btn-primary-*`, `--prose-align`,
 `--dur-*`/`--ease`) via `var()`. **No raw hex in any TSX**, and no `forge-*`/`ember*`/`quench`/
 `status-*` alias in new code — those are deprecated shims for the pre-redesign components and
-are removed in T5.
+are removed in T5. Floating/overlaid panels (`StatusPopover.tsx`, `SettingsSheet.tsx`,
+`ShortcutSheet.tsx`, `ModelChip.tsx`'s dropdown) use `bg-surface-page`, never `bg-surface-card`,
+because Classical's `--surface-card` is transparent by design and a see-through panel over the
+transcript would be illegible in that theme.

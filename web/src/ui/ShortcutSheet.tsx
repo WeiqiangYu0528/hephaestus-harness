@@ -62,7 +62,10 @@ export function ShortcutSheet({ onClose }: ShortcutSheetProps): ReactElement {
       aria-label="keyboard shortcuts"
       data-testid="shortcut-sheet"
       // No shadow (elevation is the rule): the sheet is a ruled card on the raised surface.
-      className="slim-scroll fixed inset-y-6 right-4 z-20 w-96 overflow-y-auto rounded-card border border-rule bg-surface-card p-5"
+      // `bg-surface-page`, not `bg-surface-card`, deliberately -- the same `ui/StatusPopover.tsx`
+      // reasoning: Classical's `--surface-card` is transparent, and a see-through floating panel
+      // over the transcript would be illegible in exactly one theme.
+      className="slim-scroll fixed inset-y-6 right-4 z-20 w-96 overflow-y-auto rounded-card border border-rule bg-surface-page p-5"
     >
       <div className="mb-3 flex items-center justify-between">
         <span className="font-display text-base text-strong">keyboard shortcuts</span>
