@@ -26,7 +26,19 @@ import type { ConnectAttempt } from "./runtime/supervisor";
 import { Supervisor, realClock } from "./runtime/supervisor";
 import { wireWakeups } from "./runtime/wakeups";
 import { App } from "./ui/App";
+import { applyTheme, loadTheme } from "./ui/theme";
 import { assertNever } from "./wire/assertNever";
+
+// No-flash boot (Settings sheet, maintainer requirement 2026-08-30): apply the persisted theme
+// override to `<html>` BEFORE React's first render, so a reload never paints one theme and then
+// snaps to another a frame later. Guarded on top of `loadTheme`/`applyTheme`'s own internal
+// try/catch (`ui/theme.ts`) -- belt and braces at the one call site nothing downstream could
+// recover from if it threw before `#root` even resolves.
+try {
+  applyTheme(loadTheme());
+} catch {
+  // A private window, or a hostile embedding: the boot must never block on theme restoration.
+}
 
 // The build stamp (spec §2.3): the short git rev plus the Vite build timestamp, computed once
 // in `vite.config.ts` and exposed here via Vite's ordinary `import.meta.env.VITE_*` mechanism.

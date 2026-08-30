@@ -1079,6 +1079,13 @@ committed under [docs/design/ui-redesign-mockups/](ui-redesign-mockups/): `Claud
 and `Classical.dc.html`, self-contained HTML, open in a browser. This subsection is a pointer,
 not a second copy — the plan and the mockups are where the values live.
 
+The one theme *override* is user-controlled, not just OS-controlled (added 2026-08-30, superseding
+the redesign plan's original "no toggle UI" non-goal): `ui/StatusBar.tsx`'s header menu opens a
+Settings sheet (`ui/SettingsSheet.tsx`) offering System/Claude Dark/Classical, which sets or
+clears `data-theme` on `<html>` (`ui/theme.ts`'s `applyTheme`) and persists the choice under one
+`localStorage` key — a client-local, web-only affordance with no protocol method and no TUI
+counterpart.
+
 ---
 
 ## 7. Approvals

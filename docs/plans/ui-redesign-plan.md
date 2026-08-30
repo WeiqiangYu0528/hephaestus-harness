@@ -122,6 +122,7 @@ Web-only work: agents run `npm --prefix web run check` (+ `run e2e` where noted)
 
 ## Non-goals
 
-Layout changes (command-center panes, diffs pane), theme-toggle UI, Rust changes, new
-components. The redesign restyles what exists; `web/src/runtime/` and
-`web/src/projection/` are untouched except pre-existing in-flight fixes.
+Layout changes (command-center panes, diffs pane), ~~theme-toggle UI~~ (superseded 2026-08-30,
+settings page added — see docs/design/web-client.md §6.5), Rust changes, new components. The
+redesign restyles what exists; `web/src/runtime/` and `web/src/projection/` are untouched except
+pre-existing in-flight fixes.

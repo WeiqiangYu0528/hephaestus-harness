@@ -47,9 +47,13 @@ export interface StatusBarProps {
   readonly sessionName?: string | null;
   readonly onOpenStatus: () => void;
   readonly onOpenHelp: () => void;
+  /** The Settings sheet's entry point (maintainer requirement, 2026-08-30: "a Settings page
+   * where the user sets the theme") -- a third item in the same mono `status · help` register,
+   * wired through `ui/App.tsx` exactly like the other two. */
+  readonly onOpenSettings: () => void;
 }
 
-export function StatusBar({ status, sessionName = null, onOpenStatus, onOpenHelp }: StatusBarProps): ReactElement {
+export function StatusBar({ status, sessionName = null, onOpenStatus, onOpenHelp, onOpenSettings }: StatusBarProps): ReactElement {
   return (
     // The header bar sits on the page surface under a single 1px rule (both mockups); the old
     // status DOT is gone -- the pill itself carries the state, in the tint/border/ink register
@@ -96,6 +100,16 @@ export function StatusBar({ status, sessionName = null, onOpenStatus, onOpenHelp
         className="rounded-control px-2 py-1 font-label text-xs tracking-[0.05em] text-muted uppercase transition-colors duration-[var(--dur-fast)] ease-[var(--ease)] hover:bg-surface-well hover:text-body"
       >
         help
+      </button>
+      <span aria-hidden="true" className="font-label text-xs text-muted">
+        ·
+      </span>
+      <button
+        type="button"
+        onClick={onOpenSettings}
+        className="rounded-control px-2 py-1 font-label text-xs tracking-[0.05em] text-muted uppercase transition-colors duration-[var(--dur-fast)] ease-[var(--ease)] hover:bg-surface-well hover:text-body"
+      >
+        settings
       </button>
     </div>
   );

@@ -10,7 +10,7 @@
 // Playwright's territory (`web/tests/e2e/entry.spec.ts`, `chat.spec.ts`, `approvals.spec.ts`,
 // `steering.spec.ts`).
 import type { ReactElement } from "react";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 
 import { DATA_ATTRIBUTES } from "../constants";
 import type { AppState, ParsedCommand, Store } from "../runtime/store";
@@ -33,13 +33,22 @@ import { Composer } from "./Composer";
 import { ConnectionBanner } from "./ConnectionBanner";
 import { EmptyState } from "./EmptyState";
 import { modelChipHandlers } from "./ModelChip";
+import { SettingsSheet } from "./SettingsSheet";
 import { ShortcutSheet } from "./ShortcutSheet";
 import { Sidebar, sidebarHandlers } from "./Sidebar";
 import { StatusBar } from "./StatusBar";
 import { StatusPopover } from "./StatusPopover";
+import { applyTheme, loadTheme, saveTheme } from "./theme";
+import type { ThemeChoice } from "./theme";
 import { Transcript } from "./Transcript";
 import type { ImageRenderContext } from "./Transcript";
 import { useStore } from "./useStore";
+
+/** The three overlay panels this shell can show, one at a time (mutually exclusive: opening any
+ * one closes whichever other was open). Replaces the previous pair of independent `useState`
+ * booleans (`statusOpen`/`helpOpen`) now that a third panel exists -- two independent flags
+ * cannot express "at most one," three would only make that worse. */
+type Panel = "status" | "help" | "settings";
 
 export function dataAttributesFor(state: AppState): Record<string, string> {
   return {
@@ -106,8 +115,38 @@ export function App({ store }: AppProps): ReactElement {
   const entryNotice = entryNoticeFor(state.entry);
   const noComposerNotice = noComposerNoticeFor(state.connected, state.entry);
   const pending = state.approvals[0];
-  const [statusOpen, setStatusOpen] = useState(false);
-  const [helpOpen, setHelpOpen] = useState(false);
+  const [activePanel, setActivePanel] = useState<Panel | null>(null);
+  // The lazy initializer reads `localStorage` once, on mount -- `main.tsx`'s own no-flash boot
+  // already applied this same value to `<html>` before React rendered at all (Global Constraint
+  // 13's DOM-before-paint requirement), so this is state for the Settings sheet to READ and
+  // OFFER back, not the thing that first paints the theme.
+  const [theme, setTheme] = useState<ThemeChoice>(() => loadTheme());
+
+  // Escape closes whichever panel is open (status/help/settings alike -- ONE mechanism for all
+  // three now that they share `activePanel`, rather than a per-panel listener). A document-level
+  // listener, attached only while a panel is open, mirrors `ui/ModelChip.tsx`'s own documented
+  // reasoning for why this is a `keydown` listener on `document` rather than a per-element one.
+  useEffect(() => {
+    if (activePanel === null) {
+      return undefined;
+    }
+    function handleKeyDown(event: KeyboardEvent): void {
+      if (event.key === "Escape") {
+        setActivePanel(null);
+      }
+    }
+    document.addEventListener("keydown", handleKeyDown);
+    return () => document.removeEventListener("keydown", handleKeyDown);
+  }, [activePanel]);
+
+  /** The Settings sheet's own theme row: updates the local (for re-render), the DOM attribute
+   * (immediate effect, no reload), and the persisted value (survives a reload) -- in that order,
+   * matching `theme.ts`'s own "state machine, then thin wrappers" split. */
+  function handleThemeChange(choice: ThemeChoice): void {
+    setTheme(choice);
+    applyTheme(choice);
+    saveTheme(choice);
+  }
 
   const activeId = state.entry.kind === "ready" ? state.entry.summary.id : null;
   const activeStatus = sessionStatus(state);
@@ -151,7 +190,7 @@ export function App({ store }: AppProps): ReactElement {
       store.dispatch({ type: "submit_turn", text });
       return state.chat.tailIsPendingEcho(text);
     }
-    dispatchCommand(parsed, store, (panel) => (panel === "status" ? setStatusOpen(true) : setHelpOpen(true)));
+    dispatchCommand(parsed, store, (panel) => setActivePanel(panel));
     return true;
   }
 
@@ -199,11 +238,15 @@ export function App({ store }: AppProps): ReactElement {
           <StatusBar
             status={activeId !== null ? activeStatus : null}
             sessionName={activeId !== null ? activeSessionName : null}
-            onOpenStatus={() => setStatusOpen(true)}
-            onOpenHelp={() => setHelpOpen(true)}
+            onOpenStatus={() => setActivePanel("status")}
+            onOpenHelp={() => setActivePanel("help")}
+            onOpenSettings={() => setActivePanel("settings")}
           />
-          {statusOpen ? <StatusPopover connected={state.connected} onClose={() => setStatusOpen(false)} /> : null}
-          {helpOpen ? <ShortcutSheet onClose={() => setHelpOpen(false)} /> : null}
+          {activePanel === "status" ? <StatusPopover connected={state.connected} onClose={() => setActivePanel(null)} /> : null}
+          {activePanel === "help" ? <ShortcutSheet onClose={() => setActivePanel(null)} /> : null}
+          {activePanel === "settings" ? (
+            <SettingsSheet theme={theme} onThemeChange={handleThemeChange} onClose={() => setActivePanel(null)} />
+          ) : null}
           {entryNotice !== null ? (
             // Maintainer ruling (2026-08-30), superseding the prior "EmptyState INSTEAD of the
             // composer" behavior for these three TERMINAL entry states (`no_workspace`/
