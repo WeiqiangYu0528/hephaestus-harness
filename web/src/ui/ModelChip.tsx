@@ -2,7 +2,7 @@
 // existed -- `runtime/commands.ts`'s `resolveModel`, `runtime/entry.ts`'s `models/list` step --
 // but nothing in the web client ever SURFACED either. The approved design (the coordinator's
 // `design-model-selector/{Main,InContext}.dc.html` mockups) is a compact mono chip in the
-// composer tray's lower row (an ember dot, the current model's name, a chevron) that opens an
+// composer tray's lower row (an accent dot, the current model's name, a ⌄ chevron) that opens an
 // upward popover listing the roster; picking the ALREADY-active model just closes it, picking a
 // DIFFERENT one stages an inline confirm strip, and only the confirm button's own click ever
 // touches the store.
@@ -164,14 +164,11 @@ export function modelChipHandlers(store: Store): Pick<ModelChipProps, "onSwitchM
   };
 }
 
-/** A small, unfilled dot for a roster row that is not the active model -- deliberately NOT
- * `.ember-dot` (`index.css`'s own restraint rule: that class's breathing glow is reserved for
- * the two places something is genuinely mid-flight, a running tool call or a streaming
- * assistant turn -- reusing it for a static "this is the current model" marker would dilute
- * that meaning, not extend it). A flat `bg-ember` circle carries the same fact with none of the
- * animation. */
+/** A small dot marking the active roster row -- deliberately static (no glow, no animation:
+ * the redesign's grammar reserves motion for genuinely mid-flight things). Accent when lit,
+ * the strong rule colour when not. */
 function ModelDot({ lit }: { readonly lit: boolean }): ReactElement {
-  return <span aria-hidden="true" className={"inline-block h-1.5 w-1.5 shrink-0 rounded-full " + (lit ? "bg-ember" : "bg-forge-600")} />;
+  return <span aria-hidden="true" className={"inline-block h-1.5 w-1.5 shrink-0 rounded-full " + (lit ? "bg-accent" : "bg-rule-strong")} />;
 }
 
 export function ModelChip({ models, currentModelName, onSwitchModel }: ModelChipProps): ReactElement | null {
@@ -233,11 +230,13 @@ export function ModelChip({ models, currentModelName, onSwitchModel }: ModelChip
           data-model-menu
           role="menu"
           aria-label="model"
-          className="absolute bottom-full left-0 z-20 mb-2 w-96 overflow-hidden rounded-md border border-forge-600 bg-forge-800 shadow-xl shadow-black/50"
+          // No shadow (elevation is the rule, not the shadow) -- the popover separates from
+          // the page by its 1px `--rule` border alone, on the raised card surface.
+          className="absolute bottom-full left-0 z-20 mb-2 w-96 overflow-hidden rounded-card border border-rule bg-surface-card"
         >
-          <div className="border-b border-forge-600 px-3.5 py-2.5">
-            <span className="font-display text-xs tracking-wide text-forge-300">model</span>{" "}
-            <span className="text-[11px] text-forge-500 italic">— fixed per session</span>
+          <div className="border-b border-rule px-3.5 py-2.5">
+            <span className="font-display text-xs tracking-wide text-strong">model</span>{" "}
+            <span className="font-label text-[11px] text-muted">— fixed per session</span>
           </div>
           {facts.rows.map((row) => {
             const badge = modelRowBadge(row);
@@ -250,38 +249,43 @@ export function ModelChip({ models, currentModelName, onSwitchModel }: ModelChip
                 data-model-current={row.isCurrent ? "true" : "false"}
                 onClick={() => setMenu(pickModelRow(row))}
                 className={
-                  "flex cursor-pointer items-center gap-2.5 px-3.5 py-2.5 " +
-                  (staged ? "bg-forge-700" : row.isCurrent ? "bg-forge-800" : "hover:bg-forge-700/40")
+                  "flex cursor-pointer items-center gap-2.5 px-3.5 py-2.5 transition-colors duration-(--dur-fast) ease-(--ease) " +
+                  (staged ? "bg-surface-well" : "hover:bg-surface-well")
                 }
               >
                 <ModelDot lit={row.isCurrent} />
                 <div className="flex min-w-0 flex-col gap-0.5">
-                  <span className="font-mono text-[13px] text-forge-100">
-                    {row.name} {badge !== "" ? <span className="text-[11px] text-forge-400">{badge}</span> : null}
+                  {/* The current row is marked in the accent -- the redesign's one attention
+                      colour -- rather than by a background fill of its own. */}
+                  <span className={"font-label text-[13px] " + (row.isCurrent ? "text-accent" : "text-body")}>
+                    {row.name} {badge !== "" ? <span className="text-[11px] text-muted">{badge}</span> : null}
                   </span>
-                  <span className="truncate font-mono text-[11px] text-forge-400">{row.detail}</span>
+                  <span className="truncate font-label text-[11px] text-muted">{row.detail}</span>
                 </div>
               </div>
             );
           })}
           {menu.pending !== null ? (
-            <div data-model-confirm className="flex flex-col gap-2.5 border-t border-forge-600 bg-forge-900 px-3.5 py-3">
-              <p className="text-[12.5px] leading-relaxed text-forge-300">
-                a session's model is fixed — switching to <span className="font-mono text-forge-100">{menu.pending}</span> starts
-                a <span className="text-forge-100">new session</span> in this directory
+            <div data-model-confirm className="flex flex-col gap-2.5 border-t border-rule bg-surface-well px-3.5 py-3">
+              <p className="font-body text-[12.5px] leading-relaxed text-muted">
+                a session's model is fixed — switching to <span className="font-label text-body">{menu.pending}</span> starts
+                a <span className="text-strong">new session</span> in this directory
               </p>
               <div className="flex gap-2">
+                {/* Confirm = the token-driven primary (same grammar and hover as the Send
+                    button -- `ui/Composer.tsx`'s own comment explains the two-move hover);
+                    cancel = a plain bordered secondary. */}
                 <button
                   type="button"
                   onClick={handleConfirm}
-                  className="rounded-sm bg-ember px-3.5 py-1.5 text-[13px] font-semibold text-forge-950 hover:bg-ember-bright"
+                  className="rounded-control border border-(--btn-primary-border) bg-(--btn-primary-bg) px-3.5 py-1.5 text-[13px] font-[600] text-(--btn-primary-fg) transition-colors duration-(--dur-fast) ease-(--ease) hover:border-(--accent-hover) hover:bg-[linear-gradient(color-mix(in_srgb,var(--accent)_12%,transparent),color-mix(in_srgb,var(--accent)_12%,transparent))]"
                 >
                   start new session
                 </button>
                 <button
                   type="button"
                   onClick={() => setMenu(cancelModelSwitch(menu))}
-                  className="rounded-sm border border-forge-600 px-3.5 py-1.5 text-[13px] text-forge-300 hover:bg-forge-700"
+                  className="rounded-control border border-rule-strong px-3.5 py-1.5 text-[13px] text-body transition-colors duration-(--dur-fast) ease-(--ease) hover:border-accent"
                 >
                   keep {facts.currentName}
                 </button>
@@ -296,24 +300,23 @@ export function ModelChip({ models, currentModelName, onSwitchModel }: ModelChip
         aria-haspopup="menu"
         aria-expanded={menu.open}
         onClick={() => setMenu(toggleModelMenu(menu))}
+        // The mockups' mono pill: 999px radius in BOTH themes (the one deliberately shared
+        // radius -- the plan's "mono pill" line), strong rule, raised card surface.
         className={
-          "flex items-center gap-1.5 rounded-sm border border-forge-600 px-2.5 py-1 font-mono text-xs text-forge-300 hover:text-forge-100 " +
-          (menu.open ? "bg-forge-700" : "bg-forge-800")
+          "flex items-center gap-1.5 rounded-full border border-rule-strong px-3 py-1 font-label text-[11px] transition-colors duration-(--dur-fast) ease-(--ease) hover:text-strong " +
+          (menu.open ? "bg-surface-well text-strong" : "bg-surface-card text-body")
         }
       >
         <ModelDot lit />
         {facts.currentName}
-        <svg width="8" height="5" viewBox="0 0 8 5" fill="none" aria-hidden="true">
-          <path
-            d={menu.open ? "M1 4l3-3 3 3" : "M1 1l3 3 3-3"}
-            stroke="currentColor"
-            strokeWidth="1.4"
-            strokeLinecap="round"
-            strokeLinejoin="round"
-          />
-        </svg>
+        {/* The design grammar's chevron is the plain ⌄ glyph (no icon library); it flips to
+            point back down at an open, upward popover via a transform -- a state change, not a
+            hover scale. */}
+        <span aria-hidden="true" className={"transition-transform duration-(--dur-fast) ease-(--ease) " + (menu.open ? "rotate-180" : "")}>
+          ⌄
+        </span>
       </button>
-      <span className="text-[11.5px] text-forge-500">model — fixed for this session</span>
+      <span className="font-label text-[11px] text-muted">model — fixed for this session</span>
     </div>
   );
 }

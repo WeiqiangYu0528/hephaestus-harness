@@ -24,10 +24,10 @@ export function ConnectionBanner({ status, onRetry }: ConnectionBannerProps): Re
   if (content.sentence === null) {
     return null;
   }
-  // `cannot_connect` is terminal (no retry loop left to wait out, spec §4.4 R4) -- the burnt-red
-  // treatment; `reconnecting`/`offline` are still-working states, styled amber (the same
-  // "something needs attention but nothing is broken yet" register `[data-status-dot="amber"]`
-  // uses for a pending approval). `status.type` is an existing prop field, not a new one.
+  // `cannot_connect` is terminal (no retry loop left to wait out, spec §4.4 R4) -- it takes the
+  // failure register (`--bad` edge + ink); `reconnecting`/`offline` are still-working states in
+  // the accent register ("something needs attention but nothing is broken yet").
+  // `status.type` is an existing prop field, not a new one.
   const severe = status.type === "cannot_connect";
   return (
     // `data-testid` (Task 16's own small necessary addition): `role="status"` alone is no
@@ -35,22 +35,25 @@ export function ConnectionBanner({ status, onRetry }: ConnectionBannerProps): Re
     // render `role="status"` for their own, unrelated reasons -- `reconnect.spec.ts` needs a
     // selector that names THIS banner specifically, without depending on its rendered sentence
     // text (Constraint 23 mechanism 3: target roles/data attributes, never scrape copy).
+    // T2 restyle: the callout grammar -- a 3px left edge on `bg-surface-card`, the ONE place the
+    // accent left edge is allowed (Claude Dark's rule: it belongs to callouts/notices and
+    // nothing else). The terminal state swaps the whole register to `--bad` (edge + ink, never a
+    // solid fill -- the light twin's `--bad` is stroke/text only by the plan table).
     <div
       role="status"
       aria-live="polite"
       data-testid="connection-banner"
       className={
-        "flex items-center gap-3 border-b px-4 py-2 text-sm " +
-        (severe ? "border-status-red/40 bg-status-red/15 text-status-red" : "border-status-amber/40 bg-status-amber/15 text-status-amber")
+        "flex items-center gap-3 border-b border-l-[3px] border-rule bg-surface-card px-4 py-2 text-sm " +
+        (severe ? "border-l-bad text-bad" : "border-l-accent text-body")
       }
     >
-      <span aria-hidden="true" className={"h-1.5 w-1.5 shrink-0 rounded-full " + (severe ? "bg-status-red" : "bg-status-amber")} />
       <span className="flex-1">{content.sentence}</span>
       {content.showRetry ? (
         <button
           type="button"
           onClick={onRetry}
-          className="shrink-0 rounded-sm border border-current/40 px-2 py-1 text-xs font-medium tracking-wide uppercase hover:bg-current/10"
+          className="shrink-0 rounded-control border border-rule-strong px-2 py-1 font-label text-xs tracking-[0.05em] uppercase transition-colors duration-[var(--dur-fast)] ease-[var(--ease)] hover:bg-surface-well"
         >
           Retry now
         </button>

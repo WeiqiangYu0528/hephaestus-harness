@@ -194,7 +194,7 @@ export function Composer({
         event.preventDefault();
         submit();
       }}
-      className="flex flex-col gap-2.5 border-t border-forge-600 bg-forge-900 p-3"
+      className="flex flex-col gap-2.5 border-t border-rule bg-surface-page p-3"
     >
       <div className="flex items-end gap-2">
         {/* The "zero keystrokes of ceremony" Done criterion (Task 10) means the composer IS the
@@ -210,11 +210,18 @@ export function Composer({
           autoFocus
           aria-label="message"
           rows={1}
-          className="forge-scroll max-h-40 min-h-[2.5rem] flex-1 resize-none rounded-sm border border-forge-600 bg-forge-800 px-3 py-2 text-sm text-forge-100 placeholder:text-forge-500 focus-visible:border-ember"
+          className="max-h-40 min-h-[2.5rem] flex-1 resize-none rounded-card border border-rule bg-surface-card px-3 py-2 font-body text-sm text-body transition-colors duration-(--dur-fast) ease-(--ease) placeholder:font-body placeholder:text-muted placeholder:italic"
         />
+        {/* The token-driven primary (`--btn-primary-*`, index.css): solid terracotta in dark,
+            outlined gold in light, from the tokens alone -- no theme conditional here. Hover is
+            two token moves that read correctly in BOTH themes with one class set: a 12%-accent
+            gradient overlay (invisible over dark's already-solid accent; exactly the ~12%
+            accent tint Classical's outlined hover asks for over light's transparent bg) plus
+            an `--accent-hover` border (dark: a lighter ring on the solid; light: the readme's
+            "one ramp step past the base"). Nothing scales, nothing lifts. */}
         <button
           type="submit"
-          className="h-10 shrink-0 rounded-sm bg-ember px-4 text-sm font-medium text-forge-950 hover:bg-ember-bright disabled:opacity-40"
+          className="h-10 shrink-0 rounded-control border border-(--btn-primary-border) bg-(--btn-primary-bg) px-4 text-sm font-[600] text-(--btn-primary-fg) transition-colors duration-(--dur-fast) ease-(--ease) hover:border-(--accent-hover) hover:bg-[linear-gradient(color-mix(in_srgb,var(--accent)_12%,transparent),color-mix(in_srgb,var(--accent)_12%,transparent))] disabled:opacity-40"
         >
           Send
         </button>

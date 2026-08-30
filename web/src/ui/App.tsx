@@ -111,6 +111,9 @@ export function App({ store }: AppProps): ReactElement {
 
   const activeId = state.entry.kind === "ready" ? state.entry.summary.id : null;
   const activeStatus = sessionStatus(state);
+  // T5 (ui-redesign-plan.md T2 handoff): the mockups' header title -- the active session's cwd
+  // basename, handed to `StatusBar` as presentation-only text (no application-state meaning).
+  const activeSessionName = state.sessions.find((session) => session.id === activeId)?.cwd.split("/").filter(Boolean).at(-1) ?? null;
   const sidebar = sidebarHandlers(store);
   const modelChip = modelChipHandlers(store);
   // `ui/ModelChip.tsx`'s own gate (Constraint 2): an empty roster here renders no chip at all --
@@ -184,7 +187,7 @@ export function App({ store }: AppProps): ReactElement {
     // scrolling transcript is load-bearing -- without it a flex child's default `min-height:
     // auto` refuses to shrink below its content and the whole page scrolls instead of just the
     // transcript pane (Chromium's own flexbox default, not a Tailwind quirk).
-    <div {...dataAttributesFor(state)} className="flex h-dvh flex-col bg-forge-950 font-body text-forge-100">
+    <div {...dataAttributesFor(state)} className="flex h-dvh flex-col bg-surface-page font-body text-body">
       <ConnectionBanner status={state.connection} onRetry={() => store.dispatch({ type: "retry_now" })} />
       <BuildStampBanner stale={state.buildStampStale} />
       <div className="flex min-h-0 flex-1">
@@ -193,7 +196,12 @@ export function App({ store }: AppProps): ReactElement {
             status bar over the scrolling workbench, so the status bar itself never scrolls with
             the transcript beneath it. */}
         <div className="flex min-h-0 flex-1 flex-col">
-          <StatusBar status={activeId !== null ? activeStatus : null} onOpenStatus={() => setStatusOpen(true)} onOpenHelp={() => setHelpOpen(true)} />
+          <StatusBar
+            status={activeId !== null ? activeStatus : null}
+            sessionName={activeId !== null ? activeSessionName : null}
+            onOpenStatus={() => setStatusOpen(true)}
+            onOpenHelp={() => setHelpOpen(true)}
+          />
           {statusOpen ? <StatusPopover connected={state.connected} onClose={() => setStatusOpen(false)} /> : null}
           {helpOpen ? <ShortcutSheet onClose={() => setHelpOpen(false)} /> : null}
           {entryNotice !== null ? (

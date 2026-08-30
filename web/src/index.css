@@ -212,32 +212,6 @@
   --color-tint-good: var(--tint-good);
   --color-tint-bad: var(--tint-bad);
 
-  /* -----------------------------------------------------------------------------------------
-     DEPRECATED ALIASES — the old forge/ember/quench/temper vocabulary, re-pointed at the
-     nearest semantic role so the 15 existing components keep rendering coherently until T2–T4
-     restyle them. New code must NOT use these.
-     ----------------------------------------------------------------------------------------- */
-  --color-forge-950: var(--surface-page); /* legacy: remove in T5 */
-  --color-forge-900: var(--surface-well); /* legacy: remove in T5 (was: recessed surfaces) */
-  --color-forge-800: var(--surface-card); /* legacy: remove in T5 (was: panels, cards, sidebar) */
-  --color-forge-700: var(--surface-well); /* legacy: remove in T5 (was: hover/active rows — Claude Dark's `--surface-hover` is the well) */
-  --color-forge-600: var(--rule); /* legacy: remove in T5 (was: hairline borders) */
-  --color-forge-500: var(--text-muted); /* legacy: remove in T5 (was: "stronger border, disabled text" — 24 of its 27 uses are text, and `--rule-strong` would be illegible as text, so the text role wins) */
-  --color-forge-400: var(--text-muted); /* legacy: remove in T5 (was: tertiary text) */
-  --color-forge-300: var(--text-muted); /* legacy: remove in T5 (was: secondary/muted text) */
-  --color-forge-200: var(--text-body); /* legacy: remove in T5 */
-  --color-forge-100: var(--text-body); /* legacy: remove in T5 (was: primary text) */
-  --color-ember: var(--accent); /* legacy: remove in T5 */
-  --color-ember-bright: var(--accent-hover); /* legacy: remove in T5 */
-  --color-ember-dim: var(--tint-accent); /* legacy: remove in T5 (was: the coal's dark edge — the accent tint is the nearest in-system dark accent) */
-  --color-quench: var(--good); /* legacy: remove in T5 (was: the one affirmative colour) */
-  /* the four ruled session-status hues (`runtime/reducer.ts` SESSION_STATUS_COLOR — data, not
-     class names), each folded onto the semantic role nearest its meaning so the dots stay
-     distinct until T2 restyles the sidebar/status bar: */
-  --color-status-amber: var(--accent); /* legacy: remove in T5 (approval required → the attention colour) */
-  --color-status-indigo: var(--good); /* legacy: remove in T5 (input needed → "ready for you", the mockups' ready-badge colour) */
-  --color-status-sky: var(--accent-hover); /* legacy: remove in T5 (working → the accent family's lighter "live" step) */
-  --color-status-red: var(--bad); /* legacy: remove in T5 (failed) */
 }
 
 @layer base {
@@ -286,70 +260,6 @@
 }
 
 @layer components {
-  /* legacy: remove in T5 — the forge-era "ember dot" (running tool cards in `ui/ToolCard.tsx`,
-     the streaming cursor in `ui/Transcript.tsx`), re-pointed at the accent role so it stays
-     coherent until T3 restyles those components per the state-is-tint grammar (which has no
-     glow and no gradient). */
-  .ember-dot {
-    @apply inline-block h-2.5 w-2.5 shrink-0 rounded-full align-middle;
-    background: radial-gradient(
-      circle at 32% 28%,
-      var(--accent-hover),
-      var(--accent) 55%,
-      var(--tint-accent) 100%
-    );
-    box-shadow:
-      0 0 0 1px color-mix(in srgb, var(--accent) 40%, transparent),
-      0 0 7px 1px color-mix(in srgb, var(--accent) 55%, transparent);
-    animation: ember-breathe 1.8s ease-in-out infinite;
-  }
-  @keyframes ember-breathe {
-    0%,
-    100% {
-      opacity: 0.7;
-      transform: scale(0.88);
-    }
-    50% {
-      opacity: 1;
-      transform: scale(1.12);
-    }
-  }
-  @media (prefers-reduced-motion: reduce) {
-    .ember-dot {
-      animation: none;
-      opacity: 1;
-    }
-  }
-
-  /* legacy: remove in T5 — the five ruled session-status dots (`data-status-dot`,
-     `runtime/reducer.ts`'s SESSION_STATUS_COLOR). A plain CSS attribute-selector map, not
-     Tailwind arbitrary classes, because the colour name arrives as runtime DATA (a string
-     already written to the DOM by `ui/Sidebar.tsx`/`ui/StatusBar.tsx`), not as source text
-     Tailwind's build-time scanner could ever see. Colours ride the deprecated status aliases
-     above; the glow goes with them when T2 restyles the components that render these. */
-  [data-status-dot] {
-    /* `shrink-0` is load-bearing, not decorative: `ui/Sidebar.tsx`'s row places this dot inside
-       a `flex` line alongside several text nodes competing for a narrow rail — without it the
-       flex algorithm's default `flex-shrink: 1` squeezes an 8px circle down to a sliver. */
-    @apply mr-1.5 inline-block h-2 w-2 shrink-0 rounded-full align-middle;
-  }
-  [data-status-dot="amber"] {
-    background: var(--color-status-amber);
-    box-shadow: 0 0 5px 0 color-mix(in srgb, var(--color-status-amber) 55%, transparent);
-  }
-  [data-status-dot="indigo"] {
-    background: var(--color-status-indigo);
-    box-shadow: 0 0 5px 0 color-mix(in srgb, var(--color-status-indigo) 55%, transparent);
-  }
-  [data-status-dot="sky"] {
-    background: var(--color-status-sky);
-    box-shadow: 0 0 5px 0 color-mix(in srgb, var(--color-status-sky) 55%, transparent);
-  }
-  [data-status-dot="red"] {
-    background: var(--color-status-red);
-    box-shadow: 0 0 5px 0 color-mix(in srgb, var(--color-status-red) 55%, transparent);
-  }
-
   /* The sanitizer's escape/warning notices (hard pin: "visible, distinct, never hidden" —
      `projection/sanitize.ts`'s `escapedNoticeFor`/`NON_ASCII_WARNING`, rendered via
      `[data-sanitize-flag]`). Failure grammar: `--tint-bad` fill, `--bad` border and text, in
@@ -401,16 +311,16 @@
     }
   }
 
-  /* legacy: remove in T5 — a slim scrollbar for the transcript/argument blocks (class name is
-     forge-era; the styling itself already rides the semantic tokens). WebKit only (this bundle
-     targets Chromium per `playwright.config.ts`), purely cosmetic, never load-bearing. */
-  .forge-scroll::-webkit-scrollbar {
+  /* The house slim scrollbar for scrolling panes (transcript, session list, popovers,
+     tool argument blocks); rides the semantic tokens. WebKit only (this bundle targets
+     Chromium per `playwright.config.ts`), purely cosmetic, never load-bearing. */
+  .slim-scroll::-webkit-scrollbar {
     width: 10px;
   }
-  .forge-scroll::-webkit-scrollbar-track {
+  .slim-scroll::-webkit-scrollbar-track {
     background: transparent;
   }
-  .forge-scroll::-webkit-scrollbar-thumb {
+  .slim-scroll::-webkit-scrollbar-thumb {
     background: var(--rule-strong);
     border-radius: 999px;
     border: 2px solid var(--surface-page);

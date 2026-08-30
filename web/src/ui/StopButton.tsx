@@ -16,12 +16,14 @@ export interface StopButtonProps {
 }
 
 export function StopButton({ onStop }: StopButtonProps): ReactElement {
+  // Never a red fill (both systems: colour is stroke/text for danger, never a block) -- a
+  // bordered control whose danger reads as `--bad` text + border on hover.
   return (
     <button
       type="button"
       onClick={onStop}
       aria-label="stop"
-      className="h-10 shrink-0 rounded-sm border border-status-red/50 bg-status-red/15 px-4 text-sm font-medium text-status-red hover:bg-status-red/25"
+      className="h-10 shrink-0 rounded-control border border-rule-strong px-4 font-label text-sm text-body transition-colors duration-(--dur-fast) ease-(--ease) hover:border-bad hover:text-bad"
     >
       Stop
     </button>

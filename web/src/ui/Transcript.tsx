@@ -12,6 +12,14 @@
 // lane/slot coordinate, and no literal "origin" label -- `OriginNote` shows the origin's own
 // value (`"steer"`, `"follow_up"`, ...), which is what the reader needs, never the wire field
 // name that carries it.
+//
+// Visual language (docs/plans/ui-redesign-plan.md T3, mockups
+// `docs/design/ui-redesign-mockups/*.dc.html`): a centered ~700px column; user turns are
+// right-aligned cards (raised in Claude Dark, outlined-unfilled in Classical -- the
+// `--surface-card` token carries that difference, not a conditional here); agent prose rides
+// `--font-body` with `text-align: var(--prose-align)`; thinking is a mono eyebrow over a muted
+// preview; system/meta rows are quiet mono micro-lines. Semantic utilities only -- no raw hex,
+// no forge/ember legacy classes (see `web/src/ui/README.md`).
 import type { ReactElement } from "react";
 
 import type { AnsiLine, ChatImage, ChatItem } from "../runtime/store";
@@ -43,26 +51,17 @@ function ProseText({ text }: { readonly text: string }): ReactElement {
   );
 }
 
-/** Per-`data-chat-kind` colour/weight -- a thin left gutter rule, the transcript's own quiet
- * rhythm (one of the three signature candidates the brief named; NOT chosen as THE signature --
- * see `index.css`'s own doc on why the ember mark won instead -- but still worth a deliberate,
- * disciplined treatment: a reader scanning a long transcript should be able to tell "who said
- * this" from the left edge alone, without reading the row). Colours drawn from the same forge
- * neutrals as everything else -- no new hues invented here, only weight and the ember/status
- * accents already established. */
-const ROW_GUTTER: { readonly [K in ChatItem["kind"]]: string } = {
-  user: "border-forge-500",
-  origin_note: "border-forge-600",
-  assistant: "border-forge-400",
-  streaming: "border-ember",
-  tool: "border-transparent",
-  session_start: "border-transparent",
-  compacted: "border-forge-600",
-  turn_note: "border-forge-600",
-  notice: "border-forge-600",
-  warning: "border-status-amber",
-  error: "border-status-red",
-};
+/** The tiny mono eyebrow over user/origin cards and thinking blocks -- the redesign's one
+ * micro-label treatment (plan §Design grammar: `--font-label`, uppercase, tracked). */
+const EYEBROW = "font-label text-[11px] tracking-[0.05em] uppercase text-muted";
+
+/** Agent prose (assistant + streaming): body face, start-aligned in Claude Dark, justified in
+ * Classical -- the `--prose-align` token carries the difference (plan §Architecture). */
+const PROSE = "font-body text-[15px] leading-[1.7] text-body [text-align:var(--prose-align)]";
+
+/** Quiet mono meta rows (session_start / compacted / turn_note): system facts, not speech --
+ * tabular figures so counts read as figures (plan §Design grammar). */
+const META = "font-label text-[12px] text-muted [font-feature-settings:'tnum']";
 
 /** What `Transcript` needs to decide, per image, whether to render a real `<img>` or the
  * inert placeholder (gui.md §8 item 7, batch G2, extending Task 10/11's original placeholder-only
@@ -102,12 +101,12 @@ function ChatImages({ images, context }: { readonly images: readonly ChatImage[]
               width={image.width}
               height={image.height}
               alt={`${image.mime} image, ${image.width}x${image.height}`}
-              className="mt-1.5 max-w-xs rounded-sm border border-forge-600"
+              className="mt-1.5 max-w-xs rounded-chip border border-rule"
             />
           );
         }
         return (
-          <p key={i} data-chat-image="placeholder" className="mt-1 font-mono text-xs text-forge-500">
+          <p key={i} data-chat-image="placeholder" className="mt-1 font-label text-xs text-muted">
             [image {image.width}x{image.height} {image.mime}]
           </p>
         );
@@ -155,6 +154,22 @@ function causeText(cause: ShadowCause): string {
   }
 }
 
+/** The thinking block shared by `assistant` and `streaming`: a mono `⌄ thought` eyebrow over a
+ * muted, smaller preview (plan T3; the projection carries no thinking DURATION, so the mockups'
+ * `thought for 12 s` renders here without the figure -- no data is invented). */
+function ThinkingBlock({ text }: { readonly text: string }): ReactElement {
+  return (
+    <div className="flex flex-col gap-1">
+      <span className={EYEBROW} aria-hidden="true">
+        ⌄ thought
+      </span>
+      <div className="text-[13px] leading-[1.7] text-muted">
+        <ProseText text={text} />
+      </div>
+    </div>
+  );
+}
+
 type Renderers = { readonly [K in ChatItem["kind"]]: (item: Extract<ChatItem, { kind: K }>) => ReactElement };
 
 /** Builds the per-item render table fresh for each `Transcript` render, closing over `context`
@@ -162,85 +177,87 @@ type Renderers = { readonly [K in ChatItem["kind"]]: (item: Extract<ChatItem, { 
  * (Global Constraint 16(a) stays intact: a twelfth `ChatItem` kind is still a compile error on
  * this object literal), just no longer a MODULE-level constant, since the three image-bearing
  * kinds now need `context` to decide `<img>` vs placeholder. Rebuilding a handful of closures
- * once per render is the same cost every other inline JSX callback in this file already pays. */
-/** The one gutter/padding treatment shared by every chat-item kind -- `ROW_GUTTER[kind]`
- * supplies the accent, this supplies the shape. Centralized so a twelfth `ChatItem` kind still
- * only needs a `ROW_GUTTER` entry (a compile error otherwise), never a second className to
- * remember here. */
-function rowClass(kind: ChatItem["kind"]): string {
-  return `border-l-2 py-1 pl-3 text-sm leading-relaxed ${ROW_GUTTER[kind]}`;
-}
-
+ * once per render is the same cost every other inline JSX callback in this file already pays.
+ *
+ * (The forge-era uniform left-gutter rule -- `ROW_GUTTER`/`rowClass` -- is gone with the
+ * redesign: "who said this" now reads from the row's own shape, per the mockups: user turns sit
+ * right as cards, agent prose sits left full-width, meta rows are quiet mono lines. Kind
+ * exhaustiveness never depended on it; this mapped type is the compile-time guarantee.) */
 function buildRenderers(context: ImageRenderContext): Renderers {
   return {
     user: (item) => (
-      <div role="listitem" data-chat-kind="user" data-echo={item.echo} className={rowClass("user") + " text-forge-100"}>
-        <strong className="text-forge-300">you</strong> <ProseText text={item.text} />
-        {item.echo === "pending" ? <span aria-hidden="true"> …</span> : null}
-        {item.echo === "failed" ? (
-          <span role="alert" className="text-status-red">
-            {" "}
-            (not delivered)
-          </span>
-        ) : null}
-        <ChatImages images={item.images} context={context} />
+      <div role="listitem" data-chat-kind="user" data-echo={item.echo} className="flex flex-col items-end gap-1">
+        <span className={EYEBROW}>you</span>
+        <div className="max-w-[76%] rounded-card border border-rule bg-surface-card px-4 py-2.5 text-[15px] leading-[1.6] text-body">
+          <ProseText text={item.text} />
+          {item.echo === "pending" ? <span aria-hidden="true"> …</span> : null}
+          {item.echo === "failed" ? (
+            <span role="alert" className="text-bad">
+              {" "}
+              (not delivered)
+            </span>
+          ) : null}
+          <ChatImages images={item.images} context={context} />
+        </div>
       </div>
     ),
     origin_note: (item) => (
-      <div role="listitem" data-chat-kind="origin_note" className={rowClass("origin_note") + " text-forge-400 italic"}>
-        <em>[{item.origin}]</em> <ProseText text={item.text} />
-        <ChatImages images={item.images} context={context} />
+      <div role="listitem" data-chat-kind="origin_note" className="flex flex-col items-end gap-1">
+        <span className={EYEBROW}>{item.origin}</span>
+        <div className="max-w-[76%] rounded-card border border-rule bg-surface-card px-4 py-2.5 text-[14px] leading-[1.6] text-muted italic">
+          <ProseText text={item.text} />
+          <ChatImages images={item.images} context={context} />
+        </div>
       </div>
     ),
     assistant: (item) => (
-      <div role="listitem" data-chat-kind="assistant" className={rowClass("assistant") + " text-forge-100"}>
-        {item.thinking.length > 0 ? (
-          <p className="text-forge-400">
-            <em>
-              <ProseText text={item.thinking} />
-            </em>
-          </p>
-        ) : null}
-        <ProseText text={item.text} />
+      <div role="listitem" data-chat-kind="assistant" className="flex flex-col gap-2.5">
+        {item.thinking.length > 0 ? <ThinkingBlock text={item.thinking} /> : null}
+        <div className={PROSE}>
+          <ProseText text={item.text} />
+        </div>
         <ChatImages images={item.images} context={context} />
       </div>
     ),
     streaming: (item) => (
-      <div role="listitem" data-chat-kind="streaming" aria-busy="true" className={rowClass("streaming") + " text-forge-100"}>
-        {item.thinking.length > 0 ? (
-          <p className="text-forge-400">
-            <em>
-              <ProseText text={item.thinking} />
-            </em>
-          </p>
-        ) : null}
-        {item.text.length > 0 ? <ProseText text={item.text} /> : <span aria-hidden="true" className="ember-dot" />}
+      <div role="listitem" data-chat-kind="streaming" aria-busy="true" className="flex flex-col gap-2.5">
+        {item.thinking.length > 0 ? <ThinkingBlock text={item.thinking} /> : null}
+        {item.text.length > 0 ? (
+          <div className={PROSE}>
+            <ProseText text={item.text} />
+          </div>
+        ) : (
+          // The streaming cursor: a plain accent block, breathing via opacity only -- the
+          // state-is-tint grammar has no glow and no gradient (plan §Design grammar), and
+          // `prefers-reduced-motion` collapses the pulse via index.css's global rule.
+          <span aria-hidden="true" className="inline-block h-[1em] w-2 animate-pulse rounded-[1px] bg-accent align-middle" />
+        )}
       </div>
     ),
     tool: (item) => (
-      <div role="listitem" className="py-1">
+      <div role="listitem">
         <ToolCard card={item.card} />
       </div>
     ),
     session_start: (item) => (
-      <div role="listitem" data-chat-kind="session_start" className={rowClass("session_start") + " text-forge-500"}>
+      <div role="listitem" data-chat-kind="session_start" className={META}>
         session started · {item.tools} tools
       </div>
     ),
     compacted: (item) => (
       // `strict` (Task 12): `causeText` embeds a server-authored model name or filesystem path
       // for two of its three causes.
-      <div role="listitem" data-chat-kind="compacted" className={rowClass("compacted") + " text-forge-500"}>
+      <div role="listitem" data-chat-kind="compacted" className={META}>
         context compacted ({sanitize(causeText(item.cause), "strict").text})
       </div>
     ),
     turn_note: (item) => (
-      <div role="listitem" data-chat-kind="turn_note" data-turn-end-reason={item.reason} className={rowClass("turn_note") + " text-forge-500"}>
+      <div role="listitem" data-chat-kind="turn_note" data-turn-end-reason={item.reason} className={META}>
         {turnNoteText(item.reason)}
       </div>
     ),
     notice: (item) => (
-      <div role="listitem" data-chat-kind="notice" className={rowClass("notice") + " text-forge-400"}>
+      <div role="listitem" data-chat-kind="notice" className="text-[13px] leading-relaxed text-muted">
         {sanitize(item.text, "strict").text}
       </div>
     ),
@@ -248,15 +265,26 @@ function buildRenderers(context: ImageRenderContext): Renderers {
       // `strict` (Task 12): every one of these strings originates from a journal event's own
       // server-authored `error`/`detail` field -- "every error message" is one of Task 12's own
       // named `strict` surfaces, verbatim.
-      <div role="listitem" data-chat-kind="warning" className={rowClass("warning")}>
-        <span role="alert" className="text-status-amber">
+      <div role="listitem" data-chat-kind="warning" className="text-[14px] leading-relaxed">
+        <span role="alert" className="text-accent">
+          {/* `font-label` (the mono system stack, not the self-hosted display/body faces): a
+              glyph marker, not prose, and a system font never needs a network fetch for a
+              codepoint outside its base subset (T5 finding: Classical's self-hosted `Lora`
+              lazy-loads a `symbols` subset chunk for `⚠`/`✕`, which failed a real
+              `context.setOffline` window in `tests/e2e/reconnect.spec.ts`). */}
+          <span aria-hidden="true" className="font-label">
+            ⚠{" "}
+          </span>
           {sanitize(item.text, "strict").text}
         </span>
       </div>
     ),
     error: (item) => (
-      <div role="listitem" data-chat-kind="error" className={rowClass("error")}>
-        <span role="alert" className="text-status-red">
+      <div role="listitem" data-chat-kind="error" className="text-[14px] leading-relaxed">
+        <span role="alert" className="text-bad">
+          <span aria-hidden="true" className="font-label">
+            ✕{" "}
+          </span>
           {sanitize(item.error.message, "strict").text}
         </span>
       </div>
@@ -275,17 +303,20 @@ export interface TranscriptProps {
 export function Transcript({ items, imageContext }: TranscriptProps): ReactElement {
   const renderTable = buildRenderers(imageContext);
   return (
-    <section aria-label="transcript" role="list" className="forge-scroll flex-1 space-y-1.5 overflow-y-auto bg-forge-950 px-4 py-3">
-      {items.map((item, index) => {
-        // The cast narrows `renderTable`'s per-key handler back to the general shape TypeScript
-        // can call with a runtime-computed key -- `renderTable` itself stays a real mapped type
-        // (Global Constraint 16(a)), so a missing/extra key is still a compile error on
-        // `buildRenderers`'s own object literal; only the CALL SITE needs this widening.
-        const render = renderTable[item.kind] as (i: ChatItem) => ReactElement;
-        // Chat items have no stable id of their own (a tool card resolving in place keeps its
-        // POSITION, not a generated key).
-        return <div key={index}>{render(item)}</div>;
-      })}
+    <section aria-label="transcript" role="list" className="slim-scroll flex-1 overflow-y-auto bg-surface-page px-6 py-6">
+      {/* The mockups' centered reading column (~700px, both themes). */}
+      <div className="mx-auto flex w-full max-w-[700px] flex-col gap-4">
+        {items.map((item, index) => {
+          // The cast narrows `renderTable`'s per-key handler back to the general shape TypeScript
+          // can call with a runtime-computed key -- `renderTable` itself stays a real mapped type
+          // (Global Constraint 16(a)), so a missing/extra key is still a compile error on
+          // `buildRenderers`'s own object literal; only the CALL SITE needs this widening.
+          const render = renderTable[item.kind] as (i: ChatItem) => ReactElement;
+          // Chat items have no stable id of their own (a tool card resolving in place keeps its
+          // POSITION, not a generated key).
+          return <div key={index}>{render(item)}</div>;
+        })}
+      </div>
     </section>
   );
 }

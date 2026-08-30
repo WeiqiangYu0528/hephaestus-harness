@@ -3,6 +3,17 @@
 // no IO (Global Constraint 17: components never decode a frame or hold transcript state of
 // their own).
 //
+// Visual language (docs/plans/ui-redesign-plan.md T3 -- the state-is-tint grammar, binding):
+// the card's WHOLE surface carries its state -- running = `--tint-accent` fill + full-strength
+// `--accent` border, success = `--tint-good` + `--good`, failure = `--tint-bad` + `--bad`,
+// skipped stays neutral (`--surface-card` + `--rule`). 1px borders, no shadows; the header is a
+// mono uppercase label row (tool name left, glyph + status right, tabular figures); the args
+// summary sits in a `--surface-well` inset with a muted `$` prefix when the tool is `bash`.
+// Unicode glyphs only (▶ ✓ ✕ ⊘) -- no emoji, no icon imports. The mockups' two-digit index
+// (`01 — bash`) needs the call's ordinal within its turn, which neither `ToolCard` (the
+// projection type) nor this component's props carry -- so the header shows the plain tool name
+// (the plan's own recorded fallback for exactly this case).
+//
 // Task 12 (spec §7.3): every string on this card is server-authored (the tool name, the args
 // summary, the ok/failed/skipped message) and none of it has been through `renderAnsi` the way
 // prose chat text has -- `strict` is exactly the profile Task 12's own text names for "tool
@@ -16,31 +27,33 @@ import type { SanitizeFlags } from "../projection/sanitize";
 import type { ToolCard as ToolCardModel } from "../runtime/store";
 import { NON_ASCII_WARNING, escapedNoticeFor, sanitize } from "../runtime/store";
 
-const MARK: Record<ToolCardModel["state"]["kind"], string> = {
-  running: "⠋",
-  ok: "✓",
-  failed: "✗",
-  skipped: "⊘",
+/** Card surface per state -- the state-is-tint grammar verbatim: tinted fill, full-strength
+ * 1px border in the same hue. `skipped` is the one neutral: "did not run" is not a failure and
+ * not a success, so it keeps the plain raised card. */
+const STATE_SURFACE: Record<ToolCardModel["state"]["kind"], string> = {
+  running: "border-accent bg-tint-accent",
+  ok: "border-good bg-tint-good",
+  failed: "border-bad bg-tint-bad",
+  skipped: "border-rule bg-surface-card",
 };
 
-/** Card border/mark colour per tool-call state -- a DIFFERENT, narrower vocabulary than the five
- * ruled session-status colours (hard pin: this is "did this one call succeed," not "how is the
- * session doing"), so it is free to use `--color-quench` (the one affirmative hue, reserved for
- * exactly this "a tool finished cleanly" moment) rather than borrowing a ruled name. `running`
- * gets no border colour of its own -- the ember mark IS its signal (see `index.css`'s own doc on
- * `.ember-dot`). */
-const STATE_BORDER: Record<ToolCardModel["state"]["kind"], string> = {
-  running: "border-forge-600",
-  ok: "border-quench/50",
-  failed: "border-status-red/50",
-  skipped: "border-forge-600",
+/** Right-side status text colour -- the same hue as the border, so the card reads as ONE state
+ * from edge to label (mockups: `▶ running · 12 s` in accent, `✓ exit 0` in good). */
+const STATE_TEXT: Record<ToolCardModel["state"]["kind"], string> = {
+  running: "text-accent",
+  ok: "text-good",
+  failed: "text-bad",
+  skipped: "text-muted",
 };
 
-const STATE_MARK_COLOR: Record<ToolCardModel["state"]["kind"], string> = {
-  running: "text-ember",
-  ok: "text-quench",
-  failed: "text-status-red",
-  skipped: "text-forge-500",
+/** Glyph + word, mono uppercase (the mockups carry `· 12 s` / `exit 0` figures here too, but
+ * the projection's `ToolCardState` records neither duration nor exit code -- nothing is
+ * invented, so the status is the state alone). */
+const STATE_LABEL: Record<ToolCardModel["state"]["kind"], string> = {
+  running: "▶ running",
+  ok: "✓ ok",
+  failed: "✕ failed",
+  skipped: "⊘ skipped",
 };
 
 const NO_FLAGS: SanitizeFlags = { bidi: false, zeroWidth: false, control: false, nonAscii: false };
@@ -80,25 +93,40 @@ export function ToolCard({ card }: ToolCardProps): ReactElement {
       data-chat-kind="tool"
       data-tool-state={state.kind}
       data-tool-name={card.name}
-      className={`rounded-sm border bg-forge-800 px-3 py-2 text-sm ${STATE_BORDER[state.kind]}`}
+      className={`flex flex-col gap-2.5 rounded-card border p-4 ${STATE_SURFACE[state.kind]}`}
     >
-      {state.kind === "running" ? (
-        <span aria-hidden="true" className="ember-dot mr-1.5" />
-      ) : (
-        <span aria-hidden="true" className={`mr-1 font-mono ${STATE_MARK_COLOR[state.kind]}`}>
-          {MARK[state.kind]}
+      <div className="flex items-center justify-between gap-3">
+        <span className="font-label text-[12px] tracking-[0.09em] text-muted uppercase">{name}</span>
+        <span
+          className={`font-label text-[11px] tracking-[0.05em] uppercase [font-feature-settings:'tnum'] ${STATE_TEXT[state.kind]}`}
+        >
+          {STATE_LABEL[state.kind]}
         </span>
-      )}
-      <strong className="font-mono text-forge-100">{name}</strong>
-      {card.summary.length > 0 ? <span className="text-forge-400"> : {summary}</span> : null}
-      {state.kind === "ok" ? (
-        <pre className="forge-scroll mt-1.5 rounded-sm bg-forge-900 p-2 font-mono text-xs text-forge-300" style={{ whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}>
+      </div>
+      {card.summary.length > 0 ? (
+        <div
+          className="rounded-chip bg-surface-well px-3 py-2 font-label text-[13px] text-body"
+          style={{ overflowWrap: "anywhere" }}
+        >
+          {card.name === "bash" ? (
+            <span aria-hidden="true" className="text-muted">
+              ${" "}
+            </span>
+          ) : null}
+          {summary}
+        </div>
+      ) : null}
+      {state.kind === "ok" && detailTexts.length > 0 ? (
+        <pre
+          className="overflow-x-auto rounded-chip bg-surface-well px-3 py-2 font-label text-xs leading-relaxed text-muted"
+          style={{ whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}
+        >
           {detailTexts.join("\n")}
         </pre>
       ) : state.kind === "failed" ? (
-        <p className="mt-1 text-status-red">{detailTexts[0]}</p>
+        <p className="text-[13px] text-bad">{detailTexts[0]}</p>
       ) : state.kind === "skipped" ? (
-        <p className="mt-1 text-forge-500">
+        <p className="text-[13px] text-muted">
           skipped ({state.reason}): {detailTexts[0]}
         </p>
       ) : null}

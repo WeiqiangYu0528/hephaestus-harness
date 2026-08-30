@@ -1064,6 +1064,21 @@ not.
 | Port the fallback arm | **Rejected.** It makes a browser mint event drafts — the one thing a wire-only client should never do — for a configuration (`Server::new` without the loop) that no gateway ever constructs. Its cost is a whole class of client-authored log shapes that could go wrong in a language with no `AppendError` to catch them. |
 | **Capability-gate the composer instead** | **Chosen.** `TurnExecution` unserved ⇒ no composer, one honest notice. This is §4's rule applied without exception, and it removes `log/append` from this client's reachable method set (§10.4). |
 
+### 6.5 Visual identity (2026-08-30)
+
+The client's look is **Claude Dark** — dark, and the default — with **Classical** as its light
+twin, per the maintainer ruling recorded in
+[docs/plans/ui-redesign-plan.md](../plans/ui-redesign-plan.md). That plan is the table of
+record for every token value (surfaces, ink, accent, status, radii, fonts, motion) and the
+design grammar derived from the two source systems' own readmes (elevation via rule, not
+shadow; state as tint, not fill; mono micro-labels; no emoji, no icon library). The source
+systems themselves — `Claude Dark Design System/` and `Classical/` — are committed at the repo
+root, dropped in by the maintainer, and remain the ground truth the token layer traces back to.
+Approved mockups (the visual acceptance target this redesign was built and checked against) are
+committed under [docs/design/ui-redesign-mockups/](ui-redesign-mockups/): `ClaudeDark.dc.html`
+and `Classical.dc.html`, self-contained HTML, open in a browser. This subsection is a pointer,
+not a second copy — the plan and the mockups are where the values live.
+
 ---
 
 ## 7. Approvals

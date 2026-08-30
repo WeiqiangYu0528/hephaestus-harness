@@ -32,20 +32,24 @@ export function EmptyState({ notice, compact = false, onCheckAgain }: EmptyState
     <section
       aria-label="empty-state"
       data-testid="empty-state"
-      className={
-        compact
-          ? "shrink-0 border-b border-forge-600 bg-forge-900 px-8 py-4 text-center"
-          : "flex flex-1 items-center justify-center px-8"
-      }
+      className={compact ? "shrink-0 border-b border-rule bg-surface-page px-8 py-4" : "flex flex-1 items-center justify-center px-8"}
     >
-      <div className={compact ? undefined : "max-w-md text-center"}>
-        <span aria-hidden="true" className="mb-4 inline-block h-2.5 w-2.5 rounded-full bg-forge-500" />
-        <p className="text-balance text-forge-300">{notice.sentence}</p>
+      {/* The redesign's callout grammar (the ONE place the 3px accent left edge is allowed):
+          a raised, ruled card whose left edge carries the full-strength accent -- these
+          sentences are exactly the notices that grammar exists for. Left-aligned: an edge-ruled
+          callout reads from its rule, so the old centered layout goes with the old styling. */}
+      <div
+        className={
+          "rounded-card border border-rule border-l-[3px] border-l-accent bg-surface-card px-4 py-3 text-left " +
+          (compact ? "mx-auto max-w-2xl" : "max-w-md")
+        }
+      >
+        <p className="font-body text-sm text-body">{notice.sentence}</p>
         {onCheckAgain !== undefined ? (
           <button
             type="button"
             onClick={onCheckAgain}
-            className="mt-3 rounded-sm border border-forge-500/60 px-2 py-1 text-xs font-medium tracking-wide text-forge-300 uppercase hover:bg-forge-500/10"
+            className="mt-3 rounded-control border border-rule-strong px-2 py-1 font-label text-xs tracking-wide text-body uppercase transition-colors duration-(--dur-fast) ease-(--ease) hover:border-accent hover:text-strong"
           >
             Check again
           </button>

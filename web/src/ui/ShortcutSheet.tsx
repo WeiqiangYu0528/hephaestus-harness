@@ -61,47 +61,53 @@ export function ShortcutSheet({ onClose }: ShortcutSheetProps): ReactElement {
       role="dialog"
       aria-label="keyboard shortcuts"
       data-testid="shortcut-sheet"
-      className="forge-scroll fixed inset-y-6 right-4 z-20 w-96 overflow-y-auto rounded-md border border-forge-600 bg-forge-800 p-5 shadow-xl shadow-black/50"
+      // No shadow (elevation is the rule): the sheet is a ruled card on the raised surface.
+      className="slim-scroll fixed inset-y-6 right-4 z-20 w-96 overflow-y-auto rounded-card border border-rule bg-surface-card p-5"
     >
       <div className="mb-3 flex items-center justify-between">
-        <span className="font-display text-base text-forge-100">keyboard shortcuts</span>
+        <span className="font-display text-base text-strong">keyboard shortcuts</span>
         <button
           type="button"
           onClick={onClose}
           aria-label="close shortcuts"
-          className="rounded-sm px-1.5 text-forge-400 hover:bg-forge-700 hover:text-forge-100"
+          // `font-label`: same glyph-marker fix as `ui/StatusPopover.tsx`'s close button (T5
+          // finding, `tests/e2e/reconnect.spec.ts`).
+          className="rounded-control px-1.5 font-label text-muted transition-colors duration-(--dur-fast) ease-(--ease) hover:bg-surface-well hover:text-strong"
         >
-          ×
+          ✕
         </button>
       </div>
       <dl className="grid grid-cols-[auto_1fr] gap-x-3 gap-y-1.5 text-sm">
         {SHORTCUTS.map((s) => (
           <div key={s.keys} className="contents">
             <dt>
-              <kbd className="rounded-sm border border-forge-600 bg-forge-900 px-1.5 py-0.5 font-mono text-xs text-ember-bright">{s.keys}</kbd>
+              <kbd className="rounded-chip bg-surface-well px-1.5 py-0.5 font-label text-xs text-body">{s.keys}</kbd>
             </dt>
-            <dd className="text-forge-300">{s.does}</dd>
+            <dd className="font-body text-muted">{s.does}</dd>
           </div>
         ))}
       </dl>
-      <section aria-label="ported from the TUI" className="mt-5 border-t border-forge-600 pt-3">
-        <h2 className="mb-2 text-xs tracking-wide text-forge-500 uppercase">ported from the TUI</h2>
+      {/* The two parity-table section headings stay mono uppercase eyebrows (the grammar's own
+          "UPPERCASE only in mono micro-labels" -- a serif uppercase heading would break it);
+          the sheet's one display-face heading is the title above. */}
+      <section aria-label="ported from the TUI" className="mt-5 border-t border-rule pt-3">
+        <h2 className="mb-2 font-label text-xs tracking-[0.07em] text-muted uppercase">ported from the TUI</h2>
         <dl data-testid="ported-table" className="grid grid-cols-[auto_1fr] gap-x-3 gap-y-1 text-sm">
           {sortedTableEntries(PORTED).map(([affordance, webForm]) => (
             <div key={affordance} className="contents">
-              <dt className="text-forge-300">{affordance}</dt>
-              <dd className="text-quench">{webForm}</dd>
+              <dt className="font-body text-body">{affordance}</dt>
+              <dd className="font-body text-good">{webForm}</dd>
             </div>
           ))}
         </dl>
       </section>
-      <section aria-label="not ported from the TUI" className="mt-4 border-t border-forge-600 pt-3">
-        <h2 className="mb-2 text-xs tracking-wide text-forge-500 uppercase">not ported</h2>
+      <section aria-label="not ported from the TUI" className="mt-4 border-t border-rule pt-3">
+        <h2 className="mb-2 font-label text-xs tracking-[0.07em] text-muted uppercase">not ported</h2>
         <dl data-testid="not-ported-table" className="grid grid-cols-[auto_1fr] gap-x-3 gap-y-1 text-sm">
           {sortedTableEntries(NOT_PORTED).map(([affordance, reason]) => (
             <div key={affordance} className="contents">
-              <dt className="text-forge-300">{affordance}</dt>
-              <dd className="text-forge-500">{reason}</dd>
+              <dt className="font-body text-body">{affordance}</dt>
+              <dd className="font-body text-muted">{reason}</dd>
             </div>
           ))}
         </dl>

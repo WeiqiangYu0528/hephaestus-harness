@@ -56,12 +56,15 @@ export function ApprovalPanel({
 }: ApprovalPanelProps): ReactElement {
   return (
     <>
-      <h2 data-approval-title="true" className="font-display text-lg text-status-amber">
+      {/* The armed state's eyebrow: a mono uppercase micro-label in the one attention colour
+          (the redesign's grammar puts alert labels in `--font-label`, not the display serif --
+          uppercase belongs to mono micro-labels only). */}
+      <h2 data-approval-title="true" className="font-label text-xs tracking-[0.08em] text-accent uppercase">
         approval required{queuedCount > 0 ? ` (+${queuedCount} queued)` : ""}
       </h2>
       {/* 1. The tool name, prominent -- it is what tells a reader which argument matters. */}
-      <p data-approval-role="tool-name" className="mt-2 font-mono text-base">
-        <strong className="text-forge-100">{toolName}</strong>
+      <p data-approval-role="tool-name" className="mt-2 font-label text-base">
+        <strong className="text-strong">{toolName}</strong>
       </p>
       {/* 2. The arguments, in full: wrapped, scrollable, never truncated or ellipsised (S7). No
           `max-height` without a scrollbar, no `text-overflow`, no `-webkit-line-clamp` --
@@ -71,10 +74,10 @@ export function ApprovalPanel({
           every tab, every U+00A0, and every original newline reaches the DOM byte-for-byte --
           `white-space: pre-wrap` is what turns that untouched text into a wrapped, scrollable
           block with no rewriting at all. The `className` below adds only paint (background,
-          border, font, the `.forge-scroll` cosmetic scrollbar) -- every property
+          border, font) -- every property
           `ARGUMENT_BLOCK_STYLE` sets stays an inline `style`, so `runtime/approvals.test.ts`'s
           direct assertions against that object are untouched by this batch. */}
-      <pre data-approval-role="arguments" style={ARGUMENT_BLOCK_STYLE} className="forge-scroll mt-2 rounded-sm border border-forge-600 bg-forge-950 p-2 font-mono text-xs text-forge-200">
+      <pre data-approval-role="arguments" style={ARGUMENT_BLOCK_STYLE} className="mt-2 rounded-chip border border-rule bg-surface-well p-2 font-label text-xs text-body">
         {argumentText}
       </pre>
       {nonAsciiWarning ? (
@@ -89,11 +92,11 @@ export function ApprovalPanel({
       ) : null}
       {/* 3. The policy summary and label, de-emphasised -- the WHY, which does not answer "what
           would run". */}
-      <p data-approval-role="policy" aria-label="policy reason" className="mt-2 text-sm text-forge-400">
+      <p data-approval-role="policy" aria-label="policy reason" className="mt-2 font-body text-sm text-muted">
         {summary} <em>({policy})</em>
       </p>
       {/* 4. The call id, dim -- a correlation handle and nothing more. */}
-      <p data-approval-role="call-id" className="mt-0.5 font-mono text-xs text-forge-500">
+      <p data-approval-role="call-id" className="mt-0.5 font-label text-xs text-muted">
         <small>{callId}</small>
       </p>
     </>
@@ -171,7 +174,10 @@ export function ApprovalTakeover({ pending, queuedCount, onDecide }: ApprovalTak
       aria-modal="true"
       aria-label="approval required"
       data-approval-open="true"
-      className="border-t-2 border-status-amber bg-forge-900 p-4"
+      // The armed grammar, made MORE legible than the old amber top rule: state-is-tint -- the
+      // whole takeover sits on the accent tint behind a full-strength accent top border, so
+      // "the harness is waiting on YOU" reads as a colour field in both themes, not a hairline.
+      className="border-t border-accent bg-tint-accent p-4"
     >
       <ApprovalPanel
         toolName={toolName.text}
@@ -188,25 +194,29 @@ export function ApprovalTakeover({ pending, queuedCount, onDecide }: ApprovalTak
           re-open the hole from the other side, an in-flight keystroke answering a prompt the
           human never looked at). No timed "mis-click guard" either -- a magic delay would be a
           constant with no provenance (Global Constraint 8). */}
+      {/* The affirm action is the ONE token-driven primary in view (same `--btn-primary-*`
+          grammar and two-move hover as the Send button -- `ui/Composer.tsx`'s comment); the
+          other two are bordered secondaries, and deny's danger reads as `--bad` stroke and
+          text -- never a red fill (both systems: colour-as-stroke for failure). */}
       <div role="group" aria-label="decision" className="mt-3 flex gap-2">
         <button
           type="button"
           onClick={() => onDecide("allow_once")}
-          className="rounded-sm bg-ember px-3 py-1.5 text-sm font-medium text-forge-950 hover:bg-ember-bright"
+          className="rounded-control border border-(--btn-primary-border) bg-(--btn-primary-bg) px-3 py-1.5 text-sm font-[600] text-(--btn-primary-fg) transition-colors duration-(--dur-fast) ease-(--ease) hover:border-(--accent-hover) hover:bg-[linear-gradient(color-mix(in_srgb,var(--accent)_12%,transparent),color-mix(in_srgb,var(--accent)_12%,transparent))]"
         >
           a — allow once
         </button>
         <button
           type="button"
           onClick={() => onDecide("allow_always")}
-          className="rounded-sm border border-ember/60 px-3 py-1.5 text-sm font-medium text-ember-bright hover:bg-ember/10"
+          className="rounded-control border border-rule-strong px-3 py-1.5 text-sm font-medium text-accent transition-colors duration-(--dur-fast) ease-(--ease) hover:border-accent"
         >
           A — allow always
         </button>
         <button
           type="button"
           onClick={() => onDecide("deny")}
-          className="rounded-sm border border-status-red/50 px-3 py-1.5 text-sm font-medium text-status-red hover:bg-status-red/10"
+          className="rounded-control border border-rule-strong px-3 py-1.5 text-sm font-medium text-bad transition-colors duration-(--dur-fast) ease-(--ease) hover:border-bad hover:bg-tint-bad"
         >
           d/Esc — deny
         </button>

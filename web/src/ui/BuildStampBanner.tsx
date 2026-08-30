@@ -22,16 +22,15 @@ export function BuildStampBanner({ stale }: BuildStampBannerProps): ReactElement
     return null;
   }
   return (
-    // Non-fatal by construction (this file's own header doc) -- styled quieter than
-    // `ConnectionBanner`'s amber/red registers on purpose, a cool "quench" tone rather than an
-    // urgency colour, since nothing here is actually broken.
+    // Non-fatal by construction (this file's own header doc) -- the callout grammar (3px accent
+    // left edge on the card surface, the register reserved for notices), but in MUTED ink,
+    // quieter than `ConnectionBanner` on purpose: nothing here is actually broken.
     <div
       role="status"
       aria-live="polite"
       data-testid="build-stamp-banner"
-      className="flex items-center gap-3 border-b border-quench/30 bg-quench/10 px-4 py-2 text-sm text-quench"
+      className="flex items-center gap-3 border-b border-l-[3px] border-rule border-l-accent bg-surface-card px-4 py-2 text-sm text-muted"
     >
-      <span aria-hidden="true" className="h-1.5 w-1.5 shrink-0 rounded-full bg-quench" />
       <span>a newer version of this app is available — reload to update</span>
     </div>
   );

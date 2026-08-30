@@ -1,5 +1,6 @@
 // The always-visible sidebar (web-client-plan.md Task 15; spec §6.2, gui.md §4.4): one row per
-// session, the active one carrying the five-state status badge, every other row carrying only
+// session, the active one carrying the five-state status as `data-session-status` (the visible
+// badge is `ui/StatusBar.tsx`'s header pill since the T2 restyle), every other row carrying only
 // what `SessionSummary` states -- ported from `crates/tui/src/screens/overlay.rs`'s row
 // formatting and sort, member for member, since the humane labels (`relative_time`,
 // `row_text`'s own layout) are exactly as true in a browser as in a terminal.
@@ -13,7 +14,6 @@ import type { ReactElement } from "react";
 import { useSyncExternalStore } from "react";
 
 import type { SessionStatus, Store } from "../runtime/store";
-import { SESSION_STATUS_COLOR } from "../runtime/store";
 import type { SessionId } from "../wire/generated/SessionId";
 import type { SessionSummary } from "../wire/generated/SessionSummary";
 
@@ -133,40 +133,36 @@ interface SidebarRowProps {
 
 function SidebarRow({ summary, active, status, nowMs, onSwitch, onClose }: SidebarRowProps): ReactElement {
   const fields = sidebarRowFields(summary, nowMs);
-  const color = status !== null ? SESSION_STATUS_COLOR[status] : null;
   return (
+    // T2 restyle (ui-redesign-plan.md): each session is a raised card -- `bg-surface-card` over
+    // a 1px `--rule` border (elevation IS the rule, never a shadow), the ACTIVE one tinted per
+    // the state-is-tint grammar (`--tint-accent` fill + full-strength accent border). In the
+    // light twin `--surface-card` is transparent, so the same classes render Classical's
+    // bordered, unfilled cards with no per-theme branch here. The old status DOT is gone on
+    // purpose: the mockups carry session status in the header pill (`ui/StatusBar.tsx`), and the
+    // machine-readable `data-session-status` below is unchanged for Playwright.
     <li
       role="listitem"
       data-session-row={summary.id}
       data-session-active={active ? "true" : "false"}
       data-session-status={active && status !== null ? status : undefined}
       aria-current={active ? "true" : undefined}
-      className={"group flex items-center gap-1 border-l-2 " + (active ? "border-ember bg-forge-700/60" : "border-transparent hover:bg-forge-700/30")}
+      className={
+        "group flex items-start rounded-card border transition-colors duration-[var(--dur-fast)] ease-[var(--ease)] " +
+        (active ? "border-accent bg-tint-accent" : "border-rule bg-surface-card hover:border-rule-strong hover:bg-surface-well")
+      }
     >
       {/* Two visual lines from one flat row of facts (no data change -- `sidebarRowFields`'s
-          five fields are unchanged and unreordered): a narrow 256px rail has no room to show
-          time + turns + cwd + id on one line without silently truncating half of it away, which
-          a single `truncate` on the whole button used to do (this batch's own first-iteration
-          finding, caught by looking at the screenshot rather than only the passing tests). The
-          id gets its own `shrink-0` so it is NEVER the thing that disappears; the cwd is the one
-          field that legitimately can be long, so it is the one field that truncates. */}
-      <button
-        type="button"
-        onClick={onSwitch}
-        aria-pressed={active}
-        className={"min-w-0 flex-1 px-2.5 py-1.5 text-left text-sm " + (fields.closed ? "text-forge-500" : active ? "text-forge-100" : "text-forge-300")}
-      >
-        <span className="flex items-center gap-1 whitespace-nowrap">
-          {color !== null ? <span aria-hidden="true" data-status-dot={color} /> : null}
-          <span>{fields.relativeTime}</span>{" "}
-          <span>
-            {fields.turns} {fields.turns === 1 ? "turn" : "turns"}
-          </span>
-          <span className="ml-auto shrink-0 pl-1 font-mono text-xs text-forge-500">{fields.shortId}</span>
-        </span>
-        <span className="block truncate text-xs text-forge-400">
+          five fields are unchanged and unreordered), per the mockups' card anatomy: the session
+          NAME (cwd basename, the one field that legitimately can be long, so the one field that
+          truncates) over one mono metadata line `age · turns · id`. */}
+      <button type="button" onClick={onSwitch} aria-pressed={active} className="min-w-0 flex-1 px-3 py-2 text-left">
+        <span className={"block truncate font-body text-[13px] " + (fields.closed ? "text-muted" : active ? "font-semibold text-strong" : "text-body")}>
           {fields.cwd}
-          {fields.closed ? <span> (closed)</span> : null}
+          {fields.closed ? <span className="text-muted"> (closed)</span> : null}
+        </span>
+        <span className="mt-1 block truncate font-label text-[11px] text-muted">
+          {fields.relativeTime} · {fields.turns} {fields.turns === 1 ? "turn" : "turns"} · {fields.shortId}
         </span>
       </button>
       {/* No delete (gui.md §8 item 8) -- close only, and only for an OPEN session; a closed
@@ -176,7 +172,7 @@ function SidebarRow({ summary, active, status, nowMs, onSwitch, onClose }: Sideb
           type="button"
           aria-label={`close session ${fields.shortId}`}
           onClick={onClose}
-          className="mr-1.5 shrink-0 rounded-sm px-1.5 py-1 text-xs text-forge-500 opacity-0 hover:bg-forge-600 hover:text-forge-100 focus-visible:opacity-100 group-hover:opacity-100"
+          className="mt-1.5 mr-1.5 shrink-0 rounded-chip px-1.5 py-1 font-label text-[11px] text-muted opacity-0 transition-colors duration-[var(--dur-fast)] ease-[var(--ease)] group-hover:opacity-100 hover:bg-surface-well hover:text-body focus-visible:opacity-100"
         >
           close
         </button>
@@ -200,24 +196,31 @@ export interface SidebarProps {
 export function Sidebar({ sessions, activeId, activeStatus, onSwitch, onNew, onClose }: SidebarProps): ReactElement {
   const nowMs = useNowMs();
   return (
-    <nav aria-label="sessions" data-testid="sidebar" className="flex w-64 shrink-0 flex-col border-r border-forge-600 bg-forge-800">
-      {/* The wordmark: the display serif's one appearance outside a dialog title -- a classical
-          inscription for a classical name, used exactly once per screen (frontend-design skill's
-          own restraint rule). */}
-      <div className="border-b border-forge-600 px-4 py-3">
-        <span className="font-display text-lg tracking-wide text-forge-100">Hephaestus</span>
+    // The rail sits directly on the page surface with a single 1px right rule (both mockups):
+    // no fill of its own, so the hairline carries the whole separation.
+    <nav aria-label="sessions" data-testid="sidebar" className="flex w-64 shrink-0 flex-col border-r border-rule">
+      {/* The wordmark: the brand title in the display serif (`--font-display`: Source Serif 4
+          dark / Cormorant Garamond light), strong ink, the mockups' own negative tracking. */}
+      <div className="px-4 pt-5 pb-4">
+        <span className="font-display text-xl font-semibold tracking-[-0.014em] text-strong">Hephaestus</span>
       </div>
+      {/* Bordered control, `--radius-control`. The mockups draw its border at DIFFERENT weights
+          per theme -- `--rule-strong` (dark) vs the plain `--rule` hairline (light) -- and no
+          semantic token carries that split, so `light-dark()` resolves it against the
+          `color-scheme` each theme block in `index.css` already sets (Chromium-only bundle per
+          `playwright.config.ts`). Hover is the house rule: fill with the well, take the strong
+          rule, `--dur-fast`, plain ease, nothing scales or lifts. */}
       <button
         type="button"
         onClick={onNew}
-        className="mx-2 mt-2 rounded-sm border border-forge-600 bg-forge-700/50 px-3 py-1.5 text-left text-sm text-forge-100 hover:border-ember/60 hover:bg-forge-700"
+        className="mx-3 mb-4 rounded-control border border-[color:light-dark(var(--rule),var(--rule-strong))] px-3 py-2 text-center text-[13px] text-body transition-colors duration-[var(--dur-fast)] ease-[var(--ease)] hover:border-rule-strong hover:bg-surface-well"
       >
-        <span aria-hidden="true" className="mr-1 text-ember">
-          +
-        </span>
-        new session
+        + New session
       </button>
-      <ul role="list" className="forge-scroll mt-2 flex-1 overflow-y-auto">
+      {/* Mono eyebrow over the list (ClaudeDark.dc.html's `SESSIONS` micro-label): UPPERCASE is
+          reserved for exactly this register. */}
+      <div className="px-4 pb-2 font-label text-xs tracking-[0.09em] text-muted uppercase">Sessions</div>
+      <ul role="list" className="slim-scroll flex flex-1 flex-col gap-2 overflow-y-auto px-3 pb-3">
         {sortSessionsForDisplay(sessions).map((summary) => (
           <SidebarRow
             key={summary.id}
