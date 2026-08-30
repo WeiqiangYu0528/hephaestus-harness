@@ -936,6 +936,30 @@ were amended the same day, which made the interim dead code before it was writte
 resolves §12.2 and §13 Q1 — both asked for exactly this change and got it. Built in Task 10;
 `web/tests/e2e/entry.spec.ts` is the cold-load proof.)*
 
+> **Ruling: the composer is ALWAYS visible from cold load, whether or not a model/provider/
+> session exists.** This strikes the sentence above's own former implication (and this client's
+> shipped behavior through Amendment 3) that `no_workspace`/`no_provider`/`failed` — the three
+> terminal states `runtime/entry.ts`'s `entryNoticeFor` renders a sentence for — showed the
+> notice **INSTEAD OF** a transcript and composer. The notice's wording is unchanged and stays
+> on screen, above the composer; the composer itself renders live and focusable (its model chip
+> hidden, since the roster is empty in exactly these three states). Sending is not a silent
+> no-op either: it reaches no session (there is nothing to send to), so it dispatches nothing on
+> the wire, and instead the SAME notice sentence — never a second, freshly invented one for the
+> same missing fact — appears as an honest item in the transcript; the typed draft survives a
+> refusal exactly as every other refused submit's draft already did (§5.3c). This does not touch
+> the `TurnExecution`-unserved case (still `EmptyState` instead of the composer, §6.3/§8's own
+> ruling) or the disconnected composer (§8.4): both keep their own, separately-ruled behavior.
+
+*(Maintainer ruling, 2026-08-30. Found on inspection: a cold load with no provider configured —
+plausibly common, since v1 ships with no bundled provider — landed on a screen with no way to
+even attempt a message, let alone see why it was refused, which is a worse first run than the
+one Amendment 3 just fixed above it. `runtime/reducer.ts`'s `submit_turn` case and `ui/App.tsx`'s
+render branch for `entryNotice !== null` are where this is built; `web/tests/e2e/entry.spec.ts`'s
+own cold-load proof cannot reach any of the three states this ruling covers — `scripted_daemon`
+always constructs a working provider and is always given a workspace
+(`web/tests/e2e/screenshots.spec.ts`'s own recorded finding) — so this is proven at layer 1
+only, in `runtime/reducer.test.ts`.)*
+
 | Option | Verdict |
 |---|---|
 | Client sends `cwd: "."` or the daemon's guessed path | **Rejected.** The client would be asserting a fact about a filesystem it cannot see, and `session/create` records that string in `SessionStarted { cwd, … }` (`crates/events/src/journal.rs`) — a lie in the log, permanently. |
@@ -1216,6 +1240,17 @@ instinct applied to a UI. A predictable, legitimate state gets a label that tell
 calmly. Every *other* `RpcError` keeps its typed rendering with the recovery hint. And by §4.4's
 R7, none of this touches the socket: a missing provider is a domain failure, not a transport
 one.
+
+**This is a different surface from §6.1's `no_provider` entry state**, worth naming explicitly
+since both render a similar sentence: this section is a session that already exists, whose
+`turn/submit` failed `-32005` — the composer was already live and stays live, and the notice
+lands as an ordinary chat item beside it. §6.1's `no_provider` is the earlier case, an empty
+`models/list` roster before any session could be created at all — through 2026-08-30 that
+terminal state showed the notice **instead of** a composer; the maintainer ruling recorded in
+§6.1 struck that, so a submit attempted there now also renders inline rather than having nowhere
+to go. The two notices are deliberately worded differently (never sharing a sentence, §6's own
+"two missing facts never share a sentence" rule) precisely because they name different facts: one
+missing model, one missing session.
 
 ### 8.2 One turn at a time
 

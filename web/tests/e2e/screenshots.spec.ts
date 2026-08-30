@@ -131,4 +131,13 @@ test.describe("design screenshots", () => {
   // is non-null, so the same CSS covers all four sentences identically -- there is only one
   // component here to have looked at, and no honest way to force a real daemon into that state
   // from this harness without a Rust change (banned this batch).
+  //
+  // Still true after the maintainer ruling (2026-08-30, `docs/design/web-client.md` §6.1): the
+  // three terminal entry states now render a live composer BESIDE this same notice rather than
+  // instead of one (`ui/App.tsx`'s `entryNotice !== null` branch), and a submit attempted there
+  // pushes the identical sentence into the transcript as an honest chat item
+  // (`runtime/reducer.ts`'s `submit_turn` case) -- but this harness still has no way to get a
+  // real `scripted_daemon` into `no_workspace`/`no_provider`/`failed` in the first place, so that
+  // whole flow stays proven at layer 1 only (`runtime/reducer.test.ts`'s own
+  // "submit_turn in a terminal entry state" describe block), not here.
 });

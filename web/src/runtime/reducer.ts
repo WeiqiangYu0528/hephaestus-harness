@@ -1356,7 +1356,23 @@ export function update(state: AppState, event: AppEvent): [AppState, Effect[]] {
         return [applied, []];
       }
       if (state.entry.kind !== "ready") {
-        return [applied, []]; // no session yet -- the composer should not be visible either.
+        // Maintainer ruling (2026-08-30): the composer is ALWAYS visible from cold load, so a
+        // submit reaching this branch is no longer unreachable in practice the way the old
+        // comment here ("the composer should not be visible either") assumed -- it now has to
+        // decide honestly rather than stay silent. `entryNoticeFor` already renders exactly one
+        // sentence for each of the three TERMINAL entry states (`no_workspace`/`no_provider`/
+        // `failed`) and `null` for every in-flight one (`idle`/`awaiting_*`) -- so this reuses
+        // that SAME sentence verbatim (never a second, freshly-invented wording for the same
+        // missing fact, Global Constraint 10) as a `notice` chat item when there is one, and
+        // stays the prior silent no-op when there is not (an in-flight state has a session
+        // arriving imminently, which is not this ruling's concern). No `pushPendingEcho` runs
+        // either way, so `ui/Composer.tsx`'s own accept/refuse signal
+        // (`state.chat.tailIsPendingEcho`) reports a refusal and the typed draft survives.
+        const notice = entryNoticeFor(state.entry);
+        if (notice !== null) {
+          state.chat.push({ kind: "notice", text: notice.sentence });
+        }
+        return [applied, []]; // no session yet -- nothing to send.
       }
       const session = state.entry.summary.id;
 

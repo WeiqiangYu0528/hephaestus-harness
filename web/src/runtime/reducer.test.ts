@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 
 import type { Connected } from "./connection";
+import { entryNoticeFor } from "./entry";
 import {
   approvalsServed,
   attemptsOf,
@@ -205,6 +206,53 @@ describe("update", () => {
         body: { method: "turn/submit", params: { session: sessionId("s1"), content: [{ type: "text", text: "hello" }] } },
       },
     ]);
+  });
+
+  // Maintainer ruling (2026-08-30): the composer is ALWAYS visible from cold load, including
+  // the three terminal entry states that used to render `EmptyState` INSTEAD of it
+  // (`ui/App.tsx`). Submitting in one of those states can reach no session at all, so it
+  // dispatches nothing on the wire -- but it must not go on being a silent no-op either
+  // (that was the old, now-superseded behavior for `entry.kind !== "ready"`): an honest item
+  // lands in the transcript, reusing `runtime/entry.ts`'s OWN sentence for the state verbatim
+  // (Constraint 10: never a second, freshly-invented wording for the same missing fact), and
+  // the composer's draft survives (`state.chat.tailIsPendingEcho` sees no pending echo here,
+  // which is `ui/Composer.tsx`'s own signal to keep the typed text -- no new plumbing needed).
+  describe("submit_turn in a terminal entry state (maintainer ruling 2026-08-30): zero wire effects, one honest chat item reusing entry.ts's own sentence, nothing echoed", () => {
+    it("no_provider", () => {
+      const state: AppState = { ...readyState(), entry: { kind: "no_provider" } };
+      const [after, effects] = update(state, { type: "submit_turn", text: "hello" });
+      expect(effects).toEqual([]);
+      expect(after.chat.tailIsPendingEcho("hello")).toBe(false);
+      expect(after.chat.items()).toEqual([
+        { kind: "notice", text: entryNoticeFor({ kind: "no_provider" })?.sentence },
+      ]);
+    });
+
+    it("no_workspace -- its own distinct sentence, never sharing wording with no_provider's", () => {
+      const state: AppState = { ...readyState(), entry: { kind: "no_workspace" } };
+      const [after, effects] = update(state, { type: "submit_turn", text: "hello" });
+      expect(effects).toEqual([]);
+      expect(after.chat.tailIsPendingEcho("hello")).toBe(false);
+      const expectedSentence = entryNoticeFor({ kind: "no_workspace" })?.sentence;
+      expect(after.chat.items()).toEqual([{ kind: "notice", text: expectedSentence }]);
+      expect(expectedSentence).not.toEqual(entryNoticeFor({ kind: "no_provider" })?.sentence);
+    });
+
+    it("failed -- names the same detail entryNoticeFor renders", () => {
+      const state: AppState = { ...readyState(), entry: { kind: "failed", detail: "boom" } };
+      const [after, effects] = update(state, { type: "submit_turn", text: "hello" });
+      expect(effects).toEqual([]);
+      expect(after.chat.items()).toEqual([
+        { kind: "notice", text: entryNoticeFor({ kind: "failed", detail: "boom" })?.sentence },
+      ]);
+    });
+
+    it("a non-terminal in-flight entry state (e.g. awaiting_models) stays a silent no-op -- unaffected by this ruling", () => {
+      const state: AppState = { ...readyState(), entry: { kind: "awaiting_models" } };
+      const [after, effects] = update(state, { type: "submit_turn", text: "hello" });
+      expect(effects).toEqual([]);
+      expect(after.chat.items()).toEqual([]);
+    });
   });
 
   // T14 REPLACES the old T10 refusal with real queue semantics (coordinator addendum item 3):

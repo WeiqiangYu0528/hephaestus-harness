@@ -152,6 +152,32 @@ export function App({ store }: AppProps): ReactElement {
     return true;
   }
 
+  // Maintainer ruling (2026-08-30): the composer is ALWAYS visible from cold load, whether or
+  // not a model/provider/session exists -- superseding the prior behavior where `entryNotice`
+  // being non-null (the three TERMINAL entry states, `no_workspace`/`no_provider`/`failed`)
+  // rendered `EmptyState` INSTEAD of this component. Built once, shared by both branches of the
+  // `entryNotice` split below: `running`/`canStop`/`turnRunningSince` all read `false`/`null` in
+  // practice here (no session exists, so `submit_turn`'s own guard in `runtime/reducer.ts` never
+  // lets `turn` leave `"idle"`), but this reuses the SAME selectors the ready branch always used
+  // rather than hand-rolling a second "known idle" shape -- one composer construction, not two
+  // slightly different ones. `models`/`currentModelName` are already `[]`/`""` above whenever
+  // `entry.kind !== "ready"` (Constraint 2's own row this file's own comment already explains),
+  // so `ModelChip` renders nothing for exactly the "model chip hidden since roster empty" half
+  // of the ruling with no extra branching needed here.
+  const composer = (
+    <Composer
+      running={turnIsRunning(state)}
+      canStop={canStopButton(state)}
+      turnRunningSince={state.turnRunningSince}
+      onSubmit={handleSubmit}
+      onInterrupt={() => store.dispatch({ type: "interrupt_turn" })}
+      onAttachImage={(image) => store.dispatch({ type: "paste_image", ...image })}
+      models={models}
+      currentModelName={currentModelName}
+      onSwitchModel={modelChip.onSwitchModel}
+    />
+  );
+
   return (
     // The shell: a fixed-height column (banners on top) over a two-pane row (the always-visible
     // session rail, then the active workbench). `min-h-0` on every flex ancestor down to the
@@ -171,7 +197,22 @@ export function App({ store }: AppProps): ReactElement {
           {statusOpen ? <StatusPopover connected={state.connected} onClose={() => setStatusOpen(false)} /> : null}
           {helpOpen ? <ShortcutSheet onClose={() => setHelpOpen(false)} /> : null}
           {entryNotice !== null ? (
-            <EmptyState notice={entryNotice} />
+            // Maintainer ruling (2026-08-30), superseding the prior "EmptyState INSTEAD of the
+            // composer" behavior for these three TERMINAL entry states (`no_workspace`/
+            // `no_provider`/`failed`, the only ones `entryNoticeFor` renders a sentence for --
+            // `idle`/`awaiting_*` fall to the OTHER branch below, unaffected by this ruling,
+            // exactly as before). The notice's own wording is untouched (pinned by
+            // `runtime/entry.test.ts`) and stays visible in the transcript area, ABOVE the
+            // composer; `Transcript` renders alongside it so the honest `notice` chat item a
+            // refused submit pushes (`runtime/reducer.ts`'s own `submit_turn` branch for
+            // `entry.kind !== "ready"`) has somewhere to land instead of vanishing into a state
+            // nothing ever reads. No `ApprovalTakeover` branch here: an approval cannot exist
+            // without a session, and none of these three states has one.
+            <>
+              <EmptyState notice={entryNotice} compact />
+              <Transcript items={state.chat.items()} imageContext={imageContext} />
+              {composer}
+            </>
           ) : (
             <>
               <Transcript items={state.chat.items()} imageContext={imageContext} />
@@ -181,19 +222,11 @@ export function App({ store }: AppProps): ReactElement {
                 // alongside `ApprovalTakeover`.
                 <ApprovalTakeover pending={pending} queuedCount={state.approvals.length - 1} onDecide={decide} />
               ) : noComposerNotice !== null ? (
+                // Out of this ruling's scope (the maintainer's own fence): `TurnExecution`
+                // unserved still renders `EmptyState` INSTEAD of the composer, unchanged.
                 <EmptyState notice={noComposerNotice} />
               ) : (
-                <Composer
-                  running={turnIsRunning(state)}
-                  canStop={canStopButton(state)}
-                  turnRunningSince={state.turnRunningSince}
-                  onSubmit={handleSubmit}
-                  onInterrupt={() => store.dispatch({ type: "interrupt_turn" })}
-                  onAttachImage={(image) => store.dispatch({ type: "paste_image", ...image })}
-                  models={models}
-                  currentModelName={currentModelName}
-                  onSwitchModel={modelChip.onSwitchModel}
-                />
+                composer
               )}
             </>
           )}
