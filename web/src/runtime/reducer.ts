@@ -1097,6 +1097,29 @@ export function update(state: AppState, event: AppEvent): [AppState, Effect[]] {
         const afterTurn = { ...applied, turn: "idle" as const, lastRequestFailed };
         const queued = state.queuedSubmit;
         if (queued === null) {
+          // Coordinator finding (live-Ollama drive, 2026-08-30), corrected 2026-08-30: the
+          // sidebar's turn count never updated after a finished turn. The FIRST fix tried to
+          // trigger this refresh off the `TurnEnded` journal event itself (`stream_event`'s own
+          // `turn_ended` arm, below) -- but the real event sequence streams `TurnEnded` BEFORE
+          // this very `turn/submit` reply, while `state.turn` is still `"running"`:
+          // `isOrdinarySlotBusy` (gated on that field) reads the slot as busy at that instant, so
+          // that guard skipped EVERY turn this client itself submitted -- only ever firing for a
+          // bystander's `TurnEnded` (this client's own slot genuinely idle), a real but narrower
+          // case, proven live by the coordinator driving the real app and kept below. The slot
+          // actually frees HERE, on this reply, so this is where the trigger belongs. Reuses the
+          // exact same `session/list` request and `awaiting_refresh_sessions` pendingIntent
+          // tracking `advanceIntent`'s own `awaiting_close` arm already sends, so the reply lands
+          // through that already-tested path rather than a second one. A queued line (checked
+          // above this comment, via `queued === null`) wins over this refresh -- the drain
+          // re-occupies the slot the instant it dispatches, and this refresh must not also try to
+          // use it. Skipped when there is no active session left to refresh (`entry.kind !==
+          // "ready"`, e.g. this reply landing after a session close raced it).
+          if (state.entry.kind === "ready") {
+            return [
+              { ...afterTurn, pendingIntent: { kind: "awaiting_refresh_sessions" } },
+              requestEffects([{ method: "session/list", params: { limit: 50, cwd: null, hidden: "exclude" } }]),
+            ];
+          }
           return [afterTurn, []];
         }
         // THE DRAIN (`app.rs:1295-1330`, Task 14): dispatched DIRECTLY here, never by
@@ -1206,19 +1229,20 @@ export function update(state: AppState, event: AppEvent): [AppState, Effect[]] {
               ]),
             );
           } else if (
-            // Coordinator finding (live-Ollama drive, 2026-08-30): the sidebar's turn count
-            // never updated after a finished turn -- `AppState.sessions` (the sidebar's own
-            // source of truth) is only ever refreshed by a switch/close/new chain, never by a
-            // turn simply finishing, so an active session's row kept reading a stale count until
-            // the human happened to navigate. Fixed here, on the SAME journal frame the drain
-            // above already reacts to, rather than a new event -- but ONLY when the drain above
-            // did NOT just fire (never race it: a drained `turn/submit` re-occupies the slot the
-            // instant it is dispatched, and this refresh must not also try to use it) and the
-            // ordinary slot is genuinely free (`isOrdinarySlotBusy`, the same check every other
-            // switch/new/model/close action in this file already gates on) -- a turn ending on
-            // one session while THIS client is mid-chain on another, or still has its own
-            // `turn/submit` outstanding, means a fresher list is not this reducer's to fetch
-            // right now. Also gated to the ACTIVE session by `event.event.session`: a stray
+            // Coordinator finding (live-Ollama drive, 2026-08-30), corrected 2026-08-30: the
+            // sidebar's turn count went stale after a finished turn -- `AppState.sessions` is
+            // only ever refreshed by a switch/close/new chain, never by a turn simply finishing.
+            // The FIRST fix put the trigger here, keyed on `!isOrdinarySlotBusy(state)`, meaning
+            // to cover every `TurnEnded` for the active session. Proven wrong by the coordinator
+            // driving the real app: for THIS client's OWN turn, `TurnEnded` streams BEFORE the
+            // `turn/submit` reply that frees the slot, so `state.turn` is still `"running"` right
+            // here and `isOrdinarySlotBusy` reads busy -- the guard below skips every real turn
+            // this client itself submitted. The own-turn trigger now lives in `rpc_reply`'s
+            // `turn === "running"` branch above (where the slot actually frees). What remains
+            // reachable HERE, and correctly so, is the BYSTANDER case: another client's turn
+            // ending on the session THIS tab has open, while this tab's own slot is genuinely
+            // idle (no submit of its own in flight) -- a real fan-out scenario this branch costs
+            // nothing to keep. Also gated to the ACTIVE session by `event.event.session`: a stray
             // `TurnEnded` naming a session other than the one on screen must not spend this
             // client's one ordinary slot refreshing a list nothing on screen needs yet.
             //
