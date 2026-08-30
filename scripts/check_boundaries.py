@@ -249,6 +249,23 @@ WEB_EXTERNAL: dict[str, set[str]] = {
     # fonts.googleapis.com request is allowed anywhere in `web/src`. `dependencies`, not
     # `devDependencies`: `main.tsx` imports their CSS at runtime, in the shipped bundle
     # (Vite inlines the @font-face rules and copies the woff2 files into `web/dist`).
+    # `react-markdown` + `remark-gfm` (web-client.md §11.2, reopened 2026-08-30): the maintainer's
+    # own screenshot evidence showed `**Ingest**`/`` `raw/` ``/`- ` rendering as literal
+    # punctuation in assistant prose -- a legibility bug the old "markdown is not rendered in v1"
+    # ruling did not anticipate. `dependencies`, not `devDependencies`: `ui/Markdown.tsx` imports
+    # both at runtime, in the shipped bundle. Chosen over hand-rolling a GFM subset parser for the
+    # same reason `anser` was chosen over hand-rolling ANSI parsing (web-client.md §11.2): this is
+    # a well-tested, standard library, not a security-sensitive parser this repo should own.
+    # `react-markdown` renders to React ELEMENTS (never through an HTML string/innerHTML sink --
+    # Global Constraint 22 stays true), and its default behaviour DROPS literal HTML found in the
+    # markdown source rather than rendering it -- no `rehype-raw` plugin is installed anywhere,
+    # so that property holds; `ui/Markdown.test.ts` pins it directly. `remark-gfm` is the one
+    # plugin wired in, for the GFM subset (tables/strikethrough/task-lists/autolinks) the task
+    # asks for. WHAT IT COSTS (`npm install` at add time): 97 packages, entirely the
+    # unified/remark/rehype/mdast/hast ecosystem both packages are built on (`unified`,
+    # `remark-parse`, `remark-rehype`, `mdast-util-to-hast`, `hast-util-to-jsx-runtime`,
+    # `micromark-extension-gfm`, ...) -- no HTML parser, no `dangerouslySetInnerHTML`, nothing
+    # that touches Global Constraint 22's ban.
     "dependencies": {
         "react",
         "react-dom",
@@ -256,6 +273,8 @@ WEB_EXTERNAL: dict[str, set[str]] = {
         "@fontsource/source-serif-4",
         "@fontsource/cormorant-garamond",
         "@fontsource/lora",
+        "react-markdown",
+        "remark-gfm",
     },
     "devDependencies": {
         "typescript",

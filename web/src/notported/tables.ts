@@ -19,12 +19,18 @@ import { ALL_TUI_AFFORDANCES } from "./affordances";
 import type { TuiAffordance } from "./affordances";
 
 /** PROVENANCE: NONE -- not a measured value, a closed list walked from tui-crate.md §5.3/§5.5/
- * §5.1/§5.2/§5.8 and web-client.md §9's own two tables (this file's header doc). Twenty-eight
+ * §5.1/§5.2/§5.8 and web-client.md §9's own two tables (this file's header doc). Twenty-nine
  * of the forty-five affordances (batch E8 added `key:overlay-d-delete` to `NOT_PORTED` below,
  * widening the denominator without touching this table): the twenty-six web-client.md §9 names
  * directly, plus the mouse-support inversion (§9: "the inversion row is included, labelled as
  * one"), plus `/model` moved in from `NOT_PORTED` per Amendment 3 (see this file's own header
- * doc). Each value names the web form -- the SAME column §9's own table carries. */
+ * doc), plus `behavior:streaming-markdown` moved in from `NOT_PORTED` 2026-08-30 (a SECOND
+ * inversion, same shape as mouse-support: tui-crate.md §5.5 still defers the TUI's own markdown
+ * rendering, `crates/tui` is untouched by this change, but web-client.md §11.2's OTHER reason
+ * for the web client's own non-rendering -- "it is the HTML sink §7.3 S6 removes" -- turned out
+ * to be avoidable, not inherent: `react-markdown` renders to React elements with no raw-HTML
+ * plugin installed, so §7.3 S6 stays true without markdown staying unrendered). Each value names
+ * the web form -- the SAME column §9's own table carries. */
 export const PORTED = {
   // --- generated slash commands (5 of the 11 -- the rest are NOT_PORTED below) ---
   "/sessions": "the always-visible sidebar, §6.2",
@@ -61,15 +67,24 @@ export const PORTED = {
   // such cost, so pointer interaction is ported here, with the TUI's own reasoning named so a
   // reader can see it was checked, not skipped).
   "behavior:mouse-support": "ordinary pointer interaction (click, drag-select, native copy) works throughout -- the TUI defers this because mouse capture there breaks terminal-native select-and-copy (tui-crate.md §5.5); a browser pays no such cost",
+  // The second inversion (web-client.md §11.2, reopened 2026-08-30): assistant/streaming prose
+  // now renders GFM markdown via `react-markdown`+`remark-gfm` (`ui/Markdown.tsx`), with no
+  // raw-HTML plugin installed -- so it renders to React elements, never through an HTML string,
+  // and Global Constraint 22's "no HTML sink" ban stays exactly as true as it was when nothing
+  // was rendered at all. `crates/tui` is untouched; the TUI's own `tui-crate.md §5.5` deferral
+  // (rendering machinery for bursty streaming events) still stands on the TUI side.
+  "behavior:streaming-markdown":
+    "assistant/streaming prose renders GFM markdown (bold/italic/inline code/fenced code/lists/headings/links/blockquotes/tables) via react-markdown+remark-gfm, `ui/Markdown.tsx` -- no raw-HTML plugin is installed, so Global Constraint 22's ban on an HTML sink stays true; user turns and origin notes are unaffected (still plain text). tui-crate.md §5.5 still defers the TUI's OWN markdown rendering -- unlike `/model`, this is an inversion like `behavior:mouse-support`, not an expired row",
 } as const satisfies Partial<Record<TuiAffordance, string>>;
 
 /** PROVENANCE: NONE -- not a measured value, a closed list; same source as `PORTED` above.
- * Seventeen of the forty-five affordances: web-client.md §9's seventeen rows, minus `/model`
- * (moved to `PORTED` above), plus `key:overlay-d-delete` (batch E8, gui.md §8 item 8's UI
- * half -- the TUI overlay's new `d` = hide key, deliberately NOT ported per gui.md §133's
- * ruling). Each value is the REASON -- never empty (`tables.test.ts`'s own runtime assertion),
- * because an empty string would be a row without one (Task 17's own text, quoting gui.md §4.3:
- * "turns drift into a reviewed decision"). */
+ * Sixteen of the forty-five affordances: web-client.md §9's seventeen rows, minus `/model`
+ * (moved to `PORTED` above) and minus `behavior:streaming-markdown` (moved to `PORTED` above,
+ * 2026-08-30 -- see that table's own comment), plus `key:overlay-d-delete` (batch E8, gui.md §8
+ * item 8's UI half -- the TUI overlay's new `d` = hide key, deliberately NOT ported per gui.md
+ * §133's ruling). Each value is the REASON -- never empty (`tables.test.ts`'s own runtime
+ * assertion), because an empty string would be a row without one (Task 17's own text, quoting
+ * gui.md §4.3: "turns drift into a reviewed decision"). */
 export const NOT_PORTED = {
   // --- generated slash commands (6 of the 11) ---
   "/context": "inspector, not in gui.md §1.4's slice",
@@ -98,7 +113,6 @@ export const NOT_PORTED = {
   // reason string itself, so this row cannot silently keep being true once virtualisation
   // lands -- a reader (or a future task) sees the condition, not just the current verdict.
   "behavior:search-in-scrollback": "the browser's own find works on the rendered transcript -- while v1 does not virtualise. If virtualisation lands, this row's reason expires and the row must be re-decided (spec §13 Q6)",
-  "behavior:streaming-markdown": "plain text with pre-wrap, per §11.2 -- and it removes the HTML sink §7.3 S6 bans (Global Constraint 22)",
 } as const satisfies Record<Exclude<TuiAffordance, keyof typeof PORTED>, string>;
 
 /** The runtime belt to the type-level `Exclude`/`Record` brace above (Global Constraint 16(d)'s

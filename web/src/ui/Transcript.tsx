@@ -26,6 +26,7 @@ import type { AnsiLine, ChatImage, ChatItem } from "../runtime/store";
 import { escapedNoticeFor, renderAnsi, sanitize, turnNoteText } from "../runtime/store";
 import type { BlobHash } from "../wire/generated/BlobHash";
 import type { ShadowCause } from "../wire/generated/ShadowCause";
+import { Markdown } from "./Markdown";
 import { ToolCard } from "./ToolCard";
 
 /** Task 12 (spec §7.3): assistant/user message text is `prose` -- S1/S3(-ZWJ) still apply (a
@@ -42,6 +43,36 @@ function ProseText({ text }: { readonly text: string }): ReactElement {
   return (
     <>
       <AnsiText text={safe} />
+      {notice !== null ? (
+        <p role="note" data-sanitize-flag="escaped">
+          {notice}
+        </p>
+      ) : null}
+    </>
+  );
+}
+
+/** Markdown rendering (web-client.md §11.2, reopened 2026-08-30) is ASSISTANT-ONLY: this is the
+ * one caller of `Markdown.tsx`, used for `assistant`/`streaming` text and (`ThinkingBlock` below)
+ * the thinking preview -- never for `user`/`origin_note`, which keep the plain `ProseText` above
+ * verbatim, on purpose ("what you typed is what you see" -- `Markdown.tsx`'s own header doc).
+ *
+ * ANSI/markdown routing: `sanitize`'s `prose` profile leaves `ESC` (U+001B) untouched (this
+ * file's own `ProseText` doc, and `sanitize.ts`'s header doc on why -- `renderAnsi` owns `ESC`
+ * downstream). If the sanitized text still contains one, this renders through the EXISTING,
+ * already-tested `AnsiText`/`renderAnsi` path, completely unchanged -- markdown parsing never
+ * touches ANSI-bearing text. Only when no `ESC` survives does this reach for `Markdown`. This is
+ * a deliberate either/or, not a best-effort fallback: `ansi.ts`'s header doc already establishes
+ * that "provider text" is one of the two things `anser` exists for, and a real color/cursor
+ * escape sequence is far likelier to look like line noise inside a markdown fence than to BE
+ * intentional GFM syntax -- so the two parsers are kept off the same text rather than composed. */
+function AssistantProseText({ text }: { readonly text: string }): ReactElement {
+  const { text: safe, flags } = sanitize(text, "prose");
+  const notice = escapedNoticeFor(flags);
+  const hasAnsiEscape = safe.includes("\u001b");
+  return (
+    <>
+      {hasAnsiEscape ? <AnsiText text={safe} /> : <Markdown text={safe} />}
       {notice !== null ? (
         <p role="note" data-sanitize-flag="escaped">
           {notice}
@@ -164,7 +195,7 @@ function ThinkingBlock({ text }: { readonly text: string }): ReactElement {
         ⌄ thought
       </span>
       <div className="text-[13px] leading-[1.7] text-muted">
-        <ProseText text={text} />
+        <AssistantProseText text={text} />
       </div>
     </div>
   );
@@ -214,7 +245,7 @@ function buildRenderers(context: ImageRenderContext): Renderers {
       <div role="listitem" data-chat-kind="assistant" className="flex flex-col gap-2.5">
         {item.thinking.length > 0 ? <ThinkingBlock text={item.thinking} /> : null}
         <div className={PROSE}>
-          <ProseText text={item.text} />
+          <AssistantProseText text={item.text} />
         </div>
         <ChatImages images={item.images} context={context} />
       </div>
@@ -224,7 +255,7 @@ function buildRenderers(context: ImageRenderContext): Renderers {
         {item.thinking.length > 0 ? <ThinkingBlock text={item.thinking} /> : null}
         {item.text.length > 0 ? (
           <div className={PROSE}>
-            <ProseText text={item.text} />
+            <AssistantProseText text={item.text} />
           </div>
         ) : (
           // The streaming cursor: a plain accent block, breathing via opacity only -- the

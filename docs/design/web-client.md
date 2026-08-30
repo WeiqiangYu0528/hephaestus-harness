@@ -1163,7 +1163,7 @@ session ids, and every error message. **Profile `prose`** — assistant and user
 | S3 | **In `prose`, U+200D is preserved when it joins two Extended_Pictographic codepoints**, and escaped otherwise | `prose` only | Emoji ZWJ sequences are legitimate in a chat message and mangling them is a real cost; in a `bash` argument there is no such case |
 | S4 | **Tabs render as a visible glyph plus their width; `\r` and every C0 control other than `\n` are escaped** | both | `:207` names tab padding directly. In HTML, default whitespace handling *collapses* tabs — the browser hides them the way a terminal's tab stops did |
 | S5 | **Look-alike characters are flagged, never rewritten.** In `strict`, any non-ASCII codepoint is highlighted and the panel shows one line: "this text contains characters that are not plain ASCII — check them before allowing" | `strict` | `:533`'s "look-alike quote characters." Rewriting `“` to `"` would change what is approved. A confusables table was considered and rejected as a data dependency with a maintenance burden for a marginal precision gain over "highlight the non-ASCII"; a legitimately accented filename gets one highlight and one line, resolved at a glance |
-| S6 | **No HTML sink exists.** `dangerouslySetInnerHTML` is banned by lint; markdown is not rendered in v1 (§11.2); ANSI is parsed to *data* and rendered as React elements, never through an HTML conversion (§11.2) | everywhere | The `prose` profile is not an XSS boundary — React's escaping is — but removing the sink entirely means there is no boundary to get wrong |
+| S6 | **No HTML sink exists.** `dangerouslySetInnerHTML` is banned by lint; assistant markdown renders via `react-markdown`+`remark-gfm` straight to React elements, with no raw-HTML plugin installed, so literal HTML in the source is dropped rather than rendered (§11.2, reopened 2026-08-30); ANSI is parsed to *data* and rendered as React elements, never through an HTML conversion (§11.2) | everywhere | The `prose` profile is not an XSS boundary — React's escaping is — but removing the sink entirely means there is no boundary to get wrong |
 | S7 | **Nothing in an approval is truncated by the sanitizer.** It only escapes and flags; length is the renderer's problem and the renderer scrolls (§7.2) | `strict` | server-crate.md §6.4.5a: "what a human approves and what runs must be the same text" |
 
 > **Ruling: the approval panel accepts only branded `Sanitized` strings.** `type Sanitized =
@@ -1381,7 +1381,8 @@ for the same purpose (§13 Q6).
 The initial table, walked from tui-crate.md §5.3's command list, §5.5's deferral list, and
 §5.1/§5.2/§5.8's affordances.
 
-**Ported (28 of the 44 affordances, with their web form):**
+**Ported (29 of the 45 affordances, with their web form — updated 2026-08-30, streaming
+markdown moved in from Not ported below):**
 
 | TUI affordance | Web form |
 |---|---|
@@ -1412,8 +1413,9 @@ The initial table, walked from tui-crate.md §5.3's command list, §5.5's deferr
 | token totals from `Metric` | status bar |
 | capability gating, both directions (§4, §10) | §7.4 |
 | the no-provider notice (§5.7) | §8.1 |
+| streaming markdown rendering (§5.5) | assistant/streaming prose renders GFM markdown via `react-markdown`+`remark-gfm`, §11.2 — **moved here from the not-ported table on 2026-08-30**, a second inversion alongside mouse-support below: `crates/tui` still defers its own markdown rendering (tui-crate.md §5.5), but the web client's own reason not to — "it is the HTML sink §7.3 S6 removes" — no longer holds |
 
-**Not ported (16 rows, each with its reason — this is the committed table's content):**
+**Not ported (15 rows, each with its reason — this is the committed table's content):**
 
 | TUI affordance | Reason |
 |---|---|
@@ -1431,7 +1433,6 @@ The initial table, walked from tui-crate.md §5.3's command list, §5.5's deferr
 | configurable themes (§5.5) | one deliberate palette first (design.md 1.7). The palette follows `prefers-color-scheme`; that is not a theme system |
 | split panes (§5.5) | design.md 4.4's linear ruling and gui.md §4.4; §3.6 makes it pointless before concurrent turns exist |
 | search in scrollback (§5.5) | the browser's own find works on the rendered transcript — *while v1 does not virtualise*. If virtualisation lands, this row's reason expires and the row must be re-decided (§13 Q6) |
-| streaming markdown rendering (§5.5) | plain text with `pre-wrap`, per §11.2 — and it removes the HTML sink §7.3 S6 bans |
 | bracketed paste | terminal-only concept |
 
 **One deferral inverts, and the inversion is a row too:** tui-crate.md §5.5 defers mouse support
@@ -1439,6 +1440,14 @@ because "mouse capture also breaks terminal-native select-and-copy, a real cost 
 today." A browser is a pointer device and has no such cost, so pointer interaction is **ported**
 — it appears in the ported table with the TUI deferral named, so a reader can see the reasoning
 was checked rather than skipped.
+
+**A second inversion landed 2026-08-30, same shape:** tui-crate.md §5.5 also defers streaming
+markdown rendering in the TUI, and `crates/tui` is untouched here — that deferral still stands
+on the TUI side. But the web client's OWN separate reason for not rendering markdown (§11.2's
+"it is the HTML sink §7.3 S6 removes") turned out to be a property of a naive implementation,
+not of markdown itself: `react-markdown` renders straight to React elements, no HTML string
+involved, so §7.3 S6 stays true. The row moved to the ported table for that reason, with the
+TUI's own still-standing deferral named right there in the row, exactly like mouse-support's.
 
 ---
 
@@ -1720,11 +1729,29 @@ Two consequences of having no emulator, stated rather than discovered:
   sequences (`\x1b[A`, `\x1b[2K`, …) are stripped and **counted**, with one line appended when
   any were: "this output used terminal cursor control; the rendering is approximate." Honest
   about the tradeoff gui.md §7.5 chose, rather than silently mangling.
-- **Markdown is not rendered in v1.** tui-crate.md §5.5 deferred streaming markdown ("rendering
-  machinery for events that arrive in a burst"); the events no longer arrive in a burst, but the
-  other two reasons stand: it is not in gui.md §1.4's slice, and it is the HTML sink §7.3 S6
-  removes. Assistant text renders as plain text with `pre-wrap`, and fenced blocks get monospace
-  styling by detection alone — no parser, no markup.
+- **Markdown renders in assistant prose, since 2026-08-30 — this bullet's own ruling reopened.**
+  tui-crate.md §5.5 deferred streaming markdown ("rendering machinery for events that arrive in a
+  burst"); the events no longer arrive in a burst, and the second reason — "it is the HTML sink
+  §7.3 S6 removes" — turned out to be broader than it needed to be. `react-markdown` (+
+  `remark-gfm`) renders GFM markdown straight to React elements; no `rehype-raw`/
+  `allowDangerousHtml` is wired in anywhere, so literal HTML in the source is dropped, not
+  rendered, and §7.3 S6's ban on an HTML sink stays exactly as true as when nothing was rendered
+  at all. The prompting evidence was concrete, not aesthetic: assistant replies showing
+  `**Ingest**`/`` `raw/` ``/literal `- ` list markers as punctuation, because "not in gui.md
+  §1.4's slice" had never been re-examined once markdown became legible failure rather than a
+  deferred nicety.
+  >
+  > **Ruling: assistant and streaming prose render GFM markdown** (bold, italic, inline code,
+  > fenced code, lists, headings, links, blockquotes, tables) **from the sanitized text** —
+  > `projection/sanitize.ts`'s own `⟨U+xxxx⟩` escape markers pass through as ordinary characters,
+  > since the markdown parser never re-interprets them. **User messages and origin notes are
+  > unaffected** — they keep rendering as plain text, deliberately: "what you typed is what you
+  > see" is the point of a user's own turn. Prose that still carries a raw `ESC` (U+001B) after
+  > sanitization keeps the existing `anser`/ANSI rendering path unchanged instead of markdown —
+  > the two parsers are never run over the same text, since a real terminal escape is far more
+  > likely to look like noise inside a markdown fence than to be intentional GFM syntax. Tool
+  > output (§11.2's own `ToolCard` wells) is untouched by any of this: it stays `strict`-profile,
+  > ANSI-only, exactly as this section already ruled.
 
 ### 11.3 No image *fetching* — and the prediction that inverted
 
