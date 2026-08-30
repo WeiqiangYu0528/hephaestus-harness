@@ -25,6 +25,7 @@ use hephaestus_events::{
     SystemPrompt, Timestamp, ToolCallId, ToolCallRef, TurnId, TurnTrigger, UserMessage, UserOrigin,
 };
 use hephaestus_gateway::auth::Secret;
+use hephaestus_gateway::client;
 use hephaestus_gateway::config as gateway_config;
 use hephaestus_gateway::registry as gateway_registry;
 use hephaestus_protocol::EventDraft;
@@ -1175,4 +1176,547 @@ fn gui_recovers_from_a_genuinely_stale_registry_record() {
         url.contains(&fresh_record.secret),
         "the URL gui printed must carry the FRESH daemon's secret, not the stale one: {url:?}"
     );
+}
+
+// =============================================================================================
+// Bare `hephaestus` attaches to the daemon (gateway-crate.md §8.3, gui.md §8 item 6; gateway
+// plan Task 18). Same "shelling out to the real binary" reasoning as the `serve --listen`/`gui`
+// sections above: `run_attach`/`version_gate` are private to the `[[bin]]` target — their own
+// decision-shaped unit tests live in `main.rs`'s own `#[cfg(test)]` module instead (that file's
+// `version_gate_*` tests, and the extended `no_daemon_flag`/`flag_scans_ignore_a_leading_verb`
+// tests). What only the REAL compiled binary can prove is exercised here: that a bare
+// `hephaestus` really does discover-or-start-then-attach over a real socket, that `--no-daemon`
+// really takes the old pipe path with no registry side effect at all, and that a stale/foreign/
+// version-mismatched record is handled exactly as the failure table says.
+//
+// None of the tests below drive the interactive TUI itself — this workspace has no pty
+// dependency (see the coordinator's own note on this task), and `hephaestus_tui::run` performs
+// its handshake and `models/list` fetch BEFORE it ever calls
+// `crossterm::terminal::enable_raw_mode` (`crates/tui/src/lib.rs`), so whether that call
+// succeeds in whatever environment runs this suite is not something these tests need to know
+// either way: `run_attach`'s discover-or-start-then-version-gate decision is already fully made,
+// and its registry side effects are already durable, before a socket is ever opened. Every
+// invocation that could reach that call is deadline-guarded
+// (`wait_with_deadline_or_kill`) rather than waited on unbounded, so a `crossterm` success in
+// some environment turns into a clean, bounded test outcome instead of a hang; the ones that are
+// guaranteed BY CONSTRUCTION to refuse before ever reaching `client::connect` (a `Foreign` entry,
+// a version mismatch) are waited on directly, the same way `invalid_listen_value_opens_no_
+// store_and_no_socket` above waits on a `serve --listen` refusal that is equally guaranteed fast.
+// =============================================================================================
+
+/// Waits for `child` to exit, bounded by `deadline` — the same "loud deadline instead of a
+/// silent hang" discipline as [`read_ready_line_or_panic`], but for `Child::wait` rather than a
+/// stdout line: `std::process::Child` has no built-in `wait_timeout` (no `wait-timeout` crate in
+/// this crate's dependency allowlist), so a background thread plus
+/// `mpsc::Receiver::recv_timeout` is the std-only way to bound it. On a timeout the child is
+/// killed by pid (grabbed before the thread takes ownership of `child`) rather than left
+/// running. Killing the INVOCATION's own pid never touches whatever daemon it may have spawned:
+/// `spawn_daemon`'s `process_group(0)` (spec §8.5) detaches the daemon from its parent's process
+/// group specifically so it survives exactly this — the same property the `gui` tests' own
+/// `DaemonPidGuard` doc already relies on.
+fn wait_with_deadline_or_kill(
+    mut child: std::process::Child,
+    deadline: Duration,
+) -> Option<std::process::ExitStatus> {
+    let pid = child.id();
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        let _ = tx.send(child.wait());
+    });
+    match rx.recv_timeout(deadline) {
+        Ok(Ok(status)) => Some(status),
+        Ok(Err(_)) => None,
+        Err(_) => {
+            let _ = Command::new("kill").arg("-9").arg(pid.to_string()).status();
+            None
+        }
+    }
+}
+
+/// Generous enough to comfortably exceed `gateway_config::DAEMON_START_TIMEOUT` (10s) plus a
+/// real handshake and `models/list` round trip, so a bare invocation that never reaches
+/// `crossterm` at all still has time to finish `run_attach`'s own work before being killed as
+/// though it had hung.
+const BARE_ATTACH_DEADLINE: Duration = Duration::from_secs(20);
+
+/// A bare `hephaestus` invocation, `stdin`/`stdout`/`stderr` all discarded (Task 18's own tests
+/// only ever assert on registry-file side effects for these, never on anything the process
+/// prints) — factored out since every test below spawns one or more of these against the same
+/// `project_dir`/`state_dir` pair.
+fn spawn_bare_hephaestus(project_dir: &Path, state_dir: &Path) -> std::process::Child {
+    Command::new(env!("CARGO_BIN_EXE_hephaestus"))
+        .current_dir(project_dir)
+        .env("HEPH_STATE_DIR", state_dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn bare hephaestus")
+}
+
+/// Test 1 (this task's own test list): a fresh bare `hephaestus` invocation in a fresh project
+/// directory discovers-or-starts a daemon for it (spec §6.5), and a SECOND bare invocation in
+/// the SAME directory attaches to the SAME daemon rather than starting a second one — "one
+/// process, one record".
+#[test]
+fn bare_hephaestus_second_invocation_attaches_to_the_same_daemon() {
+    let project_dir = unique_temp_path("attach-same-project", "dir");
+    std::fs::create_dir_all(&project_dir).expect("create project dir");
+    let cwd = std::fs::canonicalize(&project_dir).expect("canonicalize project dir");
+    let state_dir = unique_temp_path("attach-same-state", "dir");
+    std::fs::create_dir_all(&state_dir).expect("create state dir");
+    let db_path = cwd.join("hephaestus.db");
+    // Built before anything is spawned (same reasoning as the `gui` tests' own guards): every
+    // assertion below can panic, and this guard reads whatever registry record exists at DROP
+    // time, killing the real daemon by the pid it names.
+    let _guard = DaemonPidGuard {
+        state_dir: state_dir.clone(),
+        cwd: cwd.clone(),
+        project_dir: project_dir.clone(),
+        db_path: db_path.clone(),
+    };
+
+    let child_a = spawn_bare_hephaestus(&project_dir, &state_dir);
+    wait_with_deadline_or_kill(child_a, BARE_ATTACH_DEADLINE);
+    let record_after_a = read_registry_record(&state_dir, &cwd);
+
+    let child_b = spawn_bare_hephaestus(&project_dir, &state_dir);
+    wait_with_deadline_or_kill(child_b, BARE_ATTACH_DEADLINE);
+    let record_after_b = read_registry_record(&state_dir, &cwd);
+
+    assert_eq!(
+        record_after_a.pid, record_after_b.pid,
+        "the second invocation must attach to the SAME daemon, not start a second one"
+    );
+    assert_eq!(record_after_a.secret, record_after_b.secret);
+    assert_eq!(record_after_a.endpoint, record_after_b.endpoint);
+
+    let daemons_dir = state_dir.join("daemons");
+    let record_count = std::fs::read_dir(&daemons_dir)
+        .expect("daemons dir exists")
+        .filter_map(|entry| entry.ok())
+        .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "json"))
+        .count();
+    assert_eq!(
+        record_count, 1,
+        "expected exactly one registry record for this project"
+    );
+
+    // `kill -0` (signal 0) checks existence/permission without sending a real signal — the
+    // daemon both invocations agreed on must actually still be alive.
+    let alive = Command::new("kill")
+        .args(["-0", &record_after_b.pid.to_string()])
+        .status()
+        .expect("run kill -0");
+    assert!(
+        alive.success(),
+        "the attached-to daemon (pid {}) must still be running",
+        record_after_b.pid
+    );
+}
+
+/// Coordinator addendum item 5 (recorded 2026-08-30): a SIGKILL'd daemon leaves its registry
+/// hard-link behind — nothing runs its `Drop` to compare-and-delete it (that only happens on
+/// `Listener`'s own graceful teardown paths). `discover_or_start`'s probe-fails ->
+/// compare-and-delete arm (spec §6.5) is what recovers it; this test plants exactly that
+/// scenario against the REAL bare-`hephaestus` attach path — spawn a daemon, SIGKILL it, wait
+/// for the OS to actually reap the pid, re-invoke bare `hephaestus`, and assert the
+/// re-invocation started a genuinely fresh daemon (different pid/secret/endpoint) rather than
+/// staying wedged against the dead entry.
+#[test]
+fn bare_hephaestus_recovers_from_a_sigkilled_daemons_stale_registry_record() {
+    let project_dir = unique_temp_path("attach-stale-project", "dir");
+    std::fs::create_dir_all(&project_dir).expect("create project dir");
+    let cwd = std::fs::canonicalize(&project_dir).expect("canonicalize project dir");
+    let state_dir = unique_temp_path("attach-stale-state", "dir");
+    std::fs::create_dir_all(&state_dir).expect("create state dir");
+    let db_path = cwd.join("hephaestus.db");
+    let _guard = DaemonPidGuard {
+        state_dir: state_dir.clone(),
+        cwd: cwd.clone(),
+        project_dir: project_dir.clone(),
+        db_path: db_path.clone(),
+    };
+
+    let child_a = spawn_bare_hephaestus(&project_dir, &state_dir);
+    wait_with_deadline_or_kill(child_a, BARE_ATTACH_DEADLINE);
+    let stale_record = read_registry_record(&state_dir, &cwd);
+
+    let killed = Command::new("kill")
+        .args(["-9", &stale_record.pid.to_string()])
+        .status()
+        .expect("run kill -9");
+    assert!(killed.success(), "must actually signal the daemon");
+
+    // Bounded poll (Global Constraint 15: a deadline, never a raw `thread::sleep` loop with no
+    // exit) for the OS to actually report the pid as gone, so the re-invocation below reliably
+    // finds a DEAD socket (probe fails -> Stale) rather than racing a daemon still mid-shutdown.
+    let reap_deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let alive = Command::new("kill")
+            .args(["-0", &stale_record.pid.to_string()])
+            .status()
+            .expect("run kill -0");
+        if !alive.success() {
+            break;
+        }
+        if std::time::Instant::now() >= reap_deadline {
+            panic!(
+                "daemon pid {} was not reaped within 5s of SIGKILL",
+                stale_record.pid
+            );
+        }
+    }
+
+    let child_b = spawn_bare_hephaestus(&project_dir, &state_dir);
+    wait_with_deadline_or_kill(child_b, BARE_ATTACH_DEADLINE);
+    let fresh_record = read_registry_record(&state_dir, &cwd);
+
+    assert_ne!(
+        fresh_record.pid, stale_record.pid,
+        "the re-invocation must have started a genuinely fresh daemon, not stayed wedged"
+    );
+    assert_ne!(fresh_record.secret, stale_record.secret);
+    assert_ne!(fresh_record.endpoint, stale_record.endpoint);
+}
+
+/// Test 2 (this task's own test list): `--no-daemon` starts no daemon and writes no registry
+/// entry at all — `run_tui`'s in-process pipe topology, verbatim, never calls
+/// `discover_or_start`/`registry::publish`/`spawn_daemon`. Deadline-guarded like the tests
+/// above, for the same reason (this environment's `crossterm::terminal::enable_raw_mode`
+/// behavior is not this test's to assume).
+#[test]
+fn no_daemon_flag_writes_no_registry_entry() {
+    let project_dir = unique_temp_path("no-daemon-project", "dir");
+    std::fs::create_dir_all(&project_dir).expect("create project dir");
+    let state_dir = unique_temp_path("no-daemon-state", "dir");
+    std::fs::create_dir_all(&state_dir).expect("create state dir");
+    let db_path = project_dir.join("hephaestus.db");
+
+    let child = Command::new(env!("CARGO_BIN_EXE_hephaestus"))
+        .arg("--no-daemon")
+        .current_dir(&project_dir)
+        .env("HEPH_STATE_DIR", &state_dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn hephaestus --no-daemon");
+    wait_with_deadline_or_kill(child, BARE_ATTACH_DEADLINE);
+
+    assert!(
+        !state_dir.join("daemons").exists(),
+        "--no-daemon must never touch the registry at all"
+    );
+
+    remove_db(&db_path);
+    let _ = std::fs::remove_dir_all(&project_dir);
+    let _ = std::fs::remove_dir_all(&state_dir);
+}
+
+/// Test 3 (this task's own test list), narrowed per the coordinator's own instruction: driving
+/// `hephaestus_tui::run` far enough to observe `run` itself return cleanly with the terminal
+/// restored needs a real terminal (a pty), which has no dependency in this workspace — the
+/// narrowest alternative is what this test proves instead: the TRANSPORT half of spec §8.3's
+/// "daemon dies mid-session" row, that killing the daemon really does EOF the read half
+/// `client::connect` hands back, using the exact same public `hephaestus_gateway::client`
+/// surface `run_attach` calls. The TUI-side reaction to that EOF (the reader thread's
+/// `AppEvent::ServerClosed`, `run` returning, the terminal being restored) is `crates/tui`'s own
+/// already-covered responsibility (tui-crate.md §3.3) and is untouched by this task — proving it
+/// again here would need exactly the pty dependency this task's measurement forbids adding.
+#[test]
+fn daemon_death_mid_session_eofs_the_attach_transport() {
+    let project_dir = unique_temp_path("attach-death-project", "dir");
+    std::fs::create_dir_all(&project_dir).expect("create project dir");
+    let cwd = std::fs::canonicalize(&project_dir).expect("canonicalize project dir");
+    let state_dir = unique_temp_path("attach-death-state", "dir");
+    std::fs::create_dir_all(&state_dir).expect("create state dir");
+    let db_path = cwd.join("hephaestus.db");
+
+    let mut daemon = Command::new(env!("CARGO_BIN_EXE_hephaestus"))
+        .arg("serve")
+        .arg("--listen")
+        .arg("ws://127.0.0.1:0")
+        .arg("--db")
+        .arg(&db_path)
+        .current_dir(&project_dir)
+        .env("HEPH_STATE_DIR", &state_dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn the daemon");
+    let stdout = BufReader::new(daemon.stdout.take().expect("piped stdout"));
+    let mut guard = DaemonGuard {
+        child: daemon,
+        db_path: db_path.clone(),
+        state_dir: state_dir.clone(),
+    };
+    let (ready_line, _reader) =
+        read_ready_line_or_panic(stdout, gateway_config::DAEMON_START_TIMEOUT);
+    assert!(ready_line.starts_with(DAEMON_READY_PREFIX), "{ready_line:?}");
+
+    let record = read_registry_record(&state_dir, &cwd);
+    let secret = Secret::from_registry_hex(&record.secret).expect("registry secret decodes");
+    let (mut reader, _writer) =
+        client::connect(&record.endpoint, &secret).expect("connect to the real daemon");
+
+    // Kill the daemon mid-"session" (there is no session yet — the point is only that the
+    // socket itself dies) and prove the read half observes EOF, bounded by a deadline exactly
+    // like every other blocking read in this file.
+    let _ = guard.child.kill();
+    let _ = guard.child.wait();
+
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        let mut line = String::new();
+        let result = reader.read_line(&mut line);
+        let _ = tx.send(result);
+    });
+    match rx.recv_timeout(gateway_config::DAEMON_START_TIMEOUT) {
+        Ok(Ok(0)) => {} // EOF: exactly the read half's reaction to the daemon dying.
+        Ok(Ok(n)) => panic!("expected EOF (0 bytes), got {n} bytes instead"),
+        Ok(Err(e)) => panic!("expected a clean EOF, got an IO error instead: {e}"),
+        Err(_) => panic!("timed out waiting for EOF after killing the daemon"),
+    }
+
+    let _ = std::fs::remove_dir_all(&project_dir);
+}
+
+/// Test 4 (this task's own test list): a hand-written record whose `protocol_version` is
+/// `PROTOCOL_VERSION - 1` is refused BEFORE a socket is opened, and the error names both
+/// numbers. The record must classify as `Live` (not `Foreign`/`Stale`) for `run_attach` to ever
+/// reach its own version check at all, which means the probe must genuinely succeed — a REAL
+/// daemon is spawned first and its own real, correct record read back, then only
+/// `protocol_version` is overwritten before the attach attempt (the rest — `pid`, `secret`,
+/// `endpoint` — stays the real daemon's own, so `discover`'s cwd/db match and its liveness probe
+/// both still succeed).
+#[test]
+fn bare_hephaestus_refuses_a_protocol_version_mismatch_before_connecting() {
+    let project_dir = unique_temp_path("attach-version-project", "dir");
+    std::fs::create_dir_all(&project_dir).expect("create project dir");
+    let cwd = std::fs::canonicalize(&project_dir).expect("canonicalize project dir");
+    let state_dir = unique_temp_path("attach-version-state", "dir");
+    std::fs::create_dir_all(&state_dir).expect("create state dir");
+    let db_path = cwd.join("hephaestus.db");
+
+    let mut daemon = Command::new(env!("CARGO_BIN_EXE_hephaestus"))
+        .arg("serve")
+        .arg("--listen")
+        .arg("ws://127.0.0.1:0")
+        .arg("--db")
+        .arg(&db_path)
+        .current_dir(&project_dir)
+        .env("HEPH_STATE_DIR", &state_dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn the daemon");
+    let stdout = BufReader::new(daemon.stdout.take().expect("piped stdout"));
+    // Owns the daemon: killed and reaped on drop, however this test returns (S8-style —
+    // every assertion below can panic).
+    let _guard = DaemonGuard {
+        child: daemon,
+        db_path: db_path.clone(),
+        state_dir: state_dir.clone(),
+    };
+    let (ready_line, _reader) =
+        read_ready_line_or_panic(stdout, gateway_config::DAEMON_START_TIMEOUT);
+    assert!(ready_line.starts_with(DAEMON_READY_PREFIX), "{ready_line:?}");
+
+    let mut record = read_registry_record(&state_dir, &cwd);
+    let real_protocol_version = record.protocol_version;
+    let bogus_protocol_version = real_protocol_version - 1;
+    record.protocol_version = bogus_protocol_version;
+    let bytes = serde_json::to_vec(&record).expect("DaemonRecord serializes");
+    std::fs::write(registry_record_path(&state_dir, &cwd), &bytes)
+        .expect("overwrite the record with a bogus protocol_version");
+
+    let output = Command::new(env!("CARGO_BIN_EXE_hephaestus"))
+        .current_dir(&project_dir)
+        .env("HEPH_STATE_DIR", &state_dir)
+        .output()
+        .expect("spawn bare hephaestus");
+
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "a version mismatch must refuse (ExitCode::FAILURE), not attempt to attach: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains(&bogus_protocol_version.to_string()),
+        "must name the daemon's own (bogus) protocol version: {stderr}"
+    );
+    assert!(
+        stderr.contains(&real_protocol_version.to_string()),
+        "must name this build's real protocol version: {stderr}"
+    );
+    assert!(
+        output.stdout.is_empty(),
+        "a refused attach must never print anything to stdout"
+    );
+
+    // The record must be untouched: `run_attach` refuses BEFORE ever calling
+    // `remove_if_unchanged`/`spawn_daemon` — this is a `Live` (if version-mismatched) record,
+    // not a `Stale` one, and nothing about the version gate deletes anything.
+    let after = std::fs::read(registry_record_path(&state_dir, &cwd))
+        .expect("the (bogus) record must still be there, untouched");
+    assert_eq!(
+        after, bytes,
+        "a version-mismatch refusal must leave the record byte-identical"
+    );
+
+    let _ = std::fs::remove_dir_all(&project_dir);
+}
+
+/// Test 5 (this task's own test list), first variant: a `Foreign` record for a DIFFERENT `--db`
+/// at the SAME `cwd` refuses, names both `db` values, and leaves the file byte-identical — no
+/// real daemon needed at all, since `registry::discover`'s `Foreign` classification is a pure
+/// string comparison against `cwd`/`db`, decided before any liveness probe ever runs.
+#[test]
+fn bare_hephaestus_refuses_a_foreign_record_different_db() {
+    let project_dir = unique_temp_path("attach-foreign-db-project", "dir");
+    std::fs::create_dir_all(&project_dir).expect("create project dir");
+    let cwd = std::fs::canonicalize(&project_dir).expect("canonicalize project dir");
+    let state_dir = unique_temp_path("attach-foreign-db-state", "dir");
+    std::fs::create_dir_all(&state_dir).expect("create state dir");
+
+    let their_db = cwd.join("someone-elses.db");
+    let secret = Secret::mint()
+        .expect("reading /dev/urandom must succeed on a Unix test host")
+        .to_registry_hex();
+    let foreign_record = gateway_registry::DaemonRecord {
+        cwd: cwd.to_string_lossy().into_owned(),
+        db: their_db.to_string_lossy().into_owned(),
+        endpoint: "ws://127.0.0.1:1".to_string(),
+        secret,
+        pid: 1,
+        started_at: 1,
+        protocol_version: hephaestus_protocol::PROTOCOL_VERSION,
+        schema_version: hephaestus_events::SCHEMA_VERSION,
+        server_version: "0.0.0-foreign-db-fixture".to_string(),
+    };
+    gateway_registry::publish(&state_dir, &foreign_record)
+        .expect("planting the foreign-db fixture record must succeed");
+    let before = std::fs::read(registry_record_path(&state_dir, &cwd))
+        .expect("the planted record must exist");
+
+    let output = Command::new(env!("CARGO_BIN_EXE_hephaestus"))
+        .current_dir(&project_dir)
+        .env("HEPH_STATE_DIR", &state_dir)
+        .output()
+        .expect("spawn bare hephaestus");
+
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "a Foreign entry must refuse: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains(&their_db.to_string_lossy().into_owned()),
+        "must name the registered (foreign) db: {stderr}"
+    );
+    let our_default_db = cwd.join("hephaestus.db");
+    assert!(
+        stderr.contains(&our_default_db.to_string_lossy().into_owned()),
+        "must name OUR db too: {stderr}"
+    );
+    assert!(output.stdout.is_empty());
+
+    let after = std::fs::read(registry_record_path(&state_dir, &cwd))
+        .expect("the record must still be there");
+    assert_eq!(
+        before, after,
+        "a Foreign refusal must never touch the registered entry"
+    );
+
+    let _ = std::fs::remove_dir_all(&project_dir);
+    let _ = std::fs::remove_dir_all(&state_dir);
+}
+
+/// Test 5, second variant: a `Foreign` record whose `cwd` is a DIFFERENT directory that happens
+/// to hash to the SAME registry key (spec §6.1's own named ambiguity — a `-` in a directory
+/// name colliding with a `/`) also refuses, names both directories, and — the amendment A38
+/// diagnostic `discover_or_start` already carries — notes the key collision explicitly.
+#[test]
+fn bare_hephaestus_refuses_a_foreign_record_colliding_key_different_cwd() {
+    let parent = unique_temp_path("attach-foreign-cwd-parent", "dir");
+    std::fs::create_dir_all(&parent).expect("create parent dir");
+    // Canonicalized up front: `their_cwd` below is built by STRING manipulation on `parent`,
+    // so it must start from the same (fully-resolved, e.g. macOS's `/tmp` -> `/private/tmp`)
+    // form `ours` will independently resolve to via its own `canonicalize`, or the two strings
+    // never actually collide.
+    let parent = std::fs::canonicalize(&parent).expect("canonicalize parent dir");
+    let ours = parent.join("a");
+    std::fs::create_dir_all(&ours).expect("create our project dir");
+    let ours = std::fs::canonicalize(&ours).expect("canonicalize our project dir");
+    let state_dir = unique_temp_path("attach-foreign-cwd-state", "dir");
+    std::fs::create_dir_all(&state_dir).expect("create state dir");
+
+    // `key_for_cwd` flattens `/` to `-`: our real cwd is `<parent>/a`, and a record whose own
+    // `cwd` is LITERALLY `<parent>-a` (a sibling name with a hyphen where our path has a slash)
+    // hashes to the exact same registry file — the collision gateway-crate.md §6.1 names.
+    let their_cwd = format!("{}-a", parent.to_string_lossy());
+    assert_eq!(
+        gateway_registry::key_for_cwd(&their_cwd),
+        gateway_registry::key_for_cwd(&ours.to_string_lossy()),
+        "test setup: the two cwds must actually collide, or this test proves nothing"
+    );
+    let their_db = format!("{their_cwd}/hephaestus.db");
+    let secret = Secret::mint()
+        .expect("reading /dev/urandom must succeed on a Unix test host")
+        .to_registry_hex();
+    let foreign_record = gateway_registry::DaemonRecord {
+        cwd: their_cwd.clone(),
+        db: their_db,
+        endpoint: "ws://127.0.0.1:1".to_string(),
+        secret,
+        pid: 1,
+        started_at: 1,
+        protocol_version: hephaestus_protocol::PROTOCOL_VERSION,
+        schema_version: hephaestus_events::SCHEMA_VERSION,
+        server_version: "0.0.0-foreign-cwd-fixture".to_string(),
+    };
+    gateway_registry::publish(&state_dir, &foreign_record)
+        .expect("planting the foreign-cwd fixture record must succeed");
+    let before = std::fs::read(registry_record_path(&state_dir, &ours))
+        .expect("the planted record must exist at our own key");
+
+    let output = Command::new(env!("CARGO_BIN_EXE_hephaestus"))
+        .current_dir(&ours)
+        .env("HEPH_STATE_DIR", &state_dir)
+        .output()
+        .expect("spawn bare hephaestus");
+
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "a Foreign (key-colliding) entry must refuse: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains(&their_cwd), "must name the foreign cwd: {stderr}");
+    assert!(
+        stderr.contains(&ours.to_string_lossy().into_owned()),
+        "must name our own cwd too: {stderr}"
+    );
+    assert!(
+        stderr.contains("flatten to the same registry key"),
+        "amendment A38's diagnostic must fire for a genuine key collision: {stderr}"
+    );
+
+    let after = std::fs::read(registry_record_path(&state_dir, &ours))
+        .expect("the record must still be there");
+    assert_eq!(
+        before, after,
+        "a Foreign refusal must never touch the registered entry"
+    );
+
+    let _ = std::fs::remove_dir_all(&parent);
+    let _ = std::fs::remove_dir_all(&state_dir);
 }

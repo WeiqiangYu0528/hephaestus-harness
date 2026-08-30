@@ -1377,12 +1377,13 @@ a third behaviour nobody asked for.
 
 ### 8.3 Bare `hephaestus` — discover-or-start-then-attach
 
-**This is gui.md §8 item 6 and does not land with this crate.** Specified here because the
-gateway's client half exists for it, and because "the TUI becomes a daemon client" is the change
-that decides whether the registry design is right.
+**Status: implemented** (gateway plan Task 18). This is gui.md §8 item 6; specified here because
+the gateway's client half exists for it, and because "the TUI becomes a daemon client" is the
+change that decided whether the registry design is right — it was: `crates/tui/` needed no
+change at all to land this (Task 18's own report is the measurement's record).
 
-Today bare `hephaestus` runs the TUI over two `std::io::pipe()` pairs with the server on a
-spawned thread (`crates/cli/src/main.rs`'s `run_tui`). At item 6:
+`--no-daemon` keeps the pre-Task-18 shape: the TUI over two `std::io::pipe()` pairs with the
+server on a spawned thread (`crates/cli/src/main.rs`'s `run_tui`), unchanged. Without it:
 
 ```
 hephaestus [--db PATH] [--config PATH] [--continue] [--no-daemon]

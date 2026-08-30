@@ -26,8 +26,17 @@
 //! already answers for this project directory, deleting a stale entry first if needed, or
 //! `spawn_daemon` a fresh one — then prints the browser URL (spec §5.6: the secret rides a URL
 //! **fragment**, never the path or query) and exits. It shares `spawn_daemon`/`SpawnError`
-//! with the future bare-`hephaestus` attach path (spec §8.3, plan Task 18), which is why those
-//! were already built, `#[allow(dead_code)]`, by Task 14 — this task is their first caller.
+//! with the bare-`hephaestus` attach path below (spec §8.3, plan Task 18), which is why those
+//! were already built, `#[allow(dead_code)]`, by Task 14 — `gui` was their first caller, `run_attach`
+//! is their second.
+//!
+//! Bare `hephaestus` (spec §8.3, gui.md §8 item 6, plan Task 18) is `run_attach`: the SAME
+//! discover-or-start loop as `gui`, but instead of printing a browser URL it hands
+//! `gateway::client::connect`'s socket straight to `hephaestus_tui::run` — the TUI becomes a
+//! daemon client and never learns it is talking over a socket rather than the two
+//! `std::io::pipe()` pairs `run_tui` still wires up verbatim. `--no-daemon` is the escape
+//! hatch back to `run_tui`'s in-process topology (gui.md §3.5's named fallback), unchanged by
+//! this task.
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::SocketAddr;
@@ -44,6 +53,8 @@ use hephaestus_cli::config;
 use hephaestus_cli::connection::Connection;
 use hephaestus_cli::repl;
 use hephaestus_cli::session::{ReplState, SystemClock as ReplClock};
+use hephaestus_gateway::auth::Secret;
+use hephaestus_gateway::client;
 use hephaestus_gateway::listen::{Endpoint, ListenError};
 use hephaestus_gateway::registry::{self, DaemonRecord, Discovery, RegistryError};
 use hephaestus_gateway::{GatewayConfig, GatewayError, Listener};
@@ -111,7 +122,12 @@ fn main() -> ExitCode {
     // literally, so a leading verb is inert to them and there is no slice offset to get
     // wrong at each call site.
     match parse_invocation(&args) {
-        Invocation::Tui => run_tui(&db_path(&args), config_path(&args), continue_flag(&args)),
+        // spec §8.3, plan Task 18: the default is now discover-or-start-then-attach;
+        // `--no-daemon` is the named escape hatch back to today's in-process pipes, verbatim.
+        Invocation::Tui if no_daemon_flag(&args) => {
+            run_tui(&db_path(&args), config_path(&args), continue_flag(&args))
+        }
+        Invocation::Tui => run_attach(&args),
         Invocation::Repl => run_repl(&db_path(&args), config_path(&args)),
         Invocation::Serve => run_serve(&args),
         Invocation::Gui => run_gui(&args),
@@ -233,6 +249,14 @@ fn idle_shutdown_value(args: &[String]) -> Option<String> {
 /// `--idle-shutdown` have one.
 fn no_open_flag(args: &[String]) -> bool {
     args.iter().any(|arg| arg == "--no-open")
+}
+
+/// Whether `--no-daemon` was passed (bare `hephaestus` only, gateway-crate.md §8.3): keep
+/// today's in-process pipe topology (`run_tui`) verbatim instead of discovering-or-starting a
+/// per-project daemon and attaching to it — gui.md §3.5's named fallback, and the escape hatch
+/// if the daemon path misbehaves. Same shape as `no_open_flag`/`continue_flag`.
+fn no_daemon_flag(args: &[String]) -> bool {
+    args.iter().any(|arg| arg == "--no-daemon")
 }
 
 /// Resolves `--listen`'s value against spec §8.1's grammar, applying the default (`stdio://`)
@@ -434,14 +458,18 @@ fn print_help() {
     println!("hephaestus 0.1.0-dev — event-sourced agent harness (pre-1.0)");
     println!();
     println!("Usage:");
-    println!("  hephaestus [--db PATH] [--config PATH] [--continue]");
+    println!("  hephaestus [--db PATH] [--config PATH] [--continue] [--no-daemon]");
     println!(
         "                                                the coding agent: chat in this \
          directory (the default)"
     );
     println!(
         "                                                (--continue resumes the latest open \
-         session here)"
+         session here; discovers or starts this"
+    );
+    println!(
+        "                                                directory's daemon and attaches to \
+         it — --no-daemon keeps the old in-process pipes)"
     );
     println!(
         "  hephaestus repl [--db PATH] [--config PATH]   the line-based protocol REPL \
@@ -1428,6 +1456,139 @@ fn run_tui(db_path: &Path, config_flag: Option<PathBuf>, continue_session: bool)
     join_server(server_thread, exit)
 }
 
+/// spec §8.3's version-gate failure-table row: whether `record`'s recorded protocol/schema
+/// versions match THIS build's own constants (`hephaestus_protocol::PROTOCOL_VERSION`,
+/// `hephaestus_events::SCHEMA_VERSION`) — cited from the crates that own them, never as a
+/// literal, per the coordinator's own instruction on this task. Split out as a pure decision
+/// (record in, refusal text out) so a test can drive it directly against a hand-built
+/// `DaemonRecord`, the same "decision, not IO" shape as `lost_the_start_race`/`browser_url`
+/// above; [`run_attach`] is the only production caller, and calls this BEFORE
+/// `client::connect` ever runs — the reason `DaemonRecord` carries both versions at all (§6.2).
+fn version_gate(record: &DaemonRecord) -> Result<(), String> {
+    if record.protocol_version != hephaestus_protocol::PROTOCOL_VERSION {
+        return Err(format!(
+            "the daemon for this project speaks protocol version {}, this build speaks {} — \
+             refusing to attach before opening a socket; kill the daemon (its pid is {}) and \
+             run `hephaestus` again to start a fresh one",
+            record.protocol_version,
+            hephaestus_protocol::PROTOCOL_VERSION,
+            record.pid
+        ));
+    }
+    if record.schema_version != hephaestus_events::SCHEMA_VERSION {
+        return Err(format!(
+            "the daemon for this project uses event schema version {}, this build uses {} — \
+             refusing to attach before opening a socket; kill the daemon (its pid is {}) and \
+             run `hephaestus` again to start a fresh one",
+            record.schema_version,
+            hephaestus_events::SCHEMA_VERSION,
+            record.pid
+        ));
+    }
+    Ok(())
+}
+
+/// Bare `hephaestus [--db PATH] [--config PATH] [--continue]` with no `--no-daemon`
+/// (gateway-crate.md §8.3, gui.md §8 item 6, plan Task 18): discover or start a daemon for THIS
+/// project directory — Task 15's exact loop, `discover_or_start`, called with the same shape
+/// `run_gui` calls it with, below — refuse before connecting if its recorded protocol/schema
+/// version does not match this build's ([`version_gate`]), then hand `client::connect`'s socket
+/// to `hephaestus_tui::run` UNCHANGED from how `run_tui` hands it two pipes: same
+/// `RunOptions`, same match on the `Result`. That `run` needs no change at all to accept a
+/// socket instead of a pipe is this task's own measurement (tui-crate.md §2.1's transport
+/// abstraction) — see this task's report for the confirmation that `crates/tui/` is untouched.
+///
+/// Unlike `run_tui`/`run_repl`, this function opens no `SessionStore` and spawns no server
+/// thread of its own: the daemon (found or started) owns those, in its own process, exactly as
+/// `run_gui` never opens one either.
+fn run_attach(args: &[String]) -> ExitCode {
+    let cwd = match canonical_cwd() {
+        Ok(cwd) => cwd,
+        Err(e) => {
+            eprintln!("{e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let cwd_string = cwd.to_string_lossy().into_owned();
+    let db_abs = absolute_path(&cwd, &db_path(args));
+    let db_string = db_abs.to_string_lossy().into_owned();
+    let state_dir = match resolve_state_dir() {
+        Ok(dir) => dir,
+        Err(e) => {
+            eprintln!("{e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let exe = match std::env::current_exe() {
+        Ok(exe) => exe,
+        Err(e) => {
+            eprintln!("resolving the current executable: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let config_flag = config_path(args);
+    let log_path = state_dir
+        .join("daemons")
+        .join(format!("{}.log", registry::key_for_cwd(&cwd_string)));
+
+    // The exact call shape `run_gui` uses (coordinator instruction: port it, don't reinvent).
+    let record = discover_or_start(
+        &cwd_string,
+        &db_string,
+        || registry::discover(&state_dir, &cwd_string, &db_string),
+        |raw| registry::remove_if_unchanged(&state_dir, &cwd_string, raw),
+        || spawn_daemon(&exe, &db_abs, config_flag.as_deref(), None, &log_path),
+        |attempt, reason| eprintln!("hephaestus: attempt {attempt}: {reason}"),
+    );
+
+    let record = match record {
+        Ok(record) => record,
+        Err(e) => {
+            eprintln!("{e}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    if let Err(e) = version_gate(&record) {
+        eprintln!("{e}");
+        return ExitCode::FAILURE;
+    }
+
+    let secret = match Secret::from_registry_hex(&record.secret) {
+        Some(secret) => secret,
+        None => {
+            eprintln!(
+                "the registry record's secret for {cwd_string:?} did not decode as valid hex"
+            );
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let (reader, writer) = match client::connect(&record.endpoint, &secret) {
+        Ok(pair) => pair,
+        Err(e) => {
+            eprintln!("{e}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let continue_session = continue_flag(args);
+    match hephaestus_tui::run(
+        reader,
+        writer,
+        hephaestus_tui::RunOptions { continue_session },
+    ) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            // spec §8.3's "daemon dies mid-session" row: the read half EOFs, the TUI's own
+            // reader thread sends `AppEvent::ServerClosed`, `run` returns — same as a closed
+            // pipe today, "report and exit", no automatic reconnect in v1.
+            eprintln!("{e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
 /// Drops the client's writer half (EOFs the server's reader, letting `serve` return), joins
 /// the server thread, and folds any failure on that side into `exit` without ever masking a
 /// `repl::run` failure that already set it to `ExitCode::FAILURE`.
@@ -1601,6 +1762,10 @@ mod tests {
         // Task 15's own flag: `hephaestus serve --no-open` accepts and silently ignores it,
         // same as every other flag/verb combination this test already pins.
         assert!(no_open_flag(&argv(&["serve", "--no-open"])));
+        // Task 18's own flag: `hephaestus gui --no-daemon` accepts and silently ignores it too
+        // (`--no-daemon` only means anything on the default Tui invocation's own dispatch, in
+        // `main`, never inside this scan).
+        assert!(no_daemon_flag(&argv(&["gui", "--no-daemon"])));
     }
 
     // -- `no_open_flag` (plan Task 15, spec §8.2) — boolean, same shape as `continue_flag` ---
@@ -1615,6 +1780,21 @@ mod tests {
     fn no_open_flag_false_when_absent() {
         assert!(!no_open_flag(&argv(&["gui"])));
         assert!(!no_open_flag(&argv(&["--db", "x.db"])));
+    }
+
+    // -- `no_daemon_flag` (plan Task 18, gateway-crate.md §8.3) — boolean, same shape as
+    // `no_open_flag`/`continue_flag` ----------------------------------------------------------
+
+    #[test]
+    fn no_daemon_flag_true_when_present() {
+        assert!(no_daemon_flag(&argv(&["--no-daemon"])));
+        assert!(no_daemon_flag(&argv(&["--continue", "--no-daemon"])));
+    }
+
+    #[test]
+    fn no_daemon_flag_false_when_absent() {
+        assert!(!no_daemon_flag(&argv(&[])));
+        assert!(!no_daemon_flag(&argv(&["--db", "x.db"])));
     }
 
     // -- the four new flag scans (Task 14), in `config_path`'s own three-test shape ---------
@@ -2301,6 +2481,49 @@ mod tests {
     #[test]
     fn lost_the_start_race_false_when_the_status_is_unknown() {
         assert!(!lost_the_start_race(None));
+    }
+
+    // -- `version_gate` (plan Task 18, gateway-crate.md §8.3's version-gate failure-table row):
+    // refuse before connecting, naming both numbers, cited from the crates that own them -------
+
+    #[test]
+    fn version_gate_ok_when_both_versions_match_this_build() {
+        let mut record = sample_record("/proj", "/proj/db", "ws://127.0.0.1:1", &"a".repeat(64));
+        record.protocol_version = hephaestus_protocol::PROTOCOL_VERSION;
+        record.schema_version = hephaestus_events::SCHEMA_VERSION;
+        assert_eq!(version_gate(&record), Ok(()));
+    }
+
+    #[test]
+    fn version_gate_refuses_a_protocol_mismatch_naming_both_numbers() {
+        let mut record = sample_record("/proj", "/proj/db", "ws://127.0.0.1:1", &"a".repeat(64));
+        record.protocol_version = hephaestus_protocol::PROTOCOL_VERSION - 1;
+        record.schema_version = hephaestus_events::SCHEMA_VERSION;
+        let err = version_gate(&record).expect_err("a protocol mismatch must refuse");
+        assert!(
+            err.contains(&(hephaestus_protocol::PROTOCOL_VERSION - 1).to_string()),
+            "must name the daemon's own protocol version: {err:?}"
+        );
+        assert!(
+            err.contains(&hephaestus_protocol::PROTOCOL_VERSION.to_string()),
+            "must name this build's protocol version: {err:?}"
+        );
+    }
+
+    #[test]
+    fn version_gate_refuses_a_schema_mismatch_naming_both_numbers() {
+        let mut record = sample_record("/proj", "/proj/db", "ws://127.0.0.1:1", &"a".repeat(64));
+        record.protocol_version = hephaestus_protocol::PROTOCOL_VERSION;
+        record.schema_version = hephaestus_events::SCHEMA_VERSION - 1;
+        let err = version_gate(&record).expect_err("a schema mismatch must refuse");
+        assert!(
+            err.contains(&(hephaestus_events::SCHEMA_VERSION - 1).to_string()),
+            "must name the daemon's own schema version: {err:?}"
+        );
+        assert!(
+            err.contains(&hephaestus_events::SCHEMA_VERSION.to_string()),
+            "must name this build's schema version: {err:?}"
+        );
     }
 
     // -- `discover_or_start` (this task's test 2: the decision table, over an injected
