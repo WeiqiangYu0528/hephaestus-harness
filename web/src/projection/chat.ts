@@ -15,6 +15,7 @@
 import { assertNever } from "../wire/assertNever";
 import { census } from "../wire/census";
 import { JOURNAL_KINDS } from "../wire/generated/kinds";
+import type { BlobHash } from "../wire/generated/BlobHash";
 import type { ContentBlock } from "../wire/generated/ContentBlock";
 import type { Event } from "../wire/generated/Event";
 import type { JournalEvent } from "../wire/generated/JournalEvent";
@@ -33,25 +34,31 @@ import type { UserOrigin } from "../wire/generated/UserOrigin";
 import { argsSummary, previewOf, textOf } from "./tools";
 
 // ---------------------------------------------------------------------------------------
-// ChatImage (chat.rs's `ChatImage`) -- mime + pixel dimensions, never the bytes. Task 19's
-// blob fetch is out of this batch's scope fence (Constraint per the coordinator addendum's
-// Ruling for v1): an image block renders an INERT placeholder line, fetches nothing.
+// ChatImage (chat.rs's `ChatImage`) -- mime + pixel dimensions, PLUS the hash (gui.md §8 item 7,
+// batch G2): a Task 10/11 comment used to say the hash is dropped on purpose because "this
+// client never calls `blob/get`" -- still true (Ruling B3a: reads go over the `GET /blob/{hash}`
+// HTTP accelerator, `runtime/blobs.ts`, never the RPC method), but the accelerator needs the
+// hash to know WHICH bytes to ask for, so it can no longer be dropped here. `runtime/reducer.ts`
+// is what turns a `ChatImage` into an `<img>` (when `Capability::Blobs` is served) or leaves the
+// inert placeholder (when it is not) -- this module stays presentation-free either way.
 // ---------------------------------------------------------------------------------------
 
 export interface ChatImage {
+  readonly hash: BlobHash;
   readonly mime: string;
   readonly width: number;
   readonly height: number;
 }
 
-/** `Delta`/`ContentBlock`'s image extraction, in encounter order. The hash is dropped on
- * purpose, mirroring `chat.rs`'s `images_of`: this client never calls `blob/get` (the `Blobs`
- * gate), so nothing downstream needs it. */
-function imagesOf(blocks: readonly ContentBlock[]): ChatImage[] {
+/** `Delta`/`ContentBlock`'s image extraction, in encounter order (`chat.rs`'s `images_of`).
+ * Exported (batch G2): `runtime/reducer.ts`'s `stream_event` case walks the same blocks a second
+ * time, independently of `ChatLog.pushEvent`'s own call below, to decide which hashes need a
+ * `fetch_blob` effect -- see that module's own doc for why this is not a duplicated projection. */
+export function imagesOf(blocks: readonly ContentBlock[]): ChatImage[] {
   const images: ChatImage[] = [];
   for (const block of blocks) {
     if (block.type === "image") {
-      images.push({ mime: block.mime, width: block.width, height: block.height });
+      images.push({ hash: block.hash, mime: block.mime, width: block.width, height: block.height });
     }
   }
   return images;
@@ -252,10 +259,14 @@ export class ChatLog {
 
   /** INSTANT LOCAL ECHO (spec §5.3c): append `text` as a pending user item, shown immediately
    * on submit -- before any frame leaves -- and reconciled in place when its confirming
-   * `UserMessage` event arrives ({@link ChatLog.pushEvent}). */
-  pushPendingEcho(text: string): void {
+   * `UserMessage` event arrives ({@link ChatLog.pushEvent}). `images` (gui.md §8 item 7, batch
+   * G2) defaults to none -- every pre-existing call site (a plain text submit, a mid-turn steer,
+   * a queued line) still passes one argument; only `runtime/reducer.ts`'s `submit_turn` branch 4
+   * passes a staged `pendingAttachment`, already fully resolved (hash included) by the time a
+   * submit can consume it, so this is an ATTACHMENT MARKER, not a guess pending confirmation. */
+  pushPendingEcho(text: string, images: readonly ChatImage[] = []): void {
     this.pendingEchoes.push(this.itemsArr.length);
-    this.itemsArr.push({ kind: "user", text, echo: "pending", images: [] });
+    this.itemsArr.push({ kind: "user", text, echo: "pending", images });
   }
 
   hasPendingEchoes(): boolean {

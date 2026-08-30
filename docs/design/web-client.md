@@ -1118,7 +1118,7 @@ The rule is general, and applies in both directions to every capability:
 | `Approvals` | no `approval/respond` is constructible | `approval/request` refused with a banner |
 | `Compaction` | no affordance at all — still `not_yet_served` (server-crate.md §6.4.6) | — |
 | `Models` | no `/model` command, no roster in the status popover, and — when the roster is empty or the capability unserved — no session is created at all (§6.1, §8.1) | — |
-| `Blobs` | no `blob/get`, ever: an image block renders an **inert placeholder** and fetches nothing (§11.3) | an image block still renders its placeholder; it is the *fetch* that is gated, per protocol-amendments-gui.md Ruling B3a |
+| `Blobs` | no `blob/get`, ever (its read path is the `GET /blob/{hash}` HTTP accelerator, not the RPC method — Ruling B3a); `blob/put` IS constructible, for paste-to-attach (§11.3's update, batch G2) | an image block renders `<img>` when served AND the accelerator resolves it, else the **inert placeholder** — today that accelerator is unbuilt (§11.3's update), so every image renders the placeholder regardless of what this capability advertises |
 | `Export` | moot: `/export` is dropped outright (§6.4), and `gateway-crate.md` §9 deleted `log/export`, `Response::Exported` and `Capability::Export` from the protocol outright — the enum has no such variant today | — |
 
 ### 7.5 Two clients, one approval
@@ -1543,11 +1543,16 @@ ask for the workspace root.)*
 the three buckets must be pairwise disjoint (`web/src/runtime/methods.ts`). Set equality over the
 nine would have gone on passing the day a method was *added* to the protocol; the partition fails
 until someone puts the new method in a bucket deliberately. Which is exactly what happened:
-`Request::METHODS` is **20** today, and Task 18's ruling buckets `session/delete`, `blob/put` and
-`blob/get` as **`NEVER`** — `session/delete` because it is gui.md §8 item 8's affordance and this
-client has no delete action, `blob/put`/`blob/get` because §11.3's inert-placeholder ruling means
-the image pipeline is deliberately not fetched in v1. Three decisions, each recorded; none a
-default.
+`Request::METHODS` is **20** today, and Task 18's ORIGINAL ruling bucketed `session/delete`,
+`blob/put` and `blob/get` as **`NEVER`** — `session/delete` because it is gui.md §8 item 8's
+affordance and this client has no delete action, `blob/put`/`blob/get` because §11.3's
+inert-placeholder ruling meant the image pipeline was deliberately not fetched in v1. Three
+decisions, each recorded; none a default. **Re-decided at gui.md §8 item 7 (batch G2):**
+paste-to-attach gave `blob/put` a real caller, so it (and `blob/get`, on the same reasoning even
+though no client code path calls it — §11.3's update explains why) moved to `SLOT_BOUND`; only
+`session/delete` remains `NEVER`. `web/src/runtime/methods.ts`'s own doc comments carry this
+re-bucketing's reasoning verbatim; this paragraph keeps Task 18's original text because it was
+correct when written, not because it still describes today's partition.
 
 The checklist is asserted twice, from both ends:
 
@@ -1659,6 +1664,28 @@ bytes with the recorded `mime`. Then `<img>` from that URL, sized from the recor
 `width`/`height` to avoid layout shift, plus paste-to-attach in the composer. **The client stays
 wire-only**: the bytes come over HTTP from the daemon it is already talking to, never from a file
 input path and never from the filesystem.
+
+**Update, gui.md §8 item 7 (batch G2): the client half shipped; the gateway half did not, and the
+reason is worth recording.** `web/src/runtime/blobs.ts` is the ONE `fetch(` site this codebase
+permits outside `runtime/`'s own tests, `web/src/projection/chat.ts`'s `ChatImage` carries the
+hash again (the "deliberately dropped" line above is superseded — the accelerator needs it to
+know which bytes to ask for), `ui/Transcript.tsx` renders a real, sized `<img>` once
+`Capability::Blobs` is served AND the fetch resolves, and `ui/Composer.tsx` gained paste-to-attach
+(`blob/put` on the ordinary slot, `blob/put`/`blob/get` re-bucketed `SLOT_BOUND` in §10.4's
+partition — `blob/get` itself stays uncalled by any client code path, exactly as this section
+always intended, since the accelerator owns every read). **`GET /blob/{hash}` itself was not
+built.** The batch found no seam from the gateway's per-connection HTTP handshake thread to
+`SessionStore`: `crates/gateway/src/lib.rs`'s `HandshakeContext` (built once per `Listener::run`
+call, shared read-only across every accepted connection's own transient thread) carries no
+reference to the `Server`/`SessionStore` that `Listener::run`'s OWN thread holds as a bare `&mut
+Server` for the WebSocket path alone — server-crate.md's own words, "NOT `Clone`, NOT `Sync`...
+there is nothing to share," are a stated invariant, not an oversight this batch could route
+around inside its own file list. The auth half of the route is not the blocker: `Route::Blob`
+would gate on `Carrier::Bearer`, the exact carrier `GET /healthz` already uses, no new header
+vocabulary needed. Until a seam is decided (a dedicated read connection, a synchronous relay
+into `run`'s own thread, or something else — each a real design question for gateway-crate.md,
+not a default), the route answers `404` exactly as §2.3 item 6 left it, and every image in this
+client renders the inert placeholder regardless of what `Capability::Blobs` advertises.
 
 ---
 

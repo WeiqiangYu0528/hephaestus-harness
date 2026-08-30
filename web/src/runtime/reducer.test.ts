@@ -5,10 +5,12 @@ import {
   approvalsServed,
   attemptsOf,
   bannerFor,
+  blobsServed,
   canStopButton,
   echoAttribute,
   initialState,
   isNoProvider,
+  MAX_BLOB_BYTES_CLIENT,
   noComposerNoticeFor,
   sessionStatus,
   turnExecutionServed,
@@ -20,6 +22,7 @@ import type { AppEvent, AppState, SessionStatus } from "./reducer";
 import type { ApprovalDecision } from "../wire/generated/ApprovalDecision";
 import type { ApprovalId } from "../wire/generated/ApprovalId";
 import type { ApprovalPrompt } from "../wire/generated/ApprovalPrompt";
+import type { BlobHash } from "../wire/generated/BlobHash";
 import type { Event } from "../wire/generated/Event";
 import type { ModelProfileView } from "../wire/generated/ModelProfileView";
 import type { RpcError } from "../wire/generated/RpcError";
@@ -1468,5 +1471,215 @@ describe("the sidebar's own upsert: a brand-new session appears even before sess
     const created = summary({ id: sessionId("fresh") });
     const [afterCreate] = update(afterList, { type: "rpc_reply", outcome: { ok: true, value: { type: "session_created", summary: created } } });
     expect(afterCreate.sessions).toEqual([created]);
+  });
+});
+
+// ---------------------------------------------------------------------------------------
+// Paste-to-attach and the `GET /blob/{hash}` accelerator's client half (gui.md §8 item 7,
+// batch G2).
+// ---------------------------------------------------------------------------------------
+
+function hash(value: string): BlobHash {
+  return value as BlobHash;
+}
+
+function readyStateWithBlobs(): AppState {
+  return {
+    ...readyState(),
+    connected: connected({
+      capabilities: { served: ["models", "sessions", "event_stream", "turn_execution", "blobs"], not_yet_served: [] },
+    }),
+  };
+}
+
+function pasteEvent(overrides: Partial<Extract<AppEvent, { type: "paste_image" }>> = {}): AppEvent {
+  return {
+    type: "paste_image",
+    base64: "cGFzdGVk",
+    decodedByteLength: 6,
+    mime: "image/png",
+    width: 4,
+    height: 2,
+    ...overrides,
+  };
+}
+
+describe("blobsServed", () => {
+  it("is false with no handshake at all, and false when the capability is absent, true when present", () => {
+    expect(blobsServed(null)).toBe(false);
+    expect(blobsServed(connected())).toBe(false);
+    expect(blobsServed(readyStateWithBlobs().connected)).toBe(true);
+  });
+});
+
+describe("paste_image", () => {
+  it("refuses a paste over MAX_BLOB_BYTES_CLIENT before touching the connection or capability at all", () => {
+    // Deliberately built from a state with NO connection and NO capabilities at all -- the size
+    // refusal must fire first, regardless of everything else (this reducer case's own doc).
+    const [state, effects] = update(initialState(), pasteEvent({ decodedByteLength: MAX_BLOB_BYTES_CLIENT + 1 }));
+    expect(effects).toEqual([]);
+    expect(state.pendingIntent).toBeNull();
+    expect(state.pendingAttachment).toBeNull();
+    const notice = state.chat.items().find((i) => i.kind === "warning");
+    expect(notice && "text" in notice ? notice.text : "").toContain(String(MAX_BLOB_BYTES_CLIENT));
+    expect(notice && "text" in notice ? notice.text : "").toContain("crates/server/src/blob.rs");
+  });
+
+  it("accepts a paste at exactly MAX_BLOB_BYTES_CLIENT (the boundary is inclusive)", () => {
+    const [state, effects] = update(readyStateWithBlobs(), pasteEvent({ decodedByteLength: MAX_BLOB_BYTES_CLIENT }));
+    expect(effects).toEqual([{ type: "send_request", body: { method: "blob/put", params: { data: "cGFzdGVk" } } }]);
+    expect(state.pendingIntent).toEqual({ kind: "awaiting_blob_put", mime: "image/png", width: 4, height: 2 });
+  });
+
+  it("refuses when Blobs is not served, without sending blob/put", () => {
+    const [state, effects] = update(readyState(), pasteEvent());
+    expect(effects).toEqual([]);
+    expect(state.pendingIntent).toBeNull();
+    expect(state.chat.items().some((i) => i.kind === "warning" && i.text.includes("Blobs capability"))).toBe(true);
+  });
+
+  it("refuses while the ordinary slot is busy (a turn running), without sending blob/put", () => {
+    const busy: AppState = { ...readyStateWithBlobs(), turn: "running" };
+    const [state, effects] = update(busy, pasteEvent());
+    expect(effects).toEqual([]);
+    expect(state.pendingIntent).toBeNull();
+    expect(state.chat.items().some((i) => i.kind === "notice" && i.text.includes("already in flight"))).toBe(true);
+  });
+
+  it("refuses while a switch/new/close chain already occupies the slot (pendingIntent set)", () => {
+    const busy: AppState = { ...readyStateWithBlobs(), pendingIntent: { kind: "awaiting_close" } };
+    const [, effects] = update(busy, pasteEvent());
+    expect(effects).toEqual([]);
+  });
+
+  it("sends blob/put on the ordinary slot and stages awaiting_blob_put -- exactly the base64 this event carried, nothing re-encoded", () => {
+    const [state, effects] = update(readyStateWithBlobs(), pasteEvent({ base64: "aGVsbG8=" }));
+    expect(effects).toEqual([{ type: "send_request", body: { method: "blob/put", params: { data: "aGVsbG8=" } } }]);
+    expect(state.pendingIntent).toEqual({ kind: "awaiting_blob_put", mime: "image/png", width: 4, height: 2 });
+    expect(state.pendingAttachment).toBeNull(); // not staged until blob_stored actually confirms it.
+  });
+});
+
+describe("blob/put's reply (advanceIntent's awaiting_blob_put arm)", () => {
+  function withBlobPutInFlight(): AppState {
+    return { ...readyStateWithBlobs(), pendingIntent: { kind: "awaiting_blob_put", mime: "image/png", width: 4, height: 2 } };
+  }
+
+  it("on blob_stored, stages pendingAttachment from the SERVER's own echoed facts (Ruling B4), clears pendingIntent", () => {
+    const [state, effects] = update(withBlobPutInFlight(), {
+      type: "rpc_reply",
+      outcome: { ok: true, value: { type: "blob_stored", hash: hash("h1"), mime: "image/png", width: 9, height: 9, size: 123 } },
+    });
+    expect(effects).toEqual([]);
+    expect(state.pendingIntent).toBeNull();
+    // Width/height come from the RESPONSE (9x9), not from the client's own measurement (4x2)
+    // staged on the intent -- proving this is an echo of the server's facts, not a re-assertion
+    // of the client's own claim.
+    expect(state.pendingAttachment).toEqual({ hash: hash("h1"), mime: "image/png", width: 9, height: 9 });
+  });
+
+  it("on a reply error, pushes the error and clears pendingIntent without staging anything", () => {
+    const error: RpcError = { code: -32600, message: "bad frame", data: null };
+    const [state] = update(withBlobPutInFlight(), { type: "rpc_reply", outcome: { ok: false, error } });
+    expect(state.pendingIntent).toBeNull();
+    expect(state.pendingAttachment).toBeNull();
+    expect(state.chat.items().some((i) => i.kind === "error")).toBe(true);
+  });
+
+  it("a reply of the wrong shape (not blob_stored) is a defensive no-op, same as every other PendingIntent arm", () => {
+    const [state] = update(withBlobPutInFlight(), {
+      type: "rpc_reply",
+      outcome: { ok: true, value: { type: "sessions", sessions: [] } },
+    });
+    expect(state.pendingIntent).toEqual({ kind: "awaiting_blob_put", mime: "image/png", width: 4, height: 2 });
+    expect(state.pendingAttachment).toBeNull();
+  });
+});
+
+describe("submit_turn carries a staged pendingAttachment", () => {
+  function withAttachment(): AppState {
+    return { ...readyStateWithBlobs(), pendingAttachment: { hash: hash("h1"), mime: "image/png", width: 9, height: 9 } };
+  }
+
+  it("includes the image content block alongside the text, and clears pendingAttachment", () => {
+    const [state, effects] = update(withAttachment(), { type: "submit_turn", text: "look at this" });
+    expect(effects).toEqual([
+      {
+        type: "send_request",
+        body: {
+          method: "turn/submit",
+          params: {
+            session: sessionId("s1"),
+            content: [
+              { type: "text", text: "look at this" },
+              { type: "image", hash: hash("h1"), mime: "image/png", width: 9, height: 9 },
+            ],
+          },
+        },
+      },
+    ]);
+    expect(state.pendingAttachment).toBeNull();
+  });
+
+  it("the pending echo carries the same attachment as an image marker", () => {
+    const [state] = update(withAttachment(), { type: "submit_turn", text: "look at this" });
+    const echo = state.chat.items().at(-1);
+    expect(echo).toMatchObject({ kind: "user", text: "look at this", echo: "pending", images: [{ hash: hash("h1"), mime: "image/png", width: 9, height: 9 }] });
+  });
+
+  it("an ordinary submit with NO staged attachment is unaffected (regression: text-only submits keep sending exactly one content block)", () => {
+    const [, effects] = update(readyStateWithBlobs(), { type: "submit_turn", text: "hi" });
+    expect(effects).toEqual([
+      { type: "send_request", body: { method: "turn/submit", params: { session: sessionId("s1"), content: [{ type: "text", text: "hi" }] } } },
+    ]);
+  });
+});
+
+describe("stream_event's own fetch_blob triggering (gui.md §8 item 7, batch G2)", () => {
+  function userMessageWithImage(seq: number, imageHash: BlobHash): Event {
+    return {
+      seq: seq as never,
+      session: sessionId("s1"),
+      at: 0 as never,
+      body: {
+        surface: {
+          type: "user_message",
+          step: 0 as never,
+          slot: 0,
+          origin: "human",
+          content: [{ type: "image", hash: imageHash, mime: "image/png", width: 3, height: 3 }],
+        },
+      },
+    };
+  }
+
+  it("emits ONE fetch_blob effect for a new image hash when Blobs is served", () => {
+    const [state, effects] = update(readyStateWithBlobs(), { type: "stream_event", event: userMessageWithImage(1, hash("new-hash")) });
+    expect(effects).toEqual([{ type: "fetch_blob", hash: hash("new-hash") }]);
+    expect(state.blobsRequested.has(hash("new-hash"))).toBe(true);
+  });
+
+  it("never emits fetch_blob when Blobs is unserved", () => {
+    const [, effects] = update(readyState(), { type: "stream_event", event: userMessageWithImage(1, hash("unserved-hash")) });
+    expect(effects).toEqual([]);
+  });
+
+  it("does not re-emit fetch_blob for a hash already in blobsRequested, even from a different event", () => {
+    const seeded: AppState = { ...readyStateWithBlobs(), blobsRequested: new Set([hash("dup")]) };
+    const [, effects] = update(seeded, { type: "stream_event", event: userMessageWithImage(2, hash("dup")) });
+    expect(effects).toEqual([]);
+  });
+});
+
+describe("blob_fetched / blob_fetch_failed", () => {
+  it("blob_fetched records the object URL, readable by hash", () => {
+    const [state] = update(initialState(), { type: "blob_fetched", hash: hash("h1"), objectUrl: "blob:fake-1" });
+    expect(state.blobObjectUrls.get(hash("h1"))).toBe("blob:fake-1");
+  });
+
+  it("blob_fetch_failed is a documented no-op -- no crash, no entry added", () => {
+    const [state, effects] = update(initialState(), { type: "blob_fetch_failed", hash: hash("missing") });
+    expect(effects).toEqual([]);
+    expect(state.blobObjectUrls.has(hash("missing"))).toBe(false);
   });
 });

@@ -16,6 +16,7 @@ import { DATA_ATTRIBUTES } from "../constants";
 import type { AppState, ParsedCommand, Store } from "../runtime/store";
 import {
   attemptsOf,
+  blobsServed,
   canStopButton,
   echoAttribute,
   entryNoticeFor,
@@ -25,6 +26,7 @@ import {
   turnIsRunning,
 } from "../runtime/store";
 import type { ApprovalDecision } from "../wire/generated/ApprovalDecision";
+import type { BlobHash } from "../wire/generated/BlobHash";
 import { ApprovalTakeover } from "./ApprovalTakeover";
 import { Composer } from "./Composer";
 import { ConnectionBanner } from "./ConnectionBanner";
@@ -34,6 +36,7 @@ import { Sidebar, sidebarHandlers } from "./Sidebar";
 import { StatusBar } from "./StatusBar";
 import { StatusPopover } from "./StatusPopover";
 import { Transcript } from "./Transcript";
+import type { ImageRenderContext } from "./Transcript";
 import { useStore } from "./useStore";
 
 export function dataAttributesFor(state: AppState): Record<string, string> {
@@ -107,6 +110,13 @@ export function App({ store }: AppProps): ReactElement {
   const activeId = state.entry.kind === "ready" ? state.entry.summary.id : null;
   const activeStatus = sessionStatus(state);
   const sidebar = sidebarHandlers(store);
+  // gui.md §8 item 7 (batch G2): `ui/Transcript.tsx` never imports `Connected`/`Capabilities`/
+  // `AppState.blobObjectUrls` itself (Constraint 14) -- this is the one place that reads both
+  // and hands the component a narrow, already-decided context instead.
+  const imageContext: ImageRenderContext = {
+    served: blobsServed(state.connected),
+    getObjectUrl: (hash: BlobHash) => state.blobObjectUrls.get(hash),
+  };
 
   function decide(decision: ApprovalDecision): void {
     store.dispatch({ type: "approval_decide", decision });
@@ -142,7 +152,7 @@ export function App({ store }: AppProps): ReactElement {
         <EmptyState notice={entryNotice} />
       ) : (
         <>
-          <Transcript items={state.chat.items()} />
+          <Transcript items={state.chat.items()} imageContext={imageContext} />
           {pending !== undefined ? (
             // Task 13's ruling: the composer is not disabled beside a takeover, it is GONE --
             // this branch is the whole enforcement of that; `Composer` is never mounted
@@ -157,6 +167,7 @@ export function App({ store }: AppProps): ReactElement {
               turnRunningSince={state.turnRunningSince}
               onSubmit={handleSubmit}
               onInterrupt={() => store.dispatch({ type: "interrupt_turn" })}
+              onAttachImage={(image) => store.dispatch({ type: "paste_image", ...image })}
             />
           )}
         </>

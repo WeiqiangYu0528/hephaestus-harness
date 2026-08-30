@@ -642,6 +642,25 @@ reserved from the fallback in the same change.
 `method` is matched case-sensitively — `"get"` is not `"GET"` (RFC 7231 §4.1) — and so is
 `path`, as an opaque string; neither is normalized before the table lookup.
 
+**Still reserved after gui.md §8 item 7 (batch G2) — a blocker found, not a task skipped.**
+Serving `/blob/{hash}` for real needs two things: the auth half is trivial (a `Route::Blob`
+carrier of `Carrier::Bearer`, the exact carrier `/healthz` already checks, no new header), but
+the DATA half has no seam. §4.1's handshake thread (one per accepted TCP connection, per
+[`crates/gateway/src/lib.rs`]'s `handshake` function) runs with an `Arc<HandshakeContext>` that
+carries the secret, the fence, the assets dir, and the admission channel — never a reference to
+the `Server`/`SessionStore` §2.1's own `Listener::run` holds, because `run` holds it as a bare
+`&mut Server` on `run`'s OWN thread for exactly as long as that call lasts, and `SessionStore`'s
+own doc (server-crate.md §2.3) states plainly: "NOT `Clone`, NOT `Sync`... there is nothing to
+share." Reaching it from a handshake thread means deciding one of: a second, read-only
+`SessionStore`/connection opened against the same `config.db` path (available on `GatewayConfig`
+already, but a second connection contradicts that same doc's "the only holder" wording without a
+deliberate amendment); or a synchronous request/reply relay into `run`'s own thread (a new
+primitive alongside the already-intricate accept/admission/relay choreography §4.1 and this
+crate's own `run` body document at length). Either is a real design decision this batch's own
+file list (route.rs, http.rs) has no authority to make unilaterally — recorded here as a STOP,
+not built. Until it is decided, `/blob/{hash}` keeps answering `404` and every image in
+`web/` renders the inert placeholder (web-client.md §11.3's own update).
+
 ---
 
 ## 5. Auth

@@ -9,11 +9,63 @@
 // Task 13's own ruling (spec §7.1): a pending approval REPLACES this component entirely --
 // `ui/App.tsx` is the one place that decides whether `Composer` or `ApprovalTakeover` renders,
 // so this file has no approval-awareness of its own at all.
-import type { KeyboardEvent, ReactElement } from "react";
+import type { ClipboardEvent, KeyboardEvent, ReactElement } from "react";
 import { useState } from "react";
 
 import { turnRunningPlaceholder } from "../runtime/store";
 import { StopButton } from "./StopButton";
+
+/** What a pasted image resolves to before it ever reaches the reducer (gui.md §8 item 7, batch
+ * G2): browser-only facts `runtime/reducer.ts`'s `paste_image` case cannot compute itself (no
+ * `File`/`Blob`/DOM in a pure reducer, Global Constraint 20) -- `decodedByteLength` is the raw
+ * `File.size`, exactly what the reducer's own 12 MiB pre-check compares against. */
+export interface PastedImage {
+  readonly base64: string;
+  readonly decodedByteLength: number;
+  readonly mime: string;
+  readonly width: number;
+  readonly height: number;
+}
+
+/** RFC 4648 standard-alphabet base64, padded -- `btoa` operates on a "binary string" (one
+ * UTF-16 code unit per byte), which is exactly what iterating a `Uint8Array` one byte at a time
+ * and mapping each to `String.fromCharCode` produces; a chunked join avoids `apply`'s own
+ * argument-count ceiling on a 12 MiB array. Mirrors `crates/cli/src/repl.rs`'s own "hand-rolled
+ * rather than a dependency" reasoning (Global Constraint 6) -- `btoa` is already a browser
+ * global, so this needs no encoder of its own, only the `Uint8Array` -> binary-string step
+ * `btoa` itself does not provide. */
+function toBase64(bytes: Uint8Array): string {
+  const CHUNK = 0x8000;
+  let binary = "";
+  for (let offset = 0; offset < bytes.length; offset += CHUNK) {
+    binary += String.fromCharCode(...bytes.subarray(offset, offset + CHUNK));
+  }
+  return btoa(binary);
+}
+
+/** The one image file (if any) a paste event carried, browser-only work isolated to this single
+ * function so the rest of this component -- and every layer-1 test -- stays free of it. `null`
+ * for a paste carrying no image (ordinary text), or one this browser's own `createImageBitmap`
+ * cannot decode (treated as "not an image" rather than surfaced as an error: the paste falls
+ * through to the textarea's own default handling exactly as if no image had been present). */
+async function pastedImageFrom(clipboardData: DataTransfer): Promise<PastedImage | null> {
+  const file = [...clipboardData.items].map((item) => item.getAsFile()).find((candidate): candidate is File => candidate !== null && candidate.type.startsWith("image/"));
+  if (file === undefined) {
+    return null;
+  }
+  let width: number;
+  let height: number;
+  try {
+    const bitmap = await createImageBitmap(file);
+    width = bitmap.width;
+    height = bitmap.height;
+    bitmap.close();
+  } catch {
+    return null;
+  }
+  const bytes = new Uint8Array(await file.arrayBuffer());
+  return { base64: toBase64(bytes), decodedByteLength: bytes.length, mime: file.type, width, height };
+}
 
 export interface ComposerProps {
   /** `turnIsRunning(state)` (F9 fix) -- true whenever a turn is genuinely running, whether THIS
@@ -38,10 +90,31 @@ export interface ComposerProps {
   readonly onSubmit: (text: string) => boolean;
   /** `Esc` mid-turn, or the Stop button: dispatches `interrupt_turn`. */
   readonly onInterrupt: () => void;
+  /** A paste carried an image file (gui.md §8 item 7, batch G2) -- dispatches `paste_image`;
+   * every refusal (oversized, `Blobs` unserved, slot busy) is the REDUCER's decision
+   * (`runtime/reducer.ts`'s own case), not this component's -- it always calls this the instant
+   * it has a decoded image, regardless of connection/capability state. */
+  readonly onAttachImage: (image: PastedImage) => void;
 }
 
-export function Composer({ running, canStop, turnRunningSince, onSubmit, onInterrupt }: ComposerProps): ReactElement {
+export function Composer({ running, canStop, turnRunningSince, onSubmit, onInterrupt, onAttachImage }: ComposerProps): ReactElement {
   const [text, setText] = useState("");
+
+  function handlePaste(event: ClipboardEvent<HTMLTextAreaElement>): void {
+    const clipboardData = event.clipboardData;
+    // Fire-and-forget: `createImageBitmap`/`file.arrayBuffer()` are both async, and a paste
+    // handler cannot await before deciding whether to preventDefault a SYNCHRONOUS default paste
+    // -- so this reads the clipboard's file list synchronously (`pastedImageFrom` only awaits
+    // decoding, never the item list itself) before anything else can clear it, and only ever
+    // acts (or preventDefaults) once decoding resolves, well after the browser's own default
+    // paste (plain text, if any) already ran. An image-bearing paste with no accompanying text
+    // representation leaves nothing for the default handler to insert either way.
+    void pastedImageFrom(clipboardData).then((image) => {
+      if (image !== null) {
+        onAttachImage(image);
+      }
+    });
+  }
 
   function submit(): void {
     const trimmed = text.trim();
@@ -107,6 +180,7 @@ export function Composer({ running, canStop, turnRunningSince, onSubmit, onInter
         value={text}
         onChange={(event) => setText(event.target.value)}
         onKeyDown={handleKeyDown}
+        onPaste={handlePaste}
         placeholder={running ? turnRunningPlaceholder(turnRunningSince) : undefined}
         autoFocus
         aria-label="message"

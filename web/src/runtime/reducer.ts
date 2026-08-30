@@ -12,8 +12,8 @@
 // `submit_turn` intent T10's minimal composer issues.
 import { assertNever } from "../wire/assertNever";
 import type { Connected } from "./connection";
-import { ChatLog } from "../projection/chat";
-import type { ChatItem, EchoState } from "../projection/chat";
+import { ChatLog, imagesOf } from "../projection/chat";
+import type { ChatImage, ChatItem, EchoState } from "../projection/chat";
 import { advance, entryNoticeFor, initialEntryState, start } from "./entry";
 import type { EntryNotice, EntryState } from "./entry";
 import {
@@ -31,6 +31,7 @@ import { resolveModel } from "./commands";
 import type { ApprovalDecision } from "../wire/generated/ApprovalDecision";
 import type { ApprovalId } from "../wire/generated/ApprovalId";
 import type { ApprovalPrompt } from "../wire/generated/ApprovalPrompt";
+import type { BlobHash } from "../wire/generated/BlobHash";
 import type { ContentBlock } from "../wire/generated/ContentBlock";
 import type { ErrorData } from "../wire/generated/ErrorData";
 import type { Event } from "../wire/generated/Event";
@@ -40,6 +41,16 @@ import type { Seq } from "../wire/generated/Seq";
 import type { SessionId } from "../wire/generated/SessionId";
 import type { SessionSummary } from "../wire/generated/SessionSummary";
 import type { TurnEndReason } from "../wire/generated/TurnEndReason";
+
+/** PROVENANCE: `crates/server/src/blob.rs:49`'s `MAX_BLOB_BYTES` (12 MiB), mirrored client-side
+ * so a paste far over the limit is refused before this client ever base64-encodes it or puts a
+ * byte on the wire -- the same "refuse before doing the wasted work" reasoning
+ * `crates/cli/src/repl.rs:264`'s own copy of this constant already states (that copy's own
+ * comment: reading a 600+ MB file and base64-inflating it before the SERVER'S check ever ran
+ * would cost ~677 MB of RSS for nothing). A drift between this copy and the server's real
+ * constant only makes THIS refusal fire at the wrong size; the server's own `blob::
+ * MAX_BLOB_BYTES` check remains the actual limit either way. */
+export const MAX_BLOB_BYTES_CLIENT = 12 * 1024 * 1024;
 
 /** The three failure states plus the two "things are fine" states a connection can be in.
  * `reconnecting`/`offline` are produced by `runtime/supervisor.ts` (Task 9); spec §8.4's three
@@ -84,7 +95,16 @@ export type PendingIntent =
   | { readonly kind: "awaiting_reattach_resume" }
   | { readonly kind: "awaiting_reattach_subscribe" }
   | { readonly kind: "awaiting_close" }
-  | { readonly kind: "awaiting_refresh_sessions" };
+  | { readonly kind: "awaiting_refresh_sessions" }
+  /** Paste-to-attach's own in-flight step (gui.md §8 item 7, batch G2): a `blob/put` sent from
+   * the `paste_image` case occupies the SAME ordinary slot every other `PendingIntent` does --
+   * no new bypass (Global Constraint 7) -- so a session switch/new/close attempted mid-upload is
+   * refused by {@link isOrdinarySlotBusy} exactly like it would be mid-`turn/submit`. `mime`/
+   * `width`/`height` are the client-measured facts from the pasted file, carried through purely
+   * so a future status line could name them; the CONFIRMED facts this client actually trusts
+   * come back on the `blob_stored` reply itself (Ruling B4: the server echoes what it measured
+   * from the real bytes, never what the client claimed). */
+  | { readonly kind: "awaiting_blob_put"; readonly mime: string; readonly width: number; readonly height: number };
 
 /** The five-state session status vocabulary (spec §6.2, gui.md §4.4; t3code's
  * `Sidebar.logic.ts:475-499`, the precedent this port keeps verbatim down to the resolution
@@ -206,6 +226,30 @@ export interface AppState {
    * transcript (`token_metrics_accumulate_and_do_not_render_in_chat`, `app.rs:2585`, ported) --
    * `ui/StatusBar.tsx` is the one place these numbers may surface. */
   readonly tokens: { readonly input: number; readonly output: number } | null;
+  /** Paste-to-attach's staging slot (gui.md §8 item 7, batch G2): the ONE image, already fully
+   * resolved (a real `hash` back from `blob_stored`), waiting for the next ordinary `submit_turn`
+   * to carry it -- `null` when nothing is staged. A single slot, not a list (v1 scope decision,
+   * documented rather than silently narrowed): a paste while one is already staged simply
+   * replaces it, mirroring `queuedSubmit`'s own "one at a time" shape. Consumed (reset to `null`)
+   * the instant an ordinary submit actually sends it -- never by a mid-turn steer or a queued
+   * line, which stay text-only in this batch (a scope decision, not a protocol limit: nothing in
+   * `ContentBlock`/`turn/steer`'s params rules an image out, it is simply not this batch's job). */
+  readonly pendingAttachment: ChatImage | null;
+  /** Resolved `GET /blob/{hash}` object URLs, keyed by hash (`runtime/blobs.ts` owns the actual
+   * fetch; this map is just where its result lands so `ui/Transcript.tsx` can read it through
+   * the store with no IO of its own, Global Constraint 20). Never entered directly by the pure
+   * reducer -- only by the `blob_fetched` event `runtime/effects.ts` dispatches once the promise
+   * `fetch_blob` started actually resolves. */
+  readonly blobObjectUrls: ReadonlyMap<BlobHash, string>;
+  /** Every hash this client has ever asked `runtime/blobs.ts` to fetch, whether that fetch has
+   * resolved yet, failed, or is still in flight -- the reducer's own dedup key, checked BEFORE
+   * emitting a `fetch_blob` effect for a hash the chat projection just introduced, so the same
+   * image streaming back twice (the pending echo, then its own confirming `UserMessage`) or two
+   * different messages sharing a hash (content-addressed dedup, spec's own point of the scheme)
+   * never issues a second request. A permanent record, never removed -- a hash that failed once
+   * stays failed rather than being retried forever, the same "resolve once" shape
+   * `answeredApprovals` already uses for a different bookkeeping problem. */
+  readonly blobsRequested: ReadonlySet<BlobHash>;
 }
 
 /** THE single source of truth for "is a turn running right now" (F9 fix): the union of this
@@ -284,7 +328,31 @@ export type AppEvent =
   /** `runtime/commands.ts`'s `"dropped"`/`"unknown"` classifications, forwarded here so the one
    * chat-mutating side effect (`ChatLog.push`) stays inside the reducer (Global Constraint 20) --
    * `ui/App.tsx` never mutates `state.chat` itself. */
-  | { readonly type: "command_rejected"; readonly text: string };
+  | { readonly type: "command_rejected"; readonly text: string }
+  /** A paste in the composer carried an image file (gui.md §8 item 7, batch G2). `ui/Composer.tsx`
+   * does the browser-only work this reducer cannot (reading the `File`, measuring its pixel
+   * dimensions via `createImageBitmap`, base64-encoding it) and hands over only primitive facts,
+   * so a layer-1 test can dispatch this with no `File`/`Blob`/DOM at all: `decodedByteLength` is
+   * the file's own raw byte count (`File.size`, pre-base64) -- what the 12 MiB pre-check compares
+   * against, mirroring `crates/cli/src/repl.rs`'s own "check the file's length before reading it"
+   * shape, not a length re-derived from the base64 string here. `mime`/`width`/`height` are this
+   * client's own measurement -- informational until `blob_stored` confirms it, per Ruling B4. */
+  | {
+      readonly type: "paste_image";
+      readonly base64: string;
+      readonly decodedByteLength: number;
+      readonly mime: string;
+      readonly width: number;
+      readonly height: number;
+    }
+  /** `runtime/blobs.ts`'s `fetch_blob` effect resolved -- `objectUrl` is ready for `<img src>`. */
+  | { readonly type: "blob_fetched"; readonly hash: BlobHash; readonly objectUrl: string }
+  /** `runtime/blobs.ts`'s `fetch_blob` effect rejected (a non-2xx response or a network failure).
+   * `blobsRequested` already has `hash` (set the instant the effect was emitted, not here), so
+   * this never retries -- it only decides whether to say anything about the failure; today it
+   * says nothing (the image this hash names simply never gets an `<img>`, the same as if
+   * `Blobs` were unserved for it), a documented scope decision rather than a silent gap. */
+  | { readonly type: "blob_fetch_failed"; readonly hash: BlobHash };
 
 /** What `update` hands back as data, for `runtime/effects.ts`'s `performEffect` to carry out.
  * `send_control` is Task 13/14's own addition -- the CONTROL path's analogue of `send_request`,
@@ -293,7 +361,15 @@ export type AppEvent =
 export type Effect =
   | { readonly type: "reconnect" }
   | { readonly type: "send_request"; readonly body: RequestBody }
-  | { readonly type: "send_control"; readonly body: RequestBody };
+  | { readonly type: "send_control"; readonly body: RequestBody }
+  /** Fetch `hash`'s bytes over `runtime/blobs.ts`'s `GET /blob/{hash}` accelerator and dispatch
+   * `blob_fetched`/`blob_fetch_failed` with the result (gui.md §8 item 7, batch G2) -- the ONE
+   * effect variant whose reply does not travel through `Slot`/the ordinary request-reply
+   * mechanism at all, because it names no `RequestBody`: this is an HTTP fetch on the gateway's
+   * own origin, not a JSON-RPC frame, so it cannot occupy the ordinary slot and does not need to
+   * (Ruling B3a's whole point -- the accelerator exists precisely so image bytes never contend
+   * with the slot the WAY `blob/get` would). */
+  | { readonly type: "fetch_blob"; readonly hash: BlobHash };
 
 /** What `ui/ConnectionBanner.tsx` renders, pre-computed here rather than in `ui/` (Constraint
  * 14's table). The three disconnect sentences are spec §8.4, verbatim. */
@@ -337,6 +413,20 @@ export function turnExecutionServed(connected: Connected | null): boolean {
  * predicate in this file uses. */
 export function approvalsServed(connected: Connected | null): boolean {
   return connected !== null && connected.capabilities.served.includes("approvals");
+}
+
+/** Global Constraint 2/3, `Blobs`-specific (gui.md §8 item 7, batch G2): gates BOTH directions,
+ * the same shape every other `*Served` predicate in this file uses -- `false` refuses a paste
+ * outright (the `paste_image` case, before any `blob/put` is even attempted) AND keeps
+ * `ui/Transcript.tsx` on the inert placeholder instead of trying to fetch anything
+ * (`runtime/reducer.ts`'s `stream_event` case checks this before ever emitting a `fetch_blob`
+ * effect). In practice every real server serves `Blobs` unconditionally in both capability
+ * splits (`docs/design/server-crate.md` §6.4.6) -- unlike `Approvals`/`TurnExecution`, this
+ * branch's `false` side is defensive protocol-shape correctness, not a reachable production
+ * state, which is why it is proven at this pure-function level rather than against a real
+ * daemon (no scripted daemon can ever advertise `Blobs` unserved to exercise it end to end). */
+export function blobsServed(connected: Connected | null): boolean {
+  return connected !== null && connected.capabilities.served.includes("blobs");
 }
 
 /** F6 fix (MEDIUM, adversarial review 2026-08-29): `ui/App.tsx`'s Stop-button gate
@@ -423,6 +513,9 @@ export function initialState(): AppState {
     lastTurnEndReason: null,
     lastRequestFailed: false,
     tokens: null,
+    pendingAttachment: null,
+    blobObjectUrls: new Map(),
+    blobsRequested: new Set(),
   };
 }
 
@@ -434,11 +527,24 @@ function controlEffect(body: RequestBody): Effect[] {
   return [{ type: "send_control", body }];
 }
 
-/** One text content block, the shape every `turn/submit` and local echo in this batch's minimal
- * composer sends -- image attachments are v1's composer's own known gap (chat.rs's own doc:
- * "v1's composer cannot attach one"), not a regression this task introduces. */
+/** One text content block, the shape a mid-turn steer and a queued line still send (neither
+ * carries an attachment in this batch -- {@link contentBlocksFor}'s own doc). */
 function textContent(text: string): ContentBlock[] {
   return [{ type: "text", text }];
+}
+
+/** `textContent` plus `attachment` (gui.md §8 item 7, batch G2), if one is staged: the shape an
+ * ORDINARY `turn/submit` sends (`submit_turn`'s branch 4, the only caller). The image block
+ * echoes `attachment`'s own hash/mime/width/height back verbatim -- these are ALREADY the
+ * server's own `blob_stored` values (Ruling B4), never re-measured here. A mid-turn steer or a
+ * queued line still calls bare `textContent` instead: this batch's scope decision, not a
+ * protocol limit (see {@link AppState.pendingAttachment}'s own doc). */
+function contentBlocksFor(text: string, attachment: ChatImage | null): ContentBlock[] {
+  const blocks = textContent(text);
+  if (attachment !== null) {
+    blocks.push({ type: "image", hash: attachment.hash, mime: attachment.mime, width: attachment.width, height: attachment.height });
+  }
+  return blocks;
 }
 
 /** Replaces `summary` in `sessions` (matched by id) or appends it -- the sidebar's own upsert
@@ -504,6 +610,14 @@ function installSessionForSwitch(state: AppState, summary: SessionSummary, model
     lastRequestFailed: false,
     tokens: null,
     pendingIntent: null,
+    // A staged attachment belongs to the composer that staged it, exactly like `pendingIntent`
+    // above -- unlike the composer's own TEXT draft (`ui/Composer.tsx`'s own local state,
+    // deliberately untouched by this function, per its own doc), a staged image lives in
+    // `AppState` and would otherwise silently follow the human into a session it was never
+    // meant for. `blobObjectUrls`/`blobsRequested` are deliberately NOT reset here: a hash names
+    // the same bytes everywhere (content addressing), so an object URL already resolved for one
+    // session's transcript is still correct if the identical hash appears in another.
+    pendingAttachment: null,
   };
 }
 
@@ -728,6 +842,16 @@ function advanceIntent(state: AppState, intent: PendingIntent, outcome: Outcome)
         return [state, []];
       }
       return [{ ...state, sessions: sortedSessions(response.sessions), pendingIntent: null }, []];
+    }
+    case "awaiting_blob_put": {
+      if (response.type !== "blob_stored") {
+        return [state, []];
+      }
+      // Ruling B4: the staged attachment is built from the SERVER's own echoed facts (hash,
+      // mime, width, height), never from `intent`'s client-measured ones -- `intent.mime`/
+      // `.width`/`.height` are only ever read by a status line, never by this state transition.
+      const attachment: ChatImage = { hash: response.hash, mime: response.mime, width: response.width, height: response.height };
+      return [{ ...state, pendingIntent: null, pendingAttachment: attachment }, []];
     }
     default:
       return assertNever(intent);
@@ -1013,7 +1137,25 @@ export function update(state: AppState, event: AppEvent): [AppState, Effect[]] {
       let queuedSubmit = state.queuedSubmit;
       let lastTurnEndReason = state.lastTurnEndReason;
       let tokens = state.tokens;
+      let blobsRequested = state.blobsRequested;
       const drainEffects: Effect[] = [];
+
+      // gui.md §8 item 7 (batch G2): a NEW image entering the chat projection gets ONE
+      // `fetch_blob` effect, deduplicated by `blobsRequested` (permanent -- see that field's own
+      // doc) -- walks the SAME `content` `ChatLog.pushEvent` (just above) already applied,
+      // independent of it, because `ChatLog` has no way to hand back "which images did I just
+      // see" and growing one only for this reducer's own bookkeeping would be a second, competing
+      // reason to touch that class (Global Constraint 26 territory). Gated on `blobsServed`: an
+      // unserved `Blobs` capability means no fetch is ever attempted, mirroring `paste_image`'s
+      // own outbound gate (`blobsServed`'s own doc: the inbound half of the same discipline).
+      if ("surface" in body && (body.surface.type === "user_message" || body.surface.type === "assistant_message") && blobsServed(state.connected)) {
+        for (const image of imagesOf(body.surface.content)) {
+          if (!blobsRequested.has(image.hash)) {
+            blobsRequested = new Set(blobsRequested).add(image.hash);
+            drainEffects.push({ type: "fetch_blob", hash: image.hash });
+          }
+        }
+      }
 
       // F9 fix (design, adversarial review 2026-08-29): `state.turn` conflated slot occupancy
       // with "a turn is running" -- diverging the instant ANOTHER client starts a turn on the
@@ -1105,6 +1247,7 @@ export function update(state: AppState, event: AppEvent): [AppState, Effect[]] {
           queuedSubmit,
           lastTurnEndReason,
           tokens,
+          blobsRequested,
           appliedCount: state.appliedCount + 1,
         },
         drainEffects,
@@ -1176,12 +1319,78 @@ export function update(state: AppState, event: AppEvent): [AppState, Effect[]] {
         return [applied, []];
       }
 
-      // Branch 4 (`:864-867`): otherwise, an ordinary submit.
-      state.chat.pushPendingEcho(event.text);
+      // Branch 4 (`:864-867`): otherwise, an ordinary submit. gui.md §8 item 7 (batch G2): a
+      // staged `pendingAttachment` rides along as an image block, echoed in the pending echo
+      // too (an attachment marker, not a guess -- {@link AppState.pendingAttachment}'s own doc)
+      // -- and is CONSUMED here, immediately, the same "optimistic, not after the reply" timing
+      // `turn: "running"` already uses on this exact line.
+      const attachment = state.pendingAttachment;
+      state.chat.pushPendingEcho(event.text, attachment !== null ? [attachment] : []);
       return [
-        { ...applied, turn: "running" },
-        requestEffects([{ method: "turn/submit", params: { session, content: textContent(event.text) } }]),
+        { ...applied, turn: "running", pendingAttachment: null },
+        requestEffects([{ method: "turn/submit", params: { session, content: contentBlocksFor(event.text, attachment) } }]),
       ];
+    }
+
+    // Paste-to-attach (gui.md §8 item 7, batch G2): `ui/Composer.tsx`'s paste handler already
+    // measured `decodedByteLength`/`mime`/`width`/`height` and base64-encoded the file by the
+    // time this reducer ever sees it -- everything below is refusal ordering, never IO.
+    case "paste_image": {
+      const applied = { ...state, appliedCount: state.appliedCount + 1 };
+      // Refusal 1: the 12 MiB pre-check (`MAX_BLOB_BYTES_CLIENT`'s own doc cites
+      // `crates/server/src/blob.rs:49`). Checked BEFORE the capability/busy gates below: an
+      // oversized paste is refused on its own facts alone, independent of connection state.
+      if (event.decodedByteLength > MAX_BLOB_BYTES_CLIENT) {
+        state.chat.push({
+          kind: "warning",
+          text: `image too large to attach: ${event.decodedByteLength} bytes exceeds the ${MAX_BLOB_BYTES_CLIENT}-byte limit (crates/server/src/blob.rs's MAX_BLOB_BYTES)`,
+        });
+        return [applied, []];
+      }
+      // Refusal 2: Global Constraint 2/3's outbound half -- no `blob/put` is constructible when
+      // `Blobs` is unserved (see `blobsServed`'s own doc: unreachable against a real server, but
+      // proven anyway, the same discipline `approval_decide`'s own F1 fix uses).
+      if (!blobsServed(state.connected)) {
+        state.chat.push({
+          kind: "warning",
+          text: "this connection does not advertise the Blobs capability — refusing to attach an image",
+        });
+        return [applied, []];
+      }
+      // Refusal 3: Global Constraint 7 -- `blob/put` occupies the SAME ordinary slot every other
+      // SLOT_BOUND method does; a paste while the slot is busy is refused outright, exactly like
+      // `startChain`'s own refusal (never queued -- there is no "queued attachment" concept).
+      if (isOrdinarySlotBusy(state)) {
+        state.chat.push({
+          kind: "notice",
+          text: "cannot attach an image while a request is already in flight — try again once it finishes",
+        });
+        return [applied, []];
+      }
+      return [
+        {
+          ...applied,
+          pendingIntent: { kind: "awaiting_blob_put", mime: event.mime, width: event.width, height: event.height },
+        },
+        requestEffects([{ method: "blob/put", params: { data: event.base64 } }]),
+      ];
+    }
+
+    // `runtime/blobs.ts`'s `fetch_blob` effect settled (gui.md §8 item 7, batch G2) -- neither
+    // arm ever re-emits `fetch_blob` for the SAME hash (`blobsRequested` is permanent, set at
+    // the emitting site in `stream_event`, never here), so a permanently-failing hash costs one
+    // request, not an unbounded retry loop.
+    case "blob_fetched": {
+      const blobObjectUrls = new Map(state.blobObjectUrls);
+      blobObjectUrls.set(event.hash, event.objectUrl);
+      return [{ ...state, blobObjectUrls, appliedCount: state.appliedCount + 1 }, []];
+    }
+
+    case "blob_fetch_failed": {
+      // Documented no-op (see this event's own doc): the image this hash names never gets an
+      // `<img>`, and nothing on screen names the failure -- `blobsRequested` already remembers
+      // not to ask again.
+      return [{ ...state, appliedCount: state.appliedCount + 1 }, []];
     }
 
     // `App::interrupt_turn` (`app.rs:1001-1021`), ported: `Esc` mid-turn is a real

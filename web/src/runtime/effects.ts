@@ -5,6 +5,7 @@
 import { assertNever } from "../wire/assertNever";
 import type { Effect } from "./reducer";
 import type { RequestBody } from "./slot";
+import type { BlobHash } from "../wire/generated/BlobHash";
 
 export interface EffectContext {
   /** Tears down any existing connection and opens a new one from scratch. A manual, user-
@@ -25,6 +26,14 @@ export interface EffectContext {
    * Constraint 7). The reply arrives later as a `control_reply` `AppEvent`, routed by method
    * name rather than by which of `Slot`'s two internal lists actually matched it. */
   sendControl(body: RequestBody): void;
+  /** Fetches `hash` over `runtime/blobs.ts`'s `GET /blob/{hash}` accelerator and dispatches the
+   * result back as a `blob_fetched`/`blob_fetch_failed` `AppEvent` (gui.md §8 item 7, batch G2)
+   * -- `main.tsx` wires this to `blobs.fetchBlob(hash, secret).then(...)`. Unlike
+   * `sendRequest`/`sendControl`, this never touches the wire's own `Slot` at all (the
+   * `fetch_blob` effect's own doc: an HTTP fetch on the gateway's own origin, not a JSON-RPC
+   * frame), which is why it gets its own method rather than reusing either of the above.
+   */
+  fetchBlob(hash: BlobHash): void;
 }
 
 export function performEffect(effect: Effect, context: EffectContext): void {
@@ -37,6 +46,9 @@ export function performEffect(effect: Effect, context: EffectContext): void {
       return;
     case "send_control":
       context.sendControl(effect.body);
+      return;
+    case "fetch_blob":
+      context.fetchBlob(effect.hash);
       return;
     default:
       assertNever(effect);

@@ -4,7 +4,7 @@ import { performEffect } from "./effects";
 import type { EffectContext } from "./effects";
 
 function context(overrides: Partial<EffectContext> = {}): EffectContext {
-  return { reconnect: vi.fn(), sendRequest: vi.fn(), sendControl: vi.fn(), ...overrides };
+  return { reconnect: vi.fn(), sendRequest: vi.fn(), sendControl: vi.fn(), fetchBlob: vi.fn(), ...overrides };
 }
 
 describe("performEffect", () => {
@@ -26,5 +26,11 @@ describe("performEffect", () => {
     const body = { method: "turn/interrupt" as const, params: { session: "s1" as never } };
     performEffect({ type: "send_control", body }, context({ sendControl }));
     expect(sendControl).toHaveBeenCalledWith(body);
+  });
+
+  it("calls context.fetchBlob(hash) for a `fetch_blob` effect (gui.md §8 item 7, batch G2)", () => {
+    const fetchBlob = vi.fn();
+    performEffect({ type: "fetch_blob", hash: "abc123" as never }, context({ fetchBlob }));
+    expect(fetchBlob).toHaveBeenCalledWith("abc123");
   });
 });

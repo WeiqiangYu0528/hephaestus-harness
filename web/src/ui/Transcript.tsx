@@ -16,6 +16,7 @@ import type { ReactElement } from "react";
 
 import type { AnsiLine, ChatImage, ChatItem } from "../runtime/store";
 import { escapedNoticeFor, renderAnsi, sanitize, turnNoteText } from "../runtime/store";
+import type { BlobHash } from "../wire/generated/BlobHash";
 import type { ShadowCause } from "../wire/generated/ShadowCause";
 import { ToolCard } from "./ToolCard";
 
@@ -42,22 +43,53 @@ function ProseText({ text }: { readonly text: string }): ReactElement {
   );
 }
 
-/** An `INERT placeholder` line per image (coordinator addendum's Ruling for v1, Task 10/11
- * batch): name/dimensions only, no `<img>`, no fetch -- this client never calls `blob/get`
- * (the `Blobs` gate, Task 19). Renders nothing for a message that carries no images, so an
- * image-only message still gets SOMETHING on screen instead of an empty bubble. */
-function ImagePlaceholders({ images }: { readonly images: readonly ChatImage[] }): ReactElement | null {
+/** What `Transcript` needs to decide, per image, whether to render a real `<img>` or the
+ * inert placeholder (gui.md §8 item 7, batch G2, extending Task 10/11's original placeholder-only
+ * version): `served` is `blobsServed(state.connected)`, computed ONCE by `ui/App.tsx` (Constraint
+ * 14: this component never imports `Connected`/`Capabilities` itself, mirroring `canStopButton`'s
+ * own precomputed-boolean precedent); `getObjectUrl` reads `state.blobObjectUrls` -- a plain
+ * `Map.get`, so this component still performs no IO and fetches nothing itself (Global
+ * Constraint 20 stays true one layer up: the fetch already happened, or is in flight, before this
+ * ever renders). */
+export interface ImageRenderContext {
+  readonly served: boolean;
+  readonly getObjectUrl: (hash: BlobHash) => string | undefined;
+}
+
+/** One image: a real, sized `<img>` once `Blobs` is served AND its bytes have actually resolved
+ * (`getObjectUrl` returns something) -- `width`/`height` attributes are set from the RECORDED
+ * dimensions (never the image's own natural size, which the browser does not know before the
+ * bytes arrive) specifically so the layout does not shift the instant they do (gui.md §8 item 6's
+ * own reason for carrying them on the wire at all). Every other case -- unserved, or served but
+ * still in flight / failed -- keeps Task 10/11's original inert placeholder line: name/dimensions
+ * only, no `<img>`, and (unserved only) no fetch was ever attempted for it in the first place. */
+function ChatImages({ images, context }: { readonly images: readonly ChatImage[]; readonly context: ImageRenderContext }): ReactElement | null {
   if (images.length === 0) {
     return null;
   }
   return (
     <>
-      {images.map((image, i) => (
-        // Images have no other stable identity than their position.
-        <p key={i} data-chat-image="placeholder">
-          [image {image.width}x{image.height} {image.mime}]
-        </p>
-      ))}
+      {images.map((image, i) => {
+        const objectUrl = context.served ? context.getObjectUrl(image.hash) : undefined;
+        if (objectUrl !== undefined) {
+          return (
+            // Images have no other stable identity than their position.
+            <img
+              key={i}
+              data-chat-image="served"
+              src={objectUrl}
+              width={image.width}
+              height={image.height}
+              alt={`${image.mime} image, ${image.width}x${image.height}`}
+            />
+          );
+        }
+        return (
+          <p key={i} data-chat-image="placeholder">
+            [image {image.width}x{image.height} {image.mime}]
+          </p>
+        );
+      })}
     </>
   );
 }
@@ -103,101 +135,114 @@ function causeText(cause: ShadowCause): string {
 
 type Renderers = { readonly [K in ChatItem["kind"]]: (item: Extract<ChatItem, { kind: K }>) => ReactElement };
 
-const RENDER: Renderers = {
-  user: (item) => (
-    <div role="listitem" data-chat-kind="user" data-echo={item.echo}>
-      <strong>you</strong> <ProseText text={item.text} />
-      {item.echo === "pending" ? <span aria-hidden="true"> …</span> : null}
-      {item.echo === "failed" ? <span role="alert"> (not delivered)</span> : null}
-      <ImagePlaceholders images={item.images} />
-    </div>
-  ),
-  origin_note: (item) => (
-    <div role="listitem" data-chat-kind="origin_note">
-      <em>[{item.origin}]</em> <ProseText text={item.text} />
-      <ImagePlaceholders images={item.images} />
-    </div>
-  ),
-  assistant: (item) => (
-    <div role="listitem" data-chat-kind="assistant">
-      {item.thinking.length > 0 ? (
-        <p>
-          <em>
-            <ProseText text={item.thinking} />
-          </em>
-        </p>
-      ) : null}
-      <ProseText text={item.text} />
-      <ImagePlaceholders images={item.images} />
-    </div>
-  ),
-  streaming: (item) => (
-    <div role="listitem" data-chat-kind="streaming" aria-busy="true">
-      {item.thinking.length > 0 ? (
-        <p>
-          <em>
-            <ProseText text={item.thinking} />
-          </em>
-        </p>
-      ) : null}
-      {item.text.length > 0 ? <ProseText text={item.text} /> : <span aria-hidden="true">…</span>}
-    </div>
-  ),
-  tool: (item) => (
-    <div role="listitem">
-      <ToolCard card={item.card} />
-    </div>
-  ),
-  session_start: (item) => (
-    <div role="listitem" data-chat-kind="session_start">
-      session started · {item.tools} tools
-    </div>
-  ),
-  compacted: (item) => (
-    // `strict` (Task 12): `causeText` embeds a server-authored model name or filesystem path
-    // for two of its three causes.
-    <div role="listitem" data-chat-kind="compacted">
-      context compacted ({sanitize(causeText(item.cause), "strict").text})
-    </div>
-  ),
-  turn_note: (item) => (
-    <div role="listitem" data-chat-kind="turn_note" data-turn-end-reason={item.reason}>
-      {turnNoteText(item.reason)}
-    </div>
-  ),
-  notice: (item) => (
-    <div role="listitem" data-chat-kind="notice">
-      {sanitize(item.text, "strict").text}
-    </div>
-  ),
-  warning: (item) => (
-    // `strict` (Task 12): every one of these strings originates from a journal event's own
-    // server-authored `error`/`detail` field -- "every error message" is one of Task 12's own
-    // named `strict` surfaces, verbatim.
-    <div role="listitem" data-chat-kind="warning">
-      <span role="alert">{sanitize(item.text, "strict").text}</span>
-    </div>
-  ),
-  error: (item) => (
-    <div role="listitem" data-chat-kind="error">
-      <span role="alert">{sanitize(item.error.message, "strict").text}</span>
-    </div>
-  ),
-};
+/** Builds the per-item render table fresh for each `Transcript` render, closing over `context`
+ * (gui.md §8 item 7, batch G2) -- the same total, mapped-type shape `RENDER` always was
+ * (Global Constraint 16(a) stays intact: a twelfth `ChatItem` kind is still a compile error on
+ * this object literal), just no longer a MODULE-level constant, since the three image-bearing
+ * kinds now need `context` to decide `<img>` vs placeholder. Rebuilding a handful of closures
+ * once per render is the same cost every other inline JSX callback in this file already pays. */
+function buildRenderers(context: ImageRenderContext): Renderers {
+  return {
+    user: (item) => (
+      <div role="listitem" data-chat-kind="user" data-echo={item.echo}>
+        <strong>you</strong> <ProseText text={item.text} />
+        {item.echo === "pending" ? <span aria-hidden="true"> …</span> : null}
+        {item.echo === "failed" ? <span role="alert"> (not delivered)</span> : null}
+        <ChatImages images={item.images} context={context} />
+      </div>
+    ),
+    origin_note: (item) => (
+      <div role="listitem" data-chat-kind="origin_note">
+        <em>[{item.origin}]</em> <ProseText text={item.text} />
+        <ChatImages images={item.images} context={context} />
+      </div>
+    ),
+    assistant: (item) => (
+      <div role="listitem" data-chat-kind="assistant">
+        {item.thinking.length > 0 ? (
+          <p>
+            <em>
+              <ProseText text={item.thinking} />
+            </em>
+          </p>
+        ) : null}
+        <ProseText text={item.text} />
+        <ChatImages images={item.images} context={context} />
+      </div>
+    ),
+    streaming: (item) => (
+      <div role="listitem" data-chat-kind="streaming" aria-busy="true">
+        {item.thinking.length > 0 ? (
+          <p>
+            <em>
+              <ProseText text={item.thinking} />
+            </em>
+          </p>
+        ) : null}
+        {item.text.length > 0 ? <ProseText text={item.text} /> : <span aria-hidden="true">…</span>}
+      </div>
+    ),
+    tool: (item) => (
+      <div role="listitem">
+        <ToolCard card={item.card} />
+      </div>
+    ),
+    session_start: (item) => (
+      <div role="listitem" data-chat-kind="session_start">
+        session started · {item.tools} tools
+      </div>
+    ),
+    compacted: (item) => (
+      // `strict` (Task 12): `causeText` embeds a server-authored model name or filesystem path
+      // for two of its three causes.
+      <div role="listitem" data-chat-kind="compacted">
+        context compacted ({sanitize(causeText(item.cause), "strict").text})
+      </div>
+    ),
+    turn_note: (item) => (
+      <div role="listitem" data-chat-kind="turn_note" data-turn-end-reason={item.reason}>
+        {turnNoteText(item.reason)}
+      </div>
+    ),
+    notice: (item) => (
+      <div role="listitem" data-chat-kind="notice">
+        {sanitize(item.text, "strict").text}
+      </div>
+    ),
+    warning: (item) => (
+      // `strict` (Task 12): every one of these strings originates from a journal event's own
+      // server-authored `error`/`detail` field -- "every error message" is one of Task 12's own
+      // named `strict` surfaces, verbatim.
+      <div role="listitem" data-chat-kind="warning">
+        <span role="alert">{sanitize(item.text, "strict").text}</span>
+      </div>
+    ),
+    error: (item) => (
+      <div role="listitem" data-chat-kind="error">
+        <span role="alert">{sanitize(item.error.message, "strict").text}</span>
+      </div>
+    ),
+  };
+}
 
 export interface TranscriptProps {
   readonly items: readonly ChatItem[];
+  /** gui.md §8 item 7 (batch G2): `ui/App.tsx` precomputes this from `state.connected`/
+   * `state.blobObjectUrls` (Constraint 14: this component never imports `Connected`/
+   * `Capabilities`/wire types beyond `BlobHash` itself). */
+  readonly imageContext: ImageRenderContext;
 }
 
-export function Transcript({ items }: TranscriptProps): ReactElement {
+export function Transcript({ items, imageContext }: TranscriptProps): ReactElement {
+  const renderTable = buildRenderers(imageContext);
   return (
     <section aria-label="transcript" role="list">
       {items.map((item, index) => {
-        // The cast narrows `RENDER`'s per-key handler back to the general shape TypeScript can
-        // call with a runtime-computed key -- `RENDER` itself stays a real mapped type (Global
-        // Constraint 16(a)), so a missing/extra key is still a compile error on the object
-        // literal above; only the CALL SITE needs this widening.
-        const render = RENDER[item.kind] as (i: ChatItem) => ReactElement;
+        // The cast narrows `renderTable`'s per-key handler back to the general shape TypeScript
+        // can call with a runtime-computed key -- `renderTable` itself stays a real mapped type
+        // (Global Constraint 16(a)), so a missing/extra key is still a compile error on
+        // `buildRenderers`'s own object literal; only the CALL SITE needs this widening.
+        const render = renderTable[item.kind] as (i: ChatItem) => ReactElement;
         // Chat items have no stable id of their own (a tool card resolving in place keeps its
         // POSITION, not a generated key).
         return <div key={index}>{render(item)}</div>;

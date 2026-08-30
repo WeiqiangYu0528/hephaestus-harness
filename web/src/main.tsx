@@ -2,6 +2,7 @@ import { StrictMode } from "react";
 import { createRoot } from "react-dom/client";
 
 import "./index.css";
+import { fetchBlob } from "./runtime/blobs";
 import { ConnectionRuntime, clientIdentity, openSocket, socketUrl, subprotocols } from "./runtime/connection";
 import type { Socket } from "./runtime/connection";
 import { performEffect } from "./runtime/effects";
@@ -61,6 +62,19 @@ const store = createStore((effect) => {
     // `ConnectionRuntime.sendControl` at all): the CONTROL path's send, never refused by an
     // occupied slot (Global Constraint 7).
     sendControl: (body) => currentRuntime?.sendControl(body),
+    // gui.md §8 item 7 (batch G2): the ONE call site that turns a `fetch_blob` effect into a
+    // real `runtime/blobs.ts` fetch. `secret` is never `null` here in practice -- a `fetch_blob`
+    // effect is only ever emitted from `stream_event`/`paste_image`, both unreachable before a
+    // real `connected` handshake, which itself never happens with no secret (Global Constraint
+    // 1, this file's own comment above) -- but the guard stays honest rather than asserting it.
+    fetchBlob: (hash) => {
+      if (secret === null) {
+        return;
+      }
+      fetchBlob(hash, secret)
+        .then((objectUrl) => store.dispatch({ type: "blob_fetched", hash, objectUrl }))
+        .catch(() => store.dispatch({ type: "blob_fetch_failed", hash }));
+    },
   });
 });
 

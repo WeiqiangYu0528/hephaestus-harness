@@ -7,15 +7,24 @@
 // three buckets must be pairwise disjoint -- strictly stronger than set equality, because it
 // breaks the day a method is ADDED to the protocol without anyone deciding which bucket it goes
 // in (items 7/8's `blob/put`/`blob/get`/`session/delete` are exactly that: each one a decision,
-// not a default, per this module's own `partitionInvariants` catching an unbucketed addition).
+// not a default, per this module's own `partitionInvariants` catching an unbucketed addition --
+// `blob/put`/`blob/get` were decided into NEVER at Task 18, then RE-DECIDED into SLOT_BOUND at
+// item 7/batch G2 once paste-to-attach gave this client a real caller for one of the two).
 import { REQUEST_METHODS } from "../wire/generated/kinds";
 
-/** PROVENANCE: NONE -- not a measured value, a closed list (Amendment 3's own table): the nine
- * methods reachable from a client code path that occupy the SINGLE in-flight ordinary slot
- * (Global Constraint 7) -- `initialize` (the connection handshake, `runtime/connection.ts`),
- * `models/list` + `session/list` + `session/create` + `stream/subscribe` (the entry sequence,
- * `runtime/entry.ts`), and `session/resume` + `stream/unsubscribe` + `session/close` +
- * `turn/submit` (the switch/new/close/submit chains, `runtime/reducer.ts`). */
+/** PROVENANCE: NONE -- not a measured value, a closed list (Amendment 3's own table, RE-BUCKETED
+ * gui.md §8 item 7, batch G2): the eleven methods reachable from a client code path that occupy
+ * the SINGLE in-flight ordinary slot (Global Constraint 7) -- `initialize` (the connection
+ * handshake, `runtime/connection.ts`), `models/list` + `session/list` + `session/create` +
+ * `stream/subscribe` (the entry sequence, `runtime/entry.ts`), `session/resume` +
+ * `stream/unsubscribe` + `session/close` + `turn/submit` (the switch/new/close/submit chains,
+ * `runtime/reducer.ts`), and NOW `blob/put` (paste-to-attach, `runtime/reducer.ts`'s
+ * `paste_image` case: measured client-side, sent on the ordinary slot exactly like every other
+ * SLOT_BOUND method here, no new bypass) + `blob/get` (bucketed here on the SAME reasoning as
+ * `blob/put` -- it rides the identical protocol shape and slot -- even though THIS client never
+ * actually emits it: `runtime/blobs.ts`'s `GET /blob/{hash}` HTTP accelerator owns the read path
+ * instead, Ruling B3a. `methods.test.ts`'s own layer-1 walk carves this one exception out of its
+ * "reaches every SLOT_BOUND member" assertion, by name, rather than silently passing). */
 export const SLOT_BOUND = [
   "initialize",
   "models/list",
@@ -26,6 +35,8 @@ export const SLOT_BOUND = [
   "stream/subscribe",
   "stream/unsubscribe",
   "turn/submit",
+  "blob/put",
+  "blob/get",
 ] as const;
 
 /** PROVENANCE: NONE -- not a measured value, a closed list (Amendment 3's own table): the three
@@ -33,9 +44,9 @@ export const SLOT_BOUND = [
  * -- they never touch it, by construction (Global Constraint 7), and are proven end to end
  * against a controls-bearing server by `runtime/steering.test.ts` and `runtime/
  * approvals.test.ts` rather than by this module's own layer-1 walk (which only claims the
- * SLOT_BOUND nine, mirroring `end_to_end.rs`'s own "amended twice" note: a control method is
- * structurally excluded from the slot-bound measurement by matching on the effect VARIANT, not
- * the method string). */
+ * SLOT_BOUND eleven, minus `blob/get` by name -- see `SLOT_BOUND`'s own doc -- mirroring
+ * `end_to_end.rs`'s own "amended twice" note: a control method is structurally excluded from the
+ * slot-bound measurement by matching on the effect VARIANT, not the method string). */
 export const CONTROL = ["approval/respond", "turn/steer", "turn/interrupt"] as const;
 
 /** PROVENANCE: NONE -- not a measured value, a closed list (Amendment 3's own table): every
@@ -45,9 +56,11 @@ export const CONTROL = ["approval/respond", "turn/steer", "turn/interrupt"] as c
  * TUI keeps is a `NOT_PORTED` row, `notported/tables.ts`); the other four inspectors
  * (`log/events`, `log/eventsBySeq`, `log/context`, plus `turn/compact`, which has no path in
  * ANY client yet) are absent because spec §6.4 dropped them and cli-crate.md §4.1 keeps the
- * REPL as the conformance tool. `session/delete`, `blob/put`, `blob/get` are gui.md §8 items
- * 7/8 -- deliberately after this client (`runtime/reducer.ts`'s own `close_session` doc: "No
- * delete (gui.md §8 item 8, after this client)"). */
+ * REPL as the conformance tool. `session/delete` is gui.md §8 item 8 -- deliberately after this
+ * client (`runtime/reducer.ts`'s own `close_session` doc: "No delete (gui.md §8 item 8, after
+ * this client)"). `blob/put`/`blob/get` moved OUT of this bucket in batch G2 (gui.md §8 item 7)
+ * -- see `SLOT_BOUND`'s own doc for where they landed and why blob/get moved even though this
+ * client still never calls it directly. */
 export const NEVER = [
   "log/append",
   "log/events",
@@ -55,8 +68,6 @@ export const NEVER = [
   "log/context",
   "turn/compact",
   "session/delete",
-  "blob/put",
-  "blob/get",
 ] as const;
 
 /** The whole bucket set, keyed by name -- one place both `partitionInvariants()` and a test

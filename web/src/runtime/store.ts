@@ -22,6 +22,7 @@ export type { AppEvent, AppState, BannerContent, ConnectionStatus, EntryNotice, 
 export {
   attemptsOf,
   bannerFor,
+  blobsServed,
   canStopButton,
   echoAttribute,
   initialState,

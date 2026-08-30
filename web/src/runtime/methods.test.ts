@@ -1,8 +1,11 @@
 // web-client-plan.md Task 18's "Tests first" list, in order: (1)/(2)/(3) the partition's three
 // failure modes against synthetic fixtures (proving `checkPartition` is not vacuous before
-// trusting it against the real data); (4) the layer-1 walk reaches all nine `SLOT_BOUND`
-// methods. (5) -- the layer-2 log's subset property -- lives in `web/tests/e2e/coverage.spec.ts`
-// instead, since it needs a real `scripted_daemon` subprocess this file cannot spawn.
+// trusting it against the real data); (4) the layer-1 walk reaches every `SLOT_BOUND` method
+// this client can actually drive -- eleven minus `blob/get` (batch G2, gui.md §8 item 7: see
+// `SLOT_BOUND`'s own doc for why that one method is bucketed here but reachable by no client
+// code path at all). (5) -- the layer-2 log's subset property -- lives in
+// `web/tests/e2e/coverage.spec.ts` instead, since it needs a real `scripted_daemon` subprocess
+// this file cannot spawn.
 import { describe, expect, it } from "vitest";
 
 import type { Connected } from "./connection";
@@ -29,7 +32,9 @@ function sessionId(value: string): SessionId {
 
 function connectedFixture(): Connected {
   return {
-    capabilities: { served: ["models", "sessions", "event_stream", "turn_execution"], not_yet_served: [] },
+    // "blobs" added in batch G2 (gui.md §8 item 7) -- this walk's own paste-to-attach step below
+    // needs `blobsServed` to pass so `blob/put` actually reaches the wire.
+    capabilities: { served: ["models", "sessions", "event_stream", "turn_execution", "blobs"], not_yet_served: [] },
     protocolVersion: 9,
     schemaVersion: 1,
     serverVersion: "test",
@@ -135,10 +140,10 @@ describe("the real partition: SLOT_BOUND ∪ CONTROL ∪ NEVER = REQUEST_METHODS
     expect(partitionInvariants()).toEqual({ overlaps: [], unbucketed: [], phantom: [] });
   });
 
-  it("the arithmetic: 9 + 3 + 8 = 20 = REQUEST_METHODS.length", () => {
-    expect(SLOT_BOUND.length).toBe(9);
+  it("the arithmetic: 11 + 3 + 6 = 20 = REQUEST_METHODS.length (re-bucketed, gui.md §8 item 7: blob/put + blob/get moved NEVER -> SLOT_BOUND, was 9 + 3 + 8)", () => {
+    expect(SLOT_BOUND.length).toBe(11);
     expect(CONTROL.length).toBe(3);
-    expect(NEVER.length).toBe(8);
+    expect(NEVER.length).toBe(6);
     expect(SLOT_BOUND.length + CONTROL.length + NEVER.length).toBe(20);
     expect(REQUEST_METHODS.length).toBe(20);
   });
@@ -147,10 +152,13 @@ describe("the real partition: SLOT_BOUND ∪ CONTROL ∪ NEVER = REQUEST_METHODS
     expect(new Set(REQUEST_METHODS).size).toBe(REQUEST_METHODS.length);
   });
 
-  it("NEVER names session/delete, blob/put, blob/get -- gui.md §8 items 7/8, each a decision recorded here rather than a default", () => {
+  it("NEVER names session/delete -- gui.md §8 item 8, a decision recorded here rather than a default", () => {
     expect(NEVER).toContain("session/delete");
-    expect(NEVER).toContain("blob/put");
-    expect(NEVER).toContain("blob/get");
+  });
+
+  it("SLOT_BOUND names blob/put and blob/get -- gui.md §8 item 7's re-bucketing (batch G2), each a decision recorded here rather than a default", () => {
+    expect(SLOT_BOUND).toContain("blob/put");
+    expect(SLOT_BOUND).toContain("blob/get");
   });
 
   it("NEVER contains no turn/compact and no log/* method beyond the four inspectors + log/append", () => {
@@ -160,9 +168,9 @@ describe("the real partition: SLOT_BOUND ∪ CONTROL ∪ NEVER = REQUEST_METHODS
     }
   });
 
-  it("reachableOnTheWire() is exactly SLOT_BOUND ∪ CONTROL, twelve methods, disjoint from NEVER", () => {
+  it("reachableOnTheWire() is exactly SLOT_BOUND ∪ CONTROL, fourteen methods, disjoint from NEVER", () => {
     const wire = reachableOnTheWire();
-    expect(wire.size).toBe(12);
+    expect(wire.size).toBe(14);
     for (const method of [...SLOT_BOUND, ...CONTROL]) {
       expect(wire.has(method)).toBe(true);
     }
@@ -183,8 +191,8 @@ describe("the real partition: SLOT_BOUND ∪ CONTROL ∪ NEVER = REQUEST_METHODS
 // separately and would NOT count toward the slot-bound measurement even if one appeared.
 // ---------------------------------------------------------------------------------------
 
-describe("the layer-1 walk reaches all nine SLOT_BOUND methods, and nothing beyond them", () => {
-  it("drives a full session lifecycle and collects exactly SLOT_BOUND from send_request effects", () => {
+describe("the layer-1 walk reaches all SLOT_BOUND methods except blob/get, and nothing beyond them", () => {
+  it("drives a full session lifecycle (paste-to-attach included) and collects exactly SLOT_BOUND minus blob/get from send_request effects", () => {
     const sentRequestMethods: string[] = [];
     const sentControlMethods: string[] = [];
 
@@ -235,6 +243,27 @@ describe("the layer-1 walk reaches all nine SLOT_BOUND methods, and nothing beyo
     });
     expect(state.entry.kind).toBe("ready");
 
+    // paste-to-attach (gui.md §8 item 7, batch G2): `blob/put` on the ordinary slot, then an
+    // ordinary submit that carries the resolved attachment -- this is the ONE code path that
+    // reaches `blob/put` at all; `blob/get` has none (`SLOT_BOUND`'s own doc: its read path is
+    // the `GET /blob/{hash}` HTTP accelerator, never this RPC method), which is exactly why the
+    // final assertion below carves it out by name instead of expecting `reached` to cover it.
+    state = step(state, {
+      type: "paste_image",
+      base64: "cGFzdGVk",
+      decodedByteLength: 6,
+      mime: "image/png",
+      width: 2,
+      height: 2,
+    });
+    state = step(state, {
+      type: "rpc_reply",
+      outcome: {
+        ok: true,
+        value: { type: "blob_stored", hash: "h1" as never, mime: "image/png", width: 2, height: 2, size: 6 },
+      },
+    });
+
     // turn/submit -- an ordinary submit while the slot is free (spec §6.3's table).
     state = step(state, { type: "submit_turn", text: "hi" });
     state = step(state, {
@@ -262,8 +291,15 @@ describe("the layer-1 walk reaches all nine SLOT_BOUND methods, and nothing beyo
     step(state, { type: "rpc_reply", outcome: { ok: true, value: { type: "sessions", sessions: [] } } });
 
     const reached = new Set(sentRequestMethods);
-    expect(reached).toEqual(new Set(SLOT_BOUND));
-    // Nothing beyond the nine went out as an ORDINARY request, and no CONTROL method was
+    // `blob/get` is SLOT_BOUND (it rides the identical protocol shape) but has no client code
+    // path THIS walk -- or any other -- ever drives: `runtime/blobs.ts`'s `GET /blob/{hash}`
+    // HTTP accelerator owns every image read this client performs (Ruling B3a), so the RPC
+    // method itself is reachable only by a server-conformance tool (the REPL), never by this
+    // reducer. Carved out BY NAME, deliberately, rather than silently loosening the assertion.
+    const expectedReached = new Set(SLOT_BOUND);
+    expectedReached.delete("blob/get");
+    expect(reached).toEqual(expectedReached);
+    // Nothing beyond the eleven went out as an ORDINARY request, and no CONTROL method was
     // produced by any of the above (none of switch/new/close/submit ever should be).
     for (const method of sentRequestMethods) {
       expect(SLOT_BOUND).toContain(method);
