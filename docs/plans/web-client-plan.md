@@ -53,9 +53,14 @@ raise rather than a scope to reinterpret:**
   records that git integration "has no foundation in the repo yet"; web-client.md §11.1 rules v1
   renders no diff view and deliberately does not build the empty state either. What a file change
   looks like is the `write`/`edit` tool card it already produces.
-- **No images.** `ContentBlock` has two variants today (`crates/events/src/content.rs:11-25`); the
-  third is gui.md §8 item 7. web-client.md §11.3 rules that the day it lands it **breaks this
-  build**, which is Constraint 16's mechanism working, not a defect.
+- **No images.** ~~`ContentBlock` has two variants today (`crates/events/src/content.rs:11-25`);
+  the third is gui.md §8 item 7. web-client.md §11.3 rules that the day it lands it **breaks this
+  build**, which is Constraint 16's mechanism working, not a defect.~~ **Inverted: item 7's
+  `ContentBlock::Image` landed on 2026-08-29, before this client.** So the build never broke and
+  the notification was never needed — the client shipped a **three-variant total record** on day
+  one, renders an inert placeholder for an image, and **fetches nothing** (`blob/get` is bucketed
+  `NEVER`, Task 18). Same mechanism, shorter road; the prediction was wrong and web-client.md
+  §11.3 is amended to say so.
 - **No terminal emulator.** gui.md §7.5, web-client.md §11.2: `anser` in JSON mode, rendered as
   React elements, never through an HTML conversion.
 - **No markdown rendering, no virtualisation, no themes, no search-in-scrollback.** Each is a
@@ -211,8 +216,10 @@ Code comments cite these by number, as `tui`'s do ("Global Constraint 18").
     reasoning, unchanged (spec §3.1). Justification, per crate:
     - **`events`** — the derive must sit on the type, and the event vocabulary the projection
       folds over lives there: `Event`, `EventBody`, `SurfaceEvent` and its five bodies
-      (`crates/events/src/surface.rs:18-29`), all twenty-eight `JournalEvent` variants
-      (`crates/events/src/journal.rs:250-278`), `ContentBlock`, `Delta`, `ToolOutcome`, the id
+      (`crates/events/src/surface.rs:18-29`), ~~all twenty-eight `JournalEvent` variants~~ **every
+      `JournalEvent` variant — twenty-nine as built, `SessionHidden` being the twenty-ninth**
+      (`JournalEvent::VARIANTS`, `crates/events/src/journal.rs:278`), `ContentBlock` (**three**
+      variants as built, `Image` included), `BlobHash`, `Delta`, `ToolOutcome`, the id
       newtypes. A generator that parsed source instead (`typeshare`) was rejected because its
       annotations are comments, which drift silently — the exact failure the exercise exists to
       remove (spec §3.1).
@@ -272,8 +279,13 @@ Code comments cite these by number, as `tui`'s do ("Global Constraint 18").
       `const SURFACE: { [K in SurfaceEvent["type"]]: Handler<K> } = { … }`. A missing key is a
       compile error and an extra key is a compile error. Stronger than a `switch`, because it
       fails even when nobody wrote any dispatch code for the new variant. Applied to
-      `SurfaceEvent` (5), `JournalEvent` (28), `ContentBlock`, `Delta`, `ToolOutcome`, `ShadowOp`,
-      `ErrorData`, `Response`, `Notification`.
+      `SurfaceEvent` (5), `JournalEvent` (~~28~~ **29 as built**), `ContentBlock` (**3 as built**,
+      `Image` included), `Delta`, `ToolOutcome`, `ShadowOp`,
+      `ErrorData`, `Response`, `Notification` — **nine closed sets, each pinned against its own
+      census array in `kinds.ts` rather than against a number written here** (ten arrays in all,
+      the tenth being `REQUEST_METHODS`, which Task 18's partition walks). Task 4 emitted four of
+      those arrays; the other six landed in Task 5 with their consumers, a plan gap closed in
+      flight rather than a set silently narrowed.
     - **(b) `assertNever(x: never): never` at the tail of every residual `switch`.**
     - **(c) `@typescript-eslint/switch-exhaustiveness-check` set to `error`.**
     - **(d) A runtime census per closed set**, asserting `Object.keys(TABLE).sort()` equals the
@@ -418,8 +430,24 @@ layer directories empty with a one-line `README` each naming what may live there
 `build` = `vite build`; `check` = `tsc --noEmit && eslint . && vitest run`; `e2e` =
 `playwright test` (added in Task 8); `dev` = `vite`. **One command runs everything the way
 `cargo test --workspace` does** (spec §2.2). The build must emit `web/dist/index.html`,
-content-hashed `web/dist/assets/`, and `web/dist/build-id` — one line, the short git rev plus the
-Vite build timestamp, also compiled in via `import.meta.env.VITE_BUILD_ID` (spec §2.3).
+content-hashed `web/dist/assets/`, and `web/dist/build-id` — one line, ~~the short git rev plus
+the Vite build timestamp~~ **a DETERMINISTIC stamp: `<short-rev>` when `web/` is clean,
+`<short-rev>-dirty.<12 hex>` when it is not** — also compiled in via
+`import.meta.env.VITE_BUILD_ID` (spec §2.3).
+
+> **Amended 2026-08-30: the timestamp had to go, and the reason is a measured 20-minute
+> regression.** A `Date.now()` component made **every** `npm run build` emit byte-different
+> `dist/` files; `crates/gateway/build.rs` embeds those bytes at compile time, so every Playwright
+> run's `globalSetup` build invalidated `hephaestus-gateway`, and with it `cli` and every
+> dependent test binary — turning the next `cargo test --workspace` into a 20+ minute rebuild
+> (measured in this repo, 2026-08-30). With the deterministic stamp, plus
+> `web/tests/global-setup.ts` skipping the build when `dist/build-id` already equals
+> `computeBuildId()`, two consecutive builds are byte-identical and a warm `npm run e2e` runs in
+> ~3 s. The stamp still identifies the bundle exactly — any `web/` source change yields a new one
+> and a real rebuild — so what is gone is freshness-by-wall-clock, deliberately. Computed in one
+> place, `web/scripts/build-id.mjs`, whose header comment is authoritative and is not restated
+> here. Task 9's staleness banner is **unaffected**: it compares the daemon's own `server_version`
+> across reconnects, never this stamp.
 
 `check_boundaries.py` gains a second half that reads `web/package.json` and walks `web/src/`, so
 the command CLAUDE.md already names polices both languages (spec §2.4). Two new maps, edited
@@ -621,7 +649,9 @@ failure message prints it verbatim.
 the regeneration command; (2) with one committed file's last byte flipped, it fails naming that
 file; (3) with an extra unexpected `.ts` file present, it fails (the set-equality half); (4) with
 a committed file's `// @generated` header removed, the header test fails; (5) `kinds.ts`'s
-`SURFACE_KINDS` equals `SurfaceEvent::NAMES` and `JOURNAL_KINDS` has twenty-eight entries;
+`SURFACE_KINDS` equals `SurfaceEvent::NAMES` and `JOURNAL_KINDS` ~~has twenty-eight entries~~
+**equals `JournalEvent::NAMES` — twenty-nine as built; the test compares the arrays, never a
+literal count**;
 (6) `PROTOCOL_VERSION` in `kinds.ts` equals the Rust constant. On the TypeScript side, one Vitest
 test importing every generated module and asserting `kinds.ts`'s arrays are non-empty — so
 `npm run check` fails if the emitted TypeScript does not compile, which is the risk branded types
@@ -867,10 +897,17 @@ ordinary requests only**; a `turn/submit` has no deadline, because a turn is unb
 expiring is a notice and **does not tear down the socket** (R7). Task 19 records this as open
 question Q3.
 
-Also here, because it is the same surface: the non-fatal build-stamp check. If `initialize`
-succeeds but the daemon's `server_version` differs from the `build-id` compiled into this bundle,
+Also here, because it is the same surface: the non-fatal build-stamp check. ~~If `initialize`
+succeeds but the daemon's `server_version` differs from the `build-id` compiled into this bundle,~~
+**As built — and this is one of the two items Task 19 surfaces to the maintainer — if a
+RECONNECT reports a different `server_version` than this tab's FIRST successful handshake
+observed,**
 show a persistent "a newer version of this app is available — reload" banner and **keep working**
-(spec §4.2). A tab outlives a daemon restart, and a tab running last week's JavaScript against
+(spec §4.2). *The pinned text's literal comparison is not implementable as written:
+`server_version` is `CARGO_PKG_VERSION`'s semver and `VITE_BUILD_ID` is a git rev plus a content
+digest — unrelated value spaces that differ on every connection, which would make the banner
+permanently and uselessly true. Task 9 shipped the comparison that carries the intended meaning
+and flagged it as an interpretation, not a ruling.* A tab outlives a daemon restart, and a tab running last week's JavaScript against
 today's daemon is the shape of claude-code's stale-state family.
 
 **Open question Q5, ruled here provisionally and surfaced in Task 19.** Spec §13 Q5 records that a
@@ -1044,8 +1081,10 @@ correct under removal, and matching the Rust so the two can be diffed by eye:
   was originally ours, which is not observable. Matching by text is still right; a client-side
   correlation id on `UserMessage` would be a protocol change to fix a non-problem (spec §5.3).
 
-**The hiding is enforced by a total record with twenty-eight keys, twenty-two of them explicitly
-`hidden`** (Constraint 16(a); spec §5.4). Writing `hidden` for a new variant is a deliberate act
+**The hiding is enforced by a total record whose keys equal `JOURNAL_KINDS` exactly** —
+~~twenty-eight keys, twenty-two of them explicitly `hidden`~~ **twenty-nine as built, twenty-two
+`hidden` and seven shown: the six this plan listed plus `RecoveryApplied`, which renders**
+(Constraint 16(a); spec §5.4). Writing `hidden` for a new variant is a deliberate act
 that shows up in a diff; **the Rust has a `_ => {}` arm here** (`crates/tui/src/chat.rs:440`) and
 the TypeScript deliberately does not — this is the one place the port is *stricter* than its
 source, and it is Constraint 16's whole purpose. The six exceptions, at
@@ -1075,7 +1114,7 @@ their message and reason; (5) `Delta::ToolArgs` changes nothing; (6) `RequestFai
 streaming item **whole** and leaves a warning; (7) echo reconciliation — oldest-matching, the
 steer's text-matching path, and fail-all-on-disconnect, each asserted separately; (8) the census:
 the `JournalEvent` table's keys equal `JOURNAL_KINDS` exactly, and twenty-two entries are
-`hidden`; (9) a `Shadow` over an already-rendered node leaves that node in place and adds one
+`hidden` (of twenty-nine — seven shown, `RecoveryApplied` among them); (9) a `Shadow` over an already-rendered node leaves that node in place and adds one
 notice; (10) `\r` collapse and the cursor-control counter; (11) **replay equivalence** — a step's
 deltas plus its `AssistantMessage` reach the same final state as the `AssistantMessage` alone, the
 direct port of `replay_of_deltas_plus_message_equals_message_only_in_final_state`
@@ -1083,8 +1122,16 @@ direct port of `replay_of_deltas_plus_message_equals_message_only_in_final_state
 possible at all.
 
 **Playwright flow 2 — submit → stream → tool card:** the echo appears **before any frame leaves**;
-text grows across multiple frames (assert two distinct intermediate lengths, not a sleep); the
+~~text grows across multiple frames (assert two distinct intermediate lengths, not a sleep)~~; the
 card flips `running → ✓` on its `ToolResult`.
+
+> **Substituted, and the substitution is recorded rather than the assertion quietly dropped.** The
+> two-intermediate-lengths assertion is not observable here: a same-host scripted turn flushes its
+> deltas in one burst, and spec §5.1's coalescing then paints them once — so the browser
+> legitimately sees a single paint, and asserting otherwise would be a test of the scheduler, not
+> of the client. The e2e asserts the outcome (echo before any frame leaves, accumulated text, card
+> flip), and **accumulation across frames is pinned at layer 1** by the replay-equivalence tests,
+> where frames are delivered one at a time by construction.
 
 **Done:** the gate green; `grep -rn "default:" web/src/projection/chat.ts` finds no arm on a closed
 set; the transcript renders no `seq`, lane/slot, or `origin` text (tui-crate-plan.md Task 11's
@@ -1229,15 +1276,28 @@ asserted against the computed style object, not by reading the source.
 
 **Playwright flows:**
 - **Flow 3 — allow.** The **whole** `bash` command is on screen, tail included, and reassembles
-  verbatim from the wrapped fragments — the direct port of
+  verbatim ~~from the wrapped fragments~~ **from one un-wrapped `Sanitized` string** — *as built,
+  there are no wrapped fragments: the client's `wrap()` pass was **deleted** (adversarial review,
+  2026-08-29, findings F3/F4). Wrapping after sanitizing meant `wrap()`'s `/\s+/`-split-and-rejoin
+  silently collapsed tabs, dropped indentation and rewrote U+00A0 to a plain space — rewriting the
+  exact text a human is approving, and the exact character S5's warning tells them to check.
+  `ARGUMENT_BLOCK_STYLE`'s `white-space: pre-wrap` + `overflow-wrap: anywhere` now do the only
+  wrapping that happens, at render time, with zero rewriting; a single `Sanitized` field also
+  removed the `as Sanitized[]` cast that used to punch through the brand.* The direct port of
   `the_modal_shows_the_whole_bash_command_wrapped_never_truncated`
   (`crates/tui/src/screens/approval.rs:495`, which reassembles
   `curl -s --max-time 10 "https://wttr.in/Vancouver?format=j1"` from the wrapped lines) and
   `a_very_long_command_still_ends_on_screen` (`:540`, a 450-character command whose tail marker
   must be visible). The tool then genuinely runs.
 - **Flow 4 — deny.** The card resolves `⊘` with the synthetic reason, **not silence**.
-- **Flow 5 — unadvertised `approval/request`** (echo-mode daemon): a banner, **no takeover**, no
-  keystroke harvested.
+- **Flow 5 — unadvertised `approval/request`** (echo-mode daemon): ~~a banner, **no takeover**, no
+  keystroke harvested.~~ **Landed WEAKENED, deliberately.** No `--plan` daemon can advertise
+  `v1_without_loop`, and there is no injection hook that would let a test push an
+  `approval/request` a real server would never send — adding one would be a test hook faking the
+  wire, which Constraint 23 mechanism 5 refuses in the transport case for the same reason. The
+  e2e proves the observable half against an echo-mode daemon (no takeover, `data-approval` stays
+  `none`, no Stop button, no control frame ever sent); **Constraint 2's actual inbound gate,
+  including the exhaustive key×modifier sweep, is proven byte-for-byte at layer 1.**
 - **Flow 12 — the sanitizer on the wire.** A scripted tool call carrying U+202E, tabs and
   zero-width characters renders escapes and the warning line.
 
@@ -1430,9 +1490,13 @@ first sample, and **never render in the transcript** —
 `token_metrics_accumulate_and_do_not_render_in_chat` (`crates/tui/src/app.rs:2585`), ported;
 (10) switching sessions preserves the composer draft.
 
-**Playwright flow 11 — no provider:** the friendly notice, the session still valid, and **the
-socket still live** (`data-conn` stays `live` — supervisor rule R7's assertion, and the whole reason
-that rule exists).
+**Playwright flow 11 — no provider:** ~~the friendly notice, the session still valid, and **the
+socket still live** (`data-conn` stays `live` — supervisor rule R7's assertion, and the whole
+reason that rule exists).~~ **UNBUILDABLE against this harness, and named rather than left as
+blank coverage.** Nothing makes `scripted_daemon` fail its ingredients build, so the no-provider
+`-32005` cannot be produced on the wire; the flow is proven at layer 1 only. A plan-defined
+no-provider mode on the example is the fix and is candidate future work — as is a two-model
+roster mode, without which a `/model` switch e2e is unbuildable for the same reason.
 
 **Done:** the gate green; no capability name renders anywhere outside the status popover and the
 Constraint 2 gating logic.
@@ -1545,7 +1609,10 @@ mouse support because *"mouse capture also breaks terminal-native select-and-cop
 zero benefit today,"* and a browser has no such cost, **so pointer interaction is ported**, with
 the TUI deferral named so a reader can see the reasoning was checked rather than skipped.
 
-`NOT_PORTED` carries spec §9's seventeen rows verbatim, and two of the reasons are load-bearing
+`NOT_PORTED` carries ~~spec §9's seventeen rows~~ **sixteen rows** verbatim — §9's seventeen
+minus `/model`, whose own recorded condition ("Returns with `models/list`") was satisfied by item
+3, so it **expired into `PORTED`** rather than being rewritten (`PORTED` is 28, `NOT_PORTED` 16,
+total 44) — and two of the reasons are load-bearing
 beyond bookkeeping:
 - **`log/append` fallback arm** — *a wire-only client must not mint event drafts; the composer is
   capability-gated instead* (Constraint 3).
@@ -1597,7 +1664,7 @@ subset of `Request::METHODS` (`end_to_end.rs:1108-1115`). Its thirteen, verbatim
 |---|---|
 | **SLOT_BOUND** (nine) | `initialize`, `models/list`, `session/create`, `session/list`, `session/resume`, `session/close`, `stream/subscribe`, `stream/unsubscribe`, `turn/submit` |
 | **CONTROL** (three, off the slot) | `approval/respond`, `turn/steer`, `turn/interrupt` |
-| **NEVER** (the rest) | `log/append`, `log/events`, `log/eventsBySeq`, `log/context`, `turn/compact` |
+| **NEVER** (the rest) | ~~`log/append`, `log/events`, `log/eventsBySeq`, `log/context`, `turn/compact` — five~~ **As built: eight.** The five above **plus `session/delete`, `blob/put`, `blob/get`** — items 7 and 8 landed their protocol halves *before* this task, so all three were already in `Request::METHODS` when the partition was written, and each got a bucket by decision (see the arithmetic note below) |
 
 `log/append` is absent because Constraint 3 removed the fallback arm; the four inspectors are
 absent because spec §6.4 dropped them and cli-crate.md §4.1 keeps the REPL as the conformance
@@ -1606,10 +1673,21 @@ tool; `log/export` is absent from `Request::METHODS` entirely, deleted by gatewa
 excluded from the slot-bound set for the same reason the TUI excludes them: they never touch the
 slot, and they are proven end to end by flows 3–7 instead.
 
-The arithmetic is checkable by hand and should be, once: `Request::METHODS` holds **17** entries
+~~The arithmetic is checkable by hand and should be, once: `Request::METHODS` holds **17** entries
 today (`crates/protocol/src/request.rs:262-280`); item 1 removes `log/export` (16) and item 3 adds
-`models/list` (17). The buckets are 9 + 3 + 5 = **17**. If that sum does not hold when this task
+`models/list` (17). The buckets are 9 + 3 + 5 = **17**.~~ If that sum does not hold when this task
 runs, something landed that nobody bucketed — which is the whole point of asserting it.
+
+> **The arithmetic as it actually ran (2026-08-30) — and the sum not holding is the mechanism, not
+> a plan error.** `Request::METHODS` holds **20** entries: the 17 this paragraph counted, plus
+> `session/delete`, `blob/put` and `blob/get`, all three landed by items 7 and 8's protocol halves
+> before this task ran. The buckets are **9 + 3 + 8 = 20**. Each of the three extra methods was
+> bucketed `NEVER` **as a decision, recorded in `web/src/runtime/methods.ts`**: `session/delete`
+> because it is gui.md §8 item 8's affordance and this client has no delete action
+> (`runtime/reducer.ts`'s `close_session` says so in its own doc comment); `blob/put`/`blob/get`
+> because web-client.md §11.3 rules an image block renders an inert placeholder and **fetches
+> nothing** in v1. That is precisely what this task's own ruling said should happen — the sum
+> broke, and a human had to decide three times rather than a default deciding for them.
 
 > **Ruling: the assertion is a partition, not a set equality.** `SLOT_BOUND ∪ CONTROL ∪ NEVER`
 > must equal `REQUEST_METHODS` from the generated `kinds.ts`, and the three buckets must be
@@ -1944,5 +2022,32 @@ map with a hole.
 
 ---
 
+## Amendment dispositions (Task 19, 2026-08-30)
+
+Every amendment above is applied to its target spec or explicitly withdrawn. **None was
+withdrawn.** Two were already satisfied when Task 19 ran — by the sibling plans that reached them
+independently — and are recorded as such rather than re-applied.
+
+| # | Disposition | Where it landed |
+|---|---|---|
+| **1** — secret in memory only, `sessionStorage` struck | **Applied, to both specs** | gateway-crate.md §5.6's third consequence (replaced verbatim) and web-client.md §2.3 (now a ruling, not a deferral). Implemented at `web/src/runtime/secret.ts`; `secret.test.ts` asserts neither storage API is written. Closes §12.6 / §13 Q7 |
+| **2** — `--assets DIR` is the documented dev path | **Applied, to both specs** | web-client.md §2.3's "Dev versus embedded" ruling (replaced verbatim) and gateway-crate.md §7.5 (which flag the web client uses, and why `--dev-origin` alone cannot work for it). No test regressed: §10.2 already ran the embedded bundle |
+| **3** — §6.1's interim superseded; §10.4's eight becomes nine | **Applied in full, including every consequential edit** | web-client.md §6.1 (ruling replaced, the struck option kept in the table as struck), §10.4 (nine, and the set is **nine not ten** — the workspace root landed as a field), §6.4's `/model` row ("Survives"), §9 (`/model` moved to the ported table), §3.1 (export roots + the method count removed as a moving number), §7.5 (`approval/resolved` as a third dismissal trigger) |
+| **4** — `gateway` gains a `DEV_ALLOWED` row | **Applied — and the row itself landed EARLY, ahead of Task 2** | gateway-crate.md §1.2's paragraph replaced. The row was added ahead of schedule by commit `fb00eab` to catch a daemon-crash bug no gateway test could otherwise reach; `scripts/check_boundaries.py`'s comment on the row carries the incident |
+| **5** — the listening line belongs to the example | **Applied** | web-client.md §2.3 item 7 (replaced verbatim). `scripted_daemon` prints it; `hephaestus serve` was not changed |
+| **6** — the codegen need not wait for every protocol amendment | **Already applied (mechanical half) + applied (substantive half)** | The stale stage numbering was fixed by protocol-amendments-gui.md's own 2026-08-29 correction (Task 20, its Amendment 5); Task 19 added the substantive paragraph this amendment specified. gui.md §8's closing sentence was **already** renumbered to 2/6/7 — the "one residual, minor" item needed no edit |
+| **7** — `--listen ws://127.0.0.1:0` | **Applied** | web-client.md §10.2. `web/tests/harness.ts` already used the accepted form |
+| **8** — `WEB_LAYERS` gains a `notported/` row | **Applied to the spec; already true in the script** | web-client.md §2.4's table gained the row (and `ui/`'s row gained `notported`). `scripts/check_boundaries.py`'s `WEB_LAYERS` already carried both, landed with Task 17 |
+
+---
+
 *Plan written 2026-08-23 against web-client.md of the same date. Every ruling it sequences is
 cited; every contradiction it found is above rather than silently patched.*
+
+*Closed 2026-08-30 by Task 19. What shipped differently from this plan's own text is struck or
+annotated in place above — the journal-variant count (28 → 29), the method count (17 → 20) and its
+`9 + 3 + 5` arithmetic, the `ContentBlock::Image` inversion, the `wrap()` deletion, the build
+stamp's determinism, three Playwright flows that landed substituted, weakened or unbuildable, and
+the `NOT_PORTED` row that expired into `PORTED` exactly as designed. The result is recorded in
+`docs/experiments/README.md`'s **GUI client (web + daemon)** row, which is honest about what did
+not hold and explicit that gui.md §8 items 6–9 have not run.*

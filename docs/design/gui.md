@@ -126,17 +126,31 @@ This is the falsifiable half of §0. Anything not on this list that turns out to
 
 ### 7.1 New methods
 
-| Method | Why | Resolves |
-|---|---|---|
-| `models/list` | A client that is not in-process cannot see the `[models.<name>]` roster; today it is `RunOptions.models`, in-process data | tui-crate.md §12 Q6 |
-| Workspace root on `Initialized` | A wire-only client has no filesystem and therefore no `cwd` to pass to `session/create` | §7.6 |
-| `session/delete` | The picker's list only grows | tui-crate.md §12 Q5 — **ruled** (§7.4) |
-| `turn/diff` (or a `turn/diff/updated` notification) | Diff review is the second-most-cited reason to open a GUI | §7.3 |
+| Method | Why | Resolves | Landed? |
+|---|---|---|---|
+| `models/list` | A client that is not in-process cannot see the `[models.<name>]` roster; today it is `RunOptions.models`, in-process data | tui-crate.md §12 Q6 | **Yes** — item 3, before the web client. Served in **both** capability splits (it needs no control inbox: a roster is asked before any session exists) |
+| Workspace root on `Initialized` | A wire-only client has no filesystem and therefore no `cwd` to pass to `session/create` | §7.6 | **Yes** — item 3, as a **field**, `Response::Initialized.workspace: Option<String>`, not the `workspace/describe` method protocol-amendments-gui.md Q10 argued for. The shape matters: no method was added, so the web client's slot-bound set is nine rather than ten (web-client.md §10.4) |
+| `session/delete` | The picker's list only grows | tui-crate.md §12 Q5 — **ruled** (§7.4) | **Yes, on the wire** — item 8's protocol half, as `JournalEvent::SessionHidden` via `hide_session`; nothing is removed. The web client does **not** call it: `session/delete` is bucketed `NEVER` in web-client.md §10.4's partition, deliberately and by name |
+| `turn/diff` (or a `turn/diff/updated` notification) | Diff review is the second-most-cited reason to open a GUI | §7.3 | **No** — item 9, its own spec first. Nothing was built; web-client.md §11.1 carries the client-side seam, unbuilt |
+
+**Measured against §0's hypothesis, for items 4 and 5 (2026-08-30).** The web client needed
+**exactly two** of the additions above, `models/list` and the workspace root, and **zero**
+unplanned protocol additions — the pre-registered list held for this scope. Two dev-only seams
+were added to `server` for the test harness (`Server::set_reported_protocol_version` and the
+transport method-log observer); they are recorded as **harness affordances, not protocol
+growth** — no wire shape, method, or capability changed, and neither is reachable from a shipped
+binary's CLI. What the client *did* need beyond §7's method list, and what the earlier items
+already recorded as gaps at their own landing time, is the supporting vocabulary in
+`docs/experiments/README.md`'s row: `Capability::Models`/`Capability::Blobs`,
+`Notification::ApprovalResolved`, `ModelProfileView`, `SessionSummary.hidden`, `HiddenFilter`,
+`ErrorData::UnknownBlob`. Items 6–9 have not run, so the hypothesis is confirmed **for this
+scope** and not for the whole GUI.
 
 ### 7.2 Closed-surface change: `ContentBlock::Image`
 
-`ContentBlock` has exactly two variants today, `Text` and `Thinking` (`crates/events/src/content.rs:11-25`),
-and is embedded in **four** of the five surface bodies — `UserMessage`, `AssistantMessage`,
+`ContentBlock` had exactly two variants when this was written, `Text` and `Thinking`
+(`crates/events/src/content.rs`) — the ruling below is what made the third —
+and it is embedded in **four** of the five surface bodies — `UserMessage`, `AssistantMessage`,
 `ToolResult`, and `Shadow` via both arms of `ShadowReplacement` (`crates/events/src/surface.rs:298-318`).
 Only `Preamble` is free of it. Adding a variant is therefore a reviewed change to `events`,
 `protocol`, and `providers`' per-dialect wire encoding, in one commit.
@@ -148,6 +162,12 @@ projection. `protocol-amendments-gui.md` Ruling B2 forbids images in `ShadowRepl
 
 > **Ruling: `ContentBlock` gains `Image { hash, mime, width, height }`. The bytes live in a
 > content-addressed BLOB table in the same database, never in the event body.**
+
+*Landed 2026-08-29, and it landed **before** the web client rather than after it, which inverted
+a prediction: web-client.md §11.3 expected the new variant to break the client's build the day it
+arrived, with that failure as the notification. Instead the client shipped a three-variant total
+record from day one, renders an inert placeholder for an image, and fetches nothing. See
+web-client.md §11.3.*
 
 Rationale: `events.body` is a `TEXT` column in a `STRICT` table, so an inline base64 screenshot
 becomes several megabytes of JSON riding every projection and every `log/events` page. A BLOB
@@ -226,7 +246,15 @@ Roughly, and each stage is separately mergeable:
    create its first session without both.
 4. **`ts-rs` codegen** + the drift test. Nothing renders yet; the contract is provable.
 5. **Web client, thin slice**: chat, streaming, tool cards, approvals (composer takeover),
-   interrupt/steer, sidebar. Playwright e2e against a real daemon.
+   interrupt/steer, sidebar. Playwright e2e against a real daemon — and the **dev-only scripted
+   daemon that makes that possible is part of this deliverable**, not scaffolding discovered
+   later: `crates/gateway/examples/scripted_daemon.rs` (web-client.md §10.2). `EchoIngredients`
+   never issues a tool call, so an approval — the flow item 4.5 exists for — cannot arise against
+   it, and a live provider is non-deterministic and costs money. It brings one boundary-map edit
+   with it, `DEV_ALLOWED["gateway"] = {"core"}` (gateway-crate.md §1.2). *Added 2026-08-30 on
+   web-client.md §12.4's own recommendation.* Also part of the deliverable: the `NOT_PORTED`
+   parity table (§4.3) and the client's declared reachable-method partition, both enforced by
+   tests rather than by review.
 6. **TUI discover-or-start-then-attach.** Deliberately after the daemon has been exercised by a
    second client, not before.
 7. **`ContentBlock::Image`** + the BLOB table.

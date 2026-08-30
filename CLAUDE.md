@@ -18,8 +18,17 @@ cargo test -p hephaestus-core             # one crate
 cargo test -p hephaestus-core turn::      # one module's inline tests (substring filter)
 cargo test -p hephaestus-events --test worked_examples   # one integration-test file
 cargo clippy --all-targets -- -D warnings
-python3 scripts/check_boundaries.py       # crate dependency graph — must pass
+python3 scripts/check_boundaries.py       # crate dependency graph AND web/'s layer map — must pass
+npm --prefix web run check                # web client: tsc --noEmit && eslint && vitest run
+npm --prefix web run e2e                  # web client: Playwright against a real scripted daemon
 ```
+
+The last two are **not** invoked from cargo, and cargo never invokes `npm`: `cargo test
+--workspace` must never require Node (`web/` is not a workspace member, and `gateway`'s asset
+build script is std-only — a missing `web/dist` yields an empty embed table, not a build
+failure). `npm run e2e` needs `npm --prefix web run build` and
+`cargo build --example scripted_daemon -p hephaestus-gateway` first; its `globalSetup` runs
+both.
 
 Live provider tests hit real endpoints. They are `#[ignore]`d **and** env-gated, and skip
 loudly (stderr) rather than failing when the gate is closed:
@@ -82,13 +91,24 @@ all the same mechanism — a different projection, or a different event, over th
 | `gateway` | The network edge: blocking WebSocket listener, Host/Origin fence + per-boot secret, per-project daemon registry, embedded web bundle — it *drives* `server::transport::serve`, it does not live inside `server` | server, protocol, events |
 | `cli` | `hephaestus` binary: REPL + TUI clients, and both halves of the daemon (start one, attach to one) | server, protocol, events, tui, gateway |
 
+Plus one client that is **not** a crate: `web/` beside `crates/` — the React client, the third
+consumer of the client protocol and the first not written in Rust (docs/design/web-client.md).
+It is not a Cargo workspace member and nothing in the Rust workspace depends on its source;
+`gateway` embeds its *built* output (`web/dist`). Its wire types are generated from `events` and
+`protocol` by `ts-rs`, committed under `web/src/wire/generated/`, and pinned by a drift test in
+`crates/protocol/tests/` that fails `cargo test --workspace` when the committed tree goes stale.
+
 The script pins internal (`ALLOWED`), external (`EXTERNAL`), and dev-only (`DEV_ALLOWED`)
-dependencies. Adding any dependency means editing that map deliberately in the same commit, or
-the check fails. Two crates have a `DEV_ALLOWED` row today: `tui`'s test-only `server` + `core`
-edges for its layer-2 end-to-end suite, and `gateway`'s test-only `core` edge — scheduled for
-`examples/scripted_daemon.rs` (web-client-plan.md Task 2, gateway-crate.md §1.2) but landed
-early, ahead of that task, to fix a daemon-crash bug no gateway test could otherwise catch
-(`scripts/check_boundaries.py`'s own comment on the row has the incident). No `hephaestus`
+dependencies, and — since web-client-plan.md Task 1 — the TypeScript half too: `WEB_EXTERNAL`
+(the allowed npm packages, split `dependencies`/`devDependencies`) and `WEB_LAYERS` (the import
+graph inside `web/src/`: `wire` → `projection` → `runtime` → `ui`, plus `notported`), with
+forbidden-identifier rules keeping `new WebSocket`/`fetch(`/reconnect timers under `runtime/`.
+One command polices both languages. Adding any dependency means editing that map deliberately in
+the same commit, or the check fails. Two crates have a `DEV_ALLOWED` row today: `tui`'s test-only
+`server` + `core` edges for its layer-2 end-to-end suite, and `gateway`'s test-only `core` edge —
+scheduled for `examples/scripted_daemon.rs` (web-client-plan.md Task 2, gateway-crate.md §1.2)
+but landed early, ahead of that task, to fix a daemon-crash bug no gateway test could otherwise
+catch (`scripts/check_boundaries.py`'s own comment on the row has the incident). No `hephaestus`
 crate's non-test code may name a `core` type through either edge.
 
 ### The closed surface (`crates/events`)
@@ -201,14 +221,30 @@ rules in short form.)
   Edition 2024, default `cargo fmt` style.
 - **Test-first**, tests inline as `#[cfg(test)] mod tests` unless a spec says otherwise
   (worked examples and end-to-end suites live in `crates/*/tests/`).
-- **No wildcard match arms on `SurfaceEvent`** — adding a variant must be a compile error.
+- **No wildcard match arms on `SurfaceEvent`** — adding a variant must be a compile error. The
+  same invariant crosses into TypeScript by construction, not by convention: `web/` dispatches
+  every closed set (`SurfaceEvent`, all 29 `JournalEvent` variants, `ContentBlock`, `Delta`,
+  `ToolOutcome`, `ShadowOp`, `ErrorData`, `Response`, `Notification`) through a **total record**
+  whose missing key and whose extra key are both `tsc` errors, backed by a runtime census against
+  the generated `kinds.ts` (web-client.md §3.3). A Rust variant addition fails the drift test
+  first, then `npm --prefix web run check`.
+- **The web client's parity and reach are proven, not asserted.** Every TUI affordance is in
+  exactly one of `PORTED` / `NOT_PORTED` (`web/src/notported/`) — overlap *and* omission are
+  compile errors via `Exclude`, re-asserted at runtime, and pinned against the TUI's own
+  `Command` enum by `crates/tui/tests/web_parity.rs`. Every `Request::METHODS` entry is in
+  exactly one of `SLOT_BOUND` / `CONTROL` / `NEVER` (`web/src/runtime/methods.ts`), a partition
+  rather than a set-equality check, so a *new* protocol method fails until someone buckets it
+  deliberately.
 - v1 is Unix-only (`tools` assumes a Unix host); there is no `cfg(windows)` fallback.
 - Deferred capabilities (subagents, MCP/extension protocol, skills, memory, todo tool,
   Linux sandboxing, shadow-summary compaction) are **experiments**: each needs a hypothesis and
   a measurement plan in [docs/experiments/README.md](docs/experiments/README.md) before any
   implementation. TUI (implemented — docs/design/tui-crate.md) has graduated all the way out:
   its hypothesis is confirmed — the end-to-end suite passed against unchanged `protocol` and
-  `server` crates — and the result is recorded in the experiments README (2026-08-21).
+  `server` crates — and the result is recorded in the experiments README (2026-08-21). The
+  **GUI client (web + daemon)** experiment is *partially* answered: gui.md §8 items 1–5 have
+  run and their results are recorded in the same README (2026-08-29 and 2026-08-30); items 6–9
+  have not, so nothing there may be cited as settled for the whole GUI.
 
 ## Where the docs are
 

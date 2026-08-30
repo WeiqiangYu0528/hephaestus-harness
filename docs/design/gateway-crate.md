@@ -145,20 +145,28 @@ EXTERNAL: dict[str, set[str]] = {
 }
 ```
 
-No `DEV_ALLOWED` row **in stage 1** (Amendment A5, applied 2026-08-25). `gateway`'s layer-2
-suite (§13) drives a real `Server` built from `EchoIngredients`, which `server` already
-re-exports (`crates/tui/tests/end_to_end.rs:43-45` imports it from `hephaestus_server`), so
-unlike `tui` this crate's tests never need to name a `core` type.
+**`DEV_ALLOWED` gains one row, `"gateway": {"core"}`** (Amendment 4 of web-client-plan.md,
+applied 2026-08-30; this paragraph read "No `DEV_ALLOWED` row" under Amendment A5, 2026-08-25).
+The row exists for `examples/scripted_daemon.rs` — the deterministic daemon the Playwright suite
+drives (web-client.md §10.2). `EchoIngredients` never issues a tool call
+(`crates/tui/tests/end_to_end.rs:1125`), so an approval cannot arise against it, and a scripted
+provider must name `core`'s `Provider`/`Tool`/`Policy`/`Approver`/`SessionConfig`, which
+`server` does not re-export. This is the same edge and the same justification as
+`DEV_ALLOWED["tui"]`. Dev-dependencies do not propagate and examples ship in no release
+artifact, so the shipped `gateway` still links `server` + `protocol` + `events` alone, and no
+`gateway` runtime code may name a `core` type.
 
-web-client-plan.md Task 2 adds one — `"gateway": {"core"}` — at gui.md §8 item 5, for the
-`examples/scripted_daemon.rs` the Playwright suite drives (web-client.md §10.2). Examples link
-dev-dependencies, and a scripted provider must name `core`'s
-`Provider`/`Tool`/`Policy`/`Approver`/`SessionConfig`, which `server` does not re-export —
-exactly the reason `DEV_ALLOWED["tui"]` already carries `core`
-(`scripts/check_boundaries.py`'s `DEV_ALLOWED` map), since `EchoIngredients` never issues a
-tool call and an approval cannot arise against it. Dev edges do not propagate and examples ship
-in no release artifact, so the shipped crate still links `server` + `protocol` + `events`
-alone.
+**A5's reasoning was right and its scope was one case too narrow, which is why the row landed
+early.** A5 argued that this crate's layer-2 suite drives a real `Server` built from
+`EchoIngredients`, which `server` already re-exports, so `gateway`'s own tests never need a
+`core` type. True — until a test needs a provider that *proposes a tool call*, and
+`EchoIngredients`'s never does. Commit `fb00eab` fixed a daemon-crash bug (`Listener::run`
+admitting a connection without calling `Server::attach_control_writer`, so `ControlInbox::send`
+panicked the dispatch thread the instant a turn asked for approval) that **no gateway test could
+otherwise have caught**, because with no `core` edge at all no gateway test could build an
+`AgentIngredients` whose provider ever requests one. The row therefore landed ahead of
+web-client-plan.md Task 2 rather than with it; `scripts/check_boundaries.py`'s own comment on the
+row carries the incident.
 
 No `build-dependencies`. The asset build script (§7.1) is std-only, which matters because
 `check_boundaries.py` folds `build-dependencies` into `shipped_deps` — a proc-macro embedding
@@ -809,10 +817,20 @@ Consequences, recorded:
   single-operator local tool (design.md 1.3) and the same exposure opencode and openclaw accept.
   `--no-open` prints it too; there is no mode that hides it, because a client that cannot be
   told the secret cannot connect.
-- **The fragment does not survive a page reload the user types themselves.** The page therefore
-  keeps the secret in `sessionStorage` for the tab's lifetime. That is a web-client decision and
-  belongs in `web-client.md`; it is named here because the daemon's per-boot rotation is what
-  makes it necessary.
+- **The fragment does not survive a page reload the user types themselves.** The page holds the
+  secret in memory only — `web-client.md` §2.3 forbids web storage for a credential, and
+  `sessionStorage` is readable by any script on the origin for the tab's lifetime, including a
+  future defect in our own bundle. A reload therefore lands on the "run `hephaestus gui`"
+  screen above, which the unauthenticated assets can always render. The cost is one extra
+  command after a manual reload; the benefit is that the credential has no persistence surface
+  at all.
+
+  *(Amended 2026-08-30, web-client-plan.md Amendment 1. This consequence read "the page therefore
+  keeps the secret in `sessionStorage` for the tab's lifetime," which contradicted
+  `web-client.md` §2.3's rule against web storage — and this section had already delegated the
+  decision to that spec. The stricter rule wins; the same amendment landed in `web-client.md`
+  §2.3 as a ruling, and `web/src/runtime/secret.ts` implements it with a test asserting neither
+  storage API is ever written.)*
 - **A printed URL clicked from webmail or a chat app arrives as a cross-site top-level
   navigation**, which sends `Sec-Fetch-Site: cross-site` and gets `403` with no explanation
   (§5.4 point 3, §5.5) — the same URL typed into the address bar or opened via `open`/`xdg-open`
@@ -1280,6 +1298,18 @@ is Vite's — is **rejected as the documented path**: it works only if the proxy
 and `Origin`-forwarding behaviour happen to line up with the fence, which makes the security
 property depend on a third party's default. An explicit flag makes the widening a thing someone
 typed.
+
+**Which of the two flags the web client actually uses, settled 2026-08-30 (web-client-plan.md
+Amendment 2).** `--assets DIR` is **the documented dev path**, and `web-client.md` §2.3 now agrees
+in its own words. `--dev-origin URL` alone does **not** work for that client: it has the browser
+talk to the daemon on a *different* port from the page's own, which breaks web-client.md §2.3
+item 2's rule that the socket URL is derived from `document.location` alone — a rule this spec
+depends on too, since it is what makes the fence's job a fixed one. `--assets DIR` preserves the
+derivation exactly: same origin, same routing, same `assets::serve_from`, no fence widening, at
+the cost of a `vite build` instead of HMR. `vite dev` with a `/rpc` proxy stays available as a
+convenience for HMR and is **not** the path anything is tested against — web-client.md §10.2's
+Playwright suite runs the *embedded* bundle, so nothing regressed when this was settled.
+`crates/gateway/examples/scripted_daemon.rs` accepts `--assets DIR` for the same reason.
 
 The cost, recorded: `--dev-origin` in a shell alias is a permanently widened fence on a machine
 where nobody remembers it is set. openclaw's answer to the same hazard is to *require*

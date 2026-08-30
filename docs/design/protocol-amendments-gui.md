@@ -1618,8 +1618,12 @@ that gates an affordance gates every inbound datum whose only use is that afford
 
 ### 5.4 Census
 
-`Request::METHODS` (`request.rs:262-280`) gains `"session/delete"`, `"blob/put"`, `"blob/get"`,
-`"models/list"` — seventeen entries become twenty-one — and `methods_census` keeps them honest.
+`Request::METHODS` (`crates/protocol/src/request.rs`) gains `"session/delete"`, `"blob/put"`,
+`"blob/get"`, `"models/list"` — ~~seventeen entries become twenty-one~~ **and the census reads
+20, not 21, as built**: this arithmetic did not account for gui.md §8 item 1, where
+gateway-crate.md §9 *deleted* `log/export` from the wire. 17 − 1 + 4 = 20. `methods_census` keeps
+them honest either way, which is why the miscount was a doc error and never a code one.
+*(Corrected 2026-08-30; the web client's own partition over all 20 is web-client.md §10.4.)*
 
 `Notification` has **no census constant today**, and gains one:
 
@@ -1771,12 +1775,34 @@ amendments here (image at stage 7, `session/delete` at stage 8) land AFTER it. R
 the ruling gui.md §8's own "Codegen ordering" note already lands: codegen happens once, early,
 and is regenerated as this document's changes land, not deferred until they are all done.)*
 
+*(Completed 2026-08-30, web-client-plan.md Amendment 6 — the mechanical half of that amendment
+was already fixed by the 2026-08-29 correction above; this is the substantive half it also
+asked for.)*
+
+One thing interacts with this document: **gui.md §8's `ts-rs` codegen (item 4) lands after
+Amendments A and D (items 2 and 3) and before B and C (items 7 and 8)**, which is what the
+amended §8 order already produces. That is correct rather than merely tolerable: the drift test
+turns a later protocol change into a mechanical regeneration with a reviewable diff, so
+committing bindings before B and C is the mechanism working, not a skew accumulating. What must
+not happen is a *protocol* change landing without the regeneration in the same commit — and
+`cargo test --workspace` is what refuses that. *(Item numbers here resolve through gui.md §8's
+renumbering table.)*
+
 Stage 4's `ts-rs` codegen commits TypeScript for a protocol that this plan changes **twice
 more** (stages 7 and 8), so the drift test must be written to make a regeneration a
 one-command, reviewed change rather than a manual sync — that is the drift test's job and it is
 the reason gui.md §4.2 committed the output. Stage 5's web client pins `PROTOCOL_VERSION` and
 will be refused at `initialize` by any daemon built after stages 7 or 8 until its bindings are
 regenerated; that refusal is the mechanism working.
+
+*Observed, 2026-08-30: it worked in both directions and neither cost a redesign.*
+`PROTOCOL_VERSION` reached **9** by the time the web client shipped, and the client never wrote
+the number down — it pins it from the generated `kinds.ts`, so every bump was a regeneration
+with a reviewable diff. B and C both landed **before** item 5 rather than after it, so the
+"refused at `initialize` until regenerated" path was exercised by the codegen's own drift test
+rather than by a browser; `ContentBlock::Image` arriving early meant the client shipped a
+three-variant total record on day one instead of being broken by the third variant later
+(web-client.md §11.3).
 
 ---
 

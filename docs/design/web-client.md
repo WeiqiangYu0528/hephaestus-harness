@@ -17,8 +17,11 @@ rediscovers — *its v1 UX was built and rejected on first real use, and §5 rec
 The `gateway` crate — listener, auth, embedded assets — is specced separately. §2.3 states only
 the contract this client needs from it, in both directions.
 
-Status: agreed, pre-implementation. Contestable points: [§12 Objections](#12-objections) and
-[§13 Open questions](#13-open-questions).
+Status: **implemented** (gui.md §8 item 5, landed 2026-08-30). Every objection in
+[§12](#12-objections) is closed; [§13](#13-open-questions)'s Q1 and Q7 are struck and Q2–Q6, Q8
+carry their disposition. Two items **await the maintainer** and are marked as such where the code
+depends on them: §4.2's build-stamp comparison, and §13 Q5's provisional fatal-and-reload *shape*.
+Sections amended after the fact carry a dated parenthetical rather than being silently rewritten.
 
 ---
 
@@ -112,7 +115,20 @@ guessing.
 | Build command | `npm run build`, run from `web/` |
 | Output root | `web/dist/` — the embed root, containing `index.html` and `assets/` |
 | Entry document | `web/dist/index.html`; every asset it references is content-hashed by Vite |
-| Build stamp | `web/dist/build-id` — one line, the short git rev plus the Vite build timestamp, also compiled into the bundle via `import.meta.env.VITE_BUILD_ID` |
+| Build stamp | `web/dist/build-id` — one line, **deterministic**: `<short-rev>` when `web/` is clean, `<short-rev>-dirty.<12 hex>` when it is not. Also compiled into the bundle via `import.meta.env.VITE_BUILD_ID`. Computed in exactly one place, `web/scripts/build-id.mjs`, whose header comment is authoritative |
+
+*(Amended 2026-08-30: this row read "the short git rev plus the Vite build timestamp." The
+timestamp made **every** `npm run build` emit byte-different `dist/` files;
+`crates/gateway/build.rs` embeds those bytes at compile time, so every Playwright run's
+`globalSetup` build invalidated `hephaestus-gateway`, and with it `cli` and every dependent test
+binary — turning the next `cargo test --workspace` into a 20+ minute rebuild. Measured in this
+repo, 2026-08-30. With the deterministic stamp, plus `web/tests/global-setup.ts` skipping the
+build when `dist/build-id` already equals `computeBuildId()`, two consecutive builds are
+byte-identical and a warm `npm run e2e` runs in ~3 s. The stamp still identifies the bundle
+exactly — any `web/` source change produces a new one, and a real rebuild. **Freshness by wall
+clock is gone by design**, and §4.2's staleness banner is unaffected: it compares the daemon's own
+`server_version` across reconnects, never this stamp. The reasoning lives at the top of
+`web/scripts/build-id.mjs` and is not restated here.)*
 
 **What `gateway` must provide:**
 
@@ -141,30 +157,52 @@ guessing.
    named now because gui.md §7.2 puts image bytes in a BLOB table rather than on the wire, so
    the day `ContentBlock::Image` lands the client needs exactly this one route and nothing else
    (§11.3).
-7. **The daemon prints one machine-readable line on listen** —
+7. **The test daemon prints one machine-readable line on listen** —
    `{"listening":"127.0.0.1:PORT","secret":"…"}` on stdout — so §10's Playwright harness can
-   attach to an ephemeral port without reading the user's real registry file.
+   attach to an ephemeral port without reading the user's real registry file. This is a property
+   of `crates/gateway/examples/scripted_daemon.rs` (§10.2), **not** of `hephaestus serve`: the
+   shipped daemon publishes its endpoint through the registry (gateway-crate.md §6) and its
+   secret through `hephaestus gui`'s URL fragment (gateway-crate.md §5.6), and a second
+   credential channel on stdout would be a second threat model for one harness's convenience.
+   *(Amendment 5, applied 2026-08-30. Implemented at `crates/gateway/examples/scripted_daemon.rs`
+   and read by `web/tests/harness.ts`; `hephaestus serve` was not changed.)*
 
 **Dev versus embedded.** There is no switch in client code.
 
-> **Ruling: the dev server proxies, the client does not branch.** `vite dev` serves the app on
-> its own port and proxies `/rpc` (WebSocket upgrade included) and `/blob` to the daemon named
-> by `VITE_DEV_DAEMON`, a Vite-config-only value. The client's URL derivation is identical in
-> both worlds, so the embedded path is exercised by every line of code the dev path exercises.
+> **Ruling: the daemon serves the built bundle in development too, and the client does not
+> branch.** `hephaestus serve --assets web/dist` (gateway-crate.md §7.5) serves the Vite output
+> from disk on the daemon's own origin, so the client's URL derivation is identical in
+> development and embedded, and the embedded path is exercised by every line of code the dev
+> path exercises. `vite dev` with a `/rpc` proxy remains available for HMR and is a convenience,
+> not a contract: nothing is tested through it, because making the fence's behaviour depend on a
+> proxy's `changeOrigin` default is exactly the third-party dependence gateway-crate.md §7.5
+> refuses. The rejected alternative in both worlds is unchanged: an
+> `if (import.meta.env.DEV)` in the connection runtime choosing a hardcoded `localhost:PORT` is
+> one line, and it is the line that makes production the only untested configuration.
 
-The rejected alternative is an `if (import.meta.env.DEV)` in the connection runtime choosing a
-hardcoded `localhost:PORT`. It is one line and it is the line that makes production the only
-untested configuration.
+*(Amendment 2, applied 2026-08-30. This replaced a "the dev server proxies" ruling that
+contradicted gateway-crate.md §7.5. §10.2's Playwright suite already ran the embedded bundle, so
+no test regressed; `scripted_daemon` accepts `--assets DIR` for the same reason.)*
 
-**Credential delivery is the gateway's decision, with two constraints from this side.** gui.md
-§6.1 rules a random per-boot secret "written to the registry, read by clients" — a browser
-cannot read a registry file, and this spec does not settle the mechanism (§12.6, §13 Q7). What
-it does settle: **the client will not read a file, will not prompt for a password, and will not
-store a credential in `localStorage` or `sessionStorage`.** Whatever the gateway chooses, the
-credential must be either an `HttpOnly` cookie the browser attaches on the upgrade request, or a
-token held only in memory for the lifetime of the page. A token that arrives in the URL must be
-removed with `history.replaceState` before the first render, so it does not persist in history
-or leak through `Referer`.
+**Credential delivery — settled, and the client's half is the stricter one.** gui.md §6.1 ruled
+a random per-boot secret "written to the registry, read by clients"; a browser cannot read a
+registry file, and the mechanism is now gateway-crate.md §5.6's: `hephaestus gui` prints
+`http://127.0.0.1:PORT/#k=<64 hex>` and hands it to `open`, and the secret rides a **URL
+fragment**, which never reaches the server, never lands in an access log, and never rides a
+`Referer`.
+
+> **Ruling: the secret is read from `location.hash`, held in a module variable for the lifetime
+> of the page, and the hash is cleared with `history.replaceState` before the first render. It
+> is never written to any web-storage API.** The client reads no file and prompts for no
+> password. `sessionStorage` — which gateway-crate.md §5.6 originally named — is **struck**: it
+> is readable by any script on the origin for the tab's lifetime, including a future defect in
+> our own bundle, and the stricter rule wins. The cost is one extra `hephaestus gui` after a
+> manual reload; the benefit is that the credential has no persistence surface at all.
+
+*(Amendment 1, applied 2026-08-30 to **both** specs — this ruling and gateway-crate.md §5.6's
+third consequence. Implemented at `web/src/runtime/secret.ts`, with
+`web/src/runtime/secret.test.ts`'s "never writes to localStorage or sessionStorage" pinning it.
+This closes §12.6 and §13 Q7.)*
 
 ### 2.4 What replaces the boundary map
 
@@ -192,7 +230,12 @@ and a browser bundle is one linkage unit:
 | `wire/` | nothing local (generated types + the frame codec) | be the only place a wire shape is named |
 | `projection/` | `wire/` | be the chat projection and the sanitizer — pure, no React, no IO |
 | `runtime/` | `wire/`, `projection/` | own the socket, the slot, the supervisor, the store |
-| `ui/` | `wire/` (types only), `projection/` (types only), `runtime/` (the store's read+dispatch API) | render |
+| `ui/` | `wire/` (types only), `projection/` (types only), `runtime/` (the store's read+dispatch API), `notported/` | render |
+| `notported/` | nothing local except its own generated file | be the parity table (§9), importable by `ui/` for the shortcut sheet |
+
+*(Amendment 8, applied 2026-08-30: §9 introduces `web/src/notported/` and this table did not
+mention it — a layer map with an unlisted directory is a map with a hole.
+`scripts/check_boundaries.py`'s `WEB_LAYERS` carries both rows.)*
 
 Two forbidden-identifier rules ride along, because a layer map alone does not stop a component
 from doing the wrong thing inside its own layer: **`new WebSocket`, `fetch(`, `setTimeout` used
@@ -212,6 +255,17 @@ improvement on the best prior art in the corpus.
 | `eslint-plugin-boundaries` for the layer map | **Rejected as the primary mechanism** — it is a dependency that must itself be in `WEB_EXTERNAL`, and its config is a second place the map lives. The Python script already walks files; walking `import` statements is a dozen lines. (An ESLint rule may still be added later as an editor affordance; the check is the authority.) |
 | **One script, two maps, both languages** | **Chosen.** One discipline, one failure message, one place to edit deliberately. |
 
+**One honest limit of the walker, recorded as a hardening candidate rather than left implicit.**
+`ui/`'s row says it may import from `wire/` and `projection/` **types only**, and the check
+cannot mechanically enforce the "types only" half: it walks `import` statements as text, and
+distinguishing `import type { X }` from a value import that happens to be used only in a type
+position needs the type checker, not a line scanner. What *is* enforced is the edge — `ui/` may
+not import `runtime/`'s internals, and no layer may import upward — plus the forbidden-identifier
+rules, which are the ones that actually stop a component from opening a socket. Tightening the
+"types only" half would mean either an ESLint rule with type information (a dependency, and a
+second place the map lives — the objection this table already made) or a `tsc`-driven check.
+Recorded so the gap is a known cost, not a surprise.
+
 ---
 
 ## 3. The generated type contract
@@ -228,29 +282,48 @@ not solved by generation alone — how TypeScript gets exhaustiveness.
 Everything the client can receive or send, transitively closed. Naming the roots:
 
 **From `protocol`** — the whole client API surface: `ClientMessage`, `ServerMessage`,
-`JsonRpcResponse`, `JsonRpcNotification`, `Outcome`, `RequestId`, `Request` (every variant, so
-the seventeen methods of `Request::METHODS`, `crates/protocol/src/request.rs:262`), `Response`
-(every variant), `Notification` (`stream/event`, `approval/request`), `RpcError`, `ErrorData`
-(every variant — `crates/protocol/src/error.rs:65-…`, including `NoActiveTurn` and
-`SteerRejected` added by server-crate.md §6.4.7), `SessionErrorKind`, `VersionKind`,
-`Capability`, `Capabilities`, `SessionSummary`, `RepairAction`, `EventDraft`, `ApprovalId`,
-`ApprovalPrompt` (all five members, server-crate.md §6.4.5a), `ApprovalDecision`,
+`JsonRpcResponse`, `JsonRpcNotification`, `Outcome`, `RequestId`, `Request` — **every variant of
+`Request`, whatever the census currently holds** (`Request::METHODS`,
+`crates/protocol/src/request.rs`; the count is a moving number, so it is not written down here —
+`kinds.ts`'s `REQUEST_METHODS` is the only place it lives) — `Response`
+(every variant), `Notification` (`stream/event`, `approval/request`, `approval/resolved`),
+`RpcError`, `ErrorData`
+(every variant — `crates/protocol/src/error.rs`, including `NoActiveTurn`,
+`SteerRejected` added by server-crate.md §6.4.7, and `UnknownBlob`), `SessionErrorKind`,
+`VersionKind`, `Capability` (including `Models` and `Blobs`), `Capabilities`, `SessionSummary`
+(including `hidden`), `HiddenFilter`, `ModelProfileView`, `RepairAction`, `EventDraft`,
+`ApprovalId`, `ApprovalPrompt` (all five members, server-crate.md §6.4.5a), `ApprovalDecision`,
 `SteerChannel`, `SteerItemId`, `DrainMode`, `CompactionStrategy`, and `ContextView` /
 `ContextNodeView` / `NodeBody` (server-crate.md §5.7).
+
+*(Amended 2026-08-30, Task 19, plan Amendment 3 and the measurement's own census. Three things
+were wrong or absent when this list was written: the method count was pinned at "seventeen" in
+prose — it is 20 today, and it moved twice during this plan alone, which is why the count no
+longer appears here; `Capability::Models`/`Capability::Blobs`, `Response::Models`,
+`ModelProfileView`, `Notification::ApprovalResolved`, `SessionSummary.hidden` and `HiddenFilter`
+all landed before item 5 and none was named; and the workspace root landed as a **field** on
+`Response::Initialized`, not as a `workspace/describe` method — so no method type was added for
+it. The committed tree is 74 files under `web/src/wire/generated/`.)*
 
 **From `events`** — the event vocabulary the projection folds over: `Event`, `EventBody`,
 `SurfaceEvent` and its five bodies (`Preamble`, `UserMessage`, `AssistantMessage`, `ToolResult`,
 `Shadow` — `crates/events/src/surface.rs:18-29`), `UserOrigin`, `ToolCallRef`, `StopReason`,
-`ToolOutcome`, `SyntheticReason`, `ShadowOp`, `ShadowReplacement`, `ShadowCause`, **all
-twenty-eight `JournalEvent` variants** (`crates/events/src/journal.rs:250-281`), `Delta`,
-`ContentBlock` (`crates/events/src/content.rs:11-25`), `ErrorClass`, `HarnessError`,
+`ToolOutcome`, `SyntheticReason`, `ShadowOp`, `ShadowReplacement`, `ShadowCause`, **every
+`JournalEvent` variant — twenty-nine as of `SessionHidden`** (`JournalEvent::VARIANTS`,
+`crates/events/src/journal.rs:278`), `Delta`,
+`ContentBlock` (`crates/events/src/content.rs`), `BlobHash`, `ErrorClass`, `HarnessError`,
 `ErrorSource`, `Recovery`, `MetricSample`, `TurnEndReason`, `TurnTrigger`, `SessionEndReason`,
 `ParentLink`, `SurfaceKey`, `SurfaceRange`, `Lane`, `ToolSchemaSnapshot`, `SystemPrompt`, and
 the id newtypes (`Seq`, `SessionId`, `StepId`, `TurnId`, `ToolCallId`, `Timestamp`).
 
-Twenty-eight journal variants is deliberate emphasis. §5.4 shows the client rendering six of
-them and hiding twenty-two — and the hiding is a *ruling per variant*, not a `default:` arm.
-That is only enforceable if all twenty-eight are named types on the TypeScript side.
+That every journal variant is named is deliberate emphasis. §5.4 shows the client rendering
+**seven** of them and hiding twenty-two — and the hiding is a *ruling per variant*, not a
+`default:` arm. That is only enforceable if all twenty-nine are named types on the TypeScript
+side. *(Was "twenty-eight … six … twenty-two" until 2026-08-30: `JournalEvent::SessionHidden`
+landed with `session/delete` at gui.md §8 item 8's protocol half, and `RecoveryApplied` renders,
+which the original six did not count. The number is not restated in the table's own enforcement
+prose either — §5.4 now points at `JOURNAL_KINDS`, so the next variant does not need a doc edit
+to be correct.)*
 
 `ts-rs` is a plain (non-optional) dependency of `events` and `protocol`, declared in
 `EXTERNAL` for both. It is not behind a cargo feature: tui-crate.md §2 rejected feature flags
@@ -287,7 +360,9 @@ rather than silently overwritten later.
 
 One extra generated artifact exists because `ts-rs` emits types and TypeScript needs *values*
 for a runtime census: **`web/src/wire/generated/kinds.ts`**, written by the same test, holding
-`export const SURFACE_KINDS`, `JOURNAL_KINDS`, `REQUEST_METHODS`, and
+one census array per closed set (as built: `SURFACE_KINDS`, `JOURNAL_KINDS`, `REQUEST_METHODS`,
+`NOTIFICATION_METHODS`, `CONTENT_BLOCK_KINDS`, `DELTA_KINDS`, `TOOL_OUTCOME_KINDS`,
+`SHADOW_OP_KINDS`, `ERROR_DATA_KINDS`, `RESPONSE_KINDS`) and
 `export const PROTOCOL_VERSION` — sourced from `SurfaceEvent::NAMES`
 (`crates/events/src/surface.rs:36-42`), `Request::METHODS`
 (`crates/protocol/src/request.rs:262`), and `PROTOCOL_VERSION`
@@ -313,8 +388,16 @@ const SURFACE: { [K in SurfaceEvent["type"]]: (e: Extract<SurfaceEvent, {type: K
 A missing key is a compile error (the object does not satisfy the mapped type) *and* an extra
 key is a compile error (excess property). This is stronger than a `switch`, because it fails
 even when nobody wrote any dispatch code for the new variant — the table itself is incomplete.
-Applied to: `SurfaceEvent` (5), `JournalEvent` (28), `ContentBlock`, `Delta`, `ToolOutcome`,
-`ShadowOp`, `ErrorData`, `Response`, `Notification`.
+Applied to: `SurfaceEvent`, `JournalEvent`, `ContentBlock`, `Delta`, `ToolOutcome`,
+`ShadowOp`, `ErrorData`, `Response`, `Notification` — each pinned by name against `kinds.ts`
+rather than against a number written here. *(As built, `kinds.ts` carries a census array for
+every one of those nine sets: `SURFACE_KINDS`, `JOURNAL_KINDS`, `CONTENT_BLOCK_KINDS`,
+`DELTA_KINDS`, `TOOL_OUTCOME_KINDS`, `SHADOW_OP_KINDS`, `ERROR_DATA_KINDS`, `RESPONSE_KINDS`,
+`NOTIFICATION_METHODS`, plus `REQUEST_METHODS`. Task 4 produced four of them — `SURFACE_KINDS`,
+`JOURNAL_KINDS`, `REQUEST_METHODS`, `NOTIFICATION_METHODS`; the other **six** were added in
+Task 5, when their consumers were written. Constraint 16(d) names all ten closed sets and Task
+4's file list did not, so this is a plan gap closed in flight rather than a set silently
+narrowed.)*
 
 **(b) `assertNever` at the tail of every `switch` that remains.** Some places read better as a
 switch (short, returning). Those end with `return assertNever(x)`, where
@@ -343,6 +426,13 @@ the Rust change cannot land without touching `web/src/wire/generated/` — and t
 `npm run check` is the next thing that fails. The order is: Rust test, then commit, then
 TypeScript. Nothing silently ships.
 
+*Observed, 2026-08-29 (Task 4): the limit is one gate wider than this paragraph assumed.* At
+Task 4 `npm run check` passed **against stale bindings** — not because the mechanism failed, but
+because the census consumers were Task 5's deliverable and did not exist yet. A table nobody has
+written cannot fail to be total. So the honest statement is: the drift test is what makes the
+Rust change impossible to land alone; `npm run check` catches the TypeScript half only once
+something on the TypeScript side actually consumes the set. Both halves are in place now.
+
 ### 3.4 What the generator cannot express, and what we do about it
 
 Three gaps, each with a ruling, because each is a place a client could quietly become
@@ -359,7 +449,13 @@ permissive.
    and `ApprovalId` all become `string`/`number` under a naive generation, and then a `Seq` is
    assignable to a `TurnId`. Each is emitted as a branded type
    (`type SessionId = string & { readonly __brand: "SessionId" }`), so the compiler keeps the
-   distinctions `events` pays for.
+   distinctions `events` pays for. *(Corrected in flight, Task 3: this section's table said
+   `string & {__brand}` for all six, but `Seq`, `StepId`, `TurnId` and `Timestamp` are `u64`/`i64`
+   on the wire under `#[serde(transparent)]`, so a `string` brand would have been a lie the
+   codec then had to undo. They are branded **`number`** — `#[ts(type = "…")]` at the source, with
+   a comment on each naming the 2^53 headroom the choice accepts — and `RequestId` stays
+   `bigint | string`, the one place `serde_json`'s arbitrary-precision integer is honest, and is
+   normalized at the codec edge rather than at every call site.)*
 3. **Decoding is validating, and a bad frame is a typed value.** Generated types are erased at
    runtime; they check nothing. The codec in `wire/` performs the check server-crate.md §5.1's
    client guidance names — *branch on the presence of a `"method"` key before decoding* — and
@@ -406,10 +502,11 @@ gap on the TUI, fixed there (`crates/tui/src/client.rs:90-107`); it is not re-ma
 > notice naming both numbers and the remedy. No session is created, no subscription is opened,
 > and **the supervisor does not schedule a retry** (§4.4).
 
-The last clause is the load-bearing one. `PROTOCOL_VERSION` is `2` today
-(`crates/protocol/src/lib.rs:37`) and `gateway-crate.md` bumps it to `3` in the same change that
-deletes `log/export`; **the client never writes the number down** — it pins it from the generated
-`kinds.ts` (§3.2), so the two cannot drift by hand and a bump costs this client nothing. Version gates fail closed with no N-1 window (server-crate.md
+The last clause is the load-bearing one. **The client never writes the number down** — it pins it
+from the generated `kinds.ts` (§3.2), so the two cannot drift by hand and a bump costs this
+client nothing. *(That this section once said "`PROTOCOL_VERSION` is `2` today … bumps it to `3`"
+is the point: it went 2 → 9 across gui.md §8 items 1–3 while the client was being built, and no
+client code changed for any of it.)* Version gates fail closed with no N-1 window (server-crate.md
 §5.2), and retrying a closed gate is a reconnect storm against a wall — claude-code shipped
 that failure repeatedly (`../claude-code/CHANGELOG.md:877`, background agents "repeatedly
 showing 'Reconnecting…' every ~52 seconds"; `:852`, "repeatedly opening the reconnect page").
@@ -418,13 +515,35 @@ A version mismatch is a *blocked* condition in t3code's exact sense
 `ConnectionBlockedReason` is `authentication | configuration | permission | unsupported`), and
 blocked conditions park until an external wakeup rather than burning attempts.
 
-A separate, non-fatal check rides alongside: if `initialize` succeeds but the daemon's
-`server_version` differs from the `build-id` compiled into this bundle, the app shows a
+A separate, non-fatal check rides alongside: if a **reconnect** reports a different
+`server_version` than the one this tab's *first* successful handshake observed, the app shows a
 persistent "a newer version of this app is available — reload" banner and keeps working. The
 bundle and the binary are one artifact (gui.md §2.4), but a browser tab outlives a daemon
 restart, and a tab running last week's JavaScript against today's daemon is the shape of
 claude-code's stale-state family (`../claude-code/CHANGELOG.md:306`, clients keeping stale
 status "after a model switch, reconnect, or failed org check").
+
+> **Awaiting the maintainer — what this check actually compares.** This section's original
+> sentence read "the daemon's `server_version` differs from the `build-id` compiled into this
+> bundle." Those two live in **unrelated value spaces**: `server_version` is
+> `CARGO_PKG_VERSION`'s semver, and `VITE_BUILD_ID` is a git rev plus a build timestamp. Compared
+> literally they differ on *every* connection, which would make the banner permanently and
+> uselessly true. Task 9 shipped the only comparison that carries the intended meaning —
+> **this tab's first-observed `server_version` against a later reconnect's**
+> (`web/src/runtime/supervisor.ts`'s `checkBuildStamp`) — and it is recorded here as an
+> **interpretation, not a ruling**. Either the maintainer confirms it and this paragraph becomes
+> the ruling, or the intended comparison is something else (a `build_id` field on `Initialized`
+> would make the literal one possible, and would be a protocol addition and therefore a recorded
+> gap). It must not stay unruled with code depending on it.
+
+**§13 Q5's ruling, and the shape it shipped in.** Q5 is answered — a `schema_version` change
+observed across a reconnect is fatal — and the implementation is at
+`web/src/runtime/supervisor.ts`'s `handleConnected`: on any connection after the first, a changed
+`schema_version` enters the **blocked** state (§4.4 R4) with an honest terminal notice naming
+both numbers, rather than calling `location.reload()` on the user's behalf. That choice — a human
+presses reload; the client never discards their composer text for them — is Task 9's, is marked
+`PROVISIONAL` in the source, and is the **second** item awaiting the maintainer's confirmation.
+Confirmed, it belongs in this section as a ruling; changed, the code changes with it.
 
 ### 4.3 The slot, and the control bypass
 
@@ -493,7 +612,29 @@ gui.md §7's list is a pre-registered prediction, so it would be a recorded gap*
 v1 chooses nothing, plus a **deadline on ordinary requests only** (30 s; a `turn/submit` has no
 deadline, a turn is unbounded). A deadline expiring is surfaced as a notice and **does not tear
 down the socket** (R7). If real use produces silently-dead sockets, the heartbeat is written up
-as a recorded gap before it is implemented (§13 Q3).
+as a recorded gap before it is implemented (§13 Q3). *(The deadline shipped as ruled:
+`REQUEST_DEADLINE_MS = 30_000` with `turn/submit` exempt, `web/src/constants.ts`.)*
+
+**Deciding blocked from transient, with what a browser actually tells you.** R4's split needs a
+signal, and the browser gives almost none: a failed WebSocket upgrade surfaces no status code, no
+headers, no body. **A wrong secret and a daemon that was never listening are indistinguishable to
+this client**, which is a property of the platform, not a gap in the design.
+
+> **Provisional ruling: the discriminator is whether the socket ever `open`ed before it closed.**
+> A close with `openedBeforeClose === false` — the upgrade itself was refused, or nothing was
+> listening — is treated as **blocked** (`cannot connect`, no timer, no attempt consumed), since
+> both of its causes are conditions no amount of retrying fixes. A close *after* a successful
+> open is transient and enters the backoff ladder. `web/src/runtime/supervisor.ts`'s
+> `handleClosedBeforeHandshake` is the code, and its banner names both possible causes rather
+> than guessing between them.
+
+The consequence worth stating plainly, because it will look like a bug: **a daemon that restarts
+mints a fresh per-boot secret (gateway-crate.md §5.2), so an already-open tab can never rejoin
+it.** Constraint 1 forbids the client from learning the new one — it reads no file and no
+configuration — so the honest outcome is a permanent `cannot connect` and a fresh
+`hephaestus gui` as the recovery, which is what `web/tests/e2e/reconnect.spec.ts` asserts. This
+is a product-shaped finding, not a client defect: any fix (a stable-across-restart secret, a
+re-handshake affordance) is a gateway-crate.md §5.6 question. Recorded, not solved.
 
 ### 4.5 What a reconnect does to client state
 
@@ -562,6 +703,13 @@ The exact boundary is not observable today, because `Response::Subscribed { sess
 echoes the request rather than reporting the snapshot the server just took. If the conservative
 derivation proves wrong, the minimal fix is one additive field on a response the server already
 computes — recorded as §13 Q2, not smuggled in here.
+
+*Measured, 2026-08-30 (Task 16): the conservative derivation was **not** observed wrong in any
+flow — reconnect mid-turn, kill-and-restart, and the two-browser-context flow all replayed and
+resumed with the item count and `data-seq-high` agreeing, no gap and no duplicate. The deferral
+therefore stands **on evidence**, which is the only thing that earns a deferral. §13 Q2 stays
+open in shape, because "not observed wrong" is not "proven right"; what changed is that it is now
+a deferral with a measurement behind it rather than an assumption.*
 
 ---
 
@@ -677,8 +825,10 @@ id to a `UserMessage` would be a protocol change to fix a non-problem.
 
 Journal events are hidden by default. The exceptions, each a ruling rather than a filter
 predicate: `TurnEnded` when the reason is not `Completed`; the error family (`ErrorOccurred`,
-`RetryScheduled`, `RequestFailed`) as warnings; `StreamDelta` and `RequestStarted` as the
-streaming content of (b). Everything else — turn and step bookkeeping, dispatch timing,
+`RetryScheduled`, `RequestFailed`) as warnings; `RecoveryApplied`, so the recovery ladder's own
+decisions are visible rather than inferred from the retry that follows; and `StreamDelta` and
+`RequestStarted` as the streaming content of (b) — **seven shown**. Everything else — turn and
+step bookkeeping, dispatch timing,
 approvals' own journal records, compaction records, metrics, child links — is bookkeeping.
 `Metric { Tokens }` is consumed by the status surface before the projection sees it, exactly as
 `App::project_event` does (`crates/tui/src/app.rs:988-1010`).
@@ -689,8 +839,10 @@ content from the transcript would be showing a *projection* while claiming to sh
 `ShadowOp::Replace` (compaction) and `ShadowOp::Supersede` (an evicted oversized tool output)
 append a `compacted` notice naming the cause, and the shadowed item stays exactly where it was.
 
-The enforcement is §3.3's total record: the `JournalEvent` handler table has twenty-eight keys,
-and twenty-two of them are explicitly `hidden`. Writing `hidden` for a new variant is a
+The enforcement is §3.3's total record: the `JournalEvent` handler table has exactly the keys
+`JOURNAL_KINDS` holds — twenty-nine today, twenty-two of them explicitly `hidden` — and the
+census test compares the two rather than a number written here. Writing `hidden` for a new
+variant is a
 deliberate act that shows up in a diff; a `default: break` would not. This is the TypeScript
 form of tui-crate.md §6's ruling that the projection "matches every variant by name (to a chat
 item or an explicitly ruled hidden rendering)."
@@ -728,27 +880,33 @@ wire-only. `session/create { cwd, model, parent, forked_from }`
 (`crates/protocol/src/request.rs`) requires **both** a cwd and a model. The TUI supplies the
 process cwd and a roster entry from `RunOptions.models` — in-process data
 (tui-crate.md §5.8 Ruling 1, and §12 Q6, which records that a remote client has no roster). A
-browser has neither: it has no filesystem (hard constraint) and `models/list` is gui.md §7.1's
-item, sequenced *after* this client in gui.md §8.
+browser has neither: it has no filesystem (hard constraint), and it must be *told* both.
 
-> **Ruling: v1 does not fabricate either value.** On load the client issues `session/list`. If
-> any session exists, its `cwd` and `model` are the daemon's — the daemon is per project
-> directory (gui.md §3.2), so every session in it shares a cwd — and `session/create` reuses
-> them. If the list is **empty**, the client cannot create a session and says exactly that: a
-> one-screen notice explaining that this daemon has no sessions yet, that the client cannot
-> invent a working directory or a model, and naming the two ways forward (start one from the
-> terminal; or the protocol additions that would fix it). **No placeholder cwd. No model string
-> called `"none"` sent to a server that will reject it.**
+> **Ruling: the client is told both facts and invents neither.** The daemon's workspace root
+> arrives on `Initialized` (gui.md §7.6) and the model roster arrives from `models/list`
+> (gui.md §7.1), both landing as gui.md §8 item 3, before this client. `session/create` sends
+> the workspace root **byte-for-byte as reported** and `roster[0].name`, whose first-entry-is-
+> default convention is protocol-amendments-gui.md §4.2's. An empty roster or an unserved
+> `Models` capability creates no session and renders the no-provider notice (§8.1) with its
+> three ways in — **no placeholder cwd, no model string called `"none"` sent to a server that
+> will reject it.** A daemon that reports `workspace: null` — the field is `Option<String>`, so
+> an older or differently-built server may — likewise creates no session and says so, rather than
+> falling back to a guess. The `session/list`-derivation this section previously ruled is struck: it
+> worked for every run except the first one, which is the run that decides whether someone keeps
+> using the thing.
 
-That is an honest interim and a bad first run, and it should be read as an argument, not a
-design: the fix is two small additive protocol changes — a workspace field on `Initialized`, and
-`models/list` — neither of which this spec adds unilaterally (§12.2, §13 Q1).
+*(Amendment 3, applied 2026-08-30. The struck interim was written against gui.md §8's
+*first-draft* order, in which `models/list` was item 7 and this client item 4; gui.md §7.6 and §8
+were amended the same day, which made the interim dead code before it was written. This also
+resolves §12.2 and §13 Q1 — both asked for exactly this change and got it. Built in Task 10;
+`web/tests/e2e/entry.spec.ts` is the cold-load proof.)*
 
 | Option | Verdict |
 |---|---|
-| Client sends `cwd: "."` or the daemon's guessed path | **Rejected.** The client would be asserting a fact about a filesystem it cannot see, and `session/create` records that string in `SessionStarted { cwd, … }` (`crates/events/src/journal.rs:22-32`) — a lie in the log, permanently. |
+| Client sends `cwd: "."` or the daemon's guessed path | **Rejected.** The client would be asserting a fact about a filesystem it cannot see, and `session/create` records that string in `SessionStarted { cwd, … }` (`crates/events/src/journal.rs`) — a lie in the log, permanently. |
 | The gateway rewrites `session/create` params, injecting its own cwd | **Rejected.** It makes the network edge a protocol-mutating middlebox, so what the client sent and what the log records differ. gui.md §3.4 put the gateway there to keep the network edge *thin*, not to give it opinions. |
-| **Derive from `session/list`; refuse honestly when empty** | **Chosen for v1.** Correct in the common case, honest in the empty case, and it needs no protocol change to ship — while making the missing field visible enough to fix. |
+| Derive both from `session/list`; refuse honestly when empty | **Struck (Amendment 3).** It was the right answer only while the protocol could not answer; it is wrong on the first run, and item 3 landed before this client precisely so it never had to ship. |
+| **Take the workspace root from `Initialized` and the model from `models/list`** | **Chosen.** Both are the daemon's own facts, both are pre-registered §7 additions, and neither is invented by a client that cannot see the filesystem. |
 
 `--continue`'s equivalent is the default: the client opens the most recently updated non-closed
 session for the daemon, exactly as tui-crate.md §5.1 rules, falling back to create.
@@ -792,7 +950,11 @@ nothing in this harness backgrounds a session.
 
 Sidebar actions: switch (the `stream/unsubscribe` → `session/resume` → `stream/subscribe` chain,
 sequential per §4.3), new, and close (`session/close`). No delete: gui.md §7.4 rules
-`session/delete` as a hidden-marking append, and it is gui.md §8's item 7, after this client.
+`session/delete` as a hidden-marking append, and it is gui.md §8's item **8**, after this client.
+The method exists on the wire today (it landed with item 8's protocol half), which is exactly why
+§10.4's partition puts it in the `NEVER` bucket by name rather than leaving it unmentioned —
+"absent from the protocol" and "present and deliberately unreachable" are different claims, and
+only the second one is true.
 
 ### 6.3 The composer and the keys
 
@@ -805,8 +967,8 @@ textarea owns editing, and re-implementing readline over it fights the platform 
 | `Enter` | Send | Plain text is `turn/submit`; a leading `/` is a command (§6.4) |
 | `Shift+Enter` | Newline | The browser-native expectation; the TUI has no multiline to differ from |
 | `Esc` | Close the open overlay; else, if a turn is running **and `Steering` is served**, `turn/interrupt`; else clear the composer | The TUI's order is composer-first (`crates/tui/src/screens/session.rs:143-152`); the web inverts the last two because a browser has a visible Stop button and clearing text with `Esc` is not a web idiom |
-| `Cmd/Ctrl+K` | Focus the session switcher | The web form of `/sessions` |
-| `⌘/Ctrl+Enter` | — | Deliberately unbound; see §7.1 on why the approval takeover must not be answerable by a submit chord |
+| `Cmd/Ctrl+K` | **Not bound in v1** | The web form of `/sessions` is the always-visible sidebar (§6.2), which needs no chord to reach — so a switcher overlay for it was never built, and binding a chord to focus a thing that is already on screen would be an affordance with no job. *Amended 2026-08-30: this row ruled the chord; the code does not bind it (`ui/Composer.tsx` handles `Enter`/`Shift+Enter` only), and the spec is corrected rather than the code padded* |
+| `⌘/Ctrl+Enter` | — | Deliberately unbound; see §7.1 on why the approval takeover must not be answerable by a submit chord. Proven on the wire: `web/tests/e2e/steering.spec.ts` asserts `Meta+Enter` and `Control+Enter` leave both the draft and the turn untouched |
 
 While a turn is running the composer stays live: typing is always allowed, and a submit becomes
 either a `turn/steer` (when `Steering` is served) or a visibly queued line (§8.2). While a
@@ -825,7 +987,7 @@ The TUI has eleven (tui-crate.md §5.3; `crates/tui/src/command.rs:18-65`).
 | `/sessions` | **Becomes UI** — the sidebar is always visible; the overlay is redundant | gui.md §4.4 |
 | `/new` | **Survives**, and also a sidebar button | The typed fast path is worth keeping |
 | `/status` | **Becomes UI** — a popover off the status bar with the capability roster, protocol/schema/server versions, and the session id | tui-crate.md §5.4 moved these facts off the bar and behind a command; a popover is the same move |
-| `/model` | **Dropped in v1** — with a notice, not an empty picker | The roster is in-process data the wire does not carry (tui-crate.md §12 Q6). An empty picker would be the fabricated list §5.7 forbids. Returns with `models/list` (gui.md §7.1) |
+| `/model` | **Survives** — `/model <name>`, resolved against the roster and gated on `Models` being served | The row's own condition is **satisfied**: `models/list` (gui.md §7.1) landed as item 3, before this client, so the roster is on the wire and the picker is no longer a fabricated list. A session's model is fixed at creation, so this runs the new-session chain with an explanatory notice (Constraint 4). *Amendment 3: this row read "Dropped in v1" until 2026-08-30* |
 | `/context` | **Dropped** | `ContextView` rendering is an inspector feature, not in gui.md §1.4's slice |
 | `/log` | **Dropped** | Same; cli-crate.md §4.1 keeps the REPL as the conformance tool |
 | `/seq` | **Dropped** | Same — the provenance walk is the REPL's job |
@@ -955,7 +1117,9 @@ The rule is general, and applies in both directions to every capability:
 | `Steering` | no Stop button, no steer-on-submit, `Esc` does not interrupt | — |
 | `Approvals` | no `approval/respond` is constructible | `approval/request` refused with a banner |
 | `Compaction` | no affordance at all — still `not_yet_served` (server-crate.md §6.4.6) | — |
-| `Export` | moot: `/export` is dropped outright (§6.4), and `gateway-crate.md` deletes the capability from the protocol | — |
+| `Models` | no `/model` command, no roster in the status popover, and — when the roster is empty or the capability unserved — no session is created at all (§6.1, §8.1) | — |
+| `Blobs` | no `blob/get`, ever: an image block renders an **inert placeholder** and fetches nothing (§11.3) | an image block still renders its placeholder; it is the *fetch* that is gated, per protocol-amendments-gui.md Ruling B3a |
+| `Export` | moot: `/export` is dropped outright (§6.4), and `gateway-crate.md` §9 deleted `log/export`, `Response::Exported` and `Capability::Export` from the protocol outright — the enum has no such variant today | — |
 
 ### 7.5 Two clients, one approval
 
@@ -969,17 +1133,30 @@ today, from the event stream, with no new notification:** `orchestrator::gate` a
 `TimedOut` and `Cancelled` (server-crate.md §6.4.5a) — so every terminal outcome of an approval
 is a journal event flushed to every subscriber at append time (§6.4.2).
 
-> **Ruling: the takeover closes on the first of (a) our own `ApprovalRecorded` reply, or (b) an
-> `ApprovalDecided` journal event naming the same `ToolCallId`, whichever arrives first. Case
-> (b) renders a one-line notice saying the decision was made elsewhere and what it was.**
+> **Ruling: the takeover closes on the first of (a) our own `ApprovalRecorded` reply, (b) an
+> `ApprovalDecided` journal event naming the same `ToolCallId`, or (c) the `approval/resolved`
+> notification naming the same `ApprovalId` — whichever arrives first. Cases (b) and (c) render a
+> one-line notice saying the decision was made elsewhere and what it was, and both are
+> idempotent, so the second arrival is a silent no-op rather than a second notice.**
+>
+> **Both (b) and (c) are gated inbound on `Approvals`** — protocol-amendments-gui.md §5.3's
+> general rule, *the capability that gates an affordance gates every inbound datum whose only use
+> is that affordance*: an unadvertised server's `ApprovalDecided` or `approval/resolved` produces
+> a banner and **changes no dialog state**, exactly as an unadvertised `approval/request` does
+> (§7.4).
 
-That is a narrowing of gui.md §5.3's protocol surface and it is offered as one (§12.3): the
-`resolved` notification is not needed for dismissal. What the event stream does **not** provide
-is §5.4's replay — a client attaching mid-approval sees no pending prompt, because
-`approval/request` was a notification sent before it subscribed. That half is still required,
-and the client depends on it: on subscribe, a pending approval must arrive. Until it does, a
-client that attaches during an approval simply shows the turn as running, which is honest but
-useless, and is why gui.md §8 sequences multi-client (item 2) before this client (item 4).
+*(Amendment 3's §7.5 half, applied 2026-08-30: (c) was added as a third trigger, and §12.3's
+narrowing was not withdrawn — it became a question answered with evidence. **Measured:** on this
+server's dispatch order, `approval/resolved` reaches a subscriber **before** the `ApprovalDecided`
+journal event, so (c) fires first in practice and does buy latency. The narrowing "(c) buys
+nothing (b) does not" is therefore **falsified**, and both triggers stay, because (b) is the one
+that still works for a decision the notification never describes.)*
+
+What the event stream does **not** provide is §5.4's replay — a client attaching mid-approval
+sees no pending prompt, because `approval/request` was a notification sent before it subscribed.
+That half is still required, and the client depends on it: on subscribe, a pending approval must
+arrive. It landed with gui.md §8 item 2, which is why §8 sequences multi-client before this
+client.
 
 ---
 
@@ -1095,10 +1272,24 @@ made total by construction.
 > non-empty — jcode's reasons are what "turns drift into a reviewed decision" (gui.md §4.3), and
 > an empty string would be a row without one.
 
+**As built (Task 17), and this is the measurement's third part.** `ALL_TUI_AFFORDANCES` holds
+**44** members — 11 generated slash commands, 11 hand-declared key affordances, 22 hand-declared
+behaviours — partitioned **28 `PORTED` / 16 `NOT_PORTED`**, with nothing in both and nothing in
+neither. Overlap and omission are each proven to be compile errors by a committed
+`@ts-expect-error` fixture, not merely asserted in prose; `web/src/notported/tables.test.ts`
+re-derives both properties from the values at runtime so a loosened annotation still fails
+something; and `crates/tui/tests/web_parity.rs` (4 tests) pins the generated slash list against
+the `Command` enum by set, by byte, and by the regeneration command named in the failure message.
+**The table stayed a deliberate list, not a drift log** — and the one row that expired did so as
+designed: `/model` moved from `NOT_PORTED` to `PORTED` the moment `models/list` landed
+(Amendment 3), which is the row's own stated condition being satisfied rather than a reason being
+quietly rewritten. `search-in-scrollback` still carries its expiry condition in the reason string
+for the same purpose (§13 Q6).
+
 The initial table, walked from tui-crate.md §5.3's command list, §5.5's deferral list, and
 §5.1/§5.2/§5.8's affordances.
 
-**Ported (26 of the affordances, with their web form):**
+**Ported (28 of the 44 affordances, with their web form):**
 
 | TUI affordance | Web form |
 |---|---|
@@ -1110,6 +1301,7 @@ The initial table, walked from tui-crate.md §5.3's command list, §5.5's deferr
 | overlay `c` close | sidebar close action |
 | `/new` | survives as a command, §6.4 |
 | `/status` facts (§5.4) | status-bar popover, §6.4 |
+| `/model` picker (§5.8) | the model-picker chain in the status popover, §6.4 — **moved here from the not-ported table on 2026-08-30**, when its own recorded condition ("Returns with `models/list`") was satisfied |
 | `/help` | shortcut sheet, §6.4 |
 | `Enter` sends (§5.2) | same, §6.3 |
 | `Esc` closes the open overlay | same, §6.3 |
@@ -1121,7 +1313,7 @@ The initial table, walked from tui-crate.md §5.3's command list, §5.5's deferr
 | `StreamDelta` accumulation | §5.3b |
 | local echo + reconciliation (`EchoState`) | §5.3c |
 | thinking rendered dimmed | §5.2 |
-| journal events hidden by default, six exceptions | §5.4 |
+| journal events hidden by default, seven exceptions | §5.4 |
 | `Shadow` as a one-line notice | §5.4 |
 | `Preamble` as `session started · N tools` | §5.2 |
 | spinner + `turn N · Ns` elapsed | status bar, §6.2 |
@@ -1129,11 +1321,10 @@ The initial table, walked from tui-crate.md §5.3's command list, §5.5's deferr
 | capability gating, both directions (§4, §10) | §7.4 |
 | the no-provider notice (§5.7) | §8.1 |
 
-**Not ported (each with its reason — this is the committed table's content):**
+**Not ported (16 rows, each with its reason — this is the committed table's content):**
 
 | TUI affordance | Reason |
 |---|---|
-| `/model` picker (§5.8) | no model roster on the wire; `RunOptions.models` is in-process data (tui-crate.md §12 Q6). Returns with `models/list` (gui.md §7.1) |
 | `/context` | inspector, not in gui.md §1.4's slice |
 | `/log` | inspector; the REPL keeps the conformance-tool job (cli-crate.md §4.1) |
 | `/seq` | inspector; the provenance walk is the REPL's |
@@ -1184,13 +1375,36 @@ It also owns: the sanitizer's attack table (§7.3), the exhaustiveness census (�
 2. `cargo build --example scripted_daemon -p hephaestus-gateway` once.
 3. Per test file: a unique temp database path (no `tempfile`; the TUI's process-id + clock +
    atomic-counter scheme, `crates/tui/tests/end_to_end.rs:62-77`), and the daemon spawned with
-   `--db <temp> --listen 127.0.0.1:0 --plan <plan.json>`. The harness reads the
+   `--db <temp> --listen ws://127.0.0.1:0 --plan <plan.json>`. The harness reads the
    `{"listening":…,"secret":…}` line from stdout (§2.3 item 7) — **it never reads the user's real
    registry file**, so a test run cannot touch a real session.
 
+*(Amendment 7, applied 2026-08-30: this read `--listen 127.0.0.1:0`, which gateway-crate.md
+§8.1's grammar rejects — a bare `IP:PORT` is an error whose message lists `stdio://` and
+`ws://IP:PORT`. The spec's prose was wrong and the grammar is right; `web/tests/harness.ts` uses
+the accepted form.)*
+
+**Two more flags, and the two dev-only seams behind them.** `scripted_daemon` also accepts
+`--protocol-version N` (flow 10's version-mismatch daemon) and `--method-log PATH` (§10.4's
+wire-side half), and each needed a **dev/test-only** seam in `server`:
+`Server::set_reported_protocol_version` and a transport method-log observer. Both are recorded
+here as **harness affordances, not protocol growth** — no wire shape, no method, no capability
+changed, and neither is reachable from a shipped binary's CLI. That distinction is the whole
+point of gui.md §0's measurement, so it is drawn explicitly rather than left for a reader to
+infer.
+
 **What it tears down.** The daemon is killed; the temp database and its `-wal`/`-shm` siblings
 are removed, failures ignored so a cleanup error cannot mask a prior assertion
-(`crates/tui/tests/end_to_end.rs:78-85`).
+(`crates/tui/tests/end_to_end.rs:78-85`). Every spawned daemon also gets its **own**
+`HEPH_STATE_DIR`, unique per test file, which is the second half of "never reads the user's real
+registry file": the harness cannot see, or collide with, a real daemon's record.
+
+*A gateway finding this surfaced, recorded for that crate's backlog rather than fixed here:* a
+`SIGTERM`'d daemon **leaves its registry hard-link behind**, because the unpublish is `Drop`-based
+(`crates/gateway/src/registry.rs`) and a signal kill does not run `Drop`. A later `discover`
+finds a stale record and must fall through to a probe to learn it is dead. The harness works
+around it by clearing its own `daemons/` directory before a respawn; the real fix, if one is
+wanted, belongs to gateway-crate.md §6.
 
 **Why an example binary, not the shipped one.**
 
@@ -1253,27 +1467,96 @@ The suite covers, at minimum:
 | 11 | No provider | the friendly notice; the session still valid; **the socket still live** (§4.4 R7) |
 | 12 | Sanitizer | a scripted tool call carrying U+202E, tabs and zero-width characters renders escapes and the warning line |
 
+**What landed, flow by flow (2026-08-30) — the measurement's second part.** Nine spec files
+(`first-light`, `connection`, `entry`, `chat`, `approvals`, `steering`, `sessions`, `reconnect`,
+`coverage`), **23 Playwright tests, all passing in ~24 s** against a real `scripted_daemon`: real
+listener, real SQLite file, real approval gate, real turn loop.
+
+- **Landed in full: 1, 3, 4, 6, 7, 8, 9, 10, 12.**
+- **Flow 2 — landed, with one assertion honestly replaced.** "Text grows across *multiple*
+  frames" is not observable here and the substitution is recorded rather than quietly dropped: a
+  same-host scripted turn flushes its deltas in one burst, and §5.1's coalescing then paints them
+  once, so the browser legitimately sees one repaint. What the e2e asserts instead is the
+  *outcome* — the echo before any frame leaves, the accumulated text, the card flipping
+  `running → ✓` — and **accumulation across frames is pinned at layer 1** by the replay-equivalence
+  tests, where frames can be delivered one at a time. An assertion about a paint count would have
+  been a test of the scheduler, not of the client.
+- **Flow 5 — landed weakened, and the weakening is a recorded decision.** No `--plan` daemon can
+  advertise `v1_without_loop`, and there is deliberately no injection hook that would let a test
+  push an `approval/request` a real server would never send. The e2e proves what it *can* prove
+  on the wire — an echo-mode session shows no takeover, `data-approval` stays `none`, no Stop
+  button, and no control frame is ever sent — and Constraint 2's actual inbound gate, including
+  the exhaustive key×modifier sweep, is proven **byte-for-byte at layer 1**.
+- **Flow 11 — UNBUILDABLE against this harness, and that is the honest word for it.** No hook
+  makes `scripted_daemon` fail its ingredients build, so the no-provider `-32005` cannot be
+  produced on the wire; the flow is proven at layer 1 only. A `scripted_daemon` mode that starts
+  with no provider configured is the fix, and it is candidate future work on the example, not a
+  client change. Recorded here so the gap is a decision rather than a silence.
+
+**Six flows beyond the twelve**, each earned by something the client actually does: a
+**capability downgrade** on reconnect closes an armed takeover (layer 1 — a HIGH finding from the
+security review, see below); `Ctrl+A`/`Meta+A` answer nothing against a mounted takeover;
+`Meta+Enter`/`Control+Enter` never submit; an echo-mode session renders no Stop button and emits
+no control frame; a **two-browser-context** flow in which a bystander tab sees another client's
+turn and can stop it — the first end-to-end proof that gui.md §8 item 2's multi-client work holds
+from a browser; and the wire-side coverage subset via `--method-log`.
+
+**Where this architecture's test blind spot sits, stated plainly.** Two adversarial review rounds
+ran on the security-sensitive batch: 28 mutations planted, 20 of 22 non-UI mutations killed at
+layer 1 — and **every surviving mutation lived in the component layer**, which is exactly what
+§10.1's no-DOM ruling leaves to e2e. That is the ruling's cost, priced: layer 1 is very strong
+over the reducer, the projection and the sanitizer, and blind to a component that renders the
+right state wrongly. All nine review findings were fixed, including a HIGH one — a capability
+downgrade on reconnect could leave an approval takeover armed. One more of the same shape was
+found late and fixed: the composer **cleared the user's text on a *refused* submit** — a silent
+drop of user input, which §8.4 forbids in so many words. `ChatLog.tailIsPendingEcho` is now the
+accept/refuse signal, and the composer clears only on an accepted one.
+
+Two things stay unbuildable against `scripted_daemon` and are named rather than left as blank
+coverage: flow 11 (above) and a two-model `/model` end-to-end, which needs a roster with two
+entries the example cannot yet be told to advertise. Both are proven at layer 1; both would be
+fixed by the same plan-defined example modes.
+
 **The protocol-coverage checklist**, mirroring tui-crate.md §11's measurement and its test
 `coverage_checklist_every_repl_method_is_reachable_from_a_tui_code_path`
 (`crates/tui/tests/end_to_end.rs:829`), which asserts **set equality** — every method reachable,
 and nothing beyond the list emittable.
 
 > **Ruling: the web client's declared slot-bound method set is exactly**
-> `initialize`, `session/create`, `session/list`, `session/resume`, `session/close`,
-> `stream/subscribe`, `stream/unsubscribe`, `turn/submit`
-> — **eight, not the REPL's thirteen** — because §6.4 drops the four inspector commands and
-> §6.4 drops the `log/append` fallback arm. The three control methods
+> `initialize`, `models/list`, `session/create`, `session/list`, `session/resume`,
+> `session/close`, `stream/subscribe`, `stream/unsubscribe`, `turn/submit`
+> — **nine, not the REPL's thirteen** — because §6.4 drops the four inspector commands, §6.4
+> drops the `log/append` fallback arm, and `models/list` is here because gui.md §8 item 3 landed
+> it before this client and §6.1 now depends on it. The three control methods
 > (`approval/respond`, `turn/steer`, `turn/interrupt`) are excluded from this set for the same
 > reason the TUI excludes them: they never touch the slot, and they are proven end to end by
 > flows 3–7 instead.
 
+*(Amendment 3's §10.4 half, applied 2026-08-30. The amendment allowed for a **tenth** if item 3
+had landed the workspace root as a `workspace/describe` method rather than a field
+(protocol-amendments-gui.md Q10 argued for that shape). **It landed as a field** —
+`Response::Initialized.workspace: Option<String>` — so the set is nine, and no method exists to
+ask for the workspace root.)*
+
+**As built, the ruling is stronger than set equality: it is a partition.**
+`SLOT_BOUND ∪ CONTROL ∪ NEVER` must equal `REQUEST_METHODS` from the generated `kinds.ts`, and
+the three buckets must be pairwise disjoint (`web/src/runtime/methods.ts`). Set equality over the
+nine would have gone on passing the day a method was *added* to the protocol; the partition fails
+until someone puts the new method in a bucket deliberately. Which is exactly what happened:
+`Request::METHODS` is **20** today, and Task 18's ruling buckets `session/delete`, `blob/put` and
+`blob/get` as **`NEVER`** — `session/delete` because it is gui.md §8 item 8's affordance and this
+client has no delete action, `blob/put`/`blob/get` because §11.3's inert-placeholder ruling means
+the image pipeline is deliberately not fetched in v1. Three decisions, each recorded; none a
+default.
+
 The checklist is asserted twice, from both ends:
 
 - **Layer 1**: drive every code path over canned frames, collect each emitted `Effect.Send`'s
-  method, assert set equality against the eight. This is the "nothing beyond the list" half, and
+  method, assert set equality against the nine. This is the "nothing beyond the list" half, and
   it is what catches a method smuggled in by a new feature.
-- **Layer 2**: the `scripted_daemon` logs every method it *receives* to a file, and one test
-  asserts that set is a subset of the eight plus the three controls. This is the same property
+- **Layer 2**: the `scripted_daemon` logs every method it *receives* to a file (`--method-log`),
+  and one test asserts that set is a subset of the nine plus the three controls, naming no `log/*`
+  and no `turn/compact`. This is the same property
   proven on the wire rather than in the reducer — the difference between "no code path emits it"
   and "it never went out."
 
@@ -1282,12 +1565,14 @@ The checklist is asserted twice, from both ends:
 ## 11. What v1 does not include
 
 gui.md §1.4 rules the thin slice: one session — chat, streaming, tool cards, approvals,
-interrupt/steer, diffs. Three of those need qualifying, and the qualification is the point of
+interrupt/steer, sidebar. Three of those need qualifying, and the qualification is the point of
 this section: an absence that is written down is a decision, and an absence that is not is drift.
+*(This sentence listed "diffs" until 2026-08-30; gui.md §1.4 was amended on the day it was
+written to strike diffs from the slice, which is §12.1's resolution — see there.)*
 
 ### 11.1 Diffs — the seam, and the honest note
 
-gui.md §1.4 puts diffs in the slice. gui.md §7.3 says, in its own words, that this **"has no
+gui.md §1.4's *first draft* put diffs in the slice. gui.md §7.3 says, in its own words, that this **"has no
 foundation in the repo yet"**: there is no git integration anywhere — no snapshotting, no
 checkpoint refs, no tree hashes — and "server computes diffs from git plumbing is a subsystem,
 not a method, and it is the largest single item in this document."
@@ -1316,8 +1601,8 @@ design.md 1.7):
    is not to undo it by post-processing.
 
 The client's share of the diff work is a day. The subsystem is not, and gui.md §8 sequences it
-eighth for that reason — which means "diffs" cannot honestly be inside the same v1 as chat
-(§12.1).
+**ninth** for that reason — which is why "diffs" could not honestly be inside the same v1 as chat
+(§12.1, resolved). Nothing above was built.
 
 ### 11.2 No terminal emulator
 
@@ -1344,48 +1629,73 @@ Two consequences of having no emulator, stated rather than discovered:
   removes. Assistant text renders as plain text with `pre-wrap`, and fenced blocks get monospace
   styling by detection alone — no parser, no markup.
 
-### 11.3 No images — and exactly when they arrive
+### 11.3 No image *fetching* — and the prediction that inverted
 
-`ContentBlock` has two variants today, `Text` and `Thinking`
-(`crates/events/src/content.rs:11-25`). gui.md §7.2 rules a third —
-`Image { hash, mime, width, height }`, bytes in a content-addressed BLOB table, never in the
-event body — and gui.md §8 sequences it **sixth**, after this client.
+**This section predicted the wrong order, and the inversion is the finding.** As written it said:
+`ContentBlock` has two variants, `Text` and `Thinking`; gui.md §7.2 rules a third,
+`Image { hash, mime, width, height }`; gui.md §8 sequences it after this client; therefore *"v1
+handles two content variants and the third one breaks the build the day it lands"* — §3.3's
+mechanism firing as the notification.
 
-> **Ruling: v1 handles two content variants and the third one breaks the build the day it
-> lands.** That is not a defect; it is §3.3's mechanism doing its job. The `ContentBlock` handler
-> is a total record, so regenerating the bindings with a third variant fails `tsc`, and the
-> failure is the notification.
+**`ContentBlock::Image` landed *before* the client** (the protocol plan, 2026-08-29), so the
+build never broke and the notification was never needed. The client shipped a **three-variant
+total record from day one** (`web/src/projection/chat.ts`), which is the same mechanism reaching
+the same place by the shorter road: the variant existed, so the table had to name it, and naming
+it was a decision rather than a compile error someone fixed under time pressure.
 
-What the client needs on that day, so the gateway spec can carry it now (§2.3 item 6):
-`GET /blob/{hash}` on the same origin, behind the same auth fence, serving the bytes with the
-recorded `mime`. Then `<img>` from that URL, sized from the recorded `width`/`height` to avoid
-layout shift, plus paste-to-attach in the composer. **The client stays wire-only**: the bytes
-come over HTTP from the daemon it is already talking to, never from a file input path and never
-from the filesystem.
+> **Ruling (as built): v1 renders every content variant and fetches no image bytes.** An image
+> block renders an **inert placeholder** line carrying nothing but the fact that an image is
+> there. It issues no `GET /blob/{hash}`, and `blob/get` is bucketed `NEVER` in §10.4's
+> partition. This is protocol-amendments-gui.md §5.3's inbound binding applied to `Blobs`: an
+> image block arriving from a server that did not advertise `Blobs` renders the same inert
+> placeholder and **fetches nothing** (Ruling B3a) — and since v1 fetches nothing either way, the
+> gate costs the client no branch it did not already have. The hash is deliberately dropped at
+> the projection boundary, mirroring `chat.rs`'s `images_of`, so there is no value lying around
+> for a later component to be tempted by.
+
+What the client needs on the day images are *shown*, so the gateway spec can carry it now
+(§2.3 item 6): `GET /blob/{hash}` on the same origin, behind the same auth fence, serving the
+bytes with the recorded `mime`. Then `<img>` from that URL, sized from the recorded
+`width`/`height` to avoid layout shift, plus paste-to-attach in the composer. **The client stays
+wire-only**: the bytes come over HTTP from the daemon it is already talking to, never from a file
+input path and never from the filesystem.
 
 ---
 
 ## 12. Objections
 
 gui.md is the decision record and this spec implements it. Six places where implementing it
-surfaced something the record could not have known. None is acted on unilaterally.
+surfaced something the record could not have known. None was acted on unilaterally.
+
+**Closed 2026-08-30 (Task 19).** All six are resolved. Each keeps its original text, because an
+objection that was right is evidence and deleting it would erase the record of gui.md §0's
+measurement working; what follows each is its disposition, and two of the six — §12.2 and §12.3's
+narrowing — are **struck** rather than merely answered.
 
 **12.1 — "v1 includes diffs" and "there is no git integration at all" cannot both hold.**
-gui.md §1.4's slice names diffs; §7.3 says the foundation does not exist and calls it possibly
+~~gui.md §1.4's slice names diffs; §7.3 says the foundation does not exist and calls it possibly
 its own spec. gui.md §8 then sequences diffs eighth, after the Electron shell's prerequisites.
 Recommendation: strike diffs from the §1.4 slice and let §7.3's subsystem carry them, or state
 explicitly that "v1" spans two milestones. As written, the first thing a reader checks the client
-against is a feature the client cannot have.
+against is a feature the client cannot have.~~
 
-**12.2 — the order of work leaves the web client unable to create a session.**
-gui.md §8 puts `models/list` at item 7 and this client at item 4, and there is no protocol
+> **Resolved before implementation began, and no task was needed.** gui.md §1.4 was amended the
+> same day it was written — diffs left the v1 cut-line entirely and moved to §8 item 9, behind
+> their own spec. §11.1 carries the seam, unbuilt. This objection cost one sentence in the
+> decision record and saved the client from being measured against a subsystem.
+
+**12.2 — the order of work leaves the web client unable to create a session.** — **STRUCK.**
+~~gui.md §8 puts `models/list` at item 7 and this client at item 4, and there is no protocol
 answer at all for the daemon's cwd. `session/create` requires both (§6.1). The interim — derive
 both from `session/list`, refuse honestly when it is empty — works for every run except the first
 one, which is the run that decides whether someone keeps using the thing.
 Recommendation: promote `models/list` ahead of item 4, and add one pre-registered addition to
-gui.md §7.1 — **a workspace field on `Initialized`** naming the daemon's project directory. Both
-are additive, both are small, and both are the same shape as tui-crate.md §12 Q6's finding: a
-client that is not in-process cannot see in-process data.
+gui.md §7.1 — **a workspace field on `Initialized`** naming the daemon's project directory.~~
+
+> **Resolved and dropped.** Both recommendations were taken, in the record itself: gui.md §7.6
+> rules the workspace root onto `Initialized`, and gui.md §8 promoted `models/list` to item 3,
+> ahead of this client. Task 10 consumed both, §6.1's interim is struck, and §13 Q1 — which asked
+> the same question — is struck with it. There is nothing left of this objection to keep open.
 
 **12.3 — §5.3's `resolved` notification may be narrower than ruled.**
 `orchestrator::gate` appends `ApprovalDecided` for all five decisions, including `Cancelled` and
@@ -1393,15 +1703,31 @@ client that is not in-process cannot see in-process data.
 So the *dismissal* case gui.md §5.3 gives the notification — "including when a turn interrupt or
 completion clears the request" — is already on the event stream (§7.5). What is **not** derivable
 is §5.4's replay-on-attach, and that half is genuinely required.
-Recommendation: keep §5.4, and re-derive whether §5.3's notification buys anything the stream does
-not, before it is built.
+~~Recommendation: keep §5.4, and re-derive whether §5.3's notification buys anything the stream
+does not, before it is built.~~
+
+> **Answered with a measurement, and the narrowing is FALSIFIED.** §5.4 is kept — it landed with
+> gui.md §8 item 2 and the client depends on it. The narrowing is not: on this server's dispatch
+> order, `approval/resolved` reaches a subscriber **before** the `ApprovalDecided` journal event,
+> so the notification *does* buy something the stream does not — latency, on the path where a
+> second client's answer must take a takeover off this user's screen. Both dismissal triggers are
+> idempotent, and both stay: (c) is faster, (b) still covers a terminal decision the notification
+> does not describe. This is the evidence gui.md §5.3 asked for, and it says the opposite of what
+> this objection guessed. §7.5 carries the ruling.
 
 **12.4 — §4.7's "Playwright against a real daemon" is not achievable without a scripted
 provider, and the record should say so.** `EchoIngredients` never issues a tool call
 (`crates/tui/tests/end_to_end.rs:1123-1130`), so an approval — the flow §4.5 exists for — cannot
 arise against it. A live provider is non-deterministic and costs money.
-Recommendation: gui.md §8 item 4 should include the dev-only scripted daemon (§10.2) as part of
+Recommendation: gui.md §8 item 5 should include the dev-only scripted daemon (§10.2) as part of
 the deliverable, not as test scaffolding discovered later.
+
+> **Resolved: the recommendation was taken on its own terms.** `crates/gateway/examples/
+> scripted_daemon.rs` is a Task 2 deliverable, and gui.md §8 item 5's deliverable list now names
+> it. Two consequences the objection did not predict, both recorded where they belong: the
+> example needed a `DEV_ALLOWED["gateway"] = {"core"}` row (Amendment 4, gateway-crate.md §1.2),
+> and it needed two dev-only seams in `server` — `set_reported_protocol_version` and the
+> method-log observer — which are harness affordances and **not** protocol growth (§10.2).
 
 **12.5 — §6.2's `log/export` fix is necessary but not sufficient for this client.**
 Making it streamed or path-restricted before the listener ships is right for the *protocol*. It
@@ -1410,8 +1736,13 @@ page should not have at any level of restriction. §6.4 drops the command entire
 Recommendation: record in §6.2 that the client-side answer is removal, so a later reader does not
 restore the command once the server-side fix lands. *(Written concurrently with
 `gateway-crate.md`, which goes further and deletes `log/export`, `Response::Exported` and
-`Capability::Export` from the protocol outright — §1191 there. That subsumes this objection: a
+`Capability::Export` from the protocol outright — §9 there. That subsumes this objection: a
 method that does not exist cannot be restored by a UI.)*
+
+> **Subsumed, and now proven rather than argued.** `log/export` is gone from
+> `Request::METHODS`, so §10.4's partition — which must cover *every* method the protocol has —
+> demonstrates that the client cannot reach it **because it does not exist**, not because a UI
+> declined to offer it. That is a stronger closure than the objection asked for.
 
 **12.6 — §6.1's auth mechanism has no browser story.** "A random per-boot secret written to the
 registry, read by clients" describes a client that can read a file. A browser cannot. The choices
@@ -1420,6 +1751,15 @@ a token on the upgrade request) have materially different threat models, and the
 obvious one — reduces the secret to a no-op, because anything that can `GET /` gets it.
 Recommendation: settle this in the gateway spec against §2.3's two constraints (the client reads
 no file and stores no credential in web storage), and record the choice in gui.md §6.1.
+
+> **Resolved, in both specs and in gui.md §6.1.** gateway-crate.md §5.6 rules the **URL
+> fragment** — openclaw's mechanism, never sent to a server, never in an access log, never in a
+> `Referer` — and Amendment 1 settles the storage half in the stricter direction: memory only,
+> `sessionStorage` struck, hash cleared with `history.replaceState` before the first render
+> (§2.3). None of the three shapes the objection listed was taken, which is the point of having
+> asked. §13 Q7 closes with it. One consequence is recorded in §4.4 rather than hidden: a
+> restarted daemon mints a new secret, so an open tab cannot rejoin it, and the honest recovery
+> is a fresh `hephaestus gui`.
 
 **A note, not an objection:** gui.md §4.4 cites t3code's "five-state, three-colour vocabulary."
 That is what t3code's own header comment claims
@@ -1433,12 +1773,23 @@ the ruling stands as written, on better evidence than the comment it came from.
 ## 13. Open questions
 
 **Q1 — Where does the daemon's working directory come from?** §6.1 derives it from an existing
+**Status, 2026-08-30 (Task 19).** Q1 and Q7 are **struck** — both were answered by protocol
+changes that landed before this client. Q2 has a measurement behind it and stays deferred. Q3, Q4,
+Q6 and Q8 stay open, each for a stated reason. Q5 is ruled but its *implementation shape* awaits
+the maintainer, alongside §4.2's build-stamp comparison — those two are the only things in this
+spec that code depends on and no ruling covers.
+
+**~~Q1 — Where does the daemon's working directory come from?~~ — STRUCK (2026-08-30).**
+~~§6.1 derives it from an existing
 `SessionSummary` and refuses when there is none. The protocol has no way to ask, and gui.md §7's
 pre-registered addition list does not contain one. The candidate answer is one additive field on
 `Initialized` (a `workspace` object, alongside the versions and capabilities already there) —
 deliberately *not* proposed here, because what a server advertises about its own configuration is
-a protocol ruling, not a UI spec's to make. This is the same restraint tui-crate.md §12 Q5 and Q6
-exercised, and it is the first recorded gap of this client under gui.md §0's measurement.
+a protocol ruling, not a UI spec's to make.~~ The restraint was the right call and the ruling came
+back the way it should: gui.md §7.6 put the workspace root on `Initialized` — as a **field**,
+`Response::Initialized.workspace: Option<String>`, not the `workspace/describe` method
+protocol-amendments-gui.md Q10 argued for — and it landed as §8 item 3, before this client. §6.1
+consumes it verbatim. Nothing here is still a question.
 
 **Q2 — Should `Response::Subscribed` carry the snapshot seq?** §4.6 derives the replay/live
 boundary from the session summary's `next_seq`, which is conservative by however many events
@@ -1447,11 +1798,25 @@ another client appended in between. The server computes the exact snapshot at
 would make the boundary exact. Deferred until the conservative derivation is observed to be
 wrong — autoscroll and spinner flicker are the only two consumers, and both tolerate the slack.
 
+> **Still deferred, and now on evidence rather than on expectation.** Across Task 16's flows —
+> reconnect mid-turn, kill-and-restart, and the two-browser-context flow, which is the one that
+> can actually produce the interleaving the slack was worried about — the conservative derivation
+> was **not observed wrong**. That is the measurement this deferral was waiting for, and it is
+> what earns it. Note the honest limit: "not observed wrong" is not "proven right," and the
+> question stays open in exactly its original shape.
+
 **Q3 — Liveness with no heartbeat.** §4.4 relies on `close`/`error` events and per-request
 deadlines. A socket can be dead with neither (`../claude-code/CHANGELOG.md:3101`). The fix is a
 server-sent heartbeat, which is a protocol addition and therefore a recorded gap under gui.md
 §0 — to be written up *before* it is implemented, not bolted on the first time a tab looks stuck.
 Measurement: does a real week of use produce a session that was silently dead?
+
+> **OPEN, and honestly unmeasured.** There has been no week of real use — the client shipped on
+> 2026-08-30 — so the measurement this question names has not been taken, and no data is being
+> passed off as data. What *did* ship as ruled is the half that does not need the protocol: the
+> 30-second deadline on ordinary requests only, `turn/submit` exempt, surfaced as a notice and
+> never tearing down the socket (R7). If a heartbeat is ever wanted, it remains a protocol
+> addition and therefore a recorded gap written up before it is built.
 
 **Q4 — Live status for sessions not on screen.** §6.2 subscribes to one session and refuses to
 badge the others, because gui.md §3.6 means at most one can be working anyway. The day concurrent
@@ -1459,6 +1824,11 @@ turns land (gui.md §9 Q4), the sidebar needs either N subscriptions — with gu
 unresolved backpressure gap now multiplied by N, and by a backgrounded tab — or a status field on
 `SessionSummary`. The second is cheaper and is the one to consider first; both are blocked behind
 the same core change, so neither is proposed now.
+
+> **OPEN, not built.** Task 15's sidebar rows render only what `SessionSummary` states — relative
+> `updated_at`, the turn count from `last_turn`, the cwd basename, the short id, `closed` — and
+> the five-state badge appears on the **active** row alone. Nothing was invented for the others.
+> This stays blocked behind concurrent turns, exactly as written.
 
 **Q5 — What a tab does when the daemon restarts at a different build. → RULED (maintainer,
 2026-08-23): fatal, force a page reload.** §4.2 shows a reload banner and keeps working, which is
@@ -1482,15 +1852,34 @@ the tab, refuse to reconnect, show a manual reload control — was offered and n
 losing a half-typed prompt to a background daemon upgrade turns out to bite, that is the fallback,
 and it is a presentation change, not a re-ruling.
 
+> **AWAITING THE MAINTAINER — the ruling is settled, the shipped *shape* is not.** Task 9
+> implemented the fatal half exactly as ruled, and then took the narrower alternative above for
+> the second half: a changed `schema_version` on a reconnect enters the **blocked** state with a
+> terminal notice naming both numbers, and a human presses reload. The client never calls
+> `location.reload()` on the user's behalf, precisely because of the cost this section records —
+> discarding a half-typed prompt without being asked. The source marks it `PROVISIONAL`
+> (`web/src/runtime/supervisor.ts`), and §4.2 carries the same note. **Either the maintainer
+> confirms this and §4.2 gains the ruling, or the forced reload is restored — but it must not
+> stay unruled with code depending on it.**
+
 **Q6 — Virtualisation versus find-in-page.** §9's `NOT_PORTED` row for scrollback search rests on
 the browser's own find working, which stops being true the moment the transcript is virtualised.
 tui-crate.md §12 Q1 defers the same question for the same reason (do not build it before a
 session has been slow). Whichever one arrives first changes the other's answer, and they should be
 decided together.
 
-**Q7 — Credential delivery to a browser.** §2.3 and §12.6. The client's constraints are settled;
+> **OPEN, not built.** v1 does not virtualise, so the browser's own find still works and the
+> `NOT_PORTED` row is still true. What changed is that the row now carries its **expiry condition
+> in the committed reason string** (`web/src/notported/tables.ts`), so a future reader meets the
+> condition rather than only the verdict. Q6 and tui-crate.md §12 Q1 are still to be decided
+> together.
+
+**~~Q7 — Credential delivery to a browser.~~ — STRUCK (2026-08-30).**
+~~§2.3 and §12.6. The client's constraints are settled;
 the mechanism is not, and it belongs to the gateway spec. Recorded here because the client cannot
-be built without knowing which of the three shapes it is talking to.
+be built without knowing which of the three shapes it is talking to.~~ The mechanism is settled
+and it is none of the three shapes this question listed: gateway-crate.md §5.6's **URL fragment**,
+plus Amendment 1's memory-only storage rule (§2.3). §12.6 closes with it.
 
 **Q8 — Backpressure, from the browser's side.** gui.md §5.6 records the unbounded dispatch→writer
 channel as a deliberate gap, sound "for a colocated TUI that always reads" and explicitly *not*
@@ -1499,3 +1888,12 @@ socket delivers — the client never applies backpressure by not reading, which 
 that would turn the gap into daemon memory growth. Whether that is *enough* is unmeasured, and
 must not be answered by bounding the channel without re-deriving server-crate.md §6.4.3, which
 chose unbounded to escape a mid-turn deadlock.
+
+> **OPEN, and the client's half is confirmed while the question itself is not.** §5.1's
+> coalescing shipped as ruled — every event is applied to the reducer immediately and only the
+> React *notification* is coalesced to one per animation frame — so the client does read as fast
+> as the socket delivers and never applies backpressure by not reading. That is the one property
+> that was in this client's power to establish, and it is established. **Whether it is enough
+> remains unmeasured**: no backgrounded-tab session has been observed against a real workload, and
+> nothing here licenses bounding the channel. Do not answer this by making
+> `transport.rs`'s channel bounded without re-deriving server-crate.md §6.4.3 first.

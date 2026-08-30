@@ -168,8 +168,10 @@ export interface AppState {
    * (`sortSessions` below, `overlay.rs:53-59` ported: open sessions newest-first by
    * `updated_at`, closed sessions after them, also newest-first). Populated by the entry
    * sequence's own first fetch AND by every `awaiting_refresh_sessions` step thereafter (a
-   * close, Task 18's future delete) -- never invented client-side (Constraint 10: rows render
-   * only what `SessionSummary` states). Empty before the first reply ever lands. */
+   * close -- there is no delete: `session/delete` is bucketed NEVER by Task 18's partition
+   * (`runtime/methods.ts`), gui.md §8 item 8, after this client) -- never invented client-side
+   * (Constraint 10: rows render only what `SessionSummary` states). Empty before the first
+   * reply ever lands. */
   readonly sessions: readonly SessionSummary[];
   /** Task 15/16's own multi-step chain in progress, if any -- `null` whenever the ordinary slot
    * is free of a switch/new/model/close/reattach step (it may still be occupied by `turn/submit`,
