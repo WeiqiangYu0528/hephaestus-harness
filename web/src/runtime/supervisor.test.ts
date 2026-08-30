@@ -93,7 +93,11 @@ function connectQueue(): { connect: () => ConnectAttempt; attempts: FakeAttempt[
   };
 }
 
-const connectedOutcome = (schemaVersion = 1, serverVersion = "9.9.9"): HandshakeOutcome => ({
+const connectedOutcome = (
+  schemaVersion = 1,
+  serverVersion = "9.9.9",
+  buildId: string | null = "test-build-id",
+): HandshakeOutcome => ({
   type: "connected",
   connected: {
     capabilities: { served: [], not_yet_served: [] },
@@ -101,6 +105,7 @@ const connectedOutcome = (schemaVersion = 1, serverVersion = "9.9.9"): Handshake
     schemaVersion,
     serverVersion,
     workspace: null,
+    buildId,
   },
 });
 
@@ -122,6 +127,9 @@ function newSupervisor(overrides: Partial<SupervisorDeps> & { clock: FakeClock; 
     random: () => 1,
     isOnline: () => true,
     onStatus: (status) => statuses.push(status),
+    // Matches `connectedOutcome`'s own default `buildId`, so tests that touch neither stay
+    // silent on the build-id check by construction, not by coincidence.
+    ownBuildId: "test-build-id",
     ...overrides,
   });
   return { supervisor, statuses };
@@ -534,42 +542,94 @@ describe("bonus: the `closed` outcome's other branch", () => {
   });
 });
 
-describe("bonus: spec §4.2's non-fatal build-stamp check", () => {
-  it("does not fire on the tab's first connection", async () => {
+describe("bonus: spec §4.2's non-fatal build-id check (maintainer ruling 2026-08-30, replacing the retired server_version heuristic)", () => {
+  it("fires when the connected buildId differs from this tab's own compiled build-id", async () => {
     const clock = fakeClock();
     const queue = connectQueue();
-    const onBuildStampMismatch = vi.fn<(found: string, firstObserved: string) => void>();
-    const { supervisor } = newSupervisor({ clock, connect: queue.connect, onBuildStampMismatch });
+    const onBuildStampMismatch = vi.fn<(found: string) => void>();
+    const { supervisor } = newSupervisor({
+      clock,
+      connect: queue.connect,
+      onBuildStampMismatch,
+      ownBuildId: "tab-build-a",
+    });
     supervisor.start();
     const first = queue.attempts[0];
     if (!first) throw new Error("expected a first attempt");
-    first.resolveHandshake(connectedOutcome(1, "1.0.0"));
+    first.resolveHandshake(connectedOutcome(1, "9.9.9", "daemon-build-b"));
+    await flush();
+
+    expect(onBuildStampMismatch).toHaveBeenCalledWith("daemon-build-b");
+  });
+
+  it("does not fire when the connected buildId equals this tab's own", async () => {
+    const clock = fakeClock();
+    const queue = connectQueue();
+    const onBuildStampMismatch = vi.fn<(found: string) => void>();
+    const { supervisor } = newSupervisor({
+      clock,
+      connect: queue.connect,
+      onBuildStampMismatch,
+      ownBuildId: "same-build",
+    });
+    supervisor.start();
+    const first = queue.attempts[0];
+    if (!first) throw new Error("expected a first attempt");
+    first.resolveHandshake(connectedOutcome(1, "9.9.9", "same-build"));
     await flush();
 
     expect(onBuildStampMismatch).not.toHaveBeenCalled();
   });
 
-  it("fires when a RECONNECT reports a different server_version than the tab first saw", async () => {
+  it("does not fire when the daemon reports no buildId at all (a bare test server with no bundle)", async () => {
     const clock = fakeClock();
     const queue = connectQueue();
-    const onBuildStampMismatch = vi.fn<(found: string, firstObserved: string) => void>();
-    const { supervisor } = newSupervisor({ clock, connect: queue.connect, onBuildStampMismatch, random: () => 1 });
+    const onBuildStampMismatch = vi.fn<(found: string) => void>();
+    const { supervisor } = newSupervisor({
+      clock,
+      connect: queue.connect,
+      onBuildStampMismatch,
+      ownBuildId: "tab-build-a",
+    });
     supervisor.start();
     const first = queue.attempts[0];
     if (!first) throw new Error("expected a first attempt");
-    first.resolveHandshake(connectedOutcome(1, "1.0.0"));
+    first.resolveHandshake(connectedOutcome(1, "9.9.9", null));
     await flush();
+
+    expect(onBuildStampMismatch).not.toHaveBeenCalled();
+  });
+
+  it("is non-fatal -- the socket stays live across a mismatch, on the first connection and on a reconnect alike", async () => {
+    const clock = fakeClock();
+    const queue = connectQueue();
+    const onBuildStampMismatch = vi.fn<(found: string) => void>();
+    const { supervisor } = newSupervisor({
+      clock,
+      connect: queue.connect,
+      onBuildStampMismatch,
+      random: () => 1,
+      ownBuildId: "tab-build-a",
+    });
+    supervisor.start();
+    const first = queue.attempts[0];
+    if (!first) throw new Error("expected a first attempt");
+    first.resolveHandshake(connectedOutcome(1, "9.9.9", "daemon-build-b"));
+    await flush();
+
+    expect(supervisor.phaseKind()).toBe("live"); // non-fatal on the FIRST connection too.
 
     first.fireClose(1006, "abnormal"); // -> backoff
     await flush();
     clock.advance(3000);
     const second = queue.attempts[1];
     if (!second) throw new Error("expected a second attempt");
-    second.resolveHandshake(connectedOutcome(1, "1.1.0")); // the daemon restarted on a newer build
+    second.resolveHandshake(connectedOutcome(1, "9.9.9", "daemon-build-c")); // the daemon rebuilt again
     await flush();
 
-    expect(onBuildStampMismatch).toHaveBeenCalledWith("1.1.0", "1.0.0");
-    expect(supervisor.phaseKind()).toBe("live"); // non-fatal -- keep working (spec §4.2).
+    expect(onBuildStampMismatch).toHaveBeenCalledTimes(2);
+    expect(onBuildStampMismatch).toHaveBeenLastCalledWith("daemon-build-c");
+    expect(supervisor.phaseKind()).toBe("live"); // still non-fatal -- keep working (spec §4.2).
   });
 });
 

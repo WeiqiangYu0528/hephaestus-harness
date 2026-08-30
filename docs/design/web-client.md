@@ -19,9 +19,12 @@ the contract this client needs from it, in both directions.
 
 Status: **implemented** (gui.md §8 item 5, landed 2026-08-30). Every objection in
 [§12](#12-objections) is closed; [§13](#13-open-questions)'s Q1 and Q7 are struck and Q2–Q6, Q8
-carry their disposition. Two items **await the maintainer** and are marked as such where the code
-depends on them: §4.2's build-stamp comparison, and §13 Q5's provisional fatal-and-reload *shape*.
-Sections amended after the fact carry a dated parenthetical rather than being silently rewritten.
+carry their disposition. §4.2's build-stamp comparison is **ruled** (maintainer, 2026-08-30, batch
+G3) — the section below records the ruling and the `build_id` field it added. One item still
+**awaits the maintainer** and is marked as such where the code depends on it: §13 Q5's provisional
+fatal-and-reload *shape* — confirmed in code (batch G3) but not yet in this section's own text,
+which lands in a later batch. Sections amended after the fact carry a dated parenthetical rather
+than being silently rewritten.
 
 ---
 
@@ -515,26 +518,50 @@ A version mismatch is a *blocked* condition in t3code's exact sense
 `ConnectionBlockedReason` is `authentication | configuration | permission | unsupported`), and
 blocked conditions park until an external wakeup rather than burning attempts.
 
-A separate, non-fatal check rides alongside: if a **reconnect** reports a different
-`server_version` than the one this tab's *first* successful handshake observed, the app shows a
-persistent "a newer version of this app is available — reload" banner and keeps working. The
-bundle and the binary are one artifact (gui.md §2.4), but a browser tab outlives a daemon
+A separate, non-fatal check rides alongside: if `Connected.buildId` — the daemon's own report of
+the web bundle it would serve — differs from this bundle's own compiled `VITE_BUILD_ID`, the app
+shows a persistent "a newer version of this app is available — reload" banner and keeps working.
+The bundle and the binary are one artifact (gui.md §2.4), but a browser tab outlives a daemon
 restart, and a tab running last week's JavaScript against today's daemon is the shape of
 claude-code's stale-state family (`../claude-code/CHANGELOG.md:306`, clients keeping stale
 status "after a model switch, reconnect, or failed org check").
 
-> **Awaiting the maintainer — what this check actually compares.** This section's original
-> sentence read "the daemon's `server_version` differs from the `build-id` compiled into this
-> bundle." Those two live in **unrelated value spaces**: `server_version` is
-> `CARGO_PKG_VERSION`'s semver, and `VITE_BUILD_ID` is a git rev plus a build timestamp. Compared
-> literally they differ on *every* connection, which would make the banner permanently and
-> uselessly true. Task 9 shipped the only comparison that carries the intended meaning —
-> **this tab's first-observed `server_version` against a later reconnect's**
-> (`web/src/runtime/supervisor.ts`'s `checkBuildStamp`) — and it is recorded here as an
-> **interpretation, not a ruling**. Either the maintainer confirms it and this paragraph becomes
-> the ruling, or the intended comparison is something else (a `build_id` field on `Initialized`
-> would make the literal one possible, and would be a protocol addition and therefore a recorded
-> gap). It must not stay unruled with code depending on it.
+> **Ruled (maintainer, 2026-08-30, batch G3) — what this check actually compares, and why it is
+> a field, not an inference.** This section's original sentence read "the daemon's
+> `server_version` differs from the `build-id` compiled into this bundle." Those two live in
+> **unrelated value spaces**: `server_version` is `CARGO_PKG_VERSION`'s semver, and
+> `VITE_BUILD_ID` is a git rev plus a build timestamp. Compared literally they differ on *every*
+> connection, which would make the banner permanently and uselessly true — the false-positive
+> mode the shipped Task 9 heuristic (comparing a tab's *first-observed* `server_version` against
+> a later reconnect's) inherited by construction: a `hephaestus serve` process restarted after a
+> Rust-only rebuild that touched no web code at all still flipped the banner, because
+> `server_version` moves with `CARGO_PKG_VERSION`, not with the bundle. The ruling: `Response::
+> Initialized` gains `build_id: Option<String>` (protocol-amendments-gui.md §6, `PROTOCOL_VERSION`
+> 9 → 10) — the daemon reports the build-id of the bundle it would actually serve, computed once
+> at startup from either the embedded asset table's `/build-id` entry or a `--assets DIR`'s own
+> `DIR/build-id` file (`hephaestus_gateway::assets::build_id`) — and the client compares that
+> literal value against its own `import.meta.env.VITE_BUILD_ID`
+> (`web/src/runtime/supervisor.ts`'s `checkBuildId`), the comparison this section's original
+> sentence actually described. openclaw's `hello.server.buildId` is the peer evidence the ruling
+> cites: the lone reference harness in this project's research corpus that reports a live
+> handshake field for exactly this purpose, rather than leaving a client to infer staleness from
+> its own connection history the way the retired heuristic did. `buildId: null` (a bare test
+> server, or an embedded bundle this checkout has none of, Global Constraint 13) means "no bundle
+> to compare against," never a mismatch — the check simply does not run.
+
+> **The gap, recorded (batch G3).** gui.md §7's pre-registered protocol-additions list held
+> exactly through items 4–5 (`models/list`, the workspace root, and this client itself) — zero
+> unplanned additions for the client's OWN thin slice, exactly as web-client.md's 2026-08-29/30
+> result rows already state. `build_id` is the first **post-measurement** addition: it was not
+> foreseeable from the pre-registered list because the need only became visible once the shipped
+> heuristic was read closely enough to see its false-positive mode (a daemon rebuild carrying no
+> web change at all), which is itself only knowable after the heuristic had already shipped and
+> been examined against a peer harness's own handshake. Ruled on the same peer-evidence standard
+> §7 itself used (openclaw's `hello.server.buildId` the lone live precedent) — this is §7's own
+> discipline extending past its original list, not a bypass of it. The experiments README's own
+> result row for this GUI-client hypothesis is not amended in this batch; that copy is the next
+> batch's job, per the same "recorded gap" discipline `PROTOCOL_VERSION`'s own doc comment states
+> for every other addition beyond a pre-registered list.
 
 **§13 Q5's ruling, and the shape it shipped in.** Q5 is answered — a `schema_version` change
 observed across a reconnect is fatal — and the implementation is at

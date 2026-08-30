@@ -1647,7 +1647,7 @@ Three constants, all fail-closed, none with an N-1 window:
 
 | Constant | Value today | Guards | Checked | Cost of a bump |
 |---|---|---|---|---|
-| `protocol::PROTOCOL_VERSION` (`protocol/src/lib.rs:37`) | **2** *(→ 3 when [gateway-crate.md](gateway-crate.md) §9 lands and removes `log/export`)* | the wire vocabulary | per connection, at `initialize` | a mismatched client is refused. Both in-repo clients compile against the constant, so in-repo cost is zero |
+| `protocol::PROTOCOL_VERSION` (`protocol/src/lib.rs:37`) | **2** *(→ 3 when [gateway-crate.md](gateway-crate.md) §9 lands and removes `log/export`; → 10 as of batch G3, §9's Q14 — `Response::Initialized.build_id`)* | the wire vocabulary | per connection, at `initialize` | a mismatched client is refused. Both in-repo clients compile against the constant, so in-repo cost is zero |
 | `events::SCHEMA_VERSION` (`events/src/lib.rs:42`) | **1** | the event vocabulary | **per session, on load** | every existing session becomes unreadable |
 | `server::DB_SCHEMA_VERSION` (`server/src/schema.rs:14`) | **1** | the SQL shape | **per database, on open** | the entire database is refused — strictly worse than the above |
 
@@ -2018,3 +2018,31 @@ client-side layout math (never the model), and a client already has to clamp wha
 renders. Whichever it is, the decision belongs **before** Task 15 makes these values reachable
 from a client at all — today `probe` is unit-tested in isolation and nothing downstream reads
 its output.
+
+**Q14 — the shipped build-stamp check compares values that were never comparable, and the fix
+is a field §7 never pre-registered.** web-client.md §4.2 shipped a non-fatal "reload" banner
+built on comparing a tab's *first-observed* `server_version` against a later reconnect's — the
+only comparison available without a protocol change, since the section's own original intent
+("the daemon's `build-id` differs from the one compiled into this bundle") named two values,
+`server_version` (`CARGO_PKG_VERSION`'s semver) and `VITE_BUILD_ID` (a git rev plus a build
+timestamp), that live in unrelated value spaces and would differ on *every* connection if
+compared literally. The shipped heuristic's own failure mode, once looked for: a `hephaestus
+serve` process rebuilt and restarted with no web-side change at all still moves
+`server_version` (it tracks the Rust crate, not the bundle), so a reconnect after a Rust-only
+deploy flips the banner on for no reason a human watching the tab could explain. Same shape as
+Q10 above: gui.md §0's own measurement discipline requires this recorded before it is
+implemented, because it is a protocol addition beyond §7's pre-registered list — the pre-
+registered list held exactly through gui.md §8 items 4–5 (this client's own thin slice), and
+this is the first addition discovered only after shipping and examining the result, not
+foreseeable from the list itself.
+
+**→ CLOSED, same day (batch G3).** `Response::Initialized` gains `build_id: Option<String>`
+(`PROTOCOL_VERSION` 9 → 10, §6 below) — the daemon reports the build-id of the web bundle it
+would actually serve (computed once at startup, embedded-asset-table-or-`--assets DIR` per
+`hephaestus_gateway::assets::build_id`), and the client compares that literal value against its
+own `import.meta.env.VITE_BUILD_ID` (`web/src/runtime/supervisor.ts`'s `checkBuildId`,
+web-client.md §4.2). The peer evidence the ruling stands on is openclaw's own `hello.server.
+buildId` — the lone reference harness in this project's research corpus reporting a live
+handshake field for exactly this purpose, rather than a client inferring staleness from its own
+connection history. The retired heuristic's state (`Supervisor.firstServerVersion`) and its two
+tests are deleted, not left orphaned beside the new field.

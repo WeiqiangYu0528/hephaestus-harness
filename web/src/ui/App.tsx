@@ -28,6 +28,7 @@ import {
 import type { ApprovalDecision } from "../wire/generated/ApprovalDecision";
 import type { BlobHash } from "../wire/generated/BlobHash";
 import { ApprovalTakeover } from "./ApprovalTakeover";
+import { BuildStampBanner } from "./BuildStampBanner";
 import { Composer } from "./Composer";
 import { ConnectionBanner } from "./ConnectionBanner";
 import { EmptyState } from "./EmptyState";
@@ -144,6 +145,7 @@ export function App({ store }: AppProps): ReactElement {
   return (
     <div {...dataAttributesFor(state)}>
       <ConnectionBanner status={state.connection} onRetry={() => store.dispatch({ type: "retry_now" })} />
+      <BuildStampBanner stale={state.buildStampStale} />
       <Sidebar sessions={state.sessions} activeId={activeId} activeStatus={activeStatus} {...sidebar} />
       <StatusBar status={activeId !== null ? activeStatus : null} onOpenStatus={() => setStatusOpen(true)} onOpenHelp={() => setHelpOpen(true)} />
       {statusOpen ? <StatusPopover connected={state.connected} onClose={() => setStatusOpen(false)} /> : null}

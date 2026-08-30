@@ -53,6 +53,7 @@ use hephaestus_cli::config;
 use hephaestus_cli::connection::Connection;
 use hephaestus_cli::repl;
 use hephaestus_cli::session::{ReplState, SystemClock as ReplClock};
+use hephaestus_gateway::assets;
 use hephaestus_gateway::auth::Secret;
 use hephaestus_gateway::client;
 use hephaestus_gateway::listen::{Endpoint, ListenError};
@@ -744,12 +745,16 @@ fn run_serve_ws(bind: SocketAddr, args: &[String]) -> ExitCode {
     // `cwd` is about to move into `config` below; `workspace` is the same canonicalized path,
     // kept around for `server_for` (gui.md §7.6, spec §4.6, Task 9).
     let workspace = cwd.clone();
+    // Kept around (not just inlined into `config` below) for `assets::build_id` after the
+    // server is built (batch G3, maintainer ruling 2026-08-30) — the same value, read twice
+    // for two different reasons, mirroring `workspace`'s own "kept around" comment just above.
+    let assets_dir_value = assets_dir(args);
     let config = GatewayConfig {
         bind,
         cwd,
         db: db_abs.clone(),
         state_dir,
-        assets_dir: assets_dir(args),
+        assets_dir: assets_dir_value.clone(),
         dev_origin: dev_origin(args),
         idle_shutdown,
     };
@@ -781,6 +786,16 @@ fn run_serve_ws(bind: SocketAddr, args: &[String]) -> ExitCode {
         Err(code) => return code,
     };
     let mut server = server_for(store, cfg, workspace);
+    // batch G3 (maintainer ruling 2026-08-30): this daemon's own report of the web bundle it
+    // would serve, wired beside `server_for`'s own `set_workspace` call -- embedded `ASSETS`
+    // table lookup when `--assets` was not given, `DIR/build-id` fresh off disk otherwise
+    // (`assets::build_id`'s own doc). Empty or missing is `None`, never an error (Global
+    // Constraint 13's own honesty) -- `set_build_id` is simply not called in that case, the
+    // same "no production path fabricates a default" shape `Server::new`'s bare `build_id:
+    // None` already carries.
+    if let Some(build_id) = assets::build_id(assets_dir_value.as_deref()) {
+        server.set_build_id(build_id);
+    }
 
     // Step 6, printed here rather than after step 5 (Amendment A2): the ONLY line this daemon
     // ever writes to stdout (Amendment A3).

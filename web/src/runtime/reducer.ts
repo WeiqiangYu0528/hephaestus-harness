@@ -250,6 +250,15 @@ export interface AppState {
    * stays failed rather than being retried forever, the same "resolve once" shape
    * `answeredApprovals` already uses for a different bookkeeping problem. */
   readonly blobsRequested: ReadonlySet<BlobHash>;
+  /** Whether this tab's own compiled `VITE_BUILD_ID` differs from the daemon's reported
+   * `Connected.buildId` (maintainer ruling 2026-08-30, `runtime/supervisor.ts`'s `checkBuildId`)
+   * -- drives `ui/BuildStampBanner.tsx`'s persistent, non-fatal "a newer version is available"
+   * notice. Sticky once `true`: nothing in this batch ever flips it back to `false` (a page
+   * reload is the only way to clear it, matching the banner's own "reload" call to action) --
+   * mirroring `lastRequestFailed`'s own "reset only on the next relevant event" shape would be
+   * the wrong precedent here, since there is no "next successful build-id check" that would
+   * make sense to reset it on. */
+  readonly buildStampStale: boolean;
 }
 
 /** THE single source of truth for "is a turn running right now" (F9 fix): the union of this
@@ -352,7 +361,13 @@ export type AppEvent =
    * this never retries -- it only decides whether to say anything about the failure; today it
    * says nothing (the image this hash names simply never gets an `<img>`, the same as if
    * `Blobs` were unserved for it), a documented scope decision rather than a silent gap. */
-  | { readonly type: "blob_fetch_failed"; readonly hash: BlobHash };
+  | { readonly type: "blob_fetch_failed"; readonly hash: BlobHash }
+  /** `runtime/supervisor.ts`'s `onBuildStampMismatch` fired (maintainer ruling 2026-08-30):
+   * this tab's own bundle differs from what the daemon just reported. Non-fatal -- the socket
+   * stays live, and this event carries no payload the UI needs beyond "show the banner now"
+   * (`ui/BuildStampBanner.tsx` never names a specific build-id, unlike the version-mismatch
+   * banner, which does need the two numbers it renders). */
+  | { readonly type: "build_stamp_mismatch" };
 
 /** What `update` hands back as data, for `runtime/effects.ts`'s `performEffect` to carry out.
  * `send_control` is Task 13/14's own addition -- the CONTROL path's analogue of `send_request`,
@@ -516,6 +531,7 @@ export function initialState(): AppState {
     pendingAttachment: null,
     blobObjectUrls: new Map(),
     blobsRequested: new Set(),
+    buildStampStale: false,
   };
 }
 
@@ -1391,6 +1407,14 @@ export function update(state: AppState, event: AppEvent): [AppState, Effect[]] {
       // `<img>`, and nothing on screen names the failure -- `blobsRequested` already remembers
       // not to ask again.
       return [{ ...state, appliedCount: state.appliedCount + 1 }, []];
+    }
+
+    case "build_stamp_mismatch": {
+      // Non-fatal (maintainer ruling 2026-08-30): sets the sticky flag `ui/BuildStampBanner.tsx`
+      // renders from and nothing else -- the socket stays live, `connection`/`entry`/`chat` are
+      // all untouched, exactly like `runtime/supervisor.ts`'s own `onBuildStampMismatch` firing
+      // alongside (never instead of) `enterLive`.
+      return [{ ...state, buildStampStale: true, appliedCount: state.appliedCount + 1 }, []];
     }
 
     // `App::interrupt_turn` (`app.rs:1001-1021`), ported: `Esc` mid-turn is a real

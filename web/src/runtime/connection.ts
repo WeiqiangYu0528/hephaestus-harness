@@ -29,6 +29,13 @@ export interface Connected {
   readonly schemaVersion: number;
   readonly serverVersion: string;
   readonly workspace: string | null;
+  /** The daemon's own report of the web bundle build-id it would serve (maintainer ruling
+   * 2026-08-30, replacing the retired first-observed-`server_version` heuristic) --
+   * `runtime/supervisor.ts`'s `checkBuildId` is the one place this is compared against
+   * `import.meta.env.VITE_BUILD_ID`. `null` when the daemon was never told one (a bare test
+   * server, or an embedded bundle this checkout has none of, Global Constraint 13) -- treated
+   * as "no check possible," never as a mismatch. */
+  readonly buildId: string | null;
 }
 
 /** The version gate's three typed, terminal states (Global Constraint 6), plus the success
@@ -300,6 +307,7 @@ export class ConnectionRuntime {
         schemaVersion: response.schema_version,
         serverVersion: response.server_version,
         workspace: response.workspace,
+        buildId: response.build_id,
       },
     });
   }

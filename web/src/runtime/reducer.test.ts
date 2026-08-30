@@ -42,6 +42,7 @@ function connected(overrides: Partial<Connected> = {}): Connected {
     schemaVersion: 1,
     serverVersion: "0.1.0",
     workspace: "/repo",
+    buildId: "test-build-id",
     ...overrides,
   };
 }
@@ -1681,5 +1682,26 @@ describe("blob_fetched / blob_fetch_failed", () => {
     const [state, effects] = update(initialState(), { type: "blob_fetch_failed", hash: hash("missing") });
     expect(effects).toEqual([]);
     expect(state.blobObjectUrls.has(hash("missing"))).toBe(false);
+  });
+});
+
+describe("build_stamp_mismatch (maintainer ruling 2026-08-30)", () => {
+  it("starts false and latches true, non-fatally -- everything else is untouched", () => {
+    expect(initialState().buildStampStale).toBe(false);
+
+    const before = { ...initialState(), connection: { type: "connected" as const } };
+    const [state, effects] = update(before, { type: "build_stamp_mismatch" });
+
+    expect(state.buildStampStale).toBe(true);
+    expect(effects).toEqual([]);
+    // Non-fatal: the connection status this event arrived alongside is untouched -- this event
+    // never tears anything down.
+    expect(state.connection).toEqual({ type: "connected" });
+  });
+
+  it("is sticky -- a second dispatch (or any unrelated one) never flips it back", () => {
+    const [once] = update(initialState(), { type: "build_stamp_mismatch" });
+    const [twice] = update(once, { type: "connection_status", status: { type: "connected" } });
+    expect(twice.buildStampStale).toBe(true);
   });
 });

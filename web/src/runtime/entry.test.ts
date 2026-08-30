@@ -20,6 +20,7 @@ function connected(overrides: Partial<Connected> = {}): Connected {
     schemaVersion: 1,
     serverVersion: "0.1.0",
     workspace: "/repo",
+    buildId: "test-build-id",
     ...overrides,
   };
 }

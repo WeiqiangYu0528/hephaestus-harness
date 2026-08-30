@@ -51,7 +51,25 @@ capabilities: Capabilities,
  * ungated. `#[serde(default)]` so a pre-this-field fixture (a raw JSON literal
  * predating this field, scattered across this workspace's own tests) still decodes.
  */
-workspace: string | null, } | { "type": "session_created", 
+workspace: string | null, 
+/**
+ * The build-id of the web bundle this daemon would serve (maintainer ruling
+ * 2026-08-30, after peer research: openclaw's `hello.server.buildId` is the lone
+ * live-handshake precedent). A protocol ADDITION beyond gui.md §7's pre-registered
+ * list, landed with its own gap write-up (web-client.md §4.2) — the shipped
+ * first-observed-`server_version` heuristic it replaces produced false positives on
+ * every daemon rebuild that carried no web change at all, since `server_version` is
+ * `CARGO_PKG_VERSION`, not a build stamp. `None` when this build was never told a
+ * bundle's build-id (a bare `Server::handle`/`Server::with_controls` test server, or a
+ * production daemon whose embedded `web/dist` is empty — Global Constraint 13, the
+ * same honesty `gateway::assets::ASSETS` already carries); `Some(id)` set by
+ * `cli::server_for`'s caller from either the embedded asset table's `/build-id` entry
+ * or a `--assets DIR`'s own `DIR/build-id` file. Same `Option`-not-fabricated-default
+ * and same not-capability-gated reasoning as `workspace`, above: an identity fact
+ * about the bundle, no action attached. `#[serde(default)]` so a pre-this-field
+ * fixture still decodes.
+ */
+build_id: string | null, } | { "type": "session_created", 
 /**
  * The newly created session's summary. Carries the WHOLE summary — not just
  * `session`/`next_seq` — because a client that just created a session needs

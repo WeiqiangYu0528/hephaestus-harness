@@ -162,7 +162,7 @@ describe("ConnectionRuntime handshake", () => {
     expect(outcome.type).toBe("malformed");
   });
 
-  it("Connected carries all four facts from the Initialized reply, by set-equality against the canned reply", async () => {
+  it("Connected carries all five facts from the Initialized reply, by set-equality against the canned reply", async () => {
     const { socket } = fakeSocket();
     const runtime = new ConnectionRuntime(socket, fakeCallbacks(), "test-build");
     socket.onopen?.();
@@ -178,6 +178,7 @@ describe("ConnectionRuntime handshake", () => {
         schema_version: 42,
         capabilities,
         workspace: "/some/project",
+        build_id: "daemon-build-42",
       },
     });
 
@@ -190,8 +191,36 @@ describe("ConnectionRuntime handshake", () => {
         schemaVersion: 42,
         serverVersion: "9.9.9",
         workspace: "/some/project",
+        buildId: "daemon-build-42",
       },
     });
+  });
+
+  it("Connected's buildId is null when the daemon reports none (a bare test server with no bundle)", async () => {
+    const { socket } = fakeSocket();
+    const runtime = new ConnectionRuntime(socket, fakeCallbacks(), "test-build");
+    socket.onopen?.();
+
+    deliver(socket, {
+      jsonrpc: "2.0",
+      id: 1,
+      result: {
+        type: "initialized",
+        protocol_version: PROTOCOL_VERSION,
+        server_version: "9.9.9",
+        schema_version: 1,
+        capabilities: { served: [], not_yet_served: [] },
+        workspace: null,
+        build_id: null,
+      },
+    });
+
+    const outcome = await runtime.handshake;
+    expect(outcome.type).toBe("connected");
+    if (outcome.type !== "connected") {
+      throw new Error("expected connected");
+    }
+    expect(outcome.connected.buildId).toBeNull();
   });
 });
 
@@ -211,6 +240,7 @@ describe("ConnectionRuntime post-handshake traffic", () => {
         schema_version: 1,
         capabilities: { served: [], not_yet_served: [] },
         workspace: null,
+        build_id: "test-build-id",
       },
     });
     await runtime.handshake;

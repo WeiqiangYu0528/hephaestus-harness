@@ -88,16 +88,26 @@ pub use view::*;
 /// change for any client that omits it, the intended cost of adding it pre-1.0 with no N-1
 /// window (server-crate.md §5.2). A client built before this change has no way to hide a
 /// session, no `Hidden` state to decode, and would fail to encode `ListSessions` at all.
-pub const PROTOCOL_VERSION: u32 = 9;
+///
+/// 9 -> 10 (batch G3, maintainer ruling 2026-08-30): `Response::Initialized` gains
+/// `build_id: Option<String>` -- the daemon's own report of the web bundle's build-id,
+/// replacing the shipped first-observed-`server_version` heuristic (false positives on every
+/// daemon rebuild carrying no web change, since `server_version` is `CARGO_PKG_VERSION`, not a
+/// build stamp). A protocol ADDITION beyond gui.md §7's pre-registered list -- recorded, not
+/// dodged, with its own gap write-up (web-client.md §4.2) -- ruled on peer evidence (openclaw's
+/// `hello.server.buildId`, the lone live-handshake precedent). A client built before this
+/// change has no field to read the daemon's build-id off of, and keeps comparing a value space
+/// (`server_version`) that was never comparable to a bundle's build stamp in the first place.
+pub const PROTOCOL_VERSION: u32 = 10;
 
 #[cfg(test)]
 mod tests {
     #[test]
-    fn protocol_version_is_nine() {
-        // `PROTOCOL_VERSION` is a wire fact, not an implementation detail. This bump (8 -> 9,
-        // `session/delete`/`SessionErrorKind::Hidden`/`ListSessions.hidden` —
-        // protocol-amendments-gui-plan.md Task 18) was deliberate: a client built before this
-        // change cannot even encode a conforming `session/list` request anymore.
-        assert_eq!(crate::PROTOCOL_VERSION, 9);
+    fn protocol_version_is_ten() {
+        // `PROTOCOL_VERSION` is a wire fact, not an implementation detail. This bump (9 -> 10,
+        // `Response::Initialized.build_id` -- batch G3, maintainer ruling 2026-08-30) was
+        // deliberate: a client built before this change has no field to read the daemon's
+        // build-id off of.
+        assert_eq!(crate::PROTOCOL_VERSION, 10);
     }
 }

@@ -234,6 +234,11 @@ pub struct ControlInbox {
     /// [`crate::dispatch::Server::set_reported_protocol_version`] overrides it (dev/test
     /// daemons only -- web-client-plan.md Task 2/W4a).
     reported_protocol_version: u32,
+    /// A mirror of `Server::build_id`, for the identical reason `workspace` above mirrors
+    /// `Server::workspace`: `initialize_at_seam`'s mid-turn call site (`classify_mid_turn`) has
+    /// no other way to reach it. `None` until [`crate::dispatch::Server::set_build_id`] sets
+    /// one (batch G3, maintainer ruling 2026-08-30).
+    build_id: Option<String>,
     /// Mints `ApprovalId`s, strictly increasing for the PROCESS's lifetime — not per
     /// connection (spec §1.7, Ruling A7 — replacement text, adapted: the ruling's own draft
     /// cites a `ControlInbox::connect` that predates plan Task 4's `Connections` registry and
@@ -314,6 +319,7 @@ impl ControlInbox {
             capabilities,
             workspace: None,
             reported_protocol_version: PROTOCOL_VERSION,
+            build_id: None,
             next_approval: 0,
             pending_approval: None,
             approval_timeout: APPROVAL_TIMEOUT,
@@ -326,6 +332,12 @@ impl ControlInbox {
     /// `pub(crate)`: only [`crate::dispatch::Server::set_workspace`] ever calls this.
     pub(crate) fn set_workspace(&mut self, workspace: String) {
         self.workspace = Some(workspace);
+    }
+
+    /// Mirrors `Server::build_id` into this inbox — see the field's own doc for why.
+    /// `pub(crate)`: only [`crate::dispatch::Server::set_build_id`] ever calls this.
+    pub(crate) fn set_build_id(&mut self, build_id: String) {
+        self.build_id = Some(build_id);
     }
 
     /// Mirrors `Server::reported_protocol_version` into this inbox — see the field's own doc
@@ -711,6 +723,7 @@ impl ControlInbox {
             } => {
                 let capabilities = self.capabilities.clone();
                 let workspace = self.workspace.clone();
+                let build_id = self.build_id.clone();
                 let mut frames = Vec::new();
                 {
                     let mut connections = shares.connections.borrow_mut();
@@ -718,6 +731,7 @@ impl ControlInbox {
                         &mut connections,
                         &capabilities,
                         workspace,
+                        build_id,
                         connection,
                         id,
                         protocol_version,

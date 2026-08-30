@@ -492,6 +492,7 @@ mod tests {
             schema_version: 0,
             capabilities: Capabilities::v1_without_loop(),
             workspace: None,
+            build_id: None,
         }
     }
 

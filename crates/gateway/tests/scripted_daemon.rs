@@ -738,6 +738,7 @@ fn protocol_version_override_changes_only_what_initialize_reports() {
                 schema_version: plain_sch,
                 capabilities: plain_caps,
                 workspace: plain_workspace,
+                build_id: plain_build_id,
             },
             Response::Initialized {
                 protocol_version: over_pv,
@@ -745,6 +746,7 @@ fn protocol_version_override_changes_only_what_initialize_reports() {
                 schema_version: over_sch,
                 capabilities: over_caps,
                 workspace: over_workspace,
+                build_id: over_build_id,
             },
         ) => {
             assert_eq!(plain_pv, hephaestus_protocol::PROTOCOL_VERSION);
@@ -760,6 +762,12 @@ fn protocol_version_override_changes_only_what_initialize_reports() {
                 "both daemons must still echo a workspace (each daemon's own cwd, so the \
                  VALUES legitimately differ — only presence is compared here)"
             );
+            // batch G3 (maintainer ruling 2026-08-30): `--protocol-version` overrides ONLY the
+            // reported protocol version -- `build_id` is unaffected, same as `server_version`
+            // above. Both daemons are the same compiled binary against the same (empty, no
+            // `web/dist` in this checkout) embedded asset table, so unlike `workspace` the
+            // VALUES must agree too, not just presence.
+            assert_eq!(plain_build_id, over_build_id, "build_id must be unaffected");
         }
         other => panic!("expected (Initialized, Initialized), got {other:?}"),
     }

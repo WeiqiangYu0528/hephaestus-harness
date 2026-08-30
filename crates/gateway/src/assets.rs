@@ -200,6 +200,46 @@ pub fn lookup<'t, 'a>(table: &'t [Asset<'a>], path: &str) -> Option<&'t Asset<'a
 }
 
 // -----------------------------------------------------------------------------------------
+// build_id (batch G3, maintainer ruling 2026-08-30)
+// -----------------------------------------------------------------------------------------
+
+/// The build-id of the bundle a production daemon would serve, for `Server::set_build_id`
+/// (`hephaestus_server::dispatch::Server`) — the one place this crate's own knowledge of
+/// `web/dist/build-id` (`web/vite.config.ts`'s own header comment, mirrored in
+/// docs/design/web-client.md §2.3) reaches the protocol handshake. Mirrors [`serve`]/
+/// [`serve_from`]'s own embedded-vs-configured split (spec §7.5) rather than introducing a
+/// third source: `assets_dir: None` (the default, embedded path) looks up `/build-id` in the
+/// compile-time [`ASSETS`] table; `assets_dir: Some(dir)` (`--assets DIR`) reads `DIR/build-id`
+/// fresh off disk, so a rebuild is visible without restarting the daemon, same as every other
+/// configured-root asset.
+///
+/// Both sources can be honestly empty, and this returns `None` rather than an `Err` either way
+/// (the same "no bundle, not a failure" posture [`ASSETS`]'s own module doc states for Global
+/// Constraint 13): a checkout with no `web/dist` leaves the embedded [`ASSETS`] table empty
+/// (`web/` "does not exist in this repository yet", this module's own doc, above), and a
+/// misconfigured or not-yet-built `--assets DIR` is simply a missing file — never a reason to
+/// refuse the whole handshake over a field that exists purely to help a browser tab notice a
+/// stale bundle. Trims to the file's first line (`String::lines`), matching
+/// `web/vite.config.ts`'s own `${BUILD_ID}\n` — a trailing newline or trailing whitespace on
+/// that one line is stripped, but this deliberately does NOT reach past the first line: a
+/// `build-id` file is always exactly one line by construction, and reading further would risk
+/// silently swallowing a real corruption instead of the empty-file case this function already
+/// handles explicitly.
+pub fn build_id(assets_dir: Option<&Path>) -> Option<String> {
+    let bytes = match assets_dir {
+        Some(dir) => std::fs::read(dir.join("build-id")).ok()?,
+        None => lookup(ASSETS, "/build-id")?.bytes.to_vec(),
+    };
+    let text = String::from_utf8(bytes).ok()?;
+    let trimmed = text.lines().next()?.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+// -----------------------------------------------------------------------------------------
 // Caching (spec §7.4) and path classification (spec §7.2, §7.3)
 // -----------------------------------------------------------------------------------------
 
@@ -1204,6 +1244,72 @@ mod tests {
         assert!(!is_safe_for_a_single_cargo_directive_line(Path::new(
             "/tmp/web/dist/assets/carriage\rreturn.js"
         )));
+    }
+
+    // -----------------------------------------------------------------------------------
+    // build_id (batch G3, maintainer ruling 2026-08-30)
+    // -----------------------------------------------------------------------------------
+
+    /// A fresh, unique scratch directory under the OS temp dir, cleaned up by the caller.
+    fn scratch_dir(label: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "hephaestus_gateway_build_id_{label}_{}_{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        std::fs::create_dir_all(&dir).expect("create scratch dir");
+        dir
+    }
+
+    #[test]
+    fn embedded_build_id_matches_whatever_the_assets_table_actually_carries() {
+        // Deliberately NOT hard-coded to either state: whether `ASSETS` is empty (Global
+        // Constraint 13 -- no `web/dist` in this checkout, the same status
+        // `assets_table_is_sorted_by_path` documents) or a real bundle has been built (this
+        // module's own OUT_DIR-generated table then carries every file under `web/dist`,
+        // `build-id` included, per `build.rs`'s `walk`), this asserts `build_id(None)` against
+        // the SAME source of truth `lookup` itself reads -- so it is a real regression guard in
+        // both checkout states, never just a vacuous pass in one of them.
+        match lookup(ASSETS, "/build-id") {
+            None => assert_eq!(build_id(None), None, "no /build-id entry in ASSETS -> None"),
+            Some(asset) => {
+                let raw = String::from_utf8(asset.bytes.to_vec()).expect("build-id is UTF-8");
+                let expected = raw.lines().next().unwrap_or("").trim();
+                assert_eq!(build_id(None).as_deref(), Some(expected));
+            }
+        }
+    }
+
+    #[test]
+    fn configured_build_id_reads_dir_build_id_trimmed() {
+        let dir = scratch_dir("present");
+        std::fs::write(dir.join("build-id"), b"abc123-dirty.deadbeef\n").expect("write build-id");
+
+        assert_eq!(build_id(Some(&dir)), Some("abc123-dirty.deadbeef".to_string()));
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn configured_build_id_missing_file_is_none_not_an_error() {
+        let dir = scratch_dir("missing");
+        // Deliberately no `build-id` written -- the same honesty
+        // `configured_assets_dir_is_missing_or_empty` already gives every other missing-file
+        // case in this module: a typo'd `--assets` value or a not-yet-built bundle answers
+        // `None`, never a panic or an `Err` that would take the whole handshake down.
+        assert_eq!(build_id(Some(&dir)), None);
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn configured_build_id_empty_file_is_none() {
+        let dir = scratch_dir("empty");
+        std::fs::write(dir.join("build-id"), b"").expect("write empty build-id");
+
+        assert_eq!(build_id(Some(&dir)), None);
+
+        std::fs::remove_dir_all(&dir).ok();
     }
 }
 

@@ -42,6 +42,15 @@
 //!   connection-admission relay thread clones into every `server::transport::spawn_connection`
 //!   call it makes, so it sees every frame every admitted connection's reader thread parses,
 //!   in that connection's own arrival order.
+//!
+//! ## `build_id`, wired with no new flag (batch G3, maintainer ruling 2026-08-30)
+//!
+//! `--assets DIR` already existed (Task 2); this batch reads `build_id` off it (or, absent
+//! `--assets`, off the embedded `ASSETS` table) via [`hephaestus_gateway::assets::build_id`]
+//! and reports it through [`hephaestus_server::Server::set_build_id`] — the same seam shape as
+//! `--protocol-version`/`set_reported_protocol_version` above, minus the flag: nothing about
+//! WHICH bundle this example would serve is configurable beyond `--assets` already being that
+//! knob.
 
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
@@ -82,6 +91,11 @@ fn run(args: &[String]) -> Result<(), String> {
     let plan_path = flag_value(args, "--plan");
     let echo = has_flag(args, "--echo");
     let assets_dir = flag_value(args, "--assets").map(PathBuf::from);
+    // batch G3 (maintainer ruling 2026-08-30): computed before `assets_dir` moves into
+    // `config` below, the same "no new flag" wiring as the real daemon's `server_for`
+    // (`crates/cli/src/main.rs`) -- honors the same embedded-vs-configured split
+    // `hephaestus_gateway::assets::build_id` implements for the production path.
+    let build_id = hephaestus_gateway::assets::build_id(assets_dir.as_deref());
 
     let reported_protocol_version = match flag_value(args, "--protocol-version") {
         Some(raw) => Some(
@@ -178,6 +192,9 @@ fn run(args: &[String]) -> Result<(), String> {
     server.set_workspace(cwd);
     if let Some(protocol_version) = reported_protocol_version {
         server.set_reported_protocol_version(protocol_version);
+    }
+    if let Some(build_id) = build_id {
+        server.set_build_id(build_id);
     }
 
     listener.run(&mut server).map_err(|e| e.to_string())

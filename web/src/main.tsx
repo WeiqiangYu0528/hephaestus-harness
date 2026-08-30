@@ -180,6 +180,7 @@ if (secret === null) {
     random: () => Math.random(),
     isOnline: () => navigator.onLine,
     connect: () => connectAttempt(secret),
+    ownBuildId: buildId,
     onStatus: (status) => store.dispatch({ type: "connection_status", status }),
     onConnected: (connected) => store.dispatch({ type: "connected", connected }),
     onNotice: (message) => {
@@ -187,16 +188,17 @@ if (secret === null) {
       // 26) -- `console.warn` is the honest placeholder: never silently dropped (Constraint 10).
       console.warn(`[hephaestus] ${message}`);
     },
-    onBuildStampMismatch: (found, firstObserved) => {
-      // spec §4.2: non-fatal -- keep working. No dedicated banner component exists for this
-      // yet (Constraint 26: not this task's file list), so the loudest honest signal available
-      // without inventing new AppState is a console warning plus a DOM attribute a later task
-      // (or a human inspecting the page) can act on.
+    onBuildStampMismatch: (found) => {
+      // spec §4.2, maintainer ruling 2026-08-30: non-fatal -- keep working. Unlike the
+      // pre-ruling placeholder this replaces, a real banner exists now
+      // (`ui/BuildStampBanner.tsx`, driven by `AppState.buildStampStale`) -- the console line
+      // and DOM attribute stay too, for a human inspecting the page directly.
       console.warn(
-        `[hephaestus] a newer version of this app's daemon is running: this tab first connected to ` +
-          `server_version ${firstObserved}, a reconnect now reports ${found} -- reload this page`,
+        `[hephaestus] a newer version of this app's daemon is running: this tab was built as ` +
+          `${buildId}, the daemon now reports ${found} -- reload this page`,
       );
       document.documentElement.dataset.buildStampMismatch = "true";
+      store.dispatch({ type: "build_stamp_mismatch" });
     },
   });
   supervisor.start();

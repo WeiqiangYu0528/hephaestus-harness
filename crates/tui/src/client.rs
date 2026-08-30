@@ -330,6 +330,12 @@ impl<W: Write> Client<W> {
                         schema_version,
                         capabilities,
                         workspace,
+                        // The TUI has a real filesystem of its own and serves no web bundle, so
+                        // it has no use for `build_id` (batch G3, maintainer ruling
+                        // 2026-08-30) -- discarded here rather than added to `Connected`, the
+                        // same reason `Connected` never widened for a field a client legitimately
+                        // does not need.
+                        build_id: _,
                     }),
                 ..
             } => Ok(Connected {

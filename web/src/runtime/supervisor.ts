@@ -85,10 +85,18 @@ export interface SupervisorDeps {
    * because no test in this batch requires a specific rendering surface for it yet (no
    * transcript/notice list exists before a later task); `main.tsx` logs it. */
   readonly onNotice?: (message: string) => void;
-  /** The non-fatal build-stamp check (spec §4.2): fires when a reconnect's `server_version`
-   * differs from the one this tab first observed. See `checkBuildStamp`'s own doc for exactly
-   * what is being compared and why. */
-  readonly onBuildStampMismatch?: (found: string, firstObserved: string) => void;
+  /** This bundle's own compiled build-id (`import.meta.env.VITE_BUILD_ID`, `main.tsx`'s own
+   * `buildId` constant) -- passed in rather than read here so this module stays free of any
+   * Vite-specific global, the same reasoning `runtime/connection.ts`'s `clientIdentity` doc
+   * already states for the identical value. The one thing `checkBuildId` compares every
+   * `Connected.buildId` against (maintainer ruling 2026-08-30). */
+  readonly ownBuildId: string;
+  /** The non-fatal build-id check (spec §4.2, maintainer ruling 2026-08-30): fires when a
+   * connection's `Connected.buildId` differs from `ownBuildId` above. See `checkBuildId`'s own
+   * doc for exactly what is being compared and why -- replaces the retired
+   * first-observed-`server_version` heuristic this callback used to carry a `firstObserved`
+   * argument for. */
+  readonly onBuildStampMismatch?: (found: string) => void;
   /** Task 10/11's own small necessary addition: fires once per successful handshake, carrying
    * the full `Connected` payload -- `onStatus`'s own `ConnectionStatus` is deliberately smaller
    * (spec §8.3) and has no room for `capabilities`/`workspace`, but `runtime/entry.ts`'s entry
@@ -134,11 +142,8 @@ export class Supervisor {
   private backoffTimer: number | null = null;
   private liveResetTimer: number | null = null;
   private disposed = false;
-  /** The `server_version` this tab first connected to, for the non-fatal build-stamp check
-   * (spec §4.2). `null` until the first successful handshake. */
-  private firstServerVersion: string | null = null;
-  /** The `schema_version` this tab first connected to, for Q5's provisional ruling (spec §13
-   * Q5). `null` until the first successful handshake. */
+  /** The `schema_version` this tab first connected to, for Q5's ruling (spec §13 Q5, confirmed
+   * 2026-08-30). `null` until the first successful handshake. */
   private firstSchemaVersion: number | null = null;
 
   constructor(deps: SupervisorDeps) {
@@ -345,46 +350,46 @@ export class Supervisor {
   }
 
   private handleConnected(connected: Connected): void {
-    // Q5 (spec §13 Q5, PROVISIONAL RULING -- web-client-plan.md Task 9, awaiting the
-    // maintainer's confirmation in web-client.md §4.2): a `schema_version` change across a
-    // RECONNECT (never the tab's first connection -- `firstSchemaVersion === null` guards
-    // that) is treated fatal-and-reload, the same fail-closed stance Global Constraint 6 takes
-    // for a `protocol_version` mismatch. Implemented as an honest terminal notice (never an
-    // automatic silent `location.reload()`), mirroring how `version_mismatch` itself is
+    // Q5 (spec §13 Q5, CONFIRMED -- maintainer ruling 2026-08-30): a `schema_version` change
+    // across a RECONNECT (never the tab's first connection -- `firstSchemaVersion === null`
+    // guards that) is treated fatal-and-reload, the same fail-closed stance Global Constraint 6
+    // takes for a `protocol_version` mismatch. Implemented as an honest terminal notice (never
+    // an automatic silent `location.reload()`), mirroring how `version_mismatch` itself is
     // rendered -- a tab holding a rendered projection of a vocabulary the server no longer
-    // speaks is worse than asking the human to reload.
+    // speaks is worse than asking the human to reload. The shipped shape (terminal blocked +
+    // reload prompt, never auto-reload) is confirmed as-is; the spec text lands in a later batch.
     if (this.firstSchemaVersion !== null && connected.schemaVersion !== this.firstSchemaVersion) {
       this.enterBlocked(
         `the server's event schema changed across a reconnect (was ${this.firstSchemaVersion}, now ` +
-          `${connected.schemaVersion}) — reload this page (spec §13 Q5, provisional ruling)`,
+          `${connected.schemaVersion}) — reload this page (spec §13 Q5)`,
       );
       return;
     }
     this.firstSchemaVersion = connected.schemaVersion;
-    this.checkBuildStamp(connected.serverVersion);
+    this.checkBuildId(connected.buildId);
     this.deps.onConnected?.(connected);
     this.enterLive();
   }
 
-  /** Spec §4.2's non-fatal build-stamp check. What is actually compared: NOT this bundle's own
-   * `VITE_BUILD_ID` against the server's `server_version` -- those live in unrelated value
-   * spaces (a git-rev-plus-timestamp string vs. `CARGO_PKG_VERSION`'s semver) and would differ
-   * on literally every connection, making the banner permanently, uselessly true. What this
-   * compares instead is THIS TAB's own history: the `server_version` its first successful
-   * handshake observed against the `server_version` a LATER reconnect observes. A tab outlives
-   * a daemon restart (spec §4.2's own framing) -- if a reconnect ever reports a different
-   * `server_version` than the one this tab started against, the daemon was upgraded and
-   * restarted out from under this tab's still-running JavaScript, which is exactly the
-   * claude-code stale-state family this check exists to surface. Flagged as an interpretation
-   * choice (the packet's own text names "the build-id compiled into this bundle", which is not
-   * literally comparable to `server_version` at all) -- see this task's own report. */
-  private checkBuildStamp(serverVersion: string): void {
-    if (this.firstServerVersion === null) {
-      this.firstServerVersion = serverVersion;
+  /** Spec §4.2's non-fatal build-id check, replacing the retired first-observed-`server_version`
+   * heuristic (maintainer ruling 2026-08-30, after peer research: openclaw's own
+   * `hello.server.buildId` is the lone live-handshake precedent for a daemon reporting its
+   * bundle's build-id directly, rather than a client inferring staleness from its own
+   * connection history). What is compared: THIS bundle's own compiled
+   * `import.meta.env.VITE_BUILD_ID` (`deps.ownBuildId`) against `Connected.buildId`, the
+   * daemon's own report of the bundle it would serve -- unlike the retired heuristic, this
+   * needs no "first connection" special case, because both sides are meaningful from the very
+   * first handshake, not just a later reconnect. `connectedBuildId === null` means this daemon
+   * was never told a bundle's build-id at all (a bare test server, or an embedded bundle this
+   * checkout has none of, Global Constraint 13) -- honestly "no check possible," not a silent
+   * pass dressed up as agreement, so it fires nothing rather than comparing against a
+   * fabricated value. */
+  private checkBuildId(connectedBuildId: string | null): void {
+    if (connectedBuildId === null) {
       return;
     }
-    if (serverVersion !== this.firstServerVersion) {
-      this.deps.onBuildStampMismatch?.(serverVersion, this.firstServerVersion);
+    if (connectedBuildId !== this.deps.ownBuildId) {
+      this.deps.onBuildStampMismatch?.(connectedBuildId);
     }
   }
 

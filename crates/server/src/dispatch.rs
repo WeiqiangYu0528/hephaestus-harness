@@ -636,6 +636,11 @@ pub struct Server {
     /// exactly as before. No gate logic change, no `PROTOCOL_VERSION` bump, no protocol change
     /// of any kind.
     reported_protocol_version: u32,
+    /// The web bundle build-id this daemon reports, echoed in `Response::Initialized.build_id`
+    /// (batch G3, maintainer ruling 2026-08-30) — mirrors the `workspace` field just above
+    /// exactly: `None` on every constructor here (no IO in a constructor), set once, after
+    /// construction, by [`Server::set_build_id`].
+    build_id: Option<String>,
 }
 
 impl Server {
@@ -655,6 +660,7 @@ impl Server {
             local_writer: None,
             workspace: None,
             reported_protocol_version: PROTOCOL_VERSION,
+            build_id: None,
         }
     }
 
@@ -677,6 +683,7 @@ impl Server {
             local_writer: None,
             workspace: None,
             reported_protocol_version: PROTOCOL_VERSION,
+            build_id: None,
         }
     }
 
@@ -707,6 +714,7 @@ impl Server {
             local_writer: None,
             workspace: None,
             reported_protocol_version: PROTOCOL_VERSION,
+            build_id: None,
         }
     }
 
@@ -731,6 +739,23 @@ impl Server {
             inbox.set_workspace(workspace.to_string_lossy().into_owned());
         }
         self.workspace = Some(workspace);
+    }
+
+    /// Sets the web bundle build-id this daemon reports, echoed in every
+    /// `Response::Initialized.build_id` from this point on (batch G3, maintainer ruling
+    /// 2026-08-30). Mirrors [`Server::set_workspace`] exactly, for the exact same reason:
+    /// `cli::server_for`'s caller calls this once, immediately after construction, with either
+    /// the embedded asset table's `/build-id` entry or a `--assets DIR`'s own `DIR/build-id`
+    /// file (whichever this daemon would actually serve). Mirrored into the control inbox (when
+    /// present) so `classify_mid_turn`'s mid-turn `initialize_at_seam` call — a second
+    /// connection's handshake arriving while a turn is running — answers the identical value
+    /// the idle path would, the same reason `ControlInbox::capabilities` mirrors
+    /// `Server::capabilities`.
+    pub fn set_build_id(&mut self, build_id: String) {
+        if let Some(inbox) = self.controls.as_mut() {
+            inbox.set_build_id(build_id.clone());
+        }
+        self.build_id = Some(build_id);
     }
 
     /// Overrides this server's advertised capabilities — a TEST seam only, the same style as
@@ -1140,11 +1165,13 @@ impl Server {
     ) {
         let capabilities = self.capabilities.clone();
         let workspace = self.workspace_string();
+        let build_id = self.build_id.clone();
         let reported_protocol_version = self.reported_protocol_version;
         initialize_at_seam(
             self.connections_mut(),
             &capabilities,
             workspace,
+            build_id,
             from,
             id,
             protocol_version,
@@ -2068,6 +2095,7 @@ pub(crate) fn initialize_at_seam(
     connections: &mut Connections,
     capabilities: &Capabilities,
     workspace: Option<String>,
+    build_id: Option<String>,
     from: ConnectionId,
     id: RequestId,
     protocol_version: u32,
@@ -2098,6 +2126,7 @@ pub(crate) fn initialize_at_seam(
             schema_version: hephaestus_events::SCHEMA_VERSION,
             capabilities: capabilities.clone(),
             workspace,
+            build_id,
         },
     ));
 }

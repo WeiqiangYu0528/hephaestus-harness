@@ -39,6 +39,7 @@ function connectedFixture(): Connected {
     schemaVersion: 1,
     serverVersion: "test",
     workspace: "/repo",
+    buildId: "test-build-id",
   };
 }
 
