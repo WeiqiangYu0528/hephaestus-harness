@@ -57,36 +57,51 @@ export interface ShortcutSheetProps {
  * addendum's own instruction. */
 export function ShortcutSheet({ onClose }: ShortcutSheetProps): ReactElement {
   return (
-    <div role="dialog" aria-label="keyboard shortcuts" data-testid="shortcut-sheet">
-      <button type="button" onClick={onClose} aria-label="close shortcuts">
-        ×
-      </button>
-      <dl>
+    <div
+      role="dialog"
+      aria-label="keyboard shortcuts"
+      data-testid="shortcut-sheet"
+      className="forge-scroll fixed inset-y-6 right-4 z-20 w-96 overflow-y-auto rounded-md border border-forge-600 bg-forge-800 p-5 shadow-xl shadow-black/50"
+    >
+      <div className="mb-3 flex items-center justify-between">
+        <span className="font-display text-base text-forge-100">keyboard shortcuts</span>
+        <button
+          type="button"
+          onClick={onClose}
+          aria-label="close shortcuts"
+          className="rounded-sm px-1.5 text-forge-400 hover:bg-forge-700 hover:text-forge-100"
+        >
+          ×
+        </button>
+      </div>
+      <dl className="grid grid-cols-[auto_1fr] gap-x-3 gap-y-1.5 text-sm">
         {SHORTCUTS.map((s) => (
-          <div key={s.keys}>
-            <dt>{s.keys}</dt>
-            <dd>{s.does}</dd>
+          <div key={s.keys} className="contents">
+            <dt>
+              <kbd className="rounded-sm border border-forge-600 bg-forge-900 px-1.5 py-0.5 font-mono text-xs text-ember-bright">{s.keys}</kbd>
+            </dt>
+            <dd className="text-forge-300">{s.does}</dd>
           </div>
         ))}
       </dl>
-      <section aria-label="ported from the TUI">
-        <h2>ported from the TUI</h2>
-        <dl data-testid="ported-table">
+      <section aria-label="ported from the TUI" className="mt-5 border-t border-forge-600 pt-3">
+        <h2 className="mb-2 text-xs tracking-wide text-forge-500 uppercase">ported from the TUI</h2>
+        <dl data-testid="ported-table" className="grid grid-cols-[auto_1fr] gap-x-3 gap-y-1 text-sm">
           {sortedTableEntries(PORTED).map(([affordance, webForm]) => (
-            <div key={affordance}>
-              <dt>{affordance}</dt>
-              <dd>{webForm}</dd>
+            <div key={affordance} className="contents">
+              <dt className="text-forge-300">{affordance}</dt>
+              <dd className="text-quench">{webForm}</dd>
             </div>
           ))}
         </dl>
       </section>
-      <section aria-label="not ported from the TUI">
-        <h2>not ported</h2>
-        <dl data-testid="not-ported-table">
+      <section aria-label="not ported from the TUI" className="mt-4 border-t border-forge-600 pt-3">
+        <h2 className="mb-2 text-xs tracking-wide text-forge-500 uppercase">not ported</h2>
+        <dl data-testid="not-ported-table" className="grid grid-cols-[auto_1fr] gap-x-3 gap-y-1 text-sm">
           {sortedTableEntries(NOT_PORTED).map(([affordance, reason]) => (
-            <div key={affordance}>
-              <dt>{affordance}</dt>
-              <dd>{reason}</dd>
+            <div key={affordance} className="contents">
+              <dt className="text-forge-300">{affordance}</dt>
+              <dd className="text-forge-500">{reason}</dd>
             </div>
           ))}
         </dl>

@@ -2,3 +2,232 @@
    without a stylesheet that pulls it in — this is that stylesheet, imported once from
    `main.tsx`. No `tailwind.config.js`: v4's content detection is automatic (gui.md §2.5). */
 @import "tailwindcss";
+
+/* ===========================================================================================
+   DESIGN TOKENS -- the forge (batch W-UI, visual design pass).
+
+   Subject: Hephaestus, the smith-god's coding-agent harness -- a developer's workbench, not a
+   showcase page. The palette is drawn from the forge floor itself (iron, soot, slag, quenching
+   water) rather than the generic "near-black canvas + one neon accent" AI-tool default: the
+   base is a warm, sooty iron-charcoal (never a cool neutral or true #000), surfaces step up in
+   warmth as they come "closer to the fire" (panel -> raised -> active), and there is no single
+   hero accent -- the ember (the one live/in-motion signal, see `.ember-dot` below) and the five
+   ruled session-status colours (the temper-colour chart, see the `[data-status-dot]` rules)
+   divide the work between them on purpose, so colour carries real distinctions rather than
+   decorating one arbitrary brand hue.
+   =========================================================================================== */
+@theme {
+  /* Type roles (gui.md's own ruling: system stacks only, no external font fetch -- the bundle
+     serves offline). Three roles, used with restraint (frontend-design skill):
+     - display: a classical serif for the wordmark and section eyebrows only ("HEPHAESTUS", "approval
+       required", empty-state headings) -- grounded in the subject (a Greek god's name, an
+       inscription cut in bronze), never body text. "New York" is Apple's own serif (macOS
+       10.15+); every fallback is an honest, widely-available serif, so a non-Mac still gets a
+       real serif rather than silently downgrading to the body sans.
+     - body: the platform sans, for every sentence a person reads for hours.
+     - mono: for anything that IS code or tool output (tool cards, argument blocks, the approval
+       command) -- semantically load-bearing, not a stylistic default. */
+  --font-display: "New York", "Iowan Old Style", "Palatino Linotype", Palatino, Georgia, "Times New Roman", serif;
+  --font-body: -apple-system, BlinkMacSystemFont, "SF Pro Text", system-ui, "Segoe UI", Roboto, sans-serif;
+  --font-mono: ui-monospace, "SF Mono", Menlo, Monaco, "Cascadia Code", "Roboto Mono", monospace;
+
+  /* Neutrals: the forge floor. Warm, sooty steps -- each one a little closer to the fire, never
+     a cool/blue-black and never pure #000/#fff. */
+  --color-forge-950: #17130f; /* the floor: app background */
+  --color-forge-900: #1d1812; /* banners / recessed surfaces */
+  --color-forge-800: #241d15; /* anvil: panels, cards, the sidebar */
+  --color-forge-700: #322818; /* a panel raised toward the fire: hover/active rows */
+  --color-forge-600: #453722; /* slag: hairline borders, dividers */
+  --color-forge-500: #5c4b30; /* stronger border, disabled text */
+  --color-forge-400: #7d6a49; /* dimmer cinder: tertiary text (paths, ids) */
+  --color-forge-300: #a08e6c; /* cinder: secondary/muted text */
+  --color-forge-100: #ece3d3; /* ash-white: primary text */
+
+  /* The ember -- the one signature accent (see `.ember-dot`'s own doc below), and the primary
+     interactive colour (links, the send button, focus). Warm and slightly desaturated on
+     purpose -- a coal's glow, not a neon brand orange. */
+  --color-ember: #d9702f;
+  --color-ember-bright: #f5a35c;
+  --color-ember-dim: #6e3416;
+
+  /* Quench -- water hitting hot steel: the ONE affirmative colour, reserved for a tool call
+     that finished cleanly. Deliberately not one of the five ruled session-status hues (a tool
+     card's own ok/failed/skipped/running vocabulary is a different, narrower question than
+     "how is the session doing"), and deliberately a green-teal rather than a generic UI green,
+     so it still reads as "the forge," not a dashboard. */
+  --color-quench: #4f9d78;
+
+  /* The five ruled session-status colours (spec §6.2, t3code provenance -- hard pin, not this
+     batch's to rename): amber approval, indigo input, sky working, red failed, nothing ready.
+     Chosen as the blacksmith's own TEMPER-COLOUR CHART -- the sequence oxide takes across a
+     heated blade, in order of rising heat: pale straw/gold, then purple, then blue, then the
+     dull red of scale on overheated, ruined steel. That real vocabulary already lines up with
+     the ruled names almost exactly (amber~straw, indigo~temper-purple, sky~temper-blue,
+     red~burnt scale) -- applied here, not invented, and desaturated to mineral tones rather
+     than the bright/neon versions a generic status-dot palette would reach for. */
+  --color-status-amber: #d1a13f;
+  --color-status-indigo: #8577c9;
+  --color-status-sky: #5ea0c4;
+  --color-status-red: #bb4a3a;
+}
+
+@layer base {
+  html,
+  body,
+  #root {
+    height: 100%;
+  }
+  body {
+    @apply bg-forge-950 text-forge-100 font-body antialiased;
+    /* A faint, fixed radial hint of forge-light from the upper-left -- the only "atmosphere" in
+       this design (frontend-design skill's own restraint rule: spend boldness in one place).
+       Fixed, not scrolling, and low-contrast enough to never compete with content. */
+    background-image: radial-gradient(ellipse 900px 480px at 18% -8%, color-mix(in srgb, var(--color-ember) 7%, transparent), transparent);
+    background-repeat: no-repeat;
+  }
+  /* Visible keyboard focus everywhere (quality floor) -- one consistent ember ring rather than
+     the browser default, restored (never suppressed) on every focusable element. */
+  :focus-visible {
+    outline: 2px solid var(--color-ember-bright);
+    outline-offset: 2px;
+  }
+  ::selection {
+    background: color-mix(in srgb, var(--color-ember) 35%, transparent);
+  }
+}
+
+@layer components {
+  /* THE SIGNATURE ELEMENT -- the forge ember (frontend-design skill: "pick ONE"; coordinator
+     addendum's own candidate list). Marks anything genuinely happening RIGHT NOW: a tool card's
+     `running` state (`ui/ToolCard.tsx`) and a streaming assistant turn's cursor
+     (`ui/Transcript.tsx`). A small radial-gradient coal with a slow breathing glow -- the one
+     piece of motion and the one gradient in the whole design, everything else stays flat and
+     disciplined so this reads as deliberate rather than decorative. Chosen over the other two
+     candidates (the approval takeover's own treatment, the transcript's gutter rhythm) because
+     it is the most LITERAL embodiment of the subject -- a forge's one constant is the coal that
+     is still lit -- and because it recurs in exactly the two places something is actually
+     mid-flight, giving it real meaning rather than merely decorating one screen. */
+  .ember-dot {
+    @apply inline-block h-2.5 w-2.5 shrink-0 rounded-full align-middle;
+    background: radial-gradient(circle at 32% 28%, var(--color-ember-bright), var(--color-ember) 55%, var(--color-ember-dim) 100%);
+    box-shadow: 0 0 0 1px color-mix(in srgb, var(--color-ember-dim) 70%, transparent), 0 0 7px 1px color-mix(in srgb, var(--color-ember) 65%, transparent);
+    animation: ember-breathe 1.8s ease-in-out infinite;
+  }
+  @keyframes ember-breathe {
+    0%,
+    100% {
+      opacity: 0.7;
+      transform: scale(0.88);
+    }
+    50% {
+      opacity: 1;
+      transform: scale(1.12);
+    }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .ember-dot {
+      animation: none;
+      opacity: 1;
+    }
+  }
+
+  /* The five ruled session-status dots (`data-status-dot`, `runtime/reducer.ts`'s
+     `SESSION_STATUS_COLOR` -- out of this batch's scope to rename, restyled around here per the
+     temper-colour provenance in the `@theme` block above). A plain CSS attribute-selector map,
+     not Tailwind arbitrary classes, because the colour name arrives as runtime DATA (a string
+     already written to the DOM by `ui/Sidebar.tsx`/`ui/StatusBar.tsx`), not as source text
+     Tailwind's build-time scanner could ever see. */
+  [data-status-dot] {
+    /* `shrink-0` is load-bearing, not decorative: `ui/Sidebar.tsx`'s row places this dot inside
+       a `flex` line alongside several text nodes competing for a narrow 256px rail -- without
+       it the flex algorithm's default `flex-shrink: 1` squeezes an 8px circle down to a sliver
+       (this batch's own second-iteration finding, caught by zooming into a screenshot, not by
+       any test -- a flex child's shrink is invisible to `getComputedStyle` on the RULE, only on
+       the rendered box). */
+    @apply inline-block h-2 w-2 shrink-0 rounded-full align-middle mr-1.5;
+  }
+  [data-status-dot="amber"] {
+    background: var(--color-status-amber);
+    box-shadow: 0 0 5px 0 color-mix(in srgb, var(--color-status-amber) 55%, transparent);
+  }
+  [data-status-dot="indigo"] {
+    background: var(--color-status-indigo);
+    box-shadow: 0 0 5px 0 color-mix(in srgb, var(--color-status-indigo) 55%, transparent);
+  }
+  [data-status-dot="sky"] {
+    background: var(--color-status-sky);
+    box-shadow: 0 0 5px 0 color-mix(in srgb, var(--color-status-sky) 55%, transparent);
+  }
+  [data-status-dot="red"] {
+    background: var(--color-status-red);
+    box-shadow: 0 0 5px 0 color-mix(in srgb, var(--color-status-red) 55%, transparent);
+  }
+
+  /* The sanitizer's escape/warning notices (hard pin: "visible, distinct, never hidden" --
+     `projection/sanitize.ts`'s `escapedNoticeFor`/`NON_ASCII_WARNING`, rendered by
+     `ui/Transcript.tsx`, `ui/ToolCard.tsx`, `ui/ApprovalTakeover.tsx` via
+     `[data-sanitize-flag]`). A flagged, bordered strip in the status-red family with a mono
+     face -- these notices literally name `⟨U+xxxx⟩` codepoints, so a monospace rendering is
+     where those markers read most clearly, never folded quietly into ordinary prose styling. */
+  [data-sanitize-flag] {
+    @apply mt-1.5 rounded-sm border px-2 py-1 text-xs font-mono;
+    border-color: color-mix(in srgb, var(--color-status-red) 55%, transparent);
+    background: color-mix(in srgb, var(--color-status-red) 14%, transparent);
+    color: var(--color-status-red);
+  }
+
+  /* `anser`'s own decoration vocabulary (`projection/ansi.ts`'s `AnsiSegment.decorations`,
+     rendered as `ansi-<name>` classes by `ui/Transcript.tsx`'s `AnsiText`) -- these classes
+     already existed before this batch but matched no CSS rule at all (part of the "one
+     className in the whole of ui/" starting state), so ANSI bold/underline/etc. from tool
+     output has been silently inert until now. */
+  .ansi-bold {
+    font-weight: 700;
+  }
+  .ansi-italic {
+    font-style: italic;
+  }
+  .ansi-underline {
+    text-decoration: underline;
+  }
+  .ansi-strikethrough {
+    text-decoration: line-through;
+  }
+  .ansi-dim {
+    opacity: 0.65;
+  }
+  .ansi-reverse {
+    filter: invert(1);
+  }
+  .ansi-hidden {
+    visibility: hidden;
+  }
+  .ansi-blink {
+    animation: ansi-blink 1s steps(1) infinite;
+  }
+  @keyframes ansi-blink {
+    50% {
+      opacity: 0.2;
+    }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .ansi-blink {
+      animation: none;
+    }
+  }
+
+  /* A slim, iron-dark scrollbar for the transcript/argument blocks -- WebKit only (this bundle
+     targets Chromium per `playwright.config.ts`), purely cosmetic, never load-bearing for any
+     assertion. */
+  .forge-scroll::-webkit-scrollbar {
+    width: 10px;
+  }
+  .forge-scroll::-webkit-scrollbar-track {
+    background: transparent;
+  }
+  .forge-scroll::-webkit-scrollbar-thumb {
+    background: var(--color-forge-600);
+    border-radius: 999px;
+    border: 2px solid var(--color-forge-800);
+  }
+}

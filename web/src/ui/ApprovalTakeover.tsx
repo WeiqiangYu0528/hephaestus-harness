@@ -56,12 +56,12 @@ export function ApprovalPanel({
 }: ApprovalPanelProps): ReactElement {
   return (
     <>
-      <h2 data-approval-title="true">
+      <h2 data-approval-title="true" className="font-display text-lg text-status-amber">
         approval required{queuedCount > 0 ? ` (+${queuedCount} queued)` : ""}
       </h2>
       {/* 1. The tool name, prominent -- it is what tells a reader which argument matters. */}
-      <p data-approval-role="tool-name">
-        <strong>{toolName}</strong>
+      <p data-approval-role="tool-name" className="mt-2 font-mono text-base">
+        <strong className="text-forge-100">{toolName}</strong>
       </p>
       {/* 2. The arguments, in full: wrapped, scrollable, never truncated or ellipsised (S7). No
           `max-height` without a scrollbar, no `text-overflow`, no `-webkit-line-clamp` --
@@ -70,8 +70,11 @@ export function ApprovalPanel({
           EXACTLY as `sanitize` produced it (F4 fix): no `wrap()` pass sits between them, so
           every tab, every U+00A0, and every original newline reaches the DOM byte-for-byte --
           `white-space: pre-wrap` is what turns that untouched text into a wrapped, scrollable
-          block with no rewriting at all. */}
-      <pre data-approval-role="arguments" style={ARGUMENT_BLOCK_STYLE}>
+          block with no rewriting at all. The `className` below adds only paint (background,
+          border, font, the `.forge-scroll` cosmetic scrollbar) -- every property
+          `ARGUMENT_BLOCK_STYLE` sets stays an inline `style`, so `runtime/approvals.test.ts`'s
+          direct assertions against that object are untouched by this batch. */}
+      <pre data-approval-role="arguments" style={ARGUMENT_BLOCK_STYLE} className="forge-scroll mt-2 rounded-sm border border-forge-600 bg-forge-950 p-2 font-mono text-xs text-forge-200">
         {argumentText}
       </pre>
       {nonAsciiWarning ? (
@@ -86,11 +89,11 @@ export function ApprovalPanel({
       ) : null}
       {/* 3. The policy summary and label, de-emphasised -- the WHY, which does not answer "what
           would run". */}
-      <p data-approval-role="policy" aria-label="policy reason">
+      <p data-approval-role="policy" aria-label="policy reason" className="mt-2 text-sm text-forge-400">
         {summary} <em>({policy})</em>
       </p>
       {/* 4. The call id, dim -- a correlation handle and nothing more. */}
-      <p data-approval-role="call-id">
+      <p data-approval-role="call-id" className="mt-0.5 font-mono text-xs text-forge-500">
         <small>{callId}</small>
       </p>
     </>
@@ -163,7 +166,13 @@ export function ApprovalTakeover({ pending, queuedCount, onDecide }: ApprovalTak
     // role="dialog" for accessibility; `data-approval-open` is this component's own Playwright
     // hook (the `data-approval` attribute on the app root, Constraint 23 mechanism 3, is
     // `ui/App.tsx`'s to set from `state.approvals.length`, not this component's).
-    <section role="dialog" aria-modal="true" aria-label="approval required" data-approval-open="true">
+    <section
+      role="dialog"
+      aria-modal="true"
+      aria-label="approval required"
+      data-approval-open="true"
+      className="border-t-2 border-status-amber bg-forge-900 p-4"
+    >
       <ApprovalPanel
         toolName={toolName.text}
         argumentText={sanitizedArgument.text}
@@ -179,14 +188,26 @@ export function ApprovalTakeover({ pending, queuedCount, onDecide }: ApprovalTak
           re-open the hole from the other side, an in-flight keystroke answering a prompt the
           human never looked at). No timed "mis-click guard" either -- a magic delay would be a
           constant with no provenance (Global Constraint 8). */}
-      <div role="group" aria-label="decision">
-        <button type="button" onClick={() => onDecide("allow_once")}>
+      <div role="group" aria-label="decision" className="mt-3 flex gap-2">
+        <button
+          type="button"
+          onClick={() => onDecide("allow_once")}
+          className="rounded-sm bg-ember px-3 py-1.5 text-sm font-medium text-forge-950 hover:bg-ember-bright"
+        >
           a — allow once
         </button>
-        <button type="button" onClick={() => onDecide("allow_always")}>
+        <button
+          type="button"
+          onClick={() => onDecide("allow_always")}
+          className="rounded-sm border border-ember/60 px-3 py-1.5 text-sm font-medium text-ember-bright hover:bg-ember/10"
+        >
           A — allow always
         </button>
-        <button type="button" onClick={() => onDecide("deny")}>
+        <button
+          type="button"
+          onClick={() => onDecide("deny")}
+          className="rounded-sm border border-status-red/50 px-3 py-1.5 text-sm font-medium text-status-red hover:bg-status-red/10"
+        >
           d/Esc — deny
         </button>
       </div>

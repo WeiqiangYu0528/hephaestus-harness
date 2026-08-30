@@ -141,20 +141,43 @@ function SidebarRow({ summary, active, status, nowMs, onSwitch, onClose }: Sideb
       data-session-active={active ? "true" : "false"}
       data-session-status={active && status !== null ? status : undefined}
       aria-current={active ? "true" : undefined}
+      className={"group flex items-center gap-1 border-l-2 " + (active ? "border-ember bg-forge-700/60" : "border-transparent hover:bg-forge-700/30")}
     >
-      <button type="button" onClick={onSwitch} aria-pressed={active}>
-        {color !== null ? <span aria-hidden="true" data-status-dot={color} /> : null}
-        <span>{fields.relativeTime}</span>{" "}
-        <span>
-          {fields.turns} {fields.turns === 1 ? "turn" : "turns"}
-        </span>{" "}
-        <span>{fields.cwd}</span> <span>{fields.shortId}</span>
-        {fields.closed ? <span> (closed)</span> : null}
+      {/* Two visual lines from one flat row of facts (no data change -- `sidebarRowFields`'s
+          five fields are unchanged and unreordered): a narrow 256px rail has no room to show
+          time + turns + cwd + id on one line without silently truncating half of it away, which
+          a single `truncate` on the whole button used to do (this batch's own first-iteration
+          finding, caught by looking at the screenshot rather than only the passing tests). The
+          id gets its own `shrink-0` so it is NEVER the thing that disappears; the cwd is the one
+          field that legitimately can be long, so it is the one field that truncates. */}
+      <button
+        type="button"
+        onClick={onSwitch}
+        aria-pressed={active}
+        className={"min-w-0 flex-1 px-2.5 py-1.5 text-left text-sm " + (fields.closed ? "text-forge-500" : active ? "text-forge-100" : "text-forge-300")}
+      >
+        <span className="flex items-center gap-1 whitespace-nowrap">
+          {color !== null ? <span aria-hidden="true" data-status-dot={color} /> : null}
+          <span>{fields.relativeTime}</span>{" "}
+          <span>
+            {fields.turns} {fields.turns === 1 ? "turn" : "turns"}
+          </span>
+          <span className="ml-auto shrink-0 pl-1 font-mono text-xs text-forge-500">{fields.shortId}</span>
+        </span>
+        <span className="block truncate text-xs text-forge-400">
+          {fields.cwd}
+          {fields.closed ? <span> (closed)</span> : null}
+        </span>
       </button>
       {/* No delete (gui.md §8 item 8) -- close only, and only for an OPEN session; a closed
           row has nothing left to close. */}
       {!fields.closed ? (
-        <button type="button" aria-label={`close session ${fields.shortId}`} onClick={onClose}>
+        <button
+          type="button"
+          aria-label={`close session ${fields.shortId}`}
+          onClick={onClose}
+          className="mr-1.5 shrink-0 rounded-sm px-1.5 py-1 text-xs text-forge-500 opacity-0 hover:bg-forge-600 hover:text-forge-100 focus-visible:opacity-100 group-hover:opacity-100"
+        >
           close
         </button>
       ) : null}
@@ -177,11 +200,24 @@ export interface SidebarProps {
 export function Sidebar({ sessions, activeId, activeStatus, onSwitch, onNew, onClose }: SidebarProps): ReactElement {
   const nowMs = useNowMs();
   return (
-    <nav aria-label="sessions" data-testid="sidebar">
-      <button type="button" onClick={onNew}>
+    <nav aria-label="sessions" data-testid="sidebar" className="flex w-64 shrink-0 flex-col border-r border-forge-600 bg-forge-800">
+      {/* The wordmark: the display serif's one appearance outside a dialog title -- a classical
+          inscription for a classical name, used exactly once per screen (frontend-design skill's
+          own restraint rule). */}
+      <div className="border-b border-forge-600 px-4 py-3">
+        <span className="font-display text-lg tracking-wide text-forge-100">Hephaestus</span>
+      </div>
+      <button
+        type="button"
+        onClick={onNew}
+        className="mx-2 mt-2 rounded-sm border border-forge-600 bg-forge-700/50 px-3 py-1.5 text-left text-sm text-forge-100 hover:border-ember/60 hover:bg-forge-700"
+      >
+        <span aria-hidden="true" className="mr-1 text-ember">
+          +
+        </span>
         new session
       </button>
-      <ul role="list">
+      <ul role="list" className="forge-scroll mt-2 flex-1 overflow-y-auto">
         {sortSessionsForDisplay(sessions).map((summary) => (
           <SidebarRow
             key={summary.id}

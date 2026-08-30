@@ -22,7 +22,16 @@ export function BuildStampBanner({ stale }: BuildStampBannerProps): ReactElement
     return null;
   }
   return (
-    <div role="status" aria-live="polite" data-testid="build-stamp-banner">
+    // Non-fatal by construction (this file's own header doc) -- styled quieter than
+    // `ConnectionBanner`'s amber/red registers on purpose, a cool "quench" tone rather than an
+    // urgency colour, since nothing here is actually broken.
+    <div
+      role="status"
+      aria-live="polite"
+      data-testid="build-stamp-banner"
+      className="flex items-center gap-3 border-b border-quench/30 bg-quench/10 px-4 py-2 text-sm text-quench"
+    >
+      <span aria-hidden="true" className="h-1.5 w-1.5 shrink-0 rounded-full bg-quench" />
       <span>a newer version of this app is available — reload to update</span>
     </div>
   );

@@ -43,6 +43,27 @@ function ProseText({ text }: { readonly text: string }): ReactElement {
   );
 }
 
+/** Per-`data-chat-kind` colour/weight -- a thin left gutter rule, the transcript's own quiet
+ * rhythm (one of the three signature candidates the brief named; NOT chosen as THE signature --
+ * see `index.css`'s own doc on why the ember mark won instead -- but still worth a deliberate,
+ * disciplined treatment: a reader scanning a long transcript should be able to tell "who said
+ * this" from the left edge alone, without reading the row). Colours drawn from the same forge
+ * neutrals as everything else -- no new hues invented here, only weight and the ember/status
+ * accents already established. */
+const ROW_GUTTER: { readonly [K in ChatItem["kind"]]: string } = {
+  user: "border-forge-500",
+  origin_note: "border-forge-600",
+  assistant: "border-forge-400",
+  streaming: "border-ember",
+  tool: "border-transparent",
+  session_start: "border-transparent",
+  compacted: "border-forge-600",
+  turn_note: "border-forge-600",
+  notice: "border-forge-600",
+  warning: "border-status-amber",
+  error: "border-status-red",
+};
+
 /** What `Transcript` needs to decide, per image, whether to render a real `<img>` or the
  * inert placeholder (gui.md §8 item 7, batch G2, extending Task 10/11's original placeholder-only
  * version): `served` is `blobsServed(state.connected)`, computed ONCE by `ui/App.tsx` (Constraint
@@ -81,11 +102,12 @@ function ChatImages({ images, context }: { readonly images: readonly ChatImage[]
               width={image.width}
               height={image.height}
               alt={`${image.mime} image, ${image.width}x${image.height}`}
+              className="mt-1.5 max-w-xs rounded-sm border border-forge-600"
             />
           );
         }
         return (
-          <p key={i} data-chat-image="placeholder">
+          <p key={i} data-chat-image="placeholder" className="mt-1 font-mono text-xs text-forge-500">
             [image {image.width}x{image.height} {image.mime}]
           </p>
         );
@@ -141,26 +163,39 @@ type Renderers = { readonly [K in ChatItem["kind"]]: (item: Extract<ChatItem, { 
  * this object literal), just no longer a MODULE-level constant, since the three image-bearing
  * kinds now need `context` to decide `<img>` vs placeholder. Rebuilding a handful of closures
  * once per render is the same cost every other inline JSX callback in this file already pays. */
+/** The one gutter/padding treatment shared by every chat-item kind -- `ROW_GUTTER[kind]`
+ * supplies the accent, this supplies the shape. Centralized so a twelfth `ChatItem` kind still
+ * only needs a `ROW_GUTTER` entry (a compile error otherwise), never a second className to
+ * remember here. */
+function rowClass(kind: ChatItem["kind"]): string {
+  return `border-l-2 py-1 pl-3 text-sm leading-relaxed ${ROW_GUTTER[kind]}`;
+}
+
 function buildRenderers(context: ImageRenderContext): Renderers {
   return {
     user: (item) => (
-      <div role="listitem" data-chat-kind="user" data-echo={item.echo}>
-        <strong>you</strong> <ProseText text={item.text} />
+      <div role="listitem" data-chat-kind="user" data-echo={item.echo} className={rowClass("user") + " text-forge-100"}>
+        <strong className="text-forge-300">you</strong> <ProseText text={item.text} />
         {item.echo === "pending" ? <span aria-hidden="true"> …</span> : null}
-        {item.echo === "failed" ? <span role="alert"> (not delivered)</span> : null}
+        {item.echo === "failed" ? (
+          <span role="alert" className="text-status-red">
+            {" "}
+            (not delivered)
+          </span>
+        ) : null}
         <ChatImages images={item.images} context={context} />
       </div>
     ),
     origin_note: (item) => (
-      <div role="listitem" data-chat-kind="origin_note">
+      <div role="listitem" data-chat-kind="origin_note" className={rowClass("origin_note") + " text-forge-400 italic"}>
         <em>[{item.origin}]</em> <ProseText text={item.text} />
         <ChatImages images={item.images} context={context} />
       </div>
     ),
     assistant: (item) => (
-      <div role="listitem" data-chat-kind="assistant">
+      <div role="listitem" data-chat-kind="assistant" className={rowClass("assistant") + " text-forge-100"}>
         {item.thinking.length > 0 ? (
-          <p>
+          <p className="text-forge-400">
             <em>
               <ProseText text={item.thinking} />
             </em>
@@ -171,41 +206,41 @@ function buildRenderers(context: ImageRenderContext): Renderers {
       </div>
     ),
     streaming: (item) => (
-      <div role="listitem" data-chat-kind="streaming" aria-busy="true">
+      <div role="listitem" data-chat-kind="streaming" aria-busy="true" className={rowClass("streaming") + " text-forge-100"}>
         {item.thinking.length > 0 ? (
-          <p>
+          <p className="text-forge-400">
             <em>
               <ProseText text={item.thinking} />
             </em>
           </p>
         ) : null}
-        {item.text.length > 0 ? <ProseText text={item.text} /> : <span aria-hidden="true">…</span>}
+        {item.text.length > 0 ? <ProseText text={item.text} /> : <span aria-hidden="true" className="ember-dot" />}
       </div>
     ),
     tool: (item) => (
-      <div role="listitem">
+      <div role="listitem" className="py-1">
         <ToolCard card={item.card} />
       </div>
     ),
     session_start: (item) => (
-      <div role="listitem" data-chat-kind="session_start">
+      <div role="listitem" data-chat-kind="session_start" className={rowClass("session_start") + " text-forge-500"}>
         session started · {item.tools} tools
       </div>
     ),
     compacted: (item) => (
       // `strict` (Task 12): `causeText` embeds a server-authored model name or filesystem path
       // for two of its three causes.
-      <div role="listitem" data-chat-kind="compacted">
+      <div role="listitem" data-chat-kind="compacted" className={rowClass("compacted") + " text-forge-500"}>
         context compacted ({sanitize(causeText(item.cause), "strict").text})
       </div>
     ),
     turn_note: (item) => (
-      <div role="listitem" data-chat-kind="turn_note" data-turn-end-reason={item.reason}>
+      <div role="listitem" data-chat-kind="turn_note" data-turn-end-reason={item.reason} className={rowClass("turn_note") + " text-forge-500"}>
         {turnNoteText(item.reason)}
       </div>
     ),
     notice: (item) => (
-      <div role="listitem" data-chat-kind="notice">
+      <div role="listitem" data-chat-kind="notice" className={rowClass("notice") + " text-forge-400"}>
         {sanitize(item.text, "strict").text}
       </div>
     ),
@@ -213,13 +248,17 @@ function buildRenderers(context: ImageRenderContext): Renderers {
       // `strict` (Task 12): every one of these strings originates from a journal event's own
       // server-authored `error`/`detail` field -- "every error message" is one of Task 12's own
       // named `strict` surfaces, verbatim.
-      <div role="listitem" data-chat-kind="warning">
-        <span role="alert">{sanitize(item.text, "strict").text}</span>
+      <div role="listitem" data-chat-kind="warning" className={rowClass("warning")}>
+        <span role="alert" className="text-status-amber">
+          {sanitize(item.text, "strict").text}
+        </span>
       </div>
     ),
     error: (item) => (
-      <div role="listitem" data-chat-kind="error">
-        <span role="alert">{sanitize(item.error.message, "strict").text}</span>
+      <div role="listitem" data-chat-kind="error" className={rowClass("error")}>
+        <span role="alert" className="text-status-red">
+          {sanitize(item.error.message, "strict").text}
+        </span>
       </div>
     ),
   };
@@ -236,7 +275,7 @@ export interface TranscriptProps {
 export function Transcript({ items, imageContext }: TranscriptProps): ReactElement {
   const renderTable = buildRenderers(imageContext);
   return (
-    <section aria-label="transcript" role="list">
+    <section aria-label="transcript" role="list" className="forge-scroll flex-1 space-y-1.5 overflow-y-auto bg-forge-950 px-4 py-3">
       {items.map((item, index) => {
         // The cast narrows `renderTable`'s per-key handler back to the general shape TypeScript
         // can call with a runtime-computed key -- `renderTable` itself stays a real mapped type

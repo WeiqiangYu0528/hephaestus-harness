@@ -17,7 +17,12 @@ export interface StopButtonProps {
 
 export function StopButton({ onStop }: StopButtonProps): ReactElement {
   return (
-    <button type="button" onClick={onStop} aria-label="stop">
+    <button
+      type="button"
+      onClick={onStop}
+      aria-label="stop"
+      className="h-10 shrink-0 rounded-sm border border-status-red/50 bg-status-red/15 px-4 text-sm font-medium text-status-red hover:bg-status-red/25"
+    >
       Stop
     </button>
   );

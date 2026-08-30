@@ -143,37 +143,49 @@ export function App({ store }: AppProps): ReactElement {
   }
 
   return (
-    <div {...dataAttributesFor(state)}>
+    // The shell: a fixed-height column (banners on top) over a two-pane row (the always-visible
+    // session rail, then the active workbench). `min-h-0` on every flex ancestor down to the
+    // scrolling transcript is load-bearing -- without it a flex child's default `min-height:
+    // auto` refuses to shrink below its content and the whole page scrolls instead of just the
+    // transcript pane (Chromium's own flexbox default, not a Tailwind quirk).
+    <div {...dataAttributesFor(state)} className="flex h-dvh flex-col bg-forge-950 font-body text-forge-100">
       <ConnectionBanner status={state.connection} onRetry={() => store.dispatch({ type: "retry_now" })} />
       <BuildStampBanner stale={state.buildStampStale} />
-      <Sidebar sessions={state.sessions} activeId={activeId} activeStatus={activeStatus} {...sidebar} />
-      <StatusBar status={activeId !== null ? activeStatus : null} onOpenStatus={() => setStatusOpen(true)} onOpenHelp={() => setHelpOpen(true)} />
-      {statusOpen ? <StatusPopover connected={state.connected} onClose={() => setStatusOpen(false)} /> : null}
-      {helpOpen ? <ShortcutSheet onClose={() => setHelpOpen(false)} /> : null}
-      {entryNotice !== null ? (
-        <EmptyState notice={entryNotice} />
-      ) : (
-        <>
-          <Transcript items={state.chat.items()} imageContext={imageContext} />
-          {pending !== undefined ? (
-            // Task 13's ruling: the composer is not disabled beside a takeover, it is GONE --
-            // this branch is the whole enforcement of that; `Composer` is never mounted
-            // alongside `ApprovalTakeover`.
-            <ApprovalTakeover pending={pending} queuedCount={state.approvals.length - 1} onDecide={decide} />
-          ) : noComposerNotice !== null ? (
-            <EmptyState notice={noComposerNotice} />
+      <div className="flex min-h-0 flex-1">
+        <Sidebar sessions={state.sessions} activeId={activeId} activeStatus={activeStatus} {...sidebar} />
+        {/* Structural wrapper only (no new state/props) -- the right-hand column that stacks the
+            status bar over the scrolling workbench, so the status bar itself never scrolls with
+            the transcript beneath it. */}
+        <div className="flex min-h-0 flex-1 flex-col">
+          <StatusBar status={activeId !== null ? activeStatus : null} onOpenStatus={() => setStatusOpen(true)} onOpenHelp={() => setHelpOpen(true)} />
+          {statusOpen ? <StatusPopover connected={state.connected} onClose={() => setStatusOpen(false)} /> : null}
+          {helpOpen ? <ShortcutSheet onClose={() => setHelpOpen(false)} /> : null}
+          {entryNotice !== null ? (
+            <EmptyState notice={entryNotice} />
           ) : (
-            <Composer
-              running={turnIsRunning(state)}
-              canStop={canStopButton(state)}
-              turnRunningSince={state.turnRunningSince}
-              onSubmit={handleSubmit}
-              onInterrupt={() => store.dispatch({ type: "interrupt_turn" })}
-              onAttachImage={(image) => store.dispatch({ type: "paste_image", ...image })}
-            />
+            <>
+              <Transcript items={state.chat.items()} imageContext={imageContext} />
+              {pending !== undefined ? (
+                // Task 13's ruling: the composer is not disabled beside a takeover, it is GONE --
+                // this branch is the whole enforcement of that; `Composer` is never mounted
+                // alongside `ApprovalTakeover`.
+                <ApprovalTakeover pending={pending} queuedCount={state.approvals.length - 1} onDecide={decide} />
+              ) : noComposerNotice !== null ? (
+                <EmptyState notice={noComposerNotice} />
+              ) : (
+                <Composer
+                  running={turnIsRunning(state)}
+                  canStop={canStopButton(state)}
+                  turnRunningSince={state.turnRunningSince}
+                  onSubmit={handleSubmit}
+                  onInterrupt={() => store.dispatch({ type: "interrupt_turn" })}
+                  onAttachImage={(image) => store.dispatch({ type: "paste_image", ...image })}
+                />
+              )}
+            </>
           )}
-        </>
-      )}
+        </div>
+      </div>
     </div>
   );
 }

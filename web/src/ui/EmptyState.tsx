@@ -13,8 +13,11 @@ export interface EmptyStateProps {
 
 export function EmptyState({ notice }: EmptyStateProps): ReactElement {
   return (
-    <section aria-label="empty-state" data-testid="empty-state">
-      <p>{notice.sentence}</p>
+    <section aria-label="empty-state" data-testid="empty-state" className="flex flex-1 items-center justify-center px-8">
+      <div className="max-w-md text-center">
+        <span aria-hidden="true" className="mb-4 inline-block h-2.5 w-2.5 rounded-full bg-forge-500" />
+        <p className="text-balance text-forge-300">{notice.sentence}</p>
+      </div>
     </section>
   );
 }

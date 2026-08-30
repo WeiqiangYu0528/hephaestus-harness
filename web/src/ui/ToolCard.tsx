@@ -23,6 +23,26 @@ const MARK: Record<ToolCardModel["state"]["kind"], string> = {
   skipped: "⊘",
 };
 
+/** Card border/mark colour per tool-call state -- a DIFFERENT, narrower vocabulary than the five
+ * ruled session-status colours (hard pin: this is "did this one call succeed," not "how is the
+ * session doing"), so it is free to use `--color-quench` (the one affirmative hue, reserved for
+ * exactly this "a tool finished cleanly" moment) rather than borrowing a ruled name. `running`
+ * gets no border colour of its own -- the ember mark IS its signal (see `index.css`'s own doc on
+ * `.ember-dot`). */
+const STATE_BORDER: Record<ToolCardModel["state"]["kind"], string> = {
+  running: "border-forge-600",
+  ok: "border-quench/50",
+  failed: "border-status-red/50",
+  skipped: "border-forge-600",
+};
+
+const STATE_MARK_COLOR: Record<ToolCardModel["state"]["kind"], string> = {
+  running: "text-ember",
+  ok: "text-quench",
+  failed: "text-status-red",
+  skipped: "text-forge-500",
+};
+
 const NO_FLAGS: SanitizeFlags = { bidi: false, zeroWidth: false, control: false, nonAscii: false };
 
 function mergeFlags(a: SanitizeFlags, b: SanitizeFlags): SanitizeFlags {
@@ -55,15 +75,30 @@ export function ToolCard({ card }: ToolCardProps): ReactElement {
   const escapedNotice = escapedNoticeFor(flags);
 
   return (
-    <div role="status" data-chat-kind="tool" data-tool-state={state.kind} data-tool-name={card.name}>
-      <span aria-hidden="true">{MARK[state.kind]}</span> <strong>{name}</strong>
-      {card.summary.length > 0 ? <span>: {summary}</span> : null}
+    <div
+      role="status"
+      data-chat-kind="tool"
+      data-tool-state={state.kind}
+      data-tool-name={card.name}
+      className={`rounded-sm border bg-forge-800 px-3 py-2 text-sm ${STATE_BORDER[state.kind]}`}
+    >
+      {state.kind === "running" ? (
+        <span aria-hidden="true" className="ember-dot mr-1.5" />
+      ) : (
+        <span aria-hidden="true" className={`mr-1 font-mono ${STATE_MARK_COLOR[state.kind]}`}>
+          {MARK[state.kind]}
+        </span>
+      )}
+      <strong className="font-mono text-forge-100">{name}</strong>
+      {card.summary.length > 0 ? <span className="text-forge-400"> : {summary}</span> : null}
       {state.kind === "ok" ? (
-        <pre style={{ whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}>{detailTexts.join("\n")}</pre>
+        <pre className="forge-scroll mt-1.5 rounded-sm bg-forge-900 p-2 font-mono text-xs text-forge-300" style={{ whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}>
+          {detailTexts.join("\n")}
+        </pre>
       ) : state.kind === "failed" ? (
-        <p>{detailTexts[0]}</p>
+        <p className="mt-1 text-status-red">{detailTexts[0]}</p>
       ) : state.kind === "skipped" ? (
-        <p>
+        <p className="mt-1 text-forge-500">
           skipped ({state.reason}): {detailTexts[0]}
         </p>
       ) : null}

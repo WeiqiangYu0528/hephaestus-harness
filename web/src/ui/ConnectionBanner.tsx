@@ -24,16 +24,34 @@ export function ConnectionBanner({ status, onRetry }: ConnectionBannerProps): Re
   if (content.sentence === null) {
     return null;
   }
+  // `cannot_connect` is terminal (no retry loop left to wait out, spec §4.4 R4) -- the burnt-red
+  // treatment; `reconnecting`/`offline` are still-working states, styled amber (the same
+  // "something needs attention but nothing is broken yet" register `[data-status-dot="amber"]`
+  // uses for a pending approval). `status.type` is an existing prop field, not a new one.
+  const severe = status.type === "cannot_connect";
   return (
     // `data-testid` (Task 16's own small necessary addition): `role="status"` alone is no
     // longer unique on the page once `ui/ToolCard.tsx`'s cards and `ui/StatusBar.tsx` both also
     // render `role="status"` for their own, unrelated reasons -- `reconnect.spec.ts` needs a
     // selector that names THIS banner specifically, without depending on its rendered sentence
     // text (Constraint 23 mechanism 3: target roles/data attributes, never scrape copy).
-    <div role="status" aria-live="polite" data-testid="connection-banner">
-      <span>{content.sentence}</span>
+    <div
+      role="status"
+      aria-live="polite"
+      data-testid="connection-banner"
+      className={
+        "flex items-center gap-3 border-b px-4 py-2 text-sm " +
+        (severe ? "border-status-red/40 bg-status-red/15 text-status-red" : "border-status-amber/40 bg-status-amber/15 text-status-amber")
+      }
+    >
+      <span aria-hidden="true" className={"h-1.5 w-1.5 shrink-0 rounded-full " + (severe ? "bg-status-red" : "bg-status-amber")} />
+      <span className="flex-1">{content.sentence}</span>
       {content.showRetry ? (
-        <button type="button" onClick={onRetry}>
+        <button
+          type="button"
+          onClick={onRetry}
+          className="shrink-0 rounded-sm border border-current/40 px-2 py-1 text-xs font-medium tracking-wide uppercase hover:bg-current/10"
+        >
           Retry now
         </button>
       ) : null}

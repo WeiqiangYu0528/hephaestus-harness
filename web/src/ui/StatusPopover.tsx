@@ -47,30 +47,40 @@ export function StatusPopover({ connected, onClose }: StatusPopoverProps): React
   }
   const facts = statusFacts(connected);
   return (
-    <div role="dialog" aria-label="status" data-testid="status-popover">
-      <button type="button" onClick={onClose} aria-label="close status">
-        ×
-      </button>
-      <dl>
-        <dt>protocol</dt>
-        <dd>{facts.protocolVersion}</dd>
-        <dt>schema</dt>
-        <dd>{facts.schemaVersion}</dd>
-        <dt>server</dt>
-        <dd>{facts.serverVersion}</dd>
-        <dt>workspace</dt>
-        <dd>{facts.workspace ?? "(none)"}</dd>
+    <div
+      role="dialog"
+      aria-label="status"
+      data-testid="status-popover"
+      className="forge-scroll fixed top-14 right-4 z-20 max-h-[calc(100vh-4.5rem)] w-80 overflow-y-auto rounded-md border border-forge-600 bg-forge-800 p-4 text-sm shadow-xl shadow-black/50"
+    >
+      <div className="mb-3 flex items-center justify-between">
+        <span className="font-display text-base text-forge-100">status</span>
+        <button type="button" onClick={onClose} aria-label="close status" className="rounded-sm px-1.5 text-forge-400 hover:bg-forge-700 hover:text-forge-100">
+          ×
+        </button>
+      </div>
+      <dl className="grid grid-cols-[auto_1fr] gap-x-3 gap-y-1 text-forge-300">
+        <dt className="text-forge-500 uppercase">protocol</dt>
+        <dd className="font-mono text-forge-100">{facts.protocolVersion}</dd>
+        <dt className="text-forge-500 uppercase">schema</dt>
+        <dd className="font-mono text-forge-100">{facts.schemaVersion}</dd>
+        <dt className="text-forge-500 uppercase">server</dt>
+        <dd className="font-mono text-forge-100">{facts.serverVersion}</dd>
+        <dt className="text-forge-500 uppercase">workspace</dt>
+        <dd className="truncate font-mono text-forge-100">{facts.workspace ?? "(none)"}</dd>
       </dl>
-      <ul aria-label="capabilities served" role="list">
+      <p className="mt-3 mb-1 text-xs tracking-wide text-forge-500 uppercase">capabilities served</p>
+      <ul aria-label="capabilities served" role="list" className="flex flex-wrap gap-1.5">
         {facts.served.map((c) => (
-          <li key={c} data-capability={c} data-capability-served="true">
+          <li key={c} data-capability={c} data-capability-served="true" className="rounded-sm border border-quench/40 bg-quench/10 px-1.5 py-0.5 font-mono text-xs text-quench">
             {c}
           </li>
         ))}
       </ul>
-      <ul aria-label="capabilities not yet served" role="list">
+      <p className="mt-3 mb-1 text-xs tracking-wide text-forge-500 uppercase">not yet served</p>
+      <ul aria-label="capabilities not yet served" role="list" className="flex flex-wrap gap-1.5">
         {facts.notYetServed.map((c) => (
-          <li key={c} data-capability={c} data-capability-served="false">
+          <li key={c} data-capability={c} data-capability-served="false" className="rounded-sm border border-forge-600 bg-forge-900 px-1.5 py-0.5 font-mono text-xs text-forge-500">
             {c}
           </li>
         ))}
