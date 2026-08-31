@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
-"""Enforce the crate dependency graph (docs/design.md 4.2) and the `web/` import graph
-(docs/design/web-client.md §2.4, web-client-plan.md Task 1).
+"""Enforce the crate dependency graph (docs/design.md 4.2), the `web/` import graph
+(docs/design/web-client.md §2.4, web-client-plan.md Task 1), and the `electron/` dependency and
+identifier rules (docs/design/electron-shell.md §8.2, electron-shell-plan.md Task 1).
 
 Crate boundaries are the architecture's enforcement mechanism: a crate may only
 depend on the internal crates listed here. `web/` has no crate boundary — a browser
 bundle is one linkage unit — so its half of this script walks `web/package.json` and
-`web/src/` instead, the direct TypeScript analogue. Run in CI and before commits.
-Exit code 0 = clean, 1 = violation.
+`web/src/` instead, the direct TypeScript analogue. `electron/` is a third linkage unit,
+policed the same way: `electron/package.json` and `electron/src/`. Run in CI and before
+commits. Exit code 0 = clean, 1 = violation.
 """
 
 import json
@@ -23,6 +25,12 @@ ALLOWED: dict[str, set[str]] = {
     "providers": {"events"},
     "tools": {"events"},
     "sandbox": set(),
+    # vcs depends on no `hephaestus-` crate — not even `events` (diffs.md §1.1's ruling: object
+    # ids leave as `String`, paths as `String`, counts as `u32`, and `server` maps them into
+    # event bodies; a `vcs` -> `events` edge is a spec defect to raise, not to add). This row is
+    # empty until server gains it (`ALLOWED["server"]` — Task 7 of diffs-plan.md), which is why
+    # a crate nothing depends on yet is still green here: the script already tolerates that.
+    "vcs": set(),
     "core": {"events", "providers", "tools", "sandbox"},
     "server": {"core", "protocol", "events"},
     # tui speaks the wire only: protocol + events, never server — tui-crate.md §2.1.
@@ -102,6 +110,16 @@ EXTERNAL: dict[str, set[str]] = {
     "providers": {"serde", "serde_json", "ureq"},
     "tools": {"serde", "serde_json", "regex"},
     "sandbox": set(),
+    # The second crate in the workspace, after `sandbox`, with an empty external row
+    # (diffs.md §1.3's ruling). Not `gix`, not `git2`, not `similar`, not `tempfile`, not
+    # `wait-timeout`: `vcs` drives the `git` binary as a blocking child process instead of
+    # taking a Rust dependency on any of them, because the reference implementation is already
+    # installed on the host and is the exact program the user's own `git diff` runs. WHAT THE
+    # EMPTY ROW COSTS: a runtime dependency on `git` being on `PATH` — answered by
+    # `VcsStatus::GitUnavailable`, a reported value (Global Constraint 17), never a build
+    # failure or a panic. Compare `gateway`'s `tungstenite` row below, priced the opposite way
+    # for the opposite reason: that crate is the one a browser can reach.
+    "vcs": set(),
     # toml is DEV-ONLY in core (ingredients tests parse the on-disk TOML shape directly,
     # provider-wiring spec §3 (amended 2026-08-21)); this map covers dev-deps too, so it is
     # named here — the config LOADER still lives in cli alone.
@@ -563,6 +581,114 @@ def check_web(web_root: Path) -> tuple[list[str], str]:
     return failures, summary
 
 
+# ---------------------------------------------------------------------------------------------
+# The `electron/` half (electron-shell-plan.md Task 1; docs/design/electron-shell.md §8.2).
+#
+# `electron/` is a THIRD linkage unit beside `crates/` (a Cargo workspace) and `web/` (a browser
+# bundle) — a Node/Electron main process with its own `package.json` and its own small `src/`
+# tree. `ELECTRON_EXTERNAL` reads `electron/package.json` the way `WEB_EXTERNAL` reads
+# `web/package.json`; `ELECTRON_FORBIDDEN` is a literal-string scan over `electron/src/**/*.js`,
+# the direct analogue of `WEB_LAYERS`'s `FORBIDDEN_OUTSIDE_RUNTIME` regex scan; the import rule
+# below is the direct analogue of `WEB_LAYERS` itself, narrowed to one edge — `electron/src/` may
+# never resolve an import into `web/` — because `electron/src/` is a handful of files with no
+# interesting internal graph of its own (spec §8.2's own "why identifiers and not a layer map").
+# Both maps are edited deliberately in the same commit as any change that needs them, exactly
+# like `ALLOWED`/`EXTERNAL` and `WEB_EXTERNAL`/`WEB_LAYERS` above.
+# ---------------------------------------------------------------------------------------------
+
+# The allowed npm dependencies, split `dependencies` / `devDependencies` — the direct analogue of
+# `WEB_EXTERNAL`. `dependencies` is declared EMPTY, deliberately: Global Constraint 9 / spec §7 is
+# that the main process ships with NO runtime dependency at all, so this map's empty set is the
+# enforcement mechanism that makes "not in v1" (no updater, no store, no tray helper, no PTY)
+# enforced rather than merely asserted — adding one means editing this set in the same commit as
+# a justification comment, exactly the discipline the Rust `EXTERNAL` map's `tungstenite` entry
+# sets at length. `devDependencies` are the four Task 1 installs, each pinned exactly (Constraint
+# 11) in `electron/package.json`: `electron` at the latest concrete 42.x release (major 42 is the
+# corpus convergence — gui.md §2.2, matching Claude.app 42.9.2 and opencode 42), and
+# `@playwright/test`/`typescript`/`@types/node` at the SAME versions `web/package.json` already
+# pins — one version of each shared tool in the repository, not a second one drifting alongside
+# it. Electron ships its own TypeScript definitions, so there is no `@types/electron` row (spec
+# §8.2).
+ELECTRON_EXTERNAL: dict[str, set[str]] = {
+    "dependencies": set(),
+    "devDependencies": {"electron", "@playwright/test", "typescript", "@types/node"},
+}
+
+# Seven strings, each the literal negation of a ruling above — spec §8.2's table, verbatim.
+# `nodeIntegration: true` / `contextIsolation: false` / `sandbox: false` / `webSecurity: false` /
+# `webviewTag` negate §5.1's `webPreferences` flags (`webviewTag` has no boolean form in the
+# table — the identifier's mere PRESENCE is what §5.1 forbids, since `window.js` never sets it at
+# all); `registerSchemesAsPrivileged` negates §1.1's custom-scheme route in one call;
+# `Access-Control-Allow-Origin` negates §3.3/§5.6's "the shell must never rewrite a header to
+# satisfy the fence".
+ELECTRON_FORBIDDEN: list[tuple[str, str]] = [
+    ("nodeIntegration: true", "§5.1 (the shell renders untrusted model output; no Node in the renderer)"),
+    ("contextIsolation: false", "§5.1 (the renderer's world stays isolated from the main/preload world)"),
+    ("sandbox: false", "§5.1 (the renderer keeps Chromium's OS-level sandbox)"),
+    ("webSecurity: false", "§5.1 (same-origin and mixed-content checks stay on)"),
+    ("webviewTag", "§5.1 (no second, less-sandboxed content surface)"),
+    ("registerSchemesAsPrivileged", "§1.1 (no custom scheme — the daemon's own http origin is the only origin)"),
+    ("Access-Control-Allow-Origin", "§3.3, §5.6 (the shell must never rewrite a header to satisfy the fence)"),
+]
+
+
+def _check_electron(electron_root: Path, web_root: Path) -> tuple[list[str], str]:
+    """The `electron/` half: `ELECTRON_EXTERNAL` against `electron/package.json`,
+    `ELECTRON_FORBIDDEN` and the `web/`-import rule against every `.js` file under
+    `electron/src/`. Reuses `_strip_comments`/`_import_specifiers`/`_resolve_relative_import`
+    from the `web/` half above — both scans are the identical mechanism over a different tree,
+    and a future comment naming `webviewTag` or `webSecurity` while explaining why `window.js`
+    leaves them at their defaults (spec's own instruction to Task 3) must not itself trip the
+    forbidden-identifier scan, which is exactly what stripping comments first prevents."""
+    package_json_path = electron_root / "package.json"
+    if not package_json_path.is_file():
+        return [f"{package_json_path}: does not exist"], ""
+
+    with open(package_json_path, encoding="utf-8") as f:
+        package_json = json.load(f)
+
+    failures: list[str] = []
+    dep_count = 0
+    for section, label in (("dependencies", "dependency"), ("devDependencies", "dev-dependency")):
+        declared = ELECTRON_EXTERNAL[section]
+        present = set(package_json.get(section) or {})
+        dep_count += len(present)
+        illegal = present - declared
+        for dep in sorted(illegal):
+            failures.append(
+                f"electron/package.json: illegal {label} on {dep} (allowed: {sorted(declared) or 'none'})"
+            )
+
+    src = electron_root / "src"
+    files_checked = 0
+    if src.is_dir():
+        for path in sorted(src.rglob("*.js")):
+            if not path.is_file():
+                continue
+            files_checked += 1
+            stripped = _strip_comments(path.read_text(encoding="utf-8"))
+
+            for identifier, ruling in ELECTRON_FORBIDDEN:
+                if identifier in stripped:
+                    failures.append(f"{path}: `{identifier}` is forbidden ({ruling})")
+
+            for specifier in _import_specifiers(stripped):
+                if not (specifier.startswith(".") or specifier.startswith("/")):
+                    continue  # a bare package specifier -- governed by ELECTRON_EXTERNAL, not this rule
+                resolved = _resolve_relative_import(path, specifier, electron_root.parent)
+                try:
+                    resolved.relative_to(web_root)
+                except ValueError:
+                    continue  # does not resolve into web/
+                failures.append(
+                    f"{path}: import of `{specifier}` resolves into web/ "
+                    "(electron/src/ may not import from web/ -- Constraint 5, spec §1.3 item 2)"
+                )
+
+    summary = f"{dep_count} npm dependencies, {files_checked} source files"
+    return failures, summary
+
+
 def main() -> int:
     root = Path(__file__).resolve().parent.parent
 
@@ -582,7 +708,15 @@ def main() -> int:
     else:
         print(f"web boundaries OK ({web_summary})")
 
-    return 1 if (crate_failures or web_failures) else 0
+    electron_failures, electron_summary = _check_electron(root / "electron", root / "web")
+    if electron_failures:
+        print("electron boundary violations:")
+        for f in electron_failures:
+            print(f"  - {f}")
+    else:
+        print(f"electron boundaries OK ({electron_summary})")
+
+    return 1 if (crate_failures or web_failures or electron_failures) else 0
 
 
 if __name__ == "__main__":

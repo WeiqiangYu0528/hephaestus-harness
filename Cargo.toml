@@ -6,6 +6,7 @@ members = [
     "crates/providers",
     "crates/tools",
     "crates/sandbox",
+    "crates/vcs",
     "crates/protocol",
     "crates/server",
     "crates/tui",

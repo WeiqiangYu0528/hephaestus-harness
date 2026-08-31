@@ -1,0 +1,12 @@
+[package]
+name = "hephaestus-vcs"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+# No [dependencies] table at all — not empty-with-a-comment (unlike `sandbox`'s manifest,
+# which keeps an empty header). `EXTERNAL["vcs"] = set()` and `ALLOWED["vcs"] = set()`
+# (scripts/check_boundaries.py, diffs.md §1.1, §1.3): this crate depends on nothing, not even
+# `hephaestus-events`, and takes no external crate — it drives the `git` binary instead
+# (diffs.md §1.3's argument against `gix`/`git2`/hand-rolled plumbing).
