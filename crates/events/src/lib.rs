@@ -46,4 +46,12 @@ pub use validate::*;
 /// whole of amendments B and C (plan Amendment 8, Task 11): each `SCHEMA_VERSION` bump makes
 /// every existing session unreadable, so landing both event-vocabulary deltas in one commit
 /// costs a developer their working sessions once instead of twice, for no loss of information.
-pub const SCHEMA_VERSION: u32 = 2;
+///
+/// 2 -> 3: `JournalEvent::WorkspaceSnapshotted`, plus its supporting vocabulary `ObjectId`,
+/// `FileChange`, `ChangeStatus`, `VcsStatus`, `Stage` (docs/design/diffs.md §4.2, §7;
+/// diffs-plan.md Task 6, Global Constraint 15 — alone at its position, not batched with
+/// anything). Purely additive (one new variant), so a v2 body still decodes fine under v3
+/// types, but a pre-existing session's own header names schema 2 and is rejected outright on
+/// `session/resume` regardless — every local session becomes unresumable, the known,
+/// documented cost of this bump (diffs.md §7).
+pub const SCHEMA_VERSION: u32 = 3;

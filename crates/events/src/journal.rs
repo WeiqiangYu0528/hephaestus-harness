@@ -9,7 +9,7 @@ use ts_rs::TS;
 
 use crate::content::ContentBlock;
 use crate::error::{HarnessError, Recovery};
-use crate::ids::{Seq, SessionId, SteerItemId, StepId, ToolCallId, TurnId};
+use crate::ids::{ObjectId, Seq, SessionId, SteerItemId, StepId, ToolCallId, TurnId};
 use crate::metrics::MetricSample;
 use crate::surface::{StopReason, SyntheticReason};
 use crate::surface_key::SurfaceRange;
@@ -267,6 +267,24 @@ pub enum JournalEvent {
         /// How it settled.
         outcome: ChildOutcome,
     },
+
+    /// What the workspace looked like on either side of one turn (docs/design/diffs.md §4).
+    /// Appended by `server` exactly once per turn, after `TurnEnded`. Never model-visible.
+    WorkspaceSnapshotted {
+        /// The turn this snapshot brackets.
+        turn: TurnId,
+        /// What happened. `Captured` carries the two object ids that determine the diff text;
+        /// every other variant is an honest label, never an error (docs/design/diffs.md §3).
+        status: VcsStatus,
+        /// The per-file manifest, bounded by `vcs::config::MAX_MANIFEST_FILES`. Empty for
+        /// every non-`Captured` status, and empty for a turn that changed nothing.
+        files: Vec<FileChange>,
+        /// `true` when the change set exceeded the manifest bound and `files` is a prefix.
+        /// The count that was elided rides `omitted_files` rather than being inferable.
+        truncated: bool,
+        /// How many files the manifest could not carry. `0` unless `truncated`.
+        omitted_files: u32,
+    },
 }
 
 impl JournalEvent {
@@ -275,7 +293,9 @@ impl JournalEvent {
     /// addendum, 2026-08-29): the protocol amendments added one variant since the plan text
     /// was written — `kinds_are_unique_and_snake_case` is the census that would have caught a
     /// silent drift here.
-    pub const VARIANTS: usize = 29;
+    ///
+    /// 29 -> 30 (diffs-plan.md Task 6, docs/design/diffs.md §4.2, §7): `WorkspaceSnapshotted`.
+    pub const VARIANTS: usize = 30;
 
     /// The wire discriminant of every member, in declaration order — mirrors
     /// `SurfaceEvent::NAMES`. `JournalEvent` had `kind()` and a census
@@ -312,6 +332,7 @@ impl JournalEvent {
         "metric",
         "child_spawned",
         "child_settled",
+        "workspace_snapshotted",
     ];
 
     /// Stable string for the SQLite `kind` column. Exhaustive match, no `_` arm.
@@ -346,6 +367,7 @@ impl JournalEvent {
             JournalEvent::Metric { .. } => "metric",
             JournalEvent::ChildSpawned { .. } => "child_spawned",
             JournalEvent::ChildSettled { .. } => "child_settled",
+            JournalEvent::WorkspaceSnapshotted { .. } => "workspace_snapshotted",
         }
     }
 
@@ -354,6 +376,7 @@ impl JournalEvent {
         match self {
             JournalEvent::TurnStarted { turn, .. } => Some(*turn),
             JournalEvent::TurnEnded { turn, .. } => Some(*turn),
+            JournalEvent::WorkspaceSnapshotted { turn, .. } => Some(*turn),
             JournalEvent::StepStarted { step }
             | JournalEvent::StepEnded { step }
             | JournalEvent::RequestStarted { step, .. }
@@ -559,13 +582,117 @@ pub enum ChildOutcome {
     Aborted,
 }
 
+/// Which `git` invocation of docs/design/diffs.md §2.5 a [`VcsStatus`] is reporting about.
+/// `Probe` is the repository check; `Baseline`/`Head` are the two per-turn captures;
+/// `Manifest` and `Render` are the two on-demand derivations. The wire copy of
+/// `hephaestus_vcs::status::Stage` (Constraint 4: `vcs` may not depend on `events`, so this
+/// crate cannot reuse that type — `server` maps between the two, pinned by a census test in
+/// Task 7). Exhaustive matches, no `_` arm (Global Constraint 18): adding a stage must be a
+/// compile error everywhere one is matched.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum Stage {
+    /// `git rev-parse --show-toplevel`.
+    Probe,
+    /// The turn's baseline capture, taken before the turn runs.
+    Baseline,
+    /// The turn's head capture, taken after the turn runs.
+    Head,
+    /// `git diff-tree --numstat --name-status -z`.
+    Manifest,
+    /// `git diff --no-color -M --find-renames`.
+    Render,
+}
+
+/// The closed set of things a workspace snapshot can report (docs/design/diffs.md §3.2). The
+/// wire copy of `hephaestus_vcs::status::VcsStatus` — a deliberate second declaration, not a
+/// shared type: Constraint 4 forbids `vcs` depending on `events`, and Constraint 5 makes
+/// `server` the mapper between the two, so no `From` impl exists here (`server::vcs_map`,
+/// Task 7, pins the two-way census instead). Every entry point in `vcs` is total on this axis:
+/// there is no `Result` for "is this a repository" — absence, unavailability, timeout and
+/// failure are reported values, never errors (Global Constraint 17). Exhaustive matches, no
+/// `_` arm (Global Constraint 18): a new variant must be a compile error everywhere this type
+/// is matched. There is no `Full`-style variant that nothing constructs — unlike
+/// `sandbox::Enforcement::Full`, `Captured` is genuinely reachable, so this vocabulary has no
+/// aspirational member (diffs.md §3.2).
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, TS)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum VcsStatus {
+    /// A snapshot was taken.
+    Captured {
+        /// The repository root (`git rev-parse --show-toplevel`'s output).
+        root: String,
+        /// The baseline commit object id.
+        base: ObjectId,
+        /// The head commit object id.
+        head: ObjectId,
+    },
+    /// The workspace is not inside a git repository.
+    NoRepository,
+    /// `git` is not on `PATH`, or is older than the floor (diffs.md §10 Q11).
+    GitUnavailable {
+        /// A trimmed, bounded diagnostic (`vcs::config::MAX_STDERR_BYTES`).
+        detail: String,
+    },
+    /// A `git` invocation exceeded the snapshot timeout.
+    Timeout {
+        /// Which invocation timed out.
+        stage: Stage,
+    },
+    /// `git` ran and failed. Carries the stage and the trimmed stderr.
+    Failed {
+        /// Which invocation failed.
+        stage: Stage,
+        /// A trimmed, bounded diagnostic, carrying `git`'s stderr verbatim inside the bound —
+        /// what makes this variant actionable rather than decorative (diffs.md §3.2).
+        detail: String,
+    },
+}
+
+/// What kind of change one [`FileChange`] records, from `git diff-tree --name-status`.
+/// Exhaustive matches, no `_` arm (Global Constraint 18).
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum ChangeStatus {
+    /// A new, previously untracked path.
+    Added,
+    /// An existing tracked path whose content or mode changed.
+    Modified,
+    /// A tracked path removed from the worktree.
+    Deleted,
+    /// `path` is where the file ended up; `previous_path` is where it was.
+    Renamed,
+    /// Like `Renamed`, but the source path still exists too.
+    Copied,
+    /// The path's type changed (e.g. a regular file became a symlink).
+    TypeChanged,
+}
+
+/// One file's entry in a workspace snapshot's manifest (docs/design/diffs.md §4.2).
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, TS)]
+pub struct FileChange {
+    /// Repository-relative, forward slashes, exactly as `git` reported it.
+    pub path: String,
+    /// `Some` only for a rename or a copy; the path the change came from.
+    pub previous_path: Option<String>,
+    /// What kind of change this is.
+    pub status: ChangeStatus,
+    /// `None` for a binary file — `git --numstat` reports `-`, and reporting `0` would be a
+    /// lie (docs/design/diffs.md §4.2's honesty-at-field-granularity rule).
+    pub added: Option<u32>,
+    /// `None` for a binary file, for the same reason as `added`.
+    pub removed: Option<u32>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::content::ErrorClass;
     use crate::error::ErrorSource;
-    use crate::ids::{SessionId, SteerItemId, StepId, ToolCallId, TurnId};
+    use crate::ids::{ObjectId, SessionId, SteerItemId, StepId, Timestamp, ToolCallId, TurnId};
+    use crate::log::EventLog;
     use crate::metrics::{CacheBreakReason, LatencyPhase};
+    use crate::projection::project;
     use crate::surface::SyntheticReason;
 
     fn sample_harness_error() -> HarnessError {
@@ -712,16 +839,144 @@ mod tests {
                 child: SessionId::new("child-1"),
                 outcome: ChildOutcome::Completed,
             },
+            JournalEvent::WorkspaceSnapshotted {
+                turn: TurnId(1),
+                status: VcsStatus::Captured {
+                    root: "/repo".to_string(),
+                    base: ObjectId::new("a".repeat(40)),
+                    head: ObjectId::new("b".repeat(40)),
+                },
+                files: vec![FileChange {
+                    path: "src/main.rs".to_string(),
+                    previous_path: None,
+                    status: ChangeStatus::Modified,
+                    added: Some(3),
+                    removed: Some(1),
+                }],
+                truncated: false,
+                omitted_files: 0,
+            },
         ]
     }
 
     #[test]
     fn every_journal_variant_round_trips() {
         let events = all_variants();
-        assert_eq!(events.len(), 29, "JournalEvent has 29 variants");
+        assert_eq!(events.len(), 30, "JournalEvent has 30 variants");
         let json = serde_json::to_string(&events).unwrap();
         let round_tripped: Vec<JournalEvent> = serde_json::from_str(&json).unwrap();
         assert_eq!(round_tripped, events);
+    }
+
+    /// diffs-plan.md Task 6: `WorkspaceSnapshotted` round-trips carrying every `VcsStatus`
+    /// variant, including a `FileChange` whose `added`/`removed` are `None` (the honesty rule
+    /// at field granularity, docs/design/diffs.md §4.2 — a binary file's counts must never
+    /// silently become `0`).
+    #[test]
+    fn workspace_snapshotted_round_trips_every_vcs_status_variant() {
+        let statuses = [
+            VcsStatus::Captured {
+                root: "/repo".to_string(),
+                base: ObjectId::new("a".repeat(40)),
+                head: ObjectId::new("b".repeat(40)),
+            },
+            VcsStatus::NoRepository,
+            VcsStatus::GitUnavailable {
+                detail: "no git on PATH".to_string(),
+            },
+            VcsStatus::Timeout {
+                stage: Stage::Baseline,
+            },
+            VcsStatus::Failed {
+                stage: Stage::Render,
+                detail: "fatal: bad object".to_string(),
+            },
+        ];
+
+        for status in statuses {
+            let event = JournalEvent::WorkspaceSnapshotted {
+                turn: TurnId(2),
+                status: status.clone(),
+                files: vec![FileChange {
+                    path: "assets/logo.png".to_string(),
+                    previous_path: None,
+                    status: ChangeStatus::Added,
+                    added: None,
+                    removed: None,
+                }],
+                truncated: true,
+                omitted_files: 7,
+            };
+            let json = serde_json::to_string(&event).unwrap();
+            let round_tripped: JournalEvent = serde_json::from_str(&json).unwrap();
+            assert_eq!(round_tripped, event, "status {status:?} did not round-trip");
+
+            if let JournalEvent::WorkspaceSnapshotted { files, .. } = &round_tripped {
+                assert_eq!(files[0].added, None, "a binary file's added must stay None");
+                assert_eq!(
+                    files[0].removed, None,
+                    "a binary file's removed must stay None"
+                );
+            } else {
+                panic!("round-tripped into the wrong variant");
+            }
+        }
+    }
+
+    /// docs/design/diffs.md §4.3's claim, as a test: `project()` ignores every `JournalEvent`,
+    /// `WorkspaceSnapshotted` included. A `ModelContext` built over a log containing one is
+    /// identical to one built without it.
+    #[test]
+    fn project_ignores_workspace_snapshotted() {
+        let mut with_snapshot = EventLog::new(SessionId::new("s1"));
+        let mut without_snapshot = EventLog::new(SessionId::new("s1"));
+
+        for log in [&mut with_snapshot, &mut without_snapshot] {
+            log.append(
+                Timestamp(0),
+                crate::event::EventBody::Journal(JournalEvent::TurnStarted {
+                    turn: TurnId(1),
+                    trigger: TurnTrigger::UserInput,
+                }),
+            )
+            .unwrap();
+        }
+
+        with_snapshot
+            .append(
+                Timestamp(42),
+                crate::event::EventBody::Journal(JournalEvent::WorkspaceSnapshotted {
+                    turn: TurnId(1),
+                    status: VcsStatus::NoRepository,
+                    files: vec![],
+                    truncated: false,
+                    omitted_files: 0,
+                }),
+            )
+            .unwrap();
+
+        assert_eq!(project(&with_snapshot), project(&without_snapshot));
+    }
+
+    /// diffs-plan.md Task 6: `EventLog::append` accepts `WorkspaceSnapshotted` with no new
+    /// `AppendError` arm — a journal event carries no log-relative invariant beyond opening a
+    /// call (`EventLog::validate_journal`'s own doc), and this variant opens none.
+    #[test]
+    fn append_accepts_workspace_snapshotted() {
+        let mut log = EventLog::new(SessionId::new("s1"));
+        let seq = log
+            .append(
+                Timestamp(0),
+                crate::event::EventBody::Journal(JournalEvent::WorkspaceSnapshotted {
+                    turn: TurnId(0),
+                    status: VcsStatus::NoRepository,
+                    files: vec![],
+                    truncated: false,
+                    omitted_files: 0,
+                }),
+            )
+            .unwrap();
+        assert_eq!(seq, Seq::ZERO);
     }
 
     /// Ruling C1: `SessionHidden` is a journal event, appended once by `session/delete`
@@ -774,7 +1029,8 @@ mod tests {
             "NAMES must have exactly VARIANTS entries"
         );
         assert_eq!(
-            kinds, JournalEvent::NAMES,
+            kinds,
+            JournalEvent::NAMES,
             "NAMES must equal all_variants().map(kind) in declaration order"
         );
 

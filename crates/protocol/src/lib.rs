@@ -98,16 +98,24 @@ pub use view::*;
 /// `hello.server.buildId`, the lone live-handshake precedent). A client built before this
 /// change has no field to read the daemon's build-id off of, and keeps comparing a value space
 /// (`server_version`) that was never comparable to a bundle's build stamp in the first place.
-pub const PROTOCOL_VERSION: u32 = 10;
+///
+/// 10 -> 11 (diffs-plan.md Task 6, docs/design/diffs.md §7, Global Constraint 14):
+/// `events::SCHEMA_VERSION` 2 -> 3's `JournalEvent::WorkspaceSnapshotted` rides the wire inside
+/// `EventBody` (`Notification::Event`, `Request::SubmitTurn`'s log, `stream/event`), so the
+/// event-vocabulary change is itself a protocol change even though neither `Request` nor
+/// `Notification` gains a variant here. §7 predicts a second bump to 12 when Task 8 lands
+/// `turn/diff` in its own commit — this bump lands alone, per §6.2's one-bump-per-commit rule.
+pub const PROTOCOL_VERSION: u32 = 11;
 
 #[cfg(test)]
 mod tests {
     #[test]
-    fn protocol_version_is_ten() {
-        // `PROTOCOL_VERSION` is a wire fact, not an implementation detail. This bump (9 -> 10,
-        // `Response::Initialized.build_id` -- batch G3, maintainer ruling 2026-08-30) was
-        // deliberate: a client built before this change has no field to read the daemon's
-        // build-id off of.
-        assert_eq!(crate::PROTOCOL_VERSION, 10);
+    fn protocol_version_is_eleven() {
+        // `PROTOCOL_VERSION` is a wire fact, not an implementation detail. This bump (10 -> 11,
+        // `JournalEvent::WorkspaceSnapshotted` riding the wire inside `EventBody` --
+        // diffs-plan.md Task 6, docs/design/diffs.md §7) was deliberate: a client built before
+        // this change has no arm for the new `JournalEvent` variant inside a `stream/event` it
+        // decodes.
+        assert_eq!(crate::PROTOCOL_VERSION, 11);
     }
 }

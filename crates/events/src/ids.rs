@@ -117,6 +117,33 @@ impl SteerItemId {
 #[ts(type = "number & { readonly __brand: \"TurnId\" }")]
 pub struct TurnId(pub u32);
 
+/// A git object id: lowercase hex, 40 (SHA-1) or 64 (SHA-256) characters. Opaque here —
+/// `events` never hashes anything and never resolves one. Same standing as `BlobHash`
+/// (`crate::content::BlobHash`, docs/design/diffs.md §4.2): no validating `Deserialize` and no
+/// validating constructor, because this type has no value-internal invariant `events` defends
+/// (events-crate.md §2.2) — the fact that matters, that a string really is 40/64 lowercase hex,
+/// is `vcs`'s to enforce before an argv, not this crate's (diffs.md §2.9, Constraint 4: `vcs`
+/// may not even name this type). Branded on the wire, unlike `BlobHash` — diffs-plan.md Task 6
+/// asks for `#[ts(type = "string & {__brand}")]`, the same shape `SessionId`/`ToolCallId`
+/// already carry, so a `TurnId`-shaped mistake (passing a `BlobHash` where an `ObjectId` was
+/// meant) is a `tsc` error rather than a runtime one.
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Serialize, Deserialize, TS)]
+#[serde(transparent)]
+#[ts(type = "string & { readonly __brand: \"ObjectId\" }")]
+pub struct ObjectId(String);
+
+impl ObjectId {
+    /// Builds an `ObjectId` from a caller-supplied value.
+    pub fn new(id: impl Into<String>) -> Self {
+        Self(id.into())
+    }
+
+    /// Borrows the underlying string.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
 /// Identifies one step within a turn, in step order.
 ///
 /// `Ord` is derived over the fields in declaration order, so steps compare by
@@ -192,6 +219,11 @@ mod tests {
         let json = serde_json::to_string(&turn).unwrap();
         assert_eq!(json, "7");
         assert_eq!(serde_json::from_str::<TurnId>(&json).unwrap(), turn);
+
+        let object_id = ObjectId::new("a".repeat(40));
+        let json = serde_json::to_string(&object_id).unwrap();
+        assert_eq!(json, format!("\"{}\"", "a".repeat(40)));
+        assert_eq!(serde_json::from_str::<ObjectId>(&json).unwrap(), object_id);
     }
 
     #[test]
@@ -221,11 +253,31 @@ mod tests {
             ("Seq", Seq::decl(&ts_rs::Config::default())),
             ("TurnId", TurnId::decl(&ts_rs::Config::default())),
         ] {
-            assert!(decl.contains("__brand"), "{name}::decl() must carry a __brand marker, got: {decl}");
+            assert!(
+                decl.contains("__brand"),
+                "{name}::decl() must carry a __brand marker, got: {decl}"
+            );
             assert!(
                 decl.contains("number"),
                 "{name}::decl() must brand `number`, not `string` (it wraps an integer), got: {decl}"
             );
         }
+    }
+
+    /// diffs-plan.md Task 6: `ObjectId::decl()` carries a `__brand` marker over `string`, the
+    /// landmine `TS::decl()` smoke test `EXTERNAL["events"]`'s comment describes — a generated
+    /// `ObjectId` that quietly degraded to a bare `string` would let a `BlobHash` or an ordinary
+    /// path string be passed where an object id was meant, with no `tsc` error to catch it.
+    #[test]
+    fn object_id_decl_is_branded_string() {
+        let decl = ObjectId::decl(&ts_rs::Config::default());
+        assert!(
+            decl.contains("__brand"),
+            "ObjectId::decl() must carry a __brand marker, got: {decl}"
+        );
+        assert!(
+            decl.contains("string"),
+            "ObjectId::decl() must brand `string`, not `number` (it wraps a git hex id), got: {decl}"
+        );
     }
 }
