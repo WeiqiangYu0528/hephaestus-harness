@@ -2846,9 +2846,7 @@ mod tests {
 
         {
             let mut store = SessionStore::open(&path, Box::new(FixedClock::new(1_000))).unwrap();
-            store
-                .put_blob(&hash, "image/png", 10, 20, &bytes)
-                .unwrap();
+            store.put_blob(&hash, "image/png", 10, 20, &bytes).unwrap();
         }
 
         let reader = BlobReader::open(&path).unwrap();

@@ -26,6 +26,7 @@ hephaestus-core = { path = "crates/core" }
 hephaestus-providers = { path = "crates/providers" }
 hephaestus-tools = { path = "crates/tools" }
 hephaestus-sandbox = { path = "crates/sandbox" }
+hephaestus-vcs = { path = "crates/vcs" }
 hephaestus-protocol = { path = "crates/protocol" }
 hephaestus-server = { path = "crates/server" }
 hephaestus-tui = { path = "crates/tui" }

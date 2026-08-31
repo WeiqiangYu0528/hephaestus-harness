@@ -808,7 +808,11 @@ pub fn read_message(line: &str) -> Result<ClientMessage, RpcError> {
 /// a method string to report in the first place.
 fn parse_line(
     line: &str,
-) -> (Option<RequestId>, Option<String>, Result<ClientMessage, RpcError>) {
+) -> (
+    Option<RequestId>,
+    Option<String>,
+    Result<ClientMessage, RpcError>,
+) {
     let value: serde_json::Value = match serde_json::from_str(line) {
         Ok(v) => v,
         Err(e) => return (None, None, Err(RpcError::parse_error(e.to_string()))),
@@ -852,12 +856,20 @@ fn parse_line(
     }
 
     if !Request::is_known_method(&method) {
-        return (id, Some(method.clone()), Err(RpcError::method_not_found(&method)));
+        return (
+            id,
+            Some(method.clone()),
+            Err(RpcError::method_not_found(&method)),
+        );
     }
 
     match serde_json::from_value::<ClientMessage>(value) {
         Ok(msg) => (id, Some(method), Ok(msg)),
-        Err(e) => (id, Some(method), Err(RpcError::invalid_params(e.to_string()))),
+        Err(e) => (
+            id,
+            Some(method),
+            Err(RpcError::invalid_params(e.to_string())),
+        ),
     }
 }
 

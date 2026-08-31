@@ -27,12 +27,20 @@ ALLOWED: dict[str, set[str]] = {
     "sandbox": set(),
     # vcs depends on no `hephaestus-` crate — not even `events` (diffs.md §1.1's ruling: object
     # ids leave as `String`, paths as `String`, counts as `u32`, and `server` maps them into
-    # event bodies; a `vcs` -> `events` edge is a spec defect to raise, not to add). This row is
-    # empty until server gains it (`ALLOWED["server"]` — Task 7 of diffs-plan.md), which is why
-    # a crate nothing depends on yet is still green here: the script already tolerates that.
+    # event bodies; a `vcs` -> `events` edge is a spec defect to raise, not to add). `server`
+    # gained the `vcs` edge in diffs-plan.md Task 7 (`ALLOWED["server"]`, below); this row itself
+    # stays empty regardless, since it is `vcs`'s own outbound dependencies it lists, not who
+    # depends on it.
     "vcs": set(),
     "core": {"events", "providers", "tools", "sandbox"},
-    "server": {"core", "protocol", "events"},
+    # server gained vcs in diffs-plan.md Task 7 (diffs.md §1.1's ruling): server is the CALLER —
+    # it brackets a turn with two `vcs::capture` calls and maps the result into the
+    # `WorkspaceSnapshotted` event body (`crates/server/src/vcs_map.rs`) — vcs is the OWNER of
+    # git integration, mirroring the `gateway` row's own "it DRIVES ... it does not live inside"
+    # phrasing: server drives `vcs::capture`/`vcs::manifest`, it does not absorb git integration
+    # into itself. No other row changes (Global Constraint 5): core, tools, providers, sandbox,
+    # gateway, tui and cli gain nothing.
+    "server": {"core", "protocol", "events", "vcs"},
     # tui speaks the wire only: protocol + events, never server — tui-crate.md §2.1.
     "tui": {"protocol", "events"},
     # gateway is the NETWORK EDGE (gui.md §3.4): listener, auth fence, daemon registry,

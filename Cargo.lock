@@ -401,6 +401,7 @@ dependencies = [
  "hephaestus-core",
  "hephaestus-events",
  "hephaestus-protocol",
+ "hephaestus-vcs",
  "rusqlite",
  "serde",
  "serde_json",

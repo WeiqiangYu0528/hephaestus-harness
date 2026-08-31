@@ -14,6 +14,7 @@ pub mod schema;
 pub mod store;
 pub mod subscriptions;
 pub mod transport;
+mod vcs_map;
 
 pub use blob::*;
 pub use controls::{APPROVAL_TIMEOUT, ControlInbox, Inbound};

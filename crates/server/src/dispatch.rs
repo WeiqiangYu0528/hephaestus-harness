@@ -70,6 +70,12 @@ use crate::controls::{
 };
 use crate::store::{SessionStore, StoreError};
 use crate::subscriptions::{ConnectionId, Subscriptions};
+// diffs-plan.md Task 7: `Stage` is aliased to avoid colliding with any future `events::Stage`
+// import in this module (none exists today, but `vcs_map.rs` — the ONLY place the two `Stage`
+// types meet — already needs the distinction, so this file adopts the same alias for
+// consistency). `dispatch_submit_turn` calls `hephaestus_vcs::capture`/`hephaestus_vcs::manifest`
+// fully qualified; only the `Stage` variants it names (`Baseline`/`Head`) are worth a `use`.
+use hephaestus_vcs::Stage as VcsStage;
 
 /// What `Server` needs to build a `core::Agent` for one session, beyond the sink/clock dispatch
 /// supplies per call (core-crate.md §3.2's "Providers"/"Tool operations" seams).
@@ -1803,6 +1809,31 @@ impl Server {
             }
         };
 
+        // diffs-plan.md Task 7 (diffs.md §2.8, §4.5): the baseline capture happens IMMEDIATELY
+        // before `Agent::new` below — nothing between here and there touches the workspace, so
+        // this is as close to "the turn's own first mutation" as the isolated-index snapshot
+        // can get. Captured unconditionally, even though `Agent::new` itself can still fail
+        // just below: a leaked commit under `refs/hephaestus/turns/` is harmless (diffs.md
+        // §2.5's own wording), and no `WorkspaceSnapshotted` names this baseline unless the
+        // turn actually produces a `TurnEndReason` (see the `matches!(outcome, Ok(Ok(_)))` gate
+        // near the bottom of this function). This turn's OWN base is captured fresh here, never
+        // reused from a previous turn's head — diffs.md §4.5's named trap: a user's own edits
+        // between turns must never be attributed to the turn that follows them.
+        let repo_root = summary.cwd.clone();
+        let turn_ref_segment = turn.0.to_string();
+        // `vcs::capture` wants Unix SECONDS; `Timestamp` (`crates/events/src/ids.rs`) is
+        // milliseconds. One clock read, reused for both captures below, per diffs.md §2.7's
+        // fixed-timestamp determinism claim.
+        let commit_timestamp_ms = self.clock.now().0;
+        let commit_timestamp = i64::try_from(commit_timestamp_ms / 1000).unwrap_or(i64::MAX);
+        let baseline_capture = hephaestus_vcs::capture(
+            Path::new(&repo_root),
+            session.as_str(),
+            &turn_ref_segment,
+            VcsStage::Baseline,
+            commit_timestamp,
+        );
+
         let clock = self.clock.as_ref();
         // Plan Task 5: store, subs, and connections move into turn-scoped `Rc<RefCell<_>>`
         // shares — the SAME mechanism `self.controls` already used (below) — so a mid-turn
@@ -1911,6 +1942,62 @@ impl Server {
         self.store = Some(unwrap_turn_share(store_share));
         self.subs = Some(unwrap_turn_share(subs_share));
         self.connections = Some(unwrap_turn_share(connections_share));
+
+        // diffs-plan.md Task 7 (diffs.md §2.8, §4.4): the head capture happens IMMEDIATELY
+        // after `agent.run_turn` returns and the store shares are unwrapped, just above — and
+        // the resulting `WorkspaceSnapshotted` is appended (via `notify_subscribers`, the SAME
+        // fan-out path `log/append`/`session/close` use — NOT `StoreSink`, which is dead by
+        // now) BEFORE `Response::TurnSubmitted` is emitted below. This runs for EVERY
+        // `TurnEndReason` the turn actually produced — `Completed`, `Aborted`, `Error`,
+        // `MaxSteps` — matched on `Ok(Ok(_))` rather than on a specific reason, because an
+        // interrupted turn (ending `Aborted`, `core::turn`'s own doc: `Interrupted` itself is
+        // crash-recovery-only and never constructed here) still changed the workspace and still
+        // gets one, exactly like every other reason. `Agent::new` failing (`Err(policy_err)`
+        // above) and a sink error mid-turn (`Ok(Err(turn_err))`) both fall outside this branch
+        // deliberately: neither produced a `TurnEndReason`, so neither logged a `TurnStarted`/
+        // `TurnEnded` pair for a `WorkspaceSnapshotted` to bracket.
+        if let Ok(Ok(_)) = &outcome {
+            let head_capture = hephaestus_vcs::capture(
+                Path::new(&repo_root),
+                session.as_str(),
+                &turn_ref_segment,
+                VcsStage::Head,
+                commit_timestamp,
+            );
+            // The manifest is only worth asking `git` for when both sides actually captured —
+            // `vcs_map::compose_workspace_snapshot` owns the full honesty precedence for every
+            // other combination (docs comment on that module), so this is purely the "is it
+            // worth the IO" gate, not a second copy of that precedence logic.
+            let manifest = if let (
+                hephaestus_vcs::CaptureResult::Captured { root, commit: base },
+                hephaestus_vcs::CaptureResult::Captured { commit: head, .. },
+            ) = (&baseline_capture, &head_capture)
+            {
+                Some(hephaestus_vcs::manifest(Path::new(root), base, head))
+            } else {
+                None
+            };
+            let (status, files, truncated, omitted_files) =
+                crate::vcs_map::compose_workspace_snapshot(
+                    baseline_capture,
+                    head_capture,
+                    manifest,
+                );
+            let draft = EventDraft {
+                at: Timestamp(commit_timestamp_ms),
+                body: EventBody::Journal(JournalEvent::WorkspaceSnapshotted {
+                    turn,
+                    status,
+                    files,
+                    truncated,
+                    omitted_files,
+                }),
+            };
+            match self.store_mut().append(&session, &[draft]) {
+                Ok(seqs) => self.notify_subscribers(&session, &seqs, emit),
+                Err(e) => return emit(store_error(Some(id), e, Some(&session))),
+            }
+        }
 
         match outcome {
             Ok(Ok(reason)) => emit(ok(
@@ -2949,11 +3036,11 @@ mod tests {
 
     use hephaestus_core::{Dialect, ProviderProfile, Timeouts};
     use hephaestus_events::{
-        ApprovalDecision, AssistantMessage, CompactionStrategy, ContentBlock, DrainMode, ErrorClass,
-        EventBody, JournalEvent, Lane, LatencyPhase, MetricSample, Preamble, SessionEndReason,
-        SteerChannel, SteerItemId, StepId, StopReason, SurfaceEvent, SurfaceKey, SurfaceRange,
-        SyntheticReason, SystemPrompt, Timestamp, ToolCallId, ToolCallRef, ToolOutcome,
-        TurnEndReason, TurnId, TurnTrigger, UserMessage, UserOrigin, validate,
+        ApprovalDecision, AssistantMessage, CompactionStrategy, ContentBlock, DrainMode,
+        ErrorClass, EventBody, JournalEvent, Lane, LatencyPhase, MetricSample, Preamble,
+        SessionEndReason, SteerChannel, SteerItemId, StepId, StopReason, SurfaceEvent, SurfaceKey,
+        SurfaceRange, SyntheticReason, SystemPrompt, Timestamp, ToolCallId, ToolCallRef,
+        ToolOutcome, TurnEndReason, TurnId, TurnTrigger, UserMessage, UserOrigin, validate,
     };
     use hephaestus_protocol::{ApprovalId, Capability, RepairAction};
 
@@ -3259,9 +3346,9 @@ mod tests {
         }
         match server.ingredients.build(Path::new("/repo"), "qwen3:8b") {
             Ok(_) => {}
-            Err(e) => panic!(
-                "the rebuilt ingredients must build real per-turn parts now, got Err({e})"
-            ),
+            Err(e) => {
+                panic!("the rebuilt ingredients must build real per-turn parts now, got Err({e})")
+            }
         }
     }
 

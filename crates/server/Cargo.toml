@@ -9,6 +9,11 @@ repository.workspace = true
 hephaestus-protocol.workspace = true
 hephaestus-events.workspace = true
 hephaestus-core.workspace = true
+# diffs-plan.md Task 7 (diffs.md §1.1): `server` is the ONLY consumer of `vcs` (Global
+# Constraint 5) — it captures a turn's workspace snapshot and maps the result into the
+# `WorkspaceSnapshotted` event body (`crates/server/src/vcs_map.rs`). `vcs` itself depends on
+# nothing (`ALLOWED["vcs"] = set()`), so this edge is one-directional.
+hephaestus-vcs.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 # `bundled` vendors SQLite: identical builds on macOS and Linux CI, and a version new enough
