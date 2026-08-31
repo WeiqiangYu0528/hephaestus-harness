@@ -145,6 +145,14 @@ clock is gone by design**, and §4.2's staleness banner is unaffected: it compar
    from an environment variable.** That is what makes the dev and embedded cases identical code
    (below) and what makes gui.md §3.1's "remote later is a listener change, not a redesign"
    true on this side of the wire.
+
+   > **…and not from an injected global.** *(Amended 2026-08-31, electron-shell-plan.md
+   > Amendment 3.)* The rule holds in every host the bundle runs in. A desktop shell that
+   > supplied the endpoint or the credential through a preload bridge would satisfy the letter of
+   > "no configuration, no environment variable" and break the rule's purpose, which is that
+   > **one build behaves identically everywhere**. `electron-shell.md` §1.3 item 3 states the
+   > same constraint from the shell's side and §5.2 removes the carrier entirely: the shell
+   > registers no preload script, so there is no bridge to read.
 3. **SPA fallback on unmatched `GET`, but never on `/rpc`.** Any path that is not an asset and
    not the socket returns `index.html`, so a deep link reloads.
 4. **Hashed assets are served immutable; everything else, `index.html` included, is
@@ -219,8 +227,14 @@ them is the same failure by omission.
 
 > **Ruling: `scripts/check_boundaries.py` gains a second half that reads `web/package.json` and
 > `web/src/`, so the command CLAUDE.md already names — `python3 scripts/check_boundaries.py` —
-> polices both languages. Two new maps, edited deliberately in the same commit as any change
-> that needs them, exactly like `ALLOWED` and `EXTERNAL`.**
+> polices every language in the repository. Two new maps, edited deliberately in the same commit
+> as any change that needs them, exactly like `ALLOWED` and `EXTERNAL`.**
+>
+> *(Amended 2026-08-31, `electron-shell-plan.md` Amendment 4: the script gained a **third** half
+> with gui.md §8 item 10 — `ELECTRON_EXTERNAL` and `ELECTRON_FORBIDDEN` over `electron/`,
+> specified in `electron-shell.md` §8.2. The discipline is unchanged and the argument is this
+> section's own; only the count moved. `electron/`'s half has no layer map, which that section
+> records as declined with its trigger.)*
 
 **`WEB_EXTERNAL`** — the allowed npm dependencies, split `dependencies` / `devDependencies`, the
 direct analogue of `EXTERNAL` (`check_boundaries.py:54`). An undeclared package fails the check.

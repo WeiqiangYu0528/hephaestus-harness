@@ -18,17 +18,23 @@ cargo test -p hephaestus-core             # one crate
 cargo test -p hephaestus-core turn::      # one module's inline tests (substring filter)
 cargo test -p hephaestus-events --test worked_examples   # one integration-test file
 cargo clippy --all-targets -- -D warnings
-python3 scripts/check_boundaries.py       # crate dependency graph AND web/'s layer map — must pass
+python3 scripts/check_boundaries.py       # the crate dependency graph, web/'s layer map, and electron/'s dependency and identifier rules — must pass
 npm --prefix web run check                # web client: tsc --noEmit && eslint && vitest run
 npm --prefix web run e2e                  # web client: Playwright against a real scripted daemon
+npm --prefix electron run check           # electron shell: tsc --noEmit over checkJs sources
+npm --prefix electron run test            # electron shell: node --test, pure functions only
+npm --prefix electron run e2e             # electron shell: Playwright _electron against the real binary
+npm --prefix electron start               # electron shell: `electron .` from a project directory
 ```
 
-The last two are **not** invoked from cargo, and cargo never invokes `npm`: `cargo test
+None of the `npm` lines above are invoked from cargo, and cargo never invokes `npm`: `cargo test
 --workspace` must never require Node (`web/` is not a workspace member, and `gateway`'s asset
 build script is std-only — a missing `web/dist` yields an empty embed table, not a build
 failure). `npm run e2e` needs `npm --prefix web run build` and
 `cargo build --example scripted_daemon -p hephaestus-gateway` first; its `globalSetup` runs
-both.
+both. The electron lines are the same story one crate over: `electron/` is not a Cargo workspace
+member either, `npm --prefix electron run e2e` needs `$HEPHAESTUS_BIN` pointed at a built
+`hephaestus` binary, and nothing under `crates/` calls into `electron/` in either direction.
 
 Live provider tests hit real endpoints. They are `#[ignore]`d **and** env-gated, and skip
 loudly (stderr) rather than failing when the gate is closed:
@@ -265,8 +271,11 @@ rules in short form.)
   **GUI client (web + daemon)** experiment is *partially* answered: gui.md §8 items **1 through 7**
   have run and their results are recorded in the same README (three result blocks, 2026-08-29 and
   2026-08-30). Item **8's UI half** has not (`session/delete` is bucketed `NEVER` in
-  `web/src/runtime/methods.ts` by a written decision), and items **9 (diffs) and 10 (Electron)**
-  have not started — so nothing there may be cited as settled for those three.
+  `web/src/runtime/methods.ts` by a written decision); item **9 (diffs) has not started**; and
+  item **10 (Electron) has now run** — its result is recorded in the same README's Electron
+  shell block (2026-08-31): the hypothesis held (zero changes under `crates/` or `web/src/`, the
+  end-to-end milestone green, `check_boundaries.py`'s electron half green) — so nothing there may
+  be cited as settled for item 9.
 
 ## Where the docs are
 

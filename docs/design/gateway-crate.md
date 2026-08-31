@@ -1413,6 +1413,16 @@ It is a separate verb rather than a flag on `serve` because it does the opposite
 `hephaestus serve --open` mean "become the daemon and also open a browser at yourself", which is
 a third behaviour nobody asked for.
 
+> **The stdout contract is exactly one line, and it is a machine interface** (added 2026-08-31,
+> `electron-shell-plan.md` Amendment 2). `gui` writes the URL and nothing else to stdout —
+> per-attempt discovery diagnostics and every fatal message go to stderr, which `run_gui`'s own
+> comment already states as the reason ("so it can never be mistaken for the URL a script
+> captures"). `electron-shell.md` §2.1 is the second consumer and reads that line directly, so
+> adding a banner, a progress line, or a second line here is a breaking change to a documented
+> interface, not a cosmetic one. What is **not** promised, and deliberately: no JSON, no
+> `--format` flag, and no second credential channel — `web-client.md` §2.3 item 7's refusal for
+> `hephaestus serve` applies here for the same reason.
+
 ### 8.3 Bare `hephaestus` — discover-or-start-then-attach
 
 **Status: implemented** (gateway plan Task 18). This is gui.md §8 item 6; specified here because

@@ -1,0 +1,434 @@
+// @ts-check
+// Layer-1 tests for `gui.js` (electron-shell-plan.md Task 2). Tests 1-3 are pure: no Electron,
+// no network, no real binary. Tests 4-6 spawn the REAL `hephaestus` binary -- built by hand
+// before this file runs (`cargo build -p hephaestus-cli`; this file never invokes cargo
+// itself), mirroring `web/tests/harness.ts`'s own teardown discipline (signal-then-kill by
+// pid, escalate after a bounded deadline, remove the temp tree with failures ignored) rather
+// than importing it -- `electron/`'s import rule forbids reaching into `web/` at all (Global
+// Constraint 5), so the ~30 lines below are duplicated, not shared (spec §9.4).
+import assert from "node:assert/strict";
+import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync } from "node:fs";
+import { homedir, tmpdir } from "node:os";
+import { dirname, join, resolve } from "node:path";
+import { test } from "node:test";
+import { fileURLToPath } from "node:url";
+
+import { parseGuiOutput, resolveBinary, spawnGui } from "../src/gui.js";
+
+const HERE = dirname(fileURLToPath(import.meta.url));
+const REPO_ROOT = resolve(HERE, "..", "..");
+const REAL_BINARY = join(REPO_ROOT, "target", "debug", "hephaestus");
+
+/** Mirrors `gui.js`'s own accept pattern (spec §2.2) -- duplicated rather than imported so this
+ * test does not merely check "whatever `parseGuiOutput` happens to accept today". */
+const ACCEPT_PATTERN = /^http:\/\/[^/\s]+\/#k=[0-9a-f]{64}$/;
+
+/** A syntactically valid, but obviously fake, 64-hex secret used only to build test INPUT
+ * lines -- never a real credential from a real daemon. */
+const FAKE_SECRET = "a".repeat(64);
+
+/** @typedef {{ kind: string, message: string, stderrTail: string }} FailureShape */
+
+/** @param {unknown} err
+ * @returns {FailureShape} */
+function asFailure(err) {
+  return /** @type {FailureShape} */ (err);
+}
+
+let counter = 0;
+
+/** Collision-free temp path -- the process id, the wall clock (nanosecond-resolution), and a
+ * per-process counter, mirroring `web/tests/harness.ts`'s own `uniqueTempPath` scheme
+ * (duplicated, not imported -- see this file's header).
+ *
+ * @param {string} label
+ * @returns {string}
+ */
+function uniqueTempPath(label) {
+  const n = counter++;
+  const nowNs = process.hrtime.bigint();
+  return join(tmpdir(), `hephaestus-electron-gui-test-${label}-${process.pid}-${nowNs}-${n}`);
+}
+
+/** Creates a fresh temp directory and returns its REALPATH. `hephaestus gui` keys a daemon by
+ * `canonical_cwd()` (`std::env::current_dir().canonicalize()`, `crates/cli/src/main.rs`), which
+ * resolves symlinks -- macOS's own `/tmp` -> `/private/tmp` is exactly this. Comparing against
+ * an un-canonicalized path here would silently mismatch the registry key on macOS.
+ *
+ * @param {string} label
+ * @returns {string}
+ */
+function makeTempDir(label) {
+  const path = uniqueTempPath(label);
+  mkdirSync(path, { recursive: true });
+  return realpathSync(path);
+}
+
+/** @param {string} path */
+function removeTree(path) {
+  try {
+    rmSync(path, { recursive: true, force: true });
+  } catch {
+    // Best-effort -- a leftover temp directory is not a test failure (mirrors
+    // `web/tests/harness.ts`'s `removeDbAndSiblings`).
+  }
+}
+
+/** The registry key `hephaestus_gateway::registry::key_for_cwd` computes: every `/` becomes
+ * `-` (`crates/gateway/src/registry.rs`). Duplicated here rather than shared -- there is
+ * nothing else in `electron/` to share it with, and it is one line.
+ *
+ * @param {string} cwd
+ * @returns {string}
+ */
+function keyForCwd(cwd) {
+  return cwd.split("/").join("-");
+}
+
+/**
+ * @param {string} stateDir
+ * @param {string} cwd
+ * @returns {{ pid: number, endpoint: string, cwd: string, db: string }}
+ */
+function readRegistryRecord(stateDir, cwd) {
+  const path = join(stateDir, "daemons", `${keyForCwd(cwd)}.json`);
+  return JSON.parse(readFileSync(path, "utf8"));
+}
+
+/** `true` iff `pid` still names a live process (`kill -0`'s own semantics) -- the same check
+ * `web/tests/harness.ts`'s own `isProcessAlive` makes.
+ *
+ * @param {number} pid
+ * @returns {boolean}
+ */
+function isProcessAlive(pid) {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** How long `stopDaemonByPid` waits for a graceful `SIGTERM` exit before escalating to
+ * `SIGKILL` -- the one sanctioned use of a timer in a test (Global Constraint 13: "a
+ * process-lifecycle escalation deadline (signal-then-kill)"), the same exemption
+ * `web/tests/harness.ts`'s own `stopDaemon` carries.
+ *
+ * PROVENANCE: matches `web/tests/harness.ts`'s own `GRACEFUL_SHUTDOWN_DEADLINE_MS` -- not a
+ * measured value there either; long enough that an unloaded daemon (no live turn, no open
+ * connection to drain) has ample time to unwind, short enough that a genuinely wedged process
+ * does not stall the suite. */
+const GRACEFUL_SHUTDOWN_DEADLINE_MS = 2000;
+
+/** Poll interval while waiting out the deadline above.
+ *
+ * PROVENANCE: NONE. Short enough that the poll adds negligible latency to a normal (fast)
+ * daemon exit; this is a bounded escalation poll, not a substitute for waiting on the
+ * application's own state (Global Constraint 13) -- there is no Node `ChildProcess` for a pid
+ * this process did not spawn, so polling `kill(pid, 0)` is the only handle available at all. */
+const POLL_INTERVAL_MS = 20;
+
+/** @param {number} ms */
+function sleep(ms) {
+  return new Promise((r) => setTimeout(r, ms));
+}
+
+/** Signals `pid` with `SIGTERM`, then polls for its death, escalating to `SIGKILL` after
+ * `GRACEFUL_SHUTDOWN_DEADLINE_MS`. The daemon `hephaestus gui` may have started is NOT this
+ * process's child (`spawn_daemon`'s own `process_group(0)`, Global Constraint 6) -- the pid
+ * from the registry record is the only handle this test has, exactly as spec §9.2's own
+ * teardown describes.
+ *
+ * @param {number} pid
+ */
+async function stopDaemonByPid(pid) {
+  if (!isProcessAlive(pid)) {
+    return;
+  }
+  try {
+    process.kill(pid, "SIGTERM");
+  } catch {
+    return;
+  }
+  const deadline = Date.now() + GRACEFUL_SHUTDOWN_DEADLINE_MS;
+  while (Date.now() < deadline) {
+    if (!isProcessAlive(pid)) {
+      return;
+    }
+    await sleep(POLL_INTERVAL_MS);
+  }
+  if (isProcessAlive(pid)) {
+    try {
+      process.kill(pid, "SIGKILL");
+    } catch {
+      // Already gone -- benign race with the deadline above.
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------------------
+// Test 1 -- parseGuiOutput (pure)
+// ---------------------------------------------------------------------------------------
+
+test("parseGuiOutput", async (t) => {
+  await t.test("accepts a well-formed URL", () => {
+    const line = `http://127.0.0.1:54321/#k=${FAKE_SECRET}`;
+    const result = parseGuiOutput(line);
+    if (!result.ok) {
+      throw new Error(`expected ok, got failure: ${result.kind}: ${result.message}`);
+    }
+    assert.equal(result.url, line);
+  });
+
+  const rejectCases = [
+    { label: "a 63-hex fragment", line: `http://127.0.0.1:54321/#k=${"a".repeat(63)}`, expectedKind: "bad-secret-shape" },
+    { label: "a ?k= query-string variant", line: `http://127.0.0.1:54321/?k=${FAKE_SECRET}`, expectedKind: "query-string-credential" },
+    { label: "https:// instead of http://", line: `https://127.0.0.1:54321/#k=${FAKE_SECRET}`, expectedKind: "wrong-scheme" },
+    { label: "a banner line", line: "hephaestus 0.1.0-dev — event-sourced agent harness (pre-1.0)", expectedKind: "not-a-url" },
+    { label: "an empty string", line: "", expectedKind: "empty" },
+  ];
+
+  for (const { label, line, expectedKind } of rejectCases) {
+    await t.test(`rejects ${label}`, () => {
+      const result = parseGuiOutput(line);
+      if (result.ok) {
+        throw new Error(`expected a failure for ${label}, got ok`);
+      }
+      assert.equal(result.kind, expectedKind);
+    });
+  }
+
+  await t.test("every rejection above has a distinguishable reason", () => {
+    const kinds = rejectCases.map(({ line }) => {
+      const result = parseGuiOutput(line);
+      if (result.ok) {
+        throw new Error("expected a failure");
+      }
+      return result.kind;
+    });
+    assert.equal(new Set(kinds).size, kinds.length, `kinds were not all distinct: ${kinds.join(", ")}`);
+  });
+});
+
+// ---------------------------------------------------------------------------------------
+// Test 2 -- resolveBinary (pure)
+// ---------------------------------------------------------------------------------------
+
+test("resolveBinary", async (t) => {
+  await t.test("$HEPHAESTUS_BIN wins over $PATH", () => {
+    const result = resolveBinary({ HEPHAESTUS_BIN: "/opt/x/hephaestus", PATH: "/usr/bin:/bin" });
+    if (!result.ok) {
+      throw new Error(`expected ok, got: ${result.message}`);
+    }
+    assert.equal(result.source, "HEPHAESTUS_BIN");
+    assert.equal(result.command, "/opt/x/hephaestus");
+  });
+
+  await t.test("a $PATH-only hit", () => {
+    const result = resolveBinary({ PATH: "/usr/bin:/bin" });
+    if (!result.ok) {
+      throw new Error(`expected ok, got: ${result.message}`);
+    }
+    assert.equal(result.source, "PATH");
+    assert.equal(result.command, "hephaestus");
+  });
+
+  await t.test("neither rung hit names both in the error", () => {
+    const result = resolveBinary({});
+    if (result.ok) {
+      throw new Error("expected a failure");
+    }
+    assert.equal(result.kind, "not-found");
+    assert.match(result.message, /HEPHAESTUS_BIN/);
+    assert.match(result.message, /PATH/);
+  });
+});
+
+// ---------------------------------------------------------------------------------------
+// Test 3 -- the cwd guard (pure; exercised through spawnGui, its only caller)
+// ---------------------------------------------------------------------------------------
+
+test("the cwd guard", async (t) => {
+  await t.test('"/" refuses', async () => {
+    await assert.rejects(spawnGui({ cwd: "/", env: {} }), (err) => {
+      assert.equal(asFailure(err).kind, "cwd-refused");
+      return true;
+    });
+  });
+
+  await t.test("$HOME refuses", async () => {
+    await assert.rejects(spawnGui({ cwd: homedir(), env: {} }), (err) => {
+      assert.equal(asFailure(err).kind, "cwd-refused");
+      return true;
+    });
+  });
+
+  await t.test("a temp directory passes the guard", async () => {
+    const dir = makeTempDir("guard-pass");
+    try {
+      // Rejects for a DIFFERENT reason (no binary configured) -- proving the guard itself let
+      // this cwd through rather than refusing it.
+      await assert.rejects(spawnGui({ cwd: dir, env: {} }), (err) => {
+        assert.equal(asFailure(err).kind, "binary-not-found");
+        return true;
+      });
+    } finally {
+      removeTree(dir);
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------------------
+// Test 4 -- against the real binary
+// ---------------------------------------------------------------------------------------
+
+test("against the real binary", async (t) => {
+  if (!existsSync(REAL_BINARY)) {
+    throw new Error(
+      `the real hephaestus binary is missing at ${REAL_BINARY} -- build it first with ` +
+        "`cargo build -p hephaestus-cli` (electron-shell-plan.md Task 2's own test 4: fail " +
+        "loudly here, never skip)",
+    );
+  }
+
+  await t.test("spawnGui yields a URL whose port matches the registry record", async () => {
+    const projectDir = makeTempDir("project");
+    const stateDir = makeTempDir("state");
+    /** @type {{ pid: number, endpoint: string, cwd: string, db: string } | null} */
+    let record = null;
+    try {
+      const env = { ...process.env, HEPHAESTUS_BIN: REAL_BINARY, HEPH_STATE_DIR: stateDir };
+      const url = await spawnGui({ cwd: projectDir, env });
+      assert.match(url, ACCEPT_PATTERN);
+
+      record = readRegistryRecord(stateDir, projectDir);
+
+      const urlPortMatch = url.match(/^http:\/\/[^:]+:(\d+)\//);
+      const endpointPortMatch = record.endpoint.match(/:(\d+)$/);
+      if (!urlPortMatch || !endpointPortMatch) {
+        throw new Error(`could not extract a port from url=${url} or endpoint=${record.endpoint}`);
+      }
+      assert.equal(urlPortMatch[1] ?? "", endpointPortMatch[1] ?? "");
+      assert.notEqual(urlPortMatch[1] ?? "", "");
+    } finally {
+      if (record) {
+        await stopDaemonByPid(record.pid);
+      }
+      removeTree(projectDir);
+      removeTree(stateDir);
+    }
+  });
+
+  // ---------------------------------------------------------------------------------------
+  // Test 5 -- the Foreign path
+  // ---------------------------------------------------------------------------------------
+
+  await t.test("the Foreign path carries discover_or_start's own sentence verbatim", async () => {
+    const projectDir = makeTempDir("foreign-project");
+    const stateDir = makeTempDir("foreign-state");
+    /** @type {{ pid: number, endpoint: string, cwd: string, db: string } | null} */
+    let record = null;
+    try {
+      const env = { ...process.env, HEPHAESTUS_BIN: REAL_BINARY, HEPH_STATE_DIR: stateDir };
+      await spawnGui({ cwd: projectDir, db: "a.db", env });
+      record = readRegistryRecord(stateDir, projectDir);
+
+      await assert.rejects(spawnGui({ cwd: projectDir, db: "b.db", env }), (err) => {
+        const failure = asFailure(err);
+        // `discover_or_start`'s own sentence (`crates/cli/src/main.rs`), quoted verbatim on
+        // both sides of the runtime-specific cwd/db values in the middle, which this test does
+        // not otherwise assert on.
+        assert.match(
+          failure.stderrTail,
+          /a daemon is already registered for this project directory, but for a different project:/,
+        );
+        assert.match(failure.stderrTail, /— refusing to overwrite it; nothing was changed/);
+        return true;
+      });
+    } finally {
+      if (record) {
+        await stopDaemonByPid(record.pid);
+      }
+      removeTree(projectDir);
+      removeTree(stateDir);
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------------------
+// Test 6 -- no credential in a log or an error (Global Constraint 3)
+// ---------------------------------------------------------------------------------------
+
+test("no credential ever appears in a log or an error string", async (t) => {
+  await t.test("parseGuiOutput never echoes a credential-shaped fragment", () => {
+    const adversarialLines = [
+      `http://127.0.0.1:1/?k=${FAKE_SECRET}`,
+      `http://127.0.0.1:1/#k=${FAKE_SECRET.toUpperCase()}`,
+      `http://127.0.0.1:1/#k=${FAKE_SECRET}x`,
+    ];
+    for (const line of adversarialLines) {
+      const result = parseGuiOutput(line);
+      if (result.ok) {
+        throw new Error(`expected a failure for adversarial line, got ok: ${line}`);
+      }
+      assert.ok(!result.message.includes("#k="), `message leaked a fragment: ${result.message}`);
+      assert.ok(!result.message.includes(FAKE_SECRET), `message leaked the secret: ${result.message}`);
+      assert.ok(
+        !result.message.includes(FAKE_SECRET.toUpperCase()),
+        `message leaked the secret: ${result.message}`,
+      );
+    }
+  });
+
+  await t.test("spawnGui's own failures never carry #k=", async () => {
+    const dir = makeTempDir("no-leak");
+    try {
+      await assert.rejects(spawnGui({ cwd: "/", env: {} }), (err) => {
+        const failure = asFailure(err);
+        assert.ok(!failure.message.includes("#k="));
+        assert.ok(!failure.stderrTail.includes("#k="));
+        return true;
+      });
+      await assert.rejects(spawnGui({ cwd: dir, env: {} }), (err) => {
+        const failure = asFailure(err);
+        assert.ok(!failure.message.includes("#k="));
+        assert.ok(!failure.stderrTail.includes("#k="));
+        return true;
+      });
+    } finally {
+      removeTree(dir);
+    }
+  });
+
+  await t.test("gui.js emits no console output at all", async () => {
+    /** @type {string[]} */
+    const captured = [];
+    /** @param {unknown[]} args */
+    const capture = (...args) => {
+      captured.push(args.map(String).join(" "));
+    };
+    const originalLog = console.log;
+    const originalInfo = console.info;
+    const originalWarn = console.warn;
+    const originalError = console.error;
+    const originalDebug = console.debug;
+    console.log = capture;
+    console.info = capture;
+    console.warn = capture;
+    console.error = capture;
+    console.debug = capture;
+    try {
+      parseGuiOutput("not a url");
+      resolveBinary({});
+      await assert.rejects(spawnGui({ cwd: "/", env: {} }));
+    } finally {
+      console.log = originalLog;
+      console.info = originalInfo;
+      console.warn = originalWarn;
+      console.error = originalError;
+      console.debug = originalDebug;
+    }
+    assert.equal(captured.length, 0, `gui.js logged unexpectedly: ${captured.join(" | ")}`);
+  });
+});

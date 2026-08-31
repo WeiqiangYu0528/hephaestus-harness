@@ -1,0 +1,35 @@
+{
+  "compilerOptions": {
+    "target": "ES2023",
+    "lib": ["ES2023"],
+    "module": "NodeNext",
+    "moduleResolution": "NodeNext",
+
+    /* checkJs over plain ESM `.js` sources -- Global Constraint 10 / spec §8.3: no bundler, no
+       transpile, `electron .` runs `electron/src/` verbatim. `allowJs` lets tsc load the `.js`
+       files at all; `checkJs` is what turns `// @ts-check` + JSDoc into an enforced type gate
+       rather than decoration. */
+    "allowJs": true,
+    "checkJs": true,
+
+    /* Main-process code (`node:child_process`, `node:path`, ...) plus Electron's own bundled
+       `.d.ts` (no separate `@types/electron` row -- spec §8.2). Unlike `web/tsconfig.json`,
+       which deliberately omits "node" from `types` to avoid retyping DOM globals, `electron/src/`
+       has no DOM lib at all -- there is no ambiguity to avoid, so `node` is named directly. */
+    "types": ["node"],
+
+    /* Global Constraint 15 / spec §8.3, verbatim: the same four `web/tsconfig.json` requires. */
+    "strict": true,
+    "noUncheckedIndexedAccess": true,
+    "exactOptionalPropertyTypes": true,
+    "noImplicitReturns": true,
+
+    "esModuleInterop": true,
+    "forceConsistentCasingInFileNames": true,
+    "skipLibCheck": true,
+    "resolveJsonModule": true,
+
+    "noEmit": true
+  },
+  "include": ["src", "tests", "playwright.config.ts"]
+}

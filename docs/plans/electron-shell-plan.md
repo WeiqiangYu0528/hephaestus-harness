@@ -593,3 +593,25 @@ watch rather than the spec's to decide:
 - **Q3 (the reload problem).** Task 6's "After Task 6" note makes it the thing a week of use
   decides. Its two candidate fixes live in two different repositories-worth of code, and picking
   the wrong one is how an Electron-shaped concern gets into `web/src/`.
+
+---
+
+## Amendment dispositions (Task 6, 2026-08-31)
+
+Every amendment above is applied to its target spec. **None was withdrawn or superseded.**
+
+| # | Disposition | Where it landed |
+|---|---|---|
+| **1** — `gui.md` §8 item 10 gains its scope, and points at this spec | **Applied** | gui.md §8 item 10 (replaced verbatim), landed with Task 6's commit |
+| **2** — `gateway-crate.md` §8.2's stdout becomes a promise, not a courtesy | **Applied** | gateway-crate.md §8.2 (text appended after the ruling paragraph), landed with Task 6's commit |
+| **3** — `web-client.md` §2.3 item 2's rule extends to an Electron host | **Applied** | web-client.md §2.3 item 2 (text appended), landed with Task 6's commit |
+| **4** — `web-client.md` §2.4's "second half" becomes "second and third" | **Applied** | web-client.md §2.4's ruling (replaced verbatim), landed with Task 6's commit |
+| **5** — `gui.md` §3.2 records what per-project keying costs a packaged app | **Applied** | gui.md §3 (a note beneath the topology table, below the §3.2 row), landed with Task 6's commit |
+
+The result is recorded in `docs/experiments/README.md`'s **GUI client (web + daemon)** row, which
+gains an **Electron shell (2026-08-31)** result block: gui.md §8 item 10's hypothesis confirmed,
+with two honest prediction adjustments (the `_electron.launch` app-path argument, and `data-conn`'s
+actual `"connected"` value against the spec's `"live"` paraphrase) recorded rather than
+silently corrected, and one environment finding (`node --test` needs a glob, not a bare
+directory) carried from Task 1. `grep -rn "electron-shell.md" docs/` shows `gui.md`,
+`gateway-crate.md` and `web-client.md` all pointing here, per Task 6's own Done criterion.

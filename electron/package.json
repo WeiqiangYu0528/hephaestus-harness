@@ -1,0 +1,20 @@
+{
+  "name": "hephaestus-electron",
+  "private": true,
+  "version": "0.0.0",
+  "type": "module",
+  "main": "src/main.js",
+  "scripts": {
+    "start": "electron .",
+    "check": "tsc --noEmit",
+    "test": "node --test 'tests/**/*.test.js'",
+    "e2e": "playwright test"
+  },
+  "dependencies": {},
+  "devDependencies": {
+    "@playwright/test": "1.62.1",
+    "@types/node": "26.4.0",
+    "electron": "42.10.1",
+    "typescript": "6.0.3"
+  }
+}

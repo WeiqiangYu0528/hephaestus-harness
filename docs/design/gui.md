@@ -80,6 +80,15 @@ named in advance."**
 | 3.5 | How the TUI starts | **Discover-or-start, then attach.** The TUI becomes a daemon client; in-process pipes remain only as the no-daemon fallback | This is the decision that makes multi-client real, and it is the redesign opencode had to perform after shipping private sidecars: v1 forked a private server on an ephemeral port with a `randomUUID()` password; v2 (`packages/desktop/src/main/background-cli.ts`) discovers-or-starts a machine-wide daemon and reads its password via `service get password`. jcode reached the same shape independently (`jcode serve` detaches via `setsid()`, registers, and a bare `jcode` connects or spawns). Without it, a GUI and a terminal TUI open `hephaestus.db` twice — and `SessionStore` is a single non-`Sync` writer |
 | 3.6 | Turn concurrency | **One turn at a time, server-wide, in v1** — and the UI says so plainly rather than queueing silently | *(Re-pointed 2026-08-29, Task 20: the citation named `handle_emit`/`transport.rs:212` from the pre-multi-client single-connection loop, which Amendment A's `transport::dispatch_loop`/`spawn_connection` superseded.)* `transport::dispatch_loop` pops one inbound frame at a time off `Server`'s single inbound channel — across every connection, not per connection — and blocks inside `handle_inbound`'s call to `Server::handle_emit` for that frame's full duration, including a whole turn. Sessions may be resident together (`store.rs:109`), but only one turn executes. "Watch N agents at once" is the #1 stated reason people open a GUI across the corpus, and it is blocked on a `core`/`server` change on the scale of the reader/writer split. Parallelism in v1 comes from §3.2: two projects, two daemons. Honesty over queueing is tui-crate.md §5.7's rule applied again |
 
+> **What per-project keying costs a packaged app** (recorded 2026-08-31, `electron-shell-plan.md`
+> Amendment 5). Keying by cwd is free for every client that has one — the TUI, `hephaestus gui`,
+> a browser opened by it. It is **not** free for a double-clicked `.app`, whose cwd is `/`: no
+> process knows the project, so §7.6's "the process already answers" does not hold and a project
+> picker becomes unavoidable. A picker is a product surface (recents, validation, first-run
+> onboarding) rather than a shell one, which is why `electron-shell.md` §6 scopes the Electron
+> shell's v1 to a dev-run window launched from a project directory and defers packaging behind it.
+> Recorded so the deferral reads as a consequence of §3.2 rather than as a scheduling choice.
+
 ---
 
 ## 4. Clients and their boundaries
@@ -260,7 +269,12 @@ Roughly, and each stage is separately mergeable:
 7. **`ContentBlock::Image`** + the BLOB table.
 8. **`session/delete`.**
 9. **Diffs** — its own spec first (§7.3).
-10. **Electron shell** around the same build.
+10. **Electron shell** around the same build — its own spec,
+    [`electron-shell.md`](electron-shell.md). A `BrowserWindow` onto the daemon's own origin,
+    driving `hephaestus gui --no-open` for the URL; **no preload, no packaging, no auto-update in
+    v1** (its §5.2, §6). Its claim is that it needs zero changes to `crates/`, `web/`, or the
+    protocol, and that claim is the item's measurement. *(Amended 2026-08-31,
+    electron-shell-plan.md Amendment 1.)*
 
 *Amended 2026-08-23, same day: `models/list` and the workspace root moved from item 7 to item 3, and
 diffs left the v1 cut-line entirely (§1.4). Both defects were found by the web-client architect
