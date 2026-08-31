@@ -4,7 +4,9 @@
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
-use hephaestus_events::{AppendError, BlobHash, DrainMode, LogViolation, Seq, SessionId};
+use hephaestus_events::{
+    AppendError, BlobHash, DrainMode, LogViolation, Seq, SessionId, TurnId, VcsStatus,
+};
 
 use crate::rpc::{ApprovalId, Capability};
 
@@ -158,12 +160,55 @@ pub enum ErrorData {
         /// The hash that was requested.
         hash: BlobHash,
     },
+    /// `turn/diff` naming a turn with no derivable snapshot: the turn has no
+    /// `WorkspaceSnapshotted` event, its status was not `Captured`, or the refs it names are
+    /// gone (docs/design/diffs.md §4.1's named cost, §5.5). Carries WHICH, so the client
+    /// renders a reason rather than a blank. Deliberately NOT `-32602`: the params decoded
+    /// perfectly — same charter as `UnknownSeq`/`UnknownBlob`, "the thing asked for does not
+    /// exist".
+    NoSnapshot {
+        /// The session the turn belongs to.
+        session: SessionId,
+        /// The turn that has no derivable diff.
+        turn: TurnId,
+        /// Which of the three ways this can fail.
+        ///
+        /// Boxed (clippy's own `result_large_err` suggestion, tripped by `NotCaptured`'s
+        /// nested `VcsStatus`, whose `Captured`-shaped payload of three `String`/`ObjectId`
+        /// fields is the single largest thing any `ErrorData` variant carries): every function
+        /// returning `Result<_, RpcError>` — `transport::read_message` today — pays for the
+        /// largest `ErrorData` variant on every call, so one oversized variant taxes every
+        /// other error path. `Box<T>` is wire-transparent both ways: `serde`'s blanket impl
+        /// serializes/deserializes through it exactly as if it were `T`, and `ts-rs`'s
+        /// `impl<T: TS> TS for Box<T>` emits the identical TypeScript type — the boxing is a
+        /// Rust-side layout fact, invisible on the wire.
+        reason: Box<NoSnapshotReason>,
+    },
+}
+
+/// Why `turn/diff` could not derive a diff for the named turn (docs/design/diffs.md §5.5).
+/// Exhaustive matches, no `_` arm (Global Constraint 18 of diffs-plan.md): a new reason must be
+/// a compile error everywhere this type is matched.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, TS)]
+#[serde(tag = "reason", rename_all = "snake_case")]
+pub enum NoSnapshotReason {
+    /// The turn has no `WorkspaceSnapshotted` event at all.
+    NoSuchTurn,
+    /// The turn's `WorkspaceSnapshotted` event was recorded, but its status was not
+    /// `Captured` — carries the honest label instead (diffs.md §3).
+    NotCaptured {
+        /// What happened instead of a capture.
+        status: VcsStatus,
+    },
+    /// `git` reports the objects the event named are gone — the refs were deleted or expired
+    /// after capture (docs/design/diffs.md §4.1's named cost).
+    RefsMissing,
 }
 
 impl ErrorData {
     /// The number of members in the closed set (web-client-plan.md Task 10/11 coordinator
     /// addendum item 5's kinds.ts census mandate).
-    pub const VARIANTS: usize = 14;
+    pub const VARIANTS: usize = 15;
 
     /// The wire discriminant of every member, in declaration order — the `#[serde(tag =
     /// "kind")]` value each variant serializes as.
@@ -182,6 +227,7 @@ impl ErrorData {
         "no_active_turn",
         "steer_rejected",
         "unknown_blob",
+        "no_snapshot",
     ];
 
     /// The wire discriminant of this value. Exhaustive match, no `_` arm.
@@ -201,6 +247,7 @@ impl ErrorData {
             ErrorData::NoActiveTurn { .. } => "no_active_turn",
             ErrorData::SteerRejected { .. } => "steer_rejected",
             ErrorData::UnknownBlob { .. } => "unknown_blob",
+            ErrorData::NoSnapshot { .. } => "no_snapshot",
         }
     }
 }
@@ -262,6 +309,11 @@ mod error_data_census_tests {
             ErrorData::UnknownBlob {
                 hash: BlobHash::new("h"),
             },
+            ErrorData::NoSnapshot {
+                session: SessionId::new("s"),
+                turn: TurnId(0),
+                reason: Box::new(NoSnapshotReason::NoSuchTurn),
+            },
         ];
         let kinds: Vec<&'static str> = values.iter().map(ErrorData::kind).collect();
         assert_eq!(kinds, ErrorData::NAMES);
@@ -320,6 +372,10 @@ impl ErrorData {
             ErrorData::UnknownSeq { .. } | ErrorData::NoActiveTurn { .. } => codes::NOT_FOUND,
             ErrorData::SteerRejected { .. } => codes::STEER_REJECTED,
             ErrorData::UnknownBlob { .. } => codes::NOT_FOUND,
+            // Task 8 (diffs-plan.md), diffs.md §5.5: no new numeric code — same charter as
+            // `UnknownSeq`/`UnknownBlob`, "the session exists; the thing asked for inside it
+            // does not".
+            ErrorData::NoSnapshot { .. } => codes::NOT_FOUND,
         }
     }
 }
@@ -460,6 +516,13 @@ mod tests {
             ErrorData::UnknownBlob {
                 hash: BlobHash::new("abc123"),
             },
+            ErrorData::NoSnapshot {
+                session: sample_session(),
+                turn: TurnId(2),
+                reason: Box::new(NoSnapshotReason::NotCaptured {
+                    status: VcsStatus::NoRepository,
+                }),
+            },
         ]
     }
 
@@ -568,6 +631,17 @@ mod tests {
         assert_eq!(
             ErrorData::UnknownBlob {
                 hash: BlobHash::new("abc123"),
+            }
+            .code(),
+            -32008
+        );
+        // Task 8 (diffs-plan.md): `NoSnapshot` reuses the existing `NOT_FOUND` category — same
+        // charter as `UnknownSeq`/`UnknownBlob`, deliberately not a new code (diffs.md §5.5).
+        assert_eq!(
+            ErrorData::NoSnapshot {
+                session: sample_session(),
+                turn: TurnId(2),
+                reason: Box::new(NoSnapshotReason::RefsMissing),
             }
             .code(),
             -32008
@@ -837,6 +911,14 @@ mod tests {
                     hash: BlobHash::new("abc123"),
                 },
             ),
+            (
+                "no_snapshot",
+                ErrorData::NoSnapshot {
+                    session: sample_session(),
+                    turn: TurnId(2),
+                    reason: Box::new(NoSnapshotReason::NoSuchTurn),
+                },
+            ),
         ];
 
         for (expected_tag, data) in &expected_tags {
@@ -882,5 +964,44 @@ mod tests {
         );
         let round_tripped: ErrorData = serde_json::from_str(&value.to_string()).unwrap();
         assert_eq!(round_tripped, rejected);
+    }
+
+    /// Task 8 (diffs-plan.md) test 3: `NoSnapshot` serializes under `"kind": "no_snapshot"`
+    /// and round-trips carrying every `NoSnapshotReason` variant, `NotCaptured`'s nested
+    /// `VcsStatus` included.
+    #[test]
+    fn no_snapshot_serializes_under_no_snapshot_kind_and_round_trips_every_reason() {
+        let reasons = vec![
+            NoSnapshotReason::NoSuchTurn,
+            NoSnapshotReason::NotCaptured {
+                status: VcsStatus::GitUnavailable {
+                    detail: "git not on PATH".to_string(),
+                },
+            },
+            NoSnapshotReason::RefsMissing,
+        ];
+
+        for reason in reasons {
+            let data = ErrorData::NoSnapshot {
+                session: sample_session(),
+                turn: TurnId(4),
+                reason: Box::new(reason.clone()),
+            };
+            let value = serde_json::to_value(&data).unwrap();
+            assert_eq!(
+                value.get("kind").and_then(|v| v.as_str()),
+                Some("no_snapshot"),
+                "expected kind: \"no_snapshot\" in {value}"
+            );
+            let round_tripped: ErrorData = serde_json::from_value(value).unwrap();
+            assert_eq!(round_tripped, data);
+            match round_tripped {
+                ErrorData::NoSnapshot {
+                    reason: round_tripped_reason,
+                    ..
+                } => assert_eq!(*round_tripped_reason, reason),
+                other => panic!("wrong variant: {other:?}"),
+            }
+        }
     }
 }

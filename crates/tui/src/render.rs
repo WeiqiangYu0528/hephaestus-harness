@@ -248,6 +248,7 @@ pub fn capability_tag(capability: Capability) -> &'static str {
         Capability::Compaction => "compaction",
         Capability::Models => "models",
         Capability::Blobs => "blobs",
+        Capability::Diffs => "diffs",
     }
 }
 
@@ -769,6 +770,14 @@ pub fn render_error(error: &RpcError, current_session: Option<&str>) -> Vec<Line
         ErrorData::UnknownBlob { hash } => vec![
             header(error.code, "unknown_blob"),
             detail(format!("hash: {}", hash.as_str())),
+        ],
+        // diffs-plan.md Task 8: no TUI diff view lands with this task (diffs.md §7 predicts
+        // zero `crates/tui/` lines from the panel itself), but `ErrorData` is exhaustive over
+        // every wire kind regardless of which client issues the method — the REPL's
+        // conformance-tool stance, kept here too.
+        ErrorData::NoSnapshot { turn, reason, .. } => vec![
+            header(error.code, "no_snapshot"),
+            detail(format!("turn {}: {reason:?}", turn.0)),
         ],
     }
 }
@@ -2229,6 +2238,14 @@ mod tests {
                 ErrorData::UnknownSeq {
                     session: SessionId::new("s1"),
                     seqs: vec![Seq(3)],
+                },
+                "m",
+            ),
+            RpcError::from_data(
+                ErrorData::NoSnapshot {
+                    session: SessionId::new("s1"),
+                    turn: TurnId(0),
+                    reason: Box::new(hephaestus_protocol::NoSnapshotReason::NoSuchTurn),
                 },
                 "m",
             ),

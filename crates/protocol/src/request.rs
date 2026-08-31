@@ -11,7 +11,7 @@ use ts_rs::TS;
 
 use hephaestus_events::{
     ApprovalDecision, BlobHash, CompactionStrategy, ContentBlock, DrainMode, EventBody, ParentLink,
-    Seq, SessionEndReason, SessionId, SteerChannel, SurfaceRange, Timestamp,
+    Seq, SessionEndReason, SessionId, SteerChannel, SurfaceRange, Timestamp, TurnId,
 };
 
 use crate::rpc::{ApprovalId, Capability};
@@ -166,6 +166,20 @@ pub enum Request {
         /// The session to interrupt.
         session: SessionId,
     },
+    /// Renders a turn's workspace diff, derived on demand from the two object ids its
+    /// `WorkspaceSnapshotted` event names (docs/design/diffs.md §5.1/§5.2). Answers
+    /// `Response::TurnDiff` on success, `ErrorData::NoSnapshot` when no diff can be derived.
+    #[serde(rename = "turn/diff")]
+    TurnDiff {
+        /// The session the turn belongs to.
+        session: SessionId,
+        /// The turn whose diff is requested.
+        turn: TurnId,
+        /// Restrict to these repository-relative paths. Empty means every path in the
+        /// manifest. Present in v1 because it is the escape hatch for a change set too large
+        /// to return whole (diffs.md §5.6), not because a UI ships path filtering.
+        paths: Vec<String>,
+    },
     /// Compacts a range of a session's history.
     #[serde(rename = "turn/compact")]
     Compact {
@@ -254,6 +268,7 @@ impl Request {
             Request::ListModels {} => Some(Capability::Models),
             Request::SubmitTurn { .. } => Some(Capability::TurnExecution),
             Request::Steer { .. } | Request::Interrupt { .. } => Some(Capability::Steering),
+            Request::TurnDiff { .. } => Some(Capability::Diffs),
             Request::Compact { .. } => Some(Capability::Compaction),
             Request::ApprovalResponse { .. } => Some(Capability::Approvals),
             Request::PutBlob { .. } | Request::GetBlob { .. } => Some(Capability::Blobs),
@@ -288,6 +303,7 @@ impl Request {
             Request::SubmitTurn { session, .. } => Some(session),
             Request::Steer { session, .. } => Some(session),
             Request::Interrupt { session } => Some(session),
+            Request::TurnDiff { session, .. } => Some(session),
             Request::Compact { session, .. } => Some(session),
             Request::ApprovalResponse { .. } => None,
             // Neither names a session: a blob is content-addressed, not session-scoped — the
@@ -316,6 +332,7 @@ impl Request {
             Request::SubmitTurn { .. } => "turn/submit",
             Request::Steer { .. } => "turn/steer",
             Request::Interrupt { .. } => "turn/interrupt",
+            Request::TurnDiff { .. } => "turn/diff",
             Request::Compact { .. } => "turn/compact",
             Request::ApprovalResponse { .. } => "approval/respond",
             Request::PutBlob { .. } => "blob/put",
@@ -344,6 +361,7 @@ impl Request {
         "turn/submit",
         "turn/steer",
         "turn/interrupt",
+        "turn/diff",
         "turn/compact",
         "approval/respond",
         "blob/put",
@@ -488,6 +506,14 @@ mod tests {
                 "turn/interrupt",
             ),
             (
+                Request::TurnDiff {
+                    session: SessionId::new("s1"),
+                    turn: TurnId(0),
+                    paths: vec!["src/lib.rs".to_string()],
+                },
+                "turn/diff",
+            ),
+            (
                 Request::Compact {
                     session: SessionId::new("s1"),
                     range: SurfaceRange::new(StepId::new(0, 0), StepId::new(0, 3)).unwrap(),
@@ -520,7 +546,7 @@ mod tests {
     #[test]
     fn every_request_variant_round_trips() {
         let variants = all_variants();
-        assert_eq!(variants.len(), 20, "Request has 20 variants");
+        assert_eq!(variants.len(), 21, "Request has 21 variants");
         let requests: Vec<Request> = variants.into_iter().map(|(r, _)| r).collect();
         let json = serde_json::to_string(&requests).unwrap();
         let round_tripped: Vec<Request> = serde_json::from_str(&json).unwrap();
@@ -624,9 +650,20 @@ mod tests {
             .capability(),
             Some(Capability::Blobs)
         );
+        assert_eq!(
+            Request::TurnDiff {
+                session: SessionId::new("s1"),
+                turn: TurnId(0),
+                paths: vec![],
+            }
+            .capability(),
+            Some(Capability::Diffs)
+        );
 
         // Every other method lands in the served set (docs/design/server-crate.md §5.3):
-        // `Sessions`, `Append`, `EventStream`, `Projection`, `Models`, `Blobs`.
+        // `Sessions`, `Append`, `EventStream`, `Projection`, `Models`, `Blobs`, `Diffs`
+        // (diffs.md §5.3 — served in BOTH splits, unconditionally, joining `Models` and
+        // `Blobs` as the third such capability).
         let served: BTreeSet<Capability> = [
             Capability::Sessions,
             Capability::Append,
@@ -634,6 +671,7 @@ mod tests {
             Capability::Projection,
             Capability::Models,
             Capability::Blobs,
+            Capability::Diffs,
         ]
         .into_iter()
         .collect();

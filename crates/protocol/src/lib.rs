@@ -105,17 +105,22 @@ pub use view::*;
 /// event-vocabulary change is itself a protocol change even though neither `Request` nor
 /// `Notification` gains a variant here. §7 predicts a second bump to 12 when Task 8 lands
 /// `turn/diff` in its own commit — this bump lands alone, per §6.2's one-bump-per-commit rule.
-pub const PROTOCOL_VERSION: u32 = 11;
+///
+/// 11 -> 12 (diffs-plan.md Task 8, docs/design/diffs.md §7, Global Constraint 14, the second of
+/// the two predicted bumps): `Request::TurnDiff` (`turn/diff`), `Response::TurnDiff`,
+/// `Capability::Diffs` (served in both splits), and `ErrorData::NoSnapshot`/`NoSnapshotReason`.
+/// A client built before this change has no arm for the method, no `Diffs` capability to check
+/// before calling it, and no way to decode `NoSnapshot`'s typed `data`.
+pub const PROTOCOL_VERSION: u32 = 12;
 
 #[cfg(test)]
 mod tests {
     #[test]
-    fn protocol_version_is_eleven() {
-        // `PROTOCOL_VERSION` is a wire fact, not an implementation detail. This bump (10 -> 11,
-        // `JournalEvent::WorkspaceSnapshotted` riding the wire inside `EventBody` --
-        // diffs-plan.md Task 6, docs/design/diffs.md §7) was deliberate: a client built before
-        // this change has no arm for the new `JournalEvent` variant inside a `stream/event` it
-        // decodes.
-        assert_eq!(crate::PROTOCOL_VERSION, 11);
+    fn protocol_version_is_twelve() {
+        // `PROTOCOL_VERSION` is a wire fact, not an implementation detail. This bump (11 -> 12,
+        // `turn/diff` + `Capability::Diffs` + `ErrorData::NoSnapshot` -- diffs-plan.md Task 8,
+        // docs/design/diffs.md §7) was deliberate: a client built before this change has no arm
+        // for any of the three.
+        assert_eq!(crate::PROTOCOL_VERSION, 12);
     }
 }

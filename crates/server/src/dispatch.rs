@@ -1512,6 +1512,47 @@ impl Server {
                 // §6.4.4 — the TUI's Esc handler treats the typed error as its no-op).
                 emit(error_data(Some(id), ErrorData::NoActiveTurn { session }));
             }
+
+            // diffs-plan.md Task 8/Task 9 split: `Capability::Diffs` (diffs.md §5.3) is served
+            // in BOTH capability splits UNCONDITIONALLY — Task 8's own text requires it, and it
+            // is a fact about the BUILD ("this binary has the `vcs` crate linked"), not about
+            // whether `route` has a real handler for the method yet. That means, unlike
+            // `Compact` two arms below, `handle_emit`'s capability gate never intercepts
+            // `turn/diff` — `self.capabilities.serves(Capability::Diffs)` is true the moment
+            // Task 8 lands, so every real `Server` reaches this arm.
+            //
+            // The real handler — read the turn's `WorkspaceSnapshotted` event, distinguish
+            // `NoSuchTurn`/`NotCaptured`/`RefsMissing` from an honest `git diff`, and answer
+            // `ErrorData::NoSnapshot` or `Response::TurnDiff` accordingly — is Task 9's, not
+            // this one's, and it needs a real event to inspect. Two dishonest shortcuts were
+            // considered and rejected here:
+            //   - `ErrorData::NoSnapshot { reason: NoSuchTurn, .. }` for every request: this
+            //     would be Task 9's own answer for a genuinely turn-less request, fabricated
+            //     for every OTHER case too (a captured turn would get the same lie).
+            //   - `ErrorData::NotYetServed { capability: Capability::Diffs }`: this is the
+            //     established "this build doesn't serve that yet" shape (see `Compact` below),
+            //     but reusing it here would be a structural lie of its own — the capability
+            //     negotiation this very request passed already told the client `Diffs` IS
+            //     served, and `NotYetServed`'s only other producer (`handle_emit`'s gate)
+            //     would refuse to emit it for exactly that reason.
+            // The honest minimal stub is JSON-RPC's own generic, UNTYPED application failure
+            // (`codes::INTERNAL_ERROR`, `data: None`): it makes no structured claim about the
+            // turn, the session, or the capability — because nothing has actually been checked
+            // yet — and it says so in `message`. Task 9 replaces this whole arm.
+            Request::TurnDiff { session, turn, .. } => {
+                let _ = (&session, &turn);
+                emit(error_frame(
+                    Some(id),
+                    RpcError {
+                        code: hephaestus_protocol::codes::INTERNAL_ERROR,
+                        message: "turn/diff has no dispatch handler in this build yet \
+                                  (diffs-plan.md Task 9 lands it)"
+                            .to_string(),
+                        data: None,
+                    },
+                ));
+            }
+
             Request::ApprovalResponse { approval, .. } => {
                 // No approval is pending while idle (the wait-loop registry is Task 10's
                 // `ChannelApprover`, and it only ever holds an entry while a turn blocks in
@@ -2515,8 +2556,10 @@ fn store_error(
 }
 
 /// Builds a `ServerMessage::Response` from an envelope-level `RpcError` (no typed `data`) —
-/// used only by the client-notification (`id: None`) refusal in `handle`. Every dispatch-layer
-/// error, by contrast, carries `data: Some(..)` via `error_data` above.
+/// used by the client-notification (`id: None`) refusal in `handle`, and, since diffs-plan.md
+/// Task 8, by `route`'s temporary `Request::TurnDiff` stub (that arm's own doc explains why a
+/// typed `ErrorData` would be dishonest there until Task 9 lands the real handler). Every other
+/// dispatch-layer error carries `data: Some(..)` via `error_data` above.
 fn error_frame(id: Option<RequestId>, err: RpcError) -> ServerMessage {
     ServerMessage::Response(JsonRpcResponse {
         jsonrpc: JsonRpcVersion,
@@ -2656,7 +2699,10 @@ fn request_carries_image(request: &Request) -> bool {
         // and `GetBlob.hash` is a `BlobHash`. Pasting an image is `blob/put`'s whole job, not
         // something this gate needs to intercept.
         | Request::PutBlob { .. }
-        | Request::GetBlob { .. } => false,
+        | Request::GetBlob { .. }
+        // `TurnDiff` carries `session`, `turn`, and `paths: Vec<String>` — no `ContentBlock`
+        // anywhere in its shape (diffs-plan.md Task 8).
+        | Request::TurnDiff { .. } => false,
     }
 }
 
@@ -2725,6 +2771,15 @@ fn describe(data: &ErrorData) -> String {
              configured {configured:?}"
         ),
         ErrorData::UnknownBlob { hash } => format!("unknown blob {hash:?}"),
+        // Task 8 (diffs-plan.md): forced by the exhaustive match, same as `NoActiveTurn`/
+        // `SteerRejected` above — no dispatch path constructs this variant yet (Task 9 lands
+        // the real `turn/diff` handler; this crate's own Task 8 stub answers a plain, untyped
+        // `RpcError` via `error_frame`, never `ErrorData::NoSnapshot`).
+        ErrorData::NoSnapshot {
+            session,
+            turn,
+            reason,
+        } => format!("session {session:?}, turn {turn:?}: no snapshot ({reason:?})"),
     }
 }
 

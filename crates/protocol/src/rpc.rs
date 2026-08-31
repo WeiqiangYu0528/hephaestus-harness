@@ -274,6 +274,12 @@ pub enum Capability {
     /// affordance — paste an image — across two capability checks, so a client could not grey
     /// out one button with one test.
     Blobs,
+    /// `turn/diff` (diffs-plan.md Task 8, diffs.md §5.3). Served in BOTH splits, unconditionally
+    /// — the same standing as `Models` and `Blobs`: the test it passes is "a build with the
+    /// `vcs` crate linked, i.e. every build", not anything about the control inbox. `turn/diff`
+    /// reads two object ids out of a stored event and shells out to `git`; a bare `Server::new`
+    /// answers it as honestly as a `Server::with_controls` can.
+    Diffs,
 }
 
 impl Capabilities {
@@ -318,6 +324,9 @@ impl Capabilities {
                 // `blobs` table (i.e. any build, since `DB_SCHEMA_VERSION` fails closed) can
                 // serve them.
                 Capability::Blobs,
+                // `Diffs` (diffs.md §5.3, diffs-plan.md Task 8): served in BOTH splits — a
+                // build with the `vcs` crate linked, i.e. every build, can serve `turn/diff`.
+                Capability::Diffs,
             ],
             not_yet_served: vec![
                 Capability::Steering,
@@ -355,6 +364,9 @@ impl Capabilities {
                 // `Blobs` (Task 15): served in BOTH splits, same reasoning as
                 // `v1_without_loop`'s copy of this comment.
                 Capability::Blobs,
+                // `Diffs` (diffs.md §5.3, diffs-plan.md Task 8): served in BOTH splits, same
+                // reasoning as `v1_without_loop`'s copy of this comment.
+                Capability::Diffs,
             ],
             not_yet_served: vec![Capability::Compaction],
         }
@@ -620,6 +632,7 @@ mod tests {
                 Capability::TurnExecution,
                 Capability::Models,
                 Capability::Blobs,
+                Capability::Diffs,
             ]
         );
         assert_eq!(
@@ -642,6 +655,7 @@ mod tests {
             Capability::Compaction,
             Capability::Models,
             Capability::Blobs,
+            Capability::Diffs,
         ]
         .into_iter()
         .collect();
@@ -713,6 +727,10 @@ mod tests {
                 caps.serves(Capability::Blobs),
                 "Blobs must be served in every split"
             );
+            assert!(
+                caps.serves(Capability::Diffs),
+                "Diffs must be served in every split"
+            );
             let served: BTreeSet<Capability> = caps.served.iter().copied().collect();
             let not_yet: BTreeSet<Capability> = caps.not_yet_served.iter().copied().collect();
             assert!(served.is_disjoint(&not_yet));
@@ -743,6 +761,39 @@ mod tests {
             universe(&with),
             universe(&without),
             "both splits must partition the same capability universe, Blobs included"
+        );
+
+        for caps in [&with, &without] {
+            let served: BTreeSet<Capability> = caps.served.iter().copied().collect();
+            let not_yet: BTreeSet<Capability> = caps.not_yet_served.iter().copied().collect();
+            assert!(served.is_disjoint(&not_yet));
+        }
+    }
+
+    /// Task 8 (diffs-plan.md), same discipline as `blobs_capability_is_served_in_both_splits_
+    /// and_the_splits_still_partition`: `Diffs` is served in both splits (diffs.md §5.3), and
+    /// `Diffs` never appears in `not_yet_served` in either split.
+    #[test]
+    fn diffs_capability_is_served_in_both_splits_and_never_not_yet_served() {
+        let with = Capabilities::v1_with_controls();
+        let without = Capabilities::v1_without_loop();
+
+        assert!(with.serves(Capability::Diffs));
+        assert!(without.serves(Capability::Diffs));
+        assert!(!with.not_yet_served.contains(&Capability::Diffs));
+        assert!(!without.not_yet_served.contains(&Capability::Diffs));
+
+        let universe = |caps: &Capabilities| -> BTreeSet<Capability> {
+            caps.served
+                .iter()
+                .chain(caps.not_yet_served.iter())
+                .copied()
+                .collect()
+        };
+        assert_eq!(
+            universe(&with),
+            universe(&without),
+            "both splits must partition the same capability universe, Diffs included"
         );
 
         for caps in [&with, &without] {

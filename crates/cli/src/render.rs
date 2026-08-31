@@ -537,6 +537,7 @@ fn capability_tag(c: Capability) -> &'static str {
         Capability::Compaction => "compaction",
         Capability::Models => "models",
         Capability::Blobs => "blobs",
+        Capability::Diffs => "diffs",
     }
 }
 
@@ -719,6 +720,16 @@ pub fn render_error(err: &RpcError, session: Option<&str>) -> String {
                 "{ERR}{} unknown_blob\n   hash: {}\n",
                 err.code,
                 hash.as_str()
+            )
+        }
+        // diffs-plan.md Task 8: the REPL is the conformance tool (cli-crate.md §4.1) and
+        // pins every wire kind regardless of whether any built-in command issues `turn/diff`
+        // yet — no REPL verb lands with this task (web-client.md §10.4's ruling: "the REPL
+        // gains no diff command here").
+        ErrorData::NoSnapshot { turn, reason, .. } => {
+            format!(
+                "{ERR}{} no_snapshot\n   turn {}: {reason:?}\n",
+                err.code, turn.0
             )
         }
     }

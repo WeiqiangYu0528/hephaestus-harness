@@ -4,8 +4,8 @@ use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
 use hephaestus_events::{
-    BlobHash, Event, ParentLink, Seq, SessionId, SteerChannel, SteerItemId, StepId, Timestamp,
-    ToolCallId, TurnEndReason, TurnId,
+    BlobHash, Event, ObjectId, ParentLink, Seq, SessionId, SteerChannel, SteerItemId, StepId,
+    Timestamp, ToolCallId, TurnEndReason, TurnId,
 };
 
 use crate::rpc::{ApprovalId, Capabilities};
@@ -214,12 +214,37 @@ pub enum Response {
         /// The image, base64 (standard alphabet, padded) — the same encoding `blob/put` accepts.
         data: String,
     },
+    /// Answers `turn/diff` (docs/design/diffs.md §5.2).
+    TurnDiff {
+        /// The session the turn belongs to.
+        session: SessionId,
+        /// The turn whose diff this is.
+        turn: TurnId,
+        /// The baseline commit object id.
+        base: ObjectId,
+        /// The head commit object id.
+        head: ObjectId,
+        /// The unified diff, raw. Never post-processed by the client (web-client.md §11.1
+        /// item 3).
+        text: String,
+        /// `true` when whole files were dropped to fit `MAX_DIFF_BYTES`. The text is still a
+        /// VALID unified diff (diffs.md §5.6).
+        truncated: bool,
+        /// Files dropped by truncation. `0` unless `truncated`.
+        omitted_files: u32,
+        /// The full render's byte length, so a client can say how much it is not showing.
+        ///
+        /// `#[ts(type = "number")]` (bigint settlement, same reasoning as
+        /// `BlobStored::size`).
+        #[ts(type = "number")]
+        total_bytes: u64,
+    },
 }
 
 impl Response {
     /// The number of members in the closed set (web-client-plan.md Task 10/11 coordinator
     /// addendum item 5's kinds.ts census mandate).
-    pub const VARIANTS: usize = 18;
+    pub const VARIANTS: usize = 19;
 
     /// The wire discriminant of every member, in declaration order — the `#[serde(tag =
     /// "type")]` value each variant serializes as. Matches `response_tag_values_are_pinned`'s
@@ -243,6 +268,7 @@ impl Response {
         "models",
         "blob_stored",
         "blob",
+        "turn_diff",
     ];
 
     /// The wire discriminant of this value. Exhaustive match, no `_` arm.
@@ -266,6 +292,7 @@ impl Response {
             Response::Models { .. } => "models",
             Response::BlobStored { .. } => "blob_stored",
             Response::Blob { .. } => "blob",
+            Response::TurnDiff { .. } => "turn_diff",
         }
     }
 }
@@ -480,6 +507,16 @@ mod tests {
                 size: 1234,
                 data: "base64data".to_string(),
             },
+            Response::TurnDiff {
+                session: SessionId::new("s1"),
+                turn: TurnId(0),
+                base: ObjectId::new("0123456789abcdef0123456789abcdef01234567"),
+                head: ObjectId::new("89abcdef0123456789abcdef0123456789abcdef"),
+                text: "diff --git a/f b/f\n".to_string(),
+                truncated: false,
+                omitted_files: 0,
+                total_bytes: 19,
+            },
         ]
     }
 
@@ -516,8 +553,8 @@ mod tests {
         let variants = all_variants();
         assert_eq!(
             variants.len(),
-            17,
-            "Response has 17 variants (Models is exercised separately)"
+            18,
+            "Response has 18 variants (Models is exercised separately)"
         );
         let json = serde_json::to_string(&variants).unwrap();
         let round_tripped: Vec<Response> = serde_json::from_str(&json).unwrap();
@@ -578,6 +615,7 @@ mod tests {
             "approval_recorded",
             "blob_stored",
             "blob",
+            "turn_diff",
         ];
         let variants = all_variants();
         assert_eq!(variants.len(), expected_tags.len());

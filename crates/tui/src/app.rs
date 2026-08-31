@@ -1623,6 +1623,12 @@ impl<W: Write> App<W> {
             // name, not `_`, so a future field addition here is a compile error, not a
             // silent gap.
             Response::SessionDeleted { .. } => {}
+            // diffs-plan.md Task 8 lands `turn/diff` on the wire; no TUI diff view issues the
+            // request (diffs.md §7 predicts zero `crates/tui/` lines from the panel itself —
+            // "No TUI diff view" is a plan ruling, not an oversight). Matched by name, like
+            // `Models`/`BlobStored`/`Blob` above, so a real caller arriving later is a compile
+            // error here, not a silent gap — not a `_` arm.
+            Response::TurnDiff { .. } => {}
         }
     }
 }
