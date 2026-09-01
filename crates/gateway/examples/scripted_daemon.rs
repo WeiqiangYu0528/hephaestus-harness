@@ -26,7 +26,7 @@
 //! ## Flags
 //!
 //! `--db PATH --listen ws://127.0.0.1:PORT [--plan FILE] [--echo] [--protocol-version N]
-//! [--method-log PATH] [--assets DIR]`
+//! [--method-log PATH] [--assets DIR] [--git-init]`
 //!
 //! ## Two flags, wired through deliberate seams (web-client-plan.md Task 2/W4a)
 //!
@@ -51,6 +51,30 @@
 //! `--protocol-version`/`set_reported_protocol_version` above, minus the flag: nothing about
 //! WHICH bundle this example would serve is configurable beyond `--assets` already being that
 //! knob.
+//!
+//! ## `--git-init` (diffs-plan.md Task 13)
+//!
+//! A bare flag, no value. When present, this process `git init`s its own working directory
+//! (`std::env::current_dir()` — the same `cwd` that becomes `SessionConfig.cwd` and therefore
+//! `hephaestus_vcs`'s snapshot root, diffs.md §2.3) and configures a fixed fixture identity in
+//! it, before the listener starts accepting. This is what lets `web/tests/e2e/diff.spec.ts`
+//! drive a turn whose scripted `write` tool call lands in a REAL repository, so
+//! `WorkspaceSnapshotted` captures `Captured` rather than `NoRepository`.
+//!
+//! This is plumbing for the example only, not a `hephaestus-vcs` call: `crates/gateway` does
+//! not depend on `vcs` (`ALLOWED["gateway"]` names `server`/`protocol`/`events` only — a `vcs`
+//! edge would be a `check_boundaries.py` failure), so `init_fixture_repo` below shells out to
+//! the `git` binary directly via `std::process::Command`, exactly the way `crates/vcs`'s own
+//! test fixtures (`crates/vcs/src/git.rs`'s `init_repo`) `git init` a fixture directory — the
+//! difference is only that this file has no `Git::run` of its own to reuse, since it never
+//! links the crate that owns one.
+//!
+//! The identity this configures (`git config user.name`/`user.email`) is never read by a
+//! capture: `hephaestus_vcs::git::Git::run` overrides `GIT_AUTHOR_*`/`GIT_COMMITTER_*` via env
+//! on every invocation it makes (diffs.md §2.7), unconditionally. It exists only so an ordinary
+//! `git log`/`git commit` a human runs by hand against this fixture (e.g. while debugging a
+//! failing e2e run locally) does not immediately hit git's own "Please tell me who you are"
+//! refusal.
 
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
@@ -105,6 +129,7 @@ fn run(args: &[String]) -> Result<(), String> {
         None => None,
     };
     let method_log_path = flag_value(args, "--method-log").map(PathBuf::from);
+    let git_init = has_flag(args, "--git-init");
 
     if echo == plan_path.is_some() {
         return Err("exactly one of --echo or --plan FILE is required".to_string());
@@ -122,6 +147,10 @@ fn run(args: &[String]) -> Result<(), String> {
         .map_err(|e| format!("resolving the current directory: {e}"))?
         .canonicalize()
         .map_err(|e| format!("canonicalizing the current directory: {e}"))?;
+    if git_init {
+        init_fixture_repo(&cwd)?;
+    }
+
     let db_abs = absolute_path(&cwd, Path::new(&db));
     let state_dir = resolve_state_dir()?;
 
@@ -217,6 +246,39 @@ fn method_log_observer(path: PathBuf) -> Result<impl Fn(&str) + Send + Sync + 's
         let _ = writeln!(file, "{method}");
         let _ = file.flush();
     })
+}
+
+/// `--git-init`'s implementation (this file's own header doc has the full rationale): `git
+/// init`s `dir` and configures a fixed fixture identity. Fails loudly (never silently) — a
+/// broken fixture repository must not quietly downgrade every turn's capture to
+/// `VcsStatus::NoRepository`, which would make `diff.spec.ts`'s "real repository" flow pass for
+/// the wrong reason.
+fn init_fixture_repo(dir: &Path) -> Result<(), String> {
+    run_git(dir, &["init", "--quiet"])?;
+    run_git(dir, &["config", "user.name", "Hephaestus Fixture"])?;
+    run_git(dir, &["config", "user.email", "fixture@localhost"])?;
+    Ok(())
+}
+
+/// One `git` invocation for fixture setup only — never on the hot path a real capture takes
+/// (that path is entirely `hephaestus_vcs::git::Git::run`'s, which this file does not, and may
+/// not, call: see `init_fixture_repo`'s doc for why this crate has no such function to reuse).
+fn run_git(dir: &Path, args: &[&str]) -> Result<(), String> {
+    let output = std::process::Command::new("git")
+        .current_dir(dir)
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .map_err(|e| format!("spawning `git {}` in {}: {e}", args.join(" "), dir.display()))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(format!(
+            "`git {}` in {} failed: {stderr}",
+            args.join(" "),
+            dir.display()
+        ));
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------------------

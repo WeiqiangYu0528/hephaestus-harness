@@ -1,0 +1,24 @@
+{
+  "turns": [
+    {
+      "steps": [
+        {
+          "blocks": ["Writing the file", " now."],
+          "tool_calls": [
+            {
+              "id": "c1",
+              "name": "write",
+              "args": { "path": "hello.txt", "content": "hello from the diffs e2e test\n" }
+            }
+          ],
+          "stop_reason": "tool_use"
+        },
+        {
+          "blocks": ["Done -- wrote hello.txt."],
+          "stop_reason": "end_turn"
+        }
+      ],
+      "when_exhausted": "panic"
+    }
+  ]
+}

@@ -164,6 +164,13 @@ export interface DaemonHandle {
   readonly secret: string;
   readonly dbPath: string;
   readonly stateDir: string;
+  /** The daemon PROCESS's own working directory -- `std::env::current_dir()` on the Rust side,
+   * which becomes `SessionConfig.cwd` and therefore `hephaestus_vcs`'s snapshot root (diffs.md
+   * §2.3). `REPO_ROOT` unless `spawnDaemon` was given a `workspace` option (diffs-plan.md Task
+   * 13), in which case it is a fresh, per-call temp directory -- never this actual monorepo
+   * checkout, which is itself a git repository and must never receive a scripted turn's real
+   * filesystem writes. */
+  readonly cwd: string;
   /** `--method-log PATH`'s destination (web-client-plan.md Task 18, layer 2), or `null` when
    * `spawnDaemon` was not asked for one -- `crates/gateway/examples/scripted_daemon.rs`'s own
    * `method_log_observer` records every method a real admitted connection's reader thread
@@ -202,6 +209,22 @@ export async function spawnDaemon(options?: {
    * `methodLogPath: null`) -- this is opt-in, not a default every spec now pays a file-IO cost
    * for. */
   readonly methodLog?: boolean;
+  /** diffs-plan.md Task 13's own small necessary widening of this file (not named in that
+   * task's file list, same shape as `echo`'s and `methodLog`'s own additions above, each a
+   * prior task's "own small necessary widening" for a flow this fixture had no other way to
+   * reach): overrides the daemon PROCESS's own cwd away from `REPO_ROOT`.
+   *
+   * `REPO_ROOT` -- this actual monorepo checkout -- IS a git repository, so `diff.spec.ts`'s
+   * real-repository flow (a scripted `write` tool call, which must land somewhere disposable)
+   * cannot run there without dropping real files into this checkout. Both variants below mint a
+   * fresh, per-call temp directory instead (never shared, never `REPO_ROOT`):
+   *
+   * - `"git"`: also passes `--git-init` (Task 13's own `scripted_daemon` mode), so the fresh
+   *   directory is a real repository by the time the daemon's first turn runs.
+   * - `"plain"`: mints the same kind of fresh directory but leaves it as an ordinary,
+   *   non-git directory -- `diff.spec.ts`'s own `NoRepository` flow, proving the honesty state
+   *   renders correctly, not merely that `REPO_ROOT` (this checkout) happens to be a repo. */
+  readonly workspace?: "git" | "plain";
 }): Promise<DaemonHandle> {
   const plan = options?.plan ?? DEFAULT_PLAN;
   const echo = options?.echo ?? false;
@@ -209,8 +232,17 @@ export async function spawnDaemon(options?: {
   const stateDir = uniqueTempPath("state", "dir");
   mkdirSync(stateDir, { recursive: true });
   const methodLogPath = options?.methodLog === true ? uniqueTempPath("method-log", "log") : null;
+  const workspace = options?.workspace;
+  const workspaceDir = workspace !== undefined ? uniqueTempPath(`workspace-${workspace}`, "dir") : null;
+  if (workspaceDir !== null) {
+    mkdirSync(workspaceDir, { recursive: true });
+  }
+  const daemonCwd = workspaceDir ?? REPO_ROOT;
 
   const modeArgs = echo ? ["--echo"] : ["--plan", plan];
+  if (workspace === "git") {
+    modeArgs.push("--git-init");
+  }
   const args = ["--db", dbPath, "--listen", "ws://127.0.0.1:0", ...modeArgs];
   if (options?.protocolVersion !== undefined) {
     args.push("--protocol-version", String(options.protocolVersion));
@@ -220,7 +252,7 @@ export async function spawnDaemon(options?: {
   }
 
   let child = spawn(SCRIPTED_DAEMON_BINARY, args, {
-    cwd: REPO_ROOT,
+    cwd: daemonCwd,
     env: { ...process.env, HEPH_STATE_DIR: stateDir },
     stdio: ["ignore", "pipe", "pipe"],
   });
@@ -239,6 +271,7 @@ export async function spawnDaemon(options?: {
     },
     dbPath,
     stateDir,
+    cwd: daemonCwd,
     methodLogPath,
     async restart() {
       await stopDaemon(child);
@@ -287,7 +320,7 @@ export async function spawnDaemon(options?: {
             ...(methodLogPath !== null ? ["--method-log", methodLogPath] : []),
           ],
           {
-            cwd: REPO_ROOT,
+            cwd: daemonCwd,
             env: { ...process.env, HEPH_STATE_DIR: stateDir },
             stdio: ["ignore", "pipe", "pipe"],
           },
@@ -319,6 +352,13 @@ export async function spawnDaemon(options?: {
       if (methodLogPath !== null) {
         try {
           rmSync(methodLogPath, { force: true });
+        } catch {
+          // Ignored -- see `removeDbAndSiblings`'s own doc for the same rationale.
+        }
+      }
+      if (workspaceDir !== null) {
+        try {
+          rmSync(workspaceDir, { recursive: true, force: true });
         } catch {
           // Ignored -- see `removeDbAndSiblings`'s own doc for the same rationale.
         }
