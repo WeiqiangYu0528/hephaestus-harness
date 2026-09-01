@@ -1,0 +1,1305 @@
+# MCP / Extension Protocol — Design Spec
+
+design.md **2.8** ("*Extension backbone — Subprocess/RPC: one versioned protocol for everything
+external*") and **3.6** ("*extension API … MCP-compatible from the start so every MCP server is
+already a plugin*") have been the entire binding spec for this subsystem since the design table
+was written. `docs/experiments/README.md` carries its hypothesis stub — *"One subprocess/RPC
+contract can serve tools, hooks, and MCP servers without per-surface special cases"* — status
+unfalsified, unbuilt. No line of `crates/protocol` implements it, and
+[diffs.md](diffs.md) §1.3 deliberately refused to route a v1 subsystem through it: *"the extension
+protocol is a deferred experiment with no activation, and routing a v1 subsystem through an
+unbuilt one is how a deferral becomes a dependency."*
+
+This is that subsystem's spec. It is written the other way round from 2.8's prose, and §9 amends
+2.8 and 3.6 to say so honestly.
+
+Parent decision records: **design.md 2.8, 3.6, 1.7** (additions must earn their place), **2.5**
+(the orchestrator owns policy), **2.7** (cache-prefix stability), **3.3** (the six-tool catalog),
+**4.1** (config precedence). Sibling specs, all merged and shipped:
+[tools-crate.md](tools-crate.md) (§1 the no-policy/no-state rule, §2 the `Tool` trait, §3 schema
+authoring, §5 the operations seam — *the* structural precedent for this spec),
+[core-crate.md](core-crate.md) (§6 the gate), [events-crate.md](events-crate.md) (§3 the closed
+surface, §4 journal events, §8.2 the schema version),
+[server-crate.md](server-crate.md) (§5 the JSON-RPC envelope, §6.4 the reader/writer split),
+[gateway-crate.md](gateway-crate.md) (§1.2 the boundary rows, §6.1/§6.3/§6.7 the state directory
+and its permission discipline — the closest structural cousin, a new crate arriving with a
+network edge), [sandbox-crate.md](sandbox-crate.md) (the honesty-label doctrine),
+[diffs.md](diffs.md) (§1 the new-crate argument, §3 the honesty states — the form this document
+follows).
+
+Evidence base, cited by file and section throughout: **`reports/`** — the ten harness
+deep-research reports one directory above this repo — plus the repos themselves.
+
+Status: agreed design, pre-implementation. Decided 2026-09-01.
+
+---
+
+## 0. What this document decides, and what it does not
+
+| Question | Ruled in |
+|---|---|
+| Where the MCP client lives in the crate graph, and which boundary rows change | §1 |
+| What the model actually sees — per-server schemas, or a fixed search/call pair | §2 |
+| Whether an MCP tool's schema is normalized or passed through, and what that costs replay | §2.6, §2.7 |
+| Which transports v1 speaks, and what SSE's absence costs | §3 |
+| Where servers are configured, under what file name, and in which scopes | §4 |
+| When a server process starts, and how a dead one answers | §5 |
+| How an MCP-sourced call is permitted, and where the "allow always" pin lives | §6 |
+| Which MCP primitives v1 supports, and the trigger for each that it does not | §7 |
+| `SCHEMA_VERSION` / `PROTOCOL_VERSION` / `DB_SCHEMA_VERSION` impact | §8 |
+| What design.md 2.8's "one protocol" claim actually means, now that it is buildable | §9 |
+
+**What it does not decide.** Hooks (§7, §9 — they are the *trigger* for the extension protocol
+proper, not part of this slice). Hephaestus as an MCP *server* (openclaw's `openclaw mcp serve`,
+hermes's `mcp_serve.py`, t3code's whole `apps/server/src/mcp/` — a different problem with the same
+protocol, §13 Q9). OAuth (§3.5). Plugins, bundles, or a marketplace. Anything about subagents —
+§10 names the seams the two specs share and writes none of them.
+
+### 0.1 The hypothesis, and what would falsify it
+
+design.md 1.7 makes every capability beyond the v1 cut-line an experiment with a written
+hypothesis. `docs/experiments/README.md`'s stub is the one this spec must answer, and this spec
+**narrows it before testing it** — which is itself a finding, recorded in §9.
+
+> **Hypothesis.** An MCP client can be added to this workspace at a cost of **one** new crate,
+> **one** amended `ALLOWED` row, **zero** new external Rust dependencies in the workspace,
+> **zero** changes to the `Tool` trait, **zero** new protocol methods, **zero** new
+> notifications, **zero** new capabilities, **one** new `JournalEvent` variant, and **zero**
+> change to `DB_SCHEMA_VERSION` — because the cache-prefix invariant (2.7) forces a design in
+> which the *number of model-visible tools is a compile-time constant* no matter how many MCP
+> servers are configured, and that design happens to also be the one four independent harnesses
+> converged on for a different reason (context cost).
+>
+> **Measurement.** (1) The counts above are the pre-registered prediction; each is checkable by
+> `git diff --stat` and by the census constants (`JournalEvent::VARIANTS`, `Request::METHODS`,
+> `Notification::METHODS`, `Capability`'s arm count, `ErrorData::VARIANTS`,
+> `SurfaceEvent::VARIANTS`), and any excess is a recorded gap written up before it is
+> implemented. (2) A real end-to-end flow against a **real MCP server** — a fixture stdio server
+> shipped as `crates/mcp/examples/`, spoken to over real pipes — asserting that a real
+> `mcp_call` reaches it, passes the orchestrator gate as an `Ask`, and returns its real result.
+> (3) The honesty states of §5 are proven, not asserted: a configured-but-dead server is a
+> passing test, not a paragraph. (4) The cache claim is proven by the **existing** golden
+> snapshot test in `crates/tools`: a session with three MCP servers configured and a session
+> with none differ in `Preamble.tools` by exactly two entries, and by zero entries once both
+> have MCP enabled — no matter what the servers expose.
+>
+> **Known before starting.** `SCHEMA_VERSION` must bump 3 → 4, which makes every existing local
+> session unresumable (§8). A server that lies about its own tool definitions between two runs
+> makes re-execution of a logged session diverge, and §2.7 rules that a **non-goal** rather than
+> pretending otherwise. And the model pays one extra round trip — `mcp_search` before
+> `mcp_call` — on its first use of any MCP tool in a session; §2.3 prices that against what it
+> buys.
+
+---
+
+## 1. Where the code lives
+
+### 1.1 The candidates, against the boundary map
+
+`scripts/check_boundaries.py`'s `ALLOWED`/`EXTERNAL` maps are the architecture's enforcement
+mechanism (design.md 4.2), so "where does it live" is answered by asking which row it edits.
+
+| Candidate | What it costs | Verdict |
+|---|---|---|
+| **`tools`** | tools-crate.md §1: the crate "owns **no policy and no state**", every `Tool` is "a zero-sized (or config-free) value", and "*every string this crate puts in front of the model … is a compile-time constant or a pure function of the catalog. Nothing is read from config, env, or a clock.*" An MCP client reads a config file, spawns children, holds live pipes across calls, and its content is runtime data from an unversioned external process. Every one of those is a direct contradiction | **No** — but see §1.2: the *two proxy tools* do belong here, and that is the whole point of §2 |
+| **`core`** | `core` owns the loop and the gate, and is where an MCP-aware `Policy` must live (§6). But `core` "holds no `EventLog`, opens no database" and reaches the world only through seams (`FsOperations`/`ExecOperations`/`Provider`/`confine`). Putting a config loader and a process pool inside it inverts that direction | **Policy owner, not client owner** |
+| **`providers`** | It already owns `ureq` and a blocking transport. But `providers` is *dialect* code for model endpoints, normalizing into the event vocabulary; MCP is not a model endpoint, `Provider`/`ProviderStream` is the wrong trait, and the crate would grow a second unrelated protocol | **No** |
+| **`server`** | `server` already owns everything whose lifetime exceeds a turn — the store, the subscriptions, the ingredients. A server *pool* is a fourth such thing and belongs at that lifetime. But gui.md §3.4 refused to give `server` a third job for exactly this reason, and diffs.md §1.1 held the same line | **Caller and owner of the pool's lifetime, not owner of the protocol** |
+| **New crate** | One deliberate `ALLOWED` row plus one amended one, following the precedent gui.md §3.4 set for `gateway` and diffs.md §1.1 set for `vcs` | **Yes** |
+
+> **Ruling: a new crate, `hephaestus-mcp` (`crates/mcp`), depending on `events` and nothing else.**
+> `ALLOWED["mcp"] = {"events"}` and `EXTERNAL["mcp"] = {"serde", "serde_json", "ureq"}`.
+> `ALLOWED["server"]` gains `"mcp"` (`{"core", "protocol", "events", "vcs", "mcp"}`) and is its
+> only internal consumer — `cli` reaches the config surface through `server`'s re-export, exactly
+> as `crates/cli/src/config.rs` already reaches `AgentConfig` through
+> `hephaestus_server::AgentConfig` rather than through `core`.
+
+**Why `mcp` and not `extension`.** The crate's product is an MCP client. Naming it after the
+protocol it speaks is honest about what shipped; naming it `extension` would claim design.md
+2.8's whole scope on the strength of one third of it, and §9 exists precisely to stop that claim
+from being made silently. When hooks arrive they get their own module or their own crate, argued
+then.
+
+**Why it depends on `events`, when `vcs` and `sandbox` depend on nothing.** This is the one
+place this spec departs from diffs.md §1.1's shape, and it is departed from deliberately.
+
+`vcs` returns plain owned data because its status is consumed by exactly **one** mapper
+(`crates/server/src/vcs_map.rs`) and `vcs` "must remain usable from a test with no log at all."
+`McpStatus` is different on both counts: it is consumed by **three** crates — `tools` at the
+operations seam (§2.5), `core` at the policy (§6.2), `server` at the journal event (§8) — and
+every one of them already depends on `events`. Declaring it three times would mean three
+census-pinned enums and two `vcs_map`-style two-way mapping modules, to protect a boundary that
+does not exist.
+
+The in-repo precedent is explicit and runs the other way. `crates/core/src/approver.rs`'s module
+doc, on reusing `hephaestus_events::ApprovalDecision` rather than defining a core-local twin:
+
+> *"Defining a second, core-local enum with the same shape would only add a conversion step
+> between `Approver::request`'s return value and the event `orchestrator::gate` appends
+> immediately afterward, with no seam it protects."*
+
+That is this situation exactly. `McpStatus`, `McpStage`, `McpToolDigest` and `McpFingerprint`
+are declared **once**, in `events`, and named by `mcp`, `tools`, `core` and `server` alike.
+`events` gains no dependency and no behaviour: it never connects to anything, exactly as it never
+hashes an `ObjectId` and never resolves a `BlobHash`.
+
+### 1.2 What this crate is not
+
+Stated because each is a thing an "MCP" crate in another codebase would own, and each would be a
+defect here:
+
+- **Not a tool.** `crates/mcp` contains no `impl Tool`. The two proxy tools live in `tools`
+  (§2.5) and reach this crate only through the `McpOperations` seam, which `tools` *defines* and
+  `server` *implements* — the identical direction tools-crate.md §5.3 set for `sandbox`
+  ("`sandbox` must not depend on `tools`; a sandboxed `ExecOperations` impl is written in `core`,
+  which depends on both").
+- **Not a policy.** No allow, no deny, no trust, no pin. Every one of those is `core`'s (§6.6),
+  and this crate has **no refusal path of its own** — a deliberate design decision argued in §6.6
+  rather than an omission.
+- **Not a store.** No SQLite, no `rusqlite`, no `DB_SCHEMA_VERSION` participation. The approval
+  pin store is a `server`-owned file (§6.4).
+- **Not async.** CLAUDE.md's no-async invariant applies unchanged. Every call is blocking; the
+  stdio child's timeout is hand-rolled polling, and the deadlock lesson `crates/vcs/src/git.rs`
+  already paid for (stdout and stderr must be drained without waiting on each other) is copied
+  rather than rediscovered. This is what rules out `rmcp` — the crate codex uses — and every
+  other tokio-based Rust MCP client (dossier §5).
+- **Not a second dispatcher.** `crates/mcp` never appends an event, never names a `SurfaceEvent`,
+  never constructs a `ToolOutcome`.
+
+### 1.3 The dependency question — `EXTERNAL["mcp"] = {"serde", "serde_json", "ureq"}`
+
+`check_boundaries.py`'s `EXTERNAL` discipline demands each be argued rather than defaulted.
+
+| Dependency | Argued |
+|---|---|
+| `serde`, `serde_json` | The MCP wire *is* JSON-RPC 2.0 JSON. `serde_json::Map` is `BTreeMap`-backed, which is what makes §2.6's re-serialization deterministic without a `preserve_order` feature — the same property tools-crate.md §3 already leans on |
+| `ureq` | §3's HTTP transport. **Already in the workspace** (`EXTERNAL["providers"]`, pinned `3.4`) with a written justification; this adds a second consumer, not a new tree. Rejected alternative: reaching `providers::Transport` through an `ALLOWED["mcp"] = {"providers"}` edge — `post_sse` is the wrong shape (§3.4 rules SSE out) and it would make the MCP client depend on the model-dialect crate for no shared behaviour |
+| ~~`rmcp`~~ | The reference Rust MCP client, and what codex uses. **Refused**: it is tokio-based, and CLAUDE.md's no-async-runtime invariant is not negotiable per crate (dossier §5). Wrapping it behind a blocking shim would pull a runtime into the workspace to be immediately hidden — the exact shape `gateway` refused when it took blocking `tungstenite` over `tokio-tungstenite` |
+| ~~`sha2`~~ | §6.3's fingerprint is a hash. `sha2` is already `EXTERNAL["server"]`, taken with the argument that this workspace "should not hand-roll a cryptographic primitive". **This crate does not take it**: `mcp` produces the fingerprint's *canonical byte string* (a total, dependency-free serialization) and `server` hashes it with the `sha2` it already has. One crate holds the crypto; the byte-canonicalization stays with the thing being canonicalized |
+| ~~`jsonschema`, `schemars`~~ | §2.6 rules **no schema validation and no schema rewriting**, so there is nothing to validate with |
+
+Net new external dependencies in the workspace: **zero.**
+
+### 1.4 Module map
+
+```
+crates/mcp/
+  src/lib.rs        the public surface: `Pool`, `ServerSpec`, `load_config`, `Roster`, `CallResult`
+  src/config.rs     `.mcp.json` discovery, the three scopes, transport inference, ${VAR} interpolation
+  src/jsonrpc.rs    the JSON-RPC 2.0 envelope, id correlation, `initialize`, `tools/list`, `tools/call`
+  src/stdio.rs      child spawn, NDJSON over pipes, deadlock-free reads, hand-rolled timeout, kill+reap
+  src/http.rs       `ureq` POST, content-type classification, the SSE refusal (§3.4)
+  src/pool.rs       `Pool`: lazy per-server connect, the BTreeMap roster, Drop shutdown
+  src/fingerprint.rs the canonical byte string for a server definition and for a tool definition
+  src/constants.rs  the constants and their provenance, with the provenance test
+```
+
+`constants.rs` copies `core::config` and `vcs::config` exactly, including the `include_str!`
+self-reading test: every `pub const` carries a comment containing the literal `PROVENANCE:`, and
+`every_constant_has_a_provenance_comment` fails the build otherwise. That makes three places in
+the workspace where CLAUDE.md's constants rule is enforceable rather than aspirational.
+
+---
+
+## 2. What the model sees
+
+This is the section the rest of the spec follows from.
+
+### 2.1 The corpus, and the one thing it converged on
+
+Every harness that merges MCP tools into a flat native list uses `mcp__<server>__<tool>` with a
+length cap and a deterministic hash on collision (claude-code, codex, dsh, jcode, dcode). That
+is the closest thing to an industry norm in the whole corpus — and it is **not** what this spec
+copies, because a second convergence sits on top of it:
+
+| Harness | Trigger | Replacement |
+|---|---|---|
+| **claude-code** | tool definitions exceed 10% of the context window (`auto:N` configurable) | `ToolSearch`; `alwaysLoad` opts a server out |
+| **codex** | `defer_loading: true` per server | a `tool_search` tool; plus per-tool visibility and `required_mcp_servers_for_input` |
+| **jcode** | estimated definition size passes **8,000 tokens** (`tools.mcp_tools = auto`, the default) | fixed `mcp_search` + `mcp_call` |
+| **hermes-agent** | any MCP or non-core plugin tool exists at all | `tool_search`/`tool_describe`/`tool_call`, tiered by listing cost (Cloudflare's catalog is ~3,300 tools) |
+
+Four independent teams, four thresholds, one shape: **replace N per-server schemas with a
+search/call pair.** For them the argument is context cost. For this repo there is a second, harder
+argument that makes the threshold irrelevant.
+
+### 2.2 The ruling
+
+> **Ruling: `mcp_search` and `mcp_call` are the only MCP-related entries that ever appear in a
+> `Preamble`. Per-server tool schemas never enter the Preamble, never enter the system prompt,
+> and are never advertised to the provider. They arrive as the *body of an `mcp_search`
+> `ToolResult`* — an ordinary, append-only surface event, exactly like any other tool's output.**
+
+Three arguments, in ascending order of how binding they are.
+
+**(a) Context cost — the corpus argument.** hermes-agent's design doc puts it as a "Footprint
+Ladder" and ranks "MCP server in the catalog" as a high-cost extension option, second only to a
+brand-new core tool, because "every model tool we add is sent on every API call." True here too,
+and least interesting.
+
+**(b) Cache-prefix stability — design.md 2.7, the single most convergent finding across all ten
+reports.** `Preamble` is "exactly one per session, appended before any turn"
+(`events-crate.md`); `PreambleAlreadyPresent` is a hard append error; `Preamble` is the one
+`SurfaceKey` the shadow mechanism cannot touch (`PreambleUnshadowable`). Under (b), an MCP roster
+in the Preamble means the cache prefix is a function of *what a set of external processes happened
+to answer at session start* — so `CacheBreakReason::ToolCatalogChanged` stops being attributable
+to a code diff and becomes attributable to somebody restarting a server. Under this ruling the
+Preamble's tool list is a compile-time constant, and that attribution survives intact.
+
+**(c) The `Tool` trait signature — the argument only this repo has.** `tools-crate.md` §2 and
+`crates/tools/src/tool.rs`:
+
+```rust
+fn name(&self) -> &'static str;
+fn description(&self) -> &'static str;
+fn prompt_snippet(&self) -> &'static str;
+```
+
+**`&'static str`.** A per-server proxy tool's name and description are runtime strings read off
+a socket. There are exactly three ways to satisfy that signature with one: `Box::leak` (a
+per-session memory leak, in a daemon that runs for days), a `OnceLock` cache of interned strings
+(interior mutability, which tools-crate.md §1 forbids by name), or **changing the trait to
+`-> &str`** — which would ripple through six tools, the catalog, the snapshot test, and
+`tools-crate.md` §1's claim that "every string this crate puts in front of the model … is a
+compile-time constant."
+
+> **Under the search/call pair, the `Tool` trait does not change by one character.** That is the
+> load-bearing consequence of this ruling, and it is not available from the corpus — every peer
+> harness is in a language where a tool name is just a string.
+
+### 2.3 What it costs, named rather than glossed
+
+- **One extra round trip.** The model must call `mcp_search` before it can call `mcp_call`
+  usefully, the first time it wants an MCP tool in a session. jcode pays the same and calls it
+  worth it; hermes pays it always, on purpose. The cost is one step, once, against a Preamble
+  that would otherwise carry every schema on every request of every turn.
+- **The model can issue an `mcp_call` for a tool whose schema it has not read.** It gets a
+  `ToolFailure::invalid_args` carrying the server's own error, which is the same recovery loop a
+  malformed `edit` already goes through.
+- **Namespacing is not needed, and therefore is not built.** The corpus's `mcp__<server>__<tool>`
+  convention exists to disambiguate names inside one flat list. There is no flat list here:
+  `mcp_call` takes `server` and `tool` as two separate arguments, so a collision between two
+  servers' `search` tools is not a collision at all. No 64-byte cap, no collision hash, no
+  sanitizer. **Recorded as a saving this ruling buys, because it is one of the corpus's most
+  universal pieces of machinery and this design does not need it.**
+
+### 2.4 The Preamble question, dissolved rather than answered
+
+The dossier's Q1 — *how does a late-registering MCP tool enter a `Preamble` that is "exactly one
+per session" and unshadowable?* — has three corpus-grounded answers, and this ruling makes the
+question not arise.
+
+| Option | Source | Verdict |
+|---|---|---|
+| **(a)** Lock the snapshot at turn 1; allow exactly one intentional rebuild to pick up stragglers | jcode (`mcp_late_register_resolved`, `agent.rs:237`) | **Rejected.** It requires *relaxing* "exactly one `Preamble`" — a type-system invariant (`AppendError::PreambleAlreadyPresent`), not a convention — to buy a property this design does not need |
+| **(b)** Block turn 1 on every configured server's handshake | the conservative reading | **Rejected.** Startup latency proportional to the slowest server, which jcode explicitly rejected ("MCP connection is deliberately not blocking the first turn"), and which §5.1 gets for free by being lazy instead |
+| **(c)** Never enumerate them into the Preamble at all | claude-code, codex, jcode's `auto` mode, hermes | **Taken.** §2.2 |
+
+> There is **no** late registration, because there is no registration. `Preamble.tools` is
+> `[read, write, edit, bash, grep, glob]` or `[read, write, edit, bash, grep, glob, mcp_search,
+> mcp_call]`, and which of the two is a function of the config file, evaluated before
+> `author_preamble` runs.
+
+### 2.5 The seam, and the two tools, exactly
+
+`tools-crate.md` §5 built the `*Operations` family and named what was deliberately absent: *"no
+`NetworkOperations` (no web tool — 3.3), no async variants, no capability negotiation. Adding
+those is a later extension's problem."* This is that later extension, and it takes the shape §5
+already set.
+
+**In `tools`** — one new trait, no new dependency, no new external crate:
+
+```rust
+/// The MCP seam. Total: every failure is a REPORTED `McpStatus`, never an `Err` — the
+/// `sandbox::confine` doctrine (CLAUDE.md, Seams) applied to a remote process.
+pub trait McpOperations: Send + Sync {
+    /// Every configured server and, for each, either its live tool list or why not.
+    /// Deterministic: servers in `BTreeMap` name order, tools in name order within a server.
+    fn roster(&self, filter: Option<&str>) -> Roster;
+
+    /// Invoke one tool on one server. `&self`, like `ExecOperations::run` — any interior
+    /// mutability the implementation needs lives in the implementation (`SandboxedExec`'s
+    /// own `Mutex<Option<Enforcement>>` is the precedent), never in a `Tool`.
+    fn call(&self, server: &str, tool: &str, args: serde_json::Value, timeout: Duration)
+        -> CallOutcome;
+}
+
+/// The shipped default: honest, total, and reached by every existing construction site that
+/// does not wire a real one. `roster` reports `McpStatus::NotConfigured` for zero servers.
+pub struct NoMcpServers;
+```
+
+`ToolContext` gains one field — `pub mcp: &'a dyn McpOperations` — beside `fs`, `exec`,
+`cwd`, `exec_timeout`. `Agent` gains `set_mcp(&mut self, mcp: &'a dyn McpOperations)`, **a
+setter and not a seventh `Agent::new` parameter**, copying `set_controls`'s own recorded reason
+verbatim: *"so every existing constructor call site compiles unchanged and an `Agent` without a
+live transport behaves byte-identically to before this seam existed."*
+
+**The two tools**, in `crates/tools/src/tools/`, authored like the other six — `schema::object`
+for the input schemas (so `additionalProperties: false`, non-empty descriptions and
+`required ⊆ properties` hold for them by the same tests), a `#[serde(deny_unknown_fields)]`
+private `Args`, a `prompt_snippet`, and two renderers:
+
+| Tool | Args | Body |
+|---|---|---|
+| `mcp_search` | `query: string` (free text; empty matches everything), `server: string?` (restrict to one) | Up to `MAX_SEARCH_RESULTS` matches ranked by name-then-description substring hit, each rendered as `server · tool · description` followed by the tool's re-serialized `inputSchema` (§2.6). Then, always, a footer listing **every** configured server with its `McpStatus` — including the ones that matched nothing and the ones that are dead (§5.3) |
+| `mcp_call` | `server: string`, `tool: string`, `args: object` | The server's `CallToolResult` content, mapped into text. `isError: true` becomes `ToolFailure::failed` carrying the server's message verbatim — "the tool ran and could not do the job", tools-crate.md §8's own rule |
+
+**Catalog order.** tools-crate.md §2.1: `catalog()`'s order "is part of the cache prefix … fixed
+here and asserted by the snapshot test, so it cannot drift silently." `catalog()` keeps returning
+exactly the six. A second constructor, `catalog_with(features)`, appends `mcp_search` then
+`mcp_call` **after `glob`, never interleaved**, and the snapshot test gains a second golden for
+the with-MCP catalog.
+
+**One list, and one reader.** The `Preamble` and the `Agent` must be built from the same call, and
+today they are not — `finish_create_session` reads `hephaestus_core::catalog()` while
+`dispatch_submit_turn` reads `ingredients.build(...)`, two sites that agree by coincidence and
+that would diverge the moment either learns about a config-gated tool.
+[subagents.md](subagents.md) §8.4(a) found that defect and its repair —
+`AgentIngredients::catalog()`, a defaulted trait method, as the single site — and **this spec
+adopts it rather than adding a second gated path**, which is that spec's §12.1 precondition
+honoured. §10 carries the shared-seam accounting.
+
+### 2.6 Schema normalization — the honest ruling
+
+The dossier's Q4 asks whether the extension layer normalizes an MCP server's schema (cheap,
+changes what the model receives from what the server intended) or passes it through raw (honest,
+reopens byte-stability). **§2.2 answers most of it before it is asked**: a remote schema never
+enters the Preamble, so the byte-stability invariant tools-crate.md §3 asserts *for the cache
+prefix* is not in contact with it at all. What remains is a smaller, real question about what
+`mcp_search`'s body contains.
+
+> **Ruling: re-serialize, do not rewrite.** The client parses a server's `inputSchema` into
+> `serde_json::Value` and re-serializes it. Because `serde_json`'s `Map` is `BTreeMap`-backed,
+> that normalizes **key order and nothing else**. No `additionalProperties: false` is injected.
+> No description is invented. No property is pruned. No `required` is repaired. No JSON Schema
+> validation runs.
+
+Why each half:
+
+- **Key-order normalization is a total, meaning-preserving transform**, and it earns the same
+  standing `crates/core/src/sandboxed.rs` claims for its shell-quoting: *"a mechanical, total,
+  well-understood quoting transform — not a decision about what the command MEANS."* It buys
+  determinism in the rendered body, which matters because that body is a `ToolResult` in an
+  append-only log.
+- **Injecting `additionalProperties: false` would be a semantic rewrite.** It changes what the
+  model is permitted to send to a server that may legitimately accept extra keys, and it would
+  make the harness responsible for a rejection the server never asked for. That is exactly the
+  "might change what the model actually receives from what the server intended" failure Q4 names,
+  and the fact that our own six tools all set it is a statement about tools *we* author, not a
+  rule we may impose on somebody else's API.
+- **Nothing is validated** because nothing downstream depends on validity. A malformed schema
+  produces a malformed call, which produces the server's own error, which the model recovers
+  from — the identical loop a bad `edit` argument already runs.
+
+Two bounds, because a body is not a payload:
+
+| Constant | Value | Provenance |
+|---|---|---|
+| `MAX_SEARCH_RESULTS` | 20 | **PROVENANCE: NONE — an invented bound, flagged as such rather than dressed up.** Replacement: a measured hit-rate over real catalogs (§13 Q6) |
+| `MAX_TOOL_SCHEMA_BYTES` | 8 KiB | Derived: `tools::preview`'s eviction budget already bounds what a `ToolResult` may hold, and 8 KiB is above every schema in the fixture set and below the point where one schema crowds out the other nineteen |
+| `MAX_CALL_RESULT_BYTES` | *not set* | Deliberate. design.md 3.4: "the tool returns everything; eviction is the harness's decision." `mcp_call` returns the full body and `core::eviction` handles an oversized one exactly as it handles an oversized `bash` — no MCP-specific cap |
+
+A schema over `MAX_TOOL_SCHEMA_BYTES` is reported as its name, its description, and one honest
+line naming the byte count — **never truncated JSON**, on diffs.md §5.6's reasoning applied to a
+different format: a truncated schema is not a schema, and handing the model one is worse than
+handing it none.
+
+### 2.7 Replay fidelity — Q5, ruled best-effort and stated as a non-goal
+
+The dossier's Q5 asks whether replay fidelity for MCP-sourced tool calls is a stated non-goal or
+a real requirement. The question conflates two things this architecture keeps apart, and the
+answer is different for each.
+
+> **Ruling, in two halves.**
+> **(a) Log replay is unchanged and remains a real requirement — met by construction.**
+> events-crate.md §5.4's replay exactness is the claim that *the log determines the projection*.
+> An `mcp_search` result and an `mcp_call` result are `ToolResult` surface events whose bodies
+> are in the log verbatim, so `project()` over that log yields the identical `ModelContext` on
+> every run, forever, with every MCP server in the world switched off. Nothing about this
+> subsystem touches that.
+> **(b) Re-execution against a live server is explicitly NOT guaranteed, and that is not new.**
+> A server may serve different tool definitions on two runs, and nothing in the MCP protocol
+> forbids it.
+
+Half (b) is worth stating plainly rather than hedging, because the honest observation is that it
+was **already true of the majority of this harness's tool surface**: a `bash` call re-executed
+tomorrow sees a different filesystem; a `read` of a file since edited returns different bytes; a
+provider request re-issued returns different tokens. design.md 3.10's replay runner *re-runs a
+logged session against a modified harness config*; it has never claimed to re-run the world. An
+MCP server is one more piece of world.
+
+What is genuinely new — and is the one thing this spec pays for rather than waving at — is that
+a *definition* change is silent where a filesystem change is not. §6.3's fingerprint is the
+answer: a changed `(server, tool)` definition invalidates the pin, forces a fresh `Ask`, and
+appends a `JournalEvent::McpServerObserved` recording both fingerprints. So the log does not
+guarantee re-execution fidelity, but it does **record every point at which fidelity was lost**,
+which is the property that makes a divergence diagnosable instead of mysterious.
+
+**And `SCHEMA_VERSION` does not move for any of it.** A server's schema arriving as a value in a
+`ToolResult` body is runtime data, not a change to the event vocabulary — events-crate.md's rule
+that "`SCHEMA_VERSION` bumps are for *code changes* to the event vocabulary itself, not runtime
+data" is dispositive. §8's bump is bought by the new `JournalEvent` variant alone.
+
+---
+
+## 3. Transport
+
+### 3.1 The ruling
+
+> **Ruling: stdio **and** HTTP request/response, both blocking. No SSE, no streamable-HTTP
+> server push, no WebSocket, in v1.**
+
+The corpus splits roughly 6 (stdio + an HTTP variant) to 1 (no MCP at all — pi, deliberately) to
+1 (client-only via the provider — t3code). Committing to both stdio and plain HTTP puts this
+build at the corpus median for *reach* while below it for *mechanism*: nobody else stops short of
+SSE, and §3.4 says what that costs.
+
+### 3.2 stdio
+
+`std::process::Command` with piped stdin/stdout/stderr, one child per configured server, NDJSON
+in both directions — one JSON-RPC message per line, UTF-8, `\n`-terminated. This is byte-for-byte
+the framing `server::transport` already implements for the client protocol (server-crate.md §5),
+which is the first place design.md 2.8's "one protocol" claim is literally true (§9).
+
+Three implementation facts that are rulings, not details:
+
+- **Reads must not deadlock.** A server writing a large `tools/list` to stdout while the harness
+  waits on stderr is the classic pipe-buffer hang. `crates/vcs/src/git.rs` already paid for this
+  lesson (diffs-plan.md Task 2's "output larger than a pipe buffer" test); the mechanism is
+  copied and the test is copied with it.
+- **The timeout is hand-rolled.** `try_wait` in a bounded loop, kill and reap on expiry. No
+  `wait-timeout` crate (`EXTERNAL["mcp"]` forbids it), no async.
+- **stderr is diagnostic, never content.** An MCP server's stderr is where its logging goes. It
+  is captured, bounded by `MAX_STDERR_BYTES`, and surfaced only inside `McpStatus::*{ detail }`
+  — never in a `mcp_call` body, where it would become model-visible text the server did not
+  choose to send.
+
+**The environment is scrubbed and deterministic**, on `vcs`'s §2.7 precedent: the child gets
+exactly the variables the config's `env` table names (interpolated per §4.4), plus `PATH`,
+`HOME`, `LC_ALL=C` and `TZ=UTC`. It does **not** inherit the daemon's whole environment. This is
+a security ruling, not a hygiene one: a configured server is third-party code, and inheriting the
+daemon's environment hands it `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, and whatever else the user
+exported before starting the daemon. Recorded as a divergence from most peer harnesses, which
+inherit by default.
+
+### 3.3 HTTP request/response
+
+One `ureq` POST per JSON-RPC request, `Content-Type: application/json`, `Accept:
+application/json`. Configured headers (§4.4) ride every request. A `2xx` with
+`Content-Type: application/json` is parsed as one JSON-RPC response; anything else is classified,
+not guessed:
+
+| Response | `McpStatus` |
+|---|---|
+| non-2xx | `ProtocolError { detail }` carrying status and a bounded body excerpt |
+| `Content-Type: text/event-stream` | **`UnsupportedTransport`** — §3.4, and this is the trigger's tripwire |
+| any other content type | `ProtocolError { detail }` naming the type received |
+| connect/read failure | `Unreachable { detail }` |
+
+`Accept` deliberately does **not** list `text/event-stream`, so a spec-conformant server that can
+answer either way answers the way this client can read. A server that answers SSE regardless is
+reported, not retried.
+
+### 3.4 What SSE costs, and the trigger that buys it
+
+Server-sent events are how MCP carries two things this build therefore does not have:
+**server-initiated notifications** (`notifications/tools/list_changed` — opencode reacts to these
+for live roster updates, `reports/opencode.md`) and **server→client requests** (sampling,
+elicitation, roots — §7).
+
+A blocking SSE client is buildable: `core-crate.md` already established the pattern —
+`Provider::stream` returns `Box<dyn Iterator<Item = ...> + 'a>` over a blocking `BufRead`, and
+`providers` reads real SSE from real model endpoints today. What it costs is a **second live read
+channel per server that nothing polls**, because there is no thread in this architecture whose
+job is to wait on an MCP server between tool calls — `Server::handle` is a pure
+`(state, frame) -> Vec<frames>` function and the dispatch thread is inside a turn or idle.
+Adding one is the reader/writer-split-shaped change server-crate.md §6.4 spent a whole batch on,
+and it would be spent here to receive a notification whose only consumer (a live roster) §2.2
+already made unnecessary.
+
+> **The trigger, named so the deferral has an expiry rather than a vibe: the second distinct
+> configured server that reports `McpStatus::UnsupportedTransport`.** One is a
+> misconfiguration; two is a market. Recorded, not assumed — the status is a logged value
+> (§8), so this is countable rather than anecdotal.
+
+**A second, independent trigger:** the first time an approved MCP capability needs a
+server→client *request*, which is §7's elicitation deferral. Both triggers land the same channel,
+which is why they are named together rather than separately.
+
+### 3.5 No OAuth
+
+claude-code, codex (full OAuth 2.1 with dynamic client registration), openclaw, opencode and
+dcode all implement OAuth for remote servers. v1 does not.
+
+> **Ruling: static credentials only. A `headers` table in the config, values interpolated from
+> the daemon's environment (§4.4). No browser launch, no token store, no refresh, no discovery.**
+
+The reason is not effort, it is scope shape: an OAuth flow needs a callback listener, a token
+store with its own permission story, a refresh timer (a clock, in a codebase where `Clock` is an
+injected seam precisely so nothing reaches for `SystemTime::now()`), and a browser launch. Every
+one of those is a subsystem, and design.md 1.7's rule is that additions earn their place. **The
+trigger: the first server a maintainer actually wants that cannot be reached with a bearer token
+from the environment.**
+
+---
+
+## 4. Configuration
+
+### 4.1 The corpus
+
+| Harness | Where servers are declared |
+|---|---|
+| **claude-code** | `.mcp.json` (project, committable) + user scope; plugin manifest override; enterprise `managed-mcp.json` allow/deny |
+| **dcode** | low→high: user `~/.deepagents/.mcp.json` → project `.deepagents/.mcp.json` → project `.mcp.json` → `--mcp-config` → plugin. *"schema deliberately matches Claude Code's"* |
+| **jcode** | `{"mcpServers": {...}}`, project + global scopes, "Claude-Code-compatible" |
+| **openclaw** | `mcp.servers.<name>` in its own config, plus per-plugin `openclaw.plugin.json` |
+| **codex** | `[mcp_servers.<name>]` TOML layers; transport inferred from `command` vs `url` |
+| **dsh** | no MCP config file at all — one plugin row per server in the ordinary patch-layer config |
+
+Three of the six independently chose to be **wire-compatible with claude-code's `.mcp.json`**,
+and one of them (dcode) says so in the source. That is not convergence on a good format; it is
+convergence on an *existing file in users' repositories*.
+
+### 4.2 The ruling
+
+> **Ruling: `.mcp.json`, the object `{"mcpServers": {"<name>": { … }}}`, claude-code-compatible
+> by construction — an existing project `.mcp.json` works with no edit.** Three scopes, resolved
+> low → high, a later scope replacing a same-named server **whole**:
+>
+> 1. **user** — `$HEPH_STATE_DIR/mcp.json` (default `~/.hephaestus/mcp.json`)
+> 2. **project** — `./.mcp.json`, relative to the session's `cwd`
+> 3. **flag** — `--mcp-config PATH`
+>
+> Absent at every scope means no MCP, and `McpStatus::NotConfigured` (§5.2), never an error.
+
+**Replaced whole, never field-merged.** A user-scope entry and a project-scope entry with the same
+name do not merge their `env` tables or their `args`. The reason is §6.3's: a merged definition
+produces a fingerprint no human ever reviewed as a unit, so "allow always" would be pinning
+something nobody read.
+
+**Transport is inferred from the shape**, codex-style: `command` present → stdio; `url` present →
+HTTP; both present → a config error naming the server (that server alone is
+`McpStatus::Disabled`, the file still loads); neither → the same. A `"type"` field is *accepted*
+because claude-code writes one, and is **checked for agreement** with the inferred transport
+rather than trusted over it — a `"type": "stdio"` beside a `url` is a contradiction the user
+should be told about, not a field to obey.
+
+### 4.3 JSON, in a TOML codebase — an amendment to design.md 4.1
+
+design.md 4.1 rules "TOML; precedence global (`~/.config/hephaestus/`) → project
+(`.hephaestus/`) → CLI flags". This spec's file is **JSON**, in a different location, and both
+divergences are raised as amendments (§9.3) rather than committed silently.
+
+- **JSON, not TOML**, because the format is not ours to choose. The entire value of the decision
+  is that the file already exists; a TOML translation of a JSON schema that three peer harnesses
+  deliberately share would be a format only this harness can read, for a subsystem whose only
+  purpose is speaking somebody else's protocol.
+- **`$HEPH_STATE_DIR`, not `~/.config/hephaestus/`**, because 4.1's stated path has never existed
+  in this codebase. `crates/cli/src/main.rs` resolves `$HEPH_STATE_DIR` (default `~/.hephaestus`)
+  and `gateway`'s registry has lived under it since gui.md §3.4. Adding a *second* user-scope
+  root for one file would be inventing the divergence rather than recording it. **4.1 has been
+  stale about this since `gateway` landed**, which makes it the second design.md row this
+  research wave has found stale in the same way diffs-plan.md Amendment 5 found 4.2's crate list
+  stale.
+- **`./.mcp.json`, not `.hephaestus/mcp.json`**, for the interop reason above. The project scope
+  is the one an existing repository already has.
+
+### 4.4 Interpolation, and what a project file may not do
+
+`${VAR}` and `${VAR:-default}` expand inside `command`, `args`, `env` values, `url`, and
+`headers` values. dcode's ruling, copied with its reason:
+
+> **An unset variable fails only its own server** — that server reports
+> `McpStatus::Disabled { reason }` naming the variable; the file still loads and every other
+> server still works.
+
+**The environment is the daemon's own, and nothing else.** Not a project `.env`, not a
+`.hephaestus/` file, not the `.mcp.json` itself. dcode blocks project `.env` from setting the
+keys that matter for exactly this reason; the generalization here is sharper because the values
+being interpolated are credentials that go out over a network to a third party: *a
+project-writable file that can inject a header value is a project-writable file that can
+exfiltrate one.* The same rule bars `.mcp.json` from influencing `$HEPH_STATE_DIR` (which is read
+from the daemon's environment only, exactly as `gateway`'s registry already reads it).
+
+**Deterministic everywhere**: the roster is a `BTreeMap<String, ServerSpec>`, iterated in name
+order in the config loader, in the pool, in `mcp_search`'s body, and in the fingerprint's
+canonical bytes. `HashMap` appears nowhere, and a `grep`-shaped test asserts it, mirroring
+`gateway`'s and `vcs`'s.
+
+### 4.5 What is not in v1, with triggers
+
+| Absent | Corpus source | Trigger |
+|---|---|---|
+| Enterprise / managed allow-deny layer | claude-code's `managed-mcp.json` | A deployment with an administrator distinct from the user. This is a solo research harness; there is no such person |
+| Plugin-scoped servers | claude-code, openclaw's `openclaw.plugin.json` | A plugin system. There isn't one (§9) |
+| Per-tool visibility filters | codex's `mcp_tool_exposure.rs` | §2.2 makes the context argument moot; the trigger is a *permission* need — wanting a server's read tools without its write tools — and it lands as a `Policy`, not a config filter (§6) |
+| Live config reload | opencode's `ToolsChanged` reaction | A daemon that outlives a config edit *and* a user who notices. Restarting the daemon is one command |
+
+---
+
+## 5. Lifecycle and honest degradation
+
+### 5.1 When a server starts
+
+Because §2.2 removed the Preamble's need for a roster, nothing forces an eager handshake — the
+option jcode had to engineer around ("MCP connection is deliberately not blocking the first
+turn") is free here.
+
+> **Ruling: lazy, on first use, per daemon.** A server process is spawned (or an HTTP endpoint
+> first contacted) the first time an `mcp_search` or `mcp_call` in **any** session would touch
+> it. The pool lives in `server`'s ingredients — the same lifetime as the store and the
+> subscriptions — so one daemon runs at most one child per configured server no matter how many
+> sessions are open. jcode's `SharedMcpPool` is the same choice for the same reason.
+
+Shutdown: on `Drop` (stdin closed, then `wait` with a bounded kill), and on the idle-shutdown
+path `gateway` §6.6 already owns. A daemon that exits leaves no orphan.
+
+**Where it runs, and what it costs.** Inside `mcp_search`/`mcp_call`'s `execute`, on whichever
+thread `core::step` dispatched the call to — which for a non-speculative tool is the dispatch
+thread, inside gui.md §3.6's one-turn-at-a-time window. Same standing as `bash`, and the same
+bound: `MCP_CALL_TIMEOUT` per request, `MCP_HANDSHAKE_TIMEOUT` for `initialize` + `tools/list`,
+both reported as `McpStatus::Timeout { stage }` rather than raised.
+
+Neither proxy tool is side-effect-free, so **neither may be speculatively started** (CLAUDE.md,
+Speculation safety: "only the side-effect-free tools (`read`, `grep`, `glob`) may start before
+the `AssistantMessage` lands"). `mcp_search` looks read-only and is not: it spawns a process.
+Stated because it is exactly the kind of thing an implementation optimises into a bug.
+
+### 5.2 `McpStatus` — the closed set
+
+`sandbox::confine` is "total: an unsupported platform is *reported* as
+`Enforcement::Unenforced`, never an `Err`, so no caller can route around the honesty label"
+(CLAUDE.md, Seams). `vcs` copied it for a missing git. This spec copies it for a dead server.
+
+```rust
+/// Declared in `events` (§1.1). Exhaustive matches, no `_` arm, per CLAUDE.md's invariant
+/// applied to a new closed set.
+pub enum McpStatus {
+    /// The server answered `initialize` and `tools/list`.
+    Ready { tools: u32, server_name: String, server_version: String },
+    /// No `.mcp.json` at any scope, or one declaring no servers.
+    NotConfigured,
+    /// The config disabled it, or an interpolated variable was unset (§4.4).
+    Disabled { reason: String },
+    /// A definition this session has not been approved to run (§6). NOT a refusal —
+    /// a reported state; the refusal is `Policy`'s (§6.6).
+    NotApproved { fingerprint: McpFingerprint },
+    /// The child would not spawn, or the endpoint would not connect.
+    Unreachable { detail: String },
+    /// It spawned/connected and `initialize` did not complete.
+    HandshakeFailed { detail: String },
+    /// It answered in a way this build's transports cannot read — §3.4's tripwire.
+    UnsupportedTransport { detail: String },
+    /// It answered, and the answer was not the protocol.
+    ProtocolError { detail: String },
+    /// A stage exceeded its budget.
+    Timeout { stage: McpStage },
+}
+
+pub enum McpStage { Spawn, Initialize, ListTools, Call }
+```
+
+`detail` is bounded by `MAX_STDERR_BYTES` and carries the server's own stderr or the endpoint's
+own body verbatim inside it — a diagnostic a user can paste, which is what makes these actionable
+rather than decorative (diffs.md §3.2's own argument for `VcsStatus::Failed`).
+
+**There is no aspirational member.** Every variant is reachable, and `Ready` is genuinely
+reachable — unlike `Enforcement::Full`, which nothing constructs.
+
+### 5.3 What each state produces
+
+Because §2.2 put the roster in a *tool result body* rather than on the wire, "what the client
+renders" and "what the model reads" are the same string, which is a property worth having on a
+subsystem whose whole failure mode is a silent absence.
+
+| `McpStatus` | `mcp_search`'s footer line |
+|---|---|
+| `Ready` | `<name>: ready (<n> tools) — <server_name> <server_version>` |
+| `NotConfigured` | The whole body is one line: `No MCP servers are configured. See .mcp.json.` |
+| `Disabled` | `<name>: disabled — <reason>` |
+| `NotApproved` | `<name>: not approved — call it to review and approve this server's definition` |
+| `Unreachable` | `<name>: unreachable — <detail>` |
+| `HandshakeFailed` | `<name>: handshake failed — <detail>` |
+| `UnsupportedTransport` | `<name>: unsupported transport — <detail>` (§3.4) |
+| `ProtocolError` | `<name>: protocol error — <detail>` |
+| `Timeout` | `<name>: timed out at <stage>` |
+
+**Every configured server appears in every `mcp_search` footer, matched or not, healthy or not.**
+This is tui-crate.md §5.7's instinct applied again: honesty over silence. A model that cannot see
+that a server is dead retries it forever; a user who cannot see it files a bug against the wrong
+thing.
+
+### 5.4 Reconnect
+
+> **Ruling: one attempt per call, no retry ladder, no backoff, in v1.** A dead stdio child is
+> respawned on the next call that would touch it, at most once per call. A failing HTTP endpoint
+> is re-POSTed on the next call and not before.
+
+dsh's ladder — 500 ms → 30 s, 10 attempts per outage — is the shape to copy the day a real server
+flaps, and is recorded here so it is a copy rather than an invention. Until then a retry ladder
+would be a budget with no incident behind it, which AGENTS.md's provenance rule forbids from
+carrying a number at all.
+
+---
+
+## 6. Permissions
+
+### 6.1 The gate is unchanged, and that is the finding
+
+`crates/core/src/orchestrator.rs`'s module doc states Global Constraint 18: *"no `tool.execute`
+is reachable without a preceding `policy.decide` that returned `Allow` … This module is that
+check made total: every branch below returns either `GateOutcome::Proceed` — the ONLY signal that
+licenses a caller to dispatch the call — or appends a paired `Synthetic` `ToolResult` itself and
+returns `GateOutcome::Denied`. There is no third path."*
+
+> **`mcp_call` is an ordinary tool name. `Policy::decide(call, cwd)` sees it exactly as it sees
+> `bash`. There is no MCP dispatch path, no side channel, and no second orchestrator.** The RPC
+> to a server happens *inside* an `execute()` that `core::step` scheduled after `gate` returned
+> `Proceed` — which is the constraint the dossier's §5 names as ruling out every alternative
+> design, and it is satisfied by construction rather than by care.
+
+The corpus agrees, twice over: *"Permission treatment is never MCP-special in the harnesses that
+have a real gate"* — codex adds one named channel inside its existing `Granular` enum rather
+than a parallel system; opencode's `permission.ask` hook is generic across all tools. **Nobody
+built a second orchestrator for MCP**, and neither does this.
+
+What *is* MCP-specific is the `Policy`'s answer, not the gate's shape.
+
+### 6.2 The ruling
+
+`AllowlistPolicy::v1()` today special-cases exactly one name (`BASH_TOOL_NAME`) and allows every
+other tool unconditionally. An MCP proxy tool inheriting that blanket `Allow` would be silently
+wrong: an MCP server can shell out, write outside the workspace, or call a paid API, and the
+bash grammar's structural analysis (core-crate.md §6.2) has no way to see any of it because it
+never runs.
+
+> **Ruling: MCP-sourced calls default to `Ask` — the same composer-takeover approval `bash` gets.
+> `AllowAlways` pins a `(server, tool-definition)` **fingerprint** in a store outside
+> project-writable config, so a call whose definition has since mutated re-asks.**
+
+Concretely, `AllowlistPolicy` gains a second and third special-cased name and one collaborator:
+
+| Call | `PolicyDecision` |
+|---|---|
+| `mcp_search` with every server it would touch already pinned at server scope | `Allow` |
+| `mcp_search` with any unpinned server in range | `Ask { summary }` — the summary is the **server definition**: transport, resolved command/url, args, and the *names* (never the values) of its env and header variables |
+| `mcp_call` whose `(server, tool, definition)` fingerprint is pinned | `Allow` |
+| `mcp_call` otherwise | `Ask { summary }` — server, tool, a bounded argument digest, and, on a first contact with the server, its definition too |
+| anything the pin store cannot answer | `Ask` — **fail-closed to `Ask`, never to `Allow`** |
+
+`mcp_search` is gated at all — rather than waved through as a read — because listing is what
+*spawns the process*. dcode's insight is that the trust question "should this process run at all"
+is prior to and different from per-call approval; here both questions are asked through the one
+seam that already exists, which is cheaper than dcode's two mechanisms and gives the same
+property.
+
+The collaborator is a trait in `core`, so `core` gains no dependency:
+
+```rust
+/// What the pin store says about one (server, tool?) pair. `core` defines it; `server`
+/// implements it over the on-disk store (§6.4). `AllowlistPolicy` maps it to a decision and
+/// is the ONLY thing that does.
+pub trait McpApprovals: Send + Sync {
+    fn status(&self, server: &str, tool: Option<&str>) -> McpApproval;
+}
+
+pub enum McpApproval {
+    Pinned,
+    Unpinned { summary: String, fingerprint: McpFingerprint },
+    Unknown { detail: String },   // -> Ask, never Allow
+}
+```
+
+### 6.3 The fingerprint
+
+A hex SHA-256 over a canonical byte string that `crates/mcp` builds (§1.3: `mcp` canonicalizes,
+`server` hashes with the `sha2` it already has). Two kinds:
+
+| Kind | Covers |
+|---|---|
+| **Server** | server name, transport discriminant, resolved `command` + `args` **or** `url`, the sorted **names** of every `env` key, the sorted **names** of every header |
+| **Tool** | server name, tool name, tool description, the re-serialized `inputSchema` (§2.6) |
+
+**Values are never in the fingerprint and never in the store.** A rotated API key must not
+invalidate an approval, and a stored approval must not become a place a credential leaks from.
+The *set* of variable names is in it, because gaining a new header is a definition change a human
+should see.
+
+Two consequences that are the whole point:
+
+- **A server that mutates a tool's schema after approval re-asks.** This is the property the
+  fingerprint exists for, and it is the answer to §2.7's "a definition change is silent where a
+  filesystem change is not."
+- **A committed `.mcp.json` cannot self-approve.** dcode's words: *"a committed config cannot
+  self-approve its own servers."* Editing the project file changes the server fingerprint, which
+  drops the pin, which forces a human `Ask` — so a pull request that adds an MCP server cannot
+  arrive pre-trusted.
+
+### 6.4 The store, and where it may not live
+
+> **Ruling: `$HEPH_STATE_DIR/mcp-approvals.json` (default `~/.hephaestus/mcp-approvals.json`),
+> mode `0600`, owned by `server`.**
+
+Not `.hephaestus/`, not the project tree, not beside `.mcp.json`, and not anywhere a path read
+from a project file could point. The mechanism is not new: `gateway`'s registry already publishes
+`0600` files under `$HEPH_STATE_DIR/daemons/` and already verifies the directory before trusting
+it — symlink refused unconditionally, non-directory refused, group-or-other mode bits refused,
+foreign owner refused (`crates/gateway/src/registry.rs`, spec §6.7). **That verification is
+reused, not reimplemented**; the file is created with `create_new(true)` so the mode applies to
+the inode before anything is written to it, exactly as the registry's own comment describes.
+
+The record is a `BTreeMap<McpFingerprint, PinRecord>` where `PinRecord` carries the kind, the
+server name, the tool name (for tool pins), and the `Timestamp` the injected `Clock` supplied —
+never `SystemTime::now()`. Sorted by fingerprint, so the file's bytes are a function of its
+content and a diff of it is reviewable.
+
+**What a lost store costs:** every pin is gone and every call re-asks. That is the correct
+failure direction and needs no recovery path.
+
+### 6.5 `Policy::remember` — the gate's one change, argued
+
+`orchestrator::gate` today carries this comment:
+
+> *"AllowAlways does not persist a rule in v1 (core spec §6) — this call runs, identically to
+> AllowOnce; there is no rule store to write one into."*
+
+**This is the first rule store.** The gate gains one line:
+
+```rust
+ApprovalDecision::AllowAlways => {
+    policy.remember(call, cwd);        // default: a no-op
+    Ok(GateOutcome::Proceed)
+}
+```
+
+`Policy::remember` is a **defaulted no-op method** on the trait, so `AllowlistPolicy` is the only
+implementor that does anything and every other `impl Policy` (including every test double)
+compiles unchanged.
+
+Why this does not weaken Global Constraint 18, stated because it is a change to the one function
+the whole architecture's safety rests on: `remember` runs strictly *after* a decision has been
+made, on a branch that was already `Proceed`, and it cannot manufacture a decision — its return
+type is `()`. The set of `(policy, approver)` outcomes that reach `Proceed` is byte-identical
+before and after. What changes is only what the *next* call's `policy.decide` will say, which is
+`Policy`'s own business by design.md 2.5's own framing ("`decide`'s RETURN VALUE is the seam").
+
+**This is a shared seam with the permission-policies experiment** (`docs/experiments/README.md`)
+and with subagents (§10), and it is the first of the three to need it.
+
+### 6.6 What `crates/mcp` must not do — the one-check rule, held
+
+`McpStatus::NotApproved` exists as a state `mcp_search` **reports**, never as a call the
+`McpOperations` seam **declines**. `crates/mcp` has no pin store, no policy, no refusal path.
+
+This looks like a hole and is the design. tools-crate.md §1's table:
+
+> *"Approval, allowlists, denylists … belong in `core` (`ToolOrchestrator`) … A second, weaker
+> check here is a second source of truth and an excuse to trust the wrong one."*
+
+If a bug in `AllowlistPolicy` let an unpinned `mcp_call` through, the seam would run it — because
+there is exactly one check and it is the real one. A defensive second check inside the client
+would make that bug invisible in testing and would give a future reader two places to look for
+the answer to "what stops this." Recorded as a rule the plan enforces by test: **no function in
+`crates/mcp` reads the approval store, and `grep` proves `crates/tools/src` never names
+`hephaestus_mcp`.**
+
+---
+
+## 7. Which MCP primitives v1 speaks
+
+> **Ruling: tools only.** `initialize`, `tools/list`, `tools/call`, and `notifications/initialized`.
+> Nothing else is sent, and nothing else received is acted on.
+
+deepseek-harness says the same thing in the same words — *"Only tools are bridged; Resources and
+Prompts are deferred"* — and is the corpus majority by a wide margin. opencode is the one harness
+that treats MCP as more than a tool source.
+
+| Primitive | Status | Trigger |
+|---|---|---|
+| **Resources** (`resources/list`, `resources/read`) | Deferred | opencode surfaces them as `list_mcp_resources`/`read_mcp_resource` pseudo-tools — which here would be **two more Preamble entries**, reopening the exact cost §2.2 closed. Trigger: a use for a resource that is not "read it as a tool result", i.e. something that wants a resource in the *projection* |
+| **Prompts** (`prompts/list`, `prompts/get`) | Deferred | A prompt is a user-message template, and design.md 2.7 rules that all dynamic content enters as append-only user messages. That surface is the **skills** subsystem's, not this one's. Trigger: skills landing — MCP prompts are then a source for it, not a second mechanism |
+| **Roots** (advertising the worktree) | Deferred | Cheap — a static capability plus one `cwd`. opencode advertises it. Trigger: the first configured server that errors mentioning roots. Not paid for pre-emptively |
+| **Elicitation** (`elicitation/create`) | Deferred | Needs a server→client *request* mid-`tools/call` (§3.4's second trigger) **and** a route to `Approver`. codex's implementation *pauses tool-result delivery* while the server asks (`core/src/elicitation.rs`); claude-code supports it too. Trigger: §3.4's channel landing, and then its own hypothesis |
+| **`structuredContent` on results** | Deferred | Rendered as its JSON text in v1. Trigger: a consumer that wants the structure, which today would be nothing |
+| **Sampling** (server asks the client to run an inference) | **Refused, not deferred** | It lets a configured third party spend the user's provider budget through a path `Policy::decide` cannot model: there is no `PolicyDecision` shape for "a tool call that issues a model request", and the token accounting would land in a session's metrics attributed to nothing. This is a refusal with a reason, pi-style, not a queue position |
+| **Logging** (`notifications/message`) | Ignored | Server stderr is already captured (§3.2). A second log channel with no consumer is decoration |
+
+**Hooks are not an MCP primitive and are not in this spec at all.** §9 explains why that is the
+interesting part.
+
+---
+
+## 8. Version accounting
+
+Following protocol-amendments-gui.md §6's table shape and its one-bump-per-commit rule.
+
+| Constant | Today | After | Cost of the bump |
+|---|---|---|---|
+| `events::SCHEMA_VERSION` | 3 | **4** | Every existing session refuses `session/resume` with `-32002`. Purely additive (one new variant), so a v3 body decodes fine under v4 types — the same standing the image and diff bumps had, and the same inherited gap (§13 Q8, protocol-amendments-gui.md Q11) |
+| `protocol::PROTOCOL_VERSION` | 12 | **13** | One bump, not two: the event rides the wire inside `EventBody`, and **no method, notification, capability or error variant is added**, so there is no second vocabulary commit to bump for |
+| `server::DB_SCHEMA_VERSION` | 2 | **2 — unchanged** | Nothing is stored in SQLite. The approval store is a plain file (§6.4) |
+
+**The one new `JournalEvent` variant — the 31st** (`VARIANTS` 30 → 31, `NAMES` gains
+`"mcp_server_observed"` in declaration order):
+
+```rust
+/// What one MCP server was, and what it answered, the first time a session touched it —
+/// and again whenever its observed fingerprint stops matching the pinned one (docs/design/
+/// mcp.md §6.3). Appended by `server`. Never model-visible.
+McpServerObserved {
+    /// The configured name, from `.mcp.json`'s `mcpServers` key.
+    server: String,
+    /// What happened. Every non-`Ready` variant is an honest label, never an error (§5.2).
+    status: McpStatus,
+    /// The definition fingerprint observed now.
+    observed: McpFingerprint,
+    /// The fingerprint currently pinned, when one is. `Some(f)` with `f != observed` is the
+    /// re-ask evidence §2.7 relies on; `None` means this definition was never approved.
+    pinned: Option<McpFingerprint>,
+    /// Tool names and their schema digests, bounded by `MAX_MANIFEST_TOOLS`. Empty for every
+    /// non-`Ready` status. The DIGEST, not the schema — the schema's text lives in the
+    /// `mcp_search` `ToolResult` that carries it, and storing it twice is what §2.7 refuses.
+    tools: Vec<McpToolDigest>,
+}
+```
+
+with, in `events`: `McpStatus`, `McpStage` (§5.2), `McpToolDigest { name: String, fingerprint:
+McpFingerprint }`, and `McpFingerprint` — a `#[serde(transparent)]` newtype over `String`,
+branded in TypeScript exactly as `BlobHash` and `ObjectId` are. `events` never hashes one and
+never resolves one; same standing, same precedent, no dependency added.
+
+### 8.1 Is this a sixth surface variant?
+
+CLAUDE.md makes this a stop condition. **It is not.** `McpServerObserved` is a `JournalEvent`,
+`project()` ignores every `JournalEvent`, and nothing about it wants to be model-visible — the
+model reads server status in `mcp_search`'s body, which is where it belongs and which is already
+a `ToolResult`. `SurfaceEvent::VARIANTS` stays at **5** and `surface_set_is_closed` does not
+move, re-asserted in the closure task exactly as diffs.md's own measurement did it.
+
+### 8.2 Why no method, no notification, no capability
+
+`Request::METHODS` stays **21**; `Notification::METHODS` stays **3**; `Capability` stays **11**
+arms; `ErrorData::VARIANTS` stays **15**.
+
+An `mcp/status` method is the obvious thing to add and is deliberately not added. diffs.md §5.1
+made the same call for the same reason and it held: the live half rides `stream/event` because a
+`JournalEvent` fans out to every subscribed connection through machinery that already exists and
+**rehydrates through `log/events` for free**, where a notification-only design leaves a
+reconnecting client with no way to learn what it missed. Everything a status affordance needs is
+in `McpServerObserved`.
+
+No capability, because `Capability` is a gate on *methods* — `Request::capability()` is the
+function that consumes it, and a capability no method names would make "every method is gated"
+true only vacuously. `Capability::EventStream` already carries this event. Recorded as §13 Q4,
+since `Diffs` needed one and this does not, and the difference (a method versus an event) is
+worth having written down.
+
+### 8.3 Everything downstream of the vocabulary change
+
+- `JournalEvent::VARIANTS` 30 → 31; `NAMES` gains `"mcp_server_observed"`.
+- `ts-rs` regeneration under `web/src/wire/generated/`, the drift test in
+  `crates/protocol/tests/`, and `web/src/wire/kinds.ts`'s runtime census.
+- `web/`'s `JournalEvent` total record gains one key (a `tsc` error until someone names it).
+  `methods.ts`'s partition, the `Response` record, and the `ErrorData` record are **untouched**.
+- `crates/tui/` and `crates/cli/` — **predicted non-zero, unlike diffs.md's own prediction here.**
+  diffs.md §7 predicted zero for `tui` and was falsified by 23 lines, because `Response`,
+  `ErrorData` and `Capability` are matched exhaustively with no `_` arm in both clients. This
+  change adds none of those three, and both clients already ignore `JournalEvent` variants they
+  do not render — so the prediction is **zero lines in `crates/tui/` and `crates/cli/`, made with
+  the knowledge of exactly why the last one was wrong.** If it is wrong again, that is a finding
+  about those two files and not about this subsystem.
+- `crates/gateway/`, `crates/providers/`, `crates/sandbox/`, `crates/vcs/` — **zero.**
+- `scripts/check_boundaries.py`: `ALLOWED["mcp"] = {"events"}`,
+  `EXTERNAL["mcp"] = {"serde", "serde_json", "ureq"}`, `ALLOWED["server"]` gains `"mcp"`.
+- `CLAUDE.md`'s crate table gains an `mcp` row and `server`'s "May depend on" cell gains it;
+  **design.md 4.2's crate count moves eleven → twelve** and 4.1 is amended (§9.3).
+
+---
+
+## 9. The amendment: what design.md 2.8 and 3.6 actually meant
+
+The dossier's Q6 asks whether 2.8's unification is a transport-only claim. Building it answers
+the question, and the answer needs to be written down rather than absorbed.
+
+### 9.1 What is true
+
+**Wire-format sharing is real, and it is already shipped.** server-crate.md §5 chose JSON-RPC 2.0
+over NDJSON for the client protocol, and said so in the same breath as the reason: *"One envelope
+style across both surfaces of design.md 3.6: the extension API must be JSON-RPC because MCP is."*
+That prediction is now confirmed against a real protocol rather than a plan: the same envelope
+shape, the same `initialize`-first handshake, the same NDJSON framing, the same
+batches-rejected decision (server-crate.md §5.1 noted that "MCP dropped it in later revisions"),
+and — over stdio — literally the same framing code shape as `server::transport`.
+
+**Process isolation as the security story is real.** Every MCP server is a child process or a
+remote endpoint; nothing is dynamically loaded into the daemon; §3.2's scrubbed environment and
+§6's fingerprint are the boundary.
+
+**The internal type vocabulary is genuinely shared.** `ToolSchemaSnapshot { name, description,
+input_schema }` is structurally identical to MCP's `Tool` object; MCP's `CallToolResult` maps
+onto `ContentBlock`/`ToolOutcome`; the `Tool` trait absorbs the proxy pair unchanged (§2.2).
+Nothing bespoke was invented to hold an MCP concept.
+
+### 9.2 What is not
+
+**It is not one type vocabulary end to end.** MCP's own types — its `Tool`, `CallToolResult`,
+`Resource`, `Prompt`, `ClientCapabilities`/`ServerCapabilities`, `initialize` — are a **third**
+vocabulary, translated at `crates/mcp`'s boundary. Sharing Hephaestus's internal types does not
+eliminate that adapter; it means the adapter's *output* lands in existing structs. That adapter
+is the crate.
+
+**"One protocol for everything external" is, today, one protocol for one external thing.** Hooks
+— the other half of 2.8's scope — are not in this spec, and the reason is structural rather than
+scheduling: a hook that needs to *rewrite a tool call's arguments in place* has no shape in MCP's
+vocabulary at all. jcode's `with_updated_hook_input()` and claude-code's `updatedInput` are both
+that operation, and both are cited in the dossier as things MCP cannot express. So hooks will
+share this subsystem's **transport and process-isolation mechanism** and will need **request
+shapes of their own**.
+
+**"MCP-compatible from the start so every MCP server is already a plugin" landed inverted.** 3.6
+imagined defining a Hephaestus extension API that MCP servers happen to satisfy. What shipped
+speaks MCP itself, and defers defining an extension API until a hook needs something MCP cannot
+say. That is a better outcome — one fewer protocol in the world — but it is not what the row
+predicted, and 1.7's whole method is that the prediction gets marked.
+
+### 9.3 The amendments this spec requires
+
+Applied by the plan's closure task, listed here so they are decided rather than discovered.
+
+**A. design.md 2.8's Choice cell** gains:
+
+> *Amended 2026-09-01, [mcp.md](design/mcp.md) §9. "One protocol" is a **transport and
+> process-isolation** claim, confirmed: JSON-RPC 2.0 over NDJSON, one envelope shape, child
+> processes rather than dynamic loading, shared by the client API and by MCP. It is **not** a
+> single Rust type vocabulary — MCP's own types are a third vocabulary translated at
+> `crates/mcp`'s boundary. Hooks, 2.8's other half, are **not** built: a hook that rewrites a
+> tool call's arguments in place (jcode's `with_updated_hook_input`, claude-code's
+> `updatedInput`) has no MCP shape, so hooks will share this transport and need request shapes of
+> their own. That is the trigger for the extension API proper.*
+
+**B. design.md 3.6's Choice cell** gains:
+
+> *Amended 2026-09-01, [mcp.md](design/mcp.md) §9.2. This row read "extension API … MCP-compatible
+> from the start so every MCP server is already a plugin". It landed inverted and better: v1 has
+> **one** protocol on the extension side, and it is MCP itself — Hephaestus is an MCP client, not
+> the author of a second contract MCP servers happen to satisfy. There is no Hephaestus extension
+> API today and none is specced; the first one will be defined by hooks, whose needs MCP cannot
+> express.*
+
+**C. design.md 4.1's Choice cell** gains, per §4.3:
+
+> *Amended 2026-09-01, [mcp.md](design/mcp.md) §4.3. Two corrections. (i) The user scope has been
+> `$HEPH_STATE_DIR` (default `~/.hephaestus`) since gui.md §3.4 gave `gateway` its registry, not
+> `~/.config/hephaestus/`; this row has been stale about that since. (ii) MCP servers are
+> configured in **`.mcp.json`**, not TOML, and at the project root rather than under
+> `.hephaestus/` — because the file's entire value is that it already exists in users'
+> repositories and three peer harnesses deliberately share claude-code's schema. Format
+> uniformity loses to interoperability exactly once, for exactly this file.*
+
+**D. design.md 4.2's crate list** goes eleven → twelve, gaining
+`mcp` (the MCP client, mcp.md §1.1) — the same edit diffs-plan.md Amendment 5 made for `vcs`,
+in the sentence that amendment rewrote.
+
+**E. design.md 3.3's tool catalog row** gains:
+
+> *Amended 2026-09-01, [mcp.md](design/mcp.md) §2.2. Still six tools by default. A session with
+> at least one configured MCP server advertises **eight** — the six plus `mcp_search` and
+> `mcp_call` — and never more, no matter how many servers or how many tools they expose. "no web
+> (arrives via extension protocol)" is now literally reachable: a web-fetch MCP server is a
+> `.mcp.json` entry, and design.md 3.3's refusal to build one into the catalog stands unweakened.*
+
+**F. `docs/experiments/README.md`'s "Extension protocol + MCP" row.** Its hypothesis —
+*"One subprocess/RPC contract can serve tools, hooks, and MCP servers without per-surface special
+cases"* — is **narrowed before testing**, and the narrowing is itself the finding: this slice
+tests only the MCP third of it, and §9.2 argues the hook third is not obviously true. The row
+splits into "MCP client" (this spec, measured) and "Hooks + extension API" (unstarted, with §9.2
+as its opening argument).
+
+---
+
+## 10. Interactions with the concurrent siblings
+
+Four capability specs are being written in the same wave. **Subagents is the closest**: both
+extend the tool roster past six and both want `Policy` to say something new. Named here so the
+seams are decided once rather than twice; **this spec writes none of the sibling files, and every
+shared file below is the closure task's to touch.**
+
+| Shared seam | This spec's need | Subagents' need | Ruling |
+|---|---|---|---|
+| **The catalog, and the one site that reads it** | appends `mcp_search`, `mcp_call` after `glob`, config-gated | appends a config-gated `task` tool, from `core` | **Settled by [subagents.md](subagents.md) §8.4(a), §12.1, and adopted here.** `AgentIngredients::catalog()` — a defaulted trait method returning `hephaestus_core::catalog()` — becomes the **single** site the `Preamble` and the `Agent` both read, repairing a latent drift that predates both specs (today `finish_create_session` and `dispatch_submit_turn` read the catalog at two sites that agree by coincidence). **MCP's conditional tools reach the catalog through that method and no other path** — subagents.md §12.1's stated precondition, honoured. Within it, one fixed declaration order for every conditional tool: `mcp_search`, `mcp_call`, `task`. Their Preamble-tools-equal-Agent-tools test is run by this plan too |
+| **`ToolContext`'s field set** | `mcp: &'a dyn McpOperations` | plausibly a seam to spawn a child session from inside a tool | Both are `*Operations`-family traits defined in `tools`, implemented above. Adding two fields is fine; adding two *mechanisms* is not |
+| **`AllowlistPolicy`'s special-cased names** — one today (`BASH_TOOL_NAME`) | `mcp_search`, `mcp_call` → `Ask` (§6.2) | none — subagents.md §5.3 wraps rather than names, and its `NoAsk` decorator "names no concrete `Policy`" | One `AllowlistPolicy`, arms that compose. A second `impl Policy` per capability is the fork design.md 2.5 exists to prevent. **The obligation this spec takes on in return** (subagents.md §12.1 contract 2): `Policy` stays `Box<dyn Policy>`-shaped and wrappable. It does — `AllowlistPolicy` holds its `Arc<dyn McpApprovals>` as a private field and is still returned as a `Box<dyn Policy>` |
+| **`Policy::remember` and the pin store** (§6.5) — the workspace's first rule store | writes `(server, tool-definition)` pins | subagents' dossier Q3 asks whether a child inherits the parent's policy; a pin store is where an inherited grant would live | **This spec builds it** (defaulted no-op method, `server`-owned `0600` file). Subagents and the permission-policies experiment are its second and third users, not its co-authors |
+| **`JournalEvent`'s `child_spawned` / `child_settled`** | none | its own | Already in `NAMES` (variants 28 and 29). This spec's variant is the 31st and does not collide |
+| **A child session's MCP access** | — | its §5.3, §12.1 contract 3 | **Answered by subagents.md, in the safe direction, and this spec adopts the answer.** A child inherits the parent's whole catalog (so it *has* `mcp_search`/`mcp_call`) wrapped in `NoAsk`, which maps `Ask → Deny` carrying the summary verbatim. Composed with §6.2's table: **every unpinned MCP call in a child is denied, with the reason the human would have seen.** The residual — a *pinned* `(server, tool)` is `Allow` and therefore reachable by a child with no human in the loop — is real, is the correct reading of a pin ("this definition may run"), and is stated rather than discovered (§13 Q7). Note this is the **opposite** composition to codex's, which shares MCP by `Arc` *and* hard-codes delegate approval to `Never` |
+
+Skills and memory touch the Preamble's *neighbourhood* (design.md 2.7's append-only user
+messages) but not the tool roster, so they share nothing structural with this spec beyond the
+rule that dynamic content never rewrites the prefix — which §2.2 obeys by construction.
+
+---
+
+## 11. Testing
+
+Three layers, mirroring the discipline tui-crate.md §9 set and diffs.md §8 ported.
+
+**Layer 1 — `crates/mcp`, against a real MCP server.** `crates/mcp/examples/fixture_server.rs`
+is a real, dependency-free stdio MCP server — `initialize`, `tools/list`, `tools/call`, NDJSON
+on stdin/stdout — with argv-controlled misbehaviours: hang past the timeout, exit mid-handshake,
+answer non-JSON, answer a `tools/list` larger than a pipe buffer, mutate a tool's schema between
+two `tools/list` calls (§6.3's re-ask, provable), and emit stderr chatter. Mocking the transport
+would test a fiction; the whole contract is "what a server does."
+
+The suite covers **every `McpStatus` variant** including `UnsupportedTransport` (an HTTP fixture
+answering `text/event-stream`) and `Unreachable` (a `command` that does not exist), the
+`${VAR:-default}` ladder including the one-server-fails-alone rule, and transport inference
+including the `command` + `url` contradiction.
+
+**A CI without the fixture must not silently skip.** diffs.md §8's inversion of the
+live-provider-test precedent applies verbatim: those skip loudly because they cost money and need
+a key; this has neither excuse.
+
+**Layer 2 — `server`, end to end.** A real `Server` over real pipes, a scripted provider that
+issues a real `mcp_search` then a real `mcp_call` against the fixture, and:
+
+- the approval fires (`ApprovalRequested` → `ApprovalDecided` in the log, `Ask` not `Allow`);
+- `AllowAlways` writes a pin, and the *next* call is `Allow` with no `ApprovalRequested`;
+- mutating the fixture's schema and calling again produces a fresh `ApprovalRequested` **and** an
+  `McpServerObserved` whose `pinned != observed` — the §6.3 property, as a test;
+- a session with no `.mcp.json` produces a `Preamble` with exactly **six** tools, byte-identical
+  to the pre-change golden;
+- a session with three configured servers produces a `Preamble` with exactly **eight**, whatever
+  those servers expose — §0.1's measurement (4);
+- a configured-but-dead server produces `mcp_search` output naming it and its reason, and the
+  turn completes.
+
+**Layer 3 — the gate, adversarially.** One test that is not about MCP and must not be dropped:
+a scripted provider issuing an `mcp_call` against a `Policy` that returns `Deny` produces a
+`Synthetic` `ToolResult` and **no connection attempt** — asserted by the fixture server never
+having been spawned. That is Global Constraint 18 as an observation about a process table rather
+than a claim about a call graph.
+
+**One assertion that is not a test of this subsystem:** `SurfaceEvent::VARIANTS == 5` and
+`surface_set_is_closed` unchanged, re-asserted in the closure task.
+
+---
+
+## 12. Worked example
+
+`.mcp.json` at the project root:
+
+```json
+{
+  "mcpServers": {
+    "fetch":  { "command": "uvx", "args": ["mcp-server-fetch"] },
+    "linear": { "url": "https://mcp.linear.app/mcp",
+                "headers": { "Authorization": "Bearer ${LINEAR_TOKEN}" } }
+  }
+}
+```
+
+`LINEAR_TOKEN` is unset in the daemon's environment. The session's `Preamble` carries **eight**
+tools; no server has been contacted, and no child exists.
+
+```
+ …   Surface(Preamble { tools: [read, write, edit, bash, grep, glob, mcp_search, mcp_call] })
+ …   Surface(UserMessage { "what's on the roadmap page?" })
+ …   Surface(AssistantMessage { calls: [mcp_search { query: "fetch url" }] })
+ …   Journal(ToolCallDispatched { call: "c1", name: "mcp_search" })
+ …   Journal(ApprovalRequested { call: "c1", summary: "run MCP server `fetch`: stdio,
+        `uvx mcp-server-fetch`, no env; fingerprint 9a1c…" })
+ …   Journal(ApprovalDecided   { call: "c1", decision: AllowAlways })
+ 42  Journal(McpServerObserved { server: "fetch",  status: Ready { tools: 1, … },
+        observed: 9a1c…, pinned: None, tools: [{ name: "fetch", fingerprint: 41be… }] })
+ 43  Journal(McpServerObserved { server: "linear",
+        status: Disabled { reason: "LINEAR_TOKEN is unset" },
+        observed: 0c77…, pinned: None, tools: [] })
+ …   Surface(ToolResult { call: "c1", body:
+        "fetch · fetch — Fetch a URL and return its contents as markdown\n"
+        "{\"type\":\"object\",\"properties\":{\"url\":{…}},\"required\":[\"url\"]}\n"
+        "\n"
+        "fetch: ready (1 tools) — mcp-server-fetch 0.6.2\n"
+        "linear: disabled — LINEAR_TOKEN is unset" })
+ …   Surface(AssistantMessage { calls: [mcp_call { server: "fetch", tool: "fetch",
+        args: { url: "…" } }] })
+ …   Journal(ApprovalRequested { call: "c2", summary: "fetch · fetch — url: https://… ;
+        fingerprint 41be…" })
+ …   Journal(ApprovalDecided   { call: "c2", decision: AllowOnce })
+ …   Surface(ToolResult { call: "c2", body: "# Roadmap\n…" })
+```
+
+Three things this trace is chosen to show. **`linear` was never contacted** — an unset variable
+disabled it at config load, and the model was told so in prose rather than discovering it through
+a timeout. **The `fetch` child was spawned by `mcp_search`'s `execute`, after `gate` returned
+`Proceed`** — which is why the approval at `c1` names a *server definition* and the one at `c2`
+names a *call*. And **`AllowAlways` at `c1` pinned the server**, so the next session's
+`mcp_search` is `Allow` and spawns without asking — until somebody edits `.mcp.json`, at which
+point the fingerprint moves and it asks again.
+
+---
+
+## 13. Open questions
+
+**Q1 — What happens to a pin when the *harness* changes what it fingerprints?** §6.3's canonical
+byte string is a code artifact. Adding a field to it silently invalidates every pin in every
+user's store — which fails in the safe direction (everything re-asks) but with no explanation.
+Open: whether the store carries a fingerprint-scheme version, and whether a scheme bump should
+say so in the `Ask` summary rather than looking like a server mutated.
+
+**Q2 — Who prunes `mcp-approvals.json`?** Pins accumulate forever, including for servers long
+since deleted from every `.mcp.json`. Same shape as diffs.md Q3 (`refs/hephaestus/`), and the
+same standing instinct — deletion is the user's, with an editor. Open: whether an unreferenced
+pin should expire, and whether expiring one counts as revoking a decision a human made.
+
+**Q3 — Is `mcp_search`'s ranking good enough to be worth being a ranking?** Substring hit over
+name and description, capped at `MAX_SEARCH_RESULTS`. hermes tiers by *listing cost* against
+catalogs of ~3,300 tools; against two servers with four tools, ranking is theatre. Open at the
+first catalog large enough to need it, which is also §13 Q6's measurement.
+
+**Q4 — Should an MCP status affordance have its own capability?** §8.2 rules no, because
+`Capability` gates methods and this subsystem adds none. But `Diffs` got one, and a client that
+wants to grey out an "MCP servers" panel on a build without the crate has no test to run. Open,
+and the honest framing is that it is a question about what `Capability` *is* rather than about
+MCP.
+
+**Q5 — Non-UTF-8 output from a server.** A stdio child may write invalid UTF-8 on stdout inside a
+JSON string, or on stderr. v1 converts lossily and does not say so — the same gap diffs.md Q7
+records for git's paths, in the same words, for the same reason, and it is recorded here rather
+than solved so it is counted twice rather than forgotten once.
+
+**Q6 — The measured cost of a handshake, and the constants that depend on it.**
+`MCP_HANDSHAKE_TIMEOUT`, `MCP_CALL_TIMEOUT`, `MAX_SEARCH_RESULTS` and `MAX_MANIFEST_TOOLS` all
+carry `PROVENANCE: NONE`. The measurement is real servers over real use: p50/p99 of `initialize`
++ `tools/list` for an `npx`/`uvx`-launched server (which may install on first run — a first
+handshake can be tens of seconds, and if that is true then a timeout is the wrong mechanism and a
+first-run warm-up is the right one). Until measured, none may be cited as validated.
+
+**Q7 — A subagent's MCP access — narrowed, not open.** [subagents.md](subagents.md) §5.3's
+`NoAsk` decorator (`Ask → Deny`, summary carried through) composed with §6.2's table means every
+**unpinned** MCP call in a child is denied with the reason a human would have seen — fail-closed,
+and the opposite of codex's composition (share MCP by `Arc`, hard-code delegate approval to
+`Never`). What remains open is the residual: a **pinned** `(server, tool)` is `Allow` and is
+therefore reachable by a child with no human in the loop. That is the correct reading of a pin
+("this definition may run"), but it means a pin granted while watching one session is spent by
+another, unwatched one. Open: whether a pin should carry a scope, and whether "granted at depth
+0" is a scope worth having.
+
+**Q8 — The ungated `log/events` / `stream/subscribe` schema gap, inherited.**
+protocol-amendments-gui.md §6's correction found these two paths hand a client older-schema
+bodies with no version signal. This bump is additive so nothing misreads today — but this is now
+the **third** consecutive additive bump relying on that, and the first non-additive one turns a
+refusal into a silent misread. Counted here so the streak is visible.
+
+**Q9 — Should Hephaestus also be an MCP server?** Two harnesses invert the direction (openclaw's
+`openclaw mcp serve` plus two ACP bridges; hermes's `mcp_serve.py`), and t3code is *only* a
+server, exposing a browser toolkit to whatever agent drives it. The machinery is mostly present:
+`server::transport::serve` already speaks JSON-RPC over NDJSON, and `gateway` already has a
+listener and an auth fence. Open, and deliberately not opened here — it is a different problem
+wearing the same protocol.
+
+**Q10 — Does the TUI show MCP status?** `crates/tui` is predicted to change by zero lines (§8.3),
+which means it silently ignores `McpServerObserved` — honest, and asymmetric with the web client
+in exactly the way diffs.md Q10 already recorded for `WorkspaceSnapshotted`. The second row of a
+`NOT_PORTED` table pointing the other direction, and the first evidence that the asymmetry is a
+pattern rather than an incident.
