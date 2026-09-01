@@ -4,12 +4,15 @@ import { HIDDEN_JOURNAL_COUNT, SHOWN_JOURNAL_COUNT, ChatLog } from "./chat";
 import { JOURNAL_KINDS } from "../wire/generated/kinds";
 import type { Event } from "../wire/generated/Event";
 import type { EventBody } from "../wire/generated/EventBody";
+import type { FileChange } from "../wire/generated/FileChange";
+import type { ObjectId } from "../wire/generated/ObjectId";
 import type { SessionId } from "../wire/generated/SessionId";
 import type { StepId } from "../wire/generated/StepId";
 import type { ToolCallId } from "../wire/generated/ToolCallId";
 import type { ToolCallRef } from "../wire/generated/ToolCallRef";
 import type { ToolOutcome } from "../wire/generated/ToolOutcome";
 import type { UserOrigin } from "../wire/generated/UserOrigin";
+import type { VcsStatus } from "../wire/generated/VcsStatus";
 
 // ---------------------------------------------------------------------------------------
 // Fixture builders -- minimal, valid wire shapes; `seq`/`at` are irrelevant to every test
@@ -112,6 +115,30 @@ function requestFailed(s: StepId, message: string, seqNum = 0): Event {
 
 function metric(seqNum = 0): Event {
   return evt({ journal: { type: "metric", sample: { metric: "cache_prefix", hit: true, prefix_digest: "d", break_reason: null } } }, seqNum);
+}
+
+function objectId(hex: string): ObjectId {
+  return hex as ObjectId;
+}
+
+function fileChange(path: string, added: number | null, removed: number | null): FileChange {
+  return { path, previous_path: null, status: "modified", added, removed };
+}
+
+function workspaceSnapshotted(turnNum: number, status: VcsStatus, files: FileChange[] = [], seqNum = 0): Event {
+  return evt(
+    {
+      journal: {
+        type: "workspace_snapshotted",
+        turn: turnNum as never,
+        status,
+        files,
+        truncated: false,
+        omitted_files: 0,
+      },
+    },
+    seqNum,
+  );
 }
 
 describe("ChatLog.pushEvent -- a canned turn burst", () => {
@@ -399,11 +426,102 @@ describe("hidden journal events", () => {
   });
 });
 
+// ---------------------------------------------------------------------------------------
+// `WorkspaceSnapshotted` (Task 11, diffs.md §3.2/§3.4/§4.2/§6.1 item 1). Required test 1: the
+// projection maps every `VcsStatus` variant to a distinct rendered state. Required test 2: a
+// turn with `files: []` and `Captured` projects the "no file changes" state, not an absent
+// item. A third case below (not in the numbered list, but named by the module doc's own
+// `aggregateOf` contract) proves the aggregate is Option-aware: a binary file's `None` never
+// reads as a lied-about `0`.
+// ---------------------------------------------------------------------------------------
+
+describe("WorkspaceSnapshotted projection (Task 11, diffs.md §3.2/§6.1 item 1)", () => {
+  it("test: every VcsStatus variant projects to a distinct, distinguishable workspace_snapshotted item", () => {
+    const statuses: VcsStatus[] = [
+      { status: "captured", root: "/repo", base: objectId("a".repeat(40)), head: objectId("b".repeat(40)) },
+      { status: "no_repository" },
+      { status: "git_unavailable", detail: "git: command not found" },
+      { status: "timeout", stage: "head" },
+      { status: "failed", stage: "manifest", detail: "fatal: bad object" },
+    ];
+
+    const rendered = statuses.map((status, i) => {
+      const log = new ChatLog();
+      log.pushEvent(workspaceSnapshotted(0, status, [fileChange("src/a.rs", 1, 0)], i));
+      return log.items()[0];
+    });
+
+    // Every item actually carries its own distinct status through unchanged (the projection
+    // does not collapse any two of the five into the same rendered shape).
+    for (const [i, item] of rendered.entries()) {
+      expect(item).toMatchObject({ kind: "workspace_snapshotted", status: statuses[i] });
+    }
+    const distinctStatusTags = new Set(rendered.map((item) => (item?.kind === "workspace_snapshotted" ? item.status.status : undefined)));
+    expect(distinctStatusTags.size).toBe(5);
+  });
+
+  it("test: files: [] and Captured projects the 'no file changes' state -- a present item, not an absent one", () => {
+    const log = new ChatLog();
+    const captured: VcsStatus = { status: "captured", root: "/repo", base: objectId("a".repeat(40)), head: objectId("b".repeat(40)) };
+    log.pushEvent(workspaceSnapshotted(2, captured, []));
+
+    expect(log.length()).toBe(1);
+    expect(log.items()).toEqual([
+      {
+        kind: "workspace_snapshotted",
+        turn: 2,
+        status: captured,
+        files: [],
+        truncated: false,
+        omitted_files: 0,
+        added: 0,
+        removed: 0,
+      },
+    ]);
+  });
+
+  it("the aggregate is Option-aware: a binary file's None never reads as 0, and a wholly-binary manifest aggregates to null", () => {
+    const log = new ChatLog();
+    const captured: VcsStatus = { status: "captured", root: "/repo", base: objectId("a".repeat(40)), head: objectId("b".repeat(40)) };
+    // One text file (+3/-1) plus one binary file (None/None, per FileChange's own doc: "git
+    // --numstat reports `-`, and reporting `0` would be a lie") -- the binary file contributes
+    // nothing to the sum, it does not zero it out.
+    log.pushEvent(workspaceSnapshotted(0, captured, [fileChange("a.txt", 3, 1), fileChange("image.png", null, null)]));
+    expect(log.items()[0]).toMatchObject({ added: 3, removed: 1 });
+
+    const allBinary = new ChatLog();
+    allBinary.pushEvent(workspaceSnapshotted(0, captured, [fileChange("image.png", null, null), fileChange("photo.jpg", null, null)]));
+    // Every file's count is unknown -- the aggregate is an honest `null`, never a lied-about `0`.
+    expect(allBinary.items()[0]).toMatchObject({ added: null, removed: null });
+  });
+
+  it("a non-Captured status carries files: [] with a zero aggregate, and is still a present item", () => {
+    const log = new ChatLog();
+    log.pushEvent(workspaceSnapshotted(5, { status: "no_repository" }));
+    expect(log.items()).toEqual([
+      {
+        kind: "workspace_snapshotted",
+        turn: 5,
+        status: { status: "no_repository" },
+        files: [],
+        truncated: false,
+        omitted_files: 0,
+        added: 0,
+        removed: 0,
+      },
+    ]);
+  });
+});
+
 describe("test 8: the JournalEvent census", () => {
-  it("JOURNAL_KINDS has 29 entries and this module's own table matches it exactly, 22 hidden", () => {
-    expect(JOURNAL_KINDS.length).toBe(29);
+  // diffs-plan.md Task 11: `WorkspaceSnapshotted` is the 30th `JournalEvent` variant
+  // (`JournalEvent::VARIANTS` 29 -> 30, diffs.md §4.2) and an EIGHTH non-hidden arm -- 30 - 8 = 22
+  // hidden, unchanged from before this addition (JOURNAL_TABLE's own header comment has the
+  // full accounting).
+  it("JOURNAL_KINDS has 30 entries and this module's own table matches it exactly, 22 hidden", () => {
+    expect(JOURNAL_KINDS.length).toBe(30);
     expect(HIDDEN_JOURNAL_COUNT).toBe(22);
-    expect(SHOWN_JOURNAL_COUNT).toBe(7);
+    expect(SHOWN_JOURNAL_COUNT).toBe(8);
     expect(HIDDEN_JOURNAL_COUNT + SHOWN_JOURNAL_COUNT).toBe(JOURNAL_KINDS.length);
   });
 });

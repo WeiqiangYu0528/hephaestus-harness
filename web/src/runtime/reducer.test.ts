@@ -1942,3 +1942,169 @@ describe("build_stamp_mismatch (maintainer ruling 2026-08-30)", () => {
     expect(twice.buildStampStale).toBe(true);
   });
 });
+
+// ---------------------------------------------------------------------------------------
+// `fetch_turn_diff` (Task 11, diffs.md §5.2/§6.3): the ordinary-slot request Task 12's own
+// "View diff" control will dispatch. Task 11's own "Tests first" list, items 3 and 4, live
+// here (item 1, "every VcsStatus variant maps to a distinct rendered state," and item 2, "an
+// empty-files Captured turn still projects an item," are `projection/chat.test.ts`'s -- the
+// projection is pure and needs no `AppState` at all).
+// ---------------------------------------------------------------------------------------
+
+function workspaceSnapshottedEvent(turn: number, seqNum = 0): Event {
+  return {
+    seq: seqNum as never,
+    session: sessionId("s1"),
+    at: 0 as never,
+    body: {
+      journal: {
+        type: "workspace_snapshotted",
+        turn: turn as never,
+        status: { status: "captured", root: "/repo", base: "a".repeat(40) as never, head: "b".repeat(40) as never },
+        files: [{ path: "a.txt", previous_path: null, status: "modified", added: 3, removed: 1 }],
+        truncated: false,
+        omitted_files: 0,
+      },
+    },
+  };
+}
+
+function noSnapshotError(turn: number): RpcError {
+  return {
+    code: -32008,
+    message: "no derivable diff",
+    data: { kind: "no_snapshot", session: sessionId("s1"), turn: turn as never, reason: { reason: "refs_missing" } },
+  };
+}
+
+describe("fetch_turn_diff (Task 11, diffs.md §5.2/§6.3)", () => {
+  it("sends turn/diff on the ordinary slot, marks the entry loading, and installs the pendingIntent", () => {
+    const [state, effects] = update(readyState(), { type: "fetch_turn_diff", session: sessionId("s1"), turn: 3 as never });
+    expect(effects).toEqual([
+      { type: "send_request", body: { method: "turn/diff", params: { session: sessionId("s1"), turn: 3 as never, paths: [] } } },
+    ]);
+    expect(state.pendingIntent).toEqual({ kind: "awaiting_turn_diff", session: sessionId("s1"), turn: 3 as never });
+    expect(state.diffs.get("s1:3")).toEqual({ kind: "loading" });
+  });
+
+  it("refuses while the ordinary slot is busy (a turn running), without sending turn/diff -- diffs.md §6.3", () => {
+    const busy: AppState = { ...readyState(), turn: "running" };
+    const [state, effects] = update(busy, { type: "fetch_turn_diff", session: sessionId("s1"), turn: 3 as never });
+    expect(effects).toEqual([]);
+    expect(state.pendingIntent).toBeNull();
+    expect(state.diffs.has("s1:3")).toBe(false);
+    expect(state.chat.items().some((i) => i.kind === "notice" && i.text.includes("already in flight"))).toBe(true);
+  });
+
+  it("test 3: a repeated fetch for a turn already loading is served from the store, never re-issued", () => {
+    const [loading] = update(readyState(), { type: "fetch_turn_diff", session: sessionId("s1"), turn: 3 as never });
+    const [state, effects] = update(loading, { type: "fetch_turn_diff", session: sessionId("s1"), turn: 3 as never });
+    expect(effects).toEqual([]); // no second send_request.
+    expect(state.diffs.get("s1:3")).toEqual({ kind: "loading" });
+  });
+
+  it("a different turn is unaffected by another turn's in-flight fetch (dedup is keyed, not global)", () => {
+    const busy: AppState = { ...readyState(), pendingIntent: { kind: "awaiting_turn_diff", session: sessionId("s1"), turn: 3 as never } };
+    const [state, effects] = update(busy, { type: "fetch_turn_diff", session: sessionId("s1"), turn: 4 as never });
+    // Refused, same as any other ordinary request attempted while the slot is busy -- but the
+    // REFUSAL is what proves the dedup is a store lookup, not a blanket "already fetching
+    // something" flag: turn 4 has no entry in `diffs` at all, so `shouldIssueDiffFetch` alone
+    // would have allowed it; `isOrdinarySlotBusy` is the thing that actually says no here.
+    expect(effects).toEqual([]);
+    expect(state.diffs.has("s1:4")).toBe(false);
+  });
+
+  it("on a turn_diff reply, stores the loaded diff and clears pendingIntent -- test 4's positive half", () => {
+    const loading: AppState = { ...readyState(), pendingIntent: { kind: "awaiting_turn_diff", session: sessionId("s1"), turn: 3 as never }, diffs: new Map([["s1:3", { kind: "loading" }]]) };
+    const [state, effects] = update(loading, {
+      type: "rpc_reply",
+      outcome: {
+        ok: true,
+        value: {
+          type: "turn_diff",
+          session: sessionId("s1"),
+          turn: 3 as never,
+          base: "a".repeat(40) as never,
+          head: "b".repeat(40) as never,
+          text: "diff --git a/a.txt b/a.txt\n",
+          truncated: false,
+          omitted_files: 0,
+          total_bytes: 30,
+        },
+      },
+    });
+    expect(effects).toEqual([]);
+    expect(state.pendingIntent).toBeNull();
+    expect(state.diffs.get("s1:3")).toEqual({
+      kind: "loaded",
+      diff: {
+        base: "a".repeat(40),
+        head: "b".repeat(40),
+        text: "diff --git a/a.txt b/a.txt\n",
+        truncated: false,
+        omittedFiles: 0,
+        totalBytes: 30,
+      },
+    });
+  });
+
+  it("test 4: a no_snapshot reply transitions the entry to its reason, and does NOT clear the manifest already on screen", () => {
+    // Seed the manifest exactly as it would arrive in practice -- the `WorkspaceSnapshotted`
+    // journal event, over `stream_event`, well before anyone ever clicks "View diff".
+    let state = readyState();
+    [state] = update(state, { type: "stream_event", event: workspaceSnapshottedEvent(3) });
+    const manifestItemBefore = state.chat.items().find((i) => i.kind === "workspace_snapshotted");
+    expect(manifestItemBefore).toBeDefined();
+
+    [state] = update(state, { type: "fetch_turn_diff", session: sessionId("s1"), turn: 3 as never });
+    expect(state.diffs.get("s1:3")).toEqual({ kind: "loading" });
+
+    [state] = update(state, { type: "rpc_reply", outcome: { ok: false, error: noSnapshotError(3) } });
+
+    expect(state.pendingIntent).toBeNull();
+    expect(state.diffs.get("s1:3")).toEqual({ kind: "no_snapshot", reason: { reason: "refs_missing" } });
+    // The manifest item is byte-for-byte the same object it was before the failed fetch -- this
+    // store and the chat projection are separate, and nothing in `advanceTurnDiff` ever touches
+    // `state.chat` on the `no_snapshot` path (`runtime/diffs.ts`'s own module doc).
+    const manifestItemAfter = state.chat.items().find((i) => i.kind === "workspace_snapshotted");
+    expect(manifestItemAfter).toEqual(manifestItemBefore);
+    // And no generic chat error notice was pushed for this honest, typed reason either.
+    expect(state.chat.items().some((i) => i.kind === "error")).toBe(false);
+
+    // Served from the store on a later fetch attempt -- never re-issued.
+    const [after, effects] = update(state, { type: "fetch_turn_diff", session: sessionId("s1"), turn: 3 as never });
+    expect(effects).toEqual([]);
+    expect(after.diffs.get("s1:3")).toEqual({ kind: "no_snapshot", reason: { reason: "refs_missing" } });
+  });
+
+  it("any OTHER reply error (not no_snapshot) keeps the generic chat rendering and clears the loading entry so a retry is possible", () => {
+    const loading: AppState = { ...readyState(), pendingIntent: { kind: "awaiting_turn_diff", session: sessionId("s1"), turn: 3 as never }, diffs: new Map([["s1:3", { kind: "loading" }]]) };
+    const error: RpcError = { code: -32600, message: "bad frame", data: null };
+    const [state] = update(loading, { type: "rpc_reply", outcome: { ok: false, error } });
+    expect(state.pendingIntent).toBeNull();
+    expect(state.diffs.has("s1:3")).toBe(false); // free to retry -- not a resolved answer.
+    expect(state.chat.items().some((i) => i.kind === "error")).toBe(true);
+  });
+
+  it("a reply of the wrong shape (not turn_diff) is a defensive no-op, same as every other PendingIntent arm", () => {
+    const loading: AppState = { ...readyState(), pendingIntent: { kind: "awaiting_turn_diff", session: sessionId("s1"), turn: 3 as never }, diffs: new Map([["s1:3", { kind: "loading" }]]) };
+    const [state] = update(loading, { type: "rpc_reply", outcome: { ok: true, value: { type: "sessions", sessions: [] } } });
+    expect(state.pendingIntent).toEqual({ kind: "awaiting_turn_diff", session: sessionId("s1"), turn: 3 as never });
+    expect(state.diffs.get("s1:3")).toEqual({ kind: "loading" });
+  });
+
+  it("a transport loss reverts a stuck loading entry back to absent, freeing a later retry", () => {
+    const loading: AppState = { ...readyState(), diffs: new Map([["s1:3", { kind: "loading" }]]) };
+    const [state] = update(loading, { type: "connection_status", status: { type: "reconnecting", attempt: 1, retryInSeconds: 3 } });
+    expect(state.diffs.has("s1:3")).toBe(false);
+  });
+
+  it("a transport loss leaves a resolved (loaded/no_snapshot) entry untouched -- only loading is stuck", () => {
+    const resolved: AppState = {
+      ...readyState(),
+      diffs: new Map([["s1:3", { kind: "no_snapshot", reason: { reason: "no_such_turn" } }]]),
+    };
+    const [state] = update(resolved, { type: "connection_status", status: { type: "reconnecting", attempt: 1, retryInSeconds: 3 } });
+    expect(state.diffs.get("s1:3")).toEqual({ kind: "no_snapshot", reason: { reason: "no_such_turn" } });
+  });
+});

@@ -28,6 +28,8 @@ import type { ApprovalQueue } from "./approvals";
 import { shouldSteer, steeringServed } from "./steering";
 import type { Outcome, RequestBody } from "./slot";
 import { resolveModel } from "./commands";
+import { diffKey, shouldIssueDiffFetch } from "./diffs";
+import type { DiffFetchState } from "./diffs";
 import type { ApprovalDecision } from "../wire/generated/ApprovalDecision";
 import type { ApprovalId } from "../wire/generated/ApprovalId";
 import type { ApprovalPrompt } from "../wire/generated/ApprovalPrompt";
@@ -41,6 +43,7 @@ import type { Seq } from "../wire/generated/Seq";
 import type { SessionId } from "../wire/generated/SessionId";
 import type { SessionSummary } from "../wire/generated/SessionSummary";
 import type { TurnEndReason } from "../wire/generated/TurnEndReason";
+import type { TurnId } from "../wire/generated/TurnId";
 
 /** PROVENANCE: `crates/server/src/blob.rs:49`'s `MAX_BLOB_BYTES` (12 MiB), mirrored client-side
  * so a paste far over the limit is refused before this client ever base64-encodes it or puts a
@@ -104,7 +107,15 @@ export type PendingIntent =
    * so a future status line could name them; the CONFIRMED facts this client actually trusts
    * come back on the `blob_stored` reply itself (Ruling B4: the server echoes what it measured
    * from the real bytes, never what the client claimed). */
-  | { readonly kind: "awaiting_blob_put"; readonly mime: string; readonly width: number; readonly height: number };
+  | { readonly kind: "awaiting_blob_put"; readonly mime: string; readonly width: number; readonly height: number }
+  /** Task 11's own in-flight step (diffs.md §5.2/§6.3): a `turn/diff` sent from the
+   * `fetch_turn_diff` case occupies the SAME ordinary slot every other `PendingIntent` does --
+   * no new bypass (Global Constraint 7 of diffs-plan.md restates web-client.md §4.3's ruling:
+   * a diff fetch cannot deadlock the way an approval can, so it is not one of the three methods
+   * that bypass the slot). `session`/`turn` name which of `state.diffs`'s entries this reply
+   * resolves -- carried here rather than re-derived from the reply, since an error reply may
+   * carry no `session`/`turn` at all (a bare transport-level `RpcError`). */
+  | { readonly kind: "awaiting_turn_diff"; readonly session: SessionId; readonly turn: TurnId };
 
 /** The five-state session status vocabulary (spec §6.2, gui.md §4.4; t3code's
  * `Sidebar.logic.ts:475-499`, the precedent this port keeps verbatim down to the resolution
@@ -259,6 +270,13 @@ export interface AppState {
    * the wrong precedent here, since there is no "next successful build-id check" that would
    * make sense to reset it on. */
   readonly buildStampStale: boolean;
+  /** Task 11's own `(session, turn)`-keyed `turn/diff` store (diffs.md §6.3, `runtime/diffs.ts`).
+   * Absent for a turn no one has fetched yet; permanent once an entry lands, exactly like
+   * {@link blobsRequested} -- a `loading`/`loaded`/`no_snapshot` state is never removed except
+   * by {@link applyTransportLoss} reverting a stuck `loading` entry back to absent so a later
+   * fetch is free to retry. Never reset on a session switch: the key already carries the
+   * session, so a different session's entries can never collide with it. */
+  readonly diffs: ReadonlyMap<string, DiffFetchState>;
 }
 
 /** THE single source of truth for "is a turn running right now" (F9 fix): the union of this
@@ -376,7 +394,15 @@ export type AppEvent =
    * stays live, and this event carries no payload the UI needs beyond "show the banner now"
    * (`ui/BuildStampBanner.tsx` never names a specific build-id, unlike the version-mismatch
    * banner, which does need the two numbers it renders). */
-  | { readonly type: "build_stamp_mismatch" };
+  | { readonly type: "build_stamp_mismatch" }
+  /** Task 12's own "View diff" control's intent (diffs.md §6.1 item 3): fetch `turn/diff` for
+   * `(session, turn)` through the ordinary slot. A repeat dispatch for a turn already `loading`,
+   * `loaded`, or resolved to `no_snapshot` in {@link AppState.diffs} is served from that store
+   * and never re-issued (Task 11's own "Tests first" item 3) -- `runtime/diffs.ts`'s
+   * `shouldIssueDiffFetch` is the single source of truth for that decision, called here and
+   * nowhere else. `paths` always narrows to nothing in this batch (the parameter exists on the
+   * wire for the per-file lazy fetch this client does not build, diffs.md §6.2's deferred row). */
+  | { readonly type: "fetch_turn_diff"; readonly session: SessionId; readonly turn: TurnId };
 
 /** What `update` hands back as data, for `runtime/effects.ts`'s `performEffect` to carry out.
  * `send_control` is Task 13/14's own addition -- the CONTROL path's analogue of `send_request`,
@@ -541,6 +567,7 @@ export function initialState(): AppState {
     blobObjectUrls: new Map(),
     blobsRequested: new Set(),
     buildStampStale: false,
+    diffs: new Map(),
   };
 }
 
@@ -757,6 +784,13 @@ function defaultModel(models: readonly ModelProfileView[]): string {
  * chain here -- `entry.ts`'s own failure path is a different, terminal `EntryState`, which would
  * be the wrong shape for a chain that starts only once a session already exists. */
 function advanceIntent(state: AppState, intent: PendingIntent, outcome: Outcome): [AppState, Effect[]] {
+  // `awaiting_turn_diff` is handled entirely separately (see {@link advanceTurnDiff}'s own doc
+  // for why): its failure path is not the generic "push an error notice and abandon" every other
+  // chain step below uses. This `if` narrows `intent` for the rest of the function, so the
+  // `switch` below never needs a case for this kind at all.
+  if (intent.kind === "awaiting_turn_diff") {
+    return advanceTurnDiff(state, intent, outcome);
+  }
   if (!outcome.ok) {
     state.chat.push({ kind: "error", error: outcome.error });
     return [{ ...state, pendingIntent: null }, []];
@@ -883,6 +917,59 @@ function advanceIntent(state: AppState, intent: PendingIntent, outcome: Outcome)
   }
 }
 
+/** `turn/diff`'s own reply handling (Task 11, diffs.md §5.5/§6.3) -- kept OUT of
+ * {@link advanceIntent}'s own switch because its failure path is not the generic "push an error
+ * notice and abandon" every other chain step there uses: a `no_snapshot` `ErrorData`
+ * (diffs.md §5.5) is an HONEST, PERMANENT answer for this `(session, turn)` (§4.1: the refs a
+ * capture named do not come back once gone), so it transitions {@link AppState.diffs}'s own
+ * entry to the reason rather than rendering a chat error -- and, per Task 11's own "Tests first"
+ * item 4, never touches `state.chat` at all: the `workspace_snapshotted` `ChatItem` the
+ * projection already built from the log event is a separate, purely event-derived store
+ * (`projection/chat.ts`'s own module doc; `runtime/diffs.ts`'s own doc restates why), and
+ * nothing here clears or rewrites its manifest. Any OTHER error (a transport-level `RpcError`
+ * unrelated to §5.5's typed reason) keeps the generic chat rendering AND clears the `loading`
+ * entry, since that is not a resolved answer -- a later fetch of the same turn must be free to
+ * try again. */
+function advanceTurnDiff(
+  state: AppState,
+  intent: Extract<PendingIntent, { kind: "awaiting_turn_diff" }>,
+  outcome: Outcome,
+): [AppState, Effect[]] {
+  const key = diffKey(intent.session, intent.turn);
+  if (!outcome.ok) {
+    const data = outcome.error.data;
+    const diffs = new Map(state.diffs);
+    if (data !== null && data.kind === "no_snapshot") {
+      diffs.set(key, { kind: "no_snapshot", reason: data.reason });
+      return [{ ...state, pendingIntent: null, diffs }, []];
+    }
+    diffs.delete(key);
+    state.chat.push({ kind: "error", error: outcome.error });
+    return [{ ...state, pendingIntent: null, diffs }, []];
+  }
+  const response = outcome.value;
+  if (response.type !== "turn_diff") {
+    // Unreachable against a real server: this `PendingIntent` is only ever installed alongside
+    // the `turn/diff` request it names, and Global Constraint 7 guarantees no other ordinary
+    // request can interleave with it. A defensive no-op, mirroring every other
+    // `response.type !== ...` guard in this file.
+    return [state, []];
+  }
+  const diffs = new Map(state.diffs);
+  diffs.set(key, {
+    kind: "loaded",
+    diff: {
+      base: response.base,
+      head: response.head,
+      text: response.text,
+      truncated: response.truncated,
+      omittedFiles: response.omitted_files,
+      totalBytes: response.total_bytes,
+    },
+  });
+  return [{ ...state, pendingIntent: null, diffs }, []];
+}
+
 /** Spec §8.3's crash-repair notice: ONE notice summarizing the count -- the repair EVENTS
  * themselves render through the ordinary projection once the subscribe's replay reaches them
  * (synthetic `ToolResult`s as `⊘` cards, `TurnEnded { Interrupted }` as a turn note); rendering
@@ -986,12 +1073,25 @@ function applyTransportLoss(state: AppState): AppState {
     state.chat.push({ kind: "warning", text: pendingIntentNotice });
   }
 
+  // A `turn/diff` fetch mid-flight cannot complete either. Unlike `no_snapshot` (a resolved,
+  // permanent answer -- `advanceTurnDiff`'s own doc), a `loading` entry is NOT resolved, so it
+  // is removed rather than left stuck forever: a later `fetch_turn_diff` for the same turn must
+  // be free to try again once reconnected, exactly as `shouldIssueDiffFetch` would allow for a
+  // turn that had never been fetched at all.
+  const diffs = new Map(state.diffs);
+  for (const [key, entry] of diffs) {
+    if (entry.kind === "loading") {
+      diffs.delete(key);
+    }
+  }
+
   return {
     ...state,
     turn: "idle",
     queuedSubmit: null,
     approvals: [],
     pendingIntent: null,
+    diffs,
   };
 }
 
@@ -1742,6 +1842,35 @@ export function update(state: AppState, event: AppEvent): [AppState, Effect[]] {
       const applied = { ...state, appliedCount: state.appliedCount + 1 };
       state.chat.push({ kind: "notice", text: event.text });
       return [applied, []];
+    }
+
+    // Task 12's "View diff" control (diffs.md §6.1 item 3): `turn/diff` on the ordinary slot.
+    case "fetch_turn_diff": {
+      const applied = { ...state, appliedCount: state.appliedCount + 1 };
+      if (!shouldIssueDiffFetch(state.diffs, event.session, event.turn)) {
+        // Already loading, loaded, or resolved to `no_snapshot` -- served from the store, never
+        // re-issued (Task 11's own "Tests first" item 3).
+        return [applied, []];
+      }
+      if (isOrdinarySlotBusy(applied)) {
+        // Global Constraint 7: a diff fetch is an ORDINARY request (diffs.md §6.3 -- it is not
+        // one of the three CONTROL methods), so it is refused, never queued, exactly like
+        // `close_session`'s own refusal above.
+        state.chat.push({
+          kind: "notice",
+          text: "a request is already in flight — try again once it finishes (one request at a time, v1)",
+        });
+        return [applied, []];
+      }
+      const diffs = new Map(applied.diffs);
+      diffs.set(diffKey(event.session, event.turn), { kind: "loading" });
+      const effects = requestEffects([
+        { method: "turn/diff", params: { session: event.session, turn: event.turn, paths: [] } },
+      ]);
+      return [
+        { ...applied, diffs, pendingIntent: { kind: "awaiting_turn_diff", session: event.session, turn: event.turn } },
+        effects,
+      ];
     }
 
     default:

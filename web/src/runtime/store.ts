@@ -65,6 +65,12 @@ export type { KeyModifiers } from "./approvals";
 // Task 14's own steering/interrupt domain, the same shape again.
 export { ONE_TURN_AT_A_TIME_PLACEHOLDER, escapeIntent, steeringServed, turnRunningPlaceholder } from "./steering";
 export type { EscapeIntent } from "./steering";
+// Task 11's own turn/diff domain (diffs.md §5-§6.3): `ui/DiffPanel.tsx` (Task 12) needs the key
+// function to look up `AppState.diffs` and the two data types that map holds -- the same
+// Constraint-14 reason as every other `runtime/` re-export on this page (this file is the only
+// legal path a `runtime/` value has into `ui/`).
+export type { DiffFetchState, TurnDiffResult } from "./diffs";
+export { diffKey } from "./diffs";
 
 export interface Store {
   /** Referentially stable across a no-op notification tick: `useSyncExternalStore`'s

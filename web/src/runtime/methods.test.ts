@@ -1,11 +1,13 @@
 // web-client-plan.md Task 18's "Tests first" list, in order: (1)/(2)/(3) the partition's three
 // failure modes against synthetic fixtures (proving `checkPartition` is not vacuous before
 // trusting it against the real data); (4) the layer-1 walk reaches every `SLOT_BOUND` method
-// this client can actually drive -- eleven minus `blob/get` (batch G2, gui.md §8 item 7: see
-// `SLOT_BOUND`'s own doc for why that one method is bucketed here but reachable by no client
-// code path at all). (5) -- the layer-2 log's subset property -- lives in
-// `web/tests/e2e/coverage.spec.ts` instead, since it needs a real `scripted_daemon` subprocess
-// this file cannot spawn.
+// this client can actually drive -- twelve minus `blob/get` and `turn/diff` (the former since
+// batch G2, gui.md §8 item 7; the latter since diffs-plan.md Task 11 -- see `SLOT_BOUND`'s own
+// doc for why each is bucketed here but reachable by no client code path this particular walk
+// drives: `blob/get` never at all, Ruling B3a; `turn/diff` only from the "View diff" control,
+// Task 12's own file, not exercised by this session-lifecycle walk). (5) -- the layer-2 log's
+// subset property -- lives in `web/tests/e2e/coverage.spec.ts` instead, since it needs a real
+// `scripted_daemon` subprocess this file cannot spawn.
 import { describe, expect, it } from "vitest";
 
 import type { Connected } from "./connection";
@@ -132,8 +134,8 @@ describe("checkPartition (generic, tested against synthetic fixtures before trus
 
 // ---------------------------------------------------------------------------------------
 // The real production partition, and the arithmetic Task 18's own text says is "checkable by
-// hand and should be, once": `Request::METHODS` holds 20 entries today; the buckets are
-// 9 + 3 + 8 = 20.
+// hand and should be, once": `Request::METHODS` holds 21 entries today (diffs-plan.md Task 8
+// added `turn/diff`); the buckets are 12 + 3 + 6 = 21.
 // ---------------------------------------------------------------------------------------
 
 describe("the real partition: SLOT_BOUND ∪ CONTROL ∪ NEVER = REQUEST_METHODS, pairwise disjoint", () => {
@@ -141,12 +143,12 @@ describe("the real partition: SLOT_BOUND ∪ CONTROL ∪ NEVER = REQUEST_METHODS
     expect(partitionInvariants()).toEqual({ overlaps: [], unbucketed: [], phantom: [] });
   });
 
-  it("the arithmetic: 11 + 3 + 6 = 20 = REQUEST_METHODS.length (re-bucketed, gui.md §8 item 7: blob/put + blob/get moved NEVER -> SLOT_BOUND, was 9 + 3 + 8)", () => {
-    expect(SLOT_BOUND.length).toBe(11);
+  it("the arithmetic: 12 + 3 + 6 = 21 = REQUEST_METHODS.length (re-bucketed, diffs-plan.md Task 11: turn/diff added to SLOT_BOUND, was 11 + 3 + 6 = 20)", () => {
+    expect(SLOT_BOUND.length).toBe(12);
     expect(CONTROL.length).toBe(3);
     expect(NEVER.length).toBe(6);
-    expect(SLOT_BOUND.length + CONTROL.length + NEVER.length).toBe(20);
-    expect(REQUEST_METHODS.length).toBe(20);
+    expect(SLOT_BOUND.length + CONTROL.length + NEVER.length).toBe(21);
+    expect(REQUEST_METHODS.length).toBe(21);
   });
 
   it("REQUEST_METHODS itself has no duplicate entries (a prerequisite for the partition to mean anything)", () => {
@@ -162,6 +164,11 @@ describe("the real partition: SLOT_BOUND ∪ CONTROL ∪ NEVER = REQUEST_METHODS
     expect(SLOT_BOUND).toContain("blob/get");
   });
 
+  it("SLOT_BOUND names turn/diff -- diffs-plan.md Task 11's decision (diffs.md §6.3: an ordinary request, not a CONTROL method), recorded here rather than a default", () => {
+    expect(SLOT_BOUND).toContain("turn/diff");
+    expect(CONTROL).not.toContain("turn/diff");
+  });
+
   it("NEVER contains no turn/compact and no log/* method beyond the four inspectors + log/append", () => {
     expect(NEVER).toContain("turn/compact");
     for (const method of NEVER.filter((m) => m.startsWith("log/"))) {
@@ -169,9 +176,9 @@ describe("the real partition: SLOT_BOUND ∪ CONTROL ∪ NEVER = REQUEST_METHODS
     }
   });
 
-  it("reachableOnTheWire() is exactly SLOT_BOUND ∪ CONTROL, fourteen methods, disjoint from NEVER", () => {
+  it("reachableOnTheWire() is exactly SLOT_BOUND ∪ CONTROL, fifteen methods, disjoint from NEVER", () => {
     const wire = reachableOnTheWire();
-    expect(wire.size).toBe(14);
+    expect(wire.size).toBe(15);
     for (const method of [...SLOT_BOUND, ...CONTROL]) {
       expect(wire.has(method)).toBe(true);
     }
@@ -192,8 +199,8 @@ describe("the real partition: SLOT_BOUND ∪ CONTROL ∪ NEVER = REQUEST_METHODS
 // separately and would NOT count toward the slot-bound measurement even if one appeared.
 // ---------------------------------------------------------------------------------------
 
-describe("the layer-1 walk reaches all SLOT_BOUND methods except blob/get, and nothing beyond them", () => {
-  it("drives a full session lifecycle (paste-to-attach included) and collects exactly SLOT_BOUND minus blob/get from send_request effects", () => {
+describe("the layer-1 walk reaches all SLOT_BOUND methods except blob/get and turn/diff, and nothing beyond them", () => {
+  it("drives a full session lifecycle (paste-to-attach included) and collects exactly SLOT_BOUND minus blob/get and turn/diff from send_request effects", () => {
     const sentRequestMethods: string[] = [];
     const sentControlMethods: string[] = [];
 
@@ -305,11 +312,15 @@ describe("the layer-1 walk reaches all SLOT_BOUND methods except blob/get, and n
     // path THIS walk -- or any other -- ever drives: `runtime/blobs.ts`'s `GET /blob/{hash}`
     // HTTP accelerator owns every image read this client performs (Ruling B3a), so the RPC
     // method itself is reachable only by a server-conformance tool (the REPL), never by this
-    // reducer. Carved out BY NAME, deliberately, rather than silently loosening the assertion.
+    // reducer. `turn/diff` is SLOT_BOUND too (diffs-plan.md Task 11) but this walk never
+    // dispatches `fetch_turn_diff` -- that is the "View diff" control's own intent, Task 12's
+    // file, not exercised by a session-lifecycle walk with no diff panel in it. Both carved out
+    // BY NAME, deliberately, rather than silently loosening the assertion.
     const expectedReached = new Set(SLOT_BOUND);
     expectedReached.delete("blob/get");
+    expectedReached.delete("turn/diff");
     expect(reached).toEqual(expectedReached);
-    // Nothing beyond the eleven went out as an ORDINARY request, and no CONTROL method was
+    // Nothing beyond the twelve went out as an ORDINARY request, and no CONTROL method was
     // produced by any of the above (none of switch/new/close/submit ever should be).
     for (const method of sentRequestMethods) {
       expect(SLOT_BOUND).toContain(method);

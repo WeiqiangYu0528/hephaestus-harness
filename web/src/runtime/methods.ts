@@ -13,18 +13,28 @@
 import { REQUEST_METHODS } from "../wire/generated/kinds";
 
 /** PROVENANCE: NONE -- not a measured value, a closed list (Amendment 3's own table, RE-BUCKETED
- * gui.md §8 item 7, batch G2): the eleven methods reachable from a client code path that occupy
- * the SINGLE in-flight ordinary slot (Global Constraint 7) -- `initialize` (the connection
- * handshake, `runtime/connection.ts`), `models/list` + `session/list` + `session/create` +
- * `stream/subscribe` (the entry sequence, `runtime/entry.ts`), `session/resume` +
- * `stream/unsubscribe` + `session/close` + `turn/submit` (the switch/new/close/submit chains,
- * `runtime/reducer.ts`), and NOW `blob/put` (paste-to-attach, `runtime/reducer.ts`'s
- * `paste_image` case: measured client-side, sent on the ordinary slot exactly like every other
- * SLOT_BOUND method here, no new bypass) + `blob/get` (bucketed here on the SAME reasoning as
- * `blob/put` -- it rides the identical protocol shape and slot -- even though THIS client never
- * actually emits it: `runtime/blobs.ts`'s `GET /blob/{hash}` HTTP accelerator owns the read path
- * instead, Ruling B3a. `methods.test.ts`'s own layer-1 walk carves this one exception out of its
- * "reaches every SLOT_BOUND member" assertion, by name, rather than silently passing). */
+ * gui.md §8 item 7, batch G2, and again for item 9, diffs-plan.md Task 11): the TWELVE methods
+ * reachable from a client code path that occupy the SINGLE in-flight ordinary slot (Global
+ * Constraint 7) -- `initialize` (the connection handshake, `runtime/connection.ts`),
+ * `models/list` + `session/list` + `session/create` + `stream/subscribe` (the entry sequence,
+ * `runtime/entry.ts`), `session/resume` + `stream/unsubscribe` + `session/close` + `turn/submit`
+ * (the switch/new/close/submit chains, `runtime/reducer.ts`), `blob/put` (paste-to-attach,
+ * `runtime/reducer.ts`'s `paste_image` case: measured client-side, sent on the ordinary slot
+ * exactly like every other SLOT_BOUND method here, no new bypass) + `blob/get` (bucketed here on
+ * the SAME reasoning as `blob/put` -- it rides the identical protocol shape and slot -- even
+ * though THIS client never actually emits it: `runtime/blobs.ts`'s `GET /blob/{hash}` HTTP
+ * accelerator owns the read path instead, Ruling B3a. `methods.test.ts`'s own layer-1 walk
+ * carves this one exception out of its "reaches every SLOT_BOUND member" assertion, by name,
+ * rather than silently passing), and NOW `turn/diff` (diffs.md §6.3, `runtime/reducer.ts`'s
+ * `fetch_turn_diff` case). `turn/diff` is bucketed here and NOT in `CONTROL` deliberately: the
+ * three `CONTROL` methods bypass the slot because an approval that waited for it would deadlock
+ * on the `turn/submit` occupying it (web-client.md §4.3) -- a `turn/diff` fetch has none of that
+ * shape, since nothing on the server blocks waiting for a client to ask for a diff, so there is
+ * no deadlock for a bypass to solve. §4.4's own event ordering (`TurnEnded` -> the
+ * `WorkspaceSnapshotted` manifest, on the notification path that has no slot at all -> the
+ * `turn/submit` reply that frees THIS slot) is what makes bucketing it here cost nothing in
+ * practice: the manifest is already on screen by the time the slot frees for a user to click
+ * "View diff" at all. */
 export const SLOT_BOUND = [
   "initialize",
   "models/list",
@@ -37,6 +47,7 @@ export const SLOT_BOUND = [
   "turn/submit",
   "blob/put",
   "blob/get",
+  "turn/diff",
 ] as const;
 
 /** PROVENANCE: NONE -- not a measured value, a closed list (Amendment 3's own table): the three

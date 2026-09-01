@@ -22,10 +22,12 @@
 // no forge/ember legacy classes (see `web/src/ui/README.md`).
 import type { ReactElement } from "react";
 
-import type { AnsiLine, ChatImage, ChatItem } from "../runtime/store";
+import type { AnsiLine, ChatImage, ChatItem, DiffFetchState } from "../runtime/store";
 import { escapedNoticeFor, renderAnsi, sanitize, turnNoteText } from "../runtime/store";
 import type { BlobHash } from "../wire/generated/BlobHash";
 import type { ShadowCause } from "../wire/generated/ShadowCause";
+import type { TurnId } from "../wire/generated/TurnId";
+import { DiffPanel } from "./DiffPanel";
 import { Markdown } from "./Markdown";
 import { ToolCard } from "./ToolCard";
 
@@ -172,6 +174,19 @@ function AnsiText({ text }: { readonly text: string }): ReactElement {
   );
 }
 
+/** What `Transcript` needs to decide, per `workspace_snapshotted` item, whether a diff has been
+ * requested and what to do about a click (Task 12, diffs.md §6.1 item 3) -- the same
+ * precomputed-context shape `ImageRenderContext` above already established: `DiffPanel.tsx`
+ * itself holds no session id and reads no store (Global Constraint 14), so `ui/App.tsx` (the one
+ * place that reads `AppState.diffs`/the active session id directly) resolves both into this
+ * narrow interface before `Transcript` ever renders a row. `diffFor` returns `undefined` for a
+ * turn nothing has ever fetched (`runtime/diffs.ts`'s own idle state, "absence not a fourth enum
+ * member") -- including, harmlessly, when no session is active at all. */
+export interface DiffRenderContext {
+  readonly diffFor: (turn: TurnId) => DiffFetchState | undefined;
+  readonly onFetchDiff: (turn: TurnId) => void;
+}
+
 function causeText(cause: ShadowCause): string {
   switch (cause.cause) {
     case "pruning":
@@ -213,8 +228,12 @@ type Renderers = { readonly [K in ChatItem["kind"]]: (item: Extract<ChatItem, { 
  * (The forge-era uniform left-gutter rule -- `ROW_GUTTER`/`rowClass` -- is gone with the
  * redesign: "who said this" now reads from the row's own shape, per the mockups: user turns sit
  * right as cards, agent prose sits left full-width, meta rows are quiet mono lines. Kind
- * exhaustiveness never depended on it; this mapped type is the compile-time guarantee.) */
-function buildRenderers(context: ImageRenderContext): Renderers {
+ * exhaustiveness never depended on it; this mapped type is the compile-time guarantee.)
+ *
+ * `diffContext` (Task 12) is the same shape one field over: `workspace_snapshotted` is the only
+ * kind that needs it, mirroring how the three image-bearing kinds are the only ones that need
+ * `context`. */
+function buildRenderers(context: ImageRenderContext, diffContext: DiffRenderContext): Renderers {
   return {
     user: (item) => (
       <div role="listitem" data-chat-kind="user" data-echo={item.echo} className="flex flex-col items-end gap-1">
@@ -287,6 +306,11 @@ function buildRenderers(context: ImageRenderContext): Renderers {
         {turnNoteText(item.reason)}
       </div>
     ),
+    workspace_snapshotted: (item) => (
+      <div role="listitem">
+        <DiffPanel item={item} diffState={diffContext.diffFor(item.turn)} onViewDiff={() => diffContext.onFetchDiff(item.turn)} />
+      </div>
+    ),
     notice: (item) => (
       <div role="listitem" data-chat-kind="notice" className="text-[13px] leading-relaxed text-muted">
         {sanitize(item.text, "strict").text}
@@ -329,10 +353,14 @@ export interface TranscriptProps {
    * `state.blobObjectUrls` (Constraint 14: this component never imports `Connected`/
    * `Capabilities`/wire types beyond `BlobHash` itself). */
   readonly imageContext: ImageRenderContext;
+  /** Task 12's own precomputed context (diffs.md §6.1 item 3): `ui/App.tsx` resolves
+   * `state.diffs`/the active session id into this narrow shape, for the same Constraint-14
+   * reason as `imageContext` above. */
+  readonly diffContext: DiffRenderContext;
 }
 
-export function Transcript({ items, imageContext }: TranscriptProps): ReactElement {
-  const renderTable = buildRenderers(imageContext);
+export function Transcript({ items, imageContext, diffContext }: TranscriptProps): ReactElement {
+  const renderTable = buildRenderers(imageContext, diffContext);
   return (
     <section aria-label="transcript" role="list" className="slim-scroll flex-1 overflow-y-auto bg-surface-page px-6 py-6">
       {/* The mockups' centered reading column (~700px, both themes). */}

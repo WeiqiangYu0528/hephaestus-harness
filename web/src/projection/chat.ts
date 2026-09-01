@@ -18,6 +18,7 @@ import { JOURNAL_KINDS } from "../wire/generated/kinds";
 import type { BlobHash } from "../wire/generated/BlobHash";
 import type { ContentBlock } from "../wire/generated/ContentBlock";
 import type { Event } from "../wire/generated/Event";
+import type { FileChange } from "../wire/generated/FileChange";
 import type { JournalEvent } from "../wire/generated/JournalEvent";
 import type { RpcError } from "../wire/generated/RpcError";
 import type { Seq } from "../wire/generated/Seq";
@@ -31,6 +32,7 @@ import type { ToolResult } from "../wire/generated/ToolResult";
 import type { TurnEndReason } from "../wire/generated/TurnEndReason";
 import type { TurnId } from "../wire/generated/TurnId";
 import type { UserOrigin } from "../wire/generated/UserOrigin";
+import type { VcsStatus } from "../wire/generated/VcsStatus";
 import { argsSummary, previewOf, textOf } from "./tools";
 
 // ---------------------------------------------------------------------------------------
@@ -123,7 +125,53 @@ export type ChatItem =
   | { readonly kind: "turn_note"; readonly turn: TurnId; readonly reason: TurnEndReason }
   | { readonly kind: "notice"; readonly text: string }
   | { readonly kind: "warning"; readonly text: string }
-  | { readonly kind: "error"; readonly error: RpcError };
+  | { readonly kind: "error"; readonly error: RpcError }
+  /** `JournalEvent::WorkspaceSnapshotted` (Task 11, diffs.md §4.2/§6.1 item 1): one item per
+   * turn, projected at the turn's end with no request involved -- `status` alone distinguishes
+   * all five `VcsStatus` variants (diffs.md §3.2), `files` is the manifest verbatim (a per-file
+   * `Option<u32>`-shaped `added`/`removed`, never collapsed here), and `added`/`removed` are
+   * this item's own aggregate, computed by {@link aggregateOf} -- `null` only when EVERY file's
+   * own count is unknown (all binary), never a lied-about `0` (diffs.md §4.2's honesty-at-
+   * field-granularity rule, restated at the aggregate). `turn/diff`'s own fetch STATE (whether
+   * the text has been requested, is loading, or resolved) is deliberately NOT a field here --
+   * it lives in `runtime/diffs.ts`'s own `(session, turn)`-keyed store instead, so a `no_snapshot`
+   * reply can never clear or rewrite this manifest (Task 11's own "Tests first" item 4; this
+   * module's own doc comment states the same separation from the other direction). */
+  | {
+      readonly kind: "workspace_snapshotted";
+      readonly turn: TurnId;
+      readonly status: VcsStatus;
+      readonly files: readonly FileChange[];
+      readonly truncated: boolean;
+      readonly omitted_files: number;
+      readonly added: number | null;
+      readonly removed: number | null;
+    };
+
+/** `WorkspaceSnapshotted.files` -> one `+A -R` pair (diffs.md §6.1 item 1's "N files changed,
+ * +A -R" row). A binary file's `added`/`removed` is `None` on the wire (`FileChange`'s own doc:
+ * "reporting `0` would be a lie") and contributes NOTHING to the running sum -- it neither adds
+ * a line count nor forces the total to `0`. The total itself is `null` only when NO file in a
+ * non-empty manifest has a known count (every file is binary): an honest "unknown," never a lie
+ * that nothing changed. An EMPTY manifest is the one case a `0` is the truth rather than a lie
+ * (literally zero files changed), so it is returned directly rather than falling through the
+ * loop below to the same answer by coincidence. */
+function aggregateOf(files: readonly FileChange[]): { added: number | null; removed: number | null } {
+  if (files.length === 0) {
+    return { added: 0, removed: 0 };
+  }
+  let added: number | null = null;
+  let removed: number | null = null;
+  for (const file of files) {
+    if (file.added !== null) {
+      added = (added ?? 0) + file.added;
+    }
+    if (file.removed !== null) {
+      removed = (removed ?? 0) + file.removed;
+    }
+  }
+  return { added, removed };
+}
 
 function stepEq(a: StepId, b: StepId): boolean {
   return a.turn === b.turn && a.step === b.step;
@@ -152,11 +200,13 @@ function toolCardStateFrom(name: string, outcome: ToolOutcome): ToolCardState {
 }
 
 // ---------------------------------------------------------------------------------------
-// The total record over JournalEvent (Global Constraint 16(a); spec §5.4): twenty-nine keys,
-// twenty-two of them explicitly `"hidden"`. Every value is written deliberately -- adding a
-// thirtieth `JournalEvent` variant without extending this object is a TYPE ERROR (the mapped
-// type below has no room for a missing key), and `census` below re-checks the same claim at
-// RUNTIME against the generated `JOURNAL_KINDS` array (belt-and-braces, per Constraint 16(d)).
+// The total record over JournalEvent (Global Constraint 16(a); spec §5.4): thirty keys (diffs-
+// plan.md Task 11's `WorkspaceSnapshotted` is the 30th, `JournalEvent::VARIANTS` 29 -> 30,
+// diffs.md §4.2), twenty-two of them explicitly `"hidden"`. Every value is written deliberately
+// -- adding a thirty-first `JournalEvent` variant without extending this object is a TYPE ERROR
+// (the mapped type below has no room for a missing key), and `census` below re-checks the same
+// claim at RUNTIME against the generated `JOURNAL_KINDS` array (belt-and-braces, per
+// Constraint 16(d)).
 //
 // Coordinator-addendum correction: the packet's own "23 hidden" count (derived from the
 // task text's stale six-exception list, itself inherited from the plan's pre-`RecoveryApplied`
@@ -167,6 +217,10 @@ function toolCardStateFrom(name: string, outcome: ToolOutcome): ToolCardState {
 // `StreamDelta`, `RequestStarted`, `RequestFailed`. 29 - 7 = 22 hidden, not 23. This table, and
 // `pushEvent`'s switch below, are ported from the ACTUAL seven-arm source, not the packet
 // prose's six-arm summary -- see this task's completion report for the full accounting.
+// `WorkspaceSnapshotted` (Task 11) is an EIGHTH non-hidden arm with no `chat.rs` precedent at
+// all -- it does not exist on the Rust TUI side (diffs.md §7's own asymmetry: "no TUI diff
+// view", zero lines changed under `crates/tui/`) -- so 30 - 8 = 22 hidden stays the same count,
+// by coincidence of one addition to each side of the table.
 // ---------------------------------------------------------------------------------------
 
 const JOURNAL_TABLE: { readonly [K in JournalEvent["type"]]: "hidden" | "shown" } = {
@@ -199,6 +253,7 @@ const JOURNAL_TABLE: { readonly [K in JournalEvent["type"]]: "hidden" | "shown" 
   metric: "hidden",
   child_spawned: "hidden",
   child_settled: "hidden",
+  workspace_snapshotted: "shown",
 };
 census(JOURNAL_TABLE, JOURNAL_KINDS, "chat.ts JOURNAL_TABLE");
 
@@ -577,6 +632,24 @@ export class ChatLog {
         this.removeStreaming(journal.step);
         this.push({ kind: "warning", text: `request failed: ${journal.error.message}` });
         return;
+      case "workspace_snapshotted": {
+        // diffs.md §6.1 item 1: one item, at the turn's end, with no request -- `files: []` and
+        // `Captured` still pushes an item (Task 11's own "Tests first" item 2: "the 'no file
+        // changes' state, not an absent item"), because `push` only ever DEDUPES a `notice`
+        // whose text repeats the tail, never a `workspace_snapshotted` item.
+        const { added, removed } = aggregateOf(journal.files);
+        this.push({
+          kind: "workspace_snapshotted",
+          turn: journal.turn,
+          status: journal.status,
+          files: journal.files,
+          truncated: journal.truncated,
+          omitted_files: journal.omitted_files,
+          added,
+          removed,
+        });
+        return;
+      }
       // Every kind below is hidden from the chat view by ruling (`JOURNAL_TABLE` above is the
       // total record proving this list is exactly the "hidden" twenty-two, and this switch
       // names every one of them explicitly so a thirtieth variant is a compile error here too).

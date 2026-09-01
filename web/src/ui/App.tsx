@@ -18,6 +18,7 @@ import {
   attemptsOf,
   blobsServed,
   canStopButton,
+  diffKey,
   echoAttribute,
   entryNoticeFor,
   noComposerNoticeFor,
@@ -41,7 +42,7 @@ import { StatusPopover } from "./StatusPopover";
 import { applyTheme, loadTheme, saveTheme } from "./theme";
 import type { ThemeChoice } from "./theme";
 import { Transcript } from "./Transcript";
-import type { ImageRenderContext } from "./Transcript";
+import type { DiffRenderContext, ImageRenderContext } from "./Transcript";
 import { useStore } from "./useStore";
 
 /** The three overlay panels this shell can show, one at a time (mutually exclusive: opening any
@@ -170,6 +171,20 @@ export function App({ store }: AppProps): ReactElement {
     served: blobsServed(state.connected),
     getObjectUrl: (hash: BlobHash) => state.blobObjectUrls.get(hash),
   };
+  // Task 12's own precomputed context (diffs.md §6.1 item 3): `ui/Transcript.tsx`/
+  // `ui/DiffPanel.tsx` never import `AppState.diffs` or a session id themselves (Constraint 14)
+  // -- this is the one place that reads both and hands the component the narrow lookup/dispatch
+  // shape it actually needs. `activeId === null` (no ready session) makes both members honest
+  // no-ops rather than throwing, the same defensive shape `imageContext.getObjectUrl` already
+  // has for a hash that has not resolved.
+  const diffContext: DiffRenderContext = {
+    diffFor: (turn) => (activeId !== null ? state.diffs.get(diffKey(activeId, turn)) : undefined),
+    onFetchDiff: (turn) => {
+      if (activeId !== null) {
+        store.dispatch({ type: "fetch_turn_diff", session: activeId, turn });
+      }
+    },
+  };
 
   function decide(decision: ApprovalDecision): void {
     store.dispatch({ type: "approval_decide", decision });
@@ -268,12 +283,12 @@ export function App({ store }: AppProps): ReactElement {
                 // doc). Reuses the T16 reconnect-restart path, not a new sequence.
                 onCheckAgain={state.entry.kind === "no_provider" ? () => store.dispatch({ type: "retry_entry" }) : undefined}
               />
-              <Transcript items={state.chat.items()} imageContext={imageContext} />
+              <Transcript items={state.chat.items()} imageContext={imageContext} diffContext={diffContext} />
               {composer}
             </>
           ) : (
             <>
-              <Transcript items={state.chat.items()} imageContext={imageContext} />
+              <Transcript items={state.chat.items()} imageContext={imageContext} diffContext={diffContext} />
               {pending !== undefined ? (
                 // Task 13's ruling: the composer is not disabled beside a takeover, it is GONE --
                 // this branch is the whole enforcement of that; `Composer` is never mounted
