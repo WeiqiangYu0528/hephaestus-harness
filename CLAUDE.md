@@ -107,8 +107,9 @@ all the same mechanism — a different projection, or a different event, over th
 | `providers` | Anthropic + OpenAI-compatible, normalized into event vocabulary | events |
 | `tools` | read / write / edit / bash / grep / glob | events |
 | `sandbox` | `confine(argv, policy) → argv' + Enforcement`; macOS Seatbelt, file writes only | — |
+| `vcs` | git snapshot capture and unified-diff rendering; drives the git binary, depends on nothing | — |
 | `core` | Turn/step loop, steering, orchestrator gate, recovery ladder | events, providers, tools, sandbox |
-| `server` | Owns the SQLite log (single writer), serves the protocol | core, protocol, events |
+| `server` | Owns the SQLite log (single writer), serves the protocol | core, protocol, events, vcs |
 | `tui` | ratatui client: chat-first transcript, session overlay, line editing | protocol, events |
 | `gateway` | The network edge: blocking WebSocket listener, Host/Origin fence + per-boot secret, per-project daemon registry, embedded web bundle — it *drives* `server::transport::serve`, it does not live inside `server` | server, protocol, events |
 | `cli` | `hephaestus` binary: REPL + TUI clients, and both halves of the daemon (start one, attach to one) | server, protocol, events, tui, gateway |
@@ -271,11 +272,23 @@ rules in short form.)
   **GUI client (web + daemon)** experiment is *partially* answered: gui.md §8 items **1 through 7**
   have run and their results are recorded in the same README (three result blocks, 2026-08-29 and
   2026-08-30). Item **8's UI half** has not (`session/delete` is bucketed `NEVER` in
-  `web/src/runtime/methods.ts` by a written decision); item **9 (diffs) has not started**; and
-  item **10 (Electron) has now run** — its result is recorded in the same README's Electron
-  shell block (2026-08-31): the hypothesis held (zero changes under `crates/` or `web/src/`, the
-  end-to-end milestone green, `check_boundaries.py`'s electron half green) — so nothing there may
-  be cited as settled for item 9.
+  `web/src/runtime/methods.ts` by a written decision); item **10 (Electron) has run** — its
+  result is recorded in the same README's Electron shell block (2026-08-31): the hypothesis held
+  (zero changes under `crates/` or `web/src/`, the end-to-end milestone green,
+  `check_boundaries.py`'s electron half green). **Item 9 (diffs) has now run too**
+  (diffs-plan.md Task 14) — its result is recorded in the same README's diffs block (2026-09-01):
+  the new crate `hephaestus-vcs` (`ALLOWED["vcs"] = set()`, `EXTERNAL["vcs"] = set()`, `server`
+  its only consumer) drives the `git` binary to snapshot the workspace at the turn boundary and
+  render `turn/diff` on demand, costing one method, one capability, one `JournalEvent` variant,
+  zero new notifications, zero `DB_SCHEMA_VERSION` change and zero new external Rust dependencies
+  — `PROTOCOL_VERSION` reached 12 as predicted — with one falsified sub-prediction recorded
+  rather than smoothed over: diffs.md §7 predicted `crates/tui/` would change by zero lines, and
+  it changed by 23, because `Response` and `ErrorData` are matched exhaustively there with no `_`
+  arm, so `Response::TurnDiff` and `ErrorData::NoSnapshot` each forced a compile-time arm even
+  though no TUI diff view exists to call either. **The GUI experiment row is now fully answered
+  for items 1 through 10, with item 8's UI half the one standing decision** —
+  `session/delete` staying bucketed `NEVER` is the partition mechanism working rather than an
+  omission.
 
 ## Where the docs are
 

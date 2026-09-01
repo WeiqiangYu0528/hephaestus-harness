@@ -140,7 +140,7 @@ This is the falsifiable half of §0. Anything not on this list that turns out to
 | `models/list` | A client that is not in-process cannot see the `[models.<name>]` roster; today it is `RunOptions.models`, in-process data | tui-crate.md §12 Q6 | **Yes** — item 3, before the web client. Served in **both** capability splits (it needs no control inbox: a roster is asked before any session exists) |
 | Workspace root on `Initialized` | A wire-only client has no filesystem and therefore no `cwd` to pass to `session/create` | §7.6 | **Yes** — item 3, as a **field**, `Response::Initialized.workspace: Option<String>`, not the `workspace/describe` method protocol-amendments-gui.md Q10 argued for. The shape matters: no method was added, so the web client's slot-bound set is nine rather than ten (web-client.md §10.4) |
 | `session/delete` | The picker's list only grows | tui-crate.md §12 Q5 — **ruled** (§7.4) | **Yes, on the wire** — item 8's protocol half, as `JournalEvent::SessionHidden` via `hide_session`; nothing is removed. The web client does **not** call it: `session/delete` is bucketed `NEVER` in web-client.md §10.4's partition, deliberately and by name |
-| `turn/diff` (or a `turn/diff/updated` notification) | Diff review is the second-most-cited reason to open a GUI | §7.3 | **No** — item 9, its own spec first. Nothing was built; web-client.md §11.1 carries the client-side seam, unbuilt |
+| `turn/diff` (or a `turn/diff/updated` notification) | Diff review is the second-most-cited reason to open a GUI | §7.3 | *Amended 2026-09-01, diffs-plan.md Amendment 1.* **Yes — item 9, `PROTOCOL_VERSION` 10 → 12 across two commits.** The method landed as `turn/diff`. **The notification did not, and did not need to**: diffs.md §5.1 rules that the live half rides `stream/event` as `JournalEvent::WorkspaceSnapshotted`, which fans out through machinery that already exists and rehydrates through `log/events` for free. `Notification::METHODS` is still 3. What this row did **not** predict, and what is a recorded gap of the same kind as `Capability::Blobs` and `ErrorData::UnknownBlob`: the `JournalEvent` variant itself, `Capability::Diffs`, `ErrorData::NoSnapshot`, `ObjectId`, `FileChange` and `VcsStatus` — the supporting vocabulary the ruled method could not be built without. |
 
 **Measured against §0's hypothesis, for items 4 and 5 (2026-08-30).** The web client needed
 **exactly two** of the additions above, `models/list` and the workspace root, and **zero**
@@ -203,6 +203,19 @@ no snapshotting, no checkpoint refs, no tree hashes. "Server computes diffs from
 a subsystem, not a method, and it is the largest single item in this document. It may warrant its
 own spec and its own place in the order of work.
 
+*Amended 2026-09-01, diffs-plan.md Amendment 2 (the honest note above is now historical; the
+subsystem has a home). Landed 2026-08-30 as gui.md §8 item 9, behind its own spec,
+[diffs.md](diffs.md). The subsystem is a new crate, `hephaestus-vcs`, with `ALLOWED["vcs"] =
+set()` and `EXTERNAL["vcs"] = set()` — it drives the `git` binary and takes no Rust dependency,
+argued in diffs.md §1.3 against this workspace's own `sha2`/`base64`/`tungstenite` precedents.
+The snapshot mechanism is t3code's, not codex's: hidden refs under `refs/hephaestus/turns/`,
+captured through an isolated index at the turn boundary. codex's content tracker was **rejected**
+and the reason is worth carrying up here, because this record named codex as the precedent:
+codex's `TurnDiffTracker` is fed by `apply_patch` deltas and never rereads the filesystem, so an
+equivalent here would be blind to every change made by the `bash` tool — which, given design.md
+3.3's six-tool catalog, is the ordinary case rather than the edge one. codex's* wire shape *was
+copied exactly, as this ruling always said.*
+
 ### 7.4 `session/delete` — the event-sourcing ruling
 
 tui-crate.md §12 Q5 recorded the question and refused to answer it from a UI spec: *"destructive
@@ -224,6 +237,11 @@ attack surface the moment a listener exists, and v1's diff snapshot covers revie
 PTY methods (the `bash` tool returns text, not a stream; ANSI renders client-side with a parser,
 not an emulator — deepseek's `anser` approach, a tenth the complexity of `ghostty-web`), no
 compaction control (`Compaction` remains `not_yet_served`, blocked on server-crate.md §4.2a).
+
+*Amended 2026-09-01, diffs-plan.md Amendment 6. (The diff-snapshot half of the `fs/*` argument is
+no longer a forward reference: it landed as item 9, [diffs.md](diffs.md). The refusal stands and
+is now cheaper to defend — a reviewer reads `turn/diff`, which returns text derived from two
+object ids, and never needs a path-taking read method on a listener a browser can reach.)*
 
 ### 7.6 The wire-only client cannot start a session (added 2026-08-23, same day)
 

@@ -287,6 +287,17 @@ Four invocations, all run with `-C <cwd>` and the environment of §2.7:
 4. **Render** (on demand, per `turn/diff` — §5):
    `git diff --no-ext-diff --no-textconv --no-color -M --find-renames <base> <head> -- <paths…>`
 
+> *Amended 2026-09-01, diffs-plan.md Task 4 (implementation finding, empirically verified):
+> step 3 as written above is not what the implementation runs. Combining `--numstat` with
+> `--name-status` in one `git diff-tree` invocation silently drops the `--numstat` block — git's
+> `diff_flush()` treats `DIFF_FORMAT_NAME_STATUS` as the format for the whole call, so the
+> `--numstat` counts never print and nothing errors about the loss. `crates/vcs/src/manifest.rs`
+> instead runs two invocations — `git diff-tree -r -M --name-status -z` and
+> `git diff-tree -r -M --numstat -z` — and zips their per-file records positionally, since both
+> walk the same two trees in the same order. A count mismatch between the two outputs fails
+> loudly (`VcsStatus::Failed`) rather than silently misaligning a rename against the wrong line
+> count. Cited: `crates/vcs/src/manifest.rs`.*
+
 **Why `commit-tree` and a ref, when a bare tree id would do.** A tree object with nothing
 pointing at it is unreachable and `git gc` will drop it, which would make a diff evaporate
 between the turn ending and the user clicking. A commit under a ref is reachable, which is the
@@ -771,6 +782,11 @@ exists so the wire is not the thing that has to change when it does.
 their web app renders diffs "through `@pierre/diffs` in a worker pool" (`reports/t3code.md` §8) —
 a dedicated worker pool, for diff rendering alone.
 
+*Amended 2026-09-01, diffs-plan.md Task 4: making truncated output "still a VALID unified diff"
+for a binary record needs one more flag than this section's own invocations show — `--full-index`
+— because `git apply --check` otherwise rejects a truncated binary hunk outright. §5.7 carries
+the finding and cites the file.*
+
 ### 5.7 Raw blob content — the exact mechanism
 
 gui.md §7.3: "claude-code switched `/diff` to raw git blob content, *ignoring the user's
@@ -797,6 +813,16 @@ ruling** in this spec, not a fidelity preference.
 **The cost, stated:** a repository that configures a textconv driver precisely so its binary
 assets diff readably gets the raw-bytes rendering instead. Correct trade, and the client's
 obligation is "not to undo it by post-processing" (web-client.md §11.1 item 3).
+
+> *Amended 2026-09-01, diffs-plan.md Task 4 (implementation finding, empirically verified):
+> `--full-index` is required in addition to `--no-ext-diff --no-textconv` for the render's output
+> to survive §5.6's file-boundary truncation and still pass `git apply --check` on a binary
+> record. Without it, `git apply --check` rejects a truncated binary diff hunk outright — "cannot
+> apply binary patch to 'X' without full index line" — even though the record is `git`'s own
+> unmodified output, because a truncated binary patch has no other way to recover the pre-image.
+> `crates/vcs/src/render.rs`'s render invocation is therefore `git diff --no-ext-diff
+> --no-textconv --no-color -M --find-renames --full-index <base> <head> -- <paths…>`, one flag
+> more than §2.5 step 4's literal text. Cited: `crates/vcs/src/render.rs`.*
 
 ---
 
@@ -899,11 +925,28 @@ batching it with item 10 (Electron) is meaningless, since Electron touches no vo
   `crates/tui/src/app.rs` already carries `_` arms on `Response` and ignores journal variants it
   does not render, so a new `Response` variant and a 30th `JournalEvent` compile against it
   untouched. §10 Q10 asks whether the TUI *should* get a diff view; this spec does not build one.
+
+  *Amended 2026-09-01, diffs-plan.md Task 14 (measurement, falsified): this claim was already
+  stale when written. `crates/tui/src/app.rs`'s match on `Response` and `crates/tui/src/render.rs`'s
+  match on `ErrorData` and on `Capability` are each exhaustive with no `_` arm — every prior
+  amendment landed by name, not by wildcard — so `Response::TurnDiff`, `ErrorData::NoSnapshot`
+  and `Capability::Diffs` each forced a compile-time arm, 23 lines across the two files
+  (`git diff --stat 16e6782..HEAD -- crates/tui`). The `JournalEvent` half of the claim holds —
+  nothing renders `WorkspaceSnapshotted` — and the TUI still issues no `turn/diff` request; only
+  the "compiles against it untouched" half was wrong.*
 - `crates/cli/` — **nothing required**, on the same mechanism (`repl.rs` has a `_` arm on
   `Response`). Whether the REPL — the *conformance* client, cli-crate.md §4.1 — should gain a
   `turn/diff` command is a real question with a real answer ("a method no client exercises is a
   method no test covers"), and it is deliberately not answered here: it is the REPL's spec's
   call, not this subsystem's.
+
+  *Amended 2026-09-01, diffs-plan.md Task 14 (measurement, falsified in the same shape as the
+  `crates/tui/` note above): "nothing required" held for the `Response` match `repl.rs` owns, but
+  `crates/cli/src/render.rs`'s separate matches on `Capability` and `ErrorData` are exhaustive
+  with no `_` arm, so `Capability::Diffs` and `ErrorData::NoSnapshot` each forced a compile-time
+  arm there too — 11 lines (`git diff --stat 16e6782..HEAD -- crates/cli`). Not part of §0.1's
+  pre-registered zero-line list (`cli` was never named in it), but recorded here for the same
+  reason the `tui` finding is: a claim this section makes by name, checked and corrected.*
 - `scripts/check_boundaries.py`: `ALLOWED["vcs"] = set()`, `EXTERNAL["vcs"] = set()`,
   `ALLOWED["server"]` gains `"vcs"`.
 - `CLAUDE.md`'s crate table gains a row; **design.md 4.2's crate list is amended** — see the

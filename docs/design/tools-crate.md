@@ -352,6 +352,14 @@ directories is a real quality-of-life win and a real dependency (`ignore`), and 
 Deferred to `docs/experiments/` with the measurable question: does gitignore-aware search
 reduce tokens per successful search enough to pay for the dependency and the surprise?
 
+*Amended 2026-09-01, diffs-plan.md Amendment 7 (a cross-reference, not a conflict).* Unrelated
+to, and not contradicted by, [diffs.md](diffs.md) §2.6: the workspace snapshot honours ignore
+rules because `git add -A` does, and `vcs` could only avoid that with `--force` at a cost of
+gigabytes per turn. This ruling is about what the `grep`/`glob` **tools** consult when the model
+searches; that one is about what `git` stages when the harness snapshots. The shared consequence
+is worth naming once: a change the agent makes to an ignored path is invisible in a diff, and
+`grep` will still find it.
+
 ### 5.3 How sandboxing arrives later
 
 `sandbox` must not depend on `tools` (4.2), and it does not need to: `ExecOperations` is

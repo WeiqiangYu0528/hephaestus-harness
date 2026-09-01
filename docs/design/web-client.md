@@ -313,7 +313,13 @@ Everything the client can receive or send, transitively closed. Naming the roots
 (including `hidden`), `HiddenFilter`, `ModelProfileView`, `RepairAction`, `EventDraft`,
 `ApprovalId`, `ApprovalPrompt` (all five members, server-crate.md §6.4.5a), `ApprovalDecision`,
 `SteerChannel`, `SteerItemId`, `DrainMode`, `CompactionStrategy`, and `ContextView` /
-`ContextNodeView` / `NodeBody` (server-crate.md §5.7).
+`ContextNodeView` / `NodeBody` (server-crate.md §5.7). *Amended 2026-09-01, diffs-plan.md
+Amendment 3's consequential edit:* `ObjectId`, `FileChange`, `ChangeStatus`, `VcsStatus`,
+`Capability::Diffs`, `Response::TurnDiff`, `ErrorData::NoSnapshot`, and
+`JournalEvent::WorkspaceSnapshotted` (diffs.md §4.2, §5.2, §5.5). *This item 9 addition needed no
+edit to the "every variant of `Request`, whatever the census currently holds" sentence above — it
+already absorbs `turn/diff` with no edit, which is Amendment 3 of web-client-plan.md's own point
+being tested for the first time.*
 
 *(Amended 2026-08-30, Task 19, plan Amendment 3 and the measurement's own census. Three things
 were wrong or absent when this list was written: the method count was pinned at "seventeen" in
@@ -1446,7 +1452,7 @@ markdown moved in from Not ported below):**
 | `PgUp`/`PgDn` scrollback (§5.2) | native scrolling; binding them would steal a key the platform owns |
 | configurable themes (§5.5) | one deliberate palette first (design.md 1.7). The palette follows `prefers-color-scheme`; that is not a theme system |
 | split panes (§5.5) | design.md 4.4's linear ruling and gui.md §4.4; §3.6 makes it pointless before concurrent turns exist |
-| search in scrollback (§5.5) | the browser's own find works on the rendered transcript — *while v1 does not virtualise*. If virtualisation lands, this row's reason expires and the row must be re-decided (§13 Q6) |
+| search in scrollback (§5.5) | the browser's own find works on the rendered transcript — *while v1 does not virtualise*. If virtualisation lands, this row's reason expires and the row must be re-decided (§13 Q6). *Amended 2026-09-01, diffs-plan.md Amendment 3's consequential edit: the diff panel (diffs.md §6) inherits this row rather than getting its own — `MAX_DIFF_BYTES` (diffs.md §5.6) is what bounds the DOM there, so the cap and this deferral are one decision.* |
 | bracketed paste | terminal-only concept |
 
 **One deferral inverts, and the inversion is a row too:** tui-crate.md §5.5 defers mouse support
@@ -1462,6 +1468,24 @@ on the TUI side. But the web client's OWN separate reason for not rendering mark
 not of markdown itself: `react-markdown` renders straight to React elements, no HTML string
 involved, so §7.3 S6 stays true. The row moved to the ported table for that reason, with the
 TUI's own still-standing deferral named right there in the row, exactly like mouse-support's.
+
+**A second, sibling closed set landed 2026-09-01, diffs-plan.md Amendment 3's consequential
+edit — not folded into the table above.** diffs.md §6.2's seven deferrals (side-by-side view,
+syntax highlighting, word-level intra-line diff, per-file lazy fetch, staging/reverting/editing
+from the panel, a live mid-turn diff, and a visual differ for binary/image content) are each a
+diff-**panel** scope decision, not a TUI-parity one — there is no TUI diff view to have parity
+against (diffs.md §7 predicts, and this spec's own measurement below confirms, that `crates/tui/`
+changes by zero lines from the panel itself). `web/src/notported/diffDeferrals.ts` declares them
+as their own closed set, `DiffDeferredAffordance`, with the same shape §9's ruling uses — a
+`Record` that fails to compile on a missing or an extra key, plus a runtime re-derivation — rather
+than as seven new `TuiAffordance` members: folding them into `ALL_TUI_AFFORDANCES` would inflate
+its count for a partition (`PORTED` vs. `NOT_PORTED`) that does not describe them, since a
+diff-panel deferral has no "ported" counterpart. Three of the seven (`per-file-lazy-fetch`,
+`staging-revert-edit`, `live-mid-turn-diff`) carry a named expiry condition, in the `/model` row's
+own style; the other four say explicitly that they have none, rather than by silent omission. The
+eighth diffs.md §6.2 deferral, **virtualisation**, is deliberately *not* declared here: it names
+an existing row (`search-in-scrollback`, above) rather than a new one, and that row's reason
+string is what this amendment extends instead.
 
 ---
 
@@ -1653,6 +1677,20 @@ had landed the workspace root as a `workspace/describe` method rather than a fie
 `Response::Initialized.workspace: Option<String>` — so the set is nine, and no method exists to
 ask for the workspace root.)*
 
+*Amended 2026-09-01, diffs-plan.md Amendment 3's consequential edit — the ruling above is
+**restated rather than incremented**, because it was already stale by two: the paragraph just
+above records that batch G2 re-bucketed `blob/put` and `blob/get` from `NEVER` to `SLOT_BOUND`
+without editing the ruling's own enumerated list, so the real set was **eleven** before this item
+and is **twelve** after it — `initialize`, `models/list`, `session/create`, `session/list`,
+`session/resume`, `session/close`, `stream/subscribe`, `stream/unsubscribe`, `turn/submit`,
+`blob/put`, `blob/get`, `turn/diff`. The count against the REPL's thirteen is left alone — that
+comparison is about which *affordances* the REPL reaches, not about `Request::METHODS`, and the
+REPL gains no diff command here (diffs.md §10 Q13). `turn/diff` sits in `SLOT_BOUND` rather than
+`CONTROL` because it is an ordinary read with none of the deadlock shape the three control
+methods have (§4.3) — §4.4's event ordering frees the slot before a user can click. Raising the
+staleness is deliberate: the partition test is green either way (it checks buckets, not this
+prose), which is exactly why the prose drifted.*
+
 **As built, the ruling is stronger than set equality: it is a partition.**
 `SLOT_BOUND ∪ CONTROL ∪ NEVER` must equal `REQUEST_METHODS` from the generated `kinds.ts`, and
 the three buckets must be pairwise disjoint (`web/src/runtime/methods.ts`). Set equality over the
@@ -1707,9 +1745,14 @@ The seam, named so the later work is a plug-in and not a redesign, and **not bui
 (building the type and the empty state would be scaffolding for a need that has not spoken,
 design.md 1.7):
 
-1. **Capability-gated.** A `Diffs` capability advertised at `initialize`. The affordance appears
-   only when served — §7.4's rule, no exceptions, and it is what lets the client ship before the
-   subsystem does.
+1. *Amended 2026-09-01, diffs-plan.md Amendment 3 (the capability gate is one of two gates).*
+   **Two gates, and they are not the same gate** (diffs.md §3.3). **(a)** `Capability::Diffs` at
+   `initialize` says this *build* has the subsystem — §7.4's rule, no exceptions, and it is what
+   let this client ship before the subsystem did. **(b)** `VcsStatus` on each turn's
+   `WorkspaceSnapshotted` event says what happened in this *workspace*. A client that has (a) and
+   sees (b) as `NoRepository`, `GitUnavailable`, `Timeout` or `Failed` renders that reason as a
+   sentence, not an empty panel — the `Enforcement::Unenforced` instinct, which reports rather
+   than fails so no caller can route around the honesty label.
 2. **Snapshot-shaped, not delta-shaped.** gui.md §7.3 rules the server publishes the whole
    turn-level unified diff after every file change, so *"UIs can render this without stitching
    individual fileChange items."* The client renders a **string**; it never accumulates one. A
@@ -1722,7 +1765,9 @@ design.md 1.7):
 
 The client's share of the diff work is a day. The subsystem is not, and gui.md §8 sequences it
 **ninth** for that reason — which is why "diffs" could not honestly be inside the same v1 as chat
-(§12.1, resolved). Nothing above was built.
+(§12.1, resolved). *Built 2026-08-30; see diffs.md §6 for what shipped and §6.2 for what was
+deferred with reasons.* Items 2 and 3 above are **upheld unchanged** and diffs.md §5.1/§5.7
+implement them literally.
 
 ### 11.2 No terminal emulator
 

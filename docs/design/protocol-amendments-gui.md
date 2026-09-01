@@ -1690,6 +1690,14 @@ the number each amendment lands on, because it is not the only thing in flight:
 these four. Each amendment here adds one to whatever it finds. The rule that each commit bumps
 by one is what makes that composable without anyone having to reserve numbers in advance.
 
+*Amended 2026-09-01, diffs-plan.md Amendment 4. Two later accountings compose onto this one under
+the same rule and are not folded into the table above: gateway-crate.md §9.3's 2 → 3, which this
+section already names, and [diffs.md](diffs.md) §7's `SCHEMA_VERSION` 2 → 3 plus
+`PROTOCOL_VERSION` 10 → 12 (gui.md §8 item 9). The latter is the first change since this document
+to bump `SCHEMA_VERSION`, the second consecutive **additive** bump — which is what keeps Q11's
+ungated `log/events` / `stream/subscribe` gap harmless for one more change, and no longer than
+that.*
+
 > **Ruling: `SCHEMA_VERSION` and `DB_SCHEMA_VERSION` may be batched only by landing B and C in
 > one commit, and that is worth considering.** They are the only two amendments that touch either
 > constant, they touch disjoint parts of both (a `ContentBlock` variant and a new table vs. a
