@@ -6,9 +6,11 @@ import type { BlobHash } from "./BlobHash";
 import type { Capability } from "./Capability";
 import type { DrainMode } from "./DrainMode";
 import type { LogViolation } from "./LogViolation";
+import type { NoSnapshotReason } from "./NoSnapshotReason";
 import type { Seq } from "./Seq";
 import type { SessionErrorKind } from "./SessionErrorKind";
 import type { SessionId } from "./SessionId";
+import type { TurnId } from "./TurnId";
 import type { VersionKind } from "./VersionKind";
 
 /**
@@ -104,4 +106,26 @@ configured: DrainMode, } | { "kind": "unknown_blob",
 /**
  * The hash that was requested.
  */
-hash: BlobHash, };
+hash: BlobHash, } | { "kind": "no_snapshot", 
+/**
+ * The session the turn belongs to.
+ */
+session: SessionId, 
+/**
+ * The turn that has no derivable diff.
+ */
+turn: TurnId, 
+/**
+ * Which of the three ways this can fail.
+ *
+ * Boxed (clippy's own `result_large_err` suggestion, tripped by `NotCaptured`'s
+ * nested `VcsStatus`, whose `Captured`-shaped payload of three `String`/`ObjectId`
+ * fields is the single largest thing any `ErrorData` variant carries): every function
+ * returning `Result<_, RpcError>` — `transport::read_message` today — pays for the
+ * largest `ErrorData` variant on every call, so one oversized variant taxes every
+ * other error path. `Box<T>` is wire-transparent both ways: `serde`'s blanket impl
+ * serializes/deserializes through it exactly as if it were `T`, and `ts-rs`'s
+ * `impl<T: TS> TS for Box<T>` emits the identical TypeScript type — the boxing is a
+ * Rust-side layout fact, invisible on the wire.
+ */
+reason: NoSnapshotReason, };

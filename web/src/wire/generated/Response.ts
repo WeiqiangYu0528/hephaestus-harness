@@ -6,6 +6,7 @@ import type { Capabilities } from "./Capabilities";
 import type { ContextView } from "./ContextView";
 import type { Event } from "./Event";
 import type { ModelProfileView } from "./ModelProfileView";
+import type { ObjectId } from "./ObjectId";
 import type { RepairAction } from "./RepairAction";
 import type { Seq } from "./Seq";
 import type { SessionId } from "./SessionId";
@@ -224,4 +225,41 @@ size: number,
 /**
  * The image, base64 (standard alphabet, padded) — the same encoding `blob/put` accepts.
  */
-data: string, };
+data: string, } | { "type": "turn_diff", 
+/**
+ * The session the turn belongs to.
+ */
+session: SessionId, 
+/**
+ * The turn whose diff this is.
+ */
+turn: TurnId, 
+/**
+ * The baseline commit object id.
+ */
+base: ObjectId, 
+/**
+ * The head commit object id.
+ */
+head: ObjectId, 
+/**
+ * The unified diff, raw. Never post-processed by the client (web-client.md §11.1
+ * item 3).
+ */
+text: string, 
+/**
+ * `true` when whole files were dropped to fit `MAX_DIFF_BYTES`. The text is still a
+ * VALID unified diff (diffs.md §5.6).
+ */
+truncated: boolean, 
+/**
+ * Files dropped by truncation. `0` unless `truncated`.
+ */
+omitted_files: number, 
+/**
+ * The full render's byte length, so a client can say how much it is not showing.
+ *
+ * `#[ts(type = "number")]` (bigint settlement, same reasoning as
+ * `BlobStored::size`).
+ */
+total_bytes: number, };

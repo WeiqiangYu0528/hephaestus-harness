@@ -16,6 +16,7 @@ import type { SessionEndReason } from "./SessionEndReason";
 import type { SessionId } from "./SessionId";
 import type { SteerChannel } from "./SteerChannel";
 import type { SurfaceRange } from "./SurfaceRange";
+import type { TurnId } from "./TurnId";
 
 /**
  * Client → server.
@@ -160,7 +161,21 @@ content: Array<ContentBlock>, } } | { "method": "turn/interrupt", "params": {
 /**
  * The session to interrupt.
  */
-session: SessionId, } } | { "method": "turn/compact", "params": { 
+session: SessionId, } } | { "method": "turn/diff", "params": { 
+/**
+ * The session the turn belongs to.
+ */
+session: SessionId, 
+/**
+ * The turn whose diff is requested.
+ */
+turn: TurnId, 
+/**
+ * Restrict to these repository-relative paths. Empty means every path in the
+ * manifest. Present in v1 because it is the escape hatch for a change set too large
+ * to return whole (diffs.md §5.6), not because a UI ships path filtering.
+ */
+paths: Array<string>, } } | { "method": "turn/compact", "params": { 
 /**
  * The session to compact.
  */

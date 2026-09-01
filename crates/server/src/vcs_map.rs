@@ -200,6 +200,37 @@ pub(crate) fn compose_workspace_snapshot(
     }
 }
 
+/// Maps a [`vcs::RenderResult`] that did **not** produce `Rendered` into the [`events::VcsStatus`]
+/// `dispatch.rs`'s `dispatch_turn_diff` (diffs-plan.md Task 9) reports inside
+/// `ErrorData::NoSnapshot::NotCaptured` — the render-time counterpart of what
+/// [`compose_workspace_snapshot`] already does for a capture-time failure, reusing the identical
+/// honesty vocabulary (`VcsStatus::GitUnavailable`/`Timeout`/`Failed`) with `Stage::Render`
+/// marking it as coming from the on-demand diff derivation rather than the turn's own capture —
+/// `Stage::Render` exists in the closed `Stage` set for exactly this (see this crate's own
+/// doc comment on `Stage::Manifest`'s sibling). `dispatch.rs` reserves `RenderResult::Failed`
+/// whose stderr names a missing object for `NoSnapshotReason::RefsMissing` instead (diffs.md
+/// §4.1's narrower, named cost) and never routes that case through this function — see its own
+/// call site's doc comment for why a generic failure is `NotCaptured`, not a guess at
+/// `RefsMissing`.
+///
+/// `None` for `Rendered`: a successful render has no failure to describe, and `dispatch.rs`
+/// only calls this from the arm that already excluded it.
+pub(crate) fn render_failure_to_wire(result: vcs::RenderResult) -> Option<events::VcsStatus> {
+    match result {
+        vcs::RenderResult::Rendered { .. } => None,
+        vcs::RenderResult::GitUnavailable { detail } => {
+            Some(status_to_wire(vcs::VcsStatus::GitUnavailable { detail }))
+        }
+        vcs::RenderResult::Timeout => Some(status_to_wire(vcs::VcsStatus::Timeout {
+            stage: vcs::Stage::Render,
+        })),
+        vcs::RenderResult::Failed { detail } => Some(status_to_wire(vcs::VcsStatus::Failed {
+            stage: vcs::Stage::Render,
+            detail,
+        })),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -459,6 +490,56 @@ mod tests {
         assert_eq!(files[0].path, "src/lib.rs");
         assert!(!truncated);
         assert_eq!(omitted, 0);
+    }
+
+    // ---- render_failure_to_wire: Task 9's render-time counterpart ----
+
+    #[test]
+    fn render_failure_to_wire_is_none_for_rendered() {
+        let result = vcs::RenderResult::Rendered {
+            text: String::new(),
+            truncated: false,
+            omitted_files: 0,
+            total_bytes: 0,
+        };
+        assert_eq!(render_failure_to_wire(result), None);
+    }
+
+    #[test]
+    fn render_failure_to_wire_maps_git_unavailable() {
+        let result = vcs::RenderResult::GitUnavailable {
+            detail: "no git on PATH".to_string(),
+        };
+        assert_eq!(
+            render_failure_to_wire(result),
+            Some(events::VcsStatus::GitUnavailable {
+                detail: "no git on PATH".to_string(),
+            })
+        );
+    }
+
+    #[test]
+    fn render_failure_to_wire_maps_timeout_at_the_render_stage() {
+        assert_eq!(
+            render_failure_to_wire(vcs::RenderResult::Timeout),
+            Some(events::VcsStatus::Timeout {
+                stage: events::Stage::Render,
+            })
+        );
+    }
+
+    #[test]
+    fn render_failure_to_wire_maps_failed_at_the_render_stage() {
+        let result = vcs::RenderResult::Failed {
+            detail: "fatal: something else went wrong".to_string(),
+        };
+        assert_eq!(
+            render_failure_to_wire(result),
+            Some(events::VcsStatus::Failed {
+                stage: events::Stage::Render,
+                detail: "fatal: something else went wrong".to_string(),
+            })
+        );
     }
 
     #[test]

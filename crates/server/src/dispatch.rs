@@ -25,15 +25,16 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use base64::Engine as _;
+use hephaestus_events::VcsStatus;
 use hephaestus_events::{
     BlobBytes, BlobHash, BlobSource, ContentBlock, Event, EventBody, JournalEvent, Seq, SessionId,
     ShadowReplacement, SurfaceEvent, Timestamp, ToolOutcome, TurnId, TurnTrigger,
 };
 use hephaestus_protocol::{
     Capabilities, Capability, ClientMessage, ContextView, ErrorData, EventDraft,
-    JsonRpcNotification, JsonRpcResponse, JsonRpcVersion, ModelProfileView, Notification, Outcome,
-    PROTOCOL_VERSION, RepairAction, Request, RequestId, Response, RpcError, ServerMessage,
-    SessionErrorKind, VersionKind,
+    JsonRpcNotification, JsonRpcResponse, JsonRpcVersion, ModelProfileView, NoSnapshotReason,
+    Notification, Outcome, PROTOCOL_VERSION, RepairAction, Request, RequestId, Response, RpcError,
+    ServerMessage, SessionErrorKind, VersionKind,
 };
 // `HiddenFilter` is named directly only inside this module's own tests (fixture literals for
 // `Request::ListSessions { hidden, .. }`) — production code just threads the `hidden` field
@@ -1520,38 +1521,11 @@ impl Server {
             // `Compact` two arms below, `handle_emit`'s capability gate never intercepts
             // `turn/diff` — `self.capabilities.serves(Capability::Diffs)` is true the moment
             // Task 8 lands, so every real `Server` reaches this arm.
-            //
-            // The real handler — read the turn's `WorkspaceSnapshotted` event, distinguish
-            // `NoSuchTurn`/`NotCaptured`/`RefsMissing` from an honest `git diff`, and answer
-            // `ErrorData::NoSnapshot` or `Response::TurnDiff` accordingly — is Task 9's, not
-            // this one's, and it needs a real event to inspect. Two dishonest shortcuts were
-            // considered and rejected here:
-            //   - `ErrorData::NoSnapshot { reason: NoSuchTurn, .. }` for every request: this
-            //     would be Task 9's own answer for a genuinely turn-less request, fabricated
-            //     for every OTHER case too (a captured turn would get the same lie).
-            //   - `ErrorData::NotYetServed { capability: Capability::Diffs }`: this is the
-            //     established "this build doesn't serve that yet" shape (see `Compact` below),
-            //     but reusing it here would be a structural lie of its own — the capability
-            //     negotiation this very request passed already told the client `Diffs` IS
-            //     served, and `NotYetServed`'s only other producer (`handle_emit`'s gate)
-            //     would refuse to emit it for exactly that reason.
-            // The honest minimal stub is JSON-RPC's own generic, UNTYPED application failure
-            // (`codes::INTERNAL_ERROR`, `data: None`): it makes no structured claim about the
-            // turn, the session, or the capability — because nothing has actually been checked
-            // yet — and it says so in `message`. Task 9 replaces this whole arm.
-            Request::TurnDiff { session, turn, .. } => {
-                let _ = (&session, &turn);
-                emit(error_frame(
-                    Some(id),
-                    RpcError {
-                        code: hephaestus_protocol::codes::INTERNAL_ERROR,
-                        message: "turn/diff has no dispatch handler in this build yet \
-                                  (diffs-plan.md Task 9 lands it)"
-                            .to_string(),
-                        data: None,
-                    },
-                ));
-            }
+            Request::TurnDiff {
+                session,
+                turn,
+                paths,
+            } => self.dispatch_turn_diff(id, session, turn, paths, emit),
 
             Request::ApprovalResponse { approval, .. } => {
                 // No approval is pending while idle (the wait-loop registry is Task 10's
@@ -2051,6 +2025,167 @@ impl Server {
             )),
             Ok(Err(turn_err)) => emit(error_data(Some(id), map_sink_error(turn_err.sink, session))),
             Err(data) => emit(error_data(Some(id), data)),
+        }
+    }
+
+    /// `turn/diff` (diffs-plan.md Task 9; docs/design/diffs.md §5.1-§5.3): renders a turn's
+    /// workspace diff on demand from the two object ids its `WorkspaceSnapshotted` event
+    /// named. No thread, no new SQL index or column (Global Constraint 7, Global Constraint
+    /// 16) — `hephaestus_vcs::render` shells out to `git` right here, on the dispatch thread,
+    /// exactly like `SessionStore`'s own SQLite calls already do.
+    ///
+    /// Finding the event: the session's log is already loadable (every other read-only
+    /// method here reaches it the same way), so this scans `log.events()` **backwards** —
+    /// newest first — for the first `WorkspaceSnapshotted` naming `turn`, rather than adding
+    /// an index the store would have to maintain forever for one method's benefit. A session
+    /// accumulates at most a few hundred turns even in a very long-lived session, so this is
+    /// one linear scan per user click, not a hot path — the day it is, that is a `server`
+    /// optimisation with its own justification (plan Task 9's own text).
+    fn dispatch_turn_diff(
+        &mut self,
+        id: RequestId,
+        session: SessionId,
+        turn: TurnId,
+        paths: Vec<String>,
+        emit: &mut dyn FnMut(ServerMessage),
+    ) {
+        let summary = match self.store().session_summary(&session) {
+            Ok(summary) => summary,
+            Err(e) => return emit(store_error(Some(id), e, Some(&session))),
+        };
+        let log = match self.store().log(&session) {
+            Ok(log) => log,
+            Err(e) => return emit(store_error(Some(id), e, Some(&session))),
+        };
+
+        // Newest-first: a turn can in principle be re-snapshotted (it never is today, but
+        // nothing in the closed event set forbids appending a second `WorkspaceSnapshotted`
+        // for the same `turn`), and the newest one is always the honest answer.
+        let status = log
+            .events()
+            .iter()
+            .rev()
+            .find_map(|event| match &event.body {
+                EventBody::Journal(JournalEvent::WorkspaceSnapshotted {
+                    turn: event_turn,
+                    status,
+                    ..
+                }) if *event_turn == turn => Some(status.clone()),
+                _ => None,
+            });
+
+        let status = match status {
+            Some(status) => status,
+            None => {
+                return emit(error_data(
+                    Some(id),
+                    ErrorData::NoSnapshot {
+                        session,
+                        turn,
+                        reason: Box::new(NoSnapshotReason::NoSuchTurn),
+                    },
+                ));
+            }
+        };
+
+        let (base, head) = match status {
+            VcsStatus::Captured { base, head, .. } => (base, head),
+            // Every other `VcsStatus` is an honesty label the event itself already carries —
+            // `NoRepository`, `GitUnavailable`, a `Timeout`/`Failed` at whichever stage this
+            // turn's capture or manifest reached. There is nothing to render: no pair of
+            // object ids was ever produced, so this is `NotCaptured`, not a render attempt
+            // that failed (docs/design/diffs.md §5.5).
+            other => {
+                return emit(error_data(
+                    Some(id),
+                    ErrorData::NoSnapshot {
+                        session,
+                        turn,
+                        reason: Box::new(NoSnapshotReason::NotCaptured { status: other }),
+                    },
+                ));
+            }
+        };
+
+        let root = PathBuf::from(&summary.cwd);
+        let vcs_base = hephaestus_vcs::ObjectId::new(base.as_str().to_string());
+        let vcs_head = hephaestus_vcs::ObjectId::new(head.as_str().to_string());
+        match hephaestus_vcs::render(&root, &vcs_base, &vcs_head, &paths) {
+            hephaestus_vcs::RenderResult::Rendered {
+                text,
+                truncated,
+                omitted_files,
+                total_bytes,
+            } => emit(ok(
+                Some(id),
+                Response::TurnDiff {
+                    session,
+                    turn,
+                    base,
+                    head,
+                    text,
+                    truncated,
+                    omitted_files,
+                    total_bytes,
+                },
+            )),
+            // `Failed` covers both "`git diff` ran and exited non-zero" and "the hex
+            // validation `render` itself does before running" (the latter cannot happen here:
+            // `base`/`head` came straight out of a `Captured` status this same crate composed
+            // in `vcs_map.rs` from real `hephaestus_vcs::ObjectId`s, Task 7). Distinguish the
+            // one case diffs.md §4.1 names — the objects the event pointed to are gone,
+            // because the refs were deleted (or expired) and then pruned — from every other
+            // failure. `git`'s own message for that, verified empirically against a real
+            // repository with `LC_ALL=C` (§2.7's fixed environment, so this text is stable
+            // across hosts and locales) after `git reflog expire --expire=now --all && git gc
+            // --prune=now`: `fatal: bad object <sha>`. Merely deleting the ref is not enough
+            // to reproduce this — the object survives as an unreachable loose object until a
+            // real prune — which is exactly diffs.md §4.1's own "if the user deletes
+            // refs/hephaestus/ **or runs `git gc --prune=now`**" phrasing.
+            hephaestus_vcs::RenderResult::Failed { detail } if detail.contains("bad object") => {
+                emit(error_data(
+                    Some(id),
+                    ErrorData::NoSnapshot {
+                        session,
+                        turn,
+                        reason: Box::new(NoSnapshotReason::RefsMissing),
+                    },
+                ));
+            }
+            // Every other render failure — a `git` that exists but fails for some OTHER
+            // reason (`Failed` with a stderr that does not name a missing object),
+            // `GitUnavailable` (the binary vanished from `PATH` between capture and this
+            // click), or `Timeout` (a render that hung past `SNAPSHOT_TIMEOUT`) — has no exact
+            // match among the three named `NoSnapshotReason`s (docs/design/diffs.md §5.5 rules
+            // exactly `NoSuchTurn` | `NotCaptured` | `RefsMissing`, no fourth, and this file
+            // may not widen that closed set — Global Constraint 18 — nor touch
+            // `crates/protocol` under this task's own scope).
+            //
+            // Reported as `NotCaptured { status }`, not `RefsMissing`: `RefsMissing`'s own doc
+            // is narrow and specific ("git reports the objects the event named are gone"), and
+            // claiming it for a `Timeout` or a transiently-missing `git` binary would assert
+            // something that did not happen — the exact "missing panel is indistinguishable
+            // from a bug" dishonesty diffs.md §3 exists to prevent, just inverted (a *wrong*
+            // label instead of no label). `NotCaptured`'s payload is typed `VcsStatus`
+            // precisely so it can carry a `GitUnavailable`/`Timeout`/`Failed` honesty label
+            // that is not about the turn's *capture* — `vcs_map::render_failure_to_wire` reuses
+            // the same `Stage::Render` this crate already reserves for on-demand derivations
+            // (`Stage::Manifest`'s sibling) to mark it as one. The trade named in the Task 9
+            // report: the wrapper's name ("not captured") reads slightly off for a turn that
+            // WAS captured and only fails to re-render now, but the payload the client
+            // actually shows is exactly true, which is the property that matters more.
+            other => {
+                let status = crate::vcs_map::render_failure_to_wire(other)
+                    .expect("Rendered was already matched above; every other RenderResult maps");
+                emit(error_data(
+                    Some(id),
+                    ErrorData::NoSnapshot {
+                        session,
+                        turn,
+                        reason: Box::new(NoSnapshotReason::NotCaptured { status }),
+                    },
+                ));
+            }
         }
     }
 
@@ -2556,9 +2691,10 @@ fn store_error(
 }
 
 /// Builds a `ServerMessage::Response` from an envelope-level `RpcError` (no typed `data`) —
-/// used by the client-notification (`id: None`) refusal in `handle`, and, since diffs-plan.md
-/// Task 8, by `route`'s temporary `Request::TurnDiff` stub (that arm's own doc explains why a
-/// typed `ErrorData` would be dishonest there until Task 9 lands the real handler). Every other
+/// used by the client-notification (`id: None`) refusal in `handle`. `Request::TurnDiff` used
+/// this too, briefly (diffs-plan.md Task 8's temporary stub, honest about having checked
+/// nothing yet); Task 9's real `dispatch_turn_diff` answers with `error_data`/`ok` like every
+/// other real handler, so this function's callers are back down to the one. Every other
 /// dispatch-layer error carries `data: Some(..)` via `error_data` above.
 fn error_frame(id: Option<RequestId>, err: RpcError) -> ServerMessage {
     ServerMessage::Response(JsonRpcResponse {
@@ -2771,10 +2907,8 @@ fn describe(data: &ErrorData) -> String {
              configured {configured:?}"
         ),
         ErrorData::UnknownBlob { hash } => format!("unknown blob {hash:?}"),
-        // Task 8 (diffs-plan.md): forced by the exhaustive match, same as `NoActiveTurn`/
-        // `SteerRejected` above — no dispatch path constructs this variant yet (Task 9 lands
-        // the real `turn/diff` handler; this crate's own Task 8 stub answers a plain, untyped
-        // `RpcError` via `error_frame`, never `ErrorData::NoSnapshot`).
+        // Task 8 (diffs-plan.md) added the variant to this exhaustive match; Task 9's
+        // `dispatch_turn_diff` is the dispatch path that actually constructs it now.
         ErrorData::NoSnapshot {
             session,
             turn,

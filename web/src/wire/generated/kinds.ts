@@ -43,6 +43,7 @@ export const JOURNAL_KINDS = [
   "metric",
   "child_spawned",
   "child_settled",
+  "workspace_snapshotted",
 ] as const;
 
 /** Mirrors `Request::METHODS` (`crates/protocol/src/request.rs`) -- every method this
@@ -65,6 +66,7 @@ export const REQUEST_METHODS = [
   "turn/submit",
   "turn/steer",
   "turn/interrupt",
+  "turn/diff",
   "turn/compact",
   "approval/respond",
   "blob/put",
@@ -121,6 +123,7 @@ export const ERROR_DATA_KINDS = [
   "no_active_turn",
   "steer_rejected",
   "unknown_blob",
+  "no_snapshot",
 ] as const;
 
 /** Mirrors `Response::NAMES` (`crates/protocol/src/response.rs`), declaration order. */
@@ -143,9 +146,10 @@ export const RESPONSE_KINDS = [
   "models",
   "blob_stored",
   "blob",
+  "turn_diff",
 ] as const;
 
 /** Mirrors `PROTOCOL_VERSION` (`crates/protocol/src/lib.rs`) -- the client pins the
  * protocol version it speaks and never writes this number down a second time by hand
  * (Global Constraint 6). */
-export const PROTOCOL_VERSION = 10;
+export const PROTOCOL_VERSION = 12;

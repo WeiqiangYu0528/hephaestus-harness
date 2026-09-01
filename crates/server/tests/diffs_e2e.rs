@@ -27,11 +27,11 @@ use hephaestus_core::{
 };
 use hephaestus_events::{
     ChangeStatus, ContentBlock, Delta, DrainMode, Event, EventBody, JournalEvent, Seq, SessionId,
-    StopReason, ToolCallId, ToolCallRef, VcsStatus,
+    StopReason, ToolCallId, ToolCallRef, TurnId, VcsStatus,
 };
 use hephaestus_protocol::{
-    ClientMessage, JsonRpcVersion, Outcome, PROTOCOL_VERSION, Request, RequestId, Response,
-    ServerMessage,
+    ClientMessage, ErrorData, JsonRpcVersion, NoSnapshotReason, Outcome, PROTOCOL_VERSION, Request,
+    RequestId, Response, ServerMessage,
 };
 use hephaestus_server::{AgentIngredients, Server, SessionStore};
 
@@ -362,6 +362,80 @@ fn all_events(server: &mut Server, id: u64, session: &SessionId) -> Vec<Event> {
     }
 }
 
+/// The typed error of the LAST frame in `out` — the mirror image of `expect_response`. Panics
+/// with the frame on anything else, including a successful result.
+fn expect_error(out: &[ServerMessage]) -> &ErrorData {
+    match out.last().unwrap_or_else(|| panic!("no frames returned")) {
+        ServerMessage::Response(r) => match &r.outcome {
+            Outcome::Error(e) => e
+                .data
+                .as_ref()
+                .unwrap_or_else(|| panic!("error had no typed data: {e:?}")),
+            Outcome::Result(resp) => panic!("expected an error, got a result: {resp:?}"),
+        },
+        other => panic!("expected the response last, got {other:?}: full out was {out:?}"),
+    }
+}
+
+fn turn_diff(
+    server: &mut Server,
+    id: u64,
+    session: &SessionId,
+    turn: TurnId,
+    paths: Vec<String>,
+) -> Vec<ServerMessage> {
+    server.handle(msg(
+        id,
+        Request::TurnDiff {
+            session: session.clone(),
+            turn,
+            paths,
+        },
+    ))
+}
+
+/// Runs a real `git` subcommand against `dir` — test-only plumbing, distinct from
+/// `hephaestus_vcs::git::Git` (which is not reachable from this crate). Panics loudly on
+/// failure (Global Constraint 21: `git` is required by this suite).
+fn run_git(dir: &Path, args: &[&str]) {
+    let status = std::process::Command::new("git")
+        .args(args)
+        .current_dir(dir)
+        .status()
+        .expect("git must be on PATH for this suite (Global Constraint 21)");
+    assert!(
+        status.success(),
+        "git {args:?} failed in fixture at {dir:?}"
+    );
+}
+
+/// Simulates diffs.md §4.1's named cost: deletes every ref this crate ever wrote under
+/// `refs/hephaestus/`, then expires the reflog and prunes — verified empirically (diffs-plan.md
+/// Task 9) to be the minimum needed to actually make the captured commit objects unreachable
+/// and pruned. Deleting the refs alone leaves the objects as loose-but-resolvable-by-hash until
+/// a real prune runs, so a test that skipped the `gc --prune=now` step would not reproduce
+/// `RefsMissing` at all — it would still render successfully.
+fn delete_hephaestus_refs_and_prune(dir: &Path) {
+    let output = std::process::Command::new("git")
+        .args(["for-each-ref", "--format=%(refname)", "refs/hephaestus"])
+        .current_dir(dir)
+        .output()
+        .expect("git for-each-ref must run");
+    assert!(output.status.success(), "git for-each-ref failed");
+    let refs = String::from_utf8(output.stdout).expect("ref names are UTF-8");
+    let mut deleted_any = false;
+    for refname in refs.lines().filter(|l| !l.is_empty()) {
+        run_git(dir, &["update-ref", "-d", refname]);
+        deleted_any = true;
+    }
+    assert!(
+        deleted_any,
+        "expected at least one refs/hephaestus/ ref to delete in {dir:?}"
+    );
+    run_git(dir, &["reflog", "expire", "--expire=now", "--all"]);
+    run_git(dir, &["gc", "--prune=now"]);
+}
+
 fn workspace_snapshots(events: &[Event]) -> Vec<&Event> {
     events
         .iter()
@@ -676,6 +750,332 @@ fn a_second_turns_baseline_is_recaptured_not_reused_from_turn_ones_head() {
         turn2_files.iter().any(|f| f.path == "b.txt"),
         "turn 2's own write must still appear: {turn2_files:?}"
     );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// =========================================================================================
+// Task 9: `turn/diff` (dispatch.rs's `dispatch_turn_diff`) — reads the turn's
+// `WorkspaceSnapshotted` event out of the log and renders on demand via `hephaestus_vcs::render`.
+// =========================================================================================
+
+// ---------------------------------------------------------------------------------------
+// (6) A captured turn's `turn/diff` returns text containing the change.
+// ---------------------------------------------------------------------------------------
+
+#[test]
+fn a_captured_turns_diff_returns_text_containing_the_change() {
+    let dir = unique_temp_dir("turn-diff-captured");
+    init_repo(&dir);
+    let mut server = server_with_turns(vec![write_turn_script(
+        "call-1",
+        "hello.txt",
+        "hello from the turn",
+    )]);
+    server.handle(initialize_msg(1));
+    let session = create_session_at(&mut server, 2, &dir);
+
+    let out = submit_turn(&mut server, 3, &session, "write a file");
+    let turn = match expect_response(&out) {
+        Response::TurnSubmitted { turn, .. } => *turn,
+        other => panic!("expected TurnSubmitted, got {other:?}"),
+    };
+
+    let out = turn_diff(&mut server, 4, &session, turn, vec![]);
+    match expect_response(&out) {
+        Response::TurnDiff {
+            session: resp_session,
+            turn: resp_turn,
+            text,
+            truncated,
+            omitted_files,
+            total_bytes,
+            ..
+        } => {
+            assert_eq!(*resp_session, session);
+            assert_eq!(*resp_turn, turn);
+            assert!(
+                text.contains("hello from the turn"),
+                "expected the write's content in the diff text, got {text:?}"
+            );
+            assert!(
+                text.contains("hello.txt"),
+                "expected the path, got {text:?}"
+            );
+            assert!(!truncated);
+            assert_eq!(*omitted_files, 0);
+            assert!(*total_bytes > 0);
+        }
+        other => panic!("expected Response::TurnDiff, got {other:?}"),
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ---------------------------------------------------------------------------------------
+// (7) A turn whose snapshot is `NoRepository` answers `NoSnapshot { NotCaptured }`.
+// ---------------------------------------------------------------------------------------
+
+#[test]
+fn a_no_repository_turns_diff_answers_not_captured() {
+    let dir = unique_temp_dir("turn-diff-no-repo");
+    // Deliberately no `init_repo` — the workspace is not a git repository at all.
+    let mut server = server_with_turns(vec![plain_end_turn_script()]);
+    server.handle(initialize_msg(1));
+    let session = create_session_at(&mut server, 2, &dir);
+
+    let out = submit_turn(&mut server, 3, &session, "nothing to write");
+    let turn = match expect_response(&out) {
+        Response::TurnSubmitted { turn, .. } => *turn,
+        other => panic!("expected TurnSubmitted, got {other:?}"),
+    };
+
+    let out = turn_diff(&mut server, 4, &session, turn, vec![]);
+    match expect_error(&out) {
+        ErrorData::NoSnapshot {
+            session: err_session,
+            turn: err_turn,
+            reason,
+        } => {
+            assert_eq!(*err_session, session);
+            assert_eq!(*err_turn, turn);
+            match reason.as_ref() {
+                NoSnapshotReason::NotCaptured { status } => {
+                    assert_eq!(*status, VcsStatus::NoRepository);
+                }
+                other => panic!("expected NotCaptured, got {other:?}"),
+            }
+        }
+        other => panic!("expected ErrorData::NoSnapshot, got {other:?}"),
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ---------------------------------------------------------------------------------------
+// (8) A turn id no `WorkspaceSnapshotted` event names answers `NoSnapshot { NoSuchTurn }`.
+// ---------------------------------------------------------------------------------------
+
+#[test]
+fn an_unknown_turn_id_answers_no_such_turn() {
+    let dir = unique_temp_dir("turn-diff-no-such-turn");
+    init_repo(&dir);
+    let mut server = server_with_turns(vec![]);
+    server.handle(initialize_msg(1));
+    let session = create_session_at(&mut server, 2, &dir);
+
+    // No `turn/submit` was ever issued, so no `WorkspaceSnapshotted` event exists at all.
+    let out = turn_diff(&mut server, 3, &session, TurnId(0), vec![]);
+    match expect_error(&out) {
+        ErrorData::NoSnapshot {
+            session: err_session,
+            turn: err_turn,
+            reason,
+        } => {
+            assert_eq!(*err_session, session);
+            assert_eq!(*err_turn, TurnId(0));
+            assert!(
+                matches!(reason.as_ref(), NoSnapshotReason::NoSuchTurn),
+                "expected NoSuchTurn, got {reason:?}"
+            );
+        }
+        other => panic!("expected ErrorData::NoSnapshot, got {other:?}"),
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ---------------------------------------------------------------------------------------
+// (9) Deleting refs/hephaestus/ (and pruning) between capture and fetch answers
+//     `NoSnapshot { RefsMissing }` — NOT an empty string.
+// ---------------------------------------------------------------------------------------
+
+#[test]
+fn refs_missing_after_capture_answers_refs_missing_not_an_empty_string() {
+    let dir = unique_temp_dir("turn-diff-refs-missing");
+    init_repo(&dir);
+    let mut server = server_with_turns(vec![write_turn_script(
+        "call-1",
+        "gone.txt",
+        "this content will become unreachable",
+    )]);
+    server.handle(initialize_msg(1));
+    let session = create_session_at(&mut server, 2, &dir);
+
+    let out = submit_turn(&mut server, 3, &session, "write a file");
+    let turn = match expect_response(&out) {
+        Response::TurnSubmitted { turn, .. } => *turn,
+        other => panic!("expected TurnSubmitted, got {other:?}"),
+    };
+
+    // Confirm the diff IS derivable before the refs go away, so the failure below is
+    // attributable to the deletion, not to some other misconfiguration.
+    let out = turn_diff(&mut server, 4, &session, turn, vec![]);
+    match expect_response(&out) {
+        Response::TurnDiff { .. } => {}
+        other => panic!("expected a derivable diff before deleting refs, got {other:?}"),
+    }
+
+    delete_hephaestus_refs_and_prune(&dir);
+
+    let out = turn_diff(&mut server, 5, &session, turn, vec![]);
+    match expect_error(&out) {
+        ErrorData::NoSnapshot {
+            session: err_session,
+            turn: err_turn,
+            reason,
+        } => {
+            assert_eq!(*err_session, session);
+            assert_eq!(*err_turn, turn);
+            assert!(
+                matches!(reason.as_ref(), NoSnapshotReason::RefsMissing),
+                "expected RefsMissing, got {reason:?}"
+            );
+        }
+        other => panic!(
+            "expected ErrorData::NoSnapshot {{ RefsMissing }}, NOT an empty-string success, \
+             got {other:?}"
+        ),
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ---------------------------------------------------------------------------------------
+// (10) The `paths` parameter narrows the render.
+// ---------------------------------------------------------------------------------------
+
+#[test]
+fn the_paths_parameter_narrows_the_render() {
+    let dir = unique_temp_dir("turn-diff-paths");
+    init_repo(&dir);
+    // Two files, each written in its OWN step — the same single-call-per-step shape
+    // `write_turn_script` already uses, avoiding any question about how a multi-slot single
+    // step's calls are ordered (irrelevant to what this test is proving).
+    let mut server = server_with_turns(vec![vec![
+        vec![
+            Ok(ProviderEvent::BlockFinished {
+                block: 0,
+                content: ContentBlock::text("writing a.txt"),
+            }),
+            Ok(ProviderEvent::ToolCallParsed {
+                block: 1,
+                call: ToolCallRef {
+                    id: ToolCallId::new("call-a"),
+                    slot: 0,
+                    name: "write".to_string(),
+                    args: serde_json::json!({ "path": "a.txt", "content": "content of a" }),
+                },
+            }),
+            Ok(ProviderEvent::Finished {
+                stop_reason: StopReason::ToolUse,
+                usage: usage(),
+                cache: cache(),
+            }),
+        ],
+        vec![
+            Ok(ProviderEvent::BlockFinished {
+                block: 0,
+                content: ContentBlock::text("writing b.txt"),
+            }),
+            Ok(ProviderEvent::ToolCallParsed {
+                block: 1,
+                call: ToolCallRef {
+                    id: ToolCallId::new("call-b"),
+                    slot: 0,
+                    name: "write".to_string(),
+                    args: serde_json::json!({ "path": "b.txt", "content": "content of b" }),
+                },
+            }),
+            Ok(ProviderEvent::Finished {
+                stop_reason: StopReason::ToolUse,
+                usage: usage(),
+                cache: cache(),
+            }),
+        ],
+        vec![
+            Ok(ProviderEvent::BlockFinished {
+                block: 0,
+                content: ContentBlock::text("done"),
+            }),
+            Ok(ProviderEvent::Finished {
+                stop_reason: StopReason::EndTurn,
+                usage: usage(),
+                cache: cache(),
+            }),
+        ],
+    ]]);
+    server.handle(initialize_msg(1));
+    let session = create_session_at(&mut server, 2, &dir);
+
+    let out = submit_turn(&mut server, 3, &session, "write a.txt and b.txt");
+    let turn = match expect_response(&out) {
+        Response::TurnSubmitted { turn, .. } => *turn,
+        other => panic!("expected TurnSubmitted, got {other:?}"),
+    };
+
+    // Unnarrowed: both files' diffs are present.
+    let out = turn_diff(&mut server, 4, &session, turn, vec![]);
+    let full_text = match expect_response(&out) {
+        Response::TurnDiff { text, .. } => text.clone(),
+        other => panic!("expected Response::TurnDiff, got {other:?}"),
+    };
+    assert!(full_text.contains("a.txt"), "got {full_text:?}");
+    assert!(full_text.contains("b.txt"), "got {full_text:?}");
+
+    // Narrowed to `a.txt` alone: `b.txt`'s diff must not appear.
+    let out = turn_diff(&mut server, 5, &session, turn, vec!["a.txt".to_string()]);
+    let narrowed_text = match expect_response(&out) {
+        Response::TurnDiff { text, .. } => text.clone(),
+        other => panic!("expected Response::TurnDiff, got {other:?}"),
+    };
+    assert!(narrowed_text.contains("a.txt"), "got {narrowed_text:?}");
+    assert!(
+        !narrowed_text.contains("b.txt"),
+        "the paths parameter must narrow the render: got {narrowed_text:?}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ---------------------------------------------------------------------------------------
+// (11) A bare `Server::new` serves `turn/diff` — the both-splits claim (diffs.md §5.3):
+//      `Capability::Diffs` is served unconditionally, so the request reaches the real
+//      handler (answering a typed `NoSnapshot`) rather than being refused as `NotYetServed`.
+// ---------------------------------------------------------------------------------------
+
+#[test]
+fn a_bare_server_new_serves_turn_diff() {
+    let dir = unique_temp_dir("turn-diff-bare-server");
+    init_repo(&dir);
+    let mut server = Server::new(
+        SessionStore::open(
+            Path::new(":memory:"),
+            Box::new(hephaestus_server::SystemClock),
+        )
+        .expect("open in-memory store"),
+    );
+    server.handle(initialize_msg(1));
+    let session = create_session_at(&mut server, 2, &dir);
+
+    // No turn was ever submitted (a bare `Server::new` defaults to `NoProvidersConfigured`,
+    // so `turn/submit` would fail loudly — irrelevant here, since this test is only about
+    // whether `turn/diff` itself is served). If the capability gate refused this request,
+    // it would come back `ErrorData::NotYetServed { capability: Capability::Diffs }`. Getting
+    // `NoSnapshot { NoSuchTurn }` instead proves the request reached `dispatch_turn_diff`.
+    let out = turn_diff(&mut server, 3, &session, TurnId(0), vec![]);
+    match expect_error(&out) {
+        ErrorData::NoSnapshot { reason, .. } => {
+            assert!(
+                matches!(reason.as_ref(), NoSnapshotReason::NoSuchTurn),
+                "expected NoSuchTurn (proving the method IS served), got {reason:?}"
+            );
+        }
+        other => panic!(
+            "expected ErrorData::NoSnapshot (NOT NotYetServed) from a bare Server::new, \
+             got {other:?}"
+        ),
+    }
 
     let _ = std::fs::remove_dir_all(&dir);
 }

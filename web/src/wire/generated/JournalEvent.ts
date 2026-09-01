@@ -6,6 +6,7 @@ import type { CompactionStrategy } from "./CompactionStrategy";
 import type { ContentBlock } from "./ContentBlock";
 import type { Delta } from "./Delta";
 import type { DrainMode } from "./DrainMode";
+import type { FileChange } from "./FileChange";
 import type { HarnessError } from "./HarnessError";
 import type { MetricSample } from "./MetricSample";
 import type { ParentLink } from "./ParentLink";
@@ -23,6 +24,7 @@ import type { ToolCallId } from "./ToolCallId";
 import type { TurnEndReason } from "./TurnEndReason";
 import type { TurnId } from "./TurnId";
 import type { TurnTrigger } from "./TurnTrigger";
+import type { VcsStatus } from "./VcsStatus";
 
 /**
  * Log-only events. Never model-visible; `project()` ignores every one of them.
@@ -295,4 +297,27 @@ child: SessionId,
 /**
  * How it settled.
  */
-outcome: ChildOutcome, };
+outcome: ChildOutcome, } | { "type": "workspace_snapshotted", 
+/**
+ * The turn this snapshot brackets.
+ */
+turn: TurnId, 
+/**
+ * What happened. `Captured` carries the two object ids that determine the diff text;
+ * every other variant is an honest label, never an error (docs/design/diffs.md §3).
+ */
+status: VcsStatus, 
+/**
+ * The per-file manifest, bounded by `vcs::config::MAX_MANIFEST_FILES`. Empty for
+ * every non-`Captured` status, and empty for a turn that changed nothing.
+ */
+files: Array<FileChange>, 
+/**
+ * `true` when the change set exceeded the manifest bound and `files` is a prefix.
+ * The count that was elided rides `omitted_files` rather than being inferable.
+ */
+truncated: boolean, 
+/**
+ * How many files the manifest could not carry. `0` unless `truncated`.
+ */
+omitted_files: number, };
