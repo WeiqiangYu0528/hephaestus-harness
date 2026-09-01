@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import { HIDDEN_JOURNAL_COUNT, SHOWN_JOURNAL_COUNT, ChatLog } from "./chat";
+import { HIDDEN_JOURNAL_COUNT, SHOWN_JOURNAL_COUNT, ChatLog, exitCodeOf } from "./chat";
 import { JOURNAL_KINDS } from "../wire/generated/kinds";
 import type { Event } from "../wire/generated/Event";
 import type { EventBody } from "../wire/generated/EventBody";
@@ -27,8 +27,8 @@ function call(id: string, name: string, args: unknown = {}): ToolCallRef {
   return { id: id as ToolCallId, slot: 0, name, args };
 }
 
-function evt(body: EventBody, seqNum = 0): Event {
-  return { seq: seqNum as never, session: "s1" as SessionId, at: 0 as never, body };
+function evt(body: EventBody, seqNum = 0, atMs = 0): Event {
+  return { seq: seqNum as never, session: "s1" as SessionId, at: atMs as never, body };
 }
 
 function preamble(toolCount: number, seqNum = 0): Event {
@@ -48,6 +48,7 @@ function assistantMessage(
   calls: ToolCallRef[] = [],
   thinking = "",
   seqNum = 0,
+  atMs = 0,
 ): Event {
   const content = [
     ...(thinking.length > 0 ? [{ type: "thinking" as const, text: thinking, signature: null }] : []),
@@ -56,11 +57,23 @@ function assistantMessage(
   return evt(
     { surface: { type: "assistant_message", step: s, content, calls, stop_reason: "end_turn", source_deltas: [] } },
     seqNum,
+    atMs,
   );
 }
 
-function toolResult(callId: string, s: StepId, outcome: ToolOutcome, seqNum = 0): Event {
-  return evt({ surface: { type: "tool_result", call: callId as ToolCallId, step: s, slot: 0, outcome } }, seqNum);
+function toolResult(callId: string, s: StepId, outcome: ToolOutcome, seqNum = 0, atMs = 0): Event {
+  return evt({ surface: { type: "tool_result", call: callId as ToolCallId, step: s, slot: 0, outcome } }, seqNum, atMs);
+}
+
+/** `JournalEvent::ToolCallDispatched` -- hidden from the chat view (no `ChatItem` renders for
+ * it) but the anchor `ToolCard.durationMs` derives its duration from; `name`/`args` are
+ * irrelevant to every duration/index test below, so they default to a fixed placeholder. */
+function toolCallDispatched(callId: string, s: StepId, seqNum = 0, atMs = 0): Event {
+  return evt(
+    { journal: { type: "tool_call_dispatched", call: callId as ToolCallId, step: s, slot: 0, name: "bash", args: {} } },
+    seqNum,
+    atMs,
+  );
 }
 
 function shadow(seqNum = 0): Event {
@@ -152,8 +165,14 @@ describe("ChatLog.pushEvent -- a canned turn burst", () => {
       { kind: "session_start", tools: 2 },
       { kind: "user", text: "hello", echo: "confirmed", images: [] },
       { kind: "assistant", thinking: "", text: "sure, let me check", images: [] },
-      { kind: "tool", card: { call: "c1", name: "bash", summary: "", state: { kind: "running" } } },
-      { kind: "tool", card: { call: "c2", name: "read", summary: "", state: { kind: "running" } } },
+      {
+        kind: "tool",
+        card: { call: "c1", name: "bash", summary: "", state: { kind: "running" }, index: 1, durationMs: null, exitCode: null },
+      },
+      {
+        kind: "tool",
+        card: { call: "c2", name: "read", summary: "", state: { kind: "running" }, index: 2, durationMs: null, exitCode: null },
+      },
     ]);
   });
 });
@@ -184,6 +203,125 @@ describe("tool-card resolution", () => {
     const items = log.items();
     expect(items[0]).toMatchObject({ card: { state: { kind: "failed", message: "boom" } } });
     expect(items[1]).toMatchObject({ card: { state: { kind: "skipped", reason: "denied", message: "policy denied it" } } });
+  });
+});
+
+// ---------------------------------------------------------------------------------------
+// Tool-card stat line (ui-redesign-mockups/ClaudeDark.dc.html's "01 — bash" eyebrow / "✓ exit 0
+// · 2m21s" status): the per-turn index, the honestly-derived duration, and the exit-code field
+// that stays `null` because nothing on the wire genuinely carries one.
+// ---------------------------------------------------------------------------------------
+
+describe("tool-card index (per-turn, dispatch order)", () => {
+  it("increments in declared order within one AssistantMessage's calls", () => {
+    const log = new ChatLog();
+    log.pushEvent(assistantMessage(step(0, 0), "", [call("c1", "bash"), call("c2", "read"), call("c3", "grep")]));
+
+    const items = log.items();
+    expect(items.map((i) => (i.kind === "tool" ? i.card.index : undefined))).toEqual([1, 2, 3]);
+  });
+
+  it("keeps counting across a second step of the SAME turn", () => {
+    const log = new ChatLog();
+    log.pushEvent(assistantMessage(step(0, 0), "", [call("c1", "bash"), call("c2", "read")], "", 0));
+    log.pushEvent(toolResult("c1", step(0, 0), { status: "ok", content: [] }, 1));
+    log.pushEvent(toolResult("c2", step(0, 0), { status: "ok", content: [] }, 2));
+    log.pushEvent(assistantMessage(step(0, 1), "", [call("c3", "bash")], "", 3));
+
+    const items = log.items();
+    const indices = items.map((i) => (i.kind === "tool" ? i.card.index : undefined)).filter((i) => i !== undefined);
+    expect(indices).toEqual([1, 2, 3]);
+  });
+
+  it("resets to 1 at the first call of a NEW turn", () => {
+    const log = new ChatLog();
+    log.pushEvent(assistantMessage(step(0, 0), "", [call("c1", "bash"), call("c2", "bash")], "", 0));
+    log.pushEvent(assistantMessage(step(1, 0), "", [call("c3", "bash")], "", 1));
+
+    const items = log.items();
+    const indices = items.map((i) => (i.kind === "tool" ? i.card.index : undefined)).filter((i) => i !== undefined);
+    expect(indices).toEqual([1, 2, 1]);
+  });
+});
+
+describe("tool-card duration (envelope timestamps, ToolCallDispatched -> ToolResult)", () => {
+  it("derives durationMs from the two events' own envelope `at`, not a client clock", () => {
+    const log = new ChatLog();
+    log.pushEvent(assistantMessage(step(0, 0), "", [call("c1", "bash")], "", 0));
+    log.pushEvent(toolCallDispatched("c1", step(0, 0), 1, 5));
+    log.pushEvent(toolResult("c1", step(0, 0), { status: "ok", content: [] }, 2, 141_005));
+
+    const items = log.items();
+    // 141_005 - 5 = 141_000ms -- `formatDuration(141_000)` is the mockup's own "2m21s" figure.
+    expect(items[0]).toMatchObject({ card: { durationMs: 141_000 } });
+  });
+
+  it("is null while the card is still running -- never a fabricated 0", () => {
+    const log = new ChatLog();
+    log.pushEvent(assistantMessage(step(0, 0), "", [call("c1", "bash")], "", 0, 1_000));
+    log.pushEvent(toolCallDispatched("c1", step(0, 0), 1, 1_005));
+
+    expect(log.items()[0]).toMatchObject({ card: { durationMs: null } });
+  });
+
+  it("is null when ToolCallDispatched was never seen -- a genuinely missing timestamp, not zeroed", () => {
+    const log = new ChatLog();
+    // No `toolCallDispatched` event at all here -- e.g. a session resumed from a point after the
+    // dispatch already happened, so this log never saw it.
+    log.pushEvent(assistantMessage(step(0, 0), "", [call("c1", "bash")], "", 0, 1_000));
+    log.pushEvent(toolResult("c1", step(0, 0), { status: "ok", content: [] }, 1, 5_000));
+
+    expect(log.items()[0]).toMatchObject({ card: { durationMs: null } });
+  });
+
+  it("consumes the dispatch timestamp -- a second call with the same id does not reuse a stale entry", () => {
+    const log = new ChatLog();
+    log.pushEvent(assistantMessage(step(0, 0), "", [call("c1", "bash")], "", 0, 0));
+    log.pushEvent(toolCallDispatched("c1", step(0, 0), 1, 100));
+    log.pushEvent(toolResult("c1", step(0, 0), { status: "ok", content: [] }, 2, 300));
+    expect(log.items()[0]).toMatchObject({ card: { durationMs: 200 } });
+
+    // A second, unrelated call also named "c1" (e.g. after a compaction reused an id space) must
+    // not silently pick up an already-consumed dispatch timestamp.
+    log.pushEvent(assistantMessage(step(0, 1), "", [call("c1", "bash")], "", 3, 1_000));
+    log.pushEvent(toolResult("c1", step(0, 1), { status: "ok", content: [] }, 4, 1_500));
+    expect(log.items()[1]).toMatchObject({ card: { durationMs: null } });
+  });
+});
+
+describe("tool-card exit code (honesty: absent unless the wire genuinely carries one)", () => {
+  it("is null for an Ok outcome -- ToolOutcome::Ok has no structured exit-code field", () => {
+    const log = new ChatLog();
+    log.pushEvent(assistantMessage(step(0, 0), "", [call("c1", "bash")], "", 0));
+    log.pushEvent(toolResult("c1", step(0, 0), { status: "ok", content: [{ type: "text", text: "o\n[exit 0]" }] }, 1));
+    // Even though the tool's OWN text embeds "[exit 0]", exitCode stays null: this function does
+    // not text-mine the bash convention (see `exitCodeOf`'s own doc for why).
+    expect(log.items()[0]).toMatchObject({ card: { exitCode: null } });
+  });
+
+  it("is null for a Failed outcome -- ToolOutcome::Failed carries a class + message, no exit code", () => {
+    const log = new ChatLog();
+    log.pushEvent(assistantMessage(step(0, 0), "", [call("c1", "bash")], "", 0));
+    log.pushEvent(toolResult("c1", step(0, 0), { status: "failed", class: "tool_failure", message: "boom" }, 1));
+    expect(log.items()[0]).toMatchObject({ card: { exitCode: null } });
+  });
+
+  it("is null for a Synthetic outcome -- a call that never ran has no exit code to report", () => {
+    const log = new ChatLog();
+    log.pushEvent(assistantMessage(step(0, 0), "", [call("c1", "bash")], "", 0));
+    log.pushEvent(toolResult("c1", step(0, 0), { status: "synthetic", reason: "denied", message: "policy denied it" }, 1));
+    expect(log.items()[0]).toMatchObject({ card: { exitCode: null } });
+  });
+
+  it("exitCodeOf itself never returns non-null for any current ToolOutcome variant -- the absence is asserted, not assumed", () => {
+    const outcomes: ToolOutcome[] = [
+      { status: "ok", content: [] },
+      { status: "failed", class: "tool_failure", message: "boom" },
+      { status: "synthetic", reason: "denied", message: "policy denied it" },
+    ];
+    for (const outcome of outcomes) {
+      expect(exitCodeOf(outcome)).toBeNull();
+    }
   });
 });
 

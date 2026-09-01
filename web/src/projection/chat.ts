@@ -26,6 +26,7 @@ import type { ShadowCause } from "../wire/generated/ShadowCause";
 import type { StepId } from "../wire/generated/StepId";
 import type { SurfaceEvent } from "../wire/generated/SurfaceEvent";
 import type { SyntheticReason } from "../wire/generated/SyntheticReason";
+import type { Timestamp } from "../wire/generated/Timestamp";
 import type { ToolCallId } from "../wire/generated/ToolCallId";
 import type { ToolOutcome } from "../wire/generated/ToolOutcome";
 import type { ToolResult } from "../wire/generated/ToolResult";
@@ -89,6 +90,32 @@ export interface ToolCard {
   readonly name: string;
   readonly summary: string;
   readonly state: ToolCardState;
+  /** 1-based ordinal among the tool calls dispatched within THIS card's turn, in dispatch
+   * order -- resets to 1 at the first call declared by each new `TurnId` (the mockup's `01 —
+   * BASH` eyebrow, `docs/design/ui-redesign-mockups/ClaudeDark.dc.html`). Assigned once, at
+   * `AssistantMessage` projection time, from `surface.calls`' own declared (slot-sorted) order
+   * -- the same order `ChatLog` already pushes the cards in, so this is a label on an ordering
+   * the log already had, not a new one. */
+  readonly index: number;
+  /** Wall-clock milliseconds between this call's own `ToolCallDispatched` journal entry and the
+   * `ToolResult` that resolved it, both read from their EVENT ENVELOPE's `at` (never a client
+   * clock) -- `null` while the card is still `running`, and `null` (never a lied-about `0`) if
+   * the dispatch timestamp genuinely never reached this log (e.g. a session resumed from a point
+   * after the dispatch already happened). See `ChatLog`'s `dispatchedAt`/`consumeDurationMs` for
+   * why `ToolCallDispatched` -- not the shared `AssistantMessage` -- is the anchor: it is the one
+   * event stamped per-call, at the moment the harness actually appended THIS call's dispatch
+   * (`crates/core/src/step.rs`'s per-call `clock.now()` in the post-`AssistantMessage` flush
+   * loop), rather than one timestamp shared by every call the step declared. Honesty note: for
+   * the three speculation-safe tools (`read`/`grep`/`glob`), physical execution can start before
+   * `ToolCallDispatched` is even appended (core spec: dispatch logging is deferred until after
+   * the `AssistantMessage` lands) -- this duration is therefore a lower bound on wall time for
+   * those three, not a lie, just the latest the log can honestly claim to know. */
+  readonly durationMs: number | null;
+  /** The call's exit code, when the wire genuinely carries one as a STRUCTURED field -- see
+   * {@link exitCodeOf}'s own doc for the investigation. It never does today (`ToolOutcome` has
+   * exactly `Ok{content}` / `Failed{class,message}` / `Synthetic{reason,message}`, none of which
+   * has an exit-code field), so this is always `null`, never a fabricated `0`. */
+  readonly exitCode: number | null;
 }
 
 // ---------------------------------------------------------------------------------------
@@ -199,6 +226,32 @@ function toolCardStateFrom(name: string, outcome: ToolOutcome): ToolCardState {
   return assertNever(outcome);
 }
 
+/** `ToolOutcome` -> exit code, honestly. INVESTIGATION (task brief's own instruction to
+ * investigate before plumbing anything): `crates/events/src/surface.rs`'s `ToolOutcome` has
+ * exactly three variants -- `Ok { content: Vec<ContentBlock> }`, `Failed { class, message }`,
+ * `Synthetic { reason, message }` -- and NONE carries a structured exit-code field. `bash`
+ * (`crates/tools/src/tools/bash.rs::assemble_body`) embeds a call's exit status as a TRAILING
+ * TEXT LINE inside the `Ok` outcome's own `ContentBlock::Text` body -- `"[exit N]"`,
+ * `"[no output; exit 0]"`, or `"[killed by signal N]"` -- which is genuinely present in the log,
+ * but only as prose the model reads, not as a field the wire types expose. This function
+ * deliberately does NOT text-mine that convention: another tool's own output could coincidentally
+ * end in a bracketed line of the same shape, so parsing it here would be inventing structure the
+ * wire never promised, not reporting a fact it did. Until `ToolOutcome::Ok` (or a bash-specific
+ * variant) grows a real field, this returns `null` for every outcome -- proven by this module's
+ * own test (`exitCodeOf never returns non-null for any current ToolOutcome variant`) so the
+ * absence is asserted, not merely assumed. The switch (not a lookup table) matches
+ * `toolCardStateFrom`'s own style for the same closed union, immediately above.
+ */
+export function exitCodeOf(outcome: ToolOutcome): number | null {
+  switch (outcome.status) {
+    case "ok":
+    case "failed":
+    case "synthetic":
+      return null;
+  }
+  return assertNever(outcome);
+}
+
 // ---------------------------------------------------------------------------------------
 // The total record over JournalEvent (Global Constraint 16(a); spec §5.4): thirty keys (diffs-
 // plan.md Task 11's `WorkspaceSnapshotted` is the 30th, `JournalEvent::VARIANTS` 29 -> 30,
@@ -290,6 +343,22 @@ export class ChatLog {
    * to prove the dedup, mirroring t3code's own one-comparison-per-event scheme
    * (`../t3code/packages/client-runtime/src/state/threads.ts:342`). */
   private highWaterSeq: Seq | null = null;
+
+  /** The turn this card's index counter is currently scoped to, `null` before any tool call has
+   * ever been dispatched -- part of the per-turn index (stat-line eyebrow): `nextToolIndex`
+   * resets to 1 the moment a call is declared for a DIFFERENT turn than the last one that had
+   * calls (see `applySurface`'s `assistant_message` case). */
+  private toolTurn: TurnId | null = null;
+  /** The next 1-based index `assistant_message` will hand out within `toolTurn`. */
+  private nextToolIndex = 1;
+
+  /** `call` -> the envelope `at` its own `ToolCallDispatched` journal entry carried, held only
+   * until the matching `ToolResult` consumes it (`consumeDurationMs`) -- or forever, for a call
+   * whose result never arrives, bounded by the session's total call count, never growing inside
+   * one open call. A plain array, not a `Map` (Global Constraint 9's array-based convention
+   * through this whole file, e.g. `findStreaming`'s own comment) -- linear scan is fine at the
+   * scale of concurrently open tool calls. */
+  private dispatchedAt: Array<{ readonly call: ToolCallId; readonly at: Timestamp }> = [];
 
   items(): readonly ChatItem[] {
     return this.itemsArr;
@@ -476,10 +545,27 @@ export class ChatLog {
     this.pendingEchoes = this.pendingEchoes.map((i) => (i > index ? i - 1 : i));
   }
 
+  /** Consumes (removes) `call`'s recorded `ToolCallDispatched` timestamp, if any, returning the
+   * elapsed milliseconds to `resolvedAt` -- or `null` if this log never saw that call's dispatch
+   * (a genuinely missing timestamp, e.g. a session resumed mid-log), never a fabricated `0`.
+   * "Consumes" (splices out) rather than merely reads, so `dispatchedAt` cannot grow across a
+   * long session by retaining entries for calls that already resolved. */
+  private consumeDurationMs(call: ToolCallId, resolvedAt: Timestamp): number | null {
+    const index = this.dispatchedAt.findIndex((entry) => entry.call === call);
+    if (index === -1) {
+      return null;
+    }
+    const [dispatched] = this.dispatchedAt.splice(index, 1);
+    return dispatched === undefined ? null : resolvedAt - dispatched.at;
+  }
+
   /** Resolve the card for `result.call` in place -- a reverse scan for the newest still-running
    * card with that id (chat.rs's `resolve_tool`). A result whose call was never declared
-   * becomes a `notice`, never a dropped frame. */
-  private resolveTool(result: ToolResult): void {
+   * becomes a `notice`, never a dropped frame. `at` is the resolving `ToolResult` event's own
+   * envelope timestamp -- paired against `consumeDurationMs`'s recorded dispatch time to fill
+   * the card's `durationMs`, and `exitCodeOf` fills `exitCode` (always `null` today; see its own
+   * doc). */
+  private resolveTool(result: ToolResult, at: Timestamp): void {
     let foundIndex = -1;
     for (let i = this.itemsArr.length - 1; i >= 0; i--) {
       const item = this.itemsArr[i];
@@ -497,7 +583,9 @@ export class ChatLog {
       return; // unreachable: `foundIndex` was only ever set from a `kind === "tool"` match.
     }
     const state = toolCardStateFrom(item.card.name, result.outcome);
-    this.itemsArr[foundIndex] = { ...item, card: { ...item.card, state } };
+    const durationMs = this.consumeDurationMs(result.call, at);
+    const exitCode = exitCodeOf(result.outcome);
+    this.itemsArr[foundIndex] = { ...item, card: { ...item.card, state, durationMs, exitCode } };
   }
 
   /** Project one wire event into the chat (spec §5, chat.rs's `push_event`). The `SurfaceEvent`
@@ -516,13 +604,13 @@ export class ChatLog {
     }
     this.highWaterSeq = event.seq;
     if ("surface" in event.body) {
-      this.applySurface(event.body.surface);
+      this.applySurface(event.body.surface, event.at);
     } else {
-      this.applyJournal(event.body.journal);
+      this.applyJournal(event.body.journal, event.at);
     }
   }
 
-  private applySurface(surface: SurfaceEvent): void {
+  private applySurface(surface: SurfaceEvent, at: Timestamp): void {
     switch (surface.type) {
       case "preamble":
         this.push({ kind: "session_start", tools: surface.tools.length });
@@ -556,7 +644,13 @@ export class ChatLog {
           // item (a bare shimmer, or ignored ToolArgs deltas) would render as a stuck cursor.
           this.removeStreaming(surface.step);
         }
-        // One card per declared call, in declared order.
+        // One card per declared call, in declared order -- also the per-turn dispatch order the
+        // stat-line index (`01 — BASH`) numbers: reset to 1 at the first call of a NEW turn,
+        // otherwise keep counting from wherever an earlier step in this same turn left off.
+        if (surface.calls.length > 0 && this.toolTurn !== surface.step.turn) {
+          this.toolTurn = surface.step.turn;
+          this.nextToolIndex = 1;
+        }
         for (const call of surface.calls) {
           this.push({
             kind: "tool",
@@ -565,13 +659,16 @@ export class ChatLog {
               name: call.name,
               summary: argsSummary(call.name, call.args),
               state: { kind: "running" },
+              index: this.nextToolIndex++,
+              durationMs: null,
+              exitCode: null,
             },
           });
         }
         return;
       }
       case "tool_result":
-        this.resolveTool(surface);
+        this.resolveTool(surface, at);
         return;
       case "shadow":
         // `Shadow` is how anything leaves the model's view -- rendered as a one-line notice,
@@ -586,7 +683,7 @@ export class ChatLog {
     assertNever(surface);
   }
 
-  private applyJournal(journal: JournalEvent): void {
+  private applyJournal(journal: JournalEvent, at: Timestamp): void {
     switch (journal.type) {
       case "turn_ended":
         if (journal.reason !== "completed") {
@@ -650,9 +747,18 @@ export class ChatLog {
         });
         return;
       }
+      // Still hidden from the chat view (no `ChatItem` is ever pushed for it, so `JOURNAL_TABLE`
+      // above stays correct calling it "hidden") -- but its own envelope timestamp is the
+      // duration anchor the stat line needs, so it gets its own case instead of falling into the
+      // shared no-op arm below. See `ToolCard.durationMs`'s own doc for why THIS event, not
+      // `AssistantMessage`, is the anchor.
+      case "tool_call_dispatched":
+        this.dispatchedAt.push({ call: journal.call, at });
+        return;
       // Every kind below is hidden from the chat view by ruling (`JOURNAL_TABLE` above is the
-      // total record proving this list is exactly the "hidden" twenty-two, and this switch
-      // names every one of them explicitly so a thirtieth variant is a compile error here too).
+      // total record proving this list, plus `tool_call_dispatched` just above, is exactly the
+      // "hidden" twenty-two, and this switch names every one of them explicitly so a thirtieth
+      // variant is a compile error here too).
       case "session_started":
       case "session_ended":
       case "session_hidden":
@@ -660,7 +766,6 @@ export class ChatLog {
       case "step_started":
       case "step_ended":
       case "request_finished":
-      case "tool_call_dispatched":
       case "tool_call_skipped":
       case "tool_progress":
       case "tool_call_finished":

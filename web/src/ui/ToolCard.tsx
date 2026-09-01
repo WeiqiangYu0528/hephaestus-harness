@@ -10,9 +10,18 @@
 // mono uppercase label row (tool name left, glyph + status right, tabular figures); the args
 // summary sits in a `--surface-well` inset with a muted `$` prefix when the tool is `bash`.
 // Unicode glyphs only (▶ ✓ ✕ ⊘) -- no emoji, no icon imports. The mockups' two-digit index
-// (`01 — bash`) needs the call's ordinal within its turn, which neither `ToolCard` (the
-// projection type) nor this component's props carry -- so the header shows the plain tool name
-// (the plan's own recorded fallback for exactly this case).
+// (`01 — bash`) is now plumbed all the way from the event log (`projection/chat.ts`'s
+// `ToolCard.index`, reset per turn in dispatch order) -- `eyebrowFor` below just formats it; the
+// tool-card stats task is what closed the gap this comment used to describe (a fallback to the
+// plain tool name because nothing upstream carried an ordinal).
+//
+// The mockups' `· exit N` and `· 2 m 21 s` figures are the same story: `ToolCard.durationMs` and
+// `ToolCard.exitCode` are real projection fields now, derived from the event envelope's own
+// timestamps and the wire's `ToolOutcome` respectively (see their doc comments in
+// `projection/chat.ts`) -- `exitCode` is honestly `null` today (no `ToolOutcome` variant carries
+// a structured exit code; see `exitCodeOf`'s own investigation note), so `· exit N` never
+// actually renders yet, but the plumbing is real, not a stub: the day a structured exit code
+// exists on the wire, this card shows it with no further UI change.
 //
 // Task 12 (spec §7.3): every string on this card is server-authored (the tool name, the args
 // summary, the ok/failed/skipped message) and none of it has been through `renderAnsi` the way
@@ -26,6 +35,7 @@ import type { ReactElement } from "react";
 import type { SanitizeFlags } from "../projection/sanitize";
 import type { ToolCard as ToolCardModel } from "../runtime/store";
 import { NON_ASCII_WARNING, escapedNoticeFor, sanitize } from "../runtime/store";
+import { eyebrowFor, formatDuration } from "./toolStats";
 
 /** Card surface per state -- the state-is-tint grammar verbatim: tinted fill, full-strength
  * 1px border in the same hue. `skipped` is the one neutral: "did not run" is not a failure and
@@ -46,15 +56,27 @@ const STATE_TEXT: Record<ToolCardModel["state"]["kind"], string> = {
   skipped: "text-muted",
 };
 
-/** Glyph + word, mono uppercase (the mockups carry `· 12 s` / `exit 0` figures here too, but
- * the projection's `ToolCardState` records neither duration nor exit code -- nothing is
- * invented, so the status is the state alone). */
+/** Glyph + word, mono uppercase -- the state alone, unchanged by this task (`statusTextFor`
+ * below appends the honest `· exit N` / `· 2m21s` segments, when the card actually has them, to
+ * this same label rather than replacing it). */
 const STATE_LABEL: Record<ToolCardModel["state"]["kind"], string> = {
   running: "▶ running",
   ok: "✓ ok",
   failed: "✕ failed",
   skipped: "⊘ skipped",
 };
+
+/** The mockup's full status line -- glyph + word, then `· exit N` when the card's `exitCode` is
+ * non-null, then `· <duration>` when its `durationMs` is non-null. Both are `null` while
+ * `running` (no live-ticking clock; see `ToolCard.durationMs`'s own doc for why this stays
+ * event-driven rather than reaching for `Date.now()`), and `exitCode` is `null` for every
+ * outcome today (`projection/chat.ts`'s `exitCodeOf`), so in practice this renders as the plain
+ * glyph while running and glyph-plus-duration once resolved -- never a fabricated segment. */
+function statusTextFor(card: ToolCardModel): string {
+  const exitPart = card.exitCode !== null ? ` · exit ${card.exitCode}` : "";
+  const durationPart = card.durationMs !== null ? ` · ${formatDuration(card.durationMs)}` : "";
+  return `${STATE_LABEL[card.state.kind]}${exitPart}${durationPart}`;
+}
 
 const NO_FLAGS: SanitizeFlags = { bidi: false, zeroWidth: false, control: false, nonAscii: false };
 
@@ -96,11 +118,13 @@ export function ToolCard({ card }: ToolCardProps): ReactElement {
       className={`flex flex-col gap-2.5 rounded-card border p-4 ${STATE_SURFACE[state.kind]}`}
     >
       <div className="flex items-center justify-between gap-3">
-        <span className="font-label text-[12px] tracking-[0.09em] text-muted uppercase">{name}</span>
+        <span className="font-label text-[12px] tracking-[0.09em] text-muted uppercase [font-feature-settings:'tnum']">
+          {eyebrowFor(card.index, name ?? "")}
+        </span>
         <span
           className={`font-label text-[11px] tracking-[0.05em] uppercase [font-feature-settings:'tnum'] ${STATE_TEXT[state.kind]}`}
         >
-          {STATE_LABEL[state.kind]}
+          {statusTextFor(card)}
         </span>
       </div>
       {card.summary.length > 0 ? (
