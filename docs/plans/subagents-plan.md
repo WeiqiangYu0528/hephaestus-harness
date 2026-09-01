@@ -39,14 +39,20 @@ Form precedent: [diffs-plan.md](diffs-plan.md) — a subsystem landing across `c
 This plan is **last** in the wave's recommended implementation order. It cites seams the earlier
 specs land, and they are named here rather than assumed.
 
+**Revised after cross-review, 2026-09-01.** No sibling is a *hard* blocker — every row degrades to
+a no-op — but three rows are now **compose-with** rather than "nothing," because this plan lands
+sixth and the seams it touches already exist by then.
+
 | Precondition | Owner | What breaks without it | Hard blocker? |
 |---|---|---|---|
-| **Nothing.** No task in this plan requires a sibling's code to exist | — | — | **No** |
-| `tools::catalog_with(features)` exists and holds the single fixed order for conditional tools ([mcp.md](../design/mcp.md) §2.5) | mcp | Nothing here. **This plan does not touch `crates/tools/` at all** — `task` lives in `core` (subagents.md §1.1, §12.1) and never claims a position in that list. Recorded because mcp.md §10 predicted a collision that does not exist | No |
+| **No task requires a sibling's code to exist**, but three tasks must **extend** what a sibling landed rather than declare it fresh (Task 6, and Task 8's two setters) | mcp, compaction | Redeclaring a landed seam, or dropping a setter the parent gets | **No** |
+| `AgentIngredients::catalog()` exists — defaulted, overridden by `LiveIngredients` to return `catalog_with(features)` for configured servers, and already the single read site ([mcp.md](../design/mcp.md) §2.5, mcp-plan.md Task 11) | mcp | Task 6 **extends** it (appends `task` when the feature is on, composing with mcp's override) instead of declaring it. mcp's plan states the same contract from its side. If mcp has not landed, Task 6 declares it and says so | No |
+| `Agent::set_mcp` and a live `&dyn McpOperations` on `LiveIngredients` ([mcp.md](../design/mcp.md) §2.5) | mcp | Task 8's child would get `NoMcpServers` while advertising the proxy tools — proxy calls answer `NotConfigured` instead of the ruled inherit-and-`NoAsk`-deny (subagents.md §12.1) | No |
+| `tools::catalog_with(features)` exists and holds the single fixed order for conditional tools ([mcp.md](../design/mcp.md) §2.5) | mcp | Nothing here. **This plan does not touch `crates/tools/` at all** — `task` lives in `core` (subagents.md §1.1, §12.1) and never claims a position in that list. mcp.md §10 predicted a collision that does not exist, and **mcp's own cross-review struck the `task` slot it had reserved inside `catalog_with`'s fixed order**; `task` is pushed in `core::ingredients::build_agent_parts` (Task 5) | No |
 | `Policy::remember` and the pin store ([mcp.md](../design/mcp.md) §6.5) | mcp | Nothing here. Task 2's `NoAsk` implements `remember` as an explicit no-op with a comment (a child can never reach `AllowAlways`), which compiles whether or not the method exists yet — it is defaulted. If mcp lands first, Task 2 adds the explicit impl; if not, Task 2's `NoAsk` has nothing to override and Task 12 records that | No |
 | `AllowlistPolicy`'s special-cased names ([mcp.md](../design/mcp.md) §6.2) | mcp | Nothing here. **This plan adds no arm** — `AllowlistPolicy` already returns `Allow` for every non-`bash` name, which is the right answer for `task` (subagents.md §12.1) | No |
 | `ToolContext`'s field set | mcp / skills | Nothing here. **This plan adds no field** — subagents.md §8.1 rules a `ToolContext` seam structurally unusable, since `Tool::execute` runs on a scoped worker thread | No |
-| Compaction's readiness/budget/passes and its `CompactionHooks` seam ([compaction.md](../design/compaction.md) §4.7, §8.1) | compaction | Nothing here. **This plan consumes no hook and adds no exemption** — a child is a session and whatever fires in a parent's turn fires in a child's (subagents.md §12.2 contract 1). compaction.md §8.4 item 3 asks this plan to price its threading assumption; subagents.md §12.2 does, and the answer is that §4.7 holds unchanged because §2.2 adds no concurrency | No |
+| Compaction's readiness/budget/passes, `SessionConfig::context_window`, and its `CompactionHooks` seam ([compaction.md](../design/compaction.md) §4.7, §8.1) | compaction | **This plan consumes no hook and adds no exemption** — a child is a session and whatever fires in a parent's turn fires in a child's (subagents.md §12.2 contract 1) — but Task 8 must *carry them across*: the child's `SessionConfig` comes from the same `ingredients.build(…)` path as the parent's (`context_window` populated, not defaulted to `None`) and the child's `Agent` gets the same `CompactionHooks` implementor the parent's does. A hand-rolled child config would make compaction.md §8.4 item 1 false in practice while this plan claims it is true by construction. compaction.md §8.4 item 3 asks this plan to price its threading assumption; subagents.md §12.2 does, and the answer is that §4.7 holds unchanged because §2.2 adds no concurrency | No |
 | Whatever moves `SCHEMA_VERSION` / `PROTOCOL_VERSION` first | compaction, mcp, skills, memory, todo | Constraint 14 is phrased as a delta precisely so a sibling's correct bump does not falsify this plan's prediction | No |
 
 **The one thing this plan asks of a sibling, and it asks it of mcp:** run Task 6's test
@@ -125,11 +131,14 @@ Code comments cite these by number, as `core`'s, `gateway`'s and `vcs`'s do.
 14. **NO VERSION CONSTANT MOVES — measured as a DELTA over this plan, not as an absolute value.**
     `events::SCHEMA_VERSION`, `protocol::PROTOCOL_VERSION` and `server::DB_SCHEMA_VERSION` each
     end this plan at whatever value they held when Task 1 began. This plan is **last** in the
-    wave's recommended order and at least one sibling ahead of it bumps `SCHEMA_VERSION` (mcp.md
-    §8 adds a `JournalEvent` variant), so Task 1's first act is to **record the three values as
-    they stand** and Task 12 asserts they are unchanged. This is the plan's central falsifiable
-    claim (subagents.md §11.1). A task that bumps one has either found a spec defect or made a
-    mistake, and either way it **stops and reports** rather than bumping.
+    wave's recommended order (compaction → todo → skills → memory → mcp → subagents) and
+    **several** siblings ahead of it bump `SCHEMA_VERSION` and `PROTOCOL_VERSION` — mcp.md §8
+    alone adds a `JournalEvent` variant — so Task 1's first act is to **record the three values as
+    they stand** and Task 12 asserts they are unchanged **against that recording, never against a
+    literal**. This is the plan's central falsifiable claim (subagents.md §11.1). A task that
+    bumps one has either found a spec defect or made a mistake, and either way it **stops and
+    reports** rather than bumping. A task that writes an absolute assertion has broken this
+    constraint even if it happens to pass on the day it is written.
 15. **`crates/events/` and `crates/protocol/` change by ZERO lines.** So do `crates/tools/`,
     `crates/providers/`, `crates/sandbox/`, `crates/vcs/`, `crates/gateway/` (non-example),
     `crates/tui/` and `crates/cli/`. Task 12 proves each with `git diff --stat`. **`crates/tui/`
@@ -180,7 +189,14 @@ act on ("this server does not run subagents"), never a panic and never a silent 
 
 **Also in this task, and it takes one line:** record the current values of
 `events::SCHEMA_VERSION`, `protocol::PROTOCOL_VERSION` and `server::DB_SCHEMA_VERSION` in the
-completion note. Constraint 14 is a delta and Task 12 needs the baseline.
+completion note, **together with the commit sha they were read at**. Constraint 14 is a delta and
+Task 12 needs the baseline, mechanically re-readable rather than retyped.
+
+**And the census baseline the later tasks compare against (added at cross-review, 2026-09-01):**
+record `hephaestus_core::catalog().len()` and the `Preamble` tool list a provider-less
+`AgentIngredients` authors at this commit. Five pipelines land built-ins ahead of this one, so
+"the catalog is N and becomes N+1" and "no existing session's `Preamble` changes" are both claims
+about *this* baseline, not about the six-tool v1 catalog. Tasks 5, 6 and 8 read N from it.
 
 **Tests first:** `NoDelegate` refuses `begin` and its `run` is unreachable (assert by making it
 `unreachable!()` with a comment citing `UnknownTool`'s precedent, and by having no test call it);
@@ -320,8 +336,15 @@ depth, and Task 8 is where the child's catalog is assembled.
 
 **Tests first:** a TOML with no `[subagents]` table parses and yields `enabled: false` (the v1
 file shape, unchanged — mirroring `toml_without_models_parses_and_resolves`); an explicit table
-overrides each field; `build_agent_parts` with the feature off returns a catalog of **6** and with
-it on returns **7** whose seventh is named `task`; the provenance test still passes.
+overrides each field; **catalog arithmetic as a delta, never as literals (revised after
+cross-review, 2026-09-01):** `build_agent_parts` with the feature **off** returns a catalog of
+length **N**, and with it **on** returns **N+1** whose **last** member is named `task` and whose
+first N members are the off-catalog unchanged, in order. The test **computes N** from the
+feature-off call in the same test body; it does not hard-code it. *(Derived, and context rather
+than assertion: N was 6 when this plan was written, and is **8** by the time this plan runs —
+todo and memory each append one built-in ahead of it — and more again when mcp servers are
+configured, since `catalog_with` appends `mcp_search`/`mcp_call` too. Any literal here would be
+wrong on landing.)* The provenance test still passes.
 
 **Done:** `cargo test --workspace` green with `enabled` defaulting false; `crates/tools/` unchanged.
 
@@ -329,29 +352,51 @@ it on returns **7** whose seventh is named `task`; the provenance test still pas
 
 # Part II — `server`: the implementation (still no wire, still no version move)
 
-## Task 6: `AgentIngredients::catalog()` — the seam repair
+## Task 6: `AgentIngredients::catalog()` — **extending** the seam, not declaring it
 
 **Files:** `crates/server/src/dispatch.rs`.
 
-Amendment 2, and it lands **before** anything depends on it because it fixes a latent defect.
+Amendment 2. **Revised after cross-review, 2026-09-01: mcp lands this method, this task extends
+it.** mcp-plan.md's own text is explicit — *"if subagents-plan.md has already landed this method,
+extend it rather than redeclaring it; if it has not, this task owns it and subagents extends it"* —
+and in the endorsed order mcp is **fifth** and this plan is **sixth**, so by the time Task 6 runs
+the method **already exists**: defaulted on `AgentIngredients` returning `hephaestus_core::catalog()`,
+overridden by `LiveIngredients` to return `catalog_with(features)` when MCP servers are configured,
+and already called by `finish_create_session` for both the `Preamble` snapshot and
+`assemble_system_prompt`. The latent two-read-site defect Amendment 2 names is therefore **already
+repaired** when this task starts.
 
-`AgentIngredients` gains `fn catalog(&self) -> Vec<Box<dyn Tool>> { hephaestus_core::catalog() }`
-— a defaulted method, so `NoProvidersConfigured`, `RediscoveringNoProviders` and
-`EchoIngredients` need no edit. `LiveIngredients` overrides it to return the same catalog
-`build_agent_parts` would (Task 5's conditional seventh tool).
+**What this task changes, and it is a delta:** `LiveIngredients::catalog()` additionally appends
+`task` when `cfg.subagents.enabled`, **composing with** mcp's override rather than replacing it —
+so a daemon with MCP servers configured *and* subagents on returns the MCP proxies **and** `task`
+from one call. `task` is appended last, after whatever `catalog_with` returned; it claims no
+position inside `catalog_with`'s fixed order. Per mcp's own cross-review fix, **`catalog_with` no
+longer reserves a `task` slot** — that reservation was mcp's misreading of this spec and is struck
+on its side; `task` is pushed in `core::ingredients::build_agent_parts` (Task 5) and enters
+`server` only through this method, exactly as subagents.md §12.1 rules.
 
-`finish_create_session` calls `self.ingredients.catalog()` instead of
-`hephaestus_core::catalog()`, for **both** the `Preamble` snapshot and `assemble_system_prompt`.
+**If Task 6 finds no `catalog()` on `AgentIngredients`**, mcp has not landed and this task owns
+declaring it in the shape mcp-plan.md Task 11 specifies (defaulted method returning
+`hephaestus_core::catalog()`; `NoProvidersConfigured`, `RediscoveringNoProviders` and
+`EchoIngredients` need no edit; `finish_create_session` calls it instead of the free function),
+then applies the delta above. Say in the completion note **which of the two it found**, the way
+mcp-plan.md asks its own task to.
 
 **Tests first, and the first one is the point of the task:**
 - **the `Preamble`'s `tools` snapshot names exactly the tools `Agent::new` is built with**, for a
   `LiveIngredients` with subagents on and with it off — Constraint 18, as one test that would have
-  caught the latent drift before this plan existed;
-- `EchoIngredients` and both provider-less ingredients still author a 6-tool `Preamble`
-  (byte-identical to today — assert against a stored expectation, so the "no existing session
-  changes" claim is proven, not asserted);
-- a session created with subagents on has a 7-tool `Preamble` and its system prompt contains the
-  `task` snippet.
+  caught the latent drift before either plan existed;
+- **and with MCP servers configured as well as subagents on**, the same assertion holds and the
+  snapshot contains the MCP proxy tools **and** `task` — the composition test, which is the one
+  neither plan can write alone;
+- `EchoIngredients` and both provider-less ingredients author a `Preamble` **byte-identical to
+  the one they author on the commit before Task 1** — captured as a golden at Task 1 and compared,
+  rather than pinned to a literal tool count, so the "no existing session changes" claim survives
+  the siblings that added built-ins ahead of this plan;
+- a session created with subagents on has a `Preamble` whose tool list is exactly the
+  subagents-off list **plus `task` at the end** (N+1 over N, both read in the test — *derived:
+  N is 8 with no MCP servers configured by the time this plan runs, 10 with the two proxies; a
+  literal would be wrong*), and its system prompt contains the `task` snippet.
 
 **Done:** `git diff --stat` shows `crates/server/src/dispatch.rs` only; `cargo test --workspace`
 green.
@@ -409,9 +454,38 @@ alongside the existing `LiveControls`/`ChannelApprover` construction, handed to
 
 `run`: build a second `StoreSink` over the same four shares for the child session; build a
 `core::Agent` with `NoAsk(policy)` and `DenyingApprover`; set `DelegatedControls` (Task 9);
-`run_turn(TurnId(0), TurnTrigger::UserInput, brief)`; read the child's final `AssistantMessage`
-text back out of the child's own log; map `TurnEndReason` → `ChildOutcome`
-(`Completed→Completed`, `Error→Failed`, `MaxSteps→Failed`, `Aborted→Aborted`) — exhaustive, no `_`.
+**wire the inherited seams below**; `run_turn(TurnId(0), TurnTrigger::UserInput, brief)`; read the
+child's final `AssistantMessage` text back out of the child's own log; map `TurnEndReason` →
+`ChildOutcome` (`Completed→Completed`, `Error→Failed`, `MaxSteps→Failed`, `Aborted→Aborted`) —
+exhaustive, no `_`.
+
+**The child's `Agent` is built with every setter `dispatch_submit_turn` uses for the parent, not
+only the two this plan introduces (revised after cross-review, 2026-09-01).** A setter the parent
+gets and the child does not is a silent capability difference, and two siblings landing ahead of
+this plan each add one:
+
+- **`Agent::set_mcp(&mut self, mcp: &dyn McpOperations)`** ([mcp.md](../design/mcp.md) §2.5,
+  called beside `set_controls` in `dispatch_submit_turn`). subagents.md §12.1 rules that *a child
+  inherits the parent's whole tool catalog, MCP proxy tools included*, wrapped in `NoAsk` — so the
+  child must be handed the **same** `&dyn McpOperations` the parent was. Without `set_mcp` the
+  child falls back to `NoMcpServers` and every proxy call reports `McpStatus::NotConfigured`,
+  which is a *wrong* answer rather than a denial: the tool is in the child's advertised catalog
+  (Task 6), so the model is told "no MCP servers are configured" in a workspace where they are.
+  The ruled behaviour is that a call the parent could make, the child can make; a call that would
+  have prompted collapses to `NoAsk`'s deny-carrying-the-summary. If mcp has not landed, this
+  bullet is a no-op and Task 12 records that it was.
+- **Compaction's wiring.** [compaction.md](../design/compaction.md) §8.4 item 1 rules that *a
+  child session compacts its own log* — its own readiness, its own budget, its own passes. That is
+  free only if the child's `SessionConfig` is the one `build_agent_parts`/`ingredients.build(…)`
+  authors, **`context_window` included** (compaction.md's new `[models.<name>]` field, reaching
+  `core` as `SessionConfig::context_window: Option<u32>`). Take the child's parts from the same
+  `ingredients.build(cwd, model)` path the parent's come from and hand the resulting
+  `SessionConfig` to the child's `Agent` — never a hand-rolled default, which would silently give
+  every child `None` (no window ⇒ no readiness ⇒ a child that never compacts and dies on a
+  provider overflow instead). Likewise set whatever `CompactionHooks` implementor
+  `dispatch_submit_turn` sets for the parent (`ServerCompactionHooks`, compaction.md §8.1) — the
+  child is a session and the hook fires for it as for any other. This plan still **consumes no
+  hook and adds no exemption**; it only refuses to drop one on the floor.
 
 **Tests first, and two of them are the point of the task:**
 - **the nested sinks do not panic**: a scripted parent turn issuing a `task` call, against a real
@@ -422,8 +496,19 @@ text back out of the child's own log; map `TurnEndReason` → `ChildOutcome`
 - the child's `SessionStarted` carries `parent: Some(ParentLink { session: <parent>, at })` and
   `at` is the parent `Seq` that will hold `ChildSpawned`;
 - a second `task` call in the same turn increments `spawned`; the sixth refuses `BudgetExceeded`;
-- a child at `max_depth` gets a **6-tool** `Preamble` with no `task`, and its system prompt has no
-  `task` snippet;
+- a child at `max_depth` gets the **same tool list its parent would get with subagents off** —
+  N tools, no `task`, computed in the test rather than written as a literal (*derived: 8 with no
+  MCP servers configured by the time this plan runs*) — and its system prompt has no `task`
+  snippet;
+- **the child's MCP access is the parent's**: with a `LiveIngredients` holding configured servers,
+  the child's catalog contains the proxy tools and an `mcp_search` issued by the child returns the
+  parent's roster, **not** `McpStatus::NotConfigured` — the `set_mcp` proof (subagents.md §12.1).
+  Paired with: a child MCP call that would have prompted is denied by `NoAsk` **with the summary
+  text intact**, and emits zero `approval/request` frames;
+- **the child's `SessionConfig` is the built one**: its `context_window` equals the parent's for
+  the same model (`Some(_)` when the profile declares one), so compaction.md §8.4 item 1's "a
+  child compacts its own log" is true by construction. Assert the field, not a compaction run —
+  a full child compaction is compaction's own suite, not this one's;
 - an unknown `model` refuses with `resolve_profile`'s verbatim string;
 - the child's policy denies `npm install` and allows `git status` **without any approval
   notification being emitted** (assert on the frame collector: zero `approval/request` frames —
@@ -549,8 +634,20 @@ The measurements this task must actually run and record, not assert:
 - `git diff --stat` proving `crates/events/`, `crates/protocol/`, `crates/tools/`,
   `crates/providers/`, `crates/sandbox/`, `crates/vcs/`, `crates/gateway/` (non-example),
   `crates/tui/` and `crates/cli/` changed by **zero lines** each. Constraint 15.
-- Every census constant in subagents.md §11.1's table, read from the code rather than retyped.
-- `SCHEMA_VERSION == 3`, `PROTOCOL_VERSION == 12`, `DB_SCHEMA_VERSION == 2`.
+- Every census constant in subagents.md §11.1's table, read from the code rather than retyped —
+  and recorded as a **delta against the value Task 1 wrote down**, never as a bare absolute.
+- **The three version constants, as deltas (revised after cross-review, 2026-09-01).** Re-read
+  `events::SCHEMA_VERSION`, `protocol::PROTOCOL_VERSION` and `server::DB_SCHEMA_VERSION` and
+  assert each **equals the value Task 1 recorded in its completion note** — that is, *this plan's
+  delta is zero on all three*. Capture the pair mechanically: the constant on the commit before
+  Task 1 (`git show <base>:crates/events/src/lib.rs`, `…:crates/protocol/src/lib.rs`,
+  `…:crates/server/src/store.rs`) against the same constant in the working tree, and assert
+  equality of the two readings rather than of a reading and a literal. **No absolute assertion
+  (`== 3`, `== 12`, `== 2`) may be written**: this plan lands **last**, after compaction, todo,
+  skills, memory and mcp, several of which bump `SCHEMA_VERSION` and `PROTOCOL_VERSION` before
+  Task 1 ever runs, so an absolute would be falsified by a sibling's *correct* behaviour and
+  would measure nothing. This is Constraint 14 stated as the test that discharges it, and
+  subagents.md §11.1's own form.
 - `SurfaceEvent::VARIANTS == 5` and `surface_set_is_closed` unchanged.
 - The daemon's thread count and the store's connection count (Constraints 2, 3).
 - Which of subagents.md §13's ten open questions are closed and which are not. Q1 in particular
@@ -583,17 +680,34 @@ that trips over one must cite it rather than working around it.
 and is raised here because this is the first change that would trip over it — the same standing
 diffs-plan.md Amendment 5 took. Amendments 1 and 3–7 are this spec's own consequences.
 
-### Amendment 1 — design.md 3.3's tool count
+### Amendment 1 — design.md 3.3 gains the `core`-owned `task` tool
 
-subagents.md §14 Amendment 1, applied verbatim. The row's Choice cell becomes:
+**A delta edit over whatever 3.3 then says — never a replacement cell (revised after
+cross-review, 2026-09-01).**
 
-> Six tools in `tools`: `read`, `write`, `edit`, `bash`, `grep`, `glob`. No todo tool (first
-> planned experiment — deepagents' evals cut it), no web (arrives via extension protocol). Tools
-> own their prompt snippets and renderers. **Plus one `core`-owned tool, `task`, advertised only
-> when `[subagents] enabled` (subagents.md §7)** — it is not a `tools` tool because it needs an
-> `EventSink`, which is exactly what `tools` is defined by not having, and because
-> `Tool::execute` runs on a worker thread where an `EventSink` cannot go (subagents.md §8.1).
-> `hephaestus_tools::catalog()` still returns six.
+subagents.md §14 Amendment 1, applied as an **edit to the sentences this change concerns**. Two
+siblings amend this same cell before this plan lands: **todo** (second in the wave — its
+Amendment 1 states the rule for every editor after the first, not just the next one: the cell is
+edited, never replaced, and each later editor composes over whatever clauses are already there,
+because four plans reach this one cell; "whichever lands second" is not the instruction, whichever
+lands at all after the first is, and no amendment may claim an ordinal) and **memory** (fourth —
+a delta appending the `memory` tool beside the existing clauses, stating no total tool count).
+Dropping a verbatim replacement cell here would silently revert both, which is the exact failure
+their coordination note was written to prevent.
+
+**What this plan adds to the cell, and nothing else:** one sentence naming `task`, with its two
+reasons. It must **not** restate a total tool count, must **not** reintroduce "No todo tool"
+(todo's own amendment retired that claim), and must **not** claim an ordinal position:
+
+> **Plus one `core`-owned tool, `task`, advertised only when `[subagents] enabled`
+> (subagents.md §7)** — it is not a `tools` tool because it needs an `EventSink`, which is exactly
+> what `tools` is defined by not having, and because `Tool::execute` runs on a worker thread where
+> an `EventSink` cannot go (subagents.md §8.1). Appended, never inserted; `hephaestus_tools`'
+> own catalog is unchanged by this spec.
+
+If Task 12 finds the cell still reading "Six tools … No todo tool", the wave has landed out of its
+endorsed order and todo's closure task has not run: **stop and report** rather than editing around
+it, because composing onto the wrong base is how the revert happens.
 
 ### Amendment 2 — the two catalog read sites (predates this plan)
 
@@ -611,6 +725,14 @@ because the defect is older than this item and because the test it brings —
 
 **Consequential edit:** server-crate.md §7 ("Seams for `core`") gains `catalog()` in the
 `AgentIngredients` description, noting it is defaulted so no existing implementor changed.
+
+**Not a shared edit (checked at cross-review, 2026-09-01).** mcp-plan.md's Amendment 1 amends
+**tools-crate.md §2.1**; this amendment amends **server-crate.md §7**. Different files, different
+sentences — this plan makes no claim that the two are one edit, and mcp's side of that claim is
+struck on its own plan. What *is* shared is the fix underneath, and mcp lands it first: by the
+time Task 6 runs the method exists and Task 6 extends it (see Task 6). If Task 12 finds
+server-crate.md §7 already naming `catalog()`, mcp's closure task got there first — add the
+subagents clause beside it rather than restating the paragraph, and say so in the completion note.
 
 ### Amendment 3 — events-crate.md §10 Q5 is cashed
 
@@ -633,10 +755,15 @@ block that implies otherwise would be the first dishonest one in this repo's rec
 
 ### Amendment 6 — CLAUDE.md's deferred list and crate-graph prose
 
-`subagents` leaves the "Deferred capabilities (subagents, MCP/extension protocol, skills, memory,
-todo tool, Linux sandboxing, shadow-summary compaction)" list and joins the implemented-with-a-spec
-sentence beside TUI, GUI and diffs — with the background half explicitly still deferred and the
-trigger named. The crate-graph table gains **no row** (no new crate) and no cell changes; say so
+**Strike this plan's own member from the list as it then stands (revised after cross-review,
+2026-09-01)** — do not quote the list. When this plan was written the list read
+"(subagents, MCP/extension protocol, skills, memory, todo tool, Linux sandboxing, shadow-summary
+compaction)"; five of those seven are struck by the closure tasks of the five pipelines that land
+ahead of this one, so a verbatim quote here would be stale on arrival and re-adding it would
+un-graduate their capabilities. Task 12 removes **`subagents`, and only `subagents`**, from
+whatever members remain, leaves the surrounding wording alone, and joins `subagents` to the
+implemented-with-a-spec sentence beside TUI, GUI and diffs — with the background half explicitly
+still deferred and the trigger named. The crate-graph table gains **no row** (no new crate) and no cell changes; say so
 in the completion note, because a reader expecting a new row will look for one. `AGENTS.md` gains
 no new hard rule.
 

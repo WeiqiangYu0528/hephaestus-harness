@@ -13,7 +13,9 @@ silently.
 
 Parent decision records: **docs/design.md 2.8, 3.6** (the two rows §9 amends), **1.7** (additions
 earn their place), **2.5** (the orchestrator owns policy), **2.7** (cache-prefix stability),
-**3.3** (the six-tool catalog), **4.1** (config precedence). Siblings, all merged and shipped:
+**3.3** (the built-in tool catalog — the row the todo, memory and subagents items each amend, so
+this plan cites the row rather than its count), **4.1** (config precedence). Siblings, all merged
+and shipped:
 [tools-crate.md](../design/tools-crate.md) §1, §2, §3, §5;
 [core-crate.md](../design/core-crate.md) §6; [events-crate.md](../design/events-crate.md) §3, §4,
 §8.2; [server-crate.md](../design/server-crate.md) §5, §6.4;
@@ -46,8 +48,13 @@ The **MCP-client third** of `docs/experiments/README.md`'s "Extension protocol +
 **Not in scope, by ruling, and a task that seems to need one is a plan defect to raise rather
 than a scope to reinterpret:**
 
-- **No per-server tool advertisement.** mcp.md §2.2. `Preamble.tools` is six or eight, never
-  more. A task that puts a remote schema in a `Preamble` has broken the spec's central ruling.
+- **No per-server tool advertisement.** mcp.md §2.2. `Preamble.tools` is the built-in catalog as
+  this plan finds it, **plus exactly two** when MCP is configured and **plus zero** when it is not
+  — never more, whatever the servers expose. (Under the endorsed landing order compaction → todo →
+  skills → memory → MCP → subagents that is eight or ten, *derived*, because the todo and memory
+  items each append one built-in ahead of this plan. The delta is what is ruled; the total is
+  never asserted.) A task that puts a remote schema in a `Preamble` has broken the spec's central
+  ruling.
 - **No SSE, no streamable-HTTP server push, no WebSocket.** mcp.md §3.1, §3.4.
 - **No OAuth, no token store, no browser launch.** mcp.md §3.5.
 - **No resources, prompts, roots, elicitation, logging, or sampling.** mcp.md §7. Sampling is a
@@ -86,11 +93,21 @@ Code comments cite these by number, as `core`'s, `gateway`'s and `vcs`'s do.
    `crates/cli/src/config.rs` already reaches `AgentConfig`.
 6. **`SessionStore` stays the single writer.** No task opens a database connection, adds a table,
    or touches `DB_SCHEMA_VERSION`.
-7. **`Server::handle` stays a pure `(state, frame) -> Vec<frames>` function.** The pool does IO on
-   the dispatch thread, exactly as `SessionStore`'s SQLite calls and `vcs`'s `git` child already
-   do — "pure" in server-crate.md's sense means no threads and no sockets *of its own*, not no
-   syscalls. **A task that adds a thread here is a defect**, and a task that adds a background
-   poller has built §3.4's deferred SSE channel by accident.
+7. **`Server::handle` stays a pure `(state, frame) -> Vec<frames>` function** — "pure" in
+   server-crate.md's sense: no threads and no sockets *of its own*, not no syscalls.
+   **(Revised after cross-review, 2026-09-01.)** An earlier draft of this constraint called the
+   pool's dispatch-thread subprocess spawns and `ureq` POSTs "not an exception at all". That frame
+   is withdrawn, because it contradicts a sibling that lands first:
+   [skills-plan.md](skills-plan.md) Task 9 rewrites CLAUDE.md's `Server::handle` paragraph from
+   "One narrow exception, 2026-08-30" into an **enumerated list** of narrow dispatch-thread IO
+   exceptions, deliberately shaped so a later item appends rather than re-argues. **This plan
+   appends exactly one entry to that list**: the MCP pool's child spawn and `ureq` POST, both
+   inside a `Tool::execute` the dispatch thread is already blocked on, on the same standing
+   `SessionStore`'s SQLite calls and `vcs`'s `git` child already have. Task 17 lands the append
+   (Amendment 5's consequential edits); a task that lands pool IO without it has left the hard
+   rules' own list stale, which is the failure that paragraph's list shape exists to prevent.
+   **A task that adds a thread here is a defect**, and a task that adds a background poller has
+   built §3.4's deferred SSE channel by accident.
 8. **The closed surface is untouched.** `SurfaceEvent::VARIANTS` stays 5. No task may add a
    surface variant, and `project()` continues to ignore every `JournalEvent`.
 9. **Global Constraint 18 is not weakened.** Every MCP round trip happens inside a
@@ -111,12 +128,18 @@ Code comments cite these by number, as `core`'s, `gateway`'s and `vcs`'s do.
 
 ### Specific to this plan
 
-14. **`PROTOCOL_VERSION` bumps by exactly one, once, in Task 13** (12 → 13), and is never bumped
-    ahead of a change. **One bump, not two** — mcp.md §8 predicts it, because no method,
-    notification, capability or error variant is added.
-15. **`SCHEMA_VERSION` 3 → 4 happens exactly once, in Task 13**, with its own comment line in
-    events-crate.md §8.2's style. Every task before 13 leaves it alone; every task after must not
-    touch it.
+14. **`PROTOCOL_VERSION` bumps by exactly one, once, in Task 13** — `N → N + 1`, where `N` is
+    whatever value the tree carries when this plan runs — and is never bumped ahead of a change.
+    **One bump, not two** — mcp.md §8 predicts it, because no method, notification, capability or
+    error variant is added. **(Revised after cross-review, 2026-09-01: this read "12 → 13". The
+    delta is the ruling; the absolute is not this plan's to fix, because four capability items
+    land ahead of it.)** Derived under the endorsed order, for orientation and never for a test:
+    compaction, todo and skills each bump it once first, so `N` is **15** and the result is **16**.
+15. **`SCHEMA_VERSION` bumps by exactly one, once, in Task 13** — `N → N + 1` over the value the
+    tree carries when this plan runs — with its own comment line in events-crate.md §8.2's style.
+    Every task before 13 leaves it alone; every task after must not touch it. Derived under the
+    endorsed order: todo and skills each bump it ahead of this plan, so `N` is **5** and the
+    result is **6**.
 16. **Honesty states are values, never errors.** No function in `crates/mcp` returns
     `Result<_, ServerIsDead>`. `McpStatus` is the return channel for absence, misconfiguration,
     unreachability, timeout, protocol failure and non-approval (mcp.md §5.2 —
@@ -149,8 +172,11 @@ Code comments cite these by number, as `core`'s, `gateway`'s and `vcs`'s do.
     adopted by mcp.md §10. A task that reads `hephaestus_tools::catalog_with` anywhere the
     `Preamble` or the `Agent` is built — other than inside that one method's implementation — has
     reintroduced the latent drift both specs exist to close, and the Preamble-tools-equal-Agent-tools
-    test (Task 11) is what catches it. Whichever of the two specs lands the method first owns it;
-    the second extends it.
+    test (Task 11) is what catches it. **This plan owns the method** — Task 11 declares it — and
+    [subagents-plan.md](subagents-plan.md) Task 6 **extends** it. **(Revised after cross-review,
+    2026-09-01: this read "whichever of the two specs lands the method first owns it; the second
+    extends it", which under the endorsed order — MCP fifth, subagents sixth — is a hedge with a
+    known answer.)**
 25. **`Policy` stays `Box<dyn Policy>`-shaped and wrappable.** subagents.md §12.1 contract 2
     depends on it: its `NoAsk(Box<dyn Policy>)` decorator wraps whatever this plan leaves behind.
     `AllowlistPolicy` holds its `Arc<dyn McpApprovals>` as a **private field** and is still handed
@@ -195,7 +221,12 @@ behaviour it names.
 
 **Done:** `python3 scripts/check_boundaries.py` passes; `cargo test --workspace` green;
 `cargo tree -p hephaestus-mcp -e normal` shows `ureq` and `events` and no runtime crate
-(`grep -c tokio` is 0).
+(`grep -c tokio` is 0). **The completion note records the baseline this plan measures its deltas
+against** — `events::SCHEMA_VERSION`, `JournalEvent::VARIANTS`, `protocol::PROTOCOL_VERSION`,
+`Request::METHODS.len()`, `Notification::METHODS.len()`, `Capability`'s arm count,
+`ErrorData::VARIANTS`, `catalog().len()` — read off the tree as it actually arrives, not copied
+from this document. Every later task's census assertion is a delta against those recorded numbers
+(Constraints 14, 15).
 
 ## Task 2: `events` — the shared vocabulary, ahead of its consumers
 
@@ -213,8 +244,16 @@ belongs here.
 
 **Tests first:** every `McpStatus` variant serde-round-trips; `McpFingerprint` is transparent in
 both directions; the `TS::decl()` smoke test shows a branded `string`, not a bare one (the
-landmine `EXTERNAL["events"]`'s own comment describes); `SCHEMA_VERSION` is still **3** and
-`JournalEvent::VARIANTS` is still **30**, asserted so a task that bumps early fails here.
+landmine `EXTERNAL["events"]`'s own comment describes); **`SCHEMA_VERSION` and
+`JournalEvent::VARIANTS` are unchanged by this task** — asserted as a **delta of zero** against the
+two values **Task 1's completion note recorded off the actual tree**, so the implementer fills the
+literals in from what they measured rather than the plan pre-declaring them. A task that bumps
+early fails here; a sibling that bumped before this plan ran does not.
+**(Revised after cross-review, 2026-09-01: this asserted `SCHEMA_VERSION == 3` and
+`JournalEvent::VARIANTS == 30` by value. Both are true at `4ef28f1` and false on the tree this plan
+lands on — the todo item adds one schema bump and one variant, the skills item one schema bump and
+two variants, and both land first. A test written against those literals fails on arrival, blaming
+the wrong plan.)**
 
 **Done:** `cargo test --workspace` green; `git diff --stat crates/events` shows one new file and
 two touched lines in `lib.rs`.
@@ -420,25 +459,40 @@ replaced by an honest byte-count line, **never truncated JSON**.
 `ToolFailure::failed` carrying the status's own `detail`; **no cap on the success body** — design.md
 3.4, `core::eviction` handles an oversized result exactly as it handles an oversized `bash`.
 
-`catalog()` **keeps returning exactly the six.** `catalog_with(features: CatalogFeatures)` appends
-`mcp_search` then `mcp_call` **after `glob`**, and its declaration order is the single fixed list
-Amendment 1 reserves for every conditional tool — `mcp_search`, `mcp_call`, then `task`
-(subagents.md §12.1's slot, left open here, not filled).
+`catalog()` is **not touched by this task**: it keeps returning exactly the built-ins it already
+returns, in exactly the order it already returns them, whatever that list has grown to.
+`catalog_with(features: CatalogFeatures)` **appends `mcp_search` then `mcp_call` after the last
+built-in**, in that order and never interleaved — appending is the only position that leaves every
+existing tool's prefix contribution unchanged, which is todo-plan.md Task 3's own argument for its
+own position, reused here.
+
+**(Revised after cross-review, 2026-09-01.)** This paragraph read "`catalog()` keeps returning
+exactly the six", "after `glob`", and reserved a third slot in `catalog_with`'s declaration order
+for `task`. All three are wrong on the tree this plan lands on. The todo and memory items each
+append a built-in ahead of it, so the base catalog is **eight** (derived) and `glob` is no longer
+last; and subagents' `task` is **`core`-owned and never enters `catalog_with` at all** — it is
+pushed in `core::ingredients::build_agent_parts` and reaches the `Preamble` through
+`AgentIngredients::catalog()` (subagents-plan.md Amendment 1 and its Task 6, which touch
+`crates/tools/` by zero lines). There is no reserved slot to leave open, and this task must not
+invent one.
 
 **These tools may reach a `Preamble` through exactly one site**, and it is not this function
 directly: `AgentIngredients::catalog()` (subagents.md §8.4(a)). Task 11 wires it; this task must
 not add a second read site, and Constraint 24 makes that a rule rather than a note.
 
 **Tests first:** the two schemas pass every existing crate-wide invariant test with no new
-exemption; `catalog()` is byte-identical to before (the six-tool golden snapshot is
-**unchanged**, and that is the assertion); `catalog_with` yields eight in the fixed order and gets
-its own golden; `mcp_search` over a fake roster renders one footer line per §5.3 row, including
+exemption; **`catalog()`'s committed golden snapshot is byte-identical to the one this task found
+in the tree** — a diff against the committed fixture, not a claim about how many tools it names,
+and that is the assertion; `catalog_with` yields **exactly two more entries than `catalog()`,
+appended last, in the order `mcp_search`, `mcp_call`** — asserted as that delta, and given its own
+golden (ten entries under the endorsed order, *derived*); `mcp_search` over a fake roster renders one footer line per §5.3 row, including
 for servers that matched nothing; an over-budget schema renders the byte-count line and the output
 contains no unbalanced brace; `mcp_call` maps `is_error` to `Failed` and a healthy result to `Ok`;
 `render_call`/`render_result` do not panic on malformed args (tools-crate.md §2's purity rule).
 
-**Done:** `Preamble.tools` for a `catalog()` session is byte-identical to the pre-change golden —
-proven, not assumed.
+**Done:** `Preamble.tools` for a `catalog()` session is byte-identical to the golden **this task
+found in the tree** — proven by diffing the committed fixture, not assumed, and not restated as a
+count.
 
 ## Task 10: `core` — the policy, the setter, and `Policy::remember`
 
@@ -513,9 +567,17 @@ every session (mcp.md §5.1). `handle_submit_turn` calls `Agent::set_mcp` beside
 defaulted trait method returning `hephaestus_core::catalog()`, overridden by `LiveIngredients` to
 return `catalog_with` when servers are configured, and called by `finish_create_session` **instead
 of** the free function it calls today. `build()` returns the same list through the same path.
-**If subagents-plan.md has already landed this method, extend it rather than redeclaring it, and
-say so in the completion note; if it has not, this task owns it and subagents extends it.** Either
-way the method exists once.
+
+**This task owns the method.** **(Revised after cross-review, 2026-09-01: this paragraph hedged —
+"if subagents-plan.md has already landed this method, extend it; if not, this task owns it". Under
+the endorsed order MCP lands fifth and subagents sixth, so there is nothing to hedge and the
+completion note has nothing to look for.)** This task **declares** the defaulted method and the
+`LiveIngredients` override that returns `catalog_with` when servers are configured;
+[subagents-plan.md](subagents-plan.md) Task 6 **extends** what this task leaves behind, composing
+with this override rather than replacing it. After both have landed, `LiveIngredients::catalog()`
+returns the built-ins **plus the MCP proxy pair when servers are configured, plus `task` when
+subagents are enabled and the child is below `max_depth`** — the two conditions are independent and
+the method is still declared once, here.
 
 `server` re-exports `mcp`'s config surface (`ServerSpec`, `load`) so `cli` never names the crate
 (Constraint 5).
@@ -523,8 +585,9 @@ way the method exists once.
 **Tests first:** **the `Preamble`'s tool snapshot names exactly the tools the `Agent` is built
 with** — subagents.md §8.4(a)'s test, run here too because Constraint 24 is the thing it proves,
 and it fails today for a config-gated tool read at two sites; a `LiveIngredients` with no
-`.mcp.json` builds a six-tool catalog and a
-`Preamble` byte-identical to the pre-change golden; with servers configured it builds eight; the
+`.mcp.json` builds the **base** catalog and a `Preamble` byte-identical to the golden this task
+found in the tree; with servers configured it builds **exactly two more, appended last** (eight and
+ten under the endorsed order, *derived* — never asserted as literals); the
 pin file is created `0600` and a pre-existing looser-mode file is **refused**, not fixed; a
 symlinked state directory is refused; a pin written by `remember` is readable by a second
 `McpApprovals::status` call; the two-way `McpStatus` mapping is exhaustive in both directions;
@@ -562,7 +625,7 @@ startup lines name a disabled server and its reason; attaching to a running daem
 
 ---
 
-# Part IV — the event and the wire (`SCHEMA_VERSION` 3 → 4, `PROTOCOL_VERSION` 12 → 13)
+# Part IV — the event and the wire (`SCHEMA_VERSION` **+1**, `PROTOCOL_VERSION` **+1**)
 
 ## Task 13: `events` + `protocol` — `McpServerObserved` and the two bumps
 
@@ -572,22 +635,32 @@ startup lines name a disabled server and its reason; attaching to a running daem
 **This is the expensive task and the one that invalidates local sessions. Land it in one commit.**
 
 `JournalEvent::McpServerObserved { server, status, observed, pinned, tools }` exactly as mcp.md §8
-writes it. `JournalEvent::VARIANTS` 30 → 31; `NAMES` gains `"mcp_server_observed"` in declaration
-order. `tools` is bounded by `MAX_MANIFEST_TOOLS` and carries **digests, not schemas** — a task
-that puts an `input_schema` in an event body has broken mcp.md §2.7.
+writes it. `JournalEvent::VARIANTS` **+1** over the value this task finds; `NAMES` gains
+`"mcp_server_observed"` in declaration order. `tools` is bounded by `MAX_MANIFEST_TOOLS` and
+carries **digests, not schemas** — a task that puts an `input_schema` in an event body has broken
+mcp.md §2.7.
 
-`SCHEMA_VERSION` 3 → 4 with its own comment line in events-crate.md §8.2's style.
-`PROTOCOL_VERSION` 12 → 13, **once** (Constraint 14).
+`SCHEMA_VERSION` **+1** with its own comment line in events-crate.md §8.2's style.
+`PROTOCOL_VERSION` **+1**, **once** (Constraint 14). Both bumps are stated as deltas over the
+values Task 1's completion note recorded; neither is a literal in this document's gift.
 
-**`Request::METHODS` stays 21. `Notification::METHODS` stays 3. `Capability` stays 11 arms.
-`ErrorData::VARIANTS` stays 15.** A task that adds any of them has contradicted mcp.md §8.2 and
-must raise it.
+**This plan's delta to the protocol census is zero on every axis: `Request::METHODS` +0,
+`Notification::METHODS` +0, `Capability`'s arm count +0, `ErrorData::VARIANTS` +0.** A task that
+moves any of them has contradicted mcp.md §8.2 and must raise it. **(Revised after cross-review,
+2026-09-01: this read "stays 21 / stays 3 / stays 11 arms / stays 15". Those literals are true at
+`4ef28f1` and false on the tree this plan lands on — the skills item adds `Request::ListSkills`,
+`Capability::Skills` and two `ErrorData` variants ahead of it, and the compaction item adds a
+`Response` variant. Derived totals under the endorsed order, for the completion note only and never
+for an assertion: 22, 3, 12, 17.)**
 
 **Tests first:** the census constants match the enum by count and by name; serde round-trips the
 new body including every `McpStatus` variant, a `pinned: None`, and a `pinned != observed`;
 `project()` ignores `McpServerObserved` (assert a `ModelContext` over a log containing one is
-identical to one built without it — the §8.1 claim, as a test); `SurfaceEvent::VARIANTS == 5` and
-`surface_set_is_closed` unchanged; the four "stays at" constants asserted by value; `EventLog::append`
+identical to one built without it — the §8.1 claim, as a test); `surface_set_is_closed` unchanged
+and `SurfaceEvent::VARIANTS == 5` asserted **by value** — the one literal in this plan that may be,
+because the closed surface is a standing project invariant no item in this wave moves rather than a
+census that drifts; the four protocol census constants asserted **unchanged from the values
+recorded in Task 1's completion note**, as a delta of zero rather than by literal; `EventLog::append`
 accepts the new body with no new `AppendError` arm.
 
 **Done:** `cargo test --workspace` green; both version comments name mcp.md §8; a pre-existing
@@ -655,10 +728,15 @@ mcp.md §11's layers 2 and 3, plus the one test that is not about MCP.
 Layer 2, a real `Server` over real pipes against Task 1's fixture: the approval fires as `Ask`;
 `AllowAlways` writes a pin and the *next* call is `Allow` with no `ApprovalRequested`;
 `--mutate-schema` produces a fresh `ApprovalRequested` **and** an `McpServerObserved` with
-`pinned != observed`; a session with no `.mcp.json` produces a **six**-tool `Preamble`
-byte-identical to the pre-change golden; a session with three configured servers produces
-**eight** whatever they expose (§0.1's measurement 4); a configured-but-dead server produces
-`mcp_search` output naming it and its reason, and the turn completes normally.
+`pinned != observed`; a session with no `.mcp.json` produces a **base-catalog** `Preamble`
+byte-identical to the golden this plan found in the tree; a session with three configured servers
+produces **exactly two more entries, appended last** — the same two, whatever those three servers
+expose, which is §0.1's measurement 4 and is the whole cache-prefix claim; a configured-but-dead
+server produces `mcp_search` output naming it and its reason, and the turn completes normally.
+**(Revised after cross-review, 2026-09-01: this read "a **six**-tool `Preamble`" and "**eight**".
+Both are unreachable on the tree this plan lands on — the todo and memory items each append a
+built-in first, making the pair eight and ten, *derived*. The measurement was always the difference
+of two, and only the difference is asserted.)**
 
 **Layer 3, the gate, adversarially, and it must not be dropped:** a scripted provider issues an
 `mcp_call` against a `Policy` that returns `Deny`. Assert a `Synthetic` `ToolResult` **and that
@@ -695,14 +773,21 @@ The measurements this task must actually run and record, not assert:
   `crates/gateway/` (non-example), `crates/tui/` and `crates/cli/render.rs` changed by **zero
   lines**. The `tui`/`cli` half is the prediction diffs.md got wrong; getting it right this time
   is a claim about *why* it was wrong, and getting it wrong again is a finding about those files.
-- `Request::METHODS.len()` still 21; `Notification::METHODS.len()` still 3; `Capability`'s arm
-  count still 11; `ErrorData::VARIANTS` still 15; `SurfaceEvent::VARIANTS` still 5.
+- `Request::METHODS.len()`, `Notification::METHODS.len()`, `Capability`'s arm count and
+  `ErrorData::VARIANTS` each **unchanged by this plan's diff** — recorded as a delta of zero
+  against the values Task 1's completion note read off the tree, with those values printed beside
+  them so a reader can see what they were without the plan having predicted them.
+  `SurfaceEvent::VARIANTS` still **5** is the one literal here, because it is a standing project
+  invariant rather than a census this wave moves.
 - `cargo tree -p hephaestus-mcp -e normal`, and `grep -c tokio` over it — zero.
 - The workspace's total external dependency set before and after — predicted **identical**.
-- The final `PROTOCOL_VERSION` (predicted 13), `SCHEMA_VERSION` (predicted 4), and
-  `DB_SCHEMA_VERSION` (predicted unchanged at 2).
-- The two `Preamble.tools` goldens, side by side: six and eight, and the six byte-identical to
-  the pre-change one.
+- `PROTOCOL_VERSION` and `SCHEMA_VERSION` at **exactly +1** over their pre-Task-13 values, both
+  numbers printed; `DB_SCHEMA_VERSION` at **+0**, unchanged at 2. Derived under the endorsed
+  order, as context and not as the claim: 16 and 6.
+- The two `Preamble.tools` goldens, side by side: the base catalog, and the base catalog **plus
+  exactly two** — with both lengths named so the arithmetic is legible, and the base one
+  byte-identical to the golden this plan found in the tree. The **difference** is the pre-registered
+  prediction; the totals are a consequence of which siblings landed first.
 - Which of mcp.md §13's ten open questions are closed, and which are not. Q6 in particular cannot
   be closed without real servers over real use, and saying so is the answer.
 
@@ -736,25 +821,45 @@ rather than one it found.
 ### Amendment 1 — `tools-crate.md` §2.1: the catalog is one list, read at one site
 
 **Cause.** §2.1 rules `catalog()`'s order "is part of the cache prefix … fixed here and asserted
-by the snapshot test, so it cannot drift silently." mcp.md §2.2 adds two conditional tools;
-[subagents.md](../design/subagents.md) §8.4(a) adds one more **and** finds the latent defect
+by the snapshot test, so it cannot drift silently." mcp.md §2.2 adds two **conditional** tools —
+the crate's first — and [subagents.md](../design/subagents.md) §8.4(a) finds the latent defect
 underneath: the catalog is read at two sites today that agree only by coincidence.
+
+**This text is a delta over whatever the todo and memory items left in §2.1**, not a restatement of
+it. **(Revised after cross-review, 2026-09-01: the previous draft appended "`catalog()` still
+returns exactly the six … its golden snapshot is unchanged", which is false by two tools on the
+tree this plan lands on — todo-plan.md Task 3 and memory-plan.md Task 7 each append a built-in and
+amend this same section ahead of it — and it reserved a `catalog_with` slot for `task`, which never
+lands there.)**
 
 **Text to append to §2.1:**
 
 > *Amended 2026-09-01, [mcp.md](mcp.md) §2.2/§10 and [subagents.md](subagents.md) §8.4(a).
-> `catalog()` still returns exactly the six, in exactly this order, and its golden snapshot is
-> unchanged. A second constructor, `catalog_with(features)`, appends conditional tools **after
-> `glob`** from **one** fixed declaration order — `mcp_search`, `mcp_call`, `task` — and gets its
-> own golden per feature combination. Two capability specs may not both claim position 7, and the
-> fixed order is what keeps a session's cache prefix a function of its configuration rather than
-> of link order. **One list, and one reader:** `AgentIngredients::catalog()` is the only site the
-> `Preamble` and the `Agent` are built from, pinned by a test asserting they name the same tools —
-> without which a config-gated tool can be advertised at one site and unresolvable at the other.*
+> `catalog()`'s order is still fixed here and still asserted by its golden snapshot, whatever
+> built-ins the list has grown to; **this amendment adds none and reorders none**. What it adds is
+> the first *conditional* entries: a second constructor, `catalog_with(features)`, **appends**
+> them **after the last built-in, never interleaved** — today `mcp_search` then `mcp_call`, in that
+> order — and gets its own golden per feature combination. Appending is the only position that
+> leaves every existing tool's prefix contribution unchanged, and a fixed order is what keeps a
+> session's cache prefix a function of its configuration rather than of link order. `task` is
+> **not** in this list: it is `core`-owned and reaches the `Preamble` through
+> `AgentIngredients::catalog()` (subagents.md §12.1), which is the other half of this amendment.
+> **One list, and one reader:** `AgentIngredients::catalog()` is the only site the `Preamble` and
+> the `Agent` are built from, pinned by a test asserting they name the same tools — without which a
+> config-gated tool can be advertised at one site and unresolvable at the other.*
 
-**Shared-file note.** This amendment and subagents-plan.md's Amendment 2 are the **same edit**.
-Whichever plan's closure task runs second must find the other's text already applied and extend it
-rather than restating it — and must say in its completion note which it found.
+**Shared-file note. (Revised after cross-review, 2026-09-01: this claimed the amendment and
+subagents-plan.md's Amendment 2 were "the same edit". They are not, and the note is struck.)**
+subagents-plan.md Amendment 2 targets **server-crate.md §7** ("Seams for `core`"), adding
+`catalog()` to the `AgentIngredients` description; this amendment targets **tools-crate.md §2.1**.
+Different files, different sentences, no collision — neither closure task will find the other's
+text in its own target. What the two share is the *ruling* — one list, one reader — so each closure
+task checks that its own wording does not contradict the other's and says in its completion note
+that it checked. Under the endorsed order this plan's closure task runs first.
+
+The section this plan **does** share with a sibling is tools-crate.md §2.1 itself, with
+todo-plan.md and memory-plan.md, whose amendments append their own built-ins to it and land ahead
+of this one. This plan's text appends after theirs and restates none of their arithmetic.
 
 ### Amendment 2 — `tools-crate.md` §5: the `*Operations` family gains its third member
 
@@ -810,23 +915,55 @@ ignored MCP config is a *permission* surface the user thought they had changed.
 The five rows mcp.md §9.3 (A–E) writes replacement text for, applied verbatim. Two of them are
 worth flagging as more than bookkeeping:
 
-- **4.1 is stale by more than this change.** Its `~/.config/hephaestus/` user scope has never
-  existed; `$HEPH_STATE_DIR` has been the real one since `gateway` landed. **This is the second
-  design.md row this research wave has found stale in exactly the way diffs-plan.md Amendment 5
-  found 4.2's crate list stale** — raised as a pattern rather than fixed in passing, because
-  whether the design table should be audited as a whole is a maintainer's judgement, not a
-  plan's.
-- **4.2's count moves eleven → twelve**, in the sentence diffs-plan.md Amendment 5 rewrote to say
-  "the count is a consequence of the seams rather than a target." The first test of that sentence.
+- **4.1's user scope is live by the time this plan runs, and this plan's edit is a delta over
+  memory's. (Revised after cross-review, 2026-09-01.)** An earlier draft of this bullet said the
+  `~/.config/hephaestus/` user scope "has never existed" and that "`$HEPH_STATE_DIR` has been the
+  real one" — true at `4ef28f1`, false on the tree this plan lands on.
+  [memory-plan.md](memory-plan.md) Amendment 5 **activates** the row from two directions — the
+  skills item implements the global half (`~/.config/hephaestus/skills/`, its rank 3), the memory
+  item the project half (`.hephaestus/MEMORY.md`) and the instruction chain's outermost
+  `~/.config/hephaestus/AGENTS.md` — and appends an *"Activated 2026-09-01, from two directions"*
+  paragraph that already argues the point this bullet was reaching for. **This plan appends to that
+  paragraph rather than denying it**, and what it adds is a clarification extended to a second
+  file: `$HEPH_STATE_DIR` (`~/.hephaestus`) is the daemon's **runtime state** directory, whose
+  contents the daemon rewrites, not this row's global **config** directory — which is exactly why
+  `mcp.json`'s user scope is `$HEPH_STATE_DIR/mcp.json`, a file the daemon reads beside its own
+  registry, while user-authored content lives under `~/.config/hephaestus/`. mcp.md §4.3's second
+  bullet is reworded by the closure task to match: the divergence it records is *state directory vs.
+  config directory*, not *a path that does not exist*. **The "second stale row" framing is
+  withdrawn** — memory's plan settled it on the merits first, and a second plan re-finding it would
+  be a duplicate rather than a pattern.
+- **4.2's crate count moves by +1** — eleven → twelve under the endorsed landing order, *derived*,
+  since no sibling in this wave adds a crate — in the sentence diffs-plan.md Amendment 5 rewrote to
+  say "the count is a consequence of the seams rather than a target." The first test of that
+  sentence. The closure task reads the cell's current number rather than assuming eleven.
 
 **Consequential edits:** `CLAUDE.md`'s crate-graph table gains an `mcp` row (`MCP client: stdio +
 HTTP JSON-RPC, tools only; drives child processes and ureq` / `events`) and `server`'s "May
-depend on" cell gains `mcp`. `CLAUDE.md`'s deferred-capabilities paragraph moves "MCP/extension
-protocol" from the deferred list to a recorded result, with the §9.2 narrowing named — the
-extension protocol itself stays deferred, and saying only "MCP shipped" would misreport what was
-tested. `AGENTS.md` gains one hard rule: **no model-facing string in `tools` is a runtime value**
-(the `&'static str` invariant mcp.md §2.2(c) rests on, previously a consequence nobody had to
-state).
+depend on" cell gains `mcp`. **`CLAUDE.md`'s `Server::handle` purity paragraph gains exactly one
+entry** — added by cross-review, 2026-09-01, and it is an **append, not a rewrite**: by the time
+this plan runs, [skills-plan.md](skills-plan.md) Task 9 has already turned "One narrow exception,
+2026-08-30" into an **enumerated list** of narrow dispatch-thread IO exceptions, shaped so a later
+item adds a line rather than re-arguing the invariant. This plan appends one line naming the MCP
+pool's child spawn and `ureq` POST, both inside a `Tool::execute` the dispatch thread is already
+blocked on, and edits nothing else in the paragraph — not even a count sentence, which the list
+makes derivable (Global Constraint 7). `CLAUDE.md`'s deferred-capabilities paragraph moves
+"MCP/extension protocol" from the deferred list to a recorded result, with the §9.2 narrowing named
+— the extension protocol itself stays deferred, and saying only "MCP shipped" would misreport what
+was tested. `AGENTS.md` gains one hard rule: **no model-facing string in `tools` is a runtime
+value** (the `&'static str` invariant mcp.md §2.2(c) rests on, previously a consequence nobody had
+to state).
+
+**Cross-references this plan records but does not edit.**
+[docs/design/memory.md](../design/memory.md) §4.2 argues "**no field is added to `ToolContext`**" —
+a claim Task 8 here makes literally false, since `pub mcp: &'a dyn McpOperations` is the struct's
+first added field in the workspace's history. **That sentence's reword is memory's, not this
+plan's**: memory-plan.md's own cross-check table carries it ("*if MCP lands first, reword §4.2's
+'no field is added to `ToolContext`' to 'no field is added **for memory**'*"), and under the
+endorsed order memory lands ahead of this plan with the reword already applied. This plan touches
+`memory.md` by **zero lines**; Task 17 records only that it read the sentence after Task 8 landed
+and confirmed it still reads correctly. A task here that edits `memory.md` has taken a sibling's
+file, which mcp.md §10's own rule forbids.
 
 ### Amendment 6 — `docs/experiments/README.md`: the row splits
 

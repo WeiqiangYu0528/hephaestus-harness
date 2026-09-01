@@ -83,8 +83,11 @@ plan's closure task supplies the third.
 > `FsOperations` seam already carries the one filesystem access it needs.
 >
 > **Measurement.** (1) Every count above is pre-registered and checkable by `git diff --stat` and
-> by the census constants (`SurfaceEvent::VARIANTS` stays 5, `JournalEvent::VARIANTS` goes 29 →
-> 31, `Request::METHODS` goes 21 → 22, `Capability`'s arm count goes 12 → 13). Any excess is a
+> by the census constants, **stated as deltas against whatever the tree holds when this lands, not
+> as absolutes** (revised after cross-review, 2026-09-01 — five siblings land around this one and
+> three of them move these same constants): `SurfaceEvent::VARIANTS` is **unchanged** (5 today,
+> *derived*), `JournalEvent::VARIANTS` goes current → **current+2**, `Request::METHODS` goes
+> current → **current+1**, `Capability`'s arm count goes current → **current+1**. Any excess is a
 > recorded gap, written up *before* it is implemented, the way tui-crate.md §12 records Q5/Q6 and
 > the way diffs.md's own falsified `crates/tui/` prediction was recorded rather than smoothed
 > over. (2) **The cache measurement, which is the actual claim.** design.md 2.7 makes cache-prefix
@@ -98,7 +101,9 @@ plan's closure task supplies the third.
 > omission. (4) A Playwright end-to-end flow against a real daemon in a real directory tree,
 > invoking a real skill from the web composer and asserting the expanded body reaches the model.
 >
-> **Known before starting.** `SCHEMA_VERSION` must bump (3 → 4), which makes every existing local
+> **Known before starting.** `SCHEMA_VERSION` must bump by **exactly one** (current → current+1;
+> it is 3 in the tree this spec was written against and todo, landing first, is expected to have
+> already taken it to 4 — *derived*, read the constant, never write the literal), which makes every existing local
 > session unresumable — the same cost diffs.md §7 paid and protocol-amendments-gui.md §6 already
 > corrected the wording for. The catalog is *frozen* at the session's first turn (§4.5), so a
 > skill authored mid-session is invocable but invisible to the model until the next session; that
@@ -175,9 +180,19 @@ Concretely, `skills/` factors out and shares three things memory provably also n
 
 | Shared piece | What it does | Why memory needs the same one |
 |---|---|---|
-| `instructions::Root` + `RootChain` | An ordered, ranked list of project-scoped and user-global directories, resolved against a cwd and a home directory, with a rank each | Memory has the identical global/project precedence question (design.md 4.1's chain), and two independent answers to it would be a user-visible inconsistency |
+| `instructions::Root` + `RootChain` | An ordered, ranked list of project-scoped and user-global *parent* directories, resolved against a cwd, a home directory **and a caller-supplied leaf** (`"skills"` here, `"MEMORY.md"` for memory), with a rank each | Memory has the identical global/project precedence question (design.md 4.1's chain), and two independent answers to it would be a user-visible inconsistency |
 | `instructions::read_text(fs, path, cap)` | One capped, lossy-UTF-8, never-panicking read that reports absence as `None` and oversize as a *value* | The honesty doctrine (§2.5) has to be identical or "why isn't my file loading" gets two different answers |
 | The first-turn prelude slot ordering (§4.4) | Which injected `UserMessage`s land at which slots, in what order, before the human's own content | Memory injects into the same step, at the same lane, and slot collisions are an `AppendError::KeyOccupied`, i.e. a hard failure |
+
+**The chain resolves parents, and the caller names its leaf** (revised after cross-review,
+2026-09-01). The signature is
+`RootChain::resolve(cwd: &Path, home: Option<&Path>, leaf: &str) -> Vec<ResolvedRoot>`: the six
+ranked *parents* of §3.1 are the chain's own answer, and `leaf` is what each parent is joined
+with — `"skills"` for this spec (a directory), `"MEMORY.md"` for memory (a file). Without the
+third parameter the seam resolves only skills' own leaf and memory has to reach its file some
+other way, which is the second answer to "which file wins" that Ruling S2 exists to prevent. The
+memory plan's Task 2 declares and consumes **this exact three-argument signature**; the earlier
+two-argument form (`resolve(cwd, home)`) is superseded and is a defect wherever it survives.
 
 §11 (Interactions) states the slot-order ruling this spec proposes and flags it as requiring the
 memory spec's assent through the plan's closure task. Nothing here is written into a shared file
@@ -357,19 +372,40 @@ Six of the ten harnesses read a `.agents/skills` directory at both scopes as the
 cross-harness convention (`reports/codex.md`, `reports/deepseek-harness.md`,
 `reports/hermes-agent.md`, `reports/openclaw.md`, `reports/opencode.md`, `reports/pi.md`).
 
-> **Ruling S7: six roots, ranked. Rank 0 wins.**
+> **Ruling S7 (revised after cross-review, 2026-09-01): six roots, ranked. Rank 0 wins. The three
+> project-scoped roots hang off `project_root(cwd)`, not off the raw cwd.**
 >
 > | Rank | Root | Scope | Why |
 > |---|---|---|---|
-> | 0 | `<cwd>/.hephaestus/skills/` | project, native | design.md 4.1's project config dir. The most specific thing a user can write |
-> | 1 | `<cwd>/.claude/skills/` | project, interop | design.md 3.9/3.11's stated goal, and the largest existing corpus of skills |
-> | 2 | `<cwd>/.agents/skills/` | project, interop | the cross-harness convention, 6/10 of the corpus |
+> | 0 | `<project_root(cwd)>/.hephaestus/skills/` | project, native | design.md 4.1's project config dir. The most specific thing a user can write |
+> | 1 | `<project_root(cwd)>/.claude/skills/` | project, interop | design.md 3.9/3.11's stated goal, and the largest existing corpus of skills |
+> | 2 | `<project_root(cwd)>/.agents/skills/` | project, interop | the cross-harness convention, 6/10 of the corpus |
 > | 3 | `~/.config/hephaestus/skills/` | global, native | design.md 4.1's global config dir |
 > | 4 | `~/.claude/skills/` | global, interop | pi and jcode both point at exactly this path (`reports/pi.md`, `reports/jcode.md`) |
 > | 5 | `~/.agents/skills/` | global, interop | the global half of rank 2 |
 >
 > **Project beats global; within a scope, native beats interop.** A name defined at rank *r* wins;
 > every later definition of the same name is `Shadowed { by_root }` and listed as such.
+>
+> `project_root` is `tools::roots::project_root(fs, cwd)` — the nearest ancestor of `cwd`
+> containing a `.git`, falling back to `cwd` itself when there is none — the **same function**
+> memory.md §3.2 resolves `<project_root>/.hephaestus/MEMORY.md` against. It lives in `tools`
+> rather than `core::instructions` because the `memory` tool needs it and `tools` may not depend
+> on `core` (memory.md §9.1's carve-out); `core::instructions` calls it, and nothing duplicates it.
+
+**Why the maintainer overruled this spec's first answer.** The draft hung the three project roots
+off the raw `cwd` on determinism grounds, and memory.md §9.1 raised the disagreement rather than
+absorbing it: memory's file is `<project root>/.hephaestus/MEMORY.md`, so `.hephaestus/` would
+have meant **two different directories** in one session started under `crates/vcs/` — skills in
+`crates/vcs/.hephaestus/`, memory in `<repo>/.hephaestus/`. That is precisely the user-visible
+inconsistency Ruling S2 exists to prevent, and one of the two specs had to move.
+
+> **The ruling records this spec's objection and overrules it.** The objection was that walking up
+> makes the answer depend on where the daemon started. It does not: `project_root` is a **pure
+> function of `cwd` with exactly one answer per repository** — every cwd inside a worktree yields
+> the same directory, so it *removes* start-dependence rather than adding it. What §3.1's
+> next paragraph refuses is a different thing and is still refused: scanning a skills directory at
+> *every* ancestor level, which would make the merged set depend on depth.
 
 **Why not `$HEPH_STATE_DIR`.** `~/.hephaestus/` is daemon *runtime* state — the registry and the
 per-project daemon records (`crates/cli/src/main.rs`, gateway-crate.md §5.6). Putting
@@ -377,12 +413,14 @@ user-authored content there would conflate configuration with runtime state and 
 user files in a directory whose contents the daemon rewrites. design.md 4.1 already names the
 config directories and this spec uses them.
 
-**Why no walk to the worktree root.** opencode walks up to the worktree root looking for skill
-directories (`reports/opencode.md`). Hephaestus's daemon is keyed by canonicalized cwd
-(gateway-crate.md §5.6) and a session's cwd is fixed at creation, so "the project" is exactly one
-directory by construction. Walking up would make the answer depend on where in a monorepo the
-daemon happened to start — a determinism problem, not a feature. Recorded as §12 Q3 rather than
-decided against forever.
+**Why no *scan* at every ancestor level** (rewritten after cross-review, 2026-09-01 — the
+worktree-root half of this paragraph was overruled above). opencode collects skill directories at
+**every** ancestor between the cwd and the worktree root (`reports/opencode.md`). That is still
+refused: it makes the listed set — and therefore which definition shadows which — depend on how
+deep in the tree the session started, which is a real determinism problem. What this spec now does
+instead is resolve **one** project directory, `project_root(cwd)`, and scan its three roots and
+only its three. One directory per scope, exactly as before; it is simply chosen by the repository
+rather than by the cwd. Recorded as §12 Q3 rather than decided against forever.
 
 **Why interop is read-only in every sense.** Nothing in this subsystem ever writes to any root,
 and `.claude/skills/` is not treated as more trustworthy for being Claude's. §2.3's refusal to
@@ -603,7 +641,7 @@ The four guards, against the precedent:
 | Guard | `RediscoveringNoProviders` (2026-08-30) | `SkillSource` (this spec) |
 |---|---|---|
 | **1. Default is a no-op** | `fn rediscover(&self) -> Option<Box<dyn AgentIngredients>> { None }`; every test double and `NoProvidersConfigured` keep it | `fn skills(&self) -> Option<&dyn SkillSource> { None }`; identical discipline, identical sentence in the doc comment |
-| **2. Named in the module doc, dated** | The module doc's *"One exception, 2026-08-30"* paragraph, which names the method, the condition, and the one production type that overrides it | A second paragraph, *"A second exception, 2026-09-01"*, in the same shape. **CLAUDE.md's "One narrow exception" sentence is amended in the same commit** (§13, Amendment 3) — the count in the hard rules must never be stale |
+| **2. Named in the module doc, dated** | The module doc's *"One exception, 2026-08-30"* paragraph, which names the method, the condition, and the one production type that overrides it | A second paragraph, *"A second exception, 2026-09-01"*, in the same shape. **CLAUDE.md's "One narrow exception" paragraph is rewritten in the same commit as an *enumerated list* of dispatch-thread IO exceptions, designed to be appended to** (§13, Amendment 3, revised after cross-review, 2026-09-01) — a prose count in the hard rules goes stale the moment a third entry arrives, and mcp.md's dispatch-thread IO is that third entry |
 | **3. A test proving the default holds** | Every existing `handle` test stays pure because every double keeps the default | Explicit: a census test walking every `AgentIngredients` impl in `dispatch.rs` and asserting `skills().is_none()` for all but the named production type. Stronger than the precedent, because a census cannot rot the way "every existing test" can |
 | **4. Injectable, so the production path itself is testable** | `RediscoveringNoProviders::with_env_and_transport` — the real type, fake env and transport | `LiveSkillSource::new(fs: Box<dyn FsOperations>, roots: RootChain)` — the real type over an injected seam. The production path is provable **without touching the real filesystem at all**, which the precedent could not manage for its network probes |
 
@@ -694,7 +732,7 @@ point of use.
 
 `orchestrator.rs` is *"the single choke point — no `tool.execute` is reachable without a preceding
 `Policy::decide` returning `Allow`"* (CLAUDE.md). A `SKILL.md` is a file that can arrive in
-`~/.claude/skills/` or `<cwd>/.agents/skills/` from a cloned template repository, a shared
+`~/.claude/skills/` or `<project_root>/.agents/skills/` from a cloned template repository, a shared
 dotfiles repo, or a teammate's PR. Honouring `` !`command` `` would mean **that file executing a
 command with no `Policy::decide` and no approval prompt**, triggered by a user typing a slash
 command they believe merely loads instructions. That is the precise failure the choke point exists
@@ -782,16 +820,19 @@ trip at exactly the moment the user is confused.
 
 ### 7.3 Version accounting, relative
 
-`PROTOCOL_VERSION` is currently **12** (`crates/protocol/src/lib.rs:114`), reached by diffs. The
-rule is protocol-amendments-gui.md §6.2's: **bump by exactly one per commit that changes the wire
-vocabulary, never ahead of a change.** This spec's changes fall into two commits:
+`PROTOCOL_VERSION` was **12** (`crates/protocol/src/lib.rs:114`) when this spec was written,
+reached by diffs — *derived, and stale by the time this lands: compaction and todo both bump it
+first.* The rule is protocol-amendments-gui.md §6.2's: **bump by exactly one per commit that
+changes the wire vocabulary, never ahead of a change.** This spec's changes fall into two commits,
+and the table below is deltas only (revised after cross-review, 2026-09-01 — the literal
+parentheticals it used to carry were three siblings out of date):
 
 | Commit | Change | `PROTOCOL_VERSION` | `SCHEMA_VERSION` |
 |---|---|---|---|
-| The event + the field | `UserOrigin::Skill`, `JournalEvent::SkillIndexed`, `JournalEvent::SkillExpanded`, `turn/submit.skills` | current → current+1 (**12 → 13**) | 3 → **4** |
-| The method | `skill/list`, `Capability::Skills`, `Response::Skills`, two `ErrorData` variants | current+1 → current+2 (**13 → 14**) | unchanged |
+| The event + the field | `UserOrigin::Skill`, `JournalEvent::SkillIndexed`, `JournalEvent::SkillExpanded`, `turn/submit.skills` | current → current+1 | current → current+1 |
+| The method | `skill/list`, `Capability::Skills`, `Response::Skills`, two `ErrorData` variants | current+1 → current+2 | unchanged |
 
-`DB_SCHEMA_VERSION` stays **2**: no table, no column, no index. `SCHEMA_VERSION` 3 → 4 makes every
+`DB_SCHEMA_VERSION` stays **2** (*derived*): no table, no column, no index. The `SCHEMA_VERSION` bump makes every
 existing local session unresumable, which is the pre-1.0 cost diffs.md §7 already paid and
 protocol-amendments-gui.md §6 already wrote the honest wording for.
 
@@ -834,7 +875,8 @@ the state *is* written down, in the event that used it.
 
 ### 8.2 The two journal events
 
-Both are `JournalEvent`s — logged, never model-visible. `JournalEvent::VARIANTS` goes 29 → 31.
+Both are `JournalEvent`s — logged, never model-visible. `JournalEvent::VARIANTS` goes **current →
+current+2** (a delta, never a literal: read the constant and add two).
 Neither is a sixth surface variant; the closed surface stays at five, and `project()` continues to
 ignore every `JournalEvent` (§9's hard-constraint check).
 
@@ -880,7 +922,7 @@ Every binding constraint, checked explicitly, in the style diffs.md §4.3 establ
 | **The closed surface: exactly five surface bodies; do not add a sixth** (CLAUDE.md, `events`) | **Held.** `SurfaceEvent::VARIANTS` stays 5. The catalog and every expanded body are `UserMessage` — an existing surface body. The two new event types are `JournalEvent`s, which are never model-visible. `UserOrigin::Skill` is a variant of a *field enum inside* `UserMessage`, not a surface variant — precisely the move diffs.md made with `JournalEvent::WorkspaceSnapshotted` |
 | **Exactly one `Preamble` per session, authored at session start** | **Held, untouched.** Nothing in this spec appends, rewrites or reads a `Preamble`. §4.2 argues at length why the catalog stays out of it |
 | **Cache-prefix stability; dynamic content enters as append-only user messages** | **Held, and this is the spec's spine.** CLAUDE.md's sentence names skills explicitly in the append-only bucket; §4.1 quotes it verbatim and §4.4 implements exactly it. Nothing is ever rewritten; §4.5's freezing is what keeps the prefix stable across the session |
-| **`Server::handle` is pure; one narrow exception** | **A second exception is taken, deliberately, under Ruling M1.** §5.2 scopes it with four guards against the first exception's three, and CLAUDE.md's own count is amended in the same commit (§13 Amendment 3). Every existing `handle` test stays pure by the no-op default, and a census test proves it rather than trusting it |
+| **`Server::handle` is pure; narrow, enumerated dispatch-thread IO exceptions** | **A further exception is taken, deliberately, under Ruling M1.** §5.2 scopes it with four guards against the first exception's three, and CLAUDE.md's paragraph is rewritten in the same commit as an appendable numbered list rather than a prose count (§13 Amendment 3, revised after cross-review, 2026-09-01 — mcp.md is the third entry). Every existing `handle` test stays pure by the no-op default, and a census test proves it rather than trusting it |
 | **`core` has no filesystem access except through `tools::ops` seams** | **Held.** No `std::fs` symbol appears in `crates/core/src/skills/`; every read is `&dyn FsOperations`. This is `read_project_instructions`'s existing shape (`crates/core/src/prompt.rs:74`), and the plan refactors that function onto the shared helper so the sharing is proven by a live caller |
 | **Determinism: no `HashMap`/`HashSet` where order reaches an event or a rendered string** | **Held.** `FsOperations::read_dir` already returns entries sorted by name; the index is a `Vec` sorted by name; skips are sorted by `(root_rank, name)`; the catalog renders in that order and its digest depends on it. §3.2 |
 | **Every call an `AssistantMessage` declares gets exactly one `ToolResult`** | **Untouched.** No tool is added; the six-tool catalog (design.md 3.3) is unchanged; the model issues no skill-related call in v1 |
@@ -978,16 +1020,44 @@ or contest through the closure task:
 3. **`UserOrigin` gains `Memory` in memory's own `SCHEMA_VERSION` bump**, not this one. This spec
    adds exactly one variant and does not speculatively add a second.
 
-### 11.2 Compaction — a real hazard, currently dormant
+### 11.2 Compaction — a live hazard, answered by a ruling and implemented here
+
+**(Revised after cross-review, 2026-09-01. The previous text called this "dormant" on the grounds
+that `Capability::Compaction` is "not served in either split". That was true of the tree, and is
+false on landing: compaction lands **two** items before this spec in the endorsed order
+([compaction.md](compaction.md) §8.7) and its plan's Task 9 moves `Compaction` into `served` in
+**both** `v1_without_loop` and `v1_with_controls`. The conflict is live from compaction's landing
+onward, and nothing here may be deferred against a dormancy that no longer exists.)**
 
 The catalog `UserMessage` sits at step `(0,0)`, at the very front of the transcript — **inside the
 first range any `Shadow::Replace` compaction pass would cover.** Compacting it away silently
 removes the model's knowledge that skills exist, with no error and no notice.
 
-> **This spec's position:** the compaction spec must either exclude `UserOrigin::Skill` catalog
-> messages from a `Replace` range, or re-append the catalog after compacting. It is dormant today
-> — `Capability::Compaction` is *"not served in either split"* (CLAUDE.md) — so there is no live
-> conflict, and this is recorded rather than defended against with speculative machinery. §12 Q4.
+> **The ruling, made by compaction.md §8.3, which this spec asked for and now consumes:
+> re-append after, through `CompactionHooks::after`.** Exclusion was refused as
+> *unrepresentable*, not merely unattractive: `SurfaceRange` is a contiguous inclusive range of
+> whole steps with private fields, and "every step except the one holding the catalog" is not one.
+
+**What this spec owes in return, and it is code, not prose.** compaction.md §8.3 rules *that*
+`after` is called and where its append lands; the catalog text is this spec's to write. The
+protection therefore does not exist until a consumer implements it, and no plan had one — the
+gap that cross-review found. Ownership is now settled:
+
+| Who | What |
+|---|---|
+| compaction's plan | Defines `core::compaction::CompactionHooks` (one method, `NoHooks` default) and ships **`ServerCompactionHooks`** in `server`, wired by `dispatch_submit_turn`, with a trivial `after` |
+| todo's plan | Extends the same `ServerCompactionHooks::after` with its list re-injection |
+| **this spec's plan** | Extends the same `ServerCompactionHooks::after` to **re-append the skill catalog `UserMessage`** at the hook's `at` step, taking `first_free_slot` and returning the next free slot |
+
+Two consumers now share one `after` call, so `first_free_slot`'s return value is load-bearing
+rather than decorative, and the order between todo and skills is the order `server` composes them
+in — compaction.md §8.3 rules that the slot accounting makes either order correct.
+
+**The re-appended catalog is re-rendered, not replayed.** It is rendered from the *frozen*
+session index (Ruling S9 — the freeze is about what the model is told skills are, and a compaction
+must not silently change that answer), and it carries `origin: UserOrigin::Skill` exactly as the
+original did. A client can therefore tell the two apart only by step, which is correct: they say
+the same thing.
 
 Note that §4.2's argument cuts the same way twice: the catalog is *deliberately* shadowable, which
 is what gives compaction the freedom to re-render it. Had it gone in the `Preamble`,
@@ -1003,9 +1073,14 @@ Flagged, not decided.
 
 ### 11.4 Todo and MCP
 
-No coupling found. The todo tool would be a seventh entry in `tools::catalog` and touches nothing
-here; MCP/extension-protocol activation adds an extension API surface that this spec's methods do
-not overlap. If MCP servers grow their own skill-like prompt registry, that is a second catalog
+**One coupling, added after cross-review (2026-09-01): todo and skills are the two consumers of
+`CompactionHooks::after`**, through the single `ServerCompactionHooks` implementation compaction's
+plan ships (§11.2's table). Todo lands first and extends it first; this spec's plan extends the
+same struct rather than adding a second one, and the shared `first_free_slot` accounting is what
+makes the two composable in either order. Beyond that: the todo tool would be a seventh entry in
+`tools::catalog` and touches nothing here; MCP/extension-protocol activation adds an extension API
+surface that this spec's methods do not overlap — though note that mcp.md also takes dispatch-thread
+IO, which is why §13's Amendment 3 makes CLAUDE.md's exception paragraph a list rather than a count. If MCP servers grow their own skill-like prompt registry, that is a second catalog
 and §12 Q5 records it as an open question rather than a conflict.
 
 ---
@@ -1022,11 +1097,21 @@ not three parsers.
 `reports/hermes-agent.md`, `reports/jcode.md`) are the corpus designs. A write path has a
 different risk profile and belongs in its own spec.
 
-**Q3 — Walking up to a worktree root.** §3.1 refuses it on determinism grounds for a
-cwd-keyed daemon. Reopens if monorepo users report skills in a parent directory being invisible.
+**Q3 — Walking up to a worktree root.** *(Half-answered by ruling, 2026-09-01.)* The **root**
+half is decided: the three project roots hang off `project_root(cwd)` — the nearest `.git`
+ancestor — so a session started deep in a monorepo sees the repository's skills, and skills and
+memory agree on what `.hephaestus/` means (§3.1, memory.md §9.1). What remains open is the
+**multi-level scan** opencode does: collecting skills from every ancestor between the cwd and the
+repository root, which §3.1 still refuses because the listed set would depend on start depth.
+Reopens if users report skills in an intermediate directory (a nested package inside a monorepo)
+being invisible.
 
-**Q4 — Compaction's treatment of the catalog.** §11.2. Owned by the compaction spec; dormant
-until `Capability::Compaction` is served.
+**Q4 — Compaction's treatment of the catalog. ANSWERED, 2026-09-01, and no longer open.**
+compaction.md §8.3 ruled re-append-after through `CompactionHooks::after`; §11.2 records the
+ruling and this spec's plan implements the consumer in `ServerCompactionHooks::after`. It is not
+dormant: compaction lands before this spec and serves `Capability::Compaction` in both splits.
+What remains is a *measurement*, not a question — whether a re-appended catalog's cache break is
+worth its instrumented reason (§0.1's measurement 2, one compaction pass later).
 
 **Q5 — A second catalog from MCP servers.** §11.4. If the extension protocol brings its own
 prompt/skill registry, does it merge into `<available_skills>` or render separately? Merging
@@ -1061,31 +1146,45 @@ a skill applies). And "progressive disclosure" as pi and opencode practice it me
 fetches the body*, which Ruling M1 replaced with host-side expansion. The row's provenance column
 gains dsh/hermes beside pi/opencode.
 
-**Amendment 2 — CLAUDE.md's cache-prefix bullet is factually wrong about project instructions,
-and this spec found it.** The bullet says dynamic content — *"project instructions, skills,
-memory"* — enters as append-only user messages. Skills now do. **Project instructions do not:**
-`crates/core/src/prompt.rs::assemble_system_prompt` makes them the *second layer of the system
-prompt*, and `finish_create_session` bakes them into the `Preamble`
-(`crates/server/src/dispatch.rs:1718-1727`). That is a deliberate, defensible design (design.md
-3.8, core-crate.md §10) but it contradicts the invariant as written. The bullet must be corrected
-to say what is true — project instructions are a Preamble layer; skills and memory are the
-append-only ones — or the divergence recorded. **This is not a change this spec makes unilaterally**:
-it is raised, and the closure task carries it, because `UserOrigin::ProjectInstructions` exists in
-the vocabulary and is currently minted by nothing, which suggests the append-only design was
-intended and then not built.
+**Amendment 2 — CLAUDE.md's cache-prefix bullet. RESOLVED BY RULING; no action here** (revised
+after cross-review, 2026-09-01). This spec raised that the bullet's *"project instructions,
+skills, memory"* list is wrong about project instructions: they are the **second system-prompt
+layer** (`crates/core/src/prompt.rs::assemble_system_prompt`), baked into the `Preamble` by
+`finish_create_session` (`crates/server/src/dispatch.rs:1718-1727`), not an append-only user
+message. The maintainer has ruled: **the sentence is corrected, the Preamble layer stays** — it is
+deliberate per core-crate.md §10, and `UserOrigin::ProjectInstructions` being minted by nothing is
+a vocabulary leftover, not evidence of an unbuilt design. The correction is made by
+**memory-plan's Amendment 4**, which owns the bullet. This spec's own claim on the bullet is
+narrower and unaffected: skills *are* append-only user messages, and §4.4 implements exactly that.
 
-**Amendment 3 — CLAUDE.md's `Server::handle` paragraph: "One narrow exception" becomes two.** The
-second is named, dated 2026-09-01, and pointed at §5.2. A stale count in the hard rules is worse
-than no count.
+**Amendment 3 — CLAUDE.md's `Server::handle` paragraph becomes an enumerated, extensible list**
+(revised after cross-review, 2026-09-01). The draft said *"'One narrow exception' becomes two"*.
+Counting in prose is the defect: mcp.md also puts IO on the dispatch thread, and a document that
+says "two" while three things are true is worse than one that says none. The paragraph is
+therefore **rewritten as a numbered list of narrow dispatch-thread IO exceptions**, each entry
+naming the method, the condition, the production type and its date:
+
+1. `models/list` on a provider-less production build (`RediscoveringNoProviders`, 2026-08-30) —
+   one bounded local re-discovery probe before answering.
+2. `turn/submit` and `session/create` skill resolution (`SkillSource`, 2026-09-01) — one
+   `FsOperations` read of the skill roots, §5.2.
+
+The list is explicitly declared **open for appending**, and the sentence that closes it says so:
+a later subsystem adds an entry rather than re-deciding the doctrine or contradicting the count.
+The invariant itself is unchanged and restated above the list — no threads, no sockets, syscalls
+through an injected seam only (diffs-plan.md Global Constraint 7's reading).
 
 **Amendment 4 — docs/experiments/README.md's Skills row gains a hypothesis and a measurement
 plan.** It currently carries only a claim. §0.1 supplies both, and the plan's **first** task
 records them — before implementation, as design.md 1.7 requires — with the result block written by
 the closure task.
 
-**Amendment 5 — events-crate.md §3/§4: the journal-event census moves 29 → 31, and `UserOrigin`
-gains a variant.** §8.2. The closed-surface count (5) is explicitly unchanged, and the amendment
-says so in words, because a reader counting new event types should not have to infer it.
+**Amendment 5 — events-crate.md §3/§4: the journal-event census moves current → current+2, and
+`UserOrigin` gains a variant.** §8.2. Stated as a delta, not a pair of numbers (revised after
+cross-review, 2026-09-01): the constant is **30** in the tree this spec was written against and
+todo lands one more before this does, so the absolute is not knowable from here — read
+`JournalEvent::VARIANTS`, add two. The closed-surface count (5) is explicitly unchanged, and the
+amendment says so in words, because a reader counting new event types should not have to infer it.
 
 **Amendment 6 — server-crate.md §6.4.4's validation table gains a `skill/list` row**, and §5's
 method table gains the method. `turn/submit`'s row gains its new field.

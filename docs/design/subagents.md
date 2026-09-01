@@ -6,7 +6,8 @@ core (events nest under a parent); **deferred** until the single-agent loop is s
 it later "does not become a log-format break." This is that spec.
 
 Parent decision records: **[design.md](../design.md)** 2.9 (the deferral), 2.5 (pluggable
-`Policy`/`Approver`), 3.3 (the six-tool catalog), 4.4 (linear sessions, branching in the log
+`Policy`/`Approver`), 3.3 (the tool catalog — six at v1, and appended to by each capability that
+lands), 4.4 (linear sessions, branching in the log
 only); **[events-crate.md](events-crate.md)** §10 Q5 (own `EventLog`/`Seq` space, `ParentLink`,
 `ChildSpawned`/`ChildSettled`); **[gui.md](gui.md)** §3.2 (one daemon per project directory),
 §3.6 (one turn at a time, server-wide), §9 Q4 (the concurrent-turns trigger). Sibling specs, all
@@ -356,7 +357,8 @@ Three details that are decisions, not defaults:
   variant.
 - **`TurnTrigger::UserInput` is reused for the child's turn**, and its doc comment is amended.
   Today it reads "The human typed a new message," which would be false. The alternative is
-  `TurnTrigger::Delegated`, which costs `SCHEMA_VERSION` 3 → 4 and therefore makes every existing
+  `TurnTrigger::Delegated`, which costs a **`SCHEMA_VERSION` bump** (whatever the value stands at
+  when this lands — a `+1` this spec's §11.1 predicts as zero) and therefore makes every existing
   local session unresumable — for a distinction the log *already* records one event away, on the
   `UserMessage`'s own `origin`. **Ruling: reuse, and amend the doc to "An input message arrived on
   this session's surface — typed by a human, or authored by the harness for a delegated child;
@@ -829,11 +831,23 @@ read at **two** sites that agree only by coincidence: `finish_create_session` ca
 `hephaestus_core::catalog()` to build the `Preamble`'s `tools` snapshot and the system prompt
 (`dispatch.rs:1706-1725`), while `dispatch_submit_turn` gets its `tools` from
 `self.ingredients.build(...)` (which calls the *same* function, one layer down). A config-gated
-seventh tool would silently advertise-but-not-resolve if only one site learned about it. **Ruling:
+tool — this spec's or a sibling's — would silently advertise-but-not-resolve if only one site
+learned about it. **Ruling:
 `AgentIngredients` gains `fn catalog(&self) -> Vec<Box<dyn Tool>>` with a default body returning
 `hephaestus_core::catalog()`, and `finish_create_session` calls it instead of the free function.**
 Pinned by a test asserting the `Preamble`'s snapshot names exactly the tools the `Agent` is built
 with. Raised as an amendment (§14 Amendment 2) because the latent drift predates this spec.
+
+*(Revised after cross-review, 2026-09-01.)* **[mcp.md](mcp.md) §10 adopted this ruling and its
+plan lands the method first** — mcp is fifth in the wave's endorsed order and this spec sixth — so
+in practice this spec's implementation **extends an existing `catalog()` rather than declaring
+one**: `LiveIngredients`' override already returns `catalog_with(features)` when MCP servers are
+configured, and subagents appends `task` **after** whatever that returned, when
+`[subagents] enabled`. The two compose in one call: a daemon with servers configured and subagents
+on advertises the MCP proxies *and* `task`. `task` claims no position inside `catalog_with`'s fixed
+order — it never enters `crates/tools/` at all (§1.1, §12.1) — and mcp's own cross-review struck
+the `task` slot it had provisionally reserved there. Whichever of the two lands first declares the
+method and the second extends it; the method exists once either way.
 
 **(b) The `emit` share.** `StoreSink` holds `emit: &'a mut dyn FnMut(ServerMessage)`. A nested
 child `StoreSink` needs one too, and there is only one `&mut`. **Ruling: promote it to
@@ -889,6 +903,27 @@ catalog when the child would be at `max_depth` (§6.1).
 `ChildOutcome` (`Completed → Completed`, `Error → Failed`, `Aborted → Aborted`,
 `MaxSteps → Failed`).
 
+**The child's `Agent` is built with every setter the parent's is — not only the two this spec
+introduces (revised after cross-review, 2026-09-01).** A setter the parent gets and the child does
+not is a silent capability difference the child cannot report, and the two siblings landing ahead
+of this one each add one:
+
+- **`Agent::set_mcp`** ([mcp.md](mcp.md) §2.5), handed the *same* `&dyn McpOperations` the parent
+  was. §12.1 rules that a child inherits the parent's whole catalog, MCP proxy tools included,
+  under `NoAsk`; without `set_mcp` the child falls back to `NoMcpServers` and answers every proxy
+  call `McpStatus::NotConfigured` — telling the model "no MCP servers are configured" in a
+  workspace where they are, while the tools sit in the child's advertised catalog. That is a false
+  statement, not a denial, and it is a different failure from the ruled one (`NoAsk` collapsing an
+  `Ask` into a `Deny` that carries the summary).
+- **The child's `SessionConfig`, authored by the same `ingredients.build(…)` path as the parent's**
+  — `context_window` included ([compaction.md](compaction.md)'s `[models.<name>]` field, reaching
+  `core` as `SessionConfig::context_window: Option<u32>`) — and whatever `CompactionHooks`
+  implementor the parent's construction sets. compaction.md §8.4 item 1's "a child session
+  compacts its own log" is true *by construction* only if the child's config is built rather than
+  defaulted; a hand-rolled child config gives every child `None`, i.e. no readiness, i.e. a child
+  that never compacts and dies on a provider overflow. This spec still adds no hook and no
+  exemption (§12.2 contract 1) — it only declines to drop one.
+
 **(d) `Agent::set_delegate(&mut TurnDelegate)`** in `dispatch_submit_turn`, beside the existing
 `agent.set_controls(live)`. On a bare `Server::new` there is no delegate and `NoDelegate` stands —
 and because the `task` tool is `[subagents] enabled`-gated in the catalog, a bare server does not
@@ -907,7 +942,10 @@ that true.
 - The daemon keeps three threads plus one reader/writer pair per connection.
 - `core::orchestrator`, `core::eviction`, `core::recovery`, `core::steering` and `core::policy`'s
   existing implementations are untouched (`NoAsk` is a new type beside them, not an edit).
-- `crates/tools/` is untouched: `tools::catalog()` still returns **six** tools (§14 Amendment 1).
+- `crates/tools/` is untouched: `tools::catalog()` returns **exactly what it returned before this
+  subsystem began**, unchanged in length and in order — a delta of zero, not a count (§14
+  Amendment 1). *(Derived, and context rather than claim: that was six when this spec was written
+  and is 8 by the time it lands, because todo and memory each append a built-in ahead of it.)*
 
 ---
 
@@ -1010,18 +1048,26 @@ deliberately so."
 | `events::SCHEMA_VERSION` | **±0** | Not one event-vocabulary change. `ChildSpawned`, `ChildSettled`, `ChildOutcome`, `ParentLink` and `SessionStarted.parent` all already exist |
 | `protocol::PROTOCOL_VERSION` | **±0** | Nothing rides the wire. `SessionSummary.parent` already exists; the `task` tool is model-facing, not client-facing |
 | `server::DB_SCHEMA_VERSION` | **±0** | `sessions.parent_session`/`parent_seq` already exist |
-| `JournalEvent::VARIANTS` | **±0** (30 at time of writing) | |
+| `JournalEvent::VARIANTS` | **±0** (derived: 30 on 2026-09-01; higher on landing — mcp adds one) | |
 | `SurfaceEvent::VARIANTS` | **±0** (5, and it has never moved) | No sixth surface variant. §11.2 |
-| `Request::METHODS.len()` | **±0** (21) | |
-| `Notification::METHODS.len()` | **±0** (3) | |
-| `ErrorData::VARIANTS` | **±0** (15) | Every subagent failure is a `ToolFailure` inside a `ToolResult`, not a protocol error |
-| `Response::VARIANTS` | **±0** (19) | |
-| `Capability` arms | **±0** (11) | §11.3 |
-| `tools::catalog().len()` | **±0** (6) | The `task` tool lives in `core`, and `tools::catalog_with` is mcp's alone (§12.1). §14 Amendment 1 |
+| `Request::METHODS.len()` | **±0** (derived: 21 on 2026-09-01; higher on landing) | |
+| `Notification::METHODS.len()` | **±0** (derived: 3) | |
+| `ErrorData::VARIANTS` | **±0** (derived: 15) | Every subagent failure is a `ToolFailure` inside a `ToolResult`, not a protocol error |
+| `Response::VARIANTS` | **±0** (derived: 19) | |
+| `Capability` arms | **±0** (derived: 11) | §11.3 |
+| `tools::catalog().len()` | **±0** (derived: 6 on 2026-09-01; **8** on landing — todo and memory each append one) | The `task` tool lives in `core`, and `tools::catalog_with` is mcp's alone (§12.1). §14 Amendment 1 |
 
-Every parenthesised absolute is the value read on 2026-09-01 and is context, not the prediction.
-The prediction is the delta column, and it is checkable by taking each census constant's value on
-the commit before this subsystem's first task and on the commit after its last.
+**Every parenthesised absolute is `derived` — the value read on 2026-09-01, before any sibling
+landed — and is context, never the prediction.** Several are already known to be wrong by the time
+this subsystem's first task runs: `JournalEvent::VARIANTS` moves (mcp adds the 31st),
+`Request::METHODS.len()` moves (mcp, memory and skills each add methods), and
+`tools::catalog().len()` moves to 8 (todo and memory each append a built-in). **A test or a
+result block that asserts one of these literals is a defect even if it passes on the day it is
+written.** The prediction is the delta column, and it is checkable exactly one way: take each
+census constant's value on the commit **before** this subsystem's first task and on the commit
+**after** its last, and compare the two readings — never a reading against a number typed here.
+(Revised after cross-review, 2026-09-01: the rule was already stated, and is now stated as
+binding on the tests.)
 
 **This inverts the prior the research brief carried into this spec**, which predicted the Q5
 vocabulary landing as a `SCHEMA_VERSION` bump ("current + 1"). It does not, and the reason is
@@ -1121,6 +1167,14 @@ never dynamic, so the two proxy tools are ordinary catalog members and nothing e
 The plan's Task 6 test (*the `Preamble`'s tools are exactly the `Agent`'s tools*) is what catches
 a violation, and mcp's plan should run it too.
 
+**A second precondition, added at cross-review (2026-09-01), because "inherits the parent's
+catalog" is two facts and only one of them is the catalog.** The proxy tools being *listed* for
+the child is `AgentIngredients::catalog()`; the proxy tools being *usable* by the child is
+`Agent::set_mcp` (mcp.md §2.5) being called on the child's `Agent` with the parent's
+`&dyn McpOperations` — §8.4(c). Skipping it leaves the child on `NoMcpServers`, reporting
+`McpStatus::NotConfigured` for tools it is simultaneously advertising, which is neither the
+inheritance ruled above nor the `NoAsk` denial ruled in §5.3.
+
 ### 12.2 Compaction
 
 [compaction.md](compaction.md) §8.4 states three contracts with this spec and asks this spec to
@@ -1130,7 +1184,12 @@ price the third. Answering all three, in its order:
 a session with its own `EventLog` and its own projection, so it gets its own readiness, its own
 budget and its own passes, exactly as compaction.md says (opencode's arrangement, quoted there).
 This spec adds no rule and no exemption: `Agent::run_turn` is `Agent::run_turn`, and whatever
-fires inside a parent's turn fires inside a child's.
+fires inside a parent's turn fires inside a child's. **One construction detail carries that
+agreement, and it is named rather than assumed (added at cross-review, 2026-09-01):** the child's
+`SessionConfig` is the one `ingredients.build(…)` authors — `context_window` populated from the
+resolved profile, not defaulted to `None` — and the child's `Agent` gets the same
+`CompactionHooks` implementor the parent's does (§8.4(c)). "No special case" means *the same
+construction*, not *a bare one*.
 
 What that costs, named because compaction.md's §8.4 could not know it: **a compaction pass inside
 a child inside a parent turn is a third level of nested blocking model calls**, and the parent's
@@ -1241,15 +1300,22 @@ ladder and deserves its own argument.
 
 Applied by the plan's final task, not silently.
 
-**Amendment 1 — design.md 3.3's "Six tools" becomes six-plus-one, and the one is not a `tools`
-tool.** 3.3 reads "Six tools: `read`, `write`, `edit`, `bash`, `grep`, `glob`." A session with
-`[subagents] enabled` advertises seven. `hephaestus_tools::catalog()` still returns six — `task`
-is a `core` construct (§1.1) with no `FsOperations`/`ExecOperations` shape — so the row is not
-simply wrong, it is *ambiguous about which catalog it counts*, and that ambiguity is new. Proposed
-replacement for the Choice cell: "Six tools in `tools`: `read`, `write`, `edit`, `bash`, `grep`,
-`glob` … Plus one `core`-owned tool, `task`, present only when `[subagents]` is enabled
-(subagents.md §7) — it is not a `tools` tool because it needs an `EventSink`, which is exactly
-what `tools` is defined by not having."
+**Amendment 1 — design.md 3.3 gains the `core`-owned `task` tool. A sentence appended to the
+cell, never a replacement cell (revised after cross-review, 2026-09-01).** The row's ambiguity is
+about *which catalog it counts*: `task` is a `core` construct (§1.1) with no
+`FsOperations`/`ExecOperations` shape, so it is advertised to the model without being a `tools`
+tool. **Two siblings amend this same cell before this spec lands** — todo (second in the wave,
+retiring the cell's "No todo tool" clause and stating the rule for every editor after the first:
+whichever lands at all after the first — not just whichever lands second — edits the sentence
+rather than replacing it) and memory (fourth, a delta appending the `memory` tool beside the
+existing clauses with no total stated) — so a verbatim replacement cell here would revert both,
+and this amendment therefore **states no total tool count and claims no ordinal**. Text to append
+to whatever the Choice cell then says:
+
+> *Plus one `core`-owned tool, `task`, advertised only when `[subagents] enabled`
+> (subagents.md §7) — it is not a `tools` tool because it needs an `EventSink`, which is exactly
+> what `tools` is defined by not having. Appended, never inserted; `hephaestus_tools`' own catalog
+> is unchanged by that spec.*
 
 **Amendment 2 — the two catalog read sites.** §8.4(a). `finish_create_session` reads
 `hephaestus_core::catalog()` while `dispatch_submit_turn` reads `ingredients.build(...)`; they
@@ -1277,10 +1343,12 @@ subagents.md. Half 2 (beats single-context work on parallelizable tasks) is NOT,
 subagents.md §2.2 ships blocking children, so nothing is parallelizable. Half 2 stays open behind
 §2.4's trigger."*
 
-**Amendment 6 — CLAUDE.md's deferred-capabilities list.** "Deferred capabilities (subagents, MCP/
-extension protocol, …)" — `subagents` moves out of that list and into the implemented-with-a-spec
-sentence beside TUI, GUI and diffs, with the background-children half explicitly still deferred.
-`AGENTS.md` gains no new hard rule.
+**Amendment 6 — CLAUDE.md's deferred-capabilities list.** `subagents` is struck **from the list as
+it then stands** — not from the list as quoted anywhere, because the five pipelines ahead of this
+one strike five of its other members first (revised after cross-review, 2026-09-01) — and joins
+the implemented-with-a-spec sentence beside TUI, GUI and diffs, with the background-children half
+explicitly still deferred. Remove this spec's own member and nothing else; leave the surrounding
+wording alone. `AGENTS.md` gains no new hard rule.
 
 **Amendment 7 — server-crate.md §6.4.4's rejection row gains a cross-reference.** Its "Rejected:
 run the turn on its own thread" row is now load-bearing for a second decision. Text to append:

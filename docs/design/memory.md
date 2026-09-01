@@ -89,7 +89,7 @@ only the observation that the corpus disagrees. This is the hypothesis it gets.
 > hits it. Memory is per project and does not cross projects (§3.3); the fact learned in project
 > A is not available in project B, which is the whole value proposition of jcode's, hermes' and
 > codex's global stores, and it is being declined. A session **resumed** from before this change
-> keeps its frozen six-tool `Preamble` and therefore has no `memory` tool and no memory layer
+> keeps its frozen pre-memory `Preamble` and therefore has no `memory` tool and no memory layer
 > (§5.6) — correct behaviour that will look like a regression. And the agent can write a secret
 > into a file that then rides every future prompt, with no redaction pass; codex has one and we
 > do not (§8 Q9).
@@ -115,7 +115,9 @@ with:
   `EventLog::append` rejects a second (`AppendError::PreambleAlreadyPresent`), so "frozen at
   session start" is structural, not conventional.
 - **No memory exists anywhere.** No `MEMORY.md` reader or writer, no memory tool, no
-  consolidation, nothing in `tools::catalog()` beyond the six.
+  consolidation, and nothing in `tools::catalog()` beyond design.md 3.3's v1 six — that last
+  clause describes the repository **at this spec's 2026-09-01 baseline**, before any sibling in
+  this batch landed, and is a dated observation rather than a standing count.
 
 So the gap is two gaps, and they are different in kind:
 
@@ -455,10 +457,10 @@ carries it with the trigger: the first observed lost entry.
 
 ## 4. The tool
 
-### 4.1 One tool, and it is the seventh
+### 4.1 One tool, appended to the catalog
 
 design.md 3.3 rules a closed six-tool catalog and names the todo tool as the first planned
-experiment to be *cut*, not added. A seventh tool is therefore an amendment to 3.3, and it is
+experiment to be *cut*, not added. **Any** added tool is therefore an amendment to 3.3, and it is
 raised as one (§7).
 
 The catalog's own doc comment anticipated this exactly — `crates/tools/src/catalog.rs:1-4`:
@@ -466,9 +468,15 @@ The catalog's own doc comment anticipated this exactly — `crates/tools/src/cat
 per tool: **a seventh tool inherits every one of them for free**.*" The scaffolding for this
 change was written into the crate a year of commits before it was needed.
 
-> **Ruling: one new tool, `memory`, added to `tools::catalog()` after `glob`. Six tools become
-> seven. `tools::catalog()` order is part of the cache prefix, so it is appended, never
-> inserted.**
+> **Ruling: one new tool, `memory`, appended to `tools::catalog()` as its new last entry. The
+> catalog grows by exactly one. `tools::catalog()` order is part of the cache prefix, so it is
+> appended, never inserted.**
+
+**This ruling deliberately names no ordinal and no total** (revised after cross-review,
+2026-09-01). [todo.md](todo.md) §1.4 concedes the same point from the other side — "*the position
+is 'last', not 'seventh'*" — and under the coordinator's endorsed landing order todo's tool is
+already in the catalog when memory's arrives, so any absolute here would be wrong on arrival.
+**The delta is one; the total is the census test's to report** (§7, and the plan's Task 7).
 
 ### 4.2 The structural fact that decides the tool's shape
 
@@ -486,9 +494,20 @@ wholesale from the model's own message every time.
 > available, through a seam the tool already holds, at zero cost.**
 
 This is the single most important asymmetry between this spec and its todo sibling, and it is why
-the two tools that look alike from a distance get different shapes. It is also why **no field is
-added to `ToolContext`** — a struct with four public fields and twenty-eight reference sites
-across `tools` and `core`, every construction of which a fifth field would break.
+the two tools that look alike from a distance get different shapes. It is also why **memory adds
+no field to `ToolContext`** — a struct whose every construction site across `tools` and `core` a
+new field would break.
+
+> **This is a claim about memory, not a claim about the struct** (reworded 2026-09-01 after
+> cross-review; it previously read "no field is added to `ToolContext`", which reads as the
+> latter). [mcp.md](mcp.md) §10 **does** add one — `mcp: &dyn McpOperations`, the first field
+> addition to `ToolContext` in the workspace's history — and under the endorsed landing order MCP
+> lands **after** this item, so the sentence above must be true of memory alone and must not be
+> read as a prediction about the struct's future shape. Memory needs no field either way: its
+> target is derived from `ctx.cwd` alone (§4.6), so a field existing for another reason changes
+> nothing here except the rhetoric. §9.5 records the interaction; the reword is unconditional and
+> is applied here rather than left to a closure task's "if MCP lands first" branch, because that
+> branch could never fire.
 
 ### 4.3 The three operations
 
@@ -694,7 +713,8 @@ Two consequences fall out of the frozen `Preamble` and are recorded so they are 
 bugs:
 
 - **A session resumed from before this change has no memory layer and no `memory` tool.** Its
-  `Preamble` was authored with three layers and six tool snapshots, and resume replays the log.
+  `Preamble` was authored with the layers and the tool snapshots that existed at the time, and
+  resume replays the log.
   This is what "frozen" means, it is correct, and it will look like a regression to whoever hits
   it first.
 - **No cache break occurs.** The prompt is assembled once and never changes within a session, so
@@ -712,7 +732,7 @@ bugs:
 | Shape | What it costs here |
 |---|---|
 | **(a) File-only** — the user edits `MEMORY.md` in their own editor, exactly as they edit `AGENTS.md` today | Nothing. No wire type, no capability, no bucket, no `NOT_PORTED` row |
-| **(b) A protocol method** (`memory/get`, `memory/set`) | `PROTOCOL_VERSION` 12 → 13; a twelfth `Capability`; two entries in `Request::METHODS`; a bucket each in `web/src/runtime/methods.ts`'s three-way partition; arms in the web client's `Response` and `ErrorData` total records; and — measured, not guessed — arms in `crates/tui/src/app.rs` and `crates/cli/src/render.rs`, both of which match `Response`, `ErrorData` and `Capability` exhaustively with no `_` arm. diffs.md §7's own amendment records that this cost 23 lines in `tui` and 11 in `cli` for a feature neither client uses |
+| **(b) A protocol method** (`memory/get`, `memory/set`) | `PROTOCOL_VERSION` **+1**; **one more** `Capability` arm; two entries in `Request::METHODS`; a bucket each in `web/src/runtime/methods.ts`'s three-way partition; arms in the web client's `Response` and `ErrorData` total records; and — measured, not guessed — arms in `crates/tui/src/app.rs` and `crates/cli/src/render.rs`, both of which match `Response`, `ErrorData` and `Capability` exhaustively with no `_` arm. diffs.md §7's own amendment records that this cost 23 lines in `tui` and 11 in `cli` for a feature neither client uses |
 | **(c) Agent-only writes, no human path at all** | Cheapest, and wrong: the maintainer's ruling is "humans edit as plain text" |
 
 > **Ruling: (a), file-only, in v1. No `memory/*` method, no capability, no `PROTOCOL_VERSION`
@@ -781,7 +801,7 @@ by not being challenged.
 **Crates that change by zero lines:** `events`, `protocol`, `providers`, `sandbox`, `vcs`,
 `gateway`, `tui`, and `web/src/` in its entirety.
 
-**Crates that change:** `tools` (the `project_root` walk, the seventh tool, the catalog), `core`
+**Crates that change:** `tools` (the `project_root` walk, the appended tool, the catalog), `core`
 (the chain and the memory layer, both inside skills' `core::instructions` module — §9.1 — plus
 the constants), `server` (one injected home directory, shared with skills), `cli` (passing the
 home directory it already reads inside `resolve_state_dir_from`).
@@ -798,18 +818,26 @@ visible with the accounting):
    belongs in the cell rather than in an adjective.
 2. **design.md 3.12** — "Memory: **Deferred** with a written hypothesis stub" becomes the v1
    ruling, pointing here.
-3. **design.md 3.3** — "Six tools" becomes seven, `memory` named, and the standing "no todo
-   tool" sentence kept intact (§9).
+3. **design.md 3.3** — `memory` is named in the tool cell, **as an addition to that cell rather
+   than a replacement of it, and with no catalog total stated** (revised 2026-09-01 after
+   cross-review). [todo.md](todo.md)'s plan amends the same cell first, to text that deliberately
+   states no total, and its amendment gives the rule for every plan that reaches the cell, not
+   just the next one: whichever lands at all after the first edits the sentence rather than
+   replacing it. This spec's plan obeys that; see its Amendment 3. The census test is the only
+   place a catalog count belongs.
 4. **design.md 2.7** — the parenthetical "(project instructions, skills, memory)" is false about
    two of its three members. Restate: content read **once at session start** (project
    instructions, memory) is a `Preamble` layer and its once-ness is enforced by the one-`Preamble`
    check; content that changes **within** a session (skills, and anything a mid-session event
    injects) enters as append-only user messages. The invariant is unchanged; only the
-   enumeration was wrong. **[skills.md](skills.md)'s plan raises the same correction to the
-   CLAUDE.md half of it (its Amendment 2), independently and from the other side.** Whichever
-   closure task runs first applies it; the second records that it was already applied. Two specs
-   finding the same defect from opposite directions is the strongest evidence available that it
-   is one.
+   enumeration was wrong. **Applied as a two-edit delta, never as a cell replacement** (revised
+   2026-09-01 after cross-review): [todo.md](todo.md)'s plan lands first and **appends** its own
+   parenthetical to this same cell, which a wholesale replacement would discard — so the closure
+   task edits the one wrong sentence and appends one dated note, leaving todo's text intact.
+   **[skills.md](skills.md)'s plan raised the same correction to the CLAUDE.md half of it (its
+   Amendment 2), independently and from the other side; the maintainer ruled this spec's
+   resolution the accepted one, and skills' escalation is a pointer at it.** Two specs finding the
+   same defect from opposite directions is the strongest evidence available that it is one.
 5. **design.md 4.1** — **already settled by [skills.md](skills.md) §3.1, and this spec records
    the settlement rather than reopening it.** 4.1's `~/.config/hephaestus/` (global) and
    `.hephaestus/` (project) are the directories for **user-authored content**;
@@ -817,7 +845,11 @@ visible with the accounting):
    global half for the first time (its rank 3) and this spec implements the project half for the
    first time (§3.2's `MEMORY.md`), so 4.1 stops being aspirational in the same batch, from two
    directions. The row gains a sentence recording that, and naming which spec activated which
-   half.
+   half. **The appended text is self-dating and states the row's status explicitly** (strengthened
+   2026-09-01 after cross-review): `~/.config/hephaestus/` is **live from this batch onward**, and
+   a later amendment to this row — [mcp.md](mcp.md)'s in particular, which lands fifth — must be
+   written as a delta over that paragraph and must not describe the scope as dormant or as never
+   having existed.
 6. **core-crate.md §10** — the prompt has four layers, and the instructions layer is a chain.
 7. **core-crate.md §13 Q5** — upheld and extended to memory, with hermes' frozen-snapshot as new
    corpus provenance for the same answer.
@@ -828,6 +860,14 @@ visible with the accounting):
    the absence is a result rather than an omission.
 10. **docs/experiments/README.md** — the Memory row's stub becomes §0.1's hypothesis, and gains a
     result block.
+11. **[tools-crate.md](tools-crate.md) §2.1 and §8** — added 2026-09-01 after cross-review; it was
+    missing from this list, and from the plan's closure-task file list, even though §4.1 appends an
+    entry to `catalog()` and §2.1 is the section that rules what `catalog()` is. Two short edits:
+    §2.1 records the appended tool beside todo's entry (and that it takes **no path parameter**,
+    §4.6 — the one thing about it a §2.1 reader would not predict), and §8's heading stops naming
+    a total, gaining a short `memory` subsection that points here rather than restating §4. **A
+    delta in both directions**: todo's amendment to §2.1 lands before it and mcp's lands after it,
+    and no writer restates the list's length or rewrites a predecessor's sentence.
 
 ---
 
@@ -929,7 +969,7 @@ family. This spec adopts it wholesale: the chain of §2, its capped read, and §
 live in `core::instructions`, not in a second module, and this spec's `read_text` **is** skills'
 `read_text(fs, path, cap) -> ReadOutcome` rather than a private capped read of its own. The
 global root is skills' rank 3, `~/.config/hephaestus/` (§2.3 yields on `$HEPH_STATE_DIR`), and
-the home directory is injected as `Option<&Path>` exactly as `RootChain::resolve(cwd, home)`
+the home directory is injected as `Option<&Path>` exactly as `resolve_for_cwd(fs, cwd, home, leaf)`
 takes it — **one injected home field on `Server`, added by whichever spec lands first, not two.**
 
 > **The one carve-out: `project_root(fs, cwd)` — the `.git` ancestor walk — must live in
@@ -939,21 +979,28 @@ takes it — **one injected home field on `Server`, added by whichever spec land
 > reach. `core::instructions` calls it; nothing duplicates it. This is a one-function exception to
 > S2, argued rather than taken.
 
-**And one genuine disagreement, raised rather than absorbed.** skills' rank 0 is
+**And one genuine disagreement, raised rather than absorbed — now ruled.** skills' rank 0 was
 `<cwd>/.hephaestus/skills/`; this spec's memory file is `<project root>/.hephaestus/MEMORY.md`.
-Those are the **same directory name resolved by two different rules**, which is exactly the
+Those were the **same directory name resolved by two different rules**, which is exactly the
 user-visible inconsistency S2 exists to prevent: in a monorepo, a session started in
-`crates/vcs/` would look for skills in `crates/vcs/.hephaestus/` and memory in
+`crates/vcs/` would have looked for skills in `crates/vcs/.hephaestus/` and memory in
 `<repo>/.hephaestus/`.
 
-> **Recommendation for the closure task: skills adopts `project_root` for its three project
-> roots.** §2.3's merge-vs-shadow argument does not rescue skills here — skills shadows, so a
-> *walk* really would be start-dependent — but `project_root` is **not a walk in that sense**: it
-> is a function of the repository, returning the same directory from every cwd inside it. It
-> removes start-dependence rather than adding it, which is the opposite of what skills.md §3.1's
-> "why no walk to the worktree root" paragraph is defending against. If skills declines, the
-> alternative is that memory moves to `<cwd>/.hephaestus/MEMORY.md` and §3.2's "one project, one
-> memory" property is lost. **Either resolution is acceptable; two different answers is not.**
+The argument this spec made for its side: §2.3's merge-vs-shadow argument does not rescue skills
+here — skills shadows, so a *walk* really would be start-dependent — but `project_root` is **not a
+walk in that sense**: it is a function of the repository, returning the same directory from every
+cwd inside it. It removes start-dependence rather than adding it, which is the opposite of what
+skills.md §3.1's "why no walk to the worktree root" paragraph is defending against.
+
+> **RULED 2026-09-01 (revised after cross-review): the project root wins, for both subsystems.**
+> This spec's recommendation was accepted. [skills.md](skills.md) is being revised so its rank-0
+> root resolves through `tools::roots::project_root` — the same function, called from the same
+> place — and this spec's `<project root>/.hephaestus/MEMORY.md` is **unchanged**. `.hephaestus/`
+> therefore names **one directory, resolved one way**, for both subsystems, in a monorepo and out
+> of it. The alternative that was on the table — memory moving to `<cwd>/.hephaestus/MEMORY.md`,
+> losing §3.2's "one project, one memory" property — is closed and is not to be re-proposed.
+> **The item is settled, not deferred: the closure task records the ruling and neither re-opens
+> nor re-argues it.**
 
 **Ask 2 — adopt skills' §4.4 first-turn slot ordering, with memory injections before the
 catalog. → DECLINED, in a way that costs skills nothing and simplifies its table.**
@@ -1044,10 +1091,11 @@ relevant to the choice compaction.md §8.3 hands to skills.
 
 ### 9.3 Todo
 
-- **The seventh-tool collision.** Both this spec and the todo experiment want to be the tool
+- **The last-position collision.** Both this spec and the todo experiment want to be the tool
   after `glob`. design.md 3.3's amendment (§7 item 3) must name whichever lands first and leave
-  room; `tools::catalog()`'s order is part of the cache prefix, so tools are **appended**, never
-  inserted, and the two specs must not both claim the same position.
+  room, and **must state no total and no ordinal**; `tools::catalog()`'s order is part of the
+  cache prefix, so tools are **appended**, never inserted, and the two specs must not both claim
+  the same position.
 - **The read-back asymmetry** (§4.2) is the thing to cross-read: todo state is log-derived and a
   `ToolContext` cannot read the log; memory state is file-derived and a `ToolContext` can read the
   filesystem. If the todo spec solves its read-back problem by adding a field to `ToolContext`,
@@ -1085,14 +1133,25 @@ One live point. [mcp.md](mcp.md) §10 proposes adding `mcp: &'a dyn McpOperation
 the scenario §9.3 asked to be told about. It does **not** weaken §4.2's argument: memory needs no
 field regardless of whether one exists for another reason, and its target still comes from
 `ctx.cwd` alone (§4.6). It does change the *rhetoric* — "no field is added to `ToolContext`"
-becomes "no field is added **for memory**" — and the closure task should make that edit if MCP
-lands first, rather than leaving a sentence that reads as a claim about the struct.
+becomes "no field is added **for memory**".
+
+> **That edit is made, unconditionally, and it is already in §4.2** (revised 2026-09-01 after
+> cross-review). It previously sat behind an "if MCP lands first" condition that **can never
+> fire**: the endorsed order lands MCP **fifth**, after this item, and mcp's plan amends no
+> section of this document. Leaving the conditional in place would have left a sentence that reads
+> as a claim about the struct standing forever, with the thing that was supposed to fix it
+> unreachable. §4.2 now scopes the claim to memory in its own words and names
+> `mcp: &dyn McpOperations` as the field MCP adds.
 
 mcp.md's own note that "*skills and memory touch the Preamble's neighbourhood … but not the tool
-roster*" is **half wrong about this spec and worth correcting there**: memory adds a tool to
-`tools::catalog()` (§4.1), so it does touch the roster, and MCP's own roster arithmetic
-(`mcp_search`, `mcp_call`) should count seven built-ins rather than six if both land. Raised, not
-patched — mcp.md is not this spec's file.
+roster*" is **half wrong about this spec and worth correcting there**: memory appends a tool to
+`tools::catalog()` (§4.1), so it does touch the roster. **The correction mcp.md needs is a
+relative one** (revised 2026-09-01 after cross-review): its roster arithmetic (`mcp_search`,
+`mcp_call`) must count **the built-in roster as it stands when MCP lands — eight under the
+endorsed order**, being v1's six plus todo's entry and memory's, not the six mcp.md assumes and
+not the seven an earlier draft of this paragraph said. Stated relatively on purpose: a literal
+here goes stale the moment the landing order changes. Raised, not patched — mcp.md is not this
+spec's file, and mcp's own plan is being corrected against the same arithmetic.
 
 ### 9.6 Subagents
 
@@ -1210,7 +1269,14 @@ there is nothing for Playwright to click. Recorded as a *result* — the absence
 here is the §6 ruling being true — rather than as a gap.
 
 **Assertions that are not tests of this subsystem but must not be dropped**, re-asserted in the
-closure task: `SurfaceEvent::VARIANTS == 5` and `surface_set_is_closed`; the three version
-constants at 3 / 12 / 2; `JournalEvent::VARIANTS == 30`; `Request::METHODS.len() == 21`;
-`Capability`'s eleven arms; `ErrorData::VARIANTS == 15`. §0.1's whole prediction is a census
-assertion, so the census is the measurement.
+closure task — **every one of them as a delta of zero against a baseline the plan captures before
+Task 1, never as a literal** (rewritten 2026-09-01 after cross-review; this list previously spelled
+out absolutes, which is the exact discipline §7 spends four paragraphs establishing, failing on
+contact with its own siblings): `events::SCHEMA_VERSION`, `protocol::PROTOCOL_VERSION` and
+`server::DB_SCHEMA_VERSION` **unchanged from the captured values**; `JournalEvent::VARIANTS`,
+`Request::METHODS.len()`, `Capability`'s arm count and `ErrorData::VARIANTS` likewise unchanged.
+Three siblings land before this one and two of them move some of these numbers, so any literal
+written here is stale before the plan starts. **The one exception is `SurfaceEvent::VARIANTS == 5`,
+which stays a literal on purpose** — with `surface_set_is_closed` — because it is a standing
+project invariant (CLAUDE.md) rather than a version constant, and no sibling proposes to move it.
+§0.1's whole prediction is a census assertion, so the census is the measurement.

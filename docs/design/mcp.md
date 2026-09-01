@@ -14,7 +14,9 @@ This is that subsystem's spec. It is written the other way round from 2.8's pros
 2.8 and 3.6 to say so honestly.
 
 Parent decision records: **design.md 2.8, 3.6, 1.7** (additions must earn their place), **2.5**
-(the orchestrator owns policy), **2.7** (cache-prefix stability), **3.3** (the six-tool catalog),
+(the orchestrator owns policy), **2.7** (cache-prefix stability), **3.3** (the built-in tool
+catalog — the row cited by identity, not by count, since the todo, memory and subagents items each
+amend it),
 **4.1** (config precedence). Sibling specs, all merged and shipped:
 [tools-crate.md](tools-crate.md) (§1 the no-policy/no-state rule, §2 the `Tool` trait, §3 schema
 authoring, §5 the operations seam — *the* structural precedent for this spec),
@@ -83,8 +85,9 @@ hypothesis. `docs/experiments/README.md`'s stub is the one this spec must answer
 > with none differ in `Preamble.tools` by exactly two entries, and by zero entries once both
 > have MCP enabled — no matter what the servers expose.
 >
-> **Known before starting.** `SCHEMA_VERSION` must bump 3 → 4, which makes every existing local
-> session unresumable (§8). A server that lies about its own tool definitions between two runs
+> **Known before starting.** `SCHEMA_VERSION` must bump by **one** — over whatever value the tree
+> carries when this item runs, not from a literal (§8, revised after cross-review 2026-09-01) —
+> which makes every existing local session unresumable. A server that lies about its own tool definitions between two runs
 > makes re-execution of a logged session diverge, and §2.7 rules that a **non-goal** rather than
 > pretending otherwise. And the model pays one extra round trip — `mcp_search` before
 > `mcp_call` — on its first use of any MCP tool in a session; §2.3 prices that against what it
@@ -259,7 +262,8 @@ fn prompt_snippet(&self) -> &'static str;
 a socket. There are exactly three ways to satisfy that signature with one: `Box::leak` (a
 per-session memory leak, in a daemon that runs for days), a `OnceLock` cache of interned strings
 (interior mutability, which tools-crate.md §1 forbids by name), or **changing the trait to
-`-> &str`** — which would ripple through six tools, the catalog, the snapshot test, and
+`-> &str`** — which would ripple through every tool in the catalog, the catalog itself, the
+snapshot test, and
 `tools-crate.md` §1's claim that "every string this crate puts in front of the model … is a
 compile-time constant."
 
@@ -295,10 +299,17 @@ question not arise.
 | **(b)** Block turn 1 on every configured server's handshake | the conservative reading | **Rejected.** Startup latency proportional to the slowest server, which jcode explicitly rejected ("MCP connection is deliberately not blocking the first turn"), and which §5.1 gets for free by being lazy instead |
 | **(c)** Never enumerate them into the Preamble at all | claude-code, codex, jcode's `auto` mode, hermes | **Taken.** §2.2 |
 
-> There is **no** late registration, because there is no registration. `Preamble.tools` is
-> `[read, write, edit, bash, grep, glob]` or `[read, write, edit, bash, grep, glob, mcp_search,
-> mcp_call]`, and which of the two is a function of the config file, evaluated before
+> There is **no** late registration, because there is no registration. `Preamble.tools` is the
+> built-in catalog, or the built-in catalog **plus exactly `mcp_search` and `mcp_call`, appended
+> last** — and which of the two is a function of the config file, evaluated before
 > `author_preamble` runs.
+
+*Revised after cross-review, 2026-09-01: this ruling enumerated the two lists as
+`[read, write, edit, bash, grep, glob]` and that list plus two. The built-in roster is not this
+spec's to enumerate — the todo and memory items each append one to it — and the ruling was never
+about its length. **The delta of exactly two, whatever the servers expose**, is the ruling; under
+the endorsed landing order the two lists are eight and ten entries long, which is derived and is
+nobody's assertion.*
 
 ### 2.5 The seam, and the two tools, exactly
 
@@ -346,10 +357,17 @@ private `Args`, a `prompt_snippet`, and two renderers:
 | `mcp_call` | `server: string`, `tool: string`, `args: object` | The server's `CallToolResult` content, mapped into text. `isError: true` becomes `ToolFailure::failed` carrying the server's message verbatim — "the tool ran and could not do the job", tools-crate.md §8's own rule |
 
 **Catalog order.** tools-crate.md §2.1: `catalog()`'s order "is part of the cache prefix … fixed
-here and asserted by the snapshot test, so it cannot drift silently." `catalog()` keeps returning
-exactly the six. A second constructor, `catalog_with(features)`, appends `mcp_search` then
-`mcp_call` **after `glob`, never interleaved**, and the snapshot test gains a second golden for
-the with-MCP catalog.
+here and asserted by the snapshot test, so it cannot drift silently." **`catalog()` is unchanged by
+this spec** — it returns exactly the built-ins it already returned, in exactly that order, and this
+spec adds none and reorders none. A second constructor, `catalog_with(features)`, appends
+`mcp_search` then `mcp_call` **after the last built-in, never interleaved**, and the snapshot test
+gains a second golden for the with-MCP catalog.
+
+*Revised after cross-review, 2026-09-01: this read "`catalog()` keeps returning exactly the six"
+and "after `glob`". Both were true at `4ef28f1` and are false once the todo and memory items land
+their own built-ins ahead of this one — `glob` is no longer last. Appending after the last entry is
+the ruling, and it is todo.md's own argument for its own position: appending is the only place that
+leaves every existing tool's prefix contribution unchanged.*
 
 **One list, and one reader.** The `Preamble` and the `Agent` must be built from the same call, and
 today they are not — `finish_create_session` reads `hephaestus_core::catalog()` while
@@ -386,7 +404,7 @@ Why each half:
   model is permitted to send to a server that may legitimately accept extra keys, and it would
   make the harness responsible for a rejection the server never asked for. That is exactly the
   "might change what the model actually receives from what the server intended" failure Q4 names,
-  and the fact that our own six tools all set it is a statement about tools *we* author, not a
+  and the fact that our own built-in tools all set it is a statement about tools *we* author, not a
   rule we may impose on somebody else's API.
 - **Nothing is validated** because nothing downstream depends on validity. A malformed schema
   produces a malformed call, which produces the server's own error, which the model recovers
@@ -595,13 +613,21 @@ divergences are raised as amendments (§9.3) rather than committed silently.
   is that the file already exists; a TOML translation of a JSON schema that three peer harnesses
   deliberately share would be a format only this harness can read, for a subsystem whose only
   purpose is speaking somebody else's protocol.
-- **`$HEPH_STATE_DIR`, not `~/.config/hephaestus/`**, because 4.1's stated path has never existed
-  in this codebase. `crates/cli/src/main.rs` resolves `$HEPH_STATE_DIR` (default `~/.hephaestus`)
-  and `gateway`'s registry has lived under it since gui.md §3.4. Adding a *second* user-scope
-  root for one file would be inventing the divergence rather than recording it. **4.1 has been
-  stale about this since `gateway` landed**, which makes it the second design.md row this
-  research wave has found stale in the same way diffs-plan.md Amendment 5 found 4.2's crate list
-  stale.
+- **`$HEPH_STATE_DIR`, not `~/.config/hephaestus/`** — a *state directory vs. config directory*
+  distinction, not a claim that 4.1's path does not exist. *(Revised after cross-review,
+  2026-09-01: this bullet said "4.1's stated path has never existed in this codebase" and called
+  the row "the second design.md row this research wave has found stale". Both are withdrawn.
+  [skills.md](skills.md) §3.1 and [memory.md](memory.md) §2.3 settle the question on the merits and
+  activate the row — skills under `~/.config/hephaestus/skills/`, memory reading
+  `~/.config/hephaestus/AGENTS.md` — ahead of this item, so the scope is live when this spec lands
+  and re-finding it stale would be a duplicate rather than a pattern.)* The argument that survives
+  is the one that was always the real one: `crates/cli/src/main.rs` resolves `$HEPH_STATE_DIR`
+  (default `~/.hephaestus`) as the daemon's **runtime state** root, and `gateway`'s registry has
+  lived under it since gui.md §3.4. `mcp.json` is machine-adjacent daemon-read configuration that
+  belongs beside the registry and the approval pin store (§6.4), and putting it under the
+  user-authored-content root would put a file naming which third-party processes may run in the
+  directory whose whole argument is that the daemon does not own it. The two directories have
+  different owners, which skills.md §3.1 argues at length and this spec adopts.
 - **`./.mcp.json`, not `.hephaestus/mcp.json`**, for the interop reason above. The project scope
   is the one an existing repository already has.
 
@@ -934,14 +960,22 @@ interesting part.
 
 Following protocol-amendments-gui.md §6's table shape and its one-bump-per-commit rule.
 
-| Constant | Today | After | Cost of the bump |
-|---|---|---|---|
-| `events::SCHEMA_VERSION` | 3 | **4** | Every existing session refuses `session/resume` with `-32002`. Purely additive (one new variant), so a v3 body decodes fine under v4 types — the same standing the image and diff bumps had, and the same inherited gap (§13 Q8, protocol-amendments-gui.md Q11) |
-| `protocol::PROTOCOL_VERSION` | 12 | **13** | One bump, not two: the event rides the wire inside `EventBody`, and **no method, notification, capability or error variant is added**, so there is no second vocabulary commit to bump for |
-| `server::DB_SCHEMA_VERSION` | 2 | **2 — unchanged** | Nothing is stored in SQLite. The approval store is a plain file (§6.4) |
+**Deltas, not absolutes** *(revised after cross-review, 2026-09-01)*. This table read
+"Today 3 → After 4" and "12 → 13". Those were the values at `4ef28f1`. Four capability items land
+ahead of this one and three of them move these constants, so **what this spec rules is the delta**;
+the absolutes in the third column are *derived* from the endorsed landing order
+(compaction → todo → skills → memory → MCP → subagents) for orientation only, and no test asserts
+one.
 
-**The one new `JournalEvent` variant — the 31st** (`VARIANTS` 30 → 31, `NAMES` gains
-`"mcp_server_observed"` in declaration order):
+| Constant | This spec's delta | Derived, endorsed order | Cost of the bump |
+|---|---|---|---|
+| `events::SCHEMA_VERSION` | **+1** | 5 → 6 | Every existing session refuses `session/resume` with `-32002`. Purely additive (one new variant), so an older body decodes fine under the newer types — the same standing the image and diff bumps had, and the same inherited gap (§13 Q8, protocol-amendments-gui.md Q11) |
+| `protocol::PROTOCOL_VERSION` | **+1** | 15 → 16 | One bump, not two: the event rides the wire inside `EventBody`, and **no method, notification, capability or error variant is added**, so there is no second vocabulary commit to bump for |
+| `server::DB_SCHEMA_VERSION` | **+0** | 2, unchanged | Nothing is stored in SQLite. The approval store is a plain file (§6.4) |
+
+**The one new `JournalEvent` variant** (`VARIANTS` **+1**, `NAMES` gains
+`"mcp_server_observed"` in declaration order — the 34th under the endorsed order, *derived*, since
+the todo item appends one variant and the skills item two ahead of this spec):
 
 ```rust
 /// What one MCP server was, and what it answered, the first time a session touched it —
@@ -979,8 +1013,15 @@ move, re-asserted in the closure task exactly as diffs.md's own measurement did 
 
 ### 8.2 Why no method, no notification, no capability
 
-`Request::METHODS` stays **21**; `Notification::METHODS` stays **3**; `Capability` stays **11**
-arms; `ErrorData::VARIANTS` stays **15**.
+**This spec's delta to all four is zero**: `Request::METHODS` **+0**, `Notification::METHODS`
+**+0**, `Capability`'s arm count **+0**, `ErrorData::VARIANTS` **+0** — whatever values the tree
+carries when it lands.
+
+*Revised after cross-review, 2026-09-01: this read "stays 21 / stays 3 / stays 11 arms / stays 15".
+Those literals are true at `4ef28f1` and false on the tree this spec lands on — the skills item
+adds `Request::ListSkills`, `Capability::Skills` and two `ErrorData` variants ahead of it. Derived
+under the endorsed order: 22, 3, 12, 17 — and this spec leaves every one of them exactly where it
+found it, which was always the claim.*
 
 An `mcp/status` method is the obvious thing to add and is deliberately not added. diffs.md §5.1
 made the same call for the same reason and it held: the live half rides `stream/event` because a
@@ -997,7 +1038,8 @@ worth having written down.
 
 ### 8.3 Everything downstream of the vocabulary change
 
-- `JournalEvent::VARIANTS` 30 → 31; `NAMES` gains `"mcp_server_observed"`.
+- `JournalEvent::VARIANTS` **+1**; `NAMES` gains `"mcp_server_observed"` (34 under the endorsed
+  order, *derived*).
 - `ts-rs` regeneration under `web/src/wire/generated/`, the drift test in
   `crates/protocol/tests/`, and `web/src/wire/kinds.ts`'s runtime census.
 - `web/`'s `JournalEvent` total record gains one key (a `tsc` error until someone names it).
@@ -1013,7 +1055,8 @@ worth having written down.
 - `scripts/check_boundaries.py`: `ALLOWED["mcp"] = {"events"}`,
   `EXTERNAL["mcp"] = {"serde", "serde_json", "ureq"}`, `ALLOWED["server"]` gains `"mcp"`.
 - `CLAUDE.md`'s crate table gains an `mcp` row and `server`'s "May depend on" cell gains it;
-  **design.md 4.2's crate count moves eleven → twelve** and 4.1 is amended (§9.3).
+  **design.md 4.2's crate count moves by +1** — eleven → twelve under the endorsed landing order,
+  *derived*, since no sibling in this wave adds a crate — and 4.1 is amended (§9.3).
 
 ---
 
@@ -1087,27 +1130,52 @@ Applied by the plan's closure task, listed here so they are decided rather than 
 > API today and none is specced; the first one will be defined by hooks, whose needs MCP cannot
 > express.*
 
-**C. design.md 4.1's Choice cell** gains, per §4.3:
+**C. design.md 4.1's Choice cell** gains, per §4.3 — **appended after the memory item's
+"*Activated 2026-09-01, from two directions*" paragraph, as a delta over it**
+*(revised after cross-review, 2026-09-01)*:
 
-> *Amended 2026-09-01, [mcp.md](design/mcp.md) §4.3. Two corrections. (i) The user scope has been
-> `$HEPH_STATE_DIR` (default `~/.hephaestus`) since gui.md §3.4 gave `gateway` its registry, not
-> `~/.config/hephaestus/`; this row has been stale about that since. (ii) MCP servers are
-> configured in **`.mcp.json`**, not TOML, and at the project root rather than under
-> `.hephaestus/` — because the file's entire value is that it already exists in users'
-> repositories and three peer harnesses deliberately share claude-code's schema. Format
-> uniformity loses to interoperability exactly once, for exactly this file.*
+> *Amended 2026-09-01, [mcp.md](design/mcp.md) §4.3, extending the activation note above. (i) The
+> global config directory this row names is live and is `~/.config/hephaestus/`. `$HEPH_STATE_DIR`
+> (`~/.hephaestus`) is a **different** directory with a different owner — daemon runtime state,
+> whose contents the daemon rewrites — which is why `mcp.json`'s user scope is
+> `$HEPH_STATE_DIR/mcp.json`, sitting beside `gateway`'s registry and the approval pin store as
+> daemon-read machine state, while user-authored content stays under `~/.config/hephaestus/`.
+> Naming both is the point: this row governs one of them. (ii) MCP servers are configured in
+> **`.mcp.json`**, not TOML, and at the project root rather than under `.hephaestus/` — because the
+> file's entire value is that it already exists in users' repositories and three peer harnesses
+> deliberately share claude-code's schema. Format uniformity loses to interoperability exactly
+> once, for exactly this file.*
 
-**D. design.md 4.2's crate list** goes eleven → twelve, gaining
+*What this amendment used to say, and why it changed: it claimed the `~/.config/hephaestus/` user
+scope "has never existed" and that this row "has been stale about that since" `gateway` landed.
+True at `4ef28f1`; false on the tree this spec lands on. [memory.md](memory.md) §2.3 and
+[skills.md](skills.md) §3.1 settle the question on the merits and **activate** the row ahead of
+this item — skills implementing the global half, memory the project half — so this spec's
+contribution is a clarification of which directory is which, not a denial that either exists.
+§4.3's second bullet is reworded to match.*
+
+**D. design.md 4.2's crate list** grows by **+1** (eleven → twelve under the endorsed landing
+order, *derived* — no sibling in this wave adds a crate; the closure task reads the cell's current
+number rather than assuming eleven), gaining
 `mcp` (the MCP client, mcp.md §1.1) — the same edit diffs-plan.md Amendment 5 made for `vcs`,
 in the sentence that amendment rewrote.
 
 **E. design.md 3.3's tool catalog row** gains:
 
-> *Amended 2026-09-01, [mcp.md](design/mcp.md) §2.2. Still six tools by default. A session with
-> at least one configured MCP server advertises **eight** — the six plus `mcp_search` and
-> `mcp_call` — and never more, no matter how many servers or how many tools they expose. "no web
-> (arrives via extension protocol)" is now literally reachable: a web-fetch MCP server is a
-> `.mcp.json` entry, and design.md 3.3's refusal to build one into the catalog stands unweakened.*
+> *Amended 2026-09-01, [mcp.md](design/mcp.md) §2.2, **appending to whatever this cell's built-in
+> roster has grown to rather than restating a count**. MCP adds **exactly two entries and never
+> more**: a session with at least one configured MCP server advertises the built-ins plus
+> `mcp_search` and `mcp_call`, no matter how many servers are configured or how many tools they
+> expose. (Under the endorsed landing order that is eight without MCP and ten with it — *derived*,
+> since the todo and memory items each append a built-in ahead of this one, and subagents' `task`
+> is `core`-owned and counted by that row's own amendment.) "no web (arrives via extension
+> protocol)" is now literally reachable: a web-fetch MCP server is a `.mcp.json` entry, and
+> design.md 3.3's refusal to build one into the catalog stands unweakened.*
+
+*Revised after cross-review, 2026-09-01: this amendment opened "Still six tools by default …
+advertises **eight**". Both counts are wrong on the tree this spec lands on, and the sentence
+would also have overwritten the todo item's own replacement text for this cell — which
+todo-plan.md deliberately wrote "to survive either landing order". The delta is the amendment.*
 
 **F. `docs/experiments/README.md`'s "Extension protocol + MCP" row.** Its hypothesis —
 *"One subprocess/RPC contract can serve tools, hooks, and MCP servers without per-surface special
@@ -1127,16 +1195,38 @@ shared file below is the closure task's to touch.**
 
 | Shared seam | This spec's need | Subagents' need | Ruling |
 |---|---|---|---|
-| **The catalog, and the one site that reads it** | appends `mcp_search`, `mcp_call` after `glob`, config-gated | appends a config-gated `task` tool, from `core` | **Settled by [subagents.md](subagents.md) §8.4(a), §12.1, and adopted here.** `AgentIngredients::catalog()` — a defaulted trait method returning `hephaestus_core::catalog()` — becomes the **single** site the `Preamble` and the `Agent` both read, repairing a latent drift that predates both specs (today `finish_create_session` and `dispatch_submit_turn` read the catalog at two sites that agree by coincidence). **MCP's conditional tools reach the catalog through that method and no other path** — subagents.md §12.1's stated precondition, honoured. Within it, one fixed declaration order for every conditional tool: `mcp_search`, `mcp_call`, `task`. Their Preamble-tools-equal-Agent-tools test is run by this plan too |
+| **The catalog, and the one site that reads it** | appends `mcp_search`, `mcp_call` after `glob`, config-gated | appends a config-gated `task` tool, from `core` | **Settled by [subagents.md](subagents.md) §8.4(a), §12.1, and adopted here.** `AgentIngredients::catalog()` — a defaulted trait method returning `hephaestus_core::catalog()` — becomes the **single** site the `Preamble` and the `Agent` both read, repairing a latent drift that predates both specs (today `finish_create_session` and `dispatch_submit_turn` read the catalog at two sites that agree by coincidence). **MCP's conditional tools reach the catalog through that method and no other path** — subagents.md §12.1's stated precondition, honoured. **This spec lands the method** (it is fifth in the endorsed order, subagents sixth) and subagents extends it; the two conditions compose, and after both the method returns the built-ins plus the MCP proxy pair when servers are configured plus `task` when subagents are enabled. `catalog_with`'s declaration order is `mcp_search`, `mcp_call`, appended after the last built-in — **`task` is not in it**, because it is `core`-owned and never passes through `crates/tools` at all *(revised after cross-review, 2026-09-01: this row reserved a third `catalog_with` slot for `task` and hedged on who lands the method; subagents.md §12.1 and subagents-plan.md Task 6 settle both)*. Their Preamble-tools-equal-Agent-tools test is run by this plan too |
 | **`ToolContext`'s field set** | `mcp: &'a dyn McpOperations` | plausibly a seam to spawn a child session from inside a tool | Both are `*Operations`-family traits defined in `tools`, implemented above. Adding two fields is fine; adding two *mechanisms* is not |
 | **`AllowlistPolicy`'s special-cased names** — one today (`BASH_TOOL_NAME`) | `mcp_search`, `mcp_call` → `Ask` (§6.2) | none — subagents.md §5.3 wraps rather than names, and its `NoAsk` decorator "names no concrete `Policy`" | One `AllowlistPolicy`, arms that compose. A second `impl Policy` per capability is the fork design.md 2.5 exists to prevent. **The obligation this spec takes on in return** (subagents.md §12.1 contract 2): `Policy` stays `Box<dyn Policy>`-shaped and wrappable. It does — `AllowlistPolicy` holds its `Arc<dyn McpApprovals>` as a private field and is still returned as a `Box<dyn Policy>` |
 | **`Policy::remember` and the pin store** (§6.5) — the workspace's first rule store | writes `(server, tool-definition)` pins | subagents' dossier Q3 asks whether a child inherits the parent's policy; a pin store is where an inherited grant would live | **This spec builds it** (defaulted no-op method, `server`-owned `0600` file). Subagents and the permission-policies experiment are its second and third users, not its co-authors |
-| **`JournalEvent`'s `child_spawned` / `child_settled`** | none | its own | Already in `NAMES` (variants 28 and 29). This spec's variant is the 31st and does not collide |
+| **`JournalEvent`'s `child_spawned` / `child_settled`** | none | its own | Already in `NAMES` before this wave began. This spec appends **one** variant at the end of the list, whatever its length by then, so it cannot collide with a sibling's — the census is a delta on every item's side *(revised after cross-review, 2026-09-01: this said "the 31st")* |
 | **A child session's MCP access** | — | its §5.3, §12.1 contract 3 | **Answered by subagents.md, in the safe direction, and this spec adopts the answer.** A child inherits the parent's whole catalog (so it *has* `mcp_search`/`mcp_call`) wrapped in `NoAsk`, which maps `Ask → Deny` carrying the summary verbatim. Composed with §6.2's table: **every unpinned MCP call in a child is denied, with the reason the human would have seen.** The residual — a *pinned* `(server, tool)` is `Allow` and therefore reachable by a child with no human in the loop — is real, is the correct reading of a pin ("this definition may run"), and is stated rather than discovered (§13 Q7). Note this is the **opposite** composition to codex's, which shares MCP by `Arc` *and* hard-codes delegate approval to `Never` |
 
-Skills and memory touch the Preamble's *neighbourhood* (design.md 2.7's append-only user
-messages) but not the tool roster, so they share nothing structural with this spec beyond the
-rule that dynamic content never rewrites the prefix — which §2.2 obeys by construction.
+**The other three siblings, corrected** *(revised after cross-review, 2026-09-01)*. This paragraph
+read "skills and memory touch the Preamble's *neighbourhood* … but not the tool roster." That is
+right about skills and **wrong about memory**, and it omitted the todo item entirely.
+
+- **todo** appends a built-in (`todo`) to `catalog()` and lands **before** this spec. Its
+  todo-plan.md Task 3 amends tools-crate.md §2.1 for its own position.
+- **memory** appends a built-in (`memory`) to `catalog()` and also lands before this spec
+  (memory-plan.md Task 7, "the seventh catalog entry"). Memory's own plan raises this paragraph as
+  half wrong in its cross-check table, and this is the correction.
+- **skills** genuinely does not touch the roster — skills-plan.md Global Constraint 7, "no new
+  tool" — and shares only the Preamble's neighbourhood.
+
+The consequence for this spec is arithmetic, not structure: **the base catalog is longer than six
+when this spec lands, and §2.2's ruling was never about its length** — MCP adds exactly two
+conditional entries, appended last, and the built-ins' order and prefix contribution are untouched.
+What all three share with this spec is the rule that dynamic content never rewrites the prefix,
+which §2.2 obeys by construction.
+
+Two further non-collisions worth naming, since both siblings land first. **Skills takes a second
+`Server::handle` purity exception and rewrites CLAUDE.md's paragraph into an enumerated list**
+(skills.md §5.2, §13 Amendment 3); this spec's pool IO **appends one entry** to that list rather
+than arguing the invariant again. **Memory's §4.2 argues "no field is added to `ToolContext`"**;
+§2.5 here adds the struct's first field, and memory's own plan carries the reword ("no field is
+added *for memory*") — it is memory's sentence, applied by memory's closure task ahead of this
+spec, and this spec touches `memory.md` by zero lines.
 
 ---
 
@@ -1167,10 +1257,13 @@ issues a real `mcp_search` then a real `mcp_call` against the fixture, and:
 - `AllowAlways` writes a pin, and the *next* call is `Allow` with no `ApprovalRequested`;
 - mutating the fixture's schema and calling again produces a fresh `ApprovalRequested` **and** an
   `McpServerObserved` whose `pinned != observed` — the §6.3 property, as a test;
-- a session with no `.mcp.json` produces a `Preamble` with exactly **six** tools, byte-identical
-  to the pre-change golden;
-- a session with three configured servers produces a `Preamble` with exactly **eight**, whatever
-  those servers expose — §0.1's measurement (4);
+- a session with no `.mcp.json` produces a `Preamble` carrying exactly the **base** catalog,
+  byte-identical to the golden in the tree this item lands on;
+- a session with three configured servers produces a `Preamble` carrying **exactly two more
+  entries, appended last** — the same two, whatever those servers expose. §0.1's measurement (4),
+  and it is a *difference*, never a total *(revised after cross-review, 2026-09-01: these two rows
+  read "exactly six" and "exactly eight"; the todo and memory items each append a built-in first,
+  making the pair eight and ten under the endorsed order, derived)*;
 - a configured-but-dead server produces `mcp_search` output naming it and its reason, and the
   turn completes.
 
@@ -1199,8 +1292,14 @@ than a claim about a call graph.
 }
 ```
 
-`LINEAR_TOKEN` is unset in the daemon's environment. The session's `Preamble` carries **eight**
-tools; no server has been contacted, and no child exists.
+`LINEAR_TOKEN` is unset in the daemon's environment. The session's `Preamble` carries the built-in
+catalog **plus exactly two**; no server has been contacted, and no child exists.
+
+*The trace below shows the six built-ins this spec was written against, for legibility. It is
+illustrative, not a census: by the time this item lands, the todo and memory items have each
+appended one built-in, so the real list is longer at both ends of the `mcp_search`/`mcp_call` pair.
+The point of the trace is the **delta of two and the ordering**, both of which are unaffected
+(revised after cross-review, 2026-09-01).*
 
 ```
  …   Surface(Preamble { tools: [read, write, edit, bash, grep, glob, mcp_search, mcp_call] })

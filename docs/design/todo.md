@@ -10,7 +10,7 @@ expects the tool to be **removed**.
 
 Parent decision records: **[design.md](../design.md)** — 1.7 (additions must earn their place,
 citing this exact removal), 2.5 (the orchestrator choke point), 2.7 (cache-prefix stability, and
-the append-only user-message rule for all dynamic content), 3.3 (the six-tool catalog), 3.4
+the append-only user-message rule for all dynamic content), 3.3 (the tool catalog), 3.4
 (oversized output). Form precedent, and the closest structural one: **[diffs.md](diffs.md)** —
 §4 (a `JournalEvent` mirror of state the UI needs), §4.3 (the sixth-surface-variant check), §7
 (version accounting). Sibling specs: [tools-crate.md](tools-crate.md) (§1 the stateless-tool
@@ -105,12 +105,16 @@ and the experiment exists to see whether the evidence overturns that.
 > null is the default and the tool is not free.
 >
 > **Known before starting, and each is a real cost.**
-> - **`SCHEMA_VERSION` must bump (3 → 4)**, which makes every existing local session unresumable
->   (§7). Paid four times already in this repo; this is the fifth.
-> - **Removal costs a second bump (4 → 5)** and a second session invalidation. This is stated
->   *before* the experiment runs, because the deepagents precedent says removal is the likely
->   outcome and a cost discovered at removal time would be a cost this section failed to name.
-> - **The tool catalog goes 6 → 7, which is a cache-prefix fact.** `CacheBreakReason::
+> - **`SCHEMA_VERSION` must bump — `+1`, current+1 at the time this lands** (§7 states the delta;
+>   the absolute is read off the tree, never written in advance). It makes every existing local
+>   session unresumable. Paid four times already in this repo; this is the fifth.
+> - **Removal costs a second `+1`** and a second session invalidation. This is stated *before* the
+>   experiment runs, because the deepagents precedent says removal is the likely outcome and a cost
+>   discovered at removal time would be a cost this section failed to name.
+> - **The tool catalog grows by one appended entry, which is a cache-prefix fact.**
+>   (Derived, as of 2026-09-01: 6 → 7. §1.4 rules the position "last", not an ordinal, and three
+>   sibling specs append to the same catalog, so the count is the census test's to hold and not
+>   this section's.) `CacheBreakReason::
 >   ToolCatalogChanged` already exists in `crates/events/src/metrics.rs` for exactly this. Within
 >   a session the preamble is frozen, so nothing breaks mid-session; across builds every session
 >   started before the change has a different prefix, and the instrumentation says so.
@@ -421,7 +425,8 @@ construction**, which is what makes it the correct source for §5's re-injection
 
 ### 4.2 The variant, and the types
 
-The 31st variant (`JournalEvent::VARIANTS` 30 → 31), in `crates/events/src/journal.rs`:
+One added variant (`JournalEvent::VARIANTS` **current+1**; derived as of 2026-09-01, 30 → 31), in
+`crates/events/src/journal.rs`:
 
 ```rust
 /// The todo list as the `todo` tool ACCEPTED it (docs/design/todo.md §4). Appended by `core`
@@ -539,10 +544,13 @@ is the same shape at a larger scale), because a scan over `EventLog` needs `Even
 `events` already owns `TodoItem`. It is a pure function with no clock, no IO and no allocation
 beyond the borrow.
 
-**One seam finding, which belongs to a sibling spec and is raised rather than resolved.**
+**One seam finding, raised here and since resolved by the sibling it was raised to.**
 `EventSink` — `core`'s only view of the log — exposes `append`, `append_batch`, `context()` and
-`blobs()`. **There is no raw-event read.** So `core` cannot call `latest_todo_list` today. That is
-not a defect of this spec; it is a constraint on §5's caller, and §5.4 states both ways out.
+`blobs()`. **There is no raw-event read.** So `core` cannot call `latest_todo_list`. That is not a
+defect of this spec; it is a constraint on §5's caller. **Resolved 2026-09-01:** compaction put the
+hook's *implementation* in `server`, where the log is already reachable through the turn-scoped
+store share, so `EventSink` is not widened for todo at all and this constraint costs this spec
+nothing (compaction.md §8.1; §5.4 has the settled version).
 
 ---
 
@@ -613,25 +621,54 @@ todo list accepted — 3 items (1 completed, 1 in progress, 1 pending)
 | Every item is `Completed` or `Cancelled` | Append nothing. There is no outstanding work to remember, and this is opencode's own auto-hide rule applied to tokens instead of pixels |
 | Otherwise | Append exactly one message |
 
-### 5.4 Who calls it — a named cross-capability dependency
+### 5.4 Who calls it — the dependency, and how it was settled
+
+*(Revised after cross-review, 2026-09-01. This section originally offered compaction two homes for
+the hook and deferred the choice. Compaction has since been specified and ordered **ahead of** this
+item, and it took the decision. What follows is the settled answer, not an open question — and the
+open version of it is preserved below only as the record of what was asked.)*
 
 **This spec owns the text, the shape, the skip conditions and the derivation. It does not own the
-hook.** Compaction is unbuilt: `JournalEvent::CompactionStarted`/`Completed`/`Rejected` exist in
-the vocabulary but nothing in `crates/core` or `crates/server` constructs one, and
-`Capability::Compaction` is served in neither construction split (CLAUDE.md). The compaction
-architect owns the hook's name, its position and its ownership.
+hook — and it no longer needs to, because the hook exists before this item lands.**
 
-Two possible homes, and the choice changes this spec's cost:
+> **Settled: `core::compaction::CompactionHooks::after`, implemented in `server` by
+> `ServerCompactionHooks`, which `dispatch_submit_turn` hands to the `Agent` alongside
+> `LiveControls` and `ChannelApprover` (compaction.md §8.1).** The trait is `core`'s; the
+> implementation is `server`'s and carries the same turn-scoped `Rc<RefCell<SessionStore>>` share
+> those two already carry, so it can read the log's journal events — `TodoUpdated` included —
+> **without `core` gaining that ability and without `EventSink` growing a raw-event read.**
 
-| If the hook lives in… | What it costs this spec |
+**This spec's one request was honoured literally.** §4.5 asked that `EventSink` not be widened for
+todo's sake; it was not. `EventSink` grows exactly one method in the compaction spec and it returns
+a `ModelContext`, for compaction's own reasons (compaction.md §4.5).
+
+**What each side ships, so neither defers to the other.** The failure this ruling repairs is a real
+one caught in review: both plans had named the other as the owner of the `after` body, leaving the
+trait with zero implementors and this section's builder shipping dead.
+
+| Side | Ships |
 |---|---|
-| **`server`** (which holds the `EventLog` and already scans it backward for `WorkspaceSnapshotted`) | **Nothing.** `latest_todo_list` is callable directly; the re-injection is one `append` through the same `notify_subscribers` path `log/append` uses |
-| **`core`** (inside the turn loop, where a mid-turn compaction would have to run) | **A seam question `core` cannot answer alone** — `EventSink` has no raw-event read (§4.5). The compaction spec must decide whether it adds one, or whether the caller passes the derived list in. **This spec's request: do not widen `EventSink` for todo.** If the hook needs it, it needs it for compaction's own reasons and should be argued there |
+| **compaction** (lands first) | `CompactionHooks` and `NoHooks` in `core`; **`ServerCompactionHooks` in `server`, wired in by `dispatch_submit_turn`**, with an initially trivial `after` body — a real, reachable, tested wiring point |
+| **this item** (lands second) | `todo_reinjection` in `events`, and the **extension of that existing `after` body** to call it: read the log through the store share, append one `UserMessage { origin: Synthetic }` at the hook's `at` step and `first_free_slot`, return `first_free_slot + 1` |
 
-Ruled here, so the dependency is one-directional: **whichever home compaction chooses, the
-re-injection is one `UserMessage` append built by a function this spec owns, and the compaction
-spec chooses only *when* to call it.** If compaction never ships, door (b) never fires and the
-tool degrades to door (a) alone — which is exactly where opencode and claude-code are today.
+`at` is the step **following** the shadowed range, never one inside it —
+`AppendIntoShadowedRange` rejects an append inside it permanently. The return value is the next
+free `Lane::Prelude` slot, which is what lets a second consumer compose in the same pass;
+[skills.md](skills.md) §11.2's catalog re-append is that consumer and arrives after this item
+(compaction.md §8.3). Whichever of the two lands second **extends the body and uses the slot
+accounting** — it does not add a second hook mechanism, which compaction.md §8.5 refuses outright.
+
+**One thing is still compaction's and is not settled here:** whether the compactor recognises
+`TODO_REINJECTION_HEADER` and skips re-summarizing that block — hermes's second half, and the
+reason §5.3 makes the constant `pub`. This spec publishes the constant; it does not require the
+skip.
+
+*The original open question, kept for the record:* the two candidate homes were `server` (free for
+this spec — `latest_todo_list` callable directly) and `core` (which would have needed a raw-event
+read on `EventSink` this spec asked not to add). Compaction chose **neither and both**: the trait in
+`core`, the implementation in `server`. Door (b) therefore fires from the day this item lands, and
+this spec does **not** degrade to door (a) alone — the position opencode and claude-code are still
+in, and which earlier drafts of this section named as the likely outcome.
 
 ### 5.5 Copies do not accumulate — the property, and its test
 
@@ -660,8 +697,10 @@ with a range that excludes prior re-injections, that test fails and the two spec
 
 diffs needed `turn/diff` because the diff *text* is derived on demand from two object ids and is
 too large to log. The todo list is small, bounded (§2.5), and **already in the event body**. There
-is nothing to fetch. `Request::METHODS` stays **21**, `Notification::METHODS` stays **3**,
-`Capability` stays at **11** arms, `ErrorData::VARIANTS` stays **15**, and
+is nothing to fetch. `Request::METHODS`, `Notification::METHODS`, `Capability`'s arm count and
+`ErrorData::VARIANTS` are each **unchanged by this item** — the binding claim is the zero delta,
+and the absolutes (21 / 3 / 11 / 15) are this spec's dated reading of 2026-09-01, derived rather
+than predicted, because siblings land on either side of this one. And
 `web/src/runtime/methods.ts`'s `SLOT_BOUND`/`CONTROL`/`NEVER` partition is untouched — no method
 to bucket.
 
@@ -755,17 +794,19 @@ established for diffs, so the absence stays a reviewed decision rather than drif
 ## 7. Version accounting
 
 **Stated relatively, not absolutely, and deliberately so** — protocol-amendments-gui.md §6.2's
-own rule. Three sibling specs (this one, [memory.md](memory.md), [skills.md](skills.md)) are being
-written concurrently and **each predicts a bump of the same two constants**. Whichever lands
-second sees a different "today". The absolute values below are this spec's reading of the tree on
-2026-09-01 (`SCHEMA_VERSION` 3, `PROTOCOL_VERSION` 12, `DB_SCHEMA_VERSION` 2); the binding
-prediction is the **delta**.
+own rule. Sibling specs ([compaction.md](compaction.md), [memory.md](memory.md),
+[skills.md](skills.md)) move the same two constants, and **compaction lands before this item in the
+endorsed order**. Whichever lands later sees a different "today". **The binding prediction is the
+delta in the middle column. The right-hand column is a dated derivation and nothing may be built
+against it** — in particular, compaction takes `PROTOCOL_VERSION` to current+1 on its own before
+this item runs, so the "12 → 13" below was already stale when it was written *(noted after
+cross-review, 2026-09-01)*.
 
-| Constant | Delta | Today → after (as of 2026-09-01) | Cost of the bump |
+| Constant | Delta — **binding** | Derived, as of 2026-09-01 — **not binding** | Cost of the bump |
 |---|---|---|---|
-| `events::SCHEMA_VERSION` | **+1** | 3 → **4** | Every existing session refuses `session/resume` with `-32002`. The delta is purely additive (one variant), so an older body decodes fine under the new types — the **third consecutive** additive bump relying on the ungated `log/events`/`stream/subscribe` gap (§11 Q7, inherited from diffs.md Q9 and protocol-amendments-gui.md Q11) |
-| `protocol::PROTOCOL_VERSION` | **+1 — one bump, not two** | 12 → **13** | `Event` rides the wire, so an event-vocabulary change is a protocol change. Diffs paid **two** because its method landed in a separate commit from its event; this item has **no method** (§6.1), so the vocabulary commit is the only one that changes the wire |
-| `server::DB_SCHEMA_VERSION` | **0** | 2 → **2** | Nothing is stored in SQLite. This is the ruling opencode's `TodoTable` did not take, and it is worth naming as the win it is |
+| `events::SCHEMA_VERSION` | **current+1 at the time this lands** | 3 → 4 | Every existing session refuses `session/resume` with `-32002`. The delta is purely additive (one variant), so an older body decodes fine under the new types — the **third consecutive** additive bump relying on the ungated `log/events`/`stream/subscribe` gap (§11 Q7, inherited from diffs.md Q9 and protocol-amendments-gui.md Q11) |
+| `protocol::PROTOCOL_VERSION` | **current+1 — one bump, not two** | 12 → 13 *(stale: compaction lands first and spends a bump of its own, so this item's current+1 starts from a higher number)* | `Event` rides the wire, so an event-vocabulary change is a protocol change. Diffs paid **two** because its method landed in a separate commit from its event; this item has **no method** (§6.1), so the vocabulary commit is the only one that changes the wire |
+| `server::DB_SCHEMA_VERSION` | **0 — unchanged** | 2 → 2 | Nothing is stored in SQLite. This is the ruling opencode's `TodoTable` did not take, and it is worth naming as the win it is |
 
 **If this item lands adjacent to a sibling**, protocol-amendments-gui.md §6.2's batching ruling
 applies and the two deltas may share one commit and therefore one bump — which invalidates local
@@ -774,18 +815,27 @@ a change to this spec's delta.
 
 **Everything downstream, enumerated so no task discovers it late:**
 
-- `JournalEvent::VARIANTS` **+1** (30 → 31 today); `NAMES` gains `"todo_updated"` in declaration
-  order. [skills.md](skills.md) predicts +2 to the same constant, so the absolute number depends
-  on landing order and the census tests are what enforce agreement.
-- `SurfaceEvent::VARIANTS` **unchanged at 5**; `surface_set_is_closed` unchanged (§3.3).
-- `Request::METHODS` **21**, `Notification::METHODS` **3**, `Capability` **11** arms,
-  `ErrorData::VARIANTS` **15** — all unchanged (§6.1).
-- **`tools::catalog()` 6 → 7**, and `prompt_section`'s output grows by one snippet. This is the
-  expensive one in the sense §0.1 measures, and the cheap one in the sense this table measures:
-  no constant moves for it. `crates/tools/src/catalog.rs`'s snapshot test changes, deliberately.
-- One new `Tool` trait method with a default body (§4.4) — the six existing tools change by zero
+- `JournalEvent::VARIANTS` **current+1** (derived, 30 → 31 as of 2026-09-01); `NAMES` gains
+  `"todo_updated"` in declaration order. [skills.md](skills.md) predicts +2 to the same constant
+  and lands after this item, so the absolute depends on landing order and the census tests are what
+  enforce agreement.
+- `SurfaceEvent::VARIANTS` **unchanged at 5**; `surface_set_is_closed` unchanged (§3.3). This one
+  *is* an absolute, because the set is closed by ruling and never grows.
+- `Request::METHODS`, `Notification::METHODS`, `Capability`'s arms and `ErrorData::VARIANTS` —
+  **all a delta of zero** (§6.1); derived absolutes 21 / 3 / 11 / 15 as of 2026-09-01.
+- **`tools::catalog()` gains one appended entry** (derived: 6 → 7), and `prompt_section`'s output
+  grows by one snippet. This is the expensive one in the sense §0.1 measures, and the cheap one in
+  the sense this table measures: no constant moves for it. `crates/tools/src/catalog.rs`'s snapshot
+  test changes, deliberately.
+- One new `Tool` trait method with a default body (§4.4) — every pre-existing tool changes by zero
   lines.
 - `crates/core/src/eviction.rs`'s `record_result` gains the mirror append.
+- **`server`'s `ServerCompactionHooks::after` gains the re-injection call** (§5.4). The struct and
+  its wiring in `dispatch_submit_turn` are compaction's, landed before this item; this item extends
+  the body by a read, one conditional `UserMessage` append, and a `first_free_slot + 1` return.
+  `core::compaction::CompactionHooks`' definition changes by **zero lines**, and `EventSink` is not
+  widened for todo *(added after cross-review, 2026-09-01 — this line was missing and its absence
+  is what let both specs believe the other owned the caller)*.
 - `ts-rs` regeneration under `web/src/wire/generated/`, the drift test in
   `crates/protocol/tests/`, and `web/src/wire/kinds.ts`'s runtime census.
 - `web/`'s `JournalEvent` total record gains `todo_updated`; `web/src/notported/` gains the §6.4
@@ -822,8 +872,19 @@ the §5.5 accumulation test against a hand-built log with two `Shadow::Replace` 
 **Layer 2 — `crates/core`, end to end.** A scripted turn whose provider issues a `todo` call
 appends exactly one `TodoUpdated` and one `ToolResult`, in one batch, with the same accepted list
 in both; a rejected call appends a `ToolResult { Failed }` and **no** mirror; the call passes
-through `Policy::decide` (asserted at the gate, not inferred) and is `Allow`ed; the six other
-tools' `journal_mirror` returns `None` and appends nothing.
+through `Policy::decide` (asserted at the gate, not inferred) and is `Allow`ed; every **other**
+tool in `catalog()` — walked, not hand-listed — returns `None` from `journal_mirror` and appends
+nothing.
+
+**Layer 2 — `crates/server`, the re-injection wiring** *(added after cross-review, 2026-09-01;
+§5.4's caller is real and therefore testable, which the earlier draft's deferral made impossible).*
+A session with a live list is compacted, and afterwards the log carries **exactly one**
+`UserMessage { origin: Synthetic }` whose text starts with `TODO_REINJECTION_HEADER` — asserted on
+`project()`'s output, since surviving the shadow is the claim; each of §5.3's three skip conditions
+appends **nothing**; `ServerCompactionHooks::after` returns `first_free_slot + 1` when it appended
+and the argument unchanged when it did not, which is what lets skills.md §11.2 compose in the same
+pass; and two passes over a changed list leave exactly one live re-injection, the newer — §5.5
+against the **real** compaction range rather than a hand-built log.
 
 **Layer 3 — Playwright.** The `scripted_daemon` issues a todo call; the panel appears with three
 rows; a second call marks one complete and the panel updates **with no request having been made**
@@ -888,7 +949,7 @@ Named because five sibling specs are being written in parallel and each touches 
 
 | Sibling | The interaction | Who decides |
 |---|---|---|
-| **Compaction** | §5.4's hook: its name, its home (`server` or `core`), and — if `core` — whether `EventSink` gains a raw-event read. Also whether the compactor recognises `TODO_REINJECTION_HEADER` and skips re-summarizing that block, which is hermes's own second half and the reason the constant is `pub`. And §5.5's range: prior re-injections must fall inside the shadowed range or copies accumulate | **compaction spec** |
+| **Compaction** | **Settled 2026-09-01, and this row is now a record rather than a handover.** §5.4's hook is `CompactionHooks::after`, defined in `core` and implemented in `server` by `ServerCompactionHooks`, which `dispatch_submit_turn` wires in; `EventSink` gains **no** raw-event read for todo's sake, which is what this spec asked for. Compaction lands **before** this item and ships a trivial `after` body; **this item extends that body** rather than adding a hook — the correction the cross-review forced, after both specs had deferred the caller to each other. §5.5's range is discharged by compaction.md §8.1's own theorem and re-tested here against the real range. **Still compaction's and still open:** whether the compactor recognises `TODO_REINJECTION_HEADER` and skips re-summarizing that block — hermes's second half, and why §5.3 makes the constant `pub` | **compaction spec** — decided, except the header-skip |
 | **Memory** | **Three live collisions, and memory.md §9.3 raised the first one before this document existed.** (a) *The catalog slot*: both specs append a tool after `glob`; §1.4 concedes the ordinal and claims only "append, never insert", so design.md 3.3's amendment names whichever lands first (this plan's Amendment 1 must be written to survive either order). (b) *The read-back asymmetry*, which memory.md §4.2 states correctly and which this spec confirms: memory's state is on the filesystem and `ToolContext::fs` reaches it, so memory gets read-back free; todo's state is in the log and `ToolContext` cannot reach it, which is why §1.2 rules write-whole-list. **This spec adds no field to `ToolContext`**, so memory.md §4.2's "no field is added" argument stands unchanged — the thing memory.md asked to be told. (c) *The version constants*: both predict +1 to `SCHEMA_VERSION` and `PROTOCOL_VERSION`, so §7 is stated as a delta and the two may batch into one bump | **whoever orders the batch**, for (a) and (c); already settled for (b) |
 | **Skills** | skills.md §11.4 finds "*no coupling*" from its side, and this spec agrees on the mechanism but names two things it did not. (a) skills.md Ruling S8 adds **`UserOrigin::Skill`**, a fifth member of the field enum §5.2 uses — no conflict (this spec takes `Synthetic`, which already exists) but the enum is now growing and both clients match it exhaustively. (b) The *experimental* coupling skills.md could not see: a skill **is** a candidate replacement for this tool. A planning discipline delivered as a named skill costs near-zero context until invoked, which is precisely the cost §0.1 says the tool must justify. **If skills land first, §0.1's control arm should be run against a planning skill as well as against nothing**, or the experiment compares the tool only against silence | **skills spec** for (a); **this experiment's own design** for (b) |
 | **Subagents** | [subagents.md](subagents.md) §380 refuses to default and hands the question over in so many words — "*Whoever lands one of them inherits this question and must answer it in their own spec rather than defaulting*" — and its §1073 records that opencode's `todowrite: deny` "*is not adopted because we have no todo tool to deny*". **Answered below, §10.1**, rather than handed back | **this spec** |

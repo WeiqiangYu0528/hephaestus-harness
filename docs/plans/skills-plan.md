@@ -131,10 +131,14 @@ Constraint 11").
     one per commit that changes the wire vocabulary, and is never bumped ahead of a change
     (protocol-amendments-gui.md §6.2). This plan makes **two** such commits: Task 8 (the event
     vocabulary and `turn/submit`'s field) takes it current → current+1; Task 12 (the method) takes
-    it current+1 → current+2. At the time of writing current is **12**, so the expected values are
-    13 and 14 — but a concurrent sibling spec may land first. **Read the constant, add one; never
-    write a literal from this document.** Task 18 records the actual values reached against the
-    predicted deltas, and the delta is the falsifiable claim.
+    it current+1 → current+2. It was **12** at the commit this plan was written against (*derived,
+    and known stale: compaction and todo each bump it before this plan starts*). **Read the
+    constant, add one; never write a literal from this document.** The same rule covers every
+    census in this plan — `JournalEvent::VARIANTS`, `Request::METHODS`, `Response::VARIANTS`,
+    `Capability`'s arm count: deltas in the text, deltas in the assertions, and any absolute that
+    appears anywhere in this plan is a *derived* observation of the tree at drafting time, not a
+    target. Task 18 records the actual values reached against the predicted deltas, and the delta
+    is the falsifiable claim.
 18. **`SCHEMA_VERSION` bumps by exactly one, exactly once, in Task 7**, with its comment gaining
     its own line in the style events-crate.md §8.2 shows. Every task before 7 leaves it alone;
     every task after 7 must not touch it.
@@ -146,14 +150,17 @@ Constraint 11").
     hardcodes slot 0 for the first step's user content; Task 8 changes that, and **Task 8's own
     text requires finding every place that assumes "the user's message is slot 0"** — production
     code, tests, and the TUI/web projections — rather than leaving them to fail later.
-21. **`Server::handle` purity: the second exception, and its four guards.** Task 9 takes it, under
-    Ruling M1, scoped exactly as skills.md §5.2's table specifies: (a) a trait method with a no-op
-    default that every test double and `NoProvidersConfigured` keep, (b) a dated module-doc
-    paragraph in the same shape as the 2026-08-30 one, (c) a **census test** walking every
-    `AgentIngredients` impl in `dispatch.rs` and asserting `skills().is_none()` for all but the
-    named production type, (d) an injectable production type provable with a fake `FsOperations`.
-    **CLAUDE.md's "One narrow exception" sentence is amended in the same commit** (Amendment 3). A
-    task that takes IO into `handle` by any other route has not followed the precedent.
+21. **`Server::handle` purity: one more enumerated exception, and its four guards.** Task 9 takes
+    it, under Ruling M1, scoped exactly as skills.md §5.2's table specifies: (a) a trait method
+    with a no-op default that every test double and `NoProvidersConfigured` keep, (b) a dated
+    module-doc paragraph in the same shape as the 2026-08-30 one, (c) a **census test** walking
+    every `AgentIngredients` impl in `dispatch.rs` and asserting `skills().is_none()` for all but
+    the named production type, (d) an injectable production type provable with a fake
+    `FsOperations`. **CLAUDE.md's `Server::handle` paragraph is rewritten in the same commit as an
+    enumerated, appendable list of dispatch-thread IO exceptions** (Amendment 3, revised after
+    cross-review, 2026-09-01 — *not* "one becomes two": mcp lands after this plan with a third
+    entry, so a prose count would be stale on arrival). A task that takes IO into `handle` by any
+    other route has not followed the precedent.
 22. **A skill body is untrusted, repository-controlled input.** It reaches the model and it reaches
     a render surface. The web sanitizer applies (web-client.md §7.3), `dangerouslySetInnerHTML`
     stays banned, and no expansion step may interpret the body as anything but text (Ruling S12).
@@ -205,17 +212,43 @@ sharing is proven by an existing caller rather than asserted for a future one.
 - `Root` — a ranked, scoped directory identity (project/global × native/claude/agents), with a
   `rank(&self) -> u8` and no `Ord` derived from field order (an explicit rank, so reordering the
   enum cannot silently reorder precedence).
-- `RootChain::resolve(cwd: &Path, home: Option<&Path>) -> Vec<ResolvedRoot>` — pure, no IO,
-  returns the six paths of skills.md §3.1 in rank order, taking a *subdirectory* argument so
-  memory can ask for its own leaf under the same six parents. `home: None` (no home directory
-  discoverable) yields the three project roots only, and is a value, not an error.
+- `RootChain::resolve(project_root: &Path, home: Option<&Path>, leaf: &str) -> Vec<ResolvedRoot>`
+  — pure, no IO, returns the six paths of skills.md §3.1 in rank order. **The third parameter is the
+  point** (revised after cross-review, 2026-09-01: the draft's prose promised it and the draft's
+  signature omitted it, so memory could not reach its own leaf through the shared seam). The
+  chain owns the six ranked *parents*; the caller names what hangs off each one — `"skills"`
+  here (a directory), `"MEMORY.md"` for memory (a file). `ResolvedRoot` carries the joined path
+  and the `Root` it came from. `home: None` (no home directory discoverable) yields the three
+  project roots only, and is a value, not an error. **memory-plan's Task 2 declares and consumes
+  this exact three-argument signature**; anywhere the two-argument `resolve(cwd, home)` survives
+  in a sibling document it is superseded, and the closure task says so rather than letting two
+  signatures land.
+
+  `cwd` here is the **session's** cwd, and the three project parents are resolved against
+  `tools::roots::project_root(fs, cwd)` — the nearest `.git` ancestor, falling back to `cwd`
+  (skills.md §3.1's Ruling S7 as revised, memory.md §9.1's carve-out). `project_root` lives in
+  `tools`, not here, because the `memory` tool needs it and `tools` may not depend on `core`;
+  **this task does not create it** — memory-plan Task 1 does, and if memory has not landed yet
+  (it lands after this plan), this task creates `crates/tools/src/roots.rs` with `project_root`
+  **alone**, exactly as memory-plan Task 1 describes it, so whichever lands first owns it and the
+  second consumes it. The walk needs `fs`, which is why it is the **caller's** job and
+  `resolve`'s first parameter is the already-resolved project root rather than the raw cwd — that
+  is what keeps the "pure, no IO" property test (1) below asserts. `instructions` exposes one thin
+  `resolve_for_cwd(fs, cwd, home, leaf)` that does the walk and then calls `resolve`; it is the
+  only IO-taking item in the pair, and it is what `server` calls.
 - `read_text(fs: &dyn FsOperations, path: &Path, cap: usize) -> ReadOutcome` — `Present(String)`
   / `Absent` / `TooLarge { bytes }` / `Unreadable { io_kind }`. Lossy UTF-8, never panics, never
   returns `Err`.
 
 **Tests first:** (1) `RootChain::resolve` is pure and its order is exactly skills.md §3.1's table,
 asserted against a literal expected `Vec` — the order is a ruling, so it is pinned by a test that
-fails on a reorder. (2) `home: None` yields three roots. (3) `read_text` on a missing file is
+fails on a reorder. (1b) The **same** `resolve` call with `leaf: "MEMORY.md"` yields the six
+memory paths — memory's leaf reached through the shared seam, asserted here rather than
+discovered by memory-plan, because a seam with one caller's leaf hardcoded is not a seam.
+(1c) `resolve_for_cwd` over a fake `FsOperations` returns the *repository's* roots from a nested
+cwd (`<repo>/crates/vcs` → `<repo>/.hephaestus/skills`) and falls back to the cwd itself when no
+`.git` ancestor exists — the two halves of `project_root`, and the reason skills and memory now
+agree on what `.hephaestus/` means. (2) `home: None` yields three roots. (3) `read_text` on a missing file is
 `Absent`, on a directory is `Unreadable`, on an over-cap file is `TooLarge` carrying the real byte
 count, on invalid UTF-8 is `Present` with replacement characters. (4) `read_project_instructions`'s
 own existing three tests (`agents_md_wins_over_claude_md` and friends) still pass **unchanged** —
@@ -266,7 +299,9 @@ is a bug, so the test is where the answer lives. (6) Quoted values, both quote s
 
 ## Task 5: `discover.rs` — the walk, precedence, shadowing and the caps
 
-**Do:** `discover(fs: &dyn FsOperations, cwd: &Path, home: Option<&Path>) -> SkillIndex`. For each
+**Do:** `discover(fs: &dyn FsOperations, cwd: &Path, home: Option<&Path>) -> SkillIndex`. It gets
+its six roots from `instructions::resolve_for_cwd(fs, cwd, home, "skills")` — so the three project
+roots hang off `project_root(cwd)`, not the raw cwd (Ruling S7 as revised, Task 2). For each
 of the six roots in rank order: `read_dir` the root (absent → `ScannedRoot { exists: false }`,
 **not** a skip); for each entry that is a directory, `read_text` its `SKILL.md`; parse; validate
 name-equals-directory (Ruling S3) and the slug regex; check the description cap; check the body
@@ -285,6 +320,9 @@ crate** (Global Constraint 5).
 living in this module's test submodule — deterministic, no temp directories, and it makes the
 six-root precedence table testable in one fixture): (1) the full precedence table — the same name
 in all six roots resolves to rank 0 and produces five `Shadowed` entries naming the right winner.
+(1b) A fixture with a `.git` at `<repo>` and a cwd of `<repo>/crates/vcs` finds the skills in
+`<repo>/.hephaestus/skills/` and **not** in `<repo>/crates/vcs/.hephaestus/skills/` — Ruling S7's
+revision, pinned where a reader will look for it.
 (2) Project beats global; native beats interop within a scope. (3) A missing root is
 `exists: false` and produces no skip. (4) `NameMismatch` carries the declared name. (5)
 `BodyTooLarge` carries the real byte count. (6) `Unreadable` for a `SKILL.md` that is a directory.
@@ -337,9 +375,19 @@ green; no constant outside `config.rs` moved.
 ## Task 7: `events` — `UserOrigin::Skill`, the two journal events, the bumps, the census
 
 **Do:** add `UserOrigin::Skill` (skills.md §4.4), `JournalEvent::SkillIndexed` and
-`JournalEvent::SkillExpanded` (skills.md §8.2's field lists, verbatim). Bump `SCHEMA_VERSION` 3 → 4
-with its own comment line (Global Constraint 18). Update `JournalEvent::VARIANTS` 29 → 31 and its
-census test.
+`JournalEvent::SkillExpanded` (skills.md §8.2's field lists, verbatim). Bump `SCHEMA_VERSION` by
+**exactly one — current → current+1** — with its own comment line (Global Constraint 18). Move
+`JournalEvent::VARIANTS` to **current+2** and update its census test.
+
+**Deltas, never literals** (revised after cross-review, 2026-09-01). An earlier draft of this task
+said "29 → 31" and "3 → 4". Both were already wrong when written and are wronger on landing:
+`JournalEvent::VARIANTS` is **30** at the commit this plan was written against
+(`crates/events/src/journal.rs:298` — diffs already moved it; *derived*), and todo, which lands
+immediately before this plan, adds one more and takes `SCHEMA_VERSION` to 4 itself (*derived*). **Read both constants,
+add the delta, and write no number from this document into the tree.** The written test asserts
+the *delta* — it captures the pre-change count in the same commit's diff and asserts two new
+names appear — not an absolute global, so a sibling's landing cannot make it fail for the wrong
+reason.
 
 **The closed-surface assertion is part of this task, not implied:** a test asserting
 `SurfaceEvent::VARIANTS == 5` after the change, and a test asserting `project()` yields no bytes
@@ -351,7 +399,9 @@ to one with `origin: Human` — the origin is metadata for clients, not somethin
 branches on. (5) The census tests (`JournalEvent::VARIANTS`, the `NAMES` list) fail before the
 constant is updated, proving they are load-bearing.
 
-**Done:** `SCHEMA_VERSION` is 4. `crates/tui/src/render.rs:168` and `crates/cli/src/render.rs:274`
+**Done:** `SCHEMA_VERSION` is exactly one higher than the commit before this task left it, and
+`JournalEvent::VARIANTS` exactly two higher — stated as the diff, not as a value, so the criterion
+survives a sibling landing first. `crates/tui/src/render.rs:168` and `crates/cli/src/render.rs:274`
 each gain a `UserOrigin::Skill` arm — both match exhaustively today with no `_` arm, so this is a
 compile error until done, and handling it here (rather than in Part IV) is what keeps the tree
 green after every task.
@@ -403,9 +453,25 @@ consumed at step 0 and the type makes a second use impossible.
 `SkillIndex` `core::skills::discover` does — proving the production path is exercised without a
 real filesystem. (3) A bare `Server::new` still does zero filesystem IO on every existing path.
 
-**Done:** **CLAUDE.md's `Server::handle` paragraph is amended in this commit** — "One narrow
-exception" becomes two, the second named and dated (Amendment 3). A stale count in the hard rules
-is worse than no count.
+**Done:** **CLAUDE.md's `Server::handle` paragraph is rewritten in this commit as an enumerated,
+appendable list** (Amendment 3, revised after cross-review, 2026-09-01). Not "one becomes two":
+counting in prose is the defect. The paragraph keeps its invariant sentence — `handle` is a pure
+`(state, frame) -> Vec<frames>` function, no threads and no sockets (syscalls through an injected
+seam are not the thing forbidden, diffs-plan.md Global Constraint 7) — and then carries a
+**numbered list of narrow dispatch-thread IO exceptions**, each entry naming the method, the
+condition, the production type and its date:
+
+1. `models/list` on a provider-less production build (`RediscoveringNoProviders`, 2026-08-30) —
+   one bounded local re-discovery probe before answering.
+2. skill resolution on `session/create` and `turn/submit` (`SkillSource`, 2026-09-01) — one
+   `FsOperations` read of the skill roots (skills.md §5.2).
+
+The closing sentence states that **the list is open for appending**: a later subsystem that takes
+dispatch-thread IO adds an entry here, with its own date and production type, rather than
+re-deciding the doctrine or contradicting a count. This is deliberate and load-bearing — mcp
+lands after this plan and does the same thing, and its plan appends entry 3 rather than arguing
+that its IO is not an exception. A task that writes "two exceptions" anywhere in CLAUDE.md has
+recreated the defect this amendment exists to remove.
 
 ## Task 10: `protocol` + `server` — `turn/submit.skills`, resolution, expansion, journaling
 
@@ -429,6 +495,34 @@ point — the catalog message itself lands at the first turn). The first `turn/s
 frozen catalog injection if it has not yet been appended, and updates nothing afterwards
 (Ruling S9).
 
+**And, in this same task: the compaction re-append, which is a BLOCKER's resolution and not a
+nice-to-have** (added after cross-review, 2026-09-01). compaction.md §8.3 ruled that the skills
+catalog is re-appended after a compaction pass through `CompactionHooks::after` — and until this
+step exists, **no plan implements a consumer**, so the ruling protects nothing and a compaction
+silently deletes the model's knowledge that skills exist. It lands here rather than in a
+nineteenth task because the state it needs (the frozen catalog, stashed on the session above) and
+the file it edits (`dispatch.rs`'s `dispatch_submit_turn` wiring) are already this task's.
+
+- compaction's plan ships **`ServerCompactionHooks`** in `server` — the `CompactionHooks` impl,
+  wired by `dispatch_submit_turn`, with a trivial `after`. Todo's plan (landing between
+  compaction and this one) extends the same struct with its list re-injection.
+- **This task extends the same `ServerCompactionHooks::after`** — it does not add a second hook
+  type, a second trait, or a parallel mechanism (compaction.md §8.7 Note 1 forbids exactly that)
+  — to re-append the frozen catalog as a `UserMessage` with `origin: UserOrigin::Skill` at the
+  hook's `at` step, starting at the `first_free_slot` it was handed and **returning the next free
+  slot after it**, so it composes with todo's append in either order.
+- The catalog re-appended is the **frozen** one (Ruling S9): a compaction must not silently
+  change what the model was told the skill set is. If the session's index was empty there is no
+  catalog and `after` appends nothing and returns `first_free_slot` unchanged.
+
+**Tests first for this step:** (a) a session with a non-empty catalog, compacted, has a catalog
+`UserMessage` at the post-range step, and its bytes equal the original's; (b) `after` returns
+`first_free_slot + 1` when it appends and `first_free_slot` when it does not, asserted both ways
+— that return value is what makes two consumers composable, so it is tested rather than assumed;
+(c) an empty-catalog session compacts with no re-append and no error; (d) `ServerCompactionHooks`
+is extended, not replaced — a test asserting todo's re-injection still lands in the same pass,
+which is the regression a second hook type would cause.
+
 **Tests first:** (1) Empty `skills` + no source → zero behavioural change, asserted against
 existing `turn/submit` tests passing unchanged. (2) Unknown name → typed error, **and the log has
 no new events**, asserted by seq count. (3) A valid invocation → the expanded body is a prelude
@@ -439,7 +533,9 @@ its second turn does not (Ruling S9's freeze, as a test). (5) A skill added betw
 19's divergence, proven rather than described. (6) An empty index appends **no** catalog message
 at all (skills.md §4.3).
 
-**Done:** end-to-end host-side expansion works over the wire, with no client changes yet.
+**Done:** end-to-end host-side expansion works over the wire, with no client changes yet, **and a
+compaction pass no longer costs the model its catalog** — compaction.md §8.3's ruling has a live
+consumer, which is the state this plan is responsible for leaving the tree in.
 
 ---
 
@@ -448,12 +544,27 @@ at all (skills.md §4.3).
 ## Task 11: `protocol` — `skill/list`, the capability, the response, the errors
 
 **Do:** `Request::ListSkills { session }`, `Response::Skills { … }`, `Capability::Skills`,
-`ErrorData::UnknownSkill`, `ErrorData::SkillUnreadable` — skills.md §7.2's shapes. `Request::METHODS`
-21 → 22 and its census test. `Capability::Skills` in **both** `v1_without_loop` and
+`ErrorData::UnknownSkill`, `ErrorData::SkillUnreadable` — skills.md §7.2's shapes.
+
+**Three censuses move, all by a delta** (revised after cross-review, 2026-09-01 — the draft named
+`Request::METHODS` as "21 → 22" and forgot `Response::VARIANTS` entirely):
+
+- `Request::METHODS` **current → current+1** (`skill/list`) and its census test. It was 21 at the
+  commit this plan was written against (*derived*), and siblings landing first may have moved it.
+- `Response::VARIANTS` **current → current+1** (`Response::Skills`) and its `NAMES` list
+  (`crates/protocol/src/response.rs:247` — 19 at the commit this plan was written against,
+  *derived*, and compaction bumps it before this plan starts). This is a real census with a real
+  test, and omitting it here is how the task would land red for a reason nobody predicted.
+- `Capability`'s arm count **current → current+1** (`Capability::Skills`).
+
+`Capability::Skills` in **both** `v1_without_loop` and
 `v1_with_controls` served sets, unconditionally, with the doc comment giving the `Diffs` reasoning
 (a fact about the build, not the control inbox). `PROTOCOL_VERSION` current+1 → current+2.
 
-**Tests first:** (1) The methods census fails before the constant is updated. (2)
+**Tests first:** (1) The methods census fails before the constant is updated. (1b) The
+`Response::VARIANTS`/`NAMES` census likewise — and both assertions are written as *deltas*
+(the new name is present and the count grew by one), never against an absolute global, so a
+sibling that landed a variant first cannot make them fail for the wrong reason. (2)
 `Request::capability()` maps `ListSkills` to `Skills`, matched exhaustively. (3) Both capability
 splits contain `Skills`. (4) Round-trip serde for the response and both errors. (5) `ListSkills`
 carries a `SessionId` and **no path field** — a test asserting the shape, because Global Constraint
@@ -514,8 +625,15 @@ nothing. (5) `parse` with the same arguments is deterministic and holds no state
 `skill <name>` submits a turn carrying one `SkillInvocation` and **no content** — the minimal legal
 submission Task 8 test (3) already proved works.
 
-`crates/tui/tests/end_to_end.rs`'s thirteen-method set-equality list becomes fourteen. It asserts
-set equality, so it fails loudly on the addition; do not weaken it to a subset check.
+`crates/tui/tests/end_to_end.rs`'s coverage checklist gains a method (revised after cross-review,
+2026-09-01 — **the draft's "thirteen becomes fourteen" was two counts stale**, and the fix is to
+stop counting in prose rather than to write a fresher number). The shape, not the size, is what
+matters: the test builds `repl_list`, subtracts `repl_only`, and asserts **set equality** against
+the methods the TUI walk actually reached (`crates/tui/tests/end_to_end.rs:1174-1191` at the
+commit this plan was written against — `repl_list` had 16 entries and `repl_only` 2, so the
+asserted set was 14; *derived*, and siblings landing first may have moved both lists). Add the new
+method to the right one of the two sets and let the set equality prove the walk; **do not weaken
+it to a subset check**, and do not hand-edit a count in a comment to make it agree.
 
 **Tests first:** (1) Both verbs parse, including `skill` with no arguments. (2) The rendered
 `skills` output shows skipped entries and their reasons — the REPL is the conformance tool, so it
@@ -535,7 +653,9 @@ their reason. Submission attaches `skills` to `turn/submit`.
 Skill body text goes through the sanitizer; `dangerouslySetInnerHTML` stays banned (Global
 Constraint 22).
 
-**Tests first:** (1) `partitionInvariants()` — the partition holds with 22 methods. (2) The total
+**Tests first:** (1) `partitionInvariants()` — the partition holds over the **whole** of
+`Request::METHODS`, whatever its length is by then; it is a partition check, not a count, and no
+number belongs in the assertion. (2) The total
 records reject a missing key and an extra key at `tsc` time, re-asserted at runtime by the census.
 (3) The composer's `/` menu resolution order matches the TUI's exactly (built-ins first) — a unit
 test on the shared resolution helper, because "the same invocation means different things in
@@ -567,8 +687,13 @@ docs/experiments/README.md's Skills row:
   `CacheObservation`/`PrefixWitness`. If the catalog does *not* land in the cached prefix, the
   hypothesis is **falsified** and that is the result — do not adjust the claim to fit.
 - The actual `PROTOCOL_VERSION` and `SCHEMA_VERSION` reached, against the predicted *deltas*
-  (+2 and +1). Global Constraint 17.
+  (+2 and +1) — and the same for every census this plan moved (`JournalEvent::VARIANTS` +2,
+  `Request::METHODS` +1, `Response::VARIANTS` +1, `Capability` +1). **Deltas are the falsifiable
+  claim; the absolutes are only recorded alongside them, marked derived.** Global Constraint 17.
 - The honesty-state tests and the Playwright flow, named.
+- **The compaction re-append**, named: `ServerCompactionHooks::after` re-appends the frozen
+  catalog, compaction.md §8.3's ruling has a consumer, and the sibling reconciliation is recorded
+  as *done* rather than *raised*.
 
 **Also:** run `codegraph sync` after the commit, so the next plan's packets are indexed against a
 current graph.
@@ -577,11 +702,14 @@ current graph.
 
 ## After Task 18
 
-The tree has: a `core::skills` module and a `core::instructions` seam shared with a memory spec
-that does not exist yet; host-side expansion behind a documented, census-guarded second purity
-exception; one new method, one capability, one field, one `UserOrigin` variant, two journal
-events; three clients at parity; and a result block that either confirms the near-zero-context-cost
-claim or records its falsification.
+The tree has: a `core::skills` module and a `core::instructions` seam whose three-argument
+`resolve(project_root, home, leaf)` memory consumes next, with both subsystems agreeing that
+`.hephaestus/` means the repository's directory; host-side expansion behind a documented,
+census-guarded entry in CLAUDE.md's enumerated list of dispatch-thread IO exceptions; one new
+method, one capability, one field, one `UserOrigin` variant, two journal events; a live consumer
+of `CompactionHooks::after` that keeps the catalog across a compaction pass; three clients at
+parity; and a result block that either confirms the near-zero-context-cost claim or records its
+falsification.
 
 What it does not have, by ruling: model-autonomous triggering (v1.1, mechanism already chosen),
 skill management, bundled resources, positional arguments, and any path by which a `SKILL.md` can
@@ -596,28 +724,34 @@ execute a command.
 variant recorded as v1.1. Provenance column gains dsh/hermes beside pi/opencode. (skills.md
 Amendment 1.)
 
-**Amendment 2 — CLAUDE.md's cache-prefix bullet is factually wrong about project instructions.**
-The bullet lists *"project instructions, skills, memory"* as entering via append-only user
-messages. Skills now do. **Project instructions do not** —
-`crates/core/src/prompt.rs::assemble_system_prompt` makes them the second *system-prompt layer* and
-`crates/server/src/dispatch.rs:1718-1727` bakes them into the `Preamble`. That is a defensible
-design (design.md 3.8, core-crate.md §10) but it contradicts the invariant as written, and
-`UserOrigin::ProjectInstructions` exists in the vocabulary while being minted by **nothing**,
-which suggests the append-only design was intended and then not built. **This plan raises it and
-does not resolve it unilaterally**: Task 18 puts the corrected sentence in front of the maintainer
-along with the two candidate resolutions (correct the sentence, or build the append-only path the
-vocabulary already anticipates).
+**Amendment 2 — CLAUDE.md's cache-prefix bullet. RESOLVED BY RULING; NO ACTION IN THIS PLAN**
+(revised after cross-review, 2026-09-01). This plan escalated the bullet's *"project instructions,
+skills, memory"* list as factually wrong about project instructions and asked the maintainer to
+pick between two resolutions. **The maintainer picked: correct the sentence; the `Preamble` layer
+stays** — it is deliberate per core-crate.md §10, and `UserOrigin::ProjectInstructions` being
+minted by nothing is a vocabulary leftover, not an unbuilt design. **The fix is applied by
+memory-plan's Amendment 4**, which owns that bullet. Task 18 does **not** re-raise it and writes
+nothing here; it only checks that the corrected sentence is in the tree, since this plan's own
+claim on the bullet (skills *are* append-only user messages) depends on it being right.
 
-**Amendment 3 — CLAUDE.md's `Server::handle` paragraph.** "One narrow exception, 2026-08-30"
-becomes two, the second dated 2026-09-01 and pointed at skills.md §5.2. **Landed in Task 9, not
-Task 18** — the count must never be stale, not even for one commit.
+**Amendment 3 — CLAUDE.md's `Server::handle` paragraph becomes an enumerated, appendable list**
+(revised after cross-review, 2026-09-01). Not "one becomes two": mcp lands after this plan with a
+third dispatch-thread IO exception, so a prose count is stale on arrival. The paragraph keeps its
+invariant sentence and gains a **numbered list** — entry 1 `RediscoveringNoProviders`
+(2026-08-30), entry 2 `SkillSource` (2026-09-01, skills.md §5.2) — closing with a sentence
+declaring the list open for appending, so a later subsystem adds an entry rather than
+contradicting the doctrine. **Landed in Task 9, not Task 18** — the hard rules must never be
+stale, not even for one commit. Task 9's own text has the exact wording.
 
 **Amendment 4 — docs/experiments/README.md's Skills row** gains a hypothesis and measurement plan
 (Task 1, before implementation) and a Result block (Task 18).
 
-**Amendment 5 — events-crate.md §3/§4.** Journal-event census 29 → 31; `UserOrigin` gains `Skill`;
-**the closed-surface count (5) is explicitly restated as unchanged, in words**, so a reader
-counting new event types does not have to infer it.
+**Amendment 5 — events-crate.md §3/§4.** Journal-event census **current → current+2** (revised
+after cross-review, 2026-09-01: the draft said "29 → 31" and the constant is **30** at the commit
+this plan was written against, `crates/events/src/journal.rs:298` — diffs already moved it — with
+todo adding one more before this plan starts; *derived*, read it and add two); `UserOrigin` gains
+`Skill`; **the closed-surface count (5) is explicitly restated as unchanged, in words**, so a
+reader counting new event types does not have to infer it.
 
 **Amendment 6 — server-crate.md §5 and §6.4.4.** The method table gains `skill/list`; the
 validation table gains its row; `turn/submit`'s row gains its new field.
@@ -637,19 +771,38 @@ only so the closure task does not have to rediscover that it checked.
 
 ### Amendments that touch concurrent siblings — through this task, never directly
 
-skills.md §11 states three asks of the memory spec (adopt `instructions::RootChain`; adopt the §4.4
-slot ordering with memory before the catalog and the human's content last; add `UserOrigin::Memory`
-in memory's own bump) and one of the compaction spec (exclude the catalog message from a `Replace`
-range, or re-append it after). **Task 18 raises all four for reconciliation; this plan writes to
-no sibling's file.** The compaction one is dormant today — `Capability::Compaction` is not served
-in either split — so there is no live conflict, only a hazard that must be recorded before it
-becomes one.
+skills.md §11 states three asks of the memory spec (adopt `instructions::RootChain` — now in its
+revised three-argument `resolve(project_root, home, leaf)` form, which is what lets memory reach
+its own leaf through the seam; adopt the §4.4 slot ordering with memory before the catalog and the
+human's content last; add `UserOrigin::Memory` in memory's own bump) and one of the compaction
+spec. **Task 18 raises the memory asks for reconciliation; this plan writes to no sibling's file.**
+
+**The compaction ask is no longer an ask, and no longer dormant** (revised after cross-review,
+2026-09-01). The draft said the conflict was dormant because *"`Capability::Compaction` is not
+served in either split"*. That was true of the tree and is **false on landing**: compaction lands
+**two items before this plan** in the endorsed order and its plan's Task 9 moves `Compaction`
+into `served` in both `v1_without_loop` and `v1_with_controls`. The conflict is therefore live
+from compaction's landing, and the protection is compaction.md §8.3's ruling — re-append after,
+through `CompactionHooks::after`, exclusion refused as unrepresentable. **That ruling had no
+consumer in any plan, which is the defect cross-review found; this plan now implements it** in
+Task 10, by extending the `ServerCompactionHooks` struct compaction's plan ships (and todo's plan
+already extends) rather than adding a second hook mechanism — compaction.md §8.7 Note 1 forbids
+the second mechanism explicitly. Task 18 records the reconciliation as *done*, not as *raised*.
 
 ---
 
 ## Open questions this plan does not answer
 
-skills.md §12 Q1–Q7, unchanged: positional arguments, in-harness skill authoring, worktree-root
-walking, compaction's treatment of the catalog, a second catalog from MCP servers, the
-`.claude/skills` trust question once v1.1 lands, and whether the frozen catalog needs a
-`skills/reload` escape hatch. Each carries a named trigger in the spec; none is a task here.
+skills.md §12, with **two of the seven closed by ruling** since this plan was drafted (revised
+after cross-review, 2026-09-01):
+
+- **Still open — Q1, Q2, Q5, Q6, Q7:** positional arguments, in-harness skill authoring, a second
+  catalog from MCP servers, the `.claude/skills` trust question once v1.1 lands, and whether the
+  frozen catalog needs a `skills/reload` escape hatch. Each carries a named trigger in the spec;
+  none is a task here.
+- **Q3 (worktree-root walking) — half-answered by ruling.** The three project roots now hang off
+  `project_root(cwd)`; what stays refused is scanning *every* ancestor level. Task 2 and Task 5
+  implement the decided half.
+- **Q4 (compaction's treatment of the catalog) — answered, and this plan implements it.**
+  compaction.md §8.3 ruled re-append-after; Task 10 is the consumer. It is not an open question
+  and it is not dormant.

@@ -1,4 +1,4 @@
-# Implementation Plan — todo tool (the seventh tool, the mirror event, the re-injection, the panel)
+# Implementation Plan — todo tool (the appended tool, the mirror event, the re-injection, the panel)
 
 Executable by implementer subagents working test-first. **Eleven tasks** in dependency order;
 each is self-contained given the Global Constraints plus that task's own text, and each is
@@ -13,8 +13,8 @@ silently.
 
 Parent decision records: **[docs/design.md](../design.md)** — 1.7 (additions must earn their
 place, citing this exact removal), 2.5 (the orchestrator choke point), 2.7 (cache-prefix
-stability and the append-only user-message rule), 3.3 (the six-tool catalog this item makes
-seven), 3.4 (oversized output). Experiment charter:
+stability and the append-only user-message rule), 3.3 (the tool catalog this item appends one
+built-in to), 3.4 (oversized output). Experiment charter:
 **[docs/experiments/README.md](../experiments/README.md)** — the **Todo/plan tool** row's
 hypothesis is binding, Task 11 rewrites it in full, and **Task 11 does not get to record a
 result**, because §0.1's measurement needs ordinary use rather than a test run.
@@ -49,8 +49,16 @@ than a scope to reinterpret:**
 - **No TUI panel and no `/todos` command.** todo.md §6.3. Task 9 *measures* that `crates/tui/`
   changed by zero lines; a task that adds a `Command` variant has taken a ruled deferral.
 - **No human-editable list.** todo.md §6.2 item 4 — a write path with no method behind it.
-- **No compaction.** This plan builds the re-injection *builder* and its tests; the hook that
-  calls it belongs to the compaction spec (todo.md §5.4). Task 5 must not invent one.
+- **No compaction subsystem, and no *new* hook — but the existing one is wired.** *(revised after
+  cross-review, 2026-09-01.)* Compaction lands **before** this item in the endorsed order and
+  ships both halves of the seam: `core::compaction::CompactionHooks` and its `server`-side
+  implementor **`ServerCompactionHooks`**, constructed and handed to `Agent::set_compaction_hooks`
+  by `dispatch_submit_turn`, with an initially trivial `after` body (compaction.md §8.1,
+  compaction-plan.md Tasks 8 and 10). This plan builds the re-injection *builder* in `events` and
+  **Task 5 extends that existing `after` body to call it** — it does not define a trait, a second
+  hooks struct, or a parallel notification path (compaction.md §8.5 forbids the last outright), and
+  it does not touch compaction's own triggers, tiers, ranges or budgets. A task that finds itself
+  writing `pub trait` next to the word *hook* has taken the compaction spec's decision.
 
 ---
 
@@ -135,7 +143,12 @@ Code comments cite these by number, as `core`'s, `gateway`'s and `vcs`'s do.
 
 ---
 
-# Part I — the vocabulary (`SCHEMA_VERSION` 3 → 4, `PROTOCOL_VERSION` 12 → 13)
+# Part I — the vocabulary (`SCHEMA_VERSION` **current+1**, `PROTOCOL_VERSION` **current+1**)
+
+*Deltas, not literals (Constraints 16 and 17, todo.md §7) — and this heading was a literal until
+the cross-review of 2026-09-01 caught it. Compaction lands first and takes `PROTOCOL_VERSION` to
+current+1 already (compaction-plan.md Task 9), so any absolute this plan was drafted against is
+stale on landing. Task 1 reads both constants and adds one.*
 
 ## Task 1: `events` — `TodoStatus`, `TodoItem`, the render, `TodoUpdated`, `latest_todo_list`, and the two bumps
 
@@ -164,8 +177,11 @@ Code comments cite these by number, as `core`'s, `gateway`'s and `vcs`'s do.
   `log.events()` for the newest `TodoUpdated` (todo.md §4.5). No index, no cache.
 
 `journal.rs` gains `JournalEvent::TodoUpdated { call: ToolCallId, todos: Vec<TodoItem> }` exactly
-as todo.md §4.2 writes it, with its doc comment. `JournalEvent::VARIANTS` **+1** (30 → 31 if this
-lands before `skills.md`'s two variants, 32 → 33 if after — read the constant, add one); `NAMES`
+as todo.md §4.2 writes it, with its doc comment. `JournalEvent::VARIANTS` **current+1** — read the
+constant, add one, write no literal. (Derived, for orientation only: the endorsed order puts
+compaction before this item and it adds no `JournalEvent` variant, while `skills.md`'s two land
+after, so the value reached is expected to be 31 — an expectation the census test confirms, not a
+number to type in.) `NAMES`
 gains `"todo_updated"` in **declaration order**.
 
 `SCHEMA_VERSION` **+1** (Constraint 16). `PROTOCOL_VERSION` **+1** (Constraint 17), both with
@@ -204,7 +220,7 @@ says so.
 `crates/tools/src/schema.rs` (if the argument schema needs a helper it lacks).
 
 The `Todo` unit struct and its `Tool` impl — **but not yet in `catalog()`** (Task 3), so
-`cargo test --workspace` stays green and the six-tool snapshot test does not move yet. This
+`cargo test --workspace` stays green and the catalog snapshot test does not move yet. This
 mirrors diffs-plan.md Part I's discipline: prove the thing before the vocabulary depends on it.
 
 `input_schema()` is todo.md §2.1's two-field object, built with the crate's internal `schema`
@@ -244,7 +260,8 @@ mechanism (Constraint 10). `MAX_TODO_RESULT_BYTES`'s comment names `core`'s evic
   `ToolFailure`, never a panic.
 - `render_call`/`render_result` on `serde_json::Value::Null` do not panic.
 
-**Done:** `cargo test --workspace` green with `catalog()` still returning **six**;
+**Done:** `cargo test --workspace` green with `catalog()`'s length **unchanged from this task's
+base commit** (the tool is written but not yet registered);
 `grep -c 'format!' crates/tools/src/tools/todo.rs` shows no list-rendering `format!` (Constraint
 18 — the messages are diagnostics, the list is `render_todo_list`).
 
@@ -286,8 +303,9 @@ must work whether it lands before or after that one. The snapshot test's fixture
 comment naming todo.md §0.1's catalog-cost measurement.
 
 **Tests first:**
-- Every one of the six existing tools returns `None` from `journal_mirror` (a walk over
-  `catalog()`, so a *future* seventh cannot silently start mirroring).
+- Every **pre-existing** entry in `catalog()` returns `None` from `journal_mirror` (a walk over
+  the catalog rather than a hand-written list, so a *future* appended tool cannot silently start
+  mirroring).
 - `Todo::journal_mirror` returns `Some(JournalEvent::TodoUpdated { .. })` whose `todos` equal the
   list `execute`'s echo rendered — asserted by rendering the mirror's list and comparing to the
   `ToolOutput::body` string.
@@ -296,7 +314,8 @@ comment naming todo.md §0.1's catalog-cost measurement.
   `prompt_section` contains the todo snippet exactly once and the section still ends with one
   trailing newline.
 - The crate-wide invariant tests (`no_tool_touches_a_path_it_was_not_given` and its siblings) pass
-  over the seven with no per-tool exception — this is the first real test of
+  over the whole catalog including `Todo`, with no per-tool exception — this is the first real
+  test of
   `catalog.rs`'s own claim that "*a seventh tool inherits every one of them for free*", and the
   completion note says whether it held.
 
@@ -346,9 +365,18 @@ touched; `grep -rn '"todo"' crates/core/src` finds nothing.
 
 # Part III — surviving compaction
 
-## Task 5: the re-injection builder, and the dependency it hands over
+## Task 5: the re-injection builder, and the one line that makes it fire
 
-**Files:** `crates/events/src/todo.rs`, `crates/events/tests/` (a worked-examples-style file).
+*(Revised after cross-review, 2026-09-01. The earlier version of this task shipped a builder with
+no caller and deferred the caller to the compaction spec, which deferred it back here — so
+`CompactionHooks::after` had **zero** implementors and this builder would have shipped dead. The
+maintainer's ruling: compaction lands first and ships `ServerCompactionHooks` with a trivial
+`after`; **this task extends that body**.)*
+
+**Files:** `crates/events/src/todo.rs`, `crates/events/tests/` (a worked-examples-style file),
+the `server` file holding **`ServerCompactionHooks`** (created by compaction-plan.md Task 10 —
+`crates/server/src/dispatch.rs` or the module it was factored into; find the struct, do not guess
+the path), and `crates/server/tests/todo_e2e.rs` (already created by Task 4, extended here).
 
 One pure function, in `events` beside the rest:
 
@@ -357,7 +385,8 @@ One pure function, in `events` beside the rest:
 /// (docs/design/todo.md §5). `None` when there is nothing live to restate — no list, an empty
 /// list, or every item done or cancelled (§5.3's table, which is `todo_list_is_live`).
 ///
-/// This function does NOT append. The compaction hook that calls it owns when; this owns what.
+/// This function does NOT append. `ServerCompactionHooks::after` (crates/server) owns *when*
+/// and owns the `UserMessage` it builds around this; this owns *what* (docs/design/todo.md §5.4).
 pub fn todo_reinjection(log: &EventLog) -> Option<Vec<ContentBlock>>
 ```
 
@@ -367,9 +396,28 @@ Body: `latest_todo_list(log)`, filtered through `todo_list_is_live`, rendered as
 must use `UserOrigin::Synthetic` (todo.md §5.2), which the doc comment states and Task 11's
 amendment to design.md 2.7 records.
 
-**This task adds no hook and no caller.** Compaction is unbuilt: `CompactionStarted`/`Completed`/
-`Rejected` exist in the vocabulary and nothing constructs one. A task that wires a hook has taken
-the compaction spec's decision (todo.md §5.4).
+**The caller: extend `ServerCompactionHooks::after`, do not add anything beside it.** Compaction's
+plan lands the struct in `server`, handed to `Agent::set_compaction_hooks` by
+`dispatch_submit_turn` alongside `LiveControls` and `ChannelApprover`, carrying the same
+turn-scoped `Rc<RefCell<SessionStore>>` share — which is exactly the read access `todo_reinjection`
+needs and the reason todo.md §5.4's `server` column costs this spec nothing. Its `after` body is
+trivial when this task starts. This task adds to it, in place:
+
+1. Read the session's log through the share, call `todo_reinjection(log)`.
+2. On `Some(blocks)`, append **one** `SurfaceEvent::UserMessage { origin: UserOrigin::Synthetic }`
+   carrying those blocks, at the hook's `at` step and its `first_free_slot` — never at a step
+   inside the shadowed range, which `AppendIntoShadowedRange` rejects permanently
+   (compaction-plan.md Task 8's own trait doc says so).
+3. **Return `first_free_slot + 1`**, not `first_free_slot`. The return value is the next free
+   slot so that two consumers compose in one pass; skills.md §11.2 is the second consumer and
+   arrives after this item, so returning the input unchanged would silently overwrite it.
+4. On `None`, append nothing and return `first_free_slot` unchanged (§5.3's skip table).
+
+**What this task must not do:** define a trait or a second hooks struct; change `after`'s
+signature; widen `EventSink` (todo.md §4.5 asks compaction not to, and compaction agreed —
+compaction.md §8.1 gives the hook the store share instead); or touch compaction's triggers, tiers,
+ranges, or budgets. If `after`'s signature turns out to be insufficient, that is an amendment
+raised against compaction.md, **not a second hook mechanism** (compaction.md §8.5).
 
 **Tests first, in the worked-examples style `crates/events/tests/` already uses:**
 - Each of §5.3's four skip conditions returns `None`; a live list returns exactly one
@@ -380,16 +428,45 @@ the compaction spec's decision (todo.md §5.4).
 - **The §5.5 accumulation test, and it is the point of this task.** Hand-build a log with:
   mirror A → re-injection A (as a `Synthetic` `UserMessage`) → `Shadow { Replace }` covering that
   range → mirror B → re-injection B → a second `Shadow { Replace }` covering *its* range.
-  `project()` the result and assert **exactly one** re-injection survives, and it is B's. If this
-  fails once compaction ships with a narrower range, the two specs meet — the test's failure
-  message says so in words, naming todo.md §5.5.
+  `project()` the result and assert **exactly one** re-injection survives, and it is B's. Compaction
+  has already landed by the time this task runs, so this is no longer a prediction about an unbuilt
+  subsystem: it is the fast, localized half of a property the wiring tests below then check against
+  the **real** range. If the two disagree, the failure message says so in words, naming todo.md
+  §5.5 and compaction.md §8.1's theorem.
 - A log in which the newest mirror is followed by a `Shadow { Replace }` still returns that
   mirror's list — the mirror is a journal event and `Shadow` never touches one (todo.md §4.1),
   which is the load-bearing fact for the whole section.
 
-**Done:** `cargo test -p hephaestus-events` green; `grep -rn "todo_reinjection" crates/core
-crates/server` finds nothing (no caller exists yet, deliberately); the completion note states the
-handover to the compaction spec verbatim from todo.md §5.4's table.
+**Tests first — the wiring half, in `crates/server/tests/todo_e2e.rs`.** These replace the
+now-dead "door (b) never fires" caveat the earlier draft of this task carried: door (b) **does**
+fire, and each of these would fail if the `after` body were left trivial.
+
+- **The live case.** A session with an accepted, live todo list is compacted; after
+  `CompactionCompleted`, the log carries **exactly one** `UserMessage { origin: Synthetic }` whose
+  text starts with `TODO_REINJECTION_HEADER`, and `project()` shows it — asserted on the projected
+  context, not just the raw log, since surviving the shadow is the whole claim.
+- **The skip cases actually skip.** A session that never called `todo`, one whose newest list is
+  empty, and one whose items are all `Completed`/`Cancelled` each compact with **zero** synthetic
+  re-injection appended (§5.3's table, end to end rather than at the builder).
+- **The slot contract.** `after`'s return value is one greater than its `first_free_slot` argument
+  when a message was appended and equal to it when none was — the property skills.md §11.2's
+  later consumer depends on, tested here while this plan is the only consumer.
+- **The step contract.** The appended message's step is the hook's `at`, which is strictly greater
+  than the shadowed range's last step; an attempt to append inside the range would be
+  `AppendIntoShadowedRange` and the test names that error so a future refactor cannot silently
+  move the append site.
+- **Two passes do not accumulate.** Compact twice over a session whose list changed between
+  passes; `project()` carries exactly one re-injection and it is the newer one. This is §5.5's
+  claim discharged against the *real* compaction range rather than a hand-built log — the
+  hand-built version above stays, because it fails faster and localizes the defect.
+
+**Done:** `cargo test -p hephaestus-events` and `cargo test -p hephaestus-server` green;
+`grep -rn "todo_reinjection" crates/core` finds **nothing** (`core` never learns this name — Global
+Constraint 9 — the caller is in `server`) while `grep -rn "todo_reinjection" crates/server` finds
+**exactly one** call site, inside `ServerCompactionHooks::after`; `git diff --stat` shows no new
+file under `crates/server/src/` and no change to `CompactionHooks`' definition in `crates/core`;
+the completion note records that compaction.md §8.1's seam now has its **first real implementor
+body** and quotes todo.md §5.4's revised handoff sentence.
 
 ---
 
@@ -405,11 +482,13 @@ Run the generator. The drift test has been **red since Task 1** and this is wher
 regeneration changes it, todo.md §6.1 has been violated somewhere and this task raises it rather
 than accepting the diff.
 
-**Tests first:** the drift test passes; `kinds.ts`'s counts match the Rust census constants
-(`JournalEvent::VARIANTS` 31, `SurfaceEvent::VARIANTS` 5, `Request::METHODS` 21,
-`Notification::METHODS` 3, `ErrorData::VARIANTS` 15 — the last four asserted as **unchanged**,
-which is the cheapest possible proof of §6.1); `TodoStatus` generates as a four-member union, not
-a bare `string`.
+**Tests first:** the drift test passes; `kinds.ts`'s counts match the Rust census constants —
+`JournalEvent::VARIANTS` at **current+1 against this plan's base commit** (31 if nothing else
+landed in between; derived, not asserted), `SurfaceEvent::VARIANTS` still 5 (a closed set, so this
+one *is* an absolute), and `Request::METHODS` / `Notification::METHODS` / `ErrorData::VARIANTS`
+asserted as **unchanged** rather than by literal, which is both the cheapest possible proof of
+§6.1 and the only form that survives a sibling landing first; `TodoStatus` generates as a
+four-member union, not a bare `string`.
 
 **Done:** `cargo test --workspace` green; `npm --prefix web run check` is red only on the total
 records Task 7 fills in, and the completion note says which.
@@ -568,13 +647,19 @@ The measurements this task must actually run and record, not assert:
   `scripts/check_boundaries.py` changed by **zero lines**, and `crates/gateway/`'s only touched
   file is `examples/scripted_daemon.rs`.
 - `SurfaceEvent::VARIANTS` still **5**; `surface_set_is_closed` unchanged.
-- `Request::METHODS.len()` still **21**, `Notification::METHODS.len()` still **3**,
-  `Capability`'s arm count still **11**, `ErrorData::VARIANTS` still **15**.
+- `Request::METHODS.len()`, `Notification::METHODS.len()`, `Capability`'s arm count and
+  `ErrorData::VARIANTS` each **unchanged against this plan's base commit** — recorded as a delta
+  of zero with the absolutes printed beside it as *derived* (21 / 3 / 11 / 15 as of 2026-09-01;
+  compaction lands before this item and moves none of the four, but the assertion is the delta).
 - `JournalEvent::VARIANTS`, `SCHEMA_VERSION` and `PROTOCOL_VERSION` each **+1** against this
   plan's base commit — one bump each, not diffs' two for `PROTOCOL_VERSION` (Constraint 17) —
   recorded as *deltas plus the absolute values actually reached*, since a concurrently-landed
   sibling changes the absolutes. `DB_SCHEMA_VERSION` **0**, unchanged at 2.
-- `catalog()`'s last entry is `Todo`, and its length recorded (7 alone, 8 if `memory` landed too).
+- `catalog()`'s last entry is `Todo`, its length **+1** against this plan's base commit, and the
+  absolute recorded as *derived* rather than predicted (7 if this is the only tool to have landed).
+- **`ServerCompactionHooks::after` has exactly one re-injection call site**, and
+  `crates/core/src/compaction.rs`'s `CompactionHooks` definition changed by **zero lines** — the
+  measurement that proves Task 5 extended compaction's seam rather than inventing one.
 - **`ToolContext` changed by zero lines** — `git diff --stat -- crates/tools/src/tool.rs` shows
   only the `journal_mirror` addition to the `Tool` trait, and no field on `ToolContext`. This is
   the answer memory.md §9.3 asked to be given (see *After Task 11*), and it is a measurement
@@ -582,9 +667,11 @@ The measurements this task must actually run and record, not assert:
 - Which of todo.md §11's eight open questions are closed (expected: **none**), and why saying so
   is the answer for Q5 and Q8 in particular.
 
-**Done:** every citation in every amended section resolves; no spec section depends on an unruled
-decision **except** todo.md §5.4's hook, which is named as belonging to the compaction spec and is
-listed in the Interactions section rather than left dangling; todo.md §0.1's prediction is
+**Done:** every citation in every amended section resolves; **no spec section depends on an unruled
+decision** — todo.md §5.4's hook was the one exception until the cross-review of 2026-09-01, and it
+is now ruled (compaction.md §8.1 owns the seam, `ServerCompactionHooks` owns the call, Task 5 owns
+the body), so §5.4 and §10's Compaction row must read as *settled and consumed*, not as handed
+over; todo.md §0.1's prediction is
 answered item by item for every clause that a build can answer, and the clauses that need ordinary
 use are marked owed.
 
@@ -594,12 +681,20 @@ use are marked owed.
 
 - **The measurement is owed and is not this plan's to deliver.** N ≥ 20 paired tasks of ordinary
   use, one named model, and the §0.1 decision rule applied to the numbers Task 10's script emits.
-- **The removal path is pre-registered and costed** (todo.md §0.1): `SCHEMA_VERSION` 4 → 5,
-  `catalog()` 7 → 6, and — per §11 Q3 — `Tool::journal_mirror` goes with it if no second
-  implementor has appeared.
-- **The compaction hook is the one live dependency** (todo.md §5.4). Until it exists, door (b)
-  never fires and the tool degrades to door (a) alone, which is where opencode and claude-code
-  are today.
+- **The removal path is pre-registered and costed** (todo.md §0.1): a **second `+1`** to
+  `SCHEMA_VERSION` (whatever it reads at removal time), `catalog()` **−1**, the re-injection call
+  removed from `ServerCompactionHooks::after` leaving that body as compaction found it, and — per
+  §11 Q3 — `Tool::journal_mirror` going with it if no second implementor has appeared. Stated as
+  deltas for the same reason the landing costs are: the absolutes will have moved.
+- **Door (b) fires from day one** *(revised after cross-review, 2026-09-01)*. Compaction lands
+  first and Task 5 wires the re-injection into `ServerCompactionHooks::after`, so this item does
+  **not** degrade to door (a) alone — the position opencode and claude-code are still in. What is
+  now owed instead is §0.1's *compaction subset* measurement (Task 10's number 4), which finally
+  has data to read because the path it measures actually runs.
+- **`ServerCompactionHooks::after` gains a second consumer two items later.** skills.md §11.2's
+  catalog re-append composes through the same call and the same `first_free_slot` accounting
+  (compaction.md §8.3). Whichever lands second **uses** the seam and extends the body; it does not
+  redefine either (compaction.md §8.5).
 - **todo.md §11 Q4** — the TUI's missing panel — is now the second instance of one question and
   should be ruled once for both, not deferred a third time.
 
@@ -633,10 +728,26 @@ that trips over one must cite it rather than working around it.
 extension protocol). Tools own their prompt snippets and renderers.*" The parenthetical is still
 exactly right about *why*; the leading claim stops being true at Task 3.
 
-**Replacement text for 3.3's Choice cell — written to survive either landing order**, because
-[memory.md](../design/memory.md) §7 item 3 amends the same cell for the same reason and §9.3
-raised the collision. Whichever lands second **edits the sentence rather than replacing it**, and
-neither amendment may claim an ordinal:
+**Replacement text for 3.3's Choice cell — written to survive *any* landing order**, because this
+is not a two-way collision. **Four plans reach this one cell**, and the endorsed landing order puts
+them in this sequence: **this one first**, then [memory.md](../design/memory.md) §7 item 3 (a
+`memory` tool — §9.3 raised the collision back when it looked like a pair), then
+[mcp.md](../design/mcp.md) §2.2 (two conditional tools behind `catalog_with(features)`), then
+[subagents.md](../design/subagents.md) §14 Amendment 1 (a `core`-owned `task` tool).
+
+> **The rule for every one of them, not just the next one: this cell is edited, never replaced.**
+> The first to land writes the text below. **Every later editor composes over whatever it finds** —
+> it reads the cell, adds its own clause beside the existing ones, and leaves every earlier clause
+> intact. "Whichever lands second" is not the instruction; *whichever lands at all after the first*
+> is. An amendment whose diff replaces the cell wholesale has silently reverted a sibling's landed
+> work, which is precisely the defect the 2026-09-01 cross-review found on the subagents side, and
+> it is a defect no test catches. **No amendment to this cell may claim the catalog's *current*
+> length or a tool's ordinal position** ("the seventh tool", "seven tools now") — the count is the
+> census test's business, and prose that names it goes stale the next time one of these lands. The
+> historical "six tools at v1" is fine precisely because it is dated and never moves. Each editor's
+> completion note says which clauses it found already present.
+
+Text for this plan's clause, and for the whole cell if this plan lands first:
 
 > Six tools at v1: `read`, `write`, `edit`, `bash`, `grep`, `glob`. **The catalog grows by
 > append while an experiment runs** — order is part of the cache prefix, so a tool is added at
@@ -651,7 +762,9 @@ neither amendment may claim an ordinal:
 **Consequential edit, same file:** the "**Deferred with hypothesis stubs**" list loses `todo tool`
 and the experiment is *running*, not deferred — the same treatment TUI got when it graduated.
 
-**If `memory` already landed:** do not rewrite its sentence. Add todo's clause beside it and
+**If any sibling already landed** — `memory`'s tool, mcp's conditional pair, subagents' `task`
+(none should have, on the endorsed order, but order is a plan and not a fact): do not rewrite its
+sentence. Add todo's clause beside it, keep every clause already there, and
 leave the catalog's length unstated in prose, since the census test is the place a number belongs.
 
 ### Amendment 2 — design.md 2.7's dynamic-content list gains its third member
@@ -669,6 +782,16 @@ shipped code, and diffs.md §4.3 had already named it in the abstract without ex
 > store, so the rule holds in both directions: nothing is rewritten, and nothing dynamic lives
 > outside the log.)*
 
+**Coordination note, recorded on both sides so neither editor has to infer it**
+*(added after cross-review, 2026-09-01)*: this amendment **appends** to 2.7's Choice cell and
+leaves the existing sentence intact. [memory-plan.md](memory-plan.md)'s **Amendment 4** rewrites
+the same cell — its cause is that 2.7's "*project instructions, skills, memory*" enumeration is
+false about two of its three members — and memory lands **after** this item. **Memory's Amendment 4
+must therefore land as a delta over this append, not as a whole-cell replacement**: it corrects the
+enumeration in the leading sentence and leaves this parenthetical, and its dated first-use claim,
+standing. A replacement would delete the record of design.md 2.7's first exercised use, which is
+the only thing this amendment exists to add.
+
 ### Amendment 3 — CLAUDE.md's crate table and deferred-capabilities paragraph
 
 **Cause.** The crate table's `tools` row reads "`read / write / edit / bash / grep / glob`", and
@@ -680,23 +803,39 @@ implementation. Both are stale at Task 3.
   docs/design/todo.md)`.
 - The deferred-capabilities paragraph drops `todo tool` from the deferred list and gains a
   sentence in the shape the TUI and GUI sentences already use: the experiment is **running**, its
-  spec and plan are named, its `SCHEMA_VERSION` cost (3 → 4) and `PROTOCOL_VERSION` cost (12 → 13,
-  one bump) are recorded, and **its result is owed** — no completion-rate number exists yet, and
-  the default outcome is removal.
+  spec and plan are named, its version cost is recorded as **`SCHEMA_VERSION` +1 and
+  `PROTOCOL_VERSION` +1 — one bump each** *(the absolute values reached are read off the tree at
+  landing time and written in as derived; this bullet said "3 → 4" and "12 → 13" until the
+  cross-review of 2026-09-01, and both were already wrong, because compaction lands before this
+  item and takes `PROTOCOL_VERSION` to current+1 on its own)*, and **its result is owed** — no
+  completion-rate number exists yet, and the default outcome is removal.
 - The "**No wildcard match arms**" bullet's parenthetical count "*all 29 `JournalEvent` variants*"
-  is stale by two already (diffs made it 30) and this makes it 31. Corrected to name the census
-  constant rather than a number, so it stops going stale: "*every `JournalEvent` variant
-  (`JournalEvent::VARIANTS`)*".
+  was already stale when this plan was drafted (diffs moved it) and this item moves it again.
+  Corrected to name the census constant rather than **any** number, so it stops going stale as
+  siblings land: "*every `JournalEvent` variant (`JournalEvent::VARIANTS`)*". Substituting a fresh
+  literal for the old one is the wrong fix and is called out here so nobody makes it.
 
-### Amendment 4 — tools-crate.md's six-tool framing, and the new trait method
+### Amendment 4 — tools-crate.md's fixed-count framing, and the new trait method
 
-**Cause.** tools-crate.md describes a six-tool catalog and a `Tool` trait without
-`journal_mirror`. Task 3 changes both.
+**Cause.** tools-crate.md describes a catalog of exactly the six built-ins and a `Tool` trait
+without `journal_mirror`. Task 3 changes both.
 
-**Edits:** the catalog section records the seventh tool and cites todo.md §1.4 for why it is a
-tool rather than a crate; the trait section gains `journal_mirror` with its default, its
-one-implementor status stated plainly, and todo.md §11 Q3 cited as the open question about
+**Edits, phrased as deltas rather than as a new count** *(revised after cross-review,
+2026-09-01 — this amendment said "the seventh tool", which depends on a prior count that does not
+hold)*: the catalog section records that **this item appends one built-in tool, `todo`, after
+`glob`** — position "last", never "seventh" (todo.md §1.4) — and cites todo.md §1.4 for why it is
+a tool rather than a crate; the trait section gains `journal_mirror` with its default, its
+sole-implementor status stated plainly, and todo.md §11 Q3 cited as the open question about
 whether a seam with one implementor is a seam.
+
+**Shared-file note, and this amendment is not the last word on the section it touches.**
+tools-crate.md §2.1 is amended again by [mcp-plan.md](mcp-plan.md)'s Amendment 1 (which is the
+same edit as [subagents-plan.md](subagents-plan.md)'s Amendment 2), landing after this item and
+introducing `catalog_with(features)` for conditional tools. That amendment is written as a **delta
+over this one**: it leaves `catalog()`'s built-in list and its golden snapshot as this item left
+them and appends the conditional constructor beside them. Symmetrically, **this amendment must not
+state a catalog length**, so that the later edit has nothing to correct — and `memory`'s own
+appended tool lands between the two, moving any count this section might have named.
 
 ### Amendment 5 — diffs.md §10 Q10 now has a second instance, and should be ruled once
 
@@ -717,8 +856,11 @@ is the wrong move.
 
 **Cause.** §8.2 records each `SCHEMA_VERSION` bump and its cause. Task 1 adds one.
 
-**Text:** one line in the existing style — `3 → 4`, `JournalEvent::TodoUpdated`, additive,
-docs/design/todo.md §7, with the note that it is the **third consecutive additive bump** relying
+**Text:** one line in the existing style — the ledger records **absolutes by construction**, so
+this is the one place a literal is correct, and it is written **from the value Task 1 actually
+reached** (`N → N+1`, read off the tree, not the `3 → 4` this plan was drafted against) —
+`JournalEvent::TodoUpdated`, additive, docs/design/todo.md §7, with the note that it is the
+**third consecutive additive bump** relying
 on the ungated `log/events`/`stream/subscribe` gap (todo.md §11 Q7, diffs.md §10 Q9,
 protocol-amendments-gui.md Q11) — recorded so the count is visible rather than rediscovered.
 

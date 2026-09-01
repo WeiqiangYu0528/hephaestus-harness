@@ -149,7 +149,23 @@ Code comments cite these by number, as `core`'s, `gateway`'s and `vcs`'s do.
     and was falsified by 23 lines because `app.rs`'s `Response` match and `render.rs`'s
     `ErrorData`/`Capability` matches are exhaustive with no `_` arm. `Response::Compacted` forces
     an arm by the same mechanism. Task 13 does the deliberate work on top; no task may add a `_`
-    arm to dodge it.
+    arm to dodge it. **The change reaches `crates/tui/tests/` too, and that half is deliberate
+    rather than forced:** `end_to_end.rs`'s method checklist pins a *set equality* whose message
+    asserts "compaction still has no path at all", so `Command::Compact` breaks it by design
+    (Task 13).
+23. **Every version constant and every census count is a DELTA over the value at the moment the
+    task runs — never an absolute** (added after cross-review, 2026-09-01). Five sibling
+    capabilities were specified concurrently with this one and land in an endorsed order
+    (compaction.md §8.7) this plan must not encode as arithmetic: "current+1", "unchanged", "one
+    lower than before" are the legal forms, and the "before" number is *captured* in the same
+    task, not remembered from a spec written earlier. A parenthetical derived value is allowed
+    where it helps a reader — *"3 under the endorsed order, derived"* — and must be marked
+    derived. **No written test may assert an absolute global constant**: a test that would say
+    `assert_eq!(PROTOCOL_VERSION, 13)` instead captures the pre-task value and compares the delta,
+    or is dropped in favour of the completion note recording both numbers (Task 9's and Task 10's
+    notes already work this way). The one exception is `SurfaceEvent::VARIANTS == 5`, which is a
+    closed-surface **stop condition** rather than a census — Constraint 7 and CLAUDE.md make a
+    sixth variant a defect to report, so a different value there is a broken surface, not drift.
 
 ---
 
@@ -495,9 +511,14 @@ rejected by `AppendIntoShadowedRange`.
 trait is `core`'s, the production implementation is `server`'s, handed in by
 `dispatch_submit_turn` alongside `LiveControls` and `ChannelApprover` and carrying the same
 turn-scoped `Rc<RefCell<SessionStore>>` share, so it can read the log's journal events without
-`core` gaining that ability. **This task ships `NoHooks` and the setter only**; the `server`-side
-implementor arrives with todo.md's own plan, and Task 10 wires `NoHooks` explicitly rather than
-by omission so the wiring point is visible when todo needs it.
+`core` gaining that ability.
+
+**And this plan ships that implementation** (revised after cross-review, 2026-09-01). An earlier
+draft of this task deferred the `server`-side implementor to todo.md's plan while todo's plan
+deferred it back here, leaving a type both depend on owned by neither. Under compaction.md §8.1's
+ownership ruling: **this task ships `NoHooks` and the setter in `core`; Task 10 ships
+`ServerCompactionHooks` in `server` and wires it in.** `NoHooks` stays what `Agent`'s own tests
+and every non-served construction use; it is not the production wiring.
 
 **The escalation driver:** `pass(...) -> CompactionOutcome` — tier 1, re-measure in bytes
 (compaction.md §4.4), tier 2 iff short, then the `after` hook. An explicit `strategy` from the
@@ -511,12 +532,37 @@ is derived from the just-completed step's `AssistantMessage` — at this point i
 previous step's results have all landed, so it is normally empty, and that is the invariant the
 site is chosen for.
 
-**Trigger 2 (reactive):** `recovery_for(ErrorClass::ContextOverflow, attempt)` returns
-`Recovery::Compress` for `attempt == 1` and `Abort` thereafter. `run_step_with_recovery` gains a
-`Recovery::Compress` arm that runs one pass to the retained tail (no budget arithmetic — the
-provider already said we were over) and re-issues the step. `CONTEXT_OVERFLOW_ABORT_DETAIL` is
-rewritten: the constant survives because the `Abort` arm is still reachable, but its current text
-("*no compaction is available in v1*") becomes false the moment this lands.
+**Trigger 2 (reactive) — and it is a scope addition, not an M1 consequence.**
+`recovery_for(ErrorClass::ContextOverflow, attempt)` returns `Recovery::Compress` for
+`attempt == 1` and `Abort` thereafter.
+
+`run_step_with_recovery` does **not** "gain" a `Recovery::Compress` arm — **the arm already
+exists** (`crates/core/src/turn.rs:480-490, at 4ef28f1`) and is a deliberate placeholder: it
+carries a comment saying `recovery_for` never returns this in v1, a
+`debug_assert!(false, "recovery_for returned Compress; v1 has no compaction to act on it with")`,
+and a `return Ok(StepAttempt::Aborted)`. This task **rewrites that arm's body and deletes the
+assert**: run one pass to the retained tail (no budget arithmetic — the provider already said we
+were over) and re-issue the step. The comment's second half — that `Recovery` has five variants
+and this match must stay exhaustive against all of them without a `_` arm — stays true and stays
+written; only its "not reachable by construction of that function today" half is now false, and
+that half is what the rewrite replaces.
+
+`CONTEXT_OVERFLOW_ABORT_DETAIL` is rewritten (Amendment 8): the constant survives because the
+`Abort` arm is still reachable, but its current text ("*no compaction is available in v1*")
+becomes false the moment this lands.
+
+**The pinning test that must be updated, by name:**
+`crates/core/src/recovery.rs`'s `context_overflow_aborts_with_a_reason`
+(`crates/core/src/recovery.rs:337-348, at 4ef28f1`) asserts
+`recovery_for(ErrorClass::ContextOverflow, 1) == Recovery::Abort` **and** that
+`CONTEXT_OVERFLOW_ABORT_DETAIL.contains("compaction")`. This task flips the first assertion (to
+`Recovery::Compress` at attempt 1, `Recovery::Abort` at attempt 2, in the shape
+`auth_never_retries_in_place` beside it already uses for a two-rung ladder) and keeps the second —
+the rewritten detail still names compaction, now as "the compaction that ran and did not free
+enough" rather than as an absence, so the assertion that made the test worth writing survives the
+change. **This is a named test edit, not a "still green" claim**; the neighbouring
+`recovery_for` table test over transient classes does not include `ContextOverflow` and is
+untouched, which is the check that this is the *only* pinning site.
 
 **Tests first:** the preventive check does not fire below the threshold and fires at it; it does
 not fire when `Readiness` is any non-`Ready` variant (four tests, by name); a pass that returns
@@ -530,11 +576,33 @@ before todo.md's own implementation exists to need it); **and compaction.md §8.
 discharges todo.md §5.5:** with two passes and two test re-injections, the second pass's range
 begins at exactly the first re-injection's step, so `project()` carries exactly one live
 re-injection — the assertion todo.md's plan pins from its side, pinned here from this one;
-`interrupted_is_never_emitted` and every existing `turn.rs` test still green.
+`context_overflow_aborts_with_a_reason` updated as above; `interrupted_is_never_emitted` and every
+other existing `turn.rs` test still green.
 
 **Done:** `cargo test --workspace` green; `crates/core/src/turn.rs`'s step loop has exactly two
 seam calls at its top (`TurnControls::poll`, then the compaction check) and a comment saying why
 the order is that way.
+
+**Completion note, three required statements** (the first two added after cross-review,
+2026-09-01):
+
+1. **The third trigger is scope this plan added, and the note says so in those words.**
+   `recovery_for(ContextOverflow, 1) → Recovery::Compress` is **not** ruled by M1 (a preventive
+   threshold plus a manual command) or by M2 (both tiers ship). It is compaction.md §0.2's fourth
+   ruling — the architect's — and §2.5's rung. The note records it as **a scope addition beyond
+   M1/M2**, not as an M1 consequence, so the experiment record Task 15 writes attributes it
+   correctly.
+2. **Its dispatch-path justification, stated rather than inherited.** §4.7's single-dispatch-thread
+   argument was written for the *preventive* site: the summarization call is "*the same call the
+   very next line of the same loop is about to make*". That sentence does not describe the
+   reactive site. The note repeats §0.2's argument for it: `run_step_with_recovery` is called
+   *from* that same step loop, on the same thread and the same call stack, using the turn's own
+   `Provider`, and the step it re-issues is the very request whose overflow opened the arm — so
+   §4.7 site (a)'s ruling covers it verbatim (one blocking call, no thread, no channel), and the
+   `attempt == 1` cap is what keeps it from becoming a loop of blocking calls. Any implementer who
+   cannot reproduce that argument has found a spec defect and must raise it rather than ship the
+   arm.
+3. The two seam calls and their order, as above.
 
 ---
 
@@ -560,7 +628,25 @@ contradicted §6.2's honesty ruling and must raise it.
 §6.3 **and** server-crate.md §4.2a as cleared by Task 1. `v1_with_controls`'s `not_yet_served`
 becomes empty.
 
-`PROTOCOL_VERSION` current+1 (Constraint 15). `Notification::METHODS` stays at 3.
+**Sequencing note, for the sibling capabilities rather than for this task's implementer**
+(added after cross-review, 2026-09-01). This is the task that makes compaction *reachable in
+production*, and therefore the task after which any `UserMessage` at the head of a session is
+shadowable for real. The concrete case is skills': its catalog is a `UserOrigin::Skill`
+`UserMessage` at step `(0, 0)`, so it sits inside the **first** `Replace` range any pass can
+choose — `first_live` starts at the lowest step not already covered by a `Replace`, which on a
+fresh session is step 0. Nothing in this plan protects it, and nothing should: compaction.md
+§8.3's ruling is **re-append after**, not exclude, because "every step except the catalog's" is
+not a `SurfaceRange` and cannot be made into one. With the hook-ownership fix above, that
+mechanism now has a complete owner chain — `CompactionHooks` (Task 8, `core`),
+`ServerCompactionHooks` (Task 10, `server`, trivial body), skills' own plan extending that body —
+so no sibling has to build a protection this plan declined to build. **If skills lands before
+this task's flip, nothing breaks either way**: the catalog is shadowable only once the capability
+is served.
+
+`PROTOCOL_VERSION` current+1 (Constraint 15). `Notification::METHODS` **unchanged** — a delta of
+zero over its length when this task runs, not an absolute (protocol-amendments-gui.md §6.2's
+"relative, not absolute" rule; 3 under the endorsed order, which is derived and not the
+assertion).
 
 **Tests first:** `Request::METHODS.len()` unchanged and `"turn/compact"` still present;
 `capability()` still returns `Some(Capability::Compaction)`; a `Compact` with both fields absent
@@ -598,12 +684,29 @@ path and nothing else reaches the error channel.
 (Task 3 added the field; this is where it gets a value). A profile with no `context_window` yields
 `None` — the ordinary case, and the one the tests must cover.
 
-**Wire `NoHooks` explicitly, not by omission.** `dispatch_submit_turn` passes
-`Agent::set_compaction_hooks(&mut NoHooks)` beside its existing `set_controls` call, with a
-comment naming compaction.md §8.1 and saying that todo.md's plan replaces this argument with a
-`server`-side implementor carrying the same turn-scoped store share `LiveControls` and
-`ChannelApprover` already carry. A default that is reached by *not calling* the setter is a wiring
-point nobody can find; this makes the next capability's insertion a one-line diff at a named site.
+**Ship `ServerCompactionHooks` and wire it explicitly, not by omission** (revised after
+cross-review, 2026-09-01 — this replaces an earlier "wire `NoHooks`, todo ships the implementor"
+step, which paired with todo's own plan deferring the implementor back here to leave the type
+unowned; compaction.md §8.1's ownership ruling now puts it in this task).
+
+`dispatch.rs` gains `ServerCompactionHooks`, a struct implementing
+`core::compaction::CompactionHooks`, constructed in `dispatch_submit_turn` and handed to
+`Agent::set_compaction_hooks` beside the existing `set_controls` call. It carries the same
+turn-scoped `Rc<RefCell<SessionStore>>` share `LiveControls` and `ChannelApprover` already carry,
+so a later consumer can read journal events without `core` gaining that ability.
+
+**Its `after` body is trivial in this task, and that is the deliverable, not a stub.** It returns
+`first_free_slot` unchanged and appends nothing, because compaction ships first under the endorsed
+order and has no consumers yet. What ships correct here is the part later pipelines cannot re-do
+cheaply: the wiring site, the store share, the lifetime, and the slot accounting. The doc comment
+on the struct says exactly that, and names its two known extenders — todo.md §5's re-injection and
+skills.md §11.2's catalog re-append (compaction.md §8.3) — as **extensions to this body**, not as
+replacements for the struct and not as a second implementor of the trait. A `todo!()` body or a
+`NoHooks` in this position would be the wiring point nobody can find; this makes the next
+capability's insertion a diff inside one named function.
+
+`NoHooks` is still what `Agent`'s own tests and every non-served construction use, and Task 8's
+tests exercise the trait through it.
 
 **Tests first:** a captured session compacts and returns `Compacted` with a non-empty `shadows`;
 a session with too few steps returns `NothingToDo`; a session whose model has no `context_window`
@@ -619,7 +722,11 @@ the automatic path end to end — a scripted session driven past the threshold e
 `RequestStarted`, and the next request's `MetricSample::CachePrefix` carries
 `break_reason: HistoryRewritten` (compaction.md §0.1 measurement 2 — the assertion that proves an
 instrumentation path shipped correct and unexercised); the load-budget suite still passes with
-shadows in the log.
+shadows in the log; **and `ServerCompactionHooks`' own two tests** — a served turn that compacts
+calls `after` exactly once with an `at` strictly greater than `range.last_step()` (asserted on the
+hook, so the wiring is proven and not merely written), and the trivial body returns
+`first_free_slot` unchanged and appends nothing, which is the assertion a later extender edits
+rather than deletes.
 
 **Done:** `grep -c 'unreachable!' crates/server/src/dispatch.rs` is one lower than before (record
 both numbers); `Server::handle` still returns `Vec<ServerMessage>` and spawns no thread
@@ -687,7 +794,8 @@ at field granularity — a `0 → 0` delta would be a lie).
 ## Task 13: `crates/tui` — the forced arm, and the deliberate work on top
 
 **Files:** `crates/tui/src/app.rs`, `crates/tui/src/render.rs`, `crates/tui/src/command.rs`,
-`crates/tui/tests/web_parity.rs` (regenerated fixtures).
+`crates/tui/tests/web_parity.rs` (regenerated fixtures), **`crates/tui/tests/end_to_end.rs`**
+(added after cross-review, 2026-09-01 — see below; omitting it leaves this task landing red).
 
 `Response::Compacted` forces an arm in `app.rs`'s exhaustive `Response` match — Constraint 22's
 prediction, and the completion note records the line count so §0.1's accounting is measured rather
@@ -699,12 +807,36 @@ by byte, and by regeneration command; regenerate rather than hand-edit, and `/co
 in `web/src/notported/`'s `PORTED` half or the `Exclude` proof fails to compile — which is the two
 tables working, not an obstacle.
 
+**`crates/tui/tests/end_to_end.rs`'s method checklist, which this task breaks and must fix**
+(added after cross-review, 2026-09-01). That file's layer-2 walk ends in a **set equality** —
+`assert_eq!(reached, &repl_list - &repl_only, …)` (`crates/tui/tests/end_to_end.rs:1174-1215, at
+4ef28f1`) — whose failure message ends "*compaction still has no path at all — spec §4 (amended),
+§11.2*". `"turn/compact"` appears in **neither** `repl_list` nor `repl_only` today, precisely
+because that sentence was true: no client had a path. `Command::Compact` gives the TUI its first
+one, and the equality is a set equality rather than a subset check, so this is a break either way:
+
+- **Add `"turn/compact"` to `repl_list`** and drive it from the walk, in the shape the
+  `session/delete` block beside it uses — that block is the file's own worked precedent for a
+  method moving from "no TUI affordance" into the proven-reachable set, and its comment records
+  the move rather than silently editing the list. Do the same: a comment naming this task and
+  compaction.md §9.1 as what gave the affordance.
+- **Rewrite the assertion message.** "compaction still has no path at all" becomes false in this
+  commit; leaving it would be a passing test that lies about why it passes, which is the one
+  failure mode a set-equality checklist exists to prevent. `repl_only` is **not** where
+  `turn/compact` goes — the REPL's own verb is compaction.md §12 Q7, still unruled (Task 15
+  records it open), so a `repl_only` row would assert a REPL affordance this plan does not ship.
+
+`repl_only`'s own guard (every member must be in `Request::METHODS`) is untouched.
+
 **Tests first:** the `Response::Compacted` arm renders each outcome; `/compact` parses with no
 argument and rejects arguments (the harness owns the cut, compaction.md §6.1); `web_parity.rs`'s
-four tests green after regeneration.
+four tests green after regeneration; `end_to_end.rs`'s checklist green **with `turn/compact` in
+the reached set and the message rewritten**, not green by the walk avoiding the new command.
 
 **Done:** `cargo test --workspace` green; `npm --prefix web run check` green; the completion note
-carries `git diff --stat -- crates/tui` split into "forced by exhaustiveness" and "deliberate".
+carries `git diff --stat -- crates/tui` split into "forced by exhaustiveness" and "deliberate" —
+with the `end_to_end.rs` checklist edit counted as **deliberate**, since it follows from
+`Command::Compact` and not from an exhaustive match.
 
 ## Task 14: the end-to-end flow
 
@@ -742,14 +874,21 @@ rows use, and answer compaction.md §0.1 clause by clause, **including any count
 higher than predicted, named as a falsified sub-prediction rather than smoothed over**. The
 precedent is the diffs block's own two falsified sub-predictions.
 
-The measurements this task must actually run and record, not assert:
+The measurements this task must actually run and record, not assert. **Every one is a delta
+against a value captured before the plan's first task, never an absolute** — five sibling
+capabilities were specified concurrently with this one and any of them may land between these
+tasks, so a recorded absolute would be a claim about their work as much as about this plan's. A
+task that cannot produce the "before" number captures it from the merge base rather than guessing
+one:
 
 - `events::SCHEMA_VERSION` and `server::DB_SCHEMA_VERSION` **unchanged** (the two headline
   predictions), and `protocol::PROTOCOL_VERSION` at exactly current+1 from the pre-Task-9 value.
-- `SurfaceEvent::VARIANTS` still 5 and `surface_set_is_closed` unmoved; `JournalEvent::VARIANTS`
-  and `NAMES` unchanged; `Request::METHODS.len()` unchanged; `Notification::METHODS.len()`
-  unchanged; `ErrorData::VARIANTS` unchanged; `Capability`'s arm count unchanged;
-  `Response::VARIANTS` at current+1.
+- `SurfaceEvent::VARIANTS` unchanged and `surface_set_is_closed` unmoved — the one census this
+  task may also state absolutely (**5**), because CLAUDE.md makes a sixth variant a stop condition
+  rather than a number, so a different value there is a broken closed surface and not a stale
+  count; `JournalEvent::VARIANTS` and `NAMES` unchanged; `Request::METHODS.len()` unchanged;
+  `Notification::METHODS.len()` unchanged; `ErrorData::VARIANTS` unchanged; `Capability`'s arm
+  count unchanged; `Response::VARIANTS` at current+1.
 - `git diff --stat` proving `crates/providers/`, `crates/tools/`, `crates/sandbox/`,
   `crates/vcs/` and `crates/gateway/` (non-example) changed by **zero** lines, and
   `scripts/check_boundaries.py` by zero.
@@ -768,14 +907,29 @@ row no longer reads as a stub.
 
 ## After Task 15
 
+**The handoff, stated so no later plan can claim any part of it is unowned** (revised after
+cross-review, 2026-09-01). This plan ships **both** halves of the hook mechanism: the trait
+`CompactionHooks` plus `NoHooks` and the setter in `core` (Task 8), **and** the production
+implementor `ServerCompactionHooks` in `server`, wired in by `dispatch_submit_turn` (Task 10),
+whose `after` body is trivial because compaction lands first and has no consumers yet. Later
+pipelines **extend that struct's body**. They do not write a second implementor, do not add a
+second wiring site, and do not redefine the trait.
+
 - **todo.md's re-injection** is the first consumer of `CompactionHooks::after` and is the next
-  item in the coordinator's order. Its contract is compaction.md §8.1, its `server`-side
-  implementor is its own plan's to write, and it should need no change to this subsystem.
+  item in the coordinator's order. Its contract is compaction.md §8.1. **Its work is a body added
+  to `ServerCompactionHooks::after`, which already exists and is already wired** — todo's plan
+  does not ship the implementor (an earlier draft of this bullet said it did, and todo's plan said
+  the reverse, which is the defect this revision closes). It should need no other change to this
+  subsystem.
 - **skills.md's catalog re-append** (its §11.2, ruled by compaction.md §8.3) is the second
-  consumer of the same call and arrives two items later. The `first_free_slot` accounting Task 8
-  ships is what lets both run in one pass; whichever lands second must **use** the seam, not
-  redefine it. If either finds it insufficient, that is an amendment to compaction.md raised in
-  that sibling's plan — **not a second hook mechanism** (compaction.md §8.5).
+  consumer of the same call and arrives two items later, and lands in the **same**
+  `ServerCompactionHooks::after` body beside todo's. The `first_free_slot` accounting Task 8 ships
+  and Task 10 threads is what lets both run in one pass; whichever lands second must **use** the
+  seam, not redefine it. If either finds it insufficient, that is an amendment to compaction.md
+  raised in that sibling's plan — **not a second hook mechanism and not a second implementor**
+  (compaction.md §8.5).
+- **Only those two consume the seam.** memory declined (next bullet), so compaction.md §8.7
+  Note 1's "todo and skills and memory" was wrong and is corrected there.
 - **memory.md needs nothing from this plan**: memory is a `Preamble` layer and survives compaction
   structurally (memory.md §5.5). What runs the other way is a constraint Task 4 already prices —
   `MAX_MEMORY_BYTES` is unreclaimable context and therefore shrinks `body_budget`
@@ -926,8 +1080,13 @@ useful diagnostic than the one it replaces. Task 8 does the rewrite; Task 15 che
 **Cause.** §10.4's declared slot-bound set is enumerated in prose and has already been stale twice
 (the ruling lists nine; batch G2 made it eleven without editing the list; diffs made it twelve).
 
-**Text:** restate the set as **thirteen** rather than incrementing it, exactly as diffs-plan.md
-Amendment 3 did, and add the reason string for `turn/compact`: *a manual compaction is an ordinary
+**Text:** **re-count the set from `methods.ts` at the moment Task 15 runs and restate it at that
+number** rather than incrementing the stale one, exactly as diffs-plan.md Amendment 3 did — the
+count is `SLOT_BOUND`'s length as read, which is *current+1* over its pre-Task-12 length
+(thirteen under the endorsed order, a derived value and not the target: five sibling capabilities
+were specified concurrently and any of them could add a slot-bound method between now and Task 15,
+which is exactly how this list went stale twice already). Add the reason string for
+`turn/compact`: *a manual compaction is an ordinary
 request with none of the deadlock shape the three control methods have — nothing on the server
 blocks waiting for a client to ask for one, so there is no deadlock for a bypass to solve
 (compaction.md §6.4).* §9's `NOT_PORTED` table gains compaction.md §9.2's six rows; the `PORTED`
@@ -973,8 +1132,10 @@ cache-prefix rules it already carries are exactly the ones compaction respects.
 
 ## Open questions this plan does not answer
 
-compaction.md §12 carries ten, numbered, and this plan closes none of them by construction. Four
-are named here because a task might be tempted to answer one in passing, and must not:
+compaction.md §12 carries twelve, numbered (the count read off that section, not carried forward —
+an earlier draft here said ten while Task 15 said twelve), and this plan closes none of them by
+construction. Four are named here because a task might be tempted to answer one in passing, and
+must not:
 
 - **Q1 (where a context window comes from)** — Task 3 adds an optional config field and Task 10
   populates it. A task that adds a `DEFAULT_CONTEXT_WINDOW`, a shipped model catalog, or a

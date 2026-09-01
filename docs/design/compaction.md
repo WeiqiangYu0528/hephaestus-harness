@@ -132,14 +132,36 @@ commit as `Pruning`/`Prune` (`crates/events/src/surface.rs`, `crates/events/src/
 Shipping one tier and deferring the other would have deferred a *policy*, not a *cost* — and the
 policy is where the whole research value of this subsystem lives.
 
-**A fourth ruling is this architect's and is flagged as an addition, not an override.** §2.2 adds
-a **third** trigger M1 does not name — reactive recovery on `ErrorClass::ContextOverflow` — for a
-reason M1 could not have anticipated: without it, the *default* configuration gets no automatic
-compaction at all (§2.3), and `Recovery::Compress` is a rung the ladder already declares and
-currently answers with `Abort` plus an apology string (`crates/core/src/recovery.rs`
-`CONTEXT_OVERFLOW_ABORT_DETAIL`: "*context overflow: no compaction is available in v1 to recover
-it, so the turn aborts rather than silently dropping history*"). Leaving that string true after
-shipping compaction would be the subsystem refusing to fix the exact failure it exists for.
+**A fourth ruling is this architect's, and it is a scope addition beyond M1 and M2 rather than an
+override of either** (revised after cross-review, 2026-09-01). §2.2 adds a **third** trigger M1
+does not name — reactive recovery on `ErrorClass::ContextOverflow`, i.e.
+`recovery_for(ContextOverflow, 1) → Recovery::Compress` (§2.5) — for a reason M1 could not have
+anticipated: without it, the *default* configuration gets no automatic compaction at all (§2.3),
+and `Recovery::Compress` is a rung the ladder already declares and currently answers with `Abort`
+plus an apology string (`crates/core/src/recovery.rs` `CONTEXT_OVERFLOW_ABORT_DETAIL`: "*context
+overflow: no compaction is available in v1 to recover it, so the turn aborts rather than silently
+dropping history*"). Leaving that string true after shipping compaction would be the subsystem
+refusing to fix the exact failure it exists for.
+
+**M1 ruled a preventive threshold and a manual command; M2 ruled that both tiers ship. Neither
+ruled a recovery-ladder rung, so the third trigger is scope this spec added and is counted as
+added** — here, in §2.5, in §0.1's accounting, and in the plan's Task 8 completion note, which
+states it as a scope addition rather than letting a reader infer it from M1.
+
+**It also needs its own dispatch-path argument, because §4.7's was written for the preventive
+path.** §4.7's site (a) already reads "*preventive and reactive*", but the reasoning printed
+beside it — that the summarization call is "*the same call the very next line of the same loop is
+about to make*" — describes only the preventive site, at the top of `run_turn`'s step loop. This
+is the argument behind the other word. The reactive trigger fires one level in, on
+`run_step_with_recovery`'s `Recovery::Compress` arm, and that is **the same thread and the same
+call stack**: `run_step_with_recovery` is called *from* that step loop, the `Provider` it uses is
+the turn's own, and the step it is about to re-issue is the very request whose overflow opened the
+arm. Site (a)'s ruling therefore covers it verbatim — one blocking call, no thread, no channel, on
+the one dispatch thread — and the recovery path is in fact the *narrower* case of the two, because
+it fires only after a provider has already refused the request, so the round trip it costs buys
+back a turn that was otherwise going to abort. What it does **not** get is a second attempt: §2.5
+caps it at `attempt == 1` precisely so a blocking call on the dispatch thread can never become a
+loop of them.
 
 ---
 
@@ -331,6 +353,12 @@ with `CONTEXT_OVERFLOW_ABORT_DETAIL` naming the gap in prose.
 > currently asserts "no compaction is available in v1") and the constant is kept, because the
 > `Abort` arm is still reachable — after one `Compress` that did not free enough, or in a session
 > whose readiness is not `Ready`.
+
+**This rung is scope beyond M1 and M2, and is counted as scope.** M1 ruled the preventive
+threshold and the manual command; M2 ruled that both tiers ship. Neither ruled a recovery-ladder
+rung, so §2.2's trigger 2 is this spec's own addition (§0.2), it carries its own dispatch-path
+argument there because §4.7's was written for the preventive site, and the plan's Task 8
+completion note names it as an addition rather than as an M1 consequence.
 
 **Why one attempt and not jcode's five.** jcode retries the *provider call* up to five times
 around its own compaction; the ladder here already provides the retry cadence
@@ -925,7 +953,10 @@ pub enum CompactionOutcome {
 the error channel are the pre-existing store failures (`store_error`), exactly as every other
 session-scoped method.
 
-**No notification.** `Notification::METHODS` stays at its current 3. The live half is carried by
+**No notification.** `Notification::METHODS` is **unchanged** — a delta of zero over whatever its
+length is when this lands, not a claim about a number (protocol-amendments-gui.md §6.2's
+"relative, not absolute" rule; it is 3 today and would be 3 under the endorsed order, which is a
+*derived* value and not the assertion). The live half is carried by
 `stream/event`: `CompactionStarted`/`Completed`/`Rejected` are ordinary `JournalEvent`s and the
 `Shadow` is an ordinary `SurfaceEvent`, so they fan out through machinery that exists and
 rehydrate through `log/events` for free. This is diffs.md §5.1's argument, reused, and it is
@@ -982,7 +1013,7 @@ Following protocol-amendments-gui.md §6's table shape and its **relative, not a
 | Constant | Today | After | Cost of the bump |
 |---|---|---|---|
 | `events::SCHEMA_VERSION` | current | **current — unchanged** | Nothing in the event vocabulary changes: no variant, no field, no rename. Two doc comments change (§4.2) and doc comments are not vocabulary. **This is the prediction most likely to be falsified and the one whose falsification is cheapest to detect** — the drift test and the census constants both fire the moment it is wrong |
-| `protocol::PROTOCOL_VERSION` | current | **current+1** | One commit, one bump: `Request::Compact`'s two fields become `Option`, `Response::Compacted` + `CompactionOutcome` + `CompactionUnavailable` arrive, and `Capability::Compaction` moves into `served`. All of it is one wire change landing in one task (plan Task 9), so Global Constraint 14's per-commit rule fires exactly once — unlike diffs, which predicted and paid two because its event half and its method half were separable. Nothing here is separable: the response and the capability flip are meaningless apart |
+| `protocol::PROTOCOL_VERSION` | current | **current+1** | One commit, one bump: `Request::Compact`'s two fields become `Option`, `Response::Compacted` + `CompactionOutcome` + `CompactionUnavailable` arrive, and `Capability::Compaction` moves into `served`. All of it is one wire change landing in one task (plan Task 9), so plan Global Constraint 15's per-commit rule fires exactly once — unlike diffs, which predicted and paid two because its event half and its method half were separable. Nothing here is separable: the response and the capability flip are meaningless apart |
 | `server::DB_SCHEMA_VERSION` | current | **current — unchanged** | No table, no column, no index. §6.4's handler reads the log the store already loads |
 
 **The named risk on the `SCHEMA_VERSION` prediction** (§3.3): a log hand-authored through the
@@ -997,7 +1028,13 @@ session on disk. The plan proves the premise by grep in the same task that makes
 
 - `Response::VARIANTS` current+1; `Request::METHODS` **unchanged**; `Notification::METHODS`
   **unchanged**; `Capability`'s arm count **unchanged**; `ErrorData::VARIANTS` **unchanged**;
-  `JournalEvent::VARIANTS`/`NAMES` **unchanged**; `SurfaceEvent::VARIANTS` **unchanged at 5**.
+  `JournalEvent::VARIANTS`/`NAMES` **unchanged**; `SurfaceEvent::VARIANTS` **unchanged**.
+  **Every count in this list is a delta over the value at the moment the work runs, never an
+  absolute** — five sibling capabilities were specified concurrently with this one and any of them
+  could move a census before or between these tasks. `SurfaceEvent::VARIANTS` is the single
+  exception worth stating absolutely, and only because CLAUDE.md makes a sixth variant a stop
+  condition rather than a number: it is **5**, and a plan that finds it otherwise has found the
+  closed surface broken, not a stale count.
 - `Capabilities::v1_without_loop().not_yet_served` loses one member (keeps `Steering`,
   `Approvals`); `Capabilities::v1_with_controls().not_yet_served` becomes **empty** (§6.3).
 - `crates/server/src/dispatch.rs`'s `Request::Compact => unreachable!(…)` arm is **deleted** and
@@ -1075,14 +1112,43 @@ this spec not to add.
 > `EventSink` growing a raw-event read. `EventSink` grows exactly one method in this whole spec
 > and it returns a `ModelContext` (§4.5).
 
+**And *this* spec ships that implementation, not todo.md** (revised after cross-review,
+2026-09-01). The first draft of this section said where the implementor lives without saying who
+writes it, and the cross-review found the predictable consequence: this plan deferred it to
+todo's plan while todo's plan deferred it back here, so a `server`-side implementor that both
+specs depend on was owned by neither.
+
+> **Ruling (ownership): compaction's own plan ships `ServerCompactionHooks`, a struct in
+> `crates/server/src/dispatch.rs` implementing `core::compaction::CompactionHooks`, constructed
+> and handed in by `dispatch_submit_turn` alongside `LiveControls` and `ChannelApprover` and
+> carrying the same turn-scoped store share.** Its `after` body is **initially trivial** — it
+> returns `first_free_slot` unchanged and appends nothing, because when compaction lands there are
+> no consumers yet. That is deliberate: the struct exists so that the wiring point, the store
+> share and the slot accounting are all already correct and already tested when the first consumer
+> arrives, and so that no later plan has to invent a `server` type in order to use a `core` seam.
+>
+> **Later pipelines EXTEND that struct; they do not replace it and they do not add a second one.**
+> todo.md's re-injection (§8.1) is the first extension, skills.md's catalog re-append (§8.3) the
+> second. Each adds a body to the existing `after`, in the order `ServerCompactionHooks` composes
+> them, threading `first_free_slot` through. A sibling plan that finds itself writing a *new*
+> implementor of `CompactionHooks` has missed this ruling; a sibling plan that finds
+> `ServerCompactionHooks` genuinely insufficient raises an amendment to this spec (§8.5's rule),
+> and does not fork the mechanism.
+
+`NoHooks` survives as the `core`-side default for `Agent`'s own tests and for any construction
+that is not a served turn; it is not the production wiring, and the production wiring is explicit
+rather than reached by omission.
+
 todo.md's request is therefore honoured literally: `EventSink` is widened for **compaction's own
 reason**, to a projection accessor, and not for todo at all.
 
 What this spec owns and what todo.md owns:
 
 - **This spec owns:** that the hook exists, its signature, that it fires exactly once per
-  completed pass, that its append lands at a step strictly greater than `range.last_step()`, and
-  that the message is an ordinary append-only `UserMessage` with `origin: UserOrigin::Synthetic`
+  completed pass, that its append lands at a step strictly greater than `range.last_step()`,
+  **that the `server`-side implementor `ServerCompactionHooks` exists and is wired in by
+  `dispatch_submit_turn`**, and that the message is an ordinary append-only `UserMessage` with
+  `origin: UserOrigin::Synthetic`
   (design.md 2.7's rule for all dynamic content, and the origin variant drawn for exactly this:
   "*Generated by the harness itself, attributed to no human keystroke*").
 - **todo.md owns:** the text, the stable header, and how a re-injection supersedes its own prior
@@ -1162,6 +1228,17 @@ todo.md owns its own; this spec owns that `after` is called and where its append
 is the order `server`'s implementation composes them in. This spec does not rule which goes first;
 it rules that the slot accounting makes either order correct.
 
+**And the mechanism has a named owner, so skills.md inherits one rather than building one**
+(revised after cross-review, 2026-09-01). The re-append lands in `ServerCompactionHooks::after`
+(§8.1) — a struct this spec's own plan ships with a trivial body. skills.md's plan **extends that
+body**; it does not write a second implementor of `CompactionHooks` and does not construct its own
+wiring at `dispatch_submit_turn`, because both already exist by the time skills lands under the
+endorsed order (§8.7). The sequencing this protects is concrete: the skill catalog is a
+`UserOrigin::Skill` `UserMessage` at the session's very first step, so it sits inside the *first*
+`Replace` range any pass chooses (`first_live` starts at the lowest unshadowed step). Serving
+`Capability::Compaction` is therefore the moment the catalog becomes shadowable in production, and
+this section's re-append ruling is the only thing that puts it back.
+
 ### 8.4 subagents.md — three contracts, all three answered by subagents.md §12.2
 
 1. **A child session compacts its own log.** Child sessions nest under a parent in the event log
@@ -1214,9 +1291,14 @@ and the reasons are §8.1–§8.6:
 - **Compaction first is right** and not merely convenient: it is the only one of the six that
   *installs* a seam the others consume, and it is the only one blocked on a named defect
   (§4.2a) whose fix (§3.3) is in `events` and therefore under everything else.
-- **Note 1:** todo and skills and memory all consume `CompactionHooks`. Whichever lands second
-  must *use* the seam, not redefine it; if a sibling finds it insufficient, that is an amendment
-  to this spec raised in that sibling's plan, not a second trait.
+- **Note 1:** todo and skills — **and only those two** — consume `CompactionHooks`
+  (revised after cross-review, 2026-09-01: the draft said "todo and skills and memory", and
+  memory declined; memory.md §5.2 makes memory a fourth `Preamble` layer that survives compaction
+  structurally, so it consumes nothing and is the reason the `before` half is not shipped at all,
+  §8.2). Whichever of the two lands second must *use* the seam, not redefine it — concretely, it
+  extends `ServerCompactionHooks::after` (§8.1), the implementor this spec's own plan ships. If a
+  sibling finds it insufficient, that is an amendment to this spec raised in that sibling's plan,
+  not a second trait and not a second implementor.
 - **Note 2:** MCP after memory is right for §8.5's reason — the out-of-process hook contract
   should be derived from a seam with two real in-process consumers, not from one. And subagents
   last is right for §8.4 item 3: it is the capability most likely to re-open §4.7.
