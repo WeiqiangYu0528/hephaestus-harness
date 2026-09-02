@@ -7,6 +7,7 @@ members = [
     "crates/tools",
     "crates/sandbox",
     "crates/vcs",
+    "crates/mcp",
     "crates/protocol",
     "crates/server",
     "crates/tui",
@@ -27,6 +28,10 @@ hephaestus-providers = { path = "crates/providers" }
 hephaestus-tools = { path = "crates/tools" }
 hephaestus-sandbox = { path = "crates/sandbox" }
 hephaestus-vcs = { path = "crates/vcs" }
+# mcp-plan.md Task 1 added the crate; no `workspace.dependencies` alias was needed until Task 11
+# gave it a first internal consumer (`server`) — added here now, alongside every other crate's
+# own alias above, rather than back-dated onto Task 1's commit.
+hephaestus-mcp = { path = "crates/mcp" }
 hephaestus-protocol = { path = "crates/protocol" }
 hephaestus-server = { path = "crates/server" }
 hephaestus-tui = { path = "crates/tui" }

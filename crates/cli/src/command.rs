@@ -114,6 +114,21 @@ pub enum Command {
         /// Whether wire echoing is enabled.
         on: bool,
     },
+    /// `skills` — calls `skill/list` (Task 11/12: no such method exists yet, so this verb
+    /// makes no request today) and renders the three lists: available, skipped, and their
+    /// reasons (skills.md §10.3, plan Task 15). The REPL is the conformance tool
+    /// (cli-crate.md §4.1), so the renderer is shaped for the real response now even though
+    /// it can only be handed an empty one until Task 11/12 lands.
+    Skills,
+    /// `skill <name> [args]` — submits a turn carrying ONE `SkillInvocation` and NO
+    /// content, the minimal legal submission (skills.md §7.1/§7.2, §10.3; protocol
+    /// `request.rs` test 3).
+    Skill {
+        /// The skill's frontmatter `name`.
+        name: String,
+        /// Free-form arguments, verbatim; `None` when none were given.
+        arguments: Option<String>,
+    },
     /// `help` — print usage.
     Help,
     /// `quit` — exit the REPL.
@@ -259,12 +274,28 @@ pub fn parse(line: &str) -> Result<Command, ParseError> {
         }
         "blob" => parse_blob(rest),
         "wire" => parse_wire(rest),
+        "skills" => Ok(Command::Skills),
+        "skill" => parse_skill(rest),
         "help" => Ok(Command::Help),
         "quit" => Ok(Command::Quit),
         other => Err(ParseError::Unknown {
             verb: other.to_string(),
         }),
     }
+}
+
+/// `skill <name> [args]` — `name` is required; everything after it is the verbatim argument
+/// string, `None` when empty (skills.md §7.2, §10.3).
+fn parse_skill(rest: &str) -> Result<Command, ParseError> {
+    let name = first_token(rest).ok_or(ParseError::MissingArgument {
+        verb: "skill",
+        expected: "a skill name",
+    })?;
+    let arguments = rest[name.len()..].trim();
+    Ok(Command::Skill {
+        name: name.to_string(),
+        arguments: (!arguments.is_empty()).then(|| arguments.to_string()),
+    })
 }
 
 /// The first whitespace-delimited token of `s`, or `None` if `s` has none.
@@ -395,6 +426,8 @@ Commands:
   blob put <path>                store a local image, print its hash/mime/dimensions/size
   blob get <hash>                fetch a stored image's metadata and byte count (never the bytes)
   wire on|off                    echo every frame both directions
+  skills                         list known skills (name, description, skipped + reason)
+  skill <name> [args]            submit a turn invoking one skill, no other content
   help                           this text
   quit                           exit
 
@@ -529,6 +562,21 @@ mod tests {
             ),
             ("wire on", Command::Wire { on: true }),
             ("wire off", Command::Wire { on: false }),
+            ("skills", Command::Skills),
+            (
+                "skill code-review",
+                Command::Skill {
+                    name: "code-review".to_string(),
+                    arguments: None,
+                },
+            ),
+            (
+                "skill code-review src/auth.rs",
+                Command::Skill {
+                    name: "code-review".to_string(),
+                    arguments: Some("src/auth.rs".to_string()),
+                },
+            ),
             ("help", Command::Help),
             ("quit", Command::Quit),
         ];
@@ -730,6 +778,15 @@ mod tests {
                 expected: "a session id",
             })
         );
+        // Task 15 test (1): `skill` with no arguments at all is a named `MissingArgument`,
+        // the same shape every other required-argument verb above uses.
+        assert_eq!(
+            parse("skill"),
+            Err(ParseError::MissingArgument {
+                verb: "skill",
+                expected: "a skill name",
+            })
+        );
     }
 
     /// `sessions`/`ls` take no argument except the literals `--hidden` and `--all`; anything
@@ -763,6 +820,9 @@ mod tests {
             "seq -- ",
             "wire\ton",
             "\"quoted \\\" verb\"",
+            "skill",
+            "skill   ",
+            "skill 🚀-name args",
         ];
         for input in inputs {
             let _ = parse(input);

@@ -20,11 +20,13 @@ pub mod bash;
 pub mod compaction;
 pub mod config;
 pub mod controls;
+pub mod delegate;
 pub mod discovery;
 pub mod dispatch;
 pub mod eviction;
 pub mod ingredients;
 pub mod instructions;
+pub mod mcp_approvals;
 pub mod orchestrator;
 pub mod policy;
 pub mod prompt;
@@ -35,6 +37,7 @@ pub mod sink;
 pub mod skills;
 pub mod steering;
 pub mod step;
+pub mod task_tool;
 pub mod turn;
 
 pub use approver::{
@@ -54,6 +57,7 @@ pub use compaction::{
 };
 pub use config::SessionConfig;
 pub use controls::{ControlEvent, NoControls, TurnControls};
+pub use delegate::{Delegate, DelegateRefusal, DelegateRequest, DelegateResult, NoDelegate};
 pub use discovery::{
     DiscoveredSource, Discovery, OLLAMA_BASE_URL, discover, discover_config, discovery_transport,
 };
@@ -62,15 +66,35 @@ pub use hephaestus_providers::{
     CacheObservation, PrefixWitness, Provider, ProviderError, ProviderEvent, ProviderStream,
     RequestParams, ShapedRequest, ShapingDiagnostics, Transport, Usage,
 };
-pub use hephaestus_tools::{FsOperations, LocalFsOperations, Tool, catalog};
+// mcp-plan.md Task 11 (subagents.md §8.4(a), Global Constraint 24): `catalog_with`/
+// `CatalogFeatures` join `catalog` on this line rather than staying tools-internal — the ONE
+// read site for a session's tool list is `AgentIngredients::catalog()` (`server`), and that
+// method's `LiveIngredients` override needs the config-gated builder to answer with, exactly
+// as it already needed the unconditional `catalog()` above. `CallOutcome`/`Roster`/
+// `ServerEntry`/`ToolEntry` join the same line for the identical reason one level down:
+// `server`'s `McpOperations` impl (`crates/server/src/mcp_ops.rs`, mcp-plan.md Task 11) must
+// construct and return these exact types — the trait's own associated shapes — and `tools`
+// does not re-export a second, `server`-facing copy of them any more than it does of
+// `catalog_with`. Server may not depend on `tools` directly (`ALLOWED["server"]` names `core`,
+// not `tools`), so `core` — already permitted to depend on both — is the one crate that can
+// honestly re-export any of this, the same argument this block's own comment already makes
+// for every symbol on it.
+pub use hephaestus_tools::{
+    CallOutcome, CatalogFeatures, FsOperations, LocalFsOperations, McpOperations, NoMcpServers,
+    Roster, ServerEntry, Tool, ToolEntry, catalog, catalog_with,
+};
 pub use ingredients::{
     AgentConfig, Dialect, ProviderProfile, Timeouts, build_agent_parts, resolve_profile,
 };
-pub use instructions::{ReadOutcome, ResolvedRoot, Root, RootChain, read_text, resolve_for_cwd};
+pub use instructions::{
+    ReadOutcome, ResolvedRoot, Root, RootChain, read_memory, read_text, resolve_for_cwd,
+};
+pub use mcp_approvals::{McpApproval, McpApprovals};
 pub use orchestrator::{GateOutcome, gate};
 pub use policy::{AllowlistPolicy, Policy, PolicyDecision};
 pub use prompt::{
-    HARNESS_IDENTITY, SUMMARIZER_PROMPT, assemble_system_prompt, read_project_instructions,
+    HARNESS_IDENTITY, PromptLayers, SUMMARIZER_PROMPT, assemble_system_prompt,
+    assemble_system_prompt_layered, read_project_instructions,
 };
 pub use recovery::{
     CONTEXT_OVERFLOW_ABORT_DETAIL, backoff, is_empty_response, recovery_for, void_batch,
@@ -90,4 +114,5 @@ pub use skills::{
 };
 pub use steering::{STEERED_AWAY_MESSAGE, SteeringQueues};
 pub use step::{StepError, StepOutcome, run_step, speculation_safe};
-pub use turn::{Agent, TurnError};
+pub use task_tool::{INJECTION_FRAMING, TaskTool};
+pub use turn::{Agent, PreludeInjection, TurnError};

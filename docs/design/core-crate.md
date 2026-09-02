@@ -762,10 +762,12 @@ system prompt and `tools::snapshots()`. Its unshadowability is structural (event
 and the append checks make a second one impossible, so "frozen" is enforced rather than
 promised.
 
-Layers, in order: harness identity → project instructions (`AGENTS.md`, then `CLAUDE.md`
-fallback, per 3.8) → `tools::prompt_section()`. Project instructions are read **once** at
-session start, into the preamble. That is a deliberate simplification of the pi/dsh precedent
-(which re-injects on change as user messages) and is recorded as §13 Q5.
+Layers, in order: harness identity → project instructions (the precedence chain of
+[memory.md](memory.md) §2, per 3.8) → memory ([memory.md](memory.md) §5.2) →
+`tools::prompt_section()`. The two middle layers are passed as one `PromptLayers` struct rather
+than as two adjacent `Option<&str>` parameters, so a transposed call site is a type error.
+**Both** are read once at session start, into the preamble (§13 Q5, now covering two files
+rather than one).
 
 One line of the prompt is owed to the tools lane: **guidance steering the model away from bare
 `cmd &`**, which consumes the full `EXEC_TIMEOUT` before reporting success (carry-forward 9).
@@ -886,6 +888,17 @@ Simplest thing that satisfies 2.7 and 3.8, and it makes the preamble genuinely f
 on change as user messages (dsh even re-arms when compaction shadows the injection). The
 append-only-user-message mechanism exists and would work; this is a deliberate v1 omission, not
 an oversight.
+
+> *Upheld and extended 2026-09-01, [memory.md](memory.md) §2.7 and §5.3.* The same answer now
+> covers two files rather than one: memory is also read once, at session start, and a write is
+> visible only from the next session. That is not a compromise forced by the invariant — it is
+> hermes' behaviour verbatim ("*writes hit disk immediately, but the prompt keeps the
+> session-start snapshot, refreshing next session*", `reports/hermes-agent.md`), chosen because
+> re-injecting a note the `Preamble` already carries would put the same text in context twice with
+> the second copy silently authoritative. The chain makes the omission slightly costlier (more
+> files can change) and slightly more defensible (a re-injection design must decide what "changed"
+> means for a five-file merge, and none of the three obvious answers is obvious). Recorded as
+> memory.md §8 Q7.
 
 **Q6 — `MAX_STEPS_PER_TURN = 50` has no provenance.**
 Every other constant in §8.2 cites a measured observation or a named peer default. This one is

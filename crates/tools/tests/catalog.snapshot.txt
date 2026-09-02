@@ -200,6 +200,40 @@
       ],
       "type": "object"
     }
+  },
+  {
+    "name": "memory",
+    "description": "Edit the project's persistent memory file. Three operations: add a new entry (optionally filed under a section heading), replace the unique text matched by find with new text, or remove the unique text matched by find. find must match exactly once in the current file. Takes no path — the file is always this project's own MEMORY.md. A write lands on disk immediately but is not visible in this conversation; it will be in context starting the next session.",
+    "input_schema": {
+      "additionalProperties": false,
+      "properties": {
+        "find": {
+          "description": "A substring that must match exactly once in the current memory file. Required for replace and remove; ignored otherwise. Default: not applicable to add.",
+          "type": "string"
+        },
+        "op": {
+          "description": "Which operation to perform.",
+          "enum": [
+            "add",
+            "replace",
+            "remove"
+          ],
+          "type": "string"
+        },
+        "section": {
+          "description": "Heading to file a new entry under. Only meaningful for add; ignored otherwise. Created at the end of the file if it does not already exist; if it does, the entry is appended under it. Default: no section — the entry is appended at the end of the file.",
+          "type": "string"
+        },
+        "text": {
+          "description": "The entry's text. Required for add and replace; ignored otherwise. For add, do not include the leading \"- \" — it is added automatically. For replace, the text that takes the place of the unique match found by find. Default: not applicable to remove.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "op"
+      ],
+      "type": "object"
+    }
   }
 ]
 
@@ -220,3 +254,5 @@ grep: Search file contents by regex instead of shelling out to grep/rg. Use glob
 glob: Find files by name instead of shelling out to `find`. **/*.ext searches recursively from path (or the working directory); results are sorted, complete, and never truncated.
 
 todo: Write the whole todo list, replacing any previous one — this is not a merge, so every call must include every item still relevant, in the order they should be read. Each item has content and a status: pending, in_progress, completed, or cancelled. By convention, keep at most one item in_progress at a time — this is a convention this tool does not enforce, not a rule it checks. Call with an empty todos array to clear the plan once everything is done.
+
+memory: Edit this project's persistent MEMORY.md with three operations — add (a new entry, optionally filed under a section heading), replace (swap the unique text matched by find for new text), and remove (delete the unique text matched by find). find must match exactly once, or the call fails naming how many times it matched. The file holds a bounded number of entries; once it is full, add fails until you consolidate existing ones. A write lands on disk immediately, but this conversation keeps its session-start snapshot — the change will be in your context starting your next session, not this one.

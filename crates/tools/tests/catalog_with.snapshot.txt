@@ -1,0 +1,313 @@
+[
+  {
+    "name": "read",
+    "description": "Read a text file as line-numbered, paged text. Prefer this over `cat`/`head`/`tail` in bash: output is line-numbered so locations can be cited back to `edit`, and paging via offset/limit is a stated contract rather than a silent cap.",
+    "input_schema": {
+      "additionalProperties": false,
+      "properties": {
+        "limit": {
+          "description": "Maximum lines to return. Defaults to 2000.",
+          "minimum": 1,
+          "type": "integer"
+        },
+        "offset": {
+          "description": "First line to return, 1-based. Defaults to 1.",
+          "minimum": 1,
+          "type": "integer"
+        },
+        "path": {
+          "description": "File to read. Relative paths resolve against the working directory.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "path"
+      ],
+      "type": "object"
+    }
+  },
+  {
+    "name": "write",
+    "description": "Create or replace a whole file. There is no append mode and no partial write — use `edit` to change part of an existing file. Missing parent directories are created automatically.",
+    "input_schema": {
+      "additionalProperties": false,
+      "properties": {
+        "content": {
+          "description": "Complete new contents of the file. Replaces the file entirely.",
+          "type": "string"
+        },
+        "path": {
+          "description": "File to write. Relative paths resolve against the working directory.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "path",
+        "content"
+      ],
+      "type": "object"
+    }
+  },
+  {
+    "name": "edit",
+    "description": "Replace an exact, unique occurrence of text in a file. old_string must match verbatim — including whitespace and line endings — and appear exactly once unless replace_all is set. There is no fuzzy or whitespace-insensitive matching: a non-match is reported, never guessed.",
+    "input_schema": {
+      "additionalProperties": false,
+      "properties": {
+        "new_string": {
+          "description": "Text to replace it with.",
+          "type": "string"
+        },
+        "old_string": {
+          "description": "Exact text to replace, copied verbatim from the file. Must appear exactly once unless replace_all is true.",
+          "type": "string"
+        },
+        "path": {
+          "description": "File to edit.",
+          "type": "string"
+        },
+        "replace_all": {
+          "description": "Replace every occurrence instead of requiring exactly one. Defaults to false.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "path",
+        "old_string",
+        "new_string"
+      ],
+      "type": "object"
+    }
+  },
+  {
+    "name": "bash",
+    "description": "Run a shell command in the working directory. Runs to completion, or until the harness's timeout fires and kills it. A non-zero exit code is not an error — the output tells you what happened, and you decide what to do about it. There is no way to change the working directory per call (use `cd x && y` inside the command) and no background mode: one command, one call.",
+    "input_schema": {
+      "additionalProperties": false,
+      "properties": {
+        "command": {
+          "description": "Shell command to run in the working directory.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "command"
+      ],
+      "type": "object"
+    }
+  },
+  {
+    "name": "grep",
+    "description": "Search file contents by regex, line by line. `.` does not cross a newline and there is no multiline mode; the pattern is a Rust regex with no lookaround and no backreferences (linear-time matching, so a hostile pattern cannot hang the call). Skips `.git` and binary files. Results are complete, never truncated.",
+    "input_schema": {
+      "additionalProperties": false,
+      "properties": {
+        "case_insensitive": {
+          "description": "Defaults to false.",
+          "type": "boolean"
+        },
+        "context": {
+          "description": "Lines of context around each match in content mode. Defaults to 0.",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "glob": {
+          "description": "Only search paths matching this glob, e.g. **/*.rs.",
+          "type": "string"
+        },
+        "mode": {
+          "description": "content: matching lines. files: matching paths. count: matches per file. Defaults to content.",
+          "enum": [
+            "content",
+            "files",
+            "count"
+          ],
+          "type": "string"
+        },
+        "path": {
+          "description": "File or directory to search. Defaults to the working directory.",
+          "type": "string"
+        },
+        "pattern": {
+          "description": "Rust regex (no lookaround, no backreferences). Matched per line.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "pattern"
+      ],
+      "type": "object"
+    }
+  },
+  {
+    "name": "glob",
+    "description": "Find files by name pattern. Matches files only, never directories. * and ? do not cross a /, ** matches zero or more path segments, and * does not match a leading dot — use **/.foo to reach a dotfile. No {a,b} brace expansion. Results are sorted and complete, never truncated.",
+    "input_schema": {
+      "additionalProperties": false,
+      "properties": {
+        "path": {
+          "description": "Directory to search from. Defaults to the working directory.",
+          "type": "string"
+        },
+        "pattern": {
+          "description": "Glob over paths relative to the search root, e.g. src/**/*.rs. Supports *, ?, ** and [ranges]; * does not cross / or match a leading dot.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "pattern"
+      ],
+      "type": "object"
+    }
+  },
+  {
+    "name": "todo",
+    "description": "Write the whole todo list, replacing any previous one. Not a merge: every call must include every item still relevant, in the order they should be read. An empty list clears the plan.",
+    "input_schema": {
+      "additionalProperties": false,
+      "properties": {
+        "todos": {
+          "description": "The complete todo list, written in full — not a delta. Order is the reading order and is preserved verbatim; duplicates are allowed.",
+          "items": {
+            "additionalProperties": false,
+            "properties": {
+              "content": {
+                "description": "The item's text.",
+                "type": "string"
+              },
+              "status": {
+                "description": "The item's state.",
+                "enum": [
+                  "pending",
+                  "in_progress",
+                  "completed",
+                  "cancelled"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "content",
+              "status"
+            ],
+            "type": "object"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "todos"
+      ],
+      "type": "object"
+    }
+  },
+  {
+    "name": "memory",
+    "description": "Edit the project's persistent memory file. Three operations: add a new entry (optionally filed under a section heading), replace the unique text matched by find with new text, or remove the unique text matched by find. find must match exactly once in the current file. Takes no path — the file is always this project's own MEMORY.md. A write lands on disk immediately but is not visible in this conversation; it will be in context starting the next session.",
+    "input_schema": {
+      "additionalProperties": false,
+      "properties": {
+        "find": {
+          "description": "A substring that must match exactly once in the current memory file. Required for replace and remove; ignored otherwise. Default: not applicable to add.",
+          "type": "string"
+        },
+        "op": {
+          "description": "Which operation to perform.",
+          "enum": [
+            "add",
+            "replace",
+            "remove"
+          ],
+          "type": "string"
+        },
+        "section": {
+          "description": "Heading to file a new entry under. Only meaningful for add; ignored otherwise. Created at the end of the file if it does not already exist; if it does, the entry is appended under it. Default: no section — the entry is appended at the end of the file.",
+          "type": "string"
+        },
+        "text": {
+          "description": "The entry's text. Required for add and replace; ignored otherwise. For add, do not include the leading \"- \" — it is added automatically. For replace, the text that takes the place of the unique match found by find. Default: not applicable to remove.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "op"
+      ],
+      "type": "object"
+    }
+  },
+  {
+    "name": "mcp_search",
+    "description": "Search the tools exposed by configured MCP servers. Free-text query over tool name and description; call it before mcp_call. Empty query lists everything. Always ends with a status line for every configured server, so a dead or unapproved server is visible even when it matched nothing.",
+    "input_schema": {
+      "additionalProperties": false,
+      "properties": {
+        "query": {
+          "description": "Free text matched against tool name and description. Empty matches everything.",
+          "type": "string"
+        },
+        "server": {
+          "description": "Restrict results to this one configured server. Omit to search every server.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "query"
+      ],
+      "type": "object"
+    }
+  },
+  {
+    "name": "mcp_call",
+    "description": "Call one tool on one configured MCP server. Look the tool up with mcp_search first to read its schema; calling one you have not searched for still works, but a malformed args object comes back as the server's own error rather than a schema you could have checked first.",
+    "input_schema": {
+      "additionalProperties": false,
+      "properties": {
+        "args": {
+          "additionalProperties": false,
+          "description": "The tool call's arguments, matching the shape of the tool's own inputSchema (read it with mcp_search first).",
+          "properties": {},
+          "required": [],
+          "type": "object"
+        },
+        "server": {
+          "description": "The configured MCP server's name, exactly as mcp_search reported it.",
+          "type": "string"
+        },
+        "tool": {
+          "description": "The tool's name on that server, exactly as mcp_search reported it.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "server",
+        "tool",
+        "args"
+      ],
+      "type": "object"
+    }
+  }
+]
+
+----- prompt_section -----
+
+# Tools
+
+read: Returns a file line-numbered, `cat -n` style. A partial read names how to get the rest with offset; don't re-read a file you already have in full.
+
+write: Creates or replaces an entire file; there is no append or partial-write mode. Use edit instead when only part of an existing file needs to change — write throws away anything not repeated in content.
+
+edit: Prefer edit over write for changing an existing file. old_string must appear exactly once — include the lines above and below it if it does not. Copy it from the file verbatim, without read's line-number prefixes.
+
+bash: Use read, grep, and glob instead of cat, grep, and find: they are cheaper and their output is structured. Reach for bash when a command has an effect — building, testing, git — rather than to look at files.
+
+grep: Search file contents by regex instead of shelling out to grep/rg. Use glob to find files by name instead. mode="files" or mode="count" surveys a large match set cheaply before requesting mode="content" for the lines themselves.
+
+glob: Find files by name instead of shelling out to `find`. **/*.ext searches recursively from path (or the working directory); results are sorted, complete, and never truncated.
+
+todo: Write the whole todo list, replacing any previous one — this is not a merge, so every call must include every item still relevant, in the order they should be read. Each item has content and a status: pending, in_progress, completed, or cancelled. By convention, keep at most one item in_progress at a time — this is a convention this tool does not enforce, not a rule it checks. Call with an empty todos array to clear the plan once everything is done.
+
+memory: Edit this project's persistent MEMORY.md with three operations — add (a new entry, optionally filed under a section heading), replace (swap the unique text matched by find for new text), and remove (delete the unique text matched by find). find must match exactly once, or the call fails naming how many times it matched. The file holds a bounded number of entries; once it is full, add fails until you consolidate existing ones. A write lands on disk immediately, but this conversation keeps its session-start snapshot — the change will be in your context starting your next session, not this one.
+
+mcp_search: Search configured MCP servers' tools by free text over name and description. Call this before mcp_call — a schema you have not read yet still fails with the server's own error, but searching first is cheaper. The result always ends with one status line per configured server, even ones the query did not match.
+
+mcp_call: Call one tool on one configured MCP server, by server name and tool name — look them up with mcp_search first. args is whatever object that tool's inputSchema describes. A tool that runs and fails reports the server's own error message; a server that cannot be reached reports why.

@@ -16,5 +16,7 @@ export const TUI_SLASH_COMMANDS = [
   "/compact",
   "/help",
   "/quit",
+  "/skills",
+  "/skill",
 ] as const;
 export type TuiSlashCommand = (typeof TUI_SLASH_COMMANDS)[number];

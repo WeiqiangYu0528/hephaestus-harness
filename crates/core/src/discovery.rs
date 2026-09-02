@@ -250,6 +250,11 @@ fn synthesize(sources: &[Source]) -> Option<AgentConfig> {
         provider,
         models,
         timeouts: Timeouts::default(),
+        // subagents-plan.md Task 5: synthesized zero-config discovery never turns subagents on
+        // — `SubagentConfig::default()` is `enabled: false`, matching what an equivalent
+        // hand-written TOML with no `[subagents]` table would parse to (this function's own
+        // doc: "discovery must never synthesize what the loader would reject/add").
+        subagents: crate::ingredients::SubagentConfig::default(),
     })
 }
 

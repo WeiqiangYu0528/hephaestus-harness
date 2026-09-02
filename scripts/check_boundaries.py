@@ -32,15 +32,37 @@ ALLOWED: dict[str, set[str]] = {
     # stays empty regardless, since it is `vcs`'s own outbound dependencies it lists, not who
     # depends on it.
     "vcs": set(),
+    # mcp.md §1.1: a new crate depending on `events` and nothing else. NOT `set()` like `vcs`'s
+    # row above, and deliberately so -- `vcs`'s status types are consumed by exactly ONE mapper
+    # (`crates/server/src/vcs_map.rs`), so declaring them locally costs nothing. `McpStatus` /
+    # `McpStage` / `McpToolDigest` / `McpFingerprint` are consumed by THREE crates -- `tools` at
+    # the operations seam (§2.5), `core` at the policy (§6.2), `server` at the journal event
+    # (§8) -- and every one of them already depends on `events`. Declaring the vocabulary three
+    # times would mean three census-pinned enums and two `vcs_map`-style two-way mapping
+    # modules, to protect a boundary that does not exist: `crates/core/src/approver.rs`'s own
+    # module doc makes the identical argument for reusing `hephaestus_events::ApprovalDecision`
+    # rather than defining a core-local twin -- "Defining a second, core-local enum with the
+    # same shape would only add a conversion step ... with no seam it protects." `mcp` may name
+    # `events` and no other `hephaestus-` crate: in particular it may NOT name `tools` -- the
+    # `McpOperations` impl lives in `server`, which depends on both, exactly as `SandboxedExec`
+    # lives in `core` (tools-crate.md §5.3). `ALLOWED["server"]` gains "mcp" in mcp-plan.md
+    # Task 11 (see that row's own comment, below).
+    "mcp": {"events"},
     "core": {"events", "providers", "tools", "sandbox"},
     # server gained vcs in diffs-plan.md Task 7 (diffs.md §1.1's ruling): server is the CALLER —
     # it brackets a turn with two `vcs::capture` calls and maps the result into the
     # `WorkspaceSnapshotted` event body (`crates/server/src/vcs_map.rs`) — vcs is the OWNER of
     # git integration, mirroring the `gateway` row's own "it DRIVES ... it does not live inside"
     # phrasing: server drives `vcs::capture`/`vcs::manifest`, it does not absorb git integration
-    # into itself. No other row changes (Global Constraint 5): core, tools, providers, sandbox,
-    # gateway, tui and cli gain nothing.
-    "server": {"core", "protocol", "events", "vcs"},
+    # into itself.
+    # server gained mcp in mcp-plan.md Task 11 (mcp.md §1.1's ruling): server is the CALLER and
+    # the LIFETIME OWNER of the one `mcp::Pool` a daemon runs (`crates/server/src/mcp_ops.rs`
+    # wraps it as `McpOperations`, `crates/server/src/mcp_pins.rs` wraps it as the on-disk pin
+    # store) — mcp is the OWNER of the protocol itself, the identical caller/owner split the
+    # vcs row above just made for git integration: server drives `mcp::Pool::roster`/`call`, it
+    # does not absorb the JSON-RPC transport into itself. No other row changes (Global
+    # Constraint 5): core, tools, providers, sandbox, gateway, tui and cli gain nothing.
+    "server": {"core", "protocol", "events", "vcs", "mcp"},
     # tui speaks the wire only: protocol + events, never server — tui-crate.md §2.1.
     "tui": {"protocol", "events"},
     # gateway is the NETWORK EDGE (gui.md §3.4): listener, auth fence, daemon registry,
@@ -128,6 +150,22 @@ EXTERNAL: dict[str, set[str]] = {
     # failure or a panic. Compare `gateway`'s `tungstenite` row below, priced the opposite way
     # for the opposite reason: that crate is the one a browser can reach.
     "vcs": set(),
+    # mcp.md §1.3 argues each of these three, and refuses the rest by name. `serde`/`serde_json`:
+    # the MCP wire IS JSON-RPC 2.0 JSON, and `serde_json::Map` is `BTreeMap`-backed, which is
+    # what makes §2.6's schema re-serialization deterministic without a `preserve_order`
+    # feature -- the same property `tools-crate.md` §3 already leans on. `ureq`: this crate's
+    # HTTP transport (§3.3) is a SECOND CONSUMER of `EXTERNAL["providers"]`'s existing `ureq`
+    # row above (pinned `3.4`, already justified there), not a new tree in the workspace -- the
+    # rejected alternative was an `ALLOWED["mcp"] = {"providers"}` edge instead, which would tie
+    # the MCP client to the model-dialect crate for no shared behaviour. `rmcp` -- the reference
+    # Rust MCP client, and what codex uses -- is REFUSED BY NAME: it is tokio-based, and
+    # CLAUDE.md's no-async-runtime invariant is not negotiable per crate (Global Constraint 1;
+    # dossier §5). Nothing else, ever: no `sha2` (this crate produces the fingerprint's
+    # canonical BYTES only -- `server` hashes them with the `sha2` it already has, §6.3), no
+    # `jsonschema`/`schemars` (§2.6 rules out schema validation and rewriting), no `tempfile`,
+    # no `wait-timeout` (the stdio timeout is hand-rolled `try_wait` polling, Global
+    # Constraint 1).
+    "mcp": {"serde", "serde_json", "ureq"},
     # toml is DEV-ONLY in core (ingredients tests parse the on-disk TOML shape directly,
     # provider-wiring spec §3 (amended 2026-08-21)); this map covers dev-deps too, so it is
     # named here — the config LOADER still lives in cli alone.

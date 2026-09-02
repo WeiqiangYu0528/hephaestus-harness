@@ -46,6 +46,7 @@
 #![deny(missing_docs)]
 
 mod catalog;
+pub mod mcp;
 pub mod ops;
 pub mod path;
 pub mod preview;
@@ -58,9 +59,15 @@ mod walk;
 #[cfg(test)]
 mod testutil;
 
-pub use catalog::{catalog, find, prompt_section, snapshots};
+pub use catalog::{CatalogFeatures, catalog, catalog_with, find, prompt_section, snapshots};
+pub use mcp::{CallOutcome, McpOperations, NoMcpServers, Roster, ServerEntry, ToolEntry};
 pub use ops::local::{LocalExecOperations, LocalFsOperations};
 pub use ops::{ExecOperations, FsOperations};
 pub use path::{display_path, resolve};
 pub use preview::{Eviction, PreviewBudget};
 pub use tool::{ResultView, Tool, ToolContext, ToolFailure, ToolOutput, outcome, view};
+// `mod tools;` above is private — these are the only two symbols from it reachable past this
+// crate's boundary. `core::config` pins its own duplicated copies of these against them
+// (memory-plan Task 3, memory.md §4.5; `core -> tools` is the one direction the crate-graph
+// boundary map allows for this comparison).
+pub use tools::memory::{MAX_MEMORY_BYTES, MAX_MEMORY_ENTRIES};

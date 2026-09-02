@@ -29,6 +29,7 @@ use crate::render;
 use crate::screens::approval::{self, PendingApproval};
 use crate::screens::model_picker::{self, ModelPickerState};
 use crate::screens::overlay::{self, OverlayState};
+use crate::screens::skills::{self, SkillEntry, SkillsOverlayState};
 use crate::transcript::{Block, BlockBody, Transcript};
 
 /// The session screen's UI state (spec §5 (v2)). Fields are `pub` because `app.rs` owns the
@@ -58,6 +59,9 @@ pub struct SessionState {
     /// `/sessions` overlay. Mutually exclusive with it structurally: each is opened by a
     /// slash command, and the composer is unreachable while either modal owns the keys.
     pub model_picker: Option<ModelPickerState>,
+    /// The `/skills` overlay, when open (skills.md §10.1) — the same modal shape as
+    /// `/sessions` and `/model`, mutually exclusive with both the same way.
+    pub skills_overlay: Option<crate::screens::skills::SkillsOverlayState>,
     /// Approvals awaiting an answer, oldest first (tui-crate.md §10's retirement,
     /// 2026-08-22). The FRONT entry is the modal on screen; the rest are queued. Unlike the
     /// other two modals this one is opened by the SERVER — a `Notification::ApprovalRequest`
@@ -91,6 +95,9 @@ pub fn handle_key<W: Write>(app: &mut App<W>, key: KeyEvent) -> Vec<Effect> {
     }
     if app.ui().model_picker.is_some() {
         return model_picker::handle_key(app, key);
+    }
+    if app.ui().skills_overlay.is_some() {
+        return skills::handle_key(app, key);
     }
     match key.code {
         KeyCode::Enter => submit(app),
@@ -178,7 +185,11 @@ fn scroll<W: Write>(app: &mut App<W>, up: bool) {
 /// `App::issue_request`, which refuses with a notice while a request is in flight
 /// (spec §3.1).
 fn dispatch_command<W: Write>(app: &mut App<W>, line: &str) -> Vec<Effect> {
-    let command = match command::parse(line) {
+    // skills Task 12/16: `known_skills` is populated from `skill/list`; today it is always
+    // empty (see `App::known_skills`'s own doc), so only `/skill <name>` and `/skills` are
+    // reachable end to end — the `/name` sugar has nothing to resolve against yet.
+    let known_skills: Vec<&str> = app.known_skills().iter().map(String::as_str).collect();
+    let command = match command::parse(line, &known_skills) {
         Ok(command) => command,
         Err(error) => {
             app.push_notice(error.to_string());
@@ -220,6 +231,25 @@ fn dispatch_command<W: Write>(app: &mut App<W>, line: &str) -> Vec<Effect> {
             Vec::new()
         }
         Command::Quit => vec![Effect::Quit],
+        // `/skills` (skills.md §10.1): open the overlay over whatever the app currently
+        // holds — no wire request exists to make yet (`skill/list` is Task 11/12), so
+        // unlike `/sessions` above this never refuses: there is nothing in flight to
+        // refuse against, and an empty overlay is the honest v1 answer.
+        Command::Skills => {
+            let entries = app
+                .known_skills()
+                .iter()
+                .map(|name| SkillEntry {
+                    name: name.clone(),
+                    description: String::new(),
+                })
+                .collect();
+            app.ui_mut().skills_overlay = Some(SkillsOverlayState::new(entries, Vec::new()));
+            Vec::new()
+        }
+        // `/skill <name> [args]` (skills.md §10.1, §7.1/§7.2): one `SkillInvocation`, no
+        // human content — the minimal legal `turn/submit` (protocol `request.rs` test 3).
+        Command::Skill { name, arguments } => app.submit_skill(name, arguments),
         Command::Context | Command::Log { .. } | Command::Seq { .. } => {
             let Some(session) = app.session().map(|s| s.id.clone()) else {
                 app.push_notice("no session yet — still connecting");
@@ -248,7 +278,9 @@ fn dispatch_command<W: Write>(app: &mut App<W>, line: &str) -> Vec<Effect> {
                 | Command::Status
                 | Command::Wire
                 | Command::Help
-                | Command::Quit => {
+                | Command::Quit
+                | Command::Skills
+                | Command::Skill { .. } => {
                     unreachable!("local commands, /export and /compact are handled above/below")
                 }
             };
@@ -530,6 +562,9 @@ pub fn draw<W: Write>(frame: &mut Frame<'_>, app: &mut App<W>) {
     } else if app.ui().model_picker.is_some() {
         // The /model picker is the same modal shape (tui-crate.md §5.8).
         model_picker::draw(frame, app, transcript_area);
+    } else if app.ui().skills_overlay.is_some() {
+        // The /skills overlay is the same modal shape again (skills.md §10.1).
+        skills::draw(frame, app, transcript_area);
     } else {
         let lines = if app.wire_trace() {
             transcript_lines(app.transcript(), current.as_deref())
@@ -1318,7 +1353,7 @@ mod tests {
         assert!(
             matches!(
                 effects.as_slice(),
-                [Effect::Send(Request::SubmitTurn { session, content })]
+                [Effect::Send(Request::SubmitTurn { session, content, .. })]
                     if session == &SessionId::new("s1")
                         && matches!(content.as_slice(),
                             [ContentBlock::Text { text }] if text == "fix the failing test")

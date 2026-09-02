@@ -16,6 +16,7 @@ import { assertNever } from "../wire/assertNever";
 import { census } from "../wire/census";
 import { JOURNAL_KINDS } from "../wire/generated/kinds";
 import type { BlobHash } from "../wire/generated/BlobHash";
+import type { ChildOutcome } from "../wire/generated/ChildOutcome";
 import type { CompactionStrategy } from "../wire/generated/CompactionStrategy";
 import type { ContentBlock } from "../wire/generated/ContentBlock";
 import type { Event } from "../wire/generated/Event";
@@ -23,6 +24,7 @@ import type { FileChange } from "../wire/generated/FileChange";
 import type { JournalEvent } from "../wire/generated/JournalEvent";
 import type { RpcError } from "../wire/generated/RpcError";
 import type { Seq } from "../wire/generated/Seq";
+import type { SessionId } from "../wire/generated/SessionId";
 import type { ShadowCause } from "../wire/generated/ShadowCause";
 import type { StepId } from "../wire/generated/StepId";
 import type { SurfaceEvent } from "../wire/generated/SurfaceEvent";
@@ -35,7 +37,7 @@ import type { TurnEndReason } from "../wire/generated/TurnEndReason";
 import type { TurnId } from "../wire/generated/TurnId";
 import type { UserOrigin } from "../wire/generated/UserOrigin";
 import type { VcsStatus } from "../wire/generated/VcsStatus";
-import { argsSummary, previewOf, textOf } from "./tools";
+import { argsSummary, isRecord, previewOf, textOf, truncateSummary } from "./tools";
 
 // ---------------------------------------------------------------------------------------
 // ChatImage (chat.rs's `ChatImage`) -- mime + pixel dimensions, PLUS the hash (gui.md §8 item 7,
@@ -86,6 +88,25 @@ export type ToolCardState =
   | { readonly kind: "failed"; readonly message: string }
   | { readonly kind: "skipped"; readonly reason: SyntheticReason; readonly message: string };
 
+/** A child session's own status dot (subagents.md §10.1 item 2), as rendered on the `task` tool
+ * card that spawned it: `"running"` from `ChildSpawned` until a `ChildSettled` arrives, then
+ * exactly `ChildOutcome`'s own three values -- "no in-flight vocabulary beyond 'working'"
+ * (subagents.md §10.1 item 2's own wording), so this is `ChildOutcome`'s set plus the one honest
+ * addition the wire doesn't carry: the state before either has happened at all. */
+export type ChildStatus = "running" | ChildOutcome;
+
+/** The `task` tool card's child row (subagents.md §10.1 items 1-2): attached to the EXISTING
+ * `ToolCard` by `ChildSpawned.call`, never a second `ChatItem` -- see `ToolCard.child`'s own doc.
+ * `description` is `descriptionOf`'s own extraction of the `task` call's `description` argument
+ * (subagents.md §7.2), stashed at dispatch time since `ChildSpawned` itself carries no
+ * description on the wire; `session` is the child's own id, the join key a "watch" control
+ * needs to switch the transcript to it (§10.1 item 3). */
+export interface ChildInfo {
+  readonly session: SessionId;
+  readonly description: string;
+  readonly status: ChildStatus;
+}
+
 export interface ToolCard {
   readonly call: ToolCallId;
   readonly name: string;
@@ -117,6 +138,11 @@ export interface ToolCard {
    * exactly `Ok{content}` / `Failed{class,message}` / `Synthetic{reason,message}`, none of which
    * has an exit-code field), so this is always `null`, never a fabricated `0`. */
   readonly exitCode: number | null;
+  /** `null` for every card except a `task` call that has seen its own `ChildSpawned` (subagents.md
+   * §10.1 item 1) -- set once, by `applyJournal`'s `child_spawned` case, and updated in place
+   * (never replaced) by `child_settled`. A card whose call is not `task` never acquires one:
+   * nothing ever emits `ChildSpawned` naming a non-`task` call's id. */
+  readonly child: ChildInfo | null;
 }
 
 // ---------------------------------------------------------------------------------------
@@ -290,6 +316,20 @@ function strategyOf(cause: ShadowCause): CompactionStrategy | null {
   return assertNever(cause);
 }
 
+/** `task` call args (subagents.md §7.2: `{ description, prompt, model? }`) -> the `description`
+ * field alone, bounded the same way `argsSummary` bounds every other server-authored args field
+ * (`truncateSummary`) -- a model-controlled string reaching a card is not exempt from the bound
+ * just because this path skips `argsSummary` itself (that function's `bash`/`read`/`write`/
+ * `edit` arms don't know about `task`, and adding a fifth arm there for a field this module
+ * consumes at a completely different TIME -- dispatch, stashed, then read back at `ChildSpawned`
+ * -- would be a worse fit than a small sibling function here). `""` for anything that is not a
+ * record with a string `description` (a malformed or absent args value), never a thrown error --
+ * the same honest-empty shape `exitCodeOf`'s `null` and `consumeDurationMs`'s `null` already
+ * use for "the wire genuinely does not carry this," not a fabricated placeholder. */
+function descriptionOf(args: unknown): string {
+  return isRecord(args) && typeof args.description === "string" ? truncateSummary(args.description) : "";
+}
+
 // ---------------------------------------------------------------------------------------
 // The total record over JournalEvent (Global Constraint 16(a); spec §5.4): thirty keys (diffs-
 // plan.md Task 11's `WorkspaceSnapshotted` is the 30th, `JournalEvent::VARIANTS` 29 -> 30,
@@ -325,6 +365,27 @@ function strategyOf(cause: ShadowCause): CompactionStrategy | null {
 // todo-plan.md Task 1 (docs/design/todo.md §6.2, §7): `todo_updated` is an ELEVENTH hidden
 // entry (`JournalEvent::VARIANTS` 30 -> 31) -- the transcript already shows the tool card for
 // the `todo` call, so a second item would render the list twice. 31 - 10 = 21 hidden, 10 shown.
+//
+// skills-plan.md Task 7 (docs/design/skills.md §8.2, §9): `skill_indexed` and `skill_expanded`
+// are a TWELFTH and THIRTEENTH hidden entry (`JournalEvent::VARIANTS` 31 -> 33) -- neither is
+// model-visible (§9's hard-constraint check) and neither has a chat-transcript role yet: the
+// catalog and any expanded body already render as their own `UserMessage`/`origin_note` items,
+// so a journal-event row here would duplicate what the surface already shows. 33 - 10 = 23
+// hidden, 10 shown.
+//
+// subagents-plan.md Task 10 (subagents.md §10.1): `JournalEvent::VARIANTS` stays 33 -- both
+// variants already existed, reserved as `"hidden"` placeholders "written when the variants were
+// reserved and nothing produced them" (§10.1's own wording), and now both flip to `"shown"`.
+// Neither pushes a new `ChatItem` -- `child_spawned` attaches to the EXISTING `task` tool card by
+// its `call` id and `child_settled` updates that same card's dot in place (`ToolCard.child`'s own
+// doc) -- but the table's "shown" column is "this JournalEvent causes a visible change," not
+// "this JournalEvent pushes a new item": `compaction_completed`/`tool_call_dispatched` mutate an
+// existing item too and stay hidden because their own mutation is invisible (clearing a
+// placeholder, recording a timestamp nothing renders yet); `child_spawned`/`child_settled` mutate
+// an existing item AND that mutation is exactly what makes the child row appear/change on
+// screen, which is the same "shown" test `compaction_started`'s move to "shown" already applied
+// (it also only ever mutates/pushes in service of one visible row). 23 - 2 = 21 hidden,
+// 10 + 2 = 12 shown.
 // ---------------------------------------------------------------------------------------
 
 const JOURNAL_TABLE: { readonly [K in JournalEvent["type"]]: "hidden" | "shown" } = {
@@ -361,8 +422,11 @@ const JOURNAL_TABLE: { readonly [K in JournalEvent["type"]]: "hidden" | "shown" 
   compaction_completed: "hidden",
   compaction_rejected: "shown",
   metric: "hidden",
-  child_spawned: "hidden",
-  child_settled: "hidden",
+  // subagents-plan.md Task 10 (subagents.md §10.1): both flip "hidden" -> "shown" -- see this
+  // table's own header comment (the paragraph starting "subagents-plan.md Task 10") for why a
+  // mutate-in-place event counts as "shown" here.
+  child_spawned: "shown",
+  child_settled: "shown",
   workspace_snapshotted: "shown",
   // todo-plan.md Task 1 (docs/design/todo.md §6.2): the transcript already shows the tool
   // card for the `todo` call itself, so a second item here would render the list twice.
@@ -370,6 +434,12 @@ const JOURNAL_TABLE: { readonly [K in JournalEvent["type"]]: "hidden" | "shown" 
   // its own `case` below (not the shared fallthrough) purely to carry that comment beside the
   // Rust side's identical reasoning, not because it pushes anything.
   todo_updated: "hidden",
+  // skills-plan.md Task 7 (docs/design/skills.md §9): never model-visible, and never a chat
+  // row either -- the catalog scan and the per-invocation expansion both already have a surface
+  // representation (the catalog/expanded-body `UserMessage`s themselves), so this is
+  // provenance-only, the same "logged but not re-rendered" shape `todo_updated` has above.
+  skill_indexed: "hidden",
+  skill_expanded: "hidden",
 };
 census(JOURNAL_TABLE, JOURNAL_KINDS, "chat.ts JOURNAL_TABLE");
 
@@ -422,6 +492,17 @@ export class ChatLog {
    * through this whole file, e.g. `findStreaming`'s own comment) -- linear scan is fine at the
    * scale of concurrently open tool calls. */
   private dispatchedAt: Array<{ readonly call: ToolCallId; readonly at: Timestamp }> = [];
+
+  /** `call` -> that `task` call's own `args`, held only until its `ChildSpawned` consumes it
+   * (`consumeTaskDescription`, subagents.md §10.1 item 1) -- the same "consume, don't merely
+   * read" shape `dispatchedAt` above uses, for the identical reason: `ChildSpawned` carries no
+   * `description` on the wire (`JournalEvent`'s own shape, `child: SessionId, call: ToolCallId`
+   * only), so the args have to be stashed off the ONE event that does carry them
+   * (`AssistantMessage.calls`) until the join arrives. Stashed for `task` calls only -- nothing
+   * else ever spawns a child, so stashing every call's args here would grow this array for no
+   * reader (mirrors `dispatchedAt`'s own "bounded by the session's total call count" comment,
+   * just narrowed to the one tool name that can ever be consumed). */
+  private pendingTaskArgs: Array<{ readonly call: ToolCallId; readonly args: unknown }> = [];
 
   /** Whether a `CompactionStarted` ... `CompactionCompleted`/`CompactionRejected` bracket is
    * currently open (defect fix, 2026-09-02, compaction.md §5.2's bracket invariant carried into
@@ -697,6 +778,49 @@ export class ChatLog {
     this.itemsArr[foundIndex] = { ...item, card: { ...item.card, state, durationMs, exitCode } };
   }
 
+  /** Consumes (removes) `call`'s stashed `task` args, if any, returning the extracted
+   * `description` -- or `""` if this log never saw that call's own dispatch (subagents.md §13
+   * Q10's crash scenario: a `ChildSpawned` surviving without the `AssistantMessage` that declared
+   * its call). Mirrors `consumeDurationMs`'s splice-not-read shape, immediately above. */
+  private consumeTaskDescription(call: ToolCallId): string {
+    const index = this.pendingTaskArgs.findIndex((entry) => entry.call === call);
+    if (index === -1) {
+      return "";
+    }
+    const [entry] = this.pendingTaskArgs.splice(index, 1);
+    return entry === undefined ? "" : descriptionOf(entry.args);
+  }
+
+  /** The index of the tool card declared for `call`, in ANY state -- a reverse scan (no `Map`,
+   * Global Constraint 9), mirroring {@link resolveTool}'s own scan but without its `state.kind
+   * === "running"` filter: `ChildSpawned` attaches to a `task` card that is, in practice, always
+   * still `running` at the moment it fires (subagents.md §7.3: the parent's `ToolResult` for the
+   * `task` call arrives only once the child settles, strictly after `ChildSpawned`), but nothing
+   * about the join itself depends on that ordering holding, so this does not assume it. */
+  private findToolCard(call: ToolCallId): number | undefined {
+    for (let i = this.itemsArr.length - 1; i >= 0; i--) {
+      const item = this.itemsArr[i];
+      if (item !== undefined && item.kind === "tool" && item.card.call === call) {
+        return i;
+      }
+    }
+    return undefined;
+  }
+
+  /** The index of the tool card currently tracking `session` as its child, if any -- a reverse
+   * scan, mirroring {@link findToolCard} immediately above. `ChildSettled` carries no `call`
+   * (only the child's own `SessionId`, subagents.md §10.1 item 2), so this is the join
+   * `child_spawned` used, in reverse. */
+  private findChildCard(session: SessionId): number | undefined {
+    for (let i = this.itemsArr.length - 1; i >= 0; i--) {
+      const item = this.itemsArr[i];
+      if (item !== undefined && item.kind === "tool" && item.card.child !== null && item.card.child.session === session) {
+        return i;
+      }
+    }
+    return undefined;
+  }
+
   /** Project one wire event into the chat (spec §5, chat.rs's `push_event`). The `SurfaceEvent`
    * match names all five variants, no wildcard; the `JournalEvent` match names all
    * twenty-nine, no wildcard either -- the one place this port is STRICTER than its Rust
@@ -771,8 +895,17 @@ export class ChatLog {
               index: this.nextToolIndex++,
               durationMs: null,
               exitCode: null,
+              child: null,
             },
           });
+          // subagents.md §10.1 item 1: this call's own args are the only place `description`
+          // (§7.2) ever appears -- `ChildSpawned` carries none -- so a `task` call's args are
+          // stashed HERE, at dispatch time, for `child_spawned` to consume later.
+          // `"task"` -- `crates/core/src/config.rs::TASK_TOOL_NAME`, not reachable from this
+          // crate as a shared constant (it is a Rust `core` const, not a wire type).
+          if (call.name === "task") {
+            this.pendingTaskArgs.push({ call: call.id, args: call.args });
+          }
         }
         return;
       }
@@ -883,6 +1016,51 @@ export class ChatLog {
         });
         return;
       }
+      // subagents.md §10.1 item 1: `ChildSpawned` attaches to the EXISTING `task` tool card by
+      // its `call` id -- never a second `ChatItem`. `findToolCard` joins on the call; a `call`
+      // matching no card (subagents.md §13 Q10: "a log from a build that logged the event and
+      // not the call is possible after a crash") degrades to a standalone `notice` rather than
+      // throwing -- the same "declared but never rendered" honesty `resolveTool`'s own
+      // undeclared-call branch already established, just for the opposite direction (a JOIN
+      // target missing, not a RESULT's own call).
+      case "child_spawned": {
+        const cardIndex = this.findToolCard(journal.call);
+        if (cardIndex === undefined) {
+          this.push({ kind: "notice", text: `child ${journal.child} spawned by an unrecorded call ${journal.call}` });
+          return;
+        }
+        const item = this.itemsArr[cardIndex];
+        if (item === undefined || item.kind !== "tool") {
+          return; // unreachable: `findToolCard` only ever returns a `kind === "tool"` index.
+        }
+        this.itemsArr[cardIndex] = {
+          ...item,
+          card: {
+            ...item.card,
+            child: { session: journal.child, description: this.consumeTaskDescription(journal.call), status: "running" },
+          },
+        };
+        return;
+      }
+      // subagents.md §10.1 item 2: `ChildSettled` updates that same row's dot -- `completed`/
+      // `failed`/`aborted` (`ChildOutcome`, verbatim). Joined by the child's own `SessionId`
+      // (`findChildCard`, the reverse of `child_spawned`'s join) since this event carries no
+      // `call` at all. No matching card -- the settle for a spawn this log never attached (the
+      // `child_spawned` degraded-to-notice path above), or a duplicate/out-of-order terminator --
+      // is a defensive no-op, the same shape `removeCompacting`'s own doc names for a terminator
+      // with nothing open to close.
+      case "child_settled": {
+        const cardIndex = this.findChildCard(journal.child);
+        if (cardIndex === undefined) {
+          return;
+        }
+        const item = this.itemsArr[cardIndex];
+        if (item === undefined || item.kind !== "tool" || item.card.child === null) {
+          return; // unreachable: `findChildCard` only ever matches a card with a non-null `child`.
+        }
+        this.itemsArr[cardIndex] = { ...item, card: { ...item.card, child: { ...item.card.child, status: journal.outcome } } };
+        return;
+      }
       // Still hidden from the chat view (no `ChatItem` is ever pushed for it, so `JOURNAL_TABLE`
       // above stays correct calling it "hidden") -- but its own envelope timestamp is the
       // duration anchor the stat line needs, so it gets its own case instead of falling into the
@@ -896,6 +1074,13 @@ export class ChatLog {
       // `todo` call itself, so a second item here would render the list twice. The web panel
       // (Task 7) reads the mirror straight off the event stream instead of a `ChatItem`.
       case "todo_updated":
+        return;
+      // skills-plan.md Task 7 (docs/design/skills.md §9): named no-ops -- the catalog and any
+      // expanded skill body are `UserMessage`s the transcript already shows via `applySurface`,
+      // so these two carry provenance only and push no `ChatItem` of their own.
+      case "skill_indexed":
+        return;
+      case "skill_expanded":
         return;
       // compaction-plan.md Task 12 (compaction.md §9.1 item 3): the bracket's OPENER pushes the
       // "compacting" placeholder -- derived from events already on the wire, zero protocol cost,
@@ -940,9 +1125,10 @@ export class ChatLog {
         this.push({ kind: "warning", text: `compaction rejected: ${journal.reason}` });
         return;
       // Every kind below is hidden from the chat view by ruling (`JOURNAL_TABLE` above is the
-      // total record proving this list, plus `tool_call_dispatched` and `compaction_completed`
-      // above, is exactly the "hidden" twenty, and this switch names every one of them explicitly
-      // so a thirtieth variant is a compile error here too).
+      // total record proving this list, plus `tool_call_dispatched`, `compaction_completed`,
+      // `todo_updated`, `skill_indexed` and `skill_expanded` above, is exactly `HIDDEN_JOURNAL_COUNT`
+      // entries, and this switch names every one of them explicitly so a 34th variant is a
+      // compile error here too).
       case "session_started":
       case "session_ended":
       case "session_hidden":
@@ -959,13 +1145,11 @@ export class ChatLog {
       case "steering_drained":
       case "steering_dropped":
       case "metric":
-      case "child_spawned":
-      case "child_settled":
         return;
     }
     // No `default` arm here (Task 11's own "Done" criterion) -- every case above returns (or, for
     // `stream_delta`, terminates via its own inner `assertNever`), so `journal` narrows to
-    // `never` here on its own; a thirtieth `JournalEvent` variant is a compile error at THIS
+    // `never` here on its own; a 34th `JournalEvent` variant is a compile error at THIS
     // call.
     assertNever(journal);
   }

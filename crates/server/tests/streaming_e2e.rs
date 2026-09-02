@@ -441,6 +441,7 @@ fn full_lifecycle_streams_controls_and_closes_cleanly() {
         Request::SubmitTurn {
             session: session.clone(),
             content: vec![ContentBlock::text("run date")],
+            skills: vec![],
         },
     );
     let mut pre = Vec::new();
@@ -562,6 +563,7 @@ fn full_lifecycle_streams_controls_and_closes_cleanly() {
         Request::SubmitTurn {
             session: session.clone(),
             content: vec![ContentBlock::text("run date again")],
+            skills: vec![],
         },
     );
     let mut pre2 = Vec::new();
@@ -712,6 +714,7 @@ fn disconnect_during_approval_wait_closes_the_turn_durably() {
         Request::SubmitTurn {
             session: session.clone(),
             content: vec![ContentBlock::text("run date")],
+            skills: vec![],
         },
     );
     let mut pre = Vec::new();

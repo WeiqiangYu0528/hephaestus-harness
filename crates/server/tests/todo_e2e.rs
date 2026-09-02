@@ -554,6 +554,7 @@ fn submit_turn(
         Request::SubmitTurn {
             session: session.clone(),
             content: vec![ContentBlock::text(text)],
+            skills: vec![],
         },
     ))
 }

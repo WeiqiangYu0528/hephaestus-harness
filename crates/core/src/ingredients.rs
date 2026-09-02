@@ -16,8 +16,9 @@ use hephaestus_providers::{
 };
 
 use crate::approver::{Approver, DenyingApprover};
-use crate::config::SessionConfig;
+use crate::config::{SUBAGENT_MAX_CHILDREN_PER_TURN, SUBAGENT_MAX_DEPTH, SessionConfig};
 use crate::policy::{AllowlistPolicy, Policy};
+use crate::task_tool::TaskTool;
 use crate::{Provider, RequestParams, Tool, catalog};
 
 /// The merged, effective agent configuration `core` turns into providers (design.md §4.1).
@@ -42,6 +43,76 @@ pub struct AgentConfig {
     /// Transport-level timeouts, shared by every profile.
     #[serde(default)]
     pub timeouts: Timeouts,
+    /// Depth and per-turn spawn budget for the `task` tool (subagents.md §6.3's ruling: the
+    /// same swappable-configuration seam design.md 2.5 built for permissions, not hardcoded
+    /// constants). `#[serde(default)]` means a TOML with no `[subagents]` table at all — the
+    /// v1 file shape, unchanged — parses to `SubagentConfig::default()`, i.e. `enabled: false`
+    /// (Constraint 17): every existing session's `Preamble` stays byte-identical because
+    /// [`build_agent_parts`] appends nothing to the catalog unless a TOML explicitly opts in.
+    #[serde(default)]
+    pub subagents: SubagentConfig,
+}
+
+/// Depth and per-turn spawn budget for the `task` tool (subagents.md §6). A TOML author writes
+/// `[subagents]\nenabled = true` to turn the tool on; `max_depth` and `max_children_per_turn`
+/// are independently overridable in the same table. Enforcing either limit (removing `task`
+/// from a too-deep child's catalog, failing a call once the per-turn budget is spent) is later
+/// tasks' work — this struct only carries the numbers and their defaults, per Task 5's scope
+/// (`build_agent_parts` does not know the session's depth, subagents.md §6.3 / plan Task 5).
+#[derive(Clone, Copy, Debug, Deserialize)]
+pub struct SubagentConfig {
+    /// Whether the `task` tool is advertised in the catalog at all (subagents.md §7). Default
+    /// **false** — see [`default_subagents_enabled`] for why.
+    #[serde(default = "default_subagents_enabled")]
+    pub enabled: bool,
+    /// The spawn-depth cap (subagents.md §6.1's ruling): the `task` tool disappears from a
+    /// child's advertised catalog once the child would be at this depth, rather than being
+    /// refused at call time. Default [`crate::config::SUBAGENT_MAX_DEPTH`].
+    #[serde(default = "default_subagent_max_depth")]
+    pub max_depth: u32,
+    /// The per-parent-turn CUMULATIVE spawn budget (subagents.md §6.2's ruling) — explicitly
+    /// not a concurrency bound, since subagents.md §2.2 makes concurrent children structurally
+    /// impossible. Default [`crate::config::SUBAGENT_MAX_CHILDREN_PER_TURN`].
+    #[serde(default = "default_subagent_max_children_per_turn")]
+    pub max_children_per_turn: u32,
+}
+
+impl Default for SubagentConfig {
+    fn default() -> Self {
+        SubagentConfig {
+            enabled: default_subagents_enabled(),
+            max_depth: default_subagent_max_depth(),
+            max_children_per_turn: default_subagent_max_children_per_turn(),
+        }
+    }
+}
+
+/// `SubagentConfig::enabled`'s default — **false** (Global Constraint 17 / subagents.md §6.3's
+/// closing ruling). design.md 2.9 deferred subagents and CLAUDE.md's "deferred capabilities are
+/// experiments" rule treats them as needing a hypothesis before implementation; a default-off
+/// flag is what makes that hypothesis testable AGAINST the current behaviour rather than
+/// replacing it outright, and it is what keeps every existing session's `Preamble`
+/// byte-identical — no `[subagents]` table means [`build_agent_parts`] pushes no `task` tool.
+///
+/// This default has no numeric PROVENANCE of its own to cite (it is a boolean policy choice,
+/// not a peer-harness measurement) — `SUBAGENT_MAX_DEPTH` and `SUBAGENT_MAX_CHILDREN_PER_TURN`
+/// in `config.rs` carry the `PROVENANCE:`-tagged `pub const`s instead, since
+/// `every_constant_has_a_provenance_comment` (`config.rs`) only scans `pub const` items and a
+/// `bool` default here would be an odd, singular `SUBAGENTS_ENABLED_DEFAULT` const for no
+/// reader's benefit.
+fn default_subagents_enabled() -> bool {
+    false
+}
+
+/// Mirrors [`crate::config::SUBAGENT_MAX_DEPTH`] as a `serde` default fn (`#[serde(default =
+/// "...")]` needs a fn path, not a const path).
+fn default_subagent_max_depth() -> u32 {
+    SUBAGENT_MAX_DEPTH
+}
+
+/// Mirrors [`crate::config::SUBAGENT_MAX_CHILDREN_PER_TURN`] as a `serde` default fn.
+fn default_subagent_max_children_per_turn() -> u32 {
+    SUBAGENT_MAX_CHILDREN_PER_TURN
 }
 
 /// One provider endpoint: which dialect it speaks, where it lives, and the request
@@ -217,9 +288,19 @@ pub fn build_agent_parts(
         Dialect::Openai => Box::new(OpenAiProvider::new(provider_cfg, transport)),
         Dialect::Anthropic => Box::new(AnthropicProvider::new(provider_cfg, transport)),
     };
+    // subagents.md §7: `task` is appended LAST, after every unconditional built-in, and only
+    // when `cfg.subagents.enabled` — the off path is `catalog()` untouched, which is what keeps
+    // every existing session's `Preamble` byte-identical (Global Constraint 17). This is a
+    // depth-UNAWARE push: `build_agent_parts` has no session depth to consult (subagents.md
+    // §6.1's removal-by-absence enforcement is a later task's work, done where the depth is
+    // known).
+    let mut tools = catalog();
+    if cfg.subagents.enabled {
+        tools.push(Box::new(TaskTool));
+    }
     Ok((
         vec![provider],
-        catalog(),
+        tools,
         Box::new(AllowlistPolicy::v1()),
         Box::new(DenyingApprover),
         SessionConfig {
@@ -450,5 +531,95 @@ mod tests {
         let (_providers, _tools, _policy, _approver, session) =
             build_agent_parts(&cfg, Path::new("/tmp/some-session"), "gpt").unwrap();
         assert_eq!(session.context_window, Some(128_000));
+    }
+
+    /// subagents-plan.md Task 5, mirroring `toml_without_models_parses_and_resolves`: a TOML
+    /// with no `[subagents]` table at all — the v1 file shape, unchanged — parses, and yields
+    /// `SubagentConfig::default()`: `enabled: false` (Global Constraint 17), the two numeric
+    /// caps at `config.rs`'s `SUBAGENT_MAX_DEPTH` / `SUBAGENT_MAX_CHILDREN_PER_TURN`.
+    #[test]
+    fn toml_without_subagents_parses_and_disables() {
+        let cfg: AgentConfig = toml::from_str(
+            "[provider]\n\
+             dialect = \"openai\"\n\
+             base_url = \"http://127.0.0.1:11434\"\n\
+             model = \"test-model\"\n",
+        )
+        .unwrap();
+        assert!(!cfg.subagents.enabled);
+        assert_eq!(cfg.subagents.max_depth, crate::config::SUBAGENT_MAX_DEPTH);
+        assert_eq!(
+            cfg.subagents.max_children_per_turn,
+            crate::config::SUBAGENT_MAX_CHILDREN_PER_TURN
+        );
+    }
+
+    /// An explicit `[subagents]` table overrides each field independently.
+    #[test]
+    fn subagents_table_overrides_each_field() {
+        let cfg: AgentConfig = toml::from_str(
+            "[provider]\n\
+             dialect = \"openai\"\n\
+             base_url = \"http://127.0.0.1:11434\"\n\
+             model = \"test-model\"\n\
+             \n\
+             [subagents]\n\
+             enabled = true\n\
+             max_depth = 3\n\
+             max_children_per_turn = 9\n",
+        )
+        .unwrap();
+        assert!(cfg.subagents.enabled);
+        assert_eq!(cfg.subagents.max_depth, 3);
+        assert_eq!(cfg.subagents.max_children_per_turn, 9);
+    }
+
+    /// The catalog arithmetic, as a delta rather than a literal (subagents-plan.md Task 5,
+    /// revised after cross-review 2026-09-01): `build_agent_parts` with the feature OFF returns
+    /// a catalog of length N; with it ON, N+1, whose LAST member is named `task` and whose
+    /// first N members are the off-catalog unchanged, in order. N is computed from the
+    /// feature-off call in this same test body, never hard-coded — today N is 8
+    /// (`hephaestus_tools::catalog`'s 8 unconditional built-ins), and it will grow again as
+    /// siblings add more, which is the whole reason this is a delta and not a literal.
+    #[test]
+    fn build_agent_parts_catalog_arithmetic_delta() {
+        let cwd = Path::new("/tmp/some-session");
+
+        let cfg_off: AgentConfig = toml::from_str(
+            "[provider]\n\
+             dialect = \"openai\"\n\
+             base_url = \"http://127.0.0.1:11434\"\n\
+             model = \"test-model\"\n",
+        )
+        .unwrap();
+        let (_providers, tools_off, _policy, _approver, _session) =
+            build_agent_parts(&cfg_off, cwd, "none").unwrap();
+        let n = tools_off.len();
+        let names_off: Vec<&'static str> = tools_off.iter().map(|t| t.name()).collect();
+
+        let cfg_on: AgentConfig = toml::from_str(
+            "[provider]\n\
+             dialect = \"openai\"\n\
+             base_url = \"http://127.0.0.1:11434\"\n\
+             model = \"test-model\"\n\
+             \n\
+             [subagents]\n\
+             enabled = true\n",
+        )
+        .unwrap();
+        let (_providers, tools_on, _policy, _approver, _session) =
+            build_agent_parts(&cfg_on, cwd, "none").unwrap();
+        let names_on: Vec<&'static str> = tools_on.iter().map(|t| t.name()).collect();
+
+        assert_eq!(tools_on.len(), n + 1, "on-catalog must be exactly N+1");
+        assert_eq!(
+            &names_on[..n],
+            &names_off[..],
+            "the first N members of the on-catalog must be the off-catalog, unchanged, in order"
+        );
+        assert_eq!(
+            names_on[n], "task",
+            "the last member of the on-catalog must be `task`"
+        );
     }
 }

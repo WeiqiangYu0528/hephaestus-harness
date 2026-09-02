@@ -723,6 +723,8 @@ that trips over one must cite it rather than working around it.
 
 ### Amendment 1 — design.md 3.3's "No todo tool" is no longer true, and the sentence has to say what replaced it
 
+**Applied 2026-09-02.** This plan was the **first** editor of 3.3's Choice cell: the cell still read the original "*Six tools … **No todo tool** (first planned experiment — deepagents' evals cut it), no web …*" verbatim — compaction did not touch it — so **no sibling clause was found present** and this plan's text became the whole cell, as the amendment provides for. The consequential edit landed too: `todo tool` is out of design.md's "Deferred with hypothesis stubs" list, with a dated note that the experiment is *running* and its result **owed**.
+
 **Cause.** 3.3's Choice cell reads: "*Six tools: `read`, `write`, `edit`, `bash`, `grep`, `glob`.
 **No todo tool** (first planned experiment — deepagents' evals cut it), no web (arrives via
 extension protocol). Tools own their prompt snippets and renderers.*" The parenthetical is still
@@ -769,6 +771,8 @@ leave the catalog's length unstated in prose, since the census test is the place
 
 ### Amendment 2 — design.md 2.7's dynamic-content list gains its third member
 
+**Applied 2026-09-02, as an append.** The parenthetical was appended to the end of 2.7's Choice cell and **the leading sentence was left exactly as found** — its "*project instructions, skills, memory*" enumeration is memory-plan.md's Amendment 4 to correct, as a delta over this append.
+
 **Cause.** 2.7 reads "*all dynamic content (project instructions, skills, memory) enters as
 append-only user messages*". todo.md §5.2 is the **first actual use** of that escape hatch in
 shipped code, and diffs.md §4.3 had already named it in the abstract without exercising it.
@@ -794,6 +798,8 @@ the only thing this amendment exists to add.
 
 ### Amendment 3 — CLAUDE.md's crate table and deferred-capabilities paragraph
 
+**Applied 2026-09-02, two of three edits.** The `tools` row and the deferred-capabilities paragraph landed as written (the paragraph's new sentence records `SCHEMA_VERSION` +1 / `PROTOCOL_VERSION` +1 as one bump each, the derived absolutes 4 and 14, and the owed result). **The third edit was already unnecessary**: compaction-plan.md Task 15 had already replaced the "*all 29 `JournalEvent` variants*" parenthetical with the census-naming form ("*every closed set it consumes*", plus an explicit "*Counts are deliberately not written here*"), so **no literal count remained** and nothing was adjusted — which is the outcome this amendment asked for, reached by a sibling first.
+
 **Cause.** The crate table's `tools` row reads "`read / write / edit / bash / grep / glob`", and
 the deferred-capabilities paragraph lists "todo tool" among things needing a hypothesis before any
 implementation. Both are stale at Task 3.
@@ -817,6 +823,8 @@ implementation. Both are stale at Task 3.
 
 ### Amendment 4 — tools-crate.md's fixed-count framing, and the new trait method
 
+**Applied 2026-09-02.** §2.1 now records the append ("one built-in tool, `todo`, after `glob`", position **last**, never an ordinal) and cites todo.md §1.4, and it **states no catalog length**, so mcp-plan.md's / subagents-plan.md's later shared amendment has nothing to correct. The trait section gained `journal_mirror` with its default, its sole-implementor status stated plainly, todo.md §11 Q3 cited, and the `ToolContext`-gains-no-field answer recorded for memory.md §9.3. One thing this amendment did not anticipate: the method that landed carries a **fourth parameter** (`call: &ToolCallId`) — see the completion record below and todo.md §4.4's inline amendment.
+
 **Cause.** tools-crate.md describes a catalog of exactly the six built-ins and a `Tool` trait
 without `journal_mirror`. Task 3 changes both.
 
@@ -839,6 +847,8 @@ appended tool lands between the two, moving any count this section might have na
 
 ### Amendment 5 — diffs.md §10 Q10 now has a second instance, and should be ruled once
 
+**Applied 2026-09-02**, appended to diffs.md §10 Q10 verbatim.
+
 **Cause.** diffs.md §10 Q10 asks "*Does the TUI get a diff view?*" and calls it "*a candidate
 first row of a `NOT_PORTED` table pointing the other direction*". todo.md §6.3 refuses a TUI todo
 panel on the same reasoning. Two deferrals of one question is the point at which deferring again
@@ -854,6 +864,8 @@ is the wrong move.
 
 ### Amendment 6 — events-crate.md §8.2's schema-version ledger
 
+**Applied 2026-09-02.** The ledger line reads `3 -> 4: JournalEvent::TodoUpdated (todo.md §4.2, §7)` — the value Task 1 actually **reached**, read off the tree, not the value this plan was drafted against (that they coincide is landing order, not a prediction allowed to stand). The third-consecutive-additive-bump note landed with it, counting todo.md §11 Q7 beside diffs.md §10 Q9 and protocol-amendments-gui.md Q11. **One thing beyond the amendment's text was corrected and is flagged rather than hidden**: the block's own declaration still read `pub const SCHEMA_VERSION: u32 = 2;` — stale for three bumps, since neither diffs nor compaction updated it — and a stale absolute sitting beside a live ledger is the exact failure the ledger exists to prevent, so it now reads `4`.
+
 **Cause.** §8.2 records each `SCHEMA_VERSION` bump and its cause. Task 1 adds one.
 
 **Text:** one line in the existing style — the ledger records **absolutes by construction**, so
@@ -865,6 +877,8 @@ on the ungated `log/events`/`stream/subscribe` gap (todo.md §11 Q7, diffs.md §
 protocol-amendments-gui.md Q11) — recorded so the count is visible rather than rediscovered.
 
 ### Amendment 7 — todo.md's own §6.3 and §7, if Task 9's measurement falsifies them
+
+**NOT TRIGGERED, 2026-09-02 — the prediction held, and the evidence is recorded anyway.** Task 9's raw `git diff fbd2923 --stat -- crates/tui crates/cli` is **not** zero (347 lines across `crates/tui/src/chat.rs` and `render.rs`, `crates/cli/` at zero), but **not one of those lines is this item's**: they are the concurrent *compaction transcript collapse* defect fix (compaction.md §5.2, §9.1), riding commit `3845265` alongside this plan's Tasks 1–2. The attribution is by **content**, not by commit boundary — which is what a commit-boundary reading would have got wrong here: the whole `crates/tui` diff contains **zero** case-insensitive occurrences of `todo` and **zero** of `skill`. So §6.3 and §7 stand as written, and §6.3 now carries the verbatim command output plus this attribution, so a future reader running the same command does not read a falsification that is not there.
 
 **Conditional, and it is listed here so a task cannot decide to skip it.** todo.md §6.3 and §7
 predict `crates/tui/` and `crates/cli/` at zero lines. If Task 9 measures otherwise, Task 11
@@ -888,3 +902,113 @@ passing and must not:
 - **Q7 (the ungated schema gap)** — Amendment 6 counts it a third time and fixes nothing. A task
   that adds version gating to `log/events`/`stream/subscribe` has taken protocol-amendments-gui.md
   Q11's decision.
+
+
+---
+
+## Completion record — Tasks 9 and 11 (2026-09-02)
+
+**No commit was made by this task**; the amendments are in the working tree beside todo Task 8's
+concurrent web/gateway work.
+
+### The partition, stated explicitly
+
+Two capabilities were landing into one tree. Every number below is a **delta over this plan's base
+commit `fbd2923`** (the commit before Task 1) with **skills' files excluded**, and skills' files
+are identified by **content**, never by path or commit alone: `UserOrigin::Skill`, `SkillIndexed`
+and `SkillExpanded` are skills', as are `crates/core/src/{instructions.rs, skills/, config.rs,
+prompt.rs}` and `crates/tools/src/roots.rs`. At the time of this reading skills had **not** yet
+touched `crates/events` or `crates/protocol`, so every constant below carries this item's `+1` and
+nothing else; skills' own later bumps are **its** deltas and not a correction to these. todo Task
+8's four concurrent files (`crates/gateway/examples/scripted_daemon.rs`,
+`web/src/notported/todoDeferrals.ts` + test, `web/tests/e2e/todo.spec.ts`,
+`web/tests/plans/todo-turns.json`) **are** part of this plan's diff and are counted here.
+
+### The measurements
+
+| # | Command | Result |
+|---|---|---|
+| 1 | `git diff fbd2923 --stat -- crates/tui crates/cli` | 347 lines in `crates/tui/`, **0** in `crates/cli/` — **all 347 attributed to compaction**, zero `todo`/`skill` occurrences in the diff. Prediction **held**; Amendment 7 not triggered |
+| 2 | `git diff fbd2923 --stat -- crates/sandbox crates/providers crates/vcs scripts/check_boundaries.py` | empty — **0 lines each**, as predicted |
+| 3 | `git diff fbd2923 --stat -- crates/gateway` | `examples/scripted_daemon.rs` only, +30 — inside the existing `DEV_ALLOWED` row, **no boundary edit** |
+| 4 | `SurfaceEvent::VARIANTS`; `surface_set_is_closed` | **5**, unchanged; the test is untouched in the diff |
+| 5 | `Request::METHODS.len()` / `Notification::METHODS.len()` / `Capability` arms / `ErrorData::VARIANTS` | **delta 0** each — `request.rs`, `rpc.rs`, `error.rs` are absent from the diffstat entirely. Derived absolutes **21 / 3 / 11 / 15** |
+| 6 | `JournalEvent::VARIANTS` | **+1**, 30 → **31** |
+| 7 | `events::SCHEMA_VERSION` | **+1**, 3 → **4** |
+| 8 | `protocol::PROTOCOL_VERSION` | **+1**, 13 → **14** — one bump, not diffs' two |
+| 9 | `server::DB_SCHEMA_VERSION` | **delta 0**, **2**; `crates/server/src/schema.rs` absent from the diffstat |
+| 10 | `catalog()` | last entry `Todo`, **+1**, 6 → **7** derived; the six preceding entries unchanged in order |
+| 11 | `grep -rn 'todo_reinjection' crates/server/src` | **exactly one call site** (`dispatch.rs`, inside `ServerCompactionHooks::after`) plus one import and two doc references. `crates/core` finds **nothing** |
+| 12 | `git diff fbd2923 -- crates/core/src/compaction.rs` | **empty — zero lines**. `CompactionHooks`' definition is exactly as compaction left it |
+| 13 | `git diff fbd2923 -- crates/tools/src/tool.rs` | the `journal_mirror` method plus its `use` line, nothing else. **`ToolContext` zero lines** — memory.md §9.3's answer as a measurement |
+
+### Deviations, recorded rather than smoothed over
+
+1. **`Tool::journal_mirror` took a fourth parameter.** todo.md §4.4 quotes
+   `(&self, args, output) -> Option<JournalEvent>`; what landed is
+   `(&self, args, output, call: &ToolCallId)`, because `JournalEvent::TodoUpdated { call, todos }`
+   needs a `ToolCallId` and `ToolContext` carries none — and must not gain one, since memory.md
+   §4.2's argument rests on that. Recorded as an **inline amendment to todo.md §4.4**, with the
+   four properties the original ruling claimed re-checked one by one against the landed signature
+   (all four survive).
+2. **Global Constraint 19 is two-thirds satisfied.** `web/tests/fixtures/todo-liveness-cases.json`
+   is the shared table and the TypeScript twin reads it; the Rust `todo_list_is_live_cases` test
+   asserts the same five cases **by hand** and does not read the file, so "one function" is
+   currently one Rust predicate + one TS twin + a table only the TS side consumes.
+   `web/src/projection/todo.ts`'s header comment **already claims** the Rust test reads it, which
+   is not true today. Raised as **todo.md §11 Q9** with a revisit trigger; the stale comment is in
+   a file Task 11 is not permitted to edit and is left for whoever fixes the mechanism.
+3. **events-crate.md §8.2's declaration literal was stale by three bumps** (`= 2`) and was
+   corrected to `4` alongside Amendment 6's ledger line — flagged in that amendment's own note.
+4. **design.md's "Deferred with hypothesis stubs" list still contains `TUI`**, although Amendment
+   1 describes removal from that list as "the same treatment TUI got when it graduated." Only
+   `todo tool` was removed, as instructed; the TUI entry is a pre-existing inconsistency in a
+   sibling's closure and is named here rather than fixed in passing.
+
+### §11 open-question tally
+
+**Eight were open; eight remain open; one was added, so §11 now carries nine.** Nothing was closed,
+which is the predicted and correct outcome.
+
+| Q | Status |
+|---|---|
+| Q1 `priority` / list order | Open — no list long enough to need grouping has been produced |
+| Q2 read call after a compaction | Open — §5 is the intended answer and door (b) now fires, but only ordinary use can say whether it suffices |
+| Q3 is `journal_mirror` a seam? | Open, and **sharper**: it shipped with exactly one implementor and one *more* parameter than the ruling quoted |
+| Q4 the TUI's missing panel | Open, now formally the **second instance** of diffs.md §10 Q10 (Amendment 5) — and the plan's own *After Task 11* says it should be ruled once for both rather than deferred a third time |
+| Q5 rejection as a teaching channel | Open **and can only close through ordinary use**. Task 2 asserted the *message content*; whether a model self-corrects is a behavioural claim, and `scripts/todo_experiment.py` carries the counter (`Failed` `todo` calls, and how many were followed by a corrected call in the same turn) with no data to read yet |
+| Q6 goals / acceptance criteria | Open — untouched by this plan |
+| Q7 the ungated schema gap | Open, **counted a third time** by Amendment 6 and fixed by nothing, which is the whole observation |
+| Q8 model-conditionality | Open **and can only close through ordinary use**. No run has happened, so no model has been named — and §0.1 says a result that does not name its model is not a result |
+| **Q9 (new)** the shared liveness table | Open — raised by this task's own measurement, deviation 2 above |
+
+**Q5 and Q8 in particular are answered by saying they are owed**, and that is the answer rather
+than a deferral of one: both are claims about model behaviour, and Global Constraint 21 forbids
+producing either from a fixture.
+
+### Concurrency addendum — skills landed mid-pass
+
+The measurements above are a **pinned reading** taken against `fbd2923` with skills' files excluded
+by content, at a moment when skills had not yet touched `crates/events` or `crates/protocol`.
+**Skills landed into the same working tree while this closure task was running.** What it moved,
+recorded so nobody reads the pinned numbers as stale rather than as scoped:
+
+- `events::SCHEMA_VERSION` **4 → 5** (`UserOrigin::Skill`, `JournalEvent::SkillIndexed`,
+  `JournalEvent::SkillExpanded` and their supporting records). events-crate.md §8.2's `4 -> 5`
+  ledger line is **skills' closure task to write**, not this one's; this plan's amendment left the
+  declaration at its own landing value and said so.
+- `JournalEvent::VARIANTS` **31 → 33** (in flight at the time of writing: the doc comment records
+  `31 -> 33` while the constant still read 31).
+- `crates/cli/src/render.rs` **+3** and three more lines in `crates/tui/src/render.rs` — both
+  naming skills and neither naming todo, so **Task 9's attribution is unchanged**: this item still
+  cost `crates/tui/` and `crates/cli/` zero lines.
+
+**Not one delta in this record changes.** That is the whole reason this project states deltas and
+pins its readings: the tree moved under the measurement and the measurement survived it.
+
+### AGENTS.md
+
+**Deliberately not edited, and verified untouched.** No new hard rule was added by this plan — the
+Global Constraints it introduced are plan-scoped, and every invariant it leans on (the closed
+surface, determinism, no async runtime, constants cite provenance, no wildcard arms) already exists
+there unchanged.

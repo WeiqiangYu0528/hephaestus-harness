@@ -538,6 +538,7 @@ mod tests {
             .send(Request::SubmitTurn {
                 session: SessionId::new("s1"),
                 content: vec![hephaestus_events::ContentBlock::text("run date")],
+                skills: vec![],
             })
             .expect("the submit fills the empty slot");
         let written = client.writer.len();
@@ -577,6 +578,7 @@ mod tests {
             .send(Request::SubmitTurn {
                 session: SessionId::new("s1"),
                 content: vec![hephaestus_events::ContentBlock::text("run date")],
+                skills: vec![],
             })
             .expect("id 1: the submit");
         client

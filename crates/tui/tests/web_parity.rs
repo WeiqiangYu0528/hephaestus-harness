@@ -68,6 +68,11 @@ fn all_commands() -> Vec<Command> {
         Command::Compact,
         Command::Help,
         Command::Quit,
+        Command::Skills,
+        Command::Skill {
+            name: String::new(),
+            arguments: None,
+        },
     ]
 }
 
@@ -87,6 +92,8 @@ fn slash_name(command: &Command) -> &'static str {
         Command::Compact => "/compact",
         Command::Help => "/help",
         Command::Quit => "/quit",
+        Command::Skills => "/skills",
+        Command::Skill { .. } => "/skill",
     }
 }
 

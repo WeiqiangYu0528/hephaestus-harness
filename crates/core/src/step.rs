@@ -59,8 +59,9 @@ use hephaestus_providers::{
 use hephaestus_tools::{Tool, ToolContext, ToolFailure, find};
 
 use crate::approver::Approver;
-use crate::config::SessionConfig;
-use crate::dispatch::{self, RunningCall, UnknownTool};
+use crate::config::{SessionConfig, TASK_TOOL_NAME};
+use crate::delegate::Delegate;
+use crate::dispatch::{self, Pending, UnknownTool};
 use crate::eviction::record_result;
 use crate::orchestrator::{self, GateOutcome};
 use crate::policy::{Policy, PolicyDecision};
@@ -139,6 +140,18 @@ pub fn run_step<'a>(
     after_transport_retry: bool,
     step: StepId,
     cfg: &SessionConfig,
+    // The `Delegate` seam (subagents.md §8.2, §8.3, Task 4): `*delegate == None` on every
+    // session with no `Delegate` wired (`Agent::set_delegate` never called) — a `task` call in
+    // that case never reaches `dispatch::start_call` and never becomes an unresolved-tool
+    // result; it records a `ToolFailure::failed` naming that this server does not run
+    // subagents (`dispatch::run_delegated`'s own doc). `&mut Option<..>`, not
+    // `Option<&mut ..>`: a batch may carry more than one `task` call, and the post-message loop
+    // below may call `dispatch::run_delegated` more than once — reborrowing a bare
+    // `Option<&mut dyn Trait>` across multiple calls in a loop hits a real rustc borrowck
+    // limitation, while a `&mut Option<..>` argument gets Rust's ordinary implicit
+    // reborrow-at-the-call-site each time (`dispatch::run_delegated`'s own doc has the full
+    // argument).
+    delegate: &mut Option<&mut dyn Delegate>,
 ) -> Result<StepOutcome, StepError> {
     let ctx = sink.context().map_err(StepError::Sink)?;
     let shaped = provider
@@ -183,7 +196,7 @@ pub fn run_step<'a>(
         let mut message_content: Vec<ContentBlock> = Vec::new();
         let mut calls: Vec<ToolCallRef> = Vec::new();
         let mut source_deltas: Vec<Seq> = Vec::new();
-        let mut running: Vec<RunningCall<'_, 'a>> = Vec::new();
+        let mut pending: Vec<Pending<'_, 'a>> = Vec::new();
         let mut started_ids: BTreeSet<ToolCallId> = BTreeSet::new();
         let mut invalidated = false;
         let mut first_delta_at: Option<Timestamp> = None;
@@ -221,13 +234,22 @@ pub fn run_step<'a>(
                     // never unsafe. Execution starting is entirely separate from the
                     // `ToolCallDispatched` log entry, which is buffered (as `calls`) and only
                     // flushed once the `AssistantMessage` has landed, below.
+                    // `speculation_safe` admits only `read`/`grep`/`glob` (Task 4 leaves this
+                    // function untouched, per subagents.md §8.3) — `task` is never among them,
+                    // so a `task` call can never start before its `AssistantMessage` lands. See
+                    // `speculation_never_starts_task_before_the_assistant_message_lands` below.
                     if !invalidated
                         && speculation_safe(&call.name)
                         && matches!(policy.decide(&call, tool_ctx.cwd), PolicyDecision::Allow)
                         && let Some(tool) = find(tools, &call.name)
                     {
                         started_ids.insert(call.id.clone());
-                        running.push(dispatch::start_call(scope, tool, tool_ctx, call.clone()));
+                        pending.push(Pending::Spawned(dispatch::start_call(
+                            scope,
+                            tool,
+                            tool_ctx,
+                            call.clone(),
+                        )));
                     }
                     calls.push(call);
                 }
@@ -287,10 +309,16 @@ pub fn run_step<'a>(
             // `ToolCallDispatched` was ever buffered as a durable append (only as this
             // function's local `calls`, which is never flushed below), and no deferred
             // (mutating) tool is ever started.
-            for r in running {
-                dispatch::discard(r);
+            // Every entry still in `pending` at this point is `Spawned` — `Inline` entries are
+            // pushed only in the post-`AssistantMessage` loop below, which runs only when
+            // `!invalidated` — so there is nothing here for a `task` call to have started that
+            // would need undoing.
+            for p in pending {
+                if let Pending::Spawned(r) = p {
+                    dispatch::discard(r);
+                }
             }
-            running = Vec::new();
+            pending = Vec::new();
         }
 
         // Land the AssistantMessage, built from the `ToolCallParsed` calls and nothing else.
@@ -354,28 +382,63 @@ pub fn run_step<'a>(
                             // `orchestrator::gate` already appended the paired
                             // `Synthetic` `ToolResult` for this call; nothing more to do.
                         }
-                        GateOutcome::Proceed => match find(tools, &call.name) {
-                            Some(tool) => {
-                                running.push(dispatch::start_call(
-                                    scope,
-                                    tool,
-                                    tool_ctx,
-                                    call.clone(),
-                                ));
+                        GateOutcome::Proceed => {
+                            // subagents.md §8.1's ruling: a `task` call is NEVER dispatched
+                            // through `start_call` — a child turn needs `&mut dyn EventSink`
+                            // (`!Send`), which cannot cross into a `scope.spawn` worker thread.
+                            // `step.rs` recognises it by name, after the gate returns `Proceed`
+                            // (Global Constraint 6 still applies — `task` passes the SAME gate
+                            // every other tool does, above), and routes it to run INLINE, on
+                            // this thread, instead of the ordinary `find`/`start_call` path.
+                            // `config::TASK_TOOL_NAME` is the single source of the string, so
+                            // this check and `TaskTool::name()` cannot drift apart.
+                            if call.name == TASK_TOOL_NAME {
+                                pending.push(Pending::Inline(call.clone()));
+                            } else {
+                                match find(tools, &call.name) {
+                                    Some(tool) => {
+                                        pending.push(Pending::Spawned(dispatch::start_call(
+                                            scope,
+                                            tool,
+                                            tool_ctx,
+                                            call.clone(),
+                                        )));
+                                    }
+                                    None => unresolved.push(call.clone()),
+                                }
                             }
-                            None => unresolved.push(call.clone()),
-                        },
+                        }
                     }
                 }
             }
 
-            // Run the batch: join every call and record its result through Task 5's eviction
-            // sequence, in slot order (Global Constraint 14 — no nondeterministic iteration
-            // reaching an event).
-            running.sort_by_key(RunningCall::slot);
-            for r in running {
-                dispatch::join_and_record(r, sink, clock, tool_ctx.fs, cfg, step)
-                    .map_err(StepError::Sink)?;
+            // Run the batch: join/run every call and record its result through Task 5's
+            // eviction sequence, in slot order (Global Constraint 14 — no nondeterministic
+            // iteration reaching an event). Sorting `pending` by slot means an `Inline` call at
+            // an earlier slot runs — and blocks this thread — before a `Spawned` call at a
+            // later slot is joined; that blocks nothing that had not already started, since
+            // every `Spawned` call's thread began running in the loop above (subagents.md
+            // §8.3's "ordering, stated because it is subtle").
+            pending.sort_by_key(Pending::slot);
+            for p in pending {
+                match p {
+                    Pending::Spawned(r) => {
+                        dispatch::join_and_record(r, sink, clock, tool_ctx.fs, cfg, step)
+                            .map_err(StepError::Sink)?;
+                    }
+                    Pending::Inline(call) => {
+                        dispatch::run_delegated(
+                            call,
+                            sink,
+                            clock,
+                            delegate,
+                            tool_ctx.fs,
+                            cfg,
+                            step,
+                        )
+                        .map_err(StepError::Sink)?;
+                    }
+                }
             }
             // A call naming a tool absent from the catalog never had anything to run; Global
             // Constraint 6 still requires it to get exactly one paired result.
@@ -480,8 +543,8 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use hephaestus_events::{
-        AppendError, Delta, ModelContext, Preamble, SessionId, SurfaceRange, SyntheticReason,
-        SystemPrompt, ToolOutcome,
+        AppendError, ChildOutcome, Delta, Lane, ModelContext, Preamble, SessionId, ShadowCause,
+        ShadowOp, SurfaceKey, SurfaceRange, SyntheticReason, SystemPrompt, ToolOutcome,
     };
     use hephaestus_providers::{
         BatchInvalidation, BlockKind, ProviderStream, RequestParams, ShapedRequest,
@@ -491,6 +554,8 @@ mod tests {
 
     use crate::approver::RecordingApprover;
     use crate::compaction::{CompactionOutcome, SummaryBreaker, summarize};
+    use crate::config::EVICTION_THRESHOLD_BYTES;
+    use crate::delegate::{DelegateRefusal, DelegateRequest, DelegateResult};
     use crate::policy::AllowlistPolicy;
     use crate::sink::{FixedClock, MemorySink};
 
@@ -551,6 +616,143 @@ mod tests {
             slot,
             name: name.to_string(),
             args: serde_json::json!({}),
+        }
+    }
+
+    /// A `task` call (subagents.md §7.2's three arguments), for Task 4's own tests.
+    fn task_call(id: &str, slot: u16, description: &str, prompt: &str) -> ToolCallRef {
+        ToolCallRef {
+            id: ToolCallId::new(id),
+            slot,
+            name: TASK_TOOL_NAME.to_string(),
+            args: serde_json::json!({ "description": description, "prompt": prompt }),
+        }
+    }
+
+    /// A `Tool` whose `execute` panics — used only to prove a `task` call never reaches
+    /// `dispatch::start_call` (Task 4's own test list): if `step.rs`'s routing ever regressed
+    /// to looking `"task"` up in the ordinary catalog and dispatching it like any other tool,
+    /// this would panic and fail the test loudly rather than silently passing.
+    struct PanickingTool;
+
+    impl Tool for PanickingTool {
+        fn name(&self) -> &'static str {
+            TASK_TOOL_NAME
+        }
+        fn description(&self) -> &'static str {
+            "must never run"
+        }
+        fn input_schema(&self) -> serde_json::Value {
+            serde_json::json!({"type": "object", "properties": {}, "required": [], "additionalProperties": false})
+        }
+        fn prompt_snippet(&self) -> &'static str {
+            "stub"
+        }
+        fn execute(
+            &self,
+            _ctx: &ToolContext<'_>,
+            _args: serde_json::Value,
+        ) -> Result<ToolOutput, ToolFailure> {
+            panic!(
+                "PanickingTool::execute must never run: a `task` call is routed inline by name, \
+                 never through dispatch::start_call (subagents.md §8.1)"
+            );
+        }
+        fn render_call(&self, _args: &serde_json::Value) -> String {
+            "stub call".to_string()
+        }
+        fn render_result(&self, _args: &serde_json::Value, _result: ResultView<'_>) -> String {
+            "stub result".to_string()
+        }
+    }
+
+    /// A scripted `Delegate` (subagents.md §8.2), one-shot on both methods: `begin_script` is
+    /// taken (and must be `Some`) the first time `begin` is called, and likewise
+    /// `run_outcome`/`run`. Calling either a second time, or calling `run` when `begin_script`
+    /// was never set to `Ok`, panics — the same "fail loudly, not silently" discipline
+    /// `RecordingTool` uses elsewhere in this module — so a test that expects `run` never to be
+    /// reached (e.g. a refusal) gets a hard failure if `step.rs` ever called it anyway.
+    #[derive(Default)]
+    struct ScriptedDelegate {
+        begin_script: Option<Result<SessionId, DelegateRefusal>>,
+        run_outcome: Option<DelegateResult>,
+        begin_calls: Vec<(String, String, Option<String>)>, // (call id, description, model)
+        run_calls: Vec<(SessionId, Vec<ContentBlock>)>,
+    }
+
+    impl ScriptedDelegate {
+        fn refusing(refusal: DelegateRefusal) -> Self {
+            ScriptedDelegate {
+                begin_script: Some(Err(refusal)),
+                ..Default::default()
+            }
+        }
+
+        fn succeeding(child: SessionId, outcome: ChildOutcome, final_message: &str) -> Self {
+            ScriptedDelegate {
+                begin_script: Some(Ok(child)),
+                run_outcome: Some(DelegateResult {
+                    outcome,
+                    final_message: final_message.to_string(),
+                }),
+                ..Default::default()
+            }
+        }
+    }
+
+    impl crate::delegate::Delegate for ScriptedDelegate {
+        fn begin(&mut self, req: &DelegateRequest) -> Result<SessionId, DelegateRefusal> {
+            self.begin_calls.push((
+                req.call.as_str().to_string(),
+                req.description.clone(),
+                req.model.clone(),
+            ));
+            self.begin_script
+                .take()
+                .expect("begin() called more times than this test scripted")
+        }
+
+        fn run(&mut self, child: &SessionId, brief: Vec<ContentBlock>) -> DelegateResult {
+            self.run_calls.push((child.clone(), brief));
+            self.run_outcome
+                .take()
+                .expect("run() called more times than this test scripted")
+        }
+    }
+
+    /// An ordinary `Tool` that succeeds immediately — the "some other tool in the same batch"
+    /// half of Task 4's mixed-batch tests. Named at construction rather than fixed to "bash" so
+    /// the test does not have to satisfy `AllowlistPolicy`'s bash-specific tree-sitter parsing
+    /// (`crate::policy`'s own `BASH_TOOL_NAME` special case) just to prove ordering — any name
+    /// other than `"bash"`/`"task"` gets the SAME unconditional `Allow` `AllowlistPolicy::v1()`
+    /// gives `"task"` itself (subagents-plan.md's own precondition table).
+    struct ImmediateTool(&'static str);
+
+    impl Tool for ImmediateTool {
+        fn name(&self) -> &'static str {
+            self.0
+        }
+        fn description(&self) -> &'static str {
+            "stub"
+        }
+        fn input_schema(&self) -> serde_json::Value {
+            serde_json::json!({"type": "object", "properties": {}, "required": [], "additionalProperties": false})
+        }
+        fn prompt_snippet(&self) -> &'static str {
+            "stub"
+        }
+        fn execute(
+            &self,
+            _ctx: &ToolContext<'_>,
+            _args: serde_json::Value,
+        ) -> Result<ToolOutput, ToolFailure> {
+            Ok(ToolOutput::plain(format!("{} ran", self.0)))
+        }
+        fn render_call(&self, _args: &serde_json::Value) -> String {
+            "stub call".to_string()
+        }
+        fn render_result(&self, _args: &serde_json::Value, _result: ResultView<'_>) -> String {
+            "stub result".to_string()
         }
     }
 
@@ -660,6 +862,7 @@ mod tests {
             fs,
             exec,
             exec_timeout: Duration::from_secs(5),
+            mcp: &hephaestus_tools::NoMcpServers,
         }
     }
 
@@ -826,6 +1029,7 @@ mod tests {
             false,
             step,
             &cfg,
+            &mut None,
         )
         .unwrap();
 
@@ -881,6 +1085,7 @@ mod tests {
             false,
             step,
             &cfg,
+            &mut None,
         )
         .unwrap();
 
@@ -984,6 +1189,7 @@ mod tests {
             false,
             step,
             &cfg,
+            &mut None,
         )
         .unwrap();
 
@@ -1057,6 +1263,7 @@ mod tests {
             false,
             step,
             &cfg,
+            &mut None,
         )
         .unwrap();
 
@@ -1113,6 +1320,7 @@ mod tests {
             false,
             step,
             &cfg,
+            &mut None,
         )
         .unwrap();
 
@@ -1178,6 +1386,7 @@ mod tests {
             false,
             step,
             &cfg,
+            &mut None,
         )
         .unwrap();
 
@@ -1236,6 +1445,7 @@ mod tests {
             false,
             step,
             &cfg,
+            &mut None,
         )
         .unwrap();
 
@@ -1291,6 +1501,7 @@ mod tests {
             true,
             step,
             &cfg,
+            &mut None,
         )
         .unwrap();
 
@@ -1348,6 +1559,7 @@ mod tests {
             false,
             step,
             &cfg,
+            &mut None,
         )
         .unwrap();
         assert_eq!(outcome.usage, None);
@@ -1480,6 +1692,7 @@ mod tests {
             false,
             StepId::new(0, 4),
             &cfg,
+            &mut None,
         )
         .unwrap();
         let witness_before_compaction = w.clone().expect("run_step sets the witness");
@@ -1527,6 +1740,7 @@ mod tests {
             false,
             StepId::new(0, 5),
             &cfg,
+            &mut None,
         )
         .unwrap();
 
@@ -1595,6 +1809,7 @@ mod tests {
             false,
             step,
             &cfg,
+            &mut None,
         )
         .unwrap();
 
@@ -1653,6 +1868,7 @@ mod tests {
             false,
             step,
             &cfg,
+            &mut None,
         )
         .unwrap();
 
@@ -1751,6 +1967,7 @@ mod tests {
             false,
             step,
             &cfg,
+            &mut None,
         )
         .unwrap();
 
@@ -1823,6 +2040,7 @@ mod tests {
             false,
             step,
             &cfg,
+            &mut None,
         )
         .unwrap();
 
@@ -1907,6 +2125,7 @@ mod tests {
             false,
             step,
             &cfg,
+            &mut None,
         )
         .unwrap();
 
@@ -1984,6 +2203,7 @@ mod tests {
             false,
             step,
             &cfg,
+            &mut None,
         )
         .unwrap();
 
@@ -2062,6 +2282,7 @@ mod tests {
             false,
             step,
             &cfg,
+            &mut None,
         )
         .unwrap();
 
@@ -2163,6 +2384,7 @@ mod tests {
             false,
             step,
             &cfg,
+            &mut None,
         )
         .unwrap();
 
@@ -2238,6 +2460,705 @@ mod tests {
                 },
             ])
         );
+    }
+
+    // ---- Task 4: the `Delegate` seam and the `task` inline-dispatch branch ----
+
+    /// Shared rig for every Task 4 test below: a fresh `MemorySink` with a `Preamble` and
+    /// `StepStarted` already appended, a `FixedClock`, an `AllowlistPolicy` (which allows every
+    /// non-`bash` name unconditionally — subagents-plan.md's own precondition table), and a
+    /// `RecordingApprover` that never actually gets consulted for `task` (or `ImmediateTool`)
+    /// calls, since `AllowlistPolicy` never returns `Ask` for them.
+    struct TaskRig {
+        sink: MemorySink,
+        clock: FixedClock,
+        dir: std::path::PathBuf,
+        cfg: SessionConfig,
+        policy: AllowlistPolicy,
+        approver: RecordingApprover,
+    }
+
+    fn task_rig(label: &str, step: StepId) -> TaskRig {
+        let dir = std::env::temp_dir().join(format!("hephaestus-core-step-test-task-{label}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        TaskRig {
+            sink: sink_with_preamble_and_step(step),
+            clock: FixedClock::new(0),
+            cfg: session_config(&dir),
+            dir,
+            policy: AllowlistPolicy::v1(),
+            approver: RecordingApprover::new(hephaestus_events::ApprovalDecision::AllowOnce),
+        }
+    }
+
+    /// This kind's position in `sink`'s log, or `panic!`s naming what was actually found —
+    /// `crates/core/src/eviction.rs`'s own `other => panic!(...)` idiom for a single expected
+    /// event, generalized to "find the first match" so callers can compare positions.
+    fn position_of(sink: &MemorySink, matcher: impl Fn(&EventBody) -> bool) -> usize {
+        sink.log()
+            .events()
+            .iter()
+            .position(|e| matcher(&e.body))
+            .unwrap_or_else(|| panic!("expected a matching event in the log, found none"))
+    }
+
+    fn count_of(sink: &MemorySink, matcher: impl Fn(&EventBody) -> bool) -> usize {
+        sink.log()
+            .events()
+            .iter()
+            .filter(|e| matcher(&e.body))
+            .count()
+    }
+
+    // ---- a `task` call is never dispatched through `dispatch::start_call` ----
+
+    #[test]
+    fn task_call_never_reaches_start_call() {
+        let step = StepId::new(0, 0);
+        let mut rig = task_rig("never-start-call", step);
+        let ctx_fs = hephaestus_tools::LocalFsOperations;
+        let ctx_exec = hephaestus_tools::LocalExecOperations::new().unwrap();
+        let ctx = tool_context(&rig.dir, &ctx_fs, &ctx_exec);
+        let mut w = None;
+
+        // A catalog that DOES advertise a "task"-named tool whose `execute` panics — proving
+        // the routing check (`call.name == TASK_TOOL_NAME`) happens before any
+        // `find(tools, ..)` lookup, regardless of what the catalog itself contains.
+        let tools: Vec<Box<dyn Tool>> = vec![Box::new(PanickingTool)];
+
+        let call = task_call("t1", 0, "audit the ladder", "do the thing");
+        let events = vec![
+            tool_call_parsed(0, call.clone()),
+            Ok(finished(StopReason::ToolUse, None, false)),
+        ];
+        let provider = ScriptedProvider::new(witness(&[]), events);
+
+        let mut delegate = ScriptedDelegate::succeeding(
+            SessionId::new("s-child"),
+            ChildOutcome::Completed,
+            "the child's answer",
+        );
+        let mut delegate_opt: Option<&mut dyn crate::delegate::Delegate> = Some(&mut delegate);
+
+        let outcome = run_step(
+            &mut rig.sink,
+            &rig.clock,
+            &provider,
+            &tools,
+            &ctx,
+            &rig.policy,
+            &mut rig.approver,
+            &mut w,
+            false,
+            step,
+            &rig.cfg,
+            &mut delegate_opt,
+        )
+        .unwrap();
+
+        // No panic above is the test: `PanickingTool::execute` was never reached.
+        assert_eq!(outcome.calls, vec![call]);
+    }
+
+    // ---- the parent's log, in order, for a successful child ----
+
+    #[test]
+    fn successful_child_log_is_dispatched_then_spawned_then_settled_then_result_at_the_calls_slot()
+    {
+        let step = StepId::new(0, 0);
+        let mut rig = task_rig("log-order", step);
+        let ctx_fs = hephaestus_tools::LocalFsOperations;
+        let ctx_exec = hephaestus_tools::LocalExecOperations::new().unwrap();
+        let ctx = tool_context(&rig.dir, &ctx_fs, &ctx_exec);
+        let mut w = None;
+        let tools: Vec<Box<dyn Tool>> = vec![];
+
+        let call = task_call("t1", 0, "audit", "do it");
+        let events = vec![
+            tool_call_parsed(0, call.clone()),
+            Ok(finished(StopReason::ToolUse, None, false)),
+        ];
+        let provider = ScriptedProvider::new(witness(&[]), events);
+
+        let mut delegate = ScriptedDelegate::succeeding(
+            SessionId::new("s-child"),
+            ChildOutcome::Completed,
+            "the child's answer",
+        );
+        let mut delegate_opt: Option<&mut dyn crate::delegate::Delegate> = Some(&mut delegate);
+
+        run_step(
+            &mut rig.sink,
+            &rig.clock,
+            &provider,
+            &tools,
+            &ctx,
+            &rig.policy,
+            &mut rig.approver,
+            &mut w,
+            false,
+            step,
+            &rig.cfg,
+            &mut delegate_opt,
+        )
+        .unwrap();
+
+        let pos_dispatched = position_of(&rig.sink, |b| {
+            matches!(
+                b,
+                EventBody::Journal(JournalEvent::ToolCallDispatched { .. })
+            )
+        });
+        let pos_spawned = position_of(&rig.sink, |b| {
+            matches!(b, EventBody::Journal(JournalEvent::ChildSpawned { .. }))
+        });
+        let pos_settled = position_of(&rig.sink, |b| {
+            matches!(b, EventBody::Journal(JournalEvent::ChildSettled { .. }))
+        });
+        let pos_result = position_of(&rig.sink, |b| {
+            matches!(b, EventBody::Surface(SurfaceEvent::ToolResult(_)))
+        });
+
+        assert!(
+            pos_dispatched < pos_spawned,
+            "ToolCallDispatched must precede ChildSpawned"
+        );
+        assert!(
+            pos_spawned < pos_settled,
+            "ChildSpawned must precede ChildSettled"
+        );
+        assert!(
+            pos_settled < pos_result,
+            "ChildSettled must precede ToolResult"
+        );
+
+        match &rig.sink.log().events()[pos_result].body {
+            EventBody::Surface(SurfaceEvent::ToolResult(r)) => {
+                assert_eq!(
+                    r.slot, call.slot,
+                    "the ToolResult's slot must equal the call's"
+                );
+                match &r.outcome {
+                    ToolOutcome::Ok { content } => {
+                        assert!(
+                            content
+                                .iter()
+                                .any(|c| matches!(c, ContentBlock::Text { text } if text.contains("the child's answer"))),
+                            "the body must carry the child's final message verbatim"
+                        );
+                    }
+                    other => panic!("expected Ok, got {other:?}"),
+                }
+            }
+            other => panic!("expected ToolResult, got {other:?}"),
+        }
+    }
+
+    // ---- a `DelegateRefusal` produces no `ChildSpawned` and exactly one `Failed` result ----
+
+    #[test]
+    fn delegate_refusal_produces_no_child_spawned_and_exactly_one_failed_tool_result() {
+        let step = StepId::new(0, 0);
+        let mut rig = task_rig("refusal", step);
+        let ctx_fs = hephaestus_tools::LocalFsOperations;
+        let ctx_exec = hephaestus_tools::LocalExecOperations::new().unwrap();
+        let ctx = tool_context(&rig.dir, &ctx_fs, &ctx_exec);
+        let mut w = None;
+        let tools: Vec<Box<dyn Tool>> = vec![];
+
+        let call = task_call("t1", 0, "audit", "do it");
+        let events = vec![
+            tool_call_parsed(0, call.clone()),
+            Ok(finished(StopReason::ToolUse, None, false)),
+        ];
+        let provider = ScriptedProvider::new(witness(&[]), events);
+
+        let mut delegate =
+            ScriptedDelegate::refusing(DelegateRefusal::BudgetExceeded { spawned: 5, max: 5 });
+        let mut delegate_opt: Option<&mut dyn crate::delegate::Delegate> = Some(&mut delegate);
+
+        run_step(
+            &mut rig.sink,
+            &rig.clock,
+            &provider,
+            &tools,
+            &ctx,
+            &rig.policy,
+            &mut rig.approver,
+            &mut w,
+            false,
+            step,
+            &rig.cfg,
+            &mut delegate_opt,
+        )
+        .unwrap();
+
+        assert_eq!(
+            count_of(&rig.sink, |b| matches!(
+                b,
+                EventBody::Journal(JournalEvent::ChildSpawned { .. })
+            )),
+            0,
+            "a refusal must append no ChildSpawned (subagents.md §7.4) — nothing was spawned"
+        );
+        assert_eq!(
+            count_of(&rig.sink, |b| matches!(
+                b,
+                EventBody::Surface(SurfaceEvent::ToolResult(_))
+            )),
+            1,
+            "Global Constraint 7: the call still gets exactly one paired ToolResult"
+        );
+
+        let pos_result = position_of(&rig.sink, |b| {
+            matches!(b, EventBody::Surface(SurfaceEvent::ToolResult(_)))
+        });
+        match &rig.sink.log().events()[pos_result].body {
+            EventBody::Surface(SurfaceEvent::ToolResult(r)) => {
+                assert_eq!(r.slot, call.slot);
+                match &r.outcome {
+                    ToolOutcome::Failed { class, message } => {
+                        assert_eq!(*class, hephaestus_events::ErrorClass::InvalidRequest);
+                        assert!(
+                            message.contains('5'),
+                            "must name the budget it hit: {message}"
+                        );
+                    }
+                    other => panic!("expected Failed, got {other:?}"),
+                }
+            }
+            other => panic!("expected ToolResult, got {other:?}"),
+        }
+    }
+
+    // ---- ChildOutcome::Failed / ::Aborted -> a Failed result, never Ok ----
+    //
+    // events-crate.md §9.4's argument, verbatim: "the model would read a failed build as a
+    // success and confidently continue on top of it." A child that aborted halfway and
+    // returned three paragraphs of plausible prose is exactly that failure wearing a longer
+    // coat (subagents.md §7.4).
+
+    #[test]
+    fn child_outcome_failed_is_a_failure_wearing_a_longer_coat_not_a_success() {
+        let step = StepId::new(0, 0);
+        let mut rig = task_rig("outcome-failed", step);
+        let ctx_fs = hephaestus_tools::LocalFsOperations;
+        let ctx_exec = hephaestus_tools::LocalExecOperations::new().unwrap();
+        let ctx = tool_context(&rig.dir, &ctx_fs, &ctx_exec);
+        let mut w = None;
+        let tools: Vec<Box<dyn Tool>> = vec![];
+
+        let call = task_call("t1", 0, "audit", "do it");
+        let events = vec![
+            tool_call_parsed(0, call.clone()),
+            Ok(finished(StopReason::ToolUse, None, false)),
+        ];
+        let provider = ScriptedProvider::new(witness(&[]), events);
+
+        let mut delegate = ScriptedDelegate::succeeding(
+            SessionId::new("s-child"),
+            ChildOutcome::Failed,
+            "three paragraphs of plausible prose",
+        );
+        let mut delegate_opt: Option<&mut dyn crate::delegate::Delegate> = Some(&mut delegate);
+
+        run_step(
+            &mut rig.sink,
+            &rig.clock,
+            &provider,
+            &tools,
+            &ctx,
+            &rig.policy,
+            &mut rig.approver,
+            &mut w,
+            false,
+            step,
+            &rig.cfg,
+            &mut delegate_opt,
+        )
+        .unwrap();
+
+        let pos_result = position_of(&rig.sink, |b| {
+            matches!(b, EventBody::Surface(SurfaceEvent::ToolResult(_)))
+        });
+        match &rig.sink.log().events()[pos_result].body {
+            EventBody::Surface(SurfaceEvent::ToolResult(r)) => match &r.outcome {
+                ToolOutcome::Failed { class, message } => {
+                    assert_eq!(*class, hephaestus_events::ErrorClass::ToolFailure);
+                    assert!(
+                        message.contains("failed"),
+                        "header must say — failed: {message}"
+                    );
+                    assert!(message.contains("three paragraphs of plausible prose"));
+                }
+                other => panic!("a Failed ChildOutcome must never read as Ok, got {other:?}"),
+            },
+            other => panic!("expected ToolResult, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn child_outcome_aborted_is_a_failure_wearing_a_longer_coat_not_a_success() {
+        let step = StepId::new(0, 0);
+        let mut rig = task_rig("outcome-aborted", step);
+        let ctx_fs = hephaestus_tools::LocalFsOperations;
+        let ctx_exec = hephaestus_tools::LocalExecOperations::new().unwrap();
+        let ctx = tool_context(&rig.dir, &ctx_fs, &ctx_exec);
+        let mut w = None;
+        let tools: Vec<Box<dyn Tool>> = vec![];
+
+        let call = task_call("t1", 0, "audit", "do it");
+        let events = vec![
+            tool_call_parsed(0, call.clone()),
+            Ok(finished(StopReason::ToolUse, None, false)),
+        ];
+        let provider = ScriptedProvider::new(witness(&[]), events);
+
+        let mut delegate = ScriptedDelegate::succeeding(
+            SessionId::new("s-child"),
+            ChildOutcome::Aborted,
+            "cut off mid-sentence",
+        );
+        let mut delegate_opt: Option<&mut dyn crate::delegate::Delegate> = Some(&mut delegate);
+
+        run_step(
+            &mut rig.sink,
+            &rig.clock,
+            &provider,
+            &tools,
+            &ctx,
+            &rig.policy,
+            &mut rig.approver,
+            &mut w,
+            false,
+            step,
+            &rig.cfg,
+            &mut delegate_opt,
+        )
+        .unwrap();
+
+        let pos_result = position_of(&rig.sink, |b| {
+            matches!(b, EventBody::Surface(SurfaceEvent::ToolResult(_)))
+        });
+        match &rig.sink.log().events()[pos_result].body {
+            EventBody::Surface(SurfaceEvent::ToolResult(r)) => match &r.outcome {
+                ToolOutcome::Failed { class, message } => {
+                    assert_eq!(*class, hephaestus_events::ErrorClass::ToolFailure);
+                    assert!(
+                        message.contains("aborted"),
+                        "header must say — aborted: {message}"
+                    );
+                }
+                other => panic!("an Aborted ChildOutcome must never read as Ok, got {other:?}"),
+            },
+            other => panic!("expected ToolResult, got {other:?}"),
+        }
+    }
+
+    // ---- mixed batches: [task@0, other@1] and [other@0, task@1] ----
+
+    #[test]
+    fn batch_task_at_slot_0_then_other_at_slot_1_records_both_in_slot_order() {
+        let step = StepId::new(0, 0);
+        let mut rig = task_rig("mixed-task-first", step);
+        let ctx_fs = hephaestus_tools::LocalFsOperations;
+        let ctx_exec = hephaestus_tools::LocalExecOperations::new().unwrap();
+        let ctx = tool_context(&rig.dir, &ctx_fs, &ctx_exec);
+        let mut w = None;
+        let tools: Vec<Box<dyn Tool>> = vec![Box::new(ImmediateTool("sidecar"))];
+
+        let task = task_call("t0", 0, "audit", "do it");
+        let other = tool_call("t1", 1, "sidecar");
+        let events = vec![
+            tool_call_parsed(0, task.clone()),
+            tool_call_parsed(1, other.clone()),
+            Ok(finished(StopReason::ToolUse, None, false)),
+        ];
+        let provider = ScriptedProvider::new(witness(&[]), events);
+
+        let mut delegate = ScriptedDelegate::succeeding(
+            SessionId::new("s-child"),
+            ChildOutcome::Completed,
+            "child answer",
+        );
+        let mut delegate_opt: Option<&mut dyn crate::delegate::Delegate> = Some(&mut delegate);
+
+        run_step(
+            &mut rig.sink,
+            &rig.clock,
+            &provider,
+            &tools,
+            &ctx,
+            &rig.policy,
+            &mut rig.approver,
+            &mut w,
+            false,
+            step,
+            &rig.cfg,
+            &mut delegate_opt,
+        )
+        .unwrap();
+
+        // Two ToolResults, one per call.
+        assert_eq!(
+            count_of(&rig.sink, |b| matches!(
+                b,
+                EventBody::Surface(SurfaceEvent::ToolResult(_))
+            )),
+            2
+        );
+
+        // `pending` is processed in slot order (Global Constraint 14): the inline `task` call
+        // (slot 0) runs — and its ChildSpawned/ChildSettled/ToolResult all land — strictly
+        // BEFORE the `sidecar` call's (slot 1) thread is joined and recorded. The `sidecar`
+        // thread was already STARTED earlier in the same per-call loop that pushed the `task`
+        // entry (subagents.md §8.3's "ordering, stated because it is subtle") — this only
+        // proves the JOIN (i.e. `sidecar`'s own ToolResult landing in the log) happens after,
+        // which is exactly "the bash thread joined after the inline call ran."
+        let pos_settled = position_of(&rig.sink, |b| {
+            matches!(b, EventBody::Journal(JournalEvent::ChildSettled { .. }))
+        });
+        let results: Vec<(u16, usize)> = rig
+            .sink
+            .log()
+            .events()
+            .iter()
+            .enumerate()
+            .filter_map(|(i, e)| match &e.body {
+                EventBody::Surface(SurfaceEvent::ToolResult(r)) => Some((r.slot, i)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(results.len(), 2);
+        assert_eq!(
+            results[0].0, 0,
+            "the task call's (slot 0) result is recorded first"
+        );
+        assert_eq!(
+            results[1].0, 1,
+            "the sidecar call's (slot 1) result is recorded second"
+        );
+        assert!(
+            pos_settled < results[1].1,
+            "ChildSettled (part of the inline task's own processing) must precede the \
+             sidecar's ToolResult — the sidecar's thread is joined AFTER the inline call ran"
+        );
+    }
+
+    #[test]
+    fn batch_other_at_slot_0_then_task_at_slot_1_records_both_in_slot_order() {
+        let step = StepId::new(0, 0);
+        let mut rig = task_rig("mixed-other-first", step);
+        let ctx_fs = hephaestus_tools::LocalFsOperations;
+        let ctx_exec = hephaestus_tools::LocalExecOperations::new().unwrap();
+        let ctx = tool_context(&rig.dir, &ctx_fs, &ctx_exec);
+        let mut w = None;
+        let tools: Vec<Box<dyn Tool>> = vec![Box::new(ImmediateTool("sidecar"))];
+
+        let other = tool_call("t0", 0, "sidecar");
+        let task = task_call("t1", 1, "audit", "do it");
+        let events = vec![
+            tool_call_parsed(0, other.clone()),
+            tool_call_parsed(1, task.clone()),
+            Ok(finished(StopReason::ToolUse, None, false)),
+        ];
+        let provider = ScriptedProvider::new(witness(&[]), events);
+
+        let mut delegate = ScriptedDelegate::succeeding(
+            SessionId::new("s-child"),
+            ChildOutcome::Completed,
+            "child answer",
+        );
+        let mut delegate_opt: Option<&mut dyn crate::delegate::Delegate> = Some(&mut delegate);
+
+        run_step(
+            &mut rig.sink,
+            &rig.clock,
+            &provider,
+            &tools,
+            &ctx,
+            &rig.policy,
+            &mut rig.approver,
+            &mut w,
+            false,
+            step,
+            &rig.cfg,
+            &mut delegate_opt,
+        )
+        .unwrap();
+
+        let results: Vec<(u16, usize)> = rig
+            .sink
+            .log()
+            .events()
+            .iter()
+            .enumerate()
+            .filter_map(|(i, e)| match &e.body {
+                EventBody::Surface(SurfaceEvent::ToolResult(r)) => Some((r.slot, i)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(results.len(), 2);
+        assert_eq!(
+            results[0].0, 0,
+            "the sidecar call's (slot 0) result is recorded first"
+        );
+        assert_eq!(
+            results[1].0, 1,
+            "the task call's (slot 1) result is recorded second"
+        );
+
+        // The sidecar's thread was started while the batch was still being gated (before the
+        // inline task entry was even reached), and its ToolResult — the JOIN — is recorded
+        // BEFORE `run_delegated` starts for slot 1's task call: `pending` is processed strictly
+        // in slot order, so the spawned call at slot 0 is joined first.
+        let pos_spawned = position_of(&rig.sink, |b| {
+            matches!(b, EventBody::Journal(JournalEvent::ChildSpawned { .. }))
+        });
+        assert!(
+            results[0].1 < pos_spawned,
+            "the sidecar's (slot 0) ToolResult must be recorded before the task's (slot 1) \
+             ChildSpawned — the earlier slot is processed, and its thread joined, first"
+        );
+    }
+
+    // ---- an oversized child message is evicted exactly like an oversized bash output ----
+
+    #[test]
+    fn oversized_child_message_goes_through_the_same_eviction_sequence_as_bash() {
+        let step = StepId::new(0, 0);
+        let mut rig = task_rig("oversized", step);
+        let ctx_fs = hephaestus_tools::LocalFsOperations;
+        let ctx_exec = hephaestus_tools::LocalExecOperations::new().unwrap();
+        let ctx = tool_context(&rig.dir, &ctx_fs, &ctx_exec);
+        let mut w = None;
+        let tools: Vec<Box<dyn Tool>> = vec![];
+
+        let call = task_call("t1", 0, "audit", "do it");
+        let events = vec![
+            tool_call_parsed(0, call.clone()),
+            Ok(finished(StopReason::ToolUse, None, false)),
+        ];
+        let provider = ScriptedProvider::new(witness(&[]), events);
+
+        let oversized_message = "x".repeat(EVICTION_THRESHOLD_BYTES + 500);
+        let mut delegate = ScriptedDelegate::succeeding(
+            SessionId::new("s-child"),
+            ChildOutcome::Completed,
+            &oversized_message,
+        );
+        let mut delegate_opt: Option<&mut dyn crate::delegate::Delegate> = Some(&mut delegate);
+
+        run_step(
+            &mut rig.sink,
+            &rig.clock,
+            &provider,
+            &tools,
+            &ctx,
+            &rig.policy,
+            &mut rig.approver,
+            &mut w,
+            false,
+            step,
+            &rig.cfg,
+            &mut delegate_opt,
+        )
+        .unwrap();
+
+        let key = SurfaceKey::node(step, Lane::Results, call.slot);
+        let pos_shadow = position_of(&rig.sink, |b| {
+            matches!(b, EventBody::Surface(SurfaceEvent::Shadow(_)))
+        });
+        match &rig.sink.log().events()[pos_shadow].body {
+            EventBody::Surface(SurfaceEvent::Shadow(shadow)) => {
+                assert_eq!(shadow.op, ShadowOp::Supersede { target: key });
+                assert!(matches!(shadow.cause, ShadowCause::OversizedOutput { .. }));
+            }
+            other => panic!("expected Shadow, got {other:?}"),
+        }
+    }
+
+    // ---- speculation_safe("task") is false ----
+
+    #[test]
+    fn speculation_safe_is_false_for_task() {
+        assert!(
+            !speculation_safe(TASK_TOOL_NAME),
+            "a `task` call must never start before its AssistantMessage lands (subagents.md \
+             §8.3) — speculation_safe is untouched by Task 4, and this pins that it already \
+             excludes \"task\""
+        );
+    }
+
+    // ---- delegate: None -> a Failed result naming that this server does not run subagents ----
+
+    #[test]
+    fn delegate_none_records_a_failed_result_naming_subagents_never_unresolved() {
+        let step = StepId::new(0, 0);
+        let mut rig = task_rig("delegate-none", step);
+        let ctx_fs = hephaestus_tools::LocalFsOperations;
+        let ctx_exec = hephaestus_tools::LocalExecOperations::new().unwrap();
+        let ctx = tool_context(&rig.dir, &ctx_fs, &ctx_exec);
+        let mut w = None;
+        let tools: Vec<Box<dyn Tool>> = vec![];
+
+        let call = task_call("t1", 0, "audit", "do it");
+        let events = vec![
+            tool_call_parsed(0, call.clone()),
+            Ok(finished(StopReason::ToolUse, None, false)),
+        ];
+        let provider = ScriptedProvider::new(witness(&[]), events);
+
+        run_step(
+            &mut rig.sink,
+            &rig.clock,
+            &provider,
+            &tools,
+            &ctx,
+            &rig.policy,
+            &mut rig.approver,
+            &mut w,
+            false,
+            step,
+            &rig.cfg,
+            &mut None,
+        )
+        .unwrap();
+
+        assert_eq!(
+            count_of(&rig.sink, |b| matches!(
+                b,
+                EventBody::Journal(JournalEvent::ChildSpawned { .. })
+            )),
+            0
+        );
+
+        let pos_result = position_of(&rig.sink, |b| {
+            matches!(b, EventBody::Surface(SurfaceEvent::ToolResult(_)))
+        });
+        match &rig.sink.log().events()[pos_result].body {
+            EventBody::Surface(SurfaceEvent::ToolResult(r)) => {
+                assert_eq!(
+                    r.slot, call.slot,
+                    "still a PAIRED result, never left unresolved"
+                );
+                match &r.outcome {
+                    ToolOutcome::Failed { class, message } => {
+                        assert_eq!(*class, hephaestus_events::ErrorClass::ToolFailure);
+                        assert!(
+                            message.to_lowercase().contains("subagent"),
+                            "must name that this server does not run subagents: {message}"
+                        );
+                        assert!(
+                            !message.to_lowercase().contains("unknown tool"),
+                            "never an unresolved-tool result — the tool WAS advertised: {message}"
+                        );
+                    }
+                    other => panic!("expected Failed, got {other:?}"),
+                }
+            }
+            other => panic!("expected ToolResult, got {other:?}"),
+        }
     }
 
     // A dummy use so `AppendError` stays imported for future negative-path tests without

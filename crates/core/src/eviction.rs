@@ -1061,6 +1061,7 @@ mod tests {
             fs,
             exec,
             exec_timeout: std::time::Duration::from_secs(5),
+            mcp: &hephaestus_tools::NoMcpServers,
         }
     }
 

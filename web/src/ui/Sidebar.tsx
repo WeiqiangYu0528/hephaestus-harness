@@ -11,7 +11,7 @@
 // on an unsubscribed row would be either stale or invented (spec §6.2's own ruling, restated in
 // this task's packet).
 import type { ReactElement } from "react";
-import { useSyncExternalStore } from "react";
+import { useState, useSyncExternalStore } from "react";
 
 import type { SessionStatus, Store } from "../runtime/store";
 import type { SessionId } from "../wire/generated/SessionId";
@@ -74,6 +74,13 @@ export interface SidebarRowFields {
   readonly cwd: string;
   readonly shortId: string;
   readonly closed: boolean;
+  /** subagents-plan.md Task 10 (subagents.md §10.1 item 4): the parent's own short id, for a
+   * child row's "child of …" caption -- `null` for a session with no `parent` (every session
+   * this client ever showed before this task). Traces to `summary.parent.session`, the same
+   * `SessionSummary` field the sidebar's own default-list filter reads ({@link isChildSession}),
+   * so a row's caption and whether it was filtered out by default agree by construction rather
+   * than by two separately-typed lookups. */
+  readonly parentShortId: string | null;
 }
 
 /** `last_turn` is the highest COMPLETED ordinal; `+1` turns it into a count -- the same
@@ -85,7 +92,29 @@ export function sidebarRowFields(summary: SessionSummary, nowMs: number): Sideba
     cwd: cwdBasename(summary.cwd),
     shortId: summary.id.slice(0, SHORT_ID_CHARS),
     closed: summary.closed,
+    parentShortId: summary.parent === null ? null : summary.parent.session.slice(0, SHORT_ID_CHARS),
   };
+}
+
+/** subagents.md §10.1 item 4: "the sidebar filters `summary.parent !== null` out of the default
+ * list" -- exactly that predicate, over data `SessionSummary` already carries
+ * (`crates/protocol/src/response.rs:337`), so no `session/list` change, and named as its own
+ * function so {@link visibleSessions}'s filter and a row's `parentShortId` caption both read off
+ * the SAME fact rather than two hand-written checks that could drift apart. */
+export function isChildSession(summary: SessionSummary): boolean {
+  return summary.parent !== null;
+}
+
+/** The sidebar's own default-list filter (subagents.md §10.1 item 4): children hidden unless
+ * `showChildren`. The two REJECTED alternatives, named so a future edit does not reintroduce
+ * them: no `session/list` request with a different filter (this reads data already in
+ * `sessions`), and no `HiddenFilter`/`SessionHidden` reuse (`hidden` on `SessionSummary` means
+ * "the operator removed this via `session/delete`" -- a child session the operator never touched
+ * would be a lie wearing that flag). A plain array filter, composed with
+ * {@link sortSessionsForDisplay} at the call site rather than folded into it, so either can
+ * change independently. */
+export function visibleSessions(sessions: readonly SessionSummary[], showChildren: boolean): SessionSummary[] {
+  return showChildren ? [...sessions] : sessions.filter((s) => !isChildSession(s));
 }
 
 /** `overlay.rs:636-642`'s `sort_sessions`, restated here for `Sidebar.test.ts`'s own use --
@@ -133,6 +162,7 @@ interface SidebarRowProps {
 
 function SidebarRow({ summary, active, status, nowMs, onSwitch, onClose }: SidebarRowProps): ReactElement {
   const fields = sidebarRowFields(summary, nowMs);
+  const isChild = fields.parentShortId !== null;
   return (
     // T2 restyle (ui-redesign-plan.md): each session is a raised card -- `bg-surface-card` over
     // a 1px `--rule` border (elevation IS the rule, never a shadow), the ACTIVE one tinted per
@@ -141,21 +171,30 @@ function SidebarRow({ summary, active, status, nowMs, onSwitch, onClose }: Sideb
     // bordered, unfilled cards with no per-theme branch here. The old status DOT is gone on
     // purpose: the mockups carry session status in the header pill (`ui/StatusBar.tsx`), and the
     // machine-readable `data-session-status` below is unchanged for Playwright.
+    //
+    // subagents.md §10.1 item 4: a child row (only ever rendered when the toggle is on --
+    // `Sidebar`'s own filter) carries `data-session-parent` and a slight `ml-3` indent, visually
+    // nested under the list the way its own caption below names its parent in words too --
+    // "indent... or carry a caption," both, since neither costs anything the other did not
+    // already pay for.
     <li
       role="listitem"
       data-session-row={summary.id}
       data-session-active={active ? "true" : "false"}
       data-session-status={active && status !== null ? status : undefined}
+      data-session-parent={fields.parentShortId ?? undefined}
       aria-current={active ? "true" : undefined}
       className={
         "group flex items-start rounded-card border transition-colors duration-[var(--dur-fast)] ease-[var(--ease)] " +
+        (isChild ? "ml-3 " : "") +
         (active ? "border-accent bg-tint-accent" : "border-rule bg-surface-card hover:border-rule-strong hover:bg-surface-well")
       }
     >
       {/* Two visual lines from one flat row of facts (no data change -- `sidebarRowFields`'s
           five fields are unchanged and unreordered), per the mockups' card anatomy: the session
           NAME (cwd basename, the one field that legitimately can be long, so the one field that
-          truncates) over one mono metadata line `age · turns · id`. */}
+          truncates) over one mono metadata line `age · turns · id`, plus (child rows only) a
+          third "child of …" caption line. */}
       <button type="button" onClick={onSwitch} aria-pressed={active} className="min-w-0 flex-1 px-3 py-2 text-left">
         <span className={"block truncate font-body text-[13px] " + (fields.closed ? "text-muted" : active ? "font-semibold text-strong" : "text-body")}>
           {fields.cwd}
@@ -164,6 +203,9 @@ function SidebarRow({ summary, active, status, nowMs, onSwitch, onClose }: Sideb
         <span className="mt-1 block truncate font-label text-[11px] text-muted">
           {fields.relativeTime} · {fields.turns} {fields.turns === 1 ? "turn" : "turns"} · {fields.shortId}
         </span>
+        {fields.parentShortId !== null ? (
+          <span className="mt-0.5 block truncate font-label text-[10px] text-muted italic">child of {fields.parentShortId}</span>
+        ) : null}
       </button>
       {/* No delete (gui.md §8 item 8) -- close only, and only for an OPEN session; a closed
           row has nothing left to close. */}
@@ -195,6 +237,13 @@ export interface SidebarProps {
 
 export function Sidebar({ sessions, activeId, activeStatus, onSwitch, onNew, onClose }: SidebarProps): ReactElement {
   const nowMs = useNowMs();
+  // subagents.md §10.1 item 4: local to this component -- not `AppState`, not a `runtime/`
+  // intent. It is a per-viewer display preference over data the store already has, the same
+  // category `useNowMs`'s own doc draws the line at ("no `runtime/`-owned timer... out of this
+  // task's scope"): showing/hiding child rows changes no request, no subscription, and nothing
+  // any other component reads.
+  const [showChildren, setShowChildren] = useState(false);
+  const rows = sortSessionsForDisplay(visibleSessions(sessions, showChildren));
   return (
     // The rail sits directly on the page surface with a single 1px right rule (both mockups):
     // no fill of its own, so the hairline carries the whole separation.
@@ -218,10 +267,23 @@ export function Sidebar({ sessions, activeId, activeStatus, onSwitch, onNew, onC
         + New session
       </button>
       {/* Mono eyebrow over the list (ClaudeDark.dc.html's `SESSIONS` micro-label): UPPERCASE is
-          reserved for exactly this register. */}
-      <div className="px-4 pb-2 font-label text-xs tracking-[0.09em] text-muted uppercase">Sessions</div>
+          reserved for exactly this register. subagents.md §10.1 item 4's toggle sits on the
+          SAME row, right-aligned -- a quiet text control, not a second button competing with
+          "+ New session" above for visual weight. */}
+      <div className="flex items-center justify-between px-4 pb-2">
+        <span className="font-label text-xs tracking-[0.09em] text-muted uppercase">Sessions</span>
+        <button
+          type="button"
+          aria-pressed={showChildren}
+          data-sidebar-show-children={showChildren ? "true" : "false"}
+          onClick={() => setShowChildren((v) => !v)}
+          className="font-label text-[10px] tracking-[0.05em] text-muted uppercase hover:text-body"
+        >
+          {showChildren ? "hide child sessions" : "show child sessions"}
+        </button>
+      </div>
       <ul role="list" className="slim-scroll flex flex-1 flex-col gap-2 overflow-y-auto px-3 pb-3">
-        {sortSessionsForDisplay(sessions).map((summary) => (
+        {rows.map((summary) => (
           <SidebarRow
             key={summary.id}
             summary={summary}

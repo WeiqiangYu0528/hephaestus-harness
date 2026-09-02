@@ -8,6 +8,7 @@ use hephaestus_events::{
     ContentBlock, ErrorClass, JournalEvent, SyntheticReason, ToolCallId, ToolOutcome,
 };
 
+use crate::mcp::McpOperations;
 use crate::ops::{ExecOperations, FsOperations};
 use crate::preview::{Eviction, PreviewBudget};
 
@@ -114,6 +115,11 @@ pub struct ToolContext<'a> {
     pub exec: &'a dyn ExecOperations,
     /// Wall-clock budget for one child process, chosen by `core`. Only `bash` reads it.
     pub exec_timeout: Duration,
+    /// The MCP seam (docs/design/mcp.md §2.5). `&NoMcpServers` for every session that has not
+    /// wired a live pool via `Agent::set_mcp` (mcp-plan.md Task 10) — the same
+    /// shipped-default-until-wired shape `set_controls` already established for
+    /// `TurnControls`.
+    pub mcp: &'a dyn McpOperations,
 }
 
 /// A tool that ran and could not do the job. Maps 1:1 onto `ToolOutcome::Failed`.

@@ -124,6 +124,28 @@ and the experiment exists to see whether the evidence overturns that.
 >   frontier models, so a result measured on one model does not transfer to another, and the
 >   record must name the model or it is not a result.
 
+**Answered by the build, clause by clause — 2026-09-02 (todo-plan.md Task 11).** Every clause a
+build *can* answer is answered here; every clause that needs ordinary use is marked **owed**, and
+marking it owed is the answer rather than a placeholder for one.
+
+| §0.1 clause | Status | What the build measured |
+|---|---|---|
+| **Hypothesis** ("improves completion without >10% more input tokens per completed task") | **Owed** | Not answerable by a test run. Needs N ≥ 20 paired multi-step tasks, ordinary use, one named model |
+| **Measurement 1 — the permanent tax** | **Instrument shipped, number owed** | `scripts/todo_experiment.py` reads the session's one `Preamble` (`ToolSchemaSnapshot` + `prompt_snippet`) and counts against a real tokenizer, degrading to bytes with an explicit label when none is reachable. It has been run against a fixture database, never against a real session |
+| **Measurement 2 — the variable tax** | **Instrument shipped, number owed** | The same script sums every `todo` `ToolResult` body and every re-injection `UserMessage` (found by `TODO_REINJECTION_HEADER`). Derivable by walking the log, as claimed: **no new metric vocabulary was added**, which was itself part of the claim and *is* answered — `MetricSample` gained nothing |
+| **Measurement 3 — the benefit** | **Owed** | Completion rate needs the task's own acceptance check, which is not in the log and is an input column to the script by design (§2.4's refusal to trust self-report). `StepStarted` counts and `MetricSample::Tokens { input }` sums are already readable |
+| **Measurement 4 — the compaction subset** | **Owed, and it now has a path to read** | Door (b) fires from day one (§5.4), so the subset restricted to sessions containing a `Shadow { Replace }` measures a path that actually runs. This is the clause that most distinguishes this run from the corpus's three verdicts, and it is exactly the one no test can close |
+| **The decision rule** | **Answered as a commitment, unexercised** | Pre-registered before any number exists, which is the only property of it a build can establish |
+| **Cost: `SCHEMA_VERSION` +1** | **Answered — held** | 3 → 4. Every pre-existing local session now refuses `session/resume` with `-32002` |
+| **Cost: removal costs a second +1** | **Answered as a pre-registration** | Restated in *After Task 11* as a delta, with `catalog()` −1 and the re-injection call removed from `ServerCompactionHooks::after`, leaving that body as compaction found it |
+| **Cost: the catalog grows by one appended entry** | **Answered — held** | `catalog()`'s last entry is `Todo`; 6 → 7 (derived). The position is "last", not an ordinal (§1.4) |
+| **The measurement needs ordinary use** | **Answered by saying so** | No task in the plan closed it and none manufactured a number from a fixture (Global Constraint 21). This row is the answer, not a deferral of one |
+| **Model-conditionality** | **Owed, and pre-committed** | §11 Q8. The record must name the model; no model has been named because no run has happened |
+
+**Nothing in this table is a result.** The experiments README's row for this item carries a
+hypothesis, a measurement and a known-before-starting block, and **no `Result (…)` block** — the
+same discipline diffs.md §10 Q5 is held to.
+
 ---
 
 ## 1. The mechanism
@@ -513,6 +535,35 @@ The mirror must be appended by whoever appends the `ToolResult` — `core::evict
 > Option<JournalEvent>`, default `None`. `record_result` calls it once, and appends whatever comes
 > back in the **same `append_batch`** as the `ToolResult`.**
 
+**Inline amendment, 2026-09-02 (todo-plan.md Task 3, applied by Task 11).** The signature that
+landed is
+
+```rust
+fn journal_mirror(
+    &self,
+    args: &serde_json::Value,
+    output: &ToolOutput,
+    call: &ToolCallId,
+) -> Option<JournalEvent>
+```
+
+— **one parameter more than the ruling above quotes**, and the deviation is recorded rather than
+reconciled by quietly rewriting the ruling. The cause: `JournalEvent::TodoUpdated { call, todos }`
+(§4.2) needs the `ToolCallId`, and there is nowhere else to get it. `ToolContext` does not carry
+one and **must not gain one** — §10's memory row and memory.md §4.2 both rest on "*this spec adds
+no field to `ToolContext`*", which todo-plan.md Task 11 pins as a `git diff --stat` of
+`crates/tools/src/tool.rs` showing this method and nothing else. `args` is the model's text and
+`output` is the tool's, so neither carries the id; `&self` is a unit struct. The three-parameter
+form in the ruling was written before that was checked.
+
+**Every property the ruling claims survives the extra parameter unchanged:** `core` still never
+names `todo` (it calls a trait method on `&dyn Tool`, now passing an id it already holds when it
+appends the `ToolResult`); the six pre-existing tools still take the default and change by zero
+lines; one `append_batch` still makes the echo and the mirror atomic; and only a success can
+mirror, because `&ToolOutput` still exists on the `Ok` branch alone. The extra parameter widens
+the seam by one argument, which makes §11 Q3's question — is one implementor a seam? — very
+slightly sharper, not different in kind.
+
 Four properties this shape has on purpose:
 
 - **`core` never names `todo`.** It calls a trait method on `&dyn Tool`. The six existing tools
@@ -670,6 +721,35 @@ read on `EventSink` this spec asked not to add). Compaction chose **neither and 
 this spec does **not** degrade to door (a) alone — the position opencode and claude-code are still
 in, and which earlier drafts of this section named as the likely outcome.
 
+**Landed, and this section is now consumed rather than settled — 2026-09-02 (todo-plan.md Tasks 5
+and 11).** The three things this table promised are in the tree, and each was measured rather than
+asserted:
+
+- **`ServerCompactionHooks::after` (`crates/server/src/dispatch.rs`) contains exactly one
+  `todo_reinjection` call site**, and `grep -rn "todo_reinjection" crates/core` finds **nothing** —
+  `core` never learned the name.
+- **`crates/core/src/compaction.rs` changed by zero lines.** `CompactionHooks`' definition is
+  exactly as compaction left it: this item extended a body, it did not define a trait, add a second
+  hooks struct, or change `after`'s signature. `EventSink` was not widened for todo (§4.5's one
+  request, honoured).
+- **The struct grew one field, and that is the only structural cost.** `after`'s signature carries
+  `at` / `first_free_slot` / the outcome but **no `SessionId`**, and one `SessionStore` holds every
+  session for the daemon's project directory — so `ServerCompactionHooks` remembers its own
+  `session`, set once at construction in `dispatch_submit_turn` from the same session
+  `StoreSink` / `LiveControls` / `ChannelApprover` are already scoped to. Recorded here because it
+  is a real addition this section did not predict, small as it is.
+- **The read goes through the store share; the append goes through the `sink` argument.** The
+  borrow of `store` is taken, used and dropped *before* `sink.append` runs, because `StoreSink`
+  holds its own clone of the same `Rc<RefCell<SessionStore>>` and would otherwise alias the read
+  with its own `borrow_mut`.
+- **The return is `first_free_slot + 1` when a message was appended and `first_free_slot`
+  unchanged when none was**, which is the accounting skills.md §11.2's later consumer composes
+  through (compaction.md §8.3), tested here while this plan is the seam's only consumer.
+
+**Still compaction's and still open**, unchanged by any of the above: whether the compactor
+recognises `TODO_REINJECTION_HEADER` and skips re-summarizing that block. This spec publishes the
+constant `pub`; it does not require the skip, and none was built.
+
 ### 5.5 Copies do not accumulate — the property, and its test
 
 An append-only re-injection raises an obvious objection: after five compactions, are there five
@@ -774,6 +854,42 @@ lines for `crates/tui/` and the measurement found **23**, because `Response`, `E
 half of the diffs claim that actually held. So the prediction is made again, with the previous
 falsification as the reason to *measure* it rather than to trust it.
 
+**Measured 2026-09-02 (todo-plan.md Task 9). The prediction HELD: this item cost `crates/tui/` and
+`crates/cli/` zero lines.** The raw command is recorded verbatim, because it is **not** zero and a
+future reader running it again would otherwise read a falsification that is not there:
+
+```
+$ git diff fbd2923 --stat -- crates/tui crates/cli
+ crates/tui/src/chat.rs   | 264 ++++++++++++++++++++++++++++++++++++++++++++++-
+ crates/tui/src/render.rs |  92 +++++++++++++++--
+ 2 files changed, 347 insertions(+), 9 deletions(-)
+```
+
+*(A pinned reading, and the pin matters: the concurrent skills item landed into the same tree
+minutes later and the same command now also reports `crates/cli/src/render.rs` at +3 and three
+more lines in `crates/tui/src/render.rs`. Those are **skills'** — the added lines name skills and
+name nothing of this item — and they change this measurement not at all. A reading of "the tree"
+rather than of a base commit and a content filter would have been unreproducible by the time it
+was written down.)*
+
+**Every one of those 347 lines is compaction's, not this item's, and the attribution is content-
+based rather than commit-based.** They are the *compaction transcript collapse* — a defect fix
+dated 2026-09-02 against compaction.md §5.2's bracket invariant and §9.1's wording rules, which
+folds a prune pass's N `Shadow` events into one `Compacted` row (`chat.rs`) and replaces the
+compacted row's log jargon with human wording plus thousands-grouped token counts (`render.rs`).
+It happens to ride commit `3845265` alongside this item's Tasks 1–2 — a commit titled "*todo Tasks
+1-2 and the compaction transcript collapse*" — which is why a commit-boundary attribution would
+have got this wrong. The content check is the one that settles it: `git diff fbd2923 -- crates/tui`
+contains **zero** occurrences of `todo` and **zero** of `skill`, case-insensitively. `crates/cli/`
+changed by **zero lines**, exactly as predicted.
+
+**So Amendment 7 of todo-plan.md is not triggered**, and §7's `crates/tui/` and `crates/cli/` rows
+below stand as written. The reasoning that earned the prediction is also confirmed rather than
+merely unrefuted: this item added no `Response`, `ErrorData` or `Capability` variant (§6.1) — the
+three exhaustive matches that cost diffs 23 and 11 lines — and the TUI's `JournalEvent` handling
+ignored `TodoUpdated` without a forced arm, which is the half of the diffs claim that held there
+too.
+
 ### 6.4 Deferred, each with a reason
 
 | Deferred | Reason |
@@ -849,6 +965,50 @@ a change to this spec's delta.
 - `CLAUDE.md`'s deferred-capabilities paragraph, `docs/design.md` 3.3 and its deferred list, and
   `docs/experiments/README.md`'s first row — all edited by the plan's single closure task, listed
   there exactly.
+
+### 7.1 What landed — the absolutes actually reached
+
+*Recorded 2026-09-02 (todo-plan.md Task 11). **The deltas above are what was binding**; this
+table is the derived reading, taken off the tree against this plan's base commit `fbd2923` (the
+commit before Task 1). Nothing may be built against the right-hand column.*
+
+**A word on the partition, because two capabilities were landing at once.** `skills.md`'s plan was
+mid-flight in the same tree. Its files are excluded from every number below and identified by
+**content**, not by path or commit: `UserOrigin::Skill`, `SkillIndexed` and `SkillExpanded` are
+skills', as are `crates/core/src/{instructions.rs, skills/, config.rs, prompt.rs}` and
+`crates/tools/src/roots.rs`. **The reading below was taken while skills had not yet touched
+`crates/events` or `crates/protocol`**, so every constant in it carries this item's `+1` and
+nothing else — which is the point of pinning a reading rather than describing "the tree".
+
+**Skills landed into the same tree during this very closure pass**, and the addendum is recorded
+rather than folded in: it took `SCHEMA_VERSION` **4 → 5** (`UserOrigin::Skill`,
+`JournalEvent::SkillIndexed`, `JournalEvent::SkillExpanded` and their supporting vocabulary) and
+`JournalEvent::VARIANTS` **31 → 33**, and it added lines to `crates/cli/src/render.rs` and
+`crates/tui/src/render.rs`. **None of that changes a single delta below**, and correcting the
+right-hand column to chase it would be exactly the mistake §7's opening paragraph warns against:
+the absolute is a dated derivation, the delta is the claim.
+
+| Measurement | Delta — **binding** | Absolute reached — **derived** |
+|---|---|---|
+| `events::SCHEMA_VERSION` | **+1** | 3 → **4** |
+| `protocol::PROTOCOL_VERSION` | **+1** (one bump, not diffs' two) | 13 → **14** |
+| `JournalEvent::VARIANTS` | **+1** | 30 → **31** |
+| `SurfaceEvent::VARIANTS` | **0** | **5** — an absolute by ruling; `surface_set_is_closed` unchanged |
+| `Request::METHODS.len()` | **0** | **21** |
+| `Notification::METHODS.len()` | **0** | **3** |
+| `Capability`'s arm count | **0** | **11** |
+| `ErrorData::VARIANTS` | **0** | **15** |
+| `server::DB_SCHEMA_VERSION` | **0** | **2** |
+| `tools::catalog()` length | **+1**, appended last | 6 → **7**, last entry `Todo` |
+| `crates/sandbox/`, `crates/providers/`, `crates/vcs/`, `scripts/check_boundaries.py` | **0 lines each** | — |
+| `crates/gateway/` | one file only | `examples/scripted_daemon.rs`, +30 lines, inside the existing `DEV_ALLOWED` row — no boundary edit |
+| `crates/tui/`, `crates/cli/` | **0 lines** (attribution in §6.3) | — |
+| `crates/core/src/compaction.rs` | **0 lines** | `CompactionHooks`' definition untouched |
+| `crates/tools/src/tool.rs` | the `journal_mirror` method and its import, nothing else | `ToolContext` **0 lines** — memory.md §9.3's answer, as a measurement |
+
+The four zero-delta protocol constants are recorded **as deltas** on purpose: their absolutes
+happen to match this spec's 2026-09-01 dated reading (21 / 3 / 11 / 15), and that coincidence is a
+fact about landing order, not a prediction that came true.
 
 ---
 
@@ -949,7 +1109,7 @@ Named because five sibling specs are being written in parallel and each touches 
 
 | Sibling | The interaction | Who decides |
 |---|---|---|
-| **Compaction** | **Settled 2026-09-01, and this row is now a record rather than a handover.** §5.4's hook is `CompactionHooks::after`, defined in `core` and implemented in `server` by `ServerCompactionHooks`, which `dispatch_submit_turn` wires in; `EventSink` gains **no** raw-event read for todo's sake, which is what this spec asked for. Compaction lands **before** this item and ships a trivial `after` body; **this item extends that body** rather than adding a hook — the correction the cross-review forced, after both specs had deferred the caller to each other. §5.5's range is discharged by compaction.md §8.1's own theorem and re-tested here against the real range. **Still compaction's and still open:** whether the compactor recognises `TODO_REINJECTION_HEADER` and skips re-summarizing that block — hermes's second half, and why §5.3 makes the constant `pub` | **compaction spec** — decided, except the header-skip |
+| **Compaction** | **Settled 2026-09-01, and this row is now a record rather than a handover.** §5.4's hook is `CompactionHooks::after`, defined in `core` and implemented in `server` by `ServerCompactionHooks`, which `dispatch_submit_turn` wires in; `EventSink` gains **no** raw-event read for todo's sake, which is what this spec asked for. Compaction lands **before** this item and ships a trivial `after` body; **this item extends that body** rather than adding a hook — the correction the cross-review forced, after both specs had deferred the caller to each other. §5.5's range is discharged by compaction.md §8.1's own theorem and re-tested here against the real range. **Still compaction's and still open:** whether the compactor recognises `TODO_REINJECTION_HEADER` and skips re-summarizing that block — hermes's second half, and why §5.3 makes the constant `pub`. **Consumed 2026-09-02** (todo-plan.md Task 5): the body is extended, `crates/core/src/compaction.rs` changed by **zero lines**, `ServerCompactionHooks` has **exactly one** `todo_reinjection` call site and `core` has none — §5.4's landed block has the measurements | **compaction spec** — decided and consumed, except the header-skip |
 | **Memory** | **Three live collisions, and memory.md §9.3 raised the first one before this document existed.** (a) *The catalog slot*: both specs append a tool after `glob`; §1.4 concedes the ordinal and claims only "append, never insert", so design.md 3.3's amendment names whichever lands first (this plan's Amendment 1 must be written to survive either order). (b) *The read-back asymmetry*, which memory.md §4.2 states correctly and which this spec confirms: memory's state is on the filesystem and `ToolContext::fs` reaches it, so memory gets read-back free; todo's state is in the log and `ToolContext` cannot reach it, which is why §1.2 rules write-whole-list. **This spec adds no field to `ToolContext`**, so memory.md §4.2's "no field is added" argument stands unchanged — the thing memory.md asked to be told. (c) *The version constants*: both predict +1 to `SCHEMA_VERSION` and `PROTOCOL_VERSION`, so §7 is stated as a delta and the two may batch into one bump | **whoever orders the batch**, for (a) and (c); already settled for (b) |
 | **Skills** | skills.md §11.4 finds "*no coupling*" from its side, and this spec agrees on the mechanism but names two things it did not. (a) skills.md Ruling S8 adds **`UserOrigin::Skill`**, a fifth member of the field enum §5.2 uses — no conflict (this spec takes `Synthetic`, which already exists) but the enum is now growing and both clients match it exhaustively. (b) The *experimental* coupling skills.md could not see: a skill **is** a candidate replacement for this tool. A planning discipline delivered as a named skill costs near-zero context until invoked, which is precisely the cost §0.1 says the tool must justify. **If skills land first, §0.1's control arm should be run against a planning skill as well as against nothing**, or the experiment compares the tool only against silence | **skills spec** for (a); **this experiment's own design** for (b) |
 | **Subagents** | [subagents.md](subagents.md) §380 refuses to default and hands the question over in so many words — "*Whoever lands one of them inherits this question and must answer it in their own spec rather than defaulting*" — and its §1073 records that opencode's `todowrite: deny` "*is not adopted because we have no todo tool to deny*". **Answered below, §10.1**, rather than handed back | **this spec** |
@@ -1040,3 +1200,21 @@ on frontier models specifically. A result measured on one model is a result abou
 Open: whether §0.1's run should be repeated per model in the `[models.*]` roster, and what a split
 verdict (helps a small local model, hurts a frontier one) would mean for a catalog that is fixed
 at session start.
+
+**Q9 — "One function" is currently two implementations and a table only one of them reads.**
+*Raised 2026-09-02 by todo-plan.md Task 11's own measurement.* todo-plan.md's Global Constraint 19
+says the panel's hide predicate (§6.2 item 1) and the re-injection's skip predicate (§5.3) are
+**one function**, and — since they are in different languages — that "one function" means one Rust
+predicate with a byte-identical TypeScript twin **and a shared test-case table both sides read**.
+Two of those three landed. `web/tests/fixtures/todo-liveness-cases.json` is the shared table and
+`web/src/projection/todo.test.ts` reads it; `crates/events/src/todo.rs`'s
+`todo_list_is_live_cases` asserts **the same five cases by hand** and does not read the file. So
+the equivalence is enforced by a human keeping two lists in step, which is the failure mode the
+constraint was written to prevent — one case added on the TS side is caught, one added on the Rust
+side is not, and a case *changed* on either side is caught nowhere. `web/src/projection/todo.ts`'s
+own header comment already asserts the stronger arrangement ("*proven equivalent by a shared
+test-case table both `todo.test.ts` and `crates/events/src/todo.rs`'s own `todo_list_is_live_cases`
+test read*"), which is not true today. Open: whether the Rust test should `include_str!` the JSON
+fixture — the mechanism `crates/core/src/config.rs`'s self-reading test already establishes in this
+repo — or whether two hand-kept lists is the honest cost of a two-language predicate. **Revisit
+trigger:** the first case added to either side, or `todo_list_is_live` changing at all.

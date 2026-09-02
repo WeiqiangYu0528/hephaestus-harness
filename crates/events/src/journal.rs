@@ -302,6 +302,58 @@ pub enum JournalEvent {
         /// `Vec` is a real value: the model clearing its plan.
         todos: Vec<TodoItem>,
     },
+
+    /// One scan across the ranked skill roots (docs/design/skills.md §3, §8.2, verbatim field
+    /// list). Appended once — at `session/create` (skills-plan.md Task 10), never re-appended
+    /// within a session (Ruling S9, §4.5's frozen-catalog split) even though this record
+    /// captures a genuinely live scan. Never model-visible: the model's own copy of the catalog
+    /// is the `UserMessage` it landed in (§4.3); this event is what makes "why isn't my skill
+    /// listed" answerable from `log/events` alone, with no re-scan and no guessing (§8.2).
+    SkillIndexed {
+        /// The outcome of scanning each of the ranked roots, in rank order.
+        roots: Vec<ScannedRootRecord>,
+        /// Every skill that was found, validated, and listed. Sorted by name (skills.md §3.2).
+        listed: Vec<SkillRecord>,
+        /// Every candidate directory that did not become a listed skill, with why. Sorted by
+        /// `(root_rank, name)` (skills.md §3.2).
+        skipped: Vec<SkillSkipRecord>,
+        /// SHA-256 of the rendered catalog text, hex-encoded.
+        catalog_digest: String,
+        /// `false` when the index was empty and no catalog `UserMessage` was appended at all
+        /// (skills.md §4.3) — the digest above still describes what an empty catalog would
+        /// have rendered to, for provenance, even though nothing was appended.
+        catalog_appended: bool,
+    },
+    /// One skill invocation expanded into a prelude `UserMessage` (docs/design/skills.md §5.3,
+    /// §8.2, verbatim field list). Per-invocation provenance, appended alongside the expanded
+    /// `UserMessage` each `turn/submit.skills` entry produces (skills-plan.md Task 10) — the
+    /// log stores the fully expanded body text on the surface (§8.1's ruling); this event
+    /// records identity (path, root, SHA-256, byte length) for provenance only, never the body
+    /// itself, so a `SKILL.md` edited or deleted after the fact cannot change what a replay
+    /// shows the model.
+    SkillExpanded {
+        /// The invoked skill's name.
+        name: String,
+        /// Which of the ranked roots it was found under.
+        root_rank: u8,
+        /// The skill's own directory — `<root>/<name>/`.
+        path: String,
+        /// SHA-256 of the expanded body text, hex-encoded.
+        sha256: String,
+        /// The expanded body's size in bytes.
+        body_bytes: u32,
+        /// Whether the invocation carried `arguments`.
+        arguments_present: bool,
+        /// `false` when the invocation had `arguments` but no `$ARGUMENTS` occurrence, so
+        /// skills.md §6.1's trailing-block fallback was used instead of substitution.
+        substituted: bool,
+        /// The step the expanded `UserMessage` was appended to.
+        step: StepId,
+        /// The prelude slot the expanded `UserMessage` took. skills.md §4.4 made the human's
+        /// own slot index unstable, so an investigator reading a log needs this mapping written
+        /// down rather than inferred.
+        slot: u16,
+    },
 }
 
 impl JournalEvent {
@@ -314,7 +366,12 @@ impl JournalEvent {
     /// 29 -> 30 (diffs-plan.md Task 6, docs/design/diffs.md §4.2, §7): `WorkspaceSnapshotted`.
     ///
     /// 30 -> 31 (todo-plan.md Task 1, docs/design/todo.md §4.2, §7): `TodoUpdated`.
-    pub const VARIANTS: usize = 31;
+    ///
+    /// 31 -> 33 (skills-plan.md Task 7, docs/design/skills.md §8.2 — a delta, never a literal,
+    /// per Global Constraint 18): `SkillIndexed` and `SkillExpanded`. Neither is a sixth
+    /// surface variant; `project()` continues to ignore both (skills.md §9's hard-constraint
+    /// check).
+    pub const VARIANTS: usize = 33;
 
     /// The wire discriminant of every member, in declaration order — mirrors
     /// `SurfaceEvent::NAMES`. `JournalEvent` had `kind()` and a census
@@ -353,6 +410,8 @@ impl JournalEvent {
         "child_settled",
         "workspace_snapshotted",
         "todo_updated",
+        "skill_indexed",
+        "skill_expanded",
     ];
 
     /// Stable string for the SQLite `kind` column. Exhaustive match, no `_` arm.
@@ -389,6 +448,8 @@ impl JournalEvent {
             JournalEvent::ChildSettled { .. } => "child_settled",
             JournalEvent::WorkspaceSnapshotted { .. } => "workspace_snapshotted",
             JournalEvent::TodoUpdated { .. } => "todo_updated",
+            JournalEvent::SkillIndexed { .. } => "skill_indexed",
+            JournalEvent::SkillExpanded { .. } => "skill_expanded",
         }
     }
 
@@ -708,6 +769,70 @@ pub struct FileChange {
     pub removed: Option<u32>,
 }
 
+/// One skill root's scan outcome, as recorded by `JournalEvent::SkillIndexed`
+/// (docs/design/skills.md §3.2, §8.2, verbatim field list). Mirrors `core::skills::ScannedRoot`
+/// — a deliberate second declaration, not a shared type: `events` has no internal dependencies
+/// (CLAUDE.md's crate graph), so `core`'s type cannot be reused here. `server` is the mapper
+/// between the two, the same pattern `WorkspaceSnapshotted`'s `FileChange`/`ChangeStatus`
+/// already established for `vcs` (docs/design/diffs.md §4.2). A missing root is not an error —
+/// `exists: false` is the honest value (Global Constraint 12, skills-plan.md).
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, TS)]
+pub struct ScannedRootRecord {
+    /// Which of the ranked roots this is, 0-indexed by precedence (rank 0 wins a name
+    /// collision over rank 1, and so on).
+    pub rank: u8,
+    /// The root directory's path.
+    pub path: String,
+    /// Whether the directory exists at all. `false` is a value, never a skip.
+    pub exists: bool,
+    /// How many directory entries the scan actually looked at, bounded by
+    /// `SKILL_DIR_SCAN_MAX_ENTRIES` (skills.md §2.6).
+    pub entries_seen: u32,
+    /// `true` when the scan cap stopped this root before it reached the end of the directory
+    /// listing — an honesty flag, not a failure.
+    pub truncated: bool,
+}
+
+/// One skill that was found, validated, and listed, as recorded by `JournalEvent::SkillIndexed`
+/// (docs/design/skills.md §2.5, §8.2, verbatim field list). Mirrors `core::skills::Skill`,
+/// minus the body: a skill's body is read fresh, per invocation, at `turn/submit` time
+/// (skills.md §4.5's frozen-catalog-but-live-invocation split) — `JournalEvent::SkillExpanded`
+/// is where an actually-expanded body's identity is recorded.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, TS)]
+pub struct SkillRecord {
+    /// The frontmatter `name`, already validated against the containing directory's name and
+    /// the slug regex (skills.md Ruling S3).
+    pub name: String,
+    /// Which of the ranked roots this skill was found under.
+    pub root_rank: u8,
+    /// The skill's own directory — `<root>/<name>/`.
+    pub path: String,
+    /// SHA-256 of `SKILL.md`'s contents, hex-encoded.
+    pub sha256: String,
+    /// `SKILL.md`'s size in bytes.
+    pub bytes: u32,
+}
+
+/// One candidate directory that did not become a listed skill, and why, as recorded by
+/// `JournalEvent::SkillIndexed` (docs/design/skills.md §2.5, §8.2, verbatim field list). Mirrors
+/// `core::skills::SkillSkipped`; `reason` is a rendered, human-readable label (the same
+/// convention `SteeringDropped::reason`/`CompactionRejected::reason` already use in this file)
+/// rather than a re-declared copy of `core::skills::SkipReason` — a closed reason vocabulary on
+/// the wire is `skill/list`'s `SkillSkippedView` to define (skills.md §7.2), not this
+/// log-only provenance record's.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, TS)]
+pub struct SkillSkipRecord {
+    /// The best name available for display: the frontmatter `name` when the parser reached one,
+    /// otherwise the candidate directory's own name (skills.md §7.2's "name-or-dirname").
+    pub dirname: String,
+    /// Which of the ranked roots this candidate was found under.
+    pub root_rank: u8,
+    /// The candidate directory's path.
+    pub path: String,
+    /// Why it was skipped, human-readable.
+    pub reason: String,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -888,13 +1013,57 @@ mod tests {
                     status: TodoStatus::Pending,
                 }],
             },
+            JournalEvent::SkillIndexed {
+                roots: vec![
+                    ScannedRootRecord {
+                        rank: 0,
+                        path: "/repo/.hephaestus/skills".to_string(),
+                        exists: true,
+                        entries_seen: 3,
+                        truncated: false,
+                    },
+                    ScannedRootRecord {
+                        rank: 1,
+                        path: "/repo/.claude/skills".to_string(),
+                        exists: false,
+                        entries_seen: 0,
+                        truncated: false,
+                    },
+                ],
+                listed: vec![SkillRecord {
+                    name: "code-review".to_string(),
+                    root_rank: 0,
+                    path: "/repo/.hephaestus/skills/code-review".to_string(),
+                    sha256: "a".repeat(64),
+                    bytes: 512,
+                }],
+                skipped: vec![SkillSkipRecord {
+                    dirname: "broken-skill".to_string(),
+                    root_rank: 0,
+                    path: "/repo/.hephaestus/skills/broken-skill".to_string(),
+                    reason: "no frontmatter fence at byte 0".to_string(),
+                }],
+                catalog_digest: "b".repeat(64),
+                catalog_appended: true,
+            },
+            JournalEvent::SkillExpanded {
+                name: "code-review".to_string(),
+                root_rank: 0,
+                path: "/repo/.hephaestus/skills/code-review".to_string(),
+                sha256: "c".repeat(64),
+                body_bytes: 1_200,
+                arguments_present: true,
+                substituted: true,
+                step: StepId::new(1, 2),
+                slot: 1,
+            },
         ]
     }
 
     #[test]
     fn every_journal_variant_round_trips() {
         let events = all_variants();
-        assert_eq!(events.len(), 31, "JournalEvent has 31 variants");
+        assert_eq!(events.len(), 33, "JournalEvent has 33 variants");
         let json = serde_json::to_string(&events).unwrap();
         let round_tripped: Vec<JournalEvent> = serde_json::from_str(&json).unwrap();
         assert_eq!(round_tripped, events);
@@ -992,6 +1161,197 @@ mod tests {
             )
             .unwrap();
         assert_eq!(seq, Seq::ZERO);
+    }
+
+    /// skills-plan.md Task 7 Test 2: `SkillIndexed` round-trips, including its empty-collection
+    /// shapes (an empty index is a real value — skills.md §4.3 — not something this event
+    /// forbids from being logged).
+    #[test]
+    fn skill_indexed_round_trips_including_empty_index() {
+        let cases = [
+            JournalEvent::SkillIndexed {
+                roots: vec![ScannedRootRecord {
+                    rank: 0,
+                    path: "/repo/.hephaestus/skills".to_string(),
+                    exists: false,
+                    entries_seen: 0,
+                    truncated: false,
+                }],
+                listed: vec![],
+                skipped: vec![],
+                catalog_digest: "d".repeat(64),
+                catalog_appended: false,
+            },
+            JournalEvent::SkillIndexed {
+                roots: vec![ScannedRootRecord {
+                    rank: 2,
+                    path: "/home/user/.claude/skills".to_string(),
+                    exists: true,
+                    entries_seen: 40,
+                    truncated: true,
+                }],
+                listed: vec![SkillRecord {
+                    name: "commit-message".to_string(),
+                    root_rank: 2,
+                    path: "/home/user/.claude/skills/commit-message".to_string(),
+                    sha256: "e".repeat(64),
+                    bytes: 900,
+                }],
+                skipped: vec![SkillSkipRecord {
+                    dirname: "shadowed-skill".to_string(),
+                    root_rank: 2,
+                    path: "/home/user/.claude/skills/shadowed-skill".to_string(),
+                    reason: "shadowed by a higher-precedence root".to_string(),
+                }],
+                catalog_digest: "f".repeat(64),
+                catalog_appended: true,
+            },
+        ];
+        for event in cases {
+            let json = serde_json::to_string(&event).unwrap();
+            let round_tripped: JournalEvent = serde_json::from_str(&json).unwrap();
+            assert_eq!(round_tripped, event, "{event:?} did not round-trip");
+        }
+    }
+
+    /// skills-plan.md Task 7 Test 2 (second half): `SkillExpanded` round-trips, including the
+    /// `substituted: false` fallback shape (skills.md §6.1's trailing-block case).
+    #[test]
+    fn skill_expanded_round_trips_both_substitution_outcomes() {
+        for substituted in [true, false] {
+            let event = JournalEvent::SkillExpanded {
+                name: "code-review".to_string(),
+                root_rank: 0,
+                path: "/repo/.hephaestus/skills/code-review".to_string(),
+                sha256: "0".repeat(64),
+                body_bytes: 640,
+                arguments_present: substituted,
+                substituted,
+                step: StepId::new(0, 0),
+                slot: 0,
+            };
+            let json = serde_json::to_string(&event).unwrap();
+            let round_tripped: JournalEvent = serde_json::from_str(&json).unwrap();
+            assert_eq!(round_tripped, event, "{event:?} did not round-trip");
+        }
+    }
+
+    /// docs/design/skills.md §9's hard-constraint check, as a test (skills-plan.md Task 7 Test
+    /// 3, first half): `project()` ignores `SkillIndexed`, exactly as it ignores every other
+    /// `JournalEvent`. A `ModelContext` built over a log containing one is identical to one
+    /// built without it.
+    #[test]
+    fn project_ignores_skill_indexed() {
+        let mut with_index = EventLog::new(SessionId::new("s1"));
+        let mut without_index = EventLog::new(SessionId::new("s1"));
+
+        for log in [&mut with_index, &mut without_index] {
+            log.append(
+                Timestamp(0),
+                crate::event::EventBody::Journal(JournalEvent::TurnStarted {
+                    turn: TurnId(1),
+                    trigger: TurnTrigger::UserInput,
+                }),
+            )
+            .unwrap();
+        }
+
+        with_index
+            .append(
+                Timestamp(42),
+                crate::event::EventBody::Journal(JournalEvent::SkillIndexed {
+                    roots: vec![],
+                    listed: vec![SkillRecord {
+                        name: "code-review".to_string(),
+                        root_rank: 0,
+                        path: "/repo/.hephaestus/skills/code-review".to_string(),
+                        sha256: "1".repeat(64),
+                        bytes: 100,
+                    }],
+                    skipped: vec![],
+                    catalog_digest: "2".repeat(64),
+                    catalog_appended: true,
+                }),
+            )
+            .unwrap();
+
+        assert_eq!(project(&with_index), project(&without_index));
+    }
+
+    /// skills-plan.md Task 7 Test 3 (second half): `project()` ignores `SkillExpanded` too.
+    #[test]
+    fn project_ignores_skill_expanded() {
+        let mut with_expansion = EventLog::new(SessionId::new("s1"));
+        let mut without_expansion = EventLog::new(SessionId::new("s1"));
+
+        for log in [&mut with_expansion, &mut without_expansion] {
+            log.append(
+                Timestamp(0),
+                crate::event::EventBody::Journal(JournalEvent::TurnStarted {
+                    turn: TurnId(1),
+                    trigger: TurnTrigger::UserInput,
+                }),
+            )
+            .unwrap();
+        }
+
+        with_expansion
+            .append(
+                Timestamp(42),
+                crate::event::EventBody::Journal(JournalEvent::SkillExpanded {
+                    name: "code-review".to_string(),
+                    root_rank: 0,
+                    path: "/repo/.hephaestus/skills/code-review".to_string(),
+                    sha256: "3".repeat(64),
+                    body_bytes: 640,
+                    arguments_present: false,
+                    substituted: false,
+                    step: StepId::new(1, 0),
+                    slot: 0,
+                }),
+            )
+            .unwrap();
+
+        assert_eq!(project(&with_expansion), project(&without_expansion));
+    }
+
+    /// skills-plan.md Task 7: `EventLog::append` accepts `SkillIndexed`/`SkillExpanded` with no
+    /// new `AppendError` arm — a journal event carries no log-relative invariant beyond opening
+    /// a call (`EventLog::validate_journal`'s own doc), and neither variant opens one.
+    #[test]
+    fn append_accepts_skill_indexed_and_skill_expanded() {
+        let mut log = EventLog::new(SessionId::new("s1"));
+        let indexed_seq = log
+            .append(
+                Timestamp(0),
+                crate::event::EventBody::Journal(JournalEvent::SkillIndexed {
+                    roots: vec![],
+                    listed: vec![],
+                    skipped: vec![],
+                    catalog_digest: "4".repeat(64),
+                    catalog_appended: false,
+                }),
+            )
+            .unwrap();
+        assert_eq!(indexed_seq, Seq::ZERO);
+
+        let expanded_seq = log
+            .append(
+                Timestamp(1),
+                crate::event::EventBody::Journal(JournalEvent::SkillExpanded {
+                    name: "code-review".to_string(),
+                    root_rank: 0,
+                    path: "/repo/.hephaestus/skills/code-review".to_string(),
+                    sha256: "5".repeat(64),
+                    body_bytes: 640,
+                    arguments_present: false,
+                    substituted: true,
+                    step: StepId::new(0, 0),
+                    slot: 0,
+                }),
+            )
+            .unwrap();
+        assert_eq!(expanded_seq, Seq(1));
     }
 
     /// diffs-plan.md Task 6: `WorkspaceSnapshotted` round-trips carrying every `VcsStatus`

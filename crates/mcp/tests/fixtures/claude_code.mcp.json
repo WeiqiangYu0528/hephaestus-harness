@@ -1,0 +1,22 @@
+{
+  "mcpServers": {
+    "filesystem": {
+      "command": "npx",
+      "args": ["-y", "@modelcontextprotocol/server-filesystem", "/tmp"]
+    },
+    "weather": {
+      "command": "/usr/local/bin/weather-server",
+      "args": ["--api-key", "${WEATHER_API_KEY}"],
+      "env": {
+        "LOG_LEVEL": "info"
+      }
+    },
+    "remote-search": {
+      "type": "http",
+      "url": "https://mcp.example.com/v1",
+      "headers": {
+        "Authorization": "Bearer ${SEARCH_API_TOKEN}"
+      }
+    }
+  }
+}

@@ -187,6 +187,93 @@ pub const SKILL_COUNT_MAX: usize = 200;
 /// directory with a million entries; the scan stops and the root is reported truncated.
 pub const SKILL_DIR_SCAN_MAX_ENTRIES: usize = 1000;
 
+/// The number of bytes read from one instruction file (`AGENTS.override.md` / `AGENTS.md` /
+/// `CLAUDE.md`) before the chain truncates it at a line boundary and renders a notice, rather
+/// than dropping it whole (memory.md §2.6).
+///
+/// PROVENANCE: claude-code's own `CLAUDE.md` limit — the only per-file cap in the corpus a
+/// shipping harness enforces (`reports/claude-code.md`: hard caps, 200 lines / 25 KB).
+pub const MAX_INSTRUCTION_FILE_BYTES: usize = 25_000;
+
+/// The combined byte budget across every instruction file the chain merges, outermost-first
+/// (memory.md §2.6). Once the next file would exceed it, the block stops taking files and
+/// appends one notice line naming how many files and bytes were omitted.
+///
+/// PROVENANCE: openclaw's `DEFAULT_BOOTSTRAP_TOTAL_MAX_CHARS = 60_000` (`reports/openclaw.md`)
+/// — the corpus's only across-files total.
+pub const MAX_INSTRUCTION_TOTAL_BYTES: usize = 60_000;
+
+/// The number of ancestor directories the chain walks from `cwd` up to (and including) the
+/// project root before it stops (memory.md §2.6).
+///
+/// PROVENANCE: NONE — an invented bound, flagged as such rather than dressed up. A source
+/// tree sixteen directories below its git root is already pathological. The principled
+/// replacement is a measured depth distribution from the maintainer's own repositories;
+/// memory.md §8 Q5 is the question that gets it.
+pub const MAX_INSTRUCTION_DEPTH: usize = 16;
+
+/// The memory file's byte cap, enforced on the `memory` tool's `add` (memory.md §4.5) — never
+/// on read: the `Preamble` layer shows a human-authored `MEMORY.md` whole, uncapped, because
+/// truncating a human's own file on read would violate memory.md §4.5's read/write asymmetry
+/// in the wrong direction (instructions may be read lossily; memory may not be silently cut).
+///
+/// PROVENANCE: claude-code's `MEMORY.md` cap, the same 25 KB as its `CLAUDE.md` limit.
+///
+/// Duplicated in `hephaestus_tools::tools::memory` because `tools` cannot depend on `core`
+/// (memory-plan Task 3); `memory_caps_match_tools_copy` below pins the two equal.
+pub const MAX_MEMORY_BYTES: usize = 25_000;
+
+/// The memory file's entry cap, enforced on the `memory` tool's `add` (memory.md §4.5). An
+/// over-cap `add` fails rather than truncates, with a message telling the model to
+/// consolidate existing entries first.
+///
+/// PROVENANCE: claude-code's 200-line cap, read as entries because this file's unit is a
+/// bullet.
+///
+/// Duplicated in `hephaestus_tools::tools::memory` because `tools` cannot depend on `core`
+/// (memory-plan Task 3); `memory_caps_match_tools_copy` below pins the two equal.
+pub const MAX_MEMORY_ENTRIES: usize = 200;
+
+/// The `task` tool's name (subagents.md §7.1's ruling). The single source of the string, so
+/// `step.rs`'s inline-routing check (`call.name == TASK_TOOL_NAME`, Task 4) and
+/// `TaskTool::name()` (`crates/core/src/task_tool.rs`, Task 3) read the same literal and cannot
+/// drift apart — the identical reason `crates/tools/src/tools/todo.rs` names itself `"todo"`
+/// in exactly one place.
+///
+/// PROVENANCE: subagents.md §7.2 itself — the ruling table there names `task` the plurality
+/// choice across the surveyed harnesses (claude-code, deepagents, opencode all ship `task`) and
+/// rejects `spawn_agent`/`subagent` (encodes a mechanism §2.4 plans to change) and `delegate`
+/// (reads as "hand off and stop" to a model, the opposite of this tool's blocking call).
+pub const TASK_TOOL_NAME: &str = "task";
+
+/// `SubagentConfig::max_depth`'s default (`crates/core/src/ingredients.rs`, Task 5). The `task`
+/// tool is removed from a child's advertised catalog — never refused at call time — once the
+/// child would be AT this depth (subagents.md §6.1's ruling); depth is computed by walking
+/// `SessionSummary.parent`, which Task 8 wires up. This constant only carries the number and
+/// its provenance; the walk and the removal are later tasks' work.
+///
+/// PROVENANCE: the corpus's convergent default. openclaw's `DEFAULT_SUBAGENT_MAX_SPAWN_DEPTH = 1`;
+/// opencode's `subagent_depth` default 1, enforced by walking the `parentID` chain; hermes's
+/// `max_spawn_depth` default 1 (its depth is role-derived, so 1 means flat). claude-code's 3 is
+/// the corpus outlier and it has BACKGROUND children, which is what makes a manager-of-managers
+/// useful; under subagents.md §2.2 a depth-3 tree is three nested blocking turns on one thread,
+/// so claude-code's reason for 3 does not transfer here. jcode gates recursion behind an
+/// explicit `swarm-deep` mode rather than a number.
+pub const SUBAGENT_MAX_DEPTH: u32 = 1;
+
+/// `SubagentConfig::max_children_per_turn`'s default (`crates/core/src/ingredients.rs`, Task 5).
+/// Explicitly NOT a concurrency bound: under subagents.md §2.2 at most one child ever runs, at
+/// any time, so there is no concurrency in this design for a cap to bound. What this bounds is
+/// CUMULATIVE cost — how many children one parent turn may spawn serially before it has held
+/// gui.md §3.6's server-wide slot too long. Exceeding it is a `ToolFailure` (a later task's
+/// enforcement), not a silent no-op.
+///
+/// PROVENANCE: openclaw's 5-children-per-agent cap — the only per-agent CUMULATIVE cap in the
+/// corpus (its separate 8-child limit is a concurrency cap, which this design has no use for
+/// because it has no concurrency). claude-code's 20 and hermes's 10 are also concurrency caps,
+/// not cumulative ones, so neither transfers here either.
+pub const SUBAGENT_MAX_CHILDREN_PER_TURN: u32 = 5;
+
 /// Session configuration `server` supplies. Everything `core` needs about a session that is
 /// not itself part of the log — merged config (design.md 4.1), not defaulted here.
 pub struct SessionConfig {
@@ -259,6 +346,29 @@ mod tests {
         assert!(
             constants_checked >= 6,
             "expected at least 6 constants, found {constants_checked}"
+        );
+    }
+
+    // memory-plan Task 3: pinned against tools' copy. `MAX_MEMORY_BYTES` and
+    // `MAX_MEMORY_ENTRIES` are duplicated in `hephaestus_tools::tools::memory` because `tools`
+    // cannot depend on `core` (crate graph, `core -> tools` is the only legal direction), so
+    // this test asserts the two copies stay equal from the `core` side of that edge. Reached via
+    // `hephaestus_tools::{MAX_MEMORY_BYTES, MAX_MEMORY_ENTRIES}` — the crate-root re-export
+    // `crates/tools/src/lib.rs` now carries (memory.md §4.5), since `mod tools;` there is
+    // private and no `tools::memory::*` path reaches past that crate's boundary.
+    #[test]
+    fn memory_caps_match_tools_copy() {
+        assert_eq!(
+            super::MAX_MEMORY_BYTES,
+            hephaestus_tools::MAX_MEMORY_BYTES,
+            "core::config::MAX_MEMORY_BYTES must match tools' duplicated copy (memory-plan \
+             Task 3)"
+        );
+        assert_eq!(
+            super::MAX_MEMORY_ENTRIES,
+            hephaestus_tools::MAX_MEMORY_ENTRIES,
+            "core::config::MAX_MEMORY_ENTRIES must match tools' duplicated copy (memory-plan \
+             Task 3)"
         );
     }
 }

@@ -33,9 +33,32 @@
 import type { ReactElement } from "react";
 
 import type { SanitizeFlags } from "../projection/sanitize";
-import type { ToolCard as ToolCardModel } from "../runtime/store";
+import type { ChildInfo, ToolCard as ToolCardModel } from "../runtime/store";
 import { NON_ASCII_WARNING, escapedNoticeFor, sanitize } from "../runtime/store";
+import type { SessionId } from "../wire/generated/SessionId";
 import { eyebrowFor, formatDuration } from "./toolStats";
+
+/** subagents.md §10.1 items 1-2's status-dot vocabulary, on the child row a `task` card grows
+ * once it has seen its own `ChildSpawned` -- the state-is-tint grammar's dot form (this file's
+ * own header doc), semantic tokens only (`ui/README.md`): `running` pulses `--accent` (the same
+ * breathing-opacity idiom `Transcript.tsx`'s `compacting` row already uses -- no glow, no
+ * gradient), `completed` is `--good`, `failed` is `--bad`, and `aborted` -- "no in-flight
+ * vocabulary beyond 'working'" is the ONE thing `ChildStatus` adds over `ChildOutcome`, but
+ * `aborted` itself is honestly neither a success nor a failure -- gets the neutral `--muted`,
+ * the same middle ground `skipped` already occupies in {@link STATE_SURFACE} above. */
+const CHILD_DOT: Record<ChildInfo["status"], string> = {
+  running: "animate-pulse bg-accent",
+  completed: "bg-good",
+  failed: "bg-bad",
+  aborted: "bg-muted",
+};
+
+/** subagents.md §10.1 items 1-2. `SHORT_ID_CHARS` -- `ui/Sidebar.tsx`'s own convention (a
+ * session's id is never shown in full, and never with a "model" column beside it,
+ * `Sidebar.tsx:20-26`'s own doc) -- kept as a bare literal here rather than an import: the two
+ * files render the id in two different registers (a sidebar row vs. a card's own child line) and
+ * neither depends on the other's choice of 8 staying fixed. */
+const CHILD_SHORT_ID_CHARS = 8;
 
 /** Card surface per state -- the state-is-tint grammar verbatim: tinted fill, full-strength
  * 1px border in the same hue. `skipped` is the one neutral: "did not run" is not a failure and
@@ -99,15 +122,30 @@ function sanitizeAll(strings: readonly string[]): { readonly texts: readonly str
 
 export interface ToolCardProps {
   readonly card: ToolCardModel;
+  /** subagents.md §10.1 item 3: the child row's "watch" control -- reuses whatever the session
+   * sidebar already does to switch/subscribe (`ui/Sidebar.tsx`'s own `onSwitch`, both wired to
+   * the identical `{ type: "switch_session", target }` `AppEvent` in `ui/App.tsx`), so this
+   * component never constructs a `stream/subscribe` request itself (Global Constraint 17: no
+   * component holds transport state). Optional so a card with no child never has to thread a
+   * handler it will not call. */
+  readonly onWatch?: (session: SessionId) => void;
 }
 
-export function ToolCard({ card }: ToolCardProps): ReactElement {
+export function ToolCard({ card, onWatch }: ToolCardProps): ReactElement {
   const { state } = card;
   const detail =
     state.kind === "ok" ? state.preview : state.kind === "failed" ? [state.message] : state.kind === "skipped" ? [state.message] : [];
   const { texts, flags } = sanitizeAll([card.name, card.summary, ...detail]);
   const [name, summary, ...detailTexts] = texts;
-  const escapedNotice = escapedNoticeFor(flags);
+  // Task 12 (spec §7.3): the child row's `description` is server-authored (the `task` call's own
+  // args, subagents.md §7.2) exactly like `name`/`summary`/`detail` above -- `strict`, sanitized
+  // and merged into the SAME flags so the card still renders at most one escape notice and one
+  // non-ASCII warning (S5's "not a wall" ruling), never folded into `detailTexts` itself (that
+  // array feeds the `ok`/`failed`/`skipped` body directly by POSITION -- appending a fourth
+  // string there would corrupt it).
+  const childSanitized = card.child !== null ? sanitize(card.child.description, "strict") : null;
+  const flagsWithChild = childSanitized !== null ? mergeFlags(flags, childSanitized.flags) : flags;
+  const escapedNotice = escapedNoticeFor(flagsWithChild);
 
   return (
     <div
@@ -154,7 +192,7 @@ export function ToolCard({ card }: ToolCardProps): ReactElement {
           skipped ({state.reason}): {detailTexts[0]}
         </p>
       ) : null}
-      {flags.nonAscii ? (
+      {flagsWithChild.nonAscii ? (
         <p role="note" data-sanitize-flag="non-ascii">
           {NON_ASCII_WARNING}
         </p>
@@ -164,6 +202,38 @@ export function ToolCard({ card }: ToolCardProps): ReactElement {
           {escapedNotice}
         </p>
       ) : null}
+      {/* subagents.md §10.1 items 1-3: the compact child line -- a status dot, the description,
+          the child session id shortened, and a quiet "watch" text button carrying
+          `data-child-status` (this task's own UI note, verbatim). Only ever present once
+          `ChildSpawned` has attached (`card.child !== null`, `projection/chat.ts`'s own doc on
+          why a `task` card starts with `child: null`). */}
+      {card.child !== null
+        ? (() => {
+            // Narrowed once into a local, rather than re-narrowing `card.child` at each use below
+            // -- `card.child` re-read inside the `onClick` closure would not stay narrowed to
+            // non-null (TypeScript does not track that a captured property access cannot change
+            // between the check and the callback firing).
+            const child = card.child;
+            return (
+              <div data-tool-child className="flex items-center gap-2 border-t border-rule pt-2.5">
+                <span aria-hidden="true" className={`inline-block h-1.5 w-1.5 shrink-0 rounded-full ${CHILD_DOT[child.status]}`} />
+                <span className="min-w-0 flex-1 truncate font-label text-[12px] text-muted">
+                  {childSanitized?.text || "delegated task"} · {child.session.slice(0, CHILD_SHORT_ID_CHARS)}
+                </span>
+                {onWatch !== undefined ? (
+                  <button
+                    type="button"
+                    data-child-status={child.status}
+                    onClick={() => onWatch(child.session)}
+                    className="shrink-0 font-label text-[11px] text-accent underline-offset-2 hover:underline"
+                  >
+                    watch
+                  </button>
+                ) : null}
+              </div>
+            );
+          })()
+        : null}
     </div>
   );
 }

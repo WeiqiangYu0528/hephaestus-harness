@@ -71,6 +71,22 @@ pub enum Command {
     Help,
     /// `/quit` — restore terminal, drop write half, exit (spec §5.3).
     Quit,
+    /// `/skills` — opens the skills overlay: name, description, and skipped entries with
+    /// their reasons (skills.md §10.1). Renders whatever the app currently holds; `skill/
+    /// list` (Task 11/12) is what will ever populate it with more than the empty
+    /// placeholder.
+    Skills,
+    /// `/skill <name> [args]` — submits a turn carrying one `SkillInvocation` and no
+    /// content (skills.md §10.1, §7.1/§7.2). The canonical, always-available form: it is
+    /// the escape hatch when a skill's name collides with a built-in verb, since built-ins
+    /// always win in [`parse`]'s resolution order.
+    Skill {
+        /// The skill's frontmatter `name`.
+        name: String,
+        /// Free-form arguments, verbatim; `None` when none were given (distinct from
+        /// `Some(String::new())` — skills.md §7.2).
+        arguments: Option<String>,
+    },
 }
 
 /// Why a line failed to parse as a slash command. Rendered as a **local** error block —
@@ -136,7 +152,16 @@ impl fmt::Display for ParseError {
 /// `say` and never reaches this function (spec §5.3; plan Task 8's done criterion). A line
 /// without the prefix parses as [`ParseError::Unknown`] naming its first token, so a
 /// misrouted call is an error, never a silent success.
-pub fn parse(line: &str) -> Result<Command, ParseError> {
+///
+/// `known_skill_names` is the `/name` sugar (skills.md §10.1): a verb that names none of
+/// the built-ins above but IS a name in the caller's last `skill/list` result parses as
+/// `Command::Skill`, identically to spelling it out with `/skill`. Resolution order is
+/// fixed and unconditional: **built-in verbs first, always**, then a known skill name, then
+/// [`ParseError::Unknown`] — a skill named `status` (or any other built-in) can never shadow
+/// it, which is exactly why `/skill <name>` remains the escape hatch. Taking the catalog as
+/// a parameter rather than reading a global keeps `parse` a pure, stateless function of its
+/// two arguments (plan Task 14 test 5).
+pub fn parse(line: &str, known_skill_names: &[&str]) -> Result<Command, ParseError> {
     let trimmed = line.trim();
     let stripped = trimmed.strip_prefix('/').unwrap_or(trimmed);
     let (verb, rest) = match stripped.split_once(char::is_whitespace) {
@@ -182,10 +207,41 @@ pub fn parse(line: &str) -> Result<Command, ParseError> {
         }
         "help" => Ok(Command::Help),
         "quit" => Ok(Command::Quit),
-        other => Err(ParseError::Unknown {
-            verb: other.to_string(),
-        }),
+        "skills" => Ok(Command::Skills),
+        "skill" => parse_skill(rest),
+        other => {
+            // The `/name` sugar (skills.md §10.1): only reached once every built-in verb
+            // above has failed to match, so a skill named after a built-in can never win
+            // here — `/skill <name>` is the only way to reach it, by design.
+            if known_skill_names.contains(&other) {
+                parse_skill(&format!("{other} {rest}"))
+            } else {
+                Err(ParseError::Unknown {
+                    verb: other.to_string(),
+                })
+            }
+        }
     }
+}
+
+/// `/skill <name> [args]` — the canonical form, and what the `/name` sugar rewrites to
+/// internally (skills.md §10.1). `name` is required; everything after it is the verbatim
+/// argument string, `None` when empty.
+fn parse_skill(rest: &str) -> Result<Command, ParseError> {
+    let (name, arguments) = match rest.trim().split_once(char::is_whitespace) {
+        Some((name, arguments)) => (name, arguments.trim()),
+        None => (rest.trim(), ""),
+    };
+    if name.is_empty() {
+        return Err(ParseError::MissingArgument {
+            verb: "skill",
+            expected: "a skill name",
+        });
+    }
+    Ok(Command::Skill {
+        name: name.to_string(),
+        arguments: (!arguments.is_empty()).then(|| arguments.to_string()),
+    })
 }
 
 /// `/log [from] [limit] [kind…]` — the REPL's positional grammar, defaults included
@@ -262,6 +318,9 @@ commands
   /compact               compact this session's history now (the harness
                          chooses the cut; compaction.md §6.1)
   /wire                  toggle the raw wire view (frames + event lines)
+  /skills                list known skills (name, description, skipped + reason)
+  /skill <name> [args]   invoke a skill — also reachable as /<name> when it
+                         does not collide with a built-in verb above
   /help                  this text
   /quit                  exit
 honesty notices
@@ -273,6 +332,13 @@ honesty notices
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every pre-Task-14 test call site was written against the old one-argument `parse`;
+    /// `known_skill_names` defaults to empty for all of them, which is the correct fixture
+    /// (none of those cases are about the skill catalog at all).
+    fn parse(line: &str) -> Result<Command, ParseError> {
+        super::parse(line, &[])
+    }
 
     // Plan Task 8 test (1): the parser table — every command, an unknown `/verb`, a bare `/`.
     #[test]
@@ -459,5 +525,131 @@ mod tests {
             !HELP.contains("compaction is not served"),
             "compaction is served since Task 9/10 — the notice must stay retired: {HELP}"
         );
+    }
+
+    // ---------------------------------------------------------------------------------
+    // Task 14: `/skills` and `/skill`, and the `/name` sugar's resolution order.
+    // ---------------------------------------------------------------------------------
+
+    // Test (1): `/skill code-review src/auth.rs` parses with the arguments intact.
+    #[test]
+    fn skill_command_carries_its_name_and_arguments_verbatim() {
+        assert_eq!(
+            super::parse("/skill code-review src/auth.rs", &[]),
+            Ok(Command::Skill {
+                name: "code-review".to_string(),
+                arguments: Some("src/auth.rs".to_string()),
+            })
+        );
+        // No arguments at all: `None`, not `Some(String::new())` (skills.md §7.2).
+        assert_eq!(
+            super::parse("/skill code-review", &[]),
+            Ok(Command::Skill {
+                name: "code-review".to_string(),
+                arguments: None,
+            })
+        );
+        assert_eq!(parse("/skills"), Ok(Command::Skills));
+    }
+
+    // Test (2): `/code-review x` with `code-review` in the known list parses to the exact
+    // same `Command` as spelling it out with `/skill`.
+    #[test]
+    fn a_known_skill_name_is_sugar_for_slash_skill() {
+        let known = ["code-review", "release-notes"];
+        assert_eq!(
+            super::parse("/code-review src/auth.rs", &known),
+            super::parse("/skill code-review src/auth.rs", &known),
+        );
+        assert_eq!(
+            super::parse("/code-review src/auth.rs", &known),
+            Ok(Command::Skill {
+                name: "code-review".to_string(),
+                arguments: Some("src/auth.rs".to_string()),
+            })
+        );
+        // No arguments: still sugar, still `None`.
+        assert_eq!(
+            super::parse("/release-notes", &known),
+            Ok(Command::Skill {
+                name: "release-notes".to_string(),
+                arguments: None,
+            })
+        );
+    }
+
+    // Test (3): `/status` parses as `Command::Status` EVEN WHEN a skill named `status`
+    // exists — built-ins always win, and `/skill status` is the escape hatch. The pinning
+    // test.
+    #[test]
+    fn built_in_verbs_win_over_a_same_named_skill() {
+        let known = ["status", "wire", "quit"];
+        assert_eq!(super::parse("/status", &known), Ok(Command::Status));
+        assert_eq!(super::parse("/wire", &known), Ok(Command::Wire));
+        assert_eq!(super::parse("/quit", &known), Ok(Command::Quit));
+        // The escape hatch: `/skill status` reaches the skill a bare `/status` cannot.
+        assert_eq!(
+            super::parse("/skill status", &known),
+            Ok(Command::Skill {
+                name: "status".to_string(),
+                arguments: None,
+            })
+        );
+    }
+
+    // Test (4): `/nope` with an EMPTY known list is `ParseError::Unknown`, and (by
+    // construction — `parse` sends nothing itself, `dispatch_command` only sends on `Ok`)
+    // nothing is sent.
+    #[test]
+    fn an_unknown_verb_with_no_known_skills_is_still_unknown() {
+        assert_eq!(
+            super::parse("/nope", &[]),
+            Err(ParseError::Unknown {
+                verb: "nope".to_string(),
+            })
+        );
+    }
+
+    // Test (5): `parse` is a pure, deterministic function of its two arguments — no global,
+    // no lookup outside them. Calling it many times with the same inputs, in any order
+    // relative to other calls, always yields the same result.
+    #[test]
+    fn parse_is_deterministic_and_holds_no_state() {
+        let known = ["code-review"];
+        let first = super::parse("/code-review x", &known);
+        for _ in 0..8 {
+            assert_eq!(super::parse("/code-review x", &known), first);
+        }
+        // Interleaving unrelated calls (including ones that would themselves be `Skill`
+        // matches under a DIFFERENT catalog) changes nothing about this call's answer.
+        let _ = super::parse("/skill other-thing", &["other-thing"]);
+        let _ = super::parse("/nope", &[]);
+        assert_eq!(super::parse("/code-review x", &known), first);
+    }
+
+    // `skill` with no name at all is a named `MissingArgument`, the same shape every other
+    // required-argument verb uses.
+    #[test]
+    fn skill_requires_a_name() {
+        assert_eq!(
+            parse("/skill"),
+            Err(ParseError::MissingArgument {
+                verb: "skill",
+                expected: "a skill name",
+            })
+        );
+        assert_eq!(
+            parse("/skill   "),
+            Err(ParseError::MissingArgument {
+                verb: "skill",
+                expected: "a skill name",
+            })
+        );
+    }
+
+    #[test]
+    fn help_documents_the_skill_affordances() {
+        assert!(HELP.contains("/skills"));
+        assert!(HELP.contains("/skill <name>"));
     }
 }

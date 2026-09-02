@@ -545,6 +545,7 @@ fn dispatch<W: Write, CR: BufRead, CW: Write>(
                     Request::SubmitTurn {
                         session: session.clone(),
                         content: vec![ContentBlock::text(text)],
+                        skills: vec![],
                     },
                 )?;
                 // No `Response` variant answers `turn/submit` yet — `core` does not exist, so
@@ -918,6 +919,51 @@ fn dispatch<W: Write, CR: BufRead, CW: Write>(
                     output,
                     "blob {} — {mime} {width}x{height}, {size} bytes",
                     hash.as_str()
+                );
+            }
+        }
+
+        // `skills` (skills.md §10.3, plan Task 15): `skill/list` does not exist on the
+        // wire yet (Task 11/12), so this verb makes NO request today — it renders the
+        // honest empty placeholder through the same function Task 11/12's real response
+        // will one day populate (`render::SkillsView`, `render::render_skills`).
+        Command::Skills => {
+            let _ = write!(
+                output,
+                "{}",
+                render::render_skills(&render::SkillsView::default())
+            );
+        }
+
+        // `skill <name> [args]` (skills.md §7.1/§7.2, §10.3): a turn carrying ONE
+        // `SkillInvocation` and NO content — the minimal legal submission (protocol
+        // `request.rs` test 3). Mirrors `Command::Say`'s served/unserved split, minus the
+        // pre-core fallback: no fallback batch exists for skills (`Append`'s fabricated
+        // draft predates this feature entirely), so an unserved `TurnExecution` is an
+        // honest refusal here instead.
+        Command::Skill { name, arguments } => {
+            let Some(session) = require_session(state, output) else {
+                return Ok(false);
+            };
+            if state.capabilities().serves(Capability::TurnExecution) {
+                let submitted = send(
+                    conn,
+                    output,
+                    Some(session.as_str()),
+                    Request::SubmitTurn {
+                        session: session.clone(),
+                        content: vec![],
+                        skills: vec![hephaestus_protocol::SkillInvocation { name, arguments }],
+                    },
+                )?;
+                if submitted.is_some() {
+                    let _ = writeln!(output, "turn submitted");
+                }
+            } else {
+                let _ = writeln!(
+                    output,
+                    "this build does not serve turn execution — `skill` cannot run \
+                     (skills.md §10.3)"
                 );
             }
         }

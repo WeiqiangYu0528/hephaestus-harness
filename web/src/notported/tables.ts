@@ -19,13 +19,17 @@ import { ALL_TUI_AFFORDANCES } from "./affordances";
 import type { TuiAffordance } from "./affordances";
 
 /** PROVENANCE: NONE -- not a measured value, a closed list walked from tui-crate.md §5.3/§5.5/
- * §5.1/§5.2/§5.8 and web-client.md §9's own two tables (this file's header doc). Thirty of the
- * forty-six affordances (batch E8 added `key:overlay-d-delete` to `NOT_PORTED` below, widening
- * the denominator without touching this table): the twenty-six web-client.md §9 names directly,
- * plus the mouse-support inversion (§9: "the inversion row is included, labelled as one"), plus
- * `/model` moved in from `NOT_PORTED` per Amendment 3 (see this file's own header doc), plus
- * `behavior:streaming-markdown` moved in from `NOT_PORTED` 2026-08-30 (a SECOND inversion, same
- * shape as mouse-support: tui-crate.md §5.5 still defers the TUI's own markdown rendering,
+ * §5.1/§5.2/§5.8 and web-client.md §9's own two tables (this file's header doc). Thirty-two of
+ * the forty-eight affordances (skills-plan.md Task 14/17 widened both the numerator and the
+ * denominator by two: `Command::Skills`/`Command::Skill` widened `TUI_SLASH_COMMANDS`, and
+ * skills.md §10.1's own ruling -- "the web client gets both affordances in the same change" --
+ * lands them straight into `PORTED` rather than `NOT_PORTED`, the same "widen the denominator"
+ * shape batch E8 used below, applied to this table instead this time): the twenty-six
+ * web-client.md §9 names directly, plus the mouse-support inversion (§9: "the inversion row is
+ * included, labelled as one"), plus `/model` moved in from `NOT_PORTED` per Amendment 3 (see
+ * this file's own header doc), plus `behavior:streaming-markdown` moved in from `NOT_PORTED`
+ * 2026-08-30 (a SECOND inversion, same shape as mouse-support: tui-crate.md §5.5 still defers
+ * the TUI's own markdown rendering,
  * `crates/tui` is untouched by this change, but web-client.md §11.2's OTHER reason for the web
  * client's own non-rendering -- "it is the HTML sink §7.3 S6 removes" -- turned out to be
  * avoidable, not inherent: `react-markdown` renders to React elements with no raw-HTML plugin
@@ -33,8 +37,9 @@ import type { TuiAffordance } from "./affordances";
  * (compaction-plan.md Task 13, compaction.md §9.1: the TUI's `Command` enum widened by one
  * variant, so `TUI_SLASH_COMMANDS` widened by one too -- the "widening the denominator" shape
  * `key:overlay-d-delete` above already established, applied to `PORTED` rather than
- * `NOT_PORTED` this time since compaction.md §9.1 ships `/compact` in BOTH clients). Each value
- * names the web form -- the SAME column §9's own table carries. */
+ * `NOT_PORTED` this time since compaction.md §9.1 ships `/compact` in BOTH clients), plus
+ * `/skills` and `/skill` (skills-plan.md Task 14/17, same shape again). Each value names the
+ * web form -- the SAME column §9's own table carries. */
 export const PORTED = {
   // --- generated slash commands (6 of the 12 -- the rest are NOT_PORTED below) ---
   "/sessions": "the always-visible sidebar, §6.2",
@@ -49,6 +54,15 @@ export const PORTED = {
   // would half-end it").
   "/compact": "the composer's own `/compact`, issuing `turn/compact` and rendering the outcome sentence + the compacting placeholder, compaction.md §9.1",
   "/help": "shortcut sheet, §6.4",
+  // skills-plan.md Task 14/17: both TUI skill affordances are PORTED in the same change
+  // that adds them to the TUI (skills.md §10.1's own ruling: "the web client gets both
+  // affordances in the same change"). `Command::Skills` widened `TUI_SLASH_COMMANDS` by two
+  // rows -- the same "widening the denominator" shape `/compact` used above -- landed here
+  // ahead of Task 16/17's composer wiring so the `Exclude`/`Record` proof below compiles the
+  // moment the generated file does; Task 16/17 fills in the composer's own `/` menu and
+  // `skill/list` plumbing without needing to revisit this table.
+  "/skills": "the composer's `/` menu, populated from `skill/list` (`Capability::Skills`-gated, greyed entries carry their skip reason), skills.md §10.2",
+  "/skill": "the same `/` menu resolving a chosen (or typed) name to one `SkillInvocation` on `turn/submit`, no other content, skills.md §7.1/§7.2/§10.2",
   // --- key affordances (6) ---
   "key:enter-send": "same, §6.3",
   "key:esc-close-overlay": "same, §6.3",
@@ -89,8 +103,10 @@ export const PORTED = {
 } as const satisfies Partial<Record<TuiAffordance, string>>;
 
 /** PROVENANCE: NONE -- not a measured value, a closed list; same source as `PORTED` above.
- * Sixteen of the forty-six affordances (the denominator widened to forty-six when `/compact`
- * joined `PORTED` above, compaction-plan.md Task 13 -- this table's own count is unchanged):
+ * Sixteen of the forty-eight affordances (the denominator widened to forty-six when `/compact`
+ * joined `PORTED` above, compaction-plan.md Task 13, and again to forty-eight when `/skills`/
+ * `/skill` joined `PORTED` too, skills-plan.md Task 14/17 -- this table's own count is
+ * unchanged both times, since neither addition landed here):
  * web-client.md §9's seventeen rows, minus `/model` (moved to `PORTED` above) and minus
  * `behavior:streaming-markdown` (moved to `PORTED` above, 2026-08-30 -- see that table's own
  * comment), plus `key:overlay-d-delete` (batch E8, gui.md §8 item 8's UI half -- the TUI

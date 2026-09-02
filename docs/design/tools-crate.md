@@ -120,10 +120,39 @@ pub trait Tool: Send + Sync {
     /// One to three lines describing the outcome, for a human. Same purity rules.
     /// Never echoes the whole body — the client already has it.
     fn render_result(&self, args: &serde_json::Value, result: ResultView<'_>) -> String;
+
+    /// A log-only mirror of this call's accepted result, for clients that need a typed,
+    /// canonical read of tool state the transcript only carries as text (docs/design/todo.md
+    /// §4.4). `None` for every tool but `todo`; `core` appends whatever this returns in the
+    /// SAME `append_batch` as the `ToolResult`, so a call can never be logged with one and not
+    /// the other. Only a success can mirror — the parameter is `&ToolOutput`, which exists only
+    /// on the `Ok` branch, so the invariant is in the signature.
+    fn journal_mirror(
+        &self,
+        _args: &serde_json::Value,
+        _output: &ToolOutput,
+        _call: &ToolCallId,
+    ) -> Option<JournalEvent> {
+        None
+    }
 }
 ```
 
 Object-safe on purpose: `core` holds `Vec<Box<dyn Tool>>` and dispatches by name.
+
+**`journal_mirror` has exactly one implementor, and that is stated rather than discovered.**
+*Added 2026-09-02 (todo-plan.md Task 3, Amendment 4; docs/design/todo.md §4.4.)* It exists so
+`core` can append a typed mirror of an accepted `todo` list without ever naming the tool — the
+alternative was `core` special-casing one tool's schema, which is the opposite of design.md 3.3's
+tool-agnostic-core ruling. It is generic in shape and singular in practice: the six pre-existing
+tools take the default and changed by **zero lines**. Whether a seam with one implementor is a
+seam at all is [todo.md](todo.md) §11 Q3, left open on purpose — and todo.md's own removal path
+takes this method with it if no second implementor has appeared by the time that experiment is
+decided.
+
+`ToolContext` gains **no** field for this. Read-back is refused outright by todo.md §1.3, so the
+tool needs none — which is the answer [memory.md](memory.md) §9.3 asked to be given, and
+todo-plan.md Task 11 pins it as a `git diff --stat` rather than a claim.
 
 ```rust
 /// What `execute` produces. `body` is the full model-facing text, never truncated (design.md
@@ -186,8 +215,8 @@ knows they happened.
 ### 2.1 The catalog
 
 ```rust
-/// The six, in design.md 3.3's order. Order is part of the cache prefix (2.7): it is fixed
-/// here and asserted by the snapshot test, so it cannot drift silently.
+/// The built-ins, in design.md 3.3's order. Order is part of the cache prefix (2.7): it is
+/// fixed here and asserted by the snapshot test, so it cannot drift silently.
 pub fn catalog() -> Vec<Box<dyn Tool>>;
 
 /// `Preamble.tools` as `events` wants it.
@@ -201,7 +230,37 @@ pub fn prompt_section(tools: &[Box<dyn Tool>]) -> String;
 ```
 
 `core` may pass a subset (a read-only session is `read`/`grep`/`glob`); both functions take the
-slice they are given rather than reaching for the global six.
+slice they are given rather than reaching for the global built-in list.
+
+**This section deliberately states no catalog length.** *Amended 2026-09-02 (todo-plan.md
+Task 11, Amendment 4).* [todo.md](todo.md) appends **one built-in tool, `todo`, after `glob`** —
+position **"last"**, never an ordinal (todo.md §1.4). Appending is the only position that leaves
+every existing tool's contribution to the cache prefix byte-identical, which is why the rule is
+"grow by append, never insert" rather than a fixed sequence. `todo` is a tool rather than a crate
+for the reasons todo.md §1.4 gives: it holds no state, opens nothing, and its whole job is to
+validate a list and echo it back. `crates/tools/tests/catalog.snapshot.txt` moved by exactly one
+added tool in the same commit, deliberately.
+
+*Amended 2026-09-03 (memory-plan.md Task 10, Amendment 9), as a delta over the paragraph above.*
+[memory.md](memory.md) §4.1 appends **one more built-in, `memory`, after `todo`** — again the
+position **"last"**, never an ordinal, and again the snapshot moved by exactly one added tool in
+the same commit. This obeys the append-never-insert rule this section already states rather than
+amending it: every earlier entry's contribution to the cache prefix is byte-identical across the
+change. The one thing about this tool a reader of this section would not predict: **it takes no
+`path` parameter at all** (memory.md §4.6, memory-plan.md Global Constraint 16). Its target is
+derived from `ctx.cwd` alone — `<project root>/.hephaestus/MEMORY.md`, the project root being
+`tools::roots::project_root`'s `.git` ancestor walk — so it is the only entry in `catalog()`
+whose target is not `resolve(cwd, arg)`, which is why §6's containment invariant needed a second,
+narrowly argued licence for its `.git` probes rather than inheriting the existing one unchanged
+(`crates/tools/src/catalog.rs::is_a_project_root_git_probe`).
+
+A count is not written here on purpose: three sibling specs append to this same catalog
+([memory.md](memory.md) §7 item 3, [mcp.md](mcp.md) §2.2's conditional pair behind
+`catalog_with(features)`, [subagents.md](subagents.md) §14's `task` tool), so a number in this
+prose goes stale silently while the snapshot test and the census never do. mcp's and subagents'
+shared amendment lands **after** this one and is written as a delta over it: it leaves
+`catalog()`'s built-in list and its golden snapshot exactly as this amendment left them and
+appends the conditional constructor beside them.
 
 ---
 
@@ -520,7 +579,17 @@ defaulted trait method rather than six implementations or one shared function.
 
 ---
 
-## 8. The six tools
+## 8. The tools specified here
+
+*Heading amended 2026-09-03 (memory-plan.md Task 10, Amendment 9): it no longer names a total.
+It read "The six tools" and then, from 2026-09-02, "The six **v1** tools" with a note that
+`todo` was a built-in specified elsewhere; a second such tool (`memory`) arrived the next day and
+a third and fourth are in flight, so a literal here goes stale on every append — the same
+treatment `JournalEvent::VARIANTS` got in CLAUDE.md, for the same reason. The subsections below
+are the **v1** tools, whose behaviour this document specifies in full; `todo`
+([todo.md](todo.md)) and `memory` ([memory.md](memory.md)) are built-ins of `catalog()` specified
+in their own documents, and §8.7 points at the latter. The conventions below apply to every one
+of them unchanged. §2.1 is the place that describes the catalog, and it states no length.*
 
 Shared conventions, stated once:
 
@@ -869,6 +938,20 @@ characters, which is its author's problem and not worth a mode flag.
   output is what makes replay (3.10) and these tests exact.
 - Same skips as `grep`: `.git`, and symlinked directories are not descended.
 - No matches → `[no files match src/**/*.rs under .]`.
+
+### 8.7 `memory`
+
+*Added 2026-09-03 (memory-plan.md Task 10, Amendment 9). A pointer, not a second specification.*
+
+`memory` is a built-in of `catalog()`, appended last, and its behaviour is ruled by
+[memory.md](memory.md) §4 rather than restated here: §4.3 for the three operations
+(`add`/`replace`/`remove`, hermes' shape), §4.5 for the failure table and for the one asymmetry
+worth knowing before reading this document's conventions — **reads degrade honestly, writes do
+not**: a missing or unreadable `MEMORY.md` is an absence that shortens the prompt, while a write
+that cannot be done correctly is a `ToolFailure`, never a silent partial success. Two properties
+belong here because they are this document's own invariants rather than memory's: it takes **no
+`path` parameter** (§2.1's note above, memory.md §4.6), and it keeps `evicted_body`'s default —
+§7's eviction seam never fires for it, because its results are a sentence long.
 
 ---
 

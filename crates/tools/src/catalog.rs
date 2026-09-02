@@ -1,24 +1,29 @@
 //! Assembly of the tools into what `core` actually consumes (design.md 3.3), plus the
 //! crate-wide invariant tests that run once, over `catalog()`, rather than being re-derived
-//! per tool: a seventh tool inherits every one of them for free, and a violation is caught by
-//! a test whose name says which rule broke. Todo-plan.md Task 3 is the first real test of that
-//! claim — `todo` (docs/design/todo.md) is the appended seventh, and the completion note
-//! records whether the invariant tests held with no per-tool exception.
+//! per tool: a newly appended tool inherits every one of them for free, and a violation is
+//! caught by a test whose name says which rule broke. Todo-plan.md Task 3 was the first real
+//! test of that claim — `todo` was appended — and memory-plan.md Task 7 is the second —
+//! `memory` appended after it. The catalog's tool count is never restated as a number in this
+//! comment: it is whatever `catalog().len()` reports, pinned by the census in the committed
+//! snapshot (`crates/tools/tests/catalog.snapshot.txt`) and by the crate-wide invariant tests
+//! below, both of which record whether they held with no per-tool exception.
 
 use hephaestus_events::ToolSchemaSnapshot;
 
 use crate::tool::Tool;
-use crate::tools::{Bash, Edit, Glob, Grep, Read, Todo, Write};
+use crate::tools::{Bash, Edit, Glob, Grep, McpCall, McpSearch, Memory, Read, Todo, Write};
 
 /// The six built-ins, in design.md 3.3's order (read, write, edit, bash, grep, glob), with
-/// `todo` (docs/design/todo.md §1.4) **appended last** as of todo-plan.md Task 3 — appended,
-/// never inserted, because catalog order is part of the cache prefix (design.md 2.7) and
-/// appending is the only position that leaves the six's own prefix contribution unchanged.
+/// `todo` (docs/design/todo.md §1.4) appended after them as of todo-plan.md Task 3, and
+/// `memory` (memory.md §4.1) appended after `todo` as of memory-plan.md Task 7 — each appended
+/// **last** at its own landing, never inserted, because catalog order is part of the cache
+/// prefix (design.md 2.7) and appending is the only position that leaves every earlier entry's
+/// prefix contribution unchanged.
 ///
-/// **Position "last", not "seventh."** [memory.md](../../../docs/design/memory.md) §4.1 rules a
-/// `memory` tool into this same appended slot later; this comment claims only the append
-/// discipline, never an ordinal, so it survives either landing order. Order is asserted by the
-/// snapshot test.
+/// **Position "last", stated as a position, never as an ordinal or a total** (Global Constraint
+/// 18, memory-plan.md): this comment names no count for the catalog as a whole — the census is
+/// `catalog().len()` and the committed snapshot, not a number restated here. Order is asserted
+/// by the snapshot test and by `catalog.rs`'s own prefix tests.
 ///
 /// Every tool struct here is a zero-field unit type — `Bash`, for instance, reaches its
 /// `ExecOperations` seam through `ToolContext` at call time, not through a field on `Bash`
@@ -34,7 +39,45 @@ pub fn catalog() -> Vec<Box<dyn Tool>> {
         Box::new(Grep),
         Box::new(Glob),
         Box::new(Todo),
+        Box::new(Memory),
     ]
+}
+
+/// Which config-gated tool groups a catalog should include, beyond the built-ins [`catalog`]
+/// always returns (mcp.md §2.5, §10; mcp-plan.md Task 9). One field today — `mcp` — because MCP
+/// is the only config-gated group this crate knows how to append: subagents' `task` tool is
+/// `core`-owned and never enters this struct or this crate at all (mcp.md §2.5's revised note,
+/// 2026-09-01: *"subagents' `task` is `core`-owned and never enters `catalog_with` at all — it
+/// is pushed in `core::ingredients::build_agent_parts`"*). `Default` is "nothing extra" —
+/// exactly [`catalog`]'s own list.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub struct CatalogFeatures {
+    /// When set, [`catalog_with`] appends `mcp_search` then `mcp_call`, in that order, after
+    /// the last built-in.
+    pub mcp: bool,
+}
+
+/// [`catalog`]'s built-ins, plus the config-gated MCP proxy pair when `features.mcp` is set
+/// (mcp.md §2.5). **Appends, never inserts, and never reorders [`catalog`]'s own output** — the
+/// same argument todo.md and memory.md each made for their own landing, reused here: appending
+/// is the only position that leaves every earlier entry's cache-prefix contribution unchanged
+/// (design.md 2.7). `catalog()` itself does not change by one byte because of this function's
+/// existence — it is called from inside this function's own body and nowhere else does its
+/// return value change shape.
+///
+/// **This is not the site that reaches a `Preamble` or an `Agent`.** That is
+/// `AgentIngredients::catalog()` (subagents.md §8.4(a), Global Constraint 24 of mcp-plan.md) —
+/// a defaulted trait method in `core`/`server`, the one place config decides whether to call
+/// [`catalog`] or this function. A call site for this function anywhere else in the workspace
+/// (other than inside that one method's own implementation) has reintroduced the two-site drift
+/// both specs exist to close.
+pub fn catalog_with(features: CatalogFeatures) -> Vec<Box<dyn Tool>> {
+    let mut tools = catalog();
+    if features.mcp {
+        tools.push(Box::new(McpSearch));
+        tools.push(Box::new(McpCall));
+    }
+    tools
 }
 
 /// `Preamble.tools` as `events` wants it. A tool's `name`, `description`, and `input_schema`
@@ -89,8 +132,9 @@ mod tests {
     use hephaestus_events::{ErrorClass, SyntheticReason};
 
     use super::*;
+    use crate::mcp::{CallOutcome, Roster};
     use crate::path::resolve;
-    use crate::testutil::{RecordingFs, TempDir, ctx};
+    use crate::testutil::{RecordingFs, RecordingMcp, TempDir, ctx, ctx_with_mcp};
     use crate::tool::ResultView;
 
     // ---- 1: schemas_are_closed_objects ----
@@ -164,6 +208,7 @@ mod tests {
             fs: &local,
             exec: &exec,
             exec_timeout: std::time::Duration::from_secs(5),
+            mcp: &crate::mcp::NoMcpServers,
         };
 
         let read = Read
@@ -236,26 +281,32 @@ mod tests {
         assert_eq!(unique.len(), names.len(), "tool names must be unique");
     }
 
-    // ---- catalog() appends todo last (todo-plan.md Task 3, docs/design/todo.md §1.4) ----
+    // ---- catalog() appends memory last (memory-plan.md Task 7, memory.md §4.1) ----
+    //
+    // Supersedes the earlier `catalog_appends_todo_last_with_the_existing_prefix_unchanged`
+    // (todo-plan.md Task 3): the order change memory's landing makes is itself a cache-prefix
+    // change (design.md 2.7), so this test's expected list is updated deliberately in this same
+    // commit, per memory-plan.md Task 7 and Global Constraint 18.
 
     #[test]
-    fn catalog_appends_todo_last_with_the_existing_prefix_unchanged() {
+    fn catalog_appends_memory_last_with_the_existing_prefix_unchanged() {
         let names: Vec<&str> = catalog().iter().map(|tool| tool.name()).collect();
         assert_eq!(
             names.last(),
-            Some(&"todo"),
-            "todo must be catalog()'s last entry"
+            Some(&"memory"),
+            "memory must be catalog()'s last entry"
         );
 
-        // A prefix assertion, not a length assertion (todo-plan.md Task 3): the point is that
-        // the six pre-existing tools keep their exact order ahead of todo, not that the
-        // catalog's total length is any particular number — a later sibling tool (memory.md
-        // §4.1 rules one into this same appended slot) must not have to edit this test.
+        // A prefix assertion, not a length assertion (Global Constraint 18: position, never an
+        // ordinal or a total, and Constraint 12's "never a literal" applied to the census as
+        // well as to the version constants): the point is that every pre-existing tool —
+        // including `todo`, already appended last before this task — keeps its exact order
+        // ahead of `memory`, not that the catalog's total length is any particular number.
         let prefix = &names[..names.len() - 1];
         assert_eq!(
             prefix,
-            ["read", "write", "edit", "bash", "grep", "glob"],
-            "the six pre-existing tools must remain in this exact order ahead of todo"
+            ["read", "write", "edit", "bash", "grep", "glob", "todo"],
+            "the seven pre-existing tools must remain in this exact order ahead of memory"
         );
     }
 
@@ -444,6 +495,48 @@ mod tests {
         );
     }
 
+    // ---- prompt_section carries memory's snippet exactly once, still under one heading
+    // (memory-plan.md Task 7) ----
+
+    #[test]
+    fn prompt_section_contains_the_memory_snippet_exactly_once_and_ends_with_one_newline() {
+        let section = prompt_section(&catalog());
+        let memory_snippet = Memory.prompt_snippet();
+
+        assert_eq!(
+            section.matches(memory_snippet).count(),
+            1,
+            "memory's snippet must appear exactly once in prompt_section(&catalog())"
+        );
+        assert_eq!(
+            section.matches(PROMPT_SECTION_HEADING).count(),
+            1,
+            "prompt_section must still carry exactly one heading once memory is appended, got \
+             {section:?}"
+        );
+        assert!(
+            section.ends_with('\n') && !section.ends_with("\n\n"),
+            "prompt_section must still end with exactly one trailing newline once memory is \
+             appended, got {section:?}"
+        );
+    }
+
+    // ---- snapshots() round-trips the new ToolSchemaSnapshot (memory-plan.md Task 7) ----
+
+    #[test]
+    fn snapshots_round_trips_memorys_schema() {
+        let tools = catalog();
+        let snaps = snapshots(&tools);
+        let memory_snapshot = snaps
+            .iter()
+            .find(|snapshot| snapshot.name == "memory")
+            .expect("memory must appear in snapshots(&catalog())");
+
+        assert_eq!(memory_snapshot.name, Memory.name());
+        assert_eq!(memory_snapshot.description, Memory.description());
+        assert_eq!(memory_snapshot.input_schema, Memory.input_schema());
+    }
+
     // ---- journal_mirror defaults to None for every pre-existing tool (todo-plan.md Task 3,
     // docs/design/todo.md §4.4) ----
 
@@ -486,6 +579,57 @@ mod tests {
     /// called with, `target.parent()` itself.
     fn is_within_containment_guarantee(opened: &Path, target: &Path) -> bool {
         opened == target || opened.starts_with(target) || Some(opened) == target.parent()
+    }
+
+    /// Whether `opened` is one `.git`-presence probe of `memory`'s own `project_root` walk
+    /// (`crate::roots::project_root`, memory.md §3.2) — `<ancestor>/.git` for some `ancestor` of
+    /// `cwd`, inclusive of `cwd` itself.
+    ///
+    /// **A second, narrower licence alongside [`is_within_containment_guarantee`], not a
+    /// replacement for it** (recorded per memory-plan.md Task 7's own instruction: "any of them
+    /// failing on `memory` is a finding worth recording... even if it is trivially fixed").
+    /// `memory` is the one tool in `catalog()` whose target is not `resolve(cwd, arg)` — it takes
+    /// no `path` argument at all (Global Constraint 16) — so before `target` is even known it
+    /// walks upward from `cwd` stat-ing `.git` at each level (`tools-crate.md §6`: "path
+    /// resolution is not containment"; that resolution is exactly this walk). Every path this
+    /// probe touches was reachable from `cwd`, which every tool is handed regardless of
+    /// arguments, and the walk is bounded and deterministic — it stops at the first `.git` found
+    /// or at the filesystem root — so it is licensed on the same "the tool was given this much"
+    /// basis as `target` itself, just not by the target-shaped predicate above.
+    fn is_a_project_root_git_probe(opened: &Path, cwd: &Path) -> bool {
+        opened.file_name() == Some(std::ffi::OsStr::new(".git"))
+            && matches!(opened.parent(), Some(parent) if cwd.starts_with(parent))
+    }
+
+    #[test]
+    fn project_root_git_probe_predicate_admits_every_ancestor_of_cwd_and_nothing_else() {
+        let cwd = PathBuf::from("/some/deep/nested/cwd");
+
+        // Every ancestor's `.git`, including `cwd`'s own — the exact sequence `project_root`
+        // walks through when no `.git` is ever found.
+        assert!(is_a_project_root_git_probe(&cwd.join(".git"), &cwd));
+        assert!(is_a_project_root_git_probe(
+            Path::new("/some/deep/nested/.git"),
+            &cwd
+        ));
+        assert!(is_a_project_root_git_probe(
+            Path::new("/some/deep/.git"),
+            &cwd
+        ));
+        assert!(is_a_project_root_git_probe(Path::new("/some/.git"), &cwd));
+        assert!(is_a_project_root_git_probe(Path::new("/.git"), &cwd));
+
+        // Not admitted: a `.git` that is not an ancestor of `cwd` at all, and any non-`.git`
+        // entry, however placed.
+        assert!(!is_a_project_root_git_probe(
+            Path::new("/some/other/.git"),
+            &cwd
+        ));
+        assert!(!is_a_project_root_git_probe(&cwd.join("MEMORY.md"), &cwd));
+        assert!(!is_a_project_root_git_probe(
+            &cwd.join(".hephaestus").join(".git"),
+            &cwd
+        ));
     }
 
     #[test]
@@ -566,6 +710,11 @@ mod tests {
                 serde_json::json!({"pattern": "*.txt", "path": "sub"}),
                 "sub",
             ),
+            (
+                Box::new(Memory),
+                serde_json::json!({"op": "add", "text": "probe"}),
+                ".hephaestus/MEMORY.md",
+            ),
         ];
 
         // Coverage guard: the hand-enumerated cases above, plus the documented `bash` and
@@ -593,10 +742,18 @@ mod tests {
 
             let target = resolve(dir.path(), path_arg);
             for (method, opened) in fs.recorded_calls() {
+                // `memory` alone gets the second licence: its `project_root` walk (memory.md
+                // §3.2) stats `.git` at every ancestor of `cwd` before `target` is even known,
+                // which `is_within_containment_guarantee` — built for `target = resolve(cwd,
+                // arg)` — has no way to admit.
+                let licensed = is_within_containment_guarantee(&opened, &target)
+                    || (tool.name() == "memory"
+                        && is_a_project_root_git_probe(&opened, dir.path()));
                 assert!(
-                    is_within_containment_guarantee(&opened, &target),
-                    "{}: {method} touched {opened:?}, which the containment guarantee \
-                     (tools-crate.md §6) does not license for target {target:?}",
+                    licensed,
+                    "{}: {method} touched {opened:?}, which neither the containment guarantee \
+                     (tools-crate.md §6) for target {target:?} nor, for memory, the \
+                     project_root .git-probe licence admits",
                     tool.name()
                 );
             }
@@ -630,5 +787,139 @@ mod tests {
     #[test]
     fn find_returns_none_for_an_empty_slice() {
         assert!(find(&[], "read").is_none());
+    }
+
+    // ---- catalog_with (mcp-plan.md Task 9) ----
+
+    #[test]
+    fn catalog_with_default_features_is_identical_in_name_and_order_to_catalog() {
+        let base: Vec<&str> = catalog().iter().map(|tool| tool.name()).collect();
+        let with_no_features: Vec<&str> = catalog_with(CatalogFeatures::default())
+            .iter()
+            .map(|tool| tool.name())
+            .collect();
+        assert_eq!(
+            base, with_no_features,
+            "catalog_with with every feature off must equal catalog()"
+        );
+    }
+
+    #[test]
+    fn catalog_with_mcp_appends_mcp_search_then_mcp_call_after_every_built_in() {
+        let base: Vec<&str> = catalog().iter().map(|tool| tool.name()).collect();
+        let with_mcp: Vec<&str> = catalog_with(CatalogFeatures { mcp: true })
+            .iter()
+            .map(|tool| tool.name())
+            .collect();
+
+        // A delta assertion, not a literal length (Global Constraint 18): exactly two more
+        // entries than catalog(), appended last, never restated as an absolute count.
+        assert_eq!(
+            with_mcp.len(),
+            base.len() + 2,
+            "catalog_with(mcp: true) must yield exactly two more entries than catalog()"
+        );
+        assert_eq!(
+            &with_mcp[..base.len()],
+            base.as_slice(),
+            "every catalog() entry's order must be unchanged as a prefix of catalog_with"
+        );
+        assert_eq!(
+            &with_mcp[base.len()..],
+            &["mcp_search", "mcp_call"],
+            "mcp_search then mcp_call must be appended last, in that order, never interleaved"
+        );
+    }
+
+    /// mcp-plan.md Task 9: "the two schemas pass every existing crate-wide invariant test with
+    /// no new exemption." `schemas_are_closed_objects` (test 1, above) only ever iterates
+    /// `catalog()`, which this task's own ruling keeps untouched — so proving the claim for
+    /// `mcp_search`/`mcp_call` means re-running that exact check here, over `catalog_with`'s two
+    /// new entries specifically, rather than editing the original test to reach past
+    /// `catalog()`'s own boundary.
+    #[test]
+    fn mcp_proxy_schemas_pass_the_same_crate_wide_invariants_as_the_built_ins() {
+        let with_mcp = catalog_with(CatalogFeatures { mcp: true });
+        let proxies = &with_mcp[with_mcp.len() - 2..];
+
+        for tool in proxies {
+            let schema = tool.input_schema();
+            assert_eq!(
+                schema["type"],
+                serde_json::json!("object"),
+                "{}: schema must be a JSON Schema object",
+                tool.name()
+            );
+            assert_eq!(
+                schema["additionalProperties"],
+                serde_json::json!(false),
+                "{}: schema must set additionalProperties: false",
+                tool.name()
+            );
+
+            let properties = schema["properties"].as_object().unwrap_or_else(|| {
+                panic!("{}: schema properties must be a JSON object", tool.name())
+            });
+            let required = schema["required"]
+                .as_array()
+                .unwrap_or_else(|| panic!("{}: schema required must be a JSON array", tool.name()));
+
+            for entry in required {
+                let name = entry.as_str().unwrap_or_else(|| {
+                    panic!("{}: a required entry must be a string", tool.name())
+                });
+                assert!(
+                    properties.contains_key(name),
+                    "{}: required key {name:?} is not among properties",
+                    tool.name()
+                );
+            }
+
+            for (name, property) in properties {
+                let description = property
+                    .get("description")
+                    .and_then(|d| d.as_str())
+                    .unwrap_or_else(|| {
+                        panic!("{}: property {name:?} has no description", tool.name())
+                    });
+                assert!(
+                    !description.is_empty(),
+                    "{}: property {name:?} has an empty description",
+                    tool.name()
+                );
+            }
+        }
+    }
+
+    /// The path-containment analogue of test 6 (`no_tool_touches_a_path_it_was_not_given`,
+    /// above), which iterates `catalog()` alone and so never sees `mcp_search`/`mcp_call`. Answer
+    /// to mcp-plan.md Task 9's own question: **no todo-style exclusion was needed.** `todo` is
+    /// excluded from test 6's hand-enumerated cases because its `execute` never reads `ctx` at
+    /// all, leaving that test with no path argument to construct a case around — an exclusion
+    /// from the test's *cases list*. `mcp_search`/`mcp_call` are different: both read `ctx.mcp`
+    /// on every call, so a case *can* be constructed for them; it is simply that `ctx.fs` and
+    /// `ctx.exec` are never touched, which this test proves directly by asserting
+    /// `RecordingFs::recorded_calls()` stays empty — the invariant holds because there is
+    /// nothing recorded to check, not because the tool was carved out of the test.
+    #[test]
+    fn mcp_proxy_tools_touch_neither_the_filesystem_nor_a_child_process() {
+        let fs = RecordingFs::new();
+        let recording = RecordingMcp::new(
+            Roster { servers: vec![] },
+            CallOutcome::Failed(hephaestus_events::McpStatus::NotConfigured),
+        );
+        let context = ctx_with_mcp(&fs, &recording);
+
+        let _ = McpSearch.execute(&context, serde_json::json!({"query": ""}));
+        let _ = McpCall.execute(
+            &context,
+            serde_json::json!({"server": "s", "tool": "t", "args": {}}),
+        );
+
+        assert!(
+            fs.recorded_calls().is_empty(),
+            "mcp_search/mcp_call must never reach FsOperations: {:?}",
+            fs.recorded_calls()
+        );
     }
 }

@@ -340,6 +340,7 @@ fn submit_turn(server: &mut Server, id: u64, session: &SessionId) -> Vec<ServerM
         Request::SubmitTurn {
             session: session.clone(),
             content: vec![ContentBlock::text("go")],
+            skills: vec![],
         },
     ))
 }

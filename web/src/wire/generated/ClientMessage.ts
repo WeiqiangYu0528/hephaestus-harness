@@ -14,6 +14,7 @@ import type { RequestId } from "./RequestId";
 import type { Seq } from "./Seq";
 import type { SessionEndReason } from "./SessionEndReason";
 import type { SessionId } from "./SessionId";
+import type { SkillInvocation } from "./SkillInvocation";
 import type { SteerChannel } from "./SteerChannel";
 import type { SurfaceRange } from "./SurfaceRange";
 import type { TurnId } from "./TurnId";
@@ -141,7 +142,18 @@ session: SessionId,
 /**
  * The user content that starts the turn.
  */
-content: Array<ContentBlock>, } } | { "method": "turn/steer", "params": { 
+content: Array<ContentBlock>, 
+/**
+ * Skills to expand into prelude `UserMessage`s ahead of `content` (docs/design/
+ * skills.md §7.1/§7.2, Ruling S13). There is deliberately no `skill/invoke` method —
+ * the skills and the human's message are one submission, one turn, one atomic
+ * validation (§7.1). `#[serde(default)]` so an old client's frame — one built before
+ * this field existed — still deserializes into a legal request; this is ergonomics,
+ * not a compatibility promise, since `PROTOCOL_VERSION`'s bump in this same commit
+ * already refuses that old client at `initialize` before it could send one (skills.md
+ * §7.3).
+ */
+skills: Array<SkillInvocation>, } } | { "method": "turn/steer", "params": { 
 /**
  * The session being steered.
  */

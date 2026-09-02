@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 
 import { HIDDEN_JOURNAL_COUNT, SHOWN_JOURNAL_COUNT, ChatLog, exitCodeOf } from "./chat";
 import { JOURNAL_KINDS } from "../wire/generated/kinds";
+import type { ChildOutcome } from "../wire/generated/ChildOutcome";
 import type { Event } from "../wire/generated/Event";
 import type { EventBody } from "../wire/generated/EventBody";
 import type { FileChange } from "../wire/generated/FileChange";
@@ -83,6 +84,19 @@ function toolCallDispatched(callId: string, s: StepId, seqNum = 0, atMs = 0): Ev
  * below (the point is that NO item appears, regardless of what the list contains). */
 function todoUpdated(callId: string, todos: { content: string; status: "pending" | "in_progress" | "completed" | "cancelled" }[] = [{ content: "a", status: "pending" }], seqNum = 0): Event {
   return evt({ journal: { type: "todo_updated", call: callId as ToolCallId, todos } }, seqNum);
+}
+
+/** `JournalEvent::ChildSpawned` (subagents-plan.md Task 10, subagents.md §10.1 item 1) --
+ * `child`/`call` are the wire's only two fields (no `description`: that comes from the `task`
+ * call's own args, stashed at dispatch time). */
+function childSpawned(callId: string, child: string, seqNum = 0): Event {
+  return evt({ journal: { type: "child_spawned", child: child as SessionId, call: callId as ToolCallId } }, seqNum);
+}
+
+/** `JournalEvent::ChildSettled` (subagents-plan.md Task 10, subagents.md §10.1 item 2) -- carries
+ * no `call`, only the child's own id and how it settled. */
+function childSettled(child: string, outcome: ChildOutcome, seqNum = 0): Event {
+  return evt({ journal: { type: "child_settled", child: child as SessionId, outcome } }, seqNum);
 }
 
 function shadow(seqNum = 0): Event {
@@ -176,11 +190,11 @@ describe("ChatLog.pushEvent -- a canned turn burst", () => {
       { kind: "assistant", thinking: "", text: "sure, let me check", images: [] },
       {
         kind: "tool",
-        card: { call: "c1", name: "bash", summary: "", state: { kind: "running" }, index: 1, durationMs: null, exitCode: null },
+        card: { call: "c1", name: "bash", summary: "", state: { kind: "running" }, index: 1, durationMs: null, exitCode: null, child: null },
       },
       {
         kind: "tool",
-        card: { call: "c2", name: "read", summary: "", state: { kind: "running" }, index: 2, durationMs: null, exitCode: null },
+        card: { call: "c2", name: "read", summary: "", state: { kind: "running" }, index: 2, durationMs: null, exitCode: null, child: null },
       },
     ]);
   });
@@ -890,11 +904,101 @@ describe("test 8: the JournalEvent census", () => {
   // non-hidden arm, 30 - 10 = 20 hidden (JOURNAL_TABLE's own header comment has the full
   // accounting for both moves). todo-plan.md Task 1 adds `todo_updated` as an ELEVENTH hidden
   // entry (`JournalEvent::VARIANTS` 30 -> 31, todo.md §6.2, §7) -- 31 - 10 = 21 hidden, 10 shown.
-  it("JOURNAL_KINDS has 31 entries and this module's own table matches it exactly, 21 hidden", () => {
-    expect(JOURNAL_KINDS.length).toBe(31);
+  // skills-plan.md Task 7 (docs/design/skills.md §8.2, §9) adds `skill_indexed` and
+  // `skill_expanded` as a TWELFTH and THIRTEENTH hidden entry (`JournalEvent::VARIANTS`
+  // 31 -> 33) -- 33 - 10 = 23 hidden, 10 shown. subagents-plan.md Task 10 (subagents.md §10.1)
+  // flips `child_spawned`/`child_settled` from "hidden" to "shown" -- `JournalEvent::VARIANTS`
+  // stays 33 (both variants were already reserved), so this is a pure 2-count shift:
+  // 23 - 2 = 21 hidden, 10 + 2 = 12 shown.
+  it("JOURNAL_KINDS has 33 entries and this module's own table matches it exactly, 21 hidden", () => {
+    expect(JOURNAL_KINDS.length).toBe(33);
     expect(HIDDEN_JOURNAL_COUNT).toBe(21);
-    expect(SHOWN_JOURNAL_COUNT).toBe(10);
+    expect(SHOWN_JOURNAL_COUNT).toBe(12);
     expect(HIDDEN_JOURNAL_COUNT + SHOWN_JOURNAL_COUNT).toBe(JOURNAL_KINDS.length);
+  });
+});
+
+// ---------------------------------------------------------------------------------------
+// subagents-plan.md Task 10 (subagents.md §10.1): `ChildSpawned` attaches to the existing `task`
+// tool card by its `call` id -- never a second `ChatItem` -- and `ChildSettled` updates that same
+// row's dot. Layer 1 only (no DOM, Global Constraint 13): what these tests assert is the
+// PROJECTION's own state (`ChatItem`/`ToolCard.child`), not any rendering of it.
+// ---------------------------------------------------------------------------------------
+
+describe("child_spawned / child_settled -- the task tool card's child row (subagents.md §10.1)", () => {
+  it("attaches to the existing task tool card by call id, pushing NO new item (no orphan)", () => {
+    const log = new ChatLog();
+    log.pushEvent(
+      assistantMessage(
+        step(0, 0),
+        "",
+        [call("c1", "task", { description: "audit the repo for dead code", prompt: "..." }), call("c2", "bash")],
+        "",
+        0,
+      ),
+    );
+    const before = log.length();
+
+    log.pushEvent(childSpawned("c1", "s-child-1", 1));
+
+    expect(log.length()).toBe(before); // no orphan ChatItem -- same item count as before.
+    const items = log.items();
+    expect(items[0]).toMatchObject({
+      kind: "tool",
+      card: { call: "c1", child: { session: "s-child-1", description: "audit the repo for dead code", status: "running" } },
+    });
+    // The OTHER card (a plain `bash` call, never spawned) is untouched.
+    expect(items[1]).toMatchObject({ kind: "tool", card: { call: "c2", child: null } });
+  });
+
+  it("a call matching no tool card degrades to a standalone notice, not a throw (subagents.md §13 Q10)", () => {
+    const log = new ChatLog();
+    expect(() => log.pushEvent(childSpawned("ghost", "s-child-1"))).not.toThrow();
+    expect(log.items()).toEqual([{ kind: "notice", text: "child s-child-1 spawned by an unrecorded call ghost" }]);
+  });
+
+  it.each(["completed", "failed", "aborted"] as const)(
+    "child_settled(%s) updates the matching card's dot to a distinct state",
+    (outcome) => {
+      const log = new ChatLog();
+      log.pushEvent(assistantMessage(step(0, 0), "", [call("c1", "task", { description: "d", prompt: "p" })], "", 0));
+      log.pushEvent(childSpawned("c1", "s-child-1", 1));
+
+      log.pushEvent(childSettled("s-child-1", outcome, 2));
+
+      expect(log.items()[0]).toMatchObject({ kind: "tool", card: { call: "c1", child: { session: "s-child-1", status: outcome } } });
+    },
+  );
+
+  it("the three settled outcomes render three DISTINCT states, never collapsed to one", () => {
+    const statuses = (["completed", "failed", "aborted"] as const).map((outcome) => {
+      const log = new ChatLog();
+      log.pushEvent(assistantMessage(step(0, 0), "", [call("c1", "task", { description: "d", prompt: "p" })], "", 0));
+      log.pushEvent(childSpawned("c1", "s-child", 1));
+      log.pushEvent(childSettled("s-child", outcome, 2));
+      const item = log.items()[0];
+      return item !== undefined && item.kind === "tool" ? item.card.child?.status : undefined;
+    });
+    expect(new Set(statuses).size).toBe(3);
+  });
+
+  it("child_settled with no matching card is a defensive no-op, not a throw", () => {
+    const log = new ChatLog();
+    expect(() => log.pushEvent(childSettled("s-ghost", "completed"))).not.toThrow();
+    expect(log.items()).toEqual([]);
+  });
+
+  it("a task call with no ChildSpawned yet carries child: null -- the row appears only once spawned", () => {
+    const log = new ChatLog();
+    log.pushEvent(assistantMessage(step(0, 0), "", [call("c1", "task", { description: "d", prompt: "p" })], "", 0));
+    expect(log.items()[0]).toMatchObject({ kind: "tool", card: { call: "c1", child: null } });
+  });
+
+  it("a task call with no description in its args degrades to an honest empty string, never throws", () => {
+    const log = new ChatLog();
+    log.pushEvent(assistantMessage(step(0, 0), "", [call("c1", "task", { prompt: "p" })], "", 0));
+    log.pushEvent(childSpawned("c1", "s-child-1", 1));
+    expect(log.items()[0]).toMatchObject({ kind: "tool", card: { child: { description: "" } } });
   });
 });
 

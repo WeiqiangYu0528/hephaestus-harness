@@ -111,7 +111,7 @@ capability, both tiers plus the wire method, cost **zero** change to `events::SC
 | `events` | Event vocabulary, `EventLog`, projection, closed-surface invariant | — |
 | `protocol` | JSON-RPC client API (+ future MCP-compatible extension API) | events |
 | `providers` | Anthropic + OpenAI-compatible, normalized into event vocabulary | events |
-| `tools` | read / write / edit / bash / grep / glob | events |
+| `tools` | read / write / edit / bash / grep / glob / todo (experiment, docs/design/todo.md) / memory (docs/design/memory.md) | events |
 | `sandbox` | `confine(argv, policy) → argv' + Enforcement`; macOS Seatbelt, file writes only | — |
 | `vcs` | git snapshot capture and unified-diff rendering; drives the git binary, depends on nothing | — |
 | `core` | Turn/step loop, steering, orchestrator gate, recovery ladder | events, providers, tools, sandbox |
@@ -207,12 +207,22 @@ degraded case: broken transcripts poison the log and the cache.
 ### Server and client
 
 `server::dispatch::Server::handle` is a pure `(state, frame) -> Vec<frames>` function: no IO,
-no threads, so the whole protocol is testable without a socket. One narrow exception, 2026-08-30:
-`models/list` on a provider-less production build (`RediscoveringNoProviders`) may run one
-bounded local re-discovery probe before answering (`AgentIngredients::rediscover`'s own doc,
-`crates/server/src/dispatch.rs`) — every ingredients type in this crate's own tests keeps the
-trait's default no-op, so every existing `handle` test stays exactly as pure as this sentence
-claims. `transport.rs` is only NDJSON framing. `SessionStore` is the single writer and the only holder of the `rusqlite::Connection`.
+no threads, so the whole protocol is testable without a socket (syscalls through an injected
+seam are not the thing forbidden, diffs-plan.md Global Constraint 7). It carries a numbered
+list of narrow dispatch-thread IO exceptions, each entry naming the method, the condition, the
+production type and its date:
+
+1. `models/list` on a provider-less production build (`RediscoveringNoProviders`, 2026-08-30) —
+   one bounded local re-discovery probe before answering (`AgentIngredients::rediscover`'s own
+   doc, `crates/server/src/dispatch.rs`).
+2. Skill resolution on `session/create` and `turn/submit` (`SkillSource` / `LiveSkillSource`,
+   2026-09-02) — one `FsOperations` read of the skill roots (skills.md §5.2).
+
+Every ingredients type in this crate's own tests keeps each trait's default no-op, so every
+existing `handle` test stays exactly as pure as the first sentence claims. The list is open for
+appending: a later subsystem that takes dispatch-thread IO adds an entry here, with its own date
+and production type, rather than re-deciding the doctrine. `transport.rs` is only NDJSON
+framing. `SessionStore` is the single writer and the only holder of the `rusqlite::Connection`.
 A `Server` serves **N connections from one dispatch thread**, not one client per process — that
 ruling was reopened and superseded 2026-08-23 (`docs/design/server-crate.md` §10 Q1,
 `docs/design/protocol-amendments-gui.md` §1): "N connections" means N reader threads, N writer
@@ -247,8 +257,16 @@ Binding — violating one is a defect even if tests pass. (`AGENTS.md` carries t
 rules in short form.)
 
 - **Cache-prefix stability.** Exactly one `Preamble` per session, authored at session start.
-  Nothing rewrites history; dynamic content (project instructions, skills, memory) enters as
-  append-only user messages. Cache breaks are instrumented with a *reason*.
+  Nothing rewrites history. Content read **once at session start** — project instructions
+  (design.md 3.8's chain) and memory (3.12) — is a `Preamble` layer, and its once-ness is
+  enforced structurally by the one-`Preamble`-per-log check rather than by convention. Content
+  that changes **within** a session — skills (3.11), todo's compaction restatement of the current
+  list, and anything a mid-session event injects — enters as append-only user messages. Cache
+  breaks are instrumented with a *reason*. *(Enumeration corrected 2026-09-01,
+  [docs/design/memory.md](docs/design/memory.md) §5.1: as originally written this bullet listed
+  project instructions among the user-message content, which the implementation never did.
+  skills-plan.md's Amendment 2 raised the same defect independently, from the other side; the
+  maintainer ruled memory-plan.md's Amendment 4 the accepted text and this is it, applied once.)*
 - **Constants cite provenance.** Every retry budget, timeout, or threshold carries a comment
   naming the concrete incident or the peer harness default it came from. "Seemed reasonable" is
   not provenance. `core`'s live in one module so the rule is auditable by reading one file.
@@ -282,7 +300,7 @@ rules in short form.)
   rather than a set-equality check, so a *new* protocol method fails until someone buckets it
   deliberately.
 - v1 is Unix-only (`tools` assumes a Unix host); there is no `cfg(windows)` fallback.
-- Deferred capabilities (subagents, MCP/extension protocol, skills, memory, todo tool,
+- Deferred capabilities (subagents, MCP/extension protocol, skills,
   Linux sandboxing) are **experiments**: each needs a hypothesis and
   a measurement plan in [docs/experiments/README.md](docs/experiments/README.md) before any
   implementation. TUI (implemented — docs/design/tui-crate.md) has graduated all the way out:
@@ -326,6 +344,42 @@ rules in short form.)
   it did **not** — `Response::Compacted` is a `Response` variant and `repl.rs`'s `Response` match
   still carries a `_` arm, so `cli`'s only change was deliberate config work.
   **This closes design.md §5's cut-line item 9, the last of the nine.**
+
+  **The todo tool has now left that deferred list too** (todo-plan.md Tasks 1-11) — it is
+  **running**, not deferred, and its row in the same README is a hypothesis without a result on
+  purpose. Spec [docs/design/todo.md](docs/design/todo.md), plan
+  [docs/plans/todo-plan.md](docs/plans/todo-plan.md). Version cost: `events::SCHEMA_VERSION`
+  **+1** and `protocol::PROTOCOL_VERSION` **+1** — **one bump each**, not diffs' two, because the
+  item adds no protocol method (todo.md §6.1); the absolutes reached are **4** and **14**,
+  derived off the tree at landing time rather than predicted, since compaction and skills move
+  the same constants on either side of it — skills in fact landed during todo's own closure pass
+  and took `SCHEMA_VERSION` on to 5, which changes todo's **delta** not at all and is exactly why
+  this project records deltas. `DB_SCHEMA_VERSION` unchanged at 2, `catalog()` +1
+  with `todo` appended last, `SurfaceEvent::VARIANTS` still 5, and zero new methods,
+  capabilities, notifications or `ErrorData` variants. **Its result is owed** — no
+  completion-rate number exists yet, `scripts/todo_experiment.py` is the instrument, taking a
+  measurement needs N >= 20 paired tasks of ordinary use on one named model, and todo.md §0.1's
+  pre-registered **default outcome is removal**.
+
+  **Memory has now left the deferred list** (memory-plan.md Tasks 1-10) — spec
+  [docs/design/memory.md](docs/design/memory.md), plan
+  [docs/plans/memory-plan.md](docs/plans/memory-plan.md), result recorded in the same README's
+  memory block (2026-09-03). It shipped design.md 3.8's real instruction precedence chain plus
+  one curated `<project root>/.hephaestus/MEMORY.md` loaded into the `Preamble`, written by an
+  appended `memory` tool, and its whole version cost is a **delta of zero**:
+  `events::SCHEMA_VERSION`, `protocol::PROTOCOL_VERSION` and `DB_SCHEMA_VERSION` all unchanged
+  by it, no new event, method, capability, notification, `ErrorData` variant or external
+  dependency, `SurfaceEvent::VARIANTS` still 5, `scripts/check_boundaries.py` untouched by it,
+  and zero lines of its own in `crates/events`, `crates/protocol`, `crates/tui`,
+  `crates/gateway`, `crates/vcs` or `web/` — the first table in this series whose entire delta
+  column is zero, and the first item that paid nothing on the wire. `catalog()` +1 with `memory`
+  appended last. Two sub-predictions came out wrong and are recorded rather than smoothed over:
+  `core`'s `read_project_instructions` was to be **removed** and is instead kept as a thin
+  wrapper over `load_instructions`, because `crates/server/tests/memory_e2e.rs` uses it as the
+  byte-identity oracle for the no-home regression; and `catalog.rs`'s "a newly appended tool
+  inherits every invariant for free" claim held for every invariant except
+  `no_tool_touches_a_path_it_was_not_given`, which needed a second, narrowly argued licence for
+  `memory`'s `.git`-probe walk — a documented licence, not an exemption.
 
 ## Where the docs are
 

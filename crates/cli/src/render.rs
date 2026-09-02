@@ -222,6 +222,66 @@ pub fn render_models(models: &[ModelProfileView]) -> String {
     out
 }
 
+/// One skill the `skills` verb would list as available (skills.md §10.3's data shape) —
+/// name and description, straight off a `SKILL.md`'s frontmatter (skills.md §2.2).
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct SkillSummary {
+    /// The skill's frontmatter `name`.
+    pub name: String,
+    /// The skill's frontmatter `description`.
+    pub description: String,
+}
+
+/// One skill the scan found but is not offering, and why (skills.md §2.5's typed
+/// vocabulary — a bare string would let each caller invent its own prose for the same
+/// reason).
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct SkippedSkillSummary {
+    /// The skill directory's name.
+    pub name: String,
+    /// Why it was skipped, already rendered to text.
+    pub reason: String,
+}
+
+/// The `skills` verb's rendered view (cli-crate.md §10.3, skills.md §10.1's data shape,
+/// plan Task 15): available skills and skipped skills with their reasons. Designed now so
+/// Task 11/12's real `skill/list` response can fill it without reshaping [`render_skills`] —
+/// `repl.rs` calls this with the empty default today, since `skill/list` does not exist on
+/// the wire yet.
+#[derive(Clone, PartialEq, Eq, Debug, Default)]
+pub struct SkillsView {
+    /// Available skills, in catalog order.
+    pub available: Vec<SkillSummary>,
+    /// Skipped skills, with their reasons.
+    pub skipped: Vec<SkippedSkillSummary>,
+}
+
+/// Renders the `skills` verb's output (skills.md §10.3). An entirely empty view — today's
+/// only possible input, since `skill/list` (Task 11/12) does not exist yet — renders an
+/// honest placeholder rather than an empty list that would look like a directory with no
+/// skills in it.
+pub fn render_skills(view: &SkillsView) -> String {
+    if view.available.is_empty() && view.skipped.is_empty() {
+        return "no skills known to this client yet (skill/list is not served until Task \
+                 11/12 lands — skills.md §10.3)\n"
+            .to_string();
+    }
+    let mut out = String::new();
+    if !view.available.is_empty() {
+        out.push_str("available:\n");
+        for s in &view.available {
+            out.push_str(&format!("  {}  ·  {}\n", s.name, s.description));
+        }
+    }
+    if !view.skipped.is_empty() {
+        out.push_str("skipped:\n");
+        for s in &view.skipped {
+            out.push_str(&format!("  {}  ·  skipped: {}\n", s.name, s.reason));
+        }
+    }
+    out
+}
+
 /// Renders what crash recovery appended while reopening a session (docs/design/cli-crate.md
 /// §8's `resume` example). Empty input renders as an empty string: nothing was repaired, so
 /// there is nothing to report.
@@ -273,6 +333,9 @@ fn user_origin_tag(origin: UserOrigin) -> &'static str {
         UserOrigin::FollowUp => "follow_up",
         UserOrigin::ProjectInstructions => "project_instructions",
         UserOrigin::Synthetic => "synthetic",
+        // skills-plan.md Task 7 (docs/design/skills.md §4.4): the minimal forced arm. The
+        // REPL's full collapsed skill-catalog/expansion render, if any, is a later task's.
+        UserOrigin::Skill => "skill",
     }
 }
 
@@ -775,6 +838,41 @@ mod tests {
     #[test]
     fn render_models_renders_the_honest_empty_roster() {
         assert_eq!(render_models(&[]), "(no provider configured — no models)\n");
+    }
+
+    // --- `skills`, skills.md §10.3 (plan Task 15) ---------------------------------------
+
+    // Plan Task 15 test (2): the rendered `skills` output shows skipped entries and their
+    // reasons — the REPL is the conformance tool, so it must be able to *show* the honesty
+    // vocabulary (skills.md §2.5), not just carry it. `skill/list` (Task 11/12) does not
+    // exist yet, so this feeds `render_skills` a populated view directly, proving the
+    // renderer's shape ahead of the real response that will one day build one.
+    #[test]
+    fn render_skills_shows_available_and_skipped_with_their_reasons() {
+        let view = SkillsView {
+            available: vec![SkillSummary {
+                name: "code-review".to_string(),
+                description: "Review a diff for correctness bugs.".to_string(),
+            }],
+            skipped: vec![SkippedSkillSummary {
+                name: "broken-one".to_string(),
+                reason: "malformed frontmatter".to_string(),
+            }],
+        };
+        let rendered = render_skills(&view);
+        assert!(rendered.contains("code-review"), "{rendered}");
+        assert!(rendered.contains("Review a diff"), "{rendered}");
+        assert!(rendered.contains("broken-one"), "{rendered}");
+        assert!(rendered.contains("malformed frontmatter"), "{rendered}");
+    }
+
+    // Task 15's honest placeholder: with no `skill/list` yet, `repl.rs` always calls this
+    // with the empty default — rendered as a plain statement of that fact, not an empty
+    // list that would look like a directory with no skills in it.
+    #[test]
+    fn render_skills_renders_the_honest_empty_placeholder() {
+        let rendered = render_skills(&SkillsView::default());
+        assert!(rendered.contains("no skills known"), "{rendered}");
     }
 
     // --- ContentBlock::Image, spec §2.7 rows 6 and 7 -----------------------------------

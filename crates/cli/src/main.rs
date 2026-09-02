@@ -359,22 +359,30 @@ fn normalize_lexically(path: &Path) -> PathBuf {
     out.into_iter().collect()
 }
 
+/// Reads `$HOME` once — Global Constraint 6 confines env reads to `cli`; `core` and `server`
+/// never read env directly. [`resolve_state_dir`] (the daemon state-dir fallback, `$HEPH_STATE_DIR`
+/// defaulting to `~/.hephaestus`) and [`server_for`]'s injected `Server`/`LiveIngredients` home
+/// directory (memory.md §2.3's global root `~/.config/hephaestus/`, memory-plan Task 4) both
+/// read through this one function rather than each carrying its own `std::env::var("HOME")`
+/// call — the real read this crate makes has exactly one call site, same discipline as
+/// `resolve_state_dir_from`'s own S5 treatment of the value: *set-but-empty* is treated as
+/// unset, not a guessed fallback.
+fn home_env() -> Option<String> {
+    std::env::var("HOME").ok().filter(|h| !h.is_empty())
+}
+
 /// Resolves `$HEPH_STATE_DIR` (default `~/.hephaestus`, spec §6.1) — the one piece of
 /// `GatewayConfig` this file derives from the environment rather than argv: spec §8.1 names
 /// exactly four new flags, and a fifth (`--state-dir`) is not this task's to invent. `$HOME`
 /// unset is a hard error rather than a guessed fallback (`/tmp`, `.`) — the registry directory
 /// is part of the trust boundary (spec §6.7), so it must be somewhere the user actually
 /// controls. Thin wrapper over [`resolve_state_dir_from`], which holds the actual decision as a
-/// pure function of two `Option<String>`s: real env access has exactly one caller (this one),
-/// so the logic itself is unit-testable without touching process-wide environment state — this
-/// file forbids `unsafe_code`, and `std::env::set_var` is `unsafe`, so a test cannot mutate
-/// real env vars at all (and doing so would race every other test in this binary that runs in
-/// parallel regardless).
+/// pure function of two `Option<String>`s: the logic itself is unit-testable without touching
+/// process-wide environment state — this file forbids `unsafe_code`, and `std::env::set_var` is
+/// `unsafe`, so a test cannot mutate real env vars at all (and doing so would race every other
+/// test in this binary that runs in parallel regardless).
 fn resolve_state_dir() -> Result<PathBuf, String> {
-    resolve_state_dir_from(
-        std::env::var("HEPH_STATE_DIR").ok(),
-        std::env::var("HOME").ok(),
-    )
+    resolve_state_dir_from(std::env::var("HEPH_STATE_DIR").ok(), home_env())
 }
 
 /// The decision [`resolve_state_dir`] makes, taking its two inputs as plain `Option<String>`
@@ -576,12 +584,34 @@ fn load_config(config_flag: Option<&Path>) -> Result<Option<AgentConfig>, ExitCo
 /// discovery previously ran only here, once, at startup), while the control methods always
 /// answer their typed idle errors (`NoActiveTurn` / `-32007`) rather than a false
 /// `not_yet_served`.
+/// memory-plan Task 4: every production `Server` — `serve`, `serve --listen`, `repl`, and the
+/// in-process `tui` path alike, since all four funnel through this one function — is built with
+/// the injected home directory, read once here from [`home_env`] (Global Constraint 6: `core`
+/// and `server` never read env; this is the one place in this file that turns the raw `$HOME`
+/// read into a `PathBuf` for that purpose). The SAME value goes to both halves of the wiring:
+/// `LiveIngredients`/`RediscoveringNoProviders` (so `LiveSkillSource`'s root chain sees it,
+/// including on a `models/list`-triggered `rediscover()`) and `Server::with_home_dir` (so
+/// `finish_create_session`'s `load_instructions` call sees it) — one `$HOME` read, one value,
+/// two consumers that must agree. `None` when `$HOME` is unset or empty: every constructor and
+/// setter here already treats that as "no global layer" rather than an error (memory.md §2.7,
+/// Global Constraint 17).
 fn server_for(store: SessionStore, cfg: Option<AgentConfig>, workspace: PathBuf) -> Server {
+    let home = home_env().map(PathBuf::from);
     let ingredients: Box<dyn hephaestus_server::AgentIngredients> = match cfg {
-        Some(cfg) => Box::new(LiveIngredients::new(cfg)),
-        None => Box::new(RediscoveringNoProviders::new()),
+        Some(cfg) => Box::new(LiveIngredients::new(cfg, home.clone())),
+        None => {
+            let rediscovering = RediscoveringNoProviders::new();
+            let rediscovering = match home.clone() {
+                Some(dir) => rediscovering.with_home_dir(dir),
+                None => rediscovering,
+            };
+            Box::new(rediscovering)
+        }
     };
     let mut server = Server::with_controls(store, ingredients, Box::new(CoreSystemClock));
+    if let Some(dir) = home {
+        server = server.with_home_dir(dir);
+    }
     // gui.md §7.6, spec §4.6 (Task 9): every production server echoes its own project
     // directory on `Response::Initialized.workspace` — the canonicalized process cwd, the
     // same value the TUI already resolves for `session/create` (`hephaestus_tui::run`'s own

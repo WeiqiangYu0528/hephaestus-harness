@@ -1144,13 +1144,40 @@ Encoding rules:
 /// Bumped on ANY change to the event vocabulary. Pre-1.0 there are no migrations: a session
 /// whose header names a different version is rejected outright (dsh's SESSION_FORMAT_VERSION
 /// stance, and design.md 4.5's "no compatibility promises").
-pub const SCHEMA_VERSION: u32 = 2;   // 0 -> 1: SyntheticReason::TruncatedBatch (§3.1)
+pub const SCHEMA_VERSION: u32 = 4;   // 0 -> 1: SyntheticReason::TruncatedBatch (§3.1)
                                      // 1 -> 2: ContentBlock::Image (§3.1)
                                      // 1 -> 2: JournalEvent::SessionHidden (§4), batched into
                                      //         the same bump (protocol-amendments-gui.md §6.2)
                                      // 2 -> 3: JournalEvent::WorkspaceSnapshotted (diffs.md §4.2)
                                      // 3 -> 3: compaction changed it by ZERO — see below
+                                     // 3 -> 4: JournalEvent::TodoUpdated (todo.md §4.2, §7)
 ```
+
+*Amended 2026-09-02 (todo-plan.md Task 11, Amendment 6).* The `3 -> 4` line is the todo tool's
+mirror event and nothing else: **one** additive `JournalEvent` variant, no surface variant, no
+field on an existing one, no `AppendError` arm. **This ledger records absolutes by construction**
+— it is the one place in this repo where a literal is the correct form, because the whole point
+is the sequence — so the line is written from the value Task 1 actually **reached**, read off the
+tree, not from the `3 -> 4` its plan happened to be drafted against; that they coincide is a fact
+about landing order, not a prediction that was allowed to stand. *(The declaration's own literal
+was still `2` here until this amendment, three bumps after it stopped being true — corrected in
+the same pass, and noted rather than silently fixed, because a stale absolute beside a live
+ledger is exactly the failure this block exists to prevent.)*
+
+*Concurrency note, same day: [skills.md](skills.md)'s item landed into this tree during todo's own
+closure pass and took the constant **4 → 5** (`UserOrigin::Skill`, `JournalEvent::SkillIndexed`,
+`JournalEvent::SkillExpanded`). **That ledger line is skills' closure task to write, not this
+one's** — a plan does not write a sibling's row — so the declaration above is this item's landing
+snapshot and is one behind the tree until that task runs. Recorded here so the gap is a known
+handover rather than the stale literal this amendment just finished correcting.*
+
+**It is the third consecutive additive bump relying on the ungated
+`log/events` / `stream/subscribe` gap**, and the count is recorded here so it is visible rather
+than rediscovered: protocol-amendments-gui.md Q11 found the gap, diffs.md §10 Q9 recorded the
+second, and [todo.md](todo.md) §11 Q7 is this one. Every one of the three has been purely
+additive, so an older body still decodes under the newer types and the reprieve has held. **The
+first non-additive bump turns a refusal into a silent misread** — counting it a third time
+without fixing it *is* the observation, and nothing in this amendment fixes it.
 
 *Amended 2026-09-02 (compaction-plan.md Task 15).* The last line is not a typo. Compaction —
 the whole of it, both tiers, the wire method and the capability flip — moved this constant by

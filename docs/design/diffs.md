@@ -1094,6 +1094,12 @@ the TUI silently ignores `WorkspaceSnapshotted`. That is honest but asymmetric, 
 `NOT_PORTED` discipline runs the other way (the GUI's losses are tracked; the TUI's are not).
 Open, and a candidate first row of a `NOT_PORTED` table pointing the other direction.
 
+> *Second instance, 2026-09-01: [todo.md](todo.md) §6.3 refuses a TUI todo panel for the same
+> reason and records it as [todo.md](todo.md) §11 Q4. The asymmetry gui.md §4.3's `NOT_PORTED`
+> discipline creates — the GUI's losses are tracked, the TUI's are not — now has two instances and
+> no mechanism. The next capability that renders in one client and not the other should rule it
+> rather than adding a third.*
+
 **Q11 — A `git` version floor.** `-z` on `diff-tree`, `--no-textconv`, `GIT_OPTIONAL_LOCKS` and
 `GIT_CONFIG_PARAMETERS` are all long-standing, but "long-standing" is not a version number, and
 `VcsStatus::GitUnavailable { detail }` currently covers "absent" and "too old" with the same

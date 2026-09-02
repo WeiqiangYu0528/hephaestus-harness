@@ -12,7 +12,11 @@ export const PREVIEW_LINES = 3;
  * `crates/tui/src/chat.rs`'s `SUMMARY_MAX_CHARS`. */
 export const SUMMARY_MAX_CHARS = 60;
 
-function isRecord(value: unknown): value is Record<string, unknown> {
+/** Exported (subagents-plan.md Task 10): `projection/chat.ts`'s own `descriptionOf` needs the
+ * identical opaque-args narrowing this module already uses for `argsSummary`'s `bash`/
+ * `read`/`write`/`edit` arms, one call id join over -- not a second copy of the same three-line
+ * check. */
+export function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 

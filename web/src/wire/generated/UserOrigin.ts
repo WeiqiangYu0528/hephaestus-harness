@@ -4,4 +4,4 @@
 /**
  * Where a `UserMessage` came from.
  */
-export type UserOrigin = "human" | "steer" | "follow_up" | "project_instructions" | "synthetic";
+export type UserOrigin = "human" | "steer" | "follow_up" | "project_instructions" | "synthetic" | "skill";

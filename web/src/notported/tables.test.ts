@@ -1,12 +1,14 @@
 // web-client-plan.md Task 17: the tests spec §9 asks for, in the order its "Tests first" list
 // names them -- (1)/(2) the two `@ts-expect-error` compile-time fixtures, (3) the runtime
 // re-assertion of both properties, (4) every reason non-empty, plus the arithmetic this task's
-// own report has to state precisely (30 PORTED + 16 NOT_PORTED = 46, the whole
+// own report has to state precisely (32 PORTED + 16 NOT_PORTED = 48, the whole
 // `ALL_TUI_AFFORDANCES` set -- batch E8 added `key:overlay-d-delete` to `NOT_PORTED`, widening
 // 44 to 45; `behavior:streaming-markdown` then moved `NOT_PORTED` -> `PORTED` 2026-08-30,
 // `tables.ts`'s own second inversion, alongside `behavior:mouse-support`; `/compact` then
 // widened `TUI_SLASH_COMMANDS` itself, 45 to 46, straight into `PORTED` -- compaction-plan.md
-// Task 13, compaction.md §9.1 ships it in both clients).
+// Task 13, compaction.md §9.1 ships it in both clients; `/skills` and `/skill` then widened
+// `TUI_SLASH_COMMANDS` again, 46 to 48, straight into `PORTED` too -- skills-plan.md Task
+// 14/17, skills.md §10.1's own ruling that both clients get the affordance in the same change).
 import { describe, expect, it } from "vitest";
 
 import { ALL_TUI_AFFORDANCES, TUI_BEHAVIOR_AFFORDANCES, TUI_KEY_AFFORDANCES } from "./affordances";
@@ -17,14 +19,14 @@ describe("the partition arithmetic (Task 17's own report obligation)", () => {
   it("PORTED + NOT_PORTED covers exactly ALL_TUI_AFFORDANCES, with no overlap", () => {
     const portedCount = Object.keys(PORTED).length;
     const notPortedCount = Object.keys(NOT_PORTED).length;
-    expect(portedCount).toBe(30);
+    expect(portedCount).toBe(32);
     expect(notPortedCount).toBe(16);
     expect(portedCount + notPortedCount).toBe(ALL_TUI_AFFORDANCES.length);
-    expect(ALL_TUI_AFFORDANCES.length).toBe(46);
+    expect(ALL_TUI_AFFORDANCES.length).toBe(48);
   });
 
-  it("slash + key + behavior affordances sum to the whole set (12 + 12 + 22 = 46)", () => {
-    expect(TUI_SLASH_COMMANDS.length).toBe(12);
+  it("slash + key + behavior affordances sum to the whole set (14 + 12 + 22 = 48)", () => {
+    expect(TUI_SLASH_COMMANDS.length).toBe(14);
     expect(TUI_KEY_AFFORDANCES.length).toBe(12);
     expect(TUI_BEHAVIOR_AFFORDANCES.length).toBe(22);
     expect(TUI_SLASH_COMMANDS.length + TUI_KEY_AFFORDANCES.length + TUI_BEHAVIOR_AFFORDANCES.length).toBe(
@@ -103,6 +105,22 @@ describe("/model moved from NOT_PORTED to PORTED (Amendment 3 landed models/list
 
   it("/model is NOT a NOT_PORTED key", () => {
     expect(Object.keys(NOT_PORTED)).not.toContain("/model");
+  });
+});
+
+// `/skills` and `/skill` land straight into PORTED, not NOT_PORTED (skills-plan.md Task
+// 14/17, skills.md §10.1's own ruling: "the web client gets both affordances in the same
+// change") — pinned by name the same way `/model` and `/compact` are, so a regression (either
+// row silently sorted into NOT_PORTED) is caught here rather than only by the partition check.
+describe("/skills and /skill are PORTED, not NOT_PORTED (skills-plan.md Task 14/17)", () => {
+  it("both are PORTED keys", () => {
+    expect(Object.keys(PORTED)).toContain("/skills");
+    expect(Object.keys(PORTED)).toContain("/skill");
+  });
+
+  it("neither is a NOT_PORTED key", () => {
+    expect(Object.keys(NOT_PORTED)).not.toContain("/skills");
+    expect(Object.keys(NOT_PORTED)).not.toContain("/skill");
   });
 });
 

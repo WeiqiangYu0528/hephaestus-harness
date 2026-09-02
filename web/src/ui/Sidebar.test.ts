@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import { cwdBasename, relativeTime, sidebarHandlers, sidebarRowFields, sortSessionsForDisplay } from "./Sidebar";
+import { cwdBasename, isChildSession, relativeTime, sidebarHandlers, sidebarRowFields, sortSessionsForDisplay, visibleSessions } from "./Sidebar";
 import type { SessionId } from "../wire/generated/SessionId";
 import type { SessionSummary } from "../wire/generated/SessionSummary";
 
@@ -63,9 +63,16 @@ describe("sidebarRowFields -- set equality against SessionSummary (Task 15 test 
       cwd: cwdBasename(s.cwd),
       shortId: s.id.slice(0, 8),
       closed: false,
+      parentShortId: null,
     });
-    // Set-equality over the KEYS: exactly these five, nothing else.
-    expect(Object.keys(fields).sort()).toEqual(["closed", "cwd", "relativeTime", "shortId", "turns"].sort());
+    // Set-equality over the KEYS: exactly these six, nothing else (subagents-plan.md Task 10
+    // added `parentShortId`).
+    expect(Object.keys(fields).sort()).toEqual(["closed", "cwd", "parentShortId", "relativeTime", "shortId", "turns"].sort());
+  });
+
+  it("a child session's parentShortId is its parent's short id (subagents.md §10.1 item 4)", () => {
+    const s = summary({ parent: { session: "0123456789abcdef" as SessionId, at: 3 as never } });
+    expect(sidebarRowFields(s, 0).parentShortId).toBe("01234567");
   });
 
   it("last_turn: null renders as 0 turns, never a fabricated count", () => {
@@ -99,6 +106,33 @@ describe("sortSessionsForDisplay (overlay.rs:636-642, ported independently of th
     const b = summary({ id: "b" as SessionId, updated_at: 1 as never });
     expect(sortSessionsForDisplay([a, b]).map((s) => s.id)).toEqual(["a", "b"]);
     expect(sortSessionsForDisplay([b, a]).map((s) => s.id)).toEqual(["b", "a"]);
+  });
+});
+
+describe("isChildSession / visibleSessions (subagents.md §10.1 item 4)", () => {
+  it("isChildSession is true iff summary.parent is non-null", () => {
+    expect(isChildSession(summary({ parent: null }))).toBe(false);
+    expect(isChildSession(summary({ parent: { session: "p1" as SessionId, at: 1 as never } }))).toBe(true);
+  });
+
+  it("visibleSessions(showChildren=false) hides every child session, keeping every root", () => {
+    const root = summary({ id: "root" as SessionId, parent: null });
+    const child = summary({ id: "child" as SessionId, parent: { session: "root" as SessionId, at: 1 as never } });
+    expect(visibleSessions([root, child], false).map((s) => s.id)).toEqual(["root"]);
+  });
+
+  it("visibleSessions(showChildren=true) -- the toggle -- shows every session, children included", () => {
+    const root = summary({ id: "root" as SessionId, parent: null });
+    const child = summary({ id: "child" as SessionId, parent: { session: "root" as SessionId, at: 1 as never } });
+    expect(visibleSessions([root, child], true).map((s) => s.id).sort()).toEqual(["child", "root"]);
+  });
+
+  it("no session/list reshaping: visibleSessions is a pure filter over the SAME array, never a new request", () => {
+    const sessions = [summary({ id: "a" as SessionId }), summary({ id: "b" as SessionId, parent: { session: "a" as SessionId, at: 1 as never } })];
+    // Filtering neither mutates the input array nor invents an id absent from it.
+    const before = [...sessions];
+    visibleSessions(sessions, false);
+    expect(sessions).toEqual(before);
   });
 });
 

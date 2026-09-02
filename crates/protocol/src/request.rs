@@ -147,6 +147,16 @@ pub enum Request {
         session: SessionId,
         /// The user content that starts the turn.
         content: Vec<ContentBlock>,
+        /// Skills to expand into prelude `UserMessage`s ahead of `content` (docs/design/
+        /// skills.md §7.1/§7.2, Ruling S13). There is deliberately no `skill/invoke` method —
+        /// the skills and the human's message are one submission, one turn, one atomic
+        /// validation (§7.1). `#[serde(default)]` so an old client's frame — one built before
+        /// this field existed — still deserializes into a legal request; this is ergonomics,
+        /// not a compatibility promise, since `PROTOCOL_VERSION`'s bump in this same commit
+        /// already refuses that old client at `initialize` before it could send one (skills.md
+        /// §7.3).
+        #[serde(default)]
+        skills: Vec<SkillInvocation>,
     },
     /// Steers a running turn, or queues a follow-up.
     #[serde(rename = "turn/steer")]
@@ -240,6 +250,21 @@ pub enum HiddenFilter {
     Include,
     /// ONLY hidden sessions — a "recently deleted" view.
     Only,
+}
+
+/// One invocation of a skill, carried on `Request::SubmitTurn.skills` (docs/design/skills.md
+/// §7.2, verbatim field list). No `path` field (Global Constraint 24): the path is a
+/// server-side fact, resolved by re-scanning the ranked roots fresh at `turn/submit` time
+/// (Global Constraint 19) — a client names a skill, it never supplies where one lives on disk.
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize, TS)]
+pub struct SkillInvocation {
+    /// The skill's frontmatter `name`, resolved against the live index at `turn/submit` time.
+    /// An unknown name is `ErrorData::UnknownSkill`, not a silently-ignored invocation.
+    pub name: String,
+    /// Free-form arguments the model's prompt should see alongside the skill's body. `None`
+    /// when the invocation carries none — distinct from `Some(String::new())`, an invocation
+    /// that explicitly passed an empty string (skills.md §7.2).
+    pub arguments: Option<String>,
 }
 
 /// An event minus the fields the single writer owns. A client cannot express a `Seq` — the
@@ -492,6 +517,10 @@ mod tests {
                 Request::SubmitTurn {
                     session: SessionId::new("s1"),
                     content: vec![ContentBlock::text("hi")],
+                    skills: vec![SkillInvocation {
+                        name: "code-review".to_string(),
+                        arguments: Some("--strict".to_string()),
+                    }],
                 },
                 "turn/submit",
             ),
@@ -598,7 +627,8 @@ mod tests {
         assert_eq!(
             Request::SubmitTurn {
                 session: SessionId::new("s1"),
-                content: vec![]
+                content: vec![],
+                skills: vec![],
             }
             .capability(),
             Some(Capability::TurnExecution)
@@ -814,6 +844,83 @@ mod tests {
         );
         let round_tripped: Request = serde_json::from_value(json).unwrap();
         assert_eq!(round_tripped, present);
+    }
+
+    /// skills.md §7.1/§7.2: `turn/submit.skills` carries `#[serde(default)]` so a frame built
+    /// without the `skills` key at all — the exact shape a pre-this-field client would still
+    /// send if `PROTOCOL_VERSION`'s bump did not already refuse it at `initialize` — decodes to
+    /// an empty `Vec`, not an error. Constructed from a raw JSON literal (not
+    /// `serde_json::to_value` of a `Request`) so the test proves the *absent-key* case rather
+    /// than merely round-tripping an explicit empty array.
+    #[test]
+    fn submit_turn_without_skills_key_deserializes_to_empty_vec() {
+        let json = r#"{"method":"turn/submit","params":{"session":"s1","content":[]}}"#;
+        let request: Request = serde_json::from_str(json).unwrap();
+        assert_eq!(
+            request,
+            Request::SubmitTurn {
+                session: SessionId::new("s1"),
+                content: vec![],
+                skills: vec![],
+            }
+        );
+    }
+
+    /// A `SubmitTurn` naming two invocations round-trips in both directions — serialize then
+    /// deserialize, and deserialize-from-literal then re-serialize — proving the field carries
+    /// real list identity (order, count) rather than only ever exercising the empty case.
+    #[test]
+    fn submit_turn_with_two_skills_round_trips_both_directions() {
+        let request = Request::SubmitTurn {
+            session: SessionId::new("s1"),
+            content: vec![ContentBlock::text("hi")],
+            skills: vec![
+                SkillInvocation {
+                    name: "code-review".to_string(),
+                    arguments: Some("--strict".to_string()),
+                },
+                SkillInvocation {
+                    name: "changelog".to_string(),
+                    arguments: None,
+                },
+            ],
+        };
+
+        let json = serde_json::to_value(&request).unwrap();
+        let round_tripped: Request = serde_json::from_value(json.clone()).unwrap();
+        assert_eq!(round_tripped, request);
+
+        let skills = json["params"]["skills"].as_array().unwrap();
+        assert_eq!(skills.len(), 2);
+        assert_eq!(skills[0]["name"], "code-review");
+        assert_eq!(skills[0]["arguments"], "--strict");
+        assert_eq!(skills[1]["name"], "changelog");
+        assert_eq!(skills[1]["arguments"], serde_json::Value::Null);
+    }
+
+    /// Global Constraint 24 ("every root path is derived server-side"): `SkillInvocation` has
+    /// no `path` field, asserted as a shape test rather than left to a doc comment — a client
+    /// names a skill and never supplies where one lives on disk.
+    #[test]
+    fn skill_invocation_has_no_path_field() {
+        let invocation = SkillInvocation {
+            name: "code-review".to_string(),
+            arguments: Some("--strict".to_string()),
+        };
+        let value = serde_json::to_value(&invocation).unwrap();
+        let mut keys: Vec<&str> = value
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        keys.sort();
+        assert_eq!(
+            keys,
+            vec!["arguments", "name"],
+            "SkillInvocation must carry exactly name and arguments -- no path field \
+             (Global Constraint 24)"
+        );
     }
 
     #[test]

@@ -685,6 +685,7 @@ fn a_connection_subscribing_mid_wait_is_sent_the_pending_approval() {
             Request::SubmitTurn {
                 session: session.clone(),
                 content: vec![ContentBlock::text("run date")],
+                skills: vec![],
             },
         );
         enter_step0.wait_open(); // the turn has provably started
@@ -862,6 +863,7 @@ fn a_connection_subscribing_mid_turn_sees_the_turn_so_far_then_the_rest_live() {
             Request::SubmitTurn {
                 session: session.clone(),
                 content: vec![ContentBlock::text("run date")],
+                skills: vec![],
             },
         );
         enter_step0.wait_open();
@@ -1043,6 +1045,7 @@ fn a_connection_that_drops_and_reattaches_mid_turn_loses_no_event_and_no_prompt(
             Request::SubmitTurn {
                 session: session.clone(),
                 content: vec![ContentBlock::text("run date")],
+                skills: vec![],
             },
         );
         enter_step0.wait_open();
@@ -1210,6 +1213,7 @@ fn a_subscribe_at_a_turn_seam_replays_and_streams_with_no_gap_and_no_duplicate()
             Request::SubmitTurn {
                 session: session.clone(),
                 content: vec![ContentBlock::text("run date")],
+                skills: vec![],
             },
         );
         enter_step0.wait_open();

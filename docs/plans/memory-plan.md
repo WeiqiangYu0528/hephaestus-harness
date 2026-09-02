@@ -550,6 +550,88 @@ decision; memory.md §0.1's prediction is answered item by item.
 
 ---
 
+## Completion record — Tasks 9 and 10 (2026-09-03)
+
+**Baseline: `b239ca8`.** Not the pre-plan base `fbd2923`: every line of this plan's code is
+post-`b239ca8` **except** `crates/tools/src/roots.rs`, which skills-plan Task 2 landed *inside*
+`b239ca8` and which therefore belongs to skills' line count. Task 1 accordingly wrote no code and
+is recorded as satisfied by a sibling rather than performed. `b239ca8` carries skills Tasks 1–6
+and the todo tool; the memory tool, `load_instructions` and `read_memory` are all absent from it
+(`git cat-file -e b239ca8:crates/tools/src/tools/memory.rs` → absent).
+
+### Task 9 — the census, with the command that produced each number
+
+| Measured | Command | `b239ca8` | tree | memory's delta |
+|---|---|---|---|---|
+| `events::SCHEMA_VERSION` | `git show b239ca8:crates/events/src/lib.rs \| grep 'pub const SCHEMA_VERSION'` vs the same grep in-tree | 4 | 5 | **0** |
+| `protocol::PROTOCOL_VERSION` | same shape on `crates/protocol/src/lib.rs` | 14 | 15 | **0** |
+| `server::DB_SCHEMA_VERSION` | same shape on `crates/server/src/schema.rs` | 2 | 2 | **0** |
+| `JournalEvent::VARIANTS` | grep `pub const VARIANTS` in `crates/events/src/journal.rs` | 31 | 33 | **0** |
+| `JournalEvent::NAMES` | `diff <(baseline NAMES strings) <(tree NAMES strings)` | 31 | 33 | **0** (the diff is exactly `"skill_indexed"`, `"skill_expanded"`) |
+| `SurfaceEvent::VARIANTS` | grep in `crates/events/src/surface.rs` | 5 | 5 | **0** — asserted as the literal **5**, per the plan's own carve-out |
+| `ShadowOp::VARIANTS` | grep in `crates/events/src/surface.rs` | 2 | 2 | **0** |
+| `UserOrigin`'s arms | `awk '/^pub enum UserOrigin \{/,/^\}/' \| grep -cE '^ {4}[A-Z]'` | 5 | 6 | **0** (`Skill`) |
+| `Request::METHODS` | `awk` over the `METHODS` array in `crates/protocol/src/request.rs`, count quoted entries | 21 | 21 | **0** |
+| `Notification::METHODS` | same shape in `crates/protocol/src/rpc.rs` | 3 | 3 | **0** |
+| `Capability`'s arms | `awk '/^pub enum Capability \{/,/^\}/'` over `crates/protocol/src/rpc.rs` | 11 | 11 | **0** |
+| `ErrorData::VARIANTS` | grep in `crates/protocol/src/error.rs` | 15 | 15 | **0** |
+| `Response::VARIANTS` | grep in `crates/protocol/src/response.rs` | 20 | 20 | **0** |
+
+**Constraint 13.** `git diff b239ca8 --stat -- crates/events crates/protocol crates/tui
+crates/gateway crates/vcs web/` → **30 files, 1651 insertions, 95 deletions**, all siblings'. The
+claim is proven by partition, not by an empty stat: in the whole 2685-line diff,
+`git diff … | grep -E '^[+-]' | grep -iE 'memory|read_memory|PromptLayers|MAX_MEMORY|load_instructions|home_dir'`
+returns **nothing**. The only `instruction`/`home` matches are five of skills' own. **memory's
+share: zero lines.**
+
+**Constraint 14.** `git diff b239ca8 --stat -- scripts/` → 32 insertions in
+`check_boundaries.py`, all MCP's (`ALLOWED["mcp"]`, `EXTERNAL["mcp"]`). No row memory needed
+moved; no `tools -> core` edge was requested. **memory's share: zero lines.**
+
+**Not run, and recorded as not-run rather than claimed:** `npm --prefix web run check`,
+`python3 scripts/check_boundaries.py`, and every `cargo` gate — the batch coordinator owns them
+and sibling pipelines were mid-flight in the same tree. The `web/` half of the prediction rests on
+the content partition above instead, which is the stronger evidence in any case.
+
+**Nothing was falsified in the census.** Every memory-attributable delta is zero.
+
+### Task 10 — deviations recorded
+
+1. **`read_project_instructions` was kept, not removed** (Task 2's Done clause said it "no longer
+   exists"). It is a one-line wrapper over `load_instructions(fs, None, cwd).text`, kept because
+   `crates/server/tests/memory_e2e.rs` uses it as the byte-identity oracle for the no-home
+   regression. Deliberate. **Residual, not fixed here:** `crates/core/src/prompt.rs`'s doc comment
+   still says "memory-plan Task 4 deletes this wrapper", which Task 4 did not and could not;
+   `prompt.rs` is outside this closure task's file list.
+2. **Amendment 1's replacement text was corrected on one clause as it was applied.** It named
+   `$HEPH_STATE_DIR` as the chain's outermost directory; memory.md §2.3, §9.1 and Amendment 5 all
+   rule the opposite (`~/.config/hephaestus/`, skills' rank 3), and the implementation
+   (`crates/core/src/instructions.rs::instruction_directories`) does the ruled thing. design.md
+   3.8 was written to match the code, with the correction named in the cell.
+3. **Amendment 6's replacement dropped one existing sentence** (the pi/dsh re-injection
+   simplification note in core-crate.md §10), because the plan's replacement text subsumes it with
+   "(§13 Q5, now covering two files rather than one)" and keeping both restated §13 Q5 twice in
+   four lines.
+4. **Amendment 4's CLAUDE.md half had not been applied by skills** (whose closure has not run), so
+   this task applied it — once. Amendment 5's design.md 4.1 paragraph likewise had no predecessor
+   text to be a delta over.
+5. **`AGENTS.md` is untouched, and that is the result** (memory.md §7 item 9). Verified: its hard
+   rule states the invariant without the enumeration design.md 2.7 and CLAUDE.md carried, so it
+   needed no correction.
+6. **The "seventh tool for free" claim held for every crate-wide invariant but one.**
+   `no_tool_touches_a_path_it_was_not_given` needed a second, narrowly argued licence
+   (`is_a_project_root_git_probe`) for `memory`'s `.git`-probe walk, because `memory` is the only
+   catalog entry whose target is not `resolve(cwd, arg)`. A documented licence, not an exemption.
+7. **memory.md §8: fourteen open, zero closed** — the pre-registered outcome. Q5 and Q8 cannot be
+   closed without ordinary use, and saying so is the answer.
+8. **Global Constraint 15 held, and its revision earned its keep.** `ToolContext` *did* gain a
+   field in this tree — `pub mcp: &'a dyn McpOperations` (`crates/tools/src/tool.rs`), MCP's, as
+   the revised constraint and memory.md §4.2 both predicted. No field was added **for memory**:
+   the `memory` tool's target still comes from `ctx.cwd` alone (§4.6), and its `input_schema` has
+   no `path` property, pinned by `crates/tools/tests/catalog.snapshot.txt`.
+
+---
+
 ## After Task 10
 
 - **memory.md §8 Q1 (a global memory file)** is the most likely first follow-up, and the shape
@@ -848,17 +930,17 @@ memory.md §9 answers every ask the sibling specs have made of this one, and mak
 
 | Ask | This plan's answer |
 |---|---|
-| skills.md §11.1 ask 1 — adopt `instructions::RootChain` | **Accepted** (Task 2), with one carve-out: `project_root` lives in `tools::roots` because the `memory` tool needs it and `tools` cannot depend on `core` (Task 1) |
+| skills.md §11.1 ask 1 — adopt `instructions::RootChain` | **Accepted, and DONE** (Task 2), with one carve-out: `project_root` lives in `tools::roots` because the `memory` tool needs it and `tools` cannot depend on `core` (Task 1). *Verified 2026-09-03: `crates/core/src/instructions.rs` is skills' module extended, not a second one — `resolve_for_cwd` (line 152) calls `hephaestus_tools::roots::project_root`, and `read_text`/`Root`/`RootChain` are shared rather than duplicated. Task 1 wrote no code: skills-plan Task 2 had already landed `crates/tools/src/roots.rs` inside `b239ca8`.* |
 | skills.md §11.1 ask 2 — adopt the §4.4 first-turn slot ordering, memory before the catalog | **Declined, and skills gains by it.** Memory injects no `UserMessage` at all, so slots `0..M` are empty forever, `M` is 0, and the `AppendError::KeyOccupied` hazard does not exist. **skills may delete the reserved row** |
 | skills.md §11.1 ask 3 — `UserOrigin::Memory` in memory's own `SCHEMA_VERSION` bump | **Declined.** There is no memory `SCHEMA_VERSION` bump and no memory `UserMessage` to carry an origin |
 | subagents.md §4.3 — "whoever lands memory must answer whether a child inherits it" | **Answered** (memory.md §9.6): inherited by construction, because memory is a function of `cwd` and a child inherits `cwd` verbatim. The consequence — a child can write the project's memory unreviewed — is memory.md §8 Q13 |
 | mcp.md §10 — proposes the first-ever `ToolContext` field | **No conflict, and the rewording is now unconditional** (revised after cross-review, 2026-09-01). The old answer here read "*if MCP lands first, Task 10 rewords §4.2*" — a conditional that can never fire: **MCP lands fifth, after this plan**, and mcp's plan amends no memory.md section. memory.md §4.2 is therefore reworded **in this batch, unconditionally**, to claim only that *memory* adds no field, and to name `mcp: &dyn McpOperations` as the field MCP adds when it lands. Memory needs no field either way; its target comes from `ctx.cwd` alone (§4.6) |
 | mcp.md §10's note that "skills and memory … [do] not [touch] the tool roster" | **Half wrong about this spec, raised not patched — and the arithmetic it should use is relative** (revised after cross-review, 2026-09-01). Memory appends a built-in (Task 7), so mcp's roster arithmetic must count **the built-in roster as it stands at mcp's landing — eight under the endorsed order** (v1's six, plus todo's entry and memory's), not the six mcp.md assumes and not the seven this row previously said. Stated relatively on purpose: mcp's plan is being corrected against the same arithmetic, and a literal in either document goes stale the moment the landing order changes |
 | compaction.md §8.2 — `CompactionHooks::before`, "memory owns what a flush writes" | **Declined in v1** (memory.md §9.2): a pre-compaction flush is an automatic write, which the maintainer's ruling excluded. The seam costs compaction nothing by going unused, and memory.md §9.2 names the revisit trigger |
-| compaction.md §8.7 Note 1 — "todo and skills and memory all consume `CompactionHooks`" | **Wrong about memory**, right about the other two — and **already fixed in compaction.md's own repair** (revised after cross-review, 2026-09-01; this row previously read "raised for correction … not patched here", which is stale). Nothing is outstanding: compaction lands **first**, so by the time Task 10 runs the note is correct, and Task 10 **verifies** it rather than raising it. If the verification finds the old wording, that is a landing-order failure to report, not a note to rewrite from this plan |
+| compaction.md §8.7 Note 1 — "todo and skills and memory all consume `CompactionHooks`" | **DONE — verified, not raised.** *2026-09-03: `docs/design/compaction.md:1349` reads "todo and skills — **and only those two** — consume `CompactionHooks`", with memory named as the reason the `before` half is not shipped at all. The landing order held; nothing was outstanding and nothing was rewritten from this plan.* **Wrong about memory**, right about the other two — and **already fixed in compaction.md's own repair** (revised after cross-review, 2026-09-01; this row previously read "raised for correction … not patched here", which is stale). Nothing is outstanding: compaction lands **first**, so by the time Task 10 runs the note is correct, and Task 10 **verifies** it rather than raising it. If the verification finds the old wording, that is a landing-order failure to report, not a note to rewrite from this plan |
 | compaction.md §8.3 — "putting skills [in the `Preamble`] would break cache-prefix stability outright" | **Not a prohibition on this spec**, and memory.md §9.2 point 2 spells out why: content assembled at session creation *is* the prefix; content injected afterwards cannot go there at all. Suggest compaction.md scope the sentence to post-creation injection |
 | compaction.md §2.4 — `body_budget = window − preamble_tokens − reserve` | **Accepted as binding on `MAX_MEMORY_BYTES`.** Memory bytes shrink the compactable budget permanently; if compaction wants a ceiling on unreclaimable `Preamble` bytes, **that ceiling wins over memory.md §4.5's 25 000** and Task 3's constant changes to match |
-| **This plan's own ask, of skills:** adopt `project_root` for skills' three project roots | **Ruled 2026-09-01, in this plan's favour** (revised after cross-review). The **project root wins for both subsystems**: skills' spec is being revised to resolve its rank-0 root through `tools::roots::project_root`, and memory's `<project root>/.hephaestus/MEMORY.md` is unchanged, so `.hephaestus/` means one directory resolved one way. Argued in memory.md §9.1. **Closed** — Task 10 records the ruling; it neither re-opens nor re-argues it, and it is no longer "the one item Task 10 must not close" |
+| **This plan's own ask, of skills:** adopt `project_root` for skills' three project roots | **DONE — ruled 2026-09-01 and landed; verified 2026-09-03** in `crates/core/src/skills/discover.rs` (module doc line 25, and the test `project_roots_hang_off_project_root_not_raw_cwd` at line 494). **Ruled in this plan's favour** (revised after cross-review). The **project root wins for both subsystems**: skills' spec is being revised to resolve its rank-0 root through `tools::roots::project_root`, and memory's `<project root>/.hephaestus/MEMORY.md` is unchanged, so `.hephaestus/` means one directory resolved one way. Argued in memory.md §9.1. **Closed** — Task 10 records the ruling; it neither re-opens nor re-argues it, and it is no longer "the one item Task 10 must not close" |
 
 ---
 

@@ -224,6 +224,7 @@ mod tests {
             fs,
             exec,
             exec_timeout: timeout,
+            mcp: &crate::mcp::NoMcpServers,
         }
     }
 
@@ -574,6 +575,7 @@ mod tests {
             fs: &recording,
             exec: &exec,
             exec_timeout: Duration::from_secs(5),
+            mcp: &crate::mcp::NoMcpServers,
         };
 
         Bash.execute(&ctx, serde_json::json!({ "command": "printf 'hi\\n'" }))

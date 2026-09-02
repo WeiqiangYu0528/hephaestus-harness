@@ -28,6 +28,7 @@ import {
 } from "../runtime/store";
 import type { ApprovalDecision } from "../wire/generated/ApprovalDecision";
 import type { BlobHash } from "../wire/generated/BlobHash";
+import type { SessionId } from "../wire/generated/SessionId";
 import { ApprovalTakeover } from "./ApprovalTakeover";
 import { BuildStampBanner } from "./BuildStampBanner";
 import { Composer } from "./Composer";
@@ -189,6 +190,15 @@ export function App({ store }: AppProps): ReactElement {
       }
     },
   };
+  // subagents-plan.md Task 10 (subagents.md §10.1 item 3): the child card's "watch" control --
+  // the IDENTICAL `switch_session` `AppEvent` `sidebarHandlers`' own `onSwitch` dispatches just
+  // above (`Sidebar.tsx`'s `sidebarHandlers`), reused rather than reinvented: a child session is
+  // a real session (`SessionStore`, same file, §3's ruling), so switching to it is not a
+  // different operation from switching to any other row in the sidebar -- `switchSession`'s own
+  // unsubscribe -> `session/resume` -> `stream/subscribe` chain (`runtime/reducer.ts`) needs no
+  // new `PendingIntent` for this, and `ui/Transcript.tsx` needs no change at all to render
+  // whatever session ends up active.
+  const onWatchChild = (session: SessionId) => store.dispatch({ type: "switch_session", target: session });
 
   function decide(decision: ApprovalDecision): void {
     store.dispatch({ type: "approval_decide", decision });
@@ -294,12 +304,12 @@ export function App({ store }: AppProps): ReactElement {
                 // doc). Reuses the T16 reconnect-restart path, not a new sequence.
                 onCheckAgain={state.entry.kind === "no_provider" ? () => store.dispatch({ type: "retry_entry" }) : undefined}
               />
-              <Transcript items={state.chat.items()} imageContext={imageContext} diffContext={diffContext} />
+              <Transcript items={state.chat.items()} imageContext={imageContext} diffContext={diffContext} onWatch={onWatchChild} />
               {composer}
             </>
           ) : (
             <>
-              <Transcript items={state.chat.items()} imageContext={imageContext} diffContext={diffContext} />
+              <Transcript items={state.chat.items()} imageContext={imageContext} diffContext={diffContext} onWatch={onWatchChild} />
               {pending !== undefined ? (
                 // Task 13's ruling: the composer is not disabled beside a takeover, it is GONE --
                 // this branch is the whole enforcement of that; `Composer` is never mounted

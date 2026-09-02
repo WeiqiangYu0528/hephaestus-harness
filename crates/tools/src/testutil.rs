@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
+use crate::mcp::{CallOutcome, McpOperations, NoMcpServers, Roster};
 use crate::ops::{DirEntry, ExecOperations, ExecOutcome, ExecRequest, FileMeta, FsOperations};
 use crate::tool::ToolContext;
 
@@ -166,14 +167,37 @@ impl ExecOperations for NoExec {
 }
 
 static NO_EXEC: NoExec = NoExec;
+static NO_MCP: NoMcpServers = NoMcpServers;
 
-/// `ToolContext` over a `TempDir` with `LocalFsOperations`, `NoExec`, and a 1 s timeout.
+/// `ToolContext` over a `TempDir` with `LocalFsOperations`, `NoExec`, `NoMcpServers`, and a
+/// 1 s timeout.
 pub(crate) fn ctx<'a>(cwd: &'a Path, fs: &'a dyn FsOperations) -> ToolContext<'a> {
     ToolContext {
         cwd,
         fs,
         exec: &NO_EXEC,
         exec_timeout: Duration::from_secs(1),
+        mcp: &NO_MCP,
+    }
+}
+
+/// `ToolContext` over the given `fs`/`mcp` seams, `NoExec`, and a 1 s timeout — for a tool
+/// (`mcp_search`, `mcp_call`) whose test suite drives `McpOperations` directly instead of
+/// through the shipped `NoMcpServers` default. `cwd` is `std::env::temp_dir()`: neither proxy
+/// tool ever reads it (mcp-plan.md Task 9 — the seam is `ctx.mcp`, never `ctx.fs`), so a real
+/// per-test `TempDir` would be ceremony this helper does not need.
+pub(crate) fn ctx_with_mcp<'a>(
+    fs: &'a dyn FsOperations,
+    mcp: &'a dyn McpOperations,
+) -> ToolContext<'a> {
+    static CWD: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    let cwd = CWD.get_or_init(std::env::temp_dir);
+    ToolContext {
+        cwd,
+        fs,
+        exec: &NO_EXEC,
+        exec_timeout: Duration::from_secs(1),
+        mcp,
     }
 }
 
@@ -239,9 +263,73 @@ impl FsOperations for RecordingFs {
     }
 }
 
+/// `McpOperations` that records every `roster`/`call` invocation, in call order, and answers
+/// each with a caller-configured response — beside `RecordingFs`. Lets an `mcp_search`/
+/// `mcp_call` test (mcp-plan.md Task 9) assert exactly what the tool asked the seam for,
+/// without a real transport.
+pub(crate) struct RecordingMcp {
+    roster: Roster,
+    call_outcome: CallOutcome,
+    roster_calls: std::sync::Mutex<Vec<Option<String>>>,
+    call_calls: std::sync::Mutex<Vec<(String, String, serde_json::Value, Duration)>>,
+}
+
+impl RecordingMcp {
+    /// A fake that answers every `roster` with `roster` and every `call` with `outcome`.
+    pub(crate) fn new(roster: Roster, outcome: CallOutcome) -> Self {
+        RecordingMcp {
+            roster,
+            call_outcome: outcome,
+            roster_calls: std::sync::Mutex::new(Vec::new()),
+            call_calls: std::sync::Mutex::new(Vec::new()),
+        }
+    }
+
+    /// Every `filter` argument `roster` was called with, in call order.
+    pub(crate) fn roster_calls(&self) -> Vec<Option<String>> {
+        self.roster_calls
+            .lock()
+            .expect("RecordingMcp mutex poisoned")
+            .clone()
+    }
+
+    /// Every `(server, tool, args, timeout)` tuple `call` was invoked with, in call order.
+    pub(crate) fn call_calls(&self) -> Vec<(String, String, serde_json::Value, Duration)> {
+        self.call_calls
+            .lock()
+            .expect("RecordingMcp mutex poisoned")
+            .clone()
+    }
+}
+
+impl McpOperations for RecordingMcp {
+    fn roster(&self, filter: Option<&str>) -> Roster {
+        self.roster_calls
+            .lock()
+            .expect("RecordingMcp mutex poisoned")
+            .push(filter.map(str::to_string));
+        self.roster.clone()
+    }
+
+    fn call(
+        &self,
+        server: &str,
+        tool: &str,
+        args: serde_json::Value,
+        timeout: Duration,
+    ) -> CallOutcome {
+        self.call_calls
+            .lock()
+            .expect("RecordingMcp mutex poisoned")
+            .push((server.to_string(), tool.to_string(), args, timeout));
+        self.call_outcome.clone()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mcp::ServerEntry;
     use crate::ops::local::LocalFsOperations;
 
     #[test]
@@ -319,5 +407,57 @@ mod tests {
             timeout: Duration::from_secs(1),
         };
         assert!(NoExec.run(req).is_err());
+    }
+
+    #[test]
+    fn ctx_defaults_mcp_to_no_mcp_servers() {
+        let dir = TempDir::new("testutil-ctx-mcp-default");
+        let local = LocalFsOperations;
+        let context = ctx(dir.path(), &local);
+
+        assert_eq!(
+            context.mcp.roster(None),
+            Roster {
+                servers: Vec::new()
+            }
+        );
+    }
+
+    #[test]
+    fn recording_mcp_records_calls_in_order_and_returns_the_configured_response() {
+        let roster = Roster {
+            servers: vec![ServerEntry {
+                name: "fixture".to_string(),
+                status: hephaestus_events::McpStatus::NotConfigured,
+                tools: Vec::new(),
+            }],
+        };
+        let outcome = CallOutcome::Ok {
+            content: "ok".to_string(),
+            is_error: false,
+        };
+        let recording = RecordingMcp::new(roster.clone(), outcome.clone());
+
+        assert_eq!(recording.roster(Some("q")), roster);
+        assert_eq!(
+            recording.call(
+                "srv",
+                "tool",
+                serde_json::json!({"a": 1}),
+                Duration::from_secs(2)
+            ),
+            outcome
+        );
+
+        assert_eq!(recording.roster_calls(), vec![Some("q".to_string())]);
+        assert_eq!(
+            recording.call_calls(),
+            vec![(
+                "srv".to_string(),
+                "tool".to_string(),
+                serde_json::json!({"a": 1}),
+                Duration::from_secs(2)
+            )]
+        );
     }
 }

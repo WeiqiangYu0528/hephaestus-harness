@@ -14,6 +14,7 @@ pub mod approval;
 pub mod model_picker;
 pub mod overlay;
 pub mod session;
+pub mod skills;
 
 /// Draw the current frame — the single rendering entry point for `run` (plan Task 9) and
 /// the `TestBackend` snapshots (spec §9 layer 1). One screen (spec §5 (v2)); the session

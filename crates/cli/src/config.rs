@@ -243,6 +243,15 @@ fn env_only_config(
         // Env alone can only name ONE endpoint; named profiles exist only in a file.
         models: std::collections::BTreeMap::new(),
         timeouts: Timeouts::default(),
+        // Env alone names no `[subagents]` table — same "never invent config that wasn't
+        // written" discipline as `context_window: None` above. `Default::default()` rather
+        // than naming `SubagentConfig` directly: `hephaestus_server` does not re-export it
+        // (only `AgentConfig` itself, `core`'s boundary — `cli` may not depend on `core`
+        // directly, `scripts/check_boundaries.py`'s `ALLOWED` map), and the field's type is
+        // inferred from `AgentConfig`'s own definition, so none is needed here. Its value
+        // is `enabled: false` (core `ingredients.rs`), identical to a file with no
+        // `[subagents]` table at all (`#[serde(default)]`).
+        subagents: Default::default(),
     }
 }
 

@@ -25,6 +25,7 @@ import type { ReactElement } from "react";
 import type { AnsiLine, ChatImage, ChatItem, DiffFetchState } from "../runtime/store";
 import { escapedNoticeFor, renderAnsi, sanitize, turnNoteText } from "../runtime/store";
 import type { BlobHash } from "../wire/generated/BlobHash";
+import type { SessionId } from "../wire/generated/SessionId";
 import type { ShadowCause } from "../wire/generated/ShadowCause";
 import type { TurnId } from "../wire/generated/TurnId";
 import { DiffPanel } from "./DiffPanel";
@@ -256,8 +257,12 @@ type Renderers = { readonly [K in ChatItem["kind"]]: (item: Extract<ChatItem, { 
  *
  * `diffContext` (Task 12) is the same shape one field over: `workspace_snapshotted` is the only
  * kind that needs it, mirroring how the three image-bearing kinds are the only ones that need
- * `context`. */
-function buildRenderers(context: ImageRenderContext, diffContext: DiffRenderContext): Renderers {
+ * `context`. `onWatch` (subagents-plan.md Task 10, subagents.md §10.1 item 3) is narrower still:
+ * only `tool` needs it, and unlike the two contexts above it is a bare callback, not a lookup --
+ * `ui/App.tsx` already has one shape of it (`ui/Sidebar.tsx`'s own `onSwitch`, both wired to the
+ * identical `switch_session` `AppEvent`), so this is that same function passed one layer deeper
+ * rather than a new context object invented for a single field. */
+function buildRenderers(context: ImageRenderContext, diffContext: DiffRenderContext, onWatch: (session: SessionId) => void): Renderers {
   return {
     user: (item) => (
       <div role="listitem" data-chat-kind="user" data-echo={item.echo} className="flex flex-col items-end gap-1">
@@ -310,7 +315,7 @@ function buildRenderers(context: ImageRenderContext, diffContext: DiffRenderCont
     ),
     tool: (item) => (
       <div role="listitem">
-        <ToolCard card={item.card} />
+        <ToolCard card={item.card} onWatch={onWatch} />
       </div>
     ),
     session_start: (item) => (
@@ -405,10 +410,14 @@ export interface TranscriptProps {
    * `state.diffs`/the active session id into this narrow shape, for the same Constraint-14
    * reason as `imageContext` above. */
   readonly diffContext: DiffRenderContext;
+  /** subagents-plan.md Task 10 (subagents.md §10.1 item 3): the child row's "watch" control,
+   * dispatched by `ui/App.tsx` -- see {@link buildRenderers}'s own doc for why this is a bare
+   * callback rather than a third context object. */
+  readonly onWatch: (session: SessionId) => void;
 }
 
-export function Transcript({ items, imageContext, diffContext }: TranscriptProps): ReactElement {
-  const renderTable = buildRenderers(imageContext, diffContext);
+export function Transcript({ items, imageContext, diffContext, onWatch }: TranscriptProps): ReactElement {
+  const renderTable = buildRenderers(imageContext, diffContext, onWatch);
   return (
     <section aria-label="transcript" role="list" className="slim-scroll flex-1 overflow-y-auto bg-surface-page px-6 py-6">
       {/* The mockups' centered reading column (~700px, both themes). */}

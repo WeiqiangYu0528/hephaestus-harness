@@ -494,6 +494,43 @@ mod tests {
         assert_eq!(context.replace_generation(), 0);
     }
 
+    /// skills-plan.md Task 7 Test 4 (docs/design/skills.md §4.4, §9): `UserOrigin` is metadata
+    /// for clients, not something `project()` branches on — a `UserMessage` with
+    /// `origin: Skill` projects identically to one with `origin: Human`.
+    #[test]
+    fn skill_origin_projects_identically_to_human() {
+        let human_log = {
+            let mut log = log_with_preamble();
+            log.append(
+                Timestamp(1),
+                EventBody::Surface(SurfaceEvent::UserMessage(UserMessage {
+                    step: StepId::new(0, 0),
+                    slot: 0,
+                    origin: UserOrigin::Human,
+                    content: vec![ContentBlock::text("use the code-review skill")],
+                })),
+            )
+            .unwrap();
+            log
+        };
+        let skill_log = {
+            let mut log = log_with_preamble();
+            log.append(
+                Timestamp(1),
+                EventBody::Surface(SurfaceEvent::UserMessage(UserMessage {
+                    step: StepId::new(0, 0),
+                    slot: 0,
+                    origin: UserOrigin::Skill,
+                    content: vec![ContentBlock::text("use the code-review skill")],
+                })),
+            )
+            .unwrap();
+            log
+        };
+
+        assert_eq!(project(&human_log), project(&skill_log));
+    }
+
     #[test]
     fn journal_only_log_is_invisible() {
         let mut log = log_with_preamble();

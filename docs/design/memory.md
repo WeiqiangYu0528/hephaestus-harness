@@ -810,6 +810,49 @@ home directory it already reads inside `resolve_state_dir_from`).
 edge (`core` already depends on `tools`; `server` already depends on `core`), no new external
 dependency in any row.
 
+### 7.1 Measured, 2026-09-03 (memory-plan.md Task 9)
+
+**Every delta above held. Nothing in this table was falsified.** The measurement baseline is
+`b239ca8` — the commit carrying skills Tasks 1–6 and the todo tool, and the last commit before
+any of this item's own code — chosen rather than the 2026-09-01 pre-batch base `fbd2923` because
+this item's whole diff is post-`b239ca8`, with the single exception of
+`crates/tools/src/roots.rs`, which skills Task 2 had already landed *inside* `b239ca8` and which
+is therefore skills' line count, not this item's (memory-plan.md Task 1 was satisfied by it
+outright and wrote no code).
+
+| Measured | At `b239ca8` | In the tree | This item's delta | Whose the movement is |
+|---|---|---|---|---|
+| `events::SCHEMA_VERSION` | 4 | 5 | **0** | skills (`UserOrigin::Skill`, `SkillIndexed`, `SkillExpanded` — named in the constant's own doc comment) |
+| `protocol::PROTOCOL_VERSION` | 14 | 15 | **0** | skills (`SubmitTurn.skills` plus those events on the wire — named in the constant's own doc comment) |
+| `server::DB_SCHEMA_VERSION` | 2 | 2 | **0** | nobody; unmoved since before the batch |
+| `JournalEvent::VARIANTS` | 31 | 33 | **0** | skills (+2) |
+| `JournalEvent::NAMES` | 31 entries | 33 | **0** | skills (`"skill_indexed"`, `"skill_expanded"`) |
+| `SurfaceEvent::VARIANTS` | 5 | 5 | **0** | the one literal this item may assert, and it holds |
+| `ShadowOp::VARIANTS` | 2 | 2 | **0** | — |
+| `UserOrigin`'s arms | 5 | 6 | **0** | skills (`Skill`; §9.1 ask 3's declined `Memory` variant does not exist) |
+| `Request::METHODS` | 21 | 21 | **0** | — |
+| `Notification::METHODS` | 3 | 3 | **0** | — |
+| `Capability`'s arms | 11 | 11 | **0** | — |
+| `ErrorData::VARIANTS` | 15 | 15 | **0** | — |
+| `Response::VARIANTS` | 20 | 20 | **0** | — |
+
+**Constraint 13, the zero-lines claim, partitioned by content rather than asserted.**
+`git diff b239ca8 --stat -- crates/events crates/protocol crates/tui crates/gateway crates/vcs
+web/` is **not** empty — 30 files, 1651 insertions, 95 deletions — and every line of it is a
+sibling's. The partition is decisive rather than judgemental: across the 2685-line diff, the
+string `memory` does not appear on a single added or removed line, in any case, and neither does
+`read_memory`, `PromptLayers`, `MAX_MEMORY`, `load_instructions`, `home_dir` or
+`.hephaestus/MEMORY.md`. The only lines matching `instruction` or `home` at all are five of
+skills' own (`/home/user/.claude/skills` test fixtures, and `UserOrigin`'s TypeScript union
+gaining `"skill"`). **This item's share of those six trees is zero lines.**
+
+`git diff b239ca8 --stat -- scripts/` shows 32 added lines, all of them MCP's two rows
+(`ALLOWED["mcp"]`, `EXTERNAL["mcp"]`) with their arguments; no row this item needed was added or
+changed, so §7's boundary-map claim holds as stated. `npm --prefix web run check` was **not** run
+by the closure task — the gates belong to the batch coordinator — and the `web/` claim is
+established the stronger way regardless, by the content partition above: no wire type this item
+touches exists.
+
 **Amendments this spec requires** (applied by the plan's closure task, listed here so the cost is
 visible with the accounting):
 
@@ -872,6 +915,20 @@ visible with the accounting):
 ---
 
 ## 8. Open questions
+
+**Tally at the closure task, 2026-09-03 (memory-plan.md Task 10): fourteen open, zero closed —
+which is the pre-registered outcome, not a shortfall.** The plan closes none of them by
+construction, and four of them (Q1, Q5, Q7, Q9) it names as questions a task might be tempted to
+answer in passing and must not; none was. Two are singled out because they *cannot* be closed by
+an implementation at all — **Q5** (`MAX_INSTRUCTION_DEPTH`'s provenance: the measurement is a
+depth distribution over real repositories, and the constant ships flagged
+`PROVENANCE: NONE` as required) and **Q8** (whether consolidation ever happens: only ordinary use
+answers it) — and **saying so is the answer**, on diffs.md §10 Q5's precedent. Two more are now
+*live* rather than hypothetical, which is a change in their standing but not in their status:
+**Q9** (secret redaction) and **Q13** (a subagent writing the project's memory) both became
+reachable the moment the tool shipped. **Q11** gained a small piece of evidence in its favour:
+`Instructions::sources` exists and is populated, so an `InstructionsLoaded` event would have
+something to carry — and it still costs a `SCHEMA_VERSION` bump, so it stays open.
 
 **Q1 — A global memory file.** §3.3 declines it, and the decline is the largest thing this design
 gives up. **Revisit trigger:** the first time the maintainer wants a preference stated in one
@@ -1002,6 +1059,16 @@ skills.md §3.1's "why no walk to the worktree root" paragraph is defending agai
 > **The item is settled, not deferred: the closure task records the ruling and neither re-opens
 > nor re-argues it.**
 
+**Verified at the closure task, 2026-09-03 (memory-plan.md Task 10).** The ruling is *landed*, not
+merely recorded: `tools::roots::project_root` exists (`crates/tools/src/roots.rs`, written by
+skills-plan.md Task 2, which satisfied this plan's Task 1 outright), `core::instructions`'s
+`resolve_for_cwd` calls it rather than duplicating the walk
+(`crates/core/src/instructions.rs:152`), and skills' project-scoped roots hang off the same
+function with a test that says so by name
+(`crates/core/src/skills/discover.rs::project_roots_hang_off_project_root_not_raw_cwd`).
+`.hephaestus/` therefore names one directory, resolved one way, from exactly one implementation.
+**Closed.**
+
 **Ask 2 — adopt skills' §4.4 first-turn slot ordering, with memory injections before the
 catalog. → DECLINED, in a way that costs skills nothing and simplifies its table.**
 
@@ -1058,9 +1125,15 @@ flush*" and says "*memory.md owns what a flush writes and where*". Answered:
 > remembered. The seam being already installed is exactly why this is cheap to change later, and
 > naming it now was the right call — this spec simply is not its first consumer.
 
-Consequently **compaction.md §8.7's Note 1 is wrong about one of its three names**: "*todo and
+Consequently **compaction.md §8.7's Note 1 was wrong about one of its three names**: "*todo and
 skills and memory all consume `CompactionHooks`*" holds for todo and skills and not for memory.
 Raised, not patched — compaction.md is not this spec's file.
+
+> **Verified fixed at the closure task, 2026-09-03 (memory-plan.md Task 10).** compaction lands
+> first, so by the time this was checked the note already read "*todo and skills — **and only
+> those two** — consume `CompactionHooks`*", with memory named as the reason the `before` half is
+> not shipped at all (`docs/design/compaction.md:1349-1356`). Nothing was outstanding and nothing
+> was rewritten from this spec: the landing order held, and the verification is the result.
 
 **2. The `Preamble` sentence in compaction.md §8.3, read carefully, is not a prohibition on this
 spec.** §8.3 says of skills that "*putting skills there would break cache-prefix stability

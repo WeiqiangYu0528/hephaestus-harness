@@ -1,6 +1,10 @@
 # Web client UI redesign — Claude Dark + Classical twin
 
 Status: **approved 2026-08-30** (maintainer ruling, this file is the plan of record).
+
+**Visual identity superseded 2026-09-03 by [ui-product-pass.md](ui-product-pass.md); the
+architecture section below (one token layer themed twice, no raw hex) remains binding.**
+
 Ruling: the web client's visual identity is **Claude Dark** (dark, default) with
 **Classical** as its **light twin**. Both source systems live in the repo root, dropped in
 by the maintainer: `Claude Dark Design System/` and `Classical/`. Their `readme.md` +

@@ -129,29 +129,44 @@ pub use view::*;
 /// `Request` nor `Notification` gains a variant here. One bump, not two — this item adds no
 /// protocol method (todo.md §6.1), unlike diffs, whose event half and method half landed in
 /// separate commits and paid two.
-pub const PROTOCOL_VERSION: u32 = 14;
+///
+/// 14 -> 15 (skills-plan.md Task 10, docs/design/skills.md §7.1/§7.2/§7.3, Global Constraint
+/// 17): `Request::SubmitTurn` gains `skills: Vec<SkillInvocation>`, and `UserOrigin::Skill` +
+/// `JournalEvent::SkillIndexed`/`SkillExpanded` ride the wire inside `EventBody`
+/// (`Notification::Event`, `Request::SubmitTurn`'s log, `stream/event`) the same way
+/// `TodoUpdated` did at 13 -> 14. One bump for "the event + the field" commit (skills.md §7.3's
+/// table); the second predicted commit, "the method" (`skill/list`, `Capability::Skills`,
+/// `Response::Skills`, two `ErrorData` variants), is a separate later bump, not this one — per
+/// Global Constraint 17, never bumped ahead of the change that needs it. There is deliberately
+/// no `skill/invoke` (Ruling S13): the skills and the human's message are one submission, one
+/// turn, one atomic validation.
+pub const PROTOCOL_VERSION: u32 = 15;
 
 #[cfg(test)]
 mod tests {
     /// `PROTOCOL_VERSION` is a wire fact, not an implementation detail, but Global Constraint
-    /// 17 (todo-plan.md) forbids asserting it as a bare literal — the same discipline Global
-    /// Constraint 23 (compaction-plan.md) established for the bump before this one: several
-    /// sibling capabilities are specified concurrently with this one and land in an endorsed
-    /// order this crate must not encode as arithmetic. `before` is the value this constant
-    /// carried immediately before todo-plan.md Task 1 landed, captured here in the same commit
-    /// that bumps it — not remembered from an earlier spec — so this test asserts the DELTA
-    /// (exactly one bump, for the reasons in `PROTOCOL_VERSION`'s own doc comment) rather than
-    /// an absolute post-bump number.
+    /// 17 (todo-plan.md, skills-plan.md) forbids asserting it as a bare literal — the same
+    /// discipline Global Constraint 23 (compaction-plan.md) established for the bump before
+    /// this one: several sibling capabilities are specified concurrently with this one and land
+    /// in an endorsed order this crate must not encode as arithmetic. `before` is the value
+    /// this constant carried immediately before skills-plan.md Task 10 landed — todo-plan.md
+    /// Task 1's own result, captured here in the same commit that bumps it, not remembered from
+    /// an earlier spec — so this test asserts the DELTA (exactly one bump, for the reasons in
+    /// `PROTOCOL_VERSION`'s own doc comment) rather than an absolute post-bump number. Task 11
+    /// ("the method": `skill/list`, `Capability::Skills`, `Response::Skills`, two `ErrorData`
+    /// variants) takes it +1 again in a separate later commit — not asserted here, since Global
+    /// Constraint 17 forbids bumping ahead of the change that needs it.
     #[test]
-    fn protocol_version_bumped_by_exactly_one_for_todo() {
-        let before = 13;
+    fn protocol_version_bumped_by_exactly_one_for_skills_field() {
+        let before = 14;
         assert_eq!(
             crate::PROTOCOL_VERSION,
             before + 1,
-            "todo-plan.md Task 1 (docs/design/todo.md §7) is a single one-bump commit: \
-             JournalEvent::TodoUpdated rides the wire inside EventBody, and this item adds no \
-             protocol method (todo.md §6.1), so the vocabulary commit is the only one that \
-             changes the wire"
+            "skills-plan.md Task 10 (docs/design/skills.md §7.3) is a single one-bump commit: \
+             Request::SubmitTurn gains `skills: Vec<SkillInvocation>`, and UserOrigin::Skill / \
+             JournalEvent::SkillIndexed / JournalEvent::SkillExpanded ride the wire inside \
+             EventBody, so the event-vocabulary-plus-field commit is the only one that changes \
+             the wire here -- the method half (skill/list) is a separate later bump"
         );
     }
 }

@@ -1,0 +1,12 @@
+[package]
+name = "hephaestus-mcp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+hephaestus-events.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+ureq = "3.4"

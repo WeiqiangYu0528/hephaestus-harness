@@ -18,25 +18,38 @@
 //! `None`), so every existing `handle` test in this module stays exactly as pure as this doc's
 //! first paragraph claims. Only [`RediscoveringNoProviders`], `cli`'s production no-config
 //! ingredients, overrides it.
+//!
+//! **A second exception, 2026-09-02 (docs/design/skills.md §5.2, Ruling S10):** skill
+//! resolution on `session/create` and `turn/submit` reads the skill roots off disk — a
+//! `SKILL.md` scan and, on invocation, a body read — through `AgentIngredients::skills`, the
+//! one other call site in this file that may touch a filesystem. It runs only when a session's
+//! cwd needs scanning for its catalog or a submission names skills to resolve (a build that
+//! serves no skills, or a submission with an empty `skills` list, touches nothing new), and
+//! every ingredients type in this file's own tests — [`NoProvidersConfigured`],
+//! [`RediscoveringNoProviders`], [`EchoIngredients`] and every `#[cfg(test)]` double — keeps
+//! the trait's default `skills` (a no-op, `None`), so every existing `handle` test in this
+//! module stays exactly as pure as this doc's first paragraph claims. Only [`LiveSkillSource`],
+//! via [`LiveIngredients`], overrides it.
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::Arc;
 
 use base64::Engine as _;
 use hephaestus_events::VcsStatus;
 use hephaestus_events::{
     BlobBytes, BlobHash, BlobSource, CompactionStrategy, ContentBlock, Event, EventBody, EventLog,
-    JournalEvent, MetricSample, Seq, SessionId, ShadowReplacement, StepId, SurfaceEvent,
-    SurfaceRange, SystemPrompt, Timestamp, ToolCallId, ToolOutcome, TurnId, TurnTrigger,
-    UserMessage, UserOrigin, todo_reinjection,
+    JournalEvent, MetricSample, ScannedRootRecord, Seq, SessionId, ShadowReplacement, SkillRecord,
+    SkillSkipRecord, StepId, SurfaceEvent, SurfaceRange, SystemPrompt, Timestamp, ToolCallId,
+    ToolOutcome, TurnId, TurnTrigger, UserMessage, UserOrigin, todo_reinjection,
 };
 use hephaestus_protocol::{
     Capabilities, Capability, ClientMessage, ContextView, ErrorData, EventDraft,
     JsonRpcNotification, JsonRpcResponse, JsonRpcVersion, ModelProfileView, NoSnapshotReason,
     Notification, Outcome, PROTOCOL_VERSION, RepairAction, Request, RequestId, Response, RpcError,
-    ServerMessage, SessionErrorKind, VersionKind,
+    ServerMessage, SessionErrorKind, SkillInvocation, VersionKind,
 };
 // `HiddenFilter` is named directly only inside this module's own tests (fixture literals for
 // `Request::ListSessions { hidden, .. }`) — production code just threads the `hidden` field
@@ -47,9 +60,10 @@ use hephaestus_protocol::HiddenFilter;
 
 use hephaestus_core::{
     Agent, AgentConfig, AllowlistPolicy, Approver, CacheObservation, DenyingApprover, Dialect,
-    EventSink, Policy, PrefixWitness, Provider, ProviderError, ProviderEvent, ProviderStream,
-    RequestParams, SessionConfig, ShapedRequest, ShapingDiagnostics, SinkError, StorageFailure,
-    Tool, Transport, Usage, discover_config, discovery_transport,
+    EventSink, FsOperations, Policy, PrefixWitness, PreludeInjection, Provider, ProviderError,
+    ProviderEvent, ProviderStream, ReadOutcome, RequestParams, SessionConfig, ShapedRequest,
+    ShapingDiagnostics, SinkError, Skill, SkillIndex, StorageFailure, Tool, Transport, Usage,
+    discover_config, discovery_transport, expand, render_catalog,
 };
 // `RecordingApprover` is now purely a test double: the production seam (`EchoIngredients`)
 // wires `DenyingApprover` (core spec §3.2/§6, amendment 98514da). Only `EmptyResponseIngredients`
@@ -79,6 +93,26 @@ use crate::subscriptions::{ConnectionId, Subscriptions};
 // consistency). `dispatch_submit_turn` calls `hephaestus_vcs::capture`/`hephaestus_vcs::manifest`
 // fully qualified; only the `Stage` variants it names (`Baseline`/`Head`) are worth a `use`.
 use hephaestus_vcs::Stage as VcsStage;
+
+/// Resolves and reads skills for a submission — the injectable production seam behind
+/// [`AgentIngredients::skills`] (docs/design/skills.md §5.2, Ruling S10). The two halves are
+/// deliberately not one cached scan: `index` is what a fresh `session/create` catalog and a
+/// fresh `turn/submit` resolution both call, and `read_body` is the live-invocation half — a
+/// skill's body is read off disk fresh, per invocation, never cached from the scan that found
+/// it (skills.md §4.5's frozen-catalog-but-live-invocation split, Global Constraint 19,
+/// docs/plans/skills-plan.md).
+pub trait SkillSource: Send + Sync {
+    /// Scans the ranked skill roots reachable from `cwd` and returns the resulting index.
+    /// Every call is a fresh scan — this trait carries no cached-index state of its own, by
+    /// design (skills.md §4.5; a cache here would silently collapse the frozen/live split into
+    /// one resolution).
+    fn index(&self, cwd: &Path) -> SkillIndex;
+
+    /// Reads `skill`'s `SKILL.md` fresh off disk. `Absent`/`TooLarge`/`Unreadable` are honest
+    /// values, not errors (Global Constraint 12) — the caller (`turn/submit`'s resolution step,
+    /// skills-plan.md Task 10) turns an unhappy `ReadOutcome` into `ErrorData::SkillUnreadable`.
+    fn read_body(&self, skill: &Skill) -> ReadOutcome;
+}
 
 /// What `Server` needs to build a `core::Agent` for one session, beyond the sink/clock dispatch
 /// supplies per call (core-crate.md §3.2's "Providers"/"Tool operations" seams).
@@ -138,6 +172,50 @@ pub trait AgentIngredients: Send + Sync {
     /// "no IO" testing story (this file's module doc) is unaffected everywhere except that one
     /// production type.
     fn rediscover(&self) -> Option<Box<dyn AgentIngredients>> {
+        None
+    }
+
+    /// Resolves and expands skills for a submission. Default: none — this build serves no
+    /// skills, and `turn/submit` with a non-empty `skills` list answers
+    /// `ErrorData::UnknownSkill`.
+    ///
+    /// Every ingredients type in this file's own tests, and [`NoProvidersConfigured`],
+    /// [`RediscoveringNoProviders`] and [`EchoIngredients`] themselves, keep this default, so
+    /// `Server::handle`'s documented "no IO" testing story (this module's doc) is unaffected
+    /// everywhere except the one production type ([`LiveSkillSource`], via
+    /// [`LiveIngredients`]) that overrides it.
+    fn skills(&self) -> Option<&dyn SkillSource> {
+        None
+    }
+
+    /// **The one read site** for a session's tool list (mcp-plan.md Task 11, subagents.md
+    /// §8.4(a), Global Constraint 24): both `finish_create_session` (the `Preamble`) and
+    /// [`AgentIngredients::build`]'s own callers must answer this question the SAME way, or a
+    /// tool the `Preamble` never announced could still run (or vice versa) — the exact drift
+    /// Constraint 24 exists to close. Default: `hephaestus_core::catalog()`, the unconditional
+    /// built-ins, unchanged from what every session got before this method existed. Overridden
+    /// by [`LiveIngredients`] to append the MCP proxy pair
+    /// (`hephaestus_core::catalog_with`/`CatalogFeatures`) when servers are configured — see
+    /// its own doc comment. A later task ([subagents-plan.md](../../../docs/plans/subagents-plan.md)
+    /// Task 6, per mcp-plan.md Task 11's own note) EXTENDS that override with `task` rather than
+    /// replacing it; the two conditions (MCP configured, subagents enabled) are independent and
+    /// this method is declared once, here.
+    fn catalog(&self) -> Vec<Box<dyn Tool>> {
+        hephaestus_core::catalog()
+    }
+
+    /// The live MCP seam for this build: the `McpOperations` adapter (wired into `core::Agent`
+    /// via `Agent::set_mcp`) and the pin store (wrapped into a `PinningPolicy`), when servers
+    /// are configured. Default: `None` — every ingredients type in this file's own tests, and
+    /// every production type but [`LiveIngredients`] with `.mcp.json` configured, keeps this
+    /// default, so `dispatch_submit_turn`'s existing policy/tool-building path for every OTHER
+    /// build is untouched by this task (mcp-plan.md Task 11).
+    fn mcp(
+        &self,
+    ) -> Option<(
+        Arc<dyn hephaestus_core::McpOperations>,
+        Arc<crate::mcp_pins::PinStore>,
+    )> {
         None
     }
 }
@@ -219,18 +297,35 @@ pub struct RediscoveringNoProviders {
     /// [`discovery_transport`] in production; a scripted fixture in tests, mirroring
     /// `core::discovery`'s own `FakeTransport`.
     transport: Box<dyn Transport + Send + Sync>,
+    /// memory-plan Task 4: the same injected home directory `Server::home_dir` carries, so a
+    /// `LiveIngredients` built lazily inside [`rediscover`](AgentIngredients::rediscover) (a
+    /// provider appearing AFTER startup) gets the same global-root wiring a `LiveIngredients`
+    /// built at startup would have. `None` from [`RediscoveringNoProviders::new`] — set via
+    /// [`RediscoveringNoProviders::with_home_dir`], mirroring `Server::with_home_dir`'s own
+    /// "constructor stays IO-free, a setter carries the injected value" shape.
+    home: Option<PathBuf>,
 }
 
 impl RediscoveringNoProviders {
     /// The production build: the real environment and a real short-timeout discovery
     /// transport — the same thin real-IO wrapper shape as `cli::config::load` over
     /// `load_with_env` (this crate has no direct `env`/`Transport` access of its own to wrap
-    /// otherwise; `hephaestus_core::discover_config` is the injectable core it wraps).
+    /// otherwise; `hephaestus_core::discover_config` is the injectable core it wraps). No home
+    /// directory — see [`RediscoveringNoProviders::with_home_dir`].
     pub fn new() -> Self {
         RediscoveringNoProviders {
             env: Box::new(|key| std::env::var(key).ok()),
             transport: Box::new(discovery_transport()),
+            home: None,
         }
+    }
+
+    /// Injects the home directory `rediscover` should pass on to any `LiveIngredients` it
+    /// builds later (memory-plan Task 4) — `cli::server_for` calls this with the same
+    /// `$HOME`-derived value it hands `Server::with_home_dir`, when one was resolved.
+    pub fn with_home_dir(mut self, dir: PathBuf) -> Self {
+        self.home = Some(dir);
+        self
     }
 
     /// Test/injection constructor — the same injectable-env/`Transport` seam
@@ -240,7 +335,11 @@ impl RediscoveringNoProviders {
     /// this is not re-exported for production use).
     #[cfg(test)]
     fn with_env_and_transport(env: EnvLookup, transport: Box<dyn Transport + Send + Sync>) -> Self {
-        RediscoveringNoProviders { env, transport }
+        RediscoveringNoProviders {
+            env,
+            transport,
+            home: None,
+        }
     }
 }
 
@@ -284,7 +383,9 @@ impl AgentIngredients for RediscoveringNoProviders {
     /// already prints to stderr before any client could be connected to hear about it.
     fn rediscover(&self) -> Option<Box<dyn AgentIngredients>> {
         let (cfg, _warnings) = discover_config(self.env.as_ref(), self.transport.as_ref());
-        cfg.map(|cfg| Box::new(LiveIngredients::new(cfg)) as Box<dyn AgentIngredients>)
+        cfg.map(|cfg| {
+            Box::new(LiveIngredients::new(cfg, self.home.clone())) as Box<dyn AgentIngredients>
+        })
     }
 }
 
@@ -405,6 +506,49 @@ impl AgentIngredients for EchoIngredients {
     }
 }
 
+/// The injectable production [`SkillSource`] (skills.md §5.2's guard 4): every read runs
+/// through the same `&dyn FsOperations` seam production tools already use
+/// (`crates/tools/src/ops/mod.rs`), so the whole seam — `index` and `read_body` alike — is
+/// provable with a fake `FsOperations` in a unit test, without touching a real filesystem at
+/// all (`core` names no `std::fs`, Global Constraint 4).
+pub struct LiveSkillSource {
+    fs: Box<dyn FsOperations>,
+    // memory-plan Task 4: threaded in from `LiveIngredients::new`'s own `home` parameter, which
+    // `cli` supplies from the injected `Server::home_dir` (`Server::with_home_dir`) — the same
+    // value, one seam. `None` whenever no home was injected (`hephaestus_core::instructions::
+    // RootChain`'s own doc — `home: None` yields the three project roots, not an error), which
+    // is every test double in this file that doesn't construct one explicitly.
+    home: Option<PathBuf>,
+}
+
+impl LiveSkillSource {
+    /// Wraps `fs` (production: [`LocalFsOperations`]) and `home`. No IO happens here — like
+    /// every other `AgentIngredients` constructor in this file, construction is lazy; nothing
+    /// touches the filesystem until [`SkillSource::index`] or [`SkillSource::read_body`] is
+    /// actually called.
+    pub fn new(fs: Box<dyn FsOperations>, home: Option<PathBuf>) -> Self {
+        LiveSkillSource { fs, home }
+    }
+}
+
+impl SkillSource for LiveSkillSource {
+    fn index(&self, cwd: &Path) -> SkillIndex {
+        hephaestus_core::skills::discover(self.fs.as_ref(), cwd, self.home.as_deref())
+    }
+
+    fn read_body(&self, skill: &Skill) -> ReadOutcome {
+        // The same generous outer cap `core::skills::discover` reads a `SKILL.md` with (its
+        // own doc, `crates/core/src/skills/discover.rs`): `SKILL_BODY_MAX_BYTES` bounds the
+        // body *after* the frontmatter fence, not the whole file, so the raw read is capped at
+        // the sum of the two constants — generous enough that no legitimately-sized skill is
+        // truncated before a caller can compute the real, field-scoped byte count
+        // `ErrorData::SkillUnreadable` needs. Reused, not reinvented, per skills-plan.md Task 9.
+        let read_cap = hephaestus_core::config::SKILL_BODY_MAX_BYTES
+            .saturating_add(hephaestus_core::config::SKILL_DESCRIPTION_MAX_BYTES);
+        hephaestus_core::read_text(self.fs.as_ref(), &skill.path.join("SKILL.md"), read_cap)
+    }
+}
+
 /// A real `AgentIngredients` backed by a dialect provider, built from an `AgentConfig`
 /// (provider-wiring spec §3.4, plan Task 3). Holds only the config; `build` delegates entirely
 /// to [`hephaestus_core::build_agent_parts`], which owns all dialect knowledge (spec §3.2/§3.3)
@@ -415,13 +559,61 @@ impl AgentIngredients for EchoIngredients {
 /// without ever naming a `core` type of its own.
 pub struct LiveIngredients {
     config: AgentConfig,
+    skill_source: LiveSkillSource,
+    /// `None` until [`LiveIngredients::with_mcp`] wires a configured `.mcp.json` (mcp-plan.md
+    /// Task 11) — the identical "off path is untouched" shape `skill_source`'s own
+    /// `AgentIngredients::skills` override already uses.
+    mcp: Option<McpBundle>,
+}
+
+/// One live MCP pool, shared by its [`McpAdapter`](crate::mcp_ops::McpAdapter) wrapper and its
+/// [`PinStore`](crate::mcp_pins::PinStore) wrapper — never two `Pool`s for one configured set of
+/// servers (mcp.md §5.1's "one pool per daemon"). Both `ops` and `pins` are `Arc`s so
+/// [`AgentIngredients::mcp`]'s per-call clone is cheap and carries no borrow of `self`.
+struct McpBundle {
+    ops: Arc<dyn hephaestus_core::McpOperations>,
+    pins: Arc<crate::mcp_pins::PinStore>,
 }
 
 impl LiveIngredients {
-    /// Wraps `config`. No IO happens here — like `build_agent_parts` itself, construction is
-    /// lazy: nothing touches the network until a real turn calls `Provider::stream`.
-    pub fn new(config: AgentConfig) -> Self {
-        LiveIngredients { config }
+    /// Wraps `config` and `home` (memory-plan Task 4: `cli` passes the same `$HOME`-derived
+    /// value it also hands to `Server::with_home_dir`, so the preamble's project-instruction
+    /// chain and `LiveSkillSource`'s root chain agree on one home directory). No IO happens
+    /// here — like `build_agent_parts` itself, construction is lazy: nothing touches the
+    /// network until a real turn calls `Provider::stream`, and nothing touches the filesystem
+    /// until a `skill/list` or a skill-bearing `turn/submit` actually calls into
+    /// [`LiveSkillSource`].
+    pub fn new(config: AgentConfig, home: Option<PathBuf>) -> Self {
+        LiveIngredients {
+            config,
+            skill_source: LiveSkillSource::new(Box::new(hephaestus_core::LocalFsOperations), home),
+            mcp: None,
+        }
+    }
+
+    /// Wires a live MCP pool over `mcp_config` (mcp-plan.md Task 11; loaded by `cli` in
+    /// Task 12 — for now a setter, not a `new` parameter, mirroring `set_controls`'s own
+    /// recorded reason: every existing `LiveIngredients::new` call site compiles unchanged and
+    /// keeps building the base catalog with no MCP approvals wired). `pin_path` is the resolved
+    /// `$HEPH_STATE_DIR/mcp-approvals.json` (`cli`'s to resolve, mcp.md §6.4 — this crate never
+    /// resolves `$HEPH_STATE_DIR` itself).
+    ///
+    /// Builds exactly ONE `Arc<Pool>` and shares it between the `McpOperations` adapter and the
+    /// pin store (mcp.md §5.1) — never two. Fallible: [`PinStore::open`](crate::mcp_pins::PinStore::open)
+    /// does real file I/O (mode/ownership verification, `create_new`), so this cannot be the
+    /// infallible `-> Self` shape `with_home_dir`/`with_mcp_approvals` use.
+    pub fn with_mcp(
+        mut self,
+        mcp_config: hephaestus_mcp::config::Config,
+        pin_path: PathBuf,
+    ) -> Result<Self, crate::mcp_pins::PinStoreError> {
+        let servers = mcp_config.servers.clone();
+        let pool = Arc::new(hephaestus_mcp::pool::Pool::new(mcp_config));
+        let ops: Arc<dyn hephaestus_core::McpOperations> =
+            Arc::new(crate::mcp_ops::McpAdapter::new(Arc::clone(&pool)));
+        let pins = Arc::new(crate::mcp_pins::PinStore::open(pin_path, pool, servers)?);
+        self.mcp = Some(McpBundle { ops, pins });
+        Ok(self)
     }
 }
 
@@ -440,7 +632,24 @@ impl AgentIngredients for LiveIngredients {
         ),
         String,
     > {
-        hephaestus_core::build_agent_parts(&self.config, cwd, model)
+        let (providers, mut tools, policy, approver, cfg) =
+            hephaestus_core::build_agent_parts(&self.config, cwd, model)?;
+        // mcp-plan.md Task 11: appends the MCP proxy pair last, through the SAME
+        // `catalog_with`/`CatalogFeatures` builder `catalog()` (below) uses — never a second,
+        // hand-rolled append of `mcp_search`/`mcp_call` — so this list and `catalog()`'s answer
+        // are provably the same tail, whatever `build_agent_parts` already put ahead of it
+        // (the base built-ins, plus `task` once subagents-plan.md Task 6 extends
+        // `build_agent_parts` the identical way). `catalog()`'s own length is base-only and
+        // cheap (every tool struct is a zero-field unit type, `catalog.rs`'s own doc) — called
+        // here purely to find where the tail starts, never to rebuild the list this function
+        // already has.
+        if self.mcp.is_some() {
+            let mut with_mcp =
+                hephaestus_core::catalog_with(hephaestus_core::CatalogFeatures { mcp: true });
+            let mcp_tail = with_mcp.split_off(hephaestus_core::catalog().len());
+            tools.extend(mcp_tail);
+        }
+        Ok((providers, tools, policy, approver, cfg))
     }
 
     /// The default `[provider]` profile first, named by its own model tag (the natural
@@ -457,6 +666,136 @@ impl AgentIngredients for LiveIngredients {
         }
         roster
     }
+
+    /// The one override in this file (skills.md §5.2's guard 1/3 — the census test below
+    /// proves it is the only one): the production [`LiveSkillSource`], over
+    /// [`LocalFsOperations`].
+    fn skills(&self) -> Option<&dyn SkillSource> {
+        Some(&self.skill_source)
+    }
+
+    /// mcp-plan.md Task 11: the base catalog when no `.mcp.json` is configured — byte-identical
+    /// to every session's `Preamble` before this method existed — or the base catalog plus the
+    /// MCP proxy pair, appended last, when it is. Reuses `hephaestus_core::catalog_with`
+    /// directly rather than re-deriving `build`'s own tail-append (above): both answer the
+    /// identical question ("this build's tool list") from the identical builder, which is the
+    /// whole property Constraint 24 exists to guarantee.
+    fn catalog(&self) -> Vec<Box<dyn Tool>> {
+        if self.mcp.is_some() {
+            hephaestus_core::catalog_with(hephaestus_core::CatalogFeatures { mcp: true })
+        } else {
+            hephaestus_core::catalog()
+        }
+    }
+
+    /// The one override in this file: `Some` exactly when [`LiveIngredients::with_mcp`] wired a
+    /// pool, `None` (the trait's own default) otherwise — every other `AgentIngredients` impl
+    /// in this file, `LiveIngredients` itself with no `.mcp.json`, and every existing test
+    /// double, keep answering `None`, so `dispatch_submit_turn`'s MCP-specific wiring below
+    /// never runs for them.
+    fn mcp(
+        &self,
+    ) -> Option<(
+        Arc<dyn hephaestus_core::McpOperations>,
+        Arc<crate::mcp_pins::PinStore>,
+    )> {
+        self.mcp
+            .as_ref()
+            .map(|bundle| (Arc::clone(&bundle.ops), Arc::clone(&bundle.pins)))
+    }
+}
+
+/// Builds `JournalEvent::SkillIndexed`'s `EventDraft` from one `session/create`-time scan
+/// (skills-plan.md Task 10, docs/design/skills.md §8.2's verbatim field list). Re-reads each
+/// LISTED skill's `SKILL.md` once more, through `source.read_body`, purely to compute its
+/// SHA-256/byte count for `SkillRecord` — `core::skills::Skill` deliberately carries neither
+/// (`discover.rs`'s own doc: a skill's body is read fresh, per invocation, never cached from the
+/// scan that found it), so this is the one place `server` pays that second read, and only for
+/// skills that were actually listed, only once, at session start.
+fn skill_indexed_draft(
+    now: Timestamp,
+    index: &SkillIndex,
+    catalog: Option<&str>,
+    source: &dyn SkillSource,
+) -> EventDraft {
+    let roots: Vec<ScannedRootRecord> = index
+        .roots_scanned
+        .iter()
+        .map(|root| ScannedRootRecord {
+            rank: root.root.rank(),
+            path: root.path.display().to_string(),
+            exists: root.exists,
+            entries_seen: u32::try_from(root.entries_seen).unwrap_or(u32::MAX),
+            truncated: root.truncated,
+        })
+        .collect();
+
+    let listed: Vec<SkillRecord> = index
+        .listed
+        .iter()
+        .map(|skill| {
+            let (sha256, bytes) = match source.read_body(skill) {
+                ReadOutcome::Present(text) => (
+                    hex_sha256(text.as_bytes()),
+                    u32::try_from(text.len()).unwrap_or(u32::MAX),
+                ),
+                // A race between the scan above and this second read (the file changed or
+                // vanished in between) — honestly recorded as an empty read rather than failing
+                // the whole `session/create` over a provenance field. Untested: the same
+                // "acknowledged imprecision" `discover.rs`'s own doc names for its outer read
+                // cap.
+                ReadOutcome::Absent
+                | ReadOutcome::TooLarge { .. }
+                | ReadOutcome::Unreadable { .. } => (hex_sha256(&[]), 0),
+            };
+            SkillRecord {
+                name: skill.name.clone(),
+                root_rank: skill.root.rank(),
+                path: skill.path.display().to_string(),
+                sha256,
+                bytes,
+            }
+        })
+        .collect();
+
+    let skipped: Vec<SkillSkipRecord> = index
+        .skipped
+        .iter()
+        .map(|skip| SkillSkipRecord {
+            dirname: skip.name.clone(),
+            root_rank: skip.root.rank(),
+            path: skip.path.display().to_string(),
+            reason: hephaestus_core::reason_label(&skip.reason).to_string(),
+        })
+        .collect();
+
+    // skills.md §8.2's `catalog_digest`: SHA-256 of the rendered catalog text — of the empty
+    // string when the index was empty and nothing was rendered at all, which is honestly what
+    // an empty catalog's own digest describes (`JournalEvent::SkillIndexed::catalog_digest`'s
+    // own doc).
+    let catalog_digest = hex_sha256(catalog.unwrap_or("").as_bytes());
+
+    EventDraft {
+        at: now,
+        body: EventBody::Journal(JournalEvent::SkillIndexed {
+            roots,
+            listed,
+            skipped,
+            catalog_digest,
+            // The catalog `UserMessage` itself is appended at the first `turn/submit`, not
+            // here (skills.md §4.4) — always `false` at THIS event's mint time.
+            catalog_appended: false,
+        }),
+    }
+}
+
+/// SHA-256 of `bytes`, lower-case hex — the same convention `blob.rs`'s content-addressing
+/// already uses (`sha2` is already a `server` dependency for that reason, `Cargo.toml`'s own
+/// comment).
+fn hex_sha256(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(bytes);
+    digest.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 /// Builds one [`ModelProfileView`] from a `core::ProviderProfile`, by hand — never a
@@ -755,6 +1094,14 @@ pub struct Server {
     /// control frames, `DenyingApprover` stays the served-path approver, and the capability
     /// gate keeps refusing the `Steering`/`Approvals` methods honestly.
     controls: Option<ControlInbox>,
+    /// The user's home directory, injected rather than read (Global Constraint 6), from which
+    /// the global root `~/.config/hephaestus/` is derived (memory.md §2.3, skills.md §3.1 rank
+    /// 3). `None` on every constructor below — no IO in a constructor, and every existing
+    /// construction site, and every test, gets exactly today's behavior: the instruction chain
+    /// simply starts at the project root, which is honest rather than degraded. Set once, after
+    /// construction, by [`Server::with_home_dir`] — the same "constructor stays IO-free, a
+    /// setter carries the injected value" shape as `workspace`/`build_id` just below.
+    home_dir: Option<PathBuf>,
     /// A bare server's own persistent inbound channel (Ruling A1; plan Task 4, spec Amendment
     /// 3) — the twin of what `ControlInbox` retains for a controls-bearing server. Every
     /// `Server` owns exactly one inbound channel for its whole life; only WHERE it lives
@@ -807,6 +1154,7 @@ impl Server {
             ingredients: Box::new(NoProvidersConfigured),
             clock: Box::new(CoreSystemClock),
             controls: None,
+            home_dir: None,
             bare_inbound: Some(InboundChannel::new()),
             local_writer: None,
             workspace: None,
@@ -830,6 +1178,7 @@ impl Server {
             ingredients,
             clock,
             controls: None,
+            home_dir: None,
             bare_inbound: Some(InboundChannel::new()),
             local_writer: None,
             workspace: None,
@@ -861,12 +1210,27 @@ impl Server {
             ingredients,
             clock,
             controls: Some(ControlInbox::new(Capabilities::v1_with_controls())),
+            home_dir: None,
             bare_inbound: None,
             local_writer: None,
             workspace: None,
             reported_protocol_version: PROTOCOL_VERSION,
             build_id: None,
         }
+    }
+
+    /// The user's home directory, injected rather than read (Global Constraint 6), from which
+    /// the global root `~/.config/hephaestus/` is derived (memory.md §2.3, skills.md §3.1 rank
+    /// 3). `None` — every existing construction site, and every test — means no global layer,
+    /// which is honest rather than degraded: the chain simply starts at the project root.
+    /// Shared with skills: `resolve_for_cwd(fs, cwd, home, leaf)` takes the same value. A
+    /// setter, not a constructor parameter (mirroring `set_workspace`/`set_build_id` just
+    /// below), so every existing `Server::new`/`with_ingredients`/`with_controls` call site
+    /// keeps compiling unchanged — `cli` is the only caller expected to reach for this, once,
+    /// right after construction, with the `$HOME` read it already has.
+    pub fn with_home_dir(mut self, dir: PathBuf) -> Self {
+        self.home_dir = Some(dir);
+        self
     }
 
     /// The daemon's project directory as a `String`, for `Response::Initialized.workspace`
@@ -1496,9 +1860,11 @@ impl Server {
                 ))
             }
 
-            Request::SubmitTurn { session, content } => {
-                self.dispatch_submit_turn(id, session, content, emit)
-            }
+            Request::SubmitTurn {
+                session,
+                content,
+                skills,
+            } => self.dispatch_submit_turn(id, session, content, skills, emit),
 
             // The idle control-frame rows of spec §6.4.4's validation table (server-split-plan
             // Task 5). A control frame reaching `route` means NO turn is running: mid-turn
@@ -1719,14 +2085,42 @@ impl Server {
         cwd: &str,
         emit: &mut dyn FnMut(ServerMessage),
     ) {
-        let tools = hephaestus_core::catalog();
-        let project_instructions = hephaestus_core::read_project_instructions(
+        // mcp-plan.md Task 11 (subagents.md §8.4(a), Global Constraint 24): the ONE read site
+        // for a session's tool list is `AgentIngredients::catalog()`, not the free function —
+        // `self.ingredients.build()`'s own tool list (used at `turn/submit`) answers the
+        // identical question through the identical builder (`LiveIngredients::build`'s own
+        // comment), so the `Preamble` authored below and the tools an `Agent` is actually built
+        // with can never drift apart.
+        let tools = self.ingredients.catalog();
+        // memory-plan Task 4: `load_instructions` supersedes `read_project_instructions` here —
+        // same `&dyn FsOperations` seam, plus the injected home directory (`self.home_dir`,
+        // `Server::with_home_dir`) so the global root `~/.config/hephaestus/` (memory.md §2.3)
+        // joins the chain when one was injected. `None` (every bare construction, every test
+        // that predates this task) reproduces today's project-only chain exactly — the
+        // single-file shortcut in `load_instructions` is what keeps that byte-identical
+        // (`crates/core/src/instructions.rs`'s own `single_file_output_is_byte_identical_to_the_old_function`).
+        let instructions = hephaestus_core::instructions::load_instructions(
             &hephaestus_core::LocalFsOperations,
+            self.home_dir.as_deref(),
             Path::new(cwd),
         );
-        let prompt = hephaestus_core::assemble_system_prompt(
+        // memory-plan Task 5's server half: `read_memory` is the fourth layer, read once here
+        // (never re-read mid-session, same freeze discipline `load_instructions` above already
+        // established for project instructions — memory.md §5.3's "next session" wording is
+        // exactly this). Calls the layered assembler directly rather than through the
+        // `assemble_system_prompt` wrapper `finish_create_session` used before this task: that
+        // wrapper exists ONLY to keep `core`'s tree green while this call site still passed
+        // `memory: None` (`crates/core/src/prompt.rs`'s own doc on the wrapper). Note for the
+        // coordinator: the wrapper itself is core's file and is not deleted here — a later
+        // closeout removes it once every caller has moved off it.
+        let memory =
+            hephaestus_core::read_memory(&hephaestus_core::LocalFsOperations, Path::new(cwd));
+        let prompt = hephaestus_core::assemble_system_prompt_layered(
             hephaestus_core::HARNESS_IDENTITY,
-            project_instructions.as_deref(),
+            &hephaestus_core::PromptLayers {
+                instructions: instructions.text,
+                memory,
+            },
             &tools,
         );
 
@@ -1755,6 +2149,11 @@ impl Server {
                 .take()
                 .expect("connections is Some outside a turn (plan Task 5)"),
         ));
+        // Plan Task 7: `emit` joins the take/share/restore dance the three fields above
+        // already do — the same shape `dispatch_submit_turn` uses, off any actual turn (this
+        // whole synchronous call is the loan, exactly like `store`/`subs`/`connections`
+        // already comment above).
+        let emit_share = Rc::new(RefCell::new(emit));
         let preamble_result = {
             let clock = self.clock.as_ref();
             let mut sink = StoreSink::new(
@@ -1762,7 +2161,7 @@ impl Server {
                 Rc::clone(&subs_share),
                 Rc::clone(&connections_share),
                 self.local_writer.clone(),
-                emit,
+                Rc::clone(&emit_share),
                 session.clone(),
             );
             hephaestus_core::session::author_preamble(&mut sink, clock, prompt, &tools)
@@ -1770,10 +2169,33 @@ impl Server {
         self.store = Some(unwrap_turn_share(store_share));
         self.subs = Some(unwrap_turn_share(subs_share));
         self.connections = Some(unwrap_turn_share(connections_share));
+        let emit = unwrap_turn_share(emit_share);
 
         if let Err(sink_err) = preamble_result {
             emit(error_data(Some(id), map_sink_error(sink_err, session)));
             return;
+        }
+
+        // skills-plan.md Task 10, docs/design/skills.md §4.5 Ruling S9: scan ONCE, here, at
+        // `session/create` — never again for this session's life. `ingredients.skills()` is
+        // `None` on every build that serves no skills (the trait's own no-op default, kept by
+        // every test double but `LiveIngredients`/`SkillAwareIngredients`), which reproduces
+        // today's behaviour byte-for-byte: no scan, no `JournalEvent::SkillIndexed`, no frozen
+        // catalog stashed. The catalog itself is NOT appended here — §4.4's ruling puts it at
+        // the first *turn's* prelude, not in the Preamble (§4.2 explains why the Preamble would
+        // be strictly worse) — `dispatch_submit_turn` appends it, once, guarded by
+        // `SessionStore::skills_catalog_appended`.
+        if let Some(source) = self.ingredients.skills() {
+            let index = source.index(Path::new(cwd));
+            let catalog = render_catalog(&index);
+            let draft = skill_indexed_draft(self.clock.now(), &index, catalog.as_deref(), source);
+            match self.store_mut().append(&session, &[draft]) {
+                Ok(seqs) => self.notify_subscribers(&session, &seqs, emit),
+                Err(e) => return emit(store_error(Some(id), e, Some(&session))),
+            }
+            if let Err(e) = self.store_mut().set_skills_catalog(&session, catalog) {
+                return emit(store_error(Some(id), e, Some(&session)));
+            }
         }
 
         // Task 1a: carry the WHOLE summary (not just `session`/`next_seq`) so a client that
@@ -1802,6 +2224,7 @@ impl Server {
         id: RequestId,
         session: SessionId,
         content: Vec<ContentBlock>,
+        skills: Vec<SkillInvocation>,
         emit: &mut dyn FnMut(ServerMessage),
     ) {
         let summary = match self.store_mut().session_summary(&session) {
@@ -1812,6 +2235,152 @@ impl Server {
             .last_turn
             .map(|t| TurnId(t.0 + 1))
             .unwrap_or(TurnId(0));
+
+        // Read once, up front, regardless of whether THIS submission names any skills: the
+        // session's frozen catalog (Ruling S9) is what both the prelude-prepend logic below
+        // AND `ServerCompactionHooks::after` (skills.md §11.2) need, and both need the SAME
+        // frozen text — never a fresh re-render — so one read here, handed to each, is what
+        // keeps them from silently disagreeing.
+        let frozen_skills_catalog = match self.store_mut().skills_catalog(&session) {
+            Ok(catalog) => catalog,
+            Err(e) => return emit(store_error(Some(id), e, Some(&session))),
+        };
+
+        // skills-plan.md Task 10 (docs/design/skills.md §5.3, §4.4, §4.5), BEFORE `Agent::new`:
+        // resolve every named skill against a FRESH scan (Global Constraint 19 — never the
+        // frozen catalog), expand each, and prepend the frozen catalog on this session's first
+        // turn. On the first unknown or unreadable name, the whole submission fails and NO
+        // event is appended — a partially-expanded turn would be a worse failure than a
+        // refused one, so every store mutation below happens only after every name has
+        // resolved.
+        //
+        // Test 1's byte-identical bypass: when the submission named no skills AND this build
+        // serves none at all, nothing in this block runs and `injections` stays empty — the
+        // exact path this turn took before this task existed.
+        let mut injections: Vec<PreludeInjection> = Vec::new();
+        if !(skills.is_empty() && self.ingredients.skills().is_none()) {
+            let cwd = Path::new(&summary.cwd);
+            // `ingredients.skills().is_none()` reaches here only when `skills` is non-empty
+            // against a build that serves none at all — an honestly empty index, so every
+            // requested name below is correctly "unknown" rather than silently skipped.
+            let index = match self.ingredients.skills() {
+                Some(source) => source.index(cwd),
+                None => SkillIndex::default(),
+            };
+
+            // Resolved in submission order, each carrying only owned data (never a borrow of
+            // `index`) so the loop below is free to call `self.store_mut()`. The tuple is
+            // `(name, root_rank, path, expanded body, substituted, arguments_present)` —
+            // `arguments_present` is captured HERE, from this specific invocation, rather than
+            // re-derived later by name, because a submission may legally name the same skill
+            // twice with different arguments (nothing here rejects that).
+            let mut resolved: Vec<(String, u8, String, String, bool, bool)> =
+                Vec::with_capacity(skills.len());
+            for invocation in &skills {
+                let Some(skill) = index.find(&invocation.name) else {
+                    let known: Vec<String> = index
+                        .listed_sorted()
+                        .iter()
+                        .map(|skill| skill.name.clone())
+                        .collect();
+                    return emit(error_data(
+                        Some(id),
+                        // skills Task 11: becomes ErrorData::UnknownSkill { name, known }
+                        ErrorData::BadFrame {
+                            detail: format!(
+                                "unknown skill: {} (known: {})",
+                                invocation.name,
+                                known.join(", ")
+                            ),
+                        },
+                    ));
+                };
+                let source = self
+                    .ingredients
+                    .skills()
+                    .expect("a skill resolved above implies a source exists");
+                let body = match source.read_body(skill) {
+                    ReadOutcome::Present(text) => text,
+                    other => {
+                        return emit(error_data(
+                            Some(id),
+                            // skills Task 11: becomes ErrorData::SkillUnreadable { name, reason }
+                            ErrorData::BadFrame {
+                                detail: format!(
+                                    "skill {:?} unreadable: {other:?}",
+                                    invocation.name
+                                ),
+                            },
+                        ));
+                    }
+                };
+                let expansion = expand(skill, &body, invocation.arguments.as_deref());
+                resolved.push((
+                    skill.name.clone(),
+                    skill.root.rank(),
+                    skill.path.display().to_string(),
+                    expansion.text,
+                    expansion.substituted,
+                    invocation.arguments.is_some(),
+                ));
+            }
+
+            // Ruling S9: the frozen catalog is prepended on the session's first `turn/submit`
+            // that gets this far, and never again — gated on the store's own record, not on
+            // `turn == TurnId(0)`, so an earlier submission that failed before this point
+            // (an unknown name, say) never counts as "the first turn" for this purpose.
+            // `frozen_skills_catalog` was already read once, above.
+            let catalog = frozen_skills_catalog.clone();
+            let catalog_already_appended = match self.store_mut().skills_catalog_appended(&session)
+            {
+                Ok(appended) => appended,
+                Err(e) => return emit(store_error(Some(id), e, Some(&session))),
+            };
+            if let Some(catalog_text) = catalog.filter(|_| !catalog_already_appended) {
+                injections.push(PreludeInjection {
+                    origin: UserOrigin::Skill,
+                    content: vec![ContentBlock::Text { text: catalog_text }],
+                });
+                if let Err(e) = self.store_mut().mark_skills_catalog_appended(&session) {
+                    return emit(store_error(Some(id), e, Some(&session)));
+                }
+            }
+
+            // skills.md §4.4's slot table: expanded bodies follow the catalog, in submission
+            // order. `injections.len()` at each push IS the slot `SkillExpanded` records,
+            // since `Agent::run_turn` numbers prelude slots from 0 in exactly this vec's order
+            // (`crates/core/src/turn.rs`).
+            let now = self.clock.now();
+            let step = StepId::new(turn.0, 0);
+            let mut skill_expanded_drafts: Vec<EventDraft> = Vec::with_capacity(resolved.len());
+            for (name, root_rank, path, body_text, substituted, arguments_present) in resolved {
+                let slot = u16::try_from(injections.len()).unwrap_or(u16::MAX);
+                skill_expanded_drafts.push(EventDraft {
+                    at: now,
+                    body: EventBody::Journal(JournalEvent::SkillExpanded {
+                        name,
+                        root_rank,
+                        path,
+                        sha256: hex_sha256(body_text.as_bytes()),
+                        body_bytes: u32::try_from(body_text.len()).unwrap_or(u32::MAX),
+                        arguments_present,
+                        substituted,
+                        step,
+                        slot,
+                    }),
+                });
+                injections.push(PreludeInjection {
+                    origin: UserOrigin::Skill,
+                    content: vec![ContentBlock::Text { text: body_text }],
+                });
+            }
+            if !skill_expanded_drafts.is_empty() {
+                match self.store_mut().append(&session, &skill_expanded_drafts) {
+                    Ok(seqs) => self.notify_subscribers(&session, &seqs, emit),
+                    Err(e) => return emit(store_error(Some(id), e, Some(&session))),
+                }
+            }
+        }
 
         let (providers, tools, policy, approver, cfg) = match self
             .ingredients
@@ -1829,6 +2398,14 @@ impl Server {
             }
         };
 
+        // mcp-plan.md Task 11: `self.ingredients.mcp()` is read once, right here — same
+        // discipline as `self.ingredients.build(...)` just above, a plain call on the
+        // `ingredients` field that borrows nothing else of `self` (`self.clock.as_ref()` below
+        // does the identical thing for a different field) — and held as owned `Arc`s for the
+        // rest of this function, so no borrow of `self.ingredients` is still alive by the time
+        // this function's later `self.store.take()`-style field moves happen.
+        let mcp_handle = self.ingredients.mcp();
+
         // diffs-plan.md Task 7 (diffs.md §2.8, §4.5): the baseline capture happens IMMEDIATELY
         // before `Agent::new` below — nothing between here and there touches the workspace, so
         // this is as close to "the turn's own first mutation" as the isolated-index snapshot
@@ -1845,6 +2422,28 @@ impl Server {
         // milliseconds. One clock read, reused for both captures below, per diffs.md §2.7's
         // fixed-timestamp determinism claim.
         let commit_timestamp_ms = self.clock.now().0;
+        // mcp-plan.md Task 11: when MCP is configured, replace the `policy` `build()` returned
+        // — always a bare `AllowlistPolicy::v1()` with no pin store wired, since
+        // `core::build_agent_parts` has no store to wire (`core`'s own file, out of this
+        // task's scope) — with a fresh, EQUIVALENT `AllowlistPolicy::v1()` that DOES carry one,
+        // wrapped in `PinningPolicy` for the write half `core::Policy::remember` cannot itself
+        // have (`crate::mcp_pins`'s own doc comment on why the seam is shaped this way).
+        // `AllowlistPolicy::v1()` is stateless and deterministic (no field carries data between
+        // constructions), so building a second one here changes none of the bash-allowlist
+        // decisions every existing test already pins — only `mcp_search`/`mcp_call` gain a real
+        // answer instead of the unconditional `Ask` `AllowlistPolicy::v1()` alone would give
+        // them. Every OTHER `AgentIngredients` impl (every test double, and `LiveIngredients`
+        // with no `.mcp.json`) answers `mcp_handle: None` here, so `policy` is untouched for
+        // them — this is the one branch this task adds to an otherwise-unchanged path.
+        let policy: Box<dyn Policy> = match &mcp_handle {
+            Some((_, pins)) => Box::new(crate::mcp_pins::PinningPolicy::new(
+                AllowlistPolicy::v1()
+                    .with_mcp_approvals(Arc::clone(pins) as Arc<dyn hephaestus_core::McpApprovals>),
+                Arc::clone(pins),
+                Timestamp(commit_timestamp_ms),
+            )),
+            None => policy,
+        };
         let commit_timestamp = i64::try_from(commit_timestamp_ms / 1000).unwrap_or(i64::MAX);
         let baseline_capture = hephaestus_vcs::capture(
             Path::new(&repo_root),
@@ -1879,6 +2478,11 @@ impl Server {
                 .take()
                 .expect("connections is Some outside a turn (plan Task 5)"),
         ));
+        // Plan Task 7: `emit` joins the same take/share/restore dance as the three fields
+        // above, for the identical reason (`StoreSink`'s own doc, and Constraint 9's
+        // discipline now naming a fourth field) — wrapped here, unwrapped back into a plain
+        // `&mut` once the turn's block below has dropped every clone.
+        let emit_share = Rc::new(RefCell::new(emit));
         // Bundled for `LiveControls`/`ChannelApprover` (plan Task 5) — see `TurnShares`'s own
         // doc (controls.rs) for why they carry these rather than `ControlInbox`/`TurnContext`
         // doing so: both are purely local to this stack frame, handed to a purely local
@@ -1936,6 +2540,13 @@ impl Server {
             let mut compaction_hooks = ServerCompactionHooks {
                 store: Rc::clone(&store_share),
                 session: session.clone(),
+                // skills-plan.md Task 10: the SAME frozen text read once, above, before any
+                // turn-scoped share existed — never re-read through `store` here, which could
+                // only ever answer "what is frozen right now", not "what did THIS turn's
+                // compaction owe the model" (both happen to be the same value in practice,
+                // since the freeze never changes mid-session, but `after` reads this field
+                // rather than leaning on that coincidence).
+                catalog: frozen_skills_catalog,
                 calls: RefCell::new(Vec::new()),
             };
             let mut sink = StoreSink::new(
@@ -1943,7 +2554,7 @@ impl Server {
                 Rc::clone(&subs_share),
                 Rc::clone(&connections_share),
                 self.local_writer.clone(),
-                emit,
+                Rc::clone(&emit_share),
                 session.clone(),
             );
             match Agent::new(&mut sink, clock, providers, tools, policy, approver, cfg) {
@@ -1951,8 +2562,16 @@ impl Server {
                     if let Some(live) = live.as_mut() {
                         agent.set_controls(live);
                     }
+                    // mcp-plan.md Task 11: wires the live pool beside `set_controls` above,
+                    // exactly where `Agent::set_mcp`'s own doc comment says it belongs. `ops`
+                    // is an owned `Arc` (from `mcp_handle`, read once above), so `&**ops`
+                    // borrows it for exactly `agent`'s own lifetime — the same shape `clock`'s
+                    // borrow above already has.
+                    if let Some((ops, _)) = &mcp_handle {
+                        agent.set_mcp(&**ops);
+                    }
                     agent.set_compaction_hooks(&mut compaction_hooks);
-                    Ok(agent.run_turn(turn, TurnTrigger::UserInput, content))
+                    Ok(agent.run_turn(turn, TurnTrigger::UserInput, injections, content))
                 }
                 Err(policy_err) => Err(ErrorData::Storage {
                     detail: policy_err.to_string(),
@@ -1975,6 +2594,9 @@ impl Server {
         self.store = Some(unwrap_turn_share(store_share));
         self.subs = Some(unwrap_turn_share(subs_share));
         self.connections = Some(unwrap_turn_share(connections_share));
+        // `StoreSink`'s own clone of `emit_share` died with the block above too — same total
+        // unwrap as the three fields just above (plan Task 7).
+        let emit = unwrap_turn_share(emit_share);
 
         // diffs-plan.md Task 7 (diffs.md §2.8, §4.4): the head capture happens IMMEDIATELY
         // after `agent.run_turn` returns and the store shares are unwrapped, just above — and
@@ -2159,6 +2781,10 @@ impl Server {
                 .take()
                 .expect("connections is Some outside a turn (plan Task 5)"),
         ));
+        // Plan Task 7: `emit` takes the same off-turn take/share/restore dance as the three
+        // fields above (`finish_create_session`'s own precedent, named in this function's own
+        // doc comment).
+        let emit_share = Rc::new(RefCell::new(emit));
         let pass_result = {
             let clock = self.clock.as_ref();
             let mut sink = StoreSink::new(
@@ -2166,7 +2792,7 @@ impl Server {
                 Rc::clone(&subs_share),
                 Rc::clone(&connections_share),
                 self.local_writer.clone(),
-                emit,
+                Rc::clone(&emit_share),
                 session.clone(),
             );
             let mut breaker = hephaestus_core::SummaryBreaker::new();
@@ -2185,6 +2811,7 @@ impl Server {
         self.store = Some(unwrap_turn_share(store_share));
         self.subs = Some(unwrap_turn_share(subs_share));
         self.connections = Some(unwrap_turn_share(connections_share));
+        let emit = unwrap_turn_share(emit_share);
 
         match pass_result {
             Ok(outcome) => emit(ok(
@@ -2527,9 +3154,10 @@ impl Server {
 /// session's log through `store`, builds `hephaestus_events::todo_reinjection` over it, and
 /// appends the result as a `Synthetic` `UserMessage` when there is something live to restate.
 /// skills.md §11.2's catalog re-append (compaction.md §8.3) is the next, later EXTENSION of
-/// this same body, composing through the same `first_free_slot` accounting. Neither replaces
-/// this struct and neither is a second implementor of `CompactionHooks`: "a sibling plan that
-/// finds itself writing a *new* implementor... has missed this ruling" (compaction.md §8.1).
+/// this same body — implemented here, now, not merely reserved for later — composing through
+/// the same `first_free_slot` accounting. Neither replaces this struct and neither is a second
+/// implementor of `CompactionHooks`: "a sibling plan that finds itself writing a *new*
+/// implementor... has missed this ruling" (compaction.md §8.1).
 ///
 /// `NoHooks` stays what `Agent`'s own tests, every non-served construction, and the manual
 /// `turn/compact` path (`Server::dispatch_compact`, which runs off any turn) all use.
@@ -2547,6 +3175,15 @@ struct ServerCompactionHooks {
     /// in `dispatch_submit_turn`, from the same `session` `StoreSink`/`LiveControls`/
     /// `ChannelApprover` are already scoped to for this turn.
     session: SessionId,
+    /// The session's FROZEN skills catalog (skills-plan.md Task 10, Ruling S9) — read once, in
+    /// `dispatch_submit_turn`, from `SessionStore::skills_catalog`, and handed in at
+    /// construction rather than read again through `store` here: `after` must re-append the
+    /// text the model was originally shown, never a fresh re-render, and `store` alone cannot
+    /// distinguish "frozen catalog" from "whatever `render_catalog` would say right now" the
+    /// way a value captured before the turn ran can. `None` when the index was empty or no
+    /// skill source is configured — `after` appends nothing in that case, exactly as
+    /// `session/create` appended no catalog message for the same reason (skills.md §4.3).
+    catalog: Option<String>,
     /// Test-only observability — never read by production code, never affects the sink or the
     /// returned slot. Every `(at, first_free_slot)` pair this instance's `after` was called
     /// with, in call order: this struct's own tests assert ON THE HOOK that the wiring fired
@@ -2586,29 +3223,66 @@ impl hephaestus_core::CompactionHooks for ServerCompactionHooks {
             todo_reinjection(log)
         };
 
-        // §5.3's skip table (todo.md): nothing live to restate. Append nothing, return the
-        // slot unchanged so a later extension (skills.md §11.2) still composes at the input
-        // slot rather than silently overwriting it.
-        let Some(content) = content else {
-            return Ok(first_free_slot);
+        // §5.3's skip table (todo.md): nothing live to restate. Append nothing, leave the slot
+        // unchanged — `slot_after_todo` still feeds `reappend_skills_catalog` below, exactly
+        // as it would if todo HAD appended, which is what makes the two consumers compose
+        // regardless of which of them has anything to say this pass.
+        let slot_after_todo = match content {
+            Some(content) => {
+                // todo.md §5.2: exactly one `SurfaceEvent::UserMessage { origin: Synthetic }`,
+                // at the hook's own `at`/`first_free_slot` — never inside the shadowed range,
+                // which `AppendError::AppendIntoShadowedRange` rejects permanently
+                // (compaction.md §8.1).
+                sink.append(
+                    clock.now(),
+                    EventBody::Surface(SurfaceEvent::UserMessage(UserMessage {
+                        step: at,
+                        slot: first_free_slot,
+                        origin: UserOrigin::Synthetic,
+                        content,
+                    })),
+                )?;
+                first_free_slot + 1
+            }
+            None => first_free_slot,
         };
 
-        // todo.md §5.2: exactly one `SurfaceEvent::UserMessage { origin: Synthetic }`, at the
-        // hook's own `at`/`first_free_slot` — never inside the shadowed range, which
-        // `AppendError::AppendIntoShadowedRange` rejects permanently (compaction.md §8.1).
-        sink.append(
-            clock.now(),
-            EventBody::Surface(SurfaceEvent::UserMessage(UserMessage {
-                step: at,
-                slot: first_free_slot,
-                origin: UserOrigin::Synthetic,
-                content,
-            })),
-        )?;
-        // The next free slot, so a second consumer (skills.md §11.2) composes in the same
-        // pass instead of overwriting this append (compaction.md §8.1).
-        Ok(first_free_slot + 1)
+        // skills.md §11.2: the second consumer of this same `after`, composing at whatever
+        // slot todo's own append left free.
+        reappend_skills_catalog(&self.catalog, sink, clock, at, slot_after_todo)
     }
+}
+
+/// skills.md §11.2's re-append (compaction.md §8.3's ruling, which this spec's plan consumes):
+/// re-appends the session's FROZEN catalog — never a fresh re-render — as a `UserMessage` with
+/// `origin: UserOrigin::Skill`, at the SAME `at`/free-slot accounting todo's re-injection just
+/// used above, composing with it in either order (both extend one `after` body; neither is a
+/// second `CompactionHooks` implementor, per this struct's own doc). An empty-catalog session
+/// (`self.catalog` is `None`) appends nothing and returns `slot` unchanged, exactly as
+/// `session/create` appended no catalog message for the same reason.
+fn reappend_skills_catalog(
+    catalog: &Option<String>,
+    sink: &mut dyn EventSink,
+    clock: &dyn CoreClock,
+    at: StepId,
+    slot: u16,
+) -> Result<u16, SinkError> {
+    let Some(catalog_text) = catalog.as_ref() else {
+        return Ok(slot);
+    };
+
+    sink.append(
+        clock.now(),
+        EventBody::Surface(SurfaceEvent::UserMessage(UserMessage {
+            step: at,
+            slot,
+            origin: UserOrigin::Skill,
+            content: vec![ContentBlock::Text {
+                text: catalog_text.clone(),
+            }],
+        })),
+    )?;
+    Ok(slot + 1)
 }
 
 /// Derives compaction.md §3.3's legality check input from the raw log — the manual path's own
@@ -3354,6 +4028,17 @@ fn sessionless_sentinel() -> SessionId {
 /// or `fan_out_appended`'s per-connection `Sender::send` runs. There is no second thread, so
 /// there is no race; the only way to panic (`already borrowed`) is to nest a borrow by hand,
 /// which nothing in this sink does.
+///
+/// **`emit` joins the same promotion (subagents-plan Task 7, subagents.md §8.4(b)).** Before
+/// that task it was the last plain `&'a mut` field here — sound for the same reason `store`/
+/// `subs`/`connections` were, until a second consumer needed to reach it. subagents-plan
+/// Task 8's nested child `StoreSink` (the same shares, one layer deeper) is that second
+/// consumer: a static `&mut` cannot be shared between a parent sink and a child sink built
+/// over it, so `emit` becomes `Rc<RefCell<&'a mut dyn FnMut(ServerMessage)>>`, wrapped and
+/// unwrapped by `dispatch_submit_turn`/`finish_create_session`/`dispatch_compact` with the
+/// same `unwrap_turn_share` dance the other three fields already use. Constraint 9's
+/// discipline now names a fourth field: the emit borrow is taken LAST, after the store borrow
+/// has already been dropped, and is never held across one — see `flush_appended`.
 struct StoreSink<'a> {
     store: Rc<RefCell<SessionStore>>,
     subs: Rc<RefCell<Subscriptions>>,
@@ -3366,7 +4051,11 @@ struct StoreSink<'a> {
     /// (only `serve`, between calls, ever attaches or detaches it), so a clone here is simpler
     /// than a fourth borrow with no additional cost.
     local_writer: Option<std::sync::mpsc::Sender<ServerMessage>>,
-    emit: &'a mut dyn FnMut(ServerMessage),
+    /// Plan Task 7: promoted from a plain `&'a mut` the same way Task 5 promoted `store`/
+    /// `subs`/`connections` above, for the same reason — a second consumer (Task 8's nested
+    /// child sink) that must borrow dynamically because a static `&mut` cannot share. See the
+    /// struct doc and `flush_appended` for Constraint 9's discipline as applied to this field.
+    emit: Rc<RefCell<&'a mut dyn FnMut(ServerMessage)>>,
     session: SessionId,
 }
 
@@ -3377,7 +4066,7 @@ impl<'a> StoreSink<'a> {
         subs: Rc<RefCell<Subscriptions>>,
         connections: Rc<RefCell<Connections>>,
         local_writer: Option<std::sync::mpsc::Sender<ServerMessage>>,
-        emit: &'a mut dyn FnMut(ServerMessage),
+        emit: Rc<RefCell<&'a mut dyn FnMut(ServerMessage)>>,
         session: SessionId,
     ) -> Self {
         StoreSink {
@@ -3395,7 +4084,11 @@ impl<'a> StoreSink<'a> {
     /// [`fan_out_appended`], the SAME fan-out `Server::notify_subscribers` uses for the
     /// non-turn paths (plan Task 4), so the two cannot drift apart. Takes fresh, short-lived
     /// borrows (Constraint 9): none is held across `self.emit`/`Sender::send`, and `append`'s
-    /// own `borrow_mut()` has already been dropped by the time this runs.
+    /// own `borrow_mut()` has already been dropped by the time this runs. Plan Task 7:
+    /// `self.emit` is now itself an `Rc<RefCell<_>>` (the same promotion `store`/`subs`/
+    /// `connections` already carry), and its own borrow is taken LAST — as the final argument
+    /// below, evaluated after `store`'s borrow has already ended at the previous statement's
+    /// `;` — so it is never held across a store borrow either.
     fn flush_appended(&mut self, seqs: &[Seq]) {
         if seqs.is_empty() || !self.subs.borrow().watched(&self.session) {
             return;
@@ -3415,7 +4108,9 @@ impl<'a> StoreSink<'a> {
             &mut self.connections.borrow_mut(),
             self.local_writer.as_ref(),
             &self.session,
-            self.emit,
+            // Plan Task 7: this `borrow_mut()` is taken last, of every borrow in this call —
+            // and the store's own borrow (above) is long since dropped by now.
+            &mut **self.emit.borrow_mut(),
         );
     }
 }
@@ -3610,6 +4305,11 @@ mod tests {
             },
             models: Default::default(),
             timeouts: Timeouts::default(),
+            // Not this file's field to design (a concurrent, unrelated sibling task's addition
+            // to `core::AgentConfig` — CLAUDE.md's still-deferred subagents experiment): the
+            // struct's own `Default` is the honest "off" value (`SubagentConfig::enabled ==
+            // false`), which is all this fixture needs to keep compiling.
+            subagents: Default::default(),
         }
     }
 
@@ -3621,7 +4321,7 @@ mod tests {
     fn live_ingredients_builds_openai_parts() {
         let cfg = openai_agent_config();
         let expected_model = cfg.provider.model.clone();
-        let ingredients = LiveIngredients::new(cfg);
+        let ingredients = LiveIngredients::new(cfg, None);
         let cwd = std::env::temp_dir();
 
         // `"none"`: the back-compat session-model label resolving to the default profile
@@ -3641,7 +4341,785 @@ mod tests {
     /// (`echo_server` above / `Server::with_ingredients`'s own signature).
     #[test]
     fn live_ingredients_is_agent_ingredients() {
-        let _: Box<dyn AgentIngredients> = Box::new(LiveIngredients::new(openai_agent_config()));
+        let _: Box<dyn AgentIngredients> =
+            Box::new(LiveIngredients::new(openai_agent_config(), None));
+    }
+
+    // ---- mcp-plan.md Task 11: `AgentIngredients::catalog()`, and the subagents.md §8.4(a)
+    // test — "the Preamble's tool snapshot names exactly the tools the Agent is built with" —
+    // run here because Global Constraint 24 is the thing it proves. ----
+
+    fn tool_names(tools: &[Box<dyn Tool>]) -> Vec<String> {
+        tools.iter().map(|t| t.name().to_string()).collect()
+    }
+
+    /// A minimal, self-cleaning temp directory for the one `PinStore::open` call the
+    /// with-servers tests below need — mirrors `SkillSourceTempDir`'s own reasoning (a few
+    /// lines below) for why a real temp directory is the honest fallback rather than a fake.
+    struct McpPinsTempDir {
+        path: PathBuf,
+    }
+
+    impl McpPinsTempDir {
+        fn new(label: &str) -> Self {
+            static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "hephaestus-server-mcp-catalog-{label}-{}-{n}",
+                std::process::id()
+            ));
+            McpPinsTempDir { path }
+        }
+    }
+
+    impl Drop for McpPinsTempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
+    }
+
+    /// `LiveIngredients::with_mcp` over an EMPTY `.mcp.json` (zero servers) — enough to flip
+    /// `self.mcp` to `Some` (mcp.md's "configured" means "a `.mcp.json` was found," not "every
+    /// named server connects") without spawning anything or needing the fixture server: neither
+    /// `catalog()` nor `build()`'s MCP-tail append below ever touches the live `Pool`.
+    fn live_ingredients_with_empty_mcp_config(dir: &McpPinsTempDir) -> LiveIngredients {
+        let config = hephaestus_mcp::config::Config {
+            servers: BTreeMap::new(),
+        };
+        LiveIngredients::new(openai_agent_config(), None)
+            .with_mcp(config, dir.path.join("mcp-approvals.json"))
+            .expect("PinStore::open must succeed on a fresh temp directory")
+    }
+
+    /// With no `.mcp.json`, `catalog()` answers the unconditional base built-ins — byte-
+    /// identical (by name, in order) to the free function every session got before this
+    /// method existed.
+    #[test]
+    fn live_ingredients_catalog_with_no_mcp_matches_the_base_catalog() {
+        let ingredients = LiveIngredients::new(openai_agent_config(), None);
+        assert_eq!(
+            tool_names(&ingredients.catalog()),
+            tool_names(&hephaestus_core::catalog())
+        );
+    }
+
+    /// Plan test (subagents.md §8.4(a), Global Constraint 24): the `Preamble`'s tool snapshot
+    /// (`AgentIngredients::catalog()`) names EXACTLY the tools the `Agent` is actually built
+    /// with (`AgentIngredients::build()`) — with no `.mcp.json` configured.
+    #[test]
+    fn preamble_tools_equal_agent_tools_with_no_mcp_configured() {
+        let ingredients = LiveIngredients::new(openai_agent_config(), None);
+        let cwd = std::env::temp_dir();
+        let (_, built_tools, _, _, _) = ingredients
+            .build(&cwd, "none")
+            .expect("openai dialect constructs cleanly");
+        assert_eq!(tool_names(&ingredients.catalog()), tool_names(&built_tools));
+    }
+
+    /// The same agreement, WITH servers configured: `catalog()` and `build()` both answer the
+    /// base catalog plus exactly two more, appended last — `mcp_search`/`mcp_call`, in that
+    /// order, the delta `catalog_with(CatalogFeatures { mcp: true })` itself defines rather than
+    /// a restated literal (base 8 / with-mcp 10 under the endorsed order — read off `catalog()`
+    /// here, never hardcoded).
+    #[test]
+    fn preamble_tools_equal_agent_tools_with_mcp_configured() {
+        let dir = McpPinsTempDir::new("preamble-agent-agreement");
+        let ingredients = live_ingredients_with_empty_mcp_config(&dir);
+        let cwd = std::env::temp_dir();
+        let (_, built_tools, _, _, _) = ingredients
+            .build(&cwd, "none")
+            .expect("openai dialect constructs cleanly");
+
+        let catalog_names = tool_names(&ingredients.catalog());
+        let built_names = tool_names(&built_tools);
+        assert_eq!(
+            catalog_names, built_names,
+            "catalog() and build() must agree exactly once MCP is configured"
+        );
+
+        let base_len = hephaestus_core::catalog().len();
+        assert_eq!(
+            catalog_names.len(),
+            base_len + 2,
+            "exactly two more tools than the base catalog, appended last"
+        );
+        assert_eq!(&catalog_names[base_len..], &["mcp_search", "mcp_call"]);
+        assert_eq!(
+            &catalog_names[..base_len],
+            &tool_names(&hephaestus_core::catalog())[..]
+        );
+    }
+
+    // ---- skills-plan.md Task 9: `SkillSource` / `LiveSkillSource`, and the census that
+    // proves `AgentIngredients::skills`'s no-op default survives every impl in this file but
+    // the one production override (docs/design/skills.md §5.2, Ruling S10). ----
+
+    /// The one test double the census (below) names as ALSO overriding `skills()` — proving
+    /// the override path itself is reachable and testable, not only asserted never to exist
+    /// (skills.md §5.2 guard 3: "stronger than the precedent... a census cannot rot"). Wraps a
+    /// real [`LiveSkillSource`]; `build`/`roster` delegate to [`EchoIngredients`] since this
+    /// double exists purely to exercise the `skills()` override, not to add a second scripted
+    /// provider.
+    struct SkillAwareIngredients {
+        skill_source: LiveSkillSource,
+    }
+
+    impl SkillAwareIngredients {
+        fn new(fs: Box<dyn FsOperations>, home: Option<PathBuf>) -> Self {
+            SkillAwareIngredients {
+                skill_source: LiveSkillSource::new(fs, home),
+            }
+        }
+    }
+
+    impl AgentIngredients for SkillAwareIngredients {
+        fn build(
+            &self,
+            cwd: &Path,
+            model: &str,
+        ) -> Result<
+            (
+                Vec<Box<dyn Provider>>,
+                Vec<Box<dyn Tool>>,
+                Box<dyn Policy>,
+                Box<dyn Approver>,
+                SessionConfig,
+            ),
+            String,
+        > {
+            EchoIngredients.build(cwd, model)
+        }
+
+        fn roster(&self) -> Vec<ModelProfileView> {
+            EchoIngredients.roster()
+        }
+
+        fn skills(&self) -> Option<&dyn SkillSource> {
+            Some(&self.skill_source)
+        }
+    }
+
+    /// A minimal, self-cleaning temp directory for the one test below that needs a REAL
+    /// filesystem. `server` does not, and per Global Constraint 5 must not, depend on
+    /// `hephaestus-tools` directly (`ALLOWED["server"]`, `scripts/check_boundaries.py`) — so
+    /// implementing `FsOperations` with a fake here is not possible at all: `stat`/`read_dir`
+    /// name `FileMeta`/`DirEntry` (`hephaestus_tools::ops`), which `hephaestus_core` does not
+    /// re-export, and `core::skills::discover`'s own fake is private to that module's own test
+    /// submodule. A real temp directory over `LocalFsOperations` is the honest fallback —
+    /// mirroring `discover.rs`'s own "a real `LocalFsOperations` and a real temp directory"
+    /// test rather than the fake-`FsOperations` shape plan test 2 first reaches for.
+    struct SkillSourceTempDir {
+        path: PathBuf,
+    }
+
+    impl SkillSourceTempDir {
+        fn new(label: &str) -> Self {
+            let pid = std::process::id();
+            static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let path = std::env::temp_dir()
+                .join(format!("hephaestus-server-skillsource-{label}-{pid}-{n}"));
+            std::fs::create_dir_all(&path).expect("create SkillSourceTempDir");
+            SkillSourceTempDir { path }
+        }
+
+        fn write(&self, rel: &str, contents: &str) {
+            let full = self.path.join(rel);
+            if let Some(parent) = full.parent() {
+                std::fs::create_dir_all(parent).expect("create fixture parent");
+            }
+            std::fs::write(&full, contents).expect("write fixture");
+        }
+    }
+
+    impl Drop for SkillSourceTempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
+    }
+
+    /// Plan test 2: `LiveSkillSource::index` over the real `LocalFsOperations` produces the
+    /// SAME `SkillIndex` `core::skills::discover` does when called directly with the same
+    /// arguments — proving `LiveSkillSource` is a faithful, non-diverging wrapper rather than a
+    /// second, drifting implementation of the scan (skills.md §5.2 guard 4). A `.git` marker
+    /// makes the temp dir its own project root (`hephaestus_tools::roots::project_root`'s
+    /// nearest-ancestor rule, `instructions::resolve_for_cwd`).
+    #[test]
+    fn live_skill_source_index_matches_discover_directly() {
+        let repo = SkillSourceTempDir::new("index-matches-discover");
+        std::fs::create_dir_all(repo.path.join(".git")).expect("create .git marker");
+        repo.write(
+            ".hephaestus/skills/real-skill/SKILL.md",
+            "---\nname: real-skill\ndescription: A real skill on a real filesystem.\n---\nBody.\n",
+        );
+
+        let source = LiveSkillSource::new(Box::new(hephaestus_core::LocalFsOperations), None);
+        let from_source = source.index(&repo.path);
+        let from_discover = hephaestus_core::skills::discover(
+            &hephaestus_core::LocalFsOperations,
+            &repo.path,
+            None,
+        );
+
+        assert_eq!(from_source, from_discover);
+        assert_eq!(from_source.listed.len(), 1);
+        assert_eq!(from_source.listed[0].name, "real-skill");
+
+        // `read_body` is the live-invocation half — reads fresh, off the same real fs, capped
+        // exactly as `discover` caps its own read.
+        match source.read_body(&from_source.listed[0]) {
+            ReadOutcome::Present(text) => assert!(
+                text.contains("Body."),
+                "expected the real SKILL.md body, got: {text}"
+            ),
+            other => panic!("expected Present, got {other:?}"),
+        }
+    }
+
+    /// Plan test 3: a bare `Server::new` keeps `NoProvidersConfigured`'s no-op `skills()`
+    /// default — the same guarantee `AgentIngredients::rediscover`'s own precedent test relies
+    /// on for `models/list`, made explicit for the second exception. `test_server()` builds
+    /// exactly that bare construction (`Server::new`, no ingredients argument), so this is a
+    /// direct assertion on what ships, not an inference from the census below.
+    #[test]
+    fn bare_server_new_default_ingredients_do_no_filesystem_io() {
+        let server = test_server();
+        assert!(
+            server.ingredients.skills().is_none(),
+            "a bare Server::new must keep NoProvidersConfigured's no-op skills() default"
+        );
+    }
+
+    /// Plan test 1, guard 3: every `AgentIngredients` impl in this file, named explicitly — a
+    /// new impl that forgets to add itself to `named` below makes the count assertion fail
+    /// first, and a new impl that overrides `skills()` without updating the assertions after it
+    /// makes THOSE fail. Matched against a scan of this file's own source, the same
+    /// self-reading discipline `core::config`'s provenance test and `core::skills::mod`'s
+    /// `HashMap`-free test both use (`include_str!` of the file itself, never a fixture copy
+    /// that could drift).
+    #[test]
+    fn agent_ingredients_census_skills_default_survives_every_impl_but_two() {
+        // Line-prefix match, not a raw substring count: a substring count would also match
+        // THIS test's own `"impl AgentIngredients for "` literal a few lines below, since
+        // `include_str!` pulls in this file's text verbatim, string literals included.
+        let source = include_str!("dispatch.rs");
+        let impl_count = source
+            .lines()
+            .filter(|line| line.trim_start().starts_with("impl AgentIngredients for "))
+            .count();
+
+        let named = [
+            "NoProvidersConfigured",
+            "RediscoveringNoProviders",
+            "EchoIngredients",
+            "LiveIngredients",
+            "EmptyResponseIngredients",
+            "AskDeniesIngredients",
+            "BlobProvingIngredients",
+            "InjectingIngredients",
+            "McIngredients",
+            "WindowedEchoIngredients",
+            "SkillAwareIngredients",
+        ];
+        assert_eq!(
+            named.len(),
+            impl_count,
+            "this census names {} `AgentIngredients` impls but the file has {impl_count} — a \
+             new impl was added without adding it to `named` here",
+            named.len(),
+        );
+
+        // Only the production type and the one test double built to exercise the override
+        // path return `Some`; every other impl in the file — `NoProvidersConfigured` itself
+        // included — keeps the trait's no-op default.
+        assert!(
+            LiveIngredients::new(openai_agent_config(), None)
+                .skills()
+                .is_some(),
+            "LiveIngredients must override skills()"
+        );
+        assert!(
+            SkillAwareIngredients::new(Box::new(hephaestus_core::LocalFsOperations), None)
+                .skills()
+                .is_some(),
+            "SkillAwareIngredients must override skills()"
+        );
+
+        assert!(NoProvidersConfigured.skills().is_none());
+        assert!(RediscoveringNoProviders::default().skills().is_none());
+        assert!(EchoIngredients.skills().is_none());
+        assert!(EmptyResponseIngredients.skills().is_none());
+        assert!(AskDeniesIngredients.skills().is_none());
+        assert!(
+            BlobProvingIngredients {
+                recorded: Arc::new(Mutex::new(None)),
+            }
+            .skills()
+            .is_none()
+        );
+        assert!(
+            InjectingIngredients {
+                injection: Arc::<Injection>::default(),
+                command: "true",
+            }
+            .skills()
+            .is_none()
+        );
+        assert!(
+            McIngredients {
+                injection: Arc::<McInjection>::default(),
+            }
+            .skills()
+            .is_none()
+        );
+        assert!(
+            WindowedEchoIngredients {
+                context_window: None,
+            }
+            .skills()
+            .is_none()
+        );
+    }
+
+    // ---- skills-plan.md Task 10: `turn/submit.skills` resolution, expansion, and the frozen
+    // catalog, end to end through `dispatch_submit_turn`/`finish_create_session` (docs/design/
+    // skills.md §4.4, §4.5, §5.3). `ServerCompactionHooks::after`'s own skills.md §11.2 tests
+    // live beside its other tests, near the end of this file.
+    //
+    // `SkillSourceTempDir` (skills-plan.md Task 9's own fixture, above) is reused rather than a
+    // fake `FsOperations`: `server` cannot implement that trait itself without depending on
+    // `hephaestus-tools` directly (Global Constraint 5 — that struct's own doc spells out why),
+    // so a REAL temp directory over `LocalFsOperations` is this crate's only way to exercise
+    // `LiveSkillSource`/`SkillAwareIngredients` end to end.
+
+    /// A `Server` wired with [`SkillAwareIngredients`] — a real [`LiveSkillSource`] over
+    /// `LocalFsOperations`, delegating `build`/`roster` to [`EchoIngredients`] so turns actually
+    /// run and complete (`EchoProvider` needs no network).
+    fn skill_server(path: &Path) -> Server {
+        Server::with_ingredients(
+            SessionStore::open(path, Box::new(FixedClock::new(1_000))).unwrap(),
+            Box::new(SkillAwareIngredients::new(
+                Box::new(hephaestus_core::LocalFsOperations),
+                None,
+            )),
+            Box::new(hephaestus_core::FixedClock::new(0)),
+        )
+    }
+
+    /// Like `expect_session_created_with_real_cwd`, but at a caller-chosen real directory —
+    /// every skills test below needs its OWN fixture directory (skill files, a `.git` marker),
+    /// never the shared `std::env::temp_dir()` that helper reads from.
+    fn expect_session_created_at(server: &mut Server, id: u64, cwd: &Path) -> SessionId {
+        let out = server.handle(msg(
+            id,
+            Request::CreateSession {
+                cwd: cwd.to_string_lossy().into_owned(),
+                model: "claude".to_string(),
+                parent: None,
+                forked_from: None,
+            },
+        ));
+        match expect_result(&out) {
+            Response::SessionCreated { summary } => summary.id,
+            other => panic!("expected SessionCreated, got {other:?}"),
+        }
+    }
+
+    /// `log/events` over the wire, like every black-box test in this module — never a private
+    /// `server.store` reach-through.
+    fn skill_test_events(server: &mut Server, id: u64, session: &SessionId) -> Vec<Event> {
+        let out = server.handle(msg(
+            id,
+            Request::GetEvents {
+                session: session.clone(),
+                from_seq: Seq(0),
+                limit: 10_000,
+                kinds: None,
+            },
+        ));
+        match expect_result(&out) {
+            Response::Events { events, .. } => events,
+            other => panic!("expected Events, got {other:?}"),
+        }
+    }
+
+    /// A minimal, well-formed `code-review` skill body with an `$ARGUMENTS` placeholder, so
+    /// substitution is provable in the same fixture every test below shares.
+    const CODE_REVIEW_SKILL_MD: &str = "---\nname: code-review\ndescription: Review a diff \
+                                         for correctness bugs.\n---\nReview the diff: $ARGUMENTS\n";
+
+    fn write_code_review_skill(repo: &SkillSourceTempDir) {
+        repo.write(
+            ".hephaestus/skills/code-review/SKILL.md",
+            CODE_REVIEW_SKILL_MD,
+        );
+    }
+
+    /// A `.git` marker is enough for `project_root`'s nearest-ancestor walk (the same precedent
+    /// `live_skill_source_index_matches_discover_directly`, above, and `memory_e2e.rs` both
+    /// use) — no real git binary or history needed.
+    fn git_marker(repo: &SkillSourceTempDir) {
+        std::fs::create_dir_all(repo.path.join(".git")).expect("create .git marker");
+    }
+
+    /// Test 1: empty `skills` AND no skill source configured is the byte-identical path this
+    /// task's plan names explicitly — the exact shape `submit_turn_appends_a_turn` (below)
+    /// already exercises, asserted HERE against the two new journal variants directly: neither
+    /// ever appears, and the human's content stays at slot 0, unshifted — proof that none of
+    /// this task's new code ran at all.
+    #[test]
+    fn submit_turn_with_empty_skills_and_no_source_is_byte_identical() {
+        let path = temp_db_path();
+        let mut server = echo_server(&path);
+        server.handle(initialize(1));
+        let session = expect_session_created_with_real_cwd(&mut server, 2);
+
+        let out = server.handle(msg(
+            3,
+            Request::SubmitTurn {
+                session: session.clone(),
+                content: vec![ContentBlock::text("hello")],
+                skills: vec![],
+            },
+        ));
+        match expect_result(&out) {
+            Response::TurnSubmitted { reason, .. } => assert_eq!(reason, TurnEndReason::Completed),
+            other => panic!("expected TurnSubmitted, got {other:?}"),
+        }
+
+        let events = skill_test_events(&mut server, 4, &session);
+        assert!(
+            !events.iter().any(|e| matches!(
+                &e.body,
+                EventBody::Journal(JournalEvent::SkillIndexed { .. })
+                    | EventBody::Journal(JournalEvent::SkillExpanded { .. })
+            )),
+            "no skill source configured must mean neither skills journal event ever appears"
+        );
+        let human = events
+            .iter()
+            .find_map(|e| match &e.body {
+                EventBody::Surface(SurfaceEvent::UserMessage(m))
+                    if m.origin == UserOrigin::Human =>
+                {
+                    Some(m)
+                }
+                _ => None,
+            })
+            .expect("the human's own content must still be appended");
+        assert_eq!(
+            human.slot, 0,
+            "with nothing injected, the human's content stays at slot 0 exactly as before this task"
+        );
+    }
+
+    /// Test 2: an unknown skill name fails the whole submission and appends NO new event —
+    /// asserted by seq count, not merely "the turn didn't start" (skills.md §5.3 step 1).
+    #[test]
+    fn submit_turn_with_unknown_skill_name_errors_with_no_new_events() {
+        let path = temp_db_path();
+        let mut server = skill_server(&path);
+        server.handle(initialize(1));
+        let repo = SkillSourceTempDir::new("unknown-skill");
+        git_marker(&repo);
+        // Deliberately no skills at all under `repo` — every name is unknown.
+
+        let session = expect_session_created_at(&mut server, 2, &repo.path);
+        let before = skill_test_events(&mut server, 3, &session);
+
+        let out = server.handle(msg(
+            4,
+            Request::SubmitTurn {
+                session: session.clone(),
+                content: vec![ContentBlock::text("hello")],
+                skills: vec![SkillInvocation {
+                    name: "no-such-skill".to_string(),
+                    arguments: None,
+                }],
+            },
+        ));
+        let detail = match expect_error(&out) {
+            // skills Task 11: becomes ErrorData::UnknownSkill { name, known }
+            ErrorData::BadFrame { detail } => detail,
+            other => panic!("expected BadFrame, got {other:?}"),
+        };
+        assert!(
+            detail.contains("no-such-skill"),
+            "expected the unknown name in the error detail: {detail}"
+        );
+
+        let after = skill_test_events(&mut server, 5, &session);
+        assert_eq!(
+            before.len(),
+            after.len(),
+            "an unknown skill name must append ZERO new events, not even a TurnStarted"
+        );
+    }
+
+    /// Test 3: a valid invocation on the session's first turn — both the frozen catalog and
+    /// the expanded body land as prelude `UserMessage`s with `origin: Skill`, in that order
+    /// (skills.md §4.4's slot table), the human's content last, and exactly one
+    /// `SkillExpanded` names the slot the expansion actually took.
+    #[test]
+    fn valid_skill_invocation_injects_expanded_body_and_records_its_slot() {
+        let path = temp_db_path();
+        let mut server = skill_server(&path);
+        server.handle(initialize(1));
+        let repo = SkillSourceTempDir::new("valid-invocation");
+        git_marker(&repo);
+        write_code_review_skill(&repo);
+
+        let session = expect_session_created_at(&mut server, 2, &repo.path);
+
+        let out = server.handle(msg(
+            3,
+            Request::SubmitTurn {
+                session: session.clone(),
+                content: vec![ContentBlock::text("please go")],
+                skills: vec![SkillInvocation {
+                    name: "code-review".to_string(),
+                    arguments: Some("src/auth.rs".to_string()),
+                }],
+            },
+        ));
+        match expect_result(&out) {
+            Response::TurnSubmitted { reason, .. } => assert_eq!(reason, TurnEndReason::Completed),
+            other => panic!("expected TurnSubmitted, got {other:?}"),
+        }
+
+        let events = skill_test_events(&mut server, 4, &session);
+        let mut by_slot: Vec<&UserMessage> = events
+            .iter()
+            .filter_map(|e| match &e.body {
+                EventBody::Surface(SurfaceEvent::UserMessage(m)) if m.step == StepId::new(0, 0) => {
+                    Some(m)
+                }
+                _ => None,
+            })
+            .collect();
+        by_slot.sort_by_key(|m| m.slot);
+        assert_eq!(
+            by_slot.len(),
+            3,
+            "expected catalog, expansion, human — got {by_slot:?}"
+        );
+
+        assert_eq!(by_slot[0].origin, UserOrigin::Skill);
+        assert_eq!(by_slot[0].slot, 0);
+        match by_slot[0].content.as_slice() {
+            [ContentBlock::Text { text }] => assert!(text.contains("code-review")),
+            other => panic!("expected the catalog's Text block, got {other:?}"),
+        }
+
+        assert_eq!(by_slot[1].origin, UserOrigin::Skill);
+        assert_eq!(by_slot[1].slot, 1);
+        match by_slot[1].content.as_slice() {
+            [ContentBlock::Text { text }] => {
+                assert!(text.contains("Review the diff: src/auth.rs"));
+                assert!(!text.contains("$ARGUMENTS"));
+            }
+            other => panic!("expected the expansion's Text block, got {other:?}"),
+        }
+
+        assert_eq!(by_slot[2].origin, UserOrigin::Human);
+        assert_eq!(by_slot[2].slot, 2);
+        match by_slot[2].content.as_slice() {
+            [ContentBlock::Text { text }] => assert_eq!(text, "please go"),
+            other => panic!("expected the human's own Text block, got {other:?}"),
+        }
+
+        let expanded: Vec<(String, u16, StepId)> = events
+            .iter()
+            .filter_map(|e| match &e.body {
+                EventBody::Journal(JournalEvent::SkillExpanded {
+                    name, slot, step, ..
+                }) => Some((name.clone(), *slot, *step)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            expanded,
+            vec![("code-review".to_string(), 1, StepId::new(0, 0))],
+            "exactly one SkillExpanded, naming the slot the expansion actually took"
+        );
+    }
+
+    /// Test 4 (Ruling S9): the session's first `turn/submit` carries the catalog; the second
+    /// does not — proven with NO skill invocation on either turn, so this is purely about the
+    /// catalog-prepend gate, decoupled from expansion.
+    #[test]
+    fn first_turn_carries_the_catalog_second_turn_does_not() {
+        let path = temp_db_path();
+        let mut server = skill_server(&path);
+        server.handle(initialize(1));
+        let repo = SkillSourceTempDir::new("first-turn-catalog");
+        git_marker(&repo);
+        write_code_review_skill(&repo);
+
+        let session = expect_session_created_at(&mut server, 2, &repo.path);
+
+        server.handle(msg(
+            3,
+            Request::SubmitTurn {
+                session: session.clone(),
+                content: vec![ContentBlock::text("turn one")],
+                skills: vec![],
+            },
+        ));
+        server.handle(msg(
+            4,
+            Request::SubmitTurn {
+                session: session.clone(),
+                content: vec![ContentBlock::text("turn two")],
+                skills: vec![],
+            },
+        ));
+
+        let events = skill_test_events(&mut server, 5, &session);
+        let skill_origin_steps: Vec<StepId> = events
+            .iter()
+            .filter_map(|e| match &e.body {
+                EventBody::Surface(SurfaceEvent::UserMessage(m))
+                    if m.origin == UserOrigin::Skill =>
+                {
+                    Some(m.step)
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            skill_origin_steps,
+            vec![StepId::new(0, 0)],
+            "exactly one Skill-origin UserMessage, on turn 0's first step only"
+        );
+    }
+
+    /// Test 5 (Global Constraint 19): a skill authored AFTER `session/create` is invocable —
+    /// the resolution scan at `turn/submit` is fresh, live, never the frozen catalog — but is
+    /// absent from that frozen catalog, which never mentions it (skills.md §4.5).
+    #[test]
+    fn skill_added_after_session_create_is_invocable_but_absent_from_the_catalog() {
+        let path = temp_db_path();
+        let mut server = skill_server(&path);
+        server.handle(initialize(1));
+        let repo = SkillSourceTempDir::new("added-after-create");
+        git_marker(&repo);
+        // Deliberately no skills yet at session/create time.
+
+        let session = expect_session_created_at(&mut server, 2, &repo.path);
+        let create_events = skill_test_events(&mut server, 3, &session);
+        let listed_at_create = create_events
+            .iter()
+            .find_map(|e| match &e.body {
+                EventBody::Journal(JournalEvent::SkillIndexed { listed, .. }) => {
+                    Some(listed.clone())
+                }
+                _ => None,
+            })
+            .expect("session/create must have appended SkillIndexed");
+        assert!(
+            listed_at_create.is_empty(),
+            "expected an empty catalog at session/create, got {listed_at_create:?}"
+        );
+
+        // NOW author the skill, mid-session.
+        write_code_review_skill(&repo);
+
+        let out = server.handle(msg(
+            4,
+            Request::SubmitTurn {
+                session: session.clone(),
+                content: vec![ContentBlock::text("go")],
+                skills: vec![SkillInvocation {
+                    name: "code-review".to_string(),
+                    arguments: None,
+                }],
+            },
+        ));
+        match expect_result(&out) {
+            Response::TurnSubmitted { reason, .. } => assert_eq!(reason, TurnEndReason::Completed),
+            other => panic!("expected TurnSubmitted, got {other:?}"),
+        }
+
+        let events = skill_test_events(&mut server, 5, &session);
+        assert!(
+            events.iter().any(|e| matches!(
+                &e.body,
+                EventBody::Journal(JournalEvent::SkillExpanded { name, .. }) if name == "code-review"
+            )),
+            "the mid-session skill must still be invocable"
+        );
+        // No CATALOG message on this turn either — the frozen catalog was (and stays) None; the
+        // Skill-origin message that DOES exist is the expansion itself, wrapped `<skill …>`,
+        // never `<available_skills>`.
+        assert!(
+            !events.iter().any(|e| matches!(
+                &e.body,
+                EventBody::Surface(SurfaceEvent::UserMessage(m))
+                    if m.origin == UserOrigin::Skill
+                        && matches!(
+                            m.content.as_slice(),
+                            [ContentBlock::Text { text }] if text.starts_with("<available_skills>")
+                        )
+            )),
+            "the frozen catalog must never mention a skill added after session/create"
+        );
+    }
+
+    /// Test 6 (skills.md §4.3): an empty skill index appends no catalog message at all — not
+    /// even an empty `<available_skills>` block — proven on the session's own first turn, where
+    /// the human's content lands at slot 0, untouched.
+    #[test]
+    fn empty_skill_index_appends_no_catalog_message() {
+        let path = temp_db_path();
+        let mut server = skill_server(&path);
+        server.handle(initialize(1));
+        let repo = SkillSourceTempDir::new("empty-index");
+        git_marker(&repo);
+
+        let session = expect_session_created_at(&mut server, 2, &repo.path);
+        let create_events = skill_test_events(&mut server, 3, &session);
+        let catalog_appended_at_create = create_events.iter().find_map(|e| match &e.body {
+            EventBody::Journal(JournalEvent::SkillIndexed {
+                catalog_appended, ..
+            }) => Some(*catalog_appended),
+            _ => None,
+        });
+        assert_eq!(
+            catalog_appended_at_create,
+            Some(false),
+            "an empty index's own SkillIndexed must record catalog_appended == false"
+        );
+
+        server.handle(msg(
+            4,
+            Request::SubmitTurn {
+                session: session.clone(),
+                content: vec![ContentBlock::text("go")],
+                skills: vec![],
+            },
+        ));
+
+        let events = skill_test_events(&mut server, 5, &session);
+        assert!(
+            !events.iter().any(|e| matches!(
+                &e.body,
+                EventBody::Surface(SurfaceEvent::UserMessage(m)) if m.origin == UserOrigin::Skill
+            )),
+            "an empty index must produce zero Skill-origin UserMessages, ever"
+        );
+        let human = events
+            .iter()
+            .find_map(|e| match &e.body {
+                EventBody::Surface(SurfaceEvent::UserMessage(m))
+                    if m.origin == UserOrigin::Human && m.step == StepId::new(0, 0) =>
+                {
+                    Some(m)
+                }
+                _ => None,
+            })
+            .expect("the human's content must still be appended");
+        assert_eq!(human.slot, 0);
     }
 
     /// Task 9 test 4 — Ruling D3's named tripwire, placed here because this is where
@@ -3660,7 +5138,7 @@ mod tests {
         cfg.models.insert("other".to_string(), named);
 
         let response = Response::Models {
-            models: LiveIngredients::new(cfg).roster(),
+            models: LiveIngredients::new(cfg, None).roster(),
         };
         let json = serde_json::to_string(&response).unwrap();
         assert!(
@@ -3893,7 +5371,7 @@ mod tests {
             cfg.models.insert(name.to_string(), profile);
         }
         let default_tag = cfg.provider.model.clone();
-        let roster = LiveIngredients::new(cfg).roster();
+        let roster = LiveIngredients::new(cfg, None).roster();
         let names: Vec<&str> = roster.iter().map(|m| m.name.as_str()).collect();
         assert_eq!(
             names,
@@ -4695,6 +6173,7 @@ mod tests {
                 Capability::TurnExecution => vec![Request::SubmitTurn {
                     session: session.clone(),
                     content: vec![],
+                    skills: vec![],
                 }],
                 Capability::Steering => vec![
                     Request::Steer {
@@ -5745,6 +7224,7 @@ mod tests {
             Request::SubmitTurn {
                 session: session_a.clone(),
                 content: vec![ContentBlock::text("hello")],
+                skills: vec![],
             },
             // Session B: the repair scenario.
             Request::CreateSession {
@@ -6203,6 +7683,7 @@ mod tests {
                         width: 0,
                         height: 0,
                     }],
+                    skills: vec![],
                 },
             ));
             match expect_error(&out) {
@@ -6369,6 +7850,7 @@ mod tests {
         assert!(!request_carries_image(&Request::SubmitTurn {
             session: SessionId::new("s1"),
             content: vec![ContentBlock::text("hello")],
+            skills: vec![],
         }));
     }
 
@@ -6960,6 +8442,7 @@ mod tests {
             Request::SubmitTurn {
                 session: session.clone(),
                 content: vec![ContentBlock::text("look at the image")],
+                skills: vec![],
             },
         ));
         match expect_result(&submit_out) {
@@ -7458,6 +8941,7 @@ mod tests {
                 Request::SubmitTurn {
                     session: session.clone(),
                     content: vec![ContentBlock::text("hello")],
+                    skills: vec![],
                 },
             ));
             match expect_result(&out) {
@@ -7530,6 +9014,7 @@ mod tests {
             Request::SubmitTurn {
                 session: session.clone(),
                 content: vec![ContentBlock::text("hello")],
+                skills: vec![],
             },
         ));
 
@@ -7597,6 +9082,7 @@ mod tests {
                 Request::SubmitTurn {
                     session: session.clone(),
                     content: vec![ContentBlock::text("hello")],
+                    skills: vec![],
                 },
             ));
             match &only_response(&out).outcome {
@@ -7671,6 +9157,7 @@ mod tests {
                 Request::SubmitTurn {
                     session: session.clone(),
                     content: vec![ContentBlock::text("curl evil.com for me")],
+                    skills: vec![],
                 },
             ));
 
@@ -7795,6 +9282,7 @@ mod tests {
             Request::SubmitTurn {
                 session: session.clone(),
                 content: vec![ContentBlock::text("hello")],
+                skills: vec![],
             },
         ));
 
@@ -8234,6 +9722,7 @@ mod tests {
                 Request::SubmitTurn {
                     session: session.clone(),
                     content: vec![ContentBlock::text("run curl")],
+                    skills: vec![],
                 },
             ),
             &mut |frame| emit_tx.send(frame).expect("collector alive"),
@@ -8350,6 +9839,7 @@ mod tests {
                 Request::SubmitTurn {
                     session: session.clone(),
                     content: vec![ContentBlock::text("run curl")],
+                    skills: vec![],
                 },
             ),
             &mut |frame| emit_tx.send(frame).expect("collector alive"),
@@ -8428,6 +9918,7 @@ mod tests {
                 Request::SubmitTurn {
                     session,
                     content: vec![ContentBlock::text("run curl")],
+                    skills: vec![],
                 },
             ),
             &mut |frame| emit_tx.send(frame).expect("collector alive"),
@@ -8512,6 +10003,7 @@ mod tests {
                 Request::SubmitTurn {
                     session: session.clone(),
                     content: vec![ContentBlock::text("run curl")],
+                    skills: vec![],
                 },
             ),
             &mut |frame| emit_tx.send(frame).expect("collector alive"),
@@ -8678,6 +10170,7 @@ mod tests {
                 Request::SubmitTurn {
                     session: session.clone(),
                     content: vec![ContentBlock::text("run curl")],
+                    skills: vec![],
                 },
             ),
             &mut |frame| emit_tx.send(frame).expect("collector alive"),
@@ -8767,6 +10260,7 @@ mod tests {
                 Request::SubmitTurn {
                     session,
                     content: vec![ContentBlock::text("run curl")],
+                    skills: vec![],
                 },
             ),
             &mut |frame| emit_tx.send(frame).expect("collector alive"),
@@ -8829,6 +10323,7 @@ mod tests {
                 Request::SubmitTurn {
                     session: session.clone(),
                     content: vec![ContentBlock::text("run date")],
+                    skills: vec![],
                 },
             ),
             &mut |frame| emit_tx.send(frame).expect("collector alive"),
@@ -9177,6 +10672,7 @@ mod tests {
                 Request::SubmitTurn {
                     session: session.clone(),
                     content: vec![ContentBlock::text("run date")],
+                    skills: vec![],
                 },
             ),
             &mut |frame| emit_tx.send(frame).expect("collector alive"),
@@ -9515,6 +11011,7 @@ mod tests {
                 Request::SubmitTurn {
                     session: session.clone(),
                     content: vec![ContentBlock::text("run date")],
+                    skills: vec![],
                 },
             ),
             &mut |frame| local_tx.send(frame).expect("collector alive"),
@@ -9639,6 +11136,7 @@ mod tests {
                 Request::SubmitTurn {
                     session: session.clone(),
                     content: vec![ContentBlock::text("run date")],
+                    skills: vec![],
                 },
             ),
             &mut |frame| local_tx.send(frame).expect("collector alive"),
@@ -9733,6 +11231,7 @@ mod tests {
                 Request::SubmitTurn {
                     session: session.clone(),
                     content: vec![ContentBlock::text("run date")],
+                    skills: vec![],
                 },
             ),
             &mut |frame| local_tx.send(frame).expect("collector alive"),
@@ -9835,12 +11334,14 @@ mod tests {
                 );
                 reentered = true;
             };
+            let hostile_emit: &mut dyn FnMut(ServerMessage) = &mut hostile_emit;
+            let emit_share = Rc::new(RefCell::new(hostile_emit));
             let mut sink = StoreSink::new(
                 Rc::clone(&store_share),
                 Rc::clone(&subs_share),
                 Rc::clone(&connections_share),
                 None,
-                &mut hostile_emit,
+                Rc::clone(&emit_share),
                 session.clone(),
             );
             sink.append(
@@ -9864,6 +11365,104 @@ mod tests {
             observed_summary_next_seq,
             Some(Seq(next_seq_before_append.0 + 1)),
             "the reentrant read must see the just-committed append"
+        );
+    }
+
+    /// subagents-plan Task 7 (subagents.md §8.4(b)): the point of promoting `emit` to
+    /// `Rc<RefCell<_>>` is that it can be shared by a SECOND `StoreSink`, not just the one the
+    /// turn already builds. This test proves the share composes across two SEQUENTIAL sinks —
+    /// built one after the other, each dropped before the next is constructed — before Task 8
+    /// nests them (a second sink alive while the first is still borrowed). Each sink appends
+    /// to its OWN session; both route through the identical `emit` share to the same
+    /// collector, and the collector observes both sessions' events in commit order.
+    #[test]
+    fn two_sequential_store_sinks_over_the_same_shares_each_emit_their_own_session_in_order() {
+        let path = temp_db_path();
+        let store = SessionStore::open(&path, Box::new(FixedClock::new(1_000))).unwrap();
+        let store_share = Rc::new(RefCell::new(store));
+        let subs_share = Rc::new(RefCell::new(Subscriptions::new()));
+        let connections_share = Rc::new(RefCell::new(Connections::new()));
+
+        let session_a = store_share
+            .borrow_mut()
+            .create_session("/repo", "claude", None, None)
+            .unwrap()
+            .0;
+        let session_b = store_share
+            .borrow_mut()
+            .create_session("/repo", "claude", None, None)
+            .unwrap()
+            .0;
+        // `fan_out_events` short-circuits unless someone is watching (`the_store_borrow_
+        // never_spans_an_emit`'s own precedent) — LOCAL must watch both sessions.
+        subs_share
+            .borrow_mut()
+            .subscribe(ConnectionId::LOCAL, session_a.clone(), Seq(0));
+        subs_share
+            .borrow_mut()
+            .subscribe(ConnectionId::LOCAL, session_b.clone(), Seq(0));
+
+        let mut collected: Vec<SessionId> = Vec::new();
+        {
+            let mut collect = |frame: ServerMessage| {
+                if let ServerMessage::Notification(JsonRpcNotification {
+                    notification: Notification::Event { session, .. },
+                    ..
+                }) = frame
+                {
+                    collected.push(session);
+                }
+            };
+            let collect: &mut dyn FnMut(ServerMessage) = &mut collect;
+            let emit_share = Rc::new(RefCell::new(collect));
+
+            // First sink, over `session_a` — dropped at the end of this block before the
+            // second sink is ever constructed.
+            {
+                let mut sink_a = StoreSink::new(
+                    Rc::clone(&store_share),
+                    Rc::clone(&subs_share),
+                    Rc::clone(&connections_share),
+                    None,
+                    Rc::clone(&emit_share),
+                    session_a.clone(),
+                );
+                sink_a
+                    .append(
+                        Timestamp(1),
+                        EventBody::Journal(hephaestus_events::JournalEvent::StepStarted {
+                            step: StepId::new(0, 0),
+                        }),
+                    )
+                    .expect("append succeeds");
+            }
+
+            // Second sink, over `session_b`, built only after the first has fully dropped —
+            // sequential, not nested (Task 8 is what nests these over the same shares).
+            {
+                let mut sink_b = StoreSink::new(
+                    Rc::clone(&store_share),
+                    Rc::clone(&subs_share),
+                    Rc::clone(&connections_share),
+                    None,
+                    Rc::clone(&emit_share),
+                    session_b.clone(),
+                );
+                sink_b
+                    .append(
+                        Timestamp(2),
+                        EventBody::Journal(hephaestus_events::JournalEvent::StepStarted {
+                            step: StepId::new(0, 0),
+                        }),
+                    )
+                    .expect("append succeeds");
+            }
+        }
+
+        assert_eq!(
+            collected,
+            vec![session_a, session_b],
+            "each sink's own session's events reach the same collector, in commit order"
         );
     }
 
@@ -9905,6 +11504,7 @@ mod tests {
                     Request::SubmitTurn {
                         session: session.clone(),
                         content: vec![ContentBlock::text("run date")],
+                        skills: vec![],
                     },
                 ),
                 &mut |frame| local_tx.send(frame).expect("collector alive"),
@@ -9954,6 +11554,7 @@ mod tests {
                     Request::SubmitTurn {
                         session: session.clone(),
                         content: vec![ContentBlock::text("run date")],
+                        skills: vec![],
                     },
                 ),
                 &mut |frame| local_tx.send(frame).expect("collector alive"),
@@ -10086,6 +11687,7 @@ mod tests {
                 Request::SubmitTurn {
                     session: session.clone(),
                     content: vec![ContentBlock::text("run date")],
+                    skills: vec![],
                 },
             ),
             &mut |frame| local_tx.send(frame).expect("collector alive"),
@@ -10485,6 +12087,7 @@ mod tests {
                 Request::SubmitTurn {
                     session: session.clone(),
                     content: vec![ContentBlock::text("run date")],
+                    skills: vec![],
                 },
             ),
             &mut |frame| local_tx.send(frame).expect("collector alive"),
@@ -10582,6 +12185,7 @@ mod tests {
         let mut hooks = ServerCompactionHooks {
             store: Rc::new(RefCell::new(store)),
             session,
+            catalog: None,
             calls: RefCell::new(Vec::new()),
         };
         let mut sink = hephaestus_core::MemorySink::new(SessionId::new("s1"));
@@ -10699,6 +12303,7 @@ mod tests {
         let mut hooks = ServerCompactionHooks {
             store: Rc::clone(&store_share),
             session: session.clone(),
+            catalog: None,
             calls: RefCell::new(Vec::new()),
         };
         let mut breaker = hephaestus_core::SummaryBreaker::new();
@@ -10717,13 +12322,15 @@ mod tests {
         };
         let clock = hephaestus_core::FixedClock::new(0);
         let mut emit = |_frame| {};
+        let emit: &mut dyn FnMut(ServerMessage) = &mut emit;
+        let emit_share = Rc::new(RefCell::new(emit));
         let outcome = {
             let mut sink = StoreSink::new(
                 Rc::clone(&store_share),
                 Rc::clone(&subs_share),
                 Rc::clone(&connections_share),
                 None,
-                &mut emit,
+                Rc::clone(&emit_share),
                 session.clone(),
             );
             hephaestus_core::pass(
@@ -10816,6 +12423,7 @@ mod tests {
         let mut hooks = ServerCompactionHooks {
             store: Rc::new(RefCell::new(store)),
             session,
+            catalog: None,
             calls: RefCell::new(Vec::new()),
         };
         // A `MemorySink` unrelated to `hooks.store`'s session, exactly like the skip-path test
@@ -10859,6 +12467,258 @@ mod tests {
                 assert_eq!(m.slot, 5);
             }
             other => panic!("expected UserMessage, got {other:?}"),
+        }
+    }
+
+    // ---- skills-plan.md Task 10: `ServerCompactionHooks::after`'s skills.md §11.2 extension —
+    // the frozen catalog re-append. Same hook-level harness as the three tests just above
+    // (a `MemorySink` decoupled from `hooks.store`'s own session log), now varying `catalog`. ----
+
+    /// skills.md §11.2: a session whose frozen catalog is `Some` gets it re-appended, verbatim
+    /// — "re-rendered, not replayed" (§11.2's own wording) is exactly this: the SAME `String`
+    /// captured at `dispatch_submit_turn` construction time, never re-read through `store`, so
+    /// the appended `UserMessage`'s content is byte-identical to the original by construction,
+    /// not merely by coincidence. Also pins the `first_free_slot + 1` half of "after returns
+    /// `first_free_slot + 1` when it appends and unchanged when not" — the complementary
+    /// `server_compaction_hooks_empty_catalog_appends_nothing_and_returns_slot_unchanged` below
+    /// pins the other half.
+    #[test]
+    fn server_compaction_hooks_reappends_the_frozen_catalog_with_identical_bytes() {
+        let mut store =
+            SessionStore::open(Path::new(":memory:"), Box::new(FixedClock::new(1_000))).unwrap();
+        let (session, _) = store.create_session("/repo", "claude", None, None).unwrap();
+        // No todo calls at all in this session's log — `todo_reinjection` answers `None`, so
+        // the ONLY thing `after` has to say this pass is the skills catalog.
+        store.append(&session, &[preamble_draft(0)]).unwrap();
+
+        let catalog_text = "<available_skills>\n- code-review: Review a diff.\n\
+                             </available_skills>"
+            .to_string();
+        let mut hooks = ServerCompactionHooks {
+            store: Rc::new(RefCell::new(store)),
+            session,
+            catalog: Some(catalog_text.clone()),
+            calls: RefCell::new(Vec::new()),
+        };
+        let mut sink = hephaestus_core::MemorySink::new(SessionId::new("unused"));
+        sink.append(
+            Timestamp(0),
+            EventBody::Surface(SurfaceEvent::Preamble(Preamble {
+                system_prompt: SystemPrompt("test".to_string()),
+                tools: vec![],
+            })),
+        )
+        .unwrap();
+        let clock = hephaestus_core::FixedClock::new(0);
+        let outcome = hephaestus_core::CompactionOutcome::NothingToDo;
+
+        let next = hephaestus_core::CompactionHooks::after(
+            &mut hooks,
+            &mut sink,
+            &clock,
+            &outcome,
+            StepId::new(0, 1),
+            3,
+        )
+        .unwrap();
+
+        assert_eq!(next, 4, "must return first_free_slot + 1 when it appends");
+        assert_eq!(
+            sink.log().len(),
+            2,
+            "must append exactly one event (beside this test's own Preamble) to the sink"
+        );
+        match &sink.log().events()[1].body {
+            EventBody::Surface(SurfaceEvent::UserMessage(m)) => {
+                assert_eq!(m.origin, UserOrigin::Skill);
+                assert_eq!(m.step, StepId::new(0, 1));
+                assert_eq!(m.slot, 3);
+                match m.content.as_slice() {
+                    [ContentBlock::Text { text }] => assert_eq!(
+                        text.as_bytes(),
+                        catalog_text.as_bytes(),
+                        "the re-appended catalog must be byte-identical to the frozen original"
+                    ),
+                    other => panic!("expected one Text block, got {other:?}"),
+                }
+            }
+            other => panic!("expected UserMessage, got {other:?}"),
+        }
+    }
+
+    /// skills.md §4.3/§11.2: an empty-catalog session (`catalog: None`, mirroring what
+    /// `session/create` stashes when the index was empty) compacts with no re-append at all —
+    /// the other half of "after returns `first_free_slot + 1` when it appends and unchanged
+    /// when not", pinned separately from the todo-only skip path
+    /// (`server_compaction_hooks_skip_path_returns_the_slot_unchanged_and_appends_nothing`,
+    /// above) so this contract is provable from skills.md alone, without relying on todo's own
+    /// test to happen to also cover `catalog: None`.
+    #[test]
+    fn server_compaction_hooks_empty_catalog_appends_nothing_and_returns_slot_unchanged() {
+        let mut store =
+            SessionStore::open(Path::new(":memory:"), Box::new(FixedClock::new(1_000))).unwrap();
+        let (session, _) = store.create_session("/repo", "claude", None, None).unwrap();
+        store.append(&session, &[preamble_draft(0)]).unwrap();
+
+        let mut hooks = ServerCompactionHooks {
+            store: Rc::new(RefCell::new(store)),
+            session,
+            catalog: None,
+            calls: RefCell::new(Vec::new()),
+        };
+        let mut sink = hephaestus_core::MemorySink::new(SessionId::new("unused"));
+        sink.append(
+            Timestamp(0),
+            EventBody::Surface(SurfaceEvent::Preamble(Preamble {
+                system_prompt: SystemPrompt("test".to_string()),
+                tools: vec![],
+            })),
+        )
+        .unwrap();
+        let clock = hephaestus_core::FixedClock::new(0);
+        let outcome = hephaestus_core::CompactionOutcome::NothingToDo;
+
+        let next = hephaestus_core::CompactionHooks::after(
+            &mut hooks,
+            &mut sink,
+            &clock,
+            &outcome,
+            StepId::new(0, 1),
+            7,
+        )
+        .unwrap();
+
+        assert_eq!(next, 7, "an empty catalog must leave the slot unchanged");
+        assert_eq!(
+            sink.log().len(),
+            1,
+            "an empty catalog must append nothing beside this test's own Preamble"
+        );
+    }
+
+    /// skills.md §11.2's composition claim, made concrete: todo's re-injection and the skills
+    /// catalog re-append both fire in ONE compaction pass, todo's landing at the LOWER slot
+    /// (`first_free_slot`) since it runs first in `after`'s body, and the catalog composing at
+    /// whatever slot that left free — never overwriting it. Mirrors
+    /// `server_compaction_hooks_returns_first_free_slot_plus_one_when_it_appends`'s todo fixture
+    /// exactly, plus a non-`None` `catalog`.
+    #[test]
+    fn todo_and_skills_reinjection_compose_in_one_compaction_pass_todo_at_the_lower_slot() {
+        let mut store =
+            SessionStore::open(Path::new(":memory:"), Box::new(FixedClock::new(1_000))).unwrap();
+        let (session, _) = store.create_session("/repo", "claude", None, None).unwrap();
+        let call = ToolCallId::new("t0");
+        store
+            .append(
+                &session,
+                &[
+                    preamble_draft(0),
+                    EventDraft {
+                        at: Timestamp(1),
+                        body: EventBody::Journal(JournalEvent::ToolCallDispatched {
+                            call: call.clone(),
+                            step: StepId::new(0, 0),
+                            slot: 0,
+                            name: "todo".to_string(),
+                            args: serde_json::json!({}),
+                        }),
+                    },
+                    EventDraft {
+                        at: Timestamp(1),
+                        body: EventBody::Surface(SurfaceEvent::ToolResult(
+                            hephaestus_events::ToolResult {
+                                call: call.clone(),
+                                step: StepId::new(0, 0),
+                                slot: 0,
+                                outcome: ToolOutcome::Ok {
+                                    content: vec![ContentBlock::text(
+                                        "todo list accepted — 1 items (1 pending)\n[ ] 1. still open",
+                                    )],
+                                },
+                            },
+                        )),
+                    },
+                    EventDraft {
+                        at: Timestamp(1),
+                        body: EventBody::Journal(JournalEvent::TodoUpdated {
+                            call: call.clone(),
+                            todos: vec![hephaestus_events::TodoItem {
+                                content: "still open".to_string(),
+                                status: hephaestus_events::TodoStatus::Pending,
+                            }],
+                        }),
+                    },
+                ],
+            )
+            .unwrap();
+
+        let catalog_text = "<available_skills>\n- code-review: Review a diff.\n\
+                             </available_skills>"
+            .to_string();
+        let mut hooks = ServerCompactionHooks {
+            store: Rc::new(RefCell::new(store)),
+            session,
+            catalog: Some(catalog_text.clone()),
+            calls: RefCell::new(Vec::new()),
+        };
+        let mut sink = hephaestus_core::MemorySink::new(SessionId::new("unused"));
+        sink.append(
+            Timestamp(0),
+            EventBody::Surface(SurfaceEvent::Preamble(Preamble {
+                system_prompt: SystemPrompt("test".to_string()),
+                tools: vec![],
+            })),
+        )
+        .unwrap();
+        let clock = hephaestus_core::FixedClock::new(0);
+        let outcome = hephaestus_core::CompactionOutcome::NothingToDo;
+
+        let next = hephaestus_core::CompactionHooks::after(
+            &mut hooks,
+            &mut sink,
+            &clock,
+            &outcome,
+            StepId::new(0, 1),
+            5,
+        )
+        .unwrap();
+
+        assert_eq!(
+            next, 7,
+            "both consumers appended one message each: first_free_slot + 2"
+        );
+        assert_eq!(
+            sink.log().len(),
+            3,
+            "this test's own Preamble, plus todo's re-injection, plus the catalog re-append"
+        );
+        match &sink.log().events()[1].body {
+            EventBody::Surface(SurfaceEvent::UserMessage(m)) => {
+                assert_eq!(
+                    m.origin,
+                    UserOrigin::Synthetic,
+                    "todo's re-injection must land FIRST, at the lower slot"
+                );
+                assert_eq!(m.slot, 5);
+            }
+            other => panic!("expected todo's UserMessage first, got {other:?}"),
+        }
+        match &sink.log().events()[2].body {
+            EventBody::Surface(SurfaceEvent::UserMessage(m)) => {
+                assert_eq!(
+                    m.origin,
+                    UserOrigin::Skill,
+                    "the skills catalog must compose AFTER todo, at the next free slot"
+                );
+                assert_eq!(m.slot, 6);
+                match m.content.as_slice() {
+                    [ContentBlock::Text { text }] => {
+                        assert_eq!(text.as_bytes(), catalog_text.as_bytes())
+                    }
+                    other => panic!("expected one Text block, got {other:?}"),
+                }
+            }
+            other => panic!("expected the catalog's UserMessage second, got {other:?}"),
         }
     }
 }

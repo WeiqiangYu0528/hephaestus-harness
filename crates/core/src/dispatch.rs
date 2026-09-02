@@ -10,12 +10,16 @@
 
 use std::thread;
 
-use hephaestus_events::{Seq, StepId, ToolCallRef};
+use hephaestus_events::{
+    ChildOutcome, ContentBlock, EventBody, JournalEvent, Seq, SessionId, StepId, ToolCallRef,
+};
 use hephaestus_tools::{FsOperations, ResultView, Tool, ToolContext, ToolFailure, ToolOutput};
 
 use crate::config::SessionConfig;
+use crate::delegate::{Delegate, DelegateRequest};
 use crate::eviction::record_result;
 use crate::sink::{Clock, EventSink, SinkError};
+use crate::task_tool::{INJECTION_FRAMING, TaskTool};
 
 /// One tool call executing on its own scoped thread. Carries the `Tool` it was started against
 /// so `join_and_record` never has to re-resolve the name-to-tool lookup a second time (and so a
@@ -32,6 +36,35 @@ impl RunningCall<'_, '_> {
     /// whichever order threads happen to finish.
     pub fn slot(&self) -> u16 {
         self.call.slot
+    }
+}
+
+/// One dispatched call awaiting its result (subagents.md §8.3, Task 4). `step.rs`'s
+/// post-`AssistantMessage` loop used to push every gated call onto a bare `Vec<RunningCall>`;
+/// a `task` call cannot be one of those — subagents.md §8.1's ruling is that a child turn needs
+/// `&mut dyn EventSink` (`!Send`) and so can never cross into `scope.spawn` — so that `Vec` is
+/// now a `Vec<Pending>`, and a `task` call is recorded as `Inline` instead of ever reaching
+/// [`start_call`]. The existing `sort_by_key(slot)` and slot-order join loop keep their shape
+/// verbatim, just dispatching each variant to its own execution path: `Spawned` through
+/// [`join_and_record`], `Inline` through [`run_delegated`].
+pub enum Pending<'scope, 'env> {
+    /// An ordinary tool call, already running on its own scoped worker thread.
+    Spawned(RunningCall<'scope, 'env>),
+    /// A `task` call — still just its declared [`ToolCallRef`]. [`run_delegated`] is what
+    /// actually runs it, inline on the caller's thread, once this entry's turn comes in the
+    /// slot-ordered join loop.
+    Inline(ToolCallRef),
+}
+
+impl Pending<'_, '_> {
+    /// This entry's declared `Results` slot (Global Constraint 14: the pending set is joined in
+    /// slot order, never encounter order). `Spawned` defers to [`RunningCall::slot`]; `Inline`
+    /// reads its own `ToolCallRef` directly, since it never becomes a `RunningCall` at all.
+    pub fn slot(&self) -> u16 {
+        match self {
+            Pending::Spawned(r) => r.slot(),
+            Pending::Inline(call) => call.slot,
+        }
     }
 }
 
@@ -79,6 +112,172 @@ pub fn join_and_record(
 /// dropping a `ScopedJoinHandle` without joining panics.
 pub fn discard(running: RunningCall<'_, '_>) {
     let _ = running.handle.join();
+}
+
+/// Runs one `task` call inline, on the caller's thread — subagents.md §8.3's five steps, in
+/// order:
+///
+/// 1. `delegate.begin(&req)` — a refusal records a paired `ToolFailure` (Global Constraint 7:
+///    every declared call still gets exactly one `ToolResult`) and returns. **No `ChildSpawned`
+///    is appended** — mirroring `orchestrator::gate`'s own rule that a `Deny` appends no
+///    `ApprovalRequested`: nothing was asked there, nothing was spawned here.
+/// 2. `sink.append(JournalEvent::ChildSpawned { child, call })` — into the PARENT's log.
+/// 3. `delegate.run(&child, brief)`.
+/// 4. `sink.append(JournalEvent::ChildSettled { child, outcome })` — parent's log.
+/// 5. `record_result(...)`, through the ordinary eviction sequence (Task 5) — exactly the path
+///    every other tool's result takes.
+///
+/// Steps 2-4 bracketing step 3 is `orchestrator::gate`'s `ApprovalRequested` ->
+/// `Approver::request` -> `ApprovalDecided` sequence, one file over
+/// (`crates/core/src/orchestrator.rs`'s `gate`), structurally mirrored: **the parent's log is
+/// `core`'s to write, through the parent's own `sink` — `Delegate` never touches it.**
+///
+/// `delegate: None` — no `Delegate` wired at all (`Agent::set_delegate` never called) —
+/// records a `ToolFailure::failed` naming that this server does not run subagents, the same
+/// sentence [`crate::delegate::NoDelegate::begin`] renders. **Never** an unresolved-tool
+/// result: `task` WAS advertised in the catalog, so the model is owed a straight, actionable
+/// answer, not "unknown tool: task" (subagents.md §8.2).
+///
+/// `delegate` is `&mut Option<&mut dyn Delegate>` rather than `Option<&mut dyn Delegate>` —
+/// `step.rs`'s post-`AssistantMessage` loop may call this once per `Pending::Inline` entry in a
+/// batch mixing several `task` calls, and reborrowing a bare `Option<&mut dyn Trait>` argument
+/// (`.as_deref_mut()`) across more than one call in a loop hits a real rustc borrowck
+/// limitation (`E0499`/`E0597`: the reborrow is required to last as long as the ORIGINAL
+/// reference's own elided lifetime, not just the one call) — passing `&mut Option<..>` instead
+/// lets Rust's ordinary implicit reborrow-at-the-call-site handle it, the same coercion
+/// `orchestrator::gate`'s own `approver: &mut dyn Approver` parameter relies on across its own
+/// per-call loop, one file over.
+#[allow(clippy::too_many_arguments)]
+pub fn run_delegated(
+    call: ToolCallRef,
+    sink: &mut dyn EventSink,
+    clock: &dyn Clock,
+    delegate: &mut Option<&mut dyn Delegate>,
+    fs: &dyn FsOperations,
+    cfg: &SessionConfig,
+    step: StepId,
+) -> Result<Seq, SinkError> {
+    let Some(delegate) = delegate.as_deref_mut() else {
+        return record_result(
+            sink,
+            clock,
+            fs,
+            cfg,
+            &TaskTool,
+            &call,
+            step,
+            Err(ToolFailure::failed("this server does not run subagents")),
+        );
+    };
+
+    let (description, prompt, model) = task_args(&call.args);
+
+    // subagents.md §8.2: `core` has no seam that returns its own `SessionId` — `EventSink`
+    // (this crate's only way to write or read context, `crate::sink::EventSink`) exposes none,
+    // and `ModelContext` carries none either, so nothing upstream of this call can supply the
+    // parent's real identity without widening a seam this task does not touch (`Agent::new`'s
+    // signature stays untouched, Task 4's own rule). `DelegateRequest::call` is what an
+    // implementor actually needs to correlate this request back to the call that made it
+    // (`crate::delegate`'s own doc on that field); `parent` is documented API-surface
+    // completeness for a `Delegate` with no other route to it.
+    // `server::delegate::TurnDelegate` (subagents.md §8.4(c), a later task) is built holding
+    // its OWN `parent: SessionId` field, set directly from the session that owns this turn —
+    // that field, not this placeholder, is its authoritative source; no Task 4 test depends on
+    // this value.
+    let req = DelegateRequest {
+        parent: SessionId::new(""),
+        call: call.id.clone(),
+        description,
+        model,
+    };
+
+    let child = match delegate.begin(&req) {
+        Err(refusal) => {
+            // subagents.md §7.4's table: refused before the child existed -> `InvalidRequest`,
+            // naming the limit and its value (`DelegateRefusal::render`'s own contract).
+            return record_result(
+                sink,
+                clock,
+                fs,
+                cfg,
+                &TaskTool,
+                &call,
+                step,
+                Err(ToolFailure::invalid_args(refusal.render())),
+            );
+        }
+        Ok(child) => child,
+    };
+
+    sink.append(
+        clock.now(),
+        EventBody::Journal(JournalEvent::ChildSpawned {
+            child: child.clone(),
+            call: call.id.clone(),
+        }),
+    )?;
+
+    let brief = vec![ContentBlock::text(prompt)];
+    let result = delegate.run(&child, brief);
+
+    sink.append(
+        clock.now(),
+        EventBody::Journal(JournalEvent::ChildSettled {
+            child: child.clone(),
+            outcome: result.outcome,
+        }),
+    )?;
+
+    // subagents.md §7.4: `Completed` is the tool call's own success; `Failed` and `Aborted`
+    // both fail the PARENT's tool call — never an `Ok` result carrying bad news
+    // (events-crate.md §9.4: "the model would read a failed build as a success and confidently
+    // continue on top of it").
+    let body = render_child_result(&child, result.outcome, &result.final_message);
+    let outcome = match result.outcome {
+        ChildOutcome::Completed => Ok(ToolOutput::plain(body)),
+        ChildOutcome::Failed | ChildOutcome::Aborted => Err(ToolFailure::failed(body)),
+    };
+
+    record_result(sink, clock, fs, cfg, &TaskTool, &call, step, outcome)
+}
+
+/// Pulls `description`/`prompt`/`model` off a `task` call's args, degrading to an empty string
+/// (never panicking) on anything malformed — the same discipline `TaskTool::render_call` uses
+/// for the identical fields, one file over (`crates/core/src/task_tool.rs`). The provider only
+/// ever sends args the schema already validated in practice; this is a defensive fallback, not
+/// the expected path.
+fn task_args(args: &serde_json::Value) -> (String, String, Option<String>) {
+    let description = args
+        .get("description")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    let prompt = args
+        .get("prompt")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    let model = args
+        .get("model")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_string);
+    (description, prompt, model)
+}
+
+/// subagents.md §7.3's body, verbatim: a header line naming the child session and its outcome
+/// plus the injection framing, a blank separator line, then the child's final assistant text.
+/// `word` is exhaustive over `ChildOutcome` (Global Constraint 9 — no `_` arm), matching §7.4's
+/// table: `Completed` -> "completed", `Failed` -> "failed", `Aborted` -> "aborted".
+fn render_child_result(child: &SessionId, outcome: ChildOutcome, message: &str) -> String {
+    let word = match outcome {
+        ChildOutcome::Completed => "completed",
+        ChildOutcome::Failed => "failed",
+        ChildOutcome::Aborted => "aborted",
+    };
+    format!(
+        "[child session {} — {word}. {INJECTION_FRAMING}]\n\n{message}",
+        child.as_str()
+    )
 }
 
 /// Fallback used only when a call names a tool absent from the catalog handed to `run_step`.

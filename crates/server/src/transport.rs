@@ -2089,6 +2089,7 @@ mod tests {
             Request::SubmitTurn {
                 session: session.clone(),
                 content: vec![ContentBlock::text("stream please")],
+                skills: vec![],
             },
         ));
         serve(
@@ -2599,6 +2600,7 @@ mod tests {
                     Request::SubmitTurn {
                         session: session.clone(),
                         content: vec![ContentBlock::text("run curl")],
+                        skills: vec![],
                     },
                 )
                 .into_bytes(),
@@ -2741,6 +2743,7 @@ mod tests {
             Request::SubmitTurn {
                 session: session.clone(),
                 content: vec![ContentBlock::text("run curl")],
+                skills: vec![],
             },
         ));
 
@@ -2914,6 +2917,7 @@ mod tests {
                     Request::SubmitTurn {
                         session: session.clone(),
                         content: vec![ContentBlock::text("run curl")],
+                        skills: vec![],
                     },
                 )
                 .into_bytes(),
@@ -3252,6 +3256,7 @@ mod tests {
             Request::SubmitTurn {
                 session,
                 content: vec![ContentBlock::text("hello")],
+                skills: vec![],
             },
         ));
         let mut submit_output = Vec::new();
@@ -3354,6 +3359,7 @@ mod tests {
             Request::SubmitTurn {
                 session,
                 content: vec![ContentBlock::text("hi")],
+                skills: vec![],
             },
         ));
 
@@ -4508,6 +4514,7 @@ mod tests {
                             Request::SubmitTurn {
                                 session,
                                 content: vec![ContentBlock::text("run date")],
+                                skills: vec![],
                             },
                         )
                         .as_bytes(),

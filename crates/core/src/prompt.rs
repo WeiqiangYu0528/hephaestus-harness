@@ -12,7 +12,7 @@ use std::path::Path;
 use hephaestus_events::SystemPrompt;
 use hephaestus_tools::{FsOperations, Tool};
 
-use crate::instructions::{self, ReadOutcome};
+use crate::instructions;
 
 /// The minimal identity layer every session's prompt opens with.
 ///
@@ -24,41 +24,106 @@ use crate::instructions::{self, ReadOutcome};
 /// lane measured as out of reach (core spec §13 Q3).
 pub const HARNESS_IDENTITY: &str = "You are Hephaestus, an autonomous coding agent working directly in a user's project. You read, write, and run code through the tools you are given, and you report back plainly on what you did and why.\n\nDo not background a command with `cmd &`. The harness has no process groups, so a backgrounded command consumes the entire execution timeout before the harness can confirm whether it succeeded — it will look hung, not fast. Run commands in the foreground and let them finish.";
 
-/// Layers, in order: harness identity, then project instructions (when present), then
-/// `tools::prompt_section(tools)`. Assembled once, at session start (design.md 2.7). There is
-/// deliberately no way to rebuild this mid-session: that is what "frozen" means, and
-/// [`crate::session::author_preamble`]'s append check enforces it (one `Preamble` per log).
+/// The two dynamic layers that sit between harness identity and the tool section (memory.md
+/// §5.2): project instructions and memory. A small struct rather than two adjacent
+/// `Option<&str>` parameters, because two adjacent `Option<&str>`s of the same type are an
+/// argument-transposition bug waiting to happen at a call site nobody re-reads — swapping the
+/// two fields named here is a compile error at every construction site; swapping two positional
+/// arguments of the same type is not (memory.md §5.2's own words for why this struct exists).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PromptLayers {
+    /// The merged project-instruction layer — [`instructions::load_instructions`]'s `text`,
+    /// verbatim. `None` when no instruction file was found anywhere in the chain.
+    pub instructions: Option<String>,
+    /// The rendered memory layer — [`instructions::read_memory`]'s return value, verbatim. It
+    /// already carries the harness's introduction sentence and the `--- memory: <path> ---`
+    /// header (memory.md §10), so this field is dropped straight into the joined prompt with no
+    /// further formatting here. `None` when the file is absent, unreadable, or empty.
+    pub memory: Option<String>,
+}
+
+/// Layers, in order: harness identity, project instructions, memory, then
+/// `tools::prompt_section(tools)` (memory.md §5.2's ruling — memory sits after instructions and
+/// before the tool section: instructions are the human's contract with the agent, memory is the
+/// agent's own notes, and the tool section stays last because it is the mechanical reference).
+/// Assembled once, at session start (design.md 2.7). There is deliberately no way to rebuild
+/// this mid-session: that is what "frozen" means, and [`crate::session::author_preamble`]'s
+/// append check enforces it (one `Preamble` per log; Global Constraint 1).
 ///
-/// A `None` `project_instructions` omits that layer entirely rather than leaving an empty
-/// section — the assembled prompt has no stray blank lines to account for it. Every layer is
-/// trimmed of leading/trailing whitespace before joining, so a file read with a trailing
-/// newline (as most are) never introduces an extra blank line at a boundary.
+/// A `None` field in `layers` omits that layer entirely rather than leaving an empty section —
+/// the assembled prompt has no stray blank lines to account for it, in every one of the four
+/// combinations of the two `Option`s. Every layer is trimmed of leading/trailing whitespace
+/// before joining, so a file read with a trailing newline (as most are) never introduces an
+/// extra blank line at a boundary. Pure: the same inputs always produce the same bytes
+/// (Global Constraint 7; `prompt_is_byte_stable` below pins it).
+///
+/// **This is the layered replacement for [`assemble_system_prompt`]**, added alongside it
+/// rather than in its place (memory-plan Task 5's coordinator decoupling from `server`'s Task
+/// 4/8, which still has the one call site this crate cannot change out from under):
+/// `assemble_system_prompt` is now a thin wrapper over this function with `memory: None`, kept
+/// only until that server-side task switches its call site to build a `PromptLayers` directly
+/// and deletes the wrapper.
+pub fn assemble_system_prompt_layered(
+    identity: &str,
+    layers: &PromptLayers,
+    tools: &[Box<dyn Tool>],
+) -> SystemPrompt {
+    let tool_section = hephaestus_tools::prompt_section(tools);
+
+    let mut parts: Vec<&str> = Vec::with_capacity(4);
+
+    let identity = identity.trim();
+    if !identity.is_empty() {
+        parts.push(identity);
+    }
+
+    if let Some(instructions) = layers.instructions.as_deref().map(str::trim)
+        && !instructions.is_empty()
+    {
+        parts.push(instructions);
+    }
+
+    if let Some(memory) = layers.memory.as_deref().map(str::trim)
+        && !memory.is_empty()
+    {
+        parts.push(memory);
+    }
+
+    let tool_section = tool_section.trim();
+    if !tool_section.is_empty() {
+        parts.push(tool_section);
+    }
+
+    SystemPrompt(parts.join("\n\n"))
+}
+
+/// **Superseded by [`assemble_system_prompt_layered`]** (memory-plan Task 5's coordinator
+/// decoupling: the plan lands this signature change and `server`'s new call site together, but
+/// a sibling task owns `crates/server/src/dispatch.rs` at the same time this one runs, so this
+/// function's *signature* stays exactly as it was rather than gaining a fourth, memory,
+/// parameter). Kept as a thin wrapper rather than removed, so this crate's tree — and `server`'s
+/// one existing call site, `finish_create_session` in `crates/server/src/dispatch.rs` — stay
+/// green without a two-task, one-commit landing.
+///
+/// **Behaviour is unchanged for that one caller.** `project_instructions: None` here becomes
+/// `PromptLayers { instructions: None, memory: None }`, which [`assemble_system_prompt_layered`]
+/// renders identically to how this function always rendered a `None` `project_instructions`
+/// (both dynamic layers omitted, no stray blank line) — `wrapper_is_byte_identical_to_the_old_`
+/// `direct_implementation_for_the_instructions_only_case` below is the byte-for-byte proof.
+///
+/// **A later closeout deletes this wrapper**, switching `finish_create_session` to call
+/// [`assemble_system_prompt_layered`] directly with a `PromptLayers` built from
+/// [`instructions::load_instructions`] and [`instructions::read_memory`].
 pub fn assemble_system_prompt(
     identity: &str,
     project_instructions: Option<&str>,
     tools: &[Box<dyn Tool>],
 ) -> SystemPrompt {
-    let tool_section = hephaestus_tools::prompt_section(tools);
-
-    let mut layers: Vec<&str> = Vec::with_capacity(3);
-
-    let identity = identity.trim();
-    if !identity.is_empty() {
-        layers.push(identity);
-    }
-
-    if let Some(instructions) = project_instructions.map(str::trim)
-        && !instructions.is_empty()
-    {
-        layers.push(instructions);
-    }
-
-    let tool_section = tool_section.trim();
-    if !tool_section.is_empty() {
-        layers.push(tool_section);
-    }
-
-    SystemPrompt(layers.join("\n\n"))
+    let layers = PromptLayers {
+        instructions: project_instructions.map(str::to_string),
+        memory: None,
+    };
+    assemble_system_prompt_layered(identity, &layers, tools)
 }
 
 /// The fixed summarization prompt (compaction.md §4.5): openclaw's schema — *Goal /
@@ -75,34 +140,23 @@ pub fn assemble_system_prompt(
 /// audit trail is complete in the log even though the instruction that produced it is not.
 pub const SUMMARIZER_PROMPT: &str = "You are compacting an AI coding agent's conversation history to free up context space. Read the conversation below and produce a summary that preserves everything a continuing agent would need to keep working, using exactly these six sections, in this order, each as its own heading:\n\nGoal: what the user originally asked for.\nConstraints: rules, preferences, or limits the agent must keep respecting.\nProgress: what has been done so far, concretely.\nDecisions: choices made and why, so they are not silently re-litigated.\nNextSteps: what remains to be done.\nCriticalContext: anything else a continuation depends on — file paths, commands, error messages, open threads.\n\nReproduce identifiers verbatim: UUIDs, hashes, IP addresses, file paths, and similar tokens must be copied exactly as they appear in the conversation, never paraphrased or approximated. Do not invent information that is not in the conversation below. Do not call any tool.";
 
-/// `AGENTS.md`, then `CLAUDE.md` as fallback, resolved against `cwd` (design.md 3.8). Reads
-/// through the [`FsOperations`] seam, never `std::fs` directly.
+/// **Superseded by [`instructions::load_instructions`]** (memory-plan Task 2's coordinator
+/// decoupling from Task 4, which lands the injected-home call site in `server`). Kept as a thin
+/// wrapper rather than removed, so this crate's tree — and `server`'s one existing call site,
+/// `finish_create_session` in `crates/server/src/dispatch.rs`, a sibling task's file that this
+/// task does not touch — stay green without a two-task, one-commit landing.
 ///
-/// **The first member of the shared seam** (skills.md §1.2, Ruling S2): implemented over
-/// [`instructions::read_text`] rather than a private `fs.read_file` call, so skills' and
-/// memory's readers answer "why isn't my file loading" the same way this one always has.
+/// **Behaviour is unchanged for that one caller.** `server` calls this with a single-directory
+/// `cwd` and no home directory, which is exactly the shape [`instructions::load_instructions`]
+/// treats as its "exactly one file found" shortcut (or "no file found" — `None`): raw,
+/// untrimmed, uncapped content, identical to what this function always read directly. The
+/// tests below (`agents_md_wins_over_claude_md` and friends) are the proof; they are unchanged
+/// from before this function became a wrapper.
 ///
-/// This function is just a read — it has no memory of having been called before. The "read
-/// once, at session start" contract belongs to the caller: `core` spec §13 Q5 records the
-/// deliberate choice not to re-inject project instructions when the file changes mid-session,
-/// so nothing in this crate calls this function more than once per session.
-///
-/// A missing file, and any other read failure (permissions, a directory in the file's place,
-/// non-UTF-8 content is lossily decoded rather than rejected), are all treated the same way:
-/// fall through to the next candidate, or `None` if there isn't one. Project instructions are
-/// advisory context, not a contract this function is positioned to enforce — so only
-/// `ReadOutcome::Present` short-circuits; every other outcome (`Absent`, `TooLarge`,
-/// `Unreadable`) falls through exactly as a plain read error always did. No behaviour changed:
-/// the cap is `usize::MAX` because this call site never had one.
+/// **memory-plan Task 4 deletes this wrapper**, switching `finish_create_session` to call
+/// [`instructions::load_instructions`] directly with the server's injected home directory.
 pub fn read_project_instructions(fs: &dyn FsOperations, cwd: &Path) -> Option<String> {
-    for filename in ["AGENTS.md", "CLAUDE.md"] {
-        if let ReadOutcome::Present(text) =
-            instructions::read_text(fs, &cwd.join(filename), usize::MAX)
-        {
-            return Some(text);
-        }
-    }
-    None
+    instructions::load_instructions(fs, None, cwd).text
 }
 
 #[cfg(test)]
@@ -284,5 +338,138 @@ mod tests {
         let none_a = assemble_system_prompt(HARNESS_IDENTITY, None, &tools);
         let none_b = assemble_system_prompt(HARNESS_IDENTITY, None, &tools);
         assert_eq!(none_a, none_b);
+    }
+
+    // ---- 8: assemble_system_prompt_layered (memory.md §5.2) ----
+
+    /// `prompt_layers_in_order`, extended from three layers to four: identity → instructions →
+    /// memory → tools, all present at once.
+    #[test]
+    fn layered_prompt_orders_identity_instructions_memory_tools() {
+        let tools = catalog();
+        let layers = PromptLayers {
+            instructions: Some("project rules".to_string()),
+            memory: Some(
+                "--- memory: /repo/.hephaestus/MEMORY.md ---\nremembered note".to_string(),
+            ),
+        };
+        let prompt = assemble_system_prompt_layered(HARNESS_IDENTITY, &layers, &tools);
+        let text = &prompt.0;
+
+        let identity_at = text
+            .find(HARNESS_IDENTITY)
+            .expect("identity layer must appear verbatim");
+        let instructions_at = text
+            .find("project rules")
+            .expect("project instructions layer must appear");
+        let memory_at = text
+            .find("remembered note")
+            .expect("memory layer must appear");
+        let tools_at = text
+            .find("# Tools")
+            .expect("tool section heading must appear");
+
+        assert!(
+            identity_at < instructions_at && instructions_at < memory_at && memory_at < tools_at,
+            "expected identity < instructions < memory < tools, got offsets \
+             {identity_at}/{instructions_at}/{memory_at}/{tools_at} in {text:?}"
+        );
+    }
+
+    /// `no_project_instructions_omits_the_layer`, extended to every combination of the two
+    /// `Option`s on [`PromptLayers`]: a `None` field leaves no stray blank line, whichever field
+    /// (or both, or neither) is absent.
+    #[test]
+    fn layered_prompt_omits_each_combination_of_optional_layers() {
+        let tools = catalog();
+
+        let cases: [(Option<&str>, Option<&str>); 4] = [
+            (None, None),
+            (Some("project rules"), None),
+            (
+                None,
+                Some("--- memory: /repo/.hephaestus/MEMORY.md ---\nremembered note"),
+            ),
+            (
+                Some("project rules"),
+                Some("--- memory: /repo/.hephaestus/MEMORY.md ---\nremembered note"),
+            ),
+        ];
+
+        for (instructions, memory) in cases {
+            let layers = PromptLayers {
+                instructions: instructions.map(str::to_string),
+                memory: memory.map(str::to_string),
+            };
+            let prompt = assemble_system_prompt_layered(HARNESS_IDENTITY, &layers, &tools);
+
+            assert!(
+                !prompt.0.contains("\n\n\n"),
+                "case instructions={instructions:?} memory={memory:?} must not leave a stray \
+                 blank line: {:?}",
+                prompt.0
+            );
+
+            if instructions.is_none() {
+                assert!(
+                    !prompt.0.contains("project rules"),
+                    "instructions: None must omit the instructions layer entirely"
+                );
+            }
+            if memory.is_none() {
+                assert!(
+                    !prompt.0.contains("remembered note"),
+                    "memory: None must omit the memory layer entirely"
+                );
+            }
+        }
+
+        // The all-`None` case collapses to identity directly followed by the tool section's own
+        // separator, exactly as `no_project_instructions_omits_the_layer` pins for the old
+        // three-layer function.
+        let empty =
+            assemble_system_prompt_layered(HARNESS_IDENTITY, &PromptLayers::default(), &tools);
+        let expected_boundary = format!("{}\n\n# Tools", HARNESS_IDENTITY.trim());
+        assert!(
+            empty.0.starts_with(&expected_boundary),
+            "expected identity to be followed immediately by the tool section, got {:?}",
+            empty.0
+        );
+    }
+
+    #[test]
+    fn layered_prompt_is_byte_stable() {
+        let tools = catalog();
+        let layers = PromptLayers {
+            instructions: Some("same input".to_string()),
+            memory: Some("same memory".to_string()),
+        };
+        let a = assemble_system_prompt_layered(HARNESS_IDENTITY, &layers, &tools);
+        let b = assemble_system_prompt_layered(HARNESS_IDENTITY, &layers, &tools);
+        assert_eq!(a, b, "identical inputs must assemble to identical bytes");
+    }
+
+    /// The wrapper (`assemble_system_prompt`) must produce byte-identical output to a direct
+    /// `assemble_system_prompt_layered` call built with `memory: None`, for the instructions-only
+    /// case — the shape `server`'s one existing call site uses today.
+    #[test]
+    fn wrapper_is_byte_identical_to_the_layered_call_for_the_instructions_only_case() {
+        let tools = catalog();
+
+        let via_wrapper = assemble_system_prompt(HARNESS_IDENTITY, Some("project rules"), &tools);
+        let via_layered = assemble_system_prompt_layered(
+            HARNESS_IDENTITY,
+            &PromptLayers {
+                instructions: Some("project rules".to_string()),
+                memory: None,
+            },
+            &tools,
+        );
+        assert_eq!(via_wrapper, via_layered);
+
+        let via_wrapper_none = assemble_system_prompt(HARNESS_IDENTITY, None, &tools);
+        let via_layered_none =
+            assemble_system_prompt_layered(HARNESS_IDENTITY, &PromptLayers::default(), &tools);
+        assert_eq!(via_wrapper_none, via_layered_none);
     }
 }

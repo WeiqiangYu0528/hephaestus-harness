@@ -24,7 +24,7 @@ use hephaestus_events::{
 };
 use hephaestus_protocol::{
     ApprovalId, Capabilities, Capability, ErrorData, EventDraft, HiddenFilter, ModelProfileView,
-    Notification, Request, Response, RpcError, ServerMessage, SessionSummary,
+    Notification, Request, Response, RpcError, ServerMessage, SessionSummary, SkillInvocation,
 };
 
 use crate::app_event::AppEvent;
@@ -329,6 +329,11 @@ pub struct App<W: Write> {
     /// The in-progress `/export` page-and-write loop, if any (gateway-crate.md §9.1). `Some`
     /// only once the first page's request has actually gone out — see `App::issue_export`.
     export: Option<ExportState>,
+    /// skills Task 12/16: populated from `skill/list`. That method does not exist on the
+    /// wire yet (Task 11/12), so this is always empty today — `command::parse`'s `/name`
+    /// sugar and the `/skills` overlay both have an honestly empty catalog to work from
+    /// rather than nothing at all (skills.md §10.1).
+    known_skills: Vec<String>,
 }
 
 impl<W: Write> App<W> {
@@ -367,6 +372,7 @@ impl<W: Write> App<W> {
             answered_approvals: Vec::new(),
             steers_in_flight: Vec::new(),
             export: None,
+            known_skills: Vec::new(),
         }
     }
 
@@ -447,6 +453,14 @@ impl<W: Write> App<W> {
     /// Task 10).
     pub fn models(&self) -> &[ModelProfileView] {
         &self.models
+    }
+
+    /// The skill names `command::parse`'s `/name` sugar and the `/skills` overlay resolve
+    /// against — always empty until Task 12/16 lands `skill/list` (see the field's own
+    /// doc). Never a `HashSet`: display order matters the moment this is non-empty, exactly
+    /// as `models` above stays a `Vec`.
+    pub fn known_skills(&self) -> &[String] {
+        &self.known_skills
     }
 
     /// The `model` string a fresh session is created with (tui-crate.md §5.8): the roster
@@ -1052,6 +1066,7 @@ impl<W: Write> App<W> {
             vec![Effect::Send(Request::SubmitTurn {
                 session,
                 content: vec![ContentBlock::text(text)],
+                skills: vec![],
             })]
         } else {
             // The fallback arm, kept from cli spec §3.2/§3.3 (spec §5.2): against an older
@@ -1063,6 +1078,54 @@ impl<W: Write> App<W> {
             self.fallback_say = Some(next);
             vec![Effect::Send(Request::Append { session, events })]
         }
+    }
+
+    /// `/skill <name> [args]` (skills.md §10.1, §7.1/§7.2, plan Task 14): submits a turn
+    /// carrying exactly one `SkillInvocation` and NO human content — the minimal legal
+    /// `turn/submit` (protocol `request.rs` test 3). Deliberately its OWN method, not a
+    /// `send_say` branch: there is no human text to locally echo (the composer line was a
+    /// `/`-command, not a message — the server's confirming `UserMessage { origin: Skill }`
+    /// is what renders, via `ChatLog::push_event`) and no pre-core fallback exists for
+    /// skills (`Append`'s fabricated batch predates this feature entirely), so an unserved
+    /// `TurnExecution` is an honest refusal here rather than a fabricated one.
+    pub fn submit_skill(&mut self, name: String, arguments: Option<String>) -> Vec<Effect> {
+        if self.closed {
+            self.push_notice("the server connection is closed — turn/submit not sent");
+            return Vec::new();
+        }
+        if self.client.in_flight().is_some() {
+            self.push_notice(
+                "turn/submit refused: a request is still in flight (one request at a time, \
+                 tui-crate.md §3.1)",
+            );
+            return Vec::new();
+        }
+        let Some(summary) = &self.session else {
+            self.push_notice("no session yet — still connecting");
+            return Vec::new();
+        };
+        if !self
+            .connected
+            .capabilities
+            .serves(Capability::TurnExecution)
+        {
+            self.push_notice(
+                "this server does not serve turn execution — /skill cannot run \
+                 (tui-crate.md §4)",
+            );
+            return Vec::new();
+        }
+        let session = summary.id.clone();
+        let next = TurnId(summary.last_turn.map(|t| t.0 + 1).unwrap_or(0));
+        self.turn = TurnState::Running {
+            turn: next,
+            since_ticks: 0,
+        };
+        vec![Effect::Send(Request::SubmitTurn {
+            session,
+            content: vec![],
+            skills: vec![SkillInvocation { name, arguments }],
+        })]
     }
 
     /// Route one decoded frame through the client's pure classifier (spec §3.1) and apply
@@ -1906,7 +1969,11 @@ mod tests {
     /// The submitted text inside a single `Send(turn/submit)` effect, or a panic.
     fn submitted_text(effects: &[Effect]) -> String {
         match effects {
-            [Effect::Send(Request::SubmitTurn { session, content })] => {
+            [
+                Effect::Send(Request::SubmitTurn {
+                    session, content, ..
+                }),
+            ] => {
                 assert_eq!(session, &SessionId::new("s1"));
                 match content.as_slice() {
                     [ContentBlock::Text { text }] => text.clone(),

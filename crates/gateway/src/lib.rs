@@ -3880,6 +3880,7 @@ mod tests {
                 hephaestus_protocol::Request::SubmitTurn {
                     session,
                     content: vec![hephaestus_events::ContentBlock::text("hello")],
+                    skills: vec![],
                 },
             ),
         );
@@ -4206,6 +4207,7 @@ mod tests {
                 hephaestus_protocol::Request::SubmitTurn {
                     session: session.clone(),
                     content: vec![hephaestus_events::ContentBlock::text("please run curl")],
+                    skills: vec![],
                 },
             ),
         );

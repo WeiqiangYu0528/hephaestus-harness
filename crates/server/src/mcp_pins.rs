@@ -1,0 +1,852 @@
+//! The on-disk pin store (mcp-plan.md Task 11, docs/design/mcp.md §6.3-§6.5): the write half
+//! of `core::McpApprovals` that `core::policy::AllowlistPolicy::remember` cannot itself be
+//! (core spec: "pinning a `remember`ed MCP call needs a store that can be WRITTEN to, and
+//! `McpApprovals` only exposes the read side — a write path is Task 11's, over the on-disk
+//! store").
+//!
+//! # The file
+//!
+//! `$HEPH_STATE_DIR/mcp-approvals.json` (the path is the caller's to resolve — `cli`'s Task 12
+//! — this module only ever sees the resolved [`Path`]): mode `0600`, created with
+//! `create_new(true)` exactly once, holding a JSON `BTreeMap<McpFingerprint, PinRecord>`
+//! (mcp.md §6.4). A pre-existing file with looser permissions is **refused, not repaired**
+//! (mirroring `crates/gateway/src/registry.rs`'s `LoosePermissions` ruling for daemon records:
+//! "refused, not repaired... if the operator knows the entry is stale, `rm` the path this
+//! error names").
+//!
+//! # Duplicated directory/file checks — a recorded debt, not an oversight
+//!
+//! [`PinStore::open`]'s symlink/non-directory/permission-bits/owner checks on the containing
+//! directory, and its symlink/regular-file/permission-bits checks on the record file itself,
+//! are the **same four checks** `crates/gateway/src/registry.rs`'s `open_daemons_dir_once` and
+//! `discover` already implement for `daemons/<key>.json` (gateway-crate.md §6.7). mcp-plan.md
+//! Task 11 asks this module to reuse that machinery rather than reimplement it, and names the
+//! reason two copies of a permission check rot independently — but `server`'s boundary
+//! (`scripts/check_boundaries.py`, `ALLOWED["server"]`) may not gain `"gateway"` (`gateway`
+//! depends on `server`, so the edge would be a cycle) and Task 11's own files do not include
+//! extracting a shared crate. **Raised here, for mcp-plan.md Task 17**: hoist
+//! `open_daemons_dir_once`'s four checks (and the matching file-side checks in `discover`) into
+//! a crate both `gateway` and `server` may depend on — `events`-only, no `hephaestus_mcp`/
+//! `hephaestus_core` types touched — so this module's checks below can be deleted in favour of
+//! calling it, rather than growing a third copy the day some other crate needs the same
+//! guarantee. Until then, the checks below are a deliberate, cited copy, not an independent
+//! reinvention.
+//!
+//! # Fingerprints are computed here, never stored twice
+//!
+//! [`PinStore::current_fingerprint`] is the one place a *live* definition becomes the bytes
+//! `mcp::fingerprint` canonicalizes, hashed with the `sha2` `server` already depends on
+//! (mcp.md §1.3, §6.3) — never the `mcp` crate's job (`fingerprint.rs`'s own doc: "this module
+//! does not hash"). A server-level check (`tool: None`) reads straight off the resolved
+//! [`ServerSpec`] this store was constructed with — no live connection needed. A tool-level
+//! check touches the live [`hephaestus_mcp::pool::Pool`] (the same one [`crate::mcp_ops::
+//! McpAdapter`] wraps — mcp.md §5.1's "one pool per daemon," never a second one spun up just
+//! to check a pin) because a tool's current schema is only known by asking the server, exactly
+//! what running the call is about to do anyway once the gate answers `Allow`.
+
+use std::collections::BTreeMap;
+use std::fmt;
+use std::fs::{self, OpenOptions};
+use std::io;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+use hephaestus_core::{AllowlistPolicy, McpApproval, McpApprovals, Policy, PolicyDecision};
+use hephaestus_events::{McpFingerprint, McpStatus, Timestamp, ToolCallRef};
+use hephaestus_mcp::config::ServerSpec;
+use hephaestus_mcp::fingerprint::{server_bytes, tool_bytes};
+use hephaestus_mcp::pool::Pool;
+
+/// One pinned `(server, tool?)` pair, keyed by its fingerprint at pin time (mcp.md §6.4).
+/// Timestamps are caller-supplied — never `SystemTime::now()` (CLAUDE.md, Seams: "`Clock` —
+/// timestamps are injected, never `SystemTime::now()` in logic").
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+pub struct PinRecord {
+    /// The server name this pin covers.
+    pub server: String,
+    /// `None` for a server-level pin (`mcp_search`'s question); `Some(name)` for a tool-level
+    /// pin (`mcp_call`'s question).
+    pub tool: Option<String>,
+    /// When the operator's `AllowAlways` produced this pin.
+    pub pinned_at: Timestamp,
+}
+
+/// Why [`PinStore::open`] refused. Mirrors `gateway::registry::RegistryError`'s split between
+/// the containing directory and the record file itself — see this module's doc comment on why
+/// the checks themselves are a cited copy rather than a shared call.
+#[derive(Debug)]
+pub enum PinStoreError {
+    /// The containing directory is a symlink, not a directory at all, carries a group/other
+    /// permission bit, or is owned by a uid other than this process's own.
+    Directory {
+        /// The directory's path.
+        path: PathBuf,
+        /// Which check failed.
+        reason: DirectoryReason,
+    },
+    /// The record file exists but is a symlink or not a regular file.
+    NotARegularFile {
+        /// The file's path.
+        path: PathBuf,
+    },
+    /// The record file exists, is a regular file, but its mode carries a group/other bit —
+    /// refused, not repaired (this module's own doc comment).
+    LoosePermissions {
+        /// The file's path.
+        path: PathBuf,
+        /// The offending mode, masked to the permission bits.
+        mode: u32,
+    },
+    /// The record file's bytes do not decode as the expected JSON shape.
+    Corrupt {
+        /// The file's path.
+        path: PathBuf,
+    },
+    /// Any other I/O failure.
+    Io {
+        /// The path the failing operation was on.
+        path: PathBuf,
+        /// The underlying OS error.
+        source: io::Error,
+    },
+}
+
+/// Why the containing directory failed verification — the same four checks
+/// `gateway::registry::DirectoryReason` names for `daemons/` (this module's doc comment).
+#[derive(Debug)]
+pub enum DirectoryReason {
+    /// The directory path is a symlink. Never followed, unconditionally refused.
+    Symlink,
+    /// The path exists and is not a directory at all.
+    NotADirectory,
+    /// The directory exists but its mode carries a group or other bit.
+    TooPermissive {
+        /// The offending mode, masked to the permission bits.
+        mode: u32,
+    },
+    /// The directory exists but is owned by a uid other than this process's own.
+    WrongOwner {
+        /// The directory's actual owner.
+        owner_uid: u32,
+        /// This process's own uid.
+        current_uid: u32,
+    },
+}
+
+impl fmt::Display for PinStoreError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            PinStoreError::Directory { path, reason } => {
+                write!(f, "{}: {reason}", path.display())
+            }
+            PinStoreError::NotARegularFile { path } => {
+                write!(f, "{}: exists and is not a regular file", path.display())
+            }
+            PinStoreError::LoosePermissions { path, mode } => write!(
+                f,
+                "{}: mode {mode:03o} is group- or other-accessible (refused, not repaired — \
+                 remove the file if you know it is stale)",
+                path.display()
+            ),
+            PinStoreError::Corrupt { path } => {
+                write!(
+                    f,
+                    "{}: does not decode as a pin record file",
+                    path.display()
+                )
+            }
+            PinStoreError::Io { path, source } => write!(f, "{}: {source}", path.display()),
+        }
+    }
+}
+
+impl fmt::Display for DirectoryReason {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            DirectoryReason::Symlink => write!(f, "is a symlink"),
+            DirectoryReason::NotADirectory => write!(f, "exists and is not a directory"),
+            DirectoryReason::TooPermissive { mode } => {
+                write!(f, "mode {mode:03o} is group- or other-accessible")
+            }
+            DirectoryReason::WrongOwner {
+                owner_uid,
+                current_uid,
+            } => write!(
+                f,
+                "owned by uid {owner_uid}, expected the current uid {current_uid}"
+            ),
+        }
+    }
+}
+
+/// This process's own uid, learned without `libc` — writes a scratch file into `dir` and reads
+/// its owner back. Copied from `gateway::registry::current_uid`, cited rather than re-derived
+/// (this module's doc comment on the duplication).
+fn current_uid(dir: &Path) -> io::Result<u32> {
+    let probe = dir.join(format!(".mcp-pins-uid-probe.{}", std::process::id()));
+    let file = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(&probe)?;
+    let uid = file.metadata()?.uid();
+    drop(file);
+    let _ = fs::remove_file(&probe);
+    Ok(uid)
+}
+
+/// Verifies (or creates, at mode `0700`) the directory containing the pin file — the four
+/// checks named in this module's top doc comment. A single attempt: unlike `daemons/`, which
+/// many concurrent `hephaestus` invocations race to bootstrap, this directory backs one pin
+/// file for one daemon's own lifetime, so the multi-round retry `open_daemons_dir` needs for
+/// that race is not reproduced here.
+fn verify_or_create_dir(dir: &Path) -> Result<(), PinStoreError> {
+    match fs::symlink_metadata(dir) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(PinStoreError::Directory {
+                    path: dir.to_path_buf(),
+                    reason: DirectoryReason::Symlink,
+                });
+            }
+            if !meta.is_dir() {
+                return Err(PinStoreError::Directory {
+                    path: dir.to_path_buf(),
+                    reason: DirectoryReason::NotADirectory,
+                });
+            }
+            let mode = meta.permissions().mode() & 0o777;
+            if mode & 0o077 != 0 {
+                return Err(PinStoreError::Directory {
+                    path: dir.to_path_buf(),
+                    reason: DirectoryReason::TooPermissive { mode },
+                });
+            }
+            let current = current_uid(dir).map_err(|source| PinStoreError::Io {
+                path: dir.to_path_buf(),
+                source,
+            })?;
+            if meta.uid() != current {
+                return Err(PinStoreError::Directory {
+                    path: dir.to_path_buf(),
+                    reason: DirectoryReason::WrongOwner {
+                        owner_uid: meta.uid(),
+                        current_uid: current,
+                    },
+                });
+            }
+            Ok(())
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            if let Some(parent) = dir.parent() {
+                fs::create_dir_all(parent).map_err(|source| PinStoreError::Io {
+                    path: parent.to_path_buf(),
+                    source,
+                })?;
+            }
+            fs::DirBuilder::new()
+                .mode(0o700)
+                .create(dir)
+                .map_err(|source| PinStoreError::Io {
+                    path: dir.to_path_buf(),
+                    source,
+                })
+        }
+        Err(source) => Err(PinStoreError::Io {
+            path: dir.to_path_buf(),
+            source,
+        }),
+    }
+}
+
+/// Verifies an existing record file's own permissions (never follows a symlink — checked via
+/// [`fs::symlink_metadata`]) and reads it, or creates a fresh, empty one at mode `0600` via
+/// `create_new(true)` (this module's top doc comment).
+fn open_or_create_records(
+    path: &Path,
+) -> Result<BTreeMap<McpFingerprint, PinRecord>, PinStoreError> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return Err(PinStoreError::NotARegularFile {
+                    path: path.to_path_buf(),
+                });
+            }
+            let mode = meta.permissions().mode() & 0o777;
+            if mode & 0o077 != 0 {
+                return Err(PinStoreError::LoosePermissions {
+                    path: path.to_path_buf(),
+                    mode,
+                });
+            }
+            let raw = fs::read(path).map_err(|source| PinStoreError::Io {
+                path: path.to_path_buf(),
+                source,
+            })?;
+            serde_json::from_slice(&raw).map_err(|_| PinStoreError::Corrupt {
+                path: path.to_path_buf(),
+            })
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            let empty: BTreeMap<McpFingerprint, PinRecord> = BTreeMap::new();
+            let bytes = serde_json::to_vec(&empty).expect("an empty BTreeMap always serializes");
+            let mut file = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(path)
+                .map_err(|source| PinStoreError::Io {
+                    path: path.to_path_buf(),
+                    source,
+                })?;
+            use std::io::Write as _;
+            file.write_all(&bytes).map_err(|source| PinStoreError::Io {
+                path: path.to_path_buf(),
+                source,
+            })?;
+            file.sync_all().map_err(|source| PinStoreError::Io {
+                path: path.to_path_buf(),
+                source,
+            })?;
+            Ok(empty)
+        }
+        Err(source) => Err(PinStoreError::Io {
+            path: path.to_path_buf(),
+            source,
+        }),
+    }
+}
+
+/// A SHA-256 hex digest over `bytes` — `mcp::fingerprint`'s canonical bytes, hashed here with
+/// the `sha2` `server` already depends on (mcp.md §1.3, §6.3). Mirrors
+/// `crate::blob::content_address`'s own one-line shape.
+fn hex_sha256(bytes: &[u8]) -> String {
+    format!("{:x}", Sha256::digest(bytes))
+}
+
+/// The on-disk pin store (mcp.md §6.4-§6.5): `core::McpApprovals`'s only real implementor, and
+/// the write half `core::policy::AllowlistPolicy::remember` cannot itself be (this module's top
+/// doc comment).
+pub struct PinStore {
+    path: PathBuf,
+    servers: BTreeMap<String, Result<ServerSpec, McpStatus>>,
+    pool: Arc<Pool>,
+    records: Mutex<BTreeMap<McpFingerprint, PinRecord>>,
+}
+
+/// Hand-written, not derived — `records`' `PinRecord`s are fine to print, but `pool` has no
+/// `Debug` at all (`hephaestus_mcp::pool::Pool` derives none) and `servers`' `ServerSpec`
+/// values already have their OWN hand-written, redacted `Debug`
+/// (`hephaestus_mcp::config`'s doc comment on it) — printing them a second time through a
+/// derive here would be redundant at best. Only `path` is worth printing on this type.
+impl fmt::Debug for PinStore {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PinStore")
+            .field("path", &self.path)
+            .finish()
+    }
+}
+
+impl PinStore {
+    /// Opens (or creates) the pin file at `path`, over the SAME resolved server definitions and
+    /// the SAME live [`Pool`] `crate::mcp_ops::McpAdapter` wraps (mcp.md §5.1's one-pool rule —
+    /// `servers`/`pool` are what let [`status`](McpApprovals::status) compute a *current*
+    /// fingerprint to compare a pin against, per this module's top doc comment).
+    pub fn open(
+        path: PathBuf,
+        pool: Arc<Pool>,
+        servers: BTreeMap<String, Result<ServerSpec, McpStatus>>,
+    ) -> Result<Self, PinStoreError> {
+        let dir = path
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| PathBuf::from("."));
+        verify_or_create_dir(&dir)?;
+        let records = open_or_create_records(&path)?;
+        Ok(PinStore {
+            path,
+            servers,
+            pool,
+            records: Mutex::new(records),
+        })
+    }
+
+    /// Computes the CURRENT fingerprint for `(server, tool)` — the live definition, never a
+    /// stored one (this module's top doc comment). `Err(McpApproval)` when there is nothing to
+    /// fingerprint at all (an unconfigured server, a misconfigured one, or a tool the server
+    /// does not currently advertise) — always `Unknown`, never `Pinned`/`Unpinned`, since no
+    /// fingerprint exists yet to report either of those about.
+    fn current_fingerprint(
+        &self,
+        server: &str,
+        tool: Option<&str>,
+    ) -> Result<McpFingerprint, McpApproval> {
+        let spec = match self.servers.get(server) {
+            None => {
+                return Err(McpApproval::Unknown {
+                    detail: format!("no MCP server named {server:?} is configured"),
+                });
+            }
+            Some(Err(status)) => {
+                return Err(McpApproval::Unknown {
+                    detail: format!("MCP server {server:?} is not usable: {status:?}"),
+                });
+            }
+            Some(Ok(spec)) => spec,
+        };
+        match tool {
+            None => Ok(McpFingerprint::new(hex_sha256(&server_bytes(server, spec)))),
+            Some(tool_name) => {
+                let roster = self.pool.roster(Some(server));
+                let entry = roster
+                    .servers
+                    .into_iter()
+                    .find(|entry| entry.name == server)
+                    .ok_or_else(|| McpApproval::Unknown {
+                        detail: format!("MCP server {server:?} did not answer"),
+                    })?;
+                let tool_entry = entry
+                    .tools
+                    .into_iter()
+                    .find(|t| t.name == tool_name)
+                    .ok_or_else(|| McpApproval::Unknown {
+                        detail: format!(
+                            "MCP server {server:?} advertises no tool named {tool_name:?}"
+                        ),
+                    })?;
+                Ok(McpFingerprint::new(hex_sha256(&tool_bytes(
+                    server,
+                    tool_name,
+                    tool_entry.description.as_deref(),
+                    &tool_entry.input_schema,
+                ))))
+            }
+        }
+    }
+
+    /// A human-readable description of `(server, tool)`'s current definition, for
+    /// `McpApproval::Unpinned`'s `summary` (mcp.md §6.2's two `Ask` rows: "the server
+    /// definition ... or the call's bounded digest"). Never a credential value — `ServerSpec`'s
+    /// own hand-written `Debug` already redacts `env`/header values, and this reuses it rather
+    /// than re-deciding what to print.
+    fn describe(&self, server: &str, tool: Option<&str>) -> String {
+        let spec_desc = match self.servers.get(server) {
+            Some(Ok(spec)) => format!("{spec:?}"),
+            Some(Err(status)) => format!("{status:?}"),
+            None => "<not configured>".to_string(),
+        };
+        match tool {
+            None => format!("MCP server {server:?}: {spec_desc}"),
+            Some(tool_name) => format!("MCP tool {tool_name:?} on server {server:?}: {spec_desc}"),
+        }
+    }
+
+    /// Pins `fingerprint` to `record` and persists the whole store, mode preserved (the file
+    /// was created `0600` and an ordinary write never changes an existing inode's mode).
+    /// `core::policy::AllowlistPolicy::remember`'s missing write path (this module's top doc
+    /// comment) — called by [`PinningPolicy::remember`], never directly by `core`.
+    pub fn pin(&self, fingerprint: McpFingerprint, record: PinRecord) -> Result<(), PinStoreError> {
+        let mut records = self.records.lock().expect("pin store mutex poisoned");
+        records.insert(fingerprint, record);
+        let bytes =
+            serde_json::to_vec(&*records).expect("BTreeMap<_, PinRecord> always serializes");
+        fs::write(&self.path, bytes).map_err(|source| PinStoreError::Io {
+            path: self.path.clone(),
+            source,
+        })
+    }
+}
+
+impl McpApprovals for PinStore {
+    fn status(&self, server: &str, tool: Option<&str>) -> McpApproval {
+        let fingerprint = match self.current_fingerprint(server, tool) {
+            Ok(fingerprint) => fingerprint,
+            Err(approval) => return approval,
+        };
+        let records = self.records.lock().expect("pin store mutex poisoned");
+        if records.contains_key(&fingerprint) {
+            McpApproval::Pinned
+        } else {
+            McpApproval::Unpinned {
+                summary: self.describe(server, tool),
+                fingerprint,
+            }
+        }
+    }
+}
+
+/// Wraps a `core::AllowlistPolicy` (already carrying `pins` as its read-only `McpApprovals`)
+/// with the WRITE access `core::Policy::remember` cannot itself have — see this module's top
+/// doc comment for why the seam is shaped this way rather than a `remember` override on
+/// `AllowlistPolicy` itself (that method, and the field it would need, are `core`'s file, out
+/// of this task's scope; the `.superpowers`/plan text names it a Task 17 follow-up).
+///
+/// `decide` delegates unchanged. `remember` — called by `orchestrator::gate` strictly after an
+/// `AllowAlways`, mcp.md §6.5 — recognizes `mcp_search`/`mcp_call` by name
+/// (`core::policy::MCP_SEARCH_TOOL_NAME`/`MCP_CALL_TOOL_NAME`, both reachable without a core
+/// edit since `core::policy` is `pub mod`), re-derives the same `(server, tool)` pair `decide`
+/// would have checked, and pins ITS CURRENT fingerprint — never a fingerprint carried over from
+/// `decide`'s own call, since `remember` runs strictly after `Proceed` and a definition could
+/// in principle have changed in between (mcp.md §6.5's own ordering argument, quoted in
+/// `core::orchestrator::gate`'s comment: "`remember` cannot manufacture a decision").
+pub struct PinningPolicy {
+    inner: AllowlistPolicy,
+    pins: Arc<PinStore>,
+    /// The turn's own clock read, taken once at construction (`Server::dispatch_submit_turn`'s
+    /// existing `self.clock.now()` call, reused rather than read a second time) — never
+    /// `SystemTime::now()`. `Policy::remember`'s signature carries no clock parameter, so this
+    /// is the timestamp every pin this policy writes gets stamped with, whenever in the turn
+    /// the `AllowAlways` actually lands.
+    now: Timestamp,
+}
+
+impl PinningPolicy {
+    /// Builds the wrapper. `inner` should already carry `pins.clone()` (as `Arc<dyn
+    /// McpApprovals>`) via [`AllowlistPolicy::with_mcp_approvals`] — this constructor does not
+    /// wire that itself, so `decide` and `remember` are provably consulting the identical store.
+    pub fn new(inner: AllowlistPolicy, pins: Arc<PinStore>, now: Timestamp) -> Self {
+        PinningPolicy { inner, pins, now }
+    }
+
+    /// `(server, tool)` for `call`, per mcp.md §6.2's rows for the two proxy tool names — `None`
+    /// for any other tool name, or for a proxy call missing the string argument(s) its own row
+    /// needs (`decide` would already have refused those with `Ask`, so an `AllowAlways`
+    /// reaching `remember` for one of them cannot happen in practice; `None` here is still the
+    /// honest, non-panicking answer if it somehow did).
+    fn pin_target(call: &ToolCallRef) -> Option<(String, Option<String>)> {
+        let server = |call: &ToolCallRef| {
+            call.args
+                .get("server")
+                .and_then(|v| v.as_str())
+                .map(str::to_string)
+        };
+        match call.name.as_str() {
+            hephaestus_core::policy::MCP_SEARCH_TOOL_NAME => server(call).map(|s| (s, None)),
+            hephaestus_core::policy::MCP_CALL_TOOL_NAME => {
+                let tool = call
+                    .args
+                    .get("tool")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string);
+                match (server(call), tool) {
+                    (Some(server), Some(tool)) => Some((server, Some(tool))),
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+}
+
+impl Policy for PinningPolicy {
+    fn decide(&self, call: &ToolCallRef, cwd: &Path) -> PolicyDecision {
+        self.inner.decide(call, cwd)
+    }
+
+    fn remember(&self, call: &ToolCallRef, cwd: &Path) {
+        self.inner.remember(call, cwd);
+        let Some((server, tool)) = Self::pin_target(call) else {
+            return;
+        };
+        let Ok(fingerprint) = self.pins.current_fingerprint(&server, tool.as_deref()) else {
+            // The definition vanished between `decide`'s `Ask` and this `AllowAlways` (the
+            // server was removed from config, or a tool disappeared from its roster) — nothing
+            // sound to pin. `decide` will `Ask` again on the next call, which is the fail-closed
+            // answer mcp.md §6.2 wants anyway.
+            return;
+        };
+        let _ = self.pins.pin(
+            fingerprint,
+            PinRecord {
+                server,
+                tool,
+                pinned_at: self.now,
+            },
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap as Map;
+    use std::path::PathBuf;
+
+    fn fixture_path() -> PathBuf {
+        let mut path = std::env::current_exe().expect("current_exe");
+        path.pop();
+        if path.ends_with("deps") {
+            path.pop();
+        }
+        path.push("examples");
+        path.push("fixture_server");
+        if !path.is_file() {
+            let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_string());
+            let status = std::process::Command::new(cargo)
+                .args([
+                    "build",
+                    "--example",
+                    "fixture_server",
+                    "-p",
+                    "hephaestus-mcp",
+                ])
+                .status()
+                .expect("cargo build --example fixture_server must run");
+            assert!(
+                status.success(),
+                "cargo build --example fixture_server failed"
+            );
+        }
+        assert!(path.is_file(), "fixture_server must exist at {path:?}");
+        path
+    }
+
+    fn fixture_spec() -> ServerSpec {
+        ServerSpec {
+            transport: hephaestus_mcp::config::Transport::Stdio {
+                command: fixture_path().to_str().expect("utf8 path").to_string(),
+                args: Vec::new(),
+                env: Map::new(),
+            },
+        }
+    }
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let mut dir = std::env::temp_dir();
+        dir.push(format!(
+            "hephaestus-mcp-pins-test-{name}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        dir
+    }
+
+    fn store_with(servers: Vec<(&str, ServerSpec)>, dir: &Path) -> PinStore {
+        let mut config_servers: Map<String, Result<ServerSpec, McpStatus>> = Map::new();
+        for (name, spec) in servers {
+            config_servers.insert(name.to_string(), Ok(spec));
+        }
+        let pool = Arc::new(Pool::new(hephaestus_mcp::config::Config {
+            servers: config_servers.clone(),
+        }));
+        PinStore::open(dir.join("mcp-approvals.json"), pool, config_servers)
+            .expect("PinStore::open must succeed on a fresh directory")
+    }
+
+    // ---- the pin file is created 0600 ----
+
+    #[test]
+    fn pin_file_is_created_mode_0600() {
+        // Deliberately NOT pre-created: `PinStore::open` must create the containing directory
+        // itself, at mode 0700 (`verify_or_create_dir`'s own `NotFound` branch) — pre-creating
+        // it with `fs::create_dir_all`'s default mode would fail this store's OWN directory
+        // check before the file-mode assertion below ever ran.
+        let dir = temp_dir("fresh");
+        let store = store_with(vec![], &dir);
+        let meta = fs::metadata(&store.path).unwrap();
+        assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // ---- a pre-existing looser-mode file is refused, not fixed ----
+
+    #[test]
+    fn pre_existing_looser_mode_file_is_refused_not_fixed() {
+        let dir = temp_dir("loose");
+        // This test's own setup needs the directory to already hold a file, so it must
+        // pre-exist — set to the mode `verify_or_create_dir` itself would have created it at,
+        // so the directory check passes and the ASSERTION below is actually exercising the
+        // file-mode check, not the directory one.
+        fs::create_dir_all(&dir).unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+        let path = dir.join("mcp-approvals.json");
+        fs::write(&path, b"{}").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+
+        let pool = Arc::new(Pool::new(hephaestus_mcp::config::Config {
+            servers: Map::new(),
+        }));
+        let result = PinStore::open(path.clone(), pool, Map::new());
+        assert!(
+            matches!(
+                result,
+                Err(PinStoreError::LoosePermissions { mode, .. }) if mode == 0o644
+            ),
+            "{result:?}"
+        );
+        // Not fixed: the file's mode is untouched by the refused attempt.
+        let meta = fs::metadata(&path).unwrap();
+        assert_eq!(meta.permissions().mode() & 0o777, 0o644);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // ---- a symlinked state directory is refused ----
+
+    #[test]
+    fn symlinked_state_directory_is_refused() {
+        let real_dir = temp_dir("real");
+        fs::create_dir_all(&real_dir).unwrap();
+        let link_dir = temp_dir("link");
+        std::os::unix::fs::symlink(&real_dir, &link_dir).unwrap();
+
+        let pool = Arc::new(Pool::new(hephaestus_mcp::config::Config {
+            servers: Map::new(),
+        }));
+        let result = PinStore::open(link_dir.join("mcp-approvals.json"), pool, Map::new());
+        assert!(
+            matches!(
+                result,
+                Err(PinStoreError::Directory {
+                    reason: DirectoryReason::Symlink,
+                    ..
+                })
+            ),
+            "{result:?}"
+        );
+        let _ = fs::remove_file(&link_dir);
+        let _ = fs::remove_dir_all(&real_dir);
+    }
+
+    // ---- status: unconfigured server is Unknown ----
+
+    #[test]
+    fn status_for_unconfigured_server_is_unknown() {
+        let dir = temp_dir("unknown");
+        let store = store_with(vec![], &dir);
+        assert!(matches!(
+            store.status("nope", None),
+            McpApproval::Unknown { .. }
+        ));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // ---- status: configured but unpinned server-level pair is Unpinned ----
+
+    #[test]
+    fn status_for_configured_unpinned_server_is_unpinned() {
+        let dir = temp_dir("unpinned");
+        let store = store_with(vec![("fixture", fixture_spec())], &dir);
+        match store.status("fixture", None) {
+            McpApproval::Unpinned { .. } => {}
+            other => panic!("expected Unpinned, got {other:?}"),
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // ---- a pin written by pin() is readable by a second status() call ----
+
+    #[test]
+    fn a_pin_written_is_readable_by_a_later_status_call() {
+        let dir = temp_dir("roundtrip");
+        let store = store_with(vec![("fixture", fixture_spec())], &dir);
+
+        let fingerprint = match store.status("fixture", None) {
+            McpApproval::Unpinned { fingerprint, .. } => fingerprint,
+            other => panic!("expected Unpinned before pinning, got {other:?}"),
+        };
+        store
+            .pin(
+                fingerprint,
+                PinRecord {
+                    server: "fixture".to_string(),
+                    tool: None,
+                    pinned_at: Timestamp(1234),
+                },
+            )
+            .expect("pin must succeed");
+
+        assert_eq!(store.status("fixture", None), McpApproval::Pinned);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // ---- a tool-level pin, via the real fixture server ----
+
+    #[test]
+    fn a_tool_level_pin_round_trips_through_the_live_roster() {
+        let dir = temp_dir("tool-roundtrip");
+        let store = store_with(vec![("fixture", fixture_spec())], &dir);
+
+        let fingerprint = match store.status("fixture", Some("echo")) {
+            McpApproval::Unpinned { fingerprint, .. } => fingerprint,
+            other => panic!("expected Unpinned before pinning, got {other:?}"),
+        };
+        store
+            .pin(
+                fingerprint,
+                PinRecord {
+                    server: "fixture".to_string(),
+                    tool: Some("echo".to_string()),
+                    pinned_at: Timestamp(5678),
+                },
+            )
+            .expect("pin must succeed");
+
+        assert_eq!(store.status("fixture", Some("echo")), McpApproval::Pinned);
+        // A different tool on the same server stays unpinned — the pin is per-tool, not
+        // per-server.
+        match store.status("fixture", Some("add")) {
+            McpApproval::Unpinned { .. } => {}
+            other => panic!("expected Unpinned for a different tool, got {other:?}"),
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // ---- PinningPolicy: decide delegates, remember pins on AllowAlways-shaped input ----
+
+    #[test]
+    fn pinning_policy_remember_pins_a_search_and_decide_then_allows() {
+        let dir = temp_dir("policy");
+        let store = Arc::new(store_with(vec![("fixture", fixture_spec())], &dir));
+
+        let inner =
+            AllowlistPolicy::v1().with_mcp_approvals(Arc::clone(&store) as Arc<dyn McpApprovals>);
+        let policy = PinningPolicy::new(inner, Arc::clone(&store), Timestamp(42));
+
+        let call = ToolCallRef {
+            id: hephaestus_events::ToolCallId::new("call-1"),
+            slot: 0,
+            name: hephaestus_core::policy::MCP_SEARCH_TOOL_NAME.to_string(),
+            args: serde_json::json!({"server": "fixture"}),
+        };
+        let cwd = Path::new("/tmp");
+
+        // Before remembering: Ask (Unpinned).
+        assert!(matches!(
+            policy.decide(&call, cwd),
+            PolicyDecision::Ask { .. }
+        ));
+
+        policy.remember(&call, cwd);
+
+        // After remembering: Allow (Pinned).
+        assert_eq!(policy.decide(&call, cwd), PolicyDecision::Allow);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pinning_policy_remember_ignores_non_mcp_tools() {
+        let dir = temp_dir("policy-non-mcp");
+        let store = Arc::new(store_with(vec![], &dir));
+        let inner =
+            AllowlistPolicy::v1().with_mcp_approvals(Arc::clone(&store) as Arc<dyn McpApprovals>);
+        let policy = PinningPolicy::new(inner, Arc::clone(&store), Timestamp(1));
+
+        let call = ToolCallRef {
+            id: hephaestus_events::ToolCallId::new("call-1"),
+            slot: 0,
+            name: "bash".to_string(),
+            args: serde_json::json!({"command": "ls"}),
+        };
+        // Must not panic and must not write a pin for an unrelated tool.
+        policy.remember(&call, Path::new("/tmp"));
+        let records = store.records.lock().unwrap();
+        assert!(records.is_empty());
+    }
+}

@@ -169,7 +169,40 @@ fn user_origin_tag(origin: UserOrigin) -> &'static str {
         UserOrigin::FollowUp => "follow_up",
         UserOrigin::ProjectInstructions => "project_instructions",
         UserOrigin::Synthetic => "synthetic",
+        // skills-plan.md Task 7 (docs/design/skills.md §4.4): the minimal forced arm. Task
+        // 14 built the full collapsed skill-catalog/expansion render on top of this tag —
+        // see `skill_note_label` below.
+        UserOrigin::Skill => "skill",
     }
+}
+
+/// The collapsed one-line summary for a `UserOrigin::Skill` origin note (skills.md §10.1,
+/// plan Task 14): `skill: <name> (<size>)` for one expanded body — the `name` pulled off
+/// the `<skill name="…" path="…">` wrapper §5.3 wraps it in — or `skill catalog (<size>)`
+/// for the one `<available_skills>` message §4.3 renders (which carries no such wrapper).
+/// `text` is the message's FULL content either way; this is a summary line, not a
+/// truncation of anything the app discards.
+fn skill_note_label(text: &str) -> String {
+    let size = format_kb(text.len());
+    match skill_name_from_wrapper(text) {
+        Some(name) => format!("skill: {name} ({size})"),
+        None => format!("skill catalog ({size})"),
+    }
+}
+
+/// Pulls `name` out of a `<skill name="…" …>` wrapper's opening tag. `None` for anything
+/// else (the catalog message, or a malformed wrapper) — callers treat that as "not a named
+/// body" rather than guessing at one.
+fn skill_name_from_wrapper(text: &str) -> Option<&str> {
+    let rest = text.strip_prefix("<skill ")?.strip_prefix("name=\"")?;
+    let end = rest.find('"')?;
+    Some(&rest[..end])
+}
+
+/// A byte count as `"N.N KB"` (skills.md §10.1's own `2.1 KB` example) — one decimal place,
+/// binary kilobytes (1024).
+fn format_kb(bytes: usize) -> String {
+    format!("{:.1} KB", bytes as f64 / 1024.0)
 }
 
 /// `StopReason`'s wire tag.
@@ -1211,11 +1244,23 @@ pub fn render_chat_item(item: &ChatItem, current_session: Option<&str>) -> Vec<L
             text,
             images,
         } => {
-            let first = text.lines().next().unwrap_or("");
-            let mut lines = vec![Line::from(Span::styled(
-                format!("· {}: {first}", user_origin_tag(*origin)),
-                dim(),
-            ))];
+            // `UserOrigin::Skill` (skills.md §10.1, plan Task 14) renders collapsed —
+            // `▸ skill: code-review (2.1 KB)` — rather than the generic dim one-liner every
+            // other origin gets: a catalog or an expanded body can run to hundreds of
+            // tokens, and the first line alone (`<available_skills>` or
+            // `<skill name="…">`) would show markup, not a name a human recognizes.
+            let mut lines = if matches!(origin, UserOrigin::Skill) {
+                vec![Line::from(Span::styled(
+                    format!("▸ {}", skill_note_label(text)),
+                    dim(),
+                ))]
+            } else {
+                let first = text.lines().next().unwrap_or("");
+                vec![Line::from(Span::styled(
+                    format!("· {}: {first}", user_origin_tag(*origin)),
+                    dim(),
+                ))]
+            };
             // Review-4 F6: an image-only origin note (no `first` line worth showing) must
             // still render something — one placeholder line per image, the same convention
             // `ChatItem::User`/`Assistant` already use (Task 19).
@@ -2656,6 +2701,55 @@ mod tests {
         assert_eq!(lines.len(), 2);
         assert_eq!(line_text(&lines[0]), "· follow_up: ");
         assert_eq!(line_text(&lines[1]), "[image 800×600 image/png]");
+    }
+
+    // Plan Task 14 (skills.md §10.1): `UserOrigin::Skill` renders collapsed — the exact
+    // `▸ skill: <name> (<size>)` shape the spec names — rather than the generic dim
+    // one-liner every other origin note gets above.
+    #[test]
+    fn skill_origin_note_renders_the_collapsed_name_and_size() {
+        let body = "<skill name=\"code-review\" path=\"/repo/.hephaestus/skills/code-review\">\
+                     …the expanded body…</skill>";
+        let item = crate::chat::ChatItem::OriginNote {
+            origin: UserOrigin::Skill,
+            text: body.to_string(),
+            images: Vec::new(),
+        };
+        let lines = render_chat_item(&item, None);
+        assert_eq!(lines.len(), 1);
+        let rendered = line_text(&lines[0]);
+        assert!(rendered.starts_with("▸ skill: code-review ("), "{rendered}");
+        assert!(rendered.ends_with(" KB)"), "{rendered}");
+        // Not the generic `·`-prefixed, first-line-only rendering other origins get.
+        assert!(!rendered.starts_with('·'), "{rendered}");
+        assert!(!rendered.contains("<skill"), "{rendered}");
+    }
+
+    // The catalog message carries no `<skill name="…">` wrapper (skills.md §4.3) — it
+    // still collapses, labeled as a catalog rather than a name it does not have.
+    #[test]
+    fn skill_catalog_note_renders_collapsed_without_a_name() {
+        let item = crate::chat::ChatItem::OriginNote {
+            origin: UserOrigin::Skill,
+            text: "<available_skills>\n- code-review: …\n</available_skills>".to_string(),
+            images: Vec::new(),
+        };
+        let lines = render_chat_item(&item, None);
+        assert_eq!(lines.len(), 1);
+        let rendered = line_text(&lines[0]);
+        assert!(rendered.starts_with("▸ skill catalog ("), "{rendered}");
+        assert!(rendered.ends_with(" KB)"), "{rendered}");
+    }
+
+    #[test]
+    fn skill_note_label_formats_kilobytes_to_one_decimal() {
+        // 2150 bytes / 1024 = 2.0996… -> "2.1 KB" — the spec's own worked example.
+        let text = format!(
+            "<skill name=\"code-review\" path=\"/x\">{}</skill>",
+            "a".repeat(2150 - "<skill name=\"code-review\" path=\"/x\"></skill>".len())
+        );
+        assert_eq!(text.len(), 2150);
+        assert_eq!(skill_note_label(&text), "skill: code-review (2.1 KB)");
     }
 
     #[test]

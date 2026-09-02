@@ -120,6 +120,30 @@ struct LoadedSession {
     /// Highest step opened, mirrored into `sessions.last_step_turn`/`last_step_step`. Same
     /// lifecycle as `last_turn`, driven by `StepStarted` instead.
     last_step: Option<StepId>,
+    /// The skills catalog frozen at `session/create` (skills-plan.md Task 10, Ruling S9 —
+    /// docs/design/skills.md §4.5): `render_catalog`'s output over the index scanned at that
+    /// moment, or `None` when the index was empty (or no skill source is configured at all).
+    /// Never re-scanned or re-rendered for the life of this session — the freeze IS the point.
+    ///
+    /// Process-local, like `closed`/`hidden`/`last_turn` above, but — unlike those three — NOT
+    /// reconstructed from the log on [`SessionStore::load`]: the log's own
+    /// `JournalEvent::SkillIndexed` carries a digest of this text, never the text itself
+    /// (skills.md §8.2), so a session resumed in a fresh process cannot recover the exact
+    /// frozen bytes without re-scanning, and re-scanning would violate the freeze. `load`
+    /// leaves this `None` — a known, recorded gap: a session whose first turn has not yet run
+    /// when the process restarts loses its catalog for good rather than risk re-freezing
+    /// against a since-changed index. Flagged for the coordinator rather than silently
+    /// papered over.
+    skills_catalog: Option<String>,
+    /// Whether `skills_catalog` (above) has already been prepended to a turn's prelude
+    /// (skills-plan.md Task 10, Ruling S9: appended exactly once, on the session's first turn,
+    /// never again). `load` conservatively sets this `true` whenever the session has already
+    /// run at least one turn (`last_turn.is_some()` at load time) — see that call site's own
+    /// comment — so a resumed session can never re-inject a catalog into a LATER turn even
+    /// though the exact original text may be lost; the failure mode load leaves open is only
+    /// ever "never (re)shows the catalog", never "shows it twice", which is the safer of the
+    /// two wrong answers.
+    skills_catalog_appended: bool,
 }
 
 /// Owns the connection. NOT `Clone`, NOT `Sync`; every mutation takes `&mut self`. Single
@@ -707,6 +731,8 @@ impl SessionStore {
                 poison: None,
                 last_turn: None,
                 last_step: None,
+                skills_catalog: None,
+                skills_catalog_appended: false,
             },
         );
         Ok((session_id, next_seq))
@@ -767,6 +793,58 @@ impl SessionStore {
                 other => StoreError::Sqlite(other),
             })?;
         finish_summary(raw)
+    }
+
+    /// Stashes `catalog` as the session's frozen skills catalog (skills-plan.md Task 10, Ruling
+    /// S9) — called exactly once, from `finish_create_session`, right after the one scan
+    /// `session/create` ever performs. `None` when the index was empty or no skill source is
+    /// configured; either way nothing is ever re-rendered for this session's life.
+    pub fn set_skills_catalog(
+        &mut self,
+        session: &SessionId,
+        catalog: Option<String>,
+    ) -> Result<(), StoreError> {
+        let loaded = self
+            .open
+            .get_mut(session)
+            .ok_or_else(|| StoreError::UnknownSession(session.clone()))?;
+        loaded.skills_catalog = catalog;
+        Ok(())
+    }
+
+    /// The session's frozen skills catalog, verbatim — `None` when the index was empty, no
+    /// skill source is configured, or (see `LoadedSession::skills_catalog`'s own doc) this
+    /// process resumed the session after a restart with no turn yet run.
+    pub fn skills_catalog(&self, session: &SessionId) -> Result<Option<String>, StoreError> {
+        Ok(self
+            .open
+            .get(session)
+            .ok_or_else(|| StoreError::UnknownSession(session.clone()))?
+            .skills_catalog
+            .clone())
+    }
+
+    /// Whether the session's frozen catalog (if any) has already been prepended to a turn's
+    /// prelude — see `dispatch_submit_turn`'s Ruling S9 gate and `LoadedSession::skills_catalog_appended`'s
+    /// own doc for the load-time approximation.
+    pub fn skills_catalog_appended(&self, session: &SessionId) -> Result<bool, StoreError> {
+        Ok(self
+            .open
+            .get(session)
+            .ok_or_else(|| StoreError::UnknownSession(session.clone()))?
+            .skills_catalog_appended)
+    }
+
+    /// Marks the session's frozen catalog as having been prepended — called the moment
+    /// `dispatch_submit_turn` actually builds the catalog `PreludeInjection`, so no LATER turn
+    /// in this same process ever re-injects it (Ruling S9: exactly once, ever).
+    pub fn mark_skills_catalog_appended(&mut self, session: &SessionId) -> Result<(), StoreError> {
+        let loaded = self
+            .open
+            .get_mut(session)
+            .ok_or_else(|| StoreError::UnknownSession(session.clone()))?;
+        loaded.skills_catalog_appended = true;
+        Ok(())
     }
 
     /// Marks a session closed and appends `SessionEnded` recording why. Returns the `Seq` it
@@ -1231,6 +1309,13 @@ impl SessionStore {
                 poison: None,
                 last_turn: observed_last_turn,
                 last_step: observed_last_step,
+                // See `LoadedSession::skills_catalog`'s own doc: the exact frozen text cannot
+                // be recovered here, so a session resumed into a fresh process starts with no
+                // catalog to re-show. `skills_catalog_appended` is set conservatively from
+                // whether ANY turn has already run, so a later turn can never re-inject one —
+                // only ever fail to show it on the turn it was originally due.
+                skills_catalog: None,
+                skills_catalog_appended: observed_last_turn.is_some(),
             },
         );
 

@@ -1,0 +1,70 @@
+{
+  "turns": [
+    {
+      "steps": [
+        {
+          "blocks": ["I'll write out the plan first."],
+          "tool_calls": [
+            {
+              "id": "t1",
+              "name": "todo",
+              "args": {
+                "todos": [
+                  { "content": "Explore the codebase", "status": "pending" },
+                  { "content": "Write the fix", "status": "pending" },
+                  { "content": "Run the tests", "status": "pending" }
+                ]
+              }
+            }
+          ],
+          "stop_reason": "tool_use"
+        },
+        {
+          "blocks": ["Plan recorded."],
+          "stop_reason": "end_turn"
+        }
+      ],
+      "when_exhausted": "panic"
+    },
+    {
+      "steps": [
+        {
+          "blocks": ["Explored the codebase -- marking that done."],
+          "tool_calls": [
+            {
+              "id": "t2",
+              "name": "todo",
+              "args": {
+                "todos": [
+                  { "content": "Explore the codebase", "status": "completed" },
+                  { "content": "Write the fix", "status": "pending" },
+                  { "content": "Run the tests", "status": "pending" }
+                ]
+              }
+            }
+          ],
+          "stop_reason": "tool_use"
+        },
+        {
+          "blocks": ["One item down."],
+          "stop_reason": "end_turn"
+        }
+      ],
+      "when_exhausted": "panic"
+    },
+    {
+      "steps": [
+        {
+          "blocks": ["Everything is done -- clearing the plan."],
+          "tool_calls": [{ "id": "t3", "name": "todo", "args": { "todos": [] } }],
+          "stop_reason": "tool_use"
+        },
+        {
+          "blocks": ["Done -- the plan is cleared."],
+          "stop_reason": "end_turn"
+        }
+      ],
+      "when_exhausted": "panic"
+    }
+  ]
+}

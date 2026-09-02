@@ -93,9 +93,11 @@ pub fn gate(
             )?;
 
             match decision {
-                // AllowAlways does not persist a rule in v1 (core spec §6) — this call runs,
-                // identically to AllowOnce; there is no rule store to write one into.
-                ApprovalDecision::AllowOnce | ApprovalDecision::AllowAlways => {
+                ApprovalDecision::AllowOnce => Ok(GateOutcome::Proceed),
+                // mcp.md §6.5: `remember` runs strictly after this `Proceed`, so it cannot
+                // manufacture a decision — only what the NEXT call's `policy.decide` says.
+                ApprovalDecision::AllowAlways => {
+                    policy.remember(call, cwd);
                     Ok(GateOutcome::Proceed)
                 }
                 ApprovalDecision::Deny => {

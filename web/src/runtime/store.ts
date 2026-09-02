@@ -39,7 +39,7 @@ export {
 // reason as every other `runtime/` value `ui/` reaches (this file is the only legal path).
 export type { ParsedCommand } from "./commands";
 export { parseCommand, resolveModel } from "./commands";
-export type { ChatImage, ChatItem, EchoState, ToolCard, ToolCardState } from "../projection/chat";
+export type { ChatImage, ChatItem, ChildInfo, ChildStatus, EchoState, ToolCard, ToolCardState } from "../projection/chat";
 export { entryNoticeFor } from "./entry";
 // `ui/` may reach `projection/` for TYPES only (Global Constraint 14's `ui/` row) -- `renderAnsi`
 // is a VALUE, so it is re-exported here, through the one module `ui/` may import values from

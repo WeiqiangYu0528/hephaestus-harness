@@ -14,6 +14,13 @@ hephaestus-core.workspace = true
 # `WorkspaceSnapshotted` event body (`crates/server/src/vcs_map.rs`). `vcs` itself depends on
 # nothing (`ALLOWED["vcs"] = set()`), so this edge is one-directional.
 hephaestus-vcs.workspace = true
+# mcp-plan.md Task 11 (docs/design/mcp.md §1.1): `server` is the CALLER and the LIFETIME OWNER
+# of the one `mcp::Pool` a daemon runs — it wraps `Arc<Pool>` behind `McpOperations`
+# (`mcp_ops.rs`) and behind the on-disk pin store (`mcp_pins.rs`), exactly the caller/owner
+# split the `vcs` row above already uses for git integration. `mcp` itself owns the protocol
+# (transports, the JSON-RPC envelope, the fingerprint canonicalization) and stays ignorant of
+# both `tools` and `core` (`ALLOWED["mcp"] = {"events"}`, unchanged by this task).
+hephaestus-mcp.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 # `bundled` vendors SQLite: identical builds on macOS and Linux CI, and a version new enough

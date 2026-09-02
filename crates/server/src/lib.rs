@@ -10,6 +10,8 @@ pub mod blob;
 mod compaction_map;
 pub mod controls;
 pub mod dispatch;
+pub mod mcp_ops;
+pub mod mcp_pins;
 pub mod recovery;
 pub mod schema;
 pub mod store;
@@ -24,6 +26,17 @@ pub use dispatch::*;
 pub use hephaestus_core::{
     AgentConfig, Dialect, DiscoveredSource, Discovery, ProviderError, ProviderProfile, Timeouts,
     Transport, discover, discover_config, discovery_transport,
+};
+// mcp-plan.md Task 11 (Global Constraint 5): `server` re-exports `mcp`'s config surface so
+// `cli` (Task 12) never names `hephaestus_mcp` directly — the identical reason this file
+// re-exports `hephaestus_core`'s discovery surface above rather than making `cli` depend on
+// `providers` for it.
+pub use hephaestus_mcp::config::{
+    Config as McpConfig, ServerSpec as McpServerSpec, load as load_mcp_config,
+};
+pub use mcp_ops::McpAdapter;
+pub use mcp_pins::{
+    DirectoryReason as McpPinDirectoryReason, PinRecord, PinStore, PinStoreError, PinningPolicy,
 };
 pub use recovery::*;
 pub use schema::*;

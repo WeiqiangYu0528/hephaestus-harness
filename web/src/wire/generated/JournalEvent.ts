@@ -11,9 +11,12 @@ import type { HarnessError } from "./HarnessError";
 import type { MetricSample } from "./MetricSample";
 import type { ParentLink } from "./ParentLink";
 import type { Recovery } from "./Recovery";
+import type { ScannedRootRecord } from "./ScannedRootRecord";
 import type { Seq } from "./Seq";
 import type { SessionEndReason } from "./SessionEndReason";
 import type { SessionId } from "./SessionId";
+import type { SkillRecord } from "./SkillRecord";
+import type { SkillSkipRecord } from "./SkillSkipRecord";
 import type { SteerChannel } from "./SteerChannel";
 import type { SteerItemId } from "./SteerItemId";
 import type { StepId } from "./StepId";
@@ -332,4 +335,66 @@ call: ToolCallId,
  * (spec §2.1) and CLAUDE.md's determinism rule forbids the alternative. An empty
  * `Vec` is a real value: the model clearing its plan.
  */
-todos: Array<TodoItem>, };
+todos: Array<TodoItem>, } | { "type": "skill_indexed", 
+/**
+ * The outcome of scanning each of the ranked roots, in rank order.
+ */
+roots: Array<ScannedRootRecord>, 
+/**
+ * Every skill that was found, validated, and listed. Sorted by name (skills.md §3.2).
+ */
+listed: Array<SkillRecord>, 
+/**
+ * Every candidate directory that did not become a listed skill, with why. Sorted by
+ * `(root_rank, name)` (skills.md §3.2).
+ */
+skipped: Array<SkillSkipRecord>, 
+/**
+ * SHA-256 of the rendered catalog text, hex-encoded.
+ */
+catalog_digest: string, 
+/**
+ * `false` when the index was empty and no catalog `UserMessage` was appended at all
+ * (skills.md §4.3) — the digest above still describes what an empty catalog would
+ * have rendered to, for provenance, even though nothing was appended.
+ */
+catalog_appended: boolean, } | { "type": "skill_expanded", 
+/**
+ * The invoked skill's name.
+ */
+name: string, 
+/**
+ * Which of the ranked roots it was found under.
+ */
+root_rank: number, 
+/**
+ * The skill's own directory — `<root>/<name>/`.
+ */
+path: string, 
+/**
+ * SHA-256 of the expanded body text, hex-encoded.
+ */
+sha256: string, 
+/**
+ * The expanded body's size in bytes.
+ */
+body_bytes: number, 
+/**
+ * Whether the invocation carried `arguments`.
+ */
+arguments_present: boolean, 
+/**
+ * `false` when the invocation had `arguments` but no `$ARGUMENTS` occurrence, so
+ * skills.md §6.1's trailing-block fallback was used instead of substitution.
+ */
+substituted: boolean, 
+/**
+ * The step the expanded `UserMessage` was appended to.
+ */
+step: StepId, 
+/**
+ * The prelude slot the expanded `UserMessage` took. skills.md §4.4 made the human's
+ * own slot index unstable, so an investigator reading a log needs this mapping written
+ * down rather than inferred.
+ */
+slot: number, };

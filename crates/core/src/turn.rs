@@ -64,7 +64,7 @@ use hephaestus_events::{
 use hephaestus_providers::PrefixWitness;
 use hephaestus_providers::Provider;
 use hephaestus_sandbox::PolicyError;
-use hephaestus_tools::{LocalFsOperations, Tool, ToolContext};
+use hephaestus_tools::{LocalFsOperations, McpOperations, Tool, ToolContext};
 
 use crate::approver::Approver;
 use crate::compaction::{
@@ -72,6 +72,7 @@ use crate::compaction::{
 };
 use crate::config::{EXEC_TIMEOUT, MAX_STEPS_PER_TURN, SessionConfig};
 use crate::controls::{ControlEvent, TurnControls};
+use crate::delegate::Delegate;
 use crate::policy::Policy;
 use crate::recovery::{backoff, recovery_for, void_batch};
 use crate::sandboxed::SandboxedExec;
@@ -114,6 +115,23 @@ enum StepAttempt {
     /// The recovery ladder reached `Recovery::Abort` for a provider failure it could not work
     /// around. The caller ends the turn as `TurnEndReason::Aborted`.
     Aborted,
+}
+
+/// One prelude message [`Agent::run_turn`] appends ahead of the human's own content, at the
+/// session's first step (skills.md §4.4's table: memory injections at slots `0..M`, the skill
+/// catalog at `M`, expanded skill bodies at `M+1..M+K` — each row of that table is one
+/// `PreludeInjection` in the `Vec` `run_turn` takes, in the order the table lists them). Not a
+/// `UserMessage` itself — `run_turn` is what stamps in the `step` and the `slot` skills.md §4.4
+/// assigns; this only carries what varies per row: who it is attributed to and what it says.
+#[derive(Clone, PartialEq, Debug)]
+pub struct PreludeInjection {
+    /// Who this prelude message is attributed to (e.g. `UserOrigin::Skill` for an expanded
+    /// skill body). Never `UserOrigin::Human` in practice — that origin is reserved for the
+    /// human's own content, always the LAST prelude slot (Global Constraint 20) — but
+    /// `run_turn` does not enforce that; it is a caller discipline, not a type-level one.
+    pub origin: UserOrigin,
+    /// The injected content, verbatim.
+    pub content: Vec<ContentBlock>,
 }
 
 /// `TurnTrigger` → the `UserOrigin` the turn's initiating content is attributed to as its first
@@ -207,6 +225,20 @@ pub struct Agent<'a> {
     /// wired one via [`Agent::set_compaction_hooks`]. Called at most once per completed
     /// compaction pass, immediately after that pass's `CompactionCompleted`.
     compaction_hooks: Option<&'a mut dyn CompactionHooks>,
+    /// The `Delegate` seam (subagents.md §8.2, §8.3, Task 4): `None` (the default — no session
+    /// runs subagents unless wired) unless the caller wires one via [`Agent::set_delegate`].
+    /// The exact same shape as `controls` and `compaction_hooks` above it: a separate setter
+    /// rather than a constructor parameter, so `Agent::new`'s signature — and every existing
+    /// call site — is untouched (server-crate.md §6.4.5c's `set_controls` precedent). Passed to
+    /// [`crate::step::run_step`] once per step, reborrowed via `as_deref_mut()` the same way
+    /// [`Agent::run_compaction_pass`] reborrows `compaction_hooks`.
+    delegate: Option<&'a mut dyn Delegate>,
+    /// The MCP seam (mcp.md §2.5, mcp-plan.md Task 10): `None` (the default) unless the caller
+    /// wires a live pool via [`Agent::set_mcp`]. Every `ToolContext` this `Agent` builds passes
+    /// `mcp.unwrap_or(&hephaestus_tools::NoMcpServers)`, so a session that never calls
+    /// `set_mcp` behaves byte-identically to before this seam existed — the same shape as
+    /// `controls`, `compaction_hooks`, and `delegate` above it.
+    mcp: Option<&'a dyn McpOperations>,
 }
 
 impl<'a> Agent<'a> {
@@ -246,6 +278,8 @@ impl<'a> Agent<'a> {
             tokens: TokenHistory::default(),
             summary_breaker: SummaryBreaker::new(),
             compaction_hooks: None,
+            delegate: None,
+            mcp: None,
         })
     }
 
@@ -264,6 +298,26 @@ impl<'a> Agent<'a> {
     /// with [`crate::compaction::NoHooks`].
     pub fn set_compaction_hooks(&mut self, hooks: &'a mut dyn CompactionHooks) {
         self.compaction_hooks = Some(hooks);
+    }
+
+    /// Wires the `Delegate` seam (subagents.md §8.2, §8.3, Task 4). A separate setter — not an
+    /// `Agent::new` parameter, for the exact reason [`Agent::set_controls`] is one
+    /// (server-crate.md §6.4.5c) — so every existing constructor call site compiles unchanged
+    /// and an `Agent` that never calls this behaves byte-identically to one with no `Delegate`
+    /// wired: a `task` call still passes `orchestrator::gate` like any other call (Global
+    /// Constraint 6), then records a `ToolFailure::failed` naming that this server does not run
+    /// subagents (`crate::dispatch::run_delegated`'s own doc) — never routed to `start_call`
+    /// and never an unresolved-tool result, because `task` WAS advertised.
+    pub fn set_delegate(&mut self, delegate: &'a mut dyn Delegate) {
+        self.delegate = Some(delegate);
+    }
+
+    /// Wires the MCP seam (mcp.md §2.5, mcp-plan.md Task 10). A setter and not a seventh
+    /// `Agent::new` parameter — copying [`Agent::set_controls`]'s own recorded reason verbatim:
+    /// "so every existing constructor call site compiles unchanged and an `Agent` without a
+    /// live transport behaves byte-identically to before this seam existed."
+    pub fn set_mcp(&mut self, mcp: &'a dyn McpOperations) {
+        self.mcp = Some(mcp);
     }
 
     /// Runs one compaction pass in-line (compaction.md §4.7 site (a)): using the turn's own
@@ -332,13 +386,23 @@ impl<'a> Agent<'a> {
     /// (`TurnStarted`/`TurnEnded` + `Latency { TurnTotal }`), every step in it, and — via
     /// `run_step` — every request, tool dispatch, gate decision, and eviction inside each step.
     ///
-    /// `content` becomes the turn's first step's prelude `UserMessage`, attributed per
-    /// [`origin_for_trigger`]. See the module docs for the inner/outer loop shape and the
-    /// `TurnEndReason` mapping.
+    /// `injections` and `content` together become the turn's first step's prelude
+    /// `UserMessage`s (skills.md §4.4, Global Constraint 20): `injections` land, in order, at
+    /// slots `0..injections.len()`, and `content` — the human's own, attributed per
+    /// [`origin_for_trigger`] — always lands last, at slot `injections.len()`, whether or not
+    /// `injections` is empty and whether or not `content` itself is empty (the REPL's bare
+    /// `skill <name>` form: injections only, `content` is `vec![]`, and the slot is still
+    /// appended — "the human's content is always the last prelude slot" is a statement about
+    /// the slot's PRESENCE, not its non-emptiness). `injections` is consumed here, at step 0,
+    /// and nowhere else in this function ever reads it again: a step other than 0 has no
+    /// variable named `injections` in scope for it to reach, so "an injection on a step other
+    /// than 0" is not an expression this signature can even form, let alone run. See the
+    /// module docs for the inner/outer loop shape and the `TurnEndReason` mapping.
     pub fn run_turn(
         &mut self,
         turn: TurnId,
         trigger: TurnTrigger,
+        injections: Vec<PreludeInjection>,
         content: Vec<ContentBlock>,
     ) -> Result<TurnEndReason, TurnError> {
         let turn_started_at = self.clock.now();
@@ -350,6 +414,12 @@ impl<'a> Agent<'a> {
         let mut step_num: u32 = 0;
         let mut reopen_as_follow_up = false;
         let reason: TurnEndReason;
+        // Wrapped in `Option` so the ONE draw below (`.take()`, gated on `step_num == 0`) is
+        // the only place in this function that can ever reach the `Vec` a caller passed in:
+        // after that draw the slot is `None`, and `step_num` never returns to 0 within a
+        // single `run_turn` call (test 5 — "an injection on a step other than 0 is not
+        // expressible" — is this, not a runtime check).
+        let mut injections = Some(injections);
 
         loop {
             // The boundary poll (server spec §6.4.5c, server-split-plan.md Task 6): the one
@@ -412,9 +482,29 @@ impl<'a> Agent<'a> {
             self.append(EventBody::Journal(JournalEvent::StepStarted { step }))?;
 
             if step_num == 0 {
+                // The one draw (module doc above): `.take()` leaves `None` behind, so even if
+                // this arm were somehow reached a second time in the same call, the `expect`
+                // — not a silent no-op — would be what caught it. skills.md §4.4's table:
+                // each injection lands at its own slot, in order, before the human's own
+                // content, which always lands last (Global Constraint 20) — present at slot
+                // `injections.len()` whether or not it, or `injections`, is empty.
+                let drawn = injections.take().expect(
+                    "step_num == 0 exactly once per run_turn call (step_num only increases), \
+                     so this is the injections Option's only draw",
+                );
+                let mut slot: u16 = 0;
+                for injection in drawn {
+                    self.append(EventBody::Surface(SurfaceEvent::UserMessage(UserMessage {
+                        step,
+                        slot,
+                        origin: injection.origin,
+                        content: injection.content,
+                    })))?;
+                    slot += 1;
+                }
                 self.append(EventBody::Surface(SurfaceEvent::UserMessage(UserMessage {
                     step,
-                    slot: 0,
+                    slot,
                     origin: origin_for_trigger(trigger),
                     content: content.clone(),
                 })))?;
@@ -507,6 +597,10 @@ impl<'a> Agent<'a> {
                 fs: &self.fs,
                 exec: &self.exec,
                 exec_timeout: EXEC_TIMEOUT,
+                // mcp-plan.md Task 10: `self.mcp` is `None` until a caller wires a live pool
+                // via `Agent::set_mcp` (`set_controls`'s own precedent) — defaults to the
+                // shipped `NoMcpServers` so a session that never calls `set_mcp` is unchanged.
+                mcp: self.mcp.unwrap_or(&hephaestus_tools::NoMcpServers),
             };
             let provider_index = self.provider_index;
             let result = run_step(
@@ -521,6 +615,7 @@ impl<'a> Agent<'a> {
                 after_transport_retry,
                 step,
                 &self.cfg,
+                &mut self.delegate,
             );
 
             let err = match result {
@@ -649,14 +744,14 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     use hephaestus_events::{
-        ApprovalDecision, ModelContext, Preamble, SessionId, SystemPrompt, Timestamp, ToolCallId,
-        ToolCallRef, ToolOutcome, validate,
+        ApprovalDecision, McpStatus, ModelContext, Preamble, SessionId, SystemPrompt, Timestamp,
+        ToolCallId, ToolCallRef, ToolOutcome, validate,
     };
     use hephaestus_providers::{
         CacheObservation, ProviderError, ProviderEvent, ProviderStream, RequestParams,
         ShapedRequest, ShapingDiagnostics, Usage,
     };
-    use hephaestus_tools::{ResultView, ToolFailure, ToolOutput};
+    use hephaestus_tools::{CallOutcome, ResultView, Roster, ServerEntry, ToolFailure, ToolOutput};
 
     use crate::approver::RecordingApprover;
     use crate::policy::{AllowlistPolicy, PolicyDecision};
@@ -798,6 +893,73 @@ mod tests {
             _args: serde_json::Value,
         ) -> Result<ToolOutput, ToolFailure> {
             Ok(ToolOutput::plain(self.body.clone()))
+        }
+        fn render_call(&self, _args: &serde_json::Value) -> String {
+            "stub call".to_string()
+        }
+        fn render_result(&self, _args: &serde_json::Value, _result: ResultView<'_>) -> String {
+            "stub result".to_string()
+        }
+    }
+
+    /// An `McpOperations` test double reporting a fixed, caller-chosen server count — used only
+    /// to prove [`Agent::set_mcp`] wiring reaches `ToolContext.mcp` (mcp-plan.md Task 10);
+    /// `hephaestus_tools::testutil::RecordingMcp` is `pub(crate)` to that crate and unreachable
+    /// from here, the same reason `eviction.rs`/`prompt.rs`/`instructions.rs` each keep their
+    /// own local double rather than sharing one across the crate boundary.
+    struct FakeMcp {
+        server_count: usize,
+    }
+
+    impl McpOperations for FakeMcp {
+        fn roster(&self, _filter: Option<&str>) -> Roster {
+            Roster {
+                servers: (0..self.server_count)
+                    .map(|i| ServerEntry {
+                        name: format!("server-{i}"),
+                        status: McpStatus::NotConfigured,
+                        tools: vec![],
+                    })
+                    .collect(),
+            }
+        }
+
+        fn call(
+            &self,
+            _server: &str,
+            _tool: &str,
+            _args: serde_json::Value,
+            _timeout: std::time::Duration,
+        ) -> CallOutcome {
+            CallOutcome::Failed(McpStatus::NotConfigured)
+        }
+    }
+
+    /// A `Tool` that reports how many servers `ToolContext.mcp.roster(None)` sees, as its plain
+    /// output — the probe `agent_*_mcp_*` tests below use to observe what `Agent::set_mcp` (or
+    /// its absence) actually wires into the `ToolContext` `run_step` builds.
+    struct McpProbeTool;
+
+    impl Tool for McpProbeTool {
+        fn name(&self) -> &'static str {
+            "read"
+        }
+        fn description(&self) -> &'static str {
+            "no-op test stub"
+        }
+        fn input_schema(&self) -> serde_json::Value {
+            serde_json::json!({"type": "object", "properties": {}, "required": [], "additionalProperties": false})
+        }
+        fn prompt_snippet(&self) -> &'static str {
+            "stub"
+        }
+        fn execute(
+            &self,
+            ctx: &ToolContext<'_>,
+            _args: serde_json::Value,
+        ) -> Result<ToolOutput, ToolFailure> {
+            let servers = ctx.mcp.roster(None).servers.len();
+            Ok(ToolOutput::plain(format!("servers={servers}")))
         }
         fn render_call(&self, _args: &serde_json::Value) -> String {
             "stub call".to_string()
@@ -1007,6 +1169,7 @@ mod tests {
             .run_turn(
                 TurnId(0),
                 TurnTrigger::UserInput,
+                vec![],
                 vec![ContentBlock::text("fix the failing test")],
             )
             .unwrap();
@@ -1045,6 +1208,295 @@ mod tests {
                 "turn_ended",
                 "metric", // Latency{TurnTotal}
             ]
+        );
+
+        assert_turn_validates_clean(&sink);
+    }
+
+    // ---- Task 8: PreludeInjection (skills.md §4.4, Global Constraint 20) ----
+
+    /// Test (2): two injections land at slots 0 and 1, the human's own content at slot 2 —
+    /// all three in `Lane::Prelude` of step `(0, 0)`, no `AppendError::KeyOccupied` (the
+    /// `.unwrap()`s below are that assertion: a slot collision would fail the append and this
+    /// test would panic there, not reach the `assert_eq!`s). Also covers test (4): the kinds
+    /// list shows all three `user_message`s BEFORE `request_started` — the model sees every
+    /// injection in the very first request, not a later one.
+    #[test]
+    fn two_injections_land_before_the_human_at_slots_0_and_1() {
+        let mut sink = sink_with_preamble();
+        let clock = FixedClock::new(0);
+        let dir = temp_dir("two-injections");
+        let cfg = session_config(&dir);
+        let tools: Vec<Box<dyn Tool>> = vec![];
+        let provider: Box<dyn Provider> = Box::new(SequencedProvider::new(
+            witness(),
+            vec![vec![
+                content_finished_event(),
+                finished(StopReason::EndTurn, true),
+            ]],
+        ));
+        let policy: Box<dyn Policy> = Box::new(AllowlistPolicy::v1());
+        let approver: Box<dyn Approver> =
+            Box::new(RecordingApprover::new(ApprovalDecision::AllowOnce));
+
+        let mut agent = Agent::new(
+            &mut sink,
+            &clock,
+            vec![provider],
+            tools,
+            policy,
+            approver,
+            cfg,
+        )
+        .unwrap();
+
+        let injections = vec![
+            PreludeInjection {
+                origin: UserOrigin::Synthetic,
+                content: vec![ContentBlock::text(
+                    "<available_skills>...</available_skills>",
+                )],
+            },
+            PreludeInjection {
+                origin: UserOrigin::Synthetic,
+                content: vec![ContentBlock::text("expanded skill body")],
+            },
+        ];
+
+        let reason = agent
+            .run_turn(
+                TurnId(0),
+                TurnTrigger::UserInput,
+                injections,
+                vec![ContentBlock::text("fix the failing test")],
+            )
+            .unwrap();
+
+        assert_eq!(reason, TurnEndReason::Completed);
+
+        let step = StepId::new(0, 0);
+        let user_messages: Vec<&UserMessage> = sink
+            .log()
+            .events()
+            .iter()
+            .filter_map(|e| match &e.body {
+                EventBody::Surface(SurfaceEvent::UserMessage(m)) => Some(m),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(user_messages.len(), 3, "two injections plus the human");
+        assert_eq!(user_messages[0].step, step);
+        assert_eq!(user_messages[0].slot, 0);
+        assert_eq!(user_messages[0].origin, UserOrigin::Synthetic);
+        assert_eq!(user_messages[1].step, step);
+        assert_eq!(user_messages[1].slot, 1);
+        assert_eq!(user_messages[1].origin, UserOrigin::Synthetic);
+        assert_eq!(user_messages[2].step, step);
+        assert_eq!(
+            user_messages[2].slot, 2,
+            "the human's content is always the last slot"
+        );
+        assert_eq!(user_messages[2].origin, UserOrigin::Human);
+        assert_eq!(
+            user_messages[2].content,
+            vec![ContentBlock::text("fix the failing test")]
+        );
+
+        // Test (4): every injection precedes `RequestStarted` — same request, not a later one.
+        let kinds: Vec<&'static str> = sink
+            .log()
+            .events()
+            .iter()
+            .map(|e| match &e.body {
+                EventBody::Journal(j) => j.kind(),
+                EventBody::Surface(SurfaceEvent::Preamble(_)) => "preamble",
+                EventBody::Surface(SurfaceEvent::UserMessage(_)) => "user_message",
+                EventBody::Surface(SurfaceEvent::AssistantMessage(_)) => "assistant_message",
+                EventBody::Surface(SurfaceEvent::ToolResult(_)) => "tool_result",
+                EventBody::Surface(SurfaceEvent::Shadow(_)) => "shadow",
+            })
+            .collect();
+        assert_eq!(
+            kinds,
+            vec![
+                "preamble",
+                "turn_started",
+                "step_started",
+                "user_message", // injection 0
+                "user_message", // injection 1
+                "user_message", // the human's own content, slot 2
+                "request_started",
+                "assistant_message",
+                "metric", // CachePrefix
+                "metric", // Tokens
+                "metric", // Latency{...}
+                "step_ended",
+                "turn_ended",
+                "metric", // Latency{TurnTotal}
+            ]
+        );
+
+        assert_turn_validates_clean(&sink);
+    }
+
+    /// Test (3): injections only, no human content — the REPL's bare `skill <name>` form. The
+    /// submission is still legal (Global Constraint 20's "always" is about the slot's
+    /// PRESENCE, not `content`'s non-emptiness) and the turn runs to completion.
+    #[test]
+    fn injections_only_no_human_content_is_still_a_legal_turn() {
+        let mut sink = sink_with_preamble();
+        let clock = FixedClock::new(0);
+        let dir = temp_dir("injections-only");
+        let cfg = session_config(&dir);
+        let tools: Vec<Box<dyn Tool>> = vec![];
+        let provider: Box<dyn Provider> = Box::new(SequencedProvider::new(
+            witness(),
+            vec![vec![
+                content_finished_event(),
+                finished(StopReason::EndTurn, true),
+            ]],
+        ));
+        let policy: Box<dyn Policy> = Box::new(AllowlistPolicy::v1());
+        let approver: Box<dyn Approver> =
+            Box::new(RecordingApprover::new(ApprovalDecision::AllowOnce));
+
+        let mut agent = Agent::new(
+            &mut sink,
+            &clock,
+            vec![provider],
+            tools,
+            policy,
+            approver,
+            cfg,
+        )
+        .unwrap();
+
+        let injections = vec![PreludeInjection {
+            origin: UserOrigin::Synthetic,
+            content: vec![ContentBlock::text("expanded skill body")],
+        }];
+
+        let reason = agent
+            .run_turn(TurnId(0), TurnTrigger::UserInput, injections, vec![])
+            .unwrap();
+
+        assert_eq!(reason, TurnEndReason::Completed);
+
+        let user_messages: Vec<&UserMessage> = sink
+            .log()
+            .events()
+            .iter()
+            .filter_map(|e| match &e.body {
+                EventBody::Surface(SurfaceEvent::UserMessage(m)) => Some(m),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            user_messages.len(),
+            2,
+            "the one injection plus the (empty) human slot"
+        );
+        assert_eq!(user_messages[0].slot, 0);
+        assert_eq!(user_messages[0].origin, UserOrigin::Synthetic);
+        assert_eq!(
+            user_messages[1].slot, 1,
+            "still the last slot, even though it's empty"
+        );
+        assert_eq!(user_messages[1].origin, UserOrigin::Human);
+        assert_eq!(user_messages[1].content, Vec::<ContentBlock>::new());
+
+        assert_turn_validates_clean(&sink);
+    }
+
+    /// Test (5): an injection on a step other than 0 is not expressible. `run_turn` takes
+    /// `injections` once, for the whole turn, and consumes it at step 0 only (the `.take()` in
+    /// the loop body, gated on `step_num == 0`) — there is no second parameter, no per-step
+    /// argument, nothing a caller could even pass to reach step 1. This test is the runtime
+    /// half of that argument: a two-step turn (`ToolUse` then `EndTurn`) with two injections
+    /// shows they land ONLY on step 0's prelude — step 1's prelude (drained from the EMPTY
+    /// steer queue, since nothing steered) carries no `UserMessage` at all.
+    #[test]
+    fn injections_apply_only_to_step_zero_never_a_later_step() {
+        let mut sink = sink_with_preamble();
+        let clock = FixedClock::new(0);
+        let dir = temp_dir("injections-step-zero-only");
+        let cfg = session_config(&dir);
+        let tools: Vec<Box<dyn Tool>> = vec![Box::new(NoOpTool {
+            name: "read",
+            body: "file contents".to_string(),
+        })];
+
+        let call = tool_call("t0", 0, "read");
+        let scripts = vec![
+            vec![
+                tool_call_parsed(0, call),
+                finished(StopReason::ToolUse, false),
+            ],
+            vec![
+                content_finished_event(),
+                finished(StopReason::EndTurn, true),
+            ],
+        ];
+        let provider: Box<dyn Provider> = Box::new(SequencedProvider::new(witness(), scripts));
+        let policy: Box<dyn Policy> = Box::new(AllowlistPolicy::v1());
+        let approver: Box<dyn Approver> =
+            Box::new(RecordingApprover::new(ApprovalDecision::AllowOnce));
+
+        let mut agent = Agent::new(
+            &mut sink,
+            &clock,
+            vec![provider],
+            tools,
+            policy,
+            approver,
+            cfg,
+        )
+        .unwrap();
+
+        let injections = vec![
+            PreludeInjection {
+                origin: UserOrigin::Synthetic,
+                content: vec![ContentBlock::text("catalog")],
+            },
+            PreludeInjection {
+                origin: UserOrigin::Synthetic,
+                content: vec![ContentBlock::text("expanded body")],
+            },
+        ];
+
+        let reason = agent
+            .run_turn(
+                TurnId(0),
+                TurnTrigger::UserInput,
+                injections,
+                vec![ContentBlock::text("go")],
+            )
+            .unwrap();
+
+        assert_eq!(reason, TurnEndReason::Completed);
+        assert_eq!(step_started_count(&sink), 2, "two steps, one turn");
+
+        let step0 = StepId::new(0, 0);
+        let step1 = StepId::new(0, 1);
+        let user_messages_by_step = |step: StepId| -> Vec<&UserMessage> {
+            sink.log()
+                .events()
+                .iter()
+                .filter_map(|e| match &e.body {
+                    EventBody::Surface(SurfaceEvent::UserMessage(m)) if m.step == step => Some(m),
+                    _ => None,
+                })
+                .collect()
+        };
+        assert_eq!(
+            user_messages_by_step(step0).len(),
+            3,
+            "step 0: two injections plus the human"
+        );
+        assert_eq!(
+            user_messages_by_step(step1).len(),
+            0,
+            "step 1's prelude drains the empty steer queue — no injection reaches a later step"
         );
 
         assert_turn_validates_clean(&sink);
@@ -1094,6 +1546,7 @@ mod tests {
             .run_turn(
                 TurnId(0),
                 TurnTrigger::UserInput,
+                vec![],
                 vec![ContentBlock::text("go")],
             )
             .unwrap();
@@ -1169,6 +1622,7 @@ mod tests {
             .run_turn(
                 TurnId(0),
                 TurnTrigger::UserInput,
+                vec![],
                 vec![ContentBlock::text("go")],
             )
             .unwrap();
@@ -1231,6 +1685,7 @@ mod tests {
             .run_turn(
                 TurnId(0),
                 TurnTrigger::UserInput,
+                vec![],
                 vec![ContentBlock::text("loop forever")],
             )
             .unwrap();
@@ -1297,6 +1752,7 @@ mod tests {
             .run_turn(
                 TurnId(0),
                 TurnTrigger::UserInput,
+                vec![],
                 vec![ContentBlock::text("go")],
             )
             .unwrap();
@@ -1405,6 +1861,7 @@ mod tests {
             .run_turn(
                 TurnId(0),
                 TurnTrigger::UserInput,
+                vec![],
                 vec![ContentBlock::text("fix the failing test")],
             )
             .unwrap();
@@ -1557,6 +2014,7 @@ mod tests {
             .run_turn(
                 TurnId(0),
                 TurnTrigger::UserInput,
+                vec![],
                 vec![ContentBlock::text("go")],
             )
             .unwrap();
@@ -1616,6 +2074,7 @@ mod tests {
             .run_turn(
                 TurnId(0),
                 TurnTrigger::UserInput,
+                vec![],
                 vec![ContentBlock::text("go")],
             )
             .unwrap();
@@ -1681,6 +2140,7 @@ mod tests {
             .run_turn(
                 TurnId(0),
                 TurnTrigger::UserInput,
+                vec![],
                 vec![ContentBlock::text("go")],
             )
             .unwrap();
@@ -1796,6 +2256,7 @@ mod tests {
             .run_turn(
                 TurnId(0),
                 TurnTrigger::UserInput,
+                vec![],
                 vec![ContentBlock::text("go")],
             )
             .unwrap();
@@ -1888,6 +2349,7 @@ mod tests {
             .run_turn(
                 TurnId(0),
                 TurnTrigger::UserInput,
+                vec![],
                 vec![ContentBlock::text("go")],
             )
             .unwrap();
@@ -2007,6 +2469,7 @@ mod tests {
             .run_turn(
                 TurnId(0),
                 TurnTrigger::UserInput,
+                vec![],
                 vec![ContentBlock::text("go")],
             )
             .unwrap();
@@ -2096,6 +2559,7 @@ mod tests {
             .run_turn(
                 TurnId(0),
                 TurnTrigger::UserInput,
+                vec![],
                 vec![ContentBlock::text("go")],
             )
             .unwrap();
@@ -2191,6 +2655,7 @@ mod tests {
                 .run_turn(
                     TurnId(0),
                     TurnTrigger::UserInput,
+                    vec![],
                     vec![ContentBlock::text("go")],
                 )
                 .unwrap();
@@ -2238,6 +2703,7 @@ mod tests {
             .run_turn(
                 TurnId(0),
                 TurnTrigger::UserInput,
+                vec![],
                 vec![ContentBlock::text("never sent")],
             )
             .unwrap();
@@ -2287,6 +2753,7 @@ mod tests {
             .run_turn(
                 TurnId(0),
                 TurnTrigger::UserInput,
+                vec![],
                 vec![ContentBlock::text("never sent")],
             )
             .unwrap();
@@ -2422,6 +2889,7 @@ mod tests {
             .run_turn(
                 TurnId(0),
                 TurnTrigger::UserInput,
+                vec![],
                 vec![ContentBlock::text("go")],
             )
             .unwrap();
@@ -2468,6 +2936,7 @@ mod tests {
             .run_turn(
                 TurnId(0),
                 TurnTrigger::UserInput,
+                vec![],
                 vec![ContentBlock::text("go")],
             )
             .unwrap();
@@ -2522,6 +2991,7 @@ mod tests {
             .run_turn(
                 TurnId(0),
                 TurnTrigger::UserInput,
+                vec![],
                 vec![ContentBlock::text("go")],
             )
             .unwrap();
@@ -2554,5 +3024,132 @@ mod tests {
         );
 
         assert_turn_validates_clean(&sink);
+    }
+
+    // ---- Agent::set_mcp (mcp-plan.md Task 10, mcp.md §2.5) ----
+
+    /// The `(tools, provider, policy, approver, cfg)` a single-`McpProbeTool`-call turn needs —
+    /// pure values, borrowing neither `sink` nor `clock`, so both `agent_*_mcp_*` tests below
+    /// can build an `Agent` inline (over their OWN `sink`/`clock`) and still share this setup.
+    #[allow(clippy::type_complexity)]
+    fn mcp_probe_ingredients(
+        dir: &Path,
+    ) -> (
+        Vec<Box<dyn Tool>>,
+        Box<dyn Provider>,
+        Box<dyn Policy>,
+        Box<dyn Approver>,
+        SessionConfig,
+    ) {
+        let tools: Vec<Box<dyn Tool>> = vec![Box::new(McpProbeTool)];
+        let call = tool_call("t0", 0, "read");
+        let scripts = vec![
+            vec![
+                tool_call_parsed(0, call),
+                finished(StopReason::ToolUse, false),
+            ],
+            vec![
+                content_finished_event(),
+                finished(StopReason::EndTurn, true),
+            ],
+        ];
+        let provider: Box<dyn Provider> = Box::new(SequencedProvider::new(witness(), scripts));
+        let policy: Box<dyn Policy> = Box::new(AllowlistPolicy::v1());
+        let approver: Box<dyn Approver> =
+            Box::new(RecordingApprover::new(ApprovalDecision::AllowOnce));
+        (tools, provider, policy, approver, session_config(dir))
+    }
+
+    /// The probe tool's reported server count, read back out of a sink a completed turn just
+    /// ran against — `agent` must already be done being used by the time this is called (NLL:
+    /// its internal `&mut sink` borrow must have ended), exactly like every other turn-level
+    /// test's `sink.log()` read after `agent.run_turn(..)`.
+    fn read_probe_output(sink: &MemorySink) -> String {
+        let results: Vec<&ToolOutcome> = sink
+            .log()
+            .events()
+            .iter()
+            .filter_map(|e| match &e.body {
+                EventBody::Surface(SurfaceEvent::ToolResult(r)) => Some(&r.outcome),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(results.len(), 1);
+        match results[0] {
+            ToolOutcome::Ok { content } => content
+                .iter()
+                .find_map(|c| match c {
+                    ContentBlock::Text { text } => Some(text.clone()),
+                    _ => None,
+                })
+                .expect("probe tool output has a text block"),
+            other => panic!("expected ToolOutcome::Ok, got {other:?}"),
+        }
+    }
+
+    /// An `Agent` that never calls `set_mcp` reaches `ToolContext.mcp` as `NoMcpServers` — the
+    /// same empty roster the pre-Task-10 hardcoded `&NoMcpServers` field always produced.
+    /// "Behaves identically" (mcp-plan.md Task 10's own phrase): this is the byte-identical
+    /// default, not merely "some default."
+    #[test]
+    fn agent_with_no_set_mcp_defaults_to_no_mcp_servers() {
+        let mut sink = sink_with_preamble();
+        let clock = FixedClock::new(0);
+        let dir = temp_dir("mcp-probe-default");
+        let (tools, provider, policy, approver, cfg) = mcp_probe_ingredients(&dir);
+
+        let mut agent = Agent::new(
+            &mut sink,
+            &clock,
+            vec![provider],
+            tools,
+            policy,
+            approver,
+            cfg,
+        )
+        .unwrap();
+        agent
+            .run_turn(
+                TurnId(0),
+                TurnTrigger::UserInput,
+                vec![],
+                vec![ContentBlock::text("go")],
+            )
+            .unwrap();
+
+        assert_eq!(read_probe_output(&sink), "servers=0");
+    }
+
+    /// `Agent::set_mcp` wires the pool into every `ToolContext` `run_step` builds for the rest
+    /// of the turn — the probe tool sees the wired pool's roster, not `NoMcpServers`'s.
+    #[test]
+    fn agent_set_mcp_wires_the_pool_into_tool_context() {
+        let mut sink = sink_with_preamble();
+        let clock = FixedClock::new(0);
+        let dir = temp_dir("mcp-probe-wired");
+        let (tools, provider, policy, approver, cfg) = mcp_probe_ingredients(&dir);
+        let mcp = FakeMcp { server_count: 2 };
+
+        let mut agent = Agent::new(
+            &mut sink,
+            &clock,
+            vec![provider],
+            tools,
+            policy,
+            approver,
+            cfg,
+        )
+        .unwrap();
+        agent.set_mcp(&mcp);
+        agent
+            .run_turn(
+                TurnId(0),
+                TurnTrigger::UserInput,
+                vec![],
+                vec![ContentBlock::text("go")],
+            )
+            .unwrap();
+
+        assert_eq!(read_probe_output(&sink), "servers=2");
     }
 }

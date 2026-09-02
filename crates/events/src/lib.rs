@@ -14,6 +14,7 @@ pub mod event;
 pub mod ids;
 pub mod journal;
 pub mod log;
+pub mod mcp;
 pub mod metrics;
 pub mod projection;
 pub mod storage;
@@ -28,6 +29,7 @@ pub use event::*;
 pub use ids::*;
 pub use journal::*;
 pub use log::*;
+pub use mcp::*;
 pub use metrics::*;
 pub use projection::*;
 pub use storage::*;
@@ -63,4 +65,13 @@ pub use validate::*;
 /// decodes fine under v4 types, but a pre-existing session's own header names schema 3 and is
 /// rejected outright on `session/resume` regardless — every local session becomes unresumable,
 /// the known, documented cost of this bump (todo.md §7).
-pub const SCHEMA_VERSION: u32 = 4;
+///
+/// 4 -> 5: `UserOrigin::Skill`, `JournalEvent::SkillIndexed` and `JournalEvent::SkillExpanded`,
+/// plus their supporting vocabulary `ScannedRootRecord`/`SkillRecord`/`SkillSkipRecord`
+/// (docs/design/skills.md §4.4, §8.2; skills-plan.md Task 7, Global Constraint 18 — alone at
+/// its position, exactly as §9's hard-constraint check requires: the closed surface stays at
+/// five, and `project()` continues to ignore both new journal events). Purely additive, so a v4
+/// body still decodes fine under v5 types, but a pre-existing session's own header names schema
+/// 4 and is rejected outright on `session/resume` regardless — every local session becomes
+/// unresumable, the known, documented cost of this bump (skills.md §9).
+pub const SCHEMA_VERSION: u32 = 5;

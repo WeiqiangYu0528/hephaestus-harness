@@ -121,6 +121,36 @@
 //! Playwright's DOM read ever lands — `web/tests/e2e/chat.spec.ts`'s own header doc records the
 //! identical race for its "echo appears before any frame leaves" claim, and this file avoids it
 //! deliberately rather than shipping a flaky assertion.
+//!
+//! ## The `todo` tool (todo-plan.md Task 8), and why this file needed no new flag or mode
+//!
+//! `web/tests/e2e/todo.spec.ts` drives `todo` calls through this binary with **zero** changes to
+//! `ToolCallSpec`, `step_script`, or `QueueIngredients::build` below: a plan's `tool_calls[].name`
+//! and `.args` were already an arbitrary `String` and `serde_json::Value` (Task 2 of this plan,
+//! long before the `todo` tool existed), and `QueueIngredients::build` already hands every turn
+//! the REAL `hephaestus_core::catalog()` — which has carried `Todo`, appended last, since
+//! todo-plan.md Task 3 landed (docs/design/todo.md §1.4). A plan file can therefore script a
+//! `todo` call the identical way `write-file.json` scripts a `write` call: no example-code change
+//! was needed here beyond this paragraph, which is what `todo-plan.md` Task 8's own text means by
+//! "gains a scripted turn" — the turn is new, the mechanism serving it is not. This is also why
+//! adding it costs no `scripts/check_boundaries.py` edit: `hephaestus_core` was already a
+//! `DEV_ALLOWED` edge for this crate (see that script's own comment on the `"gateway": {"core"}`
+//! row above this file's own module doc), for the unrelated reason that `AgentIngredients`'s
+//! signature names `core` types `server` does not re-export — the `todo` tool rides an edge that
+//! already existed, not a new one.
+//!
+//! `web/tests/plans/todo-turns.json` is the fixture: THREE separate turns, one `todo` call each
+//! — three pending items, then the same three with the first marked `completed`, then an empty
+//! list — rather than three calls inside one turn, deliberately: `todo.spec.ts`'s own flow
+//! asserts the panel's state (and the method log) BETWEEN calls, and a `turn/submit` round trip
+//! per call is what gives Playwright a real boundary to assert against instead of racing three
+//! step-boundary events that a fast, local, in-process daemon could otherwise emit back to back
+//! with nothing to poll between them (contrast `SUMMARIZE_DELAY` above, which exists because
+//! compaction's own flow has no such natural per-call boundary to lean on). Each call is answered
+//! by the real `Todo::execute`/`Todo::journal_mirror` (todo.md §2.3, §4.4), so every `ToolResult`
+//! and every `JournalEvent::TodoUpdated` mirror on the wire is the real tool's real output, not a
+//! stand-in — the same "only the model is scripted" discipline this file's own top-of-file doc
+//! states for every other plan-driven flow.
 
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
