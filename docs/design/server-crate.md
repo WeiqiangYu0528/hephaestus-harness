@@ -392,6 +392,21 @@ resolution, for whoever lights up compaction: extend `ReplaceAcrossOpenCall` to 
 declares every call in the range, so the check has the information it needs. **This must be
 fixed before `Capability::Compaction` moves to `served`.**
 
+*Resolved 2026-09-01, [compaction.md](compaction.md) §3.3 and compaction-plan.md Task 1.
+`EventLog` now carries a `declared_calls` index populated from `AssistantMessage::calls`, and
+check 6c consults `open_calls ∪ declared_calls`, so a `Replace` over a step with a
+declared-but-undispatched call is rejected with the same `AppendError::ReplaceAcrossOpenCall`
+(its doc widened, no new variant). The alternative — refusing or shrinking the range at the
+caller — was rejected because the caller is `core`, which holds no `EventLog` and reaches the
+log only through `EventSink::context()`: a `ModelContext` exposes surviving nodes, not
+unanswered calls, so the "cheaper" fix would have needed a **new seam on `EventSink`** to
+deliver information `validate_surface` already had in a local field.*
+
+*(Applied 2026-09-02, compaction-plan.md Task 15. The section stays rather than being deleted:
+it is the record of a bug found by reading the spec rather than by a failure, and the
+"Unreachable in v1" paragraph above is now history rather than a live claim — `turn/compact`
+is served, and what makes the case unreachable is the widened check, not the refused method.)*
+
 ### 4.3 What a failed repair leaves behind
 
 `repair` takes `&mut EventLog` and appends as it goes, so **on `Err` the log may already have
@@ -521,6 +536,8 @@ pub enum Capability {
     Sessions, Append, EventStream, Projection,           // v1: served
     TurnExecution, Steering, Approvals, Compaction,      // v1: not_yet_served
     Models, Blobs,                                       // added later, both splits (below)
+    // Diffs,       added by diffs-plan.md, both splits
+    // Compaction moved to `served` in both splits: compaction-plan.md Task 9, 2026-09-02
 }
 
 impl Capabilities {
@@ -563,7 +580,7 @@ method is unknown and make capability negotiation a lie — hence the dedicated 
 | `models/list` | `Models` | no — asked before any session exists | served (both splits, Task 9) |
 | `turn/submit` | `TurnExecution` | **yes** | served (core Task 10) |
 | `turn/steer`, `turn/interrupt` | `Steering` | **yes** | served under the §6.4 split (amended 2026-08-22) |
-| `turn/compact` | `Compaction` | **yes** | **not served** — blocked on §4.2a |
+| `turn/compact` | `Compaction` | **yes** | served (compaction-plan.md Task 10; §4.2a resolved) |
 | `approval/respond` | `Approvals` | **yes** | served under the §6.4 split (amended 2026-08-22) |
 | `blob/put` | `Blobs` | no — session-less, content-addressed | served |
 | `blob/get` | `Blobs` | no — session-less, content-addressed | served |
@@ -595,7 +612,9 @@ impl**, so a field added to `ProviderProfile` (`crates/core/src/ingredients.rs:5
 *(Table amended 2026-08-22: the last four rows originally all read "not served". `turn/submit`
 flipped with core-crate-plan.md Task 10; `Steering` and `Approvals` flip with the §6.4
 reader/writer split — and only for a `Server` actually running under it, see §6.4.6.
-`Compaction` stays refused until the §4.2a shadow-over-undispatched-call fix lands.)*
+`Compaction` stays refused until the §4.2a shadow-over-undispatched-call fix lands — **that fix
+landed 2026-09-01 (compaction-plan.md Task 1) and the method flipped to served in Task 10, so
+this clause is closed**; see §4.2a's own resolution note.)*
 
 *(Table amended 2026-08-23: the `log/export` row is removed, not flipped — gateway-crate.md
 §9 takes the method out of the protocol entirely (`PROTOCOL_VERSION` 2 → 3), because the
@@ -653,7 +672,10 @@ pub enum Request {
     #[serde(rename = "turn/interrupt")]
     Interrupt { session: SessionId },
     #[serde(rename = "turn/compact")]
-    Compact { session: SessionId, range: SurfaceRange, strategy: CompactionStrategy },
+    // Reshaped, not added, by compaction-plan.md Task 9 (compaction.md §6.1): both fields
+    // became `Option` — `None`/`None` is "harness, choose the cut and the tier".
+    Compact { session: SessionId, range: Option<SurfaceRange>,
+              strategy: Option<CompactionStrategy> },
     #[serde(rename = "approval/respond")]
     ApprovalResponse { approval: ApprovalId, decision: ApprovalDecision },
 }
@@ -1307,6 +1329,16 @@ Nothing else in `core` changes: not `Approver`, not `SteeringQueues`, not `orche
 `Compaction` stays `not_yet_served` — its blocker is §4.2a's shadow-over-undispatched-call
 fix, entirely unrelated to threading, and flipping it here would advertise a lie.
 
+*Amended 2026-09-02 (compaction-plan.md Task 15, [compaction.md](compaction.md) §6.3): the
+§4.2a blocker is resolved and `Compaction` is now `served` in **both** splits — the flip is
+unrelated to threading in the other direction too, since a manual compaction is an ordinary
+request served at a turn boundary and needs neither the control inbox nor the reader/writer
+split. The consequence §6.3 predicted has landed: `v1_with_controls().not_yet_served` is now
+**empty**, making the controls-bearing build the first in this project's history to serve every
+capability the protocol defines, and making one table-driven test vacuous for that split —
+which is why `every_seam_answers_not_yet_served` (`crates/server/src/dispatch.rs`) asserts the
+emptiness by name rather than leaving a loop that iterates zero times.*
+
 **Which split a `Server` advertises is decided by how it was constructed.** `serve` builds the
 control inbox and constructs the `Server` with it → `v1_with_controls`. A `Server` built bare
 (`Server::new`/`with_ingredients` — every pure-`handle` test, and any embedder that drives
@@ -1388,7 +1420,7 @@ before `core` exists, and lights up without a protocol change.
 |---|---|---|---|
 | `turn/submit` | `TurnExecution` | run a turn, appending events through the same store | served (core Task 10) |
 | `turn/steer`, `turn/interrupt` | `Steering` | enqueue on the two channels, drain at boundaries | served under the §6.4 split |
-| `turn/compact` | `Compaction` | choose a legal cut, append the `Shadow` | **not served** — blocked on §4.2a, not on threading |
+| `turn/compact` | `Compaction` | choose a legal cut, append the `Shadow` | served in **both** splits (amended 2026-09-02, compaction.md §6.3) — §4.2a is resolved, and this method never needed the control inbox: it is an ordinary request served at a turn boundary |
 | `approval/respond` | `Approvals` | the pending-approval registry, empty until then | served under the §6.4 split |
 
 The approval flow's shape is fixed now so it cannot be redesigned under pressure later: the

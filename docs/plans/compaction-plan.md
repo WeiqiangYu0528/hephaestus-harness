@@ -903,6 +903,60 @@ one:
 decision; compaction.md §0.1's prediction is answered item by item; `docs/experiments/README.md`'s
 row no longer reads as a stub.
 
+**Completion note (2026-09-02).** All twelve amendments applied. Amendment 8 was already done in
+Task 8 and was verified here by reading `crates/core/src/recovery.rs` rather than trusted:
+`CONTEXT_OVERFLOW_ABORT_DETAIL` is rewritten and kept, `recovery_for`'s doc names `Compress` at
+`attempt == 1`, and the `Compress` arm's `debug_assert!(false, …)` is gone. **`AGENTS.md` gains
+nothing, checked rule by rule** rather than assumed: the closed-surface rule holds
+(`SurfaceEvent::VARIANTS` is 5), the boundary rule holds (`check_boundaries.py` byte-identical),
+the retry-constant rule holds (the new constants carry `PROVENANCE:` comments the existing test
+covers), and the deferred-capabilities rule is what this task satisfies rather than changes. The
+cache-prefix rule's phrase "rewrite history after session start" is the one a careful reader
+should pause on — compaction rewrites what the model *sees*, by **appending** a `Shadow` and never
+by mutating, and the cost is reported by the `CacheBreakReason::HistoryRewritten` the vocabulary
+already carried for it. Left as written, and the pause is recorded in the experiments README's own
+result block rather than resolved by an edit nobody asked for.
+
+**Measurements run, not asserted** (baseline `890c5a9`; where a line count matters the `cargo fmt`
+commit `7ee55fd` that sits between the baseline and Task 1 is separated out and both numbers
+given). `events::SCHEMA_VERSION` 3 → 3; `server::DB_SCHEMA_VERSION` 2 → 2;
+`protocol::PROTOCOL_VERSION` 12 → 13 (current+1). `SurfaceEvent::VARIANTS` 5 and
+`surface_set_is_closed` unmoved (`surface.rs:504` → `:509`, five lines of doc above it);
+`JournalEvent::VARIANTS`/`NAMES` 30 → 30; `Request::METHODS.len()` 21 → 21;
+`Notification::METHODS.len()` 3 → 3; `ErrorData::VARIANTS` 15 → 15; `Capability` arms 11 → 11;
+`Response::VARIANTS` 19 → 20. `crates/providers`, `crates/tools`, `crates/sandbox`, `crates/vcs`
+and `scripts/check_boundaries.py`: **zero** lines against both baselines.
+`Capabilities::v1_with_controls().not_yet_served` empty, asserted by name at
+`crates/protocol/src/rpc.rs:722` and `crates/server/src/dispatch.rs:4709`. `unreachable!` in
+`dispatch.rs` 15 → 14. `SLOT_BOUND` 12 → 13, `NEVER` 6 → 5. `ALL_TUI_AFFORDANCES` 45 → 46,
+`PORTED` 29 → 30, `NOT_PORTED` 16 unchanged.
+
+**Three falsified or corrected sub-predictions, recorded rather than smoothed over** — the full
+write-ups are in the experiments README's result block: (a) `crates/gateway/src` was predicted at
+zero lines and changed by **one** real line (`context_window: None` in a test fixture's
+`SessionConfig` literal — **struct-literal** exhaustiveness, a mechanism neither §0.1 nor
+Constraint 22 thought about, both having reasoned only about `match` arms); (b) compaction.md §7
+predicted `crates/cli/src/render.rs` would take a forced arm and it took **none** — `crates/cli`'s
+127 attributable lines are all deliberate config work; (c) `Response::VARIANTS` moving broke
+nothing in `web/`, because `RESPONSE_KINDS` has no consumer — six of `kinds.ts`'s ten census
+arrays have none, a pre-existing gap now recorded in web-client.md §3.3 and CLAUDE.md.
+
+**Constraint 22's split, as required:** `crates/tui` 659 lines total, 12 of them `7ee55fd`'s fmt,
+leaving 647 — **20 forced** (`crates/tui/src/app.rs:1632-1651`, the `Response::Compacted` arm) and
+**627 deliberate**. `crates/cli` 148 total, 21 fmt, 127 deliberate, **0 forced**.
+
+**compaction.md §12: eleven open, one closed** (Q11, by the ruling §12 already made and confirmed
+by construction). The per-question disposition is a table in §12 itself. **Q1 and Q3 cannot be
+closed by this task and saying so is the answer**; **Q8 is unruled and is the one that most
+directly gates this row's own outcome hypothesis**. The outcome half of the experiment stub —
+whether an audited summary beats pruning-only in practice — is **unmeasured**, and the result
+block says so rather than letting a green suite stand in for a week of use.
+
+*(This task ran while a workspace gate was in flight and therefore did not itself run
+`cargo test`, `cargo clippy` or `npm`. Every number above comes from `git show`, `git diff --stat`
+and `grep` over the tree as it stands; no green-suite claim in the amended documents originates
+here — those are the implementing tasks' own reports, cited as theirs.)*
+
 ---
 
 ## After Task 15
@@ -945,6 +999,16 @@ second wiring site, and do not redefine the trait.
 
 Each names a section and its replacement or addition. None is applied by an early task; **Task 15
 applies them**, and any task that trips over one must cite it rather than working around it.
+
+***All twelve applied 2026-09-02 (Task 15).*** Amendment 8 was applied by Task 8, as its own text
+says, and verified here. Four of the twelve needed a wording repair on contact and each is noted
+inline below: Amendment 4's "the parenthetical at §10" is in fact in server-crate.md §5.3 (the
+quoted text is unique, so it resolved); Amendment 5 cited `VoidReason::TruncatedBatch` where the
+shipped enum is `SyntheticReason::TruncatedBatch`; Amendment 9's `NOT_PORTED` half named the wrong
+table (the six deferrals are their own closed set, `diffDeferrals.ts`'s shape — compaction.md §9.2
+is corrected in place); and Amendment 11's CLAUDE.md census phrase was stale from diffs and is now
+delta-free rather than re-numbered, because a count in that file goes stale silently while
+`kinds.ts` never does.
 
 **Cross-checked against the sibling specs.** Amendments 1–3 are the maintainer's M2 override made
 explicit in the three places design.md states the superseded cut. Amendment 4 retires a limitation
@@ -1134,7 +1198,10 @@ cache-prefix rules it already carries are exactly the ones compaction respects.
 
 compaction.md §12 carries twelve, numbered (the count read off that section, not carried forward —
 an earlier draft here said ten while Task 15 said twelve), and this plan closes none of them by
-construction. Four are named here because a task might be tempted to answer one in passing, and
+construction. *(Measured after the fact, 2026-09-02: still true. §12's own disposition table
+records **eleven open, one closed** — and the one, Q11, was closed by a ruling §12 itself made
+before any task ran, then confirmed by construction when the summarizer shipped with no
+special-casing. No task closed a question; one task proved a ruling.)* Four are named here because a task might be tempted to answer one in passing, and
 must not:
 
 - **Q1 (where a context window comes from)** — Task 3 adds an optional config field and Task 10

@@ -450,10 +450,18 @@ Everything else mirrors a REPL verb, prefixed with `/` so plain text can be `say
 | `/wire` | — | toggle into the raw protocol view: v1's per-event rendering, retained verbatim as a mode (§5.6) |
 | `/help` | — | keys, commands, and the honesty notices |
 | `/quit` | — | restore terminal, drop write half, exit |
+| `/compact` | `turn/compact` | **added 2026-09-02** ([compaction.md](compaction.md) §9.1, compaction-plan.md Task 13). **Takes no argument** — not a range, not a strategy — because the harness owns the cut (§6.1): a client that could name a range could name an illegal one, and the two `Option` fields on the wire exist for a future power user, not for this command. Renders a `compacting` placeholder while the request is in flight, then one notice line from `render::compaction_outcome_sentence` — `compacted (prune\|summarize): N shadows appended[, B → A tokens]`, `nothing to compact`, `compaction rejected: <reason>`, `compaction unavailable: <reason>`, or `compaction failed: <detail>` — **verbatim-equal to the web client's `compactionOutcomeSentence`** (`web/src/runtime/reducer.ts`), pinned by `crates/tui/tests/web_parity.rs` so the two clients cannot drift into saying different things about the same event |
 
 **Not** carried over from the REPL, unchanged from v1: `raw` (the REPL keeps the
 conformance-tool job — cli spec §4.1), `wait` (obsolete: §3's reader thread), `watch`/`unwatch`
 (subsumed by §5.1).
+
+*`/compact` is the one command in this table that does **not** mirror a REPL verb (amended
+2026-09-02): the REPL has none, and compaction.md §12 Q7 leaves whether it gains one to
+cli-crate.md, which rules the REPL's job is conformance and this method is mutating. So the
+direction of the parity table inverts here for the first time — `web/src/notported/tables.ts`
+carries `/compact` in `PORTED` because both graphical clients ship it, while the REPL is the
+surface that lacks it.*
 
 ### 5.4 Status bar — minimal
 

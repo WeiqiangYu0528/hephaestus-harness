@@ -96,7 +96,13 @@ The REPL has no line editing by design — run it under `rlwrap` for history.
 
 An append-only SQLite event log is the single source of truth; the model-visible context is a
 **projection** over it. Compaction, oversized-output eviction, forking, replay, and metrics are
-all the same mechanism — a different projection, or a different event, over the same log.
+all the same mechanism — a different projection, or a different event, over the same log. That
+sentence is now **demonstrated rather than promised**: see
+[docs/design/compaction.md](docs/design/compaction.md) for the worked proof. Compaction's
+pruning tier is literally the oversized-output eviction sequence applied by *age* instead of by
+*size* — the same `Supersede`, the same preview builder (`core::eviction::build_preview`, one
+function, two callers), the same `Seq` pointer at the full body still in the log — and the whole
+capability, both tiers plus the wire method, cost **zero** change to `events::SCHEMA_VERSION`.
 
 ### Crate graph (enforced by `scripts/check_boundaries.py`)
 
@@ -223,11 +229,17 @@ at the step-boundary poll) and `Approvals` (`ChannelApprover` blocks the gate on
 `approval/respond`, 30-minute fail-closed timeout) are **served**. A bare
 `Server::new`/`with_ingredients` — the pure-`handle` testing path — has no inbox, keeps
 `DenyingApprover` as its served-path approver, and honestly still advertises those two
-`not_yet_served`. `Compaction` is not served in either split (blocked on spec §4.2a, not on
-threading). `Blobs` (`blob/put`/`blob/get`) and `Models` (`models/list`) are neither of the
-above: both are served in BOTH capability splits unconditionally, since neither depends on the
-control inbox — a blob is content-addressed and session-less, and the model roster is asked
-before any session exists.
+`not_yet_served`. `Blobs` (`blob/put`/`blob/get`), `Models` (`models/list`), `Diffs`
+(`turn/diff`) and — since 2026-09-02 — `Compaction` (`turn/compact`) are neither of the above:
+all four are served in BOTH capability splits unconditionally, since none depends on the control
+inbox — a blob is content-addressed and session-less, the model roster is asked before any
+session exists, a diff is an ordinary read, and a manual compaction is an ordinary request served
+at a turn boundary. **`Compaction` was the last member of `v1_with_controls().not_yet_served`, so
+serving it empties that list**: the controls-bearing build is now the first in this project's
+history that serves every capability the protocol defines (`v1_without_loop` still holds
+`Steering` and `Approvals`, which is what keeps the table-driven seam test meaningful — the
+emptiness of the other split is asserted by name in `every_seam_answers_not_yet_served` rather
+than left as a loop that iterates zero times).
 
 ## Invariants and conventions
 
@@ -250,11 +262,18 @@ rules in short form.)
   (worked examples and end-to-end suites live in `crates/*/tests/`).
 - **No wildcard match arms on `SurfaceEvent`** — adding a variant must be a compile error. The
   same invariant crosses into TypeScript by construction, not by convention: `web/` dispatches
-  every closed set (`SurfaceEvent`, all 29 `JournalEvent` variants, `ContentBlock`, `Delta`,
-  `ToolOutcome`, `ShadowOp`, `ErrorData`, `Response`, `Notification`) through a **total record**
-  whose missing key and whose extra key are both `tsc` errors, backed by a runtime census against
-  the generated `kinds.ts` (web-client.md §3.3). A Rust variant addition fails the drift test
-  first, then `npm --prefix web run check`.
+  **every closed set it consumes** — `SurfaceEvent` and `JournalEvent` above all, plus
+  `REQUEST_METHODS` and `NOTIFICATION_METHODS` — through a **total record** whose missing key and
+  whose extra key are both `tsc` errors, backed by a runtime census against the generated
+  `kinds.ts` (web-client.md §3.3). *Counts are deliberately not written here: the sets grow, and
+  a number in this file goes stale silently while `kinds.ts` never does — read the census array.*
+  `kinds.ts` also generates arrays for the sets `web/` narrows through type **guards** rather
+  than dispatching (`ContentBlock`, `Delta`, `ToolOutcome`, `ShadowOp`, `ErrorData`, `Response`);
+  those have no total record and no census test, measured and recorded 2026-09-02
+  (web-client.md §3.3's second observation). **So the rule to rely on is this one:** a Rust
+  variant addition fails the `ts-rs` drift test in `crates/protocol/tests/` first — that is what
+  makes it impossible to land alone — and then `npm --prefix web run check`, wherever a consumer
+  exists.
 - **The web client's parity and reach are proven, not asserted.** Every TUI affordance is in
   exactly one of `PORTED` / `NOT_PORTED` (`web/src/notported/`) — overlap *and* omission are
   compile errors via `Exclude`, re-asserted at runtime, and pinned against the TUI's own
@@ -264,7 +283,7 @@ rules in short form.)
   deliberately.
 - v1 is Unix-only (`tools` assumes a Unix host); there is no `cfg(windows)` fallback.
 - Deferred capabilities (subagents, MCP/extension protocol, skills, memory, todo tool,
-  Linux sandboxing, shadow-summary compaction) are **experiments**: each needs a hypothesis and
+  Linux sandboxing) are **experiments**: each needs a hypothesis and
   a measurement plan in [docs/experiments/README.md](docs/experiments/README.md) before any
   implementation. TUI (implemented — docs/design/tui-crate.md) has graduated all the way out:
   its hypothesis is confirmed — the end-to-end suite passed against unchanged `protocol` and
@@ -289,6 +308,24 @@ rules in short form.)
   for items 1 through 10, with item 8's UI half the one standing decision** —
   `session/delete` staying bucketed `NEVER` is the partition mechanism working rather than an
   omission.
+  **Shadow-summary compaction has now run too** (compaction-plan.md Tasks 1–15) — it has left
+  the deferred list above and its result is recorded in the same README's compaction block
+  (2026-09-02): **both** tiers ship, retroactive tool-output pruning and audited shadow-summary
+  compaction, on three triggers (a preventive threshold at the step boundary, a reactive
+  `ContextOverflow` recovery at attempt 1, and a manual `turn/compact`), costing **zero** new
+  crates, zero new dependencies, zero new `SurfaceEvent`/`JournalEvent`/`ShadowCause`/
+  `CompactionStrategy`/`AppendError`/`ErrorData` variants, zero new `Capability` arms, zero new
+  `Request::METHODS` entries, zero new notifications, zero change to `events::SCHEMA_VERSION` and
+  zero to `DB_SCHEMA_VERSION` — the whole wire cost being one `Response` variant and one reshaped
+  `Request` variant, i.e. `PROTOCOL_VERSION` current+1, plus one new `EventSink` method
+  (`summary_context`) pre-registered as a cost of its own. Two sub-predictions came out wrong and
+  are recorded rather than smoothed over: `crates/gateway/`'s non-example code was predicted to
+  change by zero lines and changed by **one** (a `context_window: None` in a test fixture's
+  `SessionConfig` literal — struct-literal exhaustiveness, the same mechanism as an exhaustive
+  match), and compaction.md §7 predicted `crates/cli/src/render.rs` would take a forced arm, which
+  it did **not** — `Response::Compacted` is a `Response` variant and `repl.rs`'s `Response` match
+  still carries a `_` arm, so `cli`'s only change was deliberate config work.
+  **This closes design.md §5's cut-line item 9, the last of the nine.**
 
 ## Where the docs are
 

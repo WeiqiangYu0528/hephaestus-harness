@@ -1698,6 +1698,19 @@ to bump `SCHEMA_VERSION`, the second consecutive **additive** bump — which is 
 ungated `log/events` / `stream/subscribe` gap harmless for one more change, and no longer than
 that.*
 
+*A third accounting composes onto this one under the same rule:
+[compaction.md](compaction.md) §7's `PROTOCOL_VERSION` current+1 with **`SCHEMA_VERSION`
+unchanged** — the first amendment since this document to change the wire without touching the
+event vocabulary at all, which is what keeps Q11's ungated `log/events` / `stream/subscribe`
+gap exactly where it was rather than one bump closer to biting.*
+
+*(Applied 2026-09-02, compaction-plan.md Amendment 10. Measured rather than asserted: one bump,
+in one commit, for a change with no separable halves — `Request::Compact`'s two fields becoming
+`Option`, `Response::Compacted` plus its two supporting enums arriving, and
+`Capability::Compaction` moving into `served` are meaningless apart, so §6.2's per-commit rule
+fired exactly once. `events::SCHEMA_VERSION` and `server::DB_SCHEMA_VERSION` both moved by
+zero.)*
+
 > **Ruling: `SCHEMA_VERSION` and `DB_SCHEMA_VERSION` may be batched only by landing B and C in
 > one commit, and that is worth considering.** They are the only two amendments that touch either
 > constant, they touch disjoint parts of both (a `ContentBlock` variant and a new table vs. a

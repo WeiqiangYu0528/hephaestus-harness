@@ -415,6 +415,31 @@ pub enum ShadowCause {
 }
 ```
 
+**Amended 2026-09-02 (compaction-plan.md Task 15, [compaction.md](compaction.md) §4.2, §5.2 —
+two vocabulary comments, no vocabulary).** `ShadowCause`'s first consumer landed and sharpened
+what two of its members mean; the enum itself is byte-identical and `SCHEMA_VERSION` did not
+move:
+
+- **`Pruning` is retroactive *tool-output* eviction by age, not step dropping.** It supersedes
+  the *bodies* of old `Results` nodes one at a time, exactly as design.md 3.4's oversized-output
+  eviction does at write time — the same `Supersede` + preview + `Seq`-pointer mechanism, applied
+  by age instead of by size. It never shadows an `AssistantMessage`, never removes a step, and
+  therefore never touches the `Replace`/whole-step machinery at all. The tier that does address
+  whole steps is `Summary`.
+- **`nodes_pruned` is the batch total carried on every member of the batch, not a per-node
+  count.** One prune pass supersedes N nodes and writes the same N into all N events, so a
+  reader can recover "this was one decision" from any single event without joining across a
+  `Seq` range. `SyntheticReason::TruncatedBatch` (§3.1) is the precedent: the same "the number
+  describes the batch, the event is a member" shape, already in this vocabulary.
+
+**And §2.2's whole-step ruling is upheld, not merely left untouched.** compaction.md §3.1 rules
+whole-step granularity **final for that spec** and names the four corpus harnesses whose runtime
+cut-snapping algorithms it makes unnecessary — the ruling's first real consumer chose it rather
+than working around it, and item 2 of §2.1's list ("*here there is nothing to snap*") is now a
+measured claim rather than a design intention. Recording that where the ruling lives is the
+point: a ruling confirmed by its first consumer is evidence, and evidence belongs beside the
+rule it confirms.
+
 Neutral content (amended 2026-08-23, protocol-amendments-gui.md §2.2 — verbatim, doc comments
 included):
 
@@ -981,11 +1006,22 @@ pub enum AppendError {
     /// surface beside the summary — breaking §6.1's pairing guarantee. `Shadow` events are
     /// exempt: a widening compaction legitimately places its summary inside the earlier range.
     AppendIntoShadowedRange { key: SurfaceKey, shadowed_by: Seq },
-    /// A `Replace` whose range contains a dispatched-but-unanswered call. The pending
+    /// A `Replace` whose range contains a **declared-or-dispatched but unanswered** call
+    /// (widened from "dispatched-but-unanswered" 2026-09-02, compaction-plan.md Task 1,
+    /// [compaction.md](compaction.md) §3.3, closing server-crate.md §4.2a). The pending
     /// `ToolResult` would land inside the shadowed range and be rejected by
     /// `AppendIntoShadowedRange`, stranding the call in `open_calls` forever — a log that can
     /// never satisfy `validate()`. Compaction must snap its cut so no open call crosses it
     /// (pi, openclaw, and dsh all enforce the same rule); this makes violating it loud.
+    ///
+    /// Check 6c now consults `open_calls ∪ declared_calls`: `EventLog` carries a
+    /// `declared_calls: BTreeMap<ToolCallId, StepId>` populated when an `AssistantMessage` is
+    /// appended and drained at the same point `open_calls` is. A call declared by an
+    /// `AssistantMessage` but never dispatched — server-crate.md §4.2a's case (b) — was
+    /// previously invisible to this check, so a `Replace` over its step succeeded and recovery's
+    /// later `ToolResult` was unrepairable. **Same variant, same payload, widened meaning: no
+    /// new `AppendError` member and no `SCHEMA_VERSION` bump**, which is what let the fix land
+    /// eight tasks before anything served `turn/compact`.
     ReplaceAcrossOpenCall { range: SurfaceRange, call: ToolCallId },
     /// The replacement's role does not match what it replaces. One rule, both shadow ops:
     /// superseding a `Results` slot requires `ShadowReplacement::ToolResult`; **everything
@@ -1112,7 +1148,20 @@ pub const SCHEMA_VERSION: u32 = 2;   // 0 -> 1: SyntheticReason::TruncatedBatch 
                                      // 1 -> 2: ContentBlock::Image (§3.1)
                                      // 1 -> 2: JournalEvent::SessionHidden (§4), batched into
                                      //         the same bump (protocol-amendments-gui.md §6.2)
+                                     // 2 -> 3: JournalEvent::WorkspaceSnapshotted (diffs.md §4.2)
+                                     // 3 -> 3: compaction changed it by ZERO — see below
 ```
+
+*Amended 2026-09-02 (compaction-plan.md Task 15).* The last line is not a typo. Compaction —
+the whole of it, both tiers, the wire method and the capability flip — moved this constant by
+**nothing**: it added no `SurfaceEvent` variant, no `JournalEvent` variant, no `ShadowCause`
+variant, no `CompactionStrategy` variant, no `AppendError` variant, and no field on any of them.
+Two doc comments in this document changed (§3.1's `ShadowCause` note and §7's
+`ReplaceAcrossOpenCall`) and a doc comment is not vocabulary. It is the first amendment since
+protocol-amendments-gui.md to change the **wire** (`PROTOCOL_VERSION` current+1) without
+touching the **event vocabulary** at all, which is exactly the separation this constant exists
+to express — recorded here because "unchanged" leaves no trace anywhere else, and an absence
+nobody wrote down reads later as an oversight.
 
 The version lives in the session header (a `server` concern: a `sessions` table column, and the
 first line of a `jsonl` export), **not** on every event. Rationale: it is a property of a log,

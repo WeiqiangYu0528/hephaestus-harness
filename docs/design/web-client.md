@@ -458,6 +458,29 @@ written cannot fail to be total. So the honest statement is: the drift test is w
 Rust change impossible to land alone; `npm run check` catches the TypeScript half only once
 something on the TypeScript side actually consumes the set. Both halves are in place now.
 
+*Observed again, 2026-09-02 (compaction-plan.md Task 11) — and the last sentence above is the
+one that needs correcting.* Adding `Response::Compacted` (`Response::VARIANTS` current+1)
+regenerated `kinds.ts`'s `RESPONSE_KINDS` and broke **nothing** on the TypeScript side, because
+`RESPONSE_KINDS` has no consumer: there is no total record over `Response` in `web/`, and no
+census test pinning that array. The client narrows a reply through type **guards** at the one
+place it reads one (`runtime/`), which is a legitimate shape for a type whose members are
+consumed by unrelated request chains rather than dispatched uniformly — but it is not mechanism
+(a), and (d) does not cover it either. So §3.3's list above ("Applied to: … `ErrorData`,
+`Response`, `Notification`") over-claims for `Response`, and "both halves are in place now" was
+true of the *sets that had consumers*, not of all ten.
+
+Checked across the whole list rather than only the one this capability touched: **four** of the
+ten census arrays have a consumer (`SURFACE_KINDS`, `JOURNAL_KINDS`, `NOTIFICATION_METHODS`,
+`REQUEST_METHODS`); six do not (`CONTENT_BLOCK_KINDS`, `DELTA_KINDS`, `TOOL_OUTCOME_KINDS`,
+`SHADOW_OP_KINDS`, `ERROR_DATA_KINDS`, `RESPONSE_KINDS`). This predates compaction — it is the
+Task-4/Task-5 gap this same paragraph already recorded, never fully closed — and it is recorded
+here rather than fixed here, because building six tables nothing dispatches through would be
+scaffolding for a need that has not spoken (design.md 1.7). **The honest statement is the one
+Task 4 arrived at and this measurement confirms a second time: the drift test
+(`crates/protocol/tests/`) is what makes a Rust vocabulary change impossible to land alone; the
+TypeScript half breaks only where a consumer exists.** The four that are consumed are the four
+that carry the closed-surface invariant, which is why nothing has bitten yet.
+
 ### 3.4 What the generator cannot express, and what we do about it
 
 Three gaps, each with a ruling, because each is a place a client could quietly become
@@ -1059,7 +1082,7 @@ rule demands. There is no fabricated-append fallback (§6.4).
 
 ### 6.4 Slash commands — what survives, what becomes UI, what is dropped
 
-The TUI has eleven (tui-crate.md §5.3; `crates/tui/src/command.rs:18-65`).
+The TUI has eleven (tui-crate.md §5.3; `crates/tui/src/command.rs:18-65`). *Twelve as of 2026-09-02 — `/compact` joined and **survives** in this client too; its row is below.*
 
 | TUI command | Web v1 | Why |
 |---|---|---|
@@ -1074,6 +1097,7 @@ The TUI has eleven (tui-crate.md §5.3; `crates/tui/src/command.rs:18-65`).
 | `/wire` | **Dropped** | An inspector, not in the slice. The rejected-alternative table in tui-crate.md §5.6 kept the raw view because "the provenance walk and wire debugging are needs this repo exercises constantly" — they are, and the REPL and the TUI both still serve them |
 | `/help` | **Becomes UI** — a shortcut sheet | |
 | `/quit` | **Dropped** | A tab has no terminal to restore; closing it is quitting |
+| `/compact` | **Survives** (added 2026-09-02) | compaction.md §9.1 ships the manual compaction in **both** clients, deliberately: it is a user-facing action, not an inspector. No argument — the harness owns the cut (§6.1). The reducer's `compact` case sends `turn/compact` on the ordinary slot (§10.4), holds a `compacting` placeholder until the reply, and renders `compactionOutcomeSentence`'s line — the same sentence, byte for byte, that `crates/tui/src/render.rs` renders, which is why this is the rare row where the two clients are not merely equivalent but identical |
 
 **No `log/append` fallback arm.** The TUI keeps one for a server that does not serve
 `TurnExecution`, fabricating the five-draft `say` batch (tui-crate.md §5.2). This client does
@@ -1398,6 +1422,36 @@ designed: `/model` moved from `NOT_PORTED` to `PORTED` the moment `models/list` 
 quietly rewritten. `search-in-scrollback` still carries its expiry condition in the reason string
 for the same purpose (§13 Q6).
 
+**Amended 2026-09-02 (compaction-plan.md Task 12/13, Amendment 9's §9 half) — one `PORTED` row,
+and six deferrals that deliberately are *not* rows here.**
+
+`ALL_TUI_AFFORDANCES` is now **46** — 12 generated slash commands (`/compact` joined when
+compaction-plan.md Task 13 added `Command::Compact` and regenerated
+`tui-commands.generated.ts`), 11 key affordances, 23 behaviours — partitioned **30 `PORTED` /
+16 `NOT_PORTED`**. The single change is `/compact` landing in `PORTED`, reason: *the composer's
+own `/compact`, issuing `turn/compact` and rendering the outcome sentence + the compacting
+placeholder, compaction.md §9.1.* Nothing moved out of `NOT_PORTED`; nothing expired.
+
+**compaction.md §9.2's six deferrals are a separate closed set, in
+`web/src/notported/compactionDeferrals.ts`, and this is a correction to that spec's own last
+line.** §9.2 says each deferral "becomes a committed `NOT_PORTED`-style row … in the table
+web-client.md §9 already enforces". It became a committed row with a reason string enforced by a
+`Record` type and a Vitest re-derivation — the *discipline* §9 rules — but **not a row in
+`NOT_PORTED`**, because `NOT_PORTED`'s keys are typed `Exclude<TuiAffordance, keyof typeof
+PORTED>` and none of the six is a TUI-parity fact. Two are inherited architectural rulings with
+no TUI counterpart at all (no async runtime; no seventh tool); the other four are new
+client-surface scope decisions the TUI does not have either — `crates/tui` gains **none** of the
+six. Folding them into `TuiAffordance` would push them through a `PORTED`/`NOT_PORTED` partition
+that does not describe them and would inflate a count that was never meant to carry them.
+
+`diffDeferrals.ts` (diffs.md §6.2) established this shape one capability earlier and it is kept
+as **one** precedent rather than re-argued: an independent closed set, `Record<K, string>` rather
+than `Exclude`-shaped because there is no "ported" counterpart to partition against, with its own
+`.test.ts` re-deriving completeness and non-empty reasons at runtime. **The rule §9 actually
+rules — a closed list, a reason per member, never an empty string, enforced by a type and
+re-checked at runtime — holds for all three tables.** compaction.md §9.2 is corrected in place to
+say "its own committed table under §9's discipline" rather than "a row in `NOT_PORTED`".
+
 The initial table, walked from tui-crate.md §5.3's command list, §5.5's deferral list, and
 §5.1/§5.2/§5.8's affordances.
 
@@ -1690,6 +1744,35 @@ REPL gains no diff command here (diffs.md §10 Q13). `turn/diff` sits in `SLOT_B
 methods have (§4.3) — §4.4's event ordering frees the slot before a user can click. Raising the
 staleness is deliberate: the partition test is green either way (it checks buckets, not this
 prose), which is exactly why the prose drifted.*
+
+*Amended 2026-09-02, compaction-plan.md Amendment 9 — **re-counted from `methods.ts` as it
+stands, not incremented**, for the third time and for the same reason the second time gave.
+`SLOT_BOUND` is **thirteen**: `initialize`, `models/list`, `session/create`, `session/list`,
+`session/resume`, `session/close`, `stream/subscribe`, `stream/unsubscribe`, `turn/submit`,
+`blob/put`, `blob/get`, `turn/diff`, `turn/compact`. `turn/compact` did not join the partition —
+it was already in it, bucketed **`NEVER`** by Task 18 with the reason "*has no path in ANY client
+yet*", and compaction-plan.md Task 12 **re-decided** it into `SLOT_BOUND` when the `/compact`
+command gave it a path. `NEVER` therefore drops to **five** (`log/append`, `log/events`,
+`log/eventsBySeq`, `log/context`, `session/delete`) and `REQUEST_METHODS` did not change at all:
+`Request::METHODS` gained no entry for this capability — `turn/compact` has been on the wire
+since before this client existed (compaction.md §6.1 reshapes the request, it does not add a
+method). That is why this is a re-bucketing and not an addition, and it is the second time the
+partition mechanism has caught one (`blob/put`/`blob/get` at batch G2 was the first): a bucket is
+a decision with a date, and a method whose reason string has expired gets re-decided rather than
+left where it was.*
+
+*The reason string for `turn/compact`, recorded here as §10.4's own text and verbatim in
+`methods.ts`: a manual compaction is an ordinary request with none of the deadlock shape the
+three control methods have — nothing on the server blocks waiting for a client to ask for one, so
+there is no deadlock for a bypass to solve (compaction.md §6.4). A `Compact` frame arriving
+mid-turn is simply deferred by `ControlInbox` and served in arrival order after the turn ends
+(server-crate.md §6.4.4), exactly like any other ordinary request — which is also why the client
+renders a `compacting` placeholder rather than assuming an immediate reply.*
+
+*One correction while re-counting: the paragraph below says "`Request::METHODS` is **20**
+today". It was already 21 before this capability (`turn/diff`, diffs-plan.md) and it is 21 now.
+Left in place as the record of what was true at Task 18 — the same treatment that paragraph's own
+last sentence gives itself — but named here so a reader does not carry the 20 forward.*
 
 **As built, the ruling is stronger than set equality: it is a partition.**
 `SLOT_BOUND ∪ CONTROL ∪ NEVER` must equal `REQUEST_METHODS` from the generated `kinds.ts`, and

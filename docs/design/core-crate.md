@@ -110,7 +110,35 @@ pub trait EventSink {
     /// The projection `providers::Provider::shape` consumes. `server` computes it from the
     /// log it just wrote, so `core` cannot desynchronize its view from the durable truth.
     fn context(&self) -> Result<ModelContext, SinkError>;
+
+    /// Added 2026-09-02 (compaction-plan.md Task 7, [compaction.md](compaction.md) §4.5).
+    /// The same projection, narrowed to `range` and re-headed with a caller-supplied
+    /// system prompt: what the summarizer sends. See the note below — what it is *not* is
+    /// the load-bearing half.
+    fn summary_context(&self, range: SurfaceRange, prompt: SystemPrompt)
+        -> Result<ModelContext, SinkError>;
 }
+
+**The fourth method, and what it is not (amended 2026-09-02, compaction-plan.md Task 7).**
+`EventSink` was three methods — `append` / `append_batch` / `context` — for the whole of v1.
+The summarizer needs a *narrowed* view of the log under a *different* system prompt, and
+compaction.md §4.5 rules that this arrives as a second projection function over a real log
+rather than as a `ModelContext` constructor (there is still no `ModelContext::new`, no
+`Deserialize`, no field setter — plan Global Constraint 20).
+
+**It returns a `ModelContext`, and that is the point.** `core` still cannot read a
+`JournalEvent` through this seam, cannot see an unanswered call, cannot see a `Seq`, and cannot
+see anything the surface projection hides. "Model-visible ⟺ logged" crosses the boundary
+**exactly as narrowly as before**: one more function returning the same opaque projection type,
+not a raw-event read. todo.md §5.4 asked in writing that the seam not be widened to raw events
+when compaction landed; this is the answer, and the narrowness is the answer's substance. A
+later capability that wants journal events through `EventSink` is asking for a different seam
+and must argue for it on its own, not inherit this one's precedent.
+
+`SystemPrompt` and `SurfaceRange` are both `events` types `core` already names, so the fourth
+method adds no dependency and no vocabulary — the seam grew by one method and by nothing else,
+which is the cost compaction.md §0.1 pre-registered as a prediction of its own rather than
+hiding inside "no vocabulary".
 
 /// Why not `AppendError`: that type is exclusively a vocabulary of log-invariant violations,
 /// and the sink crosses a disk. The two failures want different responses and a shared
@@ -215,6 +243,29 @@ turn/submit ──▶ TurnStarted { turn, trigger }
 
 The inner loop runs while the last assistant message stopped for `ToolUse`; the outer loop
 re-enters when `follow_up` drained non-empty — pi's two-level shape, chosen in design.md 2.4.
+
+**The step loop's top now carries two seam calls, in a fixed order (amended 2026-09-02,
+compaction-plan.md Task 8, [compaction.md](compaction.md) §2.6).** It had one: `TurnControls`'s
+poll, the turn's single mid-flight boundary. The preventive compaction check is the second, and
+it runs **after** the poll, immediately before the step budget and `StepStarted`:
+
+```
+loop head ──▶ 1. controls.poll()      steer / interrupt / disconnect
+              2. compaction check     readiness → should_compact → run_compaction_pass
+              3. step budget, StepStarted, prelude, request …
+```
+
+The order is not arbitrary and §2.6 gives the reason in both directions. **Compaction runs at
+the poll's boundary** because that boundary is already the one place where the previous step's
+tool results have all landed — a step with an unanswered call cannot be inside a legal cut
+(§3.3) — so the unanswered set is honestly empty here rather than something to query.
+**Compaction runs *after* the poll** because an `Interrupt` ends the turn at this same boundary,
+and a turn that is about to end has nothing left for a compaction pass to buy back: polling
+first is what stops a wasted re-projection on the one iteration that would discard it.
+
+This is a **boundary seam**, not a new concurrency point: the pass is a blocking provider call
+on this same thread inside this same loop (§4.7), which is why it can sit between two existing
+statements at all.
 
 `TurnEndReason` mapping is exhaustive and boring on purpose: `EndTurn`/`StopSequence` →
 `Completed`; `MaxTokens` without tool calls → `Completed` (the model simply ran out of room);
@@ -486,6 +537,22 @@ storage one), and the `Shadow` replacement carries neither `call` nor an error f
 projection inherits both from the node it supersedes, so an oversized *failing* build still
 reads as an error.
 
+**This sequence now has a second caller (amended 2026-09-02, compaction-plan.md Task 6,
+[compaction.md](compaction.md) §4.2).** Compaction's pruning tier is this sequence applied by
+**age** instead of by **size**: same `Supersede`, same preview, same `Seq` pointer at the full
+body, same `ShadowCause` family. Step 4's preview builder was factored out to
+`crate::eviction::build_preview` and the pruning tier calls it — one builder, two callers, on
+purpose.
+
+**The two must not diverge**, and the reason is a user-visible one rather than a tidiness one: a
+human reading a projected transcript sees pruned bodies and evicted bodies side by side, and if
+the two rendered differently the difference would read as a difference in *what happened to the
+content* rather than in *why*. It is also the only thing keeping compaction.md §12 Q6 a single
+question: "can the model get pruned content back" and "can it get evicted content back" have the
+same answer only while the two previews point at a `Seq` the same way. A change to
+`build_preview` is a change to both tiers; a task that wants one shape for pruning and another
+for eviction is proposing a second vocabulary and must say so.
+
 > **Step 4's write is non-fatal, and this is the one place the distinction matters.** Steps 2
 > and 7 append to the event store; a failure there is a genuine `SinkError::Storage` (§8.1) —
 > the log is compromised, abort. Step 4 writes a side-car preview file to
@@ -547,15 +614,34 @@ decided what it did about it.
 |---|---|---|
 | `RateLimit`, `Overloaded`, `Timeout`, `Transport` | `Retry` → `Rotate` → `FallBack` → `Abort` | ladder, budget below |
 | `Auth` | `Rotate` (a different credential may work), then `Abort` | never retried in place |
-| `ContextOverflow` | `Compress` — **unavailable in v1** (no compaction), so `Abort` with a message naming the reason | §1 |
+| `ContextOverflow` | `Compress` at attempt 1, then `Abort` (amended 2026-09-02) | §1, and below |
 | `InvalidRequest`, `ProviderRefusal` | `Abort` | retrying a malformed request just spends money |
 | `ToolFailure`, `SandboxDenied`, `ApprovalDenied` | not provider errors; they become tool results | §6 |
 | `Internal` | `Abort` | |
 | `SinkError::Storage` | **not in the ladder** — abort the turn, propagate to `server`. Core cannot log it (§3.1), and retrying a model call because the disk is full spends money on an unstorable result. | |
 
-`ContextOverflow → Abort` is an honest v1 admission rather than a design choice: the recovery
-that belongs there is compaction, compaction is deferred, and pretending otherwise would mean
-silently dropping history. The error message says so.
+`ContextOverflow → Abort` was an honest v1 admission rather than a design choice: the recovery
+that belongs there is compaction, compaction was deferred, and pretending otherwise would mean
+silently dropping history. The error message said so.
+
+***Amended 2026-09-02 (compaction-plan.md Task 8, [compaction.md](compaction.md) §2.5): the
+ladder grows a rung, and `Abort` stays reachable.*** `ContextOverflow` now maps to `Compress`
+on **attempt 1 only**, then `Abort`. The `Compress` arm runs a compaction pass from
+`run_step_with_recovery` — the same step loop, the same thread, the same call stack, the turn's
+own `Provider` — and then re-issues the very request that overflowed; the attempt-1 cap is what
+makes an unhelpful compaction cost one wasted pass rather than a loop, since the attempt counter
+is monotonic across the step (next paragraph) and a second overflow therefore lands on `Abort`.
+
+**This is a scope addition beyond the maintainer's M1/M2 rulings**, recorded as such rather than
+folded in: M1 and M2 ruled on *which tiers ship*, not on a second trigger. It is justified by the
+dispatch path and by nothing else — the reactive pass runs where an ordinary step already runs,
+so it introduces no thread (Global Constraint 1), no second provider, and no new seam.
+
+`CONTEXT_OVERFLOW_ABORT_DETAIL` (`crates/core/src/recovery.rs`) is **kept**, not deleted, and
+rewritten: the `Abort` arm is still reachable — after a `Compress` that did not free enough, and
+in a session whose `Readiness` is not `Ready` at all (no configured context window, so the
+preventive trigger is unavailable and the reactive one has nothing to measure against). A
+diagnostic that names *that* is more useful than one claiming compaction does not exist.
 
 The attempt counter is **monotonic across the whole step**: a `Rotate` or `FallBack` advances
 to the next rung, it never resets the count. Resetting makes `Abort` unreachable and loops a

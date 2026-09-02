@@ -476,6 +476,52 @@ stop-hard treatment §3.5 gives a file that fails to parse — rather than shipp
 dead roster entry (`check_unreachable_profiles`, checked after the env overlay because
 `HEPH_OPENAI_MODEL` can rewrite the default's tag into the collision).
 
+**Amendment, 2026-09-02 — `ProviderProfile` gains an optional `context_window`**
+(compaction-plan.md Tasks 3/10, [compaction.md](compaction.md) §2.3).
+
+```toml
+[provider]
+dialect = "openai"
+base_url = "http://127.0.0.1:11434"
+model = "qwen3.8:27b-mlx"
+context_window = 131072        # optional; absent by default
+
+[models.gpt]
+dialect = "openai"
+base_url = "https://api.openai.com"
+model = "gpt-5.2"
+api_key = "sk-…"
+context_window = 400000        # optional; per profile, like every other key here
+```
+
+A positive integer count of **tokens**, on the default `[provider]` profile or on any
+`[models.<name>]` table, resolved by the same rules as every other profile key: whichever
+profile `build_agent_parts` selects supplies the window for that session, and a profile that
+omits it supplies `None`. It is **not** inherited from `[provider]` by a named profile — a
+named profile is a full `ProviderProfile`, and a window silently inherited from a different
+model is precisely the wrong number.
+
+**Absent by default, and `0` is a hard error.** The `cli` loader rejects
+`context_window = 0` on the default profile or on any named one
+(`check_context_windows`, `crates/cli/src/config.rs`), the same stop-hard treatment §3.5 gives
+an unparseable file — a zero can never describe a real model, and admitting it would arm the
+preventive trigger on every step rather than leaving it honestly disabled. `None` is the
+honest state; `0` is unambiguously wrong.
+
+**Discovery never supplies one, and here is the consequence, stated where a reader will look
+for it.** §3.9's zero-config path probes an endpoint for *which models it serves*; no dialect in
+the corpus reports a context window uniformly (Anthropic, OpenAI-compatible, llama.cpp, Ollama
+and vLLM each answer differently or not at all), so discovery has nothing honest to write here
+and writes nothing. **The consequence is that the preventive compaction trigger is unavailable
+on the discovery path**: `core::compaction::readiness` returns
+`Unavailable { NoContextWindow }` and the session reports that state rather than guessing a
+number. The reactive trigger — `ContextOverflow` at attempt 1 (core-crate.md §8.1) — still
+works there, because it needs no window at all: the provider says the request was too big.
+compaction.md §2.3 rules the honesty state, and §12 Q1 keeps "where should a context window
+actually come from" open, with a shipped catalog, a per-dialect probe and a learned floor all
+named and none free. A future task that adds a `DEFAULT_CONTEXT_WINDOW` has answered Q1 by
+guessing and must raise it instead.
+
 ### 3.9 Zero-config discovery — amendment, 2026-08-21
 
 *Why now: §3.5 made a hand-written `./hephaestus.toml` (or the `HEPH_OPENAI_*` overlay) the

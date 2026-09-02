@@ -104,6 +104,18 @@ answers:
 > (`crates/protocol/src/rpc.rs`), so serving it empties that list — which makes one shipped
 > table-driven test vacuous for that split, named in §7 rather than discovered late.
 
+**Answered 2026-09-02 (compaction-plan.md Task 15).** The hypothesis above is checked clause by
+clause, with the measurements run rather than asserted, in
+[docs/experiments/README.md](../experiments/README.md)'s **Shadow-summary compaction** row — a
+result block in the form the TUI, Linux-sandboxing and GUI rows use. **Held on every count**, with
+**two falsified sub-predictions recorded there rather than smoothed over** (one in `crates/gateway/`,
+one in `crates/cli/`, both a line or a direction rather than a design). The *outcome* half of the
+standing stub — whether an audited summary beats pruning-only on long sessions — is **not**
+answered and needs a week of real use, which that block says in as many words. Every one of the
+three "known before starting" costs materialised as written: the blocking call is on the dispatch
+thread, the discovery path gets no preventive trigger, and serving `Compaction` emptied
+`v1_with_controls().not_yet_served`.
+
 ### 0.2 The maintainer's three binding rulings, and the design.md amendment one of them forces
 
 Recorded at the top, cited as `M1`/`M2`/`M3` throughout, because two of them close questions this
@@ -141,7 +153,10 @@ and `Recovery::Compress` is a rung the ladder already declares and currently ans
 plus an apology string (`crates/core/src/recovery.rs` `CONTEXT_OVERFLOW_ABORT_DETAIL`: "*context
 overflow: no compaction is available in v1 to recover it, so the turn aborts rather than silently
 dropping history*"). Leaving that string true after shipping compaction would be the subsystem
-refusing to fix the exact failure it exists for.
+refusing to fix the exact failure it exists for. *(The string quoted here is the pre-Task-8 one,
+kept as the record of what the ruling was reacting to. It was rewritten — not deleted, since the
+`Abort` arm stays reachable — in Task 8; the current text names a compaction that ran and did not
+free enough. Plan Amendment 8.)*
 
 **M1 ruled a preventive threshold and a manual command; M2 ruled that both tiers ship. Neither
 ruled a recovery-ladder rung, so the third trigger is scope this spec added and is counted as
@@ -723,9 +738,16 @@ pi's hardened summary request rejecting truncated or tool-calling responses; (c)
 
 > **Ruling: (b), structural and deterministic. Four checks, no second model call.**
 >
-> 1. **Terminality.** `stop_reason == StopReason::Completed`. A `MaxTokens` stop means the summary
+> 1. **Terminality.** `stop_reason == StopReason::EndTurn`. A `MaxTokens` stop means the summary
 >    is truncated mid-sentence, which is a summary that lies about the history it replaces —
 >    pi's own rejection rule.
+>
+>    *Corrected 2026-09-02 (compaction-plan.md Task 7/Task 15): this clause was written
+>    `StopReason::Completed`, which is not a variant of `providers::StopReason` — `Completed` is a
+>    `TurnEndReason`, one layer up (core-crate.md §4). The variant meaning "the model stopped
+>    normally" is **`EndTurn`**, and that is what `audit_terminality` matches
+>    (`crates/core/src/compaction.rs`). The check the sentence describes is unchanged; only the
+>    name was wrong, and it was wrong in a direction that would have compiled as nothing at all.*
 > 2. **No tool calls.** `calls.is_empty()`. Structurally near-impossible given §4.5's empty tool
 >    set; kept because "near" is not "is", and a normalizer can surface a tool block a dialect
 >    emitted anyway.
@@ -840,6 +862,32 @@ meaning — the shadow that *completes* the pass — and the set is recovered by
 > matching `CompactionCompleted` belongs to that compaction pass.** It holds because a pass runs
 > inside one `core` call with the sink to itself, and it is pinned by a test rather than asserted
 > by a sentence.
+
+**How the three events are actually appended, decided at implementation and recorded here
+(2026-09-02, compaction-plan.md Task 6).** The spec above left the transaction shape open; it is
+now fixed, and the split is not arbitrary:
+
+- **`CompactionStarted` and every `Shadow` of the pass go out in ONE `append_batch`.** That
+  method is all-or-nothing on `SinkError::Invariant` (core-crate.md §3.1), which is what makes a
+  *partially applied* prune impossible — a log carrying `CompactionStarted` plus three of five
+  shadows would satisfy the invariant above while describing something that never happened. It is
+  also where §4.2's prune-before-summarize ordering is *proved* rather than asserted: if the
+  captured context predates a `Replace` on an overlapping range, the first affected supersede
+  hits `AppendError::AppendIntoShadowedRange` and the **whole batch is rejected**, including
+  every candidate that came before it.
+- **`CompactionCompleted` is necessarily a separate, final `append` after the batch succeeds.**
+  Its payload *is* the last minted `Seq`, which nothing knows until `append_batch` returns —
+  and `EventSink` exposes no `next_seq()` a caller could use to precompute one. Adding such a
+  method to satisfy a bookkeeping preference would have been a second seam widening in a spec
+  that pre-registered exactly one (`summary_context`, §4.5), so the second append is the cheaper
+  honesty. It is safe because a bare `JournalEvent` carries no log invariant of its own
+  (`EventLog::validate_journal`), so this append can fail only on `SinkError::Storage` — the
+  terminal, reload-to-converge failure that already aborts the turn everywhere else.
+
+The consequence for a reader of a log: a `CompactionStarted` with shadows and **no**
+`CompactionCompleted` means the process died between the two appends, which is the same residue
+shape crash recovery already handles — not a partially applied compaction, which the batch makes
+unrepresentable.
 
 ### 5.3 Cache-break instrumentation — already correct, and this is the proof
 
@@ -1055,6 +1103,13 @@ session on disk. The plan proves the premise by grep in the same task that makes
   forces an arm here by the same mechanism, before any deliberate TUI work. §9.1 then adds
   deliberate work on top.
 - `crates/cli/src/render.rs` has the same exhaustive-match shape and takes the same forced arm.
+  **Falsified, measured 2026-09-02 (Task 15): it took no forced arm and changed by zero lines.**
+  `render.rs`'s exhaustive matches are on `ErrorData` and `Capability`, and this capability moves
+  neither census — `Response::Compacted` is a `Response` variant, and `repl.rs`'s own `Response`
+  match still carries the `_` arm diffs.md §7 correctly said it had. `crates/cli/` did change, by
+  **127 lines**, and every one of them is deliberate: `config.rs`'s `context_window` parsing and
+  its validation tests (Task 10's closeout, Amendment 7). The prediction was right about the
+  mechanism and wrong about which enum this capability touches.
 - `crates/core/src/config.rs` gains five constants and its provenance test covers them
   automatically.
 - `scripts/check_boundaries.py`: **nothing.** No crate, no dependency, no layer (§1.1).
@@ -1361,8 +1416,21 @@ method whose only Rust-side exercise is a test is a thinner conformance story th
 | **Per-message rendering of what a summary replaced** ("show me the 40 steps behind this line") | The data is in the log and `log/eventsBySeq` reaches it; building the UI before anyone has asked is scaffolding for a need that has not spoken (design.md 1.7) |
 | **A resume-time "compact and continue / keep full history" dialog** (t3code's) | Presupposes a session too large to resume, which `SCHEMA_VERSION`'s fail-closed gate already refuses for a different reason. Revisit when a resumable session first exceeds a window |
 
-Each becomes a committed `NOT_PORTED`-style row with its reason string, in the table
-web-client.md §9 already enforces, so the absence stays a reviewed decision rather than drift.
+Each becomes a committed row with its reason string under the discipline web-client.md §9
+enforces — a closed list, a reason per member, never an empty string, checked by a type and
+re-derived at runtime — so the absence stays a reviewed decision rather than drift.
+
+*Corrected 2026-09-02 (compaction-plan.md Task 12/Task 15): this sentence said "a committed
+`NOT_PORTED`-style row … in the table web-client.md §9 already enforces", which reads as a row in
+`NOT_PORTED` itself, and that is **not** where they landed and not where they belong.
+`NOT_PORTED`'s keys are typed `Exclude<TuiAffordance, keyof typeof PORTED>` — a TUI-parity
+partition — and none of the six rows above is a TUI-parity fact: two are inherited architectural
+rulings with no TUI counterpart at all, and `crates/tui` gains none of the other four either.
+They ship as their own closed set in `web/src/notported/compactionDeferrals.ts`, a
+`Record<CompactionDeferredAffordance, string>` with its own `.test.ts`, following
+`diffDeferrals.ts`'s shape for exactly this case (diffs.md §6.2) rather than re-arguing it. **The
+`/compact` command itself is the row that does go in `tables.ts`, in the `PORTED` half** —
+compaction-plan.md Task 13 added it, after `Command::Compact` made the generated key exist.*
 
 ---
 
@@ -1462,6 +1530,26 @@ Four things in that trace are worth pointing at:
 ---
 
 ## 12. Open questions
+
+**Disposition after implementation (2026-09-02, compaction-plan.md Task 15) — checked against
+the shipped code, not against this spec's intentions.** **Eleven open, one closed by ruling**, and
+the count is stated before the list so nobody has to total it:
+
+| Q | After Tasks 1–15 |
+|---|---|
+| Q1 context window's source | **Open, and cannot be closed here.** Config-only shipped (`ProviderProfile.context_window`, provider-wiring.md §3.8); `grep` finds no `DEFAULT_CONTEXT_WINDOW`, no shipped catalog, no per-dialect probe anywhere under `crates/`. It needs a week of the maintainer's own long sessions, not a test. The revisit trigger stands unmet |
+| Q2 `preamble_tokens` over-counts | **Open, untouched.** No session-start measurement request was added |
+| Q3 two invented constants | **Open, and cannot be closed here.** `COMPACTION_TARGET_PERCENT` and `PRUNE_PROTECT_STEPS` still carry `PROVENANCE: NONE` verbatim in `crates/core/src/config.rs`, and `bytes_per_token` still carries its named drift. The replacement is measured use, which this record does not have and does not pretend to |
+| Q4 overlap the summarization call | **Open.** Ruled blocking and built blocking; no p50 latency was measured, so the revisit trigger cannot even be evaluated yet |
+| Q5 summarize the middle instead | **Open, untried.** `RETAINED_TAIL_STEPS` ships on jcode's number; hermes' shape was not attempted, and it is gated on Q1 as this entry already said |
+| Q6 retrieval of pruned content | **Open, and the door is still a door.** Tier 1's preview names a `Seq`; `crates/tools/` changed by zero lines and there is no seventh tool |
+| Q7 a REPL `compact` verb | **Open, left to cli-crate.md as ruled.** `crates/cli/src/repl.rs` gained no verb — its only change under this plan is `config.rs`'s window parsing |
+| Q8 `Shadow` under the replay runner | **Open, unruled, and it is the one that most directly gates this row's own outcome hypothesis** — a replay of a log containing shadows still has no decision on replay-as-data versus re-derive |
+| Q9 two summaries, one turn | **Open, unmeasured.** Nested compaction is legal and the widening requirement holds; nothing has measured whether a summary of a summary degrades |
+| Q10 ungated `log/events` schema gap | **Open, inherited, and *exactly* as it was.** This capability bumped `SCHEMA_VERSION` by **zero**, so it neither worsened nor relieved the gap — recorded so the count stays honest rather than appearing resolved by absence |
+| Q11 summarizer and `TODO_REINJECTION_HEADER` | **Closed by the ruling this section already made, and confirmed by construction:** `grep TODO_REINJECTION_HEADER crates/core/src/compaction.rs` finds nothing — the summarizer does no special-casing, so todo's vocabulary stayed out of compaction's policy. The revisit trigger (a summary restating a stale todo list as history) is unmet and stands |
+| Q12 `CompactionHooks`'s `before` half | **Open.** One method shipped (`after`), exactly as ruled; the deferral is counted here rather than lost in §8.1 |
+
 
 **Q1 — Where should a context window actually come from?** §2.3 rules configuration-only, so the
 zero-config discovery path gets no preventive trigger. Three replacements exist and none is free:

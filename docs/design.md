@@ -40,7 +40,7 @@ Status: agreed design, pre-implementation. Decided 2026-08-15.
 | # | Decision | Choice | Provenance / rationale |
 |---|---|---|---|
 | 3.1 | Log storage | SQLite, single writer in the core service; **closed-surface invariant**: only a small closed set of event types may modify the model-visible surface ("model-visible ⟺ logged", machine-checkable). `jsonl export` for portability | opencode/t3code storage; dsh invariant |
-| 3.2 | Compaction | Composite design: shadow summaries (append a summary event that shadows a range — never mutate; dsh) applied in two-tier order (cheap pruning before expensive summarization; opencode) with audit-before-accept (openclaw safeguard). **v1 implements pruning only** | Shadowing makes failed compaction experiments free |
+| 3.2 | Compaction | Composite design: shadow summaries (append a summary event that shadows a range — never mutate; dsh) applied in two-tier order (cheap pruning before expensive summarization; opencode) with audit-before-accept (openclaw safeguard). *Amended 2026-09-01, maintainer ruling: **both tiers ship together**, as an escalation — the deferral of the summary tier was a deferral of policy, not of cost, since `ShadowCause::Summary` and `CompactionStrategy::Summarize` were drawn in the same commit as their pruning counterparts and the tier costs no new vocabulary ([compaction.md](design/compaction.md) §0.1, §0.2). The two tiers act on **different targets** — pruning supersedes old tool-result bodies, summarization replaces a head range — which is what makes "cheap first" coherent and is the only order the log's own append checks permit (compaction.md §4.2).* | Shadowing makes failed compaction experiments free |
 | 3.3 | Tool catalog | Six tools: `read`, `write`, `edit`, `bash`, `grep`, `glob`. No todo tool (first planned experiment — deepagents' evals cut it), no web (arrives via extension protocol). Tools own their prompt snippets and renderers | pi's tool-owned prompts/renderers keep the core tool-agnostic |
 | 3.4 | Oversized output | Evict to file; return head/tail preview + path + token count. Full output stays in the log, shadowed from the model surface (same mechanism as compaction) | deepagents' eviction + jcode's cost-transparency spirit, without the hard refusal |
 | 3.5 | Bash policy grammar | Parse commands with tree-sitter-bash (Rust bindings); match allowlist rules against the parsed form, never raw strings | opencode's parser; claude-code's changelog is a graveyard of string-matching bypasses |
@@ -74,7 +74,9 @@ Ship, roughly in order (1–3 are the critical path; 8 is what makes it a resear
 6. Frozen minimal system prompt + AGENTS.md/CLAUDE.md chain, cache-break instrumentation
 7. REPL client with inline approvals
 8. Metrics-as-events + replay runner + Claude Code session importer
-9. Pruning-only compaction (shadow-summary compaction is v1.1)
+9. Compaction, both tiers: retroactive tool-output pruning and audited shadow-summary
+   compaction, on a preventive threshold, a reactive `ContextOverflow` recovery, and a manual
+   `turn/compact` ([compaction.md](design/compaction.md), 2026-09-01)
 
 ## 6. GUI — web client + local daemon (added 2026-08-23)
 
@@ -94,4 +96,4 @@ amends its spec in the same commit:
 **Deferred with hypothesis stubs** (each becomes an experiment when it earns its slot):
 subagents · extension-protocol activation (incl. MCP) · skills loading · memory · TUI ·
 todo tool · swappable permission-policy experiments (blast-radius classifier, reviewer model) ·
-Linux sandboxing · shadow-summary compaction · scored evals
+Linux sandboxing · scored evals
