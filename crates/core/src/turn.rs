@@ -67,6 +67,9 @@ use hephaestus_sandbox::PolicyError;
 use hephaestus_tools::{LocalFsOperations, Tool, ToolContext};
 
 use crate::approver::Approver;
+use crate::compaction::{
+    self, CompactionHooks, NoHooks, PassRequest, SummaryBreaker, TokenHistory,
+};
 use crate::config::{EXEC_TIMEOUT, MAX_STEPS_PER_TURN, SessionConfig};
 use crate::controls::{ControlEvent, TurnControls};
 use crate::policy::Policy;
@@ -185,6 +188,25 @@ pub struct Agent<'a> {
     /// wired a live transport via [`Agent::set_controls`]. Polled once at the top of each step
     /// loop iteration, before `StepStarted`.
     controls: Option<&'a mut dyn TurnControls>,
+    /// The two `MetricSample::Tokens { input, .. }` counts the preventive trigger needs
+    /// (compaction.md §2.3, §2.4, compaction-plan.md Task 8): the session's first observed
+    /// usage (the frozen preamble's cost) and its newest. Updated wherever a step's `Usage` is
+    /// observed — see [`Agent::run_turn`]'s loop, mirroring the same `Some(usage)` condition
+    /// `step.rs` uses to decide whether to append `MetricSample::Tokens` at all, so the two
+    /// stay in lockstep without `core` ever reading its own log for this (core spec §3.1).
+    /// Never updated from a compaction pass's own summarization request (compaction.md §4.4:
+    /// "the session's own most recent measurement" means the ordinary step loop, not the
+    /// narrowed summarizer request).
+    tokens: TokenHistory,
+    /// Tier 2's per-session circuit breaker (compaction.md §4.6). Lives on `Agent`, not passed
+    /// in, because it is per-session state carried across every step and turn — the same
+    /// standing `controls`/`witness` already have.
+    summary_breaker: SummaryBreaker,
+    /// The post-compaction hook seam (compaction.md §8.1, M3, compaction-plan.md Task 8):
+    /// `None` (the default — equivalent to [`crate::compaction::NoHooks`]) unless the caller
+    /// wired one via [`Agent::set_compaction_hooks`]. Called at most once per completed
+    /// compaction pass, immediately after that pass's `CompactionCompleted`.
+    compaction_hooks: Option<&'a mut dyn CompactionHooks>,
 }
 
 impl<'a> Agent<'a> {
@@ -221,6 +243,9 @@ impl<'a> Agent<'a> {
             queues: SteeringQueues::new(drain_mode),
             witness: None,
             controls: None,
+            tokens: TokenHistory::default(),
+            summary_breaker: SummaryBreaker::new(),
+            compaction_hooks: None,
         })
     }
 
@@ -230,6 +255,58 @@ impl<'a> Agent<'a> {
     /// behaves byte-identically to before this seam existed.
     pub fn set_controls(&mut self, controls: &'a mut dyn TurnControls) {
         self.controls = Some(controls);
+    }
+
+    /// Wires the post-compaction hook seam (compaction.md §8.1, compaction-plan.md Task 8). A
+    /// separate setter — not a ninth `Agent::new` parameter, for the same reason
+    /// [`Agent::set_controls`] is one — so every existing constructor call site compiles
+    /// unchanged and an `Agent` that never calls this behaves byte-identically to one wired
+    /// with [`crate::compaction::NoHooks`].
+    pub fn set_compaction_hooks(&mut self, hooks: &'a mut dyn CompactionHooks) {
+        self.compaction_hooks = Some(hooks);
+    }
+
+    /// Runs one compaction pass in-line (compaction.md §4.7 site (a)): using the turn's own
+    /// provider, on the calling thread — no new IO site, "the same call the very next line of
+    /// the same loop is about to make." Shared by both automatic triggers: the preventive check
+    /// at the top of [`Agent::run_turn`]'s step loop, and the reactive
+    /// `Recovery::Compress` arm in [`Agent::run_step_with_recovery`]. `hooks` falls back to a
+    /// throwaway [`NoHooks`] when the caller never wired one — mirroring
+    /// [`crate::controls::NoControls`]'s own default-seam shape, just resolved here instead of
+    /// stored, since `NoHooks` is stateless and a `&mut dyn CompactionHooks` cannot itself be
+    /// `Option`-defaulted without a concrete fallback value to point at.
+    fn run_compaction_pass(
+        &mut self,
+        unanswered: &[StepId],
+        request: PassRequest,
+    ) -> Result<compaction::CompactionOutcome, TurnError> {
+        let provider_index = self.provider_index;
+        let outcome = match self.compaction_hooks.as_deref_mut() {
+            Some(hooks) => compaction::pass(
+                self.sink,
+                self.clock,
+                self.providers[provider_index].as_ref(),
+                &self.cfg,
+                hooks,
+                &mut self.summary_breaker,
+                unanswered,
+                request,
+            )?,
+            None => {
+                let mut hooks = NoHooks;
+                compaction::pass(
+                    self.sink,
+                    self.clock,
+                    self.providers[provider_index].as_ref(),
+                    &self.cfg,
+                    &mut hooks,
+                    &mut self.summary_breaker,
+                    unanswered,
+                    request,
+                )?
+            }
+        };
+        Ok(outcome)
     }
 
     /// Enqueues operator input onto one of the two steering channels (design.md 2.4, core spec
@@ -311,6 +388,22 @@ impl<'a> Agent<'a> {
                 break;
             }
 
+            // Trigger 1, preventive (compaction.md §2.2 rule 1, §2.6, compaction-plan.md
+            // Task 8): immediately after the control poll and BEFORE the step budget and
+            // `StepStarted`, for exactly the poll's own reason — this is the loop's one
+            // step-boundary seam, and it is already the point at which the previous step's
+            // tool results have all landed (a step with an unanswered call cannot be inside a
+            // legal cut, compaction.md §3.3), so `unanswered` is honestly `&[]` here rather
+            // than a query. Ordered AFTER the poll rather than before: an `Interrupt` ends the
+            // turn at this boundary outright (the `continue`/`break` above), and a turn that is
+            // about to end has nothing left for a compaction pass to buy back — checking
+            // control input first avoids a wasted `sink.context()` re-projection on the one
+            // iteration that is going to discard it anyway.
+            let readiness = compaction::readiness(&self.cfg, &self.tokens);
+            if compaction::should_compact(&readiness) {
+                self.run_compaction_pass(&[], PassRequest::Measured(self.tokens))?;
+            }
+
             if step_num >= MAX_STEPS_PER_TURN {
                 reason = TurnEndReason::MaxSteps;
                 break;
@@ -342,6 +435,20 @@ impl<'a> Agent<'a> {
                 }
                 StepAttempt::Ran(outcome) => outcome,
             };
+
+            // `TokenHistory` bookkeeping (compaction.md §2.3, §2.4, compaction-plan.md Task 8):
+            // the same `Some(usage)` condition `step.rs` uses to decide whether to append
+            // `MetricSample::Tokens` at all — a `None` usage updates neither field, mirroring
+            // that "a zeroed token count is indistinguishable from a free request" is handled
+            // by absence, not a zero, on both sides of this seam. The FIRST observed usage in
+            // the session is the frozen preamble's cost and is never overwritten again; every
+            // observed usage becomes the newest `latest_input`.
+            if let Some(usage) = &outcome.usage {
+                if self.tokens.preamble_tokens.is_none() {
+                    self.tokens.preamble_tokens = Some(usage.input);
+                }
+                self.tokens.latest_input = Some(usage.input);
+            }
 
             self.append(EventBody::Journal(JournalEvent::StepEnded { step }))?;
 
@@ -478,15 +585,45 @@ impl<'a> Agent<'a> {
                 }
                 Recovery::Abort => return Ok(StepAttempt::Aborted),
                 Recovery::Compress => {
-                    // `recovery_for` never returns this in v1 (`ContextOverflow` maps straight
-                    // to `Abort` — no compaction to compress with, spec §8.1). Not reachable by
-                    // construction of that function today, but `Recovery` has five variants and
-                    // this match must stay exhaustive against all of them without a `_` arm.
-                    debug_assert!(
-                        false,
-                        "recovery_for returned Compress; v1 has no compaction to act on it with"
-                    );
-                    return Ok(StepAttempt::Aborted);
+                    // Trigger 2, reactive (compaction.md §2.5, §0.2's fourth ruling,
+                    // compaction-plan.md Task 8): `recovery_for(ContextOverflow, 1)` now
+                    // returns this, exactly once per step (`attempt == 1`; `attempt == 2`
+                    // answers `Abort`, below, unchanged). `Recovery` still has five variants and
+                    // this match still stays exhaustive against all of them without a `_` arm —
+                    // only this arm's body changed.
+                    //
+                    // §4.7's dispatch-path argument, restated for this site because §4.7's own
+                    // text was written for the PREVENTIVE site (the paragraph above `Retry`):
+                    // this call is made from the SAME step loop, on the SAME thread and call
+                    // stack, through the turn's own `Provider` — `run_step_with_recovery` is
+                    // what the loop above calls, not a separate dispatch — and the step this
+                    // arm is about to re-issue is the very request whose overflow opened this
+                    // arm. §4.7 site (a)'s ruling (one blocking call, no thread, no channel)
+                    // therefore covers this verbatim; `attempt == 1` is what keeps it from
+                    // becoming a loop of such calls, since `recovery_for` never returns
+                    // `Compress` again for the same step.
+                    //
+                    // "No budget arithmetic — the provider already said we were over": unlike
+                    // the preventive trigger, this reactive one does not gate on
+                    // `should_compact`/`readiness` at all and does not stop tier 1 early at a
+                    // computed deficit (`PassRequest::Maximal`, compaction.md §4.4) — there is
+                    // no budget to compare a reclaimed-byte count against, only a request that
+                    // just failed. The pass's own outcome is not inspected: whether it freed
+                    // anything or not, the step is re-issued regardless, and a rejected or
+                    // unavailable compaction degrades into today's behaviour rather than a loop
+                    // — the re-issued request either succeeds, or fails `ContextOverflow` again
+                    // at `attempt == 2`, which this same match answers with `Abort` two lines up
+                    // (compaction.md §4.6).
+                    self.append(EventBody::Journal(JournalEvent::RecoveryApplied {
+                        recovery: Recovery::Compress,
+                        detail: format!(
+                            "provider {provider_name} failed ({class:?}); compacting to the \
+                             retained tail and re-issuing the request once"
+                        ),
+                    }))?;
+                    self.run_compaction_pass(&[], PassRequest::Maximal(self.tokens))?;
+                    attempt += 1;
+                    after_transport_retry = false;
                 }
             }
         }
@@ -2155,6 +2292,267 @@ mod tests {
             .unwrap();
         assert_eq!(reason, TurnEndReason::Aborted);
         assert_eq!(turn_ended_reason(&sink), TurnEndReason::Aborted);
+        assert_turn_validates_clean(&sink);
+    }
+
+    // ---- compaction (compaction.md, compaction-plan.md Task 8) ----------------------------
+
+    /// Like [`finished`], but with a caller-chosen `input` — the preventive-trigger tests need
+    /// to drive `TokenHistory::latest_input` up across many steps, which a fixed `input: 10`
+    /// cannot do.
+    fn finished_with_usage(
+        stop_reason: StopReason,
+        input: u64,
+    ) -> Result<ProviderEvent, ProviderError> {
+        Ok(ProviderEvent::Finished {
+            stop_reason,
+            usage: Some(Usage {
+                input,
+                output: 5,
+                cache_read: 0,
+                cache_write: 0,
+            }),
+            cache: CacheObservation {
+                hit: false,
+                unreported: false,
+            },
+        })
+    }
+
+    /// A [`SessionConfig`] carrying `context_window` — [`session_config`] above always sets
+    /// `None`, which is correct for every test that predates compaction but leaves the
+    /// preventive trigger permanently `NoContextWindow` (compaction.md §2.3). `max_output_tokens
+    /// : 0` keeps the §2.4 reserve term out of the test's own arithmetic.
+    fn compaction_session_config(dir: &Path, context_window: Option<u32>) -> SessionConfig {
+        SessionConfig {
+            cwd: dir.to_path_buf(),
+            params: RequestParams {
+                model: "test-model".to_string(),
+                max_output_tokens: 0,
+                temperature: None,
+                top_p: None,
+                stop_sequences: vec![],
+            },
+            eviction_dir: dir.join("evicted"),
+            drain_mode: hephaestus_events::DrainMode::OneAtATime,
+            context_window,
+        }
+    }
+
+    /// `RETAINED_TAIL_STEPS + 3` steps. The preventive check runs at the TOP of the loop, so
+    /// the check ahead of step `k` sees only `k` COMPLETED steps — `choose_cut`'s own floor
+    /// (compaction.md §3.2) is `RETAINED_TAIL_STEPS + 2` completed steps, so the check needs to
+    /// run at `k >= RETAINED_TAIL_STEPS + 2`, which only happens if the turn has at least one
+    /// step AFTER that point, i.e. `RETAINED_TAIL_STEPS + 3` steps in total. Every step but the
+    /// last continues the inner loop via `ToolUse` (a `NoOpTool` named "read",
+    /// speculation-safe); the last ends the turn. `input_for(k)` picks step `k`'s reported
+    /// `usage.input` — the preventive-trigger tests use this to hold usage flat (never fires)
+    /// or to grow it past the threshold (fires).
+    fn scripted_growth_turn(
+        input_for: impl Fn(u32) -> u64,
+    ) -> Vec<Vec<Result<ProviderEvent, ProviderError>>> {
+        let steps = crate::config::RETAINED_TAIL_STEPS + 3;
+        let mut scripts = Vec::new();
+        for k in 0..(steps - 1) {
+            let call = tool_call(&format!("t{k}"), 0, "read");
+            scripts.push(vec![
+                tool_call_parsed(0, call),
+                finished_with_usage(StopReason::ToolUse, input_for(k)),
+            ]);
+        }
+        // A buffer script for tier 2's own possible provider call (compaction.md §4.2-§4.4):
+        // once the LAST ordinary step's preventive check crosses the threshold, `pass` may
+        // call `summarize`, which uses the SAME `Provider` — i.e. the SAME `SequencedProvider`
+        // queue — as every ordinary step. `should_compact` staying `true` (a compaction pass
+        // never updates `TokenHistory`) means this can only happen once more before the turn's
+        // very last step, so exactly one buffer script covers it; the "does not fire" script
+        // never reaches should_compact at all, so this script is simply never popped for it.
+        scripts.push(vec![
+            content_finished_event(),
+            finished(StopReason::EndTurn, true),
+        ]);
+        scripts.push(vec![
+            content_finished_event(),
+            finished_with_usage(StopReason::EndTurn, input_for(steps - 1)),
+        ]);
+        scripts
+    }
+
+    // ---- preventive_check_fires_once_the_threshold_is_reached /
+    //      preventive_check_does_not_fire_below_the_threshold ----
+    //
+    // Both scripts run the SAME number of steps (`RETAINED_TAIL_STEPS + 2`, so `choose_cut`
+    // could always succeed) with the SAME `NoOpTool` — the only difference is whether
+    // `usage.input` ever crosses `COMPACTION_TRIGGER_PERCENT` of the body budget. That is what
+    // makes an absent `compaction_started` in the second test meaningful: a version of the
+    // site that fired unconditionally (or that never checked `should_compact` at all) would
+    // produce one here too, since the cut itself is always available.
+
+    #[test]
+    fn preventive_check_fires_once_the_threshold_is_reached() {
+        let mut sink = sink_with_preamble();
+        let clock = FixedClock::new(0);
+        let dir = temp_dir("preventive-fires");
+        let cfg = compaction_session_config(&dir, Some(200));
+        let tools: Vec<Box<dyn Tool>> = vec![Box::new(NoOpTool {
+            name: "read",
+            body: "content".to_string(),
+        })];
+        // window=200, reserve=0, preamble=20 (step 0) => body_budget=180; threshold fires at
+        // body_tokens>=153, i.e. latest_input>=173 (compaction.md §2.4). Growing by 20/step
+        // crosses that comfortably before the last step.
+        let scripts = scripted_growth_turn(|k| 20 + 20 * u64::from(k));
+        let provider: Box<dyn Provider> = Box::new(SequencedProvider::new(witness(), scripts));
+        let policy: Box<dyn Policy> = Box::new(AllowlistPolicy::v1());
+        let approver: Box<dyn Approver> =
+            Box::new(RecordingApprover::new(ApprovalDecision::AllowOnce));
+
+        let mut agent = Agent::new(
+            &mut sink,
+            &clock,
+            vec![provider],
+            tools,
+            policy,
+            approver,
+            cfg,
+        )
+        .unwrap();
+
+        let reason = agent
+            .run_turn(
+                TurnId(0),
+                TurnTrigger::UserInput,
+                vec![ContentBlock::text("go")],
+            )
+            .unwrap();
+
+        assert_eq!(reason, TurnEndReason::Completed);
+        assert!(
+            journal_kinds(&sink).contains(&"compaction_started"),
+            "the preventive check must fire once body_tokens crosses \
+             COMPACTION_TRIGGER_PERCENT of the body budget"
+        );
+        assert_turn_validates_clean(&sink);
+    }
+
+    #[test]
+    fn preventive_check_does_not_fire_below_the_threshold() {
+        let mut sink = sink_with_preamble();
+        let clock = FixedClock::new(0);
+        let dir = temp_dir("preventive-below");
+        let cfg = compaction_session_config(&dir, Some(200));
+        let tools: Vec<Box<dyn Tool>> = vec![Box::new(NoOpTool {
+            name: "read",
+            body: "content".to_string(),
+        })];
+        // Same window/reserve/preamble as the firing test, but usage never grows past the
+        // preamble's own cost — body_tokens stays at 0 the entire turn.
+        let scripts = scripted_growth_turn(|_| 20);
+        let provider: Box<dyn Provider> = Box::new(SequencedProvider::new(witness(), scripts));
+        let policy: Box<dyn Policy> = Box::new(AllowlistPolicy::v1());
+        let approver: Box<dyn Approver> =
+            Box::new(RecordingApprover::new(ApprovalDecision::AllowOnce));
+
+        let mut agent = Agent::new(
+            &mut sink,
+            &clock,
+            vec![provider],
+            tools,
+            policy,
+            approver,
+            cfg,
+        )
+        .unwrap();
+
+        let reason = agent
+            .run_turn(
+                TurnId(0),
+                TurnTrigger::UserInput,
+                vec![ContentBlock::text("go")],
+            )
+            .unwrap();
+
+        assert_eq!(reason, TurnEndReason::Completed);
+        assert!(
+            !journal_kinds(&sink).contains(&"compaction_started"),
+            "flat, low usage must never cross the threshold — the site must not fire even \
+             though a legal cut is available the whole time"
+        );
+        assert_turn_validates_clean(&sink);
+    }
+
+    // ---- reactive_compress_fires_once_then_aborts_at_attempt_2 ----
+
+    /// §2.5's reactive trigger, driven through a real turn: every `stream()` call fails
+    /// `ContextOverflow` (`PersistentErrorProvider`, reused from the ladder-termination tests
+    /// above). `recovery_for(ContextOverflow, 1) == Compress` re-issues the step once;
+    /// `recovery_for(ContextOverflow, 2) == Abort` ends the turn. `context_window: None` is
+    /// deliberate — the reactive trigger takes no budget arithmetic (`PassRequest::Maximal`),
+    /// so it must behave identically whether or not a window is configured.
+    #[test]
+    fn reactive_compress_fires_once_then_aborts_at_attempt_2() {
+        let mut sink = sink_with_preamble();
+        let clock = FixedClock::new(0);
+        let dir = temp_dir("reactive-compress");
+        let cfg = session_config(&dir);
+        let tools: Vec<Box<dyn Tool>> = vec![];
+
+        let calls = Arc::new(AtomicU32::new(0));
+        let provider: Box<dyn Provider> = Box::new(PersistentErrorProvider {
+            class: ErrorClass::ContextOverflow,
+            name: "provider-a",
+            calls: calls.clone(),
+        });
+        let policy: Box<dyn Policy> = Box::new(AllowlistPolicy::v1());
+        let approver: Box<dyn Approver> =
+            Box::new(RecordingApprover::new(ApprovalDecision::AllowOnce));
+
+        let mut agent = Agent::new(
+            &mut sink,
+            &clock,
+            vec![provider],
+            tools,
+            policy,
+            approver,
+            cfg,
+        )
+        .unwrap();
+
+        let reason = agent
+            .run_turn(
+                TurnId(0),
+                TurnTrigger::UserInput,
+                vec![ContentBlock::text("go")],
+            )
+            .unwrap();
+
+        assert_eq!(reason, TurnEndReason::Aborted);
+        assert_eq!(turn_ended_reason(&sink), TurnEndReason::Aborted);
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            2,
+            "attempt 1 (fails, Compress, re-issued) and attempt 2 (fails, Abort) — never a third"
+        );
+
+        let compress_count = sink
+            .log()
+            .events()
+            .iter()
+            .filter(|e| {
+                matches!(
+                    &e.body,
+                    EventBody::Journal(JournalEvent::RecoveryApplied {
+                        recovery: Recovery::Compress,
+                        ..
+                    })
+                )
+            })
+            .count();
+        assert_eq!(
+            compress_count, 1,
+            "Compress must fire exactly once per step"
+        );
+
         assert_turn_validates_clean(&sink);
     }
 }

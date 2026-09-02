@@ -480,16 +480,17 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use hephaestus_events::{
-        AppendError, Delta, ModelContext, Preamble, SessionId, SyntheticReason, SystemPrompt,
-        ToolOutcome,
+        AppendError, Delta, ModelContext, Preamble, SessionId, SurfaceRange, SyntheticReason,
+        SystemPrompt, ToolOutcome,
     };
     use hephaestus_providers::{
         BatchInvalidation, BlockKind, ProviderStream, RequestParams, ShapedRequest,
-        ShapingDiagnostics,
+        ShapingDiagnostics, fnv1a_64,
     };
     use hephaestus_tools::{ResultView, ToolOutput};
 
     use crate::approver::RecordingApprover;
+    use crate::compaction::{CompactionOutcome, SummaryBreaker, summarize};
     use crate::policy::AllowlistPolicy;
     use crate::sink::{FixedClock, MemorySink};
 
@@ -634,6 +635,14 @@ mod tests {
 
         fn context(&self) -> Result<hephaestus_events::ModelContext, SinkError> {
             self.inner.context()
+        }
+
+        fn summary_context(
+            &self,
+            range: hephaestus_events::SurfaceRange,
+            prompt: hephaestus_events::SystemPrompt,
+        ) -> Result<hephaestus_events::ModelContext, SinkError> {
+            self.inner.summary_context(range, prompt)
         }
 
         fn blobs(&self) -> &dyn hephaestus_events::BlobSource {
@@ -1357,6 +1366,191 @@ mod tests {
             })
             .count();
         assert_eq!(token_metrics, 0, "usage: None must emit NOTHING, not zeros");
+    }
+
+    // ---- compaction-plan.md Task 7's Constraint-19 test: a compaction pass in between two
+    // real requests must never touch the witness, so the SECOND real request's cache break is
+    // attributed to the log's own rewritten history, not to a spurious prompt/tool change. ----
+
+    /// A `Provider` whose `shape()` genuinely digests `ctx` (system prompt, tool count, every
+    /// node's own `Debug` rendering) rather than returning a canned witness — unlike this
+    /// module's own `ScriptedProvider`. Two instances of this, run before and after a real
+    /// `crate::compaction::summarize` pass, are what makes
+    /// `compaction_never_touches_the_witness_so_the_next_real_request_sees_history_rewritten`
+    /// below a genuine integration test rather than one that merely feeds
+    /// `attribute_cache_break` two hand-picked witnesses.
+    struct DigestingProvider {
+        finish: Vec<Result<ProviderEvent, ProviderError>>,
+    }
+
+    impl Provider for DigestingProvider {
+        fn name(&self) -> &str {
+            "digesting"
+        }
+
+        fn shape(
+            &self,
+            ctx: &ModelContext,
+            _params: &RequestParams,
+            _blobs: &dyn hephaestus_events::BlobSource,
+        ) -> Result<ShapedRequest, ProviderError> {
+            let system_bytes = ctx.system_prompt().map(|p| p.0.clone()).unwrap_or_default();
+            let witness = PrefixWitness {
+                provider: "digesting".to_string(),
+                model: "test-model".to_string(),
+                system_digest: fnv1a_64(system_bytes.as_bytes()),
+                tools_digest: fnv1a_64(ctx.tools().len().to_string().as_bytes()),
+                params_digest: 1,
+                message_digests: ctx
+                    .nodes()
+                    .iter()
+                    .map(|node| fnv1a_64(format!("{:?}", node.body()).as_bytes()))
+                    .collect(),
+            };
+            Ok(ShapedRequest {
+                body: serde_json::json!({}),
+                witness,
+                diagnostics: ShapingDiagnostics::default(),
+            })
+        }
+
+        fn stream<'a>(
+            &'a self,
+            _request: &ShapedRequest,
+        ) -> Result<ProviderStream<'a>, ProviderError> {
+            Ok(Box::new(self.finish.clone().into_iter()))
+        }
+    }
+
+    #[test]
+    fn compaction_never_touches_the_witness_so_the_next_real_request_sees_history_rewritten() {
+        let mut sink = MemorySink::new(SessionId::new("s1"));
+        sink.append(
+            Timestamp(0),
+            EventBody::Surface(SurfaceEvent::Preamble(Preamble {
+                system_prompt: SystemPrompt("real session prompt".to_string()),
+                tools: vec![],
+            })),
+        )
+        .unwrap();
+        for step in 0..4u32 {
+            sink.append(
+                Timestamp(u64::from(step) + 1),
+                EventBody::Surface(SurfaceEvent::AssistantMessage(AssistantMessage {
+                    step: StepId::new(0, step),
+                    content: vec![ContentBlock::text(format!(
+                        "assistant content for step {step}"
+                    ))],
+                    calls: vec![],
+                    stop_reason: StopReason::EndTurn,
+                    source_deltas: vec![],
+                })),
+            )
+            .unwrap();
+        }
+
+        let clock = FixedClock::new(0);
+        let dir = std::env::temp_dir().join("hephaestus-core-step-test-compaction-witness");
+        std::fs::create_dir_all(&dir).unwrap();
+        let fs = hephaestus_tools::LocalFsOperations;
+        let exec = hephaestus_tools::LocalExecOperations::new().unwrap();
+        let ctx = tool_context(&dir, &fs, &exec);
+        let cfg = session_config(&dir);
+        let policy = AllowlistPolicy::v1();
+        let mut approver = RecordingApprover::new(hephaestus_events::ApprovalDecision::AllowOnce);
+        let tools: Vec<Box<dyn Tool>> = Vec::new();
+        let mut w: Option<PrefixWitness> = None;
+
+        // "The last real request" — the FIRST time `w` is ever set.
+        let real_provider_1 = DigestingProvider {
+            finish: vec![
+                content_finished_event(),
+                Ok(finished(StopReason::EndTurn, None, false)),
+            ],
+        };
+        run_step(
+            &mut sink,
+            &clock,
+            &real_provider_1,
+            &tools,
+            &ctx,
+            &policy,
+            &mut approver,
+            &mut w,
+            false,
+            StepId::new(0, 4),
+            &cfg,
+        )
+        .unwrap();
+        let witness_before_compaction = w.clone().expect("run_step sets the witness");
+
+        // A compaction pass runs in between. `summarize` has no witness parameter at all — it
+        // structurally cannot touch `w` — and this asserts that in fact, not merely by reading
+        // its signature.
+        let range = SurfaceRange::new(StepId::new(0, 0), StepId::new(0, 3)).unwrap();
+        let mut breaker = SummaryBreaker::new();
+        let summarizer = ScriptedProvider::new(
+            witness(&[42]),
+            vec![
+                content_finished_event(),
+                Ok(finished(StopReason::EndTurn, None, false)),
+            ],
+        );
+        let outcome =
+            summarize(&mut sink, &clock, &summarizer, &cfg, range, 4, &mut breaker).unwrap();
+        assert!(
+            matches!(outcome, CompactionOutcome::Compacted { .. }),
+            "expected the summary to be accepted: {outcome:?}"
+        );
+        assert_eq!(
+            w,
+            Some(witness_before_compaction),
+            "a compaction pass must never touch the witness (Global Constraint 19)"
+        );
+
+        // "The next real request" — same digesting logic, now over the post-compaction log.
+        let real_provider_2 = DigestingProvider {
+            finish: vec![
+                content_finished_event(),
+                Ok(finished(StopReason::EndTurn, None, false)),
+            ],
+        };
+        run_step(
+            &mut sink,
+            &clock,
+            &real_provider_2,
+            &tools,
+            &ctx,
+            &policy,
+            &mut approver,
+            &mut w,
+            false,
+            StepId::new(0, 5),
+            &cfg,
+        )
+        .unwrap();
+
+        let break_reason = sink
+            .log()
+            .events()
+            .iter()
+            .rev()
+            .find_map(|e| match &e.body {
+                EventBody::Journal(JournalEvent::Metric {
+                    sample: MetricSample::CachePrefix { break_reason, .. },
+                }) => Some(*break_reason),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(
+            break_reason,
+            Some(hephaestus_events::CacheBreakReason::HistoryRewritten),
+            "the next real request must attribute HistoryRewritten, not SystemPromptChanged — \
+             the bug this test exists to catch is `summarize` updating the witness with its own \
+             (summarizer-prompt, empty-tools) request, which would fire SystemPromptChanged \
+             instead, since that check runs before the message-digest check in \
+             `attribute_cache_break`"
+        );
     }
 
     // ---- 11: shaping_diagnostics_become_recovery_applied ----

@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use hephaestus_events::{
     AppendError, BlobHash, BlobSource, EventBody, EventLog, ModelContext, Seq, SessionId,
-    Timestamp, project,
+    SurfaceRange, SystemPrompt, Timestamp, project, project_for_summary,
 };
 
 /// The only way `core` writes. `server` implements this over `SessionStore`, which is what
@@ -31,6 +31,20 @@ pub trait EventSink {
     /// The projection `providers::Provider::shape` consumes. Re-projected from the durable
     /// log every call — `core` must never cache a context across appends.
     fn context(&self) -> Result<ModelContext, SinkError>;
+
+    /// The narrowed projection compaction's tier 2 shapes its summarization request from
+    /// (compaction.md §4.5, compaction-plan.md Task 7 — **the one new `EventSink` method this
+    /// whole compaction plan adds**). In the exact shape of [`EventSink::context`] beside it:
+    /// re-projected every call, never cached. Returns a `ModelContext`, never raw events —
+    /// `core` still cannot read a `JournalEvent` through this seam, honouring todo.md §5.4's
+    /// explicit request not to widen this trait for todo while widening it here for
+    /// compaction's own reason. `server` implements this over `SessionStore` by calling
+    /// `events::project_for_summary`.
+    fn summary_context(
+        &self,
+        range: SurfaceRange,
+        prompt: SystemPrompt,
+    ) -> Result<ModelContext, SinkError>;
 
     /// The blob resolver `providers::Provider::shape` uses to turn a `ContentBlock::Image`'s
     /// hash into bytes it can put on the wire. A `core`-defined seam a layer above implements
@@ -170,6 +184,17 @@ impl EventSink for MemorySink {
             return Err(err);
         }
         Ok(project(&self.log))
+    }
+
+    fn summary_context(
+        &self,
+        range: SurfaceRange,
+        prompt: SystemPrompt,
+    ) -> Result<ModelContext, SinkError> {
+        if let Some(err) = self.fail_next.borrow_mut().take() {
+            return Err(err);
+        }
+        Ok(project_for_summary(&self.log, range, prompt))
     }
 
     fn blobs(&self) -> &dyn BlobSource {
@@ -346,6 +371,31 @@ mod tests {
             .unwrap();
         assert_eq!(sink.log().len(), before_len + 1);
         assert_eq!(seq, before_next_seq);
+    }
+
+    #[test]
+    fn memory_sink_summary_context_is_narrowed_and_never_todo() {
+        let mut sink = MemorySink::new(SessionId::new("s1"));
+        sink.append(Timestamp(0), preamble_body()).unwrap();
+        sink.append(Timestamp(1), user_message_body(StepId::new(0, 0), 0))
+            .unwrap();
+        sink.append(Timestamp(2), user_message_body(StepId::new(0, 1), 0))
+            .unwrap();
+
+        let range = hephaestus_events::SurfaceRange::new(StepId::new(0, 0), StepId::new(0, 0))
+            .expect("a single-step range is legal");
+        let prompt = SystemPrompt("summarize this".to_string());
+        let narrowed = sink.summary_context(range, prompt.clone()).unwrap();
+
+        assert_eq!(narrowed.system_prompt(), Some(&prompt));
+        assert!(narrowed.tools().is_empty());
+        assert_eq!(narrowed.nodes().len(), 1);
+
+        // The ordinary `context()` is untouched by this call — it still projects the session's
+        // own prompt and every node, proving the two projections do not share state.
+        let ordinary = sink.context().unwrap();
+        assert_ne!(ordinary.system_prompt(), Some(&prompt));
+        assert_eq!(ordinary.nodes().len(), 2);
     }
 
     #[test]

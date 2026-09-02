@@ -28,7 +28,8 @@ use base64::Engine as _;
 use hephaestus_events::VcsStatus;
 use hephaestus_events::{
     BlobBytes, BlobHash, BlobSource, ContentBlock, Event, EventBody, JournalEvent, Seq, SessionId,
-    ShadowReplacement, SurfaceEvent, Timestamp, ToolOutcome, TurnId, TurnTrigger,
+    ShadowReplacement, SurfaceEvent, SurfaceRange, SystemPrompt, Timestamp, ToolOutcome, TurnId,
+    TurnTrigger,
 };
 use hephaestus_protocol::{
     Capabilities, Capability, ClientMessage, ContextView, ErrorData, EventDraft,
@@ -3134,6 +3135,17 @@ impl EventSink for StoreSink<'_> {
         self.store
             .borrow()
             .context(&self.session)
+            .map_err(store_error_to_sink_error)
+    }
+
+    fn summary_context(
+        &self,
+        range: SurfaceRange,
+        prompt: SystemPrompt,
+    ) -> Result<hephaestus_events::ModelContext, SinkError> {
+        self.store
+            .borrow()
+            .summary_context(&self.session, range, prompt)
             .map_err(store_error_to_sink_error)
     }
 

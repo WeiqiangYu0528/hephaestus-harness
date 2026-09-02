@@ -59,6 +59,20 @@ pub fn assemble_system_prompt(
     SystemPrompt(layers.join("\n\n"))
 }
 
+/// The fixed summarization prompt (compaction.md §4.5): openclaw's schema — *Goal /
+/// Constraints / Progress / Decisions / NextSteps / CriticalContext* — plus openclaw's
+/// identifier-preservation instruction. Consumed by [`crate::compaction::summarize`] as the
+/// summarization request's system prompt, replacing the session's own
+/// (`events::project_for_summary`'s `prompt` argument, compaction-plan.md Task 7).
+///
+/// **The one model-facing string in this system that is not itself a logged event.** Every
+/// other byte a request sends was appended to the log first — the session prompt via
+/// `Preamble`, a user turn via `UserMessage`, a prior summary via `Shadow` — but this constant
+/// lives only in source, never in the log. compaction.md §4.5 states this edge rather than
+/// closing it: the summarizer's OUTPUT is logged verbatim as the `Shadow`'s replacement, so the
+/// audit trail is complete in the log even though the instruction that produced it is not.
+pub const SUMMARIZER_PROMPT: &str = "You are compacting an AI coding agent's conversation history to free up context space. Read the conversation below and produce a summary that preserves everything a continuing agent would need to keep working, using exactly these six sections, in this order, each as its own heading:\n\nGoal: what the user originally asked for.\nConstraints: rules, preferences, or limits the agent must keep respecting.\nProgress: what has been done so far, concretely.\nDecisions: choices made and why, so they are not silently re-litigated.\nNextSteps: what remains to be done.\nCriticalContext: anything else a continuation depends on — file paths, commands, error messages, open threads.\n\nReproduce identifiers verbatim: UUIDs, hashes, IP addresses, file paths, and similar tokens must be copied exactly as they appear in the conversation, never paraphrased or approximated. Do not invent information that is not in the conversation below. Do not call any tool.";
+
 /// `AGENTS.md`, then `CLAUDE.md` as fallback, resolved against `cwd` (design.md 3.8). Reads
 /// through the [`FsOperations`] seam, never `std::fs` directly.
 ///
@@ -213,6 +227,38 @@ mod tests {
             HARNESS_IDENTITY.to_ascii_lowercase().contains("background"),
             "HARNESS_IDENTITY must name backgrounding as the behavior to avoid"
         );
+    }
+
+    // ---- 5: summarizer_prompt_carries_the_fixed_schema ----
+
+    #[test]
+    fn summarizer_prompt_carries_the_fixed_schema() {
+        for heading in [
+            "Goal",
+            "Constraints",
+            "Progress",
+            "Decisions",
+            "NextSteps",
+            "CriticalContext",
+        ] {
+            assert!(
+                SUMMARIZER_PROMPT.contains(heading),
+                "SUMMARIZER_PROMPT must name the {heading} section"
+            );
+        }
+    }
+
+    // ---- 6: summarizer_prompt_carries_identifier_preservation ----
+
+    #[test]
+    fn summarizer_prompt_carries_identifier_preservation() {
+        let lower = SUMMARIZER_PROMPT.to_ascii_lowercase();
+        for token in ["verbatim", "uuid", "hash", "ip", "path"] {
+            assert!(
+                lower.contains(token),
+                "SUMMARIZER_PROMPT must instruct identifier preservation, missing {token:?}"
+            );
+        }
     }
 
     // ---- 7: prompt_is_byte_stable ----

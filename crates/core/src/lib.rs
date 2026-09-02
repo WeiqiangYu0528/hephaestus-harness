@@ -46,8 +46,9 @@ pub use approver::{
 // already permitted to depend on both, so it is the one crate that can honestly re-export them.
 pub use bash::{Command, commands_invoked};
 pub use compaction::{
-    Cut, PruneReport, Readiness, TokenHistory, bytes_per_token, choose_cut, deficit_tokens, prune,
-    readiness, should_compact,
+    CompactionHooks, CompactionOutcome, CompactionUnavailable, Cut, NoHooks, PassRequest,
+    PruneReport, Readiness, SummaryBreaker, TokenHistory, bytes_per_token, choose_cut,
+    deficit_tokens, pass, prune, readiness, should_compact, summarize,
 };
 pub use config::SessionConfig;
 pub use controls::{ControlEvent, NoControls, TurnControls};
@@ -65,7 +66,9 @@ pub use ingredients::{
 };
 pub use orchestrator::{GateOutcome, gate};
 pub use policy::{AllowlistPolicy, Policy, PolicyDecision};
-pub use prompt::{HARNESS_IDENTITY, assemble_system_prompt, read_project_instructions};
+pub use prompt::{
+    HARNESS_IDENTITY, SUMMARIZER_PROMPT, assemble_system_prompt, read_project_instructions,
+};
 pub use recovery::{
     CONTEXT_OVERFLOW_ABORT_DETAIL, backoff, is_empty_response, recovery_for, void_batch,
 };

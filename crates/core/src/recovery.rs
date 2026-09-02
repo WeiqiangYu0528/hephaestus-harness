@@ -25,13 +25,17 @@ const ROTATE_AT_ATTEMPT: u32 = MAX_ATTEMPTS_PER_STEP + 1;
 /// lesser capability, one step past [`ROTATE_AT_ATTEMPT`].
 const FALLBACK_AT_ATTEMPT: u32 = MAX_ATTEMPTS_PER_STEP + 2;
 
-/// Human-readable detail for a `ContextOverflow` abort — spec §8.1: the recovery that actually
-/// belongs here is `Recovery::Compress`, and v1 ships no compaction (spec §1). Exposed so the
-/// caller building the eventual `HarnessError`/`RecoveryApplied` message (Task 9's turn loop)
-/// names the gap explicitly, rather than logging a generic "gave up" that reads as silently
-/// dropping history.
-pub const CONTEXT_OVERFLOW_ABORT_DETAIL: &str = "context overflow: no compaction is available in v1 to recover it, so the turn aborts \
-     rather than silently dropping history";
+/// Human-readable detail for a `ContextOverflow` abort — compaction.md §2.5: `attempt == 1`
+/// climbs to `Recovery::Compress` instead (`turn.rs`'s `run_step_with_recovery`, the
+/// `Recovery::Compress` arm), so this detail is now reached only at `attempt == 2`, after a
+/// `Compress` that ran and did not free enough room. Exposed so the caller building the
+/// eventual `HarnessError`/`RecoveryApplied` message names what happened explicitly, rather
+/// than logging a generic "gave up" that reads as silently dropping history — the `Abort` arm
+/// is still reachable, so the string still needs to be true, just for a different reason than
+/// before this task (compaction-plan.md Task 8): the compaction that ran and did not free
+/// enough, not an absence of compaction.
+pub const CONTEXT_OVERFLOW_ABORT_DETAIL: &str = "context overflow: the compaction that ran did not free enough room (or none was available), \
+     so the turn aborts rather than silently dropping history";
 
 /// `ErrorClass` → `Recovery`: core's central taxonomy (spec §8.1). `core` is the only crate that
 /// may decide this.
@@ -49,9 +53,11 @@ pub const CONTEXT_OVERFLOW_ABORT_DETAIL: &str = "context overflow: no compaction
 /// - `Auth`: never retried in place (a repeat of the same request against the same credential
 ///   cannot succeed) — `Rotate` once, on the theory a different credential may work, then
 ///   `Abort`.
-/// - `ContextOverflow`: `Abort`. The recovery that belongs here is `Recovery::Compress`
-///   (compaction), which v1 does not ship (spec §1) — see [`CONTEXT_OVERFLOW_ABORT_DETAIL`] for
-///   the message a caller should log alongside this `Abort`.
+/// - `ContextOverflow`: `Recovery::Compress` at `attempt == 1` — compact to the retained tail
+///   and re-issue the same step once (compaction.md §2.5, §0.2's fourth ruling, a scope
+///   addition beyond M1/M2, compaction-plan.md Task 8) — then `Recovery::Abort` thereafter, the
+///   same two-rung shape `Auth` uses below. See [`CONTEXT_OVERFLOW_ABORT_DETAIL`] for the
+///   message a caller should log alongside the `attempt == 2` `Abort`.
 /// - `InvalidRequest` / `ProviderRefusal` / `Internal`: `Abort` — retrying a malformed request,
 ///   a policy refusal, or an internal bug just spends money on the same failure.
 /// - `ToolFailure` / `SandboxDenied` / `ApprovalDenied`: spec §8.1 marks these "not provider
@@ -83,7 +89,13 @@ pub fn recovery_for(class: ErrorClass, attempt: u32) -> Recovery {
                 Recovery::Abort
             }
         }
-        ErrorClass::ContextOverflow => Recovery::Abort,
+        ErrorClass::ContextOverflow => {
+            if attempt <= 1 {
+                Recovery::Compress
+            } else {
+                Recovery::Abort
+            }
+        }
         ErrorClass::InvalidRequest | ErrorClass::ProviderRefusal | ErrorClass::Internal => {
             Recovery::Abort
         }
@@ -336,14 +348,21 @@ mod tests {
 
     #[test]
     fn context_overflow_aborts_with_a_reason() {
+        // compaction.md §2.5: one compaction attempt per step (`attempt == 1` ->
+        // `Compress`), then the ladder gives up exactly as it did before this task —
+        // `auth_never_retries_in_place`'s own two-rung shape, beside this test.
         assert_eq!(
             recovery_for(ErrorClass::ContextOverflow, 1),
+            Recovery::Compress
+        );
+        assert_eq!(
+            recovery_for(ErrorClass::ContextOverflow, 2),
             Recovery::Abort
         );
         assert!(
             CONTEXT_OVERFLOW_ABORT_DETAIL.contains("compaction"),
-            "the logged detail must name compaction's absence, not read as a generic give-up: \
-             {CONTEXT_OVERFLOW_ABORT_DETAIL}"
+            "the logged detail must still name compaction — now the compaction that ran and \
+             did not free enough, not an absence: {CONTEXT_OVERFLOW_ABORT_DETAIL}"
         );
     }
 

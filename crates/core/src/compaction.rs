@@ -19,17 +19,19 @@
 //! too, even though this module is not one of the enums the constraint names outright.
 
 use hephaestus_events::{
-    CompactionStrategy, ContentBlock, EventBody, JournalEvent, Lane, ModelContext, NodeBody, Seq,
-    Shadow, ShadowCause, ShadowOp, ShadowReplacement, StepId, SurfaceEvent, SurfaceKey,
-    SurfaceRange, Timestamp,
+    CompactionStrategy, ContentBlock, EventBody, JournalEvent, Lane, MetricSample, ModelContext,
+    NodeBody, Seq, Shadow, ShadowCause, ShadowOp, ShadowReplacement, StepId, StopReason,
+    SurfaceEvent, SurfaceKey, SurfaceRange, SystemPrompt, Timestamp, ToolCallRef,
 };
+use hephaestus_providers::{Provider, ProviderEvent, into_terminal_stream};
 use hephaestus_tools::Eviction;
 
 use crate::config::{
-    COMPACTION_TARGET_PERCENT, COMPACTION_TRIGGER_PERCENT, PRUNE_PROTECT_STEPS,
-    RETAINED_TAIL_STEPS, SessionConfig,
+    COMPACTION_TARGET_PERCENT, COMPACTION_TRIGGER_PERCENT, MAX_COMPACTION_REJECTIONS,
+    PRUNE_PROTECT_STEPS, RETAINED_TAIL_STEPS, SessionConfig,
 };
 use crate::eviction::{build_preview, estimate_tokens, joined_text};
+use crate::prompt::SUMMARIZER_PROMPT;
 use crate::sink::{Clock, EventSink, SinkError};
 
 /// The two `MetricSample::Tokens { input, .. }` counts the preventive trigger needs, from the
@@ -574,17 +576,772 @@ pub fn prune(
     })
 }
 
+/// Tier 2's per-session circuit breaker (compaction.md §4.6). [`summarize`] takes this `&mut`
+/// and increments it on every audit rejection (never on a provider failure — see
+/// [`CompactionOutcome::Unavailable`]); once [`MAX_COMPACTION_REJECTIONS`] is reached,
+/// [`SummaryBreaker::is_open`] answers `true` and every further [`summarize`] call
+/// short-circuits to `CompactionOutcome::Rejected` without attempting a provider call.
+///
+/// Lives here, not on `Agent`, because compaction-plan.md Task 8 is what wires an `Agent` at
+/// all — this struct is the seam that task hangs itself on (its own design note), one small
+/// `pub struct` a caller owns and threads through, the same shape `TurnControls`/`NoControls`
+/// already establish for a seam a later task attaches to a type this crate does not yet build.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub struct SummaryBreaker {
+    rejections: u32,
+}
+
+impl SummaryBreaker {
+    /// A fresh breaker: no rejections recorded yet.
+    pub fn new() -> Self {
+        Self { rejections: 0 }
+    }
+
+    /// `true` once [`MAX_COMPACTION_REJECTIONS`] audit rejections have been recorded — tier 2
+    /// is disabled for the rest of the session from this point on (compaction.md §4.6). Tier 1
+    /// ([`prune`]) takes no `SummaryBreaker` at all and is entirely unaffected: "it cannot be
+    /// rejected, having nothing to audit" (compaction.md §4.6).
+    pub fn is_open(&self) -> bool {
+        self.rejections >= MAX_COMPACTION_REJECTIONS
+    }
+
+    fn record_rejection(&mut self) {
+        self.rejections = self.rejections.saturating_add(1);
+    }
+}
+
+/// What a compaction pass did (compaction.md §6.2). A closed set, matched exhaustively with no
+/// `_` arm anywhere it appears (Global Constraint 10). Every non-`Compacted` member is an
+/// honest answer to a well-formed request, not a failure — `sandbox::confine`'s doctrine
+/// (`Enforcement::Unenforced` is reported, never an `Err`) at a fourth site
+/// (Global Constraint 16).
+///
+/// **Owned by `core` as of this task** (compaction-plan.md Task 7's coordinator decision,
+/// precedent `crates/server/src/vcs_map.rs` mapping a lower crate's type to a wire copy):
+/// `protocol` gains its own copy in compaction-plan.md Task 9, and `server` maps between the
+/// two in Task 10. This type never rides the wire directly.
+#[derive(Clone, PartialEq, Debug)]
+pub enum CompactionOutcome {
+    /// A pass ran and appended shadows.
+    Compacted {
+        /// Which tier ran.
+        strategy: CompactionStrategy,
+        /// The steps the pass acted over.
+        range: SurfaceRange,
+        /// Every `Shadow` the pass appended, in append order (compaction.md §5.2's invariant,
+        /// made explicit here so a caller need not derive it).
+        shadows: Vec<Seq>,
+        /// `Some` only for `Summarize`; the two counts `ShadowCause::Summary` also carries.
+        tokens_before: Option<u64>,
+        /// `Some` only for `Summarize`; see `tokens_before`.
+        tokens_after: Option<u64>,
+    },
+    /// Nothing was eligible: fewer than two steps outside the retained tail, or every
+    /// candidate already shadowed.
+    NothingToDo,
+    /// The summary was produced and refused (compaction.md §4.6), or the session's circuit
+    /// breaker is open. History is intact — no `Shadow` was appended (Global Constraint 17);
+    /// `reason` is the failing check, or the breaker's own explanation.
+    Rejected {
+        /// Which check failed, or why the breaker refused to attempt one.
+        reason: String,
+    },
+    /// The preventive measurement is unavailable in this session (compaction.md §2.3), or the
+    /// summarization request could not reach a provider at all (compaction.md §4.7).
+    Unavailable {
+        /// Which fact is missing.
+        reason: CompactionUnavailable,
+    },
+    /// An explicit `range` names steps this log cannot legally compact (compaction.md §3.3).
+    /// The params decoded perfectly, so this is an outcome and not a wire error.
+    RangeIllegal {
+        /// What made the range illegal.
+        detail: String,
+    },
+}
+
+/// Which fact a [`CompactionOutcome::Unavailable`] is missing (compaction.md §2.3, §4.7).
+/// Matched exhaustively with no `_` arm anywhere it appears (Global Constraint 10).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum CompactionUnavailable {
+    /// `SessionConfig::context_window` is `None` — mirrors [`Readiness::NoContextWindow`].
+    NoContextWindow,
+    /// No usage has been observed yet — mirrors [`Readiness::NoUsageObserved`].
+    NoUsageObserved,
+    /// The budget arithmetic saturated to zero — mirrors [`Readiness::BudgetExhausted`].
+    BudgetExhausted,
+    /// The summarization request could not reach a provider — a transport error, a 401, or a
+    /// stream that ended without a terminal event. Not an audit rejection (compaction.md §4.7:
+    /// "compaction is not a step") and — see [`summarize`]'s doc — it never touches a
+    /// [`SummaryBreaker`].
+    NoProvider,
+}
+
+/// The total byte length of every surviving node's content in `ctx` — `Text`/`Thinking` bytes,
+/// `Image` contributing nothing, the same accounting [`context_byte_length`] uses for a whole
+/// session (compaction.md §4.4/§4.6). Used by [`summarize`]'s net-reclamation audit and its
+/// `tokens_before` conversion.
+///
+/// Unlike [`context_byte_length`], this never adds a system prompt: `ctx` here is the narrowed
+/// pre-summary projection [`EventSink::summary_context`] returns, and "the content it replaces"
+/// (compaction.md §4.6 check 4) means the range's own nodes, not the summarizer's own prompt
+/// (which is harness-authored, not part of the history being compacted).
+fn narrowed_content_bytes(ctx: &ModelContext) -> u64 {
+    ctx.nodes()
+        .iter()
+        .map(|node| match node.body() {
+            NodeBody::User { content } => content_bytes(content),
+            NodeBody::Assistant { content, .. } => content_bytes(content),
+            NodeBody::ToolResult { content, .. } => content_bytes(content),
+        })
+        .sum()
+}
+
+/// Audit check 1 (compaction.md §4.6): terminality. Anything other than `StopReason::EndTurn`
+/// — most importantly `MaxTokens` — means the response is truncated or otherwise incomplete: a
+/// summary that lies about the history it replaces. (The spec prose names this
+/// `StopReason::Completed`; this crate's actual variant for a normal stop is `EndTurn` — see
+/// this task's completion note.)
+fn audit_terminality(stop_reason: StopReason) -> Result<(), String> {
+    if stop_reason == StopReason::EndTurn {
+        Ok(())
+    } else {
+        Err(format!(
+            "summary rejected: the model did not finish normally (stop_reason = {stop_reason:?})"
+        ))
+    }
+}
+
+/// Audit check 2 (compaction.md §4.6): no tool calls. Structurally near-impossible given
+/// [`EventSink::summary_context`]'s empty tool set — kept because "near" is not "is", and a
+/// normalizer can surface a tool block a dialect emitted anyway.
+fn audit_no_tool_calls(calls: &[ToolCallRef]) -> Result<(), String> {
+    if calls.is_empty() {
+        Ok(())
+    } else {
+        Err(format!(
+            "summary rejected: the model issued {} tool call(s) despite an empty tool set",
+            calls.len()
+        ))
+    }
+}
+
+/// Audit check 3 (compaction.md §4.6): non-empty. At least one non-whitespace `Text` block —
+/// an empty summary replacing a range is a silent deletion wearing a compaction's name.
+/// `Thinking` does not count: it is the model's private reasoning, not the replacement content
+/// a continuing session would actually see.
+fn audit_non_empty(content: &[ContentBlock]) -> Result<(), String> {
+    let has_text = content.iter().any(|block| match block {
+        ContentBlock::Text { text } => !text.trim().is_empty(),
+        ContentBlock::Thinking { .. } | ContentBlock::Image { .. } => false,
+    });
+    if has_text {
+        Ok(())
+    } else {
+        Err("summary rejected: the response had no non-whitespace text".to_string())
+    }
+}
+
+/// Audit check 4 (compaction.md §4.6): net reclamation. A "summary" that is not strictly
+/// smaller than the content it replaces makes the compaction a net loss and breaks the cache
+/// for nothing.
+fn audit_net_reclamation(before_bytes: u64, after_bytes: u64) -> Result<(), String> {
+    if after_bytes < before_bytes {
+        Ok(())
+    } else {
+        Err(format!(
+            "summary rejected: the summary ({after_bytes} bytes) is not smaller than the \
+             content it replaces ({before_bytes} bytes)"
+        ))
+    }
+}
+
+/// Records one audit rejection: increments `breaker`, appends `CompactionRejected` — never a
+/// `Shadow` (Global Constraint 17: history stays untouched) — and returns the outcome. When
+/// this rejection is the one that trips [`MAX_COMPACTION_REJECTIONS`], the logged reason names
+/// the breaker opening, per compaction.md §4.6: "the final `CompactionRejected`'s `reason`
+/// says so."
+fn reject(
+    sink: &mut dyn EventSink,
+    clock: &dyn Clock,
+    breaker: &mut SummaryBreaker,
+    reason: String,
+) -> Result<CompactionOutcome, SinkError> {
+    breaker.record_rejection();
+    let reason = if breaker.is_open() {
+        format!(
+            "{reason}; the circuit breaker opened after {MAX_COMPACTION_REJECTIONS} \
+             rejections — tier 2 is disabled for this session"
+        )
+    } else {
+        reason
+    };
+    sink.append(
+        clock.now(),
+        EventBody::Journal(JournalEvent::CompactionRejected {
+            reason: reason.clone(),
+        }),
+    )?;
+    Ok(CompactionOutcome::Rejected { reason })
+}
+
+/// A provider failure — a transport error, a 401, or a stream that ended without a terminal
+/// event. Not an audit rejection (compaction.md §4.7: "compaction is not a step") and never
+/// touches `breaker` (contrast [`reject`]). Still appends `CompactionRejected` so, in this
+/// function's own words, "the session's log still says what happened" even though the caller
+/// sees `Unavailable`, not `Rejected`.
+fn provider_failure(
+    sink: &mut dyn EventSink,
+    clock: &dyn Clock,
+    message: String,
+) -> Result<CompactionOutcome, SinkError> {
+    let reason = format!("compaction summarization request failed: {message}");
+    sink.append(
+        clock.now(),
+        EventBody::Journal(JournalEvent::CompactionRejected { reason }),
+    )?;
+    Ok(CompactionOutcome::Unavailable {
+        reason: CompactionUnavailable::NoProvider,
+    })
+}
+
+/// Tier 2 (compaction.md §4.2, §4.5, §4.6; compaction-plan.md Task 7): the summarization
+/// request, its audit, and the accept/reject write.
+///
+/// **The request.** [`EventSink::summary_context`] narrows the log to `range`, post-shadow,
+/// with `tools: vec![]` and [`SUMMARIZER_PROMPT`] in place of the session's own prompt — a real
+/// projection of a real log, never a hand-built context (Global Constraint 20).
+/// `provider.shape(&narrowed, &cfg.params, sink.blobs())` reuses the session's params verbatim,
+/// and `provider.stream` runs through [`into_terminal_stream`], exactly as `step.rs` does, so a
+/// pre-stream `shape` failure and a mid-stream `Err` share one handling path
+/// ([`provider_failure`]).
+///
+/// **`bytes_per_token`** is the ratio [`bytes_per_token`] (this module's sibling function)
+/// calibrates from the session's most recent measurement (compaction.md §4.4). The caller
+/// computes it once and shares it between tier 1's deficit-in-bytes accounting and this
+/// function's `tokens_before`/`tokens_after` conversion — this function does not recompute its
+/// own, because the narrowed context it builds has no `latest_input` history of its own to
+/// calibrate from. compaction.md §11's worked example is the proof this is the intended
+/// reading: 402 000 bytes replaced, `bytes_per_token = 3` ⇒ `tokens_before = 134 000`, exactly
+/// the division, not a separate byte-based heuristic.
+///
+/// **`tokens_after`** prefers the provider's own reported `usage.output` for THIS request when
+/// present — the real, measured cost of the summary that was actually produced (§11's
+/// `output: 890` becoming `tokens_after: 890` verbatim) — and falls back to the same
+/// `bytes_per_token` division over the summary's own byte length only when the provider
+/// reported no usage at all, symmetric with `tokens_before`.
+///
+/// **`MetricSample::Tokens`** is appended when the provider reported usage, mirroring
+/// `step.rs`'s own "a `None` usage never emits a zeroed metric" discipline — and that is the
+/// ONLY metric variant this function ever appends. Global Constraint 19: `summarize` never
+/// touches a witness — it has no witness parameter at all, structurally, so it cannot update
+/// one — and it emits no cache-lineage sample of any kind: `MetricSample` has exactly two other
+/// variants this function could reach for and reaches for neither.
+///
+/// **Accept vs. reject.** compaction.md §4.6's four checks run in order — [`audit_terminality`],
+/// [`audit_no_tool_calls`], [`audit_non_empty`], [`audit_net_reclamation`] — each a named
+/// function with its own named test. The first failure short-circuits to [`reject`]: a
+/// `CompactionRejected` and **no** `Shadow` (Global Constraint 17). Acceptance appends exactly
+/// one `Shadow { Replace { range }, User { summary }, Summary { model, tokens_before,
+/// tokens_after } }`, bracketed by `CompactionStarted`/`CompactionCompleted` naming that
+/// `Shadow`'s own `Seq` (compaction.md §5.2).
+///
+/// **The circuit breaker.** `breaker.is_open()` is checked first and short-circuits with no
+/// provider call at all once tripped; every audit rejection increments it via [`reject`].
+///
+/// Global Constraint 1: one blocking `provider.stream` call, on the calling thread — no
+/// `std::thread::scope`, unlike `step.rs`'s tool overlap, because there is nothing here to
+/// overlap with.
+pub fn summarize(
+    sink: &mut dyn EventSink,
+    clock: &dyn Clock,
+    provider: &dyn Provider,
+    cfg: &SessionConfig,
+    range: SurfaceRange,
+    bytes_per_token: u64,
+    breaker: &mut SummaryBreaker,
+) -> Result<CompactionOutcome, SinkError> {
+    if breaker.is_open() {
+        let reason = format!(
+            "tier 2 is disabled for this session: the circuit breaker opened after \
+             {MAX_COMPACTION_REJECTIONS} rejections"
+        );
+        sink.append(
+            clock.now(),
+            EventBody::Journal(JournalEvent::CompactionRejected {
+                reason: reason.clone(),
+            }),
+        )?;
+        return Ok(CompactionOutcome::Rejected { reason });
+    }
+
+    // Floored at 1, same discipline as `bytes_per_token`'s own return value — never a divide
+    // by zero below.
+    let bpt = bytes_per_token.max(1);
+
+    let narrowed = sink.summary_context(range, SystemPrompt(SUMMARIZER_PROMPT.to_string()))?;
+    let before_bytes = narrowed_content_bytes(&narrowed);
+    let tokens_before = before_bytes / bpt;
+
+    sink.append(
+        clock.now(),
+        EventBody::Journal(JournalEvent::CompactionStarted {
+            range,
+            strategy: CompactionStrategy::Summarize,
+        }),
+    )?;
+
+    let shaped = match provider.shape(&narrowed, &cfg.params, sink.blobs()) {
+        Ok(shaped) => shaped,
+        Err(err) => return provider_failure(sink, clock, err.message),
+    };
+
+    let stream = into_terminal_stream(provider.stream(&shaped));
+    let mut message_content: Vec<ContentBlock> = Vec::new();
+    let mut calls: Vec<ToolCallRef> = Vec::new();
+    let mut finished = None;
+
+    for event in stream {
+        match event {
+            Ok(
+                ProviderEvent::MessageStarted { .. }
+                | ProviderEvent::BlockStarted { .. }
+                | ProviderEvent::Delta { .. }
+                | ProviderEvent::ToolBatchInvalidated { .. },
+            ) => {}
+            Ok(ProviderEvent::BlockFinished { content, .. }) => message_content.push(content),
+            Ok(ProviderEvent::ToolCallParsed { call, .. }) => calls.push(call),
+            Ok(ProviderEvent::Finished {
+                stop_reason, usage, ..
+            }) => {
+                finished = Some((stop_reason, usage));
+                break;
+            }
+            Err(err) => return provider_failure(sink, clock, err.message),
+        }
+    }
+
+    let Some((stop_reason, usage)) = finished else {
+        return provider_failure(
+            sink,
+            clock,
+            "provider stream ended without a terminal Finished or Err".to_string(),
+        );
+    };
+
+    // `usage: None` emits NOTHING — the same "absence, not a zero" honesty `step.rs` already
+    // documents for the ordinary step loop.
+    if let Some(u) = usage {
+        sink.append(
+            clock.now(),
+            EventBody::Journal(JournalEvent::Metric {
+                sample: MetricSample::Tokens {
+                    model: shaped.witness.model.clone(),
+                    input: u.input,
+                    output: u.output,
+                    cache_read: u.cache_read,
+                    cache_write: u.cache_write,
+                },
+            }),
+        )?;
+    }
+
+    if let Err(reason) = audit_terminality(stop_reason) {
+        return reject(sink, clock, breaker, reason);
+    }
+    if let Err(reason) = audit_no_tool_calls(&calls) {
+        return reject(sink, clock, breaker, reason);
+    }
+    if let Err(reason) = audit_non_empty(&message_content) {
+        return reject(sink, clock, breaker, reason);
+    }
+    let after_bytes = content_bytes(&message_content);
+    if let Err(reason) = audit_net_reclamation(before_bytes, after_bytes) {
+        return reject(sink, clock, breaker, reason);
+    }
+
+    let tokens_after = match usage {
+        Some(u) => u.output,
+        None => after_bytes / bpt,
+    };
+
+    let shadow = Shadow {
+        op: ShadowOp::Replace { range },
+        replacement: ShadowReplacement::User {
+            content: message_content,
+        },
+        cause: ShadowCause::Summary {
+            model: shaped.witness.model.clone(),
+            tokens_before,
+            tokens_after,
+        },
+    };
+    let shadow_seq = sink.append(
+        clock.now(),
+        EventBody::Surface(SurfaceEvent::Shadow(shadow)),
+    )?;
+    sink.append(
+        clock.now(),
+        EventBody::Journal(JournalEvent::CompactionCompleted { shadow: shadow_seq }),
+    )?;
+
+    Ok(CompactionOutcome::Compacted {
+        strategy: CompactionStrategy::Summarize,
+        range,
+        shadows: vec![shadow_seq],
+        tokens_before: Some(tokens_before),
+        tokens_after: Some(tokens_after),
+    })
+}
+
+/// The seam a caller extends to react to a completed compaction (compaction.md §8.1, M3;
+/// compaction-plan.md Task 8) — `core`-defined, exactly [`crate::controls::TurnControls`]'s
+/// shape: one method, plus a [`NoHooks`] default. todo's re-injection and skills' catalog
+/// re-append land here, as extensions of `server`'s implementor rather than new implementations
+/// of this trait — this task ships the trait and [`NoHooks`] only.
+///
+/// **One method, not two.** A `before` half was drafted and rejected: memory.md §5.2 found its
+/// only apparent consumer already survives compaction structurally — memory lives in the
+/// `Preamble`, which is unshadowable — so a hook with zero consumers is not shipped
+/// (design.md 1.7). `before` lands the day a subsystem actually wants the range before it
+/// disappears; it is one method on this trait when it arrives, not a second trait.
+///
+/// **The trap, stated once so no implementor rediscovers it by a rejected append:** `at` is the
+/// step that immediately follows `range.last_step()` in projection order — never a step inside
+/// the shadowed range. An append at any step `<= range.last_step()` is permanently rejected by
+/// `AppendError::AppendIntoShadowedRange` (`crates/events/src/log.rs`): the shadow's `Seq` is
+/// lower than any append that could follow, so there is no retry that recovers from choosing
+/// wrong here. `first_free_slot` is the next unoccupied `Lane::Prelude` slot at `at`; the
+/// returned `u16` is the next free slot after whatever this call appended, so two hook
+/// extensions (todo's re-injection, skills' catalog) compose in one pass — each threads the
+/// other's return value through as its own `first_free_slot`.
+pub trait CompactionHooks {
+    /// Called once, AFTER `CompactionCompleted`, with the pass's outcome. todo's re-injection
+    /// and skills' catalog re-append land here (extensions of `server`'s implementor, not new
+    /// impls).
+    fn after(
+        &mut self,
+        sink: &mut dyn EventSink,
+        clock: &dyn Clock,
+        outcome: &CompactionOutcome,
+        at: StepId,
+        first_free_slot: u16,
+    ) -> Result<u16, SinkError>;
+}
+
+/// The default seam: no hook, ever (compaction.md §8.1). An `Agent` whose caller never called
+/// `Agent::set_compaction_hooks` behaves identically to one wired with this — the production
+/// wiring (`server`'s `ServerCompactionHooks`) is explicit rather than reached by omission
+/// (compaction-plan.md Task 10).
+pub struct NoHooks;
+
+impl CompactionHooks for NoHooks {
+    fn after(
+        &mut self,
+        _sink: &mut dyn EventSink,
+        _clock: &dyn Clock,
+        _outcome: &CompactionOutcome,
+        _at: StepId,
+        first_free_slot: u16,
+    ) -> Result<u16, SinkError> {
+        Ok(first_free_slot)
+    }
+}
+
+/// What kind of [`pass`] to run, and how it picks its cut and its stopping point
+/// (compaction.md §2.2, §4.2-§4.4, §6.1) — the three ways this crate ever calls `pass`, each
+/// carrying exactly what it needs and nothing a caller could get wrong.
+pub enum PassRequest {
+    /// Trigger 1 (preventive, automatic, §2.2 rule 1): the harness picks the cut via
+    /// [`choose_cut`] and computes the deficit from `tokens`/`cfg` (§2.4). Also the manual
+    /// path's `range: None` case (§6.1) — the same computation, from whatever `TokenHistory`
+    /// the caller has on hand. `Unavailable` (mirroring [`Readiness`]) when the deficit cannot
+    /// be computed at all.
+    Measured(TokenHistory),
+    /// Trigger 2 (reactive, automatic, §2.5): the harness picks the cut via [`choose_cut`], but
+    /// runs with NO budget arithmetic — "the provider already said we were over," so there is
+    /// nothing to compare a reclaimed-byte count against. Tier 1 never stops early and tier 2
+    /// always follows it, together compacting everything the cut allows. `tokens.latest_input`,
+    /// when available, still calibrates tier 2's `bytes_per_token` accounting; its absence
+    /// falls back to the same 1-byte-per-token floor [`bytes_per_token`] itself uses.
+    Maximal(TokenHistory),
+    /// Trigger 3 (manual, §6.1): a caller-supplied range. Never computes a deficit — "explicit
+    /// range → runs without budget math," the same no-early-stop rule [`PassRequest::Maximal`]
+    /// uses — and is rejected as [`CompactionOutcome::RangeIllegal`] before either tier runs if
+    /// `range` contains a step the caller reports as `unanswered` (compaction.md §3.2, §3.3).
+    /// `strategy: None` still escalates over this same range; `Some(_)` runs EXACTLY that tier
+    /// and does not escalate — "how an experiment isolates one tier's contribution."
+    Explicit {
+        /// The steps to compact — never derived from [`choose_cut`] for this variant.
+        range: SurfaceRange,
+        /// `None` escalates; `Some(_)` runs exactly that tier.
+        strategy: Option<CompactionStrategy>,
+        /// Calibrates tier 2's `bytes_per_token` accounting, same floor-on-absence rule as
+        /// [`PassRequest::Maximal`].
+        tokens: TokenHistory,
+    },
+}
+
+/// [`bytes_per_token`] needs a measured `latest_input`; a pass with no budget arithmetic
+/// ([`PassRequest::Maximal`], [`PassRequest::Explicit`]) may have none at all — the reactive
+/// trigger can fire on a session's very first request, before any `MetricSample::Tokens` has
+/// landed. Falls back to the same 1-byte-per-token floor `bytes_per_token` itself uses for a
+/// degenerate ratio, rather than refusing tier 2's byte accounting altogether.
+fn bytes_per_token_or_floor(ctx: &ModelContext, latest_input: Option<u64>) -> u64 {
+    match latest_input {
+        Some(v) => bytes_per_token(ctx, v),
+        None => 1,
+    }
+}
+
+/// The step immediately after `step` in projection order — the next entry [`live_steps`]
+/// would report following it. This is the hook's `at` (compaction.md §8.1: "the step that
+/// follows the shadowed range"). Reads `ctx` from BEFORE the pass's own shadow was applied,
+/// deliberately: a tier 2 `Replace` removes `range.last_step()` itself from a POST-pass
+/// `live_steps` (every node at that step becomes covered, indistinguishable from a step that
+/// never existed), so searching the post-pass projection for `step` would fail exactly when
+/// `step` is a tier 2 range's own last step. The pre-pass projection still has it, and — since
+/// every range [`pass`] builds ends at least `RETAINED_TAIL_STEPS`/`PRUNE_PROTECT_STEPS` short
+/// of the newest live step — the following entry always exists.
+fn step_after(ctx: &ModelContext, step: StepId) -> Option<StepId> {
+    let steps = live_steps(ctx);
+    let index = steps.iter().position(|s| *s == step)?;
+    steps.get(index + 1).copied()
+}
+
+/// The next unoccupied `Lane::Prelude` slot at `step` — the hook's `first_free_slot`
+/// (compaction.md §8.1). Read from the POST-pass projection (`pass`'s own re-read of
+/// `sink.context()`), per that field's own doc: neither tier ever appends INTO the step this is
+/// computed for (it sits strictly after every range either tier acts on), so pre- and post-pass
+/// occupancy agree here in practice — reading post-pass is the literal, always-correct answer
+/// rather than one that merely happens not to have drifted yet.
+fn next_prelude_slot(ctx: &ModelContext, step: StepId) -> u16 {
+    ctx.nodes()
+        .iter()
+        .filter_map(|node| match node.key() {
+            SurfaceKey::Node {
+                step: s,
+                lane: Lane::Prelude,
+                slot,
+            } if s == step => Some(slot),
+            _ => None,
+        })
+        .max()
+        .map_or(0, |slot| slot + 1)
+}
+
+/// [`pass`]'s internal, request-agnostic plan, resolved once per [`PassRequest`] variant: which
+/// two ranges to act over, how many bytes tier 1 may reclaim before stopping early, an optional
+/// single-tier override, and the `TokenHistory` tier 2's own accounting calibrates from.
+struct ResolvedPass {
+    prunable: SurfaceRange,
+    summarizable: SurfaceRange,
+    deficit_bytes: u64,
+    strategy: Option<CompactionStrategy>,
+    tokens: TokenHistory,
+}
+
+/// The escalation driver (compaction.md §4.2-§4.7, §6.1; compaction-plan.md Task 8): tier 1
+/// ([`prune`]), re-measured in bytes (§4.4), tier 2 ([`summarize`]) iff tier 1 stopped short,
+/// then [`CompactionHooks::after`] — once, and only when the pass actually compacted something
+/// (there is no `CompactionCompleted` to fire "after" otherwise). `request` decides the cut and
+/// the stopping rule — see [`PassRequest`]'s own doc for each variant.
+///
+/// An explicit `strategy` (only reachable through [`PassRequest::Explicit`]) runs EXACTLY that
+/// tier and does not escalate: for `Summarize`, [`prune`] is never called at all, not merely run
+/// to no effect.
+///
+/// `unanswered` is a plain argument for the same reason [`choose_cut`]'s is: it keeps this
+/// function callable with no `EventSink` read beyond `sink.context()`/`sink.summary_context()`,
+/// and testable without a running turn (compaction.md §3.2, §3.3 — "the check exists for the
+/// manual path and for the reactive path mid-recovery").
+///
+/// Global Constraint 1: every provider call this function can make — there is at most one,
+/// inside [`summarize`] — is blocking, on the calling thread (compaction.md §4.7).
+#[allow(clippy::too_many_arguments)]
+pub fn pass(
+    sink: &mut dyn EventSink,
+    clock: &dyn Clock,
+    provider: &dyn Provider,
+    cfg: &SessionConfig,
+    hooks: &mut dyn CompactionHooks,
+    breaker: &mut SummaryBreaker,
+    unanswered: &[StepId],
+    request: PassRequest,
+) -> Result<CompactionOutcome, SinkError> {
+    let ctx = sink.context()?;
+
+    let resolved = match request {
+        PassRequest::Measured(tokens) => {
+            let readiness = readiness(cfg, &tokens);
+            match readiness {
+                Readiness::Ready { .. } => {}
+                Readiness::NoContextWindow => {
+                    return Ok(CompactionOutcome::Unavailable {
+                        reason: CompactionUnavailable::NoContextWindow,
+                    });
+                }
+                Readiness::NoUsageObserved => {
+                    return Ok(CompactionOutcome::Unavailable {
+                        reason: CompactionUnavailable::NoUsageObserved,
+                    });
+                }
+                Readiness::BudgetExhausted => {
+                    return Ok(CompactionOutcome::Unavailable {
+                        reason: CompactionUnavailable::BudgetExhausted,
+                    });
+                }
+            }
+            let Cut::Chosen {
+                summarizable,
+                prunable,
+            } = choose_cut(&ctx, unanswered)
+            else {
+                return Ok(CompactionOutcome::NothingToDo);
+            };
+            let deficit_bytes = deficit_tokens(&readiness)
+                .saturating_mul(bytes_per_token_or_floor(&ctx, tokens.latest_input));
+            ResolvedPass {
+                prunable,
+                summarizable,
+                deficit_bytes,
+                strategy: None,
+                tokens,
+            }
+        }
+        PassRequest::Maximal(tokens) => {
+            let Cut::Chosen {
+                summarizable,
+                prunable,
+            } = choose_cut(&ctx, unanswered)
+            else {
+                return Ok(CompactionOutcome::NothingToDo);
+            };
+            ResolvedPass {
+                prunable,
+                summarizable,
+                deficit_bytes: u64::MAX,
+                strategy: None,
+                tokens,
+            }
+        }
+        PassRequest::Explicit {
+            range,
+            strategy,
+            tokens,
+        } => {
+            if unanswered.iter().any(|step| range.contains_step(*step)) {
+                return Ok(CompactionOutcome::RangeIllegal {
+                    detail: format!(
+                        "range {range:?} contains a step with a declared-or-dispatched but \
+                         unanswered call"
+                    ),
+                });
+            }
+            ResolvedPass {
+                prunable: range,
+                summarizable: range,
+                deficit_bytes: u64::MAX,
+                strategy,
+                tokens,
+            }
+        }
+    };
+
+    let outcome = run_tiers(sink, clock, provider, cfg, breaker, &ctx, resolved)?;
+
+    if let CompactionOutcome::Compacted { range, .. } = &outcome {
+        let at = step_after(&ctx, range.last_step()).expect(
+            "every range `pass` builds ends short of the newest live step (RETAINED_TAIL_STEPS \
+             / PRUNE_PROTECT_STEPS both reserve at least one step past it)",
+        );
+        let post = sink.context()?;
+        let first_free_slot = next_prelude_slot(&post, at);
+        hooks.after(sink, clock, &outcome, at, first_free_slot)?;
+    }
+
+    Ok(outcome)
+}
+
+/// [`pass`]'s tier 1 / re-measure / tier 2 body, split out so [`pass`] itself reads as: resolve
+/// a request into a plan, run the tiers, fire the hook. See [`pass`]'s own doc for the
+/// escalation rules this implements.
+fn run_tiers(
+    sink: &mut dyn EventSink,
+    clock: &dyn Clock,
+    provider: &dyn Provider,
+    cfg: &SessionConfig,
+    breaker: &mut SummaryBreaker,
+    ctx: &ModelContext,
+    resolved: ResolvedPass,
+) -> Result<CompactionOutcome, SinkError> {
+    let ResolvedPass {
+        prunable,
+        summarizable,
+        deficit_bytes,
+        strategy,
+        tokens,
+    } = resolved;
+
+    if strategy == Some(CompactionStrategy::Summarize) {
+        let bpt = bytes_per_token_or_floor(ctx, tokens.latest_input);
+        return summarize(sink, clock, provider, cfg, summarizable, bpt, breaker);
+    }
+
+    let report = prune(sink, clock, ctx, prunable, deficit_bytes)?;
+    let reclaimed_bytes = report.reclaimed_bytes;
+    let tier1 = if report.shadows.is_empty() {
+        CompactionOutcome::NothingToDo
+    } else {
+        CompactionOutcome::Compacted {
+            strategy: CompactionStrategy::Prune,
+            range: prunable,
+            shadows: report.shadows,
+            tokens_before: None,
+            tokens_after: None,
+        }
+    };
+
+    if strategy == Some(CompactionStrategy::Prune) || reclaimed_bytes >= deficit_bytes {
+        return Ok(tier1);
+    }
+
+    let bpt = bytes_per_token_or_floor(ctx, tokens.latest_input);
+    let tier2 = summarize(sink, clock, provider, cfg, summarizable, bpt, breaker)?;
+    match tier2 {
+        CompactionOutcome::Compacted { .. } => Ok(tier2),
+        // compaction.md §4.6: "tier 1's result stands, tier 2 is skipped for this pass" — on a
+        // rejection or an unreachable provider, tier 1's own `Compacted` (if it has one) is the
+        // pass's final answer; only when tier 1 did nothing either does `tier2`'s own honest
+        // report (Rejected/Unavailable) become the pass's answer.
+        CompactionOutcome::Rejected { .. }
+        | CompactionOutcome::Unavailable { .. }
+        // `summarize` never actually produces either of these — Global Constraint 10 still
+        // requires this match to be exhaustive against the whole `CompactionOutcome` enum, so
+        // they fall back to the same "tier 1 stands, else tier 2's report" rule rather than
+        // assuming a shape `summarize` cannot produce.
+        | CompactionOutcome::NothingToDo
+        | CompactionOutcome::RangeIllegal { .. } => match tier1 {
+            CompactionOutcome::Compacted { .. } => Ok(tier1),
+            _ => Ok(tier2),
+        },
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
 
     use hephaestus_events::{
-        AppendError, AssistantMessage, ContentBlock, DrainMode, EventBody, JournalEvent, Preamble,
-        SessionId, Shadow, ShadowCause, ShadowOp, ShadowReplacement, StepId, StopReason,
-        SurfaceEvent, SystemPrompt, Timestamp, ToolCallId, ToolCallRef, ToolOutcome, ToolResult,
-        UserMessage, UserOrigin,
+        AppendError, AssistantMessage, BlobSource, ContentBlock, DrainMode, ErrorClass, EventBody,
+        JournalEvent, Preamble, SessionId, Shadow, ShadowCause, ShadowOp, ShadowReplacement,
+        StepId, StopReason, SurfaceEvent, SystemPrompt, Timestamp, ToolCallId, ToolCallRef,
+        ToolOutcome, ToolResult, ToolSchemaSnapshot, UserMessage, UserOrigin,
     };
-    use hephaestus_providers::RequestParams;
+    use hephaestus_providers::{
+        CacheObservation, PrefixWitness, ProviderError, ProviderStream, RequestParams,
+        ShapedRequest, ShapingDiagnostics, Usage,
+    };
 
     use super::*;
     use crate::sink::{EventSink, FixedClock, MemorySink};
@@ -1307,6 +2064,1214 @@ mod tests {
             sink.log().len(),
             before_len,
             "a rejected batch must leave the log exactly as it was"
+        );
+    }
+
+    // --- summarize (compaction-plan.md Task 7, compaction.md §4.5, §4.6) -----------------
+
+    /// Extracts the shared content slice out of any `NodeBody` variant — the same match
+    /// `narrowed_content_bytes` uses in production, duplicated here only because it is
+    /// `fn`-private to the parent module and this helper needs it for a different purpose
+    /// (rendering text into a scripted request body, not counting bytes).
+    fn node_content(body: &NodeBody) -> &[ContentBlock] {
+        match body {
+            NodeBody::User { content } => content,
+            NodeBody::Assistant { content, .. } => content,
+            NodeBody::ToolResult { content, .. } => content,
+        }
+    }
+
+    /// A `Provider` test double whose `shape()` actually reads `ctx` (unlike `step.rs`'s own
+    /// `ScriptedProvider`, which returns a canned request unconditionally) and renders it into
+    /// the request body: the system prompt, the tool count, and every surviving node's text —
+    /// exactly what `summarize`'s own tests need to assert on "the `ShapedRequest`'s body,
+    /// which is what actually crosses the wire" (compaction-plan.md Task 7). `stream()` pops
+    /// one scripted event sequence per call, in order, so a single instance can script several
+    /// successive `summarize` calls (the circuit-breaker test).
+    struct RequestCapturingProvider {
+        scripts:
+            std::sync::Mutex<std::collections::VecDeque<Vec<Result<ProviderEvent, ProviderError>>>>,
+        captured: std::sync::Mutex<Vec<ShapedRequest>>,
+    }
+
+    impl RequestCapturingProvider {
+        fn new(scripts: Vec<Vec<Result<ProviderEvent, ProviderError>>>) -> Self {
+            Self {
+                scripts: std::sync::Mutex::new(scripts.into_iter().collect()),
+                captured: std::sync::Mutex::new(Vec::new()),
+            }
+        }
+
+        /// One scripted response, for tests that only ever call `summarize` once.
+        fn once(events: Vec<Result<ProviderEvent, ProviderError>>) -> Self {
+            Self::new(vec![events])
+        }
+
+        fn captured_bodies(&self) -> Vec<serde_json::Value> {
+            self.captured
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|r| r.body.clone())
+                .collect()
+        }
+    }
+
+    impl Provider for RequestCapturingProvider {
+        fn name(&self) -> &str {
+            "scripted-summary"
+        }
+
+        fn shape(
+            &self,
+            ctx: &ModelContext,
+            _params: &RequestParams,
+            _blobs: &dyn BlobSource,
+        ) -> Result<ShapedRequest, ProviderError> {
+            let nodes_text = ctx
+                .nodes()
+                .iter()
+                .flat_map(|node| node_content(node.body()).iter())
+                .filter_map(|block| match block {
+                    ContentBlock::Text { text } => Some(text.clone()),
+                    ContentBlock::Thinking { .. } | ContentBlock::Image { .. } => None,
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            let body = serde_json::json!({
+                "system": ctx.system_prompt().map(|p| p.0.clone()),
+                "tool_count": ctx.tools().len(),
+                "node_count": ctx.nodes().len(),
+                "nodes_text": nodes_text,
+            });
+            let shaped = ShapedRequest {
+                body,
+                witness: PrefixWitness {
+                    provider: "scripted-summary".to_string(),
+                    model: "test-model".to_string(),
+                    system_digest: 1,
+                    tools_digest: 1,
+                    params_digest: 1,
+                    message_digests: vec![],
+                },
+                diagnostics: ShapingDiagnostics::default(),
+            };
+            self.captured.lock().unwrap().push(shaped.clone());
+            Ok(shaped)
+        }
+
+        fn stream<'a>(
+            &'a self,
+            _request: &ShapedRequest,
+        ) -> Result<ProviderStream<'a>, ProviderError> {
+            let events = self.scripts.lock().unwrap().pop_front().unwrap_or_default();
+            Ok(Box::new(events.into_iter()))
+        }
+    }
+
+    /// Always fails at `shape()` — the pre-stream half of a provider failure
+    /// (compaction.md §4.7's "a transport error, a 401").
+    struct FailingProvider;
+
+    impl Provider for FailingProvider {
+        fn name(&self) -> &str {
+            "failing"
+        }
+
+        fn shape(
+            &self,
+            _ctx: &ModelContext,
+            _params: &RequestParams,
+            _blobs: &dyn BlobSource,
+        ) -> Result<ShapedRequest, ProviderError> {
+            Err(ProviderError {
+                class: ErrorClass::Auth,
+                provider: "failing".to_string(),
+                message: "401 unauthorized".to_string(),
+                status: Some(401),
+                retry_after_ms: None,
+            })
+        }
+
+        fn stream<'a>(
+            &'a self,
+            _request: &ShapedRequest,
+        ) -> Result<ProviderStream<'a>, ProviderError> {
+            unreachable!("shape() always fails first")
+        }
+    }
+
+    fn finished_event(
+        stop_reason: StopReason,
+        usage: Option<Usage>,
+    ) -> Result<ProviderEvent, ProviderError> {
+        Ok(ProviderEvent::Finished {
+            stop_reason,
+            usage,
+            cache: CacheObservation {
+                hit: false,
+                unreported: usage.is_none(),
+            },
+        })
+    }
+
+    fn text_block_event(text: &str) -> Result<ProviderEvent, ProviderError> {
+        Ok(ProviderEvent::BlockFinished {
+            block: 0,
+            content: ContentBlock::text(text),
+        })
+    }
+
+    /// A `Preamble` (given `tools`) plus `steps` bare `AssistantMessage`s carrying real,
+    /// distinguishable text — long enough that a short scripted summary is reliably smaller
+    /// (the net-reclamation audit's ordinary case) without hardcoding a byte count.
+    fn summarizable_log(steps: u32, tools: Vec<ToolSchemaSnapshot>) -> MemorySink {
+        let mut sink = MemorySink::new(SessionId::new("s1"));
+        sink.append(
+            Timestamp(0),
+            EventBody::Surface(SurfaceEvent::Preamble(Preamble {
+                system_prompt: SystemPrompt(
+                    "the session's own prompt, not the summarizer's".to_string(),
+                ),
+                tools,
+            })),
+        )
+        .unwrap();
+        for step in 0..steps {
+            sink.append(
+                Timestamp(u64::from(step) + 1),
+                EventBody::Surface(SurfaceEvent::AssistantMessage(AssistantMessage {
+                    step: StepId::new(0, step),
+                    content: vec![ContentBlock::text(format!(
+                        "assistant content for step {step}, long enough to dwarf a short summary"
+                    ))],
+                    calls: vec![],
+                    stop_reason: StopReason::EndTurn,
+                    source_deltas: vec![],
+                })),
+            )
+            .unwrap();
+        }
+        sink
+    }
+
+    #[test]
+    fn summarize_rejects_on_non_terminal_stop_reason_and_leaves_the_projection_untouched() {
+        let mut sink = summarizable_log(6, vec![]);
+        let clock = FixedClock::new(10_000);
+        let cfg = session_config(None, 100);
+        let range = SurfaceRange::new(StepId::new(0, 0), StepId::new(0, 3)).unwrap();
+        let mut breaker = SummaryBreaker::new();
+
+        let before_ctx = sink.context().unwrap();
+        let before_view = before_ctx.model_view();
+
+        let provider = RequestCapturingProvider::once(vec![
+            text_block_event("short"),
+            finished_event(StopReason::MaxTokens, None),
+        ]);
+
+        let outcome =
+            summarize(&mut sink, &clock, &provider, &cfg, range, 1, &mut breaker).unwrap();
+        match outcome {
+            CompactionOutcome::Rejected { reason } => {
+                assert!(reason.contains("did not finish normally"), "{reason}");
+            }
+            other => panic!("expected Rejected, got {other:?}"),
+        }
+
+        let after_ctx = sink.context().unwrap();
+        assert_eq!(
+            before_view,
+            after_ctx.model_view(),
+            "Global Constraint 17: a rejected pass must leave the projection byte-identical"
+        );
+        assert_eq!(breaker.rejections, 1);
+    }
+
+    #[test]
+    fn summarize_rejects_when_the_model_calls_a_tool_and_leaves_the_projection_untouched() {
+        let mut sink = summarizable_log(6, vec![]);
+        let clock = FixedClock::new(10_000);
+        let cfg = session_config(None, 100);
+        let range = SurfaceRange::new(StepId::new(0, 0), StepId::new(0, 3)).unwrap();
+        let mut breaker = SummaryBreaker::new();
+
+        let before_ctx = sink.context().unwrap();
+        let before_view = before_ctx.model_view();
+
+        let call = ToolCallRef {
+            id: ToolCallId::new("t1"),
+            slot: 0,
+            name: "read".to_string(),
+            args: serde_json::json!({}),
+        };
+        let provider = RequestCapturingProvider::once(vec![
+            text_block_event("short"),
+            Ok(ProviderEvent::ToolCallParsed { block: 1, call }),
+            finished_event(StopReason::EndTurn, None),
+        ]);
+
+        let outcome =
+            summarize(&mut sink, &clock, &provider, &cfg, range, 1, &mut breaker).unwrap();
+        match outcome {
+            CompactionOutcome::Rejected { reason } => {
+                assert!(reason.contains("tool call"), "{reason}");
+            }
+            other => panic!("expected Rejected, got {other:?}"),
+        }
+
+        let after_ctx = sink.context().unwrap();
+        assert_eq!(
+            before_view,
+            after_ctx.model_view(),
+            "Global Constraint 17: a rejected pass must leave the projection byte-identical"
+        );
+    }
+
+    #[test]
+    fn summarize_rejects_an_empty_response_and_leaves_the_projection_untouched() {
+        let mut sink = summarizable_log(6, vec![]);
+        let clock = FixedClock::new(10_000);
+        let cfg = session_config(None, 100);
+        let range = SurfaceRange::new(StepId::new(0, 0), StepId::new(0, 3)).unwrap();
+        let mut breaker = SummaryBreaker::new();
+
+        let before_ctx = sink.context().unwrap();
+        let before_view = before_ctx.model_view();
+
+        let provider = RequestCapturingProvider::once(vec![
+            text_block_event("   \n\t  "),
+            finished_event(StopReason::EndTurn, None),
+        ]);
+
+        let outcome =
+            summarize(&mut sink, &clock, &provider, &cfg, range, 1, &mut breaker).unwrap();
+        match outcome {
+            CompactionOutcome::Rejected { reason } => {
+                assert!(reason.contains("no non-whitespace text"), "{reason}");
+            }
+            other => panic!("expected Rejected, got {other:?}"),
+        }
+
+        let after_ctx = sink.context().unwrap();
+        assert_eq!(
+            before_view,
+            after_ctx.model_view(),
+            "Global Constraint 17: a rejected pass must leave the projection byte-identical"
+        );
+    }
+
+    #[test]
+    fn summarize_rejects_a_summary_no_smaller_than_what_it_replaces() {
+        let mut sink = summarizable_log(6, vec![]);
+        let clock = FixedClock::new(10_000);
+        let cfg = session_config(None, 100);
+        let range = SurfaceRange::new(StepId::new(0, 0), StepId::new(0, 3)).unwrap();
+        let mut breaker = SummaryBreaker::new();
+
+        let before_ctx = sink.context().unwrap();
+        let before_view = before_ctx.model_view();
+
+        // Ten thousand bytes dwarfs the ~120-byte-per-step fixture content, so this reliably
+        // fails net reclamation with no fragile byte-count arithmetic.
+        let provider = RequestCapturingProvider::once(vec![
+            text_block_event(&"x".repeat(10_000)),
+            finished_event(StopReason::EndTurn, None),
+        ]);
+
+        let outcome =
+            summarize(&mut sink, &clock, &provider, &cfg, range, 1, &mut breaker).unwrap();
+        match outcome {
+            CompactionOutcome::Rejected { reason } => {
+                assert!(reason.contains("not smaller"), "{reason}");
+            }
+            other => panic!("expected Rejected, got {other:?}"),
+        }
+
+        let after_ctx = sink.context().unwrap();
+        assert_eq!(
+            before_view,
+            after_ctx.model_view(),
+            "Global Constraint 17: a rejected pass must leave the projection byte-identical"
+        );
+    }
+
+    #[test]
+    fn summarize_accepts_and_produces_exactly_one_shadow_carrying_both_token_counts() {
+        let mut sink = summarizable_log(6, vec![]);
+        let clock = FixedClock::new(10_000);
+        let cfg = session_config(None, 100);
+        let range = SurfaceRange::new(StepId::new(0, 0), StepId::new(0, 3)).unwrap();
+        let mut breaker = SummaryBreaker::new();
+        let before_len = sink.log().len();
+
+        let provider = RequestCapturingProvider::once(vec![
+            text_block_event("a short summary"),
+            finished_event(
+                StopReason::EndTurn,
+                Some(Usage {
+                    input: 500,
+                    output: 42,
+                    cache_read: 0,
+                    cache_write: 0,
+                }),
+            ),
+        ]);
+
+        let outcome =
+            summarize(&mut sink, &clock, &provider, &cfg, range, 4, &mut breaker).unwrap();
+        let (shadow_seq, tokens_before, tokens_after) = match outcome {
+            CompactionOutcome::Compacted {
+                strategy,
+                range: outcome_range,
+                shadows,
+                tokens_before,
+                tokens_after,
+            } => {
+                assert_eq!(strategy, CompactionStrategy::Summarize);
+                assert_eq!(outcome_range, range);
+                assert_eq!(shadows.len(), 1, "exactly one Shadow");
+                (shadows[0], tokens_before.unwrap(), tokens_after.unwrap())
+            }
+            other => panic!("expected Compacted, got {other:?}"),
+        };
+
+        // The provider reported usage, so tokens_after is that request's own `output` verbatim
+        // (compaction.md §11's worked example: `output: 890` becomes `tokens_after: 890`).
+        assert_eq!(tokens_after, 42);
+        assert!(tokens_before > 0);
+
+        match &sink.log().get(shadow_seq).unwrap().body {
+            EventBody::Surface(SurfaceEvent::Shadow(shadow)) => {
+                assert_eq!(shadow.op, ShadowOp::Replace { range });
+                match &shadow.replacement {
+                    ShadowReplacement::User { content } => {
+                        assert_eq!(content, &vec![ContentBlock::text("a short summary")]);
+                    }
+                    other => panic!("expected a User replacement, got {other:?}"),
+                }
+                match &shadow.cause {
+                    ShadowCause::Summary {
+                        tokens_before: cause_before,
+                        tokens_after: cause_after,
+                        ..
+                    } => {
+                        assert_eq!(*cause_before, tokens_before);
+                        assert_eq!(*cause_after, tokens_after);
+                    }
+                    other => panic!("expected ShadowCause::Summary, got {other:?}"),
+                }
+            }
+            other => panic!("expected a Shadow event, got {other:?}"),
+        }
+
+        // Bracketed by Started/Completed, exactly like `prune`'s own batch (compaction.md §5.2).
+        let events = sink.log().events();
+        assert_eq!(
+            events.len(),
+            before_len + 4,
+            "Started, Metric, Shadow, Completed"
+        );
+        match &events[before_len].body {
+            EventBody::Journal(JournalEvent::CompactionStarted { range: r, strategy }) => {
+                assert_eq!(*r, range);
+                assert_eq!(*strategy, CompactionStrategy::Summarize);
+            }
+            other => panic!("expected CompactionStarted, got {other:?}"),
+        }
+        match &events[before_len + 3].body {
+            EventBody::Journal(JournalEvent::CompactionCompleted { shadow }) => {
+                assert_eq!(*shadow, shadow_seq);
+            }
+            other => panic!("expected CompactionCompleted, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn summarize_request_carries_no_tools_and_the_summarizer_prompt() {
+        let tools = vec![ToolSchemaSnapshot {
+            name: "read".to_string(),
+            description: "reads a file".to_string(),
+            input_schema: serde_json::json!({}),
+        }];
+        let mut sink = summarizable_log(6, tools);
+        let clock = FixedClock::new(10_000);
+        let cfg = session_config(None, 100);
+        let range = SurfaceRange::new(StepId::new(0, 0), StepId::new(0, 3)).unwrap();
+        let mut breaker = SummaryBreaker::new();
+
+        let provider = RequestCapturingProvider::once(vec![
+            text_block_event("a short summary"),
+            finished_event(StopReason::EndTurn, None),
+        ]);
+
+        let outcome =
+            summarize(&mut sink, &clock, &provider, &cfg, range, 1, &mut breaker).unwrap();
+        assert!(
+            matches!(outcome, CompactionOutcome::Compacted { .. }),
+            "{outcome:?}"
+        );
+
+        let bodies = provider.captured_bodies();
+        assert_eq!(bodies.len(), 1);
+        assert_eq!(
+            bodies[0]["system"],
+            serde_json::json!(SUMMARIZER_PROMPT),
+            "the summarization request's system prompt must be SUMMARIZER_PROMPT, not the \
+             session's own"
+        );
+        assert_eq!(
+            bodies[0]["tool_count"],
+            serde_json::json!(0),
+            "the summarization request must carry no tools, even though the session's own \
+             Preamble advertises one"
+        );
+    }
+
+    #[test]
+    fn summarize_feeds_an_existing_summary_node_into_the_request_the_iterative_case() {
+        let mut sink = MemorySink::new(SessionId::new("s1"));
+        sink.append(
+            Timestamp(0),
+            EventBody::Surface(SurfaceEvent::Preamble(Preamble {
+                system_prompt: SystemPrompt("sys".to_string()),
+                tools: vec![],
+            })),
+        )
+        .unwrap();
+        for step in 0..2u32 {
+            sink.append(
+                Timestamp(u64::from(step) + 1),
+                EventBody::Surface(SurfaceEvent::AssistantMessage(AssistantMessage {
+                    step: StepId::new(0, step),
+                    content: vec![ContentBlock::text(format!("early step {step}"))],
+                    calls: vec![],
+                    stop_reason: StopReason::EndTurn,
+                    source_deltas: vec![],
+                })),
+            )
+            .unwrap();
+        }
+        let prior_range = SurfaceRange::new(StepId::new(0, 0), StepId::new(0, 1)).unwrap();
+        sink.append(
+            Timestamp(100),
+            EventBody::Surface(SurfaceEvent::Shadow(Shadow {
+                op: ShadowOp::Replace { range: prior_range },
+                replacement: ShadowReplacement::User {
+                    content: vec![ContentBlock::text("PRIOR_SUMMARY_MARKER_TEXT")],
+                },
+                cause: ShadowCause::Summary {
+                    model: "earlier-model".to_string(),
+                    tokens_before: 500,
+                    tokens_after: 50,
+                },
+            })),
+        )
+        .unwrap();
+        for step in 2..5u32 {
+            sink.append(
+                Timestamp(200 + u64::from(step)),
+                EventBody::Surface(SurfaceEvent::AssistantMessage(AssistantMessage {
+                    step: StepId::new(0, step),
+                    content: vec![ContentBlock::text(format!("later step {step}"))],
+                    calls: vec![],
+                    stop_reason: StopReason::EndTurn,
+                    source_deltas: vec![],
+                })),
+            )
+            .unwrap();
+        }
+
+        let clock = FixedClock::new(10_000);
+        let cfg = session_config(None, 100);
+        // Covers the prior summary's own marker step (0) as well as the newer steps — the
+        // widened, iterative pass compaction.md §4.5 describes.
+        let range = SurfaceRange::new(StepId::new(0, 0), StepId::new(0, 4)).unwrap();
+        let mut breaker = SummaryBreaker::new();
+
+        // Rejects on terminality — no new Shadow needs to be legally appendable for this test,
+        // only the REQUEST, which is shaped and captured before the audit ever runs.
+        let provider =
+            RequestCapturingProvider::once(vec![finished_event(StopReason::MaxTokens, None)]);
+
+        summarize(&mut sink, &clock, &provider, &cfg, range, 1, &mut breaker).unwrap();
+
+        let bodies = provider.captured_bodies();
+        assert_eq!(bodies.len(), 1);
+        let nodes_text = bodies[0]["nodes_text"].as_str().unwrap();
+        assert!(
+            nodes_text.contains("PRIOR_SUMMARY_MARKER_TEXT"),
+            "the iterative case: an existing summary node inside `range` must be fed into the \
+             new request, got {nodes_text:?}"
+        );
+    }
+
+    #[test]
+    fn summarize_breaker_opens_at_exactly_max_rejections_and_tier_1_keeps_running() {
+        let (mut sink, clock, _keys) = prune_fixture(5);
+        let ctx = sink.context().unwrap();
+        let range = SurfaceRange::new(StepId::new(0, 0), StepId::new(0, 4)).unwrap();
+        let cfg = session_config(None, 100);
+        let mut breaker = SummaryBreaker::new();
+
+        let rejecting_scripts: Vec<_> = (0..MAX_COMPACTION_REJECTIONS)
+            .map(|_| vec![finished_event(StopReason::MaxTokens, None)])
+            .collect();
+        let provider = RequestCapturingProvider::new(rejecting_scripts);
+
+        for n in 1..=MAX_COMPACTION_REJECTIONS {
+            let outcome =
+                summarize(&mut sink, &clock, &provider, &cfg, range, 1, &mut breaker).unwrap();
+            assert!(
+                matches!(outcome, CompactionOutcome::Rejected { .. }),
+                "{outcome:?}"
+            );
+            assert_eq!(breaker.rejections, n);
+            assert_eq!(breaker.is_open(), n >= MAX_COMPACTION_REJECTIONS);
+        }
+        assert!(breaker.is_open());
+
+        // A further call short-circuits without attempting a provider call at all: `shape()`
+        // pushes to `captured` unconditionally whenever it runs, so an empty `captured_bodies()`
+        // afterward proves `summarize` never called it.
+        let short_circuited = RequestCapturingProvider::new(vec![]);
+        let outcome = summarize(
+            &mut sink,
+            &clock,
+            &short_circuited,
+            &cfg,
+            range,
+            1,
+            &mut breaker,
+        )
+        .unwrap();
+        match outcome {
+            CompactionOutcome::Rejected { reason } => {
+                assert!(reason.contains("circuit breaker"), "{reason}");
+            }
+            other => panic!("expected Rejected, got {other:?}"),
+        }
+        assert!(short_circuited.captured_bodies().is_empty());
+
+        // Tier 1 has no `SummaryBreaker` parameter at all and is entirely unaffected: it still
+        // prunes normally after tier 2's breaker has opened.
+        let report = prune(&mut sink, &clock, &ctx, range, u64::MAX).unwrap();
+        assert_eq!(
+            report.shadows.len(),
+            5,
+            "prune must still run after the breaker is open"
+        );
+    }
+
+    #[test]
+    fn summarize_reports_a_provider_failure_as_unavailable_and_never_opens_the_breaker() {
+        let mut sink = summarizable_log(6, vec![]);
+        let clock = FixedClock::new(10_000);
+        let cfg = session_config(None, 100);
+        let range = SurfaceRange::new(StepId::new(0, 0), StepId::new(0, 3)).unwrap();
+        let mut breaker = SummaryBreaker::new();
+        let before_len = sink.log().len();
+
+        let outcome = summarize(
+            &mut sink,
+            &clock,
+            &FailingProvider,
+            &cfg,
+            range,
+            1,
+            &mut breaker,
+        )
+        .unwrap();
+        assert_eq!(
+            outcome,
+            CompactionOutcome::Unavailable {
+                reason: CompactionUnavailable::NoProvider,
+            }
+        );
+        assert_eq!(
+            breaker.rejections, 0,
+            "a provider failure is not an audit rejection and must not open the breaker"
+        );
+
+        // The log still says what happened, even though the caller only sees `Unavailable`.
+        let events = sink.log().events();
+        assert_eq!(events.len(), before_len + 2, "Started, Rejected");
+        match &events[before_len + 1].body {
+            EventBody::Journal(JournalEvent::CompactionRejected { reason }) => {
+                assert!(reason.contains("401"), "{reason}");
+            }
+            other => panic!("expected CompactionRejected, got {other:?}"),
+        }
+    }
+
+    // --- CompactionHooks / NoHooks (compaction-plan.md Task 8) ----------------------------
+
+    #[test]
+    fn no_hooks_returns_first_free_slot_unchanged() {
+        let mut sink = MemorySink::new(SessionId::new("s1"));
+        let clock = FixedClock::new(0);
+        let mut hooks = NoHooks;
+        let outcome = CompactionOutcome::NothingToDo;
+
+        let next = hooks
+            .after(&mut sink, &clock, &outcome, StepId::new(0, 2), 3)
+            .unwrap();
+
+        assert_eq!(
+            next, 3,
+            "the default seam is a no-op: it must not consume a slot"
+        );
+        assert_eq!(
+            sink.log().len(),
+            0,
+            "the default seam must not append anything either"
+        );
+    }
+
+    // --- pass (compaction-plan.md Task 8) --------------------------------------------------
+
+    fn empty_sink() -> MemorySink {
+        let mut sink = MemorySink::new(SessionId::new("s1"));
+        sink.append(
+            Timestamp(0),
+            EventBody::Surface(SurfaceEvent::Preamble(Preamble {
+                system_prompt: SystemPrompt("sys".to_string()),
+                tools: vec![],
+            })),
+        )
+        .unwrap();
+        sink
+    }
+
+    // Four scenarios, matching the four ways `readiness()` reports a fact as missing rather
+    // than firing a guess (compaction.md §2.3) — `pass`'s `Measured` arm must answer each with
+    // the mirroring `CompactionUnavailable`, and must not touch the log doing so.
+
+    #[test]
+    fn pass_measured_is_unavailable_when_no_context_window() {
+        let mut sink = empty_sink();
+        let clock = FixedClock::new(0);
+        let cfg = session_config(None, 100);
+        let mut hooks = NoHooks;
+        let mut breaker = SummaryBreaker::new();
+        let before_len = sink.log().len();
+
+        let outcome = pass(
+            &mut sink,
+            &clock,
+            &FailingProvider,
+            &cfg,
+            &mut hooks,
+            &mut breaker,
+            &[],
+            PassRequest::Measured(TokenHistory {
+                preamble_tokens: Some(100),
+                latest_input: Some(400),
+            }),
+        )
+        .unwrap();
+
+        assert_eq!(
+            outcome,
+            CompactionOutcome::Unavailable {
+                reason: CompactionUnavailable::NoContextWindow,
+            }
+        );
+        assert_eq!(sink.log().len(), before_len);
+    }
+
+    #[test]
+    fn pass_measured_is_unavailable_when_preamble_tokens_missing() {
+        let mut sink = empty_sink();
+        let clock = FixedClock::new(0);
+        let cfg = session_config(Some(1000), 100);
+        let mut hooks = NoHooks;
+        let mut breaker = SummaryBreaker::new();
+        let before_len = sink.log().len();
+
+        let outcome = pass(
+            &mut sink,
+            &clock,
+            &FailingProvider,
+            &cfg,
+            &mut hooks,
+            &mut breaker,
+            &[],
+            PassRequest::Measured(TokenHistory {
+                preamble_tokens: None,
+                latest_input: Some(400),
+            }),
+        )
+        .unwrap();
+
+        assert_eq!(
+            outcome,
+            CompactionOutcome::Unavailable {
+                reason: CompactionUnavailable::NoUsageObserved,
+            }
+        );
+        assert_eq!(sink.log().len(), before_len);
+    }
+
+    #[test]
+    fn pass_measured_is_unavailable_when_latest_input_missing() {
+        let mut sink = empty_sink();
+        let clock = FixedClock::new(0);
+        let cfg = session_config(Some(1000), 100);
+        let mut hooks = NoHooks;
+        let mut breaker = SummaryBreaker::new();
+        let before_len = sink.log().len();
+
+        let outcome = pass(
+            &mut sink,
+            &clock,
+            &FailingProvider,
+            &cfg,
+            &mut hooks,
+            &mut breaker,
+            &[],
+            PassRequest::Measured(TokenHistory {
+                preamble_tokens: Some(100),
+                latest_input: None,
+            }),
+        )
+        .unwrap();
+
+        assert_eq!(
+            outcome,
+            CompactionOutcome::Unavailable {
+                reason: CompactionUnavailable::NoUsageObserved,
+            }
+        );
+        assert_eq!(sink.log().len(), before_len);
+    }
+
+    #[test]
+    fn pass_measured_is_unavailable_when_budget_exhausted() {
+        let mut sink = empty_sink();
+        let clock = FixedClock::new(0);
+        let cfg = session_config(Some(100), 50);
+        let mut hooks = NoHooks;
+        let mut breaker = SummaryBreaker::new();
+        let before_len = sink.log().len();
+
+        let outcome = pass(
+            &mut sink,
+            &clock,
+            &FailingProvider,
+            &cfg,
+            &mut hooks,
+            &mut breaker,
+            &[],
+            PassRequest::Measured(TokenHistory {
+                preamble_tokens: Some(60),
+                latest_input: Some(90),
+            }),
+        )
+        .unwrap();
+
+        assert_eq!(
+            outcome,
+            CompactionOutcome::Unavailable {
+                reason: CompactionUnavailable::BudgetExhausted,
+            }
+        );
+        assert_eq!(sink.log().len(), before_len);
+    }
+
+    #[test]
+    fn pass_maximal_on_an_empty_cut_appends_no_bracket() {
+        // One step short of `RETAINED_TAIL_STEPS + 2` — `choose_cut`'s own floor
+        // (`choose_cut_is_nothing_to_do_below_retained_tail_plus_two`, above).
+        let mut sink = assistant_only_log(RETAINED_TAIL_STEPS + 1);
+        let clock = FixedClock::new(0);
+        let cfg = session_config(None, 100);
+        let mut hooks = NoHooks;
+        let mut breaker = SummaryBreaker::new();
+        let before_len = sink.log().len();
+
+        let outcome = pass(
+            &mut sink,
+            &clock,
+            &FailingProvider,
+            &cfg,
+            &mut hooks,
+            &mut breaker,
+            &[],
+            PassRequest::Maximal(TokenHistory::default()),
+        )
+        .unwrap();
+
+        assert_eq!(outcome, CompactionOutcome::NothingToDo);
+        assert_eq!(
+            sink.log().len(),
+            before_len,
+            "a NothingToDo cut appends no bracket (Global Constraint 17)"
+        );
+    }
+
+    // --- the escalation (compaction.md §4.2-§4.4) ------------------------------------------
+
+    #[test]
+    fn escalation_runs_tier_2_only_when_tier_1_stopped_short() {
+        let mut sink = summarizable_log(12, vec![]);
+        let clock = FixedClock::new(10_000);
+        let cfg = session_config(None, 100);
+        let ctx = sink.context().unwrap();
+        let mut breaker = SummaryBreaker::new();
+        let Cut::Chosen {
+            summarizable,
+            prunable,
+        } = choose_cut(&ctx, &[])
+        else {
+            panic!("expected a real cut over 12 steps");
+        };
+
+        let provider = RequestCapturingProvider::once(vec![
+            text_block_event("short"),
+            finished_event(
+                StopReason::EndTurn,
+                Some(Usage {
+                    input: 10,
+                    output: 5,
+                    cache_read: 0,
+                    cache_write: 0,
+                }),
+            ),
+        ]);
+
+        let outcome = run_tiers(
+            &mut sink,
+            &clock,
+            &provider,
+            &cfg,
+            &mut breaker,
+            &ctx,
+            ResolvedPass {
+                prunable,
+                summarizable,
+                deficit_bytes: u64::MAX,
+                strategy: None,
+                tokens: TokenHistory::default(),
+            },
+        )
+        .unwrap();
+
+        assert_eq!(
+            provider.captured_bodies().len(),
+            1,
+            "tier 1 alone can never reach a u64::MAX deficit, so tier 2 must run"
+        );
+        assert!(
+            matches!(
+                outcome,
+                CompactionOutcome::Compacted {
+                    strategy: CompactionStrategy::Summarize,
+                    ..
+                }
+            ),
+            "{outcome:?}"
+        );
+    }
+
+    #[test]
+    fn escalation_runs_neither_tier_when_the_deficit_is_already_met() {
+        let mut sink = summarizable_log(12, vec![]);
+        let clock = FixedClock::new(10_000);
+        let cfg = session_config(None, 100);
+        let ctx = sink.context().unwrap();
+        let mut breaker = SummaryBreaker::new();
+        let Cut::Chosen {
+            summarizable,
+            prunable,
+        } = choose_cut(&ctx, &[])
+        else {
+            panic!("expected a real cut over 12 steps");
+        };
+        let before_len = sink.log().len();
+
+        let provider = RequestCapturingProvider::once(vec![]);
+
+        let outcome = run_tiers(
+            &mut sink,
+            &clock,
+            &provider,
+            &cfg,
+            &mut breaker,
+            &ctx,
+            ResolvedPass {
+                prunable,
+                summarizable,
+                deficit_bytes: 0,
+                strategy: None,
+                tokens: TokenHistory::default(),
+            },
+        )
+        .unwrap();
+
+        assert_eq!(
+            outcome,
+            CompactionOutcome::NothingToDo,
+            "deficit 0 is met before tier 1 even considers a candidate"
+        );
+        assert!(
+            provider.captured_bodies().is_empty(),
+            "a deficit already met at zero bytes must never reach the provider"
+        );
+        assert_eq!(
+            sink.log().len(),
+            before_len,
+            "neither tier appends anything when the deficit is already met"
+        );
+    }
+
+    #[test]
+    fn explicit_prune_strategy_never_summarizes() {
+        let mut sink = summarizable_log(12, vec![]);
+        let clock = FixedClock::new(10_000);
+        let cfg = session_config(None, 100);
+        let ctx = sink.context().unwrap();
+        let mut breaker = SummaryBreaker::new();
+        let Cut::Chosen {
+            summarizable,
+            prunable,
+        } = choose_cut(&ctx, &[])
+        else {
+            panic!("expected a real cut over 12 steps");
+        };
+
+        let provider = RequestCapturingProvider::once(vec![]);
+
+        let outcome = run_tiers(
+            &mut sink,
+            &clock,
+            &provider,
+            &cfg,
+            &mut breaker,
+            &ctx,
+            ResolvedPass {
+                prunable,
+                summarizable,
+                deficit_bytes: u64::MAX,
+                strategy: Some(CompactionStrategy::Prune),
+                tokens: TokenHistory::default(),
+            },
+        )
+        .unwrap();
+
+        assert!(
+            provider.captured_bodies().is_empty(),
+            "an explicit Prune strategy must never call the summarizer, even though tier 1 \
+             alone never reaches a u64::MAX deficit"
+        );
+        assert_eq!(
+            outcome,
+            CompactionOutcome::NothingToDo,
+            "this fixture has no Lane::Results content, so tier 1 itself reclaims nothing"
+        );
+    }
+
+    // --- the `after` hook (compaction.md §8.1, compaction-plan.md Task 8) -----------------
+
+    /// Records every `after` call and, on each one, appends a `UserMessage` at `at`/
+    /// `first_free_slot` — the shape a real re-injection hook takes (todo's, skills') — tagged
+    /// with this call's 1-based ordinal so a test can tell which re-injection survived a later
+    /// pass's shadow.
+    struct RecordingHooks {
+        calls: Vec<(StepId, u16)>,
+    }
+
+    impl RecordingHooks {
+        fn new() -> Self {
+            Self { calls: Vec::new() }
+        }
+    }
+
+    impl CompactionHooks for RecordingHooks {
+        fn after(
+            &mut self,
+            sink: &mut dyn EventSink,
+            clock: &dyn Clock,
+            _outcome: &CompactionOutcome,
+            at: StepId,
+            first_free_slot: u16,
+        ) -> Result<u16, SinkError> {
+            self.calls.push((at, first_free_slot));
+            sink.append(
+                clock.now(),
+                EventBody::Surface(SurfaceEvent::UserMessage(UserMessage {
+                    step: at,
+                    slot: first_free_slot,
+                    origin: UserOrigin::Synthetic,
+                    content: vec![ContentBlock::text(format!(
+                        "reinjection-{}",
+                        self.calls.len()
+                    ))],
+                })),
+            )?;
+            Ok(first_free_slot + 1)
+        }
+    }
+
+    #[test]
+    fn after_hook_fires_exactly_once_with_at_strictly_greater_than_last_step() {
+        let mut sink = summarizable_log(12, vec![]);
+        let clock = FixedClock::new(10_000);
+        let cfg = session_config(None, 100);
+        let mut breaker = SummaryBreaker::new();
+        let mut hooks = RecordingHooks::new();
+
+        let outcome = pass(
+            &mut sink,
+            &clock,
+            &RequestCapturingProvider::once(vec![
+                text_block_event("short"),
+                finished_event(StopReason::EndTurn, None),
+            ]),
+            &cfg,
+            &mut hooks,
+            &mut breaker,
+            &[],
+            PassRequest::Maximal(TokenHistory::default()),
+        )
+        .unwrap();
+
+        let range = match outcome {
+            CompactionOutcome::Compacted { range, .. } => range,
+            other => panic!("expected Compacted, got {other:?}"),
+        };
+
+        assert_eq!(hooks.calls.len(), 1, "the hook must fire exactly once");
+        let (at, first_free_slot) = hooks.calls[0];
+        assert!(
+            at > range.last_step(),
+            "at ({at:?}) must be strictly greater than range.last_step() ({:?})",
+            range.last_step()
+        );
+        assert_eq!(first_free_slot, 0, "nothing occupied Prelude at `at` yet");
+
+        // The re-injection must survive `project()` after the shadow — it lands outside the
+        // shadowed range, so it is never subject to `AppendError::AppendIntoShadowedRange`.
+        let after_ctx = sink.context().unwrap();
+        let reinjected = after_ctx.nodes().iter().find(|node| {
+            node.key()
+                == SurfaceKey::Node {
+                    step: at,
+                    lane: Lane::Prelude,
+                    slot: first_free_slot,
+                }
+        });
+        let node = reinjected.expect("the re-injected UserMessage must be a live node");
+        assert!(!node.shadowed());
+        match node.body() {
+            NodeBody::User { content } => {
+                assert_eq!(content, &vec![ContentBlock::text("reinjection-1")]);
+            }
+            other => panic!("expected a User node, got {other:?}"),
+        }
+    }
+
+    /// compaction.md §8.1's theorem: pass *n+1*'s range begins at exactly re-injection *n*'s
+    /// step, so re-injection *n* is swallowed by pass *n+1*'s own shadow — `project()` never
+    /// carries more than one live re-injection. Proven directly with two EXPLICIT ranges
+    /// (`PassRequest::Explicit`) rather than fought out of `choose_cut`'s own step-count floor,
+    /// since the theorem is about the RELATIONSHIP between a re-injection's step and the next
+    /// pass's `first_live`, not about the preventive trigger's own arithmetic.
+    #[test]
+    fn two_passes_leave_exactly_one_live_reinjection() {
+        let mut sink = summarizable_log(6, vec![]);
+        let clock = FixedClock::new(10_000);
+        let cfg = session_config(None, 100);
+        let mut breaker = SummaryBreaker::new();
+        let mut hooks = RecordingHooks::new();
+
+        // Pass 1: summarize steps 0..=1. The hook re-injects at step 2 (the step immediately
+        // after `range.last_step()`), slot 0 — re-injection 1.
+        let range1 = SurfaceRange::new(StepId::new(0, 0), StepId::new(0, 1)).unwrap();
+        let outcome1 = pass(
+            &mut sink,
+            &clock,
+            &RequestCapturingProvider::once(vec![
+                text_block_event("summary one"),
+                finished_event(StopReason::EndTurn, None),
+            ]),
+            &cfg,
+            &mut hooks,
+            &mut breaker,
+            &[],
+            PassRequest::Explicit {
+                range: range1,
+                strategy: Some(CompactionStrategy::Summarize),
+                tokens: TokenHistory::default(),
+            },
+        )
+        .unwrap();
+        assert!(matches!(outcome1, CompactionOutcome::Compacted { .. }));
+        assert_eq!(hooks.calls.len(), 1);
+        let (at1, _) = hooks.calls[0];
+        assert_eq!(
+            at1,
+            StepId::new(0, 2),
+            "the step right after range1.last_step()"
+        );
+
+        // Pass 2: an explicit range that BEGINS AT exactly re-injection 1's step (step 2) —
+        // the theorem's own premise — through step 3. This range covers everything re-injection
+        // 1 occupies, so pass 2's own `Replace` swallows it.
+        let range2 = SurfaceRange::new(StepId::new(0, 2), StepId::new(0, 3)).unwrap();
+        let outcome2 = pass(
+            &mut sink,
+            &clock,
+            &RequestCapturingProvider::once(vec![
+                text_block_event("summary two"),
+                finished_event(StopReason::EndTurn, None),
+            ]),
+            &cfg,
+            &mut hooks,
+            &mut breaker,
+            &[],
+            PassRequest::Explicit {
+                range: range2,
+                strategy: Some(CompactionStrategy::Summarize),
+                tokens: TokenHistory::default(),
+            },
+        )
+        .unwrap();
+        assert!(matches!(outcome2, CompactionOutcome::Compacted { .. }));
+        assert_eq!(
+            hooks.calls.len(),
+            2,
+            "the hook fires once per completed pass"
+        );
+        let (at2, _) = hooks.calls[1];
+        assert_eq!(
+            at2,
+            StepId::new(0, 4),
+            "the step right after range2.last_step()"
+        );
+
+        // `project()` after both passes carries EXACTLY ONE live UserMessage whose content is a
+        // re-injection tag — re-injection 1 was swallowed by pass 2's own `Replace`, so only
+        // re-injection 2 survives.
+        let final_ctx = sink.context().unwrap();
+        let reinjections: Vec<&str> = final_ctx
+            .nodes()
+            .iter()
+            .filter_map(|node| match node.body() {
+                NodeBody::User { content } => content.iter().find_map(|block| match block {
+                    ContentBlock::Text { text } if text.starts_with("reinjection-") => {
+                        Some(text.as_str())
+                    }
+                    _ => None,
+                }),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            reinjections,
+            vec!["reinjection-2"],
+            "exactly one live re-injection must survive — the first was swallowed by pass 2"
         );
     }
 }

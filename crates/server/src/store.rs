@@ -27,7 +27,7 @@ use rusqlite::{Connection, OpenFlags, params, params_from_iter, types::Value};
 use hephaestus_events::{
     AppendError, BlobBytes, BlobHash, BlobSource, Event, EventBody, EventLog, EventRow,
     JournalEvent, LogViolation, ModelContext, ParentLink, Seq, SessionEndReason, SessionId, StepId,
-    Timestamp, TurnId,
+    SurfaceRange, SystemPrompt, Timestamp, TurnId,
 };
 use hephaestus_protocol::{EventDraft, HiddenFilter, RepairAction, SessionSummary};
 
@@ -1445,6 +1445,24 @@ impl SessionStore {
     pub fn context(&self, session: &SessionId) -> Result<ModelContext, StoreError> {
         let loaded = self.loaded(session)?;
         Ok(hephaestus_events::project(&loaded.log))
+    }
+
+    /// The narrowed projection compaction's tier 2 shapes its summarization request from
+    /// (compaction.md §4.5, compaction-plan.md Task 7). Calls `events::project_for_summary` —
+    /// the second and only other way to obtain a `ModelContext` (Global Constraint 20) — never
+    /// a raw event read, exactly like [`Self::context`] above.
+    pub fn summary_context(
+        &self,
+        session: &SessionId,
+        range: SurfaceRange,
+        prompt: SystemPrompt,
+    ) -> Result<ModelContext, StoreError> {
+        let loaded = self.loaded(session)?;
+        Ok(hephaestus_events::project_for_summary(
+            &loaded.log,
+            range,
+            prompt,
+        ))
     }
 
     /// Exports a session's log as JSONL (docs/design.md 3.1) and returns the number of events
