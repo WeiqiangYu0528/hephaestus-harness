@@ -305,7 +305,8 @@ fn send_request(ws: &mut WebSocket<TcpStream>, id: u64, request: Request) {
         request,
     };
     let text = serde_json::to_string(&message).expect("ClientMessage always serializes");
-    ws.send(Message::text(text)).expect("send the request frame");
+    ws.send(Message::text(text))
+        .expect("send the request frame");
 }
 
 /// Sends `text` verbatim as a WebSocket text frame — for lines `Request` has no variant to
@@ -339,7 +340,9 @@ enum Frame {
 fn read_frame(ws: &mut WebSocket<TcpStream>) -> Frame {
     match read_one_message(ws) {
         ServerMessage::Response(r) => Frame::Response {
-            id: r.id.expect("this suite never sends a request that could lose its id"),
+            id: r
+                .id
+                .expect("this suite never sends a request that could lose its id"),
             outcome: r.outcome,
         },
         ServerMessage::Notification(n) => Frame::Notification(n.notification),
@@ -357,10 +360,9 @@ fn call(ws: &mut WebSocket<TcpStream>, id: u64, request: Request) -> Response {
     send_request(ws, id, request);
     loop {
         match read_frame(ws) {
-            Frame::Response {
-                id: got,
-                outcome,
-            } if got == RequestId::Number(id) => return expect_result(outcome),
+            Frame::Response { id: got, outcome } if got == RequestId::Number(id) => {
+                return expect_result(outcome);
+            }
             Frame::Response { .. } | Frame::Notification(_) => continue,
         }
     }
@@ -444,9 +446,16 @@ fn empty_plan() -> serde_json::Value {
 fn the_listening_line_is_printed_once_before_accepting_and_names_the_accepting_port() {
     let daemon = Daemon::spawn(Mode::Plan(&empty_plan()));
 
-    assert_eq!(daemon.secret_hex.len(), 64, "secret must be 64 hex characters");
+    assert_eq!(
+        daemon.secret_hex.len(),
+        64,
+        "secret must be 64 hex characters"
+    );
     assert!(
-        daemon.secret_hex.chars().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()),
+        daemon
+            .secret_hex
+            .chars()
+            .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()),
         "secret must be lowercase hex: {}",
         daemon.secret_hex
     );
@@ -578,7 +587,10 @@ fn a_scripted_date_turn_produces_a_real_approval_request_and_runs_after_allow_on
             Frame::Response { .. } | Frame::Notification(_) => continue,
         }
     }
-    assert!(approval_id.is_some(), "the date call must have provoked an approval/request");
+    assert!(
+        approval_id.is_some(),
+        "the date call must have provoked an approval/request"
+    );
     match turn_reason.expect("loop only exits once this is Some") {
         Response::TurnSubmitted { reason, .. } => {
             assert_eq!(
@@ -716,7 +728,10 @@ fn protocol_version_override_changes_only_what_initialize_reports() {
 
     let overridden = Daemon::spawn_with_extra_args(
         Mode::Echo,
-        &[std::ffi::OsStr::new("--protocol-version"), std::ffi::OsStr::new("999")],
+        &[
+            std::ffi::OsStr::new("--protocol-version"),
+            std::ffi::OsStr::new("999"),
+        ],
     );
     let mut overridden_ws = connect_ws(&overridden);
     // The client still claims the REAL protocol version: the override changes only what a

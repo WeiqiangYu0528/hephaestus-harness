@@ -34,11 +34,11 @@ use std::any::TypeId;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 
-use ts_rs::{Config, TypeVisitor, TS};
+use ts_rs::{Config, TS, TypeVisitor};
 
 use hephaestus_events::{ContentBlock, Delta, JournalEvent, ShadowOp, SurfaceEvent, ToolOutcome};
 use hephaestus_protocol::{
-    ClientMessage, ErrorData, Notification, Request, Response, ServerMessage, PROTOCOL_VERSION,
+    ClientMessage, ErrorData, Notification, PROTOCOL_VERSION, Request, Response, ServerMessage,
 };
 
 /// The exact regeneration command every failure message below names verbatim (spec §3.2).
@@ -82,10 +82,7 @@ fn collect_closure<T: TS + 'static + ?Sized>(
             )
         });
         let body = <T as TS>::export_to_string(cfg).unwrap_or_else(|e| {
-            panic!(
-                "ts-rs failed to render {}: {e}",
-                std::any::type_name::<T>()
-            )
+            panic!("ts-rs failed to render {}: {e}", std::any::type_name::<T>())
         });
         files.insert(filename.to_owned(), format!("{GENERATED_HEADER}{body}"));
     }
@@ -254,8 +251,7 @@ fn generated_bindings_match_committed_directory() {
 
     if std::env::var("HEPH_UPDATE_TS_BINDINGS").as_deref() == Ok("1") {
         let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir)
-            .unwrap_or_else(|e| panic!("creating {}: {e}", dir.display()));
+        std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("creating {}: {e}", dir.display()));
         for (name, contents) in &expected {
             std::fs::write(dir.join(name), contents)
                 .unwrap_or_else(|e| panic!("writing {name}: {e}"));
@@ -444,8 +440,10 @@ fn kinds_ts_method_lists_match_rust_constants() {
     assert_eq!(actual_requests, expected_requests);
 
     let actual_notifications = extract_string_array(&rendered, "NOTIFICATION_METHODS");
-    let expected_notifications: Vec<String> =
-        Notification::METHODS.iter().map(|s| s.to_string()).collect();
+    let expected_notifications: Vec<String> = Notification::METHODS
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
     assert_eq!(actual_notifications, expected_notifications);
 }
 

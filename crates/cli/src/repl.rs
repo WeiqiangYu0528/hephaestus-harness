@@ -65,7 +65,11 @@ pub fn handshake<R: BufRead, W: Write>(
             // Same reasoning, extended to `build_id` (batch G3, maintainer ruling 2026-08-30):
             // this crate serves no web bundle and reads this field for nothing, but the REPL
             // pins every field the handshake carries regardless.
-            let _ = writeln!(output, "build_id: {}", build_id.as_deref().unwrap_or("none"));
+            let _ = writeln!(
+                output,
+                "build_id: {}",
+                build_id.as_deref().unwrap_or("none")
+            );
             let _ = write!(output, "{}", render::render_capabilities(&capabilities));
             if !capabilities.serves(Capability::TurnExecution) {
                 let _ = writeln!(

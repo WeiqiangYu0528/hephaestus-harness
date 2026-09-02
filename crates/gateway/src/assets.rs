@@ -1285,7 +1285,10 @@ mod tests {
         let dir = scratch_dir("present");
         std::fs::write(dir.join("build-id"), b"abc123-dirty.deadbeef\n").expect("write build-id");
 
-        assert_eq!(build_id(Some(&dir)), Some("abc123-dirty.deadbeef".to_string()));
+        assert_eq!(
+            build_id(Some(&dir)),
+            Some("abc123-dirty.deadbeef".to_string())
+        );
 
         std::fs::remove_dir_all(&dir).ok();
     }

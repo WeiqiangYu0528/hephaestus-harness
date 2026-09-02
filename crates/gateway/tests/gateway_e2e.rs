@@ -1086,7 +1086,12 @@ fn base64_encode(bytes: &[u8]) -> String {
 /// (`Carrier::Bearer`, spec §6.4, the exact one `/healthz` already uses and
 /// `web/src/runtime/blobs.ts` already sends). Deliberately separate from [`http_get`], which
 /// carries no `Authorization` header at all and always uses the good `Host`.
-fn http_get_with_bearer(addr: SocketAddr, path: &str, host: &str, secret_hex: Option<&str>) -> Vec<u8> {
+fn http_get_with_bearer(
+    addr: SocketAddr,
+    path: &str,
+    host: &str,
+    secret_hex: Option<&str>,
+) -> Vec<u8> {
     let mut request = format!("GET {path} HTTP/1.1\r\nHost: {host}\r\n");
     if let Some(hex) = secret_hex {
         request.push_str(&format!("Authorization: Bearer {hex}\r\n"));
@@ -1096,7 +1101,12 @@ fn http_get_with_bearer(addr: SocketAddr, path: &str, host: &str, secret_hex: Op
 }
 
 /// A raw HTTP/1.1 `HEAD` request, otherwise identical to [`http_get_with_bearer`].
-fn http_head_with_bearer(addr: SocketAddr, path: &str, host: &str, secret_hex: Option<&str>) -> Vec<u8> {
+fn http_head_with_bearer(
+    addr: SocketAddr,
+    path: &str,
+    host: &str,
+    secret_hex: Option<&str>,
+) -> Vec<u8> {
     let mut request = format!("HEAD {path} HTTP/1.1\r\nHost: {host}\r\n");
     if let Some(hex) = secret_hex {
         request.push_str(&format!("Authorization: Bearer {hex}\r\n"));
@@ -1232,5 +1242,8 @@ fn blob_route_over_a_real_socket() {
     // step 4 runs before routing, so `/blob/{hash}` gets no exemption `/rpc`/`/healthz` do
     // not also get).
     let response = http_get_with_bearer(daemon.addr, &path, "evil.com", Some(&secret_hex));
-    assert_eq!(response, FORBIDDEN_RESPONSE, "Host: evil.com must be refused");
+    assert_eq!(
+        response, FORBIDDEN_RESPONSE,
+        "Host: evil.com must be refused"
+    );
 }

@@ -1454,7 +1454,10 @@ fn daemon_death_mid_session_eofs_the_attach_transport() {
     };
     let (ready_line, _reader) =
         read_ready_line_or_panic(stdout, gateway_config::DAEMON_START_TIMEOUT);
-    assert!(ready_line.starts_with(DAEMON_READY_PREFIX), "{ready_line:?}");
+    assert!(
+        ready_line.starts_with(DAEMON_READY_PREFIX),
+        "{ready_line:?}"
+    );
 
     let record = read_registry_record(&state_dir, &cwd);
     let secret = Secret::from_registry_hex(&record.secret).expect("registry secret decodes");
@@ -1523,7 +1526,10 @@ fn bare_hephaestus_refuses_a_protocol_version_mismatch_before_connecting() {
     };
     let (ready_line, _reader) =
         read_ready_line_or_panic(stdout, gateway_config::DAEMON_START_TIMEOUT);
-    assert!(ready_line.starts_with(DAEMON_READY_PREFIX), "{ready_line:?}");
+    assert!(
+        ready_line.starts_with(DAEMON_READY_PREFIX),
+        "{ready_line:?}"
+    );
 
     let mut record = read_registry_record(&state_dir, &cwd);
     let real_protocol_version = record.protocol_version;
@@ -1700,7 +1706,10 @@ fn bare_hephaestus_refuses_a_foreign_record_colliding_key_different_cwd() {
         String::from_utf8_lossy(&output.stderr)
     );
     let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(stderr.contains(&their_cwd), "must name the foreign cwd: {stderr}");
+    assert!(
+        stderr.contains(&their_cwd),
+        "must name the foreign cwd: {stderr}"
+    );
     assert!(
         stderr.contains(&ours.to_string_lossy().into_owned()),
         "must name our own cwd too: {stderr}"
