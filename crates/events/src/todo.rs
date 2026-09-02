@@ -12,6 +12,7 @@
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
+use crate::content::ContentBlock;
 use crate::journal::JournalEvent;
 use crate::log::EventLog;
 
@@ -203,6 +204,29 @@ pub fn latest_todo_list(log: &EventLog) -> Option<&Vec<TodoItem>> {
         }
     }
     None
+}
+
+/// The one `UserMessage` a compaction appends so the model does not lose its own plan
+/// (docs/design/todo.md §5). `None` when there is nothing live to restate — no list, an empty
+/// list, or every item done or cancelled (§5.3's table, which is `todo_list_is_live`).
+///
+/// This function does NOT append. `ServerCompactionHooks::after` (crates/server) owns *when*
+/// and owns the `UserMessage` it builds around this; this owns *what* (docs/design/todo.md
+/// §5.4). No `UserOrigin` is chosen here — the caller builds the `UserMessage` and must use
+/// `UserOrigin::Synthetic` (todo.md §5.2).
+///
+/// Body: `latest_todo_list(log)`, filtered through `todo_list_is_live`, rendered as
+/// `TODO_REINJECTION_HEADER` + `"\n"` + `render_todo_list(..)` — the exact same bytes the
+/// tool's own echo produced (Global Constraint 18, docs/plans/todo-plan.md: `render_todo_list`
+/// is the only place a todo list becomes text for the model) — wrapped in exactly one
+/// `ContentBlock::Text`.
+pub fn todo_reinjection(log: &EventLog) -> Option<Vec<ContentBlock>> {
+    let todos = latest_todo_list(log)?;
+    if !todo_list_is_live(todos) {
+        return None;
+    }
+    let text = format!("{TODO_REINJECTION_HEADER}\n{}", render_todo_list(todos));
+    Some(vec![ContentBlock::Text { text }])
 }
 
 #[cfg(test)]

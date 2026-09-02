@@ -28,7 +28,16 @@ use crate::sink::{Clock, EventSink, SinkError};
 /// the step-2 `Seq` again when the body was oversized but the side-car preview file at step 4
 /// could not be written (design §7's amendment: that write is non-fatal, since the full result
 /// is already durable in the log by step 2; the degradation is logged as
-/// `RecoveryApplied { FallBack }`, never as a `SinkError`).
+/// `RecoveryApplied { FallBack }`, never as a `SinkError`). **When `tool.journal_mirror` returns
+/// `Some` (docs/design/todo.md §4.4, todo-plan.md Task 4), step 2 mints TWO `Seq`s in one
+/// `append_batch` instead of appending once — the `ToolResult`'s and, immediately after it, the
+/// mirror's. The `Seq` steps 3-7 measure and (if evicted) supersede is always the `ToolResult`'s,
+/// the first of the two, never the mirror's — so `evict_if_oversized` still targets the same
+/// node it always has, and the contract above is otherwise unchanged: this function's own return
+/// value is still "whichever event was appended last", which for a mirrored call under the
+/// threshold is that same `ToolResult` `Seq` (the mirror sits beside it, not after it in the
+/// steps this return value tracks), and for a mirrored call that gets evicted is still the
+/// `Shadow`'s `Seq` at step 7, exactly as for an unmirrored call.**
 // The eight parameters are the plan's own signature (core-crate-plan.md Task 5), reproducing
 // tools spec §7 verbatim: each is a distinct seam (sink, clock, fs) or fact (cfg, tool, call,
 // step, result) the sequence needs, not an accretion to trim.
@@ -46,10 +55,20 @@ pub fn record_result(
     // Step 1 (tools §2): map into the outcome vocabulary. `outcome()` keeps only `body` and
     // discards `eviction_hint` (tool.rs's own doc on `outcome()`), so the hint must be read off
     // `result` before it is consumed here — step 6 is the only place that still needs it.
+    //
+    // The journal mirror (docs/design/todo.md §4.4, todo-plan.md Task 4) is read off the same
+    // `Ok` branch for the identical reason: `Tool::journal_mirror` takes `&ToolOutput`, which
+    // exists only here, before `outcome()` consumes `result` below. `core` never names `todo`
+    // (Global Constraint 9) — this calls a generic `&dyn Tool` method that every tool but `Todo`
+    // takes the `None` default for.
     let hint = result
         .as_ref()
         .ok()
         .and_then(|output| output.eviction_hint.clone());
+    let mirror = result
+        .as_ref()
+        .ok()
+        .and_then(|output| tool.journal_mirror(&call.args, output, &call.id));
     let tool_outcome = outcome(result);
 
     // Step 2 (events §3.1): append the FULL ToolResult — the entire body, never truncated —
@@ -62,10 +81,34 @@ pub fn record_result(
         slot: call.slot,
         outcome: tool_outcome,
     };
-    let seq = sink.append(
-        clock.now(),
-        EventBody::Surface(SurfaceEvent::ToolResult(tool_result.clone())),
-    )?;
+    let seq = match mirror {
+        // todo.md §4.4: the mirror rides the SAME `append_batch` as the `ToolResult` — never
+        // two separate `append`s — so the log can never hold an echo without its mirror (or a
+        // mirror without its echo). `EventSink::append_batch` is "ALL OR NOTHING" on
+        // `SinkError::Invariant` (`crate::sink::EventSink`'s own doc), which is what makes that
+        // pairing true of the durable log rather than merely of the happy path. The returned
+        // `Seq` is the `ToolResult`'s — the first draft — never the mirror's.
+        Some(mirror_event) => {
+            let drafts = [
+                (
+                    clock.now(),
+                    EventBody::Surface(SurfaceEvent::ToolResult(tool_result.clone())),
+                ),
+                (clock.now(), EventBody::Journal(mirror_event)),
+            ];
+            let seqs = sink.append_batch(&drafts)?;
+            *seqs
+                .first()
+                .expect("append_batch with two drafts mints two seqs or returns Err")
+        }
+        // Every other tool (Global Constraint 9's six, and any future tool that does not
+        // override `journal_mirror`): the existing single-`append` path, unchanged byte for
+        // byte.
+        None => sink.append(
+            clock.now(),
+            EventBody::Surface(SurfaceEvent::ToolResult(tool_result.clone())),
+        )?,
+    };
 
     evict_if_oversized(
         sink,
@@ -379,6 +422,17 @@ mod tests {
             slot,
             name: name.to_string(),
             args: serde_json::json!({}),
+        }
+    }
+
+    /// Same as [`call_ref`], with caller-supplied `args` — the mirror-tests below (todo-plan.md
+    /// Task 4) need a real `todos` payload for `Tool::journal_mirror` to re-parse.
+    fn call_ref_with_args(id: &str, slot: u16, name: &str, args: serde_json::Value) -> ToolCallRef {
+        ToolCallRef {
+            id: ToolCallId::new(id),
+            slot,
+            name: name.to_string(),
+            args,
         }
     }
 
@@ -989,5 +1043,430 @@ mod tests {
             }
             other => panic!("expected a ToolResult node, got {other:?}"),
         }
+    }
+
+    // ---- todo mirror (todo-plan.md Task 4, docs/design/todo.md §4.3, §4.4) ----
+
+    /// A `ToolContext` over a real temp directory and real `FsOperations`/`ExecOperations` —
+    /// `Todo::execute` never touches either, but `ToolContext`'s shape requires both fields
+    /// regardless (the same reason `step.rs`'s own `tool_context` fixture wires real ones
+    /// rather than stubs).
+    fn todo_context<'a>(
+        dir: &'a Path,
+        fs: &'a hephaestus_tools::LocalFsOperations,
+        exec: &'a hephaestus_tools::LocalExecOperations,
+    ) -> ToolContext<'a> {
+        ToolContext {
+            cwd: dir,
+            fs,
+            exec,
+            exec_timeout: std::time::Duration::from_secs(5),
+        }
+    }
+
+    #[test]
+    fn a_todo_call_appends_one_tool_result_and_one_todo_updated_adjacent_with_the_same_list() {
+        let mut sink = sink_with_preamble();
+        let clock = FixedClock::new(0);
+        let dir = TempDir::new("todo-mirror");
+        let fs = hephaestus_tools::LocalFsOperations;
+        let exec = hephaestus_tools::LocalExecOperations::new().unwrap();
+        let cfg = session_config(dir.path(), &dir.path().join("evicted"));
+        let ctx = todo_context(dir.path(), &fs, &exec);
+
+        let args = serde_json::json!({
+            "todos": [
+                {"content": "write tests", "status": "pending"},
+                {"content": "implement", "status": "in_progress"},
+            ]
+        });
+        let call = call_ref_with_args("t1", 0, "todo", args.clone());
+        let step = StepId::new(0, 0);
+        dispatch(&mut sink, &clock, &call, step);
+
+        let tools = hephaestus_tools::catalog();
+        let todo_tool =
+            hephaestus_tools::find(&tools, "todo").expect("todo must be in the catalog");
+        let output = todo_tool.execute(&ctx, args.clone()).unwrap();
+
+        let seq = record_result(
+            &mut sink,
+            &clock,
+            &fs,
+            &cfg,
+            todo_tool,
+            &call,
+            step,
+            Ok(output),
+        )
+        .unwrap();
+
+        assert_eq!(
+            sink.log().len(),
+            4,
+            "the Preamble, the dispatch, the ToolResult, and the TodoUpdated — nothing else"
+        );
+        assert_eq!(
+            sink.log().events()[2].seq,
+            seq,
+            "record_result must return the ToolResult's Seq, not the mirror's"
+        );
+        match (&sink.log().events()[2].body, &sink.log().events()[3].body) {
+            (
+                EventBody::Surface(SurfaceEvent::ToolResult(r)),
+                EventBody::Journal(JournalEvent::TodoUpdated {
+                    call: mirrored_call,
+                    todos,
+                }),
+            ) => {
+                assert_eq!(
+                    *mirrored_call, call.id,
+                    "the mirror must name the same call as the ToolResult beside it"
+                );
+                match &r.outcome {
+                    ToolOutcome::Ok { content } => {
+                        assert_eq!(
+                            hephaestus_events::render_todo_list(todos),
+                            joined_text(content),
+                            "the mirror's list, re-rendered, must equal the ToolResult's echo \
+                             byte for byte"
+                        );
+                    }
+                    other => panic!("expected Ok, got {other:?}"),
+                }
+            }
+            other => panic!(
+                "expected the ToolResult immediately followed by the TodoUpdated mirror, got \
+                 {other:?}"
+            ),
+        }
+    }
+
+    #[test]
+    fn a_todo_call_that_fails_validation_appends_a_failed_result_and_no_mirror() {
+        let mut sink = sink_with_preamble();
+        let clock = FixedClock::new(0);
+        let dir = TempDir::new("todo-rejected");
+        let fs = hephaestus_tools::LocalFsOperations;
+        let exec = hephaestus_tools::LocalExecOperations::new().unwrap();
+        let cfg = session_config(dir.path(), &dir.path().join("evicted"));
+        let ctx = todo_context(dir.path(), &fs, &exec);
+
+        // "todos" is not an array — Task 2's parser rejects this before ever accepting a list.
+        let args = serde_json::json!({ "todos": "not an array" });
+        let call = call_ref_with_args("t1", 0, "todo", args.clone());
+        let step = StepId::new(0, 0);
+        dispatch(&mut sink, &clock, &call, step);
+
+        let tools = hephaestus_tools::catalog();
+        let todo_tool =
+            hephaestus_tools::find(&tools, "todo").expect("todo must be in the catalog");
+        let result = todo_tool.execute(&ctx, args);
+        assert!(
+            result.is_err(),
+            "malformed args must be rejected by execute()"
+        );
+
+        record_result(&mut sink, &clock, &fs, &cfg, todo_tool, &call, step, result).unwrap();
+
+        assert_eq!(
+            sink.log().len(),
+            3,
+            "the Preamble, the dispatch, and the ToolResult{{Failed}} — no TodoUpdated"
+        );
+        match &sink.log().events()[2].body {
+            EventBody::Surface(SurfaceEvent::ToolResult(r)) => {
+                assert!(
+                    matches!(r.outcome, ToolOutcome::Failed { .. }),
+                    "a rejected call must still produce a Failed ToolResult: {:?}",
+                    r.outcome
+                );
+            }
+            other => panic!("expected ToolResult, got {other:?}"),
+        }
+        assert!(
+            !sink.log().events().iter().any(|e| matches!(
+                &e.body,
+                EventBody::Journal(JournalEvent::TodoUpdated { .. })
+            )),
+            "todo.md §4.3 item 2: a rejected call leaves no mirror in the durable log"
+        );
+    }
+
+    #[test]
+    fn every_other_catalog_tool_appends_no_todo_updated() {
+        // A walk over `catalog()`, not a hand-written tool list (Task 3's own discipline,
+        // carried into Task 4): a future tool appended without overriding `journal_mirror`
+        // is caught here automatically.
+        for tool in hephaestus_tools::catalog() {
+            if tool.name() == "todo" {
+                continue;
+            }
+            let mut sink = sink_with_preamble();
+            let clock = FixedClock::new(0);
+            let dir = TempDir::new(&format!("catalog-no-mirror-{}", tool.name()));
+            let fs = hephaestus_tools::LocalFsOperations;
+            let cfg = session_config(dir.path(), &dir.path().join("evicted"));
+            let call = call_ref("t1", 0, tool.name());
+            let step = StepId::new(0, 0);
+            dispatch(&mut sink, &clock, &call, step);
+
+            record_result(
+                &mut sink,
+                &clock,
+                &fs,
+                &cfg,
+                tool.as_ref(),
+                &call,
+                step,
+                Ok(ToolOutput::plain("stub output")),
+            )
+            .unwrap();
+
+            assert!(
+                !sink.log().events().iter().any(|e| matches!(
+                    &e.body,
+                    EventBody::Journal(JournalEvent::TodoUpdated { .. })
+                )),
+                "{} must append no TodoUpdated (Global Constraint 9 / todo.md §4.4: only `todo` \
+                 overrides journal_mirror)",
+                tool.name()
+            );
+        }
+    }
+
+    /// Global Constraint 8: "every tool call passes the orchestrator gate" — `core::orchestrator`
+    /// is "the single choke point — no `tool.execute` is reachable without a preceding
+    /// `Policy::decide`." Proven here by composing the two real seams `step.rs` composes in
+    /// production — `orchestrator::gate` then, only on `GateOutcome::Proceed`, `tool.execute` and
+    /// `record_result` — around a `Policy` test double that RECORDS what it was asked, rather
+    /// than asserting the wiring by inspection. `AllowlistPolicy::v1` is asserted directly to
+    /// answer `Allow` for `todo`, with zero policy code changed (todo.md §1.4): `decide` allows
+    /// every non-`bash` name unconditionally (`policy.rs`'s own `BASH_TOOL_NAME` gate).
+    #[test]
+    fn a_todo_call_reaches_execute_only_through_the_orchestrator_gate() {
+        use crate::policy::Policy;
+
+        struct RecordingPolicy {
+            inner: crate::policy::AllowlistPolicy,
+            // `Mutex`, not `RefCell`: `Policy: Send + Sync` (policy.rs), so the test double must
+            // satisfy the same bound the trait requires of every real implementor.
+            asked: std::sync::Mutex<Vec<String>>,
+        }
+
+        impl Policy for RecordingPolicy {
+            fn decide(&self, call: &ToolCallRef, cwd: &Path) -> crate::policy::PolicyDecision {
+                self.asked.lock().unwrap().push(call.name.clone());
+                self.inner.decide(call, cwd)
+            }
+        }
+
+        let mut sink = sink_with_preamble();
+        let clock = FixedClock::new(0);
+        let dir = TempDir::new("todo-gate");
+        let fs = hephaestus_tools::LocalFsOperations;
+        let exec = hephaestus_tools::LocalExecOperations::new().unwrap();
+        let cfg = session_config(dir.path(), &dir.path().join("evicted"));
+        let ctx = todo_context(dir.path(), &fs, &exec);
+
+        let args = serde_json::json!({ "todos": [] });
+        let call = call_ref_with_args("t1", 0, "todo", args.clone());
+        let step = StepId::new(0, 0);
+        dispatch(&mut sink, &clock, &call, step);
+
+        // AllowlistPolicy::v1 answers Allow for `todo` with zero policy code changes.
+        assert_eq!(
+            crate::policy::AllowlistPolicy::v1().decide(&call, dir.path()),
+            crate::policy::PolicyDecision::Allow
+        );
+
+        let policy = RecordingPolicy {
+            inner: crate::policy::AllowlistPolicy::v1(),
+            asked: std::sync::Mutex::new(Vec::new()),
+        };
+        let mut approver =
+            crate::approver::RecordingApprover::new(hephaestus_events::ApprovalDecision::AllowOnce);
+
+        let outcome = crate::orchestrator::gate(
+            &mut sink,
+            &clock,
+            &policy,
+            &mut approver,
+            dir.path(),
+            &call,
+            step,
+        )
+        .unwrap();
+        assert_eq!(
+            outcome,
+            crate::orchestrator::GateOutcome::Proceed,
+            "AllowlistPolicy must let an unconditional non-bash call like todo proceed"
+        );
+        assert_eq!(
+            policy.asked.lock().unwrap().as_slice(),
+            &["todo".to_string()],
+            "the gate must have consulted Policy::decide for this call before anything ran"
+        );
+
+        // Only now — exactly the order `step.rs` uses — does the tool actually run.
+        let tools = hephaestus_tools::catalog();
+        let todo_tool =
+            hephaestus_tools::find(&tools, "todo").expect("todo must be in the catalog");
+        let output = todo_tool.execute(&ctx, args.clone()).unwrap();
+        record_result(
+            &mut sink,
+            &clock,
+            &fs,
+            &cfg,
+            todo_tool,
+            &call,
+            step,
+            Ok(output),
+        )
+        .unwrap();
+
+        assert!(
+            sink.log().events().iter().any(|e| matches!(
+                &e.body,
+                EventBody::Journal(JournalEvent::TodoUpdated { .. })
+            )),
+            "the call that passed the gate must have produced a mirror"
+        );
+    }
+
+    /// `append_batch`'s all-or-nothing property (`crate::sink::EventSink`'s own doc), exercised
+    /// at `record_result`'s own call site: `MemorySink::fail_next_with` is "the only way to
+    /// exercise `SinkError::Storage`/`Invariant` before a real store is wired" (`sink.rs`'s own
+    /// doc on that seam) — the same mechanism `sink.rs`'s own `storage_failure_is_distinct_from_
+    /// invariant` test uses, aimed here at the batch `record_result` builds for a mirrored call.
+    #[test]
+    fn a_sink_error_invariant_on_the_mirror_batch_leaves_neither_event_in_the_log() {
+        let mut sink = sink_with_preamble();
+        let clock = FixedClock::new(0);
+        let dir = TempDir::new("todo-batch-invariant");
+        let fs = hephaestus_tools::LocalFsOperations;
+        let exec = hephaestus_tools::LocalExecOperations::new().unwrap();
+        let cfg = session_config(dir.path(), &dir.path().join("evicted"));
+        let ctx = todo_context(dir.path(), &fs, &exec);
+
+        let args = serde_json::json!({ "todos": [{"content": "x", "status": "pending"}] });
+        let call = call_ref_with_args("t1", 0, "todo", args.clone());
+        let step = StepId::new(0, 0);
+        dispatch(&mut sink, &clock, &call, step);
+
+        let tools = hephaestus_tools::catalog();
+        let todo_tool =
+            hephaestus_tools::find(&tools, "todo").expect("todo must be in the catalog");
+        let output = todo_tool.execute(&ctx, args).unwrap();
+
+        let before_len = sink.log().len();
+        let before_next_seq = sink.log().next_seq();
+        sink.fail_next_with(SinkError::Invariant(AppendError::PreambleMissing));
+
+        let err = record_result(
+            &mut sink,
+            &clock,
+            &fs,
+            &cfg,
+            todo_tool,
+            &call,
+            step,
+            Ok(output),
+        )
+        .unwrap_err();
+        assert!(matches!(err, SinkError::Invariant(_)));
+        assert_eq!(
+            sink.log().len(),
+            before_len,
+            "neither the ToolResult nor the TodoUpdated may be durable"
+        );
+        assert_eq!(sink.log().next_seq(), before_next_seq);
+    }
+
+    /// The mirror is appended in the SAME step-2 batch as the `ToolResult`, before the size
+    /// decision (step 3) even runs — so an oversized body must still run the eviction sequence
+    /// correctly, and the mirror must survive it unshadowed: `Shadow` targets a `SurfaceKey`
+    /// (surface events only), and `TodoUpdated` is a `JournalEvent` that occupies no
+    /// `SurfaceKey` at all. `Todo::journal_mirror` re-parses `args`, never `output` (todo.md
+    /// §4.4's own design), so a hand-built oversized `ToolOutput` here still produces a
+    /// legitimate mirror — not something the real caps (`MAX_TODO_RESULT_BYTES`, well under
+    /// `EVICTION_THRESHOLD_BYTES` by design, per `tools/src/tools/todo.rs`'s own doc) could ever
+    /// reach through `Todo::execute` alone.
+    #[test]
+    fn an_oversized_todo_body_still_appends_the_mirror_unshadowed() {
+        let mut sink = sink_with_preamble();
+        let clock = FixedClock::new(0);
+        let dir = TempDir::new("todo-oversized");
+        let fs = hephaestus_tools::LocalFsOperations;
+        let cfg = session_config(dir.path(), &dir.path().join("evicted"));
+
+        let args = serde_json::json!({ "todos": [{"content": "big plan", "status": "pending"}] });
+        let call = call_ref_with_args("t1", 0, "todo", args);
+        let step = StepId::new(0, 0);
+        let key = SurfaceKey::node(step, Lane::Results, call.slot);
+        dispatch(&mut sink, &clock, &call, step);
+
+        let tools = hephaestus_tools::catalog();
+        let todo_tool =
+            hephaestus_tools::find(&tools, "todo").expect("todo must be in the catalog");
+        let oversized_output = ToolOutput::plain(oversized(b't'));
+
+        let seq = record_result(
+            &mut sink,
+            &clock,
+            &fs,
+            &cfg,
+            todo_tool,
+            &call,
+            step,
+            Ok(oversized_output),
+        )
+        .unwrap();
+
+        assert_eq!(
+            sink.log().len(),
+            5,
+            "the Preamble, the dispatch, the ToolResult, the TodoUpdated, then a Shadow"
+        );
+        assert_eq!(
+            sink.log().events()[4].seq,
+            seq,
+            "an evicted call still returns the Shadow's Seq (step 7), mirrored or not — the \
+             mirror only changes how step 2 got its ToolResult Seq, not this contract"
+        );
+
+        match &sink.log().events()[3].body {
+            EventBody::Journal(JournalEvent::TodoUpdated { todos, .. }) => {
+                assert_eq!(
+                    todos.len(),
+                    1,
+                    "the mirror must carry the accepted list, unaffected by the oversized body"
+                );
+            }
+            other => panic!("expected TodoUpdated, got {other:?}"),
+        }
+
+        match &sink.log().events()[4].body {
+            EventBody::Surface(SurfaceEvent::Shadow(shadow)) => {
+                assert_eq!(
+                    shadow.op,
+                    ShadowOp::Supersede { target: key },
+                    "Shadow must target only the ToolResult's SurfaceKey"
+                );
+            }
+            other => panic!("expected Shadow, got {other:?}"),
+        }
+
+        // The mirror is a JournalEvent and occupies no SurfaceKey — nothing about `Shadow`
+        // could ever reach it. Confirmed structurally: `project()` ignores every JournalEvent
+        // (Global Constraint 7), so the mirror contributes no node for a Shadow to target in the
+        // first place, and the log-level check above already shows it survived untouched.
+        let context = sink.context().unwrap();
+        assert_eq!(
+            context.nodes().iter().filter(|n| n.key() == key).count(),
+            1,
+            "exactly one node occupies the ToolResult's key, evicted but otherwise untouched by \
+             the mirror riding beside it"
+        );
     }
 }

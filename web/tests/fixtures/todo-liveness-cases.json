@@ -1,0 +1,39 @@
+[
+  {
+    "name": "empty",
+    "todos": [],
+    "expected": false
+  },
+  {
+    "name": "all_completed",
+    "todos": [
+      { "content": "a", "status": "completed" },
+      { "content": "b", "status": "completed" }
+    ],
+    "expected": false
+  },
+  {
+    "name": "all_cancelled",
+    "todos": [
+      { "content": "a", "status": "cancelled" },
+      { "content": "b", "status": "cancelled" }
+    ],
+    "expected": false
+  },
+  {
+    "name": "mixed_done",
+    "todos": [
+      { "content": "a", "status": "completed" },
+      { "content": "b", "status": "cancelled" }
+    ],
+    "expected": false
+  },
+  {
+    "name": "one_pending",
+    "todos": [
+      { "content": "a", "status": "completed" },
+      { "content": "b", "status": "pending" }
+    ],
+    "expected": true
+  }
+]

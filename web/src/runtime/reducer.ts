@@ -44,6 +44,7 @@ import type { RpcError } from "../wire/generated/RpcError";
 import type { Seq } from "../wire/generated/Seq";
 import type { SessionId } from "../wire/generated/SessionId";
 import type { SessionSummary } from "../wire/generated/SessionSummary";
+import type { TodoItem } from "../wire/generated/TodoItem";
 import type { TurnEndReason } from "../wire/generated/TurnEndReason";
 import type { TurnId } from "../wire/generated/TurnId";
 
@@ -288,6 +289,17 @@ export interface AppState {
    * fetch is free to retry. Never reset on a session switch: the key already carries the
    * session, so a different session's entries can never collide with it. */
   readonly diffs: ReadonlyMap<string, DiffFetchState>;
+  /** todo-plan.md Task 7 (docs/design/todo.md §6.2): the newest accepted todo list for the
+   * ACTIVE session, derived from the event stream the same way {@link AppState.tokens} is --
+   * the newest `JournalEvent::TodoUpdated` mirror this reducer has seen, and nothing else.
+   * `null` before the first mirror ever arrives, and `null` again the instant a different
+   * session is installed ({@link installSessionForSwitch}), because a stale plan from a session
+   * no longer on screen must not paint the new one's panel (the same reasoning
+   * {@link AppState.lastTurnEndReason}'s own doc gives for the identical reset). No fetch, no
+   * request, no method -- there is none to call (todo.md §6.1): this field exists purely to
+   * mirror the log, exactly like {@link AppState.tokens}. `ui/TodoPanel.tsx` is the one place
+   * this drives a render decision. */
+  readonly todos: readonly TodoItem[] | null;
 }
 
 /** THE single source of truth for "is a turn running right now" (F9 fix): the union of this
@@ -637,6 +649,7 @@ export function initialState(): AppState {
     blobsRequested: new Set(),
     buildStampStale: false,
     diffs: new Map(),
+    todos: null,
   };
 }
 
@@ -730,6 +743,10 @@ function installSessionForSwitch(state: AppState, summary: SessionSummary, model
     lastTurnEndReason: null,
     lastRequestFailed: false,
     tokens: null,
+    // todo-plan.md Task 7 (docs/design/todo.md §6.2): a stale plan from the session just left
+    // must not paint the new one's panel -- same reasoning as `tokens`/`lastTurnEndReason` just
+    // above.
+    todos: null,
     pendingIntent: null,
     // A staged attachment belongs to the composer that staged it, exactly like `pendingIntent`
     // above -- unlike the composer's own TEXT draft (`ui/Composer.tsx`'s own local state,
@@ -1370,6 +1387,7 @@ export function update(state: AppState, event: AppEvent): [AppState, Effect[]] {
       let queuedSubmit = state.queuedSubmit;
       let lastTurnEndReason = state.lastTurnEndReason;
       let tokens = state.tokens;
+      let todos = state.todos;
       let blobsRequested = state.blobsRequested;
       let pendingIntent = state.pendingIntent;
       const drainEffects: Effect[] = [];
@@ -1503,6 +1521,20 @@ export function update(state: AppState, event: AppEvent): [AppState, Effect[]] {
         const before = tokens ?? { input: 0, output: 0 };
         tokens = { input: before.input + sample.input + sample.cache_read + sample.cache_write, output: before.output + sample.output };
       }
+      // todo-plan.md Task 7 (docs/design/todo.md §6.2): the newest mirror wins -- no fetch, no
+      // request, no method (there is none to call). Gated to the ACTIVE session, the same
+      // `event.event.session === state.entry.summary.id` check the `TurnEnded` fan-out guard
+      // above already uses (this file's own precedent for "a stray frame naming a session other
+      // than the one on screen must not touch this tab's state") -- a `todo_updated` for a
+      // session this tab does not have open must never leak into the panel it is showing.
+      if (
+        "journal" in body &&
+        body.journal.type === "todo_updated" &&
+        state.entry.kind === "ready" &&
+        event.event.session === state.entry.summary.id
+      ) {
+        todos = body.journal.todos;
+      }
       return [
         {
           ...state,
@@ -1514,6 +1546,7 @@ export function update(state: AppState, event: AppEvent): [AppState, Effect[]] {
           queuedSubmit,
           lastTurnEndReason,
           tokens,
+          todos,
           blobsRequested,
           pendingIntent,
           appliedCount: state.appliedCount + 1,

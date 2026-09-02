@@ -159,6 +159,47 @@
       ],
       "type": "object"
     }
+  },
+  {
+    "name": "todo",
+    "description": "Write the whole todo list, replacing any previous one. Not a merge: every call must include every item still relevant, in the order they should be read. An empty list clears the plan.",
+    "input_schema": {
+      "additionalProperties": false,
+      "properties": {
+        "todos": {
+          "description": "The complete todo list, written in full — not a delta. Order is the reading order and is preserved verbatim; duplicates are allowed.",
+          "items": {
+            "additionalProperties": false,
+            "properties": {
+              "content": {
+                "description": "The item's text.",
+                "type": "string"
+              },
+              "status": {
+                "description": "The item's state.",
+                "enum": [
+                  "pending",
+                  "in_progress",
+                  "completed",
+                  "cancelled"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "content",
+              "status"
+            ],
+            "type": "object"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "todos"
+      ],
+      "type": "object"
+    }
   }
 ]
 
@@ -177,3 +218,5 @@ bash: Use read, grep, and glob instead of cat, grep, and find: they are cheaper 
 grep: Search file contents by regex instead of shelling out to grep/rg. Use glob to find files by name instead. mode="files" or mode="count" surveys a large match set cheaply before requesting mode="content" for the lines themselves.
 
 glob: Find files by name instead of shelling out to `find`. **/*.ext searches recursively from path (or the working directory); results are sorted, complete, and never truncated.
+
+todo: Write the whole todo list, replacing any previous one — this is not a merge, so every call must include every item still relevant, in the order they should be read. Each item has content and a status: pending, in_progress, completed, or cancelled. By convention, keep at most one item in_progress at a time — this is a convention this tool does not enforce, not a rule it checks. Call with an empty todos array to clear the plan once everything is done.

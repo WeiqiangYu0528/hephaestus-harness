@@ -1,20 +1,30 @@
-//! Assembly of the six tools into what `core` actually consumes (design.md 3.3), plus the
+//! Assembly of the tools into what `core` actually consumes (design.md 3.3), plus the
 //! crate-wide invariant tests that run once, over `catalog()`, rather than being re-derived
 //! per tool: a seventh tool inherits every one of them for free, and a violation is caught by
-//! a test whose name says which rule broke.
+//! a test whose name says which rule broke. Todo-plan.md Task 3 is the first real test of that
+//! claim — `todo` (docs/design/todo.md) is the appended seventh, and the completion note
+//! records whether the invariant tests held with no per-tool exception.
 
 use hephaestus_events::ToolSchemaSnapshot;
 
 use crate::tool::Tool;
-use crate::tools::{Bash, Edit, Glob, Grep, Read, Write};
+use crate::tools::{Bash, Edit, Glob, Grep, Read, Todo, Write};
 
-/// The six, in design.md 3.3's order: read, write, edit, bash, grep, glob. Order is part of
-/// the cache prefix (design.md 2.7) and is asserted by the snapshot test.
+/// The six built-ins, in design.md 3.3's order (read, write, edit, bash, grep, glob), with
+/// `todo` (docs/design/todo.md §1.4) **appended last** as of todo-plan.md Task 3 — appended,
+/// never inserted, because catalog order is part of the cache prefix (design.md 2.7) and
+/// appending is the only position that leaves the six's own prefix contribution unchanged.
+///
+/// **Position "last", not "seventh."** [memory.md](../../../docs/design/memory.md) §4.1 rules a
+/// `memory` tool into this same appended slot later; this comment claims only the append
+/// discipline, never an ordinal, so it survives either landing order. Order is asserted by the
+/// snapshot test.
 ///
 /// Every tool struct here is a zero-field unit type — `Bash`, for instance, reaches its
 /// `ExecOperations` seam through `ToolContext` at call time, not through a field on `Bash`
-/// itself — so building the six is infallible. `LocalExecOperations::new()` and its `io::Result`
-/// belong to whoever builds `core`'s `ToolContext` for a session, not to this function.
+/// itself — so building the catalog is infallible. `LocalExecOperations::new()` and its
+/// `io::Result` belong to whoever builds `core`'s `ToolContext` for a session, not to this
+/// function.
 pub fn catalog() -> Vec<Box<dyn Tool>> {
     vec![
         Box::new(Read),
@@ -23,6 +33,7 @@ pub fn catalog() -> Vec<Box<dyn Tool>> {
         Box::new(Bash),
         Box::new(Grep),
         Box::new(Glob),
+        Box::new(Todo),
     ]
 }
 
@@ -216,20 +227,36 @@ mod tests {
         }
     }
 
-    // ---- 3: names_are_unique_and_the_expected_six ----
+    // ---- 3: names_are_unique ----
 
     #[test]
-    fn names_are_unique_and_the_expected_six() {
+    fn names_are_unique() {
         let names: Vec<&str> = catalog().iter().map(|tool| tool.name()).collect();
-        assert_eq!(
-            names,
-            vec!["read", "write", "edit", "bash", "grep", "glob"],
-            "catalog() must be exactly the six, in design.md 3.3's order — a seventh tool must \
-             edit this test and the spec"
-        );
-
         let unique: BTreeSet<&str> = names.iter().copied().collect();
         assert_eq!(unique.len(), names.len(), "tool names must be unique");
+    }
+
+    // ---- catalog() appends todo last (todo-plan.md Task 3, docs/design/todo.md §1.4) ----
+
+    #[test]
+    fn catalog_appends_todo_last_with_the_existing_prefix_unchanged() {
+        let names: Vec<&str> = catalog().iter().map(|tool| tool.name()).collect();
+        assert_eq!(
+            names.last(),
+            Some(&"todo"),
+            "todo must be catalog()'s last entry"
+        );
+
+        // A prefix assertion, not a length assertion (todo-plan.md Task 3): the point is that
+        // the six pre-existing tools keep their exact order ahead of todo, not that the
+        // catalog's total length is any particular number — a later sibling tool (memory.md
+        // §4.1 rules one into this same appended slot) must not have to edit this test.
+        let prefix = &names[..names.len() - 1];
+        assert_eq!(
+            prefix,
+            ["read", "write", "edit", "bash", "grep", "glob"],
+            "the six pre-existing tools must remain in this exact order ahead of todo"
+        );
     }
 
     // ---- 4: descriptions_name_their_defaults ----
@@ -398,6 +425,49 @@ mod tests {
         }
     }
 
+    // ---- prompt_section carries todo's snippet exactly once (todo-plan.md Task 3) ----
+
+    #[test]
+    fn prompt_section_contains_the_todo_snippet_exactly_once_and_ends_with_one_newline() {
+        let section = prompt_section(&catalog());
+        let todo_snippet = Todo.prompt_snippet();
+
+        assert_eq!(
+            section.matches(todo_snippet).count(),
+            1,
+            "todo's snippet must appear exactly once in prompt_section(&catalog())"
+        );
+        assert!(
+            section.ends_with('\n') && !section.ends_with("\n\n"),
+            "prompt_section must still end with exactly one trailing newline once todo is \
+             appended, got {section:?}"
+        );
+    }
+
+    // ---- journal_mirror defaults to None for every pre-existing tool (todo-plan.md Task 3,
+    // docs/design/todo.md §4.4) ----
+
+    #[test]
+    fn every_pre_existing_tool_returns_none_from_journal_mirror() {
+        // A walk over `catalog()`, not a hand-written tool list: a future tool appended without
+        // overriding `journal_mirror` is caught by this test automatically, rather than
+        // silently escaping a list that was never updated for it.
+        let args = serde_json::json!({"anything": "at all"});
+        let output = crate::tool::ToolOutput::plain("x");
+        let call = hephaestus_events::ToolCallId::new("c1");
+
+        for tool in catalog() {
+            if tool.name() == "todo" {
+                continue;
+            }
+            assert!(
+                tool.journal_mirror(&args, &output, &call).is_none(),
+                "{}: journal_mirror must default to None (docs/design/todo.md §4.4)",
+                tool.name()
+            );
+        }
+    }
+
     // ---- 7: no_tool_touches_a_path_it_was_not_given ----
 
     /// Whether `opened` is a path the containment guarantee (tools-crate.md §6, amended by
@@ -498,16 +568,22 @@ mod tests {
             ),
         ];
 
-        // Coverage guard: the hand-enumerated cases above, plus the documented `bash`
-        // exclusion, must cover exactly `catalog()`'s names — so a seventh path-taking tool
-        // added later cannot silently escape this invariant by going unmentioned here.
+        // Coverage guard: the hand-enumerated cases above, plus the documented `bash` and
+        // `todo` exclusions, must cover exactly `catalog()`'s names — so a path-taking tool
+        // added later cannot silently escape this invariant by going unmentioned here. `bash`
+        // is excluded because its only seam is `ExecOperations` (spec §6) — it never calls
+        // `FsOperations` at all. `todo` (docs/design/todo.md §1.4, todo-plan.md Task 3) is
+        // excluded for the same reason one level further: its `execute` takes
+        // `_ctx: &ToolContext<'_>` and never reads it, so it calls neither `FsOperations` nor
+        // `ExecOperations` — there is no path argument for this invariant to check.
         let mut covered: BTreeSet<&str> = cases.iter().map(|(tool, _, _)| tool.name()).collect();
         covered.insert("bash");
+        covered.insert("todo");
         let all_names: BTreeSet<&str> = catalog().iter().map(|tool| tool.name()).collect();
         assert_eq!(
             covered, all_names,
-            "this test's cases plus the documented bash exclusion must cover every name in \
-             catalog() — a new tool must be added to one or the other"
+            "this test's cases plus the documented bash/todo exclusions must cover every name \
+             in catalog() — a new tool must be added to one of the three"
         );
 
         for (tool, args, path_arg) in cases {

@@ -32,7 +32,11 @@ pub fn display_path(path: &Path, cwd: &Path) -> String {
 /// Collapse `.` and `..` components lexically, without touching the filesystem. A `..` that
 /// would climb above the root is kept as-is (mirrors `PathBuf::pop`'s refusal to pop past a
 /// root component).
-fn normalize(path: &Path) -> PathBuf {
+///
+/// `pub(crate)` rather than private: `roots::project_root` reuses this exact lexical collapse
+/// so a `cwd` argument built with `..` components climbs the intended ancestors before the
+/// `.git` walk starts, rather than each call site hand-rolling its own copy.
+pub(crate) fn normalize(path: &Path) -> PathBuf {
     let mut out = PathBuf::new();
     for component in path.components() {
         match component {

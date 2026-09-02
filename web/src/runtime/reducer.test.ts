@@ -31,6 +31,7 @@ import type { ModelProfileView } from "../wire/generated/ModelProfileView";
 import type { RpcError } from "../wire/generated/RpcError";
 import type { SessionId } from "../wire/generated/SessionId";
 import type { SessionSummary } from "../wire/generated/SessionSummary";
+import type { TodoItem } from "../wire/generated/TodoItem";
 import type { ToolCallId } from "../wire/generated/ToolCallId";
 import type { TurnEndReason } from "../wire/generated/TurnEndReason";
 
@@ -1211,6 +1212,64 @@ function storageError(detail: string): RpcError {
   return { code: -32005, message: "storage error", data: { kind: "storage", detail, io_kind: null } };
 }
 
+/** `JournalEvent::TodoUpdated` (todo-plan.md Task 7, docs/design/todo.md §6.2) -- `session`
+ * defaults to `"s1"`, `readyState()`'s own active session, so a test opts INTO a foreign session
+ * explicitly (matching `turnEndedEvent`'s own "foreign" test precedent just above) rather than
+ * this fixture silently producing one. */
+function todoUpdatedEvent(seq: number, todos: TodoItem[], session: SessionId = sessionId("s1")): Event {
+  return {
+    seq: seq as never,
+    session,
+    at: 0 as never,
+    body: { journal: { type: "todo_updated", call: "toolu_todo" as ToolCallId, todos } },
+  };
+}
+
+function todoItem(content: string, status: TodoItem["status"]): TodoItem {
+  return { content, status };
+}
+
+describe("AppState.todos -- the store's own selector (todo-plan.md Task 7, docs/design/todo.md §6.2)", () => {
+  it("is null before any todo_updated has ever arrived", () => {
+    expect(readyState().todos).toBeNull();
+  });
+
+  it("holds the newest list, not the first, after several todo_updated events land in order", () => {
+    const first = [todoItem("a", "pending")];
+    const second = [todoItem("a", "completed"), todoItem("b", "pending")];
+    const third = [todoItem("a", "completed"), todoItem("b", "completed")];
+
+    let state = readyState();
+    [state] = update(state, { type: "stream_event", event: todoUpdatedEvent(1, first) });
+    [state] = update(state, { type: "stream_event", event: todoUpdatedEvent(2, second) });
+    [state] = update(state, { type: "stream_event", event: todoUpdatedEvent(3, third) });
+
+    expect(state.todos).toEqual(third);
+    expect(state.todos).not.toEqual(first);
+  });
+
+  it("a todo_updated for a session other than the one on screen (a stray fan-out frame) does not leak in", () => {
+    const state = readyState();
+    const foreign = todoUpdatedEvent(1, [todoItem("someone else's item", "pending")], sessionId("s2"));
+
+    const [next] = update(state, { type: "stream_event", event: foreign });
+
+    expect(next.todos).toBeNull();
+  });
+
+  it("a same-session todo_updated after a foreign one still lands -- the guard is per-event, not sticky", () => {
+    const state = readyState();
+    const foreign = todoUpdatedEvent(1, [todoItem("someone else's item", "pending")], sessionId("s2"));
+    const own = [todoItem("my item", "pending")];
+
+    let next: AppState;
+    [next] = update(state, { type: "stream_event", event: foreign });
+    [next] = update(next, { type: "stream_event", event: todoUpdatedEvent(2, own) });
+
+    expect(next.todos).toEqual(own);
+  });
+});
+
 describe("isNoProvider (app.rs:1390-1395's narrow predicate, ported)", () => {
   it("matches Storage errors whose detail contains 'no provider'", () => {
     expect(isNoProvider(storageError("no provider configured"))).toBe(true);
@@ -1355,7 +1414,15 @@ describe("switch_session (spec §6.2, the three-request chain)", () => {
   it("test 10: switching sessions resets chat/turn/queue/tokens but the reducer never touches a composer field (there is none — the draft lives in ui/Composer.tsx's own React state, untouched by any AppState transition)", () => {
     const before = readyState();
     before.chat.push({ kind: "notice", text: "old session's own history" });
-    const dirtied: AppState = { ...before, queuedSubmit: "leftover", tokens: { input: 5, output: 5 }, lastTurnEndReason: "error" };
+    const dirtied: AppState = {
+      ...before,
+      queuedSubmit: "leftover",
+      tokens: { input: 5, output: 5 },
+      lastTurnEndReason: "error",
+      // todo-plan.md Task 7: a stale plan from the session being left must not follow the human
+      // into the new one -- the same reasoning `tokens`/`lastTurnEndReason` are reset for here.
+      todos: [{ content: "old session's own plan item", status: "pending" }],
+    };
     const [afterUnsub] = update(dirtied, { type: "switch_session", target: sessionId("s2") });
     const [afterUnsubReply] = update(afterUnsub, {
       type: "rpc_reply",
@@ -1369,6 +1436,7 @@ describe("switch_session (spec §6.2, the three-request chain)", () => {
     expect(afterResume.queuedSubmit).toBeNull();
     expect(afterResume.tokens).toBeNull();
     expect(afterResume.lastTurnEndReason).toBeNull();
+    expect(afterResume.todos).toBeNull();
     // `AppState` has no composer field at all -- grep-proof: the type itself has nothing named
     // "composer"/"draft", so there is nothing this transition COULD have cleared.
     expect(Object.keys(afterResume)).not.toContain("composer");

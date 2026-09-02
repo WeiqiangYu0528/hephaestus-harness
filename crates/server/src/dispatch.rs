@@ -30,6 +30,7 @@ use hephaestus_events::{
     BlobBytes, BlobHash, BlobSource, CompactionStrategy, ContentBlock, Event, EventBody, EventLog,
     JournalEvent, MetricSample, Seq, SessionId, ShadowReplacement, StepId, SurfaceEvent,
     SurfaceRange, SystemPrompt, Timestamp, ToolCallId, ToolOutcome, TurnId, TurnTrigger,
+    UserMessage, UserOrigin, todo_reinjection,
 };
 use hephaestus_protocol::{
     Capabilities, Capability, ClientMessage, ContextView, ErrorData, EventDraft,
@@ -1929,10 +1930,12 @@ impl Server {
             // here, beside `live`, for the identical reason — it must outlive the `Agent`
             // borrow `set_compaction_hooks` takes below, so it cannot be built inside the
             // `Ok(mut agent) =>` arm itself. Carries its own clone of the turn-scoped store
-            // share; a trivial `after` body today (it appends nothing), a real wiring site for
-            // the day todo.md §5/skills.md §11.2 extend it.
+            // share, and this turn's `session` (todo-plan.md Task 5 — `after` needs to know
+            // which session's log to read `store` against), so todo.md §5's re-injection
+            // (wired below) has everything it needs.
             let mut compaction_hooks = ServerCompactionHooks {
                 store: Rc::clone(&store_share),
+                session: session.clone(),
                 calls: RefCell::new(Vec::new()),
             };
             let mut sink = StoreSink::new(
@@ -2519,30 +2522,31 @@ impl Server {
 /// later extension can read the log's own journal events — todo's `TodoUpdated` included —
 /// without `core` ever gaining a raw-event read of its own.
 ///
-/// **Its `after` body is trivial here, and that is the deliverable, not a stub.** It returns
-/// `first_free_slot` unchanged and appends nothing, because compaction ships first under the
-/// endorsed order (compaction.md §8.7) and has no consumers yet. What ships correct is the
-/// part a later pipeline cannot cheaply redo: the wiring site, the store share, the lifetime,
-/// and the slot accounting. todo.md §5's re-injection and skills.md §11.2's catalog re-append
-/// (compaction.md §8.3) are this struct's two named, future EXTENSIONS of THIS body — they add
-/// to `after`, in the order this struct composes them, threading `first_free_slot` through
-/// from one to the next. Neither replaces this struct and neither is a second implementor of
-/// `CompactionHooks`: "a sibling plan that finds itself writing a *new* implementor... has
-/// missed this ruling" (compaction.md §8.1).
+/// **todo.md §5's re-injection (docs/plans/todo-plan.md Task 5) is this struct's first
+/// EXTENSION of the trivial `after` body Task 10 shipped**, not a replacement: it reads the
+/// session's log through `store`, builds `hephaestus_events::todo_reinjection` over it, and
+/// appends the result as a `Synthetic` `UserMessage` when there is something live to restate.
+/// skills.md §11.2's catalog re-append (compaction.md §8.3) is the next, later EXTENSION of
+/// this same body, composing through the same `first_free_slot` accounting. Neither replaces
+/// this struct and neither is a second implementor of `CompactionHooks`: "a sibling plan that
+/// finds itself writing a *new* implementor... has missed this ruling" (compaction.md §8.1).
 ///
 /// `NoHooks` stays what `Agent`'s own tests, every non-served construction, and the manual
 /// `turn/compact` path (`Server::dispatch_compact`, which runs off any turn) all use.
 struct ServerCompactionHooks {
-    /// The turn-scoped store share — read by a future extension's own body; unread by this
-    /// task's trivial one, kept (not dropped) so the wiring is already correct when a consumer
-    /// arrives (mirrors `ConnectionState::writer`'s identical "written now, read later" shape,
-    /// above).
-    #[allow(
-        dead_code,
-        reason = "wired now (Task 10's own ruling), read once todo's re-injection or skills' \
-                   catalog re-append extends `after`'s body"
-    )]
+    /// The turn-scoped store share, read by `after` to reach the session's raw journal events
+    /// (todo's `TodoUpdated` mirror included) without ever widening `EventSink` for todo's sake
+    /// — todo.md §5.4's own request, honoured literally by compaction.md §8.1: `EventSink`
+    /// grew exactly one method, and it was for compaction's own reason, not this one.
     store: Rc<RefCell<SessionStore>>,
+    /// Which session's log `store` is read against. `CompactionHooks::after`'s signature
+    /// (compaction.md §8.1) carries no session id — only `at`/`first_free_slot`/the outcome —
+    /// so this struct has to remember it itself; `store` alone is ambiguous, since one
+    /// `SessionStore` holds every session for the daemon's project directory
+    /// (`SessionStore::open`'s `BTreeMap<SessionId, LoadedSession>`). Set once at construction
+    /// in `dispatch_submit_turn`, from the same `session` `StoreSink`/`LiveControls`/
+    /// `ChannelApprover` are already scoped to for this turn.
+    session: SessionId,
     /// Test-only observability — never read by production code, never affects the sink or the
     /// returned slot. Every `(at, first_free_slot)` pair this instance's `after` was called
     /// with, in call order: this struct's own tests assert ON THE HOOK that the wiring fired
@@ -2559,20 +2563,51 @@ struct ServerCompactionHooks {
 impl hephaestus_core::CompactionHooks for ServerCompactionHooks {
     fn after(
         &mut self,
-        _sink: &mut dyn EventSink,
-        _clock: &dyn CoreClock,
+        sink: &mut dyn EventSink,
+        clock: &dyn CoreClock,
         _outcome: &hephaestus_core::CompactionOutcome,
         at: StepId,
         first_free_slot: u16,
     ) -> Result<u16, SinkError> {
-        // Trivial by design (this struct's own doc comment): no consumer exists yet, so this
-        // returns the slot unchanged and appends nothing to the SINK — the same assertion
-        // `no_hooks_returns_first_free_slot_unchanged` (`crates/core/src/compaction.rs`) makes
-        // of `NoHooks` itself, proven here too so a later extender EDITS this body rather than
-        // discovering it was never asserted. Recording into `self.calls` is in-process test
-        // bookkeeping, not a sink append — it does not touch the log.
         self.calls.borrow_mut().push((at, first_free_slot));
-        Ok(first_free_slot)
+
+        // todo.md §5.4: read the log through the STORE share, never through `sink`/
+        // `EventSink` — compaction deliberately did not widen that trait with a raw-event
+        // read for todo's sake (todo.md §5.4's own request, honoured literally by
+        // compaction.md §8.1). The borrow is dropped before `sink.append` below runs, because
+        // `sink` (a `StoreSink`) holds its OWN clone of this same `Rc<RefCell<SessionStore>>`
+        // and would otherwise alias this read with its own `borrow_mut` (Constraint 9's
+        // "borrow, use, drop — never held across a call" discipline, `StoreSink`'s own doc).
+        let content = {
+            let store = self.store.borrow();
+            let log = store
+                .log(&self.session)
+                .map_err(store_error_to_sink_error)?;
+            todo_reinjection(log)
+        };
+
+        // §5.3's skip table (todo.md): nothing live to restate. Append nothing, return the
+        // slot unchanged so a later extension (skills.md §11.2) still composes at the input
+        // slot rather than silently overwriting it.
+        let Some(content) = content else {
+            return Ok(first_free_slot);
+        };
+
+        // todo.md §5.2: exactly one `SurfaceEvent::UserMessage { origin: Synthetic }`, at the
+        // hook's own `at`/`first_free_slot` — never inside the shadowed range, which
+        // `AppendError::AppendIntoShadowedRange` rejects permanently (compaction.md §8.1).
+        sink.append(
+            clock.now(),
+            EventBody::Surface(SurfaceEvent::UserMessage(UserMessage {
+                step: at,
+                slot: first_free_slot,
+                origin: UserOrigin::Synthetic,
+                content,
+            })),
+        )?;
+        // The next free slot, so a second consumer (skills.md §11.2) composes in the same
+        // pass instead of overwriting this append (compaction.md §8.1).
+        Ok(first_free_slot + 1)
     }
 }
 
@@ -10532,17 +10567,21 @@ mod tests {
             .collect()
     }
 
-    /// `ServerCompactionHooks::after`'s trivial body (compaction-plan.md Task 10): returns
-    /// `first_free_slot` unchanged and appends nothing to the sink — the exact same assertion
+    /// `ServerCompactionHooks::after`'s skip path (todo-plan.md Task 5, compaction-plan.md
+    /// Task 10): a session with no `todo` calls at all has nothing live to restate
+    /// (`todo_reinjection` returns `None`, todo.md §5.3 row 1), so `after` must still return
+    /// `first_free_slot` unchanged and append nothing to the sink — the exact same assertion
     /// `no_hooks_returns_first_free_slot_unchanged` (`crates/core/src/compaction.rs`) makes of
     /// `NoHooks`, proven here of `ServerCompactionHooks` too, so a later extender EDITS this
     /// assertion rather than discovering it was never made.
     #[test]
-    fn server_compaction_hooks_trivial_body_returns_the_slot_unchanged_and_appends_nothing() {
-        let store =
+    fn server_compaction_hooks_skip_path_returns_the_slot_unchanged_and_appends_nothing() {
+        let mut store =
             SessionStore::open(Path::new(":memory:"), Box::new(FixedClock::new(1_000))).unwrap();
+        let (session, _) = store.create_session("/repo", "claude", None, None).unwrap();
         let mut hooks = ServerCompactionHooks {
             store: Rc::new(RefCell::new(store)),
+            session,
             calls: RefCell::new(Vec::new()),
         };
         let mut sink = hephaestus_core::MemorySink::new(SessionId::new("s1"));
@@ -10559,11 +10598,11 @@ mod tests {
         )
         .unwrap();
 
-        assert_eq!(next, 3, "the trivial body must not consume a slot");
+        assert_eq!(next, 3, "the skip path must not consume a slot");
         assert_eq!(
             sink.log().len(),
             0,
-            "the trivial body must not append anything to the sink"
+            "the skip path must not append anything to the sink"
         );
     }
 
@@ -10659,6 +10698,7 @@ mod tests {
         let range = SurfaceRange::new(StepId::new(0, 0), StepId::new(0, 0)).unwrap();
         let mut hooks = ServerCompactionHooks {
             store: Rc::clone(&store_share),
+            session: session.clone(),
             calls: RefCell::new(Vec::new()),
         };
         let mut breaker = hephaestus_core::SummaryBreaker::new();
@@ -10716,5 +10756,109 @@ mod tests {
             calls[0].0,
             range.last_step()
         );
+    }
+
+    /// The slot contract (todo-plan.md Task 5, compaction.md §8.1): `after`'s return value is
+    /// one greater than `first_free_slot` when it appends a re-injection — the mirror image of
+    /// `server_compaction_hooks_skip_path_returns_the_slot_unchanged_and_appends_nothing`
+    /// above, which pins the "does not append" half. The property skills.md §11.2's later
+    /// consumer depends on, tested here while this plan is the only consumer.
+    #[test]
+    fn server_compaction_hooks_returns_first_free_slot_plus_one_when_it_appends() {
+        let mut store =
+            SessionStore::open(Path::new(":memory:"), Box::new(FixedClock::new(1_000))).unwrap();
+        let (session, _) = store.create_session("/repo", "claude", None, None).unwrap();
+        let call = ToolCallId::new("t0");
+        store
+            .append(
+                &session,
+                &[
+                    preamble_draft(0),
+                    EventDraft {
+                        at: Timestamp(1),
+                        body: EventBody::Journal(JournalEvent::ToolCallDispatched {
+                            call: call.clone(),
+                            step: StepId::new(0, 0),
+                            slot: 0,
+                            name: "todo".to_string(),
+                            args: serde_json::json!({}),
+                        }),
+                    },
+                    EventDraft {
+                        at: Timestamp(1),
+                        body: EventBody::Surface(SurfaceEvent::ToolResult(
+                            hephaestus_events::ToolResult {
+                                call: call.clone(),
+                                step: StepId::new(0, 0),
+                                slot: 0,
+                                outcome: ToolOutcome::Ok {
+                                    content: vec![ContentBlock::text(
+                                        "todo list accepted — 1 items (1 pending)\n[ ] 1. still open",
+                                    )],
+                                },
+                            },
+                        )),
+                    },
+                    EventDraft {
+                        at: Timestamp(1),
+                        body: EventBody::Journal(JournalEvent::TodoUpdated {
+                            call: call.clone(),
+                            todos: vec![hephaestus_events::TodoItem {
+                                content: "still open".to_string(),
+                                status: hephaestus_events::TodoStatus::Pending,
+                            }],
+                        }),
+                    },
+                ],
+            )
+            .unwrap();
+
+        let mut hooks = ServerCompactionHooks {
+            store: Rc::new(RefCell::new(store)),
+            session,
+            calls: RefCell::new(Vec::new()),
+        };
+        // A `MemorySink` unrelated to `hooks.store`'s session, exactly like the skip-path test
+        // above: `after` reads the log through `store`/`session` and appends through `sink` —
+        // the two are deliberately decoupled here to prove `after` never reads back through the
+        // sink it just wrote to.
+        let mut sink = hephaestus_core::MemorySink::new(SessionId::new("unused"));
+        // `EventLog::append` requires a `Preamble` before any surface event — this sink's log
+        // is otherwise empty, unlike `hooks.store`'s (deliberately decoupled, see below).
+        sink.append(
+            Timestamp(0),
+            EventBody::Surface(SurfaceEvent::Preamble(Preamble {
+                system_prompt: SystemPrompt("test".to_string()),
+                tools: vec![],
+            })),
+        )
+        .unwrap();
+        let clock = hephaestus_core::FixedClock::new(0);
+        let outcome = hephaestus_core::CompactionOutcome::NothingToDo;
+
+        let next = hephaestus_core::CompactionHooks::after(
+            &mut hooks,
+            &mut sink,
+            &clock,
+            &outcome,
+            StepId::new(0, 1),
+            5,
+        )
+        .unwrap();
+
+        assert_eq!(next, 6, "must return first_free_slot + 1 when it appends");
+        assert_eq!(
+            sink.log().len(),
+            2,
+            "must append exactly one event (beside this test's own Preamble) to the sink"
+        );
+        match &sink.log().events()[1].body {
+            EventBody::Surface(SurfaceEvent::UserMessage(m)) => {
+                assert_eq!(m.origin, UserOrigin::Synthetic);
+                assert_eq!(m.step, StepId::new(0, 1));
+                assert_eq!(m.slot, 5);
+            }
+            other => panic!("expected UserMessage, got {other:?}"),
+        }
     }
 }

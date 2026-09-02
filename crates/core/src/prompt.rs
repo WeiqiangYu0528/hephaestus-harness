@@ -12,6 +12,8 @@ use std::path::Path;
 use hephaestus_events::SystemPrompt;
 use hephaestus_tools::{FsOperations, Tool};
 
+use crate::instructions::{self, ReadOutcome};
+
 /// The minimal identity layer every session's prompt opens with.
 ///
 /// Carries the one line the tools lane asked for (core spec §10, tools-crate.md carry-forward
@@ -76,6 +78,10 @@ pub const SUMMARIZER_PROMPT: &str = "You are compacting an AI coding agent's con
 /// `AGENTS.md`, then `CLAUDE.md` as fallback, resolved against `cwd` (design.md 3.8). Reads
 /// through the [`FsOperations`] seam, never `std::fs` directly.
 ///
+/// **The first member of the shared seam** (skills.md §1.2, Ruling S2): implemented over
+/// [`instructions::read_text`] rather than a private `fs.read_file` call, so skills' and
+/// memory's readers answer "why isn't my file loading" the same way this one always has.
+///
 /// This function is just a read — it has no memory of having been called before. The "read
 /// once, at session start" contract belongs to the caller: `core` spec §13 Q5 records the
 /// deliberate choice not to re-inject project instructions when the file changes mid-session,
@@ -84,11 +90,16 @@ pub const SUMMARIZER_PROMPT: &str = "You are compacting an AI coding agent's con
 /// A missing file, and any other read failure (permissions, a directory in the file's place,
 /// non-UTF-8 content is lossily decoded rather than rejected), are all treated the same way:
 /// fall through to the next candidate, or `None` if there isn't one. Project instructions are
-/// advisory context, not a contract this function is positioned to enforce.
+/// advisory context, not a contract this function is positioned to enforce — so only
+/// `ReadOutcome::Present` short-circuits; every other outcome (`Absent`, `TooLarge`,
+/// `Unreadable`) falls through exactly as a plain read error always did. No behaviour changed:
+/// the cap is `usize::MAX` because this call site never had one.
 pub fn read_project_instructions(fs: &dyn FsOperations, cwd: &Path) -> Option<String> {
     for filename in ["AGENTS.md", "CLAUDE.md"] {
-        if let Ok(bytes) = fs.read_file(&cwd.join(filename)) {
-            return Some(String::from_utf8_lossy(&bytes).into_owned());
+        if let ReadOutcome::Present(text) =
+            instructions::read_text(fs, &cwd.join(filename), usize::MAX)
+        {
+            return Some(text);
         }
     }
     None

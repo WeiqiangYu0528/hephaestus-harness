@@ -4,7 +4,9 @@
 use std::path::Path;
 use std::time::Duration;
 
-use hephaestus_events::{ContentBlock, ErrorClass, SyntheticReason, ToolOutcome};
+use hephaestus_events::{
+    ContentBlock, ErrorClass, JournalEvent, SyntheticReason, ToolCallId, ToolOutcome,
+};
 
 use crate::ops::{ExecOperations, FsOperations};
 use crate::preview::{Eviction, PreviewBudget};
@@ -52,6 +54,29 @@ pub trait Tool: Send + Sync {
     fn render_call(&self, args: &serde_json::Value) -> String;
     /// One to three lines describing the outcome, for a human. Same rules.
     fn render_result(&self, args: &serde_json::Value, result: ResultView<'_>) -> String;
+
+    /// A log-only mirror of this call's accepted result, for clients that need a typed,
+    /// canonical read of tool state the transcript only carries as text (docs/design/todo.md
+    /// §4.4). `None` for every tool but `todo`; `core` appends whatever this returns in the
+    /// SAME `append_batch` as the `ToolResult`, so a call can never be logged with one and not
+    /// the other.
+    ///
+    /// `call` is not in todo.md §4.4's quoted signature. That ruling was written before this
+    /// task (todo-plan.md Task 3) confirmed `ToolContext` carries no `ToolCallId` and stays
+    /// that way for the rest of the plan (Task 11's own closing measurement pins
+    /// `crates/tools/src/tool.rs`'s diff to exactly this method and `ToolContext` to zero
+    /// lines) — so `JournalEvent::TodoUpdated { call, todos }` cannot get the id it needs from
+    /// `args`, `output`, or `&self`, and it arrives here as its own parameter instead. Flagged
+    /// for todo-plan.md Task 11's amendment pass rather than silently reconciled with the spec
+    /// text.
+    fn journal_mirror(
+        &self,
+        _args: &serde_json::Value,
+        _output: &ToolOutput,
+        _call: &ToolCallId,
+    ) -> Option<JournalEvent> {
+        None
+    }
 }
 
 /// What a tool produces. `body` is the full model-facing text, never truncated (design.md 3.4).

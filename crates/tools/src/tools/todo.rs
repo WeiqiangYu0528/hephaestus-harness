@@ -1,6 +1,6 @@
-//! `todo` (docs/design/todo.md): write-whole-list, no read call, no merge-by-id (§1.2). Not yet
-//! registered in [`crate::catalog`] — todo-plan.md Task 3 appends it; this task ships the
-//! struct and its `Tool` impl so Task 3 changes only `catalog.rs` (todo-plan.md's own scoping).
+//! `todo` (docs/design/todo.md): write-whole-list, no read call, no merge-by-id (§1.2).
+//! Registered in [`crate::catalog`] as of todo-plan.md Task 3, appended last
+//! (docs/design/todo.md §1.4 — position "last", never "seventh").
 //!
 //! The parser below implements every row of todo.md §2.3's table: trim ASCII whitespace, reject
 //! empty-after-trim content, preserve submitted order, allow duplicates, parse `status` through
@@ -8,21 +8,21 @@
 //! enforce the two caps below. `execute` never builds the rendered body itself — Global
 //! Constraint 18 (todo-plan.md) reserves that to `hephaestus_events::render_todo_list`, the one
 //! function both the echo (§3.2) and the post-compaction re-injection (§5.3) call.
+//!
+//! `journal_mirror` (todo-plan.md Task 3, docs/design/todo.md §4.4) re-parses `args` through
+//! the SAME private `parse_todos` `execute` used, so the mirror and the echo can never describe
+//! different lists — re-parsing rather than threading the accepted list through `ToolOutput` is
+//! deliberate, since widening `ToolOutput::body` for one tool would change what a tool's output
+//! *is*.
 
-use hephaestus_events::{TodoItem, TodoStatus, render_todo_list};
+use hephaestus_events::{JournalEvent, TodoItem, TodoStatus, ToolCallId, render_todo_list};
 
 use crate::schema;
 use crate::tool::{ResultView, Tool, ToolContext, ToolFailure, ToolOutput};
 
 /// `todo` (docs/design/todo.md §1.4): a zero-field unit struct, like the other six
 /// (`crates/tools/src/catalog.rs`: "every tool struct here is a zero-field unit type").
-///
-/// `#[allow(dead_code)]`: not yet constructed by non-test code — todo-plan.md Task 3 appends
-/// `Box::new(Todo)` to `catalog()`, which is what makes this (and everything reachable only
-/// through its `Tool` impl) live from `rustc`'s point of view. Exercised directly by this
-/// module's own tests in the meantime. Mirrors `testutil.rs`'s existing
-/// `#[allow(dead_code)]` precedent for a seam provisioned ahead of its first caller.
-#[allow(dead_code)]
+/// Constructed by `catalog()` as of todo-plan.md Task 3.
 pub struct Todo;
 
 // ---- Provenance (Global Constraint 10, todo-plan.md) --------------------------------------
@@ -39,20 +39,12 @@ pub struct Todo;
 /// PROVENANCE: NONE — an invented bound, flagged as such rather than dressed up. hermes bounds
 /// this and does not publish a number. Replacement: the item-count distribution from §0.1's own
 /// N-task run, which produces it as a by-product.
-///
-/// `#[allow(dead_code)]`: read only by `parse_todos`, which itself is reachable only through
-/// `Todo::execute` — dead until todo-plan.md Task 3 constructs a `Todo`. Exercised directly by
-/// this module's own tests today.
-#[allow(dead_code)]
 pub const MAX_TODO_ITEMS: usize = 40;
 
 /// Cap on one item's `content`, in bytes after trimming (docs/design/todo.md §2.5).
 ///
 /// PROVENANCE: NONE — invented, flagged. A todo item is a line, not a paragraph; 500 bytes is
 /// past any line a human reads. Same replacement.
-///
-/// `#[allow(dead_code)]`: see `MAX_TODO_ITEMS`'s own note.
-#[allow(dead_code)]
 pub const MAX_TODO_CONTENT_BYTES: usize = 500;
 
 /// Cap on the rendered result body (docs/design/todo.md §2.5).
@@ -149,15 +141,31 @@ impl Tool for Todo {
             ResultView::Evicted { body, .. } => first_line(body).unwrap_or_default(),
         }
     }
+
+    fn journal_mirror(
+        &self,
+        args: &serde_json::Value,
+        _output: &ToolOutput,
+        call: &ToolCallId,
+    ) -> Option<JournalEvent> {
+        // The SAME private parser `execute` used, so the mirror and the echo cannot describe
+        // different lists (docs/design/todo.md §4.4, todo-plan.md Task 3). `core` only calls
+        // this on the `Ok` branch of a call `execute` already accepted with these exact `args`,
+        // so `parse_todos` cannot fail here in practice — but the fallible route is honored
+        // anyway (`.ok()?`) rather than assumed: a parse failure degrades to no mirror instead
+        // of panicking, a strictly safer failure mode than unwrapping a call that "should never"
+        // fail.
+        let todos = parse_todos(args).ok()?;
+        Some(JournalEvent::TodoUpdated {
+            call: call.clone(),
+            todos,
+        })
+    }
 }
 
 /// The first line of `body` — `render_todo_list`'s header, which already carries the item and
 /// per-status counts (todo.md §3.2). Used to echo the same summary `render_call` states,
 /// without re-deriving it.
-///
-/// `#[allow(dead_code)]`: reachable only through `Todo::render_result`, dead until
-/// todo-plan.md Task 3 constructs a `Todo`. Exercised directly by this module's own tests.
-#[allow(dead_code)]
 fn first_line(body: &str) -> Option<String> {
     body.lines().next().map(|line| line.to_string())
 }
@@ -166,9 +174,8 @@ fn first_line(body: &str) -> Option<String> {
 /// table. Never panics: every failure mode is a `ToolFailure`, including a missing field, a
 /// non-array `todos`, and a non-object item (Global Constraint 20 — content is untrusted).
 ///
-/// `#[allow(dead_code)]`: reachable only through `Todo::execute`, dead until todo-plan.md
-/// Task 3 constructs a `Todo`. Exercised directly by this module's own tests.
-#[allow(dead_code)]
+/// The single parser both `Todo::execute` (the echo) and `Todo::journal_mirror` (the mirror)
+/// call, so the two can never describe different lists (docs/design/todo.md §4.4).
 fn parse_todos(args: &serde_json::Value) -> Result<Vec<TodoItem>, ToolFailure> {
     let todos_value = args
         .get("todos")
@@ -488,6 +495,58 @@ mod tests {
     fn execute_sets_no_eviction_hint() {
         let out = exec(serde_json::json!({ "todos": [item("a", "pending")] })).unwrap();
         assert!(out.eviction_hint.is_none());
+    }
+
+    // ---- journal_mirror (todo-plan.md Task 3, docs/design/todo.md §4.4) ----
+
+    #[test]
+    fn journal_mirror_carries_the_same_list_execute_echoed() {
+        let args = serde_json::json!({
+            "todos": [item("a", "pending"), item("b", "completed")]
+        });
+        let out = exec(args.clone()).unwrap();
+        let call = ToolCallId::new("c1");
+
+        let mirror = Todo.journal_mirror(&args, &out, &call);
+        match mirror {
+            Some(JournalEvent::TodoUpdated {
+                call: mirrored_call,
+                todos,
+            }) => {
+                assert_eq!(mirrored_call, call);
+                // The mirror and the echo must describe the same list — asserted by rendering
+                // the mirror's list through the SAME `render_todo_list` and comparing it
+                // byte-for-byte to `execute`'s own `ToolOutput::body`, rather than comparing
+                // the `Vec<TodoItem>` structurally (which would miss a renderer divergence).
+                assert_eq!(render_todo_list(&todos), out.body);
+            }
+            other => panic!("expected Some(JournalEvent::TodoUpdated {{ .. }}), got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn journal_mirror_on_an_empty_list_still_returns_some_with_an_empty_vec() {
+        let args = serde_json::json!({ "todos": [] });
+        let out = exec(args.clone()).unwrap();
+        let call = ToolCallId::new("c1");
+
+        match Todo.journal_mirror(&args, &out, &call) {
+            Some(JournalEvent::TodoUpdated { todos, .. }) => assert!(todos.is_empty()),
+            other => panic!("expected Some(JournalEvent::TodoUpdated {{ .. }}), got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn journal_mirror_on_args_it_would_have_rejected_returns_none_rather_than_panicking() {
+        // `core` only calls `journal_mirror` on the `Ok` branch (todo.md §4.4: "only a success
+        // can mirror" — the parameter is `&ToolOutput`, which exists only there), so this
+        // input never actually reaches the trait method in production. Exercised anyway
+        // because `parse_todos`'s `Result` is threaded through `.ok()?` rather than unwrapped,
+        // and that route must degrade instead of panic if it is ever hit.
+        let args = serde_json::json!({ "todos": "not an array" });
+        let out = ToolOutput::plain("irrelevant");
+        let call = ToolCallId::new("c1");
+        assert!(Todo.journal_mirror(&args, &out, &call).is_none());
     }
 
     // ---- render_call / render_result ----

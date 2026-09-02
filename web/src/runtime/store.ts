@@ -71,6 +71,12 @@ export type { EscapeIntent } from "./steering";
 // legal path a `runtime/` value has into `ui/`).
 export type { DiffFetchState, TurnDiffResult } from "./diffs";
 export { diffKey } from "./diffs";
+// todo-plan.md Task 7 (docs/design/todo.md §6.2): `ui/TodoPanel.tsx` needs the liveness
+// predicate (Global Constraint 19's TypeScript twin of `hephaestus_events::todo_list_is_live`)
+// and the progress counter as VALUES -- re-exported here for the same Constraint-14 reason as
+// `sanitize`/`renderAnsi` above (this file is the only legal path a `projection/` VALUE has into
+// `ui/`).
+export { todoListIsLive, todoProgress } from "../projection/todo";
 
 export interface Store {
   /** Referentially stable across a no-op notification tick: `useSyncExternalStore`'s

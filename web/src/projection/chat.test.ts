@@ -76,6 +76,15 @@ function toolCallDispatched(callId: string, s: StepId, seqNum = 0, atMs = 0): Ev
   );
 }
 
+/** `JournalEvent::TodoUpdated` (todo-plan.md Task 7, docs/design/todo.md §6.2) -- hidden from
+ * the chat view exactly like `toolCallDispatched` above (no `ChatItem` renders for it): the
+ * transcript already shows the tool card for the `todo` call, so a second item would render the
+ * list twice. `todos` defaults to one pending item, irrelevant to the "pushes nothing" test
+ * below (the point is that NO item appears, regardless of what the list contains). */
+function todoUpdated(callId: string, todos: { content: string; status: "pending" | "in_progress" | "completed" | "cancelled" }[] = [{ content: "a", status: "pending" }], seqNum = 0): Event {
+  return evt({ journal: { type: "todo_updated", call: callId as ToolCallId, todos } }, seqNum);
+}
+
 function shadow(seqNum = 0): Event {
   return evt(
     {
@@ -886,6 +895,50 @@ describe("test 8: the JournalEvent census", () => {
     expect(HIDDEN_JOURNAL_COUNT).toBe(21);
     expect(SHOWN_JOURNAL_COUNT).toBe(10);
     expect(HIDDEN_JOURNAL_COUNT + SHOWN_JOURNAL_COUNT).toBe(JOURNAL_KINDS.length);
+  });
+});
+
+describe("todo_updated -- a named no-op (todo-plan.md Task 7, docs/design/todo.md §6.2)", () => {
+  it("pushes no ChatItem: the item list is identical with and without a todo_updated event", () => {
+    const withoutIt = new ChatLog();
+    withoutIt.pushEvent(preamble(0, 0));
+    withoutIt.pushEvent(assistantMessage(step(0, 0), "", [call("c1", "todo")], "", 1));
+    withoutIt.pushEvent(toolResult("c1", step(0, 0), { status: "ok", content: [{ type: "text", text: "todo list accepted" }] }, 2));
+
+    const withIt = new ChatLog();
+    withIt.pushEvent(preamble(0, 0));
+    withIt.pushEvent(assistantMessage(step(0, 0), "", [call("c1", "todo")], "", 1));
+    // The mirror lands right after the ToolResult, exactly as `core`'s `append_batch` would
+    // order it (todo-plan.md Task 4) -- irrelevant to this test, which only asserts that its
+    // PRESENCE changes nothing.
+    withIt.pushEvent(toolResult("c1", step(0, 0), { status: "ok", content: [{ type: "text", text: "todo list accepted" }] }, 2));
+    withIt.pushEvent(todoUpdated("c1", [{ content: "write the tests", status: "pending" }], 3));
+
+    expect(withIt.items()).toEqual(withoutIt.items());
+    // The tool card is still there -- this event is a no-op, not a swallowed one.
+    expect(withIt.items().some((i) => i.kind === "tool")).toBe(true);
+  });
+
+  it("is a bare no-op regardless of the list it carries -- an empty list, a full one, every status", () => {
+    const log = new ChatLog();
+    log.pushEvent(preamble(0, 0));
+    const before = log.items();
+
+    log.pushEvent(todoUpdated("c1", [], 1));
+    log.pushEvent(
+      todoUpdated(
+        "c2",
+        [
+          { content: "a", status: "pending" },
+          { content: "b", status: "in_progress" },
+          { content: "c", status: "completed" },
+          { content: "d", status: "cancelled" },
+        ],
+        2,
+      ),
+    );
+
+    expect(log.items()).toEqual(before);
   });
 });
 

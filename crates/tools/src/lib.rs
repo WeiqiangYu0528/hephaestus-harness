@@ -49,6 +49,7 @@ mod catalog;
 pub mod ops;
 pub mod path;
 pub mod preview;
+pub mod roots;
 mod schema;
 pub mod tool;
 mod tools;

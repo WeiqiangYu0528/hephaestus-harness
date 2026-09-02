@@ -149,6 +149,44 @@ const _: () = assert!(
      tier keeps, or the escalation stops being additive"
 );
 
+/// The frontmatter `description`'s byte cap (skills.md §2.6). Also reused, deliberately, as the
+/// cap on a `turn/submit` skill invocation's `arguments` string (skills.md §6.2): "a skill
+/// argument longer than a skill description is a paste, not an argument."
+///
+/// PROVENANCE: opencode enforces exactly 1024 characters on `description` with a regex
+/// (`reports/opencode.md`). Adopted unchanged rather than invented.
+pub const SKILL_DESCRIPTION_MAX_BYTES: usize = 1024;
+
+/// The skill body's byte cap, past the closing frontmatter fence (skills.md §2.6).
+///
+/// PROVENANCE: Claude Code's guidance is a body under 5,000 words (`reports/claude-code.md`) ≈
+/// 32 KiB at typical English density; doubled, because this cap is a refusal threshold rather
+/// than a style guideline and should not fire on a legitimately long skill.
+pub const SKILL_BODY_MAX_BYTES: usize = 65_536;
+
+/// The rendered `<available_skills>` catalog block's byte budget (skills.md §2.6, §4.3). Over
+/// budget, entries drop from the end and a footer line says how many.
+///
+/// PROVENANCE: openclaw budgets its `<available_skills>` block at 18,000 characters / 150
+/// skills (`reports/openclaw.md`). Halved: openclaw's block sits above its cache-boundary
+/// sentinel in a memoized prefix, while this one is paid inside the session's first turn
+/// (skills.md §4.4), so the same budget buys less.
+pub const SKILL_CATALOG_MAX_BYTES: usize = 8_192;
+
+/// The maximum number of skills one scan will list (skills.md §2.6). Past this, an otherwise
+/// valid candidate is skipped rather than listed.
+///
+/// PROVENANCE: openclaw's 150 (`reports/openclaw.md`), rounded up to the next round number. The
+/// rounding itself is `PROVENANCE: NONE`, flagged as such.
+pub const SKILL_COUNT_MAX: usize = 200;
+
+/// The maximum number of directory entries one root's scan will look at before stopping and
+/// reporting `ScannedRoot { truncated: true }` (skills.md §2.6).
+///
+/// PROVENANCE: NONE — an invented bound, flagged as such. A guard against a root pointed at a
+/// directory with a million entries; the scan stops and the root is reported truncated.
+pub const SKILL_DIR_SCAN_MAX_ENTRIES: usize = 1000;
+
 /// Session configuration `server` supplies. Everything `core` needs about a session that is
 /// not itself part of the log — merged config (design.md 4.1), not defaulted here.
 pub struct SessionConfig {

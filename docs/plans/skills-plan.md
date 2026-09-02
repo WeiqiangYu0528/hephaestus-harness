@@ -769,6 +769,26 @@ otherwise reasonably relax, and the short-form hard rules are where such things 
 **Amendment 10 — design.md 4.2's crate list.** Unchanged by this plan (no new crate), stated here
 only so the closure task does not have to rediscover that it checked.
 
+**Amendment 11 — skills.md §2.5 gains an eleventh `SkipReason`, `IndexFull { cap }`** (added
+2026-09-02 during implementation). Cause: the `SKILL_COUNT_MAX` cap had no honest variant of its
+own — `discover.rs` was reusing `Unreadable { io_kind }` with a hand-written message, which is a
+lie about an unreadable file for a candidate whose `SKILL.md` was read and validated just fine.
+Task 18 applies this to skills.md §2.5's table: add a row, `IndexFull { cap }` — "the index
+already holds `SKILL_COUNT_MAX` listed skills; this candidate was valid and was not listed" —
+after `Shadowed { by_root }`, and note in the table's own prose that it is the one variant that
+says nothing about the candidate itself, only about the scan being full when it was reached.
+
+**Amendment 12 — skills.md §2.5: an absent `SKILL.md` is not a candidate** (2026-09-02). A
+directory found under a skills root with no `SKILL.md` inside it at all is not a skill candidate
+— it is ignored silently, the same spirit as `ScannedRoot`'s "a missing root is not a skip": no
+listed entry and no `SkillSkipped` entry. Only a *present but malformed* `SKILL.md` (empty, no
+fence, unterminated fence, …) produces `NoFrontmatter` or another `SkipReason`. The directory
+entry still counts toward `ScannedRoot::entries_seen`, since that cap protects the scan itself
+rather than describing the disposition of each entry. Task 18 applies this to skills.md §2.5:
+`NoFrontmatter`'s row is narrowed to "a present `SKILL.md` with no `---` fence at byte 0," and §3.2's
+walk description gets a sentence that an absent `SKILL.md` is skipped over before step 4, not
+inside it.
+
 ### Amendments that touch concurrent siblings — through this task, never directly
 
 skills.md §11 states three asks of the memory spec (adopt `instructions::RootChain` — now in its

@@ -24,6 +24,7 @@ pub mod discovery;
 pub mod dispatch;
 pub mod eviction;
 pub mod ingredients;
+pub mod instructions;
 pub mod orchestrator;
 pub mod policy;
 pub mod prompt;
@@ -31,6 +32,7 @@ pub mod recovery;
 pub mod sandboxed;
 pub mod session;
 pub mod sink;
+pub mod skills;
 pub mod steering;
 pub mod step;
 pub mod turn;
@@ -64,6 +66,7 @@ pub use hephaestus_tools::{FsOperations, LocalFsOperations, Tool, catalog};
 pub use ingredients::{
     AgentConfig, Dialect, ProviderProfile, Timeouts, build_agent_parts, resolve_profile,
 };
+pub use instructions::{ReadOutcome, ResolvedRoot, Root, RootChain, read_text, resolve_for_cwd};
 pub use orchestrator::{GateOutcome, gate};
 pub use policy::{AllowlistPolicy, Policy, PolicyDecision};
 pub use prompt::{
@@ -75,6 +78,16 @@ pub use recovery::{
 pub use sandboxed::{SandboxedExec, is_runner_failure};
 pub use session::author_preamble;
 pub use sink::{Clock, EventSink, FixedClock, MemorySink, SinkError, StorageFailure, SystemClock};
+pub use skills::frontmatter::{Frontmatter, parse as parse_frontmatter};
+// `skills::discover` is deliberately NOT flattened into this top-level re-export list: it would
+// collide with `discovery::discover` (provider discovery, above) in the value namespace. Reach
+// it as `hephaestus_core::skills::discover` — `pub mod skills;` already makes that path public,
+// and `skills::mod.rs`'s own `pub use discover::discover;` is what makes `skills::discover` (as
+// opposed to `skills::discover::discover`) the spelling.
+pub use skills::{
+    Expansion, ScannedRoot, Skill, SkillIndex, SkillRoot, SkillSkipped, SkipReason, expand,
+    reason_label, render_catalog,
+};
 pub use steering::{STEERED_AWAY_MESSAGE, SteeringQueues};
 pub use step::{StepError, StepOutcome, run_step, speculation_safe};
 pub use turn::{Agent, TurnError};

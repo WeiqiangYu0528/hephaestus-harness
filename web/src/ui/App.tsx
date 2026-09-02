@@ -41,6 +41,7 @@ import { StatusBar } from "./StatusBar";
 import { StatusPopover } from "./StatusPopover";
 import { applyTheme, loadTheme, saveTheme } from "./theme";
 import type { ThemeChoice } from "./theme";
+import { TodoPanel } from "./TodoPanel";
 import { Transcript } from "./Transcript";
 import type { DiffRenderContext, ImageRenderContext } from "./Transcript";
 import { useStore } from "./useStore";
@@ -225,17 +226,24 @@ export function App({ store }: AppProps): ReactElement {
   // so `ModelChip` renders nothing for exactly the "model chip hidden since roster empty" half
   // of the ruling with no extra branching needed here.
   const composer = (
-    <Composer
-      running={turnIsRunning(state)}
-      canStop={canStopButton(state)}
-      turnRunningSince={state.turnRunningSince}
-      onSubmit={handleSubmit}
-      onInterrupt={() => store.dispatch({ type: "interrupt_turn" })}
-      onAttachImage={(image) => store.dispatch({ type: "paste_image", ...image })}
-      models={models}
-      currentModelName={currentModelName}
-      onSwitchModel={modelChip.onSwitchModel}
-    />
+    <>
+      {/* todo-plan.md Task 7 (docs/design/todo.md §6.2): a compact card above the composer --
+          this layout has no right-side column to prefer instead. `TodoPanel` auto-hides itself
+          (no active session, no list, or every item done/cancelled), so this mounts
+          unconditionally rather than duplicating that predicate here. */}
+      <TodoPanel todos={state.todos} />
+      <Composer
+        running={turnIsRunning(state)}
+        canStop={canStopButton(state)}
+        turnRunningSince={state.turnRunningSince}
+        onSubmit={handleSubmit}
+        onInterrupt={() => store.dispatch({ type: "interrupt_turn" })}
+        onAttachImage={(image) => store.dispatch({ type: "paste_image", ...image })}
+        models={models}
+        currentModelName={currentModelName}
+        onSwitchModel={modelChip.onSwitchModel}
+      />
+    </>
   );
 
   return (
