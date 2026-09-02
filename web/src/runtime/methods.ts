@@ -13,28 +13,36 @@
 import { REQUEST_METHODS } from "../wire/generated/kinds";
 
 /** PROVENANCE: NONE -- not a measured value, a closed list (Amendment 3's own table, RE-BUCKETED
- * gui.md §8 item 7, batch G2, and again for item 9, diffs-plan.md Task 11): the TWELVE methods
- * reachable from a client code path that occupy the SINGLE in-flight ordinary slot (Global
- * Constraint 7) -- `initialize` (the connection handshake, `runtime/connection.ts`),
- * `models/list` + `session/list` + `session/create` + `stream/subscribe` (the entry sequence,
- * `runtime/entry.ts`), `session/resume` + `stream/unsubscribe` + `session/close` + `turn/submit`
- * (the switch/new/close/submit chains, `runtime/reducer.ts`), `blob/put` (paste-to-attach,
+ * gui.md §8 item 7, batch G2, again for item 9, diffs-plan.md Task 11, and again for compaction,
+ * compaction-plan.md Task 12): the THIRTEEN methods reachable from a client code path that
+ * occupy the SINGLE in-flight ordinary slot (Global Constraint 7) -- `initialize` (the
+ * connection handshake, `runtime/connection.ts`), `models/list` + `session/list` +
+ * `session/create` + `stream/subscribe` (the entry sequence, `runtime/entry.ts`),
+ * `session/resume` + `stream/unsubscribe` + `session/close` + `turn/submit` (the
+ * switch/new/close/submit chains, `runtime/reducer.ts`), `blob/put` (paste-to-attach,
  * `runtime/reducer.ts`'s `paste_image` case: measured client-side, sent on the ordinary slot
  * exactly like every other SLOT_BOUND method here, no new bypass) + `blob/get` (bucketed here on
  * the SAME reasoning as `blob/put` -- it rides the identical protocol shape and slot -- even
  * though THIS client never actually emits it: `runtime/blobs.ts`'s `GET /blob/{hash}` HTTP
  * accelerator owns the read path instead, Ruling B3a. `methods.test.ts`'s own layer-1 walk
  * carves this one exception out of its "reaches every SLOT_BOUND member" assertion, by name,
- * rather than silently passing), and NOW `turn/diff` (diffs.md §6.3, `runtime/reducer.ts`'s
- * `fetch_turn_diff` case). `turn/diff` is bucketed here and NOT in `CONTROL` deliberately: the
+ * rather than silently passing), `turn/diff` (diffs.md §6.3, `runtime/reducer.ts`'s
+ * `fetch_turn_diff` case), and NOW `turn/compact` (compaction.md §6.4, `runtime/reducer.ts`'s
+ * `compact` case, the `/compact` command's own request). `turn/diff` and `turn/compact` are
+ * bucketed here and NOT in `CONTROL` deliberately, for the identical reason stated once: the
  * three `CONTROL` methods bypass the slot because an approval that waited for it would deadlock
- * on the `turn/submit` occupying it (web-client.md §4.3) -- a `turn/diff` fetch has none of that
- * shape, since nothing on the server blocks waiting for a client to ask for a diff, so there is
- * no deadlock for a bypass to solve. §4.4's own event ordering (`TurnEnded` -> the
- * `WorkspaceSnapshotted` manifest, on the notification path that has no slot at all -> the
- * `turn/submit` reply that frees THIS slot) is what makes bucketing it here cost nothing in
- * practice: the manifest is already on screen by the time the slot frees for a user to click
- * "View diff" at all. */
+ * on the `turn/submit` occupying it (web-client.md §4.3) -- neither a `turn/diff` fetch nor a
+ * `turn/compact` request has that shape. For `turn/diff`, nothing on the server blocks waiting
+ * for a client to ask for a diff. For `turn/compact`, compaction.md §6.4 states the same thing
+ * in its own words: nothing on the server blocks waiting for a client to ask for a compaction,
+ * so there is no deadlock for a bypass to solve -- `turn/compact` is not one of the three control
+ * methods (`approval/respond`, `turn/steer`, `turn/interrupt`), so a `Compact` frame arriving
+ * mid-turn is simply deferred by `ControlInbox` and served in arrival order after the turn ends
+ * (server-crate.md §6.4.4), exactly like any other ordinary request. §4.4's own event ordering
+ * (`TurnEnded` -> the `WorkspaceSnapshotted` manifest, on the notification path that has no slot
+ * at all -> the `turn/submit` reply that frees THIS slot) is what makes bucketing `turn/diff`
+ * here cost nothing in practice: the manifest is already on screen by the time the slot frees for
+ * a user to click "View diff" at all. */
 export const SLOT_BOUND = [
   "initialize",
   "models/list",
@@ -48,6 +56,7 @@ export const SLOT_BOUND = [
   "blob/put",
   "blob/get",
   "turn/diff",
+  "turn/compact",
 ] as const;
 
 /** PROVENANCE: NONE -- not a measured value, a closed list (Amendment 3's own table): the three
@@ -64,20 +73,24 @@ export const CONTROL = ["approval/respond", "turn/steer", "turn/interrupt"] as c
  * `Request::METHODS` entry no web-client code path ever reaches. `log/append` is absent from
  * both this list and the wire itself is NOT the reason it is here -- it is absent because
  * Constraint 3 forbids a wire-only client from minting event drafts (the fallback `say` arm the
- * TUI keeps is a `NOT_PORTED` row, `notported/tables.ts`); the other four inspectors
- * (`log/events`, `log/eventsBySeq`, `log/context`, plus `turn/compact`, which has no path in
- * ANY client yet) are absent because spec §6.4 dropped them and cli-crate.md §4.1 keeps the
- * REPL as the conformance tool. `session/delete` is gui.md §8 item 8 -- deliberately after this
- * client (`runtime/reducer.ts`'s own `close_session` doc: "No delete (gui.md §8 item 8, after
- * this client)"). `blob/put`/`blob/get` moved OUT of this bucket in batch G2 (gui.md §8 item 7)
- * -- see `SLOT_BOUND`'s own doc for where they landed and why blob/get moved even though this
- * client still never calls it directly. */
+ * TUI keeps is a `NOT_PORTED` row, `notported/tables.ts`); the other three inspectors
+ * (`log/events`, `log/eventsBySeq`, `log/context`) are absent because spec §6.4 dropped them and
+ * cli-crate.md §4.1 keeps the REPL as the conformance tool. `session/delete` is gui.md §8 item 8
+ * -- deliberately after this client (`runtime/reducer.ts`'s own `close_session` doc: "No delete
+ * (gui.md §8 item 8, after this client)"). `blob/put`/`blob/get` moved OUT of this bucket in
+ * batch G2 (gui.md §8 item 7) -- see `SLOT_BOUND`'s own doc for where they landed and why
+ * blob/get moved even though this client still never calls it directly. `turn/compact` moved OUT
+ * of this bucket at compaction-plan.md Task 12 (compaction.md §6.4, §9.1 item 1) -- it used to
+ * read "plus `turn/compact`, which has no path in ANY client yet"; that clause is deleted here
+ * because the `/compact` command (`runtime/reducer.ts`'s `compact` case) is now that path. See
+ * `SLOT_BOUND`'s own doc for the re-bucketing's full reasoning -- the partition mechanism being
+ * used exactly as designed, on a RE-bucketing, the way the `blob/put`/`blob/get` row already set
+ * the precedent for. */
 export const NEVER = [
   "log/append",
   "log/events",
   "log/eventsBySeq",
   "log/context",
-  "turn/compact",
   "session/delete",
 ] as const;
 

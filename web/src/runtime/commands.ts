@@ -8,12 +8,17 @@
 // popover, the shortcut sheet) is presentation state, not application state a layer-1 test over
 // the wire needs to see.
 //
-// spec §6.4's own table, ported exactly:
+// spec §6.4's own table, ported exactly, plus compaction.md §9.1 item 2 (compaction-plan.md
+// Task 12):
 //   /new                -> survives, unchanged (kind "new")
 //   /sessions           -> becomes UI: the always-visible sidebar (kind "ui", target "sessions")
 //   /status             -> becomes UI: the status-bar popover (kind "ui", target "status")
 //   /help               -> becomes UI: the shortcut sheet (kind "ui", target "help")
 //   /model <name>       -> survives now that Task 10 landed `models/list` (kind "model")
+//   /compact            -> survives (compaction.md §6.4 landed the served capability; kind
+//                          "compact"), no argument -- the harness owns the cut (compaction.md
+//                          §6.1), so an argument is rejected the same way `/model` with NO
+//                          argument is: `unknown`, not a silent no-op
 //   /context, /log,
 //   /seq, /export,
 //   /wire, /quit        -> dropped, each a Task 17 row (kind "dropped")
@@ -25,6 +30,7 @@ export type ParsedCommand =
   | { readonly kind: "not_a_command" }
   | { readonly kind: "new" }
   | { readonly kind: "model"; readonly name: string }
+  | { readonly kind: "compact" }
   | { readonly kind: "ui"; readonly target: "sessions" | "status" | "help" }
   | { readonly kind: "dropped"; readonly name: string }
   | { readonly kind: "unknown"; readonly raw: string };
@@ -67,6 +73,11 @@ export function parseCommand(text: string): ParsedCommand {
       // the roster) -- rendered as "unknown" rather than silently doing nothing, so the human
       // sees why nothing happened.
       return rest === undefined ? { kind: "unknown", raw: trimmed } : { kind: "model", name: rest };
+    case "compact":
+      // The inverse of `/model`'s own rule: the harness owns the cut (compaction.md §6.1 -- both
+      // `range` and `strategy` are always `null` on this command's own request), so an ARGUMENT
+      // here is the thing rendered as "unknown" rather than silently ignored.
+      return rest === undefined ? { kind: "compact" } : { kind: "unknown", raw: trimmed };
     case "sessions":
       return { kind: "ui", target: "sessions" };
     case "status":

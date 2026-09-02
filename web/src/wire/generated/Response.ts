@@ -3,6 +3,7 @@
 import type { ApprovalId } from "./ApprovalId";
 import type { BlobHash } from "./BlobHash";
 import type { Capabilities } from "./Capabilities";
+import type { CompactionOutcome } from "./CompactionOutcome";
 import type { ContextView } from "./ContextView";
 import type { Event } from "./Event";
 import type { ModelProfileView } from "./ModelProfileView";
@@ -262,4 +263,12 @@ omitted_files: number,
  * `#[ts(type = "number")]` (bigint settlement, same reasoning as
  * `BlobStored::size`).
  */
-total_bytes: number, };
+total_bytes: number, } | { "type": "compacted", 
+/**
+ * The session that was compacted.
+ */
+session: SessionId, 
+/**
+ * What the pass did.
+ */
+outcome: CompactionOutcome, };

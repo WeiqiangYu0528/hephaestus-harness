@@ -34,6 +34,8 @@ import type { ApprovalDecision } from "../wire/generated/ApprovalDecision";
 import type { ApprovalId } from "../wire/generated/ApprovalId";
 import type { ApprovalPrompt } from "../wire/generated/ApprovalPrompt";
 import type { BlobHash } from "../wire/generated/BlobHash";
+import type { CompactionOutcome } from "../wire/generated/CompactionOutcome";
+import type { CompactionUnavailable } from "../wire/generated/CompactionUnavailable";
 import type { ContentBlock } from "../wire/generated/ContentBlock";
 import type { ErrorData } from "../wire/generated/ErrorData";
 import type { Event } from "../wire/generated/Event";
@@ -115,7 +117,16 @@ export type PendingIntent =
    * that bypass the slot). `session`/`turn` name which of `state.diffs`'s entries this reply
    * resolves -- carried here rather than re-derived from the reply, since an error reply may
    * carry no `session`/`turn` at all (a bare transport-level `RpcError`). */
-  | { readonly kind: "awaiting_turn_diff"; readonly session: SessionId; readonly turn: TurnId };
+  | { readonly kind: "awaiting_turn_diff"; readonly session: SessionId; readonly turn: TurnId }
+  /** The `/compact` command's own in-flight step (compaction.md §6.4, §9.1 item 2,
+   * compaction-plan.md Task 12): a `turn/compact` sent from the `compact` case occupies the SAME
+   * ordinary slot every other `PendingIntent` does -- no new bypass (Global Constraint 7: §6.4
+   * rules `turn/compact` is NOT one of the three control methods, so it deferred-and-ordinary
+   * like any other request is exactly right, not a shortcut). No extra fields: unlike
+   * `awaiting_turn_diff`, the reply carries everything this reducer needs (`Response::Compacted`
+   * names the session itself), so there is nothing to remember between the request and its
+   * reply. */
+  | { readonly kind: "awaiting_compact" };
 
 /** The five-state session status vocabulary (spec §6.2, gui.md §4.4; t3code's
  * `Sidebar.logic.ts:475-499`, the precedent this port keeps verbatim down to the resolution
@@ -402,7 +413,13 @@ export type AppEvent =
    * `shouldIssueDiffFetch` is the single source of truth for that decision, called here and
    * nowhere else. `paths` always narrows to nothing in this batch (the parameter exists on the
    * wire for the per-file lazy fetch this client does not build, diffs.md §6.2's deferred row). */
-  | { readonly type: "fetch_turn_diff"; readonly session: SessionId; readonly turn: TurnId };
+  | { readonly type: "fetch_turn_diff"; readonly session: SessionId; readonly turn: TurnId }
+  /** `/compact` (compaction.md §9.1 item 2, compaction-plan.md Task 12): issues
+   * `turn/compact { session, range: null, strategy: null }` on the ordinary slot -- both fields
+   * `null` means "the harness decides the cut and runs the escalation" (compaction.md §6.1),
+   * exactly what a `/compact` command sends per that ruling. Carries no argument: the harness
+   * owns the cut, so there is nothing for a human to type. */
+  | { readonly type: "compact" };
 
 /** What `update` hands back as data, for `runtime/effects.ts`'s `performEffect` to carry out.
  * `send_control` is Task 13/14's own addition -- the CONTROL path's analogue of `send_request`,
@@ -539,6 +556,58 @@ export function turnNoteText(reason: TurnEndReason): string {
       return "the turn reached its step limit";
     default:
       return assertNever(reason);
+  }
+}
+
+/** `CompactionUnavailable` -> a human sentence naming WHICH fact is missing (compaction.md §2.3,
+ * §9.1 item 2: "a reason, not a dead button" -- diffs.md §3.4's table shape at a second site,
+ * quoted by the spec itself). Kept as its own function, mirroring `turnNoteText`'s own split for
+ * `TurnEndReason`, so `compactionOutcomeSentence` below stays one switch per closed set rather
+ * than nesting two. */
+function compactionUnavailableSentence(reason: CompactionUnavailable): string {
+  switch (reason) {
+    case "no_context_window":
+      return "this model has no configured context window, so compaction cannot measure a budget";
+    case "no_usage_observed":
+      return "no token usage has been observed yet for this session";
+    case "budget_exhausted":
+      return "the configured context window leaves no budget once the preamble and output reserve are subtracted";
+    case "no_provider":
+      return "the provider call failed";
+    default:
+      return assertNever(reason);
+  }
+}
+
+/** `CompactionOutcome` -> one rendered sentence per variant (compaction.md §9.1 item 2,
+ * compaction-plan.md Task 12): `Compacted` names the strategy, the shadow count, and -- for
+ * `Summarize` only -- the `tokens_before -> tokens_after` delta the outcome already carries
+ * (honesty at field granularity, the same rule `causeText`/`ui/Transcript.tsx` apply to the
+ * `compacted` row itself: a `Prune` outcome's `tokens_before`/`tokens_after` are `null` on the
+ * wire, so no delta is ever fabricated for it). `NothingToDo`/`Rejected`/`Unavailable`/
+ * `RangeIllegal` each get their own honest sentence, `Unavailable` delegating to
+ * {@link compactionUnavailableSentence} for WHICH fact is missing. Total and pure -- no `_` arm
+ * (Global Constraint 10), tested per variant in `reducer.test.ts`. */
+export function compactionOutcomeSentence(outcome: CompactionOutcome): string {
+  switch (outcome.outcome) {
+    case "compacted": {
+      const count = outcome.shadows.length;
+      const base = `compacted (${outcome.strategy}): ${count} shadow${count === 1 ? "" : "s"} appended`;
+      if (outcome.strategy === "summarize" && outcome.tokens_before !== null && outcome.tokens_after !== null) {
+        return `${base}, ${outcome.tokens_before} → ${outcome.tokens_after} tokens`;
+      }
+      return base;
+    }
+    case "nothing_to_do":
+      return "nothing to compact";
+    case "rejected":
+      return `compaction rejected: ${outcome.reason}`;
+    case "unavailable":
+      return `compaction unavailable: ${compactionUnavailableSentence(outcome.reason)}`;
+    case "range_illegal":
+      return `compaction failed: ${outcome.detail}`;
+    default:
+      return assertNever(outcome);
   }
 }
 
@@ -911,6 +980,22 @@ function advanceIntent(state: AppState, intent: PendingIntent, outcome: Outcome)
       // `.width`/`.height` are only ever read by a status line, never by this state transition.
       const attachment: ChatImage = { hash: response.hash, mime: response.mime, width: response.width, height: response.height };
       return [{ ...state, pendingIntent: null, pendingAttachment: attachment }, []];
+    }
+    // `/compact`'s own reply (compaction.md §9.1 item 2, compaction-plan.md Task 12): every
+    // `CompactionOutcome` variant renders its own sentence ({@link compactionOutcomeSentence}) as
+    // a chat notice. `Compacted`'s own `Shadow`(s) also land their own `compacted` row(s), via
+    // the ordinary event-stream projection (`projection/chat.ts`'s `shadow` case) -- this notice
+    // is the command's OWN confirmation, not a duplicate of that permanent row: one shows
+    // immediately as feedback for the click, the other is the log's own permanent record.
+    case "awaiting_compact": {
+      if (response.type !== "compacted") {
+        // Unreachable against a real server, the same defensive-no-op shape every other
+        // `response.type !== ...` guard in this file uses (Global Constraint 7 guarantees no
+        // other ordinary request can interleave with this `PendingIntent`).
+        return [state, []];
+      }
+      state.chat.push({ kind: "notice", text: compactionOutcomeSentence(response.outcome) });
+      return [{ ...state, pendingIntent: null }, []];
     }
     default:
       return assertNever(intent);
@@ -1871,6 +1956,29 @@ export function update(state: AppState, event: AppEvent): [AppState, Effect[]] {
         { ...applied, diffs, pendingIntent: { kind: "awaiting_turn_diff", session: event.session, turn: event.turn } },
         effects,
       ];
+    }
+
+    // `/compact` (compaction.md §9.1 item 2, compaction-plan.md Task 12): `turn/compact` on the
+    // ordinary slot, both fields `null` -- "the harness decides" (compaction.md §6.1), exactly
+    // what a `/compact` command sends per that ruling. `turn/compact` is bucketed `SLOT_BOUND`
+    // (`runtime/methods.ts`), not `CONTROL`: compaction.md §6.4 states there is no deadlock for a
+    // bypass to solve, so this is an ORDINARY request, refused rather than queued when the slot
+    // is busy -- the same stance `fetch_turn_diff`/`close_session` already take.
+    case "compact": {
+      const applied = { ...state, appliedCount: state.appliedCount + 1 };
+      if (state.entry.kind !== "ready") {
+        return [applied, []]; // no session yet -- nothing to compact.
+      }
+      if (isOrdinarySlotBusy(applied)) {
+        state.chat.push({
+          kind: "notice",
+          text: "a request is already in flight — try again once it finishes (one request at a time, v1)",
+        });
+        return [applied, []];
+      }
+      const session = state.entry.summary.id;
+      const effects = requestEffects([{ method: "turn/compact", params: { session, range: null, strategy: null } }]);
+      return [{ ...applied, pendingIntent: { kind: "awaiting_compact" } }, effects];
     }
 
     default:

@@ -19,24 +19,35 @@ import { ALL_TUI_AFFORDANCES } from "./affordances";
 import type { TuiAffordance } from "./affordances";
 
 /** PROVENANCE: NONE -- not a measured value, a closed list walked from tui-crate.md §5.3/§5.5/
- * §5.1/§5.2/§5.8 and web-client.md §9's own two tables (this file's header doc). Twenty-nine
- * of the forty-five affordances (batch E8 added `key:overlay-d-delete` to `NOT_PORTED` below,
- * widening the denominator without touching this table): the twenty-six web-client.md §9 names
- * directly, plus the mouse-support inversion (§9: "the inversion row is included, labelled as
- * one"), plus `/model` moved in from `NOT_PORTED` per Amendment 3 (see this file's own header
- * doc), plus `behavior:streaming-markdown` moved in from `NOT_PORTED` 2026-08-30 (a SECOND
- * inversion, same shape as mouse-support: tui-crate.md §5.5 still defers the TUI's own markdown
- * rendering, `crates/tui` is untouched by this change, but web-client.md §11.2's OTHER reason
- * for the web client's own non-rendering -- "it is the HTML sink §7.3 S6 removes" -- turned out
- * to be avoidable, not inherent: `react-markdown` renders to React elements with no raw-HTML
- * plugin installed, so §7.3 S6 stays true without markdown staying unrendered). Each value names
- * the web form -- the SAME column §9's own table carries. */
+ * §5.1/§5.2/§5.8 and web-client.md §9's own two tables (this file's header doc). Thirty of the
+ * forty-six affordances (batch E8 added `key:overlay-d-delete` to `NOT_PORTED` below, widening
+ * the denominator without touching this table): the twenty-six web-client.md §9 names directly,
+ * plus the mouse-support inversion (§9: "the inversion row is included, labelled as one"), plus
+ * `/model` moved in from `NOT_PORTED` per Amendment 3 (see this file's own header doc), plus
+ * `behavior:streaming-markdown` moved in from `NOT_PORTED` 2026-08-30 (a SECOND inversion, same
+ * shape as mouse-support: tui-crate.md §5.5 still defers the TUI's own markdown rendering,
+ * `crates/tui` is untouched by this change, but web-client.md §11.2's OTHER reason for the web
+ * client's own non-rendering -- "it is the HTML sink §7.3 S6 removes" -- turned out to be
+ * avoidable, not inherent: `react-markdown` renders to React elements with no raw-HTML plugin
+ * installed, so §7.3 S6 stays true without markdown staying unrendered), plus `/compact`
+ * (compaction-plan.md Task 13, compaction.md §9.1: the TUI's `Command` enum widened by one
+ * variant, so `TUI_SLASH_COMMANDS` widened by one too -- the "widening the denominator" shape
+ * `key:overlay-d-delete` above already established, applied to `PORTED` rather than
+ * `NOT_PORTED` this time since compaction.md §9.1 ships `/compact` in BOTH clients). Each value
+ * names the web form -- the SAME column §9's own table carries. */
 export const PORTED = {
-  // --- generated slash commands (5 of the 11 -- the rest are NOT_PORTED below) ---
+  // --- generated slash commands (6 of the 12 -- the rest are NOT_PORTED below) ---
   "/sessions": "the always-visible sidebar, §6.2",
   "/new": "survives as a command, §6.4",
   "/status": "status-bar popover, §6.4",
   "/model": "the model-picker chain in the status popover (Amendment 3 landed `models/list` before this client; §9's own draft anticipated exactly this row expiring)",
+  // `turn/compact { session, range: null, strategy: null }` on the ordinary slot -- the
+  // harness owns the cut (compaction.md §6.1) -- rendering every `CompactionOutcome` variant
+  // as its own chat notice (`compactionOutcomeSentence`, `runtime/reducer.ts`) plus the
+  // "compacting" in-progress placeholder (`projection/chat.ts`) while a pass runs. Shipped in
+  // both clients deliberately (compaction.md §9.1: "shipping it into only one of two clients
+  // would half-end it").
+  "/compact": "the composer's own `/compact`, issuing `turn/compact` and rendering the outcome sentence + the compacting placeholder, compaction.md §9.1",
   "/help": "shortcut sheet, §6.4",
   // --- key affordances (6) ---
   "key:enter-send": "same, §6.3",
@@ -78,15 +89,17 @@ export const PORTED = {
 } as const satisfies Partial<Record<TuiAffordance, string>>;
 
 /** PROVENANCE: NONE -- not a measured value, a closed list; same source as `PORTED` above.
- * Sixteen of the forty-five affordances: web-client.md §9's seventeen rows, minus `/model`
- * (moved to `PORTED` above) and minus `behavior:streaming-markdown` (moved to `PORTED` above,
- * 2026-08-30 -- see that table's own comment), plus `key:overlay-d-delete` (batch E8, gui.md §8
- * item 8's UI half -- the TUI overlay's new `d` = hide key, deliberately NOT ported per gui.md
- * §133's ruling). Each value is the REASON -- never empty (`tables.test.ts`'s own runtime
- * assertion), because an empty string would be a row without one (Task 17's own text, quoting
- * gui.md §4.3: "turns drift into a reviewed decision"). */
+ * Sixteen of the forty-six affordances (the denominator widened to forty-six when `/compact`
+ * joined `PORTED` above, compaction-plan.md Task 13 -- this table's own count is unchanged):
+ * web-client.md §9's seventeen rows, minus `/model` (moved to `PORTED` above) and minus
+ * `behavior:streaming-markdown` (moved to `PORTED` above, 2026-08-30 -- see that table's own
+ * comment), plus `key:overlay-d-delete` (batch E8, gui.md §8 item 8's UI half -- the TUI
+ * overlay's new `d` = hide key, deliberately NOT ported per gui.md §133's ruling). Each value is
+ * the REASON -- never empty (`tables.test.ts`'s own runtime assertion), because an empty string
+ * would be a row without one (Task 17's own text, quoting gui.md §4.3: "turns drift into a
+ * reviewed decision"). */
 export const NOT_PORTED = {
-  // --- generated slash commands (6 of the 11) ---
+  // --- generated slash commands (5 of the 12 -- `/compact` is PORTED above) ---
   "/context": "inspector, not in gui.md §1.4's slice",
   "/log": "inspector; the REPL keeps the conformance-tool job (cli-crate.md §4.1)",
   "/seq": "inspector; the provenance walk is the REPL's",

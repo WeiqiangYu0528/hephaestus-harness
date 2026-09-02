@@ -8,6 +8,7 @@ import {
   bannerFor,
   blobsServed,
   canStopButton,
+  compactionOutcomeSentence,
   echoAttribute,
   initialState,
   isNoProvider,
@@ -24,6 +25,7 @@ import type { ApprovalDecision } from "../wire/generated/ApprovalDecision";
 import type { ApprovalId } from "../wire/generated/ApprovalId";
 import type { ApprovalPrompt } from "../wire/generated/ApprovalPrompt";
 import type { BlobHash } from "../wire/generated/BlobHash";
+import type { CompactionOutcome } from "../wire/generated/CompactionOutcome";
 import type { Event } from "../wire/generated/Event";
 import type { ModelProfileView } from "../wire/generated/ModelProfileView";
 import type { RpcError } from "../wire/generated/RpcError";
@@ -2106,5 +2108,157 @@ describe("fetch_turn_diff (Task 11, diffs.md §5.2/§6.3)", () => {
     };
     const [state] = update(resolved, { type: "connection_status", status: { type: "reconnecting", attempt: 1, retryInSeconds: 3 } });
     expect(state.diffs.get("s1:3")).toEqual({ kind: "no_snapshot", reason: { reason: "no_such_turn" } });
+  });
+});
+
+// ---------------------------------------------------------------------------------------
+// `compactionOutcomeSentence` (compaction.md §9.1 item 2, compaction-plan.md Task 12): the
+// projection maps every `CompactionOutcome` variant to a distinct rendered sentence, with the
+// honesty-at-field-granularity rule applied to `Compacted`'s own token delta.
+// ---------------------------------------------------------------------------------------
+
+describe("compactionOutcomeSentence", () => {
+  it("Compacted (prune): names the strategy and the shadow count, no token delta", () => {
+    const outcome: CompactionOutcome = {
+      outcome: "compacted",
+      strategy: "prune",
+      range: { from: { turn: 0 as never, step: 0 }, through: { turn: 0 as never, step: 5 } },
+      shadows: [1 as never, 2 as never, 3 as never],
+      tokens_before: null,
+      tokens_after: null,
+    };
+    const text = compactionOutcomeSentence(outcome);
+    expect(text).toContain("prune");
+    expect(text).toContain("3 shadows appended");
+    // A `null -> null` (or fabricated `0 -> 0`) delta would be a lie for a Prune outcome --
+    // Constraint 17/the compacted row's own honesty rule, restated at sentence granularity.
+    expect(text).not.toContain("→");
+  });
+
+  it("Compacted (summarize): names the strategy, the shadow count, AND the tokens_before -> tokens_after delta", () => {
+    const outcome: CompactionOutcome = {
+      outcome: "compacted",
+      strategy: "summarize",
+      range: { from: { turn: 0 as never, step: 0 }, through: { turn: 0 as never, step: 5 } },
+      shadows: [1 as never],
+      tokens_before: 1200n,
+      tokens_after: 400n,
+    };
+    const text = compactionOutcomeSentence(outcome);
+    expect(text).toContain("summarize");
+    expect(text).toContain("1 shadow appended");
+    expect(text).toContain("1200 → 400 tokens");
+  });
+
+  it("NothingToDo: an honest 'nothing to compact', not a dead button", () => {
+    expect(compactionOutcomeSentence({ outcome: "nothing_to_do" })).toBe("nothing to compact");
+  });
+
+  it("Rejected: names the reason", () => {
+    expect(compactionOutcomeSentence({ outcome: "rejected", reason: "net reclamation too small" })).toBe(
+      "compaction rejected: net reclamation too small",
+    );
+  });
+
+  it("Unavailable: each of the four reasons gets its own human sentence", () => {
+    const reasons: CompactionOutcome[] = [
+      { outcome: "unavailable", reason: "no_context_window" },
+      { outcome: "unavailable", reason: "no_usage_observed" },
+      { outcome: "unavailable", reason: "budget_exhausted" },
+      { outcome: "unavailable", reason: "no_provider" },
+    ];
+    const sentences = reasons.map(compactionOutcomeSentence);
+    for (const s of sentences) {
+      expect(s.startsWith("compaction unavailable: ")).toBe(true);
+    }
+    // Every reason renders DISTINCT text -- a human reading the transcript can tell which of the
+    // four facts is missing, not just that something is.
+    expect(new Set(sentences).size).toBe(4);
+  });
+
+  it("RangeIllegal: names the detail", () => {
+    expect(compactionOutcomeSentence({ outcome: "range_illegal", detail: "range crosses an unanswered call" })).toBe(
+      "compaction failed: range crosses an unanswered call",
+    );
+  });
+
+  it("every CompactionOutcome variant maps to a DISTINCT rendered sentence", () => {
+    const outcomes: CompactionOutcome[] = [
+      {
+        outcome: "compacted",
+        strategy: "prune",
+        range: { from: { turn: 0 as never, step: 0 }, through: { turn: 0 as never, step: 5 } },
+        shadows: [1 as never],
+        tokens_before: null,
+        tokens_after: null,
+      },
+      { outcome: "nothing_to_do" },
+      { outcome: "rejected", reason: "r" },
+      { outcome: "unavailable", reason: "no_provider" },
+      { outcome: "range_illegal", detail: "d" },
+    ];
+    const sentences = outcomes.map(compactionOutcomeSentence);
+    expect(new Set(sentences).size).toBe(outcomes.length);
+  });
+});
+
+// ---------------------------------------------------------------------------------------
+// `compact` (compaction.md §9.1 item 2, compaction-plan.md Task 12): the `/compact` command's
+// own ordinary-slot request, mirroring `fetch_turn_diff`'s own describe block above.
+// ---------------------------------------------------------------------------------------
+
+describe("compact (compaction.md §9.1 item 2, compaction-plan.md Task 12)", () => {
+  it("sends turn/compact on the ordinary slot with both fields null, and installs the pendingIntent", () => {
+    const [state, effects] = update(readyState(), { type: "compact" });
+    expect(effects).toEqual([
+      { type: "send_request", body: { method: "turn/compact", params: { session: sessionId("s1"), range: null, strategy: null } } },
+    ]);
+    expect(state.pendingIntent).toEqual({ kind: "awaiting_compact" });
+  });
+
+  it("refuses while the ordinary slot is busy (a turn running), without sending turn/compact", () => {
+    const busy: AppState = { ...readyState(), turn: "running" };
+    const [state, effects] = update(busy, { type: "compact" });
+    expect(effects).toEqual([]);
+    expect(state.pendingIntent).toBeNull();
+    expect(state.chat.items().some((i) => i.kind === "notice" && i.text.includes("already in flight"))).toBe(true);
+  });
+
+  it("is a no-op with no session yet", () => {
+    const [state, effects] = update(initialState(), { type: "compact" });
+    expect(effects).toEqual([]);
+    expect(state.pendingIntent).toBeNull();
+  });
+
+  it("on a compacted reply, pushes the outcome's own sentence as a notice and clears pendingIntent", () => {
+    const awaiting: AppState = { ...readyState(), pendingIntent: { kind: "awaiting_compact" } };
+    const [state, effects] = update(awaiting, {
+      type: "rpc_reply",
+      outcome: {
+        ok: true,
+        value: {
+          type: "compacted",
+          session: sessionId("s1"),
+          outcome: { outcome: "nothing_to_do" },
+        },
+      },
+    });
+    expect(effects).toEqual([]);
+    expect(state.pendingIntent).toBeNull();
+    expect(state.chat.items().some((i) => i.kind === "notice" && i.text === "nothing to compact")).toBe(true);
+  });
+
+  it("a reply of the wrong shape (not compacted) is a defensive no-op, same as every other PendingIntent arm", () => {
+    const awaiting: AppState = { ...readyState(), pendingIntent: { kind: "awaiting_compact" } };
+    const [state] = update(awaiting, { type: "rpc_reply", outcome: { ok: true, value: { type: "sessions", sessions: [] } } });
+    expect(state.pendingIntent).toEqual({ kind: "awaiting_compact" });
+  });
+
+  it("an RpcError reply renders the generic chat error and clears pendingIntent", () => {
+    const awaiting: AppState = { ...readyState(), pendingIntent: { kind: "awaiting_compact" } };
+    const error: RpcError = { code: -32600, message: "bad frame", data: null };
+    const [state] = update(awaiting, { type: "rpc_reply", outcome: { ok: false, error } });
+    expect(state.pendingIntent).toBeNull();
+    expect(state.chat.items().some((i) => i.kind === "error")).toBe(true);
   });
 });

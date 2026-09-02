@@ -182,6 +182,16 @@ pub enum ChatItem {
         /// Why the shadowing happened; rendered as the notice's parenthetical.
         cause: ShadowCause,
     },
+    /// A `CompactionStarted` journal event with no matching `CompactionCompleted`/
+    /// `CompactionRejected` yet (compaction.md §9.1 item 3, compaction-plan.md Task 13): an
+    /// honest in-progress state — no lying spinner, mirrored from
+    /// `web/src/projection/chat.ts`'s identical `"compacting"` kind (t3code's own ruling,
+    /// reported there as UI state `waiting`). Cleared by [`ChatLog::remove_compacting`] the
+    /// moment either terminator arrives; the underlying `Shadow`(s) a successful pass
+    /// appended already landed their own `Compacted` item(s) by then (compaction.md §5.2's
+    /// bracket order: `CompactionStarted` -> `Shadow`(s) -> `CompactionCompleted`), so this
+    /// placeholder carries no data to hand off.
+    Compacting,
     /// A turn that ended by anything other than completion says so (spec §5 (v2):
     /// `TurnEnded { reason != Completed }` is one of the few journal events shown).
     TurnNote {
@@ -491,6 +501,31 @@ impl ChatLog {
                         error.message
                     )));
                 }
+                // compaction-plan.md Task 13 (compaction.md §9.1 item 3): the bracket's
+                // OPENER pushes the "compacting" placeholder — derived from events already
+                // on the wire, zero protocol cost — mirroring
+                // `web/src/projection/chat.ts`'s identical `compaction_started` arm. At
+                // most one is ever outstanding ([`ChatLog::find_compacting`]'s own doc).
+                JournalEvent::CompactionStarted { .. } => {
+                    self.push(ChatItem::Compacting);
+                }
+                // The `Shadow`(s) this pass appended already landed their own `Compacted`
+                // item(s) via the `SurfaceEvent::Shadow` arm above — compaction.md §5.2's
+                // bracket order is `CompactionStarted` -> `Shadow`(s) ->
+                // `CompactionCompleted` (this event names the LAST one) — so this arm's
+                // only job is clearing the placeholder.
+                JournalEvent::CompactionCompleted { .. } => {
+                    self.remove_compacting();
+                }
+                // Audit-before-accept rejected the summary (compaction.md §4.6/Global
+                // Constraint 17): the "compacting" row clears to a REASON, never to
+                // nothing — the same honesty `web/src/projection/chat.ts`'s
+                // `compaction_rejected` arm applies, and `ErrorOccurred`/`RetryScheduled`/
+                // `RequestFailed` above already apply to harness errors.
+                JournalEvent::CompactionRejected { reason } => {
+                    self.remove_compacting();
+                    self.push(ChatItem::Warning(format!("compaction rejected: {reason}")));
+                }
                 // Everything else the journal logs — turn/step bookkeeping, dispatch
                 // timing, metrics (accumulated by the app layer into the status bar),
                 // completed turn ends — is HIDDEN from the chat view by ruling
@@ -536,6 +571,35 @@ impl ChatLog {
     /// shift down by one and are fixed up here, so the echo bookkeeping stays valid.
     fn remove_streaming(&mut self, step: StepId) {
         if let Some(index) = self.find_streaming(step) {
+            self.items.remove(index);
+            for echo_index in &mut self.pending_echoes {
+                if *echo_index > index {
+                    *echo_index -= 1;
+                }
+            }
+        }
+    }
+
+    /// The index of the outstanding [`ChatItem::Compacting`] item, if one exists — a reverse
+    /// `Vec` scan, mirroring [`ChatLog::find_streaming`] (no `HashMap`, workspace
+    /// invariant). At most one is ever outstanding: `core::compaction` runs on the single
+    /// dispatch thread (compaction.md §4.7), so a session never has two passes in flight to
+    /// conflate — the identical reasoning `web/src/projection/chat.ts`'s `findCompacting`
+    /// states.
+    fn find_compacting(&self) -> Option<usize> {
+        self.items
+            .iter()
+            .rposition(|item| matches!(item, ChatItem::Compacting))
+    }
+
+    /// Removes the outstanding [`ChatItem::Compacting`] item, if any — `CompactionCompleted`'s
+    /// and `CompactionRejected`'s shared cleanup (compaction.md §9.1 item 3), mirroring
+    /// [`ChatLog::remove_streaming`]'s own pending-echo index-shift fix (mirrored in turn
+    /// from `web/src/projection/chat.ts`'s `removeCompacting`). A no-op if nothing is
+    /// outstanding — unreachable in practice (a terminator implies a starter), but defensive
+    /// rather than a panic for a directly-dispatched event out of order.
+    fn remove_compacting(&mut self) {
+        if let Some(index) = self.find_compacting() {
             self.items.remove(index);
             for echo_index in &mut self.pending_echoes {
                 if *echo_index > index {
@@ -691,9 +755,9 @@ fn preview_of(name: &str, content: &[ContentBlock]) -> Vec<String> {
 mod tests {
     use super::*;
     use hephaestus_events::{
-        AssistantMessage, BlobHash, ErrorClass, ErrorSource, HarnessError, Preamble, Recovery, Seq,
-        SessionId, StepId, StopReason, SystemPrompt, Timestamp, ToolCallRef, ToolOutcome,
-        ToolResult, ToolSchemaSnapshot, UserMessage,
+        AssistantMessage, BlobHash, CompactionStrategy, ErrorClass, ErrorSource, HarnessError,
+        Preamble, Recovery, Seq, SessionId, StepId, StopReason, SurfaceRange, SystemPrompt,
+        Timestamp, ToolCallRef, ToolOutcome, ToolResult, ToolSchemaSnapshot, UserMessage,
     };
     use serde_json::json;
 
@@ -1123,6 +1187,89 @@ mod tests {
             "RecoveryApplied must not be silent: {:?}",
             chat.items()
         );
+    }
+
+    // compaction-plan.md Task 13 (compaction.md §9.1 item 3): `CompactionStarted` opens the
+    // "compacting" placeholder, and `CompactionCompleted` clears it with nothing else pushed
+    // — the underlying `Shadow` lands its own `Compacted` item separately, via the
+    // `SurfaceEvent::Shadow` arm (see `preamble_and_shadow_project_to_their_notices` below).
+    #[test]
+    fn compaction_started_then_completed_opens_and_clears_the_placeholder() {
+        let mut chat = ChatLog::new();
+        chat.push_event(&event(EventBody::Journal(
+            JournalEvent::CompactionStarted {
+                range: SurfaceRange::new(StepId::new(0, 0), StepId::new(0, 2)).unwrap(),
+                strategy: CompactionStrategy::Prune,
+            },
+        )));
+        assert_eq!(chat.items(), &[ChatItem::Compacting], "{:?}", chat.items());
+
+        chat.push_event(&event(EventBody::Journal(
+            JournalEvent::CompactionCompleted { shadow: Seq(5) },
+        )));
+        assert!(
+            chat.is_empty(),
+            "CompactionCompleted clears the placeholder and pushes nothing itself: {:?}",
+            chat.items()
+        );
+    }
+
+    // A rejected pass clears the placeholder to a REASON, never to nothing (compaction.md
+    // §4.6/Global Constraint 17's honesty rule, applied to the transcript).
+    #[test]
+    fn compaction_rejected_clears_the_placeholder_and_warns_with_the_reason() {
+        let mut chat = ChatLog::new();
+        chat.push_event(&event(EventBody::Journal(
+            JournalEvent::CompactionStarted {
+                range: SurfaceRange::new(StepId::new(0, 0), StepId::new(2, 4)).unwrap(),
+                strategy: CompactionStrategy::Summarize,
+            },
+        )));
+        chat.push_event(&event(EventBody::Journal(
+            JournalEvent::CompactionRejected {
+                reason: "summary shorter than 10% of the range it replaces".to_string(),
+            },
+        )));
+        assert_eq!(
+            chat.items(),
+            &[ChatItem::Warning(
+                "compaction rejected: summary shorter than 10% of the range it replaces"
+                    .to_string()
+            )],
+            "{:?}",
+            chat.items()
+        );
+    }
+
+    // `remove_compacting`'s own index-shift fix (mirroring `remove_streaming`'s, and
+    // `web/src/projection/chat.ts`'s `removeCompacting`): a pending echo AFTER the removed
+    // placeholder shifts down by one so it still names the right item.
+    #[test]
+    fn compaction_completed_shifts_pending_echo_indices_after_it() {
+        let mut chat = ChatLog::new();
+        chat.push_event(&event(EventBody::Journal(
+            JournalEvent::CompactionStarted {
+                range: SurfaceRange::new(StepId::new(0, 0), StepId::new(0, 0)).unwrap(),
+                strategy: CompactionStrategy::Prune,
+            },
+        )));
+        chat.push_pending_echo("queued while compacting");
+        assert_eq!(chat.pending_echoes, vec![1]);
+
+        chat.push_event(&event(EventBody::Journal(
+            JournalEvent::CompactionCompleted { shadow: Seq(1) },
+        )));
+        assert_eq!(
+            chat.items(),
+            &[ChatItem::User {
+                text: "queued while compacting".to_string(),
+                echo: EchoState::Pending,
+                images: Vec::new(),
+            }],
+            "{:?}",
+            chat.items()
+        );
+        assert_eq!(chat.pending_echoes, vec![0]);
     }
 
     // Preamble → the "session started · N tools" line; Shadow → the compacted notice.

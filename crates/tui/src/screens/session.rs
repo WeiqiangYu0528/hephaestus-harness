@@ -241,6 +241,7 @@ fn dispatch_command<W: Write>(app: &mut App<W>, line: &str) -> Vec<Effect> {
                     seqs: seqs.into_iter().map(Seq).collect(),
                 },
                 Command::Export { .. }
+                | Command::Compact
                 | Command::Sessions
                 | Command::New
                 | Command::Model { .. }
@@ -248,7 +249,7 @@ fn dispatch_command<W: Write>(app: &mut App<W>, line: &str) -> Vec<Effect> {
                 | Command::Wire
                 | Command::Help
                 | Command::Quit => {
-                    unreachable!("local commands and /export are handled above/below")
+                    unreachable!("local commands, /export and /compact are handled above/below")
                 }
             };
             app.issue_request(request)
@@ -262,6 +263,23 @@ fn dispatch_command<W: Write>(app: &mut App<W>, line: &str) -> Vec<Effect> {
                 return Vec::new();
             };
             app.issue_export(session, path)
+        }
+        // `/compact` (compaction.md §6.1, §9.1 item 2, compaction-plan.md Task 13): a single
+        // `turn/compact` request/response, like `Context`/`Log`/`Seq` above, but kept as its
+        // OWN arm rather than folded into that group — it needs no fields out of `command`
+        // (unlike `Log`'s `from`/`limit`/`kinds`), so there is nothing that inner match would
+        // add. Both `range` and `strategy` are `None`: the harness owns the cut. The reply
+        // renders through `App::on_response`'s `Response::Compacted` arm.
+        Command::Compact => {
+            let Some(session) = app.session().map(|s| s.id.clone()) else {
+                app.push_notice("no session yet — still connecting");
+                return Vec::new();
+            };
+            app.issue_request(Request::Compact {
+                session,
+                range: None,
+                strategy: None,
+            })
         }
     }
 }
@@ -1759,6 +1777,61 @@ mod tests {
         assert!(all.contains("system  you are hephaestus"), "{all}");
         assert!(all.contains("seq 4"), "{all}");
         assert!(all.contains("replace_generation 0"), "{all}");
+    }
+
+    // compaction-plan.md Task 13 test: /compact sends `turn/compact { session, range: None,
+    // strategy: None }` (compaction.md §6.1 — the harness owns the cut) and the reply's
+    // outcome sentence lands in the chat view, the same request/reply shape
+    // `slash_context_renders_a_canned_context_view` above proves for `/context`.
+    #[test]
+    fn slash_compact_sends_turn_compact_and_renders_the_outcome() {
+        let mut app = app();
+        let effects = type_line(&mut app, "/compact");
+        assert!(
+            matches!(
+                effects.as_slice(),
+                [Effect::Send(Request::Compact { session, range: None, strategy: None })]
+                    if session == &SessionId::new("s1")
+            ),
+            "{effects:?}"
+        );
+        perform(&mut app, &effects);
+        let effects = app.update(frame_event(json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "result": {
+                "type": "compacted",
+                "session": "s1",
+                "outcome": {"outcome": "nothing_to_do"}
+            }
+        })));
+        assert!(effects.is_empty());
+        assert!(
+            matches!(
+                app.chat().last(),
+                Some(ChatItem::Notice(t)) if t == "nothing to compact"
+            ),
+            "{:?}",
+            app.chat().last()
+        );
+    }
+
+    // /compact takes no argument (compaction.md §6.1): an argument is a LOCAL parse error,
+    // the same "nothing sent" shape `unknown_slash_command_is_a_local_notice_nothing_sent`
+    // above proves for `/bogus`.
+    #[test]
+    fn slash_compact_with_an_argument_is_a_local_notice_nothing_sent() {
+        let mut app = app();
+        let effects = type_line(&mut app, "/compact now");
+        assert!(effects.is_empty(), "nothing sent: {effects:?}");
+        assert!(
+            matches!(
+                app.chat().last(),
+                Some(ChatItem::Notice(t)) if t.contains("compact") && t.contains("now")
+            ),
+            "{:?}",
+            app.chat().last()
+        );
     }
 
     // Task 8 test (4): /quit emits the teardown effect exactly once.

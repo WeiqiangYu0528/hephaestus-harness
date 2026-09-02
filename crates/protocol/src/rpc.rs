@@ -327,21 +327,28 @@ impl Capabilities {
                 // `Diffs` (diffs.md §5.3, diffs-plan.md Task 8): served in BOTH splits — a
                 // build with the `vcs` crate linked, i.e. every build, can serve `turn/diff`.
                 Capability::Diffs,
-            ],
-            not_yet_served: vec![
-                Capability::Steering,
-                Capability::Approvals,
+                // `Compaction` (compaction.md §6.3, compaction-plan.md Task 9): served in BOTH
+                // splits — the fourth capability to join `Models`/`Blobs`/`Diffs` on that axis.
+                // `turn/compact` needs no control inbox: it reads a log, decides a cut, maybe
+                // makes one blocking provider call, and appends — a build that can read a log
+                // and reach a provider, i.e. every build. The actual blocker was
+                // server-crate.md §4.2a (a `Shadow::Replace` over a step with an undispatched
+                // declared call), cleared by compaction-plan.md Task 1 eight tasks before this
+                // flip, not anything about threading.
                 Capability::Compaction,
             ],
+            not_yet_served: vec![Capability::Steering, Capability::Approvals],
         }
     }
 
     /// The split for a `Server` constructed with a control inbox under the §6.4
     /// reader/writer split (docs/design/server-crate.md §6.4.6): `served` gains `Steering`
     /// (the whole `turn/steer` + `turn/interrupt` method family) and `Approvals`.
-    /// `Compaction` stays `not_yet_served` — its blocker is spec §4.2a's
-    /// shadow-over-undispatched-call fix, entirely unrelated to threading, and flipping it
-    /// here would advertise a lie.
+    /// `Compaction` now joins them (compaction.md §6.3, compaction-plan.md Task 9) — served in
+    /// BOTH splits unconditionally, same reasoning as `v1_without_loop`'s copy of this
+    /// comment. **`not_yet_served` is empty as of this task**: this is the first split in this
+    /// project's history to serve every capability the protocol defines
+    /// (compaction.md §6.3's own milestone note).
     ///
     /// Which split a `Server` advertises is decided by HOW IT WAS CONSTRUCTED (spec §6.4.6's
     /// construction-decides rule): only a `Server` actually running under the split — built
@@ -367,8 +374,11 @@ impl Capabilities {
                 // `Diffs` (diffs.md §5.3, diffs-plan.md Task 8): served in BOTH splits, same
                 // reasoning as `v1_without_loop`'s copy of this comment.
                 Capability::Diffs,
+                // `Compaction` (compaction.md §6.3, compaction-plan.md Task 9): served in BOTH
+                // splits, same reasoning as `v1_without_loop`'s copy of this comment.
+                Capability::Compaction,
             ],
-            not_yet_served: vec![Capability::Compaction],
+            not_yet_served: vec![],
         }
     }
 
@@ -633,15 +643,14 @@ mod tests {
                 Capability::Models,
                 Capability::Blobs,
                 Capability::Diffs,
-            ]
-        );
-        assert_eq!(
-            caps.not_yet_served,
-            vec![
-                Capability::Steering,
-                Capability::Approvals,
                 Capability::Compaction,
             ]
+        );
+        // Compaction moved into `served` (compaction.md §6.3, compaction-plan.md Task 9);
+        // `Steering` and `Approvals` are the only capabilities this split still owes.
+        assert_eq!(
+            caps.not_yet_served,
+            vec![Capability::Steering, Capability::Approvals]
         );
 
         let all: BTreeSet<Capability> = [
@@ -678,8 +687,11 @@ mod tests {
     }
 
     /// Server-split-plan Task 1: `v1_with_controls` (spec §6.4.6) partitions the SAME
-    /// capability universe as `v1_without_loop` — disjoint and covering — with exactly
-    /// `Steering` and `Approvals` moved into `served` and `Compaction` left behind.
+    /// capability universe as `v1_without_loop` — disjoint and covering — with `Steering` and
+    /// `Approvals` moved into `served`. As of compaction-plan.md Task 9, `Compaction` is no
+    /// longer the exception either: it is served in both splits, so `not_yet_served` here is
+    /// asserted EMPTY deliberately (compaction.md §6.3's predicted consequence) — the
+    /// controls-bearing build now serves every capability the protocol defines.
     #[test]
     fn v1_with_controls_partitions_the_same_universe() {
         let with = Capabilities::v1_with_controls();
@@ -705,8 +717,11 @@ mod tests {
 
         assert!(with.serves(Capability::Steering));
         assert!(with.serves(Capability::Approvals));
-        assert!(!with.serves(Capability::Compaction));
-        assert_eq!(with.not_yet_served, vec![Capability::Compaction]);
+        assert!(with.serves(Capability::Compaction));
+        assert!(
+            with.not_yet_served.is_empty(),
+            "v1_with_controls().not_yet_served must be empty as of compaction-plan.md Task 9"
+        );
     }
 
     /// Spec §5.1's table (Task 9, extended by Task 15): `Models` and `Blobs` are both served in
@@ -730,6 +745,10 @@ mod tests {
             assert!(
                 caps.serves(Capability::Diffs),
                 "Diffs must be served in every split"
+            );
+            assert!(
+                caps.serves(Capability::Compaction),
+                "Compaction must be served in every split (compaction.md §6.3, Task 9)"
             );
             let served: BTreeSet<Capability> = caps.served.iter().copied().collect();
             let not_yet: BTreeSet<Capability> = caps.not_yet_served.iter().copied().collect();
@@ -803,13 +822,50 @@ mod tests {
         }
     }
 
-    /// Task 10 acceptance criterion: `Compaction` remains `not_yet_served` even though
-    /// `TurnExecution` moved.
+    /// Superseded by compaction-plan.md Task 9: `Compaction` no longer stays behind when
+    /// `TurnExecution` moves — both are served in `v1_without_loop` now (compaction.md §6.3).
+    /// Kept as a named test, flipped rather than deleted, so the history of the ruling stays
+    /// legible in the test suite the way `v1_with_controls`'s doc comment keeps it legible in
+    /// prose.
     #[test]
-    fn turn_execution_is_served_but_compaction_is_not() {
+    fn turn_execution_and_compaction_are_both_served() {
         let caps = Capabilities::v1_without_loop();
         assert!(caps.serves(Capability::TurnExecution));
-        assert!(!caps.serves(Capability::Compaction));
+        assert!(caps.serves(Capability::Compaction));
+    }
+
+    /// compaction-plan.md Task 9, same discipline as
+    /// `diffs_capability_is_served_in_both_splits_and_never_not_yet_served`: `Compaction` is
+    /// served in both splits (compaction.md §6.3), and `Compaction` never appears in
+    /// `not_yet_served` in either split.
+    #[test]
+    fn compaction_capability_is_served_in_both_splits_and_never_not_yet_served() {
+        let with = Capabilities::v1_with_controls();
+        let without = Capabilities::v1_without_loop();
+
+        assert!(with.serves(Capability::Compaction));
+        assert!(without.serves(Capability::Compaction));
+        assert!(!with.not_yet_served.contains(&Capability::Compaction));
+        assert!(!without.not_yet_served.contains(&Capability::Compaction));
+
+        let universe = |caps: &Capabilities| -> BTreeSet<Capability> {
+            caps.served
+                .iter()
+                .chain(caps.not_yet_served.iter())
+                .copied()
+                .collect()
+        };
+        assert_eq!(
+            universe(&with),
+            universe(&without),
+            "both splits must partition the same capability universe, Compaction included"
+        );
+
+        for caps in [&with, &without] {
+            let served: BTreeSet<Capability> = caps.served.iter().copied().collect();
+            let not_yet: BTreeSet<Capability> = caps.not_yet_served.iter().copied().collect();
+            assert!(served.is_disjoint(&not_yet));
+        }
     }
 
     /// PINNED WIRE SHAPE for `approval/request` (docs/design/server-crate.md §6.4.5a,

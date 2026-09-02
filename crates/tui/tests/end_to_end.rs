@@ -828,11 +828,12 @@ impl Clock for FixedClock {
 /// never touches the single in-flight slot this checklist measures (spec §3.1 narrowed;
 /// server-crate.md §6.4.4). They are therefore deliberately absent from the walk below and
 /// from its set, and are proven end to end — against a real controls-bearing server — by
-/// section (7) instead. `log/compact` is still emitted by no path at all. Batch E8
-/// (2026-08-30, gui.md §8 item 8's UI half): `session/delete` moves from `repl_only` (it sat
-/// there, unreached, from Task 18) into the walked-and-reached set, DELIBERATELY — the
-/// overlay's `d` key (tui-crate.md §12 Q5, ruled+landed gui.md §7.4) is the mechanism firing,
-/// mirroring `c` close exactly.)*
+/// section (7) instead. Batch E8 (2026-08-30, gui.md §8 item 8's UI half): `session/delete`
+/// moves from `repl_only` (it sat there, unreached, from Task 18) into the walked-and-reached
+/// set, DELIBERATELY — the overlay's `d` key (tui-crate.md §12 Q5, ruled+landed gui.md §7.4)
+/// is the mechanism firing, mirroring `c` close exactly. compaction-plan.md Task 13 makes the
+/// identical move for `turn/compact`, behind the new `/compact` command (compaction.md §6.1,
+/// §9.1 item 2) — see the walk's own comment at the point it drives it.)*
 ///
 /// The v2 routes (spec §5 (v2)): `session/create` + `stream/subscribe` live on the entry
 /// flow, `session/list` behind `/sessions` (and `--continue`), `session/resume` +
@@ -849,6 +850,11 @@ impl Clock for FixedClock {
 /// Ruling D1):** since the roster stopped being local `RunOptions` data, `run` fetches it
 /// itself via `Client::fetch_models` — a second blocking pre-thread round trip, exactly
 /// alongside `initialize` below, before the loop this checklist otherwise walks even starts.
+///
+/// **`turn/compact` IS a new entry too (compaction-plan.md Task 13, compaction.md §6.1, §9.1
+/// item 2):** `Command::Compact` behind `/compact` gives the TUI its first path to this
+/// method, moving it from `repl_only` into the walk below — the identical move
+/// `session/delete` made, recorded the identical way at the point the walk drives it.
 #[test]
 fn coverage_checklist_every_repl_method_is_reachable_from_a_tui_code_path() {
     let mut reached: BTreeSet<String> = BTreeSet::new();
@@ -1128,6 +1134,29 @@ fn coverage_checklist_every_repl_method_is_reachable_from_a_tui_code_path() {
         }),
     );
 
+    // turn/compact — /compact (compaction.md §6.1, §9.1 item 2, compaction-plan.md Task 13):
+    // `Command::Compact` gives the TUI its first path to this method, moving it from
+    // `repl_only` (below) into the set this checklist actually walks — the same move
+    // `session/delete` made above, and its own comment records the move the identical way.
+    // Both `range` and `strategy` are `null` on the request (the harness owns the cut); the
+    // canned reply is `NothingToDo` — the cheapest well-formed `CompactionOutcome`, adequate
+    // proof of reachability since `App::on_response`'s `Response::Compacted` arm renders
+    // every variant through one total function (`render::compaction_outcome_sentence`,
+    // proven exhaustively in `render.rs`'s own unit tests). Esc first: the `/sessions`
+    // overlay from the `d` hide above is still open, and the composer is unreachable under a
+    // modal (`overlay::handle_key`'s own doc) — closing it is a local no-op, nothing sent.
+    press(&mut reached, &mut app, vec![key(KeyCode::Esc)]);
+    line(&mut reached, &mut app, "/compact"); // id 17
+    reply(
+        &mut reached,
+        &mut app,
+        json!({
+            "jsonrpc": "2.0", "id": 17,
+            "result": {"type": "compacted", "session": "s2",
+                       "outcome": {"outcome": "nothing_to_do"}}
+        }),
+    );
+
     // log/append — the fallback say arm (spec §5.2): a fresh app whose handshake reported
     // TurnExecution not yet served, entered the same chat-first way.
     let mut fallback = App::new(
@@ -1181,6 +1210,7 @@ fn coverage_checklist_every_repl_method_is_reachable_from_a_tui_code_path() {
         "session/delete",
         "log/append",
         "turn/submit",
+        "turn/compact",
         "log/context",
         "log/events",
         "log/eventsBySeq",
@@ -1212,8 +1242,9 @@ fn coverage_checklist_every_repl_method_is_reachable_from_a_tui_code_path() {
         "every REPL method the TUI is EXPECTED to reach is reached, and the TUI puts NOTHING \
          beyond that set on the single in-flight slot (the approval/steer/interrupt \
          affordances ride `Effect::SendControl`, off the slot — section (7) proves them \
-         against a controls-bearing server; compaction still has no path at all — \
-         spec §4 (amended), §11.2)"
+         against a controls-bearing server; `turn/compact` now has a real path too, via \
+         `/compact` — compaction-plan.md Task 13, compaction.md §6.1, §9.1 item 2 — spec §4 \
+         (amended), §11.2)"
     );
     // `repl_only` itself must name real protocol methods — a typo'd or removed method would
     // otherwise silently narrow what this checklist actually proves.

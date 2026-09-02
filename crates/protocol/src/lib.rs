@@ -111,16 +111,37 @@ pub use view::*;
 /// `Capability::Diffs` (served in both splits), and `ErrorData::NoSnapshot`/`NoSnapshotReason`.
 /// A client built before this change has no arm for the method, no `Diffs` capability to check
 /// before calling it, and no way to decode `NoSnapshot`'s typed `data`.
-pub const PROTOCOL_VERSION: u32 = 12;
+///
+/// 12 -> 13 (compaction-plan.md Task 9, docs/design/compaction.md §7, Global Constraint 15):
+/// `Request::Compact`'s `range`/`strategy` become `Option<…>` ("the harness decides" when
+/// absent — compaction.md §6.1), `Response::Compacted` + `CompactionOutcome` +
+/// `CompactionUnavailable` arrive (`Response::VARIANTS` current+1, `ErrorData::VARIANTS`
+/// unchanged — rejection/unavailability/nothing-to-do are honest values, never errors,
+/// compaction.md §6.2), and `Capability::Compaction` moves into `served` in BOTH capability
+/// splits (compaction.md §6.3). One commit, one bump, per §6's "response and capability flip
+/// are meaningless apart" — unlike diffs, whose event half and method half were separable and
+/// paid two bumps.
+pub const PROTOCOL_VERSION: u32 = 13;
 
 #[cfg(test)]
 mod tests {
+    /// `PROTOCOL_VERSION` is a wire fact, not an implementation detail, but Global Constraint
+    /// 23 (compaction-plan.md) forbids asserting it as a bare literal: five sibling
+    /// capabilities were specified concurrently with this one and land in an endorsed order
+    /// this crate must not encode as arithmetic. `before` is the value this constant carried
+    /// immediately before compaction-plan.md Task 9 landed, captured here in the same commit
+    /// that bumps it — not remembered from an earlier spec — so this test asserts the DELTA
+    /// (exactly one bump, for the reasons in `PROTOCOL_VERSION`'s own doc comment) rather than
+    /// an absolute post-bump number.
     #[test]
-    fn protocol_version_is_twelve() {
-        // `PROTOCOL_VERSION` is a wire fact, not an implementation detail. This bump (11 -> 12,
-        // `turn/diff` + `Capability::Diffs` + `ErrorData::NoSnapshot` -- diffs-plan.md Task 8,
-        // docs/design/diffs.md §7) was deliberate: a client built before this change has no arm
-        // for any of the three.
-        assert_eq!(crate::PROTOCOL_VERSION, 12);
+    fn protocol_version_bumped_by_exactly_one_for_compaction() {
+        let before = 12;
+        assert_eq!(
+            crate::PROTOCOL_VERSION,
+            before + 1,
+            "compaction-plan.md Task 9 (docs/design/compaction.md §7) is a single one-bump \
+             commit: the reshaped Request::Compact, Response::Compacted, and the capability \
+             flip are one wire change, not three"
+        );
     }
 }

@@ -27,9 +27,9 @@ use std::rc::Rc;
 use base64::Engine as _;
 use hephaestus_events::VcsStatus;
 use hephaestus_events::{
-    BlobBytes, BlobHash, BlobSource, ContentBlock, Event, EventBody, JournalEvent, Seq, SessionId,
-    ShadowReplacement, SurfaceEvent, SurfaceRange, SystemPrompt, Timestamp, ToolOutcome, TurnId,
-    TurnTrigger,
+    BlobBytes, BlobHash, BlobSource, CompactionStrategy, ContentBlock, Event, EventBody, EventLog,
+    JournalEvent, MetricSample, Seq, SessionId, ShadowReplacement, StepId, SurfaceEvent,
+    SurfaceRange, SystemPrompt, Timestamp, ToolCallId, ToolOutcome, TurnId, TurnTrigger,
 };
 use hephaestus_protocol::{
     Capabilities, Capability, ClientMessage, ContextView, ErrorData, EventDraft,
@@ -1519,10 +1519,12 @@ impl Server {
             // diffs-plan.md Task 8/Task 9 split: `Capability::Diffs` (diffs.md §5.3) is served
             // in BOTH capability splits UNCONDITIONALLY — Task 8's own text requires it, and it
             // is a fact about the BUILD ("this binary has the `vcs` crate linked"), not about
-            // whether `route` has a real handler for the method yet. That means, unlike
-            // `Compact` two arms below, `handle_emit`'s capability gate never intercepts
-            // `turn/diff` — `self.capabilities.serves(Capability::Diffs)` is true the moment
-            // Task 8 lands, so every real `Server` reaches this arm.
+            // whether `route` has a real handler for the method yet. That means
+            // `handle_emit`'s capability gate never intercepts `turn/diff` —
+            // `self.capabilities.serves(Capability::Diffs)` is true the moment Task 8 lands, so
+            // every real `Server` reaches this arm. `Compact` two arms below is now the same
+            // story (compaction.md §6.3, compaction-plan.md Task 9): `Capability::Compaction`
+            // joined `Diffs` in `served` unconditionally, so it too always reaches its own arm.
             Request::TurnDiff {
                 session,
                 turn,
@@ -1537,11 +1539,11 @@ impl Server {
                 emit(error_data(Some(id), ErrorData::Approval { approval }));
             }
 
-            Request::Compact { .. } => unreachable!(
-                "`handle_emit`'s capability gate refuses `Compaction` before `route` in every \
-                 build — it stays not_yet_served, blocked on spec §4.2a, in both capability \
-                 splits (spec §6.4.6)"
-            ),
+            Request::Compact {
+                session,
+                range,
+                strategy,
+            } => self.dispatch_compact(id, session, range, strategy, emit),
 
             Request::PutBlob { data } => self.dispatch_put_blob(id, data, emit),
             Request::GetBlob { hash } => self.dispatch_get_blob(id, hash, emit),
@@ -1923,6 +1925,16 @@ impl Server {
                 inbox: Rc::clone(shared),
                 shares: shares.clone(),
             });
+            // compaction.md §8.1's ownership ruling, compaction-plan.md Task 10: constructed
+            // here, beside `live`, for the identical reason — it must outlive the `Agent`
+            // borrow `set_compaction_hooks` takes below, so it cannot be built inside the
+            // `Ok(mut agent) =>` arm itself. Carries its own clone of the turn-scoped store
+            // share; a trivial `after` body today (it appends nothing), a real wiring site for
+            // the day todo.md §5/skills.md §11.2 extend it.
+            let mut compaction_hooks = ServerCompactionHooks {
+                store: Rc::clone(&store_share),
+                calls: RefCell::new(Vec::new()),
+            };
             let mut sink = StoreSink::new(
                 Rc::clone(&store_share),
                 Rc::clone(&subs_share),
@@ -1936,6 +1948,7 @@ impl Server {
                     if let Some(live) = live.as_mut() {
                         agent.set_controls(live);
                     }
+                    agent.set_compaction_hooks(&mut compaction_hooks);
                     Ok(agent.run_turn(turn, TurnTrigger::UserInput, content))
                 }
                 Err(policy_err) => Err(ErrorData::Storage {
@@ -2027,6 +2040,158 @@ impl Server {
             )),
             Ok(Err(turn_err)) => emit(error_data(Some(id), map_sink_error(turn_err.sink, session))),
             Err(data) => emit(error_data(Some(id), data)),
+        }
+    }
+
+    /// `turn/compact` (compaction-plan.md Task 10; docs/design/compaction.md §6): the first
+    /// `Request::Compact` handler this file has ever had — `Capability::Compaction` was
+    /// `not_yet_served` in both splits until compaction-plan.md Task 9 (spec §6.3), so
+    /// `route`'s old arm here could never be reached before now. Loads the session's summary,
+    /// builds ingredients
+    /// exactly as `dispatch_submit_turn` does, runs ONE `hephaestus_core::pass` call
+    /// synchronously on the dispatch thread — Global Constraint 6: a blocking provider call
+    /// here is fine, a THREAD is not — and emits `Response::Compacted`.
+    ///
+    /// This method runs entirely OFF any turn (a mid-turn `Compact` frame is deferred by
+    /// `ControlInbox::classify_mid_turn`'s default arm — it names no control-frame case for
+    /// `Request::Compact`, server-crate.md §6.4.4 — and re-enters `route` only after the turn
+    /// ends), so it takes the SAME off-turn `Rc<RefCell<_>>` take/share/restore dance
+    /// `finish_create_session` already uses for `self.store`/`subs`/`connections`, rather than
+    /// the longer-lived turn-scoped one `dispatch_submit_turn` holds for a whole turn.
+    ///
+    /// Store failures — a `session_summary`/`log` lookup that fails — are the ONLY thing that
+    /// reaches the error channel via `store_error`. An `ingredients.build` failure folds into
+    /// `ErrorData::Storage`, exactly like `dispatch_submit_turn`'s identical failure; a
+    /// `SinkError` `pass` itself propagates folds into `error_data`/`map_sink_error`, exactly
+    /// like `dispatch_submit_turn`'s own `turn_err.sink` arm. Everything else `pass` can
+    /// report — `NothingToDo`, `Rejected`, `Unavailable`, `RangeIllegal`, and `Compacted`
+    /// itself — is a `CompactionOutcome` VALUE on the wire (§6.2's honesty set), mapped by
+    /// `compaction_map::compaction_outcome_to_wire`, never an error.
+    ///
+    /// `range`/`strategy` map onto `core::PassRequest` per §6.1: an explicit `range` is
+    /// `PassRequest::Explicit { range, strategy, tokens }` — `strategy` is honoured only here,
+    /// since isolating one tier's own contribution needs a fixed cut to isolate it over.
+    /// `range: None` is always `PassRequest::Measured(tokens)` — `core::compaction::PassRequest`
+    /// own doc names this exactly: "Also the manual path's `range: None` case (§6.1)" — the
+    /// harness's own automatic cut AND deficit computation, mirroring `Agent::run_turn`'s
+    /// trigger 1 (`crates/core/src/turn.rs`). This is the ONE place the manual and automatic
+    /// paths could plausibly diverge (a session whose model has no `context_window`): a
+    /// `range: None` request still has to compute a deficit to pick a cut at all, so
+    /// `readiness` answers `NoContextWindow` immediately and `pass` returns
+    /// `Unavailable { NoContextWindow }` — an explicit `range`, by contrast, never computes a
+    /// deficit at all (`PassRequest::Explicit`'s own doc: "never computes a deficit"), so it
+    /// runs to `Compacted`/`Rejected` regardless of `context_window`. `strategy` is NOT
+    /// honoured when `range` is `None`: `PassRequest` has no "chosen cut, forced single tier"
+    /// shape, and none is added for this manual case.
+    ///
+    /// `unanswered`/`tokens` are recomputed fresh from the log either way (`unanswered_steps`/
+    /// `token_history`, below) — this runs idle, with no live `Agent` bookkeeping to read.
+    ///
+    /// Uses `NoHooks`, not `ServerCompactionHooks`: compaction.md §8.1's ownership ruling wires
+    /// the hook into `dispatch_submit_turn`'s turn-scoped `Agent` only — a manual compact
+    /// outside any turn fires no post-pass extension today.
+    fn dispatch_compact(
+        &mut self,
+        id: RequestId,
+        session: SessionId,
+        range: Option<SurfaceRange>,
+        strategy: Option<CompactionStrategy>,
+        emit: &mut dyn FnMut(ServerMessage),
+    ) {
+        let summary = match self.store_mut().session_summary(&session) {
+            Ok(summary) => summary,
+            Err(e) => return emit(store_error(Some(id), e, Some(&session))),
+        };
+
+        let (providers, _tools, _policy, _approver, cfg) = match self
+            .ingredients
+            .build(Path::new(&summary.cwd), &summary.model)
+        {
+            Ok(parts) => parts,
+            Err(detail) => {
+                return emit(error_data(
+                    Some(id),
+                    ErrorData::Storage {
+                        detail,
+                        io_kind: None,
+                    },
+                ));
+            }
+        };
+        let provider = providers.first().expect(
+            "AgentIngredients::build's precondition: at least one provider \
+             (mirrors core::Agent::new's own debug_assert)",
+        );
+
+        let (unanswered, tokens) = match self.store().log(&session) {
+            Ok(log) => (unanswered_steps(log), token_history(log)),
+            Err(e) => return emit(store_error(Some(id), e, Some(&session))),
+        };
+
+        let request = match range {
+            Some(range) => hephaestus_core::PassRequest::Explicit {
+                range,
+                strategy,
+                tokens,
+            },
+            None => hephaestus_core::PassRequest::Measured(tokens),
+        };
+
+        // The off-turn take/share/restore dance (`finish_create_session`'s own precedent,
+        // just above): `StoreSink` needs the same turn-scoped `Rc<RefCell<_>>` shares a real
+        // turn uses, so a compaction's own appends fan out to `stream/event` exactly like any
+        // other (compaction.md §6.2: "they fan out through machinery that exists").
+        let store_share = Rc::new(RefCell::new(
+            self.store
+                .take()
+                .expect("store is Some outside a turn (plan Task 5)"),
+        ));
+        let subs_share = Rc::new(RefCell::new(
+            self.subs
+                .take()
+                .expect("subs is Some outside a turn (plan Task 5)"),
+        ));
+        let connections_share = Rc::new(RefCell::new(
+            self.connections
+                .take()
+                .expect("connections is Some outside a turn (plan Task 5)"),
+        ));
+        let pass_result = {
+            let clock = self.clock.as_ref();
+            let mut sink = StoreSink::new(
+                Rc::clone(&store_share),
+                Rc::clone(&subs_share),
+                Rc::clone(&connections_share),
+                self.local_writer.clone(),
+                emit,
+                session.clone(),
+            );
+            let mut breaker = hephaestus_core::SummaryBreaker::new();
+            let mut hooks = hephaestus_core::NoHooks;
+            hephaestus_core::pass(
+                &mut sink,
+                clock,
+                provider.as_ref(),
+                &cfg,
+                &mut hooks,
+                &mut breaker,
+                &unanswered,
+                request,
+            )
+        };
+        self.store = Some(unwrap_turn_share(store_share));
+        self.subs = Some(unwrap_turn_share(subs_share));
+        self.connections = Some(unwrap_turn_share(connections_share));
+
+        match pass_result {
+            Ok(outcome) => emit(ok(
+                Some(id),
+                Response::Compacted {
+                    session,
+                    outcome: crate::compaction_map::compaction_outcome_to_wire(outcome),
+                },
+            )),
+            Err(sink_err) => emit(error_data(Some(id), map_sink_error(sink_err, session))),
         }
     }
 
@@ -2343,6 +2508,131 @@ impl Server {
         } else {
             emit(error_data(Some(id), ErrorData::Subscription { session }));
         }
+    }
+}
+
+/// Compaction's post-pass hook (docs/design/compaction.md §8.1, compaction-plan.md Task 10):
+/// the `server`-side implementor of `hephaestus_core::compaction::CompactionHooks`,
+/// constructed fresh in `dispatch_submit_turn` and handed to `Agent::set_compaction_hooks`
+/// beside the existing `set_controls` call. It carries the same turn-scoped
+/// `Rc<RefCell<SessionStore>>` share `LiveControls`/`ChannelApprover` already carry, so a
+/// later extension can read the log's own journal events — todo's `TodoUpdated` included —
+/// without `core` ever gaining a raw-event read of its own.
+///
+/// **Its `after` body is trivial here, and that is the deliverable, not a stub.** It returns
+/// `first_free_slot` unchanged and appends nothing, because compaction ships first under the
+/// endorsed order (compaction.md §8.7) and has no consumers yet. What ships correct is the
+/// part a later pipeline cannot cheaply redo: the wiring site, the store share, the lifetime,
+/// and the slot accounting. todo.md §5's re-injection and skills.md §11.2's catalog re-append
+/// (compaction.md §8.3) are this struct's two named, future EXTENSIONS of THIS body — they add
+/// to `after`, in the order this struct composes them, threading `first_free_slot` through
+/// from one to the next. Neither replaces this struct and neither is a second implementor of
+/// `CompactionHooks`: "a sibling plan that finds itself writing a *new* implementor... has
+/// missed this ruling" (compaction.md §8.1).
+///
+/// `NoHooks` stays what `Agent`'s own tests, every non-served construction, and the manual
+/// `turn/compact` path (`Server::dispatch_compact`, which runs off any turn) all use.
+struct ServerCompactionHooks {
+    /// The turn-scoped store share — read by a future extension's own body; unread by this
+    /// task's trivial one, kept (not dropped) so the wiring is already correct when a consumer
+    /// arrives (mirrors `ConnectionState::writer`'s identical "written now, read later" shape,
+    /// above).
+    #[allow(
+        dead_code,
+        reason = "wired now (Task 10's own ruling), read once todo's re-injection or skills' \
+                   catalog re-append extends `after`'s body"
+    )]
+    store: Rc<RefCell<SessionStore>>,
+    /// Test-only observability — never read by production code, never affects the sink or the
+    /// returned slot. Every `(at, first_free_slot)` pair this instance's `after` was called
+    /// with, in call order: this struct's own tests assert ON THE HOOK that the wiring fired
+    /// (compaction-plan.md Task 10) rather than merely on the journal a compaction pass would
+    /// append identically under `NoHooks`. Written unconditionally so production and test
+    /// builds share one `after` body; read only by `#[cfg(test)]` code.
+    #[allow(
+        dead_code,
+        reason = "read only by this struct's own #[cfg(test)] assertions"
+    )]
+    calls: RefCell<Vec<(StepId, u16)>>,
+}
+
+impl hephaestus_core::CompactionHooks for ServerCompactionHooks {
+    fn after(
+        &mut self,
+        _sink: &mut dyn EventSink,
+        _clock: &dyn CoreClock,
+        _outcome: &hephaestus_core::CompactionOutcome,
+        at: StepId,
+        first_free_slot: u16,
+    ) -> Result<u16, SinkError> {
+        // Trivial by design (this struct's own doc comment): no consumer exists yet, so this
+        // returns the slot unchanged and appends nothing to the SINK — the same assertion
+        // `no_hooks_returns_first_free_slot_unchanged` (`crates/core/src/compaction.rs`) makes
+        // of `NoHooks` itself, proven here too so a later extender EDITS this body rather than
+        // discovering it was never asserted. Recording into `self.calls` is in-process test
+        // bookkeeping, not a sink append — it does not touch the log.
+        self.calls.borrow_mut().push((at, first_free_slot));
+        Ok(first_free_slot)
+    }
+}
+
+/// Derives compaction.md §3.3's legality check input from the raw log — the manual path's own
+/// honest re-computation (compaction-plan.md Task 10), since `dispatch_compact` runs idle,
+/// outside any turn, with no live `core::Agent` whose `declared_calls`/`open_calls` indexes it
+/// could read (`crates/events/src/log.rs` keeps both `EventLog` fields private — by design,
+/// compaction-plan.md Task 1's own doc: "a plain argument... testable without a running turn").
+/// Mirrors their semantics exactly: a call is unanswered from the moment its declaring
+/// `AssistantMessage` lands until its own `ToolResult` does, regardless of whether it was ever
+/// dispatched or skipped in between (Task 1, compaction.md §3.3). Exhaustive over
+/// `SurfaceEvent`'s five variants, no `_` arm — CLAUDE.md's closed-surface rule.
+fn unanswered_steps(log: &EventLog) -> Vec<StepId> {
+    let mut declared: BTreeMap<ToolCallId, StepId> = BTreeMap::new();
+    for event in log.events() {
+        let EventBody::Surface(surface) = &event.body else {
+            continue;
+        };
+        match surface {
+            SurfaceEvent::AssistantMessage(message) => {
+                for call in &message.calls {
+                    declared.insert(call.id.clone(), message.step);
+                }
+            }
+            SurfaceEvent::ToolResult(result) => {
+                declared.remove(&result.call);
+            }
+            SurfaceEvent::Preamble(_) | SurfaceEvent::UserMessage(_) | SurfaceEvent::Shadow(_) => {}
+        }
+    }
+    declared
+        .into_values()
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect()
+}
+
+/// Scans `log`'s own `MetricSample::Tokens` observations for the two facts
+/// `core::compaction::readiness` needs (compaction.md §2.3): the FIRST landed `input` count
+/// (the frozen preamble's own cost) and the NEWEST one — the exact same two fields
+/// `core::turn::Agent` accumulates turn-to-turn in `self.tokens`
+/// (`crates/core/src/turn.rs`), derived fresh from the log instead, since `dispatch_compact`
+/// runs with no live `Agent` whose running `TokenHistory` it could read.
+fn token_history(log: &EventLog) -> hephaestus_core::TokenHistory {
+    let mut preamble_tokens = None;
+    let mut latest_input = None;
+    for event in log.events() {
+        if let EventBody::Journal(JournalEvent::Metric {
+            sample: MetricSample::Tokens { input, .. },
+        }) = &event.body
+        {
+            if preamble_tokens.is_none() {
+                preamble_tokens = Some(*input);
+            }
+            latest_input = Some(*input);
+        }
+    }
+    hephaestus_core::TokenHistory {
+        preamble_tokens,
+        latest_input,
     }
 }
 
@@ -3238,11 +3528,11 @@ mod tests {
 
     use hephaestus_core::{Dialect, ProviderProfile, Timeouts};
     use hephaestus_events::{
-        ApprovalDecision, AssistantMessage, CompactionStrategy, ContentBlock, DrainMode,
-        ErrorClass, EventBody, JournalEvent, Lane, LatencyPhase, MetricSample, Preamble,
-        SessionEndReason, SteerChannel, SteerItemId, StepId, StopReason, SurfaceEvent, SurfaceKey,
-        SurfaceRange, SyntheticReason, SystemPrompt, Timestamp, ToolCallId, ToolCallRef,
-        ToolOutcome, TurnEndReason, TurnId, TurnTrigger, UserMessage, UserOrigin, validate,
+        ApprovalDecision, AssistantMessage, ContentBlock, DrainMode, ErrorClass, EventBody,
+        JournalEvent, Lane, LatencyPhase, MetricSample, Preamble, SessionEndReason, SteerChannel,
+        SteerItemId, StepId, StopReason, SurfaceEvent, SurfaceKey, SyntheticReason, SystemPrompt,
+        Timestamp, ToolCallId, ToolCallRef, ToolOutcome, TurnEndReason, TurnId, TurnTrigger,
+        UserMessage, UserOrigin, validate,
     };
     use hephaestus_protocol::{ApprovalId, Capability, RepairAction};
 
@@ -3281,6 +3571,7 @@ mod tests {
                 temperature: None,
                 top_p: None,
                 stop_sequences: vec![],
+                context_window: None,
             },
             models: Default::default(),
             timeouts: Timeouts::default(),
@@ -4348,6 +4639,16 @@ mod tests {
     /// Test 8 (brief): every not-yet-served seam answers `-32000`/`NotYetServed`, never
     /// `-32601`. Table-driven over `Capabilities::v1_without_loop().not_yet_served` so adding
     /// a seam without wiring it fails here.
+    ///
+    /// Revised by compaction-plan.md Task 10 (compaction.md §6.3): `Capability::Compaction`
+    /// moved into `served` in BOTH capability splits, so `sample_requests` below no longer has
+    /// a `Compaction` arm — the walk over `v1_without_loop().not_yet_served` now covers only
+    /// `Steering`/`Approvals`, and it STAYS meaningful precisely because those two are still
+    /// there. The `v1_with_controls()` side of the same fact is asserted EXPLICITLY, right
+    /// below, rather than left as a table this walk would otherwise iterate zero times: §6.3's
+    /// own predicted consequence — "the controls-bearing build becomes the first in this
+    /// project's history that serves every capability the protocol defines" — is a milestone
+    /// worth a named assertion, not a silently-empty loop.
     #[test]
     fn every_seam_answers_not_yet_served() {
         let mut server = test_server();
@@ -4371,11 +4672,6 @@ mod tests {
                         session: session.clone(),
                     },
                 ],
-                Capability::Compaction => vec![Request::Compact {
-                    session: session.clone(),
-                    range: SurfaceRange::new(StepId::new(0, 0), StepId::new(0, 0)).unwrap(),
-                    strategy: CompactionStrategy::Prune,
-                }],
                 Capability::Approvals => vec![Request::ApprovalResponse {
                     approval: ApprovalId(1),
                     decision: ApprovalDecision::AllowOnce,
@@ -4409,6 +4705,13 @@ mod tests {
                 _ => unreachable!(),
             }
         }
+
+        assert!(
+            Capabilities::v1_with_controls().not_yet_served.is_empty(),
+            "compaction.md §6.3: v1_with_controls().not_yet_served must stay empty now that \
+             Compaction is served in both splits — asserted here, not only by rpc.rs's copy \
+             of the same fact, since this file is what actually dispatches through it"
+        );
     }
 
     /// Test 9 (brief): a second `Preamble` is rejected typed, matched structurally — not by
@@ -7086,9 +7389,10 @@ mod tests {
 
     // ---- Task 10: server wiring ----
 
-    /// Plan test 1: `initialize`'s result no longer lists `TurnExecution` in `not_yet_served`;
-    /// `Compaction` still is. (`rpc.rs`'s own `turn_execution_is_served_but_compaction_is_not`
-    /// pins the same fact at the `Capabilities` level; this pins it through `handle`.)
+    /// Plan test 1: `initialize`'s result no longer lists `TurnExecution` in `not_yet_served`.
+    /// (`rpc.rs`'s own `turn_execution_and_compaction_are_both_served` pins the same fact at
+    /// the `Capabilities` level; this pins it through `handle`.) `Compaction` is served too as
+    /// of compaction-plan.md Task 9 (compaction.md §6.3) — no longer the exception it once was.
     #[test]
     fn turn_execution_is_served() {
         let mut server = test_server();
@@ -7096,7 +7400,7 @@ mod tests {
         match expect_result(&out) {
             Response::Initialized { capabilities, .. } => {
                 assert!(capabilities.serves(Capability::TurnExecution));
-                assert!(!capabilities.serves(Capability::Compaction));
+                assert!(capabilities.serves(Capability::Compaction));
             }
             other => panic!("expected Initialized, got {other:?}"),
         }
@@ -7732,7 +8036,7 @@ mod tests {
                 assert_eq!(capabilities, Capabilities::v1_with_controls());
                 assert!(capabilities.serves(Capability::Steering));
                 assert!(capabilities.serves(Capability::Approvals));
-                assert!(!capabilities.serves(Capability::Compaction));
+                assert!(capabilities.serves(Capability::Compaction));
             }
             other => panic!("expected Initialized, got {other:?}"),
         }
@@ -9764,5 +10068,653 @@ mod tests {
                 "{name}: resolved must precede ApprovalDecided: {labels:?}"
             );
         }
+    }
+
+    // ---- compaction-plan.md Task 10: dispatch_compact, ServerCompactionHooks ----
+
+    /// `EchoIngredients`' own `EchoProvider`, but with a configurable `context_window`
+    /// (compaction.md §2.3) — `EchoIngredients` itself always leaves it `None`, which is the
+    /// shape every OTHER `dispatch_compact` test below wants (the ordinary, zero-config case).
+    /// This is the one place a test needs `Some(_)`, for the automatic (`range: None`) path's
+    /// `choose_cut` to even be reached.
+    struct WindowedEchoIngredients {
+        context_window: Option<u32>,
+    }
+
+    impl AgentIngredients for WindowedEchoIngredients {
+        fn build(
+            &self,
+            cwd: &Path,
+            _model: &str,
+        ) -> Result<
+            (
+                Vec<Box<dyn Provider>>,
+                Vec<Box<dyn Tool>>,
+                Box<dyn Policy>,
+                Box<dyn Approver>,
+                SessionConfig,
+            ),
+            String,
+        > {
+            Ok((
+                vec![Box::new(EchoProvider)],
+                hephaestus_core::catalog(),
+                Box::new(AllowlistPolicy::v1()),
+                Box::new(DenyingApprover),
+                SessionConfig {
+                    cwd: cwd.to_path_buf(),
+                    params: RequestParams {
+                        model: "echo".to_string(),
+                        max_output_tokens: 0,
+                        temperature: None,
+                        top_p: None,
+                        stop_sequences: vec![],
+                    },
+                    eviction_dir: cwd.join(".hephaestus-evicted"),
+                    drain_mode: DrainMode::OneAtATime,
+                    context_window: self.context_window,
+                },
+            ))
+        }
+
+        fn roster(&self) -> Vec<ModelProfileView> {
+            vec![]
+        }
+    }
+
+    fn windowed_echo_server(path: &Path, context_window: Option<u32>) -> Server {
+        Server::with_ingredients(
+            SessionStore::open(path, Box::new(FixedClock::new(1_000))).unwrap(),
+            Box::new(WindowedEchoIngredients { context_window }),
+            Box::new(hephaestus_core::FixedClock::new(0)),
+        )
+    }
+
+    /// Appends one step's `AssistantMessage` (declaring one `read` call) and — unless
+    /// `answered` is `false` — its own `ToolResult`, via `log/append`: the raw-event fixture
+    /// shape every `dispatch_compact` test below shares. `dispatch_compact` runs idle, off any
+    /// turn, so a hand-built log — rather than a real scripted turn — is the honest fixture for
+    /// it, the same reasoning this file's Task 1 (`ReplaceAcrossOpenCall`) fixtures already use.
+    fn append_step_with_tool_call(
+        server: &mut Server,
+        id: u64,
+        session: &SessionId,
+        step: StepId,
+        call_id: &str,
+        content: &str,
+        answered: bool,
+    ) {
+        let call = ToolCallRef {
+            id: ToolCallId::new(call_id),
+            slot: 0,
+            name: "read".to_string(),
+            args: serde_json::json!({}),
+        };
+        let mut drafts = vec![EventDraft {
+            at: Timestamp(u64::from(step.step) + 1),
+            body: EventBody::Surface(SurfaceEvent::AssistantMessage(AssistantMessage {
+                step,
+                content: vec![ContentBlock::text("go")],
+                calls: vec![call.clone()],
+                stop_reason: StopReason::ToolUse,
+                source_deltas: vec![],
+            })),
+        }];
+        if answered {
+            drafts.push(EventDraft {
+                at: Timestamp(u64::from(step.step) + 1),
+                body: EventBody::Journal(JournalEvent::ToolCallDispatched {
+                    call: call.id.clone(),
+                    step,
+                    slot: 0,
+                    name: call.name.clone(),
+                    args: call.args.clone(),
+                }),
+            });
+            drafts.push(EventDraft {
+                at: Timestamp(u64::from(step.step) + 1),
+                body: EventBody::Surface(SurfaceEvent::ToolResult(hephaestus_events::ToolResult {
+                    call: call.id,
+                    step,
+                    slot: 0,
+                    outcome: ToolOutcome::Ok {
+                        content: vec![ContentBlock::text(content)],
+                    },
+                })),
+            });
+        }
+        let out = server.handle(msg(
+            id,
+            Request::Append {
+                session: session.clone(),
+                events: drafts,
+            },
+        ));
+        expect_result(&out);
+    }
+
+    /// Appends one bare `UserMessage` at `step` — used to give a fixture a live step AFTER a
+    /// range under compaction, which `pass` requires (`step_after`'s own `.expect`,
+    /// `crates/core/src/compaction.rs`) to name the hook's `at`.
+    fn append_user_message(
+        server: &mut Server,
+        id: u64,
+        session: &SessionId,
+        step: StepId,
+        text: &str,
+    ) {
+        let out = server.handle(msg(
+            id,
+            Request::Append {
+                session: session.clone(),
+                events: vec![EventDraft {
+                    at: Timestamp(u64::from(step.step) + 1),
+                    body: EventBody::Surface(SurfaceEvent::UserMessage(UserMessage {
+                        step,
+                        slot: 0,
+                        origin: UserOrigin::Human,
+                        content: vec![ContentBlock::text(text)],
+                    })),
+                }],
+            },
+        ));
+        expect_result(&out);
+    }
+
+    /// A session with a single completed step returns `NothingToDo` for the automatic
+    /// (`range: None`) path — `choose_cut`'s own floor is `RETAINED_TAIL_STEPS + 2` completed
+    /// steps (compaction.md §3.2), and one is nowhere close, so `pass` never even reaches
+    /// `run_tiers`. `context_window: Some(1000)` (comfortably unreached: preamble+body stay
+    /// far under 85% of budget) proves this is `choose_cut`'s own refusal, not a `readiness`
+    /// short-circuit landing on the SAME outcome by coincidence.
+    #[test]
+    fn too_few_steps_returns_nothing_to_do() {
+        let path = temp_db_path();
+        let mut server = windowed_echo_server(&path, Some(1_000));
+        server.handle(initialize(1));
+        let session = expect_session_created_with_real_cwd(&mut server, 2);
+
+        append_step_with_tool_call(
+            &mut server,
+            3,
+            &session,
+            StepId::new(0, 0),
+            "t0",
+            "small",
+            true,
+        );
+        let out = server.handle(msg(
+            4,
+            Request::Append {
+                session: session.clone(),
+                events: vec![EventDraft {
+                    at: Timestamp(2),
+                    body: EventBody::Journal(JournalEvent::Metric {
+                        sample: MetricSample::Tokens {
+                            model: "echo".to_string(),
+                            input: 60,
+                            output: 5,
+                            cache_read: 0,
+                            cache_write: 0,
+                        },
+                    }),
+                }],
+            },
+        ));
+        expect_result(&out);
+
+        let out = server.handle(msg(
+            5,
+            Request::Compact {
+                session,
+                range: None,
+                strategy: None,
+            },
+        ));
+        match expect_result(&out) {
+            Response::Compacted { outcome, .. } => assert_eq!(
+                outcome,
+                hephaestus_protocol::CompactionOutcome::NothingToDo,
+                "one completed step must never clear choose_cut's own floor"
+            ),
+            other => panic!("expected Compacted, got {other:?}"),
+        }
+    }
+
+    /// The manual path's explicit `range` needs no budget at all (compaction.md §6.1): a
+    /// session whose model has NO configured `context_window` still compacts when the caller
+    /// names the range directly — `PassRequest::Explicit` never computes a deficit, unlike the
+    /// automatic (`range: None`) path (`PassRequest::Measured`), which is why this is "the one
+    /// place the manual and automatic paths could plausibly diverge" and is pinned by its own,
+    /// separate test just below.
+    #[test]
+    fn explicit_range_compacts_even_with_no_context_window() {
+        let path = temp_db_path();
+        let mut server = windowed_echo_server(&path, None);
+        server.handle(initialize(1));
+        let session = expect_session_created_with_real_cwd(&mut server, 2);
+
+        append_step_with_tool_call(
+            &mut server,
+            3,
+            &session,
+            StepId::new(0, 0),
+            "t0",
+            "a tool result long enough to be worth pruning as a preview",
+            true,
+        );
+        // `pass` requires a live step AFTER the compacted range (`step_after`'s own `.expect`,
+        // `crates/core/src/compaction.rs`) — the hook's `at` seam. A single-step session has
+        // nothing after it, so this adds a second, uninvolved step.
+        append_user_message(&mut server, 4, &session, StepId::new(0, 1), "continue");
+
+        let range = SurfaceRange::new(StepId::new(0, 0), StepId::new(0, 0)).unwrap();
+        let out = server.handle(msg(
+            5,
+            Request::Compact {
+                session,
+                range: Some(range),
+                strategy: Some(CompactionStrategy::Prune),
+            },
+        ));
+        match expect_result(&out) {
+            Response::Compacted { outcome, .. } => match outcome {
+                hephaestus_protocol::CompactionOutcome::Compacted { shadows, .. } => {
+                    assert!(
+                        !shadows.is_empty(),
+                        "an explicit prune over a step with a real ToolResult must append at \
+                         least one shadow"
+                    );
+                }
+                other => panic!("expected Compacted, got {other:?}"),
+            },
+            other => panic!("expected Compacted response, got {other:?}"),
+        }
+    }
+
+    /// The automatic path's `range: None` DOES need a budget — it is
+    /// `PassRequest::Measured`, which checks `readiness` before ever choosing a cut
+    /// (`core::compaction::pass`'s own match). Pinned here as the ONE place the manual and
+    /// automatic paths could plausibly diverge, per `dispatch_compact`'s own doc comment.
+    #[test]
+    fn range_none_is_unavailable_no_context_window_when_the_model_has_none() {
+        let path = temp_db_path();
+        let mut server = windowed_echo_server(&path, None);
+        server.handle(initialize(1));
+        let session = expect_session_created_with_real_cwd(&mut server, 2);
+
+        let out = server.handle(msg(
+            3,
+            Request::Compact {
+                session,
+                range: None,
+                strategy: None,
+            },
+        ));
+        match expect_result(&out) {
+            Response::Compacted { outcome, .. } => assert_eq!(
+                outcome,
+                hephaestus_protocol::CompactionOutcome::Unavailable {
+                    reason: hephaestus_protocol::CompactionUnavailable::NoContextWindow,
+                }
+            ),
+            other => panic!("expected Compacted, got {other:?}"),
+        }
+    }
+
+    /// An explicit range crossing a declared-but-unanswered call is `RangeIllegal` — an honest
+    /// OUTCOME on the wire (compaction.md §3.3, §6.2), never an `AppendRejected`/
+    /// `AppendIntoOpenCall`-shaped error escaping as `ErrorData`. `expect_result` below is the
+    /// proof: it panics on ANY `Outcome::Error`, so a regression that let the illegal range
+    /// reach `EventLog::append` and bubble up as a store error would fail this test at that
+    /// call, not at the `RangeIllegal` assertion after it.
+    #[test]
+    fn explicit_illegal_range_is_range_illegal_not_an_error() {
+        let path = temp_db_path();
+        let mut server = windowed_echo_server(&path, None);
+        server.handle(initialize(1));
+        let session = expect_session_created_with_real_cwd(&mut server, 2);
+
+        // Declared, never answered — the exact §3.3 shape.
+        append_step_with_tool_call(
+            &mut server,
+            3,
+            &session,
+            StepId::new(0, 0),
+            "t0",
+            "unused",
+            false,
+        );
+
+        let range = SurfaceRange::new(StepId::new(0, 0), StepId::new(0, 0)).unwrap();
+        let out = server.handle(msg(
+            4,
+            Request::Compact {
+                session,
+                range: Some(range),
+                strategy: Some(CompactionStrategy::Prune),
+            },
+        ));
+        match expect_result(&out) {
+            Response::Compacted { outcome, .. } => match outcome {
+                hephaestus_protocol::CompactionOutcome::RangeIllegal { .. } => {}
+                other => panic!("expected RangeIllegal, got {other:?}"),
+            },
+            other => panic!("expected Compacted response, got {other:?}"),
+        }
+    }
+
+    /// server-crate.md §6.4.4's ordering: a `Compact` frame arriving mid-turn is not a control
+    /// frame (compaction.md §6.4 — `turn/compact` names no arm in `classify_mid_turn`), so it
+    /// is deferred by the default arm and answered only after the turn's own response, in
+    /// arrival order — the same proof `a_mid_turn_session_list_still_defers_and_is_answered_after_the_turn`
+    /// already gives `session/list`, reused here for `Compact` (Task 5, Q3's boundary).
+    #[test]
+    fn mid_turn_compact_is_deferred_and_answered_after_the_turn() {
+        let path = temp_db_path();
+        let injection: Arc<McInjection> = Arc::default();
+        let (local_tx, local_rx) = std::sync::mpsc::channel::<ServerMessage>();
+        let mut server = mc_server(&path, &injection, &local_tx);
+
+        server.handle(initialize(1));
+        let session = expect_session_created_with_real_cwd(&mut server, 2);
+
+        *injection.queued.lock().unwrap() = vec![
+            Inbound::Frame {
+                connection: ConnectionId::LOCAL,
+                msg: msg(
+                    10,
+                    Request::Compact {
+                        session: session.clone(),
+                        range: None,
+                        strategy: None,
+                    },
+                ),
+            },
+            Inbound::Frame {
+                connection: ConnectionId::LOCAL,
+                msg: msg(
+                    11,
+                    Request::ApprovalResponse {
+                        approval: ApprovalId(0),
+                        decision: ApprovalDecision::AllowOnce,
+                    },
+                ),
+            },
+        ];
+
+        server.handle_emit(
+            ConnectionId::LOCAL,
+            msg(
+                3,
+                Request::SubmitTurn {
+                    session: session.clone(),
+                    content: vec![ContentBlock::text("run date")],
+                },
+            ),
+            &mut |frame| local_tx.send(frame).expect("collector alive"),
+        );
+
+        match server.next_inbound() {
+            Some(Inbound::Frame {
+                connection,
+                msg: deferred,
+            }) => {
+                assert_eq!(deferred.id, Some(RequestId::Number(10)));
+                server.handle_emit(connection, deferred, &mut |frame| {
+                    local_tx.send(frame).expect("collector alive")
+                });
+            }
+            other => panic!(
+                "turn/compact must have been deferred, got {:?}",
+                other.map(|i| match i {
+                    Inbound::Frame { msg, .. } => format!("frame {:?}", msg.id),
+                    Inbound::Malformed { .. } => "malformed".to_string(),
+                    Inbound::Connected { .. } => "connected".to_string(),
+                    Inbound::Disconnected { .. } => "disconnected".to_string(),
+                })
+            ),
+        }
+
+        let frames: Vec<ServerMessage> = local_rx.try_iter().collect();
+        let labels = frame_labels_allowing_compacted(&frames);
+        let submitted = label_position(&labels, "resp:turn_submitted:3");
+        let compacted = label_position(&labels, "resp:compacted:10");
+        assert!(
+            submitted < compacted,
+            "turn/compact must answer strictly after the turn's own response: {labels:?}"
+        );
+    }
+
+    /// [`frame_labels`] panics on any `Response` variant outside its own small table — this
+    /// file's other mid-turn tests never produce a `Compacted` response, so it never needed
+    /// one. A local copy rather than widening the shared helper (whose own doc frames the
+    /// panic as deliberate — "Global Constraint 2 keeps every `Notification` match a
+    /// compile-error checklist" for the SAME reason a new `Response` arm should be a conscious
+    /// addition, not a silent `_`).
+    fn frame_labels_allowing_compacted(frames: &[ServerMessage]) -> Vec<String> {
+        frames
+            .iter()
+            .map(|m| match m {
+                ServerMessage::Response(r) => {
+                    let id = match &r.id {
+                        Some(RequestId::Number(n)) => n.to_string(),
+                        other => format!("{other:?}"),
+                    };
+                    match &r.outcome {
+                        Outcome::Result(Response::Compacted { .. }) => {
+                            format!("resp:compacted:{id}")
+                        }
+                        Outcome::Result(resp) => {
+                            let name = match resp {
+                                Response::TurnSubmitted { .. } => "turn_submitted",
+                                Response::Interrupted { .. } => "interrupted",
+                                Response::Steered { .. } => "steered",
+                                Response::ApprovalRecorded { .. } => "approval_recorded",
+                                Response::Sessions { .. } => "sessions",
+                                other => panic!("unexpected response in a turn window: {other:?}"),
+                            };
+                            format!("resp:{name}:{id}")
+                        }
+                        Outcome::Error(e) => format!("err:{}:{id}", e.code),
+                    }
+                }
+                ServerMessage::Notification(n) => match &n.notification {
+                    Notification::Event { event, .. } => format!("event:{}", event.kind()),
+                    Notification::ApprovalRequest { approval, .. } => {
+                        format!("notif:approval_request:{}", approval.0)
+                    }
+                    Notification::ApprovalResolved { approval, .. } => {
+                        format!("notif:approval_resolved:{}", approval.0)
+                    }
+                },
+            })
+            .collect()
+    }
+
+    /// `ServerCompactionHooks::after`'s trivial body (compaction-plan.md Task 10): returns
+    /// `first_free_slot` unchanged and appends nothing to the sink — the exact same assertion
+    /// `no_hooks_returns_first_free_slot_unchanged` (`crates/core/src/compaction.rs`) makes of
+    /// `NoHooks`, proven here of `ServerCompactionHooks` too, so a later extender EDITS this
+    /// assertion rather than discovering it was never made.
+    #[test]
+    fn server_compaction_hooks_trivial_body_returns_the_slot_unchanged_and_appends_nothing() {
+        let store =
+            SessionStore::open(Path::new(":memory:"), Box::new(FixedClock::new(1_000))).unwrap();
+        let mut hooks = ServerCompactionHooks {
+            store: Rc::new(RefCell::new(store)),
+            calls: RefCell::new(Vec::new()),
+        };
+        let mut sink = hephaestus_core::MemorySink::new(SessionId::new("s1"));
+        let clock = hephaestus_core::FixedClock::new(0);
+        let outcome = hephaestus_core::CompactionOutcome::NothingToDo;
+
+        let next = hephaestus_core::CompactionHooks::after(
+            &mut hooks,
+            &mut sink,
+            &clock,
+            &outcome,
+            StepId::new(0, 2),
+            3,
+        )
+        .unwrap();
+
+        assert_eq!(next, 3, "the trivial body must not consume a slot");
+        assert_eq!(
+            sink.log().len(),
+            0,
+            "the trivial body must not append anything to the sink"
+        );
+    }
+
+    /// `ServerCompactionHooks`' own wiring proof (compaction-plan.md Task 10): a REAL
+    /// `hephaestus_core::pass` call that compacts calls `after` exactly once, with `at`
+    /// strictly greater than the compacted range's own `last_step()` — asserted on the HOOK's
+    /// own recorded calls (`ServerCompactionHooks::calls`, test-only), not merely inferred from
+    /// the journal a compaction pass would append identically under `NoHooks`. Drives
+    /// `core::compaction::pass` directly against a real `StoreSink`/`SessionStore` — the exact
+    /// machinery `dispatch_submit_turn`/`dispatch_compact` build — rather than through
+    /// `Server::handle`, because `dispatch_submit_turn` owns its `ServerCompactionHooks`
+    /// locally and never exposes it for a black-box test to read back.
+    #[test]
+    fn server_compaction_hooks_fires_once_with_at_after_the_compacted_range() {
+        let path = temp_db_path();
+        let store = SessionStore::open(&path, Box::new(FixedClock::new(1_000))).unwrap();
+        let store_share = Rc::new(RefCell::new(store));
+        let subs_share = Rc::new(RefCell::new(Subscriptions::new()));
+        let connections_share = Rc::new(RefCell::new(Connections::new()));
+
+        let session = store_share
+            .borrow_mut()
+            .create_session("/repo", "claude", None, None)
+            .unwrap()
+            .0;
+        store_share
+            .borrow_mut()
+            .append(&session, &[preamble_draft(0)])
+            .unwrap();
+        let call = ToolCallRef {
+            id: ToolCallId::new("t0"),
+            slot: 0,
+            name: "read".to_string(),
+            args: serde_json::json!({}),
+        };
+        store_share
+            .borrow_mut()
+            .append(
+                &session,
+                &[
+                    EventDraft {
+                        at: Timestamp(1),
+                        body: EventBody::Surface(SurfaceEvent::AssistantMessage(
+                            AssistantMessage {
+                                step: StepId::new(0, 0),
+                                content: vec![ContentBlock::text("go")],
+                                calls: vec![call.clone()],
+                                stop_reason: StopReason::ToolUse,
+                                source_deltas: vec![],
+                            },
+                        )),
+                    },
+                    EventDraft {
+                        at: Timestamp(1),
+                        body: EventBody::Journal(JournalEvent::ToolCallDispatched {
+                            call: call.id.clone(),
+                            step: StepId::new(0, 0),
+                            slot: 0,
+                            name: call.name.clone(),
+                            args: call.args.clone(),
+                        }),
+                    },
+                    EventDraft {
+                        at: Timestamp(1),
+                        body: EventBody::Surface(SurfaceEvent::ToolResult(
+                            hephaestus_events::ToolResult {
+                                call: call.id.clone(),
+                                step: StepId::new(0, 0),
+                                slot: 0,
+                                outcome: ToolOutcome::Ok {
+                                    content: vec![ContentBlock::text(
+                                        "a tool result long enough to be worth pruning",
+                                    )],
+                                },
+                            },
+                        )),
+                    },
+                    // The step the hook's `at` must land AT or after — `step_after` (core)
+                    // needs a live step following the compacted range to name.
+                    EventDraft {
+                        at: Timestamp(2),
+                        body: EventBody::Surface(SurfaceEvent::UserMessage(UserMessage {
+                            step: StepId::new(0, 1),
+                            slot: 0,
+                            origin: UserOrigin::Human,
+                            content: vec![ContentBlock::text("continue")],
+                        })),
+                    },
+                ],
+            )
+            .unwrap();
+
+        let range = SurfaceRange::new(StepId::new(0, 0), StepId::new(0, 0)).unwrap();
+        let mut hooks = ServerCompactionHooks {
+            store: Rc::clone(&store_share),
+            calls: RefCell::new(Vec::new()),
+        };
+        let mut breaker = hephaestus_core::SummaryBreaker::new();
+        let cfg = SessionConfig {
+            cwd: PathBuf::from("/repo"),
+            params: RequestParams {
+                model: "test-model".to_string(),
+                max_output_tokens: 0,
+                temperature: None,
+                top_p: None,
+                stop_sequences: vec![],
+            },
+            eviction_dir: PathBuf::from("/repo/.hephaestus-evicted"),
+            drain_mode: DrainMode::OneAtATime,
+            context_window: None,
+        };
+        let clock = hephaestus_core::FixedClock::new(0);
+        let mut emit = |_frame| {};
+        let outcome = {
+            let mut sink = StoreSink::new(
+                Rc::clone(&store_share),
+                Rc::clone(&subs_share),
+                Rc::clone(&connections_share),
+                None,
+                &mut emit,
+                session.clone(),
+            );
+            hephaestus_core::pass(
+                &mut sink,
+                &clock,
+                &EchoProvider,
+                &cfg,
+                &mut hooks,
+                &mut breaker,
+                &[],
+                hephaestus_core::PassRequest::Explicit {
+                    range,
+                    strategy: Some(CompactionStrategy::Prune),
+                    tokens: hephaestus_core::TokenHistory::default(),
+                },
+            )
+        }
+        .unwrap();
+
+        match outcome {
+            hephaestus_core::CompactionOutcome::Compacted { .. } => {}
+            other => panic!("expected Compacted, got {other:?}"),
+        }
+
+        let calls = hooks.calls.borrow();
+        assert_eq!(calls.len(), 1, "after must fire exactly once: {calls:?}");
+        assert!(
+            calls[0].0 > range.last_step(),
+            "at ({:?}) must be strictly greater than range.last_step() ({:?})",
+            calls[0].0,
+            range.last_step()
+        );
     }
 }

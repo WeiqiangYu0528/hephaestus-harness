@@ -94,6 +94,9 @@ function dispatchCommand(parsed: ParsedCommand, store: Store, openPanel: (panel:
     case "model":
       store.dispatch({ type: "switch_model", name: parsed.name });
       return;
+    case "compact":
+      store.dispatch({ type: "compact" });
+      return;
     case "ui":
       if (parsed.target !== "sessions") {
         openPanel(parsed.target);

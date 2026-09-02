@@ -225,6 +225,13 @@ export async function spawnDaemon(options?: {
    *   non-git directory -- `diff.spec.ts`'s own `NoRepository` flow, proving the honesty state
    *   renders correctly, not merely that `REPO_ROOT` (this checkout) happens to be a repo. */
   readonly workspace?: "git" | "plain";
+  /** compaction-plan.md Task 14's own small necessary widening of this file (same shape as
+   * `workspace`'s own addition above): passed straight through as
+   * `scripted_daemon`'s `--compaction-window N` (`--plan`-only; that file's own header doc has
+   * the full rationale). Omitted -- the default, matching every other spec's daemon -- leaves
+   * `SessionConfig::context_window` at `None`, `compaction.spec.ts`'s own flow (b) (the
+   * no-window daemon `/compact` renders `NoContextWindow` against). */
+  readonly compactionWindow?: number;
 }): Promise<DaemonHandle> {
   const plan = options?.plan ?? DEFAULT_PLAN;
   const echo = options?.echo ?? false;
@@ -242,6 +249,9 @@ export async function spawnDaemon(options?: {
   const modeArgs = echo ? ["--echo"] : ["--plan", plan];
   if (workspace === "git") {
     modeArgs.push("--git-init");
+  }
+  if (options?.compactionWindow !== undefined) {
+    modeArgs.push("--compaction-window", String(options.compactionWindow));
   }
   const args = ["--db", dbPath, "--listen", "ws://127.0.0.1:0", ...modeArgs];
   if (options?.protocolVersion !== undefined) {

@@ -256,6 +256,13 @@ fn synthesize(sources: &[Source]) -> Option<AgentConfig> {
 /// A synthesized profile: dialect/base/key from the source, tag from the listing, request
 /// params exactly as `ProviderProfile`'s serde defaults would fill them for an equivalent
 /// hand-written file (that is the whole synthesis contract, spec §3.9).
+///
+/// `context_window` is ALWAYS `None` — never invented (compaction-plan.md Task 10,
+/// Constraint 9/§12 Q1): discovery knows a reachable endpoint's dialect and model tags, not
+/// its real context window, and provider-wiring.md §3.9's zero-config path has no rung that
+/// could honestly supply one. A guessed window is worse than an absent one in both directions
+/// (`SessionConfig::context_window`'s own doc), so this stays unconfigured until a user names
+/// it in a file.
 fn profile_for(source: &Source, tag: &str) -> ProviderProfile {
     ProviderProfile {
         dialect: source.dialect,
@@ -266,6 +273,7 @@ fn profile_for(source: &Source, tag: &str) -> ProviderProfile {
         temperature: None,
         top_p: None,
         stop_sequences: Vec::new(),
+        context_window: None,
     }
 }
 
@@ -395,6 +403,10 @@ mod tests {
         assert_eq!(cfg.provider.base_url, "http://127.0.0.1:11434");
         assert_eq!(cfg.provider.api_key, "");
         assert_eq!(cfg.provider.max_output_tokens, 4_096, "serde default");
+        assert_eq!(
+            cfg.provider.context_window, None,
+            "discovery never invents a context window"
+        );
         assert!(cfg.models.is_empty());
         assert_eq!(cfg.timeouts.connect_ms, Timeouts::default().connect_ms);
 
@@ -436,6 +448,10 @@ mod tests {
         assert_eq!(opus.base_url, "https://api.anthropic.com");
         assert_eq!(opus.api_key, "sk-ant-test");
         assert_eq!(opus.model, "claude-opus-4-6");
+        assert_eq!(
+            opus.context_window, None,
+            "a named [models.*] entry synthesized by discovery never invents a window either"
+        );
 
         assert_eq!(discovery.sources.len(), 2);
         assert_eq!(discovery.sources[1].name, "anthropic");

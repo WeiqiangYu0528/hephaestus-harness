@@ -70,6 +70,15 @@ pub struct ProviderProfile {
     /// Sequences that stop generation when produced.
     #[serde(default)]
     pub stop_sequences: Vec<String>,
+    /// The model's context window, in tokens (compaction.md §2.3, Amendment 7). Optional and
+    /// absent by default: a `[provider]`/`[models.<name>]` table that omits this key yields
+    /// `None` — the ORDINARY case, since neither a hand-written file author nor zero-config
+    /// discovery (`discovery.rs`'s own doc) reliably knows a model's real window. `cli`'s
+    /// loader (`config.rs`) rejects `0` outright rather than admitting a value that could
+    /// never describe a real window; any other value threads straight to
+    /// [`crate::config::SessionConfig::context_window`] via [`build_agent_parts`].
+    #[serde(default)]
+    pub context_window: Option<u32>,
 }
 
 /// The wire dialect a [`ProviderProfile`] speaks. A CLOSED enum — this is `core`'s own config
@@ -224,7 +233,7 @@ pub fn build_agent_parts(
             },
             eviction_dir: cwd.join(".hephaestus-evicted"),
             drain_mode: DrainMode::OneAtATime,
-            context_window: None,
+            context_window: profile.context_window,
         },
     ))
 }
@@ -381,5 +390,65 @@ mod tests {
             r#"{"provider":{"dialect":"gemini","base_url":"http://127.0.0.1:11434","model":"m"}}"#;
         let result: Result<AgentConfig, _> = serde_json::from_str(json);
         assert!(result.is_err());
+    }
+
+    /// compaction-plan.md Task 10: a `[provider].context_window` in the TOML flows, unaltered,
+    /// all the way to `SessionConfig::context_window` — the exact field `compaction.rs`'s
+    /// preventive trigger reads.
+    #[test]
+    fn build_agent_parts_populates_context_window_when_configured() {
+        let cfg: AgentConfig = toml::from_str(
+            "[provider]\n\
+             dialect = \"openai\"\n\
+             base_url = \"http://127.0.0.1:11434\"\n\
+             model = \"test-model\"\n\
+             context_window = 200000\n",
+        )
+        .unwrap();
+        let (_providers, _tools, _policy, _approver, session) =
+            build_agent_parts(&cfg, Path::new("/tmp/some-session"), "none").unwrap();
+        assert_eq!(session.context_window, Some(200_000));
+    }
+
+    /// The ordinary case (compaction.md §2.3): a table with no `context_window` key yields
+    /// `None`, not an invented default — `#[serde(default)]` on `Option<u32>` already gives
+    /// this for free, pinned here so a future change to the field can't silently regress it.
+    #[test]
+    fn build_agent_parts_context_window_absent_is_none() {
+        let cfg: AgentConfig = toml::from_str(
+            "[provider]\n\
+             dialect = \"openai\"\n\
+             base_url = \"http://127.0.0.1:11434\"\n\
+             model = \"test-model\"\n",
+        )
+        .unwrap();
+        assert_eq!(cfg.provider.context_window, None);
+        let (_providers, _tools, _policy, _approver, session) =
+            build_agent_parts(&cfg, Path::new("/tmp/some-session"), "none").unwrap();
+        assert_eq!(session.context_window, None);
+    }
+
+    /// A named `[models.<name>]` profile carries its OWN `context_window`, independent of the
+    /// default profile's — `resolve_profile` picks the profile, `build_agent_parts` reads
+    /// straight off it.
+    #[test]
+    fn build_agent_parts_named_profile_context_window() {
+        let cfg: AgentConfig = toml::from_str(
+            "[provider]\n\
+             dialect = \"openai\"\n\
+             base_url = \"http://127.0.0.1:11434\"\n\
+             model = \"test-model\"\n\
+             \n\
+             [models.gpt]\n\
+             dialect = \"anthropic\"\n\
+             base_url = \"https://api.example.com\"\n\
+             model = \"gpt-5.2\"\n\
+             context_window = 128000\n",
+        )
+        .unwrap();
+        assert_eq!(cfg.provider.context_window, None);
+        let (_providers, _tools, _policy, _approver, session) =
+            build_agent_parts(&cfg, Path::new("/tmp/some-session"), "gpt").unwrap();
+        assert_eq!(session.context_window, Some(128_000));
     }
 }

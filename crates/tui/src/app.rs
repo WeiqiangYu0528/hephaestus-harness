@@ -30,7 +30,7 @@ use hephaestus_protocol::{
 use crate::app_event::AppEvent;
 use crate::chat::{ChatItem, ChatLog};
 use crate::client::{Client, Connected, Pending, Routed};
-use crate::render::{TurnStatus, turn_end_reason_tag};
+use crate::render::{TurnStatus, compaction_outcome_sentence, turn_end_reason_tag};
 use crate::screens;
 use crate::screens::approval::{PendingApproval, decision_label};
 use crate::screens::session::SessionState;
@@ -1629,6 +1629,26 @@ impl<W: Write> App<W> {
             // `Models`/`BlobStored`/`Blob` above, so a real caller arriving later is a compile
             // error here, not a silent gap — not a `_` arm.
             Response::TurnDiff { .. } => {}
+            // `/compact`'s own reply (compaction.md §9.1 item 2, compaction-plan.md Task 13):
+            // Constraint 22's predicted forced arm — `Response::Compacted` is the ONE new
+            // variant compaction-plan.md Task 9 added, so this match could not stay exhaustive
+            // without it. Every `CompactionOutcome` variant renders its own sentence via
+            // `render::compaction_outcome_sentence`, mirrored VERBATIM from
+            // `web/src/runtime/reducer.ts`'s `compactionOutcomeSentence` so the two clients say
+            // the same thing (Task 13's own requirement). `session` is not consulted: unlike
+            // `Response::SessionClosed`, this client sends `turn/compact` for the CURRENT
+            // session only (`screens::session::dispatch_command`'s `Command::Compact` arm), and
+            // Global Constraint 7 guarantees no other session's reply can land mid-flight.
+            // `Compacted`'s own `Shadow`(s) already land their own `compacted` chat row via
+            // `ChatLog::push_event`'s `Shadow` arm (`chat.rs`) — this notice is the command's
+            // OWN confirmation, not a duplicate (the identical shape
+            // `reducer.ts`'s `awaiting_compact` case documents on its own copy of this call).
+            Response::Compacted {
+                session: _,
+                outcome,
+            } => {
+                self.push_notice(compaction_outcome_sentence(&outcome));
+            }
         }
     }
 }
@@ -1709,7 +1729,8 @@ fn say_drafts(turn: TurnId, at: Timestamp, text: &str) -> Vec<EventDraft> {
 mod tests {
     use super::*;
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-    use hephaestus_events::{Seq, SessionId, SurfaceEvent};
+    use hephaestus_events::{CompactionStrategy, Seq, SessionId, SurfaceEvent, SurfaceRange};
+    use hephaestus_protocol::{CompactionOutcome, CompactionUnavailable};
     use serde_json::json;
 
     /// A clock pinned to a fixed instant — timestamps are injected (workspace invariant).
@@ -1721,7 +1742,8 @@ mod tests {
     }
 
     /// A fresh app over an in-memory writer, capabilities as today's server advertises them
-    /// (`v1_without_loop`: TurnExecution served; Steering/Approvals/Compaction not yet).
+    /// (`v1_without_loop`: TurnExecution/Models/Blobs/Diffs/Compaction served — Compaction
+    /// joined at compaction-plan.md Task 9 — Steering/Approvals not yet).
     fn app() -> App<Vec<u8>> {
         app_with(Capabilities::v1_without_loop())
     }
@@ -3565,5 +3587,66 @@ mod tests {
             app.chat().items()
         );
         assert!(app.export.is_none());
+    }
+
+    // compaction-plan.md Task 13: `Response::Compacted` renders `outcome`'s sentence as a
+    // chat notice — the wiring proof; `render::compaction_outcome_sentence_matches_the_web_
+    // client_verbatim` (`render.rs`) is the exhaustive per-variant wording proof.
+    #[test]
+    fn response_compacted_pushes_the_outcome_sentence_as_a_notice() {
+        let mut app = app();
+        app.on_response(Response::Compacted {
+            session: SessionId::new("s1"),
+            outcome: CompactionOutcome::NothingToDo,
+        });
+        assert!(
+            matches!(app.chat().last(), Some(ChatItem::Notice(t)) if t == "nothing to compact"),
+            "{:?}",
+            app.chat().last()
+        );
+    }
+
+    #[test]
+    fn response_compacted_names_the_strategy_and_shadow_count_when_a_pass_ran() {
+        let mut app = app();
+        app.on_response(Response::Compacted {
+            session: SessionId::new("s1"),
+            outcome: CompactionOutcome::Compacted {
+                strategy: CompactionStrategy::Prune,
+                range: SurfaceRange::new(StepId::new(0, 0), StepId::new(0, 2)).unwrap(),
+                shadows: vec![Seq(3), Seq(4)],
+                tokens_before: None,
+                tokens_after: None,
+            },
+        });
+        assert!(
+            matches!(
+                app.chat().last(),
+                Some(ChatItem::Notice(t)) if t == "compacted (prune): 2 shadows appended"
+            ),
+            "{:?}",
+            app.chat().last()
+        );
+    }
+
+    #[test]
+    fn response_compacted_names_the_reason_when_unavailable() {
+        let mut app = app();
+        app.on_response(Response::Compacted {
+            session: SessionId::new("s1"),
+            outcome: CompactionOutcome::Unavailable {
+                reason: CompactionUnavailable::NoContextWindow,
+            },
+        });
+        assert!(
+            matches!(
+                app.chat().last(),
+                Some(ChatItem::Notice(t))
+                    if t == "compaction unavailable: this model has no configured context \
+                             window, so compaction cannot measure a budget"
+            ),
+            "{:?}",
+            app.chat().last()
+        );
     }
 }

@@ -270,6 +270,103 @@ fn env_overlays_default_profile_only() {
     let _ = std::fs::remove_file(&path);
 }
 
+/// compaction-plan.md Task 10: `[provider].context_window` parses straight through `load`,
+/// same as every other `ProviderProfile` field.
+#[test]
+fn load_parses_context_window() {
+    let _env = EnvGuard::acquire();
+    let path = write_temp_toml(
+        "context-window",
+        "[provider]\n\
+         dialect = \"openai\"\n\
+         base_url = \"http://127.0.0.1:11434\"\n\
+         model = \"qwen3.8:27b-mlx\"\n\
+         context_window = 200000\n",
+    );
+
+    let cfg = config::load(Some(&path))
+        .expect("a well-formed file should load")
+        .expect("an existing, well-formed file should produce Some(cfg)");
+
+    assert_eq!(cfg.provider.context_window, Some(200_000));
+
+    let _ = std::fs::remove_file(&path);
+}
+
+/// The ordinary case (compaction.md §2.3): a table with no `context_window` key yields `None`,
+/// never an invented default.
+#[test]
+fn load_context_window_absent_is_none() {
+    let _env = EnvGuard::acquire();
+    let path = write_temp_toml(
+        "context-window-absent",
+        "[provider]\n\
+         dialect = \"openai\"\n\
+         base_url = \"http://127.0.0.1:11434\"\n\
+         model = \"qwen3.8:27b-mlx\"\n",
+    );
+
+    let cfg = config::load(Some(&path))
+        .expect("a well-formed file should load")
+        .expect("an existing, well-formed file should produce Some(cfg)");
+
+    assert_eq!(cfg.provider.context_window, None);
+
+    let _ = std::fs::remove_file(&path);
+}
+
+/// `context_window = 0` can never describe a real model's window (compaction.md §2.3,
+/// Amendment 7) — the loader rejects it loudly on the default `[provider]` profile, same
+/// hard-stop treatment as a shadowed `[models.*]` key.
+#[test]
+fn load_rejects_zero_context_window_on_default_profile() {
+    let _env = EnvGuard::acquire();
+    let path = write_temp_toml(
+        "zero-context-window-default",
+        "[provider]\n\
+         dialect = \"openai\"\n\
+         base_url = \"http://127.0.0.1:11434\"\n\
+         model = \"qwen3.8:27b-mlx\"\n\
+         context_window = 0\n",
+    );
+
+    let err = config::load(Some(&path)).expect_err("a zero context_window must fail loud");
+    assert!(
+        err.contains("[provider].context_window") && err.contains('0'),
+        "the error should name the offending key: {err}"
+    );
+
+    let _ = std::fs::remove_file(&path);
+}
+
+/// The same `context_window = 0` rejection applies to a named `[models.<name>]` table, not
+/// just the default profile.
+#[test]
+fn load_rejects_zero_context_window_on_named_profile() {
+    let _env = EnvGuard::acquire();
+    let path = write_temp_toml(
+        "zero-context-window-named",
+        "[provider]\n\
+         dialect = \"openai\"\n\
+         base_url = \"http://127.0.0.1:11434\"\n\
+         model = \"qwen3.8:27b-mlx\"\n\
+         \n\
+         [models.gpt]\n\
+         dialect = \"openai\"\n\
+         base_url = \"https://api.openai.com\"\n\
+         model = \"gpt-5.2\"\n\
+         context_window = 0\n",
+    );
+
+    let err = config::load(Some(&path)).expect_err("a zero context_window must fail loud");
+    assert!(
+        err.contains("[models.gpt].context_window") && err.contains('0'),
+        "the error should name the offending table and key: {err}"
+    );
+
+    let _ = std::fs::remove_file(&path);
+}
+
 #[test]
 fn malformed_config_is_error() {
     let _env = EnvGuard::acquire();

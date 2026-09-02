@@ -26,7 +26,7 @@
 //! ## Flags
 //!
 //! `--db PATH --listen ws://127.0.0.1:PORT [--plan FILE] [--echo] [--protocol-version N]
-//! [--method-log PATH] [--assets DIR] [--git-init]`
+//! [--method-log PATH] [--assets DIR] [--git-init] [--compaction-window N]`
 //!
 //! ## Two flags, wired through deliberate seams (web-client-plan.md Task 2/W4a)
 //!
@@ -75,6 +75,52 @@
 //! `git log`/`git commit` a human runs by hand against this fixture (e.g. while debugging a
 //! failing e2e run locally) does not immediately hit git's own "Please tell me who you are"
 //! refusal.
+//!
+//! ## `--compaction-window N` (compaction-plan.md Task 14)
+//!
+//! `--plan`-only (an error alongside `--echo`, mirroring the existing `--echo`/`--plan`
+//! exclusivity). Two modes fall out of ONE flag, not two:
+//!
+//! - **Present:** `SessionConfig::context_window` becomes `Some(N)` and `RequestParams`'s own
+//!   reserve (`max_output_tokens`) drops to `0` — compaction.md §2.4's `reserve =
+//!   max_output_tokens`, so a real reserve would eat most of a deliberately SMALL demo window
+//!   before the preventive trigger (compaction.md §2.2 rule 1) has anything left to measure.
+//!   `ScriptedProvider`'s `Finished` events report a real, growing `usage.input` when the plan
+//!   file's own steps ask for one (`StepSpec::usage_input`, new below) — the one fact
+//!   compaction.md §2.3 says the preventive trigger cannot fire without.
+//! - **Absent:** every existing `--plan` invocation, unchanged — `context_window` stays `None`,
+//!   the ordinary zero-config state (compaction.md §2.3's own "always, on the zero-config
+//!   discovery path"), so `turn/compact`'s automatic path answers `Unavailable {
+//!   NoContextWindow }` — `web/tests/e2e/compaction.spec.ts`'s flow (b), the manual path on a
+//!   daemon that was never told a window.
+//!
+//! **The tier 2 discriminator.** A compaction pass that escalates to tier 2
+//! (`core::compaction::summarize`, compaction.md §4.5) issues its summarization request through
+//! the SAME `Provider` an ordinary turn step uses — a narrowed `ModelContext` whose system
+//! prompt is `hephaestus_core::SUMMARIZER_PROMPT` and whose tool set is empty. Popping that
+//! request off the SAME per-turn `steps` queue an ordinary step is still waiting on would
+//! corrupt the plan (wrong script, or `ScriptedProvider exhausted` on the very next real step).
+//! `ScriptedProvider::shape` — the one method that sees the request's `ModelContext` — marks the
+//! request via `context_mentions(ctx, summarizer_needle())` (the same needle-in-`Debug`
+//! technique `WhenExhausted::KeepPolling` already uses, over a newline-free EXCERPT of
+//! `SUMMARIZER_PROMPT` rather than the whole constant — `summarizer_needle`'s own doc has the
+//! bug this avoids: `{ctx:?}` escapes a `String` field's newlines, so a needle containing a raw
+//! one can never match); `stream` answers it from a fixed, non-consuming script
+//! (`summary_response_script`) instead of touching `steps` at all. Global Constraint 1 (every
+//! provider call on this session is blocking and sequential) is what makes a plain `AtomicBool`
+//! — set in `shape`, read in `stream` — safe here, the identical split `context_mentions_needle`
+//! already relies on.
+//!
+//! `summary_response_script` also sleeps briefly before answering: tier 2's own round trip is
+//! the ONE genuinely blocking provider call a compaction pass makes (tier 1, `Prune`, calls no
+//! provider at all — compaction.md §4.2, "no model call, no network, no cost" — so it has no
+//! honest place to add latency, and it does not get one). A real summarizer takes real
+//! wall-clock time; without an artificial delay here, this local, in-process daemon would answer
+//! so fast that `compaction.spec.ts`'s "the compacting state appears" assertion
+//! (`data-chat-kind="compacting"`, compaction.md §9.1 item 3) would usually poll past it before
+//! Playwright's DOM read ever lands — `web/tests/e2e/chat.spec.ts`'s own header doc records the
+//! identical race for its "echo appears before any frame leaves" claim, and this file avoids it
+//! deliberately rather than shipping a flaky assertion.
 
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
@@ -87,8 +133,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use hephaestus_core::{
     AllowlistPolicy, Approver, CacheObservation, DenyingApprover, Policy, PrefixWitness, Provider,
-    ProviderError, ProviderEvent, ProviderStream, RequestParams, SessionConfig, ShapedRequest,
-    ShapingDiagnostics, Tool, catalog,
+    ProviderError, ProviderEvent, ProviderStream, RequestParams, SUMMARIZER_PROMPT, SessionConfig,
+    ShapedRequest, ShapingDiagnostics, Tool, Usage, catalog,
 };
 use hephaestus_events::{
     BlobSource, ContentBlock, DrainMode, ModelContext, StopReason, ToolCallId, ToolCallRef,
@@ -132,9 +178,21 @@ fn run(args: &[String]) -> Result<(), String> {
     };
     let method_log_path = flag_value(args, "--method-log").map(PathBuf::from);
     let git_init = has_flag(args, "--git-init");
+    // compaction-plan.md Task 14 (this file's own header doc has the full rationale): one flag,
+    // two modes — `Some(N)` here, or `None` for every pre-existing `--plan` invocation.
+    let compaction_window = match flag_value(args, "--compaction-window") {
+        Some(raw) => Some(
+            raw.parse::<u32>()
+                .map_err(|_| format!("--compaction-window {raw:?} must be a whole number"))?,
+        ),
+        None => None,
+    };
 
     if echo == plan_path.is_some() {
         return Err("exactly one of --echo or --plan FILE is required".to_string());
+    }
+    if echo && compaction_window.is_some() {
+        return Err("--compaction-window requires --plan, not --echo".to_string());
     }
 
     let bind = match listen::parse(&listen_value) {
@@ -216,7 +274,7 @@ fn run(args: &[String]) -> Result<(), String> {
         let turns = load_plan(Path::new(&plan_path))?;
         Server::with_controls(
             store,
-            Box::new(QueueIngredients::new(turns)),
+            Box::new(QueueIngredients::new(turns, compaction_window)),
             Box::new(CoreSystemClock),
         )
     };
@@ -367,6 +425,14 @@ struct StepSpec {
     #[serde(default)]
     tool_calls: Vec<ToolCallSpec>,
     stop_reason: StopReasonSpec,
+    /// compaction-plan.md Task 14: the reported `usage.input` on this step's `Finished` event,
+    /// or `None` for every plan written before this field existed (`#[serde(default)]`, so
+    /// `echo.json`/`write-file.json`/every pre-existing fixture parses unchanged and keeps
+    /// reporting no usage at all — `step_script`'s own prior behavior). This is compaction.md
+    /// §2.3's own `MetricSample::Tokens { input }` source: the preventive trigger has no other
+    /// way to see growth than a provider that actually reports one.
+    #[serde(default)]
+    usage_input: Option<u64>,
 }
 
 #[derive(Deserialize)]
@@ -442,9 +508,19 @@ fn step_script(spec: StepSpec) -> StepScript {
         StopReasonSpec::EndTurn => StopReason::EndTurn,
         StopReasonSpec::ToolUse => StopReason::ToolUse,
     };
+    // compaction-plan.md Task 14: `output: 5`/`cache_read: 0`/`cache_write: 0` mirror
+    // `crates/core/src/turn.rs`'s own `finished_with_usage` test helper — an arbitrary small
+    // constant, not a demo fact; only `input` (compaction.md §2.4's own reserved word) matters
+    // to the preventive trigger.
+    let usage = spec.usage_input.map(|input| Usage {
+        input,
+        output: 5,
+        cache_read: 0,
+        cache_write: 0,
+    });
     events.push(Ok(ProviderEvent::Finished {
         stop_reason,
-        usage: None,
+        usage,
         cache: CacheObservation {
             hit: false,
             unreported: true,
@@ -514,6 +590,48 @@ fn poll_step(call_id: &str) -> StepScript {
     ]
 }
 
+/// compaction-plan.md Task 14: how long `stream` sleeps before answering a summarization
+/// request — this file's own header doc has the full rationale (tier 2's provider round trip is
+/// the one genuinely blocking call a compaction pass makes; without an artificial delay this
+/// local, in-process daemon answers too fast for `compaction.spec.ts`'s "compacting state
+/// appears" assertion to reliably observe it). PROVENANCE: NONE — not a measured real-provider
+/// latency; long enough to survive Playwright's default polling interval comfortably, short
+/// enough that it does not meaningfully slow the suite.
+const SUMMARIZE_DELAY: std::time::Duration = std::time::Duration::from_millis(400);
+
+/// compaction-plan.md Task 14's tier 2 fixture: the fixed reply `ScriptedProvider::stream`
+/// returns for exactly the request `shape` marked `summarizing` — never popped off the ordinary
+/// `steps` queue (see `summarizing`'s own doc). Answers compaction.md §4.6's four audit checks
+/// on purpose, not by accident: terminal (`StopReason::EndTurn`), tool-free (no
+/// `ToolCallParsed`), non-empty (one short text block), and net-smaller than anything this
+/// file's own compaction plan ever shadows — every scripted tool call in the fixture this mode
+/// is built for reads a path that does not exist, so its `ToolResult` is always at least a real
+/// error message's worth of bytes; two is comfortably under any of them. `usage: Some(_)` so the
+/// `compacted` row's own token delta (`tokens_before -> tokens_after`, compaction.md §9.1 item
+/// 4) has something real to show — `output: 40` is this file's own stand-in for "the summary
+/// cost 40 tokens", not a measured fact.
+fn summary_response_script() -> StepScript {
+    vec![
+        Ok(ProviderEvent::BlockFinished {
+            block: 0,
+            content: ContentBlock::text("ok"),
+        }),
+        Ok(ProviderEvent::Finished {
+            stop_reason: StopReason::EndTurn,
+            usage: Some(Usage {
+                input: 300,
+                output: 40,
+                cache_read: 0,
+                cache_write: 0,
+            }),
+            cache: CacheObservation {
+                hit: false,
+                unreported: true,
+            },
+        }),
+    ]
+}
+
 /// The step that ends a turn once `KeepPolling`'s needle has been seen.
 fn end_turn_script() -> StepScript {
     vec![
@@ -537,8 +655,32 @@ fn end_turn_script() -> StepScript {
 /// crosses no boundary except through `project()`), so `Debug` is the one textual rendering
 /// available to a caller outside `events`/`core` — adequate here because every needle this
 /// binary's plans use is model-visible text a `Debug` dump necessarily contains.
+///
+/// **`needle` must carry no newline.** `{ctx:?}`'s `Debug` formatting escapes a `String`
+/// field's control characters (a newline becomes the two characters `\`+`n`), so a needle
+/// containing a REAL newline byte can never match — see [`summarizer_needle`]'s own doc for the
+/// bug this caused and how it is avoided.
 fn context_mentions(ctx: &ModelContext, needle: &str) -> bool {
     format!("{ctx:?}").contains(needle)
+}
+
+/// compaction-plan.md Task 14's own discriminator needle: `SUMMARIZER_PROMPT`'s first line,
+/// computed at runtime rather than duplicated as a second string literal that could drift from
+/// it. `SUMMARIZER_PROMPT` (`crates/core/src/prompt.rs`) is multi-paragraph and contains real
+/// newline bytes; passing it to [`context_mentions`] directly never matches, because
+/// `ModelContext`'s `Debug` rendering escapes those bytes to the two characters `\`+`n` while
+/// the needle itself still carries the raw byte — a real bug this file shipped with once,
+/// found by `compaction.spec.ts`'s own automatic-pass flow rendering `tokens_after: 5` (every
+/// ordinary step's own `output: 5`) instead of `summary_response_script`'s `output: 40`,
+/// because `stream` never saw `summarizing = true` and fell through to popping the plan's own
+/// final queued step as if it were tier 2's answer. The first line alone has no newline and is
+/// still unique to the summarization system prompt — no ordinary session prompt this binary
+/// ever constructs contains it.
+fn summarizer_needle() -> &'static str {
+    SUMMARIZER_PROMPT
+        .lines()
+        .next()
+        .expect("SUMMARIZER_PROMPT is non-empty")
 }
 
 /// A per-turn scripted [`Provider`]: each `stream()` call pops the next step's script off a
@@ -548,6 +690,12 @@ struct ScriptedProvider {
     when_exhausted: WhenExhausted,
     context_mentions_needle: AtomicBool,
     next_poll: AtomicU64,
+    /// compaction-plan.md Task 14's tier 2 discriminator (this file's own header doc has the
+    /// full rationale): `true` for exactly the one request `shape` most recently saw whose
+    /// system prompt is `SUMMARIZER_PROMPT` — `core::compaction::summarize`'s own narrowed
+    /// request (compaction.md §4.5), issued through this SAME `Provider`. Set in `shape` (the
+    /// only method that sees the request's `ModelContext`), read in `stream` (which does not).
+    summarizing: AtomicBool,
 }
 
 impl Provider for ScriptedProvider {
@@ -568,6 +716,14 @@ impl Provider for ScriptedProvider {
             self.context_mentions_needle
                 .store(context_mentions(ctx, needle), Ordering::Relaxed);
         }
+        // compaction-plan.md Task 14: re-evaluated on EVERY request, so an ordinary turn step
+        // that follows a summarization request correctly clears this back to `false` — see
+        // `summarizing`'s own doc. `summarizer_needle()`, not `SUMMARIZER_PROMPT` directly —
+        // see that function's own doc for the newline-escaping bug this avoids.
+        self.summarizing.store(
+            context_mentions(ctx, summarizer_needle()),
+            Ordering::Relaxed,
+        );
         Ok(ShapedRequest {
             body: json!({}),
             witness: PrefixWitness {
@@ -583,6 +739,14 @@ impl Provider for ScriptedProvider {
     }
 
     fn stream<'a>(&'a self, _request: &ShapedRequest) -> Result<ProviderStream<'a>, ProviderError> {
+        // compaction-plan.md Task 14: a summarization request never reaches `steps` — answered
+        // from its own fixed script instead, so an ordinary turn step's own script is never
+        // stolen out from under it (see `summarizing`'s and `summary_response_script`'s own doc
+        // for why this sleeps briefly before answering).
+        if self.summarizing.load(Ordering::Relaxed) {
+            std::thread::sleep(SUMMARIZE_DELAY);
+            return Ok(Box::new(summary_response_script().into_iter()));
+        }
         let scripted = self
             .steps
             .lock()
@@ -615,12 +779,17 @@ impl Provider for ScriptedProvider {
 /// genuinely does not), and `DrainMode::OneAtATime` (so a steer is not refused).
 struct QueueIngredients {
     turns: Mutex<VecDeque<TurnPlan>>,
+    /// `--compaction-window N`'s own field (compaction-plan.md Task 14, this file's own header
+    /// doc): `Some(N)` sets `SessionConfig::context_window` and drops the reserve
+    /// (`max_output_tokens`) to `0`; `None` is every OTHER `--plan` invocation, unchanged.
+    compaction_window: Option<u32>,
 }
 
 impl QueueIngredients {
-    fn new(turns: Vec<TurnPlan>) -> Self {
+    fn new(turns: Vec<TurnPlan>, compaction_window: Option<u32>) -> Self {
         QueueIngredients {
             turns: Mutex::new(turns.into_iter().collect()),
+            compaction_window,
         }
     }
 }
@@ -653,6 +822,7 @@ impl AgentIngredients for QueueIngredients {
                 when_exhausted: plan.when_exhausted,
                 context_mentions_needle: AtomicBool::new(false),
                 next_poll: AtomicU64::new(0),
+                summarizing: AtomicBool::new(false),
             })],
             catalog(),
             Box::new(AllowlistPolicy::v1()),
@@ -664,14 +834,25 @@ impl AgentIngredients for QueueIngredients {
                 cwd: cwd.to_path_buf(),
                 params: RequestParams {
                     model: "scripted-daemon".to_string(),
-                    max_output_tokens: 1024,
+                    // compaction-plan.md Task 14: a zero reserve when `--compaction-window` is
+                    // set, matching `crates/core/src/turn.rs`'s own preventive-trigger fixtures
+                    // (`compaction_session_config`'s `max_output_tokens: 0`) — compaction.md
+                    // §2.4's `reserve = max_output_tokens`, so a real reserve here would eat
+                    // most of a deliberately SMALL demo window before the preventive check has
+                    // anything left to measure. Every other invocation (`compaction_window:
+                    // None`) keeps the pre-Task-14 1024, unchanged.
+                    max_output_tokens: if self.compaction_window.is_some() {
+                        0
+                    } else {
+                        1024
+                    },
                     temperature: None,
                     top_p: None,
                     stop_sequences: vec![],
                 },
                 eviction_dir: cwd.join(".hephaestus-evicted"),
                 drain_mode: DrainMode::OneAtATime,
-                context_window: None,
+                context_window: self.compaction_window,
             },
         ))
     }

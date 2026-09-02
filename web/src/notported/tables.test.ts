@@ -1,10 +1,12 @@
 // web-client-plan.md Task 17: the tests spec §9 asks for, in the order its "Tests first" list
 // names them -- (1)/(2) the two `@ts-expect-error` compile-time fixtures, (3) the runtime
 // re-assertion of both properties, (4) every reason non-empty, plus the arithmetic this task's
-// own report has to state precisely (29 PORTED + 16 NOT_PORTED = 45, the whole
+// own report has to state precisely (30 PORTED + 16 NOT_PORTED = 46, the whole
 // `ALL_TUI_AFFORDANCES` set -- batch E8 added `key:overlay-d-delete` to `NOT_PORTED`, widening
 // 44 to 45; `behavior:streaming-markdown` then moved `NOT_PORTED` -> `PORTED` 2026-08-30,
-// `tables.ts`'s own second inversion, alongside `behavior:mouse-support`).
+// `tables.ts`'s own second inversion, alongside `behavior:mouse-support`; `/compact` then
+// widened `TUI_SLASH_COMMANDS` itself, 45 to 46, straight into `PORTED` -- compaction-plan.md
+// Task 13, compaction.md §9.1 ships it in both clients).
 import { describe, expect, it } from "vitest";
 
 import { ALL_TUI_AFFORDANCES, TUI_BEHAVIOR_AFFORDANCES, TUI_KEY_AFFORDANCES } from "./affordances";
@@ -15,14 +17,14 @@ describe("the partition arithmetic (Task 17's own report obligation)", () => {
   it("PORTED + NOT_PORTED covers exactly ALL_TUI_AFFORDANCES, with no overlap", () => {
     const portedCount = Object.keys(PORTED).length;
     const notPortedCount = Object.keys(NOT_PORTED).length;
-    expect(portedCount).toBe(29);
+    expect(portedCount).toBe(30);
     expect(notPortedCount).toBe(16);
     expect(portedCount + notPortedCount).toBe(ALL_TUI_AFFORDANCES.length);
-    expect(ALL_TUI_AFFORDANCES.length).toBe(45);
+    expect(ALL_TUI_AFFORDANCES.length).toBe(46);
   });
 
-  it("slash + key + behavior affordances sum to the whole set (11 + 12 + 22 = 45)", () => {
-    expect(TUI_SLASH_COMMANDS.length).toBe(11);
+  it("slash + key + behavior affordances sum to the whole set (12 + 12 + 22 = 46)", () => {
+    expect(TUI_SLASH_COMMANDS.length).toBe(12);
     expect(TUI_KEY_AFFORDANCES.length).toBe(12);
     expect(TUI_BEHAVIOR_AFFORDANCES.length).toBe(22);
     expect(TUI_SLASH_COMMANDS.length + TUI_KEY_AFFORDANCES.length + TUI_BEHAVIOR_AFFORDANCES.length).toBe(

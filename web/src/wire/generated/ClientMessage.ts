@@ -181,13 +181,18 @@ paths: Array<string>, } } | { "method": "turn/compact", "params": {
  */
 session: SessionId, 
 /**
- * The steps to compact.
+ * The steps to compact. `None` — the ordinary case, and what a `/compact` command
+ * sends — means the harness chooses the cut (docs/design/compaction.md §3.2). An
+ * explicit range is honoured, and is what makes this method a research affordance
+ * for the replay runner rather than a second copy of the policy.
  */
-range: SurfaceRange, 
+range: SurfaceRange | null, 
 /**
- * The compaction strategy to use.
+ * `None` runs the escalation (docs/design/compaction.md §4.3). An explicit strategy
+ * runs exactly that tier and does not escalate — which is how an experiment isolates
+ * one tier's contribution.
  */
-strategy: CompactionStrategy, } } | { "method": "approval/respond", "params": { 
+strategy: CompactionStrategy | null, } } | { "method": "approval/respond", "params": { 
 /**
  * The approval being answered.
  */

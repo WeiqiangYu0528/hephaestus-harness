@@ -13,6 +13,7 @@ export const TUI_SLASH_COMMANDS = [
   "/seq",
   "/export",
   "/wire",
+  "/compact",
   "/help",
   "/quit",
 ] as const;

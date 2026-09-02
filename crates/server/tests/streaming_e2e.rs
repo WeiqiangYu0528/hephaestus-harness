@@ -353,7 +353,8 @@ fn handshake_create_subscribe(harness: &mut Harness) -> SessionId {
         ServerMessage::Response(r) => match &r.outcome {
             Outcome::Result(Response::Initialized { capabilities, .. }) => {
                 // Task 9/10 (spec §6.4.6): the production construction advertises the full
-                // controls split — Steering AND Approvals served, Compaction not.
+                // controls split — Steering AND Approvals served. Compaction is served too
+                // as of compaction-plan.md Task 9 (compaction.md §6.3).
                 assert_eq!(capabilities, &Capabilities::v1_with_controls());
             }
             other => panic!("expected Initialized, got {other:?}"),

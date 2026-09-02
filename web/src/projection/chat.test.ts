@@ -543,8 +543,128 @@ describe("Shadow", () => {
     log.pushEvent(shadow(1));
     expect(log.items()).toEqual([
       { kind: "user", text: "keep me", echo: "confirmed", images: [] },
-      { kind: "compacted", cause: { cause: "pruning", nodes_pruned: 3 } },
+      { kind: "compacted", cause: { cause: "pruning", nodes_pruned: 3 }, strategy: "prune" },
     ]);
+  });
+});
+
+// ---------------------------------------------------------------------------------------
+// compaction-plan.md Task 12 (compaction.md §9.1 items 3/4): the "compacting" in-progress state
+// derived from `CompactionStarted`/`CompactionCompleted`/`CompactionRejected`, and the
+// `compacted` row's own `strategy` field, derived off the `Shadow`'s `cause` at projection time.
+// ---------------------------------------------------------------------------------------
+
+function compactionStarted(seqNum = 0): Event {
+  return evt(
+    {
+      journal: {
+        type: "compaction_started",
+        range: { from: step(0, 0), through: step(0, 5) },
+        strategy: "summarize",
+      },
+    },
+    seqNum,
+  );
+}
+
+function compactionCompleted(shadowSeq: number, seqNum = 0): Event {
+  return evt({ journal: { type: "compaction_completed", shadow: shadowSeq as never } }, seqNum);
+}
+
+function compactionRejected(reason: string, seqNum = 0): Event {
+  return evt({ journal: { type: "compaction_rejected", reason } }, seqNum);
+}
+
+function shadowSummary(tokensBefore: number, tokensAfter: number, seqNum = 0): Event {
+  return evt(
+    {
+      surface: {
+        type: "shadow",
+        op: { replace: { range: { from: step(0, 0), through: step(0, 5) } } } as never,
+        replacement: { as: "user", content: [{ type: "text", text: "summary" }] } as never,
+        cause: { cause: "summary", model: "claude-x", tokens_before: tokensBefore, tokens_after: tokensAfter },
+      },
+    },
+    seqNum,
+  );
+}
+
+describe("the compacting state (compaction.md §9.1 item 3, compaction-plan.md Task 12)", () => {
+  it("a CompactionStarted with no matching terminator yields the compacting item", () => {
+    const log = new ChatLog();
+    log.pushEvent(compactionStarted(0));
+    expect(log.items()).toEqual([{ kind: "compacting" }]);
+  });
+
+  it("a later CompactionCompleted clears it, pushing nothing new of its own -- the Shadow already landed its own row", () => {
+    const log = new ChatLog();
+    log.pushEvent(compactionStarted(0));
+    log.pushEvent(shadowSummary(1200, 400, 1));
+    log.pushEvent(compactionCompleted(1, 2));
+    expect(log.items()).toEqual([
+      { kind: "compacted", cause: { cause: "summary", model: "claude-x", tokens_before: 1200, tokens_after: 400 }, strategy: "summarize" },
+    ]);
+  });
+
+  it("a CompactionRejected clears the compacting item to a REASON, not to nothing", () => {
+    const log = new ChatLog();
+    log.pushEvent(compactionStarted(0));
+    log.pushEvent(compactionRejected("net reclamation too small", 1));
+    expect(log.items()).toEqual([{ kind: "warning", text: "compaction rejected: net reclamation too small" }]);
+  });
+
+  it("removeCompacting shifts pending-echo indices, mirroring removeStreaming's own porting hazard fix", () => {
+    const log = new ChatLog();
+    log.pushEvent(userMessage("human", "before", 0));
+    log.pushPendingEcho("still pending");
+    log.pushEvent(compactionStarted(1));
+    log.pushEvent(compactionCompleted(2, 2));
+    // The pending echo (pushed after "before" but before the compacting item was removed) must
+    // still resolve to the RIGHT item -- if the index were not shifted, this would corrupt a
+    // later `setEcho` call silently.
+    expect(log.tailIsPendingEcho("still pending")).toBe(true);
+  });
+});
+
+describe("the compacted row's strategy field (compaction-plan.md Task 12)", () => {
+  it("a pruning cause carries strategy 'prune' and no token delta -- the honesty rule at field granularity", () => {
+    const log = new ChatLog();
+    log.pushEvent(shadow(0));
+    const item = log.items()[0];
+    expect(item).toMatchObject({ kind: "compacted", strategy: "prune" });
+    expect(item && "cause" in item ? item.cause : undefined).toEqual({ cause: "pruning", nodes_pruned: 3 });
+    // A pruning cause has no `tokens_before`/`tokens_after` fields at all -- `0 -> 0` would be a
+    // lie (Global Constraint 10), so the honest shape is their total absence, not a zeroed pair.
+    expect(item && "cause" in item ? item.cause : undefined).not.toHaveProperty("tokens_before");
+    expect(item && "cause" in item ? item.cause : undefined).not.toHaveProperty("tokens_after");
+  });
+
+  it("a summary cause carries strategy 'summarize' and the tokens_before -> tokens_after delta", () => {
+    const log = new ChatLog();
+    log.pushEvent(shadowSummary(1200, 400, 0));
+    expect(log.items()[0]).toEqual({
+      kind: "compacted",
+      cause: { cause: "summary", model: "claude-x", tokens_before: 1200, tokens_after: 400 },
+      strategy: "summarize",
+    });
+  });
+
+  it("an oversized_output cause (pre-existing eviction, unrelated to compaction) carries strategy null", () => {
+    const log = new ChatLog();
+    log.pushEvent(
+      evt(
+        {
+          surface: {
+            type: "shadow",
+            op: { supersede: { target: { seq: 1 as never, lane: "results", slot: 0 } } } as never,
+            replacement: { as: "tool_result", content: [{ type: "text", text: "preview" }] } as never,
+            cause: { cause: "oversized_output", path: "/tmp/evicted.txt", bytes: 5000, tokens: 900 },
+          },
+        },
+        0,
+      ),
+    );
+    expect(log.items()[0]).toMatchObject({ kind: "compacted", strategy: null });
   });
 });
 
@@ -654,12 +774,14 @@ describe("WorkspaceSnapshotted projection (Task 11, diffs.md §3.2/§6.1 item 1)
 describe("test 8: the JournalEvent census", () => {
   // diffs-plan.md Task 11: `WorkspaceSnapshotted` is the 30th `JournalEvent` variant
   // (`JournalEvent::VARIANTS` 29 -> 30, diffs.md §4.2) and an EIGHTH non-hidden arm -- 30 - 8 = 22
-  // hidden, unchanged from before this addition (JOURNAL_TABLE's own header comment has the
-  // full accounting).
-  it("JOURNAL_KINDS has 30 entries and this module's own table matches it exactly, 22 hidden", () => {
+  // hidden. compaction-plan.md Task 12 (compaction.md §9.1 item 3) then moves
+  // `compaction_started`/`compaction_rejected` from "hidden" to "shown" -- a NINTH and TENTH
+  // non-hidden arm, 30 - 10 = 20 hidden (JOURNAL_TABLE's own header comment has the full
+  // accounting for both moves).
+  it("JOURNAL_KINDS has 30 entries and this module's own table matches it exactly, 20 hidden", () => {
     expect(JOURNAL_KINDS.length).toBe(30);
-    expect(HIDDEN_JOURNAL_COUNT).toBe(22);
-    expect(SHOWN_JOURNAL_COUNT).toBe(8);
+    expect(HIDDEN_JOURNAL_COUNT).toBe(20);
+    expect(SHOWN_JOURNAL_COUNT).toBe(10);
     expect(HIDDEN_JOURNAL_COUNT + SHOWN_JOURNAL_COUNT).toBe(JOURNAL_KINDS.length);
   });
 });

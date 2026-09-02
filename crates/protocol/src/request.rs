@@ -185,10 +185,15 @@ pub enum Request {
     Compact {
         /// The session to compact.
         session: SessionId,
-        /// The steps to compact.
-        range: SurfaceRange,
-        /// The compaction strategy to use.
-        strategy: CompactionStrategy,
+        /// The steps to compact. `None` — the ordinary case, and what a `/compact` command
+        /// sends — means the harness chooses the cut (docs/design/compaction.md §3.2). An
+        /// explicit range is honoured, and is what makes this method a research affordance
+        /// for the replay runner rather than a second copy of the policy.
+        range: Option<SurfaceRange>,
+        /// `None` runs the escalation (docs/design/compaction.md §4.3). An explicit strategy
+        /// runs exactly that tier and does not escalate — which is how an experiment isolates
+        /// one tier's contribution.
+        strategy: Option<CompactionStrategy>,
     },
     /// Responds to a pending approval request.
     #[serde(rename = "approval/respond")]
@@ -516,8 +521,8 @@ mod tests {
             (
                 Request::Compact {
                     session: SessionId::new("s1"),
-                    range: SurfaceRange::new(StepId::new(0, 0), StepId::new(0, 3)).unwrap(),
-                    strategy: CompactionStrategy::Summarize,
+                    range: Some(SurfaceRange::new(StepId::new(0, 0), StepId::new(0, 3)).unwrap()),
+                    strategy: Some(CompactionStrategy::Summarize),
                 },
                 "turn/compact",
             ),
@@ -618,8 +623,8 @@ mod tests {
         assert_eq!(
             Request::Compact {
                 session: SessionId::new("s1"),
-                range: SurfaceRange::new(StepId::new(0, 0), StepId::new(0, 0)).unwrap(),
-                strategy: CompactionStrategy::Prune,
+                range: Some(SurfaceRange::new(StepId::new(0, 0), StepId::new(0, 0)).unwrap()),
+                strategy: Some(CompactionStrategy::Prune),
             }
             .capability(),
             Some(Capability::Compaction)
@@ -763,6 +768,52 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// docs/design/compaction.md §6.1's ruling: making a previously-required field optional is
+    /// a wire-compatible widening, proven in both directions rather than assumed. A `Compact`
+    /// with both fields absent round-trips as `null`/`null` (the ordinary `/compact` shape —
+    /// "the harness chooses"), and one with both present round-trips too (the explicit,
+    /// research-affordance shape). Neither field carries `#[serde(default)]`: the key must be
+    /// present on the wire (as `null`), just as every other required field is.
+    #[test]
+    fn compact_optional_fields_round_trip_both_ways() {
+        let absent = Request::Compact {
+            session: SessionId::new("s1"),
+            range: None,
+            strategy: None,
+        };
+        let json = serde_json::to_value(&absent).unwrap();
+        assert_eq!(
+            json["params"]["range"],
+            serde_json::Value::Null,
+            "range must serialize as null, not be omitted: {json}"
+        );
+        assert_eq!(
+            json["params"]["strategy"],
+            serde_json::Value::Null,
+            "strategy must serialize as null, not be omitted: {json}"
+        );
+        let round_tripped: Request = serde_json::from_value(json).unwrap();
+        assert_eq!(round_tripped, absent);
+
+        let present = Request::Compact {
+            session: SessionId::new("s1"),
+            range: Some(SurfaceRange::new(StepId::new(0, 0), StepId::new(0, 2)).unwrap()),
+            strategy: Some(CompactionStrategy::Prune),
+        };
+        let json = serde_json::to_value(&present).unwrap();
+        assert!(
+            json["params"]["range"].is_object(),
+            "range must serialize as an object when present: {json}"
+        );
+        assert_eq!(
+            json["params"]["strategy"],
+            serde_json::Value::String("prune".to_string()),
+            "strategy must serialize under its snake_case tag: {json}"
+        );
+        let round_tripped: Request = serde_json::from_value(json).unwrap();
+        assert_eq!(round_tripped, present);
     }
 
     #[test]

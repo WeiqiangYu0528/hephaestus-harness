@@ -187,7 +187,12 @@ export interface DiffRenderContext {
   readonly onFetchDiff: (turn: TurnId) => void;
 }
 
-function causeText(cause: ShadowCause): string {
+/** Exported (compaction-plan.md Task 12) for the same reason `DiffPanel.tsx`'s own pure text
+ * helpers are: no DOM at layer 1 (`vitest.config.ts`'s `environment: "node"` ruling), so the
+ * honesty-at-field-granularity rule ("the `compacted` row shows the token delta for `Summary`
+ * and no delta for `Pruning`") is asserted directly against this function's OWN output rather
+ * than against rendered markup no test in this codebase can produce. */
+export function causeText(cause: ShadowCause): string {
   switch (cause.cause) {
     case "pruning":
       return `${cause.nodes_pruned} node(s) pruned`;
@@ -297,8 +302,28 @@ function buildRenderers(context: ImageRenderContext, diffContext: DiffRenderCont
     compacted: (item) => (
       // `strict` (Task 12): `causeText` embeds a server-authored model name or filesystem path
       // for two of its three causes.
-      <div role="listitem" data-chat-kind="compacted" className={META}>
-        context compacted ({sanitize(causeText(item.cause), "strict").text})
+      //
+      // compaction-plan.md Task 12: `data-strategy` names which tier ran ("prune"/"summarize"),
+      // or "none" for the pre-existing, unrelated `oversized_output` eviction cause (`strategyOf`'s
+      // own doc, `projection/chat.ts`) -- a compact, readable divider-style row, matching this
+      // component's existing quiet-meta-row idiom (`session_start`/`turn_note`, same `META`
+      // class) rather than inventing a second visual language for one more row kind.
+      <div role="listitem" data-chat-kind="compacted" data-strategy={item.strategy ?? "none"} className={META}>
+        context compacted{item.strategy !== null ? ` (${item.strategy})` : ""} — {sanitize(causeText(item.cause), "strict").text}
+      </div>
+    ),
+    // compaction-plan.md Task 12 (compaction.md §9.1 item 3): the quiet, honest in-progress
+    // status a `CompactionStarted` with no terminator yet projects to -- the same subdued
+    // meta-row idiom as `compacted`/`session_start` (`META`), plus the app's existing
+    // spinner/pulse idiom for an in-flight state (`streaming`'s own cursor, just above: a plain
+    // accent block breathing via opacity only, no glow, no gradient -- the state-is-tint grammar
+    // this file's own header doc names; `prefers-reduced-motion` collapses it via `index.css`'s
+    // global rule, same as `streaming`'s). "No lying spinner" (t3code's own ruling, `ChatItem`'s
+    // own `"compacting"` doc): this row says what is happening, not a generic busy indicator.
+    compacting: () => (
+      <div role="listitem" data-chat-kind="compacting" aria-busy="true" className={`${META} flex items-center gap-1.5`}>
+        <span aria-hidden="true" className="inline-block h-1.5 w-1.5 animate-pulse rounded-full bg-accent" />
+        compacting context…
       </div>
     ),
     turn_note: (item) => (

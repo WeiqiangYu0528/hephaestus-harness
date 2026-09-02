@@ -950,8 +950,10 @@ mod tests {
     /// Task 9 (spec §6.4.6, construction decides): a controls-bearing server served over the
     /// REAL `serve` loop — the production shape `cli::server_for` builds for every
     /// subcommand — advertises `v1_with_controls` at the handshake: `Steering` and
-    /// `Approvals` served, `Compaction` still not. The bare half of the pairing is every
-    /// other test in this module (`test_server` → `v1_without_loop`, unchanged).
+    /// `Approvals` served. `Compaction` is served too as of compaction-plan.md Task 9
+    /// (compaction.md §6.3) — no longer the exception it once was. The bare half of the
+    /// pairing is every other test in this module (`test_server` → `v1_without_loop`,
+    /// unchanged).
     #[test]
     fn serve_with_controls_advertises_steering_and_approvals() {
         let mut server = Server::with_controls(
@@ -976,7 +978,7 @@ mod tests {
                 );
                 assert!(capabilities.serves(hephaestus_protocol::Capability::Steering));
                 assert!(capabilities.serves(hephaestus_protocol::Capability::Approvals));
-                assert!(!capabilities.serves(hephaestus_protocol::Capability::Compaction));
+                assert!(capabilities.serves(hephaestus_protocol::Capability::Compaction));
             }
             other => panic!("expected Initialized, got {other:?}"),
         }

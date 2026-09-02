@@ -21,12 +21,14 @@
 //! discharged there, where a new journal variant already fails to compile.
 
 use hephaestus_events::{
-    AppendError, ContentBlock, DrainMode, ErrorClass, Event, EventBody, JournalEvent, Lane,
-    NodeBody, Seq, SessionId, Shadow, ShadowCause, ShadowOp, ShadowReplacement, StepId, StopReason,
-    SurfaceEvent, SurfaceKey, SyntheticReason, ToolOutcome, TurnEndReason, TurnId, UserOrigin,
+    AppendError, CompactionStrategy, ContentBlock, DrainMode, ErrorClass, Event, EventBody,
+    JournalEvent, Lane, NodeBody, Seq, SessionId, Shadow, ShadowCause, ShadowOp, ShadowReplacement,
+    StepId, StopReason, SurfaceEvent, SurfaceKey, SyntheticReason, ToolOutcome, TurnEndReason,
+    TurnId, UserOrigin,
 };
 use hephaestus_protocol::{
-    Capability, ContextView, ErrorData, RepairAction, RpcError, SessionErrorKind,
+    Capability, CompactionOutcome, CompactionUnavailable, ContextView, ErrorData, RepairAction,
+    RpcError, SessionErrorKind,
 };
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -231,6 +233,18 @@ fn shadow_cause_tag(cause: &ShadowCause) -> &'static str {
         ShadowCause::Pruning { .. } => "pruning",
         ShadowCause::Summary { .. } => "summary",
         ShadowCause::OversizedOutput { .. } => "oversized_output",
+    }
+}
+
+/// `CompactionStrategy`'s wire tag — the exact string
+/// `web/src/wire/generated/CompactionStrategy.ts` serializes
+/// (`#[serde(rename_all = "snake_case")]`), the same vocabulary `shadow_cause_tag` and
+/// `turn_end_reason_tag` use. Public: [`compaction_outcome_sentence`] is called from `app.rs`
+/// (compaction-plan.md Task 13), the same shape [`turn_end_reason_tag`] already has.
+pub fn compaction_strategy_tag(strategy: CompactionStrategy) -> &'static str {
+    match strategy {
+        CompactionStrategy::Prune => "prune",
+        CompactionStrategy::Summarize => "summarize",
     }
 }
 
@@ -809,6 +823,67 @@ fn shadow_cause_detail(cause: &ShadowCause) -> String {
     }
 }
 
+/// `CompactionUnavailable` -> a human sentence naming WHICH fact is missing (compaction.md
+/// §2.3, §9.1 item 2: "a reason, not a dead button"). Mirrors
+/// `web/src/runtime/reducer.ts`'s `compactionUnavailableSentence` VERBATIM
+/// (compaction-plan.md Task 13's own requirement that both clients say the same thing) — a
+/// wording change on either side without the other is a defect, not a style choice. Total —
+/// no `_` arm (Global Constraint 10).
+fn compaction_unavailable_sentence(reason: CompactionUnavailable) -> &'static str {
+    match reason {
+        CompactionUnavailable::NoContextWindow => {
+            "this model has no configured context window, so compaction cannot measure a budget"
+        }
+        CompactionUnavailable::NoUsageObserved => {
+            "no token usage has been observed yet for this session"
+        }
+        CompactionUnavailable::BudgetExhausted => {
+            "the configured context window leaves no budget once the preamble and output \
+             reserve are subtracted"
+        }
+        CompactionUnavailable::NoProvider => "the provider call failed",
+    }
+}
+
+/// `CompactionOutcome` -> one rendered sentence per variant (compaction.md §9.1 item 2,
+/// compaction-plan.md Task 13): `/compact`'s own reply, pushed as a chat notice by
+/// `App::on_response`'s `Response::Compacted` arm. Mirrors
+/// `web/src/runtime/reducer.ts`'s `compactionOutcomeSentence` VERBATIM, field for field —
+/// `Compacted` names the strategy and shadow count, plus (`Summarize` only) the
+/// `tokens_before -> tokens_after` delta the outcome carries; every other variant is a
+/// reason, never a dead notice. Total — no `_` arm (Global Constraint 10).
+pub fn compaction_outcome_sentence(outcome: &CompactionOutcome) -> String {
+    match outcome {
+        CompactionOutcome::Compacted {
+            strategy,
+            shadows,
+            tokens_before,
+            tokens_after,
+            ..
+        } => {
+            let count = shadows.len();
+            let base = format!(
+                "compacted ({}): {count} shadow{} appended",
+                compaction_strategy_tag(*strategy),
+                if count == 1 { "" } else { "s" },
+            );
+            match (strategy, tokens_before, tokens_after) {
+                (CompactionStrategy::Summarize, Some(before), Some(after)) => {
+                    format!("{base}, {before} → {after} tokens")
+                }
+                _ => base,
+            }
+        }
+        CompactionOutcome::NothingToDo => "nothing to compact".to_string(),
+        CompactionOutcome::Rejected { reason } => format!("compaction rejected: {reason}"),
+        CompactionOutcome::Unavailable { reason } => format!(
+            "compaction unavailable: {}",
+            compaction_unavailable_sentence(*reason)
+        ),
+        CompactionOutcome::RangeIllegal { detail } => format!("compaction failed: {detail}"),
+    }
+}
+
 /// A card's header line (spec §5 (v2)): colored status glyph, BOLD tool name, args
 /// summary plain — the shape of jcode's live activity row, whose required `intent` label
 /// exists to make "what is this call doing" readable at a glance (reports/jcode.md §3);
@@ -1189,6 +1264,13 @@ pub fn render_chat_item(item: &ChatItem, current_session: Option<&str>) -> Vec<L
             format!("context compacted ({})", shadow_cause_detail(cause)),
             dim(),
         ))],
+        // The honest in-progress state (compaction.md §9.1 item 3, compaction-plan.md
+        // Task 13): a `CompactionStarted` with no matching `Completed`/`Rejected` yet. Plain
+        // dim text, no spinner — "no lying spinner" (t3code's own ruling, mirrored from
+        // `web/src/projection/chat.ts`'s identical `"compacting"` kind, reported there as UI
+        // state `waiting`); the status bar's animated spinner is reserved for the turn
+        // itself ([`TurnStatus::Running`]), not this placeholder.
+        ChatItem::Compacting => vec![Line::from(Span::styled("compacting…".to_string(), dim()))],
         ChatItem::TurnNote { turn, reason } => vec![Line::from(Span::styled(
             format!("turn {} ended: {}", turn.0, turn_end_reason_tag(*reason)),
             hint_style(),
@@ -2741,6 +2823,107 @@ mod tests {
             None,
         ));
         assert_eq!(text, "turn 3 ended: aborted");
+    }
+
+    // --- Compaction (compaction.md §9.1, compaction-plan.md Task 13) ------------------
+
+    /// The "compacting" placeholder renders plain dim text, no spinner (§9.1 item 3: "no
+    /// lying spinner").
+    #[test]
+    fn compacting_placeholder_renders_its_line() {
+        let text = block_text(&render_chat_item(&crate::chat::ChatItem::Compacting, None));
+        assert_eq!(text, "compacting…");
+    }
+
+    #[test]
+    fn compaction_strategy_tag_matches_the_wire() {
+        assert_eq!(compaction_strategy_tag(CompactionStrategy::Prune), "prune");
+        assert_eq!(
+            compaction_strategy_tag(CompactionStrategy::Summarize),
+            "summarize"
+        );
+    }
+
+    /// `compaction_outcome_sentence` mirrors `web/src/runtime/reducer.ts`'s
+    /// `compactionOutcomeSentence` VERBATIM (Task 13's own requirement) — one case per
+    /// `CompactionOutcome` variant, matching the reducer's own `reducer.test.ts` fixtures.
+    #[test]
+    fn compaction_outcome_sentence_matches_the_web_client_verbatim() {
+        // `Compacted`, tier 1 (`Prune`): no token counts — the base sentence only.
+        assert_eq!(
+            compaction_outcome_sentence(&CompactionOutcome::Compacted {
+                strategy: CompactionStrategy::Prune,
+                range: SurfaceRange::new(StepId::new(0, 0), StepId::new(0, 2)).unwrap(),
+                shadows: vec![Seq(3), Seq(4)],
+                tokens_before: None,
+                tokens_after: None,
+            }),
+            "compacted (prune): 2 shadows appended"
+        );
+        // Singular "shadow" for a count of exactly one.
+        assert_eq!(
+            compaction_outcome_sentence(&CompactionOutcome::Compacted {
+                strategy: CompactionStrategy::Prune,
+                range: SurfaceRange::new(StepId::new(0, 0), StepId::new(0, 0)).unwrap(),
+                shadows: vec![Seq(3)],
+                tokens_before: None,
+                tokens_after: None,
+            }),
+            "compacted (prune): 1 shadow appended"
+        );
+        // `Compacted`, tier 2 (`Summarize`): the token delta is appended.
+        assert_eq!(
+            compaction_outcome_sentence(&CompactionOutcome::Compacted {
+                strategy: CompactionStrategy::Summarize,
+                range: SurfaceRange::new(StepId::new(0, 0), StepId::new(2, 4)).unwrap(),
+                shadows: vec![Seq(9)],
+                tokens_before: Some(156_000),
+                tokens_after: Some(107_884),
+            }),
+            "compacted (summarize): 1 shadow appended, 156000 → 107884 tokens"
+        );
+        assert_eq!(
+            compaction_outcome_sentence(&CompactionOutcome::NothingToDo),
+            "nothing to compact"
+        );
+        assert_eq!(
+            compaction_outcome_sentence(&CompactionOutcome::Rejected {
+                reason: "summary shorter than 10% of the range it replaces".to_string(),
+            }),
+            "compaction rejected: summary shorter than 10% of the range it replaces"
+        );
+        assert_eq!(
+            compaction_outcome_sentence(&CompactionOutcome::Unavailable {
+                reason: CompactionUnavailable::NoContextWindow,
+            }),
+            "compaction unavailable: this model has no configured context window, so \
+             compaction cannot measure a budget"
+        );
+        assert_eq!(
+            compaction_outcome_sentence(&CompactionOutcome::Unavailable {
+                reason: CompactionUnavailable::NoUsageObserved,
+            }),
+            "compaction unavailable: no token usage has been observed yet for this session"
+        );
+        assert_eq!(
+            compaction_outcome_sentence(&CompactionOutcome::Unavailable {
+                reason: CompactionUnavailable::BudgetExhausted,
+            }),
+            "compaction unavailable: the configured context window leaves no budget once the \
+             preamble and output reserve are subtracted"
+        );
+        assert_eq!(
+            compaction_outcome_sentence(&CompactionOutcome::Unavailable {
+                reason: CompactionUnavailable::NoProvider,
+            }),
+            "compaction unavailable: the provider call failed"
+        );
+        assert_eq!(
+            compaction_outcome_sentence(&CompactionOutcome::RangeIllegal {
+                detail: "range crosses an undispatched call".to_string(),
+            }),
+            "compaction failed: range crosses an undispatched call"
+        );
     }
 
     // --- Streaming items (spec §5.6 (v2) + server spec §6.4.2) ------------------------

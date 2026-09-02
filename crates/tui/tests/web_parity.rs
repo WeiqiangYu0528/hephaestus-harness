@@ -65,6 +65,7 @@ fn all_commands() -> Vec<Command> {
             path: String::new(),
         },
         Command::Wire,
+        Command::Compact,
         Command::Help,
         Command::Quit,
     ]
@@ -83,6 +84,7 @@ fn slash_name(command: &Command) -> &'static str {
         Command::Seq { .. } => "/seq",
         Command::Export { .. } => "/export",
         Command::Wire => "/wire",
+        Command::Compact => "/compact",
         Command::Help => "/help",
         Command::Quit => "/quit",
     }

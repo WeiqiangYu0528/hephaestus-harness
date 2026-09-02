@@ -4,8 +4,8 @@ use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
 use hephaestus_events::{
-    BlobHash, Event, ObjectId, ParentLink, Seq, SessionId, SteerChannel, SteerItemId, StepId,
-    Timestamp, ToolCallId, TurnEndReason, TurnId,
+    BlobHash, CompactionStrategy, Event, ObjectId, ParentLink, Seq, SessionId, SteerChannel,
+    SteerItemId, StepId, SurfaceRange, Timestamp, ToolCallId, TurnEndReason, TurnId,
 };
 
 use crate::rpc::{ApprovalId, Capabilities};
@@ -239,16 +239,29 @@ pub enum Response {
         #[ts(type = "number")]
         total_bytes: u64,
     },
+    /// Answers `turn/compact` (docs/design/compaction.md §6.2). `outcome` carries the honesty
+    /// set — every non-`Compacted` member is a well-formed answer, not a failure, so this is
+    /// the ONE new `Response` variant the whole compaction subsystem adds to the wire:
+    /// rejection, nothing-to-do, unavailability and an illegal range are values, never
+    /// `ErrorData` (`ErrorData::VARIANTS` is unchanged by this task — compaction-plan.md Task 9).
+    Compacted {
+        /// The session that was compacted.
+        session: SessionId,
+        /// What the pass did.
+        outcome: CompactionOutcome,
+    },
 }
 
 impl Response {
     /// The number of members in the closed set (web-client-plan.md Task 10/11 coordinator
-    /// addendum item 5's kinds.ts census mandate).
-    pub const VARIANTS: usize = 19;
+    /// addendum item 5's kinds.ts census mandate). current+1 over the pre-Task-9 value of 19
+    /// (compaction-plan.md Task 9, Global Constraint 23 — a delta, captured here rather than
+    /// remembered from an earlier spec): `Compacted` is the only addition.
+    pub const VARIANTS: usize = 20;
 
     /// The wire discriminant of every member, in declaration order — the `#[serde(tag =
     /// "type")]` value each variant serializes as. Matches `response_tag_values_are_pinned`'s
-    /// 17-entry list below plus `"models"` reinserted at its declared position.
+    /// 18-entry list below plus `"models"` reinserted at its declared position.
     pub const NAMES: [&'static str; Self::VARIANTS] = [
         "initialized",
         "session_created",
@@ -269,6 +282,7 @@ impl Response {
         "blob_stored",
         "blob",
         "turn_diff",
+        "compacted",
     ];
 
     /// The wire discriminant of this value. Exhaustive match, no `_` arm.
@@ -293,8 +307,82 @@ impl Response {
             Response::BlobStored { .. } => "blob_stored",
             Response::Blob { .. } => "blob",
             Response::TurnDiff { .. } => "turn_diff",
+            Response::Compacted { .. } => "compacted",
         }
     }
+}
+
+/// What a compaction pass did (docs/design/compaction.md §6.2). A closed set, matched
+/// exhaustively with no `_` arm (Global Constraint 10). Every non-`Compacted` member is an
+/// honest answer to a well-formed request, not a failure — `sandbox::confine`'s doctrine
+/// (`Enforcement::Unenforced` is reported, never an `Err`) and `VcsStatus`'s shape
+/// (diffs.md §3.2) at a third site.
+///
+/// The WIRE copy of `hephaestus_core::compaction::CompactionOutcome` — a deliberate second
+/// declaration, not a shared type: `protocol` depends only on `events`
+/// (`scripts/check_boundaries.py`'s `ALLOWED["protocol"]`), so no `From` impl lives here;
+/// `crates/server/src/dispatch.rs` maps between the two (compaction-plan.md Task 10), the same
+/// shape `vcs_map.rs` already uses for `hephaestus_vcs::VcsStatus` -> `events::VcsStatus`.
+///
+/// `#[serde(tag = "outcome")]`: the tag name mirrors the field it sits under
+/// (`Response::Compacted::outcome`), the same convention `RepairAction`'s `tag = "repair"`
+/// uses for `SessionResumed::repaired` above.
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize, TS)]
+#[serde(tag = "outcome", rename_all = "snake_case")]
+pub enum CompactionOutcome {
+    /// A pass ran and appended shadows.
+    Compacted {
+        /// Which tier ran.
+        strategy: CompactionStrategy,
+        /// The steps the pass acted over.
+        range: SurfaceRange,
+        /// Every `Shadow` the pass appended, in append order (compaction.md §5.2's invariant,
+        /// made explicit on the wire so a client need not derive it).
+        shadows: Vec<Seq>,
+        /// `Some` only for `Summarize`; the two counts `ShadowCause::Summary` also carries.
+        tokens_before: Option<u64>,
+        /// `Some` only for `Summarize`; see `tokens_before`.
+        tokens_after: Option<u64>,
+    },
+    /// Nothing was eligible: fewer than two steps outside the retained tail, or every
+    /// candidate already shadowed.
+    NothingToDo,
+    /// The summary was produced and refused (compaction.md §4.6), or the session's circuit
+    /// breaker is open. History is intact; `reason` is the failing check.
+    Rejected {
+        /// Which check failed, or why the breaker refused to attempt one.
+        reason: String,
+    },
+    /// The preventive measurement is unavailable in this session (compaction.md §2.3). Carries
+    /// WHICH, so a client renders the reason rather than a dead button.
+    Unavailable {
+        /// Which fact is missing.
+        reason: CompactionUnavailable,
+    },
+    /// An explicit `range` names steps this log cannot legally compact (compaction.md §3.3).
+    /// The params decoded perfectly, so this is an outcome and not `-32602`.
+    RangeIllegal {
+        /// What made the range illegal.
+        detail: String,
+    },
+}
+
+/// Which fact a [`CompactionOutcome::Unavailable`] is missing (compaction.md §2.3, §4.7). The
+/// WIRE copy of `hephaestus_core::compaction::CompactionUnavailable`, same reasoning as
+/// `CompactionOutcome`'s own doc comment. A fieldless enum, so a plain snake_case string is
+/// enough — no tag needed, the same shape `HiddenFilter` uses.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum CompactionUnavailable {
+    /// `SessionConfig::context_window` is `None`.
+    NoContextWindow,
+    /// No usage has been observed yet.
+    NoUsageObserved,
+    /// The budget arithmetic saturated to zero.
+    BudgetExhausted,
+    /// The summarization request could not reach a provider — a transport error, a 401, or a
+    /// stream that ended without a terminal event. Not an audit rejection (compaction.md §4.7).
+    NoProvider,
 }
 
 /// One selectable model profile, as the server's configuration holds it (spec §4.2, Ruling D2:
@@ -517,13 +605,23 @@ mod tests {
                 omitted_files: 0,
                 total_bytes: 19,
             },
+            Response::Compacted {
+                session: SessionId::new("s1"),
+                outcome: CompactionOutcome::Compacted {
+                    strategy: CompactionStrategy::Prune,
+                    range: SurfaceRange::new(StepId::new(0, 0), StepId::new(0, 2)).unwrap(),
+                    shadows: vec![Seq(3), Seq(4)],
+                    tokens_before: None,
+                    tokens_after: None,
+                },
+            },
         ]
     }
 
     /// Pins `Response::NAMES` against every real variant's `kind()`, in TRUE declaration
     /// order — `all_variants()` above deliberately omits `Models` ("exercised separately"),
-    /// so this test builds its own full 18-value vec rather than patching that one, to avoid
-    /// disturbing `every_response_variant_round_trips`'s pinned length of 17.
+    /// so this test builds its own full 19-value vec rather than patching that one, to avoid
+    /// disturbing `every_response_variant_round_trips`'s pinned length of 18.
     #[test]
     fn kind_matches_names() {
         let mut variants = all_variants();
@@ -553,8 +651,8 @@ mod tests {
         let variants = all_variants();
         assert_eq!(
             variants.len(),
-            18,
-            "Response has 18 variants (Models is exercised separately)"
+            19,
+            "Response has 19 variants (Models is exercised separately)"
         );
         let json = serde_json::to_string(&variants).unwrap();
         let round_tripped: Vec<Response> = serde_json::from_str(&json).unwrap();
@@ -616,6 +714,7 @@ mod tests {
             "blob_stored",
             "blob",
             "turn_diff",
+            "compacted",
         ];
         let variants = all_variants();
         assert_eq!(variants.len(), expected_tags.len());
@@ -727,6 +826,72 @@ mod tests {
             resumed_json.get("summary").is_some(),
             "SessionResumed must carry `summary`: {resumed_json}"
         );
+    }
+
+    /// compaction-plan.md Task 9: every `CompactionOutcome` variant serializes under its
+    /// snake_case `"outcome"` tag — a round trip alone would not catch a rename of the tag
+    /// itself (same rationale as `response_tag_values_are_pinned`, above, one type down).
+    #[test]
+    fn compaction_outcome_tags_are_pinned() {
+        let cases = [
+            (
+                CompactionOutcome::Compacted {
+                    strategy: CompactionStrategy::Summarize,
+                    range: SurfaceRange::new(StepId::new(0, 0), StepId::new(0, 4)).unwrap(),
+                    shadows: vec![Seq(7)],
+                    tokens_before: Some(1000),
+                    tokens_after: Some(200),
+                },
+                "compacted",
+            ),
+            (CompactionOutcome::NothingToDo, "nothing_to_do"),
+            (
+                CompactionOutcome::Rejected {
+                    reason: "no net reclamation".to_string(),
+                },
+                "rejected",
+            ),
+            (
+                CompactionOutcome::Unavailable {
+                    reason: CompactionUnavailable::NoContextWindow,
+                },
+                "unavailable",
+            ),
+            (
+                CompactionOutcome::RangeIllegal {
+                    detail: "range crosses an unanswered call".to_string(),
+                },
+                "range_illegal",
+            ),
+        ];
+        for (outcome, expected_tag) in cases {
+            let value = serde_json::to_value(&outcome).unwrap();
+            assert_eq!(
+                value.get("outcome").and_then(|v| v.as_str()),
+                Some(expected_tag),
+                "expected outcome: {expected_tag:?} in {value}"
+            );
+            let round_tripped: CompactionOutcome = serde_json::from_value(value).unwrap();
+            assert_eq!(round_tripped, outcome);
+        }
+    }
+
+    /// The four `CompactionUnavailable` reasons each serialize under their own snake_case
+    /// string (the shape `HiddenFilter`'s own pin test uses).
+    #[test]
+    fn compaction_unavailable_wire_spellings_are_pinned() {
+        let variants = [
+            (CompactionUnavailable::NoContextWindow, "no_context_window"),
+            (CompactionUnavailable::NoUsageObserved, "no_usage_observed"),
+            (CompactionUnavailable::BudgetExhausted, "budget_exhausted"),
+            (CompactionUnavailable::NoProvider, "no_provider"),
+        ];
+        for (variant, expected) in variants {
+            let json = serde_json::to_value(variant).unwrap();
+            assert_eq!(json, serde_json::Value::String(expected.to_string()));
+            let round_tripped: CompactionUnavailable = serde_json::from_value(json).unwrap();
+            assert_eq!(round_tripped, variant);
+        }
     }
 
     /// Test 3 (web-client-plan.md Task 3): `Response::decl()` must be narrowable by its `"type"`

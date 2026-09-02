@@ -70,6 +70,7 @@ pub fn load_with_env(
     overlay_env(&mut cfg, env);
     if let Some(cfg) = &cfg {
         check_unreachable_profiles(cfg)?;
+        check_context_windows(cfg)?;
     }
 
     Ok(cfg)
@@ -134,6 +135,31 @@ fn check_unreachable_profiles(cfg: &AgentConfig) -> Result<(), String> {
                 "[models.{key}] is unreachable: \"{key}\" resolves to the default [provider] \
                  profile first (provider-wiring spec §3.8) — rename the table or change the \
                  default's model tag"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Fails loud on a `context_window` of `0`, on the default `[provider]` profile or any
+/// `[models.<name>]` table (compaction.md §2.3, Amendment 7): `0` can never describe a real
+/// model's window, and admitting it as `Some(0)` would arm the preventive compaction trigger
+/// on every single step rather than leaving it honestly disabled (`None`) — both directions of
+/// a wrong window are harmful (`SessionConfig::context_window`'s own doc), and `0` is
+/// unambiguously wrong rather than merely unverified, so it is rejected the same way a broken
+/// file or an unreachable `[models.*]` key is: a hard stop, not a silent clamp or a fallback to
+/// `None`. Checked after the env overlay for the same reason `check_unreachable_profiles` is —
+/// consistency, though no env var currently touches `context_window`.
+fn check_context_windows(cfg: &AgentConfig) -> Result<(), String> {
+    if cfg.provider.context_window == Some(0) {
+        return Err(
+            "[provider].context_window must be a positive number of tokens, got 0".to_string(),
+        );
+    }
+    for (key, profile) in &cfg.models {
+        if profile.context_window == Some(0) {
+            return Err(format!(
+                "[models.{key}].context_window must be a positive number of tokens, got 0"
             ));
         }
     }
@@ -209,6 +235,10 @@ fn env_only_config(
             temperature: None,
             top_p: None,
             stop_sequences: Vec::new(),
+            // Env alone names an endpoint and a model tag, never a context window — same
+            // "never invent one" discipline as `discovery::profile_for` (compaction-plan.md
+            // Task 10, Constraint 9/§12 Q1).
+            context_window: None,
         },
         // Env alone can only name ONE endpoint; named profiles exist only in a file.
         models: std::collections::BTreeMap::new(),

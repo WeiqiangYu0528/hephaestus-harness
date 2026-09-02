@@ -27,6 +27,15 @@ describe("parseCommand", () => {
     expect(parseCommand("/model ")).toEqual({ kind: "unknown", raw: "/model" });
   });
 
+  it("/compact with no argument survives (compaction.md §9.1 item 2)", () => {
+    expect(parseCommand("/compact")).toEqual({ kind: "compact" });
+    expect(parseCommand("  /compact  ")).toEqual({ kind: "compact" });
+  });
+
+  it("/compact rejects an argument -- the harness owns the cut (compaction.md §6.1), the inverse of /model's rule", () => {
+    expect(parseCommand("/compact prune")).toEqual({ kind: "unknown", raw: "/compact prune" });
+  });
+
   it("/sessions, /status, /help become UI (spec §6.4)", () => {
     expect(parseCommand("/sessions")).toEqual({ kind: "ui", target: "sessions" });
     expect(parseCommand("/status")).toEqual({ kind: "ui", target: "status" });

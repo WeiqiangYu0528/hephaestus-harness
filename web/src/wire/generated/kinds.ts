@@ -147,9 +147,10 @@ export const RESPONSE_KINDS = [
   "blob_stored",
   "blob",
   "turn_diff",
+  "compacted",
 ] as const;
 
 /** Mirrors `PROTOCOL_VERSION` (`crates/protocol/src/lib.rs`) -- the client pins the
  * protocol version it speaks and never writes this number down a second time by hand
  * (Global Constraint 6). */
-export const PROTOCOL_VERSION = 12;
+export const PROTOCOL_VERSION = 13;

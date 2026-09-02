@@ -16,6 +16,7 @@ import { assertNever } from "../wire/assertNever";
 import { census } from "../wire/census";
 import { JOURNAL_KINDS } from "../wire/generated/kinds";
 import type { BlobHash } from "../wire/generated/BlobHash";
+import type { CompactionStrategy } from "../wire/generated/CompactionStrategy";
 import type { ContentBlock } from "../wire/generated/ContentBlock";
 import type { Event } from "../wire/generated/Event";
 import type { FileChange } from "../wire/generated/FileChange";
@@ -148,7 +149,25 @@ export type ChatItem =
   | { readonly kind: "streaming"; readonly step: StepId; readonly thinking: string; readonly text: string }
   | { readonly kind: "tool"; readonly card: ToolCard }
   | { readonly kind: "session_start"; readonly tools: number }
-  | { readonly kind: "compacted"; readonly cause: ShadowCause }
+  /** `Shadow`'s own projection (spec §5.4, compaction.md §9.1 item 4): `cause` is the shadow's
+   * own `ShadowCause`, unchanged since before compaction had a production path -- `Summary`'s
+   * `tokens_before`/`tokens_after` were already reachable off it. `strategy` is NEW
+   * (compaction-plan.md Task 12): the pass's own `CompactionStrategy`, derived deterministically
+   * from `cause` at projection time ({@link strategyOf}) rather than carried on the wire a second
+   * time -- `null` for `ShadowCause::OversizedOutput`, since an eviction shadow is not a
+   * compaction pass at all and has no strategy to report (honesty at field granularity: a
+   * fabricated strategy for a cause that never ran one would be exactly the lie Global
+   * Constraint 10 forbids). */
+  | { readonly kind: "compacted"; readonly cause: ShadowCause; readonly strategy: CompactionStrategy | null }
+  /** A `CompactionStarted` journal event with no matching `CompactionCompleted`/
+   * `CompactionRejected` yet (compaction.md §9.1 item 3): an honest in-progress state, not a
+   * lying spinner -- t3code's own ruling, copied for its own stated reason
+   * (`message.status === "compacting"` reported as UI state `waiting`). Cleared by
+   * `removeCompacting` the moment either terminator arrives; the underlying `Shadow`(s) a
+   * successful pass appended already landed their own `compacted` items by then (compaction.md
+   * §5.2's bracket order: `CompactionStarted` -> `Shadow`(s) -> `CompactionCompleted`), so this
+   * item never lingers alongside the row(s) it was standing in for. */
+  | { readonly kind: "compacting" }
   | { readonly kind: "turn_note"; readonly turn: TurnId; readonly reason: TurnEndReason }
   | { readonly kind: "notice"; readonly text: string }
   | { readonly kind: "warning"; readonly text: string }
@@ -252,14 +271,33 @@ export function exitCodeOf(outcome: ToolOutcome): number | null {
   return assertNever(outcome);
 }
 
+/** `ShadowCause` -> `CompactionStrategy | null` (compaction-plan.md Task 12): the `compacted`
+ * item's `strategy` field is derived here, off the cause the `Shadow` surface event already
+ * carries, rather than added as a second wire fact -- `"pruning"` is tier 1's own cause
+ * (compaction.md §4.2's corrected doc comment: old TOOL OUTPUTS pruned, not steps), `"summary"`
+ * is tier 2's, and `"oversized_output"` is the pre-existing, unrelated mid-turn eviction cause
+ * (`eviction.rs`) that predates compaction and has no `CompactionStrategy` counterpart at all --
+ * `null`, honestly, rather than a strategy this shadow never ran. */
+function strategyOf(cause: ShadowCause): CompactionStrategy | null {
+  switch (cause.cause) {
+    case "pruning":
+      return "prune";
+    case "summary":
+      return "summarize";
+    case "oversized_output":
+      return null;
+  }
+  return assertNever(cause);
+}
+
 // ---------------------------------------------------------------------------------------
 // The total record over JournalEvent (Global Constraint 16(a); spec §5.4): thirty keys (diffs-
 // plan.md Task 11's `WorkspaceSnapshotted` is the 30th, `JournalEvent::VARIANTS` 29 -> 30,
-// diffs.md §4.2), twenty-two of them explicitly `"hidden"`. Every value is written deliberately
-// -- adding a thirty-first `JournalEvent` variant without extending this object is a TYPE ERROR
-// (the mapped type below has no room for a missing key), and `census` below re-checks the same
-// claim at RUNTIME against the generated `JOURNAL_KINDS` array (belt-and-braces, per
-// Constraint 16(d)).
+// diffs.md §4.2), twenty of them explicitly `"hidden"` (was twenty-two -- see the compaction
+// paragraph below). Every value is written deliberately -- adding a thirty-first `JournalEvent`
+// variant without extending this object is a TYPE ERROR (the mapped type below has no room for a
+// missing key), and `census` below re-checks the same claim at RUNTIME against the generated
+// `JOURNAL_KINDS` array (belt-and-braces, per Constraint 16(d)).
 //
 // Coordinator-addendum correction: the packet's own "23 hidden" count (derived from the
 // task text's stale six-exception list, itself inherited from the plan's pre-`RecoveryApplied`
@@ -272,8 +310,17 @@ export function exitCodeOf(outcome: ToolOutcome): number | null {
 // prose's six-arm summary -- see this task's completion report for the full accounting.
 // `WorkspaceSnapshotted` (Task 11) is an EIGHTH non-hidden arm with no `chat.rs` precedent at
 // all -- it does not exist on the Rust TUI side (diffs.md §7's own asymmetry: "no TUI diff
-// view", zero lines changed under `crates/tui/`) -- so 30 - 8 = 22 hidden stays the same count,
+// view", zero lines changed under `crates/tui/`) -- so 30 - 8 = 22 hidden stayed the same count,
 // by coincidence of one addition to each side of the table.
+//
+// compaction-plan.md Task 12 (compaction.md §9.1 item 3) moves the count again, and this time
+// NOT by coincidence: `compaction_started` and `compaction_rejected` each go from `"hidden"` to
+// `"shown"` -- the former now pushes the `"compacting"` item, the latter now pushes a warning
+// naming the rejection reason (this table's own inline comment on both, just below). That is a
+// NINTH and TENTH non-hidden arm; `compaction_completed` stays hidden (it only removes the
+// `"compacting"` placeholder, never pushes a new item -- the same "mutates but never pushes"
+// shape `tool_call_dispatched` already has). 30 - 10 = 20 hidden, 10 shown -- both counts change
+// this time, unlike `WorkspaceSnapshotted`'s coincidental wash.
 // ---------------------------------------------------------------------------------------
 
 const JOURNAL_TABLE: { readonly [K in JournalEvent["type"]]: "hidden" | "shown" } = {
@@ -300,9 +347,15 @@ const JOURNAL_TABLE: { readonly [K in JournalEvent["type"]]: "hidden" | "shown" 
   error_occurred: "shown",
   retry_scheduled: "shown",
   recovery_applied: "shown",
-  compaction_started: "hidden",
+  // compaction-plan.md Task 12 (compaction.md §9.1 item 3): `compaction_started` now pushes the
+  // "compacting" item, so it moves "hidden" -> "shown"; `compaction_rejected` now pushes a
+  // warning naming the reason, so it moves "hidden" -> "shown" too. `compaction_completed` stays
+  // "hidden" -- it never pushes a NEW item itself, only removes the "compacting" placeholder
+  // (`removeCompacting`'s own doc), the same "mutates but never pushes" shape
+  // `tool_call_dispatched` already has below.
+  compaction_started: "shown",
   compaction_completed: "hidden",
-  compaction_rejected: "hidden",
+  compaction_rejected: "shown",
   metric: "hidden",
   child_spawned: "hidden",
   child_settled: "hidden",
@@ -545,6 +598,35 @@ export class ChatLog {
     this.pendingEchoes = this.pendingEchoes.map((i) => (i > index ? i - 1 : i));
   }
 
+  /** The index of the outstanding `"compacting"` item, if one exists -- a reverse scan (no
+   * `Map`, Global Constraint 9), mirroring {@link findStreaming}. At most one is ever open at a
+   * time: `core::compaction` runs on the single dispatch thread (compaction.md §4.7), so a
+   * session never has two passes in flight to conflate. */
+  private findCompacting(): number | undefined {
+    for (let i = this.itemsArr.length - 1; i >= 0; i--) {
+      const item = this.itemsArr[i];
+      if (item !== undefined && item.kind === "compacting") {
+        return i;
+      }
+    }
+    return undefined;
+  }
+
+  /** Removes the outstanding `"compacting"` item, if any -- `CompactionCompleted`'s and
+   * `CompactionRejected`'s shared cleanup (compaction.md §9.1 item 3), mirroring
+   * {@link removeStreaming}'s own index-shift fix for `pendingEchoes` (THE PORTING HAZARD that
+   * function's own doc names, applying identically here). A no-op if nothing is outstanding --
+   * unreachable in practice (a terminator implies a starter), but a defensive no-op rather than
+   * a throw for a directly-dispatched event out of order. */
+  private removeCompacting(): void {
+    const index = this.findCompacting();
+    if (index === undefined) {
+      return;
+    }
+    this.itemsArr.splice(index, 1);
+    this.pendingEchoes = this.pendingEchoes.map((i) => (i > index ? i - 1 : i));
+  }
+
   /** Consumes (removes) `call`'s recorded `ToolCallDispatched` timestamp, if any, returning the
    * elapsed milliseconds to `resolvedAt` -- or `null` if this log never saw that call's dispatch
    * (a genuinely missing timestamp, e.g. a session resumed mid-log), never a fabricated `0`.
@@ -673,7 +755,7 @@ export class ChatLog {
       case "shadow":
         // `Shadow` is how anything leaves the model's view -- rendered as a one-line notice,
         // never a silent disappearance; the shadowed item stays exactly where it was.
-        this.push({ kind: "compacted", cause: surface.cause });
+        this.push({ kind: "compacted", cause: surface.cause, strategy: strategyOf(surface.cause) });
         return;
     }
     // No `default` arm here (Task 11's own "Done" criterion) -- every case above returns, so
@@ -755,10 +837,38 @@ export class ChatLog {
       case "tool_call_dispatched":
         this.dispatchedAt.push({ call: journal.call, at });
         return;
+      // compaction-plan.md Task 12 (compaction.md §9.1 item 3): the bracket's OPENER pushes the
+      // "compacting" placeholder -- derived from events already on the wire, zero protocol cost,
+      // "no lying spinner" (t3code's own ruling, `ChatItem`'s own `"compacting"` doc). At most
+      // one is ever outstanding (`findCompacting`'s own doc: one dispatch thread, one pass at a
+      // time).
+      case "compaction_started":
+        this.push({ kind: "compacting" });
+        return;
+      // The bracket's SUCCESS terminator: removes the placeholder. Pushes nothing itself -- the
+      // `Shadow`(s) this pass appended already landed their own `compacted` item(s) via
+      // `applySurface`'s `shadow` case, since compaction.md §5.2's bracket order is
+      // `CompactionStarted` -> `Shadow`(s) -> `CompactionCompleted` (this event names the LAST
+      // shadow's `Seq`, which this projection does not need -- the shadow itself already carries
+      // everything the row renders). "Hidden" in `JOURNAL_TABLE` above for exactly that reason:
+      // no NEW item is ever pushed for it, the same "mutates but never pushes" shape
+      // `tool_call_dispatched` has.
+      case "compaction_completed":
+        this.removeCompacting();
+        return;
+      // The bracket's FAILURE terminator: removes the placeholder AND pushes a warning naming
+      // the reason -- compaction.md §4.6/Constraint 17's own honesty rule reaches the transcript
+      // too: a rejection clears the "compacting" row to a REASON, never to nothing, so a human
+      // watching the transcript sees why the pass did not land rather than a placeholder that
+      // simply vanishes.
+      case "compaction_rejected":
+        this.removeCompacting();
+        this.push({ kind: "warning", text: `compaction rejected: ${journal.reason}` });
+        return;
       // Every kind below is hidden from the chat view by ruling (`JOURNAL_TABLE` above is the
-      // total record proving this list, plus `tool_call_dispatched` just above, is exactly the
-      // "hidden" twenty-two, and this switch names every one of them explicitly so a thirtieth
-      // variant is a compile error here too).
+      // total record proving this list, plus `tool_call_dispatched` and `compaction_completed`
+      // above, is exactly the "hidden" twenty, and this switch names every one of them explicitly
+      // so a thirtieth variant is a compile error here too).
       case "session_started":
       case "session_ended":
       case "session_hidden":
@@ -774,9 +884,6 @@ export class ChatLog {
       case "steering_enqueued":
       case "steering_drained":
       case "steering_dropped":
-      case "compaction_started":
-      case "compaction_completed":
-      case "compaction_rejected":
       case "metric":
       case "child_spawned":
       case "child_settled":

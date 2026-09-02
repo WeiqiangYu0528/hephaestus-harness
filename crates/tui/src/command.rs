@@ -59,6 +59,14 @@ pub enum Command {
     /// `/wire` — toggle: every frame both directions rendered as dim lines in the
     /// transcript (spec §5.3).
     Wire,
+    /// `/compact` — `turn/compact { session, range: None, strategy: None }` (compaction.md
+    /// §6.1, §9.1 item 2, compaction-plan.md Task 13): the harness owns the cut, so this
+    /// command carries no argument — the inverse of `/model`'s own rule, where a MISSING
+    /// name opens the picker. Here an argument is the thing rejected
+    /// ([`ParseError::UnexpectedArgument`]), mirroring `web/src/runtime/commands.ts`'s
+    /// `parseCommand` (`case "compact"`) verbatim: `rest === undefined` is the only accepted
+    /// shape in either client.
+    Compact,
     /// `/help` — keys, commands, and the honesty notices (spec §5.3).
     Help,
     /// `/quit` — restore terminal, drop write half, exit (spec §5.3).
@@ -90,6 +98,16 @@ pub enum ParseError {
         /// The token that failed to parse.
         got: String,
     },
+    /// A verb that takes no argument was given one — `/compact`'s own rule (compaction.md
+    /// §6.1: the harness owns the cut, so there is nothing here for an argument to name),
+    /// the shape `web/src/runtime/commands.ts`'s `parseCommand` renders as `"unknown"` for
+    /// the identical reason.
+    UnexpectedArgument {
+        /// The command that takes no argument.
+        verb: &'static str,
+        /// The unexpected text after it.
+        got: String,
+    },
 }
 
 impl fmt::Display for ParseError {
@@ -104,6 +122,9 @@ impl fmt::Display for ParseError {
             }
             ParseError::BadNumber { verb, got } => {
                 write!(f, "/{verb}: {got:?} is not a number (try /help)")
+            }
+            ParseError::UnexpectedArgument { verb, got } => {
+                write!(f, "/{verb} takes no argument (got {got:?}); try /help")
             }
         }
     }
@@ -145,6 +166,20 @@ pub fn parse(line: &str) -> Result<Command, ParseError> {
             }),
         },
         "wire" => Ok(Command::Wire),
+        // The harness owns the cut (compaction.md §6.1) — an argument names nothing to
+        // apply it to, so it is REJECTED rather than silently ignored (the inverse of
+        // `/model`'s "no name" rule, and the same "argument is the thing rejected" shape
+        // `web/src/runtime/commands.ts`'s own `case "compact"` uses).
+        "compact" => {
+            if rest.is_empty() {
+                Ok(Command::Compact)
+            } else {
+                Err(ParseError::UnexpectedArgument {
+                    verb: "compact",
+                    got: rest.to_string(),
+                })
+            }
+        }
         "help" => Ok(Command::Help),
         "quit" => Ok(Command::Quit),
         other => Err(ParseError::Unknown {
@@ -198,9 +233,13 @@ fn parse_seq(rest: &str) -> Result<Command, ParseError> {
 /// and the honesty notices. Spec §10's retirement fired in two stages, both on 2026-08-22:
 /// first the server's reader/writer split (server-crate.md §6.4) retired the burst notice
 /// — events stream live — and then this client's affordances landed, retiring the
-/// client-gap notice that replaced it. What the notice section carries now is the ONE thing
-/// still honestly unserved: compaction (server-crate.md §4.2a). The keys section documents
-/// the three new affordances, because a key nobody knows about is not an affordance.
+/// client-gap notice that replaced it. THIRD retirement, compaction-plan.md Task 13
+/// (compaction.md §6.3): `Capability::Compaction` moved into `served` at Task 9/10, so the
+/// notice that named it as the one honestly-unserved capability is now false and is
+/// retired the same way the other two were — deleted, not reworded, the same tripwire shape
+/// `help_retires_the_burst_and_the_client_gap_and_lists_the_affordance_keys` already uses.
+/// The keys section documents the three new affordances, because a key nobody knows about
+/// is not an affordance.
 pub const HELP: &str = "\
 keys
   Enter        send the message; while a turn runs it STEERS the running turn
@@ -220,6 +259,8 @@ commands
   /log [from] [limit] [kind…]   fetch a page of raw events
   /seq <n> [n…]          fetch events by seq (provenance walk)
   /export <path>         export the session log as JSONL
+  /compact               compact this session's history now (the harness
+                         chooses the cut; compaction.md §6.1)
   /wire                  toggle the raw wire view (frames + event lines)
   /help                  this text
   /quit                  exit
@@ -227,8 +268,7 @@ honesty notices
   steering and approvals are SERVED and ANSWERED: a tool the policy wants to
   ask about opens the approval prompt above, Esc interrupts a running turn at
   its next step boundary (a running tool finishes first), and Enter mid-turn
-  steers rather than queueing (server-crate.md §6.4.4-§6.4.5)
-  compaction is not served by the server at all (server-crate.md §4.2a)";
+  steers rather than queueing (server-crate.md §6.4.4-§6.4.5)";
 
 #[cfg(test)]
 mod tests {
@@ -281,6 +321,9 @@ mod tests {
             })
         );
         assert_eq!(parse("/wire"), Ok(Command::Wire));
+        // /compact takes no argument — the harness owns the cut (compaction.md §6.1,
+        // compaction-plan.md Task 13).
+        assert_eq!(parse("/compact"), Ok(Command::Compact));
         assert_eq!(parse("/help"), Ok(Command::Help));
         assert_eq!(parse("/quit"), Ok(Command::Quit));
         // Leading/trailing whitespace is tolerated: the editor submits the line verbatim.
@@ -330,6 +373,28 @@ mod tests {
         );
     }
 
+    // Task 13 test: /compact rejects an argument (compaction.md §6.1 — the harness owns the
+    // cut, so there is nothing here for an argument to name) — the same "argument is the
+    // thing rejected" shape `web/src/runtime/commands.ts`'s own `case "compact"` uses.
+    #[test]
+    fn compact_rejects_an_argument() {
+        assert_eq!(
+            parse("/compact now"),
+            Err(ParseError::UnexpectedArgument {
+                verb: "compact",
+                got: "now".to_string(),
+            })
+        );
+        let text = ParseError::UnexpectedArgument {
+            verb: "compact",
+            got: "now".to_string(),
+        }
+        .to_string();
+        assert!(text.contains("compact"), "{text}");
+        assert!(text.contains("now"), "{text}");
+        assert!(text.contains("/help"), "{text}");
+    }
+
     #[test]
     fn parse_errors_render_a_usable_message() {
         let text = ParseError::Unknown {
@@ -371,8 +436,6 @@ mod tests {
         assert!(HELP.contains("deny"));
         assert!(HELP.contains("interrupt the turn"));
         assert!(HELP.contains("STEERS"));
-        // The ONE capability still honestly unserved (server-crate.md §4.2a).
-        assert!(HELP.contains("compaction is not served"));
         assert!(HELP.contains("/quit"));
         // The v2 command set and keys (spec §5 (v2)).
         assert!(HELP.contains("/sessions"));
@@ -382,5 +445,19 @@ mod tests {
         // /model, with its honesty note: a switch is a NEW session (tui-crate.md §5.8).
         assert!(HELP.contains("/model"));
         assert!(HELP.contains("fixed at its start"));
+        // /compact, the v2 affordance compaction-plan.md Task 13 adds.
+        assert!(HELP.contains("/compact"));
+    }
+
+    // THIRD retirement (compaction-plan.md Task 13, compaction.md §6.3): `Capability::
+    // Compaction` moved into `served` at Task 9/10, so the notice naming it as the one
+    // honestly-unserved capability is now FALSE — this tripwire points the other way, same
+    // shape as the burst/no-affordance retirements above.
+    #[test]
+    fn compaction_notice_is_retired_now_that_it_is_served() {
+        assert!(
+            !HELP.contains("compaction is not served"),
+            "compaction is served since Task 9/10 — the notice must stay retired: {HELP}"
+        );
     }
 }

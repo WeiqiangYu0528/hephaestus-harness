@@ -1,0 +1,8 @@
+{
+  "turns": [
+    {
+      "steps": [],
+      "when_exhausted": "panic"
+    }
+  ]
+}

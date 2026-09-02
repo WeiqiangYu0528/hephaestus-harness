@@ -1,13 +1,15 @@
 // web-client-plan.md Task 18's "Tests first" list, in order: (1)/(2)/(3) the partition's three
 // failure modes against synthetic fixtures (proving `checkPartition` is not vacuous before
 // trusting it against the real data); (4) the layer-1 walk reaches every `SLOT_BOUND` method
-// this client can actually drive -- twelve minus `blob/get` and `turn/diff` (the former since
-// batch G2, gui.md §8 item 7; the latter since diffs-plan.md Task 11 -- see `SLOT_BOUND`'s own
-// doc for why each is bucketed here but reachable by no client code path this particular walk
-// drives: `blob/get` never at all, Ruling B3a; `turn/diff` only from the "View diff" control,
-// Task 12's own file, not exercised by this session-lifecycle walk). (5) -- the layer-2 log's
-// subset property -- lives in `web/tests/e2e/coverage.spec.ts` instead, since it needs a real
-// `scripted_daemon` subprocess this file cannot spawn.
+// this client can actually drive -- thirteen minus `blob/get`, `turn/diff`, and `turn/compact`
+// (the first since batch G2, gui.md §8 item 7; the second since diffs-plan.md Task 11; the third
+// since compaction-plan.md Task 12 -- see `SLOT_BOUND`'s own doc for why each is bucketed here
+// but reachable by no client code path this particular walk drives: `blob/get` never at all,
+// Ruling B3a; `turn/diff` only from the "View diff" control; `turn/compact` only from the
+// `/compact` command, `runtime/reducer.ts`'s own `compact` case, not exercised by this
+// session-lifecycle walk either). (5) -- the layer-2 log's subset property -- lives in
+// `web/tests/e2e/coverage.spec.ts` instead, since it needs a real `scripted_daemon` subprocess
+// this file cannot spawn.
 import { describe, expect, it } from "vitest";
 
 import type { Connected } from "./connection";
@@ -134,8 +136,9 @@ describe("checkPartition (generic, tested against synthetic fixtures before trus
 
 // ---------------------------------------------------------------------------------------
 // The real production partition, and the arithmetic Task 18's own text says is "checkable by
-// hand and should be, once": `Request::METHODS` holds 21 entries today (diffs-plan.md Task 8
-// added `turn/diff`); the buckets are 12 + 3 + 6 = 21.
+// hand and should be, once": `Request::METHODS` holds 21 entries today (unchanged since
+// diffs-plan.md Task 8 added `turn/diff` -- compaction-plan.md Task 12 RE-buckets `turn/compact`
+// from `NEVER` to `SLOT_BOUND` without adding a method); the buckets are 13 + 3 + 5 = 21.
 // ---------------------------------------------------------------------------------------
 
 describe("the real partition: SLOT_BOUND ∪ CONTROL ∪ NEVER = REQUEST_METHODS, pairwise disjoint", () => {
@@ -143,10 +146,10 @@ describe("the real partition: SLOT_BOUND ∪ CONTROL ∪ NEVER = REQUEST_METHODS
     expect(partitionInvariants()).toEqual({ overlaps: [], unbucketed: [], phantom: [] });
   });
 
-  it("the arithmetic: 12 + 3 + 6 = 21 = REQUEST_METHODS.length (re-bucketed, diffs-plan.md Task 11: turn/diff added to SLOT_BOUND, was 11 + 3 + 6 = 20)", () => {
-    expect(SLOT_BOUND.length).toBe(12);
+  it("the arithmetic: 13 + 3 + 5 = 21 = REQUEST_METHODS.length (re-bucketed, compaction-plan.md Task 12: turn/compact moved NEVER -> SLOT_BOUND, was 12 + 3 + 6 = 21)", () => {
+    expect(SLOT_BOUND.length).toBe(13);
     expect(CONTROL.length).toBe(3);
-    expect(NEVER.length).toBe(6);
+    expect(NEVER.length).toBe(5);
     expect(SLOT_BOUND.length + CONTROL.length + NEVER.length).toBe(21);
     expect(REQUEST_METHODS.length).toBe(21);
   });
@@ -169,16 +172,21 @@ describe("the real partition: SLOT_BOUND ∪ CONTROL ∪ NEVER = REQUEST_METHODS
     expect(CONTROL).not.toContain("turn/diff");
   });
 
-  it("NEVER contains no turn/compact and no log/* method beyond the four inspectors + log/append", () => {
-    expect(NEVER).toContain("turn/compact");
+  it("SLOT_BOUND names turn/compact, and NEVER does not -- compaction-plan.md Task 12's re-bucketing (compaction.md §6.4: nothing on the server blocks waiting for a client to ask for a compaction, so there is no deadlock for a bypass to solve), recorded here rather than a default", () => {
+    expect(SLOT_BOUND).toContain("turn/compact");
+    expect(CONTROL).not.toContain("turn/compact");
+    expect(NEVER).not.toContain("turn/compact");
+  });
+
+  it("NEVER contains no log/* method beyond the four inspectors + log/append", () => {
     for (const method of NEVER.filter((m) => m.startsWith("log/"))) {
       expect(["log/append", "log/events", "log/eventsBySeq", "log/context"]).toContain(method);
     }
   });
 
-  it("reachableOnTheWire() is exactly SLOT_BOUND ∪ CONTROL, fifteen methods, disjoint from NEVER", () => {
+  it("reachableOnTheWire() is exactly SLOT_BOUND ∪ CONTROL, sixteen methods, disjoint from NEVER", () => {
     const wire = reachableOnTheWire();
-    expect(wire.size).toBe(15);
+    expect(wire.size).toBe(16);
     for (const method of [...SLOT_BOUND, ...CONTROL]) {
       expect(wire.has(method)).toBe(true);
     }
@@ -199,8 +207,8 @@ describe("the real partition: SLOT_BOUND ∪ CONTROL ∪ NEVER = REQUEST_METHODS
 // separately and would NOT count toward the slot-bound measurement even if one appeared.
 // ---------------------------------------------------------------------------------------
 
-describe("the layer-1 walk reaches all SLOT_BOUND methods except blob/get and turn/diff, and nothing beyond them", () => {
-  it("drives a full session lifecycle (paste-to-attach included) and collects exactly SLOT_BOUND minus blob/get and turn/diff from send_request effects", () => {
+describe("the layer-1 walk reaches all SLOT_BOUND methods except blob/get, turn/diff, and turn/compact, and nothing beyond them", () => {
+  it("drives a full session lifecycle (paste-to-attach included) and collects exactly SLOT_BOUND minus blob/get, turn/diff, and turn/compact from send_request effects", () => {
     const sentRequestMethods: string[] = [];
     const sentControlMethods: string[] = [];
 
@@ -314,13 +322,17 @@ describe("the layer-1 walk reaches all SLOT_BOUND methods except blob/get and tu
     // method itself is reachable only by a server-conformance tool (the REPL), never by this
     // reducer. `turn/diff` is SLOT_BOUND too (diffs-plan.md Task 11) but this walk never
     // dispatches `fetch_turn_diff` -- that is the "View diff" control's own intent, Task 12's
-    // file, not exercised by a session-lifecycle walk with no diff panel in it. Both carved out
-    // BY NAME, deliberately, rather than silently loosening the assertion.
+    // file, not exercised by a session-lifecycle walk with no diff panel in it. `turn/compact` is
+    // SLOT_BOUND too (compaction-plan.md Task 12) but this walk never dispatches `compact` --
+    // that is the `/compact` command's own intent, exercised by `reducer.test.ts`'s own
+    // "compact" describe block instead. All three carved out BY NAME, deliberately, rather than
+    // silently loosening the assertion.
     const expectedReached = new Set(SLOT_BOUND);
     expectedReached.delete("blob/get");
     expectedReached.delete("turn/diff");
+    expectedReached.delete("turn/compact");
     expect(reached).toEqual(expectedReached);
-    // Nothing beyond the twelve went out as an ORDINARY request, and no CONTROL method was
+    // Nothing beyond the thirteen went out as an ORDINARY request, and no CONTROL method was
     // produced by any of the above (none of switch/new/close/submit ever should be).
     for (const method of sentRequestMethods) {
       expect(SLOT_BOUND).toContain(method);

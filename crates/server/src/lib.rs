@@ -7,6 +7,7 @@
 //! lands (docs/plans/server-crate-plan.md, Global Constraint 9).
 
 pub mod blob;
+mod compaction_map;
 pub mod controls;
 pub mod dispatch;
 pub mod recovery;
