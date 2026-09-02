@@ -197,7 +197,12 @@ pub fn estimate_tokens(body: &str) -> u64 {
 /// Concatenates every `Text` block's content, in order, skipping `Thinking` blocks — "Ok's
 /// joined text" (spec §7 step 3). In practice `outcome()` always produces exactly one `Text`
 /// block, but this does not assume that.
-fn joined_text(content: &[ContentBlock]) -> String {
+///
+/// `pub(crate)` rather than private: `compaction::prune` (compaction-plan.md Task 6) reads the
+/// same `NodeBody::ToolResult` content shape off a projected node and needs the identical
+/// Text/Thinking/Image treatment this function already gives eviction's own bodies — a second
+/// copy is how the two came to disagree about what counts as a result's "full text".
+pub(crate) fn joined_text(content: &[ContentBlock]) -> String {
     content
         .iter()
         .filter_map(|block| match block {
@@ -208,6 +213,22 @@ fn joined_text(content: &[ContentBlock]) -> String {
         })
         .collect::<Vec<_>>()
         .join("")
+}
+
+/// The shared preview builder compaction.md §4.2 asks for: `PREVIEW_BUDGET` applied to
+/// `hephaestus_tools::preview::head_tail`, and the ONE place in this crate that constructs a
+/// preview from a raw body and an [`Eviction`] pointer. Step 6 above reaches it indirectly, via
+/// `tool.evicted_body`'s own default implementation (which every tool but `grep` uses verbatim,
+/// and which `grep` itself falls back to when its hint is absent) — `evicted_body`'s per-tool
+/// dispatch is what lets `grep` render exact per-file match counts instead of a blind
+/// head/tail excerpt, so eviction's own call site keeps going through the `Tool` trait rather
+/// than this function directly. `compaction::prune` has no `Tool` to dispatch through (a
+/// projected `Lane::Results` node carries no tool identity), so it calls this directly instead
+/// of re-deriving `head_tail`'s notice/head/tail/budget arithmetic a second time — two preview
+/// builders is how an evicted result and a pruned one would come to read differently
+/// (compaction-plan.md Task 6).
+pub(crate) fn build_preview(full: &str, evicted: &Eviction) -> String {
+    hephaestus_tools::preview::head_tail(full, evicted, PREVIEW_BUDGET)
 }
 
 /// Deterministic per (step, slot): `(turn, step, slot)` is the result's own coordinate on the

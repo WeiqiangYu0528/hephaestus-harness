@@ -17,6 +17,7 @@
 
 pub mod approver;
 pub mod bash;
+pub mod compaction;
 pub mod config;
 pub mod controls;
 pub mod discovery;
@@ -44,6 +45,10 @@ pub use approver::{
 // `Agent::new`'s signature is spelled in terms of these exact types. `core` is the one crate
 // already permitted to depend on both, so it is the one crate that can honestly re-export them.
 pub use bash::{Command, commands_invoked};
+pub use compaction::{
+    Cut, PruneReport, Readiness, TokenHistory, bytes_per_token, choose_cut, deficit_tokens, prune,
+    readiness, should_compact,
+};
 pub use config::SessionConfig;
 pub use controls::{ControlEvent, NoControls, TurnControls};
 pub use discovery::{
