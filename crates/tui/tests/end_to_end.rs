@@ -2061,6 +2061,7 @@ impl AgentIngredients for QueueIngredients {
                 // What `App::send_steer` requests, and what the server refuses to
                 // reinterpret (§6.4.5b): the two must agree or test D's steer is rejected.
                 drain_mode: DrainMode::OneAtATime,
+                context_window: None,
             },
         ))
     }

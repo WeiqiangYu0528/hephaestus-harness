@@ -564,9 +564,12 @@ pub enum DrainMode {
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize, TS)]
 #[serde(rename_all = "snake_case")]
 pub enum CompactionStrategy {
-    /// Old steps were dropped outright.
+    /// Retroactive tool-output eviction by age (compaction.md §4.2, tier 1) — old tool
+    /// outputs superseded in place, not whole steps dropped outright.
     Prune,
-    /// Old steps were replaced with a generated summary.
+    /// Old steps were replaced with a generated summary (compaction.md §4.2, tier 2). A
+    /// `Shadow::Replace` requires a `User` replacement — check 6a,
+    /// `crates/events/src/log.rs`.
     Summarize,
 }
 

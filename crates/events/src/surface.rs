@@ -406,9 +406,14 @@ pub enum ShadowReplacement {
 #[derive(Clone, PartialEq, Debug, Serialize, Deserialize, TS)]
 #[serde(tag = "cause", rename_all = "snake_case")]
 pub enum ShadowCause {
-    /// Old steps were pruned to reclaim context space.
+    /// Old **tool outputs** were pruned to reclaim context space (compaction.md §4.2, tier
+    /// 1: retroactive eviction by age, the same mechanism `OversizedOutput` already uses by
+    /// size, applied node-by-node rather than to a whole step).
     Pruning {
-        /// How many nodes were pruned.
+        /// How many nodes were pruned in the whole batch this shadow belongs to — not this
+        /// call's argument, carried on every shadow the batch produces. Same shape as
+        /// `SyntheticReason::TruncatedBatch` ("named for the batch, not this call's
+        /// arguments" — `crates/events/src/surface.rs`).
         nodes_pruned: u32,
     },
     /// Old steps were summarized to reclaim context space.

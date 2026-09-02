@@ -4055,6 +4055,7 @@ mod tests {
                     },
                     eviction_dir: cwd.join(".hephaestus-evicted"),
                     drain_mode: hephaestus_events::DrainMode::OneAtATime,
+                    context_window: None,
                 },
             ))
         }

@@ -33,6 +33,14 @@ pub struct EventLog {
     /// would cross an open call; the slot half is what makes `ResultCoordinateMismatch`
     /// total — a `ToolResult` must match its dispatch's full coordinate, not just its step.
     open_calls: BTreeMap<ToolCallId, (StepId, u16)>,
+    /// Calls an `AssistantMessage` declared, paired with the step that declared them.
+    /// Populated at `AssistantMessage` append time — before any dispatch — and drained at
+    /// the same point `open_calls` is: when the call is answered. Closes the
+    /// server-crate.md §4.2a hole (compaction.md §3.3): a call the model declared but that
+    /// was never dispatched does not appear in `open_calls`, so check 6c must consult this
+    /// index too or a `Replace` could legally shadow its step, stranding the eventual
+    /// dispatch/result behind `AppendIntoShadowedRange` forever.
+    declared_calls: BTreeMap<ToolCallId, StepId>,
     /// Calls that already have a `ToolResult`.
     answered_calls: BTreeSet<ToolCallId>,
     has_preamble: bool,
@@ -44,6 +52,13 @@ pub struct EventLog {
 enum Effect {
     /// An `Append`-op surface event (including `Preamble`) takes a fresh key.
     Occupy { key: SurfaceKey },
+    /// An `AssistantMessage` occupies a key and declares zero or more calls into
+    /// `declared_calls` (Task 1, compaction.md §3.3). Widened from a bare `Occupy` because
+    /// declaring is a fact check 6c needs even before any call is dispatched.
+    AssistantMessage {
+        key: SurfaceKey,
+        declared: Vec<(ToolCallId, StepId)>,
+    },
     /// A `ToolResult` both occupies a key and pairs off its call.
     OccupyAndAnswerCall { key: SurfaceKey, call: ToolCallId },
     /// A `Shadow::Supersede` marks its target superseded.
@@ -71,6 +86,7 @@ impl EventLog {
             superseded: BTreeSet::new(),
             shadow_ranges: Vec::new(),
             open_calls: BTreeMap::new(),
+            declared_calls: BTreeMap::new(),
             answered_calls: BTreeSet::new(),
             has_preamble: false,
         }
@@ -236,7 +252,12 @@ impl EventLog {
                 let key = surface_event.op().key();
                 self.check_not_occupied(key)?;
                 self.check_not_shadowed(key)?;
-                Ok(Effect::Occupy { key })
+                let declared = message
+                    .calls
+                    .iter()
+                    .map(|call| (call.id.clone(), message.step))
+                    .collect();
+                Ok(Effect::AssistantMessage { key, declared })
             }
             SurfaceEvent::ToolResult(result) => {
                 // Checked in this order (rather than the reverse) so that a call which has
@@ -317,19 +338,35 @@ impl EventLog {
                             },
                         });
                     }
-                    // Check 6c: no key in `range` may belong to a dispatched-but-
-                    // unanswered call. Otherwise the pending `ToolResult`'s key would
-                    // land inside the range, `AppendIntoShadowedRange` (check 7b) would
-                    // reject it, and the call would sit in `open_calls` forever. Only the
-                    // step half of the coordinate matters here — the range addresses
-                    // whole steps, so the slot is irrelevant to whether it crosses this
-                    // open call.
-                    // Iterate in `BTreeMap` order so the reported call is deterministic.
-                    if let Some((call, _)) = self
-                        .open_calls
-                        .iter()
-                        .find(|(_, (step, _))| range.contains_step(*step))
-                    {
+                    // Check 6c: no key in `range` may belong to a declared-or-dispatched-
+                    // but-unanswered call (compaction.md §3.3, the server-crate.md §4.2a
+                    // fix — Task 1). `open_calls` alone only caught a call once it was
+                    // dispatched; a call an `AssistantMessage` declared but that was never
+                    // dispatched sat outside `open_calls` entirely, so a `Replace` could
+                    // legally shadow its step — and the eventual dispatch/result would
+                    // then land inside the shadowed range and hit
+                    // `AppendIntoShadowedRange` (check 7b) forever. Consulting
+                    // `declared_calls` too closes that hole. Only the step half of the
+                    // coordinate matters here — the range addresses whole steps, so the
+                    // slot is irrelevant to whether it crosses this open call.
+                    // Both maps are walked into a `BTreeSet` (dedup for a call that is in
+                    // both — dispatched calls sit in each until answered) so the reported
+                    // call is the deterministic BTreeMap/BTreeSet-least one, exactly as
+                    // check 6c already guaranteed for `open_calls` alone.
+                    let mut in_range: BTreeSet<&ToolCallId> = BTreeSet::new();
+                    in_range.extend(
+                        self.open_calls
+                            .iter()
+                            .filter(|(_, (step, _))| range.contains_step(*step))
+                            .map(|(call, _)| call),
+                    );
+                    in_range.extend(
+                        self.declared_calls
+                            .iter()
+                            .filter(|(_, step)| range.contains_step(**step))
+                            .map(|(call, _)| call),
+                    );
+                    if let Some(&call) = in_range.iter().next() {
                         return Err(AppendError::ReplaceAcrossOpenCall {
                             range: *range,
                             call: call.clone(),
@@ -380,9 +417,16 @@ impl EventLog {
                 }
                 self.occupied.insert(key, seq);
             }
+            Effect::AssistantMessage { key, declared } => {
+                self.occupied.insert(key, seq);
+                for (call, step) in declared {
+                    self.declared_calls.insert(call, step);
+                }
+            }
             Effect::OccupyAndAnswerCall { key, call } => {
                 self.occupied.insert(key, seq);
                 self.open_calls.remove(&call);
+                self.declared_calls.remove(&call);
                 self.answered_calls.insert(call);
             }
             Effect::Supersede { target } => {
@@ -541,9 +585,10 @@ pub enum AppendError {
         /// The `Seq` of the `Shadow` whose range contains it.
         shadowed_by: Seq,
     },
-    /// A `Replace` whose range contains a dispatched-but-unanswered call. The pending
-    /// `ToolResult`'s key is inside the range, so `AppendIntoShadowedRange` would reject it
-    /// and the call would sit in `open_calls` forever.
+    /// A `Replace` whose range contains a declared-or-dispatched but unanswered call
+    /// (compaction.md §3.3). The pending `ToolResult`'s key would land inside the range,
+    /// so `AppendIntoShadowedRange` would reject it and the call would sit in
+    /// `open_calls`/`declared_calls` forever.
     ReplaceAcrossOpenCall {
         /// The range that would cross the open call.
         range: SurfaceRange,
@@ -1427,6 +1472,149 @@ mod tests {
         // succeeds.
         log.append(Timestamp(6), shadow_replace_body(range, user_replacement()))
             .unwrap();
+    }
+
+    /// Task 1, test 1 (compaction.md §3.3, the §4.2a hole this task closes). **Pre-change
+    /// behaviour, captured rather than left as a skipped test:** against the code before
+    /// this task, this exact sequence — an `AssistantMessage` declaring two calls, one
+    /// dispatched and answered, the other never dispatched at all — let the `Replace`
+    /// below SUCCEED. `open_calls` only ever held dispatched/skipped calls, so a call the
+    /// model declared but the harness never dispatched was invisible to check 6c, and the
+    /// eventual (synthetic or real) `ToolResult` for it would have landed inside the
+    /// now-shadowed range and hit `AppendIntoShadowedRange` forever — "data loss dressed
+    /// as caution". This test pins the fixed behaviour: the `Replace` is rejected, naming
+    /// the undispatched call.
+    #[test]
+    fn replace_across_a_declared_but_undispatched_call_is_rejected() {
+        let mut log = log_with_preamble();
+        log.append(
+            Timestamp(1),
+            assistant_message_body(
+                0,
+                0,
+                vec![
+                    tool_call_ref("dispatched", 0),
+                    tool_call_ref("undispatched", 1),
+                ],
+            ),
+        )
+        .unwrap();
+        log.append(
+            Timestamp(2),
+            tool_call_dispatched_body("dispatched", 0, 0, 0),
+        )
+        .unwrap();
+        log.append(Timestamp(3), tool_result_body("dispatched", 0, 0, 0))
+            .unwrap();
+
+        let range = SurfaceRange::new(StepId::new(0, 0), StepId::new(0, 0)).unwrap();
+        let err = log
+            .append(Timestamp(4), shadow_replace_body(range, user_replacement()))
+            .unwrap_err();
+        assert_eq!(
+            err,
+            AppendError::ReplaceAcrossOpenCall {
+                range,
+                call: ToolCallId::new("undispatched"),
+            }
+        );
+    }
+
+    /// Task 1, test 2: once every declared call is answered — dispatched and given a
+    /// `ToolResult` — the same `Replace` is accepted.
+    #[test]
+    fn replace_is_accepted_once_every_declared_call_is_answered() {
+        let mut log = log_with_preamble();
+        log.append(
+            Timestamp(1),
+            assistant_message_body(0, 0, vec![tool_call_ref("a", 0), tool_call_ref("b", 1)]),
+        )
+        .unwrap();
+        log.append(Timestamp(2), tool_call_dispatched_body("a", 0, 0, 0))
+            .unwrap();
+        log.append(Timestamp(3), tool_call_dispatched_body("b", 0, 0, 1))
+            .unwrap();
+        log.append(Timestamp(4), tool_result_body("a", 0, 0, 0))
+            .unwrap();
+        log.append(Timestamp(5), tool_result_body("b", 0, 0, 1))
+            .unwrap();
+
+        let range = SurfaceRange::new(StepId::new(0, 0), StepId::new(0, 0)).unwrap();
+        log.append(Timestamp(6), shadow_replace_body(range, user_replacement()))
+            .unwrap();
+    }
+
+    /// Task 1, test 3: a `ToolCallSkipped` call sits in BOTH `open_calls`
+    /// (`Effect::OpenCall`, same as a dispatched call) and `declared_calls` (from the
+    /// `AssistantMessage`) until it is answered. This asserts the two indexes agree
+    /// rather than double-counting: one rejection while open (naming the one call, not a
+    /// duplicate or a stuck flag), and full acceptance once its synthetic result lands
+    /// and drains both indexes via the same `Effect::OccupyAndAnswerCall` arm `open_calls`
+    /// already used.
+    #[test]
+    fn declared_and_open_indexes_do_not_double_count_a_skipped_call() {
+        let mut log = log_with_preamble();
+        log.append(
+            Timestamp(1),
+            assistant_message_body(0, 0, vec![tool_call_ref("t1", 0)]),
+        )
+        .unwrap();
+        log.append(Timestamp(2), tool_call_skipped_body("t1", 0, 0, 0))
+            .unwrap();
+
+        let range = SurfaceRange::new(StepId::new(0, 0), StepId::new(0, 0)).unwrap();
+        let err = log
+            .append(Timestamp(3), shadow_replace_body(range, user_replacement()))
+            .unwrap_err();
+        assert_eq!(
+            err,
+            AppendError::ReplaceAcrossOpenCall {
+                range,
+                call: ToolCallId::new("t1"),
+            }
+        );
+
+        log.append(Timestamp(4), synthetic_tool_result_body("t1", 0, 0, 0))
+            .unwrap();
+        log.append(Timestamp(5), shadow_replace_body(range, user_replacement()))
+            .unwrap();
+    }
+
+    /// Task 1, test 4: the guard must not become "no `AssistantMessage` in range" — a
+    /// `Replace` over a step whose `AssistantMessage` declared zero calls is accepted.
+    #[test]
+    fn replace_over_a_step_with_zero_declared_calls_is_accepted() {
+        let mut log = log_with_preamble();
+        log.append(Timestamp(1), assistant_message_body(0, 0, vec![]))
+            .unwrap();
+        let range = SurfaceRange::new(StepId::new(0, 0), StepId::new(0, 0)).unwrap();
+        log.append(Timestamp(2), shadow_replace_body(range, user_replacement()))
+            .unwrap();
+    }
+
+    /// Task 1, test 5 (determinism, Global Constraint 3): with two undispatched calls in
+    /// range, the reported `call` is the `BTreeMap`/`BTreeSet`-least one by
+    /// `ToolCallId`'s `Ord` (lexicographic over the wrapped `String`) — "aaa" sorts before
+    /// "zzz" regardless of declaration order.
+    #[test]
+    fn replace_across_two_undispatched_calls_reports_the_least_call_by_name() {
+        let mut log = log_with_preamble();
+        log.append(
+            Timestamp(1),
+            assistant_message_body(0, 0, vec![tool_call_ref("zzz", 0), tool_call_ref("aaa", 1)]),
+        )
+        .unwrap();
+        let range = SurfaceRange::new(StepId::new(0, 0), StepId::new(0, 0)).unwrap();
+        let err = log
+            .append(Timestamp(2), shadow_replace_body(range, user_replacement()))
+            .unwrap_err();
+        assert_eq!(
+            err,
+            AppendError::ReplaceAcrossOpenCall {
+                range,
+                call: ToolCallId::new("aaa"),
+            }
+        );
     }
 
     #[test]

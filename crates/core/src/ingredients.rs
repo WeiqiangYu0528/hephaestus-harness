@@ -224,6 +224,7 @@ pub fn build_agent_parts(
             },
             eviction_dir: cwd.join(".hephaestus-evicted"),
             drain_mode: DrainMode::OneAtATime,
+            context_window: None,
         },
     ))
 }

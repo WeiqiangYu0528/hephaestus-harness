@@ -522,6 +522,7 @@ mod tests {
             params: params(),
             eviction_dir: dir.join("evicted"),
             drain_mode: hephaestus_events::DrainMode::OneAtATime,
+            context_window: None,
         }
     }
 

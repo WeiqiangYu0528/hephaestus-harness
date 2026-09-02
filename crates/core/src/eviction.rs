@@ -373,6 +373,7 @@ mod tests {
             },
             eviction_dir: eviction_dir.to_path_buf(),
             drain_mode: hephaestus_events::DrainMode::OneAtATime,
+            context_window: None,
         }
     }
 

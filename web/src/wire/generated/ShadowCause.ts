@@ -6,7 +6,10 @@
  */
 export type ShadowCause = { "cause": "pruning", 
 /**
- * How many nodes were pruned.
+ * How many nodes were pruned in the whole batch this shadow belongs to — not this
+ * call's argument, carried on every shadow the batch produces. Same shape as
+ * `SyntheticReason::TruncatedBatch` ("named for the batch, not this call's
+ * arguments" — `crates/events/src/surface.rs`).
  */
 nodes_pruned: number, } | { "cause": "summary", 
 /**

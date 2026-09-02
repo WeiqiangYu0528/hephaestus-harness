@@ -90,6 +90,65 @@ pub const DISCOVERY_RESPONSE_TIMEOUT_MS: u64 = 5_000;
 /// `hephaestus.toml` — discovery is the zero-config path, not the only path.
 pub const DISCOVERY_MODEL_CAP: usize = 20;
 
+/// The percent of the body budget (compaction.md §2.4) at which the preventive compaction
+/// trigger fires.
+///
+/// PROVENANCE: deepagents' documented default (`trigger=("fraction", 0.85)`). jcode warns at 80
+/// and criticals at 95; this is the middle of three independent choices, the same reasoning
+/// `MAX_ATTEMPTS_PER_STEP` already uses for its own "middle of three".
+pub const COMPACTION_TRIGGER_PERCENT: u64 = 85;
+
+/// The percent of the body budget the preventive trigger compacts down to (compaction.md §2.4).
+///
+/// PROVENANCE: NONE — an invented bound between two peer shapes, flagged as such rather than
+/// dressed up. deepagents keeps 0.10 of the window; opencode/pi/openclaw keep a fixed
+/// 20 000-token tail instead. Neither converts to a percentage of a body budget without
+/// inventing something. §12 Q3 is the measurement that replaces it.
+pub const COMPACTION_TARGET_PERCENT: u64 = 60;
+
+/// The number of whole steps the summary tier's summarizable head always stops short of
+/// (compaction.md §3.2).
+///
+/// PROVENANCE: jcode's `RECENT_TURNS_TO_KEEP = 10`, an exact peer default with a name.
+/// Expressed in this project's own unit (whole steps, §3.1) because the peers'
+/// token-denominated tails need a tokenizer to enforce.
+pub const RETAINED_TAIL_STEPS: u32 = 10;
+
+/// The number of whole steps the prune tier's prunable region always stops short of
+/// (compaction.md §3.2).
+///
+/// PROVENANCE: NONE — invented, flagged. opencode protects the most recent
+/// `PRUNE_PROTECT = 40 000` tokens' worth of output from its prune tier; the *shape* is
+/// opencode's and the *number* is not, because the token unit is unavailable here. It must be
+/// strictly less than `RETAINED_TAIL_STEPS` or the escalation stops being additive (§4.3), and
+/// that relation is asserted by a `const` assertion, not by a comment.
+pub const PRUNE_PROTECT_STEPS: u32 = 3;
+
+/// The circuit breaker: after this many compaction rejections in one session, the summary tier
+/// stops attempting further compaction (compaction.md §4.6).
+///
+/// PROVENANCE: claude-code's circuit breaker ("after 3 attempts"), applied per session.
+pub const MAX_COMPACTION_REJECTIONS: u32 = 3;
+
+/// compaction.md §4.3: the prune tier must be able to reclaim INSIDE the tail the summary tier
+/// keeps, or the escalation from tier 1 to tier 2 stops being additive. Proven by a compile-fail
+/// doctest below, reconstructing the same shape with values that violate the relation — no
+/// existing compile-fail precedent exists elsewhere in this workspace, so this is the standard
+/// `compile_fail` doc-test form.
+///
+/// ```compile_fail
+/// const RETAINED_TAIL_STEPS: u32 = 3;
+/// const PRUNE_PROTECT_STEPS: u32 = 10;
+/// const _: () = assert!(PRUNE_PROTECT_STEPS < RETAINED_TAIL_STEPS,
+///     "compaction.md §4.3: the prune tier must be able to reclaim INSIDE the tail the summary \
+///      tier keeps, or the escalation stops being additive");
+/// ```
+const _: () = assert!(
+    PRUNE_PROTECT_STEPS < RETAINED_TAIL_STEPS,
+    "compaction.md §4.3: the prune tier must be able to reclaim INSIDE the tail the summary \
+     tier keeps, or the escalation stops being additive"
+);
+
 /// Session configuration `server` supplies. Everything `core` needs about a session that is
 /// not itself part of the log — merged config (design.md 4.1), not defaulted here.
 pub struct SessionConfig {
@@ -103,6 +162,12 @@ pub struct SessionConfig {
     pub eviction_dir: PathBuf,
     /// How pending steering items drain onto the surface (design.md 2.4).
     pub drain_mode: DrainMode,
+    /// The model's context window, in tokens, when known (compaction.md §2.3). `None` is the
+    /// ORDINARY state on the zero-config discovery path — a discovered Ollama or hosted model
+    /// reports no window — and it disables the preventive compaction trigger entirely rather
+    /// than defaulting one: both directions of a wrong guessed window are harmful, so an absent
+    /// window is reported as `Readiness::NoContextWindow`, never silently substituted.
+    pub context_window: Option<u32>,
 }
 
 #[cfg(test)]

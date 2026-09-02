@@ -86,9 +86,9 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use hephaestus_core::{
-    AllowlistPolicy, Approver, CacheObservation, DenyingApprover, PrefixWitness, Policy,
-    Provider, ProviderError, ProviderEvent, ProviderStream, RequestParams, SessionConfig,
-    ShapedRequest, ShapingDiagnostics, Tool, catalog,
+    AllowlistPolicy, Approver, CacheObservation, DenyingApprover, Policy, PrefixWitness, Provider,
+    ProviderError, ProviderEvent, ProviderStream, RequestParams, SessionConfig, ShapedRequest,
+    ShapingDiagnostics, Tool, catalog,
 };
 use hephaestus_events::{
     BlobSource, ContentBlock, DrainMode, ModelContext, StopReason, ToolCallId, ToolCallRef,
@@ -96,7 +96,9 @@ use hephaestus_events::{
 use hephaestus_gateway::listen::Endpoint;
 use hephaestus_gateway::{GatewayConfig, Listener, config, listen, registry};
 use hephaestus_protocol::ModelProfileView;
-use hephaestus_server::{AgentIngredients, CoreSystemClock, EchoIngredients, Server, SessionStore, SystemClock};
+use hephaestus_server::{
+    AgentIngredients, CoreSystemClock, EchoIngredients, Server, SessionStore, SystemClock,
+};
 use serde::Deserialize;
 use serde_json::json;
 
@@ -110,8 +112,8 @@ fn main() {
 
 fn run(args: &[String]) -> Result<(), String> {
     let db = flag_value(args, "--db").ok_or_else(|| "--db PATH is required".to_string())?;
-    let listen_value =
-        flag_value(args, "--listen").ok_or_else(|| "--listen ws://IP:PORT is required".to_string())?;
+    let listen_value = flag_value(args, "--listen")
+        .ok_or_else(|| "--listen ws://IP:PORT is required".to_string())?;
     let plan_path = flag_value(args, "--plan");
     let echo = has_flag(args, "--echo");
     let assets_dir = flag_value(args, "--assets").map(PathBuf::from);
@@ -269,7 +271,13 @@ fn run_git(dir: &Path, args: &[&str]) -> Result<(), String> {
         .args(args)
         .stdin(std::process::Stdio::null())
         .output()
-        .map_err(|e| format!("spawning `git {}` in {}: {e}", args.join(" "), dir.display()))?;
+        .map_err(|e| {
+            format!(
+                "spawning `git {}` in {}: {e}",
+                args.join(" "),
+                dir.display()
+            )
+        })?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         return Err(format!(
@@ -318,7 +326,9 @@ fn resolve_state_dir() -> Result<PathBuf, String> {
         Ok(value) if !value.is_empty() => {
             let path = PathBuf::from(&value);
             if !path.is_absolute() {
-                return Err(format!("HEPH_STATE_DIR must be an absolute path, got {value:?}"));
+                return Err(format!(
+                    "HEPH_STATE_DIR must be an absolute path, got {value:?}"
+                ));
             }
             Ok(path)
         }
@@ -661,6 +671,7 @@ impl AgentIngredients for QueueIngredients {
                 },
                 eviction_dir: cwd.join(".hephaestus-evicted"),
                 drain_mode: DrainMode::OneAtATime,
+                context_window: None,
             },
         ))
     }
