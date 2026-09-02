@@ -233,6 +233,21 @@ pub struct ChatLog {
     /// switch installs a fresh `ChatLog` (`App::set_session`), so a replay-from-0 can
     /// never be eaten by another session's stale echoes.
     pending_echoes: Vec<usize>,
+    /// Whether a `CompactionStarted` … `CompactionCompleted`/`CompactionRejected` bracket is
+    /// currently open (defect fix, 2026-09-02, compaction.md §5.2's bracket invariant carried
+    /// into the projection). While `true`, every `Shadow` whose cause is `Pruning` or `Summary`
+    /// folds into the ONE `Compacted` item this pass is building (`open_compacted_index`)
+    /// instead of pushing a new item per shadow — a prune pass that supersedes nine tool
+    /// outputs must render ONE row, not nine identical ones, since every `Shadow` in the batch
+    /// carries the SAME batch-total `nodes_pruned` (`ShadowCause::Pruning`'s own doc). Set
+    /// `true` by `CompactionStarted`, `false` by `CompactionCompleted`/`CompactionRejected` —
+    /// mirrors `web/src/projection/chat.ts`'s `compactionPassOpen`.
+    compaction_pass_open: bool,
+    /// Index into `items` of the currently-forming `Compacted` item for the open pass, `None`
+    /// before the pass's first foldable `Shadow` (or when no pass is open). Reset to `None` on
+    /// every bracket open/close so a stale index is never read across passes — mirrors
+    /// `web/src/projection/chat.ts`'s `openCompactedIndex`.
+    open_compacted_index: Option<usize>,
 }
 
 impl ChatLog {
@@ -435,9 +450,45 @@ impl ChatLog {
                     }
                 }
                 SurfaceEvent::ToolResult(r) => self.resolve_tool(r),
-                SurfaceEvent::Shadow(s) => self.push(ChatItem::Compacted {
-                    cause: s.cause.clone(),
-                }),
+                // Defect fix, 2026-09-02 (compaction.md §5.2's bracket invariant): a compaction
+                // pass that supersedes N tool outputs appends N `Shadow` events, each carrying
+                // the SAME batch-total `nodes_pruned` (`ShadowCause::Pruning`'s own doc) —
+                // pushing one item per shadow rendered N identical "context compacted" rows for
+                // what a person experiences as ONE pass. While a bracket is open
+                // (`compaction_pass_open`), a `Pruning`/`Summary` shadow folds into the ONE
+                // `Compacted` item already open for this pass instead of pushing a new one — the
+                // first such shadow creates it (`push`, then remember its index), every later
+                // one in the SAME pass overwrites it in place with the freshest cause (identical
+                // in practice for `Pruning`, since every shadow in the batch already carries the
+                // same total; a real update for `Summary`, whose one shadow is also its last). A
+                // `Shadow` with no open pass — a historical log replayed with no bracket in view
+                // — and `ShadowCause::OversizedOutput` (mid-turn eviction, unrelated to
+                // compaction, never brackets one) both keep the old one-item-per-shadow
+                // behavior, untouched. Mirrors `web/src/projection/chat.ts`'s identical `shadow`
+                // arm.
+                SurfaceEvent::Shadow(s) => {
+                    let cause = s.cause.clone();
+                    let foldable = matches!(
+                        cause,
+                        ShadowCause::Pruning { .. } | ShadowCause::Summary { .. }
+                    );
+                    if self.compaction_pass_open && foldable {
+                        let open_item_is_compacted = self.open_compacted_index.is_some_and(|i| {
+                            matches!(self.items.get(i), Some(ChatItem::Compacted { .. }))
+                        });
+                        if open_item_is_compacted {
+                            let index = self
+                                .open_compacted_index
+                                .expect("checked is_some_and above");
+                            self.items[index] = ChatItem::Compacted { cause };
+                        } else {
+                            self.push(ChatItem::Compacted { cause });
+                            self.open_compacted_index = Some(self.items.len() - 1);
+                        }
+                    } else {
+                        self.push(ChatItem::Compacted { cause });
+                    }
+                }
             },
             EventBody::Journal(journal) => match journal {
                 JournalEvent::TurnEnded { turn, reason } if *reason != TurnEndReason::Completed => {
@@ -507,6 +558,11 @@ impl ChatLog {
                 // `web/src/projection/chat.ts`'s identical `compaction_started` arm. At
                 // most one is ever outstanding ([`ChatLog::find_compacting`]'s own doc).
                 JournalEvent::CompactionStarted { .. } => {
+                    // Opens the fold bracket (defect fix, 2026-09-02): every foldable `Shadow`
+                    // this pass appends will land in ONE `Compacted` item, built fresh starting
+                    // from `None` here.
+                    self.compaction_pass_open = true;
+                    self.open_compacted_index = None;
                     self.push(ChatItem::Compacting);
                 }
                 // The `Shadow`(s) this pass appended already landed their own `Compacted`
@@ -515,6 +571,12 @@ impl ChatLog {
                 // `CompactionCompleted` (this event names the LAST one) — so this arm's
                 // only job is clearing the placeholder.
                 JournalEvent::CompactionCompleted { .. } => {
+                    // Closes the fold bracket (defect fix, 2026-09-02): the pass's `Compacted`
+                    // item(s) — exactly one per foldable cause it produced — are already on
+                    // screen; this only clears the "compacting" placeholder and stops folding
+                    // into that item.
+                    self.compaction_pass_open = false;
+                    self.open_compacted_index = None;
                     self.remove_compacting();
                 }
                 // Audit-before-accept rejected the summary (compaction.md §4.6/Global
@@ -523,6 +585,12 @@ impl ChatLog {
                 // `compaction_rejected` arm applies, and `ErrorOccurred`/`RetryScheduled`/
                 // `RequestFailed` above already apply to harness errors.
                 JournalEvent::CompactionRejected { reason } => {
+                    // Closes the fold bracket, same as `CompactionCompleted` above (defect fix,
+                    // 2026-09-02) — a rejected pass may still have folded prior shadows into one
+                    // item (e.g. tier 1 pruned before tier 2's summary was rejected); that item
+                    // is left as is.
+                    self.compaction_pass_open = false;
+                    self.open_compacted_index = None;
                     self.remove_compacting();
                     self.push(ChatItem::Warning(format!("compaction rejected: {reason}")));
                 }
@@ -1316,6 +1384,196 @@ mod tests {
                     cause: ShadowCause::Pruning { nodes_pruned: 4 }
                 },
             ]
+        );
+    }
+
+    /// A `Shadow` surface event carrying `cause`, otherwise a minimal valid `Supersede`
+    /// shape — the shape of the shadow is irrelevant to every grouping test below, only
+    /// `cause` and bracket state matter.
+    fn shadow_event(cause: ShadowCause) -> Event {
+        event(EventBody::Surface(SurfaceEvent::Shadow(
+            hephaestus_events::Shadow {
+                op: hephaestus_events::ShadowOp::Supersede {
+                    target: hephaestus_events::SurfaceKey::node(
+                        StepId::new(0, 0),
+                        hephaestus_events::Lane::Results,
+                        0,
+                    ),
+                },
+                replacement: hephaestus_events::ShadowReplacement::ToolResult {
+                    content: vec![ContentBlock::text("(evicted)")],
+                },
+                cause,
+            },
+        )))
+    }
+
+    fn compaction_started(strategy: CompactionStrategy) -> Event {
+        event(EventBody::Journal(JournalEvent::CompactionStarted {
+            range: SurfaceRange::new(StepId::new(0, 0), StepId::new(0, 5)).unwrap(),
+            strategy,
+        }))
+    }
+
+    // ---------------------------------------------------------------------------------------
+    // Defect fix, 2026-09-02 (compaction.md §5.2's bracket invariant): a compaction pass that
+    // supersedes N tool outputs used to render N identical "context compacted" rows, one per
+    // `Shadow` — a person must see ONE row per PASS.
+    // ---------------------------------------------------------------------------------------
+
+    /// A prune pass with three `Shadow` events (each carrying the SAME batch-total
+    /// `nodes_pruned`, per `ShadowCause::Pruning`'s own doc) folds into exactly ONE
+    /// `Compacted` item, carrying the batch total — not the number of shadows.
+    #[test]
+    fn a_prune_pass_with_three_shadows_folds_into_one_item_carrying_the_batch_total() {
+        let mut chat = ChatLog::new();
+        chat.push_event(&compaction_started(CompactionStrategy::Prune));
+        for _ in 0..3 {
+            chat.push_event(&shadow_event(ShadowCause::Pruning { nodes_pruned: 9 }));
+        }
+        chat.push_event(&event(EventBody::Journal(
+            JournalEvent::CompactionCompleted { shadow: Seq(3) },
+        )));
+        assert_eq!(
+            chat.items(),
+            &[ChatItem::Compacted {
+                cause: ShadowCause::Pruning { nodes_pruned: 9 }
+            }],
+            "three shadows in one pass must fold to one item: {:?}",
+            chat.items()
+        );
+    }
+
+    /// A summarize pass folds to one item carrying the token delta — the freshest cause an
+    /// in-pass shadow supplied, even if (unusually) more than one arrived before the
+    /// terminator.
+    #[test]
+    fn a_summarize_pass_folds_to_one_item_with_the_token_delta() {
+        let mut chat = ChatLog::new();
+        chat.push_event(&compaction_started(CompactionStrategy::Summarize));
+        chat.push_event(&shadow_event(ShadowCause::Summary {
+            model: "claude-x".to_string(),
+            tokens_before: 1200,
+            tokens_after: 400,
+        }));
+        chat.push_event(&event(EventBody::Journal(
+            JournalEvent::CompactionCompleted { shadow: Seq(1) },
+        )));
+        assert_eq!(
+            chat.items(),
+            &[ChatItem::Compacted {
+                cause: ShadowCause::Summary {
+                    model: "claude-x".to_string(),
+                    tokens_before: 1200,
+                    tokens_after: 400,
+                }
+            }]
+        );
+    }
+
+    /// Two consecutive passes yield two separate `Compacted` items, not one merged across
+    /// both — the fold is scoped to ONE open bracket, reset at every `CompactionStarted`.
+    #[test]
+    fn two_consecutive_passes_yield_two_separate_items() {
+        let mut chat = ChatLog::new();
+
+        chat.push_event(&compaction_started(CompactionStrategy::Prune));
+        chat.push_event(&shadow_event(ShadowCause::Pruning { nodes_pruned: 3 }));
+        chat.push_event(&shadow_event(ShadowCause::Pruning { nodes_pruned: 3 }));
+        chat.push_event(&event(EventBody::Journal(
+            JournalEvent::CompactionCompleted { shadow: Seq(2) },
+        )));
+
+        chat.push_event(&compaction_started(CompactionStrategy::Prune));
+        chat.push_event(&shadow_event(ShadowCause::Pruning { nodes_pruned: 5 }));
+        chat.push_event(&event(EventBody::Journal(
+            JournalEvent::CompactionCompleted { shadow: Seq(4) },
+        )));
+
+        assert_eq!(
+            chat.items(),
+            &[
+                ChatItem::Compacted {
+                    cause: ShadowCause::Pruning { nodes_pruned: 3 }
+                },
+                ChatItem::Compacted {
+                    cause: ShadowCause::Pruning { nodes_pruned: 5 }
+                },
+            ],
+            "{:?}",
+            chat.items()
+        );
+    }
+
+    /// `ShadowCause::OversizedOutput` (mid-turn eviction, unrelated to compaction) never
+    /// brackets a pass, so a `Shadow` carrying it — even one arriving while a DIFFERENT
+    /// pass's bracket happens to be open — is never folded: it keeps the old
+    /// one-item-per-shadow behavior, untouched.
+    #[test]
+    fn an_oversized_output_shadow_outside_any_pass_is_unchanged() {
+        let mut chat = ChatLog::new();
+        chat.push_event(&shadow_event(ShadowCause::OversizedOutput {
+            path: "/tmp/evicted.txt".to_string(),
+            bytes: 5000,
+            tokens: 900,
+        }));
+        chat.push_event(&shadow_event(ShadowCause::OversizedOutput {
+            path: "/tmp/evicted2.txt".to_string(),
+            bytes: 6000,
+            tokens: 950,
+        }));
+        assert_eq!(
+            chat.items(),
+            &[
+                ChatItem::Compacted {
+                    cause: ShadowCause::OversizedOutput {
+                        path: "/tmp/evicted.txt".to_string(),
+                        bytes: 5000,
+                        tokens: 900,
+                    }
+                },
+                ChatItem::Compacted {
+                    cause: ShadowCause::OversizedOutput {
+                        path: "/tmp/evicted2.txt".to_string(),
+                        bytes: 6000,
+                        tokens: 950,
+                    }
+                },
+            ],
+            "two eviction shadows, no open pass -- two items, not folded: {:?}",
+            chat.items()
+        );
+
+        // And an OversizedOutput shadow arriving WHILE a pass's bracket is open is still not
+        // folded into that pass's own compacted item -- the fold is scoped to Pruning/Summary
+        // causes only.
+        let mut chat = ChatLog::new();
+        chat.push_event(&compaction_started(CompactionStrategy::Prune));
+        chat.push_event(&shadow_event(ShadowCause::Pruning { nodes_pruned: 2 }));
+        chat.push_event(&shadow_event(ShadowCause::OversizedOutput {
+            path: "/tmp/mid-pass.txt".to_string(),
+            bytes: 100,
+            tokens: 10,
+        }));
+        chat.push_event(&event(EventBody::Journal(
+            JournalEvent::CompactionCompleted { shadow: Seq(2) },
+        )));
+        assert_eq!(
+            chat.items(),
+            &[
+                ChatItem::Compacted {
+                    cause: ShadowCause::Pruning { nodes_pruned: 2 }
+                },
+                ChatItem::Compacted {
+                    cause: ShadowCause::OversizedOutput {
+                        path: "/tmp/mid-pass.txt".to_string(),
+                        bytes: 100,
+                        tokens: 10,
+                    }
+                },
+            ],
+            "{:?}",
+            chat.items()
         );
     }
 

@@ -995,11 +995,11 @@ mod tests {
     }
 
     #[test]
-    fn schema_version_is_three() {
-        // `SCHEMA_VERSION` is a wire fact, not an implementation detail. This bump (2 -> 3,
-        // adding `JournalEvent::WorkspaceSnapshotted` — docs/design/diffs.md §4.2, §7,
-        // diffs-plan.md Task 6) was deliberate: a session created under schema 2 is now
-        // correctly rejected on load (docs/design.md 4.5).
-        assert_eq!(crate::SCHEMA_VERSION, 3);
+    fn schema_version_is_four() {
+        // `SCHEMA_VERSION` is a wire fact, not an implementation detail. This bump (3 -> 4,
+        // adding `JournalEvent::TodoUpdated` — docs/design/todo.md §4.2, §7, todo-plan.md
+        // Task 1) was deliberate: a session created under schema 3 is now correctly rejected
+        // on load (docs/design.md 4.5).
+        assert_eq!(crate::SCHEMA_VERSION, 4);
     }
 }

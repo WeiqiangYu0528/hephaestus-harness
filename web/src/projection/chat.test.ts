@@ -554,13 +554,13 @@ describe("Shadow", () => {
 // `compacted` row's own `strategy` field, derived off the `Shadow`'s `cause` at projection time.
 // ---------------------------------------------------------------------------------------
 
-function compactionStarted(seqNum = 0): Event {
+function compactionStarted(seqNum = 0, strategy: "prune" | "summarize" = "summarize"): Event {
   return evt(
     {
       journal: {
         type: "compaction_started",
         range: { from: step(0, 0), through: step(0, 5) },
-        strategy: "summarize",
+        strategy,
       },
     },
     seqNum,
@@ -583,6 +583,40 @@ function shadowSummary(tokensBefore: number, tokensAfter: number, seqNum = 0): E
         op: { replace: { range: { from: step(0, 0), through: step(0, 5) } } } as never,
         replacement: { as: "user", content: [{ type: "text", text: "summary" }] } as never,
         cause: { cause: "summary", model: "claude-x", tokens_before: tokensBefore, tokens_after: tokensAfter },
+      },
+    },
+    seqNum,
+  );
+}
+
+/** A `Shadow` carrying `ShadowCause::Pruning` with a caller-chosen `nodes_pruned` -- the batch
+ * total, per that cause's own doc (`crates/events/src/surface.rs`), not a per-shadow count.
+ * `shadow()` above hardcodes `nodes_pruned: 3`; this lets the grouping tests below drive a
+ * multi-shadow batch whose every shadow carries the SAME total. */
+function shadowPruning(nodesPruned: number, seqNum = 0): Event {
+  return evt(
+    {
+      surface: {
+        type: "shadow",
+        op: { supersede: { target: { seq: seqNum as never, lane: "results", slot: 0 } } } as never,
+        replacement: { as: "tool_result", content: [{ type: "text", text: "(evicted)" }] } as never,
+        cause: { cause: "pruning", nodes_pruned: nodesPruned },
+      },
+    },
+    seqNum,
+  );
+}
+
+/** A `Shadow` carrying the pre-existing, unrelated mid-turn `ShadowCause::OversizedOutput`
+ * eviction cause -- never a compaction pass, never foldable. */
+function shadowOversizedOutput(seqNum = 0): Event {
+  return evt(
+    {
+      surface: {
+        type: "shadow",
+        op: { supersede: { target: { seq: seqNum as never, lane: "results", slot: 0 } } } as never,
+        replacement: { as: "tool_result", content: [{ type: "text", text: "(evicted)" }] } as never,
+        cause: { cause: "oversized_output", path: "/tmp/evicted.txt", bytes: 5000, tokens: 900 },
       },
     },
     seqNum,
@@ -665,6 +699,74 @@ describe("the compacted row's strategy field (compaction-plan.md Task 12)", () =
       ),
     );
     expect(log.items()[0]).toMatchObject({ kind: "compacted", strategy: null });
+  });
+});
+
+// ---------------------------------------------------------------------------------------
+// Defect fix, 2026-09-02 (compaction.md §5.2's bracket invariant): a compaction pass that
+// supersedes N tool outputs used to render N identical "compacted" items, one per `Shadow` --
+// every prune `Shadow` in a batch carries `ShadowCause.Pruning`'s `nodes_pruned` as the BATCH
+// TOTAL (that field's own doc), so N shadows all said the same number. A person must see ONE
+// item per PASS. Mirrors `crates/tui/src/chat.rs`'s identical grouping tests.
+// ---------------------------------------------------------------------------------------
+describe("compaction pass grouping -- one compacted item per pass, not per Shadow", () => {
+  it("a prune pass with three shadows folds into exactly ONE compacted item, carrying the batch total (not the shadow count)", () => {
+    const log = new ChatLog();
+    log.pushEvent(compactionStarted(0, "prune"));
+    log.pushEvent(shadowPruning(9, 1));
+    log.pushEvent(shadowPruning(9, 2));
+    log.pushEvent(shadowPruning(9, 3));
+    log.pushEvent(compactionCompleted(3, 4));
+    expect(log.items()).toEqual([{ kind: "compacted", cause: { cause: "pruning", nodes_pruned: 9 }, strategy: "prune" }]);
+  });
+
+  it("a summarize pass folds to one item carrying the token delta", () => {
+    const log = new ChatLog();
+    log.pushEvent(compactionStarted(0, "summarize"));
+    log.pushEvent(shadowSummary(1200, 400, 1));
+    log.pushEvent(compactionCompleted(1, 2));
+    expect(log.items()).toEqual([
+      { kind: "compacted", cause: { cause: "summary", model: "claude-x", tokens_before: 1200, tokens_after: 400 }, strategy: "summarize" },
+    ]);
+  });
+
+  it("two consecutive passes yield two separate compacted items, not one merged across both", () => {
+    const log = new ChatLog();
+    log.pushEvent(compactionStarted(0, "prune"));
+    log.pushEvent(shadowPruning(3, 1));
+    log.pushEvent(shadowPruning(3, 2));
+    log.pushEvent(compactionCompleted(2, 3));
+
+    log.pushEvent(compactionStarted(4, "prune"));
+    log.pushEvent(shadowPruning(5, 5));
+    log.pushEvent(compactionCompleted(5, 6));
+
+    expect(log.items()).toEqual([
+      { kind: "compacted", cause: { cause: "pruning", nodes_pruned: 3 }, strategy: "prune" },
+      { kind: "compacted", cause: { cause: "pruning", nodes_pruned: 5 }, strategy: "prune" },
+    ]);
+  });
+
+  it("a size-eviction (OversizedOutput) shadow outside any pass is unchanged -- one item per shadow, never folded", () => {
+    const log = new ChatLog();
+    log.pushEvent(shadowOversizedOutput(0));
+    log.pushEvent(shadowOversizedOutput(1));
+    expect(log.items()).toEqual([
+      { kind: "compacted", cause: { cause: "oversized_output", path: "/tmp/evicted.txt", bytes: 5000, tokens: 900 }, strategy: null },
+      { kind: "compacted", cause: { cause: "oversized_output", path: "/tmp/evicted.txt", bytes: 5000, tokens: 900 }, strategy: null },
+    ]);
+  });
+
+  it("an OversizedOutput shadow arriving WHILE a pass's bracket is open is still not folded into that pass's own item", () => {
+    const log = new ChatLog();
+    log.pushEvent(compactionStarted(0, "prune"));
+    log.pushEvent(shadowPruning(2, 1));
+    log.pushEvent(shadowOversizedOutput(2));
+    log.pushEvent(compactionCompleted(2, 3));
+    expect(log.items()).toEqual([
+      { kind: "compacted", cause: { cause: "pruning", nodes_pruned: 2 }, strategy: "prune" },
+      { kind: "compacted", cause: { cause: "oversized_output", path: "/tmp/evicted.txt", bytes: 5000, tokens: 900 }, strategy: null },
+    ]);
   });
 });
 
@@ -777,10 +879,11 @@ describe("test 8: the JournalEvent census", () => {
   // hidden. compaction-plan.md Task 12 (compaction.md §9.1 item 3) then moves
   // `compaction_started`/`compaction_rejected` from "hidden" to "shown" -- a NINTH and TENTH
   // non-hidden arm, 30 - 10 = 20 hidden (JOURNAL_TABLE's own header comment has the full
-  // accounting for both moves).
-  it("JOURNAL_KINDS has 30 entries and this module's own table matches it exactly, 20 hidden", () => {
-    expect(JOURNAL_KINDS.length).toBe(30);
-    expect(HIDDEN_JOURNAL_COUNT).toBe(20);
+  // accounting for both moves). todo-plan.md Task 1 adds `todo_updated` as an ELEVENTH hidden
+  // entry (`JournalEvent::VARIANTS` 30 -> 31, todo.md §6.2, §7) -- 31 - 10 = 21 hidden, 10 shown.
+  it("JOURNAL_KINDS has 31 entries and this module's own table matches it exactly, 21 hidden", () => {
+    expect(JOURNAL_KINDS.length).toBe(31);
+    expect(HIDDEN_JOURNAL_COUNT).toBe(21);
     expect(SHOWN_JOURNAL_COUNT).toBe(10);
     expect(HIDDEN_JOURNAL_COUNT + SHOWN_JOURNAL_COUNT).toBe(JOURNAL_KINDS.length);
   });

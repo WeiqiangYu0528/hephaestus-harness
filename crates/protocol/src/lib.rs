@@ -121,27 +121,37 @@ pub use view::*;
 /// splits (compaction.md §6.3). One commit, one bump, per §6's "response and capability flip
 /// are meaningless apart" — unlike diffs, whose event half and method half were separable and
 /// paid two bumps.
-pub const PROTOCOL_VERSION: u32 = 13;
+///
+/// 13 -> 14 (todo-plan.md Task 1, docs/design/todo.md §4.2, §7, Global Constraint 17):
+/// `JournalEvent::TodoUpdated` rides the wire inside `EventBody` (`Notification::Event`,
+/// `Request::SubmitTurn`'s log, `stream/event`) the same way `WorkspaceSnapshotted` did at
+/// 10 -> 11, so the event-vocabulary change is itself a protocol change even though neither
+/// `Request` nor `Notification` gains a variant here. One bump, not two — this item adds no
+/// protocol method (todo.md §6.1), unlike diffs, whose event half and method half landed in
+/// separate commits and paid two.
+pub const PROTOCOL_VERSION: u32 = 14;
 
 #[cfg(test)]
 mod tests {
     /// `PROTOCOL_VERSION` is a wire fact, not an implementation detail, but Global Constraint
-    /// 23 (compaction-plan.md) forbids asserting it as a bare literal: five sibling
-    /// capabilities were specified concurrently with this one and land in an endorsed order
-    /// this crate must not encode as arithmetic. `before` is the value this constant carried
-    /// immediately before compaction-plan.md Task 9 landed, captured here in the same commit
+    /// 17 (todo-plan.md) forbids asserting it as a bare literal — the same discipline Global
+    /// Constraint 23 (compaction-plan.md) established for the bump before this one: several
+    /// sibling capabilities are specified concurrently with this one and land in an endorsed
+    /// order this crate must not encode as arithmetic. `before` is the value this constant
+    /// carried immediately before todo-plan.md Task 1 landed, captured here in the same commit
     /// that bumps it — not remembered from an earlier spec — so this test asserts the DELTA
     /// (exactly one bump, for the reasons in `PROTOCOL_VERSION`'s own doc comment) rather than
     /// an absolute post-bump number.
     #[test]
-    fn protocol_version_bumped_by_exactly_one_for_compaction() {
-        let before = 12;
+    fn protocol_version_bumped_by_exactly_one_for_todo() {
+        let before = 13;
         assert_eq!(
             crate::PROTOCOL_VERSION,
             before + 1,
-            "compaction-plan.md Task 9 (docs/design/compaction.md §7) is a single one-bump \
-             commit: the reshaped Request::Compact, Response::Compacted, and the capability \
-             flip are one wire change, not three"
+            "todo-plan.md Task 1 (docs/design/todo.md §7) is a single one-bump commit: \
+             JournalEvent::TodoUpdated rides the wire inside EventBody, and this item adds no \
+             protocol method (todo.md §6.1), so the vocabulary commit is the only one that \
+             changes the wire"
         );
     }
 }

@@ -92,11 +92,15 @@ test.describe("compaction: the automatic pass (Task 14)", () => {
 
       // THE ROW: `strategy=summarize` is this fixture's own outcome (see this file's header
       // doc for why tier 1 alone cannot satisfy the deficit here), carrying the
-      // `tokens_before -> tokens_after` delta `causeText` renders for `Summary` only.
+      // `tokens_before -> tokens_after` delta `causeText` renders for `Summary` only. Defect
+      // fix, 2026-09-02: ONE row per PASS, not one per `Shadow` -- exactly one
+      // `compacted(strategy=summarize)` row exists, and its text is the human wording
+      // (`causeText`), not the old "(summarize)" parenthetical or the raw "->" arrow.
       const summarized = page.locator('[data-chat-kind="compacted"][data-strategy="summarize"]');
+      await expect(summarized).toHaveCount(1);
       await expect(summarized.first()).toBeVisible();
-      await expect(summarized.first()).toContainText("summarize");
-      await expect(summarized.first()).toContainText("->");
+      await expect(summarized.first()).toContainText("summarized by");
+      await expect(summarized.first()).toContainText("→");
       await expect(summarized.first()).toContainText("tokens");
 
       // THE WIRE-SIDE ASSERTION: no `turn/compact` was ever sent -- this pass was the

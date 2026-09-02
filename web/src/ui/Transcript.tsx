@@ -191,13 +191,32 @@ export interface DiffRenderContext {
  * helpers are: no DOM at layer 1 (`vitest.config.ts`'s `environment: "node"` ruling), so the
  * honesty-at-field-granularity rule ("the `compacted` row shows the token delta for `Summary`
  * and no delta for `Pruning`") is asserted directly against this function's OWN output rather
- * than against rendered markup no test in this codebase can produce. */
+ * than against rendered markup no test in this codebase can produce.
+ *
+ * Human wording, no log jargon (defect fix, 2026-09-02): a person reading the transcript never
+ * sees "node(s)" or "shadow" -- those are this crate's own vocabulary for what the EVENT is, not
+ * words a reader of the chat ever typed or would recognize. `pruning` names what happened to the
+ * reader's own tool outputs; `summary` names the model and, when both token counts are on the
+ * wire (today they always are -- `ShadowCause.summary`'s `tokens_before`/`tokens_after` are
+ * plain numbers, never optional -- but the check below is written honestly rather than assumed,
+ * so a future optional pair degrades to the no-delta sentence instead of printing `undefined`),
+ * the before -> after delta, grouped with thousands separators to read at a glance. Mirrors
+ * `crates/tui/src/render.rs`'s `shadow_cause_detail` VERBATIM (same rule in both clients, so
+ * they say the exact same thing) -- `oversized_output` is untouched: the pre-existing,
+ * unrelated mid-turn eviction cause never carried this jargon in the first place. */
 export function causeText(cause: ShadowCause): string {
   switch (cause.cause) {
     case "pruning":
-      return `${cause.nodes_pruned} node(s) pruned`;
-    case "summary":
-      return `summarized by ${cause.model} (${cause.tokens_before} -> ${cause.tokens_after} tokens)`;
+      return `${cause.nodes_pruned} tool output${cause.nodes_pruned === 1 ? "" : "s"} trimmed`;
+    case "summary": {
+      const bothCountsPresent = typeof cause.tokens_before === "number" && typeof cause.tokens_after === "number";
+      if (!bothCountsPresent) {
+        return `summarized by ${cause.model}`;
+      }
+      const before = cause.tokens_before.toLocaleString("en-US");
+      const after = cause.tokens_after.toLocaleString("en-US");
+      return `summarized by ${cause.model} (${before} → ${after} tokens)`;
+    }
     case "oversized_output":
       return `output evicted (${cause.bytes} bytes, ${cause.tokens} tokens) -- saved to ${cause.path}`;
     default:
@@ -307,9 +326,13 @@ function buildRenderers(context: ImageRenderContext, diffContext: DiffRenderCont
       // or "none" for the pre-existing, unrelated `oversized_output` eviction cause (`strategyOf`'s
       // own doc, `projection/chat.ts`) -- a compact, readable divider-style row, matching this
       // component's existing quiet-meta-row idiom (`session_start`/`turn_note`, same `META`
-      // class) rather than inventing a second visual language for one more row kind.
+      // class) rather than inventing a second visual language for one more row kind. The
+      // strategy no longer prints in the visible sentence (defect fix, 2026-09-02: `causeText`
+      // already says what happened in plain words, so a trailing "(prune)"/"(summarize)" was
+      // log-vocabulary redundant with it) -- it stays a `data-strategy` attribute only, for a
+      // test or a stylesheet to key off of.
       <div role="listitem" data-chat-kind="compacted" data-strategy={item.strategy ?? "none"} className={META}>
-        context compacted{item.strategy !== null ? ` (${item.strategy})` : ""} — {sanitize(causeText(item.cause), "strict").text}
+        context compacted — {sanitize(causeText(item.cause), "strict").text}
       </div>
     ),
     // compaction-plan.md Task 12 (compaction.md §9.1 item 3): the quiet, honest in-progress

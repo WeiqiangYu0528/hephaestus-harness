@@ -810,15 +810,45 @@ const CARD_SKIPPED: &str = "⊘";
 /// card itself (the status bar owns the animated spinner; spec §5 (v2)).
 const CARD_RUNNING: &str = "⠋";
 
-/// `ShadowCause` as the compacted notice's parenthetical detail (spec §5 (v2)).
+/// Thousands-grouped decimal rendering for a token count — "1,200", not "1200" (defect fix,
+/// 2026-09-02) — matching `web/src/ui/Transcript.tsx`'s `Intl`-backed `toLocaleString("en-US")`
+/// so the two clients render the exact same digits. No new dependency: digit-by-digit grouping
+/// is a five-line function, not worth a crate (`EXTERNAL["tui"]` stays untouched).
+fn grouped(n: u64) -> String {
+    let digits = n.to_string();
+    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
+    for (i, ch) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+/// `ShadowCause` -> the compacted row's human sentence (defect fix, 2026-09-02: compaction.md
+/// §9.1's row must say what left the model's view in a reader's own words, not this crate's own
+/// log vocabulary — no "node(s)", no "shadow"). `Pruning` names what happened to the reader's
+/// own tool outputs; `Summary` names the model and the before -> after token delta, grouped for
+/// readability. `OversizedOutput` — the pre-existing, unrelated mid-turn eviction cause — keeps
+/// its own pre-existing wording untouched; it was never the jargon this fix is about. Mirrors
+/// `web/src/ui/Transcript.tsx`'s `causeText` VERBATIM, cause for cause, so both clients say the
+/// exact same thing.
 fn shadow_cause_detail(cause: &ShadowCause) -> String {
     match cause {
-        ShadowCause::Pruning { nodes_pruned } => format!("pruned {nodes_pruned} nodes"),
+        ShadowCause::Pruning { nodes_pruned } => format!(
+            "{nodes_pruned} tool output{} trimmed",
+            if *nodes_pruned == 1 { "" } else { "s" }
+        ),
         ShadowCause::Summary {
+            model,
             tokens_before,
             tokens_after,
-            ..
-        } => format!("summarized {tokens_before} → {tokens_after} tokens"),
+        } => format!(
+            "summarized by {model} ({} → {} tokens)",
+            grouped(*tokens_before),
+            grouped(*tokens_after)
+        ),
         ShadowCause::OversizedOutput { path, .. } => format!("oversized output → {path}"),
     }
 }
@@ -1260,8 +1290,12 @@ pub fn render_chat_item(item: &ChatItem, current_session: Option<&str>) -> Vec<L
             format!("session started · {tools} tools"),
             dim(),
         ))],
+        // The strategy no longer prints as a parenthetical here (defect fix, 2026-09-02):
+        // `shadow_cause_detail` already says what happened in plain words, so a trailing
+        // "(prune)"/"(summarize)" was log-vocabulary redundant with it — mirrors
+        // `web/src/ui/Transcript.tsx`'s identical drop of the same parenthetical.
         ChatItem::Compacted { cause } => vec![Line::from(Span::styled(
-            format!("context compacted ({})", shadow_cause_detail(cause)),
+            format!("context compacted — {}", shadow_cause_detail(cause)),
             dim(),
         ))],
         // The honest in-progress state (compaction.md §9.1 item 3, compaction-plan.md
@@ -2813,7 +2847,7 @@ mod tests {
             },
             None,
         ));
-        assert_eq!(text, "context compacted (pruned 4 nodes)");
+        assert_eq!(text, "context compacted — 4 tool outputs trimmed");
 
         let text = block_text(&render_chat_item(
             &crate::chat::ChatItem::TurnNote {
@@ -2823,6 +2857,52 @@ mod tests {
             None,
         ));
         assert_eq!(text, "turn 3 ended: aborted");
+    }
+
+    // Defect fix, 2026-09-02 (compaction.md §9.1 item 4): the compacted row's human wording,
+    // no log jargon — mirrors `web/src/ui/Transcript.tsx`'s `causeText` test suite verbatim.
+    #[test]
+    fn shadow_cause_detail_uses_human_wording_not_log_jargon() {
+        // Singular tool output.
+        assert_eq!(
+            shadow_cause_detail(&ShadowCause::Pruning { nodes_pruned: 1 }),
+            "1 tool output trimmed"
+        );
+        // Plural, and the batch total, not a per-shadow count.
+        assert_eq!(
+            shadow_cause_detail(&ShadowCause::Pruning { nodes_pruned: 9 }),
+            "9 tool outputs trimmed"
+        );
+        assert!(!shadow_cause_detail(&ShadowCause::Pruning { nodes_pruned: 9 }).contains("node"));
+
+        // Summary: model plus the before -> after delta, thousands-grouped.
+        assert_eq!(
+            shadow_cause_detail(&ShadowCause::Summary {
+                model: "claude-x".to_string(),
+                tokens_before: 1200,
+                tokens_after: 400,
+            }),
+            "summarized by claude-x (1,200 → 400 tokens)"
+        );
+
+        // OversizedOutput (pre-existing, unrelated eviction cause) keeps its own wording.
+        assert_eq!(
+            shadow_cause_detail(&ShadowCause::OversizedOutput {
+                path: "/tmp/evicted.txt".to_string(),
+                bytes: 5000,
+                tokens: 900,
+            }),
+            "oversized output → /tmp/evicted.txt"
+        );
+    }
+
+    #[test]
+    fn grouped_inserts_thousands_separators() {
+        assert_eq!(grouped(0), "0");
+        assert_eq!(grouped(9), "9");
+        assert_eq!(grouped(400), "400");
+        assert_eq!(grouped(1200), "1,200");
+        assert_eq!(grouped(1_200_000), "1,200,000");
     }
 
     // --- Compaction (compaction.md §9.1, compaction-plan.md Task 13) ------------------

@@ -13,6 +13,7 @@ use crate::ids::{ObjectId, Seq, SessionId, SteerItemId, StepId, ToolCallId, Turn
 use crate::metrics::MetricSample;
 use crate::surface::{StopReason, SyntheticReason};
 use crate::surface_key::SurfaceRange;
+use crate::todo::TodoItem;
 
 /// Log-only events. Never model-visible; `project()` ignores every one of them.
 #[derive(Clone, PartialEq, Debug, Serialize, Deserialize, TS)]
@@ -285,6 +286,22 @@ pub enum JournalEvent {
         /// How many files the manifest could not carry. `0` unless `truncated`.
         omitted_files: u32,
     },
+
+    /// The todo list as the `todo` tool ACCEPTED it (docs/design/todo.md §4). Appended by
+    /// `core` exactly once per accepted `todo` call, beside that call's `ToolResult`. Never
+    /// model-visible: the model's copy is the `ToolResult` echo (spec §3.2) and, after a
+    /// compaction, the re-injected `UserMessage` (spec §5). A REJECTED call appends no
+    /// `TodoUpdated`, which is what makes "the newest one" mean "the newest accepted list"
+    /// without re-running validation.
+    TodoUpdated {
+        /// The tool call that wrote this list. Ties the mirror to its own `ToolCallDispatched`
+        /// and `ToolResult`; the envelope `Seq` supplies the ordering.
+        call: ToolCallId,
+        /// The accepted list, in submitted order. `Vec`, never a map — order is identity
+        /// (spec §2.1) and CLAUDE.md's determinism rule forbids the alternative. An empty
+        /// `Vec` is a real value: the model clearing its plan.
+        todos: Vec<TodoItem>,
+    },
 }
 
 impl JournalEvent {
@@ -295,7 +312,9 @@ impl JournalEvent {
     /// silent drift here.
     ///
     /// 29 -> 30 (diffs-plan.md Task 6, docs/design/diffs.md §4.2, §7): `WorkspaceSnapshotted`.
-    pub const VARIANTS: usize = 30;
+    ///
+    /// 30 -> 31 (todo-plan.md Task 1, docs/design/todo.md §4.2, §7): `TodoUpdated`.
+    pub const VARIANTS: usize = 31;
 
     /// The wire discriminant of every member, in declaration order — mirrors
     /// `SurfaceEvent::NAMES`. `JournalEvent` had `kind()` and a census
@@ -333,6 +352,7 @@ impl JournalEvent {
         "child_spawned",
         "child_settled",
         "workspace_snapshotted",
+        "todo_updated",
     ];
 
     /// Stable string for the SQLite `kind` column. Exhaustive match, no `_` arm.
@@ -368,6 +388,7 @@ impl JournalEvent {
             JournalEvent::ChildSpawned { .. } => "child_spawned",
             JournalEvent::ChildSettled { .. } => "child_settled",
             JournalEvent::WorkspaceSnapshotted { .. } => "workspace_snapshotted",
+            JournalEvent::TodoUpdated { .. } => "todo_updated",
         }
     }
 
@@ -697,6 +718,7 @@ mod tests {
     use crate::metrics::{CacheBreakReason, LatencyPhase};
     use crate::projection::project;
     use crate::surface::SyntheticReason;
+    use crate::todo::{TodoItem, TodoStatus};
 
     fn sample_harness_error() -> HarnessError {
         HarnessError {
@@ -859,16 +881,117 @@ mod tests {
                 truncated: false,
                 omitted_files: 0,
             },
+            JournalEvent::TodoUpdated {
+                call: ToolCallId::new("t1"),
+                todos: vec![TodoItem {
+                    content: "run the tests".to_string(),
+                    status: TodoStatus::Pending,
+                }],
+            },
         ]
     }
 
     #[test]
     fn every_journal_variant_round_trips() {
         let events = all_variants();
-        assert_eq!(events.len(), 30, "JournalEvent has 30 variants");
+        assert_eq!(events.len(), 31, "JournalEvent has 31 variants");
         let json = serde_json::to_string(&events).unwrap();
         let round_tripped: Vec<JournalEvent> = serde_json::from_str(&json).unwrap();
         assert_eq!(round_tripped, events);
+    }
+
+    /// todo-plan.md Task 1 (docs/design/todo.md §4.2): `TodoUpdated` round-trips carrying an
+    /// empty list, a one-item list, and one item per `TodoStatus` variant.
+    #[test]
+    fn todo_updated_round_trips_every_shape() {
+        let cases: Vec<Vec<TodoItem>> = vec![
+            vec![],
+            vec![TodoItem {
+                content: "one thing".to_string(),
+                status: TodoStatus::Pending,
+            }],
+            vec![
+                TodoItem {
+                    content: "a".to_string(),
+                    status: TodoStatus::Pending,
+                },
+                TodoItem {
+                    content: "b".to_string(),
+                    status: TodoStatus::InProgress,
+                },
+                TodoItem {
+                    content: "c".to_string(),
+                    status: TodoStatus::Completed,
+                },
+                TodoItem {
+                    content: "d".to_string(),
+                    status: TodoStatus::Cancelled,
+                },
+            ],
+        ];
+        for todos in cases {
+            let event = JournalEvent::TodoUpdated {
+                call: ToolCallId::new("c1"),
+                todos: todos.clone(),
+            };
+            let json = serde_json::to_string(&event).unwrap();
+            let round_tripped: JournalEvent = serde_json::from_str(&json).unwrap();
+            assert_eq!(round_tripped, event, "todos {todos:?} did not round-trip");
+        }
+    }
+
+    /// docs/design/todo.md §4.1's claim, as a test (Global Constraint 7,
+    /// docs/plans/todo-plan.md): `project()` ignores every `JournalEvent`, `TodoUpdated`
+    /// included. A `ModelContext` built over a log containing one is identical to one built
+    /// without it.
+    #[test]
+    fn project_ignores_todo_updated() {
+        let mut with_mirror = EventLog::new(SessionId::new("s1"));
+        let mut without_mirror = EventLog::new(SessionId::new("s1"));
+
+        for log in [&mut with_mirror, &mut without_mirror] {
+            log.append(
+                Timestamp(0),
+                crate::event::EventBody::Journal(JournalEvent::TurnStarted {
+                    turn: TurnId(1),
+                    trigger: TurnTrigger::UserInput,
+                }),
+            )
+            .unwrap();
+        }
+
+        with_mirror
+            .append(
+                Timestamp(42),
+                crate::event::EventBody::Journal(JournalEvent::TodoUpdated {
+                    call: ToolCallId::new("c1"),
+                    todos: vec![TodoItem {
+                        content: "a".to_string(),
+                        status: TodoStatus::Pending,
+                    }],
+                }),
+            )
+            .unwrap();
+
+        assert_eq!(project(&with_mirror), project(&without_mirror));
+    }
+
+    /// todo-plan.md Task 1: `EventLog::append` accepts `TodoUpdated` with no new `AppendError`
+    /// arm — a journal event carries no log-relative invariant beyond opening a call
+    /// (`EventLog::validate_journal`'s own doc), and this variant opens none.
+    #[test]
+    fn append_accepts_todo_updated() {
+        let mut log = EventLog::new(SessionId::new("s1"));
+        let seq = log
+            .append(
+                Timestamp(0),
+                crate::event::EventBody::Journal(JournalEvent::TodoUpdated {
+                    call: ToolCallId::new("c1"),
+                    todos: vec![],
+                }),
+            )
+            .unwrap();
+        assert_eq!(seq, Seq::ZERO);
     }
 
     /// diffs-plan.md Task 6: `WorkspaceSnapshotted` round-trips carrying every `VcsStatus`

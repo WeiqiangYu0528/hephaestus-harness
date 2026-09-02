@@ -321,6 +321,10 @@ function strategyOf(cause: ShadowCause): CompactionStrategy | null {
 // `"compacting"` placeholder, never pushes a new item -- the same "mutates but never pushes"
 // shape `tool_call_dispatched` already has). 30 - 10 = 20 hidden, 10 shown -- both counts change
 // this time, unlike `WorkspaceSnapshotted`'s coincidental wash.
+//
+// todo-plan.md Task 1 (docs/design/todo.md §6.2, §7): `todo_updated` is an ELEVENTH hidden
+// entry (`JournalEvent::VARIANTS` 30 -> 31) -- the transcript already shows the tool card for
+// the `todo` call, so a second item would render the list twice. 31 - 10 = 21 hidden, 10 shown.
 // ---------------------------------------------------------------------------------------
 
 const JOURNAL_TABLE: { readonly [K in JournalEvent["type"]]: "hidden" | "shown" } = {
@@ -360,6 +364,12 @@ const JOURNAL_TABLE: { readonly [K in JournalEvent["type"]]: "hidden" | "shown" 
   child_spawned: "hidden",
   child_settled: "hidden",
   workspace_snapshotted: "shown",
+  // todo-plan.md Task 1 (docs/design/todo.md §6.2): the transcript already shows the tool
+  // card for the `todo` call itself, so a second item here would render the list twice.
+  // Hidden, the same "mutates but never pushes" shape `tool_call_dispatched` has -- it gets
+  // its own `case` below (not the shared fallthrough) purely to carry that comment beside the
+  // Rust side's identical reasoning, not because it pushes anything.
+  todo_updated: "hidden",
 };
 census(JOURNAL_TABLE, JOURNAL_KINDS, "chat.ts JOURNAL_TABLE");
 
@@ -412,6 +422,23 @@ export class ChatLog {
    * through this whole file, e.g. `findStreaming`'s own comment) -- linear scan is fine at the
    * scale of concurrently open tool calls. */
   private dispatchedAt: Array<{ readonly call: ToolCallId; readonly at: Timestamp }> = [];
+
+  /** Whether a `CompactionStarted` ... `CompactionCompleted`/`CompactionRejected` bracket is
+   * currently open (defect fix, 2026-09-02, compaction.md §5.2's bracket invariant carried into
+   * the projection). While `true`, every `Shadow` whose cause is `Pruning` or `Summary` folds
+   * into the ONE `compacted` item this pass is building (`openCompactedIndex`) instead of
+   * pushing a new item per shadow -- a prune pass that supersedes nine tool outputs must render
+   * ONE row, not nine identical ones, since every `Shadow` in the batch carries the SAME batch
+   * total (`ShadowCause.Pruning`'s own doc). Set `true` by `compaction_started`, `false` by
+   * `compaction_completed`/`compaction_rejected` -- mirrors `crates/tui/src/chat.rs`'s
+   * `compaction_pass_open`. */
+  private compactionPassOpen = false;
+
+  /** Index into `itemsArr` of the currently-forming `compacted` item for the open pass, or
+   * `null` before the pass's first foldable `Shadow` (or when no pass is open). Reset to `null`
+   * on every bracket open/close so a stale index is never read across passes -- mirrors
+   * `crates/tui/src/chat.rs`'s `open_compacted_index`. */
+  private openCompactedIndex: number | null = null;
 
   items(): readonly ChatItem[] {
     return this.itemsArr;
@@ -752,11 +779,38 @@ export class ChatLog {
       case "tool_result":
         this.resolveTool(surface, at);
         return;
-      case "shadow":
+      case "shadow": {
         // `Shadow` is how anything leaves the model's view -- rendered as a one-line notice,
         // never a silent disappearance; the shadowed item stays exactly where it was.
-        this.push({ kind: "compacted", cause: surface.cause, strategy: strategyOf(surface.cause) });
+        //
+        // Defect fix, 2026-09-02 (compaction.md §5.2's bracket invariant): a compaction pass
+        // that supersedes N tool outputs appends N `Shadow` events, each carrying the SAME
+        // batch-total `nodes_pruned` (`ShadowCause.Pruning`'s own doc) -- pushing one item per
+        // shadow rendered N identical "context compacted" rows for what a person experiences as
+        // ONE pass. While a bracket is open (`compactionPassOpen`), a `Pruning`/`Summary` shadow
+        // folds into the ONE `compacted` item already open for this pass instead of pushing a
+        // new one -- the first such shadow creates it (`push`, then remember its index), every
+        // later one in the SAME pass overwrites it in place with the freshest cause (identical
+        // in practice for `Pruning`, since every shadow in the batch already carries the same
+        // total; a real update for `Summary`, whose one shadow is also its last). A `Shadow`
+        // with no open pass -- a historical log replayed with no bracket in view -- and
+        // `ShadowCause.OversizedOutput` (mid-turn eviction, unrelated to compaction, never
+        // brackets one) both keep the old one-item-per-shadow behavior, untouched.
+        const cause = surface.cause;
+        const foldable = cause.cause === "pruning" || cause.cause === "summary";
+        if (this.compactionPassOpen && foldable) {
+          const openItem = this.openCompactedIndex !== null ? this.itemsArr[this.openCompactedIndex] : undefined;
+          if (this.openCompactedIndex !== null && openItem?.kind === "compacted") {
+            this.itemsArr[this.openCompactedIndex] = { kind: "compacted", cause, strategy: strategyOf(cause) };
+          } else {
+            this.push({ kind: "compacted", cause, strategy: strategyOf(cause) });
+            this.openCompactedIndex = this.itemsArr.length - 1;
+          }
+          return;
+        }
+        this.push({ kind: "compacted", cause, strategy: strategyOf(cause) });
         return;
+      }
     }
     // No `default` arm here (Task 11's own "Done" criterion) -- every case above returns, so
     // `surface` narrows to `never`
@@ -837,12 +891,22 @@ export class ChatLog {
       case "tool_call_dispatched":
         this.dispatchedAt.push({ call: journal.call, at });
         return;
+      // todo-plan.md Task 1 (docs/design/todo.md §6.2): a named no-op, beside
+      // `tool_call_dispatched` above -- the transcript already shows the tool card for the
+      // `todo` call itself, so a second item here would render the list twice. The web panel
+      // (Task 7) reads the mirror straight off the event stream instead of a `ChatItem`.
+      case "todo_updated":
+        return;
       // compaction-plan.md Task 12 (compaction.md §9.1 item 3): the bracket's OPENER pushes the
       // "compacting" placeholder -- derived from events already on the wire, zero protocol cost,
       // "no lying spinner" (t3code's own ruling, `ChatItem`'s own `"compacting"` doc). At most
       // one is ever outstanding (`findCompacting`'s own doc: one dispatch thread, one pass at a
       // time).
       case "compaction_started":
+        // Opens the fold bracket (defect fix, 2026-09-02): every foldable `Shadow` this pass
+        // appends will land in ONE `compacted` item, built fresh starting from `null` here.
+        this.compactionPassOpen = true;
+        this.openCompactedIndex = null;
         this.push({ kind: "compacting" });
         return;
       // The bracket's SUCCESS terminator: removes the placeholder. Pushes nothing itself -- the
@@ -854,6 +918,11 @@ export class ChatLog {
       // no NEW item is ever pushed for it, the same "mutates but never pushes" shape
       // `tool_call_dispatched` has.
       case "compaction_completed":
+        // Closes the fold bracket (defect fix, 2026-09-02): the pass's `compacted` item(s) --
+        // exactly one per foldable cause it produced -- are already on screen; this only clears
+        // the "compacting" placeholder and stops folding into that item.
+        this.compactionPassOpen = false;
+        this.openCompactedIndex = null;
         this.removeCompacting();
         return;
       // The bracket's FAILURE terminator: removes the placeholder AND pushes a warning naming
@@ -862,6 +931,11 @@ export class ChatLog {
       // watching the transcript sees why the pass did not land rather than a placeholder that
       // simply vanishes.
       case "compaction_rejected":
+        // Closes the fold bracket, same as `compaction_completed` above (defect fix,
+        // 2026-09-02) -- a rejected pass may still have folded prior shadows into one item
+        // (e.g. tier 1 pruned before tier 2's summary was rejected); that item is left as is.
+        this.compactionPassOpen = false;
+        this.openCompactedIndex = null;
         this.removeCompacting();
         this.push({ kind: "warning", text: `compaction rejected: ${journal.reason}` });
         return;

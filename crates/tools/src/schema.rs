@@ -52,6 +52,19 @@ pub fn string_enum(description: &str, variants: &[&str]) -> Value {
     json!({ "type": "string", "description": description, "enum": variants })
 }
 
+/// An array-typed property whose elements each follow `items` (e.g. `todo`'s `todos`, an array
+/// of `{ content, status }` objects — docs/design/todo.md §2.1). `items` is itself built from
+/// this module's own primitives, so an array of objects is `array(desc, object(...))`.
+///
+/// `#[allow(dead_code)]`: its only non-test caller, `Todo::input_schema`, is reachable only
+/// through a `Todo` no non-test code constructs yet — todo-plan.md Task 3 appends `Todo` to
+/// `catalog()`, which is what makes this live. Exercised directly by this module's own tests
+/// today.
+#[allow(dead_code)]
+pub fn array(description: &str, items: Value) -> Value {
+    json!({ "type": "array", "description": description, "items": items })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -91,5 +104,35 @@ mod tests {
     fn required_may_be_empty() {
         let schema = object(&[("path", string("a path"))], &[]);
         assert_eq!(schema["required"], Value::Array(vec![]));
+    }
+
+    #[test]
+    fn array_wraps_items_with_type_and_description() {
+        let schema = array("a list of paths", string("one path"));
+        assert_eq!(schema["type"], Value::String("array".to_string()));
+        assert_eq!(
+            schema["description"],
+            Value::String("a list of paths".to_string())
+        );
+        assert_eq!(schema["items"], string("one path"));
+    }
+
+    #[test]
+    fn array_of_objects_serializes_deterministically_across_calls() {
+        let build = || {
+            array(
+                "todos",
+                object(
+                    &[
+                        ("content", string("text")),
+                        ("status", string_enum("state", &["a", "b"])),
+                    ],
+                    &["content", "status"],
+                ),
+            )
+        };
+        let a = serde_json::to_string(&build()).unwrap();
+        let b = serde_json::to_string(&build()).unwrap();
+        assert_eq!(a, b);
     }
 }

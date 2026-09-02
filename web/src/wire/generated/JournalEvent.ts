@@ -20,6 +20,7 @@ import type { StepId } from "./StepId";
 import type { StopReason } from "./StopReason";
 import type { SurfaceRange } from "./SurfaceRange";
 import type { SyntheticReason } from "./SyntheticReason";
+import type { TodoItem } from "./TodoItem";
 import type { ToolCallId } from "./ToolCallId";
 import type { TurnEndReason } from "./TurnEndReason";
 import type { TurnId } from "./TurnId";
@@ -320,4 +321,15 @@ truncated: boolean,
 /**
  * How many files the manifest could not carry. `0` unless `truncated`.
  */
-omitted_files: number, };
+omitted_files: number, } | { "type": "todo_updated", 
+/**
+ * The tool call that wrote this list. Ties the mirror to its own `ToolCallDispatched`
+ * and `ToolResult`; the envelope `Seq` supplies the ordering.
+ */
+call: ToolCallId, 
+/**
+ * The accepted list, in submitted order. `Vec`, never a map — order is identity
+ * (spec §2.1) and CLAUDE.md's determinism rule forbids the alternative. An empty
+ * `Vec` is a real value: the model clearing its plan.
+ */
+todos: Array<TodoItem>, };

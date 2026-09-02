@@ -19,6 +19,7 @@ pub mod projection;
 pub mod storage;
 pub mod surface;
 pub mod surface_key;
+pub mod todo;
 pub mod validate;
 
 pub use content::*;
@@ -32,6 +33,7 @@ pub use projection::*;
 pub use storage::*;
 pub use surface::*;
 pub use surface_key::*;
+pub use todo::*;
 pub use validate::*;
 
 /// Bumped on ANY change to the event vocabulary. Pre-1.0 there are no migrations: a session
@@ -54,4 +56,11 @@ pub use validate::*;
 /// types, but a pre-existing session's own header names schema 2 and is rejected outright on
 /// `session/resume` regardless — every local session becomes unresumable, the known,
 /// documented cost of this bump (diffs.md §7).
-pub const SCHEMA_VERSION: u32 = 3;
+///
+/// 3 -> 4: `JournalEvent::TodoUpdated`, plus its supporting vocabulary `TodoItem`/`TodoStatus`
+/// (docs/design/todo.md §4.2, §7; todo-plan.md Task 1, Global Constraint 16 — alone at its
+/// position, not batched with anything). Purely additive (one new variant), so a v3 body still
+/// decodes fine under v4 types, but a pre-existing session's own header names schema 3 and is
+/// rejected outright on `session/resume` regardless — every local session becomes unresumable,
+/// the known, documented cost of this bump (todo.md §7).
+pub const SCHEMA_VERSION: u32 = 4;
