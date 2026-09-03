@@ -34,13 +34,16 @@ export function EmptyState({ notice, compact = false, onCheckAgain }: EmptyState
       data-testid="empty-state"
       className={compact ? "shrink-0 border-b border-rule bg-surface-page px-8 py-4" : "flex flex-1 items-center justify-center px-8"}
     >
-      {/* The redesign's callout grammar (the ONE place the 3px accent left edge is allowed):
-          a raised, ruled card whose left edge carries the full-strength accent -- these
-          sentences are exactly the notices that grammar exists for. Left-aligned: an edge-ruled
-          callout reads from its rule, so the old centered layout goes with the old styling. */}
+      {/* The callout grammar: a raised, ruled card whose left edge carries a full-strength
+          role colour -- these sentences are exactly the notices that grammar exists for.
+          ui-product-pass.md U2 makes that edge `--steel`, not heat: an honest-empty notice
+          ("no provider is configured") states WHERE this client stands, and the plan's rule
+          keeps heat for what is happening. The one control inside it -- "Check again", a real
+          action -- is what takes the heat, on hover. Left-aligned: an edge-ruled callout reads
+          from its rule. */}
       <div
         className={
-          "rounded-card border border-rule border-l-[3px] border-l-accent bg-surface-card px-4 py-3 text-left " +
+          "rounded-card border border-rule border-l-[3px] border-l-steel bg-surface-card px-4 py-3 text-left " +
           (compact ? "mx-auto max-w-2xl" : "max-w-md")
         }
       >
@@ -49,7 +52,7 @@ export function EmptyState({ notice, compact = false, onCheckAgain }: EmptyState
           <button
             type="button"
             onClick={onCheckAgain}
-            className="mt-3 rounded-control border border-rule-strong px-2 py-1 font-label text-xs tracking-wide text-body uppercase transition-colors duration-(--dur-fast) ease-(--ease) hover:border-accent hover:text-strong"
+            className="mt-3 rounded-control border border-rule-strong px-2 py-1 font-label text-xs tracking-wide text-body uppercase transition-colors duration-(--dur-fast) ease-(--ease) hover:border-heat hover:text-strong"
           >
             Check again
           </button>

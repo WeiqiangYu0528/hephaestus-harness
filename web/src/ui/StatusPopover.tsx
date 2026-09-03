@@ -47,11 +47,17 @@ export function StatusPopover({ connected, onClose }: StatusPopoverProps): React
   }
   const facts = statusFacts(connected);
   return (
-    // A floating panel with NO shadow (elevation is the 1px rule -- Claude Dark reserves its one
-    // shadow for a toast, and Classical's elevation "is a whisper"): the strong rule plus an
-    // OPAQUE fill do the lifting. `bg-surface-page`, not `bg-surface-card`, deliberately --
-    // the light twin's `--surface-card` is transparent, and a see-through floating panel over
-    // the transcript would be illegible in exactly one theme.
+    // A floating panel with NO shadow (elevation IS the 1px rule, never a shadow): the strong
+    // rule plus an opaque fill do the lifting. `bg-surface-page`, not `bg-surface-card`, per
+    // `ui/README.md`'s standing convention for floating panels -- the page surface reads as the
+    // more neutral base under a panel hanging over the transcript, and it avoids a card outline
+    // nested inside a card outline.
+    //
+    // ui-product-pass.md U2: every micro-label below moved from `--text-muted` to `--text-body`.
+    // U3's contrast finding is that the light twin renders `--text-muted` on `--surface-page` at
+    // about 4.0:1 -- under AA for the 11-12px mono figures this panel is almost entirely made of.
+    // The palette is binding, so the fix is where the muted ink is spent, not the token; quiet
+    // here comes from size, tracking and the mono face.
     <div
       role="dialog"
       aria-label="status"
@@ -69,7 +75,7 @@ export function StatusPopover({ connected, onClose }: StatusPopoverProps): React
           // subset chunk for a glyph outside its base range, `tests/e2e/reconnect.spec.ts`'s
           // real `context.setOffline` window caught exactly this for `Transcript.tsx`'s own
           // `⚠`/`✕`).
-          className="rounded-chip px-1.5 font-label text-muted transition-colors duration-[var(--dur-fast)] ease-[var(--ease)] hover:bg-surface-well hover:text-body"
+          className="rounded-chip px-1.5 font-label text-body transition-colors duration-[var(--dur-fast)] ease-[var(--ease)] hover:bg-surface-well hover:text-body"
         >
           ✕
         </button>
@@ -77,16 +83,16 @@ export function StatusPopover({ connected, onClose }: StatusPopoverProps): React
       {/* Mono micro-labels for the keys, mono data values in body ink (the design grammar's
           "data values in `--font-label`"). */}
       <dl className="grid grid-cols-[auto_1fr] gap-x-3 gap-y-1">
-        <dt className="font-label text-[11px] tracking-[0.05em] text-muted uppercase">protocol</dt>
+        <dt className="font-label text-[11px] tracking-[0.05em] text-body uppercase">protocol</dt>
         <dd className="font-label text-body">{facts.protocolVersion}</dd>
-        <dt className="font-label text-[11px] tracking-[0.05em] text-muted uppercase">schema</dt>
+        <dt className="font-label text-[11px] tracking-[0.05em] text-body uppercase">schema</dt>
         <dd className="font-label text-body">{facts.schemaVersion}</dd>
-        <dt className="font-label text-[11px] tracking-[0.05em] text-muted uppercase">server</dt>
+        <dt className="font-label text-[11px] tracking-[0.05em] text-body uppercase">server</dt>
         <dd className="font-label text-body">{facts.serverVersion}</dd>
-        <dt className="font-label text-[11px] tracking-[0.05em] text-muted uppercase">workspace</dt>
+        <dt className="font-label text-[11px] tracking-[0.05em] text-body uppercase">workspace</dt>
         <dd className="truncate font-label text-body">{facts.workspace ?? "(none)"}</dd>
       </dl>
-      <p className="mt-3 mb-1 font-label text-[11px] tracking-[0.09em] text-muted uppercase">capabilities served</p>
+      <p className="mt-3 mb-1 font-label text-[11px] tracking-[0.09em] text-body uppercase">capabilities served</p>
       <ul aria-label="capabilities served" role="list" className="flex flex-wrap gap-1.5">
         {facts.served.map((c) => (
           // State-is-tint: tint fill, FULL-strength `--good` border (the grammar's own rule --
@@ -96,10 +102,10 @@ export function StatusPopover({ connected, onClose }: StatusPopoverProps): React
           </li>
         ))}
       </ul>
-      <p className="mt-3 mb-1 font-label text-[11px] tracking-[0.09em] text-muted uppercase">not yet served</p>
+      <p className="mt-3 mb-1 font-label text-[11px] tracking-[0.09em] text-body uppercase">not yet served</p>
       <ul aria-label="capabilities not yet served" role="list" className="flex flex-wrap gap-1.5">
         {facts.notYetServed.map((c) => (
-          <li key={c} data-capability={c} data-capability-served="false" className="rounded-chip border border-rule bg-surface-well px-1.5 py-0.5 font-label text-xs text-muted">
+          <li key={c} data-capability={c} data-capability-served="false" className="rounded-chip border border-rule bg-surface-well px-1.5 py-0.5 font-label text-xs text-body">
             {c}
           </li>
         ))}

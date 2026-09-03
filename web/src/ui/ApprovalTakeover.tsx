@@ -59,7 +59,7 @@ export function ApprovalPanel({
       {/* The armed state's eyebrow: a mono uppercase micro-label in the one attention colour
           (the redesign's grammar puts alert labels in `--font-label`, not the display serif --
           uppercase belongs to mono micro-labels only). */}
-      <h2 data-approval-title="true" className="font-label text-xs tracking-[0.08em] text-accent uppercase">
+      <h2 data-approval-title="true" className="font-label text-xs tracking-[0.08em] text-heat uppercase">
         approval required{queuedCount > 0 ? ` (+${queuedCount} queued)` : ""}
       </h2>
       {/* 1. The tool name, prominent -- it is what tells a reader which argument matters. */}
@@ -96,7 +96,7 @@ export function ApprovalPanel({
         {summary} <em>({policy})</em>
       </p>
       {/* 4. The call id, dim -- a correlation handle and nothing more. */}
-      <p data-approval-role="call-id" className="mt-0.5 font-label text-xs text-muted">
+      <p data-approval-role="call-id" className="mt-0.5 font-label text-xs text-body opacity-90">
         <small>{callId}</small>
       </p>
     </>
@@ -174,10 +174,13 @@ export function ApprovalTakeover({ pending, queuedCount, onDecide }: ApprovalTak
       aria-modal="true"
       aria-label="approval required"
       data-approval-open="true"
-      // The armed grammar, made MORE legible than the old amber top rule: state-is-tint -- the
-      // whole takeover sits on the accent tint behind a full-strength accent top border, so
-      // "the harness is waiting on YOU" reads as a colour field in both themes, not a hairline.
-      className="border-t border-accent bg-tint-accent p-4"
+      // THE ARMED STATE, as a colour field rather than a hairline: the whole takeover sits on
+      // `--tint-heat` behind a full-strength `--heat` top border, so "the harness is waiting on
+      // YOU" is visible in peripheral vision in both themes. ui-product-pass.md U2 names the
+      // token directly (`--heat`) instead of through the `--accent` alias, because this is
+      // precisely what the plan's heat rule licenses: an approval is the one thing the human must
+      // DO. Same pixels, honest name.
+      className="border-t-2 border-heat bg-tint-heat p-4"
     >
       <ApprovalPanel
         toolName={toolName.text}
@@ -209,7 +212,7 @@ export function ApprovalTakeover({ pending, queuedCount, onDecide }: ApprovalTak
         <button
           type="button"
           onClick={() => onDecide("allow_always")}
-          className="rounded-control border border-rule-strong px-3 py-1.5 text-sm font-medium text-accent transition-colors duration-(--dur-fast) ease-(--ease) hover:border-accent"
+          className="rounded-control border border-rule-strong px-3 py-1.5 text-sm font-medium text-heat transition-colors duration-(--dur-fast) ease-(--ease) hover:border-heat"
         >
           A — allow always
         </button>

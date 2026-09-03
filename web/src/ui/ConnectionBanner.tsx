@@ -35,17 +35,18 @@ export function ConnectionBanner({ status, onRetry }: ConnectionBannerProps): Re
     // render `role="status"` for their own, unrelated reasons -- `reconnect.spec.ts` needs a
     // selector that names THIS banner specifically, without depending on its rendered sentence
     // text (Constraint 23 mechanism 3: target roles/data attributes, never scrape copy).
-    // T2 restyle: the callout grammar -- a 3px left edge on `bg-surface-card`, the ONE place the
-    // accent left edge is allowed (Claude Dark's rule: it belongs to callouts/notices and
-    // nothing else). The terminal state swaps the whole register to `--bad` (edge + ink, never a
-    // solid fill -- the light twin's `--bad` is stroke/text only by the plan table).
+    // The callout grammar: a 3px left edge on `bg-surface-card`, the register reserved for
+    // notices. A reconnect is something HAPPENING, which is exactly what the plan's heat rule
+    // spends `--heat` on -- named directly here rather than through the `--accent` alias
+    // (ui-product-pass.md U2). The terminal state swaps the whole register to `--bad` (edge +
+    // ink, never a solid fill).
     <div
       role="status"
       aria-live="polite"
       data-testid="connection-banner"
       className={
         "flex items-center gap-3 border-b border-l-[3px] border-rule bg-surface-card px-4 py-2 text-sm " +
-        (severe ? "border-l-bad text-bad" : "border-l-accent text-body")
+        (severe ? "border-l-bad text-bad" : "border-l-heat text-body")
       }
     >
       <span className="flex-1">{content.sentence}</span>

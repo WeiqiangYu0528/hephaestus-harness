@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import { cwdBasename, isChildSession, relativeTime, sidebarHandlers, sidebarRowFields, sortSessionsForDisplay, visibleSessions } from "./Sidebar";
+import { cwdBasename, isChildSession, relativeTime, seqSpanFor, sidebarHandlers, sidebarRowFields, sortSessionsForDisplay, visibleSessions } from "./Sidebar";
 import type { SessionId } from "../wire/generated/SessionId";
 import type { SessionSummary } from "../wire/generated/SessionSummary";
 
@@ -53,9 +53,30 @@ describe("cwdBasename (overlay.rs:750-757, ported)", () => {
   });
 });
 
+describe("seqSpanFor (ui-product-pass.md U2: the ledger's own `seq a-b` span)", () => {
+  it("spans Seq 0 through next_seq - 1 -- the log's first sequence number is Seq::ZERO", () => {
+    expect(seqSpanFor(1)).toBe("0\u20130");
+    expect(seqSpanFor(12)).toBe("0\u201311");
+  });
+
+  it("groups thousands the way the plan's own sketch writes them, with no locale dependence", () => {
+    expect(seqSpanFor(1_205)).toBe("0\u20131,204");
+    expect(seqSpanFor(1_000_001)).toBe("0\u20131,000,000");
+  });
+
+  it("an empty log has NO span -- never a fabricated `0-(-1)` range", () => {
+    expect(seqSpanFor(0)).toBeNull();
+  });
+
+  it("refuses a negative or non-finite next_seq rather than rendering nonsense", () => {
+    expect(seqSpanFor(-1)).toBeNull();
+    expect(seqSpanFor(Number.NaN)).toBeNull();
+  });
+});
+
 describe("sidebarRowFields -- set equality against SessionSummary (Task 15 test 1)", () => {
   it("every rendered fact traces back to a SessionSummary field, nothing invented", () => {
-    const s = summary({ last_turn: 3 as never, closed: false });
+    const s = summary({ last_turn: 3 as never, closed: false, next_seq: 9 as never, model: "sonnet" });
     const fields = sidebarRowFields(s, 10_000);
     expect(fields).toEqual({
       relativeTime: relativeTime(10_000, s.updated_at),
@@ -63,11 +84,24 @@ describe("sidebarRowFields -- set equality against SessionSummary (Task 15 test 
       cwd: cwdBasename(s.cwd),
       shortId: s.id.slice(0, 8),
       closed: false,
+      seqSpan: seqSpanFor(s.next_seq),
+      model: "sonnet",
       parentShortId: null,
     });
-    // Set-equality over the KEYS: exactly these six, nothing else (subagents-plan.md Task 10
-    // added `parentShortId`).
-    expect(Object.keys(fields).sort()).toEqual(["closed", "cwd", "parentShortId", "relativeTime", "shortId", "turns"].sort());
+    // Set-equality over the KEYS: exactly these eight, nothing else (subagents-plan.md Task 10
+    // added `parentShortId`; ui-product-pass.md U2 added `seqSpan` and `model` for the ledger
+    // row the plan's Layout section specifies).
+    expect(Object.keys(fields).sort()).toEqual(
+      ["closed", "cwd", "model", "parentShortId", "relativeTime", "seqSpan", "shortId", "turns"].sort(),
+    );
+  });
+
+  it("the model is SessionSummary.model verbatim -- never re-derived or prettified", () => {
+    expect(sidebarRowFields(summary({ model: "qwen3.8:27b-mlx" }), 0).model).toBe("qwen3.8:27b-mlx");
+  });
+
+  it("a session with an empty log carries a null span, not a range", () => {
+    expect(sidebarRowFields(summary({ next_seq: 0 as never }), 0).seqSpan).toBeNull();
   });
 
   it("a child session's parentShortId is its parent's short id (subagents.md §10.1 item 4)", () => {

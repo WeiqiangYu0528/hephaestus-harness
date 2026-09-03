@@ -64,8 +64,8 @@ export function cwdBasename(cwd: string): string {
 
 /** Every fact a row renders, and NOTHING else -- the set-equality this task's own test (1)
  * checks against: every value here traces back to a `SessionSummary` field (`relativeTime`/
- * `turns`/`cwdShort`/`shortId`/`closed`), and there is no sixth field a mutation could sneak in
- * without this type itself growing to declare it. `overlay.rs:762-780`'s `row_text`, ported as
+ * `turns`/`cwdShort`/`shortId`/`closed`/`seqSpan`/`model`), and there is no further field a
+ * mutation could sneak in without this type itself growing to declare it. `overlay.rs:762-780`'s `row_text`, ported as
  * structured data rather than a pre-formatted string, so `Sidebar.test.ts` can assert on each
  * fact independently instead of parsing a rendered line back apart. */
 export interface SidebarRowFields {
@@ -74,6 +74,19 @@ export interface SidebarRowFields {
   readonly cwd: string;
   readonly shortId: string;
   readonly closed: boolean;
+  /** ui-product-pass.md U2 (the Layout section's own sidebar line: "name, `seq 0-1,204`, turn
+   * count, model chip"): the span of `Seq` numbers this session's log actually covers, rendered
+   * as `a-b`, or `null` for a session whose log is still empty. Traces to `SessionSummary`'s
+   * `next_seq` alone -- see {@link seqSpanFor} for why that one field is enough and what the
+   * `null` means. This is the LEDGER half of the plan's two signature elements: the transcript's
+   * seq rail shows one session's events one by one, and this shows every session's extent at a
+   * glance, both off the same `Seq` the event log is actually keyed by. */
+  readonly seqSpan: string | null;
+  /** `SessionSummary.model` verbatim -- the model this session STARTED with (the wire field's own
+   * words), which is also the only model it will ever run: a session's model is fixed, and
+   * switching creates a new session (`ui/ModelChip.tsx`'s own confirm strip). Rendered as the
+   * row's chip. */
+  readonly model: string;
   /** subagents-plan.md Task 10 (subagents.md §10.1 item 4): the parent's own short id, for a
    * child row's "child of …" caption -- `null` for a session with no `parent` (every session
    * this client ever showed before this task). Traces to `summary.parent.session`, the same
@@ -81,6 +94,31 @@ export interface SidebarRowFields {
    * so a row's caption and whether it was filtered out by default agree by construction rather
    * than by two separately-typed lookups. */
   readonly parentShortId: string | null;
+}
+
+/** Thousands separators for a figure a human reads as a magnitude, done with an explicit regex
+ * rather than `toLocaleString()`: the latter's output depends on the browser's locale (and on
+ * whether an ICU build is present at all), which would make this row's text -- and any test over
+ * it -- environment-dependent for no gain. The plan's own sketch writes `seq 0-1,204`. */
+function groupDigits(value: number): string {
+  return String(value).replace(/\B(?=(\d{3})+(?!\d))/g, ",");
+}
+
+/** The `seq a-b` span for one session, from `SessionSummary.next_seq` alone.
+ *
+ * `next_seq` is "the `Seq` the next append will mint" (the wire field's own doc), and a session's
+ * log starts at `Seq::ZERO` (`crates/events/src/ids.rs`: "the first sequence number in a log"),
+ * so the covered span is `0` through `next_seq - 1` -- arithmetic over one field, not a second
+ * request and not a number this client invented.
+ *
+ * `null` when `next_seq` is `0`: the log is empty, and `seq 0-(-1)` would be a lie about a range
+ * that does not exist (Global Constraint 10). The row says "no events yet" instead, which is the
+ * plan's own empty-state copy rule applied to a ledger line. */
+export function seqSpanFor(nextSeq: number): string | null {
+  if (!Number.isFinite(nextSeq) || nextSeq <= 0) {
+    return null;
+  }
+  return `0\u2013${groupDigits(nextSeq - 1)}`;
 }
 
 /** `last_turn` is the highest COMPLETED ordinal; `+1` turns it into a count -- the same
@@ -92,6 +130,8 @@ export function sidebarRowFields(summary: SessionSummary, nowMs: number): Sideba
     cwd: cwdBasename(summary.cwd),
     shortId: summary.id.slice(0, SHORT_ID_CHARS),
     closed: summary.closed,
+    seqSpan: seqSpanFor(summary.next_seq),
+    model: summary.model,
     parentShortId: summary.parent === null ? null : summary.parent.session.slice(0, SHORT_ID_CHARS),
   };
 }
@@ -164,19 +204,27 @@ function SidebarRow({ summary, active, status, nowMs, onSwitch, onClose }: Sideb
   const fields = sidebarRowFields(summary, nowMs);
   const isChild = fields.parentShortId !== null;
   return (
-    // T2 restyle (ui-redesign-plan.md): each session is a raised card -- `bg-surface-card` over
-    // a 1px `--rule` border (elevation IS the rule, never a shadow), the ACTIVE one tinted per
-    // the state-is-tint grammar (`--tint-accent` fill + full-strength accent border). In the
-    // light twin `--surface-card` is transparent, so the same classes render Classical's
-    // bordered, unfilled cards with no per-theme branch here. The old status DOT is gone on
-    // purpose: the mockups carry session status in the header pill (`ui/StatusBar.tsx`), and the
-    // machine-readable `data-session-status` below is unchanged for Playwright.
+    // ui-product-pass.md U2: a LEDGER row, not a card. The T2 restyle made each session a raised
+    // card with a gap between it and the next; the plan's own sidebar sketch is a ledger -- flush
+    // rows sharing one column face, divided by a soft `--rule`, so the eye reads DOWN a register
+    // of sessions instead of across a stack of widgets. Nothing here is filled except the active
+    // row.
+    //
+    // THE ACTIVE ROW, in one class set, no TSX theme conditional (the plan's Architecture rule:
+    // structural per-theme variation rides tokens). `--tint-heat` fill plus a 2px `--heat` left
+    // rule in BOTH themes; the row's own 1px border resolves through `light-dark()` to the
+    // ordinary `--rule` in the light twin and to full-strength `--heat` in the dark identity --
+    // which is exactly the plan's split ("heat border in dark / 2px heat left rule in light")
+    // expressed as one colour function rather than two branches. Every INACTIVE row carries the
+    // same 2px left border in `transparent`, so selecting one shifts nothing by a pixel.
+    //
+    // This is the plan's one licence for heat in this column (heat means happening/do): the
+    // active row is the session whose events are arriving right now. Every other mark here --
+    // the seq span above all -- is `--steel`: where/what.
     //
     // subagents.md §10.1 item 4: a child row (only ever rendered when the toggle is on --
-    // `Sidebar`'s own filter) carries `data-session-parent` and a slight `ml-3` indent, visually
-    // nested under the list the way its own caption below names its parent in words too --
-    // "indent... or carry a caption," both, since neither costs anything the other did not
-    // already pay for.
+    // `Sidebar`'s own filter) carries `data-session-parent` and a left indent, visually nested
+    // under the list the way its own caption below names its parent in words too.
     <li
       role="listitem"
       data-session-row={summary.id}
@@ -185,36 +233,89 @@ function SidebarRow({ summary, active, status, nowMs, onSwitch, onClose }: Sideb
       data-session-parent={fields.parentShortId ?? undefined}
       aria-current={active ? "true" : undefined}
       className={
-        "group flex items-start rounded-card border transition-colors duration-[var(--dur-fast)] ease-[var(--ease)] " +
-        (isChild ? "ml-3 " : "") +
-        (active ? "border-accent bg-tint-accent" : "border-rule bg-surface-card hover:border-rule-strong hover:bg-surface-well")
+        "group relative flex items-start border-b border-l-2 transition-colors duration-[var(--dur-fast)] ease-[var(--ease)] last:border-b-0 " +
+        (active
+          ? "border-[color:light-dark(var(--rule),var(--heat))] border-l-heat bg-tint-heat "
+          : "border-rule border-l-transparent hover:bg-surface-well ") +
+        (isChild ? "pl-3" : "")
       }
     >
-      {/* Two visual lines from one flat row of facts (no data change -- `sidebarRowFields`'s
-          five fields are unchanged and unreordered), per the mockups' card anatomy: the session
-          NAME (cwd basename, the one field that legitimately can be long, so the one field that
-          truncates) over one mono metadata line `age · turns · id`, plus (child rows only) a
-          third "child of …" caption line. */}
-      <button type="button" onClick={onSwitch} aria-pressed={active} className="min-w-0 flex-1 px-3 py-2 text-left">
-        <span className={"block truncate font-body text-[13px] " + (fields.closed ? "text-muted" : active ? "font-semibold text-strong" : "text-body")}>
-          {fields.cwd}
-          {fields.closed ? <span className="text-muted"> (closed)</span> : null}
+      <button type="button" onClick={onSwitch} aria-pressed={active} className="min-w-0 flex-1 px-3.5 py-2.5 text-left">
+        {/* Line 1: the session NAME (cwd basename -- the one field that legitimately can be long,
+            so the one field that truncates) and its model chip. */}
+        <span className="flex items-baseline gap-2">
+          {/* 13px, so `--text-muted` is above the size this row's own contrast note fences off
+              (see line 2 below) -- a closed session's name stays visibly dimmer than a live
+              one's, which is the one place on this row muted ink still earns its keep. */}
+          <span
+            className={
+              "min-w-0 flex-1 truncate font-body text-[13px] " + (fields.closed ? "text-muted" : active ? "font-semibold text-strong" : "text-body")
+            }
+          >
+            {fields.cwd}
+            {fields.closed ? <span className="font-label text-[11px] text-body"> (closed)</span> : null}
+          </span>
+          {/* The model chip: a quiet mono pill in steel -- WHERE/WHAT, never heat, even on the
+              active row. It sits on the name's line because a session's model is the fact least
+              likely to change, and it yields to the name (`shrink-0` + its own truncation) rather
+              than pushing the ledger figures below onto a third line. */}
+          <span
+            data-session-model={fields.model}
+            className="max-w-[40%] shrink-0 truncate rounded-chip border border-rule px-1.5 py-px font-label text-[10px] text-steel"
+          >
+            {fields.model}
+          </span>
         </span>
-        <span className="mt-1 block truncate font-label text-[11px] text-muted">
-          {fields.relativeTime} · {fields.turns} {fields.turns === 1 ? "turn" : "turns"} · {fields.shortId}
+        {/* Line 2: the LEDGER line. `seq a-b` leads, in mono steel (the plan: seq numbers are
+            steel), because the span is what makes this a ledger rather than a list of names --
+            it says how much log this session actually IS. The turn count follows, and the model
+            age closes the line at the right edge. Together with line 1 this is the plan's own
+            row anatomy ("name, `seq 0-1,204`, turn count, model chip") in two lines rather than
+            one unreadable one.
+            `tnum` so the figures line up column-wise down the rail.
+            INK: `--text-body`, not `--text-muted`, at these sizes -- U3's contrast finding is
+            that light "workbench daylight" renders `--text-muted` on `--surface-page` at about
+            4.0:1, which is under AA for the 10-11px figures this line is made of. The palette is
+            binding, so the fix is where the muted ink is spent, not the token: quiet comes from
+            size and from the mono face here, not from washing the ink out. */}
+        <span className="mt-1 flex items-baseline justify-between gap-2 font-label text-[11px]">
+          {/* `justify-between` with two groups, NOT `flex-wrap` + `ml-auto`: an auto margin in a
+              wrapping flex container resolves to the whole remaining free space, which makes the
+              item's margin box wider than the space left and drops it onto a line of its own --
+              a real defect seen on screen while driving this shell, not a hypothetical. */}
+          <span className="flex min-w-0 items-baseline gap-x-1.5 truncate">
+            {fields.seqSpan !== null ? (
+              <span className="tnum text-steel">seq {fields.seqSpan}</span>
+            ) : (
+              <span className="text-body">no events yet</span>
+            )}
+            <span aria-hidden="true" className="text-body">
+              ·
+            </span>
+            <span className="tnum whitespace-nowrap text-body">
+              {fields.turns} {fields.turns === 1 ? "turn" : "turns"}
+            </span>
+          </span>
+          <span className="shrink-0 whitespace-nowrap text-body">{fields.relativeTime}</span>
         </span>
         {fields.parentShortId !== null ? (
-          <span className="mt-0.5 block truncate font-label text-[10px] text-muted italic">child of {fields.parentShortId}</span>
+          <span className="mt-0.5 block truncate font-label text-[10px] text-steel">child of {fields.parentShortId}</span>
         ) : null}
       </button>
       {/* No delete (gui.md §8 item 8) -- close only, and only for an OPEN session; a closed
-          row has nothing left to close. */}
+          row has nothing left to close. ABSOLUTELY positioned, not a flex sibling: an invisible
+          (`opacity-0`) control still occupies its track in the layout, and at the plan's 232px
+          column that stole enough width from the ledger line to truncate "1 turn" down to "1 t"
+          -- seen on screen while driving this shell. Out of flow, it costs the row nothing until
+          a pointer or the keyboard actually reveals it, and it takes the well as a background so
+          it never sits transparently over the text underneath.
+          `focus-visible:opacity-100` is what keeps a hover-revealed control reachable by Tab. */}
       {!fields.closed ? (
         <button
           type="button"
           aria-label={`close session ${fields.shortId}`}
           onClick={onClose}
-          className="mt-1.5 mr-1.5 shrink-0 rounded-chip px-1.5 py-1 font-label text-[11px] text-muted opacity-0 transition-colors duration-[var(--dur-fast)] ease-[var(--ease)] group-hover:opacity-100 hover:bg-surface-well hover:text-body focus-visible:opacity-100"
+          className="absolute top-1.5 right-1.5 rounded-chip bg-surface-well px-1.5 py-1 font-label text-[11px] text-body opacity-0 transition-opacity duration-[var(--dur-fast)] ease-[var(--ease)] group-hover:opacity-100 hover:text-strong focus-visible:opacity-100"
         >
           close
         </button>
@@ -245,11 +346,16 @@ export function Sidebar({ sessions, activeId, activeStatus, onSwitch, onNew, onC
   const [showChildren, setShowChildren] = useState(false);
   const rows = sortSessionsForDisplay(visibleSessions(sessions, showChildren));
   return (
-    // The rail sits directly on the page surface with a single 1px right rule (both mockups):
-    // no fill of its own, so the hairline carries the whole separation.
-    <nav aria-label="sessions" data-testid="sidebar" className="flex w-64 shrink-0 flex-col border-r border-rule">
-      {/* The wordmark: the brand title in the display serif (`--font-display`: Source Serif 4
-          dark / Cormorant Garamond light), strong ink, the mockups' own negative tracking. */}
+    // ui-product-pass.md U2: the LEDGER column. It sits directly on the page surface with a
+    // single 1px right rule -- no fill of its own, so the hairline carries the whole separation
+    // -- and it is sized by the SHELL, not by itself: `ui/App.tsx` owns the three-column grid
+    // (232px | transcript | 280px) and the two breakpoints, so this component is `h-full w-full`
+    // and fits whatever cell it is given, whether that is the grid's own column or the
+    // below-720px sheet the shell floats over the page.
+    <nav aria-label="sessions" data-testid="sidebar" className="flex h-full w-full min-w-0 flex-col border-r border-rule bg-surface-page">
+      {/* The wordmark, in the display face (`--font-display`: Bricolage Grotesque, self-hosted,
+          the same face in both themes since U1 -- there is no per-theme display face any more)
+          with the house's negative tracking. */}
       <div className="px-4 pt-5 pb-4">
         <span className="font-display text-xl font-semibold tracking-[-0.014em] text-strong">Hephaestus</span>
       </div>
@@ -258,7 +364,8 @@ export function Sidebar({ sessions, activeId, activeStatus, onSwitch, onNew, onC
           semantic token carries that split, so `light-dark()` resolves it against the
           `color-scheme` each theme block in `index.css` already sets (Chromium-only bundle per
           `playwright.config.ts`). Hover is the house rule: fill with the well, take the strong
-          rule, `--dur-fast`, plain ease, nothing scales or lifts. */}
+          rule, `--dur-fast`, plain ease, nothing scales or lifts. NOT the heat primary -- there
+          is exactly one heat-filled control on this page and it is Send (the plan's heat rule). */}
       <button
         type="button"
         onClick={onNew}
@@ -266,23 +373,25 @@ export function Sidebar({ sessions, activeId, activeStatus, onSwitch, onNew, onC
       >
         + New session
       </button>
-      {/* Mono eyebrow over the list (ClaudeDark.dc.html's `SESSIONS` micro-label): UPPERCASE is
-          reserved for exactly this register. subagents.md §10.1 item 4's toggle sits on the
-          SAME row, right-aligned -- a quiet text control, not a second button competing with
-          "+ New session" above for visual weight. */}
-      <div className="flex items-center justify-between px-4 pb-2">
-        <span className="font-label text-xs tracking-[0.09em] text-muted uppercase">Sessions</span>
+      {/* Mono eyebrow over the list: UPPERCASE is reserved for exactly this register.
+          subagents.md §10.1 item 4's toggle sits on the SAME row, right-aligned -- a quiet text
+          control in `--steel` (an idle affordance: where/what, never heat), not a second button
+          competing with "+ New session" above for visual weight. */}
+      <div className="flex items-center justify-between gap-2 border-b border-rule px-4 pb-2">
+        <span className="font-label text-[10px] tracking-[0.14em] text-body uppercase">Sessions</span>
         <button
           type="button"
           aria-pressed={showChildren}
           data-sidebar-show-children={showChildren ? "true" : "false"}
           onClick={() => setShowChildren((v) => !v)}
-          className="font-label text-[10px] tracking-[0.05em] text-muted uppercase hover:text-body"
+          className="rounded-chip font-label text-[10px] tracking-[0.05em] text-steel underline-offset-2 uppercase hover:underline"
         >
-          {showChildren ? "hide child sessions" : "show child sessions"}
+          {showChildren ? "hide children" : "show children"}
         </button>
       </div>
-      <ul role="list" className="slim-scroll flex flex-1 flex-col gap-2 overflow-y-auto px-3 pb-3">
+      {/* Flush ledger rows -- no gap, no padding between them: the divider IS the row border
+          (`SidebarRow`), so the column reads as one register rather than a stack of cards. */}
+      <ul role="list" className="slim-scroll flex flex-1 flex-col overflow-y-auto">
         {rows.map((summary) => (
           <SidebarRow
             key={summary.id}

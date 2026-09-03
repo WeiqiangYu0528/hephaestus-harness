@@ -1,8 +1,17 @@
 // The status bar (web-client-plan.md Task 15; spec §6.2, §6.4): the five-state vocabulary
-// rendered for the ACTIVE session, plus the two buttons that replace `/status` and `/help`
-// (spec §6.4's own table: both "become UI"). `/sessions` becomes the always-visible
-// `ui/Sidebar.tsx` instead of a button here -- there is nothing left for this bar to open for
-// that one.
+// rendered for the ACTIVE session, plus the buttons that replace `/status` and `/help` (spec
+// §6.4's own table: both "become UI").
+//
+// ui-product-pass.md U2 makes this bar the SHELL's control strip as well. `/sessions` still
+// "becomes the sidebar" rather than a command -- but the sidebar is only ALWAYS-visible above
+// 720px now (the plan's Layout section turns it into a sheet below that), so this bar carries
+// the sheet's opener at exactly the widths where the column is not there, and nothing at the
+// widths where it is. The bench toggle sits at the trailing edge on every width, because
+// collapsing the right-hand column is a preference, not only a narrow-window necessity.
+//
+// Neither toggle owns any state: `ui/App.tsx` holds the shell's own layout preference and the
+// breakpoint it is read against, exactly as it already holds `activePanel`. This component is
+// props in, callbacks out.
 import type { ReactElement } from "react";
 
 import type { SessionStatus } from "../runtime/store";
@@ -21,20 +30,29 @@ export const SESSION_STATUS_LABEL: { readonly [K in SessionStatus]: string } = {
   ready: "ready",
 };
 
-/** T2 restyle (ui-redesign-plan.md, state-is-tint grammar): each status renders as a mono
- * uppercase PILL -- tint fill, full-strength border, matching ink -- in one of the three
- * semantic registers. `ready` and `input` ride the good register (the mockups' own ready badge;
- * "needs input" is "ready for you", the same folding T1's alias table recorded for the old
- * indigo dot); `working` and `approval` ride the accent (in motion / act now); `failed` rides
- * bad. A total record, so a sixth `SessionStatus` variant is a compile error here, not a
- * silently unstyled pill. Not exported: presentation classes, not vocabulary. */
+/** Each status renders as a mono uppercase PILL -- tint fill, full-strength border, matching ink
+ * -- in one of the three semantic registers. ui-product-pass.md U2 names the two accent rows by
+ * their real token (`--heat`) rather than through the `--accent` alias, because they are exactly
+ * what the plan's heat rule licenses: `working` IS something happening, and `approval` IS the one
+ * thing the human must do. `ready` and `input` ride the good register ("needs input" is "ready
+ * for you"); `failed` rides bad. A total record, so a sixth `SessionStatus` variant is a compile
+ * error here, not a silently unstyled pill. Not exported: presentation classes, not vocabulary. */
 const STATUS_PILL_CLASS: { readonly [K in SessionStatus]: string } = {
-  approval: "border-accent bg-tint-accent text-accent",
+  approval: "border-heat bg-tint-heat text-heat",
   input: "border-good bg-tint-good text-good",
-  working: "border-accent bg-tint-accent text-accent",
+  working: "border-heat bg-tint-heat text-heat",
   failed: "border-bad bg-tint-bad text-bad",
   ready: "border-good bg-tint-good text-good",
 };
+
+/** The shell's own micro-control register: mono, uppercase, `--text-body` ink on the page
+ * surface, filling with the well on hover. `--text-muted` is deliberately NOT used at this size
+ * -- U3's contrast finding is that light "workbench daylight" renders `--text-muted` on
+ * `--surface-page` at about 4.0:1, under AA for 11-12px text, and the palette is binding, so the
+ * fix is where the muted ink is spent rather than the token. Declared once here because six
+ * controls on this bar share it. */
+const BAR_CONTROL =
+  "rounded-control px-2 py-1 font-label text-[11px] tracking-[0.05em] text-body uppercase transition-colors duration-[var(--dur-fast)] ease-[var(--ease)] hover:bg-surface-well hover:text-strong";
 
 export interface StatusBarProps {
   /** `sessionStatus(state)` -- `null` before any session is active (the honest-empty entry
@@ -51,64 +69,120 @@ export interface StatusBarProps {
    * where the user sets the theme") -- a third item in the same mono `status · help` register,
    * wired through `ui/App.tsx` exactly like the other two. */
   readonly onOpenSettings: () => void;
+  /** ui-product-pass.md U2 (Layout: "below 1100px the bench collapses into a toggle"): the
+   * bench's own show/hide, owned by the SHELL because the shell owns the grid the toggle
+   * re-flows (`ui/BenchPanel.tsx`'s own closing doc says exactly this). Rendered on every width,
+   * not only the narrow one -- a person with a wide window is equally entitled to give the
+   * transcript the whole page. */
+  readonly benchOpen: boolean;
+  readonly onToggleBench: () => void;
+  /** ui-product-pass.md U2 (Layout: "below 720px the sidebar becomes a sheet"): the sheet's own
+   * opener. `undefined` at widths where the sidebar is a permanent column and there is nothing
+   * to open -- `ui/App.tsx` is the one place that knows which regime the window is in, exactly
+   * as it is the one place that narrows `models`/`diffContext` for other components. */
+  readonly onOpenSessions?: (() => void) | undefined;
 }
 
-export function StatusBar({ status, sessionName = null, onOpenStatus, onOpenHelp, onOpenSettings }: StatusBarProps): ReactElement {
+export function StatusBar({
+  status,
+  sessionName = null,
+  onOpenStatus,
+  onOpenHelp,
+  onOpenSettings,
+  benchOpen,
+  onToggleBench,
+  onOpenSessions,
+}: StatusBarProps): ReactElement {
   return (
-    // The header bar sits on the page surface under a single 1px rule (both mockups); the old
-    // status DOT is gone -- the pill itself carries the state, in the tint/border/ink register
-    // `STATUS_PILL_CLASS` maps. `data-session-status` is unchanged for Playwright.
+    // The header bar sits on the page surface under a single 1px rule; the status DOT is gone --
+    // the pill itself carries the state, in the tint/border/ink register `STATUS_PILL_CLASS`
+    // maps. `data-session-status` is unchanged for Playwright.
+    //
+    // ui-product-pass.md U2: this bar is also the SHELL's control strip -- the sessions sheet's
+    // opener (narrow widths only) leads it, and the bench toggle sits with `status · help ·
+    // settings` at the trailing edge. Both are ordinary buttons, so both are reachable by Tab and
+    // answer Enter/Space, which is what makes the responsive layout work from the keyboard and
+    // not only from a pointer.
     <div
       role="status"
       aria-label="session status"
       data-testid="status-bar"
       data-session-status={status ?? "none"}
-      className="flex items-center gap-3 border-b border-rule px-4 py-2.5"
+      // `flex-wrap`: below the plan's own 720px breakpoint this bar still carries seven items,
+      // and at phone widths they no longer fit on one line -- measured at 380px while driving
+      // this shell, where the bar's scroll width exceeded the viewport and the whole PAGE
+      // scrolled sideways. Wrapping to a second line is the graceful answer; nothing here is
+      // ever clipped or dropped.
+      className="flex flex-wrap items-center gap-x-2 gap-y-1 border-b border-rule px-4 py-2.5"
     >
-      <div className="flex min-w-0 flex-1 items-center gap-3">
+      {onOpenSessions !== undefined ? (
+        <button type="button" data-shell-sessions-open onClick={onOpenSessions} aria-haspopup="dialog" className={BAR_CONTROL + " shrink-0"}>
+          Sessions
+        </button>
+      ) : null}
+      {/* `basis-48`: with the wrapping above, a flex BASIS is what decides where this group
+          breaks. Without one it shrank past its own content at phone widths and the status pill
+          -- `shrink-0` by design, since a truncated "needs approval" would be worse than useless
+          -- overflowed its parent and drew ON TOP of the bench toggle (seen at 380px). A 12rem
+          basis makes the title and pill claim the first line and push the control group onto the
+          second instead. */}
+      <div className="flex min-w-0 flex-1 basis-48 items-center gap-3">
         {sessionName !== null ? (
-          // The mockups' header title: session name in the display face (both themes).
-          // `truncate` needs `min-w-0` on the flex parent above to actually engage.
-          <span className="font-display font-semibold tracking-[-0.014em] text-strong text-[17px] truncate">{sessionName}</span>
+          // The header title: the session name in the display face (both themes). `truncate`
+          // needs `min-w-0` on the flex parent above to actually engage.
+          <span className="truncate font-display text-[17px] font-semibold tracking-[-0.014em] text-strong">{sessionName}</span>
         ) : null}
         {status !== null ? (
           <span
             className={
-              "inline-flex items-center rounded-full border px-3 py-0.5 font-label text-[11px] tracking-[0.05em] uppercase " + STATUS_PILL_CLASS[status]
+              "shrink-0 rounded-full border px-3 py-0.5 font-label text-[11px] tracking-[0.05em] uppercase " + STATUS_PILL_CLASS[status]
             }
           >
             {SESSION_STATUS_LABEL[status]}
           </span>
         ) : (
+          // 14px, so `--text-muted` is above the size this bar's own contrast note fences off.
           <span className="text-sm text-muted">no active session</span>
         )}
       </div>
-      {/* The `status · help` menu, mono micro-labels with the mockups' middle-dot separator. */}
+      {/* The bench toggle. `aria-pressed` is what tells a screen reader this is a two-state
+          control rather than a link, and `data-bench-toggle` is the Playwright hook that names
+          the state without scraping the label (Constraint 23 mechanism 3). The ⌄ glyph is the
+          house chevron (`ui/ModelChip.tsx`'s own), rotated when the panel is open -- a state
+          change, not a hover flourish. */}
       <button
         type="button"
-        onClick={onOpenStatus}
-        className="rounded-control px-2 py-1 font-label text-xs tracking-[0.05em] text-muted uppercase transition-colors duration-[var(--dur-fast)] ease-[var(--ease)] hover:bg-surface-well hover:text-body"
+        data-bench-toggle={benchOpen ? "open" : "closed"}
+        aria-pressed={benchOpen}
+        onClick={onToggleBench}
+        className={BAR_CONTROL + " flex shrink-0 items-center gap-1"}
       >
+        Bench
+        <span aria-hidden="true" className={"transition-transform duration-[var(--dur-fast)] ease-[var(--ease)] " + (benchOpen ? "rotate-180" : "")}>
+          ⌄
+        </span>
+      </button>
+      {/* `hidden sm:inline`: once the bar wraps (phone widths), a middle-dot that lands first on
+          the second line reads as a bullet in front of "status" rather than as a separator
+          between two controls -- seen at 380px. Below 640px the spacing separates them on its
+          own. */}
+      <span aria-hidden="true" className="hidden font-label text-[11px] text-body sm:inline">
+        ·
+      </span>
+      {/* The `status · help · settings` menu, mono micro-labels with the middle-dot separator. */}
+      <button type="button" onClick={onOpenStatus} className={BAR_CONTROL + " shrink-0"}>
         status
       </button>
-      <span aria-hidden="true" className="font-label text-xs text-muted">
+      <span aria-hidden="true" className="hidden font-label text-[11px] text-body sm:inline">
         ·
       </span>
-      <button
-        type="button"
-        onClick={onOpenHelp}
-        className="rounded-control px-2 py-1 font-label text-xs tracking-[0.05em] text-muted uppercase transition-colors duration-[var(--dur-fast)] ease-[var(--ease)] hover:bg-surface-well hover:text-body"
-      >
+      <button type="button" onClick={onOpenHelp} className={BAR_CONTROL + " shrink-0"}>
         help
       </button>
-      <span aria-hidden="true" className="font-label text-xs text-muted">
+      <span aria-hidden="true" className="hidden font-label text-[11px] text-body sm:inline">
         ·
       </span>
-      <button
-        type="button"
-        onClick={onOpenSettings}
-        className="rounded-control px-2 py-1 font-label text-xs tracking-[0.05em] text-muted uppercase transition-colors duration-[var(--dur-fast)] ease-[var(--ease)] hover:bg-surface-well hover:text-body"
-      >
+      <button type="button" onClick={onOpenSettings} className={BAR_CONTROL + " shrink-0"}>
         settings
       </button>
     </div>

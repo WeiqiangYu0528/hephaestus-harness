@@ -164,11 +164,13 @@ export function modelChipHandlers(store: Store): Pick<ModelChipProps, "onSwitchM
   };
 }
 
-/** A small dot marking the active roster row -- deliberately static (no glow, no animation:
- * the redesign's grammar reserves motion for genuinely mid-flight things). Accent when lit,
- * the strong rule colour when not. */
+/** A small dot marking the active roster row -- deliberately static (no glow, no animation: the
+ * grammar reserves motion for genuinely mid-flight things). `--steel` when lit, the strong rule
+ * colour when not: ui-product-pass.md U2 moves this dot off heat, because which model a session
+ * runs is WHERE/WHAT, not something happening -- the plan's one rule for keeping the two accents
+ * from muddling. (Heat in this tray belongs to the Send button and the gauge, nothing else.) */
 function ModelDot({ lit }: { readonly lit: boolean }): ReactElement {
-  return <span aria-hidden="true" className={"inline-block h-1.5 w-1.5 shrink-0 rounded-full " + (lit ? "bg-accent" : "bg-rule-strong")} />;
+  return <span aria-hidden="true" className={"inline-block h-1.5 w-1.5 shrink-0 rounded-full " + (lit ? "bg-steel" : "bg-rule-strong")} />;
 }
 
 export function ModelChip({ models, currentModelName, onSwitchModel }: ModelChipProps): ReactElement | null {
@@ -230,16 +232,14 @@ export function ModelChip({ models, currentModelName, onSwitchModel }: ModelChip
           data-model-menu
           role="menu"
           aria-label="model"
-          // No shadow (elevation is the rule, not the shadow) -- the popover separates from
-          // the page by its 1px `--rule` border alone. `bg-surface-page`, not `bg-surface-card`,
-          // deliberately -- the same `ui/StatusPopover.tsx` reasoning: Classical's
-          // `--surface-card` is transparent, and a see-through floating panel over the transcript
-          // would be illegible in exactly one theme.
+          // No shadow (elevation is the rule, not the shadow) -- the popover separates from the
+          // page by its 1px `--rule` border alone. `bg-surface-page`, not `bg-surface-card`, for
+          // the standing floating-panel convention `ui/README.md` records.
           className="absolute bottom-full left-0 z-20 mb-2 w-96 overflow-hidden rounded-card border border-rule bg-surface-page"
         >
           <div className="border-b border-rule px-3.5 py-2.5">
             <span className="font-display text-xs tracking-wide text-strong">model</span>{" "}
-            <span className="font-label text-[11px] text-muted">— fixed per session</span>
+            <span className="font-label text-[11px] text-body">— fixed per session</span>
           </div>
           {facts.rows.map((row) => {
             const badge = modelRowBadge(row);
@@ -258,12 +258,12 @@ export function ModelChip({ models, currentModelName, onSwitchModel }: ModelChip
               >
                 <ModelDot lit={row.isCurrent} />
                 <div className="flex min-w-0 flex-col gap-0.5">
-                  {/* The current row is marked in the accent -- the redesign's one attention
-                      colour -- rather than by a background fill of its own. */}
-                  <span className={"font-label text-[13px] " + (row.isCurrent ? "text-accent" : "text-body")}>
-                    {row.name} {badge !== "" ? <span className="text-[11px] text-muted">{badge}</span> : null}
+                  {/* The current row is marked in `--steel` (where/what) rather than by a
+                      background fill of its own. */}
+                  <span className={"font-label text-[13px] " + (row.isCurrent ? "text-steel" : "text-body")}>
+                    {row.name} {badge !== "" ? <span className="text-[11px] text-body">{badge}</span> : null}
                   </span>
-                  <span className="truncate font-label text-[11px] text-muted">{row.detail}</span>
+                  <span className="truncate font-label text-[11px] text-body">{row.detail}</span>
                 </div>
               </div>
             );
@@ -288,7 +288,7 @@ export function ModelChip({ models, currentModelName, onSwitchModel }: ModelChip
                 <button
                   type="button"
                   onClick={() => setMenu(cancelModelSwitch(menu))}
-                  className="rounded-control border border-rule-strong px-3.5 py-1.5 text-[13px] text-body transition-colors duration-(--dur-fast) ease-(--ease) hover:border-accent"
+                  className="rounded-control border border-rule-strong px-3.5 py-1.5 text-[13px] text-body transition-colors duration-(--dur-fast) ease-(--ease) hover:border-rule-strong hover:bg-surface-card"
                 >
                   keep {facts.currentName}
                 </button>
@@ -319,7 +319,7 @@ export function ModelChip({ models, currentModelName, onSwitchModel }: ModelChip
           ⌄
         </span>
       </button>
-      <span className="font-label text-[11px] text-muted">model — fixed for this session</span>
+      <span className="font-label text-[11px] text-body">model — fixed for this session</span>
     </div>
   );
 }

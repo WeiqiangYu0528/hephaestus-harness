@@ -9,12 +9,20 @@
 // Task 13's own ruling (spec §7.1): a pending approval REPLACES this component entirely --
 // `ui/App.tsx` is the one place that decides whether `Composer` or `ApprovalTakeover` renders,
 // so this file has no approval-awareness of its own at all.
+//
+// ui-product-pass.md U2 adds the STATUS STRIP -- the plan's Layout sketch puts the heat gauge and
+// the model chip on one row under the textarea, and this file owns that row. The gauge is the
+// plan's second signature element; every decision it makes is in `ui/heat.ts` (pure, tested with
+// no DOM), and only its markup is here. Nothing about the `/` menu, `decideEnterAction`, the
+// Enter/Escape ordering or the queued-submit contract changed with it.
 import type { ClipboardEvent, KeyboardEvent, ReactElement } from "react";
 import { useEffect, useState } from "react";
 
 import { BUILTIN_SLASH_VERBS, turnRunningPlaceholder } from "../runtime/store";
 import type { SkillsCatalog } from "../runtime/store";
 import type { ModelProfileView } from "../wire/generated/ModelProfileView";
+import type { HeatInput, HeatReading, HeatState } from "./heat";
+import { heatLabel, heatReading, tokenReadout } from "./heat";
 import { ModelChip } from "./ModelChip";
 import { buildSkillMenuEntries, catalogChanged, fillTextFor, selectableIndices, SkillMenu } from "./SkillMenu";
 import { StopButton } from "./StopButton";
@@ -108,6 +116,88 @@ async function pastedImageFrom(clipboardData: DataTransfer): Promise<PastedImage
   return { base64: toBase64(bytes), decodedByteLength: bytes.length, mime: file.type, width, height };
 }
 
+/** THE HEAT GAUGE (ui-product-pass.md, Signature item 2) -- the fill's colour per state.
+ *
+ * The plan's own words, mapped: "cool steel while idle (`cold`/`warm`), heating through orange to
+ * white-hot as the preventive threshold nears (`hot`)". So `cold` is flat `--steel`; `warm` is
+ * literally steel mixed halfway toward `--heat` -- the same colour ramp, sampled once, so the bar
+ * has somewhere to travel rather than snapping between two hues; `hot` is the ramp's end, a
+ * gradient from `--heat` into its own white-hot `--heat-core`, and the ONE place on this page
+ * heat is spent on something other than the Send button and the live tick. `quenched` returns to
+ * steel -- the pass just cooled it.
+ *
+ * `unknown` has no entry because it draws no fill at all (see the track below): a state with
+ * nothing to measure gets a dashed, empty outline, not a bar in a neutral colour that a person
+ * would still read as a level.
+ *
+ * A total record over the four fillable states, so a sixth `HeatState` is a compile error here
+ * rather than a silently unstyled bar -- the same discipline `ui/StatusBar.tsx`'s own
+ * `STATUS_PILL_CLASS` uses. Class strings are written out in full (never assembled at runtime)
+ * because Tailwind v4 detects utilities by scanning the source text. */
+const HEAT_FILL_CLASS: { readonly [K in Exclude<HeatState, "unknown">]: string } = {
+  cold: "bg-steel",
+  warm: "bg-[color-mix(in_srgb,var(--heat)_50%,var(--steel))]",
+  hot: "bg-[linear-gradient(90deg,var(--heat),var(--heat-core))]",
+  quenched: "bg-steel",
+};
+
+/** The gauge itself: a real instrument, not a decorative bar.
+ *
+ *   - `data-heat-gauge` + `data-heat-state` are the plan's own named hooks (Constraint 23
+ *     mechanism 3: Playwright targets attributes, never scraped copy).
+ *   - With a budget: a filled track whose width IS `body_tokens / body_budget`, transitioning
+ *     over `--dur-slow`. That transition is the plan's "quench drop -- 300 ms": when a compaction
+ *     lands, the fill's own width animates down to the new reading. No keyframes, no JS timer
+ *     (`scripts/check_boundaries.py` confines timers to `runtime/`), and `prefers-reduced-motion`
+ *     already collapses `--dur-slow` to 0.01 ms in `index.css` -- the reading stays exact either
+ *     way, only the travel to it disappears.
+ *   - With NO budget (every render today, this file's `contextWindow` prop): a DASHED, empty
+ *     outline reading "no window". The dashes are the point -- an unfilled solid track looks like
+ *     a reading of zero, and this gauge is not reading zero, it has nothing to read.
+ *
+ * `role="img"` with an `aria-label` naming the state in words, because the bar's meaning is
+ * carried entirely by colour and width; the visible mono figure beside it is the same fact for
+ * everyone else. */
+function HeatGauge({ reading, readout }: { readonly reading: HeatReading; readonly readout: string | null }): ReactElement {
+  const label = heatLabel(reading);
+  return (
+    <div
+      data-heat-gauge
+      data-heat-state={reading.state}
+      className="flex min-w-0 shrink-0 items-center gap-2"
+      role="img"
+      aria-label={reading.percent === null ? "context heat: no context window is configured, so there is no budget to measure" : `context heat: ${label} of the context window`}
+    >
+      <span className="font-label text-[10px] tracking-[0.14em] text-body uppercase">Heat</span>
+      {reading.fill === null ? (
+        <span aria-hidden="true" className="h-2 w-24 rounded-full border border-dashed border-rule-strong" />
+      ) : (
+        <span aria-hidden="true" className="h-2 w-24 overflow-hidden rounded-full bg-surface-well">
+          <span
+            data-heat-fill
+            style={{ width: `${reading.fill * 100}%` }}
+            className={"block h-full rounded-full transition-[width] duration-[var(--dur-slow)] ease-[var(--ease)] " + HEAT_FILL_CLASS[reading.state]}
+          />
+        </span>
+      )}
+      {/* The readout, tabular mono. `--text-body`, not `--text-muted`: at 11px on the page
+          surface the light theme's muted ink measures about 4.0:1 (U3's finding), and a gauge
+          whose number is hard to read is not an instrument. */}
+      <span className="tnum shrink-0 font-label text-[11px] text-body">{label}</span>
+      {readout !== null ? (
+        <>
+          <span aria-hidden="true" className="font-label text-[11px] text-body">
+            ·
+          </span>
+          <span className="tnum truncate font-label text-[11px] text-body" title="tokens this session has spent, input and output (a running total, not the live context size)">
+            {readout}
+          </span>
+        </>
+      ) : null}
+    </div>
+  );
+}
+
 export interface ComposerProps {
   /** `turnIsRunning(state)` (F9 fix) -- true whenever a turn is genuinely running, whether THIS
    * client's own slot is occupied or another connected client started it. */
@@ -155,6 +245,22 @@ export interface ComposerProps {
    * transitions from closed to open, never on every keystroke while it stays open (this file's
    * own `useEffect`, keyed on that transition). */
   readonly onOpenSkillMenu: () => void;
+  /** ui-product-pass.md U2 (Signature item 2): everything the status strip's heat gauge reads,
+   * as ONE precomputed prop -- the same "`ui/App.tsx` narrows it, this component renders it"
+   * shape `models`/`skillsCatalog` already use (Constraint 14). See {@link ComposerHeat}. */
+  readonly heat: ComposerHeat;
+}
+
+/** The gauge's inputs plus the one number the strip prints beside it.
+ *
+ * `bodyTokens`/`bodyBudget`/`justCompacted` are `ui/heat.ts`'s own {@link HeatInput}, reused
+ * rather than restated so the gauge's contract lives in exactly one place. `sessionTokens` is
+ * separate on purpose: it is NOT the gauge's fill, it is `AppState.tokens` -- the running fold of
+ * every `MetricSample::Tokens` on the active session -- and conflating a session total with a
+ * live body size is the specific dishonesty `ui/heat.ts`'s `tokenReadout` doc exists to prevent. */
+export interface ComposerHeat extends HeatInput {
+  /** `AppState.tokens` verbatim (`runtime/reducer.ts`), `null` before the first sample. */
+  readonly sessionTokens: { readonly input: number; readonly output: number } | null;
 }
 
 export function Composer({
@@ -169,6 +275,7 @@ export function Composer({
   onSwitchModel,
   skillsCatalog,
   onOpenSkillMenu,
+  heat,
 }: ComposerProps): ReactElement {
   const [text, setText] = useState("");
   // The `/` menu's own local UI state (skills.md §10.2, skills-plan.md Task 16) -- deliberately
@@ -402,13 +509,13 @@ export function Composer({
           rows={1}
           className="max-h-40 min-h-[2.5rem] flex-1 resize-none rounded-card border border-rule bg-surface-card px-3 py-2 font-body text-sm text-body transition-colors duration-(--dur-fast) ease-(--ease) placeholder:font-body placeholder:text-muted placeholder:italic"
         />
-        {/* The token-driven primary (`--btn-primary-*`, index.css): solid terracotta in dark,
-            outlined gold in light, from the tokens alone -- no theme conditional here. Hover is
-            two token moves that read correctly in BOTH themes with one class set: a 12%-accent
-            gradient overlay (invisible over dark's already-solid accent; exactly the ~12%
-            accent tint Classical's outlined hover asks for over light's transparent bg) plus
-            an `--accent-hover` border (dark: a lighter ring on the solid; light: the readme's
-            "one ramp step past the base"). Nothing scales, nothing lifts. */}
+        {/* THE ONE HEAT-FILLED CONTROL ON THIS PAGE (ui-product-pass.md's heat rule: heat means
+            happening/do, and Send is the do). Token-driven (`--btn-primary-*`, index.css): solid
+            `--heat` with this theme's own page colour as its ink, in BOTH themes, from the tokens
+            alone -- no theme conditional here. Hover is two token moves: a 12 %-accent gradient
+            overlay and an `--accent-hover` border (a step from `--heat` toward its own white-hot
+            core). Nothing scales, nothing lifts. Every other control in this shell is bordered or
+            plain, which is what keeps this one legible as the primary. */}
         <button
           type="submit"
           className="h-10 shrink-0 rounded-control border border-(--btn-primary-border) bg-(--btn-primary-bg) px-4 text-sm font-[600] text-(--btn-primary-fg) transition-colors duration-(--dur-fast) ease-(--ease) hover:border-(--accent-hover) hover:bg-[linear-gradient(color-mix(in_srgb,var(--accent)_12%,transparent),color-mix(in_srgb,var(--accent)_12%,transparent))] disabled:opacity-40"
@@ -417,10 +524,17 @@ export function Composer({
         </button>
         {canStop ? <StopButton onStop={onInterrupt} /> : null}
       </div>
-      {/* The tray's lower row (the approved design's own placement) -- `ModelChip` itself
-          returns `null` on an empty roster (Constraint 2), so this row simply does not exist
-          at all in that case, rather than rendering an empty gap. */}
-      <ModelChip models={models} currentModelName={currentModelName} onSwitchModel={onSwitchModel} />
+      {/* THE STATUS STRIP (ui-product-pass.md's Layout sketch, the bottom row verbatim:
+          `[ heat gauge ████████░░░░ 71% · 200k ] [ model ▾ ]`). The gauge leads it, the model
+          chip follows. `ModelChip` still returns `null` on an empty roster (Constraint 2), which
+          now leaves the gauge alone on the row rather than removing the row -- the gauge is a
+          property of the SESSION, not of the model roster, so it does not disappear with the
+          chip. Wraps at narrow widths instead of overflowing, since below 720px this row shares a
+          much shorter line. */}
+      <div data-composer-strip className="flex flex-wrap items-center gap-x-4 gap-y-2">
+        <HeatGauge reading={heatReading(heat)} readout={tokenReadout(heat.sessionTokens)} />
+        <ModelChip models={models} currentModelName={currentModelName} onSwitchModel={onSwitchModel} />
+      </div>
     </form>
   );
 }

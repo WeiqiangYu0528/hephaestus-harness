@@ -61,10 +61,9 @@ export function ShortcutSheet({ onClose }: ShortcutSheetProps): ReactElement {
       role="dialog"
       aria-label="keyboard shortcuts"
       data-testid="shortcut-sheet"
-      // No shadow (elevation is the rule): the sheet is a ruled card on the raised surface.
-      // `bg-surface-page`, not `bg-surface-card`, deliberately -- the same `ui/StatusPopover.tsx`
-      // reasoning: Classical's `--surface-card` is transparent, and a see-through floating panel
-      // over the transcript would be illegible in exactly one theme.
+      // No shadow (elevation IS the rule): the sheet is a ruled panel on the page surface.
+      // `bg-surface-page`, not `bg-surface-card`, for the standing floating-panel convention
+      // `ui/README.md` records and `ui/StatusPopover.tsx` follows.
       className="slim-scroll fixed inset-y-6 right-4 z-20 w-96 overflow-y-auto rounded-card border border-rule bg-surface-page p-5"
     >
       <div className="mb-3 flex items-center justify-between">
@@ -75,7 +74,7 @@ export function ShortcutSheet({ onClose }: ShortcutSheetProps): ReactElement {
           aria-label="close shortcuts"
           // `font-label`: same glyph-marker fix as `ui/StatusPopover.tsx`'s close button (T5
           // finding, `tests/e2e/reconnect.spec.ts`).
-          className="rounded-control px-1.5 font-label text-muted transition-colors duration-(--dur-fast) ease-(--ease) hover:bg-surface-well hover:text-strong"
+          className="rounded-control px-1.5 font-label text-body transition-colors duration-(--dur-fast) ease-(--ease) hover:bg-surface-well hover:text-strong"
         >
           ✕
         </button>
@@ -94,7 +93,7 @@ export function ShortcutSheet({ onClose }: ShortcutSheetProps): ReactElement {
           "UPPERCASE only in mono micro-labels" -- a serif uppercase heading would break it);
           the sheet's one display-face heading is the title above. */}
       <section aria-label="ported from the TUI" className="mt-5 border-t border-rule pt-3">
-        <h2 className="mb-2 font-label text-xs tracking-[0.07em] text-muted uppercase">ported from the TUI</h2>
+        <h2 className="mb-2 font-label text-xs tracking-[0.07em] text-body uppercase">ported from the TUI</h2>
         <dl data-testid="ported-table" className="grid grid-cols-[auto_1fr] gap-x-3 gap-y-1 text-sm">
           {sortedTableEntries(PORTED).map(([affordance, webForm]) => (
             <div key={affordance} className="contents">
@@ -105,7 +104,7 @@ export function ShortcutSheet({ onClose }: ShortcutSheetProps): ReactElement {
         </dl>
       </section>
       <section aria-label="not ported from the TUI" className="mt-4 border-t border-rule pt-3">
-        <h2 className="mb-2 font-label text-xs tracking-[0.07em] text-muted uppercase">not ported</h2>
+        <h2 className="mb-2 font-label text-xs tracking-[0.07em] text-body uppercase">not ported</h2>
         <dl data-testid="not-ported-table" className="grid grid-cols-[auto_1fr] gap-x-3 gap-y-1 text-sm">
           {sortedTableEntries(NOT_PORTED).map(([affordance, reason]) => (
             <div key={affordance} className="contents">

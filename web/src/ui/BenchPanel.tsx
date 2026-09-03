@@ -226,10 +226,16 @@ function ChildrenBody({
   );
 }
 
-/** The bench itself. Below the plan's 1100px breakpoint the whole column is out of the layout
- * (the plan's Layout section: "below 1100px the bench collapses"); the toggle that brings it
- * back at narrow widths belongs to the shell, not to this component, since the shell owns the
- * grid the toggle would re-flow. */
+/** The bench itself, sized and placed by the SHELL. U4 landed this component carrying its own
+ * `hidden … min-[1100px]:flex` gate, with a note that the toggle belongs to the shell "since the
+ * shell owns the grid the toggle would re-flow"; U2 built that grid, so the gate moved there
+ * verbatim -- `ui/App.tsx` owns the 1100px breakpoint, the collapse toggle
+ * (`ui/StatusBar.tsx`'s `data-bench-toggle`) and the narrow-width drawer this column becomes.
+ * Nothing else in this file changed: the panels, the selectors, the empty states and every
+ * `data-bench*` hook are U4's, untouched.
+ *
+ * `h-full w-full` because the cell decides the width now -- 280px in the grid's third column, the
+ * drawer's own width below the breakpoint. */
 export function BenchPanel({
   todos,
   changes,
@@ -243,7 +249,7 @@ export function BenchPanel({
     <aside
       data-bench
       aria-label="Session bench"
-      className="slim-scroll hidden w-[280px] shrink-0 flex-col overflow-y-auto border-l border-rule bg-surface-page min-[1100px]:flex"
+      className="slim-scroll flex h-full w-full min-w-0 flex-col overflow-y-auto border-l border-rule bg-surface-page"
     >
       {/* PLAN. `TodoPanel` draws its own instrument frame when it has a live list and renders
           nothing at all otherwise (todo.md §6.2 item 1, asserted by `tests/e2e/todo.spec.ts`) --

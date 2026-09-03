@@ -22,14 +22,16 @@ export function BuildStampBanner({ stale }: BuildStampBannerProps): ReactElement
     return null;
   }
   return (
-    // Non-fatal by construction (this file's own header doc) -- the callout grammar (3px accent
-    // left edge on the card surface, the register reserved for notices), but in MUTED ink,
-    // quieter than `ConnectionBanner` on purpose: nothing here is actually broken.
+    // Non-fatal by construction (this file's own header doc) -- the callout grammar (a 3px left
+    // edge on the card surface, the register reserved for notices), in muted ink at 14px, quieter
+    // than `ConnectionBanner` on purpose: nothing here is actually broken. ui-product-pass.md U2
+    // moves that edge from heat to `--steel`: a build being stale is a fact about WHERE this tab
+    // stands, not something happening, and the plan's rule reserves heat for the latter.
     <div
       role="status"
       aria-live="polite"
       data-testid="build-stamp-banner"
-      className="flex items-center gap-3 border-b border-l-[3px] border-rule border-l-accent bg-surface-card px-4 py-2 text-sm text-muted"
+      className="flex items-center gap-3 border-b border-l-[3px] border-rule border-l-steel bg-surface-card px-4 py-2 text-sm text-muted"
     >
       <span>a newer version of this app is available — reload to update</span>
     </div>
