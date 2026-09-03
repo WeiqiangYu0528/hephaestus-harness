@@ -991,9 +991,31 @@ impl Connections {
     }
 
     /// Registers a connection that just announced itself (`Inbound::Connected`), not yet
-    /// handshaken. Minting the id is the caller's job (Task 4); this only records it. An id
-    /// already present is overwritten — Ruling A1 guarantees each connection announces itself
-    /// at most once, so this can only happen if a later task's minter reuses an id.
+    /// handshaken **the first time it is registered**. Minting the id is the caller's job
+    /// (Task 4); this only records it.
+    ///
+    /// **An id already present preserves its `handshaken` bit (Fix 7, reconnect-mid-turn
+    /// adversarial review 2026-09-03) — the writer is still replaced, but re-connecting a KNOWN
+    /// id must never un-complete a handshake that already happened on it.** `connect` being
+    /// called twice for the same id used to be assumed unreachable outside an id-reuse bug
+    /// (Ruling A1: "each connection announces itself at most once") — true of the wire, false
+    /// of this crate's own re-delivery: `ControlInbox::classify_mid_turn`'s `Inbound::Connected`
+    /// arm registers a newly-announcing connection immediately (so `initialize`/
+    /// `stream/subscribe` can be served at the mid-turn seam, Ruling A6) AND re-queues the
+    /// identical frame onto `self.deferred`, so `transport::dispatch_loop`'s own admission
+    /// counter still observes it once the turn ends (that queue's own doc: "harmless overwrite
+    /// with identical data"). That assumption held for `writer` but not for `handshaken`: an
+    /// `initialize` served at the seam runs BETWEEN the immediate registration and the deferred
+    /// redelivery and sets this SAME entry's `handshaken`, and the old unconditional
+    /// `self.live.insert` clobbered it back to `false` the moment the redelivered `Connected`
+    /// was replayed after the turn — so a reconnecting client's own `session/resume`, deferred
+    /// right behind that same `Connected` frame, was answered `NotInitialized` against a
+    /// handshake it had just completed, on the SAME connection
+    /// (`a_reconnecting_connections_session_resume_is_not_told_it_never_initialized`,
+    /// `crates/server/tests/multi_client_e2e.rs`). Preserving the bit here makes the doc's own
+    /// "identical data" claim actually true, and costs nothing on the one path this used to
+    /// matter for: a genuinely fresh id has no prior entry, so `unwrap_or(false)` below answers
+    /// exactly the old `handshaken: false` it always did.
     ///
     /// **`LOCAL` is not a connectable id (Fix 5, adversarial review 2026-08-25) — refused as a
     /// silent no-op, never inserted.** The only guard used to be the `FIRST_REMOTE =
@@ -1023,11 +1045,19 @@ impl Connections {
             self.local_connected = true;
             return;
         }
+        // Fix 7: a re-announcement of a KNOWN id (the mid-turn deferred-`Connected` redelivery,
+        // see this method's own doc) must not un-handshake it. A truly fresh id has no entry
+        // yet, so this answers `false` exactly as the old unconditional literal did.
+        let handshaken = self
+            .live
+            .get(&connection)
+            .map(|state| state.handshaken)
+            .unwrap_or(false);
         self.live.insert(
             connection,
             ConnectionState {
                 writer: Some(writer),
-                handshaken: false,
+                handshaken,
             },
         );
     }

@@ -1151,6 +1151,182 @@ fn a_connection_that_drops_and_reattaches_mid_turn_loses_no_event_and_no_prompt(
 }
 
 // ---------------------------------------------------------------------------------------
+// Reconnect mid-turn: a NEW connection's `initialize` followed by `session/resume` on the
+// SAME connection, both arriving while a turn is still running elsewhere.
+// ---------------------------------------------------------------------------------------
+
+/// Repro for the wire trace `web/tests/e2e/reconnect.spec.ts:28` captured: a reconnecting
+/// client's brand-new connection sends `initialize` (answered `initialized`), then
+/// `session/resume` on the SAME connection — and got back `not_initialized`, as if the
+/// handshake it had JUST completed had never happened.
+///
+/// Root cause: `Connections::connect`'s unconditional overwrite (dispatch.rs). While a turn is
+/// running, `ControlInbox::classify_mid_turn`'s `Inbound::Connected` arm does two things for a
+/// newly-announcing connection — registers it in the turn-scoped `Connections` share
+/// immediately (so `initialize`/`stream/subscribe` can be served AT the seam, Ruling A6) AND
+/// re-queues the identical `Connected` frame onto `self.deferred`, so `transport::
+/// dispatch_loop`'s own admission counter still observes it once the turn ends (that queue's
+/// own doc names the reason: "harmless overwrite with identical data"). But `initialize`
+/// answered at the seam runs BETWEEN those two moments and sets `handshaken` on that same
+/// registry entry — and the redelivered `Connected`, once the turn ends and the deferred queue
+/// drains, calls `Connections::connect` a SECOND time, which inserts a brand new
+/// `ConnectionState { handshaken: false, .. }` over it, silently un-completing the handshake.
+/// `session/resume`, deferred right behind that same `Connected` frame (mid-turn, every request
+/// but `initialize`/`stream/subscribe` defers — spec §6.4.4's last bullet), is then answered
+/// against the just-reset entry: `NotInitialized`, not `SessionResumed`.
+///
+/// This test controls the two orderings the report calls out directly rather than racing real
+/// OS threads for them: `b` (the reconnecting connection) is fully connected AND handshaken —
+/// proven by reading its `Initialized` response — strictly before `a` (the old connection) is
+/// hung up, which is what proves "`a`'s disconnect is processed after `b`'s `initialize`" by
+/// construction (program order on one dispatch thread), and is also what keeps the turn alive
+/// across the hang-up (`Connections::is_idle` — Ruling A8 — only fires once the WHOLE
+/// connection set is empty, and `b` is still live).
+#[test]
+fn a_reconnecting_connections_session_resume_is_not_told_it_never_initialized() {
+    let path = unique_temp_path("reconnect-resume");
+    let enter_step0 = TestGate::new();
+    let hold_step0 = TestGate::new();
+    let mut server = gated_server(&path, &enter_step0, &hold_step0, "call_reconnect");
+    let pending = AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        let inbound_tx = server.inbound_sender();
+        let mut a = spawn_client(scope, &inbound_tx, &pending, ConnectionId::FIRST_REMOTE);
+        let pending_ref = &pending;
+        let dispatch = scope.spawn(move || dispatch_loop(&mut server, pending_ref));
+
+        a.initialize_and_read(1);
+        a.send(
+            2,
+            Request::CreateSession {
+                cwd: std::env::temp_dir().to_string_lossy().into_owned(),
+                model: "claude".to_string(),
+                parent: None,
+                forked_from: None,
+            },
+        );
+        let session = match a.read_frame() {
+            Some(ServerMessage::Response(r)) => match r.outcome {
+                Outcome::Result(Response::SessionCreated { summary }) => summary.id,
+                other => panic!("expected SessionCreated, got {other:?}"),
+            },
+            other => panic!("expected a response, got {other:?}"),
+        };
+        // `a` subscribes to its own session so it sees the approval prompt directly and can
+        // read the `ApprovalId` off it, below — the same technique
+        // `a_connection_that_drops_and_reattaches_mid_turn_loses_no_event_and_no_prompt` uses,
+        // just on the submitting connection this time (this test needs no third, spectating
+        // connection: `a` plays both roles).
+        a.send(
+            3,
+            Request::Subscribe {
+                session: session.clone(),
+                from_seq: Seq(0),
+            },
+        );
+        a.read_until(|m| {
+            matches!(m, ServerMessage::Response(r) if matches!(&r.outcome, Outcome::Result(Response::Subscribed { .. })))
+        });
+
+        hold_step0.open();
+        a.send(
+            4,
+            Request::SubmitTurn {
+                session: session.clone(),
+                content: vec![ContentBlock::text("run date")],
+                skills: vec![],
+            },
+        );
+        enter_step0.wait_open();
+
+        // Blocks until the turn is PROVABLY inside the approval wait (`request_approval`'s own
+        // blocking `recv_timeout` loop) — the same proof-by-observable the sibling test uses
+        // rather than a sleep.
+        let seen = a.read_until(|m| {
+            matches!(m, ServerMessage::Notification(n) if matches!(n.notification, Notification::ApprovalRequest { .. }))
+        });
+        let approval_id = seen
+            .iter()
+            .find_map(|m| match m {
+                ServerMessage::Notification(n) => match &n.notification {
+                    Notification::ApprovalRequest { approval, .. } => Some(*approval),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .expect("a must see the prompt");
+
+        // "b" is the reconnecting client: a brand-new connection, mid-turn. Its `Connected`
+        // frame is registered immediately AND deferred (classify_mid_turn); `initialize` is
+        // served right at the seam (Ruling A6) — `initialize_and_read` blocking on the reply
+        // is what proves the dispatch thread has fully processed `b`'s `Connected` + handshake
+        // before this test proceeds one line further.
+        let b_id = ConnectionId(ConnectionId::FIRST_REMOTE.0 + 1);
+        let mut b = spawn_client(scope, &inbound_tx, &pending, b_id);
+        b.initialize_and_read(1);
+
+        // `session/resume` on the SAME connection, immediately after — exactly the wire order
+        // the report captured. Mid-turn, this is not one of the seam's two served requests, so
+        // it defers (queued right behind `b`'s own re-deferred `Connected` frame) rather than
+        // answering yet.
+        b.send(
+            2,
+            Request::ResumeSession {
+                session: session.clone(),
+            },
+        );
+
+        // `a` (the OLD connection) hangs up NOW — strictly after `b` is registered AND
+        // handshaken, so `Connections::is_idle` never sees an empty set (`b` keeps it alive)
+        // and the turn is not aborted. This is "a's disconnect processed after b's initialize"
+        // by construction: `Inbound::Disconnected { a }` cannot even be pushed until this line
+        // runs, and every event queued before it (all of `b`'s) was already fully drained by
+        // the blocking reads above.
+        a.hang_up();
+
+        // `b` resolves the approval itself (any live connection may — `consume_during_wait`
+        // matches on the `ApprovalId` alone, spec §1.7) so the turn can finish and the
+        // deferred queue can drain without depending on `a`, which is gone.
+        b.send(
+            3,
+            Request::ApprovalResponse {
+                approval: approval_id,
+                decision: ApprovalDecision::AllowOnce,
+            },
+        );
+        match b.read_frame() {
+            Some(ServerMessage::Response(r)) => match r.outcome {
+                Outcome::Result(Response::ApprovalRecorded { .. }) => {}
+                other => panic!("expected ApprovalRecorded, got {other:?}"),
+            },
+            other => panic!("expected a response, got {other:?}"),
+        }
+
+        // The turn runs to completion (tool executes, `EndTurn`), the ControlInbox's deferred
+        // queue drains — `b`'s redelivered `Connected` first, then `b`'s own `session/resume`
+        // — and THIS is the read that must NOT come back `not_initialized`.
+        match b.read_frame() {
+            Some(ServerMessage::Response(r)) => match r.outcome {
+                Outcome::Result(Response::SessionResumed { .. }) => {}
+                Outcome::Error(e) => panic!(
+                    "session/resume on the reconnecting connection must not be told it never \
+                     initialized (it just did, on this same connection): {e:?}"
+                ),
+                other => panic!("expected SessionResumed, got {other:?}"),
+            },
+            other => panic!("expected a response, got {other:?}"),
+        }
+
+        b.hang_up();
+        dispatch
+            .join()
+            .expect("dispatch_loop must not panic")
+            .expect("dispatch_loop must return Ok once every connection disconnects");
+    });
+    let _ = std::fs::remove_file(&path);
+}
+
+// ---------------------------------------------------------------------------------------
 // (6) CHANGELOG.md:3605 — new events interleaving with the historical flush at connection
 // time. Landed at Task 5 (dispatch::tests); re-run here at the e2e level, over real pipes.
 // ---------------------------------------------------------------------------------------
