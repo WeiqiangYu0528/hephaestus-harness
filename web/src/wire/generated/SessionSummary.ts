@@ -61,4 +61,18 @@ last_step: StepId | null,
  * under `HiddenFilter::Include`, so a client rendering a mixed list does not have to infer
  * it from which query it ran.
  */
-hidden: boolean, };
+hidden: boolean, 
+/**
+ * The model's context window, in tokens, when known — the same fact
+ * `SessionConfig::context_window` (`crates/core/src/config.rs`) carries, put on the wire so
+ * a client's heat gauge can compute a real budget instead of staying `unknown` forever.
+ * `None` is the ORDINARY state for a discovered model with no known window (that struct's
+ * own doc comment: "both directions of a wrong guessed window are harmful"), not a
+ * degraded or not-yet-loaded value — there is no other state to distinguish it from.
+ * `#[serde(default)]` on the field (not a container-level `deny_unknown_fields` bypass)
+ * so a JSON object built before this field existed — the two hand-typed fixtures in
+ * `crates/cli/src/session.rs` and `crates/cli/src/repl.rs` that construct a
+ * `SessionSummary` via `serde_json::from_str` rather than a struct literal — keeps
+ * deserializing to `None` unchanged, with no fixture edit required.
+ */
+context_window: number | null, };

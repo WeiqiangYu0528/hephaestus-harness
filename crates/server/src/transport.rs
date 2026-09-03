@@ -3315,6 +3315,18 @@ mod tests {
         fn roster(&self) -> Vec<hephaestus_protocol::ModelProfileView> {
             vec![]
         }
+
+        /// ctx-window-plan.md Task 2 forced this override: the trait's default
+        /// `context_window` reuses `build`, which this double panics on UNCONDITIONALLY
+        /// (that panic is the whole point of this fixture — Fix 3's probe). Without this
+        /// override, `finish_create_session`'s own `session/create` setup call (this test's
+        /// `create_session_line`, which must succeed BEFORE the deliberate panic under test)
+        /// would panic immediately at enrichment time instead of at the later `turn/submit`
+        /// this test is actually watchdogging — a discovered cost of the default body's own
+        /// doc ("cheap, not free"), not a design change to Fix 3 itself.
+        fn context_window(&self, _cwd: &Path, _model: &str) -> Option<u32> {
+            None
+        }
     }
 
     /// Fix 3. See `TeardownOnDrop`'s own doc for the mechanism; this is the end-to-end

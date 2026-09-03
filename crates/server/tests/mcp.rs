@@ -568,6 +568,16 @@ impl AgentIngredients for McpFixtureIngredients {
         let bundle = self.bundle.lock().expect("mcp bundle mutex poisoned");
         Some((Arc::clone(&bundle.0), Arc::clone(&bundle.1)))
     }
+
+    /// ctx-window-plan.md Task 2 forced this override: the trait's default `context_window`
+    /// reuses `build`, whose `pop_front` calls above DRAIN this fixture's scripted turns AND
+    /// decisions queues — safe once per real `turn/submit`, but every `session/create`/
+    /// `session/resume`/`session/list` now also asks for this session's window before the
+    /// first real turn runs, which would silently consume a scripted entry early. This fixture
+    /// never configures a window, so the static `None` `build` would return anyway.
+    fn context_window(&self, _cwd: &Path, _model: &str) -> Option<u32> {
+        None
+    }
 }
 
 fn server_with(ingredients: McpFixtureIngredients) -> Server {

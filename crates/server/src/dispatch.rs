@@ -235,6 +235,25 @@ pub trait AgentIngredients: Send + Sync {
     fn subagents(&self) -> hephaestus_core::ingredients::SubagentConfig {
         hephaestus_core::ingredients::SubagentConfig::default()
     }
+
+    /// The configured context window for `model`, or `None` when unconfigured — the same fact
+    /// `SessionConfig::context_window` (`crates/core/src/config.rs`) carries, looked up without
+    /// building providers/tools/policy (ctx-window-plan.md Task 2, the maintainer's ruling:
+    /// "put the configured context window on the wire so the heat gauge lights up"). Default
+    /// impl reuses [`build`](AgentIngredients::build), which is documented lazy/no-IO
+    /// (`hephaestus_core::build_agent_parts`'s own doc: "construction is LAZY — no HTTP
+    /// happens until `Provider::stream` is called") — Global Constraint honesty: cheap, not
+    /// free, since it still constructs providers/tools/policy/approver just to read one
+    /// `Option<u32>` off the `SessionConfig` it returns and drop the rest. An override is
+    /// preferred wherever the config is already in hand without paying that cost —
+    /// [`LiveIngredients`] does exactly that below. Every test-only `AgentIngredients` impl in
+    /// this file and under `crates/server/tests/*.rs` needs zero changes: the default body is
+    /// correct for all of them, since every one of their `build()`s already sets
+    /// `context_window` deliberately (often `None`, sometimes `Some(N)` for the compaction/
+    /// windowed-echo fixtures).
+    fn context_window(&self, cwd: &Path, model: &str) -> Option<u32> {
+        self.build(cwd, model).ok().and_then(|(.., cfg)| cfg.context_window)
+    }
 }
 
 /// The default `AgentIngredients`: every `turn/submit` fails with a clear, honest message
@@ -807,6 +826,19 @@ impl AgentIngredients for LiveIngredients {
         self.mcp
             .as_ref()
             .map(|bundle| (Arc::clone(&bundle.ops), Arc::clone(&bundle.pins)))
+    }
+
+    /// The one override in this file: a direct lookup via
+    /// `hephaestus_core::resolve_profile`, never [`build`](AgentIngredients::build) — the
+    /// config is already in hand (`self.config`), so there is no reason to construct
+    /// providers/tools/policy/approver just to read one `Option<u32>` off the `SessionConfig`
+    /// `build` would return and discard the rest of. `cwd` is unused here (unlike `build`,
+    /// profile resolution is keyed on `model` alone), kept in the signature only for parity
+    /// with the trait default and every other override.
+    fn context_window(&self, _cwd: &Path, model: &str) -> Option<u32> {
+        hephaestus_core::resolve_profile(&self.config, model)
+            .ok()
+            .and_then(|p| p.context_window)
     }
 }
 
@@ -1897,7 +1929,15 @@ impl Server {
                     // real, committed work, so they stay emitted even if the summary read
                     // that follows fails.
                     match self.store_mut().session_summary(&session) {
-                        Ok(summary) => {
+                        Ok(mut summary) => {
+                            // ctx-window-plan.md Task 2: same enrichment as
+                            // `finish_create_session`, `cwd` read back off the summary itself
+                            // (this call has no request-supplied `cwd` — `ResumeSession` only
+                            // carries the session id) since a session's `cwd` never changes
+                            // after creation.
+                            summary.context_window = self
+                                .ingredients
+                                .context_window(Path::new(&summary.cwd), &summary.model);
                             emit(ok(Some(id), Response::SessionResumed { summary, repaired }));
                         }
                         Err(e) => emit(store_error(Some(id), e, Some(&session))),
@@ -1911,7 +1951,17 @@ impl Server {
                     .store_mut()
                     .list_sessions(limit, cwd.as_deref(), hidden)
                 {
-                    Ok(sessions) => emit(ok(Some(id), Response::Sessions { sessions })),
+                    Ok(mut sessions) => {
+                        // ctx-window-plan.md Task 2: per-summary enrichment, keyed on each
+                        // row's OWN `model`/`cwd` — proves the lookup is not a server-wide
+                        // constant when two sessions in the list ran on different models.
+                        for summary in &mut sessions {
+                            summary.context_window = self
+                                .ingredients
+                                .context_window(Path::new(&summary.cwd), &summary.model);
+                        }
+                        emit(ok(Some(id), Response::Sessions { sessions }));
+                    }
                     Err(e) => emit(store_error(Some(id), e, None)),
                 }
             }
@@ -2317,7 +2367,14 @@ impl Server {
         // the ordinary `store_error` path like every other fallible store call rather than
         // `.expect`ing it away.
         match self.store_mut().session_summary(&session) {
-            Ok(summary) => emit(ok(Some(id), Response::SessionCreated { summary })),
+            Ok(mut summary) => {
+                // ctx-window-plan.md Task 2: `store.rs` is deliberately config-blind
+                // (`SessionStore` holds no `AgentIngredients`), so the field it cannot answer
+                // is filled in here, on `Server`, which does — `context_window` is derived
+                // from the session's own `model` at response-build time, never persisted.
+                summary.context_window = self.ingredients.context_window(Path::new(cwd), &summary.model);
+                emit(ok(Some(id), Response::SessionCreated { summary }));
+            }
             Err(e) => emit(store_error(Some(id), e, Some(&session))),
         }
     }
@@ -5700,6 +5757,7 @@ mod tests {
             "WindowedEchoIngredients",
             "SkillAwareIngredients",
             "McpTestIngredients",
+            "DefaultOnly",
         ];
         assert_eq!(
             named.len(),
@@ -5755,6 +5813,7 @@ mod tests {
         assert!(
             WindowedEchoIngredients {
                 context_window: None,
+                ..Default::default()
             }
             .skills()
             .is_none()
@@ -5774,6 +5833,11 @@ mod tests {
                 .is_none()
             );
         }
+        assert!(
+            DefaultOnly(openai_agent_config()).skills().is_none(),
+            "DefaultOnly must keep the trait's no-op default skills() — its whole point is \
+             taking every OTHER default path too (ctx-window-plan.md Task 2)"
+        );
     }
 
     // ---- skills-plan.md Task 10: `turn/submit.skills` resolution, expansion, and the frozen
@@ -12874,15 +12938,24 @@ mod tests {
     /// shape every OTHER `dispatch_compact` test below wants (the ordinary, zero-config case).
     /// This is the one place a test needs `Some(_)`, for the automatic (`range: None`) path's
     /// `choose_cut` to even be reached.
+    #[derive(Default)]
     struct WindowedEchoIngredients {
         context_window: Option<u32>,
+        /// ctx-window-plan.md Task 2: per-`model` overrides, consulted BEFORE the flat
+        /// `context_window` fallback above — empty (`Default::default()`) for every
+        /// pre-existing caller of this fixture, which keeps every compaction test's
+        /// behaviour (one server-wide window regardless of `model`) byte-identical. Only
+        /// `session_list_carries_the_configured_context_window_per_session` populates this,
+        /// to prove the server's lookup is keyed on each session's OWN `model`, not a
+        /// server-wide constant.
+        by_model: std::collections::BTreeMap<String, Option<u32>>,
     }
 
     impl AgentIngredients for WindowedEchoIngredients {
         fn build(
             &self,
             cwd: &Path,
-            _model: &str,
+            model: &str,
         ) -> Result<
             (
                 Vec<Box<dyn Provider>>,
@@ -12893,6 +12966,11 @@ mod tests {
             ),
             String,
         > {
+            let context_window = self
+                .by_model
+                .get(model)
+                .copied()
+                .unwrap_or(self.context_window);
             Ok((
                 vec![Box::new(EchoProvider)],
                 hephaestus_core::catalog(),
@@ -12909,7 +12987,7 @@ mod tests {
                     },
                     eviction_dir: cwd.join(".hephaestus-evicted"),
                     drain_mode: DrainMode::OneAtATime,
-                    context_window: self.context_window,
+                    context_window,
                 },
             ))
         }
@@ -12922,9 +13000,198 @@ mod tests {
     fn windowed_echo_server(path: &Path, context_window: Option<u32>) -> Server {
         Server::with_ingredients(
             SessionStore::open(path, Box::new(FixedClock::new(1_000))).unwrap(),
-            Box::new(WindowedEchoIngredients { context_window }),
+            Box::new(WindowedEchoIngredients {
+                context_window,
+                ..Default::default()
+            }),
             Box::new(hephaestus_core::FixedClock::new(0)),
         )
+    }
+
+    /// A thin `AgentIngredients` wrapper that keeps only `build` — a direct forward to
+    /// `hephaestus_core::build_agent_parts` — and overrides nothing else, so its
+    /// `context_window` call takes the trait's DEFAULT path rather than any override.
+    /// `default_context_window_agrees_with_live_override` (below) is this type's one reader:
+    /// it compares this default path against `LiveIngredients`'s direct-lookup override for
+    /// the SAME `AgentConfig`, to guard against the two silently diverging.
+    struct DefaultOnly(AgentConfig);
+
+    impl AgentIngredients for DefaultOnly {
+        fn build(
+            &self,
+            cwd: &Path,
+            model: &str,
+        ) -> Result<
+            (
+                Vec<Box<dyn Provider>>,
+                Vec<Box<dyn Tool>>,
+                Box<dyn Policy>,
+                Box<dyn Approver>,
+                SessionConfig,
+            ),
+            String,
+        > {
+            hephaestus_core::build_agent_parts(&self.0, cwd, model)
+        }
+
+        fn roster(&self) -> Vec<ModelProfileView> {
+            vec![]
+        }
+    }
+
+    // ---- ctx-window-plan.md Task 2: AgentIngredients::context_window, wired into
+    // finish_create_session / the ResumeSession arm / the ListSessions arm ----
+
+    /// `session/create`'s response carries the model's configured window straight off
+    /// `AgentIngredients::context_window` — the maintainer's ruling ("put the configured
+    /// context window on the wire so the heat gauge lights up"), proven at the FIRST of the
+    /// three enrichment sites.
+    #[test]
+    fn session_created_carries_the_configured_context_window() {
+        let path = temp_db_path();
+        let mut server = windowed_echo_server(&path, Some(200_000));
+        server.handle(initialize(1));
+
+        let out = server.handle(msg(2, create_session_request()));
+        match expect_result(&out) {
+            Response::SessionCreated { summary } => {
+                assert_eq!(summary.context_window, Some(200_000));
+            }
+            other => panic!("expected SessionCreated, got {other:?}"),
+        }
+    }
+
+    /// `session/resume`'s response carries the same fact, read back through `summary.cwd`
+    /// (parsed to a `Path`) rather than a request-supplied `cwd` — `ResumeSession` carries only
+    /// the session id, so this is the one enrichment site with no `cwd` in the request itself.
+    #[test]
+    fn session_resumed_carries_the_configured_context_window() {
+        let path = temp_db_path();
+        let mut server = windowed_echo_server(&path, Some(128_000));
+        server.handle(initialize(1));
+
+        let session = match expect_result(&server.handle(msg(2, create_session_request()))) {
+            Response::SessionCreated { summary } => summary.id,
+            other => panic!("expected SessionCreated, got {other:?}"),
+        };
+
+        let out = server.handle(msg(3, Request::ResumeSession { session }));
+        match expect_result(&out) {
+            Response::SessionResumed { summary, .. } => {
+                assert_eq!(summary.context_window, Some(128_000));
+            }
+            other => panic!("expected SessionResumed, got {other:?}"),
+        }
+    }
+
+    /// `session/list`'s response enriches EACH summary independently, keyed on that row's own
+    /// `model` — not a server-wide constant. `WindowedEchoIngredients::build` normally ignores
+    /// `model` entirely (every OTHER test in this file wants one server-wide window regardless
+    /// of model), so this test is the one place that populates its `by_model` map, giving two
+    /// sessions on two different models two different configured windows on ONE server.
+    #[test]
+    fn session_list_carries_the_configured_context_window_per_session() {
+        let path = temp_db_path();
+        let mut by_model = std::collections::BTreeMap::new();
+        by_model.insert("model-a".to_string(), Some(100_000));
+        by_model.insert("model-b".to_string(), Some(50_000));
+        let mut server = Server::with_ingredients(
+            SessionStore::open(&path, Box::new(FixedClock::new(1_000))).unwrap(),
+            Box::new(WindowedEchoIngredients {
+                by_model,
+                ..Default::default()
+            }),
+            Box::new(hephaestus_core::FixedClock::new(0)),
+        );
+        server.handle(initialize(1));
+
+        for model in ["model-a", "model-b"] {
+            server.handle(msg(
+                match model {
+                    "model-a" => 2,
+                    _ => 3,
+                },
+                Request::CreateSession {
+                    cwd: "/repo".to_string(),
+                    model: model.to_string(),
+                    parent: None,
+                    forked_from: None,
+                },
+            ));
+        }
+
+        let out = server.handle(msg(
+            4,
+            Request::ListSessions {
+                limit: 10,
+                cwd: None,
+                hidden: HiddenFilter::Exclude,
+            },
+        ));
+        match expect_result(&out) {
+            Response::Sessions { sessions } => {
+                assert_eq!(sessions.len(), 2, "expected both sessions: {sessions:?}");
+                for summary in &sessions {
+                    let expected = match summary.model.as_str() {
+                        "model-a" => Some(100_000),
+                        "model-b" => Some(50_000),
+                        other => panic!("unexpected model {other:?} in {summary:?}"),
+                    };
+                    assert_eq!(
+                        summary.context_window, expected,
+                        "session on model {:?} carried the wrong window: {summary:?}",
+                        summary.model
+                    );
+                }
+            }
+            other => panic!("expected Sessions, got {other:?}"),
+        }
+    }
+
+    /// The negative case the honest-`None` discipline needs pinned (ctx-window-plan.md §(d)
+    /// item 2): a bare `EchoIngredients` — no window ever configured — reports `None`, not a
+    /// fabricated default, at `session/create`.
+    #[test]
+    fn context_window_is_none_when_unconfigured() {
+        let path = temp_db_path();
+        let mut server = Server::with_ingredients(
+            SessionStore::open(&path, Box::new(FixedClock::new(1_000))).unwrap(),
+            Box::new(EchoIngredients),
+            Box::new(hephaestus_core::FixedClock::new(0)),
+        );
+        server.handle(initialize(1));
+
+        let out = server.handle(msg(2, create_session_request()));
+        match expect_result(&out) {
+            Response::SessionCreated { summary } => {
+                assert_eq!(summary.context_window, None);
+            }
+            other => panic!("expected SessionCreated, got {other:?}"),
+        }
+    }
+
+    /// `AgentIngredients::context_window`'s default body (reusing `build`) must agree with
+    /// `LiveIngredients`'s direct-lookup override for the SAME config — guards against the two
+    /// paths silently diverging (ctx-window-plan.md §(d) item 3). Narrowed from the plan's
+    /// "construct a real `LiveIngredients`" framing: `LiveIngredients::new` needs no network
+    /// IO (construction is lazy, `ingredients.rs`'s own doc, the same fact this task's default
+    /// body leans on), so `openai_agent_config()` — already used elsewhere in this file's own
+    /// tests to build a `LiveIngredients` without a live provider — is the config both paths
+    /// are compared against, no fixture narrowing needed after all.
+    #[test]
+    fn default_context_window_agrees_with_live_override() {
+        let cfg = openai_agent_config();
+        let live = LiveIngredients::new(cfg.clone(), None);
+        let cwd = std::env::temp_dir();
+        let default_only = DefaultOnly(cfg.clone());
+
+        for model in ["", cfg.provider.model.as_str()] {
+            assert_eq!(
+                default_only.context_window(&cwd, model),
+                live.context_window(&cwd, model),
+                "default trait body and LiveIngredients's override must agree for model {model:?}"
+            );
+        }
     }
 
     /// Appends one step's `AssistantMessage` (declaring one `read` call) and — unless

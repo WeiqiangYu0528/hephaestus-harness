@@ -526,6 +526,19 @@ pub struct SessionSummary {
     /// under `HiddenFilter::Include`, so a client rendering a mixed list does not have to infer
     /// it from which query it ran.
     pub hidden: bool,
+    /// The model's context window, in tokens, when known — the same fact
+    /// `SessionConfig::context_window` (`crates/core/src/config.rs`) carries, put on the wire so
+    /// a client's heat gauge can compute a real budget instead of staying `unknown` forever.
+    /// `None` is the ORDINARY state for a discovered model with no known window (that struct's
+    /// own doc comment: "both directions of a wrong guessed window are harmful"), not a
+    /// degraded or not-yet-loaded value — there is no other state to distinguish it from.
+    /// `#[serde(default)]` on the field (not a container-level `deny_unknown_fields` bypass)
+    /// so a JSON object built before this field existed — the two hand-typed fixtures in
+    /// `crates/cli/src/session.rs` and `crates/cli/src/repl.rs` that construct a
+    /// `SessionSummary` via `serde_json::from_str` rather than a struct literal — keeps
+    /// deserializing to `None` unchanged, with no fixture edit required.
+    #[serde(default)]
+    pub context_window: Option<u32>,
 }
 
 /// What crash recovery appended, so a UI can report what it healed (spec §4).
@@ -602,6 +615,7 @@ mod tests {
             last_turn: Some(TurnId(1)),
             last_step: Some(StepId::new(1, 0)),
             hidden: false,
+            context_window: None,
         }
     }
 
@@ -883,6 +897,83 @@ mod tests {
             recorded,
             serde_json::json!({ "type": "approval_recorded", "approval": 3 })
         );
+    }
+
+    /// ctx-window Task 1: `context_window: None` and `context_window: Some(200_000)` both
+    /// survive `serde_json` through a bare `SessionSummary` AND through every summary-carrying
+    /// `Response` variant (`SessionCreated`, `SessionResumed`, `Sessions`) — proving the field
+    /// rides all three wire shapes named in `PROTOCOL_VERSION`'s 17 -> 18 paragraph. Also pins
+    /// the `#[serde(default)]` choice from the other direction: a JSON object with no
+    /// `"context_window"` key at all (the shape the two pre-existing `crates/cli` JSON
+    /// fixtures — `session.rs`/`repl.rs` — build) still deserializes to `None`, not an error.
+    #[test]
+    fn context_window_round_trips_through_every_summary_carrying_response() {
+        for window in [None, Some(200_000u32)] {
+            let summary = SessionSummary {
+                context_window: window,
+                ..sample_session_summary()
+            };
+
+            let json = serde_json::to_value(&summary).unwrap();
+            assert_eq!(
+                json.get("context_window").cloned(),
+                Some(serde_json::to_value(window).unwrap()),
+                "expected context_window: {window:?} in {json}"
+            );
+            let round_tripped: SessionSummary = serde_json::from_value(json).unwrap();
+            assert_eq!(round_tripped.context_window, window);
+
+            let created = Response::SessionCreated {
+                summary: summary.clone(),
+            };
+            let created_json = serde_json::to_value(&created).unwrap();
+            let created_back: Response = serde_json::from_value(created_json).unwrap();
+            match created_back {
+                Response::SessionCreated { summary } => {
+                    assert_eq!(summary.context_window, window)
+                }
+                other => panic!("expected SessionCreated, got {other:?}"),
+            }
+
+            let resumed = Response::SessionResumed {
+                summary: summary.clone(),
+                repaired: vec![],
+            };
+            let resumed_json = serde_json::to_value(&resumed).unwrap();
+            let resumed_back: Response = serde_json::from_value(resumed_json).unwrap();
+            match resumed_back {
+                Response::SessionResumed { summary, .. } => {
+                    assert_eq!(summary.context_window, window)
+                }
+                other => panic!("expected SessionResumed, got {other:?}"),
+            }
+
+            let sessions = Response::Sessions {
+                sessions: vec![summary],
+            };
+            let sessions_json = serde_json::to_value(&sessions).unwrap();
+            let sessions_back: Response = serde_json::from_value(sessions_json).unwrap();
+            match sessions_back {
+                Response::Sessions { sessions } => {
+                    assert_eq!(sessions[0].context_window, window)
+                }
+                other => panic!("expected Sessions, got {other:?}"),
+            }
+        }
+    }
+
+    /// The other direction of the `#[serde(default)]` choice: a `SessionSummary` JSON object
+    /// built with no `"context_window"` key at all — the exact shape
+    /// `crates/cli/src/session.rs` and `crates/cli/src/repl.rs`'s hand-typed test fixtures use
+    /// — still deserializes, defaulting the field to `None` rather than failing to parse.
+    #[test]
+    fn context_window_defaults_to_none_when_key_is_absent_from_json() {
+        let mut json = serde_json::to_value(sample_session_summary()).unwrap();
+        json.as_object_mut().unwrap().remove("context_window");
+        assert!(json.get("context_window").is_none(), "key must be absent: {json}");
+
+        let summary: SessionSummary = serde_json::from_value(json).unwrap();
+        assert_eq!(summary.context_window, None);
     }
 
     /// Test 7 (brief): `SessionSummary` serializes `last_turn`/`last_step` (both the `None`

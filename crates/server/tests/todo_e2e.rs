@@ -157,6 +157,16 @@ impl AgentIngredients for QueueIngredients {
     fn roster(&self) -> Vec<hephaestus_protocol::ModelProfileView> {
         vec![]
     }
+
+    /// ctx-window-plan.md Task 2 forced this override: the trait's default `context_window`
+    /// reuses `build`, whose `pop_front` above DRAINS this fixture's scripted queue — safe once
+    /// per real `turn/submit`, but every `session/create`/`session/resume`/`session/list` now
+    /// also asks for this session's window before the first real turn runs, which would
+    /// silently consume a scripted entry early. This fixture never configures a window, so the
+    /// static `None` `build` would return anyway.
+    fn context_window(&self, _cwd: &Path, _model: &str) -> Option<u32> {
+        None
+    }
 }
 
 fn usage() -> Option<Usage> {
@@ -478,6 +488,17 @@ impl AgentIngredients for CompactingQueueIngredients {
 
     fn roster(&self) -> Vec<hephaestus_protocol::ModelProfileView> {
         vec![]
+    }
+
+    /// ctx-window-plan.md Task 2 forced this override: the trait's default `context_window`
+    /// reuses `build`, whose `pop_front` above DRAINS this fixture's scripted queue — safe once
+    /// per real `turn/submit`, but every `session/create`/`session/resume`/`session/list` now
+    /// also asks for this session's window before the first real turn runs, which would
+    /// silently consume a scripted entry early. Answering directly off `self.context_window`
+    /// (what `build` would return anyway, wrapped in `Some`) is a discovered cost of the
+    /// default body's own doc ("cheap, not free"), not a change to this fixture's scripting.
+    fn context_window(&self, _cwd: &Path, _model: &str) -> Option<u32> {
+        Some(self.context_window)
     }
 }
 

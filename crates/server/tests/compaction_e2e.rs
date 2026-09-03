@@ -250,6 +250,18 @@ impl AgentIngredients for GrowthIngredients {
     fn roster(&self) -> Vec<hephaestus_protocol::ModelProfileView> {
         vec![]
     }
+
+    /// ctx-window-plan.md Task 2 forced this override: the trait's default `context_window`
+    /// reuses `build`, whose `std::mem::take(&mut *self.scripts.lock().unwrap())` above DRAINS
+    /// the whole scripted queue into a throwaway provider — safe to call exactly once per real
+    /// `turn/submit`, but every `session/create`/`session/resume`/`session/list` now also asks
+    /// for this session's window BEFORE the first real turn runs, which would silently exhaust
+    /// the queue early and panic the very next scripted `stream()` call. Answering directly off
+    /// `self.context_window` (what `build` would return anyway) is a discovered cost of the
+    /// default body's own doc ("cheap, not free"), not a change to this fixture's scripting.
+    fn context_window(&self, _cwd: &Path, _model: &str) -> Option<u32> {
+        self.context_window
+    }
 }
 
 fn msg(id: u64, request: Request) -> ClientMessage {

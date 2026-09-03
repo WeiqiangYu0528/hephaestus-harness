@@ -489,6 +489,16 @@ impl AgentIngredients for QueueIngredients {
     fn roster(&self) -> Vec<hephaestus_protocol::ModelProfileView> {
         vec![]
     }
+
+    /// ctx-window-plan.md Task 2 forced this override: the trait's default `context_window`
+    /// reuses `build`, whose `pop_front` above DRAINS this fixture's scripted queue — safe once
+    /// per real `turn/submit`, but every `session/create`/`session/resume`/`session/list` now
+    /// also asks for this session's window before the first real turn runs, which would
+    /// silently consume a scripted entry early. This fixture never configures a window, so the
+    /// static `None` `build` would return anyway.
+    fn context_window(&self, _cwd: &Path, _model: &str) -> Option<u32> {
+        None
+    }
 }
 
 fn server_with_turns(turns: Vec<TurnScript>) -> Server {

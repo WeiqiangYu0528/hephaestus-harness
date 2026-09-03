@@ -213,6 +213,7 @@ mod tests {
             last_turn: None,
             last_step: None,
             hidden: false,
+            context_window: None,
         }
     }
 

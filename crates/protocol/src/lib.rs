@@ -161,7 +161,20 @@ pub use view::*;
 /// EventStream` already carries this event). This spec's delta to the protocol census is zero
 /// on every other axis: `Request::METHODS` +0, `Notification::METHODS` +0, `Capability`'s arm
 /// count +0, `ErrorData::VARIANTS` +0.
-pub const PROTOCOL_VERSION: u32 = 17;
+///
+/// 17 -> 18 (ctx-window-plan.md Tasks 1-3, the maintainer's ruling verbatim: "put the
+/// configured context window on the wire so the heat gauge lights up. One field, one version
+/// bump."): `SessionSummary` gains `context_window: Option<u32>`, `#[serde(default)]` so the
+/// change is additive to the wire. It is not a new `Response` variant — `SessionSummary` is a
+/// plain struct, not a tagged enum, and rides inside three EXISTING variants
+/// (`SessionCreated`, `SessionResumed`, `Sessions`) that all carry a fuller struct now, the same
+/// way `hidden: bool` did at 6 -> 7. A client built before this change has no way to read the
+/// model's window off any of those three responses, and so has no honest way to leave the heat
+/// gauge's `unknown` state — exactly the skew this constant exists to refuse. This spec's delta
+/// to the protocol census is zero on every other axis: `Request::METHODS` +0,
+/// `Notification::METHODS` +0, `Capability`'s arm count +0, `ErrorData::VARIANTS` +0,
+/// `Response::VARIANTS` +0.
+pub const PROTOCOL_VERSION: u32 = 18;
 
 #[cfg(test)]
 mod tests {
@@ -215,16 +228,39 @@ mod tests {
     /// (13 -> 14) before it. `before` is the value this constant carried immediately before
     /// this task landed (skills-plan.md Task 11's own result), so this asserts the DELTA, not
     /// an absolute post-bump number — the same discipline as the two tests above.
+    ///
+    /// *Amended by ctx-window-plan.md Tasks 1-3:* ctx-window-plan.md has since moved the
+    /// constant again (17 -> 18), so this can no longer assert against the LIVE
+    /// `crate::PROTOCOL_VERSION` — the same fate `protocol_version_bumped_by_exactly_one_for_
+    /// skill_list` recorded for itself one bump earlier. Kept as a static historical record of
+    /// Task 13's own delta, exactly as that test's own comment predicted it would be.
     #[test]
     fn protocol_version_bumped_by_exactly_one_for_mcp_server_observed() {
         let before = 16;
         assert_eq!(
+            before + 1,
+            17,
+            "historical record of mcp-plan.md Task 13's own bump, kept as a delta rather than \
+             rewritten now that ctx-window-plan.md Tasks 1-3 have moved the constant again"
+        );
+    }
+
+    /// ctx-window-plan.md Tasks 1-3 (the maintainer's ruling: "put the configured context
+    /// window on the wire ... one field, one version bump"): `PROTOCOL_VERSION` moves by
+    /// exactly one, once, for `SessionSummary::context_window` — not a new `Response` variant,
+    /// a field on a struct that already rides three existing variants. `before` is the value
+    /// this constant carried immediately before this task landed (mcp-plan.md Task 13's own
+    /// result), so this asserts the DELTA, not an absolute post-bump number — the same
+    /// discipline as the three tests above.
+    #[test]
+    fn protocol_version_bumped_by_exactly_one_for_context_window() {
+        let before = 17;
+        assert_eq!(
             crate::PROTOCOL_VERSION,
             before + 1,
-            "mcp-plan.md Task 13 (docs/design/mcp.md §8) bumps PROTOCOL_VERSION by exactly one \
-             for JournalEvent::McpServerObserved riding the wire inside EventBody -- one bump, \
-             not two, since no method/notification/capability/error variant is added (mcp.md \
-             §8.2)"
+            "ctx-window-plan.md Tasks 1-3 bump PROTOCOL_VERSION by exactly one for \
+             SessionSummary::context_window -- one bump, not two, since no method/notification/\
+             capability/error/response variant is added"
         );
     }
 

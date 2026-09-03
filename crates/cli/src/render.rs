@@ -1073,6 +1073,7 @@ mod tests {
             last_turn: Some(TurnId(1)),
             last_step: Some(StepId::new(1, 0)),
             hidden: false,
+            context_window: None,
         }
     }
 

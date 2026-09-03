@@ -203,6 +203,17 @@ impl AgentIngredients for SubagentQueueIngredients {
     fn subagents(&self) -> SubagentConfig {
         self.subagents
     }
+
+    /// ctx-window-plan.md Task 2 forced this override: the trait's default `context_window`
+    /// reuses `build`, whose `pop_front` above DRAINS this fixture's scripted queue — this
+    /// file's own doc on `build` already flags it as call-count-sensitive (once per parent
+    /// turn, twice more per delegated child). Every `session/create`/`session/resume`/
+    /// `session/list` now also asks for this session's window before the first real turn runs,
+    /// which would silently consume a scripted entry early and desync that count. This fixture
+    /// never configures a window, so the static `None` `build` would return anyway.
+    fn context_window(&self, _cwd: &Path, _model: &str) -> Option<u32> {
+        None
+    }
 }
 
 fn server_with_turns(turns: Vec<TurnScript>, subagents: SubagentConfig) -> Server {

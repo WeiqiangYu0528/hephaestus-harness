@@ -1925,6 +1925,7 @@ mod tests {
             last_turn: last_turn.map(TurnId),
             last_step: None,
             hidden: false,
+            context_window: None,
         }
     }
 

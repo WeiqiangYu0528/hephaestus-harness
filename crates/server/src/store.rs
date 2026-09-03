@@ -450,6 +450,14 @@ fn finish_summary(raw: RawSummaryRow) -> Result<SessionSummary, StoreError> {
         last_turn,
         last_step,
         hidden: raw.hidden_at.is_some(),
+        // ctx-window-plan.md Task 2: never read from SQL — `context_window` is derived at
+        // response-build time, in `dispatch.rs`, from the session's `model` plus the server's
+        // already-loaded `AgentConfig` (`AgentIngredients::context_window`), never persisted.
+        // `SessionStore` stays config-blind by design (this file's own module doc); this
+        // struct-literal field is a compiler-forced placeholder `dispatch.rs` overwrites
+        // before any of the three summary-carrying responses is emitted, not a second source
+        // of truth.
+        context_window: None,
     })
 }
 

@@ -317,6 +317,17 @@ impl AgentIngredients for GatedSubagentIngredients {
     fn subagents(&self) -> SubagentConfig {
         self.subagents
     }
+
+    /// ctx-window-plan.md Task 2 forced this override: the trait's default `context_window`
+    /// reuses `build`, whose `build_calls.fetch_add`/`pop_front` above make this fixture
+    /// exquisitely call-count-sensitive — `gate`'s `(build_call_index, ..)` names an EXACT
+    /// `build()` call to gate, and `session/create`/`session/resume`/`session/list` calling
+    /// `context_window()` (which would call `build()` again by default) would shift every
+    /// later index by one and desync the gate entirely. This fixture never configures a
+    /// window, so the static `None` `build` would return anyway.
+    fn context_window(&self, _cwd: &Path, _model: &str) -> Option<u32> {
+        None
+    }
 }
 
 fn default_subagents() -> SubagentConfig {
