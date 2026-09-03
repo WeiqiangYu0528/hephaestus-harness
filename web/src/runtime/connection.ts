@@ -172,6 +172,30 @@ export class ConnectionRuntime {
    * `openedBeforeClose` field, tracked here because it is this class's `socket.onopen`/
    * `socket.onclose` wiring that observes both events in the first place. */
   private socketOpened = false;
+  /** Set the instant `close()` is called -- a hardening fix (2026-09-03) for a gap this class
+   * shipped with: a browser `WebSocket` does not guarantee `onmessage` stops firing the moment
+   * `.close()` is called on it (a frame already in flight over the network can still be
+   * delivered while the closing handshake completes). `tests/e2e/reconnect.spec.ts` flow 8 --
+   * offline, then online, against a `keep-polling` daemon that never stops streaming --
+   * reproduces exactly the shape this closes: the OLD connection is told to close
+   * (`Supervisor.goOffline`) the instant the tab reports itself offline, but Playwright's
+   * `context.setOffline(true)` also blocks the close frame itself from ever reaching the
+   * server, so the browser-side socket can still be sitting on already-buffered inbound data
+   * when `context.setOffline(false)` lets the network resume -- right as a brand NEW connection
+   * (Global Constraint 17: one transport at a time) takes over and goes live. Every caller in
+   * this codebase reaches this class only through `ConnectAttempt.close()`
+   * (`Supervisor.goOffline`/`dispose`), but nothing downstream of `callbacks.onRouted` carries a
+   * staleness check of its own the way `runtime/supervisor.ts`'s own `this.current !== attempt`
+   * guards `onOpen`/`onClose`/the handshake promise -- `main.tsx`'s wiring dispatches an
+   * `onRouted` frame straight to the store no matter which `ConnectionRuntime` it came from. A
+   * late frame on an already-closed runtime therefore used to reach the reducer as if it were
+   * live traffic on the CURRENT connection -- the observed failure mode in the flow 8 run this
+   * fixes (a stray server error rendered in the transcript, immediately followed by the new,
+   * genuinely-live connection dropping and re-entering backoff for no reason of its own).
+   * `handleLine` below is the one gate all post-open traffic passes through, so checking this
+   * flag there is sufficient -- `close()` itself does not need to touch `socket.onmessage`/
+   * `onclose` directly. */
+  private closed = false;
 
   constructor(socket: Socket, callbacks: ConnectionCallbacks, buildId: string) {
     this.socket = socket;
@@ -230,10 +254,19 @@ export class ConnectionRuntime {
   }
 
   close(): void {
+    this.closed = true;
     this.socket.close();
   }
 
   private handleLine(raw: string): void {
+    // The `closed` guard (see its own doc comment on the field): once this instance has been
+    // told to close, no further frame -- pre- or post-handshake -- is processed at all, even if
+    // the underlying socket still delivers one. This is the ONE choke point every inbound frame
+    // passes through, so gating here covers `handleHandshakeFrame`'s path too, not just
+    // `callbacks.onRouted`'s (the specific path the reconnect regression actually reached).
+    if (this.closed) {
+      return;
+    }
     const decoded = decodeFrame(raw);
     if (decoded.type === "bad_frame") {
       if (!this.handshakeSettled) {

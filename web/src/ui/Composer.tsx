@@ -34,6 +34,28 @@ function menuQueryFor(text: string): string | null {
   return firstToken.toLowerCase();
 }
 
+/** The `/` menu's own Enter policy (skills.md §10.2, fixing a 2026-09-03 regression): a fully
+ * typed command plus Enter must always execute what the human typed -- the menu claims Enter
+ * for a PICK only when the human has explicitly navigated it with an arrow key (or Tab) first.
+ * Before this fix, `handleKeyDown` claimed Enter unconditionally whenever the menu was open with
+ * a selectable row, which meant a fully typed `/compact`/`/status`/`/help` plus Enter filled the
+ * composer with the FIRST matching row's own fill text instead of ever submitting -- the exact
+ * shape `compaction.spec.ts`/`sessions.spec.ts` broke on. Pure so the policy itself is testable
+ * with no DOM (`Composer.test.ts`, mirroring `SkillMenu.test.ts`'s own style) -- `draft` is
+ * threaded through for symmetry with the caller's own state shape even though today's rule does
+ * not need its value; a future refinement (e.g. "only pick on an exact, unambiguous match") has
+ * somewhere to read it from without a second parameter object. */
+export function decideEnterAction({
+  menuOpen,
+  userNavigated,
+}: {
+  readonly menuOpen: boolean;
+  readonly userNavigated: boolean;
+  readonly draft: string;
+}): "submit" | "pick" {
+  return menuOpen && userNavigated ? "pick" : "submit";
+}
+
 /** What a pasted image resolves to before it ever reaches the reducer (gui.md §8 item 7, batch
  * G2): browser-only facts `runtime/reducer.ts`'s `paste_image` case cannot compute itself (no
  * `File`/`Blob`/DOM in a pure reducer, Global Constraint 20) -- `decodedByteLength` is the raw
@@ -159,6 +181,14 @@ export function Composer({
   // (`handleChange` below), so backspacing back to a bare "/" reopens it.
   const [menuDismissed, setMenuDismissed] = useState(false);
   const [highlightIndex, setHighlightIndex] = useState(0);
+  // Whether the human has explicitly moved the highlight with ↑/↓/Tab since the menu's row list
+  // last reshaped -- `decideEnterAction`'s own second input. Reset everywhere the highlight
+  // itself resets (the render-time block below, keyed on `menuResetKey`) plus everywhere the
+  // menu closes (Escape, a pick) or is about to possibly reopen fresh (an edit) -- explicit
+  // resets at every one of those sites rather than relying solely on the shared reset block,
+  // since a closed menu's `menuResetKey` does not itself change when it reopens on the SAME
+  // query (e.g. Escape then immediately retyping the same character).
+  const [userNavigated, setUserNavigated] = useState(false);
   const menuQuery = menuQueryFor(text);
   const menuVisible = menuQuery !== null && !menuDismissed;
   const menuEntries = menuVisible ? buildSkillMenuEntries(menuQuery, skillsCatalog) : [];
@@ -193,6 +223,10 @@ export function Composer({
   if (menuResetKey !== lastMenuResetKey) {
     setLastMenuResetKey(menuResetKey);
     setHighlightIndex(menuSelectable[0] ?? 0);
+    // The row the human may have navigated to no longer means anything once the filtered list
+    // itself reshaped out from under them -- further typing is not navigation (skills.md
+    // §10.2's own "typing continues to filter" alongside the Enter-policy fix above).
+    setUserNavigated(false);
   }
 
   function handlePaste(event: ClipboardEvent<HTMLTextAreaElement>): void {
@@ -239,6 +273,7 @@ export function Composer({
     }
     setText(fillTextFor(entry, BUILTIN_SLASH_VERBS));
     setMenuDismissed(true);
+    setUserNavigated(false);
   }
 
   function handleKeyDown(event: KeyboardEvent<HTMLTextAreaElement>): void {
@@ -253,16 +288,38 @@ export function Composer({
         const from = position === -1 ? 0 : position;
         const next = (from + direction + menuSelectable.length) % menuSelectable.length;
         setHighlightIndex(menuSelectable[next] ?? highlightIndex);
+        setUserNavigated(true);
+        return;
+      }
+      // Tab cycles the SAME nav order ↑/↓ does (shift reverses it) rather than doing its
+      // ordinary "leave the textarea" thing while the menu is open -- `decideEnterAction`'s own
+      // doc names Tab, alongside ↑/↓, as the explicit-navigation gesture that earns Enter a PICK.
+      if (event.key === "Tab") {
+        event.preventDefault();
+        const direction = event.shiftKey ? -1 : 1;
+        const position = menuSelectable.indexOf(highlightIndex);
+        const from = position === -1 ? 0 : position;
+        const next = (from + direction + menuSelectable.length) % menuSelectable.length;
+        setHighlightIndex(menuSelectable[next] ?? highlightIndex);
+        setUserNavigated(true);
         return;
       }
       if (event.key === "Enter" && !event.shiftKey && !event.ctrlKey && !event.metaKey) {
-        event.preventDefault();
-        pickMenuEntry(highlightIndex);
-        return;
+        // `decideEnterAction`'s own call site: a PICK only when the human explicitly navigated
+        // this open menu first. "submit" falls through to the ordinary Enter handling below
+        // (no `preventDefault`/`return` here) -- the SAME `submit()` a menu-less Enter reaches,
+        // so a fully typed `/compact`/`/status`/`/help` (or any other line) plus Enter always
+        // executes what was typed, exactly like `resolveSlashLine` promises.
+        if (decideEnterAction({ menuOpen: menuVisible, userNavigated, draft: text }) === "pick") {
+          event.preventDefault();
+          pickMenuEntry(highlightIndex);
+          return;
+        }
       }
       if (event.key === "Escape") {
         event.preventDefault();
         setMenuDismissed(true);
+        setUserNavigated(false);
         return;
       }
     }
@@ -332,6 +389,10 @@ export function Composer({
             // "/" after dismissing the menu with a pick expects it to reopen, not stay closed
             // forever for the rest of the session.
             setMenuDismissed(false);
+            // Typing is not navigation (decideEnterAction's own doc) -- an edit right after an
+            // Escape-close, on the SAME filtered query, would otherwise leave a stale
+            // `userNavigated` behind for the render-time reset (keyed on `menuResetKey`) to miss.
+            setUserNavigated(false);
           }}
           onKeyDown={handleKeyDown}
           onPaste={handlePaste}

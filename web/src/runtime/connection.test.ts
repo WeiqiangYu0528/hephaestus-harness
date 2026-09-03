@@ -276,6 +276,37 @@ describe("ConnectionRuntime post-handshake traffic", () => {
     socket.onclose?.({ code: 1006, reason: "abnormal" });
     expect(callbacks.onClose).toHaveBeenCalledWith(1006, "abnormal");
   });
+
+  // A regression fix (2026-09-03, `tests/e2e/reconnect.spec.ts` flow 8): a browser `WebSocket`
+  // may still deliver an already-in-flight frame after `.close()` is called on it -- `close`'s
+  // own doc comment has the full account of why a reconnect (offline, then online) reproduces
+  // this. Nothing downstream of `onRouted` carries a staleness check of its own (unlike
+  // `runtime/supervisor.ts`'s guards on `onOpen`/`onClose`), so this class itself has to be the
+  // one place a late frame on an already-closed instance goes nowhere.
+  it("close() suppresses every later frame -- a notification delivered after close() never reaches onRouted", async () => {
+    const { socket, callbacks, runtime } = await connected();
+    runtime.close();
+    deliver(socket, {
+      jsonrpc: "2.0",
+      method: "approval/resolved",
+      params: { approval: 0, session: "s1" },
+    });
+    expect(callbacks.onRouted).not.toHaveBeenCalled();
+  });
+
+  it("close() suppresses a bad frame delivered after it too -- never reaches onBadFrame", async () => {
+    const { socket, callbacks, runtime } = await connected();
+    runtime.close();
+    socket.onmessage?.({ data: "{not json" });
+    expect(callbacks.onBadFrame).not.toHaveBeenCalled();
+  });
+
+  it("close() still closes the underlying socket exactly once", async () => {
+    const { socket, runtime } = await connected();
+    const closeSpy = vi.spyOn(socket, "close");
+    runtime.close();
+    expect(closeSpy).toHaveBeenCalledTimes(1);
+  });
 });
 
 describe("socketUrl / subprotocols", () => {
