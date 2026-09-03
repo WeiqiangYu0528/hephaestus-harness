@@ -584,6 +584,7 @@ method is unknown and make capability negotiation a lie — hence the dedicated 
 | `approval/respond` | `Approvals` | **yes** | served under the §6.4 split (amended 2026-08-22) |
 | `blob/put` | `Blobs` | no — session-less, content-addressed | served |
 | `blob/get` | `Blobs` | no — session-less, content-addressed | served |
+| `skill/list` | `Skills` | no — it reads the session *summary*'s cwd, then the filesystem | served (both splits, skills-plan.md Task 11/12) |
 
 *(Table amended for Task 18: `session/delete`'s residency cell — "no — it loads on demand" —
 is the first cell in this table that is neither a flat yes/no/SQL-only. `hide_session` (Ruling
@@ -598,6 +599,28 @@ addressed, not scoped to any one session — and `Blobs` is served in BOTH capab
 the start, unlike every capability above it: neither method depends on the control inbox, and a
 build with the `blobs` table (i.e. any build, since `DB_SCHEMA_VERSION` fails closed) can serve
 them honestly. See protocol-amendments-gui.md §2.4/§5.2.)*
+
+*(Table amended 2026-09-03 for skills-plan.md Task 18, Amendment 6 — two rows' worth of change,
+one new and one widened.*
+
+*__`skill/list` is the new row.__ It takes a `session` and not a `cwd`, deliberately: a
+client-supplied server-side path is what killed `log/export` (gateway-crate.md §9), so the server
+reads the cwd out of the session **summary** instead. That is why its residency cell is "no" —
+`dispatch_list_skills` calls `SessionStore::session_summary`, never `SessionStore::load`, so a
+session that is on disk but not resident answers without being loaded and without running crash
+recovery. `Capability::Skills` is served in **both** splits unconditionally, joining `Models`,
+`Blobs`, `Diffs` and `Compaction`: the test it passes is a fact about the build — this binary can
+read directories — not about the control inbox (skills.md §7.2). A build wired with no
+`SkillSource` at all answers an honestly **empty** index rather than an error, for the same
+reason: `Capability::Skills` describes the binary, and "no skills here" is a value, not a failure
+(skills.md §2.5's honesty doctrine, reaching the wire intact).*
+
+*__`turn/submit`'s row is widened, not moved.__ The request gains one field —
+`skills: Vec<SkillInvocation>`, defaulting to empty — and gains no capability, no second method
+and no new residency requirement; its cell above still reads `TurnExecution` / **yes** / served.
+There is deliberately no `skill/invoke` (skills.md §7.1, Ruling S13): a separate method would have
+to answer "does it start a turn?", and both answers are bad. The field's cost is one refusal shape
+in §6.4.4's validation table below, and nothing else in this table.)*
 
 *(Table amended for Task 9: `models/list` is session-less for the same reason `blob/put`/
 `blob/get` are — a client needs a model string BEFORE `session/create` can be called at all
@@ -1204,6 +1227,24 @@ loop — still sees it.)*
 | `turn/steer` | `drain` ≠ the running session's configured `DrainMode` | **refused**, new category `-32009` **`ErrorData::SteerRejected { session, requested, configured }`** — see the obstacle note in §6.4.5b |
 | `turn/interrupt` | no turn running | `-32008` `NoActiveTurn` — **rejected: idempotent success**, which would claim an effect that did not happen; the TUI's Esc handler treats the typed error as its no-op |
 | `turn/interrupt` | turn running, interrupt already pending | consumed; second ack emitted (latest-wins, idempotent while a turn is live) |
+| `turn/submit` | `skills` names a skill the **fresh** scan does not list | `-32008` **`ErrorData::UnknownSkill { name, known }`** (`NOT_FOUND`, reused — same charter as `UnknownSeq`/`NoActiveTurn`/`UnknownBlob`: the session exists, the thing named inside it does not) (skills-plan.md Task 10, skills.md §7.2). `known` is carried because the client that asked is the client that will render "did you mean", and the list is already in hand |
+| `turn/submit` | `skills` names a listed skill whose body cannot be read (permissions, over `SKILL_BODY_MAX_BYTES`, vanished between scan and read) | `-32005` **`ErrorData::SkillUnreadable { name, reason }`** (`STORAGE`, reused — the name *resolved*; this is an IO failure reading a file, which is what that code already means) |
+| `skill/list` | a turn is running in that session | **not a control frame** — deferred by `ControlInbox` and served in arrival order after the turn, exactly like every other ordinary request. Nothing on the server blocks waiting for a client to ask for a skill list, so there is no deadlock for a bypass to solve |
+
+*(Table amended 2026-09-03, skills-plan.md Task 18, Amendment 6.* **`turn/submit` earns two rows
+here rather than one because the refusal is atomic and that is the load-bearing part.** Every name
+in `skills` is resolved and expanded **before `Agent::new`** and before any store mutation
+(`crates/server/src/dispatch.rs`'s `dispatch_submit_turn`): on the first unknown or unreadable
+name the whole submission fails and **no event is appended at all** — not the catalog, not a
+partial expansion, not a `TurnStarted`. A half-expanded turn would be a worse failure than a
+refused one, and `submit_turn_with_unknown_skill_name_errors_with_no_new_events` is the test that
+holds it. Resolution runs against a **fresh** scan, never the frozen catalog (skills.md §4.5,
+Ruling S9): a skill authored mid-session is invocable immediately even though the model was not
+told about it until the next session, and `skill/list`'s two digest fields —
+`catalog_digest_at_session_start` and `catalog_digest_now` — are how a client says so honestly
+rather than pretending the divergence does not exist. **`skill/list` gets a row in this table
+despite never being a control frame** because the table is where a reader looks to find out
+whether a method is one; a method that is silently absent reads as an oversight.*)
 
 #### 6.4.5 The three control paths through `core`'s existing seams
 

@@ -1452,6 +1452,35 @@ rules — a closed list, a reason per member, never an empty string, enforced by
 re-checked at runtime — holds for all three tables.** compaction.md §9.2 is corrected in place to
 say "its own committed table under §9's discipline" rather than "a row in `NOT_PORTED`".
 
+**Amended 2026-09-03 (skills-plan.md Task 14/17, Task 18's Amendment 8 — two `PORTED` rows, and
+the count re-derived rather than incremented).**
+
+`ALL_TUI_AFFORDANCES` is now **48** — 14 generated slash commands (`/skills` and `/skill` joined
+when skills-plan.md Task 14 added `Command::Skills`/`Command::Skill` and regenerated
+`tui-commands.generated.ts`), 11 key affordances, 23 behaviours — partitioned **32 `PORTED` /
+16 `NOT_PORTED`** (re-counted from `web/src/notported/tables.ts` as it stands, per the discipline
+the compaction amendment above established: **re-derived, not incremented**). Both new commands
+land in `PORTED` in the same change that adds them to the TUI, because skills.md §10.1 rules it
+in so many words — *"the web client gets both affordances in the same change"* — so this is the
+first time this table has grown by two rows neither of which was ever a `NOT_PORTED` row waiting
+on a condition. Their reasons:
+
+- **`/skills`** — *the composer's `/` menu, populated from `skill/list` (`Capability::Skills`-
+  gated, greyed entries carry their skip reason), skills.md §10.2.* The skip reasons are the
+  point: §2.5's honesty vocabulary is a value on the wire, so the web client can render *why* a
+  candidate was not listed instead of silently omitting it — which is the same claim §8's honest
+  states make about every other absence in this client.
+- **`/skill`** — *the same `/` menu resolving a chosen (or typed) name to one `SkillInvocation` on
+  `turn/submit`, no other content, skills.md §7.1/§7.2/§10.2.*
+
+**Nothing moved out of `NOT_PORTED` and nothing expired** — the numerator and the denominator
+both moved by two, which is the shape of a genuinely new affordance rather than a deferral coming
+due. **Skills contributed no `*Deferrals.ts` table**, unlike diffs, compaction and todo: its own
+deferrals (model-autonomous triggering, skill authoring, bundled resources, positional arguments)
+are v1.1 scope decisions that the **TUI does not have either** and that no client-surface ruling
+turns away — there is nothing to partition against, and inventing a fourth deferral table to hold
+nothing would inflate a count that was never meant to carry it.
+
 The initial table, walked from tui-crate.md §5.3's command list, §5.5's deferral list, and
 §5.1/§5.2/§5.8's affordances.
 
@@ -1760,6 +1789,23 @@ method). That is why this is a re-bucketing and not an addition, and it is the s
 partition mechanism has caught one (`blob/put`/`blob/get` at batch G2 was the first): a bucket is
 a decision with a date, and a method whose reason string has expired gets re-decided rather than
 left where it was.*
+
+*Amended 2026-09-03, skills-plan.md Task 18's Amendment 8 — **re-counted from `methods.ts` again,
+for the fourth time and for the reason the second time gave.** `SLOT_BOUND` is **fourteen**:
+`initialize`, `models/list`, `session/create`, `session/list`, `session/resume`, `session/close`,
+`stream/subscribe`, `stream/unsubscribe`, `turn/submit`, `blob/put`, `blob/get`, `turn/diff`,
+`turn/compact`, and now **`skill/list`**. `NEVER` is unchanged at **five**. Unlike compaction's
+entry, this one is a genuine **addition** and not a re-bucketing: `Request::METHODS` grew from 21
+to 22 (skills.md §7.1's one new method), so `REQUEST_METHODS` in `wire/generated/kinds.ts` grew
+with it and `partitionInvariants` would have failed the build had nobody bucketed it — which is
+precisely the mechanism working as designed, one capability after it caught two re-bucketings.
+`skill/list` sits in `SLOT_BOUND` and not `CONTROL` for the identical reason `turn/diff` and
+`turn/compact` do, stated once more because the reason is the whole justification: the three
+`CONTROL` methods bypass the ordinary slot because an approval that waited for it would deadlock
+against the `turn/submit` occupying it (§4.3), and **nothing on the server ever blocks waiting for
+a client to ask for a skill list** — a `skill/list` frame arriving mid-turn is simply deferred by
+`ControlInbox` and served in arrival order after the turn (server-crate.md §6.4.4). The composer's
+`/` menu is its one caller, issuing exactly one `skill/list` per menu open.*
 
 *The reason string for `turn/compact`, recorded here as §10.4's own text and verbatim in
 `methods.ts`: a manual compaction is an ordinary request with none of the deadlock shape the

@@ -1,5 +1,17 @@
 # Implementation Plan — skills (`core::skills`, the catalog, host-side expansion, `skill/list`)
 
+**Status: COMPLETE — 2026-09-03.** All eighteen tasks landed (Tasks 1–6 in `b239ca8`, Tasks 7–10
+and 14–15 in `10b972d`, Tasks 11–12 and 16–17 in `058fb23`, Task 18 — this closure — on top of it).
+Every amendment below is applied or verified: Amendments 1, 5, 6, 7, 8, 9, 11 and 12 written in
+Task 18; Amendment 3 landed early in Task 9 (the hard rules must never be stale, not even for one
+commit); Amendment 4's hypothesis and measurement plan written in Task 1 and its **Result block**
+written in Task 18; Amendment 2 required no action and was **verified present** in CLAUDE.md —
+memory-plan's Amendment 4 owns that sentence and had already corrected it; Amendment 10 required
+no action and the crate list was **checked** rather than rediscovered. The result — including the
+cache measurement, two falsified sub-predictions, one unregistered `ErrorData` cost, and the one
+half of the hypothesis that could not be measured on this machine and was **not** softened to fit
+— is the Skills row of [docs/experiments/README.md](../experiments/README.md).
+
 Executable by implementer subagents working test-first. **Eighteen tasks** in dependency order;
 each is self-contained given the Global Constraints plus that task's own text, and each is
 independently re-launchable from a partially-built tree. The tree compiles and

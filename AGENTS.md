@@ -18,6 +18,14 @@ re-decide silently.
   comment naming the concrete failure that motivated it. No unexplained magic numbers.
 - **Deferred capabilities are experiments**: features listed in docs/experiments/
   require a hypothesis and measurement plan before implementation.
+- **A skill body is inert text** (skills.md Ruling S12, added 2026-09-03): a `SKILL.md`
+  is repository-controlled content that reaches the model with the user's authority, and
+  the harness only ever *substitutes `$ARGUMENTS` into it and appends it as a user
+  message*. No `` !`command` `` pre-execution, no `@file` inclusion, no shell, no
+  interpolation of anything but `$ARGUMENTS` — not now, not behind a flag, not for
+  Claude-Code compatibility. Adding either would let a checked-in file execute code
+  without passing the `ToolOrchestrator` choke point, which is the one thing the
+  permission design exists to make impossible.
 
 ## Verification
 

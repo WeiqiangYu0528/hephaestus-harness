@@ -326,7 +326,7 @@ platform is *reported* as `Enforcement::Unenforced`, never an `Err`) and `vcs` i
 /// Why a candidate directory did not become a listed skill. Every variant is a value the
 /// user can be shown, never an error a caller can route around.
 pub enum SkipReason {
-    NoFrontmatter,                    // no `---` fence at byte 0
+    NoFrontmatter,                    // a PRESENT `SKILL.md` with no `---` fence at byte 0
     UnterminatedFrontmatter,          // opening fence, no closing fence
     MissingName,
     MissingDescription,               // includes "present but not a one-line scalar" (§2.2)
@@ -336,8 +336,40 @@ pub enum SkipReason {
     BodyTooLarge { bytes: usize },
     Unreadable { io_kind: String },   // permissions, a directory where SKILL.md should be, …
     Shadowed { by_root: SkillRoot },  // a higher-precedence root defines this name (§3.2)
+    IndexFull { cap: usize },         // the scan was already full when this candidate was
+                                      // reached; says nothing about the candidate itself
 }
 ```
+
+**Amendment 11, added 2026-09-02 during implementation, applied 2026-09-03 (skills-plan.md
+Task 18): `IndexFull { cap }` is the eleventh variant, and it exists because the tenth was being
+made to lie.** `SKILL_COUNT_MAX` (§2.6) had no honest variant of its own, so `discover.rs` was
+reusing `Unreadable { io_kind }` with a hand-written message for a candidate whose `SKILL.md` had
+been read and validated *just fine* — a claim about an unreadable file that was flatly false, and
+exactly the kind of near-miss this whole vocabulary exists to prevent. The reason a lie was
+reachable at all is worth recording: `Unreadable` carries a free-form `String`, which makes it the
+one variant that can be bent to describe anything, and a free-form field is where an honesty
+vocabulary erodes first.
+
+**`IndexFull` is the one variant that says nothing about the candidate itself.** Every other
+member of this enum is a verdict on the directory it names — its frontmatter is malformed, its
+name disagrees with its directory, its body is too large, a higher-precedence root already owns
+its name. `IndexFull` is a verdict on the **scan**: the candidate was valid, the cap was simply
+already reached when the walk arrived at it, and a differently-ordered scan would have listed it.
+That asymmetry is deliberate and is why the variant carries `cap` — the number is the whole
+explanation, and a reader who is shown it can tell instantly that the fix is a bigger cap or fewer
+skills, not a repair to the file.
+
+**Amendment 12, same date: an absent `SKILL.md` is not a candidate.** A directory found under a
+skills root with no `SKILL.md` inside it *at all* is ignored **silently** — no listed entry and no
+`SkillSkipped` entry — in the same spirit as `ScannedRoot`'s "a missing root is not a skip":
+`~/.claude/` holding a `settings.json` and a `plugins/` directory is the normal case, not a
+malformation to report. Only a **present but malformed** `SKILL.md` (empty, no fence, unterminated
+fence, missing key, …) produces `NoFrontmatter` or another `SkipReason`, which is why that
+variant's comment above now says *a present `SKILL.md`* rather than just "no `---` fence at byte
+0". The directory entry still counts toward `ScannedRoot::entries_seen`, because that cap protects
+the **scan** — it bounds how much of a hostile directory the walk will look at — rather than
+describing the disposition of each entry.
 
 No function in `crates/core/src/skills/` returns `Result<_, SkipReason>`. `discover` returns a
 `SkillIndex { listed: Vec<Skill>, skipped: Vec<SkillSkipped>, roots_scanned: Vec<ScannedRoot> }`
@@ -434,6 +466,14 @@ so the seam supplies half the determinism guarantee for free. The rest:
 
 - Roots are scanned in rank order, 0 → 5. `ScannedRoot` records `{ root, path, exists, entries_seen, truncated }`.
 - Within a root, `read_dir` order (sorted by name) is preserved.
+- **A directory entry with no `SKILL.md` in it is skipped over *before* the candidate steps run,
+  not inside them** (added 2026-09-03, skills-plan.md Task 18, Amendment 12). The walk reads
+  `<root>/<entry>/SKILL.md`; if that file is simply not there, the entry is not a skill candidate
+  and produces neither a listed entry nor a `SkipReason` — the frontmatter parse, the name check
+  and the shadow check are never reached for it. It still increments `entries_seen`. This is what
+  keeps a real `~/.claude/` directory — which holds settings files, plugin directories and a
+  `skills/` folder side by side — from generating a wall of skip reasons about directories that
+  were never trying to be skills.
 - `SkillIndex::listed` is sorted by `name`, ties impossible (a name has exactly one winner).
 - `SkillIndex::skipped` is sorted by `(root_rank, name)`.
 - No `HashMap`/`HashSet` anywhere. `Vec` and `BTreeMap` only (CLAUDE.md, Determinism).

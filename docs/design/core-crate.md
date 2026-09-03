@@ -900,6 +900,25 @@ an oversight.
 > means for a five-file merge, and none of the three obvious answers is obvious). Recorded as
 > memory.md §8 Q7.
 
+> *Cited a second time, and by a different subsystem, 2026-09-03 ([skills.md](skills.md) §4.5,
+> skills-plan.md Task 18, Amendment 7).* **The blast radius of this Q is now two subsystems, not
+> one, and a future reader reopening it should know that before they start.** skills.md §4.5
+> leans on exactly this ruling for its own freeze: the skill **catalog** is authored once, at the
+> session's first turn, and is never re-authored — a skill added mid-session is *invocable
+> immediately* (invocation resolves against a fresh scan) but *invisible to the model* until the
+> next session. Note the shape is not identical and the difference is the interesting part: the
+> `Preamble` makes project instructions and memory frozen **structurally** (one `Preamble` per
+> log, enforced by `AppendError`), whereas the catalog is an ordinary append-only `UserMessage`
+> and is therefore frozen only **by policy** — nothing in the type system stops a second one
+> being appended, and skills.md §4.5 chose not to append one anyway, for the cache-prefix reason
+> this Q's own answer gives. That policy freeze is what `skill/list`'s two digest fields
+> (`catalog_digest_at_session_start` vs. `catalog_digest_now`) exist to make visible rather than
+> silent, and it is also why compaction can legally *re-append* the frozen text after shadowing
+> it ([compaction.md](compaction.md) §8.3) — something no `Preamble` could ever do. Reopening
+> "read once at session start" therefore means reopening it for **three** files and one catalog,
+> under two different enforcement mechanisms. skills.md §12 Q7 (whether the frozen catalog needs
+> a `skills/reload` escape hatch) is that reopening, scoped to the catalog half.
+
 **Q6 — `MAX_STEPS_PER_TURN = 50` has no provenance.**
 Every other constant in §8.2 cites a measured observation or a named peer default. This one is
 a bound invented to stop an infinite tool loop, and it is flagged rather than dressed up. The

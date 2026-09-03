@@ -292,6 +292,9 @@ pub enum UserOrigin {
     ProjectInstructions,
     /// Harness-authored nudge (e.g. "continue") that the model must see as user input.
     Synthetic,
+    /// The skill catalog, and every host-expanded skill body, injected as append-only user
+    /// messages (skills.md §4.4, §5.3; added 2026-09-01, skills-plan.md Task 7).
+    Skill,
 }
 
 /// The anchor for one provider response. Assembled from durable `StreamDelta` journal events;
@@ -414,6 +417,16 @@ pub enum ShadowCause {
     OversizedOutput { path: String, bytes: u64, tokens: u64 },
 }
 ```
+
+**Amended 2026-09-03 (skills-plan.md Task 18, Amendment 5 — `UserOrigin` gains `Skill`).** The
+catalog and every expanded skill body ride `SurfaceEvent::UserMessage`, which is why this enum
+grew and the surface set did not. **The closed surface stays at FIVE, and this is said in words
+rather than left to be inferred from a count:** `SurfaceEvent::VARIANTS` is still `5`, `NAMES` is
+unchanged, and `kind()`/`op()` gain no arm — exactly the standing `ContentBlock::Image` precedent
+below, one enum over. A reader counting the two new `JournalEvent` variants (§4) plus this
+`UserOrigin` variant is counting three additions to the vocabulary, **none** of which is a sixth
+way for bytes to reach the model. `origin` is the honest record of *why* a user message exists;
+adding a reason is not adding a surface.
 
 **Amended 2026-09-02 (compaction-plan.md Task 15, [compaction.md](compaction.md) §4.2, §5.2 —
 two vocabulary comments, no vocabulary).** `ShadowCause`'s first consumer landed and sharpened
@@ -632,6 +645,32 @@ pub enum JournalEvent {
     ChildSettled { child: SessionId, outcome: ChildOutcome },
 }
 ```
+
+**Amended 2026-09-03 (skills-plan.md Task 18, Amendment 5 — the journal-event census moves
+`current -> current+2`).** The block above is abridged and has been since it was written; what
+this amendment records is the *census*, which is the thing a reader can check. skills.md §8.2 adds
+**two** `JournalEvent` variants and no more:
+
+- **`SkillIndexed { roots, listed, skipped }`** — one per session, written when the index is
+  scanned. Carries `ScannedRootRecord`/`SkillRecord`/`SkillSkipRecord`, so the honesty vocabulary
+  of skills.md §2.5 (*why* a candidate was not listed) is in the log rather than only on a wire
+  response that nobody replays.
+- **`SkillExpanded { name, root_rank, path, ... }`** — one per invocation, written when a body is
+  host-expanded into a `UserMessage`.
+
+**Stated as a delta, not as a pair of literals, and deliberately so** (skills.md Amendment 5's own
+wording): five sibling capabilities were specified concurrently with this one and several move this
+same constant, so the absolute is not knowable from the spec — read `JournalEvent::VARIANTS`
+(`crates/events/src/journal.rs`) and add two. *Derived, measured at `058fb23`: **31 -> 33**, with
+the 31 being diffs' 30 plus todo's `TodoUpdated`. The absolute will move again as MCP lands; the
+delta will not.*
+
+**And the closed surface is unchanged, in words:** neither new variant is a `SurfaceEvent`, and
+`project()` continues to ignore both, exactly as it ignores every other journal event
+(`crates/events/src/projection.rs`). `SurfaceEvent::VARIANTS` is `5` before this change and `5`
+after it. This sentence exists because a reader who has just counted two new event types and one
+new `UserOrigin` variant (§3.1) is entitled to be told, rather than to infer, that none of the
+three widened the model-visible surface.
 
 Supporting types (abridged; full forms in the plan):
 
@@ -1144,13 +1183,16 @@ Encoding rules:
 /// Bumped on ANY change to the event vocabulary. Pre-1.0 there are no migrations: a session
 /// whose header names a different version is rejected outright (dsh's SESSION_FORMAT_VERSION
 /// stance, and design.md 4.5's "no compatibility promises").
-pub const SCHEMA_VERSION: u32 = 4;   // 0 -> 1: SyntheticReason::TruncatedBatch (§3.1)
+pub const SCHEMA_VERSION: u32 = 5;   // 0 -> 1: SyntheticReason::TruncatedBatch (§3.1)
                                      // 1 -> 2: ContentBlock::Image (§3.1)
                                      // 1 -> 2: JournalEvent::SessionHidden (§4), batched into
                                      //         the same bump (protocol-amendments-gui.md §6.2)
                                      // 2 -> 3: JournalEvent::WorkspaceSnapshotted (diffs.md §4.2)
                                      // 3 -> 3: compaction changed it by ZERO — see below
                                      // 3 -> 4: JournalEvent::TodoUpdated (todo.md §4.2, §7)
+                                     // 4 -> 5: UserOrigin::Skill + JournalEvent::SkillIndexed
+                                     //         + JournalEvent::SkillExpanded (skills.md §4.4,
+                                     //         §8.2) — alone at its position, not batched
 ```
 
 *Amended 2026-09-02 (todo-plan.md Task 11, Amendment 6).* The `3 -> 4` line is the todo tool's
@@ -1170,6 +1212,21 @@ closure pass and took the constant **4 → 5** (`UserOrigin::Skill`, `JournalEve
 one's** — a plan does not write a sibling's row — so the declaration above is this item's landing
 snapshot and is one behind the tree until that task runs. Recorded here so the gap is a known
 handover rather than the stale literal this amendment just finished correcting.*
+
+*Handover accepted 2026-09-03 (skills-plan.md Task 18, Amendment 5). The `4 -> 5` line is now
+written, and the declaration's own literal moved with it — read off `crates/events/src/lib.rs` at
+`058fb23`, not carried over from a plan's draft. **Three additions, one bump, and the surface
+untouched:** `UserOrigin::Skill` (§3.1) plus `JournalEvent::SkillIndexed`/`SkillExpanded` (§4),
+with their supporting `ScannedRootRecord`/`SkillRecord`/`SkillSkipRecord`. Purely additive again,
+so a v4 body still decodes under v5 types — and, again, a pre-existing session's header names
+schema 4 and is rejected outright on `session/resume` regardless, which is the documented pre-1.0
+cost (skills.md §9). **This is the fourth consecutive additive bump relying on the ungated
+`log/events` / `stream/subscribe` gap** the paragraph below counts at three; skills.md §12 raises
+no new question about it and closes none, so the count is simply one higher and the reprieve has
+held a fourth time. The gap's own escalation ladder is unchanged, and nothing in this handover
+fixes it either. MCP is expected to move the constant again after this line was written, so the
+literal above is honest **as of `058fb23`** and the ledger — not the literal — is the durable
+record.*
 
 **It is the third consecutive additive bump relying on the ungated
 `log/events` / `stream/subscribe` gap**, and the count is recorded here so it is visible rather
