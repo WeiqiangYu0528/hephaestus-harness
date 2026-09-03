@@ -1,0 +1,410 @@
+// @ts-check
+// The native menu (mac-app-plan.md Task 3; mac-app.md §3 AS AMENDED by the coordinator's
+// 2026-09-03 amendment below). Every export here is pure or takes an already-open
+// `BrowserWindow`/`webContents` as a plain parameter — exactly `navigation.js`'s own split
+// between `classifyNavigation`/`isOpenableExternally` (pure, tested by plain `node --test`) and
+// `wire` (impure, exercised only against a real Electron process). No `import "electron"` at
+// module scope anywhere in this file, for the identical reason `navigation.js`'s header names:
+// this module is loaded by `menu.test.js` under plain `node --test`, never inside real Electron,
+// and a top-level `import { Menu } from "electron"` would fail Node's own ESM export check
+// before a single test ran (`electron` on disk, outside Electron's own loader, is a small
+// launcher whose default export is a path string). `menuTemplate`'s `click` callbacks are
+// therefore plain functions the CALLER (`main.js`, which does run inside real Electron) supplies
+// as `actions` — this module never touches `Menu`/`app`/`BrowserWindow` as constructors, only as
+// JSDoc types (erased at compile time, not a runtime import).
+//
+// ===========================================================================================
+// AMENDMENT (Task 3, 2026-09-03) — recorded here, in scratchpad/mac-app/mac-app.md §3, in
+// scratchpad/mac-app/ASSUMPTIONS.md item 2, and in scratchpad/mac-app/AMENDMENT-task3.md for the
+// docs-landing agent to fold into docs/ if that copy already happened.
+// ===========================================================================================
+//
+// Task 2's own inventory (scratchpad/mac-app/shortcuts.md) found that `web/src/`'s ENTIRE
+// keyboard surface is four listeners — the composer, the approval takeover, the model popover,
+// and the app-level overlay-panel Escape — and that NONE of mac-app.md §3.2's illustrative
+// Session/View items (New Session, Compact, Sessions, Model, Skills, Toggle Bench, Toggle Theme)
+// has an existing keyboard binding anywhere in `web/src/`. Taken literally, mac-app.md §3.1's
+// original ruling ("wired via `sendInputEvent`, never `executeJavaScript`") would leave the
+// Session and View columns of its own §3.2 sketch EMPTY — there is nothing for `sendInputEvent`
+// alone to simulate for "New Session" or "Toggle Bench", because no such key exists to imitate.
+//
+// The coordinator's amendment closes that gap by widening the mechanism, not by inventing a
+// keybinding (Constraint 19 stays intact — no `web/src/` shortcut is invented or pretended to
+// exist): the shell drives the page through exactly TWO channels and nothing else.
+//
+//   (1) The composer's own SLASH COMMANDS, by focusing the composer textarea via
+//       `webContents.executeJavaScript` on its EXISTING accessible role/name — a bare
+//       `<textarea aria-label="message" ...>` (`web/src/ui/Composer.tsx:508`), implicit ARIA
+//       role `textbox`, name "message"; nothing is added to the page to make it findable — then
+//       `webContents.sendInputEvent` `char` events for each character of the verb (`/new`,
+//       `/compact`, `/help`, `/status`, `/sessions`, `/model`, `/skills`) followed by a matching
+//       keyDown/keyUp Enter pair. This is the SAME path Playwright's `type` + `press` use, and
+//       commit 8bda748 (skills.md §10.2's `decideEnterAction` fix) is what guarantees a fully
+//       typed slash line plus Enter always SUBMITS what was typed rather than being swallowed by
+//       the `/` menu's own pick-on-Enter behavior — see `slashSequence` below.
+//   (2) CLICK-THROUGH on the page's own existing `data-*` hooks, via `executeJavaScript`, for
+//       View items (`[data-bench-toggle]`) — and, for the Approve items, the same `a`/`Shift+A`/
+//       `d` keys `shortcuts.md`'s inventory already found real (`runtime/approvals.ts`'s
+//       `decisionForKeyEvent`), sent via ordinary `sendInputEvent` (no `executeJavaScript`
+//       needed for these three — the approval takeover's listener is a `document`-level capture
+//       listener with no focus prerequisite, `shortcuts.md` §3).
+//
+// No preload, no `contextBridge`, no IPC, no new protocol method, no `web/src/` change — Global
+// Constraint 1 and Constraint 17 stay intact in the sense that matter most: NOTHING is added to
+// the page. But Constraint 17's letter ("never `executeJavaScript`... with side effect on the
+// page") and mac-app.md §3.1's letter ("never `executeJavaScript`" for the TRIGGER mechanism) are
+// both narrowly amended: `.focus()` and `.click()` on an element found by the page's OWN existing
+// selector are side effects a real mouse/keyboard already produces, not a new capability handed
+// to the page — no global is set, no listener is installed, no value crosses INTO the renderer's
+// own JavaScript state (the one-way "read a value back out" shape Constraint 17 is really
+// protecting stays true: these calls report only `true`/`false`, "did I find the element").
+// F4 (mac-app.md §0 — `sendInputEvent`'s synthetic keydown may not reach React) is narrowed by
+// this amendment rather than eliminated: it can still fire for the `a`/`Shift+A`/`d` approval
+// keys, which is exactly what `packaged.spec.ts`/this task's own hand-run smoke must prove
+// against the BUILT app, not assumed from source (`shortcuts.md` §5's own warning).
+//
+// A menu item whose action has neither an existing slash verb nor an existing `data-*` hook is
+// DROPPED, not invented — see {@link DROPPED_ITEMS}.
+//
+// The seven slash verbs this file drives (`/new`, `/compact`, `/help`, `/status`, `/sessions`,
+// `/model`, `/skills`) are not re-imported from `web/src/runtime/commands.ts`'s own
+// `BUILTIN_SLASH_VERBS` — Constraint 5 forbids `electron/src/` importing from `web/` in either
+// direction, so this file names its seven verbs directly, literal strings, verified by hand
+// against `commands.ts`'s own table (this task's own report) rather than a shared import.
+
+/** PROVENANCE: NONE — how often `main.js`'s poll re-reads `[data-session-status]`/
+ * `[data-approval]` to recompute the menu's `enabled` flags. This is the "read-only poll of
+ * `[data-session-status]`" the coordinator's brief names as "reuse the poll shape Task 7 will
+ * formalize, but keep it local and minimal here" — Task 7 (mac-app-plan.md, `badge.js`) is where
+ * a real, provenanced interval belongs; this one exists only to keep a menu's enabled/disabled
+ * state from going stale for more than about a second while the human is looking at the menu
+ * bar, which is a far less latency-sensitive job than a dock badge. Kept here rather than in
+ * `constants.js` because this task's ownership is `menu.js`/`main.js`/`menu.test.js` only —
+ * folding this into `constants.js`'s single auditable list is Task 9's own closing job, named
+ * here as a recorded gap rather than silently reached past this task's file list. */
+export const MENU_STATE_POLL_MS = 1000;
+
+// ---------------------------------------------------------------------------------------------
+// slashSequence — pure
+// ---------------------------------------------------------------------------------------------
+
+/** Electron's own modifier vocabulary (`InputEvent.modifiers`) — reused here rather than
+ * widened to `string[]`, so a typo'd modifier is a type error at THIS file's own boundary
+ * instead of surfacing only inside real Electron. */
+/** @typedef {NonNullable<import("electron").InputEvent["modifiers"]>} InputModifiers */
+
+/**
+ * @typedef {{
+ *   type: "char" | "keyDown" | "keyUp",
+ *   keyCode: string,
+ *   modifiers: InputModifiers,
+ * }} SendInputEventPayload
+ */
+
+/**
+ * Pure. The exact `webContents.sendInputEvent` payload sequence for typing `verb` into an
+ * already-focused composer and submitting it: one `"char"` event per character (Electron's own
+ * `KeyboardInputEvent.keyCode` doc — "the character that will be sent" — is exactly the typed
+ * character itself for a `char` event, the same field `MenuItem.accelerator` uses for a
+ * `keyDown`/`keyUp`'s named key), followed by a matching `keyDown`/`keyUp` `"Return"` pair
+ * (`shortcuts.md` §4's own cited vocabulary — Electron's Accelerator key-code table spells Enter
+ * as `"Return"`). Focusing the composer first is `fireSlash`'s job, NOT this function's — this
+ * function returns only the typing/submit half, so it stays a pure function of `verb` alone and
+ * is testable with no Electron and no DOM.
+ *
+ * @param {string} verb one of `/new`, `/compact`, `/help`, `/status`, `/sessions`, `/model`,
+ *   `/skills` — but this function does not validate membership; it types whatever it is given
+ *   (the caller, {@link menuTemplate}, only ever calls it with one of the seven).
+ * @returns {SendInputEventPayload[]}
+ */
+export function slashSequence(verb) {
+  /** @type {SendInputEventPayload[]} */
+  const events = [];
+  for (const ch of verb) {
+    events.push({ type: "char", keyCode: ch, modifiers: [] });
+  }
+  events.push({ type: "keyDown", keyCode: "Return", modifiers: [] });
+  events.push({ type: "keyUp", keyCode: "Return", modifiers: [] });
+  return events;
+}
+
+// ---------------------------------------------------------------------------------------------
+// menuTemplate — pure
+// ---------------------------------------------------------------------------------------------
+
+/**
+ * @typedef {{
+ *   sessionStatus: string,
+ *   approval: string,
+ * }} MenuState
+ */
+
+/**
+ * @typedef {{
+ *   onAbout?: () => void,
+ *   onOpenProject?: () => void,
+ *   onSlash?: (verb: string) => void,
+ *   onClickHook?: (selector: string) => void,
+ *   onApprovalKey?: (key: { keyCode: string, modifiers: InputModifiers }) => void,
+ * }} MenuActions
+ */
+
+/** @param {() => void} [fn] @returns {() => void} */
+function orNoop(fn) {
+  return fn ?? (() => {});
+}
+
+/**
+ * Pure. Builds Electron's `MenuItemConstructorOptions[]` shape WITHOUT touching any Electron
+ * state — every `click` below is a thin closure over one of `actions`' own callbacks, which the
+ * caller (`main.js`, running inside real Electron) supplies; this function itself never calls
+ * `Menu.buildFromTemplate` or reaches into a `BrowserWindow`. `state.sessionStatus` is
+ * `[data-session-status]`'s current value (`"none"` when the composer is not mounted/focusable —
+ * see `App.tsx`'s own `dataAttributesFor`, which writes `"none"` whenever `entry.kind !==
+ * "ready"`), and `state.approval` is `[data-approval]`'s current value (`"open"` | `"none"`,
+ * `App.tsx`'s own `dataAttributesFor`). Both are read by `readMenuState` below and refreshed on
+ * `main.js`'s poll tick, per the coordinator's brief ("the item is disabled via the menu's
+ * `enabled` flag computed at build time from a read-only poll").
+ *
+ * The Draft menus shape below is the coordinator's own, verbatim — App / File / Session /
+ * Approve / View / Help. See this file's header AMENDMENT block for the two-channel mechanism
+ * and {@link DROPPED_ITEMS} for what has neither channel and is left out.
+ *
+ * ACCELERATORS — all four PROVENANCE: coordinator's choice, no peer precedent. `shortcuts.md`'s
+ * own headline finding is that none of New/Compact/Sessions/Model/Skills/Toggle-Bench/Toggle-
+ * Theme has an existing `web/src/` keybinding to copy (Constraint 19's usual source), so these
+ * four are NATIVE MENU accelerators the coordinator assigned directly — a different thing from a
+ * `sendInputEvent`-simulated web-client shortcut (which Constraint 19 forbids inventing): a
+ * native accelerator merely opens this Electron menu's own item, which then drives the page via
+ * channel (1) or (2) above exactly as a mouse click on the same menu item would. Approve's three
+ * items and Session's Sessions/Model/Skills/Help's Status deliberately carry NO accelerator —
+ * the first because a bare, unmodified `"A"`/`"D"` Accelerator is not a real Electron affordance
+ * (Accelerators are conventionally chord-only) and would be genuinely surprising as a global
+ * hotkey; the rest because the coordinator's brief names exactly four accelerators and no more.
+ *
+ * @param {MenuState} state
+ * @param {MenuActions} [actions]
+ * @returns {import("electron").MenuItemConstructorOptions[]}
+ */
+export function menuTemplate(state, actions = {}) {
+  const composerReady = state.sessionStatus !== "none";
+  const approvalOpen = state.approval !== "none";
+
+  const onAbout = orNoop(actions.onAbout);
+  const onOpenProject = orNoop(actions.onOpenProject);
+  const onSlashRaw = actions.onSlash ?? (() => {});
+  const onClickHookRaw = actions.onClickHook ?? (() => {});
+  const onApprovalKeyRaw = actions.onApprovalKey ?? (() => {});
+
+  return [
+    {
+      label: "Hephaestus",
+      submenu: [
+        { label: "About Hephaestus", click: onAbout },
+        { type: "separator" },
+        // Electron's own `role: "quit"` supplies both the label and Cmd+Q on macOS — no
+        // hand-rolled accelerator or click, per Task 3's own test 2 ("every item with a `role`
+        // uses Electron's own role string").
+        { label: "Quit Hephaestus", role: "quit" },
+      ],
+    },
+    {
+      label: "File",
+      submenu: [
+        // Stub: mac-app-plan.md Task 6 wires this (the project picker). Permanently disabled in
+        // THIS build — `enabled: false` unconditionally, not gated on `state` at all, so it
+        // cannot flicker enabled by accident before Task 6 lands.
+        { label: "Open Project…", enabled: false, click: onOpenProject },
+      ],
+    },
+    {
+      label: "Session",
+      submenu: [
+        { label: "New Session", accelerator: "CmdOrCtrl+N", enabled: composerReady, click: () => onSlashRaw("/new") },
+        {
+          label: "Compact",
+          accelerator: "CmdOrCtrl+Shift+K",
+          enabled: composerReady,
+          click: () => onSlashRaw("/compact"),
+        },
+        { label: "Sessions", enabled: composerReady, click: () => onSlashRaw("/sessions") },
+        { label: "Model", enabled: composerReady, click: () => onSlashRaw("/model") },
+        { label: "Skills", enabled: composerReady, click: () => onSlashRaw("/skills") },
+      ],
+    },
+    {
+      label: "Approve",
+      submenu: [
+        // Enabled only when `[data-approval]` reads other than `"none"` (i.e. `"open"` —
+        // `App.tsx`'s own two-value vocabulary for this attribute).
+        {
+          label: "Allow Once",
+          enabled: approvalOpen,
+          click: () => onApprovalKeyRaw({ keyCode: "A", modifiers: [] }),
+        },
+        {
+          label: "Allow Always",
+          enabled: approvalOpen,
+          click: () => onApprovalKeyRaw({ keyCode: "A", modifiers: ["shift"] }),
+        },
+        // "D", not Escape: `shortcuts.md` §2's own "Escape-first dance" finding — a synthetic
+        // Escape sent while the composer's `/` menu happens to be open would only close THAT
+        // menu, not deny the approval (Escape's handler ordering is state-dependent, which
+        // mac-app.md §3.3 already names as out of `sendInputEvent`'s fire-and-forget reach). "D"
+        // has no such ambiguity in `runtime/approvals.ts`'s own listener.
+        { label: "Deny", enabled: approvalOpen, click: () => onApprovalKeyRaw({ keyCode: "D", modifiers: [] }) },
+      ],
+    },
+    {
+      label: "View",
+      submenu: [
+        // `[data-bench-toggle]` (`StatusBar.tsx`) always exists in the DOM (the status bar is
+        // rendered unconditionally, unlike the sessions-sheet opener — see this file's own
+        // `DROPPED_ITEMS` comment for why `[data-shell-sessions-open]` is NOT wired here), so
+        // this item stays enabled regardless of `state`.
+        { label: "Toggle Bench", accelerator: "CmdOrCtrl+B", click: () => onClickHookRaw("[data-bench-toggle]") },
+        { type: "separator" },
+        { role: "reload" },
+        { type: "separator" },
+        { role: "zoomIn" },
+        { role: "zoomOut" },
+        { role: "resetZoom" },
+        { type: "separator" },
+        { role: "togglefullscreen" },
+      ],
+    },
+    {
+      label: "Help",
+      submenu: [
+        { label: "Shortcuts", accelerator: "CmdOrCtrl+/", enabled: composerReady, click: () => onSlashRaw("/help") },
+        { label: "Status", enabled: composerReady, click: () => onSlashRaw("/status") },
+      ],
+    },
+  ];
+}
+
+// ---------------------------------------------------------------------------------------------
+// Dropped items — exported as data, per this task's own test-first brief
+// ---------------------------------------------------------------------------------------------
+
+/**
+ * @typedef {{ label: string, menu: string, reason: string }} DroppedMenuItem
+ */
+
+/**
+ * Every menu item the coordinator's Draft menus named that has neither an existing slash verb
+ * (channel 1) nor an existing `data-*` hook (channel 2) to reach the page with, and is therefore
+ * left out of {@link menuTemplate} rather than invented. `shortcuts.md`'s own headline finding
+ * (New/Compact/Sessions/Model/Skills/Toggle-Bench/Toggle-Theme have no `web/src/` KEYBOARD
+ * binding) is not re-listed here — the amendment above already routes every one of those through
+ * channel 1 or 2 instead, which is why none of them appears below. What remains is the one item
+ * with NEITHER: no slash verb, and a click target with no `data-*` hook at all.
+ *
+ * @type {DroppedMenuItem[]}
+ */
+export const DROPPED_ITEMS = [
+  {
+    label: "Settings",
+    menu: "Hephaestus (App)",
+    reason:
+      "StatusBar.tsx's settings control is a bare `<button type=\"button\" onClick={onOpenSettings}>" +
+      "settings</button>` — no `data-*` attribute, no distinguishing `aria-label` beyond its own " +
+      "visible text. The amendment's click-through channel is scoped to the page's EXISTING " +
+      "`data-*` hooks only (mirroring `[data-bench-toggle]`/`[data-shell-sessions-open]`); this " +
+      "control has none, and targeting it by visible text is not a hook this codebase's own " +
+      "convention recognizes (every other click-through target above is a `data-*` selector). " +
+      "Dropped rather than invented a new hook, which would be a `web/src/` change (Constraint 1).",
+  },
+];
+
+// ---------------------------------------------------------------------------------------------
+// The impure half — takes an already-open `win`/`webContents`, exercised only by real Electron
+// (this task's own Playwright/hand-run job, mirroring `navigation.js`'s `wire`). No electron
+// import anywhere below either: every function receives `win` as a plain parameter and calls
+// methods on it structurally, exactly like `window.js`'s own callers pass a `BrowserWindow`
+// around without this module needing to construct one.
+// ---------------------------------------------------------------------------------------------
+
+/** Reads `[data-session-status]`/`[data-approval]` off the page — READ-ONLY, mirroring
+ * mac-app.md §4.2's `badge.js` poll sketch exactly (the same "read what the renderer already
+ * renders for its own Playwright suite" shape, kept local and minimal here per the coordinator's
+ * brief rather than sharing `badge.js`, which mac-app-plan.md Task 7 owns and this task does
+ * not touch). Never sets anything on the page — the one call in this file with NO side effect. */
+const READ_MENU_STATE_SCRIPT = `({
+  sessionStatus: document.querySelector('[data-session-status]')?.getAttribute('data-session-status') ?? "none",
+  approval: document.querySelector('[data-approval]')?.getAttribute('data-approval') ?? "none",
+})`;
+
+/**
+ * @param {import("electron").BrowserWindow} win
+ * @returns {Promise<MenuState>}
+ */
+export async function readMenuState(win) {
+  return /** @type {Promise<MenuState>} */ (win.webContents.executeJavaScript(READ_MENU_STATE_SCRIPT));
+}
+
+/** The composer's own accessible role/name (`textbox` named "message") — `Composer.tsx:508`'s
+ * exact `aria-label`, read verbatim, nothing added. A plain CSS attribute selector is sufficient
+ * because a `<textarea>`'s implicit ARIA role IS `textbox`; no role-querying library is needed
+ * or imported. */
+const FOCUS_COMPOSER_SCRIPT = `(() => {
+  const el = document.querySelector('textarea[aria-label="message"]');
+  if (el) { el.focus(); return true; }
+  return false;
+})()`;
+
+/**
+ * Channel (1): focuses the composer via its existing accessible role/name, then types `verb` and
+ * submits it — `slashSequence(verb)`'s own payloads, sent in order. Resolves `false` (does
+ * nothing further) when the composer is not in the DOM at all — the same "no session yet" case
+ * `menuTemplate`'s `enabled: composerReady` already keeps the menu item from firing in the
+ * normal click path; this is the defensive fallback for a poll that raced a state change between
+ * the last tick and the click.
+ *
+ * @param {import("electron").BrowserWindow} win
+ * @param {string} verb
+ * @returns {Promise<boolean>}
+ */
+export async function fireSlash(win, verb) {
+  const focused = await win.webContents.executeJavaScript(FOCUS_COMPOSER_SCRIPT);
+  if (!focused) {
+    return false;
+  }
+  for (const event of slashSequence(verb)) {
+    win.webContents.sendInputEvent(event);
+  }
+  return true;
+}
+
+/**
+ * Channel (2), the click-through half: clicks the first element matching `selector` if one
+ * exists. `selector` is always one of this file's own literal `data-*` strings (never page
+ * content, never model output) — `menuTemplate`'s own `click` closures are the only caller.
+ *
+ * @param {import("electron").BrowserWindow} win
+ * @param {string} selector
+ * @returns {Promise<boolean>}
+ */
+export async function fireClickHook(win, selector) {
+  const script = `(() => {
+    const el = document.querySelector(${JSON.stringify(selector)});
+    if (el) { el.click(); return true; }
+    return false;
+  })()`;
+  return /** @type {Promise<boolean>} */ (win.webContents.executeJavaScript(script));
+}
+
+/**
+ * Channel (2), the approval-key half: a matching `keyDown`/`keyUp` pair for one of the
+ * `a`/`Shift+A`/`d` keys `runtime/approvals.ts`'s `decisionForKeyEvent` reads. No focus step —
+ * the approval takeover's own listener is `document`-level capture with no focus prerequisite
+ * (`shortcuts.md` §3).
+ *
+ * @param {import("electron").BrowserWindow} win
+ * @param {{ keyCode: string, modifiers: InputModifiers }} key
+ * @returns {void}
+ */
+export function fireApprovalKey(win, key) {
+  win.webContents.sendInputEvent({ type: "keyDown", keyCode: key.keyCode, modifiers: key.modifiers });
+  win.webContents.sendInputEvent({ type: "keyUp", keyCode: key.keyCode, modifiers: key.modifiers });
+}
