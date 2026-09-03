@@ -873,6 +873,15 @@ Two consequences that are the whole point:
   drops the pin, which forces a human `Ask` — so a pull request that adds an MCP server cannot
   arrive pre-trusted.
 
+**Precision the `50f52f6` repair requires, added rather than rewriting the ruling above:** a
+mutated definition re-asks at the server's **next `mcp_search`**, not literally on every
+`mcp_call` — a tool-level `mcp_call` check answers off an in-turn `ServerEntry`, a stored pin, or
+the server-level fingerprint (§13.2 item 5), never by re-deriving the tool fingerprint itself, so
+it is `mcp_search`'s roster call that observes the mutation and drops the pin. And an `mcp_call`'s
+own `Ask` may carry the **server-level** fingerprint, not a tool-level one, when no fresher
+tool-level data exists for that call — the tool-level fingerprint in the two-kind table above is
+still what `mcp_search` computes and what a stored tool pin is matched against.
+
 ### 6.4 The store, and where it may not live
 
 > **Ruling: `$HEPH_STATE_DIR/mcp-approvals.json` (default `~/.hephaestus/mcp-approvals.json`),
@@ -1522,9 +1531,8 @@ item does not have to re-find it.
    `crates/server/src/mcp_ops.rs`) and the post-turn block does zero IO of its own. The cost of
    the honest version is a recorded gap: a server touched only via `mcp_call` has no captured
    entry and is observed the next turn an `mcp_search` rosters it.
-5. **`mcp_call`'s policy check contacts the server before any Allow/Ask/Deny answer exists**
-   (found while writing Task 16's Layer-3 proof; **a repair is in flight at the time of writing
-   and this record does not claim it landed**). `PinStore::current_fingerprint(server,
+5. **`mcp_call`'s policy check contacts the server before any Allow/Ask/Deny answer exists —
+   LANDED in `50f52f6`.** (found while writing Task 16's Layer-3 proof). `PinStore::current_fingerprint(server,
    Some(tool))` calls `Pool::roster(Some(server))` unconditionally — a real connection attempt —
    because a tool's *current* schema is only knowable by asking. The server-level check
    (`tool: None`, the `mcp_search` path) hashes the already-resolved `ServerSpec` and touches
@@ -1535,14 +1543,23 @@ item does not have to re-find it.
    false-negative-shaped pass rather than a proof; (ii) it sits uneasily with Constraint 9, since
    the round trip happens inside `Policy::decide` rather than inside a `Tool::execute` — the
    spawn is still bounded by the gate's own call, but "nothing runs before approval" is not
-   literally true of a denied `mcp_call` the way it is of a denied `mcp_search`.
-6. **`PinStore::open` refuses the `0755` state directory `crates/cli` creates** (found in Task
-   16; **a repair is in flight at the time of writing**). `PinStore::open` rejects a containing
+   literally true of a denied `mcp_call` the way it is of a denied `mcp_search`. **Shipped
+   semantics:** a tool-level `McpApprovals::status` never connects — it answers off the in-turn
+   `ServerEntry` `ObservingMcp` captured during this turn's `mcp_search`, else a stored pin
+   matched by `(server, tool)` name, else `Ask` off the server-level fingerprint alone; the one
+   remaining connecting arm is `current_fingerprint`'s tool-level branch, kept for
+   `PinningPolicy::remember` alone after an operator's own `AllowAlways` — a standing, flagged
+   exception, not a further closure.
+6. **`PinStore::open` refuses the `0755` state directory `crates/cli` creates — LANDED in
+   `50f52f6`.** (found in Task 16). `PinStore::open` rejects a containing
    directory whose mode has any group/other bit (`mode & 0o077 != 0` →
    `DirectoryReason::TooPermissive`), mirroring gateway's `LoosePermissions` ruling — refused,
    not repaired. But `crates/cli/src/main.rs`'s state-dir resolution creates `$HEPH_STATE_DIR`
    with plain `create_dir_all`, i.e. at the process umask (`0755` on an ordinary machine), and
    only `daemons/` beneath it is created explicitly at `0700`. So on a fresh machine the pin
    store is unopenable until the user chmods the directory. The fix belongs on the `cli` side
-   (create the state dir at `0700` the way `daemons/` already is), not in the refusal.
+   (create the state dir at `0700` the way `daemons/` already is), not in the refusal. **Shipped
+   semantics:** `cli` now runs `ensure_pins_dir_is_owner_only` before `PinStore::open` (create at
+   `0700`, chmod a loose plain directory, never a symlink or foreign dir), wired once in
+   `server_for` when an MCP config is present; `PinStore::open`'s own refusal is unchanged.
 
