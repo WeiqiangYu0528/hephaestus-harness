@@ -49,10 +49,11 @@
 //! # What exists today
 //!
 //! Task 1 landed the crate scaffold and the seven fixture hook binaries under `examples/`.
-//! Task 2 adds [`config`]: the `hooks.json` loader, the handler triage, and the matcher
-//! grammar (hooks.md §5.1). No stdin payload builders or tool-name table yet
-//! (`payload.rs`/`names.rs`, Task 3), no runner or verdict fold yet (`runner.rs`/`verdict.rs`,
-//! Task 4).
+//! Task 2 added [`config`]: the `hooks.json` loader, the handler triage, and the matcher
+//! grammar (hooks.md §5.1). Task 3 adds [`payload`] (the eleven stdin payload builders,
+//! hooks.md §5.2) and [`names`] (the tool-name table, hooks.md §5.4) — the fourth vocabulary
+//! this crate translates at its own boundary, mcp.md:1123-1128's third one being MCP's. No
+//! runner or verdict fold yet (`runner.rs`/`verdict.rs`, Task 4).
 //!
 //! # `hook_point_wire_name`, and why it lives here rather than in `config.rs` or `payload.rs`
 //!
@@ -108,6 +109,8 @@ pub(crate) const ALL_POINTS: [HookPoint; HookPoint::VARIANTS] = [
 ];
 
 pub mod config;
+pub mod names;
+pub mod payload;
 
 #[cfg(test)]
 mod tests {
