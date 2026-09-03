@@ -57,7 +57,7 @@ fn start_server(db_path: &Path) -> Harness {
         // the handshake these tests read advertises `v1_with_controls`, exactly as a real
         // `hephaestus repl` does.
         let mut server =
-            Server::with_controls(store, Box::new(EchoIngredients), Box::new(CoreSystemClock));
+            Server::with_ingredients(store, Box::new(EchoIngredients), Box::new(CoreSystemClock));
         serve(&mut server, BufReader::new(a_read), b_write)
     });
 

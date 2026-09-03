@@ -243,7 +243,7 @@ fn start_server(db_path: &Path, turns: Vec<TurnScript>) -> Harness {
     let server_thread = std::thread::spawn(move || {
         // The production construction (server-split-plan Task 9, spec §6.4.6): controls-bearing,
         // exactly what `cli::server_for` builds for `serve`/`repl`/`tui`.
-        let mut server = Server::with_controls(
+        let mut server = Server::with_ingredients(
             store,
             Box::new(QueueIngredients { turns: queue }),
             Box::new(CoreSystemClock),

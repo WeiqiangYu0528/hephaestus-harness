@@ -83,7 +83,7 @@ use hephaestus_core::RecordingApprover;
 pub use hephaestus_core::{Clock as CoreClock, SystemClock as CoreSystemClock};
 
 use crate::controls::{
-    ChannelApprover, ControlInbox, Inbound, InboundChannel, LiveControls, PendingApproval,
+    ChannelApprover, ControlInbox, Inbound, LiveControls, PendingApproval,
     TurnShares,
 };
 use crate::store::{SessionStore, StoreError};
@@ -261,11 +261,13 @@ pub trait AgentIngredients: Send + Sync {
 /// this is the shipped default instead of a real HTTP-backed provider.
 ///
 /// Public since server-split-plan.md Task 9: `cli`'s `server_for` constructs its no-provider
-/// server as `Server::with_controls(store, Box::new(NoProvidersConfigured), …)` so a real
+/// server as `Server::with_ingredients(store, Box::new(NoProvidersConfigured), …)` so a real
 /// `hephaestus` process always advertises `v1_with_controls` — the control methods ARE served
 /// on such a build (idle `turn/steer`/`turn/interrupt` answer `NoActiveTurn`,
 /// `approval/respond` answers `-32007`; no turn can ever start to make them mid-turn), while
-/// every `turn/submit` still fails loudly here.
+/// every `turn/submit` still fails loudly here. Since server-collapse-plan.md Task 2, EVERY
+/// `Server` construction — including this one — carries the control inbox; the split between
+/// "which constructor" used to also decide "which capabilities" is gone.
 pub struct NoProvidersConfigured;
 
 impl AgentIngredients for NoProvidersConfigured {
@@ -531,13 +533,15 @@ impl Provider for EchoProvider {
 
 /// A working `AgentIngredients`: one [`EchoProvider`], the real tool catalog, `AllowlistPolicy`,
 /// and [`DenyingApprover`] — the REQUIRED ingredients-built approver (core spec §3.2/§6,
-/// amendment 98514da / plan Task 10 step 4a): on a bare `Server` there is no live channel to
-/// ask a human, so every `Ask` a served turn produces must fail safe rather than block or
-/// panic. On a controls-bearing server (`Server::with_controls`, spec §6.4.5a)
-/// `dispatch_submit_turn` substitutes the interactive `ChannelApprover` for this one — the
-/// deny default stands everywhere an inbox does not exist. Public so a caller that cannot
-/// depend on `core`/`providers`/`tools` directly — `crates/cli`'s integration tests — can
-/// still get a real, working `turn/submit`.
+/// amendment 98514da / plan Task 10 step 4a): fail-safe by construction, so every `Ask` a
+/// served turn produces denies rather than blocks or panics if nothing ever substitutes a
+/// live one in. `dispatch_submit_turn` substitutes the interactive `ChannelApprover` for this
+/// one on every turn (every `Server` owns a control inbox since server-collapse-plan.md
+/// Task 2) — and that substitution itself keeps THIS type as `ChannelApprover`'s own fallback
+/// (Task 1), consulted directly, with no wait, when nothing could possibly hear the broadcast
+/// (`ChannelApprover`'s own doc, `crates/server/src/controls.rs`). Public so a caller that
+/// cannot depend on `core`/`providers`/`tools` directly — `crates/cli`'s integration tests —
+/// can still get a real, working `turn/submit`.
 pub struct EchoIngredients;
 
 impl AgentIngredients for EchoIngredients {
@@ -1242,12 +1246,16 @@ pub struct Server {
     /// `send_to`/eviction (plan Task 5/6) need to reach it while `StoreSink` also holds a
     /// turn-scoped share.
     connections: Option<Connections>,
-    /// The capability split, decided at construction (spec §6.4.6) and advertised at
-    /// `initialize`; every dispatch after that consults it uniformly for
-    /// `ErrorData::NotYetServed` (spec §7). Bare constructions advertise `v1_without_loop`;
-    /// [`Server::with_controls`] advertises `v1_with_controls`, whose `Approvals` half is
-    /// backed by the pending-`ApprovalId` registry inside the inbox's `ChannelApprover` wait
-    /// (spec §6.4.5a).
+    /// The advertised capability split, consulted uniformly at `initialize` and by every
+    /// later dispatch for `ErrorData::NotYetServed` (spec §7). Since server-collapse-plan.md
+    /// Task 2, every constructor below sets this to `Capabilities::v1_with_controls()` —
+    /// `not_yet_served` empty by construction — because every `Server` now owns a control
+    /// inbox, whose `Approvals` half is backed by the pending-`ApprovalId` registry inside
+    /// the inbox's `ChannelApprover` wait (spec §6.4.5a). [`Server::set_capabilities`] remains
+    /// a TEST seam for hand-building a server that advertises something else (e.g.
+    /// `Capabilities::v1_without_loop()`, kept as a peer/fixture shape no constructor produces
+    /// — `crates/gateway/examples/scripted_daemon.rs`'s `--echo` mode is the one production
+    /// use, a deliberately degraded peer).
     capabilities: Capabilities,
     /// What builds a `core::Agent` for `turn/submit` (Task 10). See [`AgentIngredients`].
     ingredients: Box<dyn AgentIngredients>,
@@ -1255,12 +1263,14 @@ pub struct Server {
     /// [`SessionStore`]'s own internal `Clock` (which only stamps session bookkeeping columns,
     /// never `EventDraft::at`; every event timestamp is caller-supplied, `core`'s own included).
     clock: Box<dyn CoreClock>,
-    /// The control inbox (spec §6.4.4), present only on a [`Server::with_controls`]
-    /// construction — which is also what selects `Capabilities::v1_with_controls` (spec
-    /// §6.4.6's construction-decides rule). `None` on a bare `Server`: no inbox, no mid-turn
-    /// control frames, `DenyingApprover` stays the served-path approver, and the capability
-    /// gate keeps refusing the `Steering`/`Approvals` methods honestly.
-    controls: Option<ControlInbox>,
+    /// The control inbox (spec §6.4.4) — present on every `Server`, since
+    /// server-collapse-plan.md Task 2 folded [`Server::with_controls`] into `new`/
+    /// `with_ingredients`. Before Task 2 this was `Option`-shaped and `None` on a bare
+    /// `Server`; now every construction gets one, so the capability gate never has to refuse
+    /// `Steering`/`Approvals` for lack of one, and `dispatch_submit_turn`'s turn seam always
+    /// substitutes the interactive [`ChannelApprover`] for the ingredients-built approver
+    /// (which becomes its fallback — Task 1 — rather than being discarded).
+    controls: ControlInbox,
     /// The user's home directory, injected rather than read (Global Constraint 6), from which
     /// the global root `~/.config/hephaestus/` is derived (memory.md §2.3, skills.md §3.1 rank
     /// 3). `None` on every constructor below — no IO in a constructor, and every existing
@@ -1269,14 +1279,6 @@ pub struct Server {
     /// construction, by [`Server::with_home_dir`] — the same "constructor stays IO-free, a
     /// setter carries the injected value" shape as `workspace`/`build_id` just below.
     home_dir: Option<PathBuf>,
-    /// A bare server's own persistent inbound channel (Ruling A1; plan Task 4, spec Amendment
-    /// 3) — the twin of what `ControlInbox` retains for a controls-bearing server. Every
-    /// `Server` owns exactly one inbound channel for its whole life; only WHERE it lives
-    /// differs, because a controls-bearing server's copy must sit inside the SAME turn-scoped
-    /// `Rc<RefCell<_>>` share `ControlInbox`'s deferred-queue and mid-turn polling already use.
-    /// `None` exactly when `controls` is `Some`, which owns the channel instead — the two
-    /// fields are deliberately mutually exclusive, mirroring each other's Some/None.
-    bare_inbound: Option<InboundChannel>,
     /// Where `ConnectionId::LOCAL`'s transport-driven traffic goes, while a `transport::serve`
     /// call is in progress for it (plan Task 4) — attached/detached alongside the control-ack
     /// writer, by the same `Server::attach_control_writer`/`detach_control_writer` calls.
@@ -1312,17 +1314,29 @@ impl Server {
     /// Wraps an already-open store. No IO happens here. Defaults to [`NoProvidersConfigured`]
     /// and a real [`CoreSystemClock`] — see [`AgentIngredients`]'s doc for why the provider
     /// seam defaults to "fail loudly" rather than a real HTTP client.
+    ///
+    /// **Since server-collapse-plan.md Task 2, this builds the controls-bearing shape** —
+    /// `Capabilities::v1_with_controls()`, a fresh [`ControlInbox`] — exactly like
+    /// [`Server::with_ingredients`] does. Before Task 2, `new`/`with_ingredients` built a
+    /// second, inbox-less shape (`Capabilities::v1_without_loop()`, no inbox, `DenyingApprover`
+    /// permanently the served-path approver) that a THIRD constructor, `with_controls`, had to
+    /// exist to escape from — every real `serve`/`repl`/`tui` build used `with_controls`, so
+    /// the maintainer's ruling (server-collapse-plan.md, 2026-09-03) was that this project
+    /// "has these features [Steering, Approvals], but we do not change them because our tests
+    /// need to pass" was silly: the split served no purpose but to make `not_yet_served`
+    /// honest about a limitation nothing production-shaped actually had. `with_controls` is
+    /// deleted; every caller that used it now calls this or `with_ingredients` — identical
+    /// bodies, the only difference between the two ever having been "which ingredients".
     pub fn new(store: SessionStore) -> Self {
         Server {
             store: Some(store),
             subs: Some(Subscriptions::new()),
             connections: Some(Connections::new()),
-            capabilities: Capabilities::v1_without_loop(),
+            capabilities: Capabilities::v1_with_controls(),
             ingredients: Box::new(NoProvidersConfigured),
             clock: Box::new(CoreSystemClock),
-            controls: None,
+            controls: ControlInbox::new(Capabilities::v1_with_controls()),
             home_dir: None,
-            bare_inbound: Some(InboundChannel::new()),
             local_writer: None,
             workspace: None,
             reported_protocol_version: PROTOCOL_VERSION,
@@ -1332,39 +1346,19 @@ impl Server {
 
     /// Wraps an already-open store with a real `AgentIngredients`/`core::Clock` — the seam
     /// tests (and, eventually, a real config loader) use to make `turn/submit` do something.
+    ///
+    /// **Since server-collapse-plan.md Task 2, this builds the controls-bearing shape** — see
+    /// [`Server::new`]'s doc for the full history. `not_yet_served` is empty by construction:
+    /// every `Server`, from every constructor, now serves `Steering` and `Approvals` — an idle
+    /// `turn/steer`/`turn/interrupt` answers `NoActiveTurn`, an idle `approval/respond`
+    /// answers `-32007`, and a genuine `Ask` with no connection to hear it falls back to the
+    /// ingredients-built approver immediately rather than blocking (Task 1,
+    /// [`ChannelApprover`]'s own doc) — never refused `-32000 NotYetServed` outright. A caller
+    /// that wants to hand-build a server advertising something else (a degraded peer, a test
+    /// fixture) uses the existing [`Server::set_capabilities`] seam afterward;
+    /// `crates/gateway/examples/scripted_daemon.rs`'s `--echo` mode is the one production
+    /// example.
     pub fn with_ingredients(
-        store: SessionStore,
-        ingredients: Box<dyn AgentIngredients>,
-        clock: Box<dyn CoreClock>,
-    ) -> Self {
-        Server {
-            store: Some(store),
-            subs: Some(Subscriptions::new()),
-            connections: Some(Connections::new()),
-            capabilities: Capabilities::v1_without_loop(),
-            ingredients,
-            clock,
-            controls: None,
-            home_dir: None,
-            bare_inbound: Some(InboundChannel::new()),
-            local_writer: None,
-            workspace: None,
-            reported_protocol_version: PROTOCOL_VERSION,
-            build_id: None,
-        }
-    }
-
-    /// [`Server::with_ingredients`] plus a control inbox (server-split-plan.md Task 5's
-    /// construction seam; spec §6.4.4/§6.4.6). Construction decides the advertisement: an
-    /// inbox-bearing server advertises `Capabilities::v1_with_controls` — the `Steering` and
-    /// `Approvals` method families route instead of being refused by the capability gate,
-    /// and `turn/submit` swaps the ingredients-built approver for the interactive
-    /// [`ChannelApprover`] (spec §6.4.5a). Since Tasks 9–10 this IS the production
-    /// construction: `cli`'s `server_for` builds every `serve`/`repl`/`tui` server this way,
-    /// while a bare [`Server::new`]/[`Server::with_ingredients`] (every pure-`handle` test,
-    /// and any embedder that drives `handle` without threads) keeps `v1_without_loop` and
-    /// `DenyingApprover` — the advertisement stays honest build-by-build.
-    pub fn with_controls(
         store: SessionStore,
         ingredients: Box<dyn AgentIngredients>,
         clock: Box<dyn CoreClock>,
@@ -1376,9 +1370,8 @@ impl Server {
             capabilities: Capabilities::v1_with_controls(),
             ingredients,
             clock,
-            controls: Some(ControlInbox::new(Capabilities::v1_with_controls())),
+            controls: ControlInbox::new(Capabilities::v1_with_controls()),
             home_dir: None,
-            bare_inbound: None,
             local_writer: None,
             workspace: None,
             reported_protocol_version: PROTOCOL_VERSION,
@@ -1412,14 +1405,13 @@ impl Server {
     /// from this point on (gui.md §7.6, spec §4.6, plan Amendment 4). No IO happens in any
     /// constructor above — `cli::server_for` calls this once, immediately after construction,
     /// with the canonicalized process cwd (the same value the TUI already passes to
-    /// `session/create`). Mirrored into the control inbox (when present) so
-    /// `classify_mid_turn`'s mid-turn `initialize_at_seam` call — a second connection's
-    /// handshake arriving while a turn is running — answers the identical value the idle path
-    /// would, the same reason `ControlInbox::capabilities` mirrors `Server::capabilities`.
+    /// `session/create`). Mirrored into the control inbox so `classify_mid_turn`'s mid-turn
+    /// `initialize_at_seam` call — a second connection's handshake arriving while a turn is
+    /// running — answers the identical value the idle path would, the same reason
+    /// `ControlInbox::capabilities` mirrors `Server::capabilities`.
     pub fn set_workspace(&mut self, workspace: PathBuf) {
-        if let Some(inbox) = self.controls.as_mut() {
-            inbox.set_workspace(workspace.to_string_lossy().into_owned());
-        }
+        self.controls
+            .set_workspace(workspace.to_string_lossy().into_owned());
         self.workspace = Some(workspace);
     }
 
@@ -1428,24 +1420,26 @@ impl Server {
     /// 2026-08-30). Mirrors [`Server::set_workspace`] exactly, for the exact same reason:
     /// `cli::server_for`'s caller calls this once, immediately after construction, with either
     /// the embedded asset table's `/build-id` entry or a `--assets DIR`'s own `DIR/build-id`
-    /// file (whichever this daemon would actually serve). Mirrored into the control inbox (when
-    /// present) so `classify_mid_turn`'s mid-turn `initialize_at_seam` call — a second
-    /// connection's handshake arriving while a turn is running — answers the identical value
-    /// the idle path would, the same reason `ControlInbox::capabilities` mirrors
-    /// `Server::capabilities`.
+    /// file (whichever this daemon would actually serve). Mirrored into the control inbox so
+    /// `classify_mid_turn`'s mid-turn `initialize_at_seam` call — a second connection's
+    /// handshake arriving while a turn is running — answers the identical value the idle path
+    /// would, the same reason `ControlInbox::capabilities` mirrors `Server::capabilities`.
     pub fn set_build_id(&mut self, build_id: String) {
-        if let Some(inbox) = self.controls.as_mut() {
-            inbox.set_build_id(build_id.clone());
-        }
+        self.controls.set_build_id(build_id.clone());
         self.build_id = Some(build_id);
     }
 
-    /// Overrides this server's advertised capabilities — a TEST seam only, the same style as
-    /// `set_approval_timeout`. Used to hand-build a server that does not serve a capability the
-    /// real splits always serve (e.g. `Blobs`, served in both `v1_without_loop` and
-    /// `v1_with_controls` since Task 15), so the capability-gated refusal paths stay provably
-    /// reachable even though no real construction ever produces them. No production path calls
-    /// this.
+    /// Overrides this server's advertised capabilities — a TEST/fixture seam, the same style
+    /// as `set_approval_timeout`. Used to hand-build a server that does not serve a capability
+    /// every real constructor always serves (e.g. `Blobs`, served unconditionally since
+    /// Task 15), so the capability-gated refusal paths stay provably reachable even though no
+    /// real construction ever produces them — and, since server-collapse-plan.md Task 2, the
+    /// ONE way to produce `Capabilities::v1_without_loop()` at all, kept as a peer/fixture
+    /// shape no constructor emits by itself:
+    /// `crates/gateway/examples/scripted_daemon.rs`'s `--echo` mode is the one production
+    /// caller, downgrading a real, controls-bearing `Server` into a deliberately degraded peer.
+    /// Does NOT touch the control inbox itself — a server downgraded this way still owns one,
+    /// it simply advertises that it does not serve what the inbox could otherwise back.
     pub fn set_capabilities(&mut self, capabilities: Capabilities) {
         self.capabilities = capabilities;
     }
@@ -1453,9 +1447,9 @@ impl Server {
     /// Overrides ONLY what `initialize` reports as `Response::Initialized.protocol_version` —
     /// a dev/test seam for daemons that need to exercise a client's version-mismatch handling
     /// deliberately (`crates/gateway/examples/scripted_daemon.rs`'s `--protocol-version`,
-    /// web-client-plan.md Task 2/W4a flow 10). Mirrored into the control inbox (when present),
-    /// the same reason [`Server::set_workspace`] mirrors `workspace`: `classify_mid_turn`'s
-    /// mid-turn `initialize_at_seam` call answers the identical value the idle path would.
+    /// web-client-plan.md Task 2/W4a flow 10). Mirrored into the control inbox, the same
+    /// reason [`Server::set_workspace`] mirrors `workspace`: `classify_mid_turn`'s mid-turn
+    /// `initialize_at_seam` call answers the identical value the idle path would.
     ///
     /// Does NOT change the version this build accepts: `initialize_at_seam`'s own gate still
     /// compares the CLIENT's claimed `protocol_version` against the real `PROTOCOL_VERSION`
@@ -1463,9 +1457,8 @@ impl Server {
     /// change, no `PROTOCOL_VERSION` bump, no protocol change of any kind — this is purely what
     /// the success reply's `protocol_version` field says. No production path calls this.
     pub fn set_reported_protocol_version(&mut self, protocol_version: u32) {
-        if let Some(inbox) = self.controls.as_mut() {
-            inbox.set_reported_protocol_version(protocol_version);
-        }
+        self.controls
+            .set_reported_protocol_version(protocol_version);
         self.reported_protocol_version = protocol_version;
     }
 
@@ -1510,19 +1503,12 @@ impl Server {
     /// A clonable sender onto the ONE inbound channel this `Server` owns for its whole life
     /// (Ruling A1; plan Task 4, replacing `connect_controls`, which minted a fresh channel per
     /// `serve` call and returned `None` for a bare server — one connection at a time). `Server`
-    /// itself always retains a clone (inside `ControlInbox`, or `bare_inbound` here), so the
-    /// channel outlives any single connection (spec Amendment 3):
-    /// `transport::dispatch_loop`'s termination is `Connections` becoming idle, never this
-    /// channel closing.
+    /// itself always retains a clone (inside `ControlInbox`, since server-collapse-plan.md
+    /// Task 2 — every `Server` owns one now), so the channel outlives any single connection
+    /// (spec Amendment 3): `transport::dispatch_loop`'s termination is `Connections` becoming
+    /// idle, never this channel closing.
     pub fn inbound_sender(&mut self) -> std::sync::mpsc::Sender<Inbound> {
-        match self.controls.as_ref() {
-            Some(inbox) => inbox.sender(),
-            None => self
-                .bare_inbound
-                .as_ref()
-                .expect("bare_inbound is Some exactly when controls is None")
-                .sender(),
-        }
+        self.controls.sender()
     }
 
     /// Attaches `writer` as BOTH `ConnectionId::LOCAL`'s fan-out sink (`local_writer`) and, on
@@ -1551,20 +1537,15 @@ impl Server {
     /// previous, possibly dead, sender"), which is exactly what happens when both calls carry
     /// the same live sender.
     pub fn attach_control_writer(&mut self, writer: std::sync::mpsc::Sender<ServerMessage>) {
-        if let Some(inbox) = self.controls.as_mut() {
-            inbox.attach_writer(writer.clone());
-        }
+        self.controls.attach_writer(writer.clone());
         self.local_writer = Some(writer);
     }
 
     /// Drops both writers [`Server::attach_control_writer`] attached — `serve` calls this when
     /// a connection's dispatch loop ends, because the writer thread's shutdown signal is its
-    /// channel closing and a clone left attached would hold it open forever. No-op on a bare
-    /// `Server` for the control-inbox half; always clears `local_writer`.
+    /// channel closing and a clone left attached would hold it open forever.
     pub(crate) fn detach_control_writer(&mut self) {
-        if let Some(inbox) = self.controls.as_mut() {
-            inbox.detach_writer();
-        }
+        self.controls.detach_writer();
         self.local_writer = None;
     }
 
@@ -1580,20 +1561,13 @@ impl Server {
         self.connections_mut().reset_local_handshake();
     }
 
-    /// The dispatch loop's blocking point (spec §6.4.3; plan Task 4 makes this work for a bare
-    /// server too, not just an inbox-bearing one): pops the deferred queue on a controls-
-    /// bearing server, else blocks on this `Server`'s own persistent inbound channel. `None`
-    /// only if every `Sender` clone onto that channel has been dropped — unreachable while
-    /// `self` is alive, since it always retains one (Amendment 3).
+    /// The dispatch loop's blocking point (spec §6.4.3): pops the deferred queue first, else
+    /// blocks on this `Server`'s own persistent inbound channel — every `Server` owns a
+    /// [`ControlInbox`] since server-collapse-plan.md Task 2, so this is now unconditional
+    /// delegation. `None` only if every `Sender` clone onto that channel has been dropped —
+    /// unreachable while `self` is alive, since it always retains one (Amendment 3).
     pub(crate) fn next_inbound(&mut self) -> Option<Inbound> {
-        match self.controls.as_mut() {
-            Some(inbox) => inbox.next_inbound(),
-            None => self
-                .bare_inbound
-                .as_mut()
-                .expect("bare_inbound is Some exactly when controls is None")
-                .recv(),
-        }
+        self.controls.next_inbound()
     }
 
     /// `true` once the connection set is idle — `transport::dispatch_loop`'s termination
@@ -1722,16 +1696,11 @@ impl Server {
     /// Overrides the approval wait's `APPROVAL_TIMEOUT` (30 min, see
     /// `crate::controls::APPROVAL_TIMEOUT`'s provenance comment) — a TEST seam only
     /// (server-split-plan.md Task 10: "inject a short test timeout through the inbox
-    /// constructor, never a 30-minute test"). Returns `false` (and changes nothing) on a bare
-    /// `Server`, which has no inbox and no approval wait. No production path calls this.
-    pub fn set_approval_timeout(&mut self, timeout: std::time::Duration) -> bool {
-        match self.controls.as_mut() {
-            Some(inbox) => {
-                inbox.set_approval_timeout(timeout);
-                true
-            }
-            None => false,
-        }
+    /// constructor, never a 30-minute test"). Every `Server` owns an inbox since
+    /// server-collapse-plan.md Task 2, so this no longer has a no-op case to report: the
+    /// `bool` return every caller discarded is gone too. No production path calls this.
+    pub fn set_approval_timeout(&mut self, timeout: std::time::Duration) {
+        self.controls.set_approval_timeout(timeout);
     }
 
     /// Handles exactly one message on `ConnectionId::LOCAL`, returning everything to send: the
@@ -1867,10 +1836,10 @@ impl Server {
     /// field, and the four sessionless methods (`initialize`, `session/list`,
     /// `session/create`, `approval/respond`) are handled per their own shapes: the first in
     /// `initialize`; `session/list` / `session/create` are ordinary arms below that simply
-    /// carry no `session`; and `approval/respond` reaches its arm below only on an
-    /// inbox-bearing server (server-split-plan Task 5) — a bare server's capability gate
-    /// still refuses it, and while a turn runs it is consumed at the turn's seams
-    /// (`controls.rs`), never here.
+    /// carry no `session`; and `approval/respond` reaches its idle arm below on every `Server`
+    /// (server-collapse-plan.md Task 2: every construction owns the control inbox and serves
+    /// this capability) — while a turn runs it is consumed at the turn's seams
+    /// (`controls.rs`) instead, never here.
     ///
     /// `from` is new in plan Task 4 and reaches exactly two arms below (`Subscribe`/
     /// `Unsubscribe`): `dispatch_subscribe`/`dispatch_unsubscribe` used to hard-code every
@@ -2054,9 +2023,11 @@ impl Server {
             // The idle control-frame rows of spec §6.4.4's validation table (server-split-plan
             // Task 5). A control frame reaching `route` means NO turn is running: mid-turn
             // control frames are consumed at the turn's boundary poll (`controls.rs`) and
-            // never re-enter dispatch, and `handle_emit` is not reentrant. Only an
-            // inbox-bearing `Server` (`with_controls`) serves these capabilities — on a bare
-            // `Server` the capability gate already refused them above with `NotYetServed`.
+            // never re-enter dispatch, and `handle_emit` is not reentrant. Since
+            // server-collapse-plan.md Task 2, EVERY `Server` serves these capabilities — there
+            // is no longer a bare-server split for the gate above to refuse them with
+            // `NotYetServed`; `Server::set_capabilities` remains a test seam that can still
+            // hand-build one that does not (`every_seam_answers_not_yet_served`).
             Request::Steer { session, .. } => {
                 // Idle steer: rejected as a typed error, never an idempotent success that
                 // would claim an enqueue-into-a-turn which did not happen.
@@ -2695,19 +2666,38 @@ impl Server {
         // `shares` alongside. Neither share ever crosses a thread, and both are unwrapped back
         // into plain ownership the moment the turn returns.
         let drain_mode = cfg.drain_mode;
-        let shared = self.controls.take().map(|mut inbox| {
-            inbox.begin_turn(session.clone(), drain_mode);
-            Rc::new(RefCell::new(inbox))
-        });
+        // Since server-collapse-plan.md Task 2, `self.controls` is unconditionally present
+        // (`ControlInbox`, not `Option<ControlInbox>`) — every `Server` owns one. The
+        // take/share/restore dance below still needs to MOVE it out of `self` for the turn's
+        // duration, the same reason `store`/`subs`/`connections` above do; a throwaway
+        // placeholder — never read, discarded the instant the real one is restored below —
+        // stands in via `std::mem::replace` where `Option::take()` used to serve that role.
+        // `shared` stays `Option`-shaped locally (always `Some` from here on) so the rest of
+        // this function — `LiveControls`, `ChannelApprover`, `TurnDelegate`'s own `Option`
+        // param, all built for the pre-collapse world where a bare `Server` had no inbox —
+        // needs no further change; simplifying those callers to drop the now-dead `None` arm
+        // is left to a follow-up pass, not part of this one.
+        let placeholder_capabilities = self.capabilities.clone();
+        let mut inbox = std::mem::replace(
+            &mut self.controls,
+            ControlInbox::new(placeholder_capabilities),
+        );
+        inbox.begin_turn(session.clone(), drain_mode);
+        let shared = Some(Rc::new(RefCell::new(inbox)));
         // The approver substitution (Task 10, Global Constraint 1): ONLY an inbox-bearing
         // server has a live channel to ask a human over, so only there does the interactive
         // `ChannelApprover` replace what the ingredients built. On a bare `Server` the
         // ingredients' approver — `DenyingApprover` on every production path — stands:
         // fail-safe, no "assume yes" branch anywhere.
+        // Task 1 (server-collapse-plan.md): the ingredients-built approver is no longer
+        // discarded here — it moves into `ChannelApprover.fallback`, consulted directly by
+        // `ControlInbox::request_approval`'s own guard when nothing could possibly hear the
+        // broadcast (that method's doc has the argument), instead of the wait ever starting.
         let approver: Box<dyn Approver> = match shared.as_ref() {
             Some(shared) => Box::new(ChannelApprover {
                 inbox: Rc::clone(shared),
                 shares: shares.clone(),
+                fallback: approver,
             }),
             None => approver,
         };
@@ -2805,9 +2795,12 @@ impl Server {
             // Both turn-scoped clones of the control inbox (the agent's `ChannelApprover`,
             // the `LiveControls`) died with the block above, so the unwrap is total; a
             // failure here would be a leaked clone — a defect, not a runtime condition.
+            // `shared` is unconditionally `Some` since server-collapse-plan.md Task 2 (see
+            // this function's own comment where it is built) — the `if let` stays only
+            // because `shared`'s type is still `Option` locally; it always matches.
             let mut inbox = unwrap_turn_share(shared);
             inbox.end_turn(&shares);
-            self.controls = Some(inbox);
+            self.controls = inbox;
         }
         drop(shares);
         // `StoreSink`'s own clones died with the block above, and (on a controls-bearing
@@ -7121,8 +7114,11 @@ mod tests {
         }
     }
 
-    /// Test 3 (brief): `initialize`'s result advertises the v1 capability split and the
-    /// on-disk event schema version.
+    /// Test 3 (brief), flipped by server-collapse-plan.md Task 2: `initialize`'s result
+    /// advertises `v1_with_controls` and the on-disk event schema version. `test_server()`
+    /// builds a bare `Server::new` — since Task 2, EVERY constructor carries the control
+    /// inbox and advertises the same split, so this is no longer "the v1 split" (there was
+    /// only ever one produced by a real construction to begin with) but simply THE split.
     #[test]
     fn initialize_advertises_the_v1_split() {
         let mut server = test_server();
@@ -7133,7 +7129,7 @@ mod tests {
                 schema_version,
                 ..
             } => {
-                assert_eq!(capabilities, Capabilities::v1_without_loop());
+                assert_eq!(capabilities, Capabilities::v1_with_controls());
                 assert_eq!(schema_version, hephaestus_events::SCHEMA_VERSION);
             }
             other => panic!("expected Initialized, got {other:?}"),
@@ -7373,19 +7369,18 @@ mod tests {
         }
     }
 
-    /// Test 8 (brief): every not-yet-served seam answers `-32000`/`NotYetServed`, never
-    /// `-32601`. Table-driven over `Capabilities::v1_without_loop().not_yet_served` so adding
-    /// a seam without wiring it fails here.
-    ///
-    /// Revised by compaction-plan.md Task 10 (compaction.md §6.3): `Capability::Compaction`
-    /// moved into `served` in BOTH capability splits, so `sample_requests` below no longer has
-    /// a `Compaction` arm — the walk over `v1_without_loop().not_yet_served` now covers only
-    /// `Steering`/`Approvals`, and it STAYS meaningful precisely because those two are still
-    /// there. The `v1_with_controls()` side of the same fact is asserted EXPLICITLY, right
-    /// below, rather than left as a table this walk would otherwise iterate zero times: §6.3's
-    /// own predicted consequence — "the controls-bearing build becomes the first in this
-    /// project's history that serves every capability the protocol defines" — is a milestone
-    /// worth a named assertion, not a silently-empty loop.
+    /// Test 8 (brief), rewritten by server-collapse-plan.md Task 2: every not-yet-served seam
+    /// answers `-32000`/`NotYetServed`, never `-32601`. Before Task 2 this walked
+    /// `Capabilities::v1_without_loop().not_yet_served` against `test_server()` — a REAL bare
+    /// server, which genuinely advertised that split. Since Task 2 no constructor produces
+    /// `v1_without_loop()` at all (every `Server` advertises `v1_with_controls`, whose
+    /// `not_yet_served` is empty — asserted explicitly just below), so that walk would prove
+    /// nothing about any real build any more. The `-32000`-not-`-32601` gate must still stay
+    /// provably reachable, so this hand-builds a capability set via the existing
+    /// [`Server::set_capabilities`] TEST seam (`crate::dispatch::Server::set_capabilities`'s
+    /// own doc — exactly how `transport.rs`'s and `controls.rs`'s own tests already exercise a
+    /// server that does not serve something a real split always does), moving `Steering`/
+    /// `Approvals` into `not_yet_served`, then walks THAT.
     #[test]
     fn every_seam_answers_not_yet_served() {
         let mut server = test_server();
@@ -7418,8 +7413,23 @@ mod tests {
             }
         }
 
-        let cases: Vec<(Capability, Request)> = Capabilities::v1_without_loop()
-            .not_yet_served
+        // A hand-built split — never produced by any real constructor since Task 2 — whose
+        // `not_yet_served` names exactly `Steering`/`Approvals`, the two methods families the
+        // pre-Task-2 `v1_without_loop()` used to leave unserved. `served` is
+        // `v1_with_controls().served` minus those two, so the split stays internally
+        // consistent (every OTHER capability still answers normally through `route`).
+        let not_yet_served = vec![Capability::Steering, Capability::Approvals];
+        let hand_built = Capabilities {
+            served: Capabilities::v1_with_controls()
+                .served
+                .into_iter()
+                .filter(|c| !not_yet_served.contains(c))
+                .collect(),
+            not_yet_served: not_yet_served.clone(),
+        };
+        server.set_capabilities(hand_built);
+
+        let cases: Vec<(Capability, Request)> = not_yet_served
             .into_iter()
             .flat_map(|capability| {
                 sample_requests(capability, &session)
@@ -7450,6 +7460,94 @@ mod tests {
              Compaction is served in both splits — asserted here, not only by rpc.rs's copy \
              of the same fact, since this file is what actually dispatches through it"
         );
+    }
+
+    /// Test (server-collapse-plan.md Task 2, tests-first item 1): the whole point of the
+    /// collapse, asserted on a real handshake rather than on a constructor. A bare
+    /// `Server::new` (`test_server()`) now advertises `v1_with_controls` — `not_yet_served`
+    /// empty by construction — where it used to advertise `v1_without_loop`.
+    #[test]
+    fn a_bare_server_advertises_nothing_not_yet_served() {
+        let mut server = test_server();
+        let out = server.handle(initialize(1));
+        match expect_result(&out) {
+            Response::Initialized { capabilities, .. } => {
+                assert!(
+                    capabilities.not_yet_served.is_empty(),
+                    "a bare Server::new must advertise nothing not_yet_served, got {:?}",
+                    capabilities.not_yet_served
+                );
+                assert_eq!(capabilities, Capabilities::v1_with_controls());
+            }
+            other => panic!("expected Initialized, got {other:?}"),
+        }
+    }
+
+    /// Test (server-collapse-plan.md Task 2, tests-first item 2): replaces what
+    /// `every_seam_answers_not_yet_served` used to prove about `turn/steer`, `turn/interrupt`
+    /// and `approval/respond` on a bare server — since Task 2 these are no longer refused
+    /// `-32000 NotYetServed` at all; they reach `route`'s already-existing, total idle arms.
+    /// No turn is running, so `turn/steer`/`turn/interrupt` answer `NoActiveTurn` (`-32008`)
+    /// and `approval/respond` answers `Approval` (`-32007`) — none of these blocks, allocates
+    /// a turn, or touches the inbox.
+    #[test]
+    fn an_idle_control_frame_on_a_bare_server_answers_its_typed_error_not_not_yet_served() {
+        let mut server = test_server();
+        server.handle(initialize(1));
+        let session = SessionId::new("does-not-need-to-exist");
+
+        let steer_out = server.handle(msg(
+            2,
+            Request::Steer {
+                session: session.clone(),
+                channel: SteerChannel::Steer,
+                drain: DrainMode::All,
+                content: vec![],
+            },
+        ));
+        assert_eq!(
+            expect_error(&steer_out),
+            ErrorData::NoActiveTurn {
+                session: session.clone()
+            }
+        );
+        match &only_response(&steer_out).outcome {
+            Outcome::Error(e) => assert_eq!(e.code, -32008),
+            _ => unreachable!(),
+        }
+
+        let interrupt_out = server.handle(msg(
+            3,
+            Request::Interrupt {
+                session: session.clone(),
+            },
+        ));
+        assert_eq!(
+            expect_error(&interrupt_out),
+            ErrorData::NoActiveTurn { session }
+        );
+        match &only_response(&interrupt_out).outcome {
+            Outcome::Error(e) => assert_eq!(e.code, -32008),
+            _ => unreachable!(),
+        }
+
+        let approval_out = server.handle(msg(
+            4,
+            Request::ApprovalResponse {
+                approval: ApprovalId(1),
+                decision: ApprovalDecision::AllowOnce,
+            },
+        ));
+        assert_eq!(
+            expect_error(&approval_out),
+            ErrorData::Approval {
+                approval: ApprovalId(1)
+            }
+        );
+        match &only_response(&approval_out).outcome {
+            Outcome::Error(e) => assert_eq!(e.code, -32007),
+            _ => unreachable!(),
+        }
     }
 
     /// Test 9 (brief): a second `Preamble` is rejected typed, matched structurally — not by
@@ -9014,16 +9112,18 @@ mod tests {
     /// uniformly ahead of routing rather than being bolted onto one call site.
     ///
     /// Task 15: same `Blobs`-removed hand-built capability set as the two tests above —
-    /// `Server::with_controls`'s default `v1_with_controls()` now serves `Blobs` too.
+    /// `v1_with_controls()`, this build's default since server-collapse-plan.md Task 2, now
+    /// serves `Blobs` too.
     #[test]
     fn idle_turn_steer_carrying_an_image_is_refused_by_the_image_gate_not_no_active_turn() {
-        // `with_controls`, not `test_server()`: `Steering` is `not_yet_served` on a bare
-        // server, and this test's whole point is that the image gate wins over `route`'s
-        // EXISTING `NoActiveTurn` answer — which requires reaching `route` at all.
+        // `Server::with_ingredients` — since Task 2 behaviourally identical to `test_server()`
+        // here (both serve `Steering`): this test's whole point is that the image gate wins
+        // over `route`'s EXISTING `NoActiveTurn` answer — which requires reaching `route` at
+        // all — so `Steering` must actually be served for the test to mean anything.
         // `NoProvidersConfigured`: the request is refused by the image gate before anything
         // would ever consult the ingredients, so there is nothing for a working provider to do
         // here.
-        let mut server = Server::with_controls(
+        let mut server = Server::with_ingredients(
             SessionStore::open(Path::new(":memory:"), Box::new(FixedClock::new(1_000))).unwrap(),
             Box::new(NoProvidersConfigured),
             Box::new(hephaestus_core::FixedClock::new(0)),
@@ -10741,7 +10841,7 @@ mod tests {
         frames_tx: &Sender<ServerMessage>,
         command: &'static str,
     ) -> Server {
-        let mut server = Server::with_controls(
+        let mut server = Server::with_ingredients(
             SessionStore::open(path, Box::new(FixedClock::new(1_000))).unwrap(),
             Box::new(InjectingIngredients {
                 injection: Arc::clone(injection),
@@ -10763,16 +10863,19 @@ mod tests {
     }
 
     fn controls_echo_server(path: &Path) -> Server {
-        Server::with_controls(
+        Server::with_ingredients(
             SessionStore::open(path, Box::new(FixedClock::new(1_000))).unwrap(),
             Box::new(EchoIngredients),
             Box::new(hephaestus_core::FixedClock::new(0)),
         )
     }
 
-    /// Task 5: construction decides the advertisement (spec §6.4.6) — an inbox-bearing server
-    /// advertises `v1_with_controls` at `initialize`; the bare-server half of this pairing is
-    /// `initialize_advertises_the_v1_split`, untouched.
+    /// Task 5: an inbox-bearing server advertises `v1_with_controls` at `initialize`. Since
+    /// server-collapse-plan.md Task 2 this is no longer one half of a bare-vs-controls
+    /// pairing — `initialize_advertises_the_v1_split` asserts the identical thing over a bare
+    /// `Server::new`, because every construction is inbox-bearing now — kept here anyway as
+    /// the oracle for `controls_echo_server`'s own construction, over a real `EchoIngredients`
+    /// turn rather than a no-op one.
     #[test]
     fn with_controls_advertises_the_controls_split() {
         let path = temp_db_path();
@@ -12118,7 +12221,7 @@ mod tests {
         injection: &Arc<McInjection>,
         local_tx: &Sender<ServerMessage>,
     ) -> Server {
-        let mut server = Server::with_controls(
+        let mut server = Server::with_ingredients(
             SessionStore::open(path, Box::new(FixedClock::new(1_000))).unwrap(),
             Box::new(McIngredients {
                 injection: Arc::clone(injection),

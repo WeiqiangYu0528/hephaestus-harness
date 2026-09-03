@@ -8,14 +8,21 @@
 //! it ships in no release artifact.
 //!
 //! Two modes (spec §10.2), selected by exactly one of `--echo` / `--plan FILE`:
-//! - `--echo`: the real `EchoIngredients`, constructed via `Server::with_ingredients` — which
-//!   is what makes `initialize` honestly advertise `v1_without_loop` (construction decides the
-//!   advertisement, server-crate.md §6.4.6): `EchoIngredients` never issues a tool call, so no
-//!   served `Approvals` path could ever be exercised against it anyway.
+//! - `--echo`: the real `EchoIngredients`, constructed via `Server::with_ingredients` — since
+//!   server-collapse-plan.md Task 2 that alone would advertise `v1_with_controls` like every
+//!   other construction, so this mode now downgrades EXPLICITLY, right after construction, via
+//!   `server.set_capabilities(Capabilities::v1_without_loop())` (the same test/fixture seam
+//!   `crates/server`'s own tests already use to hand-build a degraded split). The downgrade is
+//!   deliberate, not a side effect of which constructor was called: `EchoIngredients` never
+//!   issues a tool call, so no served `Approvals` path could ever be exercised against it
+//!   anyway, and this mode exists precisely to give the web/TUI clients a real, live peer that
+//!   genuinely does not serve Steering/Approvals (`gateway/tests/scripted_daemon.rs`'s
+//!   `echo_mode_advertises_v1_without_loop_...` test, `web/tests/e2e/steering.spec.ts`'s echo
+//!   flow).
 //! - `--plan FILE`: a JSON-described [`TurnPlan`] queue, one popped per `turn/submit`, served by
 //!   [`QueueIngredients`] over the REAL tool catalog (`hephaestus_core::catalog()`) and the REAL
-//!   `AllowlistPolicy::v1()`, constructed via `Server::with_controls` — advertising
-//!   `v1_with_controls` (Steering + Approvals served).
+//!   `AllowlistPolicy::v1()`, constructed via `Server::with_ingredients` — advertising
+//!   `v1_with_controls` (Steering + Approvals served), the same as every other construction now.
 //!
 //! Everything else is real: a real `TcpListener` (via [`hephaestus_gateway::Listener`]), a real
 //! `SessionStore` over a real SQLite file, the real fence and the real per-boot secret, and the
@@ -269,7 +276,7 @@ use hephaestus_events::{
 };
 use hephaestus_gateway::listen::Endpoint;
 use hephaestus_gateway::{GatewayConfig, Listener, config, listen, registry};
-use hephaestus_protocol::ModelProfileView;
+use hephaestus_protocol::{Capabilities, ModelProfileView};
 use hephaestus_server::{
     AgentConfig, AgentIngredients, CoreSystemClock, Dialect, EchoIngredients, LiveIngredients,
     LiveSkillSource, PinStore, Server, SessionStore, SkillSource, SystemClock, Timeouts,
@@ -424,11 +431,19 @@ fn run(args: &[String]) -> Result<(), String> {
         .map_err(|e| format!("opening {}: {e}", db_abs.display()))?;
 
     let mut server = if echo {
-        Server::with_ingredients(store, Box::new(EchoIngredients), Box::new(CoreSystemClock))
+        let mut server =
+            Server::with_ingredients(store, Box::new(EchoIngredients), Box::new(CoreSystemClock));
+        // server-collapse-plan.md Task 2: `with_ingredients` alone now advertises
+        // `v1_with_controls`, like every construction — `--echo`'s whole point is a
+        // deliberately degraded peer, so the downgrade is explicit here rather than a side
+        // effect of which constructor was called (this file's own module doc has the
+        // argument).
+        server.set_capabilities(Capabilities::v1_without_loop());
+        server
     } else {
         let plan_path = plan_path.expect("validated above: exactly one of --echo/--plan is set");
         let turns = load_plan(Path::new(&plan_path))?;
-        Server::with_controls(
+        Server::with_ingredients(
             store,
             Box::new(QueueIngredients::new(
                 turns,
@@ -1132,9 +1147,11 @@ impl AgentIngredients for QueueIngredients {
             // answers `Some` (this file's own header doc has the citation) — so a bare
             // `AllowlistPolicy::v1()` here is exactly right either way, `--mcp` or not.
             Box::new(AllowlistPolicy::v1()),
-            // Ignored by a controls-bearing `Server`: `Server::with_controls` substitutes the
-            // real, transport-backed `ChannelApprover` regardless of what a build returns here
-            // (server-crate.md §6.4.6) — carried only so this type satisfies the trait.
+            // Every `Server` substitutes the real, transport-backed `ChannelApprover` at turn
+            // time regardless of what a build returns here (server-crate.md §6.4.6) — this
+            // becomes `ChannelApprover`'s own fallback instead (server-collapse-plan.md
+            // Task 1), consulted only if nothing could possibly hear the broadcast; carried
+            // here only so this type satisfies the trait.
             Box::new(DenyingApprover),
             SessionConfig {
                 cwd: cwd.to_path_buf(),

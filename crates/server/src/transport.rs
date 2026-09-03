@@ -122,12 +122,12 @@ impl std::error::Error for ServeError {
 /// frame, and drops its `Sender` at EOF (the dropped `Sender` IS the EOF signal — no
 /// sentinel). Dispatch — still this
 /// function's own thread, `Server` never crossing a thread boundary — loops: pop the deferred
-/// queue, else block on `recv`. On an inbox-bearing `Server` ([`Server::with_controls`]) that
-/// loop runs through the server's own `ControlInbox`, so a turn's boundary poll drains the
-/// SAME channel mid-turn: control frames are consumed at the turn's seams and every other
-/// frame is deferred, answered in arrival order after the turn (spec §6.4.4). On a bare
-/// `Server` the loop drains a serve-local channel and every frame flows straight through
-/// `handle_emit`, exactly as before.
+/// queue, else block on `recv`. Every `Server` runs this loop through its own `ControlInbox`
+/// (unconditionally since server-collapse-plan.md Task 2 — `Server::next_inbound` delegates to
+/// it directly, no longer choosing between an inbox and a serve-local channel), so a turn's
+/// boundary poll drains the SAME channel mid-turn: control frames are consumed at the turn's
+/// seams and every other frame is deferred, answered in arrival order after the turn
+/// (spec §6.4.4).
 ///
 /// The old single-loop module doc named two preconditions; both are HISTORICAL now — resolved
 /// by the split, recorded so their disappearance is legible:
@@ -947,16 +947,16 @@ mod tests {
         }
     }
 
-    /// Task 9 (spec §6.4.6, construction decides): a controls-bearing server served over the
-    /// REAL `serve` loop — the production shape `cli::server_for` builds for every
-    /// subcommand — advertises `v1_with_controls` at the handshake: `Steering` and
-    /// `Approvals` served. `Compaction` is served too as of compaction-plan.md Task 9
-    /// (compaction.md §6.3) — no longer the exception it once was. The bare half of the
-    /// pairing is every other test in this module (`test_server` → `v1_without_loop`,
-    /// unchanged).
+    /// Task 9 (spec §6.4.6): a server served over the REAL `serve` loop — the production
+    /// shape `cli::server_for` builds for every subcommand — advertises `v1_with_controls` at
+    /// the handshake: `Steering` and `Approvals` served. `Compaction` is served too as of
+    /// compaction-plan.md Task 9 (compaction.md §6.3) — no longer the exception it once was.
+    /// Since server-collapse-plan.md Task 2, this is no longer one half of a bare-vs-controls
+    /// pairing: `test_server()` elsewhere in this module advertises the identical split now,
+    /// because every construction is controls-bearing.
     #[test]
     fn serve_with_controls_advertises_steering_and_approvals() {
-        let mut server = Server::with_controls(
+        let mut server = Server::with_ingredients(
             SessionStore::open(Path::new(":memory:"), Box::new(FixedClock::new(1_000))).unwrap(),
             Box::new(crate::dispatch::EchoIngredients),
             Box::new(hephaestus_core::FixedClock::new(0)),
@@ -2092,12 +2092,39 @@ mod tests {
                 skills: vec![],
             },
         ));
+        // A real `std::io::pipe()`, not `Cursor` (server-collapse-plan.md Task 2's own
+        // consequence): every `Server` now runs a live boundary poll from the FIRST
+        // iteration of every turn, BEFORE `BlockingDeltaProvider::stream()` is ever called —
+        // so a `Cursor`'s instant EOF races that very first poll and can abort the turn
+        // (`ControlEvent::Disconnected`) before the provider's own wait even starts,
+        // exactly the failure this test's assertion below would then (correctly) catch, but
+        // for the wrong reason. The pipe's write end stays open — no EOF for the reader
+        // thread to observe — until `saw_prelude_mid_turn` itself confirms the provider is
+        // already past its own wait, safely inside the one step this turn takes.
+        let (reader, mut writer_end) = std::io::pipe().expect("open a pipe");
+        let saw_prelude_for_writer = Arc::clone(&saw_prelude);
+        let writer_thread = std::thread::spawn(move || {
+            writer_end
+                .write_all(input.as_bytes())
+                .expect("write the round-2 input");
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while !saw_prelude_for_writer.load(Ordering::SeqCst) {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "timed out waiting for the provider to observe the prelude mid-turn"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            // `writer_end` drops here, at the end of the closure — the real EOF signal,
+            // sent only once the turn is already known to be past its one blocking wait.
+        });
         serve(
             &mut server,
-            Cursor::new(input.into_bytes()),
+            std::io::BufReader::new(reader),
             SharedWriter(Arc::clone(&sink)),
         )
         .unwrap();
+        writer_thread.join().expect("the writer thread must not panic");
 
         assert!(
             saw_prelude.load(Ordering::SeqCst),
@@ -2391,7 +2418,7 @@ mod tests {
     }
 
     fn gated_controls_server(path: &Path, gate: Arc<dyn Fn() + Send + Sync>) -> Server {
-        let mut server = Server::with_controls(
+        let mut server = Server::with_ingredients(
             crate::store::SessionStore::open(path, Box::new(FixedClock::new(1_000))).unwrap(),
             Box::new(GatedControlIngredients { gate }),
             Box::new(hephaestus_core::FixedClock::new(0)),
@@ -3104,8 +3131,12 @@ mod tests {
             other => panic!("expected SessionCreated, got {other:?}"),
         };
 
-        // `test_server()` builds via `Server::new`, which defaults to `v1_without_loop()` —
-        // mirrored here rather than fetched, since `Server` has no capabilities getter.
+        // `Capabilities::v1_without_loop()` here is just a convenient hand-built base to strip
+        // `Blobs` from (`Server` has no capabilities getter to start from the real default
+        // instead) — since server-collapse-plan.md Task 2 it is no longer what `test_server()`
+        // itself defaults to (that is `v1_with_controls()` now, for every constructor), but
+        // this test's own assertions never touch `Steering`/`Approvals`, so which base split
+        // this starts from does not matter to what it proves.
         let mut capabilities_without_blobs = Capabilities::v1_without_loop();
         capabilities_without_blobs
             .served
@@ -3259,14 +3290,33 @@ mod tests {
                 skills: vec![],
             },
         ));
-        let mut submit_output = Vec::new();
+        // A real `std::io::pipe()`, not `Cursor` (server-collapse-plan.md Task 2's own
+        // consequence): every `Server` now runs a live boundary poll from the FIRST
+        // iteration of every turn — before `EchoIngredients`'s provider is ever called — so
+        // a `Cursor`'s instant EOF races that very first poll and can abort the turn before
+        // it starts (`ControlEvent::Disconnected`, `core::turn`'s own doc: "the one place
+        // control input enters the loop — at the top of each iteration"). The pipe's write
+        // end stays open — no EOF for the reader thread to observe — until the turn has
+        // actually finished, witnessed on the wire by `TurnSubmitted` landing in the sink.
+        let sink = SharedSink::new();
+        let (reader, mut writer_end) = std::io::pipe().expect("open a pipe");
+        let sink_for_writer = Arc::clone(&sink);
+        let writer_thread = std::thread::spawn(move || {
+            writer_end
+                .write_all(submit_input.as_bytes())
+                .expect("write the submit-turn input");
+            sink_for_writer.wait_for_substring("\"type\":\"turn_submitted\"");
+            // `writer_end` drops here, at the end of the closure — the real EOF signal,
+            // sent only once the turn is already known complete.
+        });
         serve(
             &mut server,
-            Cursor::new(submit_input.into_bytes()),
-            &mut submit_output,
+            std::io::BufReader::new(reader),
+            SharedWriter(Arc::clone(&sink)),
         )
         .unwrap();
-        let messages = parse_output(&submit_output);
+        writer_thread.join().expect("the writer thread must not panic");
+        let messages = parse_output(&sink.contents());
         let last = messages.last().expect("at least the final response");
         match &response_of(last).outcome {
             Outcome::Result(Response::TurnSubmitted { reason, .. }) => {
@@ -3336,7 +3386,7 @@ mod tests {
     /// never settled inside a 5-second watchdog.
     #[test]
     fn a_panicking_dispatch_lets_serve_return_rather_than_hang() {
-        let mut server = Server::with_controls(
+        let mut server = Server::with_ingredients(
             SessionStore::open(Path::new(":memory:"), Box::new(FixedClock::new(1_000))).unwrap(),
             Box::new(PanickingIngredients),
             Box::new(hephaestus_core::FixedClock::new(0)),
@@ -4304,9 +4354,11 @@ mod tests {
 
     /// `AgentIngredients` wiring `OneShotBashProvider` behind the REAL served-path policy
     /// (`AllowlistPolicy::v1`, same as production and as `crate::dispatch::EchoIngredients`) --
-    /// the ingredients-built `DenyingApprover` is what a BARE `Server` would use; a
-    /// controls-bearing one substitutes `ChannelApprover` instead (spec §6.4.5a), which is the
-    /// object both tests below are actually about.
+    /// every `Server` substitutes `ChannelApprover` for this ingredients-built `DenyingApprover`
+    /// at turn time (spec §6.4.5a, server-collapse-plan.md Task 2), which is the object both
+    /// tests below are actually about; this `DenyingApprover` becomes `ChannelApprover`'s own
+    /// fallback (Task 1), never itself consulted here since both tests below give it a live
+    /// connection to ask over.
     struct BashApprovalIngredients;
 
     impl crate::dispatch::AgentIngredients for BashApprovalIngredients {
@@ -4358,7 +4410,7 @@ mod tests {
     /// one-line change, mirrored here). Returns every frame the client read before the
     /// connection ended, or the dispatch thread's own panic payload as a `String`.
     fn run_one_simulated_admission(attach: bool) -> Result<Vec<ServerMessage>, String> {
-        let mut server = Server::with_controls(
+        let mut server = Server::with_ingredients(
             SessionStore::open(Path::new(":memory:"), Box::new(FixedClock::new(1_000))).unwrap(),
             Box::new(BashApprovalIngredients),
             Box::new(hephaestus_core::FixedClock::new(0)),

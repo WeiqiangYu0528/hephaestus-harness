@@ -354,7 +354,7 @@ fn start_server(db_path: &Path, ingredients: GatedSubagentIngredients) -> Harnes
         // `streaming_e2e.rs`'s own `start_server`: controls-bearing, so a child's `Agent` gets
         // `DelegatedControls` (subagents-plan.md Task 9) rather than `NoControls`.
         let mut server =
-            Server::with_controls(store, Box::new(ingredients), Box::new(CoreSystemClock));
+            Server::with_ingredients(store, Box::new(ingredients), Box::new(CoreSystemClock));
         serve(&mut server, BufReader::new(a_read), b_write)
     });
 

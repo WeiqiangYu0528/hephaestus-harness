@@ -268,7 +268,7 @@ fn gated_server(
     hold_step0: &Arc<TestGate>,
     call_id: &'static str,
 ) -> Server {
-    let mut server = Server::with_controls(
+    let mut server = Server::with_ingredients(
         SessionStore::open(path, Box::new(hephaestus_server::FixedClock::new(1_000))).unwrap(),
         Box::new(GatedIngredients {
             enter_step0: Arc::clone(enter_step0),
@@ -282,7 +282,7 @@ fn gated_server(
 }
 
 fn no_turn_server(path: &std::path::Path) -> Server {
-    Server::with_controls(
+    Server::with_ingredients(
         SessionStore::open(path, Box::new(hephaestus_server::FixedClock::new(1_000))).unwrap(),
         Box::new(NoTurnIngredients),
         Box::new(CoreSystemClock),

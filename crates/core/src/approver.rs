@@ -46,12 +46,15 @@ pub trait Approver {
 /// The fail-safe default approver (core spec §3.2/§6, amendment 98514da): every `Ask` denies
 /// without blocking. Fail-safe — an un-approvable command is denied, never prompted, never
 /// run. This is the ingredients-built default on every served path
-/// (`EchoIngredients`/`build_agent_parts`), and it is exactly what a bare `Server` — no
-/// control inbox, `Approvals` honestly `not_yet_served` — runs turns with. On a
-/// controls-bearing server (server spec §6.4.5a, landed 2026-08-22) dispatch substitutes the
-/// interactive, transport-backed `ChannelApprover` (`hephaestus-server`'s `controls` module),
-/// which blocks on the client's `approval/respond`; this type remains the default underneath
-/// so no path without a live client channel can ever run an unapproved call.
+/// (`EchoIngredients`/`build_agent_parts`). Every `Server` now owns a control inbox
+/// (`hephaestus-server`'s server-collapse-plan.md Task 2), and dispatch always substitutes the
+/// interactive, transport-backed `ChannelApprover` (`hephaestus-server`'s `controls` module) at
+/// turn time (server spec §6.4.5a, landed 2026-08-22), which blocks on the client's
+/// `approval/respond` — but ONLY when a connection could possibly answer it: this type is what
+/// `ChannelApprover` falls back to instead, immediately and without blocking, the moment
+/// nothing could hear the broadcast (`hephaestus-server`'s Task 1, `ChannelApprover`'s own
+/// doc), so it remains the type underneath every path with no live client channel, exactly as
+/// before — no path without one can ever run an unapproved call.
 pub struct DenyingApprover;
 
 impl Approver for DenyingApprover {

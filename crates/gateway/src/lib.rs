@@ -2015,7 +2015,7 @@ mod tests {
         customize_listener: impl FnOnce(&mut Listener),
     ) -> RunningDaemon {
         spawn_daemon_with_server(customize_config, customize_listener, |store| {
-            Server::with_controls(
+            Server::with_ingredients(
                 store,
                 Box::new(hephaestus_server::EchoIngredients),
                 Box::new(hephaestus_server::CoreSystemClock),
@@ -4129,7 +4129,7 @@ mod tests {
             |_| {},
             |_| {},
             |store| {
-                Server::with_controls(
+                Server::with_ingredients(
                     store,
                     Box::new(ApprovalSeekingIngredients),
                     Box::new(hephaestus_server::CoreSystemClock),

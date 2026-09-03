@@ -105,10 +105,11 @@ pub enum Inbound {
 /// docs/plans/protocol-amendments-gui-plan.md Task 4, spec Amendment 3). Replaces the old
 /// per-call channel [`ControlInbox`] used to mint via `connect()`: Task 4 needs MANY
 /// connections cloning ONE sender (`Server::inbound_sender`), not one connection at a time
-/// replacing the whole channel. The `ControlInbox`-level copy (below) travels inside the SAME
-/// turn-scoped `Rc<RefCell<_>>` share `ControlInbox` itself does, so mid-turn polling
-/// (`poll_turn`) can keep draining it with no second borrow of `Server`; a bare `Server` (no
-/// `ControlInbox`) holds an identical, independent copy directly (`Server::bare_inbound`).
+/// replacing the whole channel. Lives inside the SAME turn-scoped `Rc<RefCell<_>>` share
+/// `ControlInbox` itself does, so mid-turn polling (`poll_turn`) can keep draining it with no
+/// second borrow of `Server`. Before server-collapse-plan.md Task 2, a bare `Server` (no
+/// `ControlInbox`) held an identical, independent copy directly (`Server::bare_inbound`) — that
+/// field is gone now that every `Server` owns a `ControlInbox`, and with it this channel.
 pub(crate) struct InboundChannel {
     tx: Sender<Inbound>,
     rx: Receiver<Inbound>,
@@ -197,9 +198,12 @@ pub(crate) struct TurnShares {
 }
 
 /// Dispatch's end of the reader channel plus the deferred queue and per-turn control state
-/// (spec §6.4.4). Owned by `Server` — constructed only by [`crate::dispatch::Server::with_controls`],
-/// which is what flips the advertised capabilities to `v1_with_controls` (spec §6.4.6's
-/// construction-decides rule).
+/// (spec §6.4.4). Owned by `Server` — every constructor builds one
+/// ([`crate::dispatch::Server::new`]/[`crate::dispatch::Server::with_ingredients`], since
+/// server-collapse-plan.md Task 2 folded the former `Server::with_controls` into both), which
+/// is what advertises `v1_with_controls` unconditionally now (spec §6.4.6's
+/// construction-decides rule, updated by that same Task 2: there is only one construction
+/// outcome to decide between any more).
 pub struct ControlInbox {
     /// The persistent inbound channel (plan Task 4, Amendment 3) — see [`InboundChannel`]'s
     /// own doc for why it no longer gets replaced per connection the way it did before Task 4.
@@ -858,7 +862,36 @@ impl ControlInbox {
         &mut self,
         prompt: ApprovalPrompt,
         shares: &TurnShares,
+        fallback: &mut dyn Approver,
     ) -> ApprovalDecision {
+        // The fallback guard (server-collapse-plan.md Task 1, `an_ask_with_no_connection_
+        // to_ask_falls_back_to_the_built_approver_immediately`): evaluated at Ask time (not
+        // at turn start, since a connection can attach mid-turn), the FIRST act of this
+        // method. An `ApprovalId` is learnable only through the `approval/request`
+        // notification just below, which reaches only a subscribed connection — with no
+        // attached `LOCAL` writer (`self.writer.is_none()`) AND an idle `Connections`
+        // (`shares.connections`'s only entry is the permanent, disconnected `LOCAL` row),
+        // there is no present recipient and, because a late joiner can only arrive as a real
+        // `Inbound::Connected` from a transport this bare/bare-shaped server has none of, no
+        // future one either (Ruling A6, `classify_mid_turn`'s `Connected` arm). Waiting
+        // `APPROVAL_TIMEOUT` for an answer to a question provably nobody heard is
+        // fail-*stuck*, not fail-safe — so this mints no `ApprovalId`, broadcasts nothing,
+        // and asks `fallback` (the approver `dispatch_submit_turn` built from ingredients,
+        // before substituting `ChannelApprover` in) instead, returning its decision
+        // immediately.
+        //
+        // The one genuine production behaviour change (recorded here per the plan; also owed
+        // to server-crate.md §6.4.5a, not yet amended — code-only pass): a controls-bearing
+        // daemon whose last connection left mid-turn now denies a subsequent `Ask` INSTANTLY
+        // via the ingredients-built approver (`DenyingApprover` in production,
+        // `SyntheticReason::Denied`) instead of stalling the full 30 minutes and denying via
+        // `ApprovalDecision::TimedOut`/`SyntheticReason::ApprovalTimeout`. Strictly better;
+        // still fail-closed; the turn was going to abort at the next boundary poll anyway
+        // once that poll observes the same idle `Connections` (§6.4.3's disconnect row).
+        if self.writer.is_none() && shares.connections.borrow().is_idle() {
+            return fallback.request(prompt);
+        }
+
         let session = self
             .turn
             .as_ref()
@@ -1107,15 +1140,21 @@ impl TurnControls for DelegatedControls {
 }
 
 /// The channel-backed `core::Approver` (spec §6.4.5a, server-split-plan.md Task 10): the
-/// interactive approver `dispatch_submit_turn` substitutes for the ingredients-built one —
-/// ONLY on a controls-bearing server; a bare `Server`'s served path keeps `DenyingApprover`,
-/// fail-safe (Global Constraint 1). On every `Ask` the gate appends `ApprovalRequested`
+/// interactive approver `dispatch_submit_turn` substitutes for the ingredients-built one on
+/// every controls-bearing server. On every `Ask` the gate appends `ApprovalRequested`
 /// first (streamed at append time, §6.4.2), then this type mints the `ApprovalId`, pushes
 /// the `approval/request` notification, and blocks on the shared inbox until the client's
 /// `approval/respond`, a timeout ([`APPROVAL_TIMEOUT`]), an interrupt, or a disconnect —
 /// see [`ControlInbox::request_approval`] for the wait-loop rulings. It appends NO journal
 /// events of its own: `ApprovalRequested`/`ApprovalDecided` stay `core`'s
 /// (`orchestrator::gate`), exactly once each.
+///
+/// **Carries the ingredients-built approver as its own fallback (server-collapse-plan.md
+/// Task 1)** — no longer discarded by `dispatch_submit_turn` the way it was before every
+/// `Server` owned a control inbox. `ControlInbox::request_approval` calls into it directly,
+/// bypassing the wait entirely, when nothing could possibly hear the broadcast (its own doc
+/// has the argument). Fail-safe either way: on a production build the ingredients-built
+/// approver is `DenyingApprover` (Global Constraint 1) unless a real one was configured.
 pub(crate) struct ChannelApprover {
     /// The turn-scoped share of the inbox — see [`LiveControls::inbox`] for the sharing
     /// contract.
@@ -1123,6 +1162,11 @@ pub(crate) struct ChannelApprover {
     /// The turn-scoped store/subs/connections shares (plan Task 5) — see [`TurnShares`]'s own
     /// doc for why these live here rather than on `ControlInbox`/`TurnContext`.
     pub(crate) shares: TurnShares,
+    /// The approver `dispatch_submit_turn` built from ingredients before substituting this
+    /// type in (server-collapse-plan.md Task 1) — consulted instead of waiting when
+    /// [`ControlInbox::request_approval`]'s fallback guard fires. Production: `DenyingApprover`
+    /// unless a real approver was configured (fail-safe, Global Constraint 1).
+    pub(crate) fallback: Box<dyn Approver>,
 }
 
 impl Approver for ChannelApprover {
@@ -1132,11 +1176,12 @@ impl Approver for ChannelApprover {
         // reader thread feeds the channel's `Sender`, never the inbox.
         self.inbox
             .borrow_mut()
-            .request_approval(prompt, &self.shares)
+            .request_approval(prompt, &self.shares, self.fallback.as_mut())
     }
 }
 #[cfg(test)]
 mod tests {
+    use hephaestus_core::{DenyingApprover, RecordingApprover};
     use hephaestus_events::{Seq, ToolCallRef};
     use hephaestus_protocol::Outcome;
 
@@ -1226,6 +1271,7 @@ mod tests {
                 summary: "curl: name or an argument is not a resolvable literal".to_string(),
             },
             &shares,
+            &mut DenyingApprover,
         );
         assert_eq!(decision, ApprovalDecision::AllowOnce);
 
@@ -1296,6 +1342,7 @@ mod tests {
                 summary: "write outside the workspace".to_string(),
             },
             &shares,
+            &mut DenyingApprover,
         );
 
         let prompt = frames
@@ -1478,6 +1525,7 @@ mod tests {
                 summary: "test".to_string(),
             },
             &shares,
+            &mut DenyingApprover,
         );
 
         assert_eq!(
@@ -1691,7 +1739,7 @@ mod tests {
             })
             .expect("the inbox holds the receiver");
 
-        let decision = inbox.request_approval(prompt(), &shares);
+        let decision = inbox.request_approval(prompt(), &shares, &mut DenyingApprover);
         assert_eq!(decision, ApprovalDecision::AllowOnce);
 
         assert!(
@@ -1755,7 +1803,7 @@ mod tests {
             })
             .unwrap();
 
-        let decision = inbox.request_approval(prompt(), &shares);
+        let decision = inbox.request_approval(prompt(), &shares, &mut DenyingApprover);
         assert_eq!(
             decision,
             ApprovalDecision::AllowOnce,
@@ -1824,7 +1872,7 @@ mod tests {
                     },
                 })
                 .unwrap();
-            let decision = inbox.request_approval(prompt(), &shares);
+            let decision = inbox.request_approval(prompt(), &shares, &mut DenyingApprover);
             assert_eq!(decision, ApprovalDecision::AllowOnce);
             assert!(
                 has_resolved(&local_frames, ApprovalId(0)),
@@ -1842,7 +1890,7 @@ mod tests {
                 .subscribe(ConnectionId::LOCAL, session.clone(), Seq(0));
             inbox.set_approval_timeout(std::time::Duration::from_millis(20));
             drop(to_inbox); // nobody answers
-            let decision = inbox.request_approval(prompt(), &shares);
+            let decision = inbox.request_approval(prompt(), &shares, &mut DenyingApprover);
             assert_eq!(decision, ApprovalDecision::TimedOut);
             assert!(
                 has_resolved(&local_frames, ApprovalId(0)),
@@ -1870,7 +1918,7 @@ mod tests {
                     },
                 })
                 .unwrap();
-            let decision = inbox.request_approval(prompt(), &shares);
+            let decision = inbox.request_approval(prompt(), &shares, &mut DenyingApprover);
             assert_eq!(decision, ApprovalDecision::Cancelled);
             assert!(
                 has_resolved(&local_frames, ApprovalId(0)),
@@ -1894,7 +1942,7 @@ mod tests {
                     connection: ConnectionId::LOCAL,
                 })
                 .unwrap();
-            let decision = inbox.request_approval(prompt(), &shares);
+            let decision = inbox.request_approval(prompt(), &shares, &mut DenyingApprover);
             assert_eq!(decision, ApprovalDecision::Cancelled);
         }
     }
@@ -1924,7 +1972,7 @@ mod tests {
                 },
             })
             .unwrap();
-        inbox.request_approval(prompt(), &shares);
+        inbox.request_approval(prompt(), &shares, &mut DenyingApprover);
         inbox.end_turn(&shares);
     }
 
@@ -1975,7 +2023,7 @@ mod tests {
                 },
             })
             .unwrap();
-        inbox.request_approval(prompt(), &shares);
+        inbox.request_approval(prompt(), &shares, &mut DenyingApprover);
         watcher_frames.try_iter().for_each(drop); // drain the first round's own frames
 
         // `watcher` leaves the session (still connected — `Connections` is untouched) exactly
@@ -2016,6 +2064,67 @@ mod tests {
         assert!(
             has_resolved(&watcher_frames, ApprovalId(1)),
             "an unsubscribed-but-still-connected watcher must still receive resolved"
+        );
+    }
+
+    /// Task 1 (server-collapse-plan.md): the fallback guard. A `ControlInbox` with no
+    /// attached writer and an idle `Connections` — nobody could possibly receive the
+    /// `approval/request` broadcast, so `request_approval` must not enter the 30-minute wait
+    /// at all: it asks `fallback` directly and returns its decision, minting no `ApprovalId`
+    /// and touching the pending-approval registry not at all. The elapsed-time assertion is
+    /// the regression guard this test exists for: without the guard, this would block for
+    /// `APPROVAL_TIMEOUT` (30 minutes) and then fail the decision assertion anyway, since
+    /// `RecordingApprover`'s canned `AllowAlways` differs from `ApprovalDecision::TimedOut`.
+    #[test]
+    fn an_ask_with_no_connection_to_ask_falls_back_to_the_built_approver_immediately() {
+        let mut inbox = ControlInbox::new(Capabilities::v1_with_controls());
+        // Deliberately no `attach_writer` call: `self.writer` stays `None`, one half of the
+        // guard's precondition.
+        let shares = TurnShares {
+            store: Rc::new(RefCell::new(
+                SessionStore::open(&temp_db_path(), Box::new(FixedClock::new(0)))
+                    .expect("open temp store"),
+            )),
+            subs: Rc::new(RefCell::new(Subscriptions::new())),
+            // Deliberately `Connections::new()` rather than `test_turn_shares()`'s
+            // LOCAL-connected variant (this file's other tests all use that variant, on
+            // purpose — see its own doc): `is_idle()` must read `true` here, the guard's
+            // other precondition.
+            connections: Rc::new(RefCell::new(Connections::new())),
+        };
+        assert!(
+            shares.connections.borrow().is_idle(),
+            "test setup: the connection set must actually be idle"
+        );
+        inbox.begin_turn(SessionId::new("s1"), DrainMode::OneAtATime);
+
+        let mut fallback = RecordingApprover::new(ApprovalDecision::AllowAlways);
+        let started = Instant::now();
+        let decision = inbox.request_approval(prompt(), &shares, &mut fallback);
+        let elapsed = started.elapsed();
+
+        assert_eq!(
+            decision,
+            ApprovalDecision::AllowAlways,
+            "the fallback's own canned decision must be the one returned"
+        );
+        assert_eq!(
+            fallback.prompts.len(),
+            1,
+            "the fallback must actually have been asked, exactly once"
+        );
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "must return immediately, not after any fraction of APPROVAL_TIMEOUT (30 min) — \
+             got {elapsed:?}"
+        );
+        assert_eq!(
+            inbox.next_approval, 0,
+            "no ApprovalId may be minted when nothing could possibly hear the broadcast"
+        );
+        assert!(
+            inbox.pending_approval.is_none(),
+            "the pending-approval registry must never be touched by the fallback path"
         );
     }
 }

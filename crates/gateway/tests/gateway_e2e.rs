@@ -168,7 +168,7 @@ fn spawn_daemon_with_listener(
     let store = SessionStore::open(&db, Box::new(SystemClock))
         .expect("opening a fresh SessionStore must succeed");
     let mut server =
-        Server::with_controls(store, Box::new(EchoIngredients), Box::new(CoreSystemClock));
+        Server::with_ingredients(store, Box::new(EchoIngredients), Box::new(CoreSystemClock));
 
     let (done_tx, done_rx) = mpsc::channel();
     thread::spawn(move || {
@@ -550,7 +550,7 @@ fn pipe_server_capabilities() -> Capabilities {
 
     let server_thread = thread::spawn(move || {
         let mut server =
-            Server::with_controls(store, Box::new(EchoIngredients), Box::new(CoreSystemClock));
+            Server::with_ingredients(store, Box::new(EchoIngredients), Box::new(CoreSystemClock));
         serve(&mut server, BufReader::new(a_read), b_write)
     });
 

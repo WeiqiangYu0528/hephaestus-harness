@@ -658,11 +658,13 @@ fn mcp_startup_lines(cfg: &hephaestus_server::McpConfig) -> Vec<String> {
         .collect()
 }
 
-/// Builds the `Server` for `store` — ALWAYS with the control inbox (`Server::with_controls`,
-/// server spec §6.4.6's construction-decides rule; server-split-plan.md Task 9): every
+/// Builds the `Server` for `store` — `Server::with_ingredients`, which since
+/// server-collapse-plan.md Task 2 always carries the control inbox (server spec §6.4.6,
+/// updated by that same task: every construction does now, not only this one): every
 /// production server runs under `serve`'s reader/writer split, so every `hephaestus`
-/// subcommand (`serve`, `repl`, `tui`) honestly advertises `v1_with_controls` — `Steering`
-/// and `Approvals` served, `Compaction` not. The ingredients are a real `LiveIngredients`
+/// subcommand (`serve`, `repl`, `tui`) advertises `v1_with_controls` — `Steering`,
+/// `Approvals`, and (since compaction-plan.md Task 9) `Compaction` all served, `not_yet_served`
+/// empty. The ingredients are a real `LiveIngredients`
 /// when `cfg` is `Some` (a provider was configured), otherwise `RediscoveringNoProviders` —
 /// the no-config case already handled (hint printed) by `load_config` before this is called;
 /// on such a build every `turn/submit` fails loudly UNTIL a `models/list` re-discovery finds a
@@ -750,7 +752,7 @@ fn server_for(
             Box::new(rediscovering)
         }
     };
-    let mut server = Server::with_controls(store, ingredients, Box::new(CoreSystemClock));
+    let mut server = Server::with_ingredients(store, ingredients, Box::new(CoreSystemClock));
     if let Some(dir) = home {
         server = server.with_home_dir(dir);
     }

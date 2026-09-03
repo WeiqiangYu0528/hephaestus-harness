@@ -155,7 +155,7 @@ fn start_on(db_path: &Path, continue_session: bool, under: ServerUnder) -> Harne
                 Box::new(EchoIngredients),
                 Box::new(CoreSystemClock),
             ),
-            ServerUnder::Controls(turns) => Server::with_controls(
+            ServerUnder::Controls(turns) => Server::with_ingredients(
                 store,
                 Box::new(QueueIngredients::new(turns)),
                 Box::new(CoreSystemClock),
