@@ -1,0 +1,224 @@
+# Assumptions taken on the maintainer's behalf
+
+The maintainer's order was one sentence — *"You can work on the mac desktop app task!"* — given
+while away. Everything below is a decision this coordinator made in order to produce
+[mac-app.md](../design/mac-app.md) and [mac-app-plan.md](mac-app-plan.md) without stopping to ask, per the
+"research before asking" and "proceed under recorded assumptions" instruction. **None of this is
+applied to the repo.** Each entry: the assumption, the alternative(s) considered, and the reason
+this one was picked over them. Ordered roughly by how load-bearing a wrong guess would be.
+
+---
+
+## 1. Target chip: `arm64` only, not universal2
+
+**Assumption.** The packaged app ships an Apple-Silicon-only `hephaestus` binary; Intel Macs are
+unsupported in v1.
+
+**Alternative considered.** Build universal2 (`arm64` + `x86_64` via `lipo`) from day one, so the
+`.app` runs on any Mac from the last decade.
+
+**Why arm64 was picked.** `design.md` 1.3's "one user" framing, cited throughout
+`electron-shell.md` (e.g. §6 reason 3, "there is no distribution channel and one user"), points at
+the maintainer's own machine as the only real target, and every Mac Apple has sold since late 2020
+is Apple Silicon. Nothing in any file this coordinator read states the maintainer's actual
+hardware.
+
+**Why this is the top item to ratify.** It is the one assumption this coordinator has **no way to
+verify** from the repository alone (unlike, say, the packaging tool choice, which the peer repos'
+own `package.json` files settle by precedent) — it is a fact about a physical machine, not a
+design tradeoff. It is also cheap to reverse (mac-app.md §5.3 spells out the exact `lipo` addition),
+which is why it was picked as the default rather than hedged by building both immediately: building
+for unconfirmed hardware costs a `cargo build --target x86_64-apple-darwin` and a `lipo` call
+nobody may ever need, which is exactly the "seemed reasonable" padding this repo's constants
+discipline argues against. **If the maintainer's own machine, or a machine they intend to hand
+this app to, is Intel, this flips immediately and cheaply.**
+
+---
+
+## 2. Native menu items reach the renderer via `sendInputEvent`, not a preload
+
+**Assumption.** Menu-to-page communication (mac-app.md §3) is done by simulating the exact
+keystroke an existing web-client shortcut already binds, via Electron's `webContents.sendInputEvent`
+— never a `contextBridge` API, never IPC.
+
+**Alternatives considered.**
+- **A minimal preload/`contextBridge` bridge**, exposing something like
+  `window.__hephaestusShell.dispatch("newSession")`. This is the shape every peer harness in the
+  corpus (opencode, hermes, grok-bot — all cited at length in `electron-shell.md` §5.2) actually
+  uses, and it is more robust than a synthetic key event (no dependency on focus, on the page's
+  own listener implementation, or on Chromium's `isTrusted` handling of injected events — this
+  document's own named risk F4).
+- **`executeJavaScript` calling into a global the page exposes for testing** (if one exists) —
+  rejected without investigation, because this coordinator did not find one, and inventing a
+  first one for this purpose would itself be the kind of new capability being avoided.
+
+**Why `sendInputEvent` was picked over the bridge.** `electron-shell.md` §1.3 item 3 states, as a
+load-bearing invariant proven by a Playwright test (`shell.spec.ts` assertion 3), that *"the web
+client contains no Electron branch… The client cannot tell, and must not ask, which host it is
+in."* A `contextBridge` global — even one the browser build never calls — is a fact **about the
+renderer's own `window` object** that assertion 3's own key-enumeration check would need a
+carve-out for, and §5.2's own "the named trigger for reversing this" sets a bar higher than
+"convenient" (*"whether the daemon should serve it, because the daemon is where the TUI and any
+future client would need it too"*) — a menu accelerator fails that bar outright, since no other
+client has a menu. `sendInputEvent` keeps the renderer provably identical to the browser build in
+every way `shell.spec.ts` already checks, at the cost of the fragility named as F4.
+
+**Confidence: medium.** This is the single most likely *design* (as opposed to *fact-about-the-
+world*) assumption to be overturned by implementation — if F4 fires in Task 3/7's testing (a
+shortcut that does not respond to a synthetic event), the honest next move named in mac-app.md §3.1
+is dropping that menu item, not reaching for the bridge reflexively. A maintainer who considers
+menu robustness more important than the "zero Electron-awareness in the client" invariant might
+choose to reopen §5.2 deliberately instead — that is their call, not one this document makes for
+them by default.
+
+---
+
+## 3. Dock badge and notifications observe the page via a read-only DOM poll, not a bridge
+
+**Assumption.** `badge.js` (mac-app.md §4) learns "an approval is pending" / "a turn just ended"
+by periodically calling `webContents.executeJavaScript` to **read** existing `data-*` test
+attributes — never by the renderer pushing state to the main process.
+
+**Alternative considered.** The same minimal preload as item 2 above, but in the *other*
+direction: the renderer calls `window.__hephaestusShell?.reportState(...)` when its own state
+changes, main process listens.
+
+**Why the poll was picked.** Same §1.3 item 3 argument as item 2, made stronger here: a
+push-based bridge requires the **web client itself** to call something Electron-specific — an
+actual, unavoidable `web/src/` change (even if guarded by `typeof window.__hephaestusShell !==
+"undefined"`), which is not merely against the spirit of Constraint 1, it is Constraint 1. A
+read-only poll from the main process needs **no** cooperation from the page at all — it reads
+attributes the page already renders for an existing, trusted external reader (the Playwright
+suite), so it is a genuinely zero-`web/src/`-change design, not a smaller version of a change.
+
+**Confidence: high** that the *mechanism* is right, given Constraint 1's strictness; **low-medium**
+on the *poll interval* (1500ms, mac-app.md §4.3), which is explicitly recorded as
+`PROVENANCE: NONE` rather than dressed up — that number is genuinely a guess and is named as one.
+
+---
+
+## 4. Packaging tool: `electron-builder`, not `@electron/forge` or `@electron/packager`
+
+**Assumption.** `electron-builder`, pinned to `26.15.6`.
+
+**Alternatives considered.** `@electron/forge` (Electron's own official tool) and
+`@electron/packager` (the bare minimum). Full comparison in mac-app.md §1.1.
+
+**Why `electron-builder`.** This is the **lowest-confidence-required** assumption in this
+document, because it is not really a guess — it is precedent: all three peer harnesses this
+repo's own design docs already cite at length for other Electron decisions (opencode, hermes,
+t3code) independently converged on `electron-builder`, at the same `26.15.x` line. The repo's own
+established method for picking an unprovenanced constant *is* "check what the corpus converges
+on" (verbatim the reasoning `electron/src/constants.js` already uses for the Electron major
+version and the default window size) — this assumption applies that existing, sanctioned method
+to a new question rather than inventing a new one.
+
+**What would change this.** If the maintainer already has a preference (e.g. familiarity with
+Forge from another project) that this coordinator has no visibility into, that preference should
+win over corpus convergence — this is recorded as an assumption specifically so it is easy to
+overrule, not because the coordinator expects it to be wrong.
+
+---
+
+## 5. Project picker: Electron's native `dialog.showOpenDialog`, not a custom in-app screen
+
+**Assumption.** First-launch (and "Switch Project…") project selection uses the OS's own folder
+picker, called from the main process — no new renderer UI, no `web/src/` change.
+
+**Alternative considered.** A small onboarding screen rendered by the page itself (the shape
+`gui.md` §2.5's own citation of opencode's `onboarding.ts`/`isFirstLaunchOnboardingPending`
+describes) — richer (can show recents inline, validate "is this a git repo" before committing,
+etc.) but requires **either** a `web/src/` change (forbidden) **or** a second, shell-authored
+renderer surface loaded via a second `data:`/`file:` document (which `electron-shell.md` §1.3
+item 1's "the shell ships no renderer assets" and §1.1's "no custom scheme, no `file://`" would
+both need reopening to allow, for a UI screen with real interactivity — a much larger ask than
+`failure.js`'s existing static, inert `data:` document).
+
+**Why the native dialog.** It costs nothing new — no dependency, no forbidden identifier, no
+`web/src/` change — and `gui.md` §7.6's own "asking is the wrong shape… the process already
+answers" ruling is specifically about the case where the *daemon* could answer and a browser
+picker would ask redundantly; a packaged app's first launch is exactly the case `gui.md`'s own
+Amendment 5 note (quoted at the top of mac-app.md) says is different: *"no process knows the
+project, so a picker is unavoidable."* Given a picker is unavoidable, the native OS one is the
+smallest correct answer. **Recents as a plain menu submenu**, rather than a richer recents *screen*,
+follows the same reasoning at a smaller scale.
+
+**Confidence: high.** This is closest to derived-from-the-spec rather than guessed — the "no new
+renderer surface" constraint does most of the deciding once Constraint 1 and §1.3 item 1 are taken
+as given, which they are (unamended) throughout this whole document.
+
+---
+
+## 6. Icon pipeline: `sips`/`iconutil`, committing only the SVG source
+
+**Assumption.** `electron/build/icon.svg` is hand-authored and committed; `.icns`/intermediate
+PNGs are generated at package time by a new shell script and gitignored.
+
+**Alternative considered.** Commit the generated `.icns` directly (skip the script), or use an npm
+icon-generation package (`electron-icon-builder` and similar exist).
+
+**Why the script, and why gitignored output.** An npm icon package would need a new
+`ELECTRON_EXTERNAL` row and a justification for a dependency that exists to do exactly what two
+already-installed macOS command-line tools already do — a worse trade than `electron-builder`'s
+(which earns its dependency by doing something `sips`/`iconutil` cannot: signing orchestration).
+Committing the generated `.icns` was considered more seriously — icons are small and stable, unlike
+`web/dist` — but was rejected for consistency: this repo's own rule is that a build artifact
+derived from a committed source is regenerated, not tracked (`web/dist` itself, and now
+`icon.icns` from `icon.svg`), and a `.icns` regenerating in under a second from a script costs
+nothing to keep that way.
+
+**Confidence: medium** on the SVG-rasterization step specifically (`sips`'s SVG support has
+varied across macOS releases) — this is mac-app.md's own Q9, and Task 4 of the plan is scoped to
+find out and record which of the two documented paths (`sips` directly, or the `qlmanage`
+fallback) actually works on the implementer's machine, rather than this document guessing.
+
+---
+
+## 7. `CFBundleIdentifier` placeholder: `dev.hephaestus.app`
+
+**Assumption.** Wherever mac-app.md needs to show a concrete `appId`/bundle identifier string, it
+uses `dev.hephaestus.app` as an explicitly-labeled placeholder.
+
+**Why a placeholder, not a real choice.** A bundle identifier is conventionally namespaced under a
+domain or developer account the *owner* controls (reverse-DNS), which is the maintainer's alone to
+pick — this coordinator has no authority to claim a domain or App Store Connect team identifier on
+the maintainer's behalf, and guessing one that happens to collide with something real would be
+worse than leaving it explicitly unresolved.
+
+---
+
+## 8. Menu scope amends `electron-shell.md` §7's "no custom native menus" ruling, rather than treating it as untouchable
+
+**Assumption.** This document treats "custom native menus," "dock badge, progress bar," and
+"native notifications" — three rows §7 explicitly rules **out** of v1 — as reopenable by a
+distinct, later item (this one), the same way `electron-shell.md` §7's own last row ("a bundled
+`hephaestus` binary in app resources") is written as "downstream of §6" rather than as a permanent
+refusal.
+
+**Why this reading, not a stricter one.** §7's own framing for several rows is explicitly
+conditional — "downstream of a project picker," "downstream of §6" — which distinguishes rows that
+are genuinely *closed questions* (e.g. "Windows support," closed by CLAUDE.md's own Unix-only
+invariant, not reopened here) from rows that are *closed for now, pending a named prerequisite*.
+Packaging (this document) is exactly the prerequisite several of those rows name. **This is a
+textual reading of an existing document, not a new decision** — flagged here anyway because a
+reader skimming only §7's table, without its own qualifying language, could reasonably conclude
+this document contradicts it rather than fulfills its own stated conditions.
+
+---
+
+## Top three for the maintainer to ratify first
+
+If only three of the above get a look before any implementation starts, these are the ones with
+the highest cost if wrong, in order:
+
+1. **#1 — arm64-only vs. universal2.** The only assumption that is a fact about hardware this
+   coordinator cannot observe, not a design tradeoff it can argue for. Get this one from the
+   maintainer directly rather than inferring it.
+2. **#2 — `sendInputEvent` vs. a minimal preload for the menu.** The one place this document
+   trades a real robustness cost (F4) for keeping an existing, tested invariant
+   (`electron-shell.md` §1.3 item 3) intact. A maintainer who values menu reliability over that
+   invariant's purity should say so before Task 3 is built the harder way.
+3. **#4 — `electron-builder` as the packaging tool.** Lowest-risk of the three (it is precedent-
+   backed, not guessed), but it is also the one assumption that, once `electron-builder.yml` and
+   its config surface exist, is the most annoying to unwind later if the maintainer already had a
+   different preference — better to confirm before Task 1 than after.

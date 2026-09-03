@@ -1,0 +1,51 @@
+# electron-builder config for the Hephaestus desktop app.
+#
+# mac-app.md §1.1: electron-builder pinned to 26.15.6 (electron/package.json devDependencies,
+# exact — Global Constraint 11), chosen over @electron/forge and @electron/packager because its
+# declarative `mac:` block maps directly onto §6's signing/notarization command sequence. It is a
+# devDependency only (Global Constraint 9 — `electron/package.json`'s `dependencies` stays `{}`):
+# this tool packages the app, it does not ship inside it and is never imported by
+# `electron/src/*.js`.
+#
+# Deliberately no `publish` key (mac-app.md §0 measurement 3, "Not in scope" list): omitting it
+# disables electron-builder's auto-update machinery entirely rather than requiring it be torn
+# out. Do not add one without reopening that ruling.
+#
+# No `mac.target`/`arch` override: left at electron-builder's default, which builds for the host
+# architecture. mac-app.md §5.3 rules v1 arm64-only, and every machine this app is built on is
+# Apple Silicon (§5.3's own "one user, one machine" framing) — Universal2 is a named, deferred
+# enhancement (`lipo`-based), not encoded here as a config knob.
+
+appId: dev.hephaestus.app
+# PLACEHOLDER (mac-app.md §2.1, ASSUMPTIONS.md §7): a reverse-DNS string namespaced under a
+# domain or account the maintainer owns, not a claim on a real one — theirs to pick on
+# ratification, not this task's to invent for real.
+
+productName: Hephaestus
+# mac-app.md §2.1: the app's display name is "Hephaestus" — no sub-brand, no tagline.
+
+mac:
+  category: public.app-category.developer-tools
+  # PLACEHOLDER: mac-app.md does not name a category; this is the closest
+  # LSApplicationCategoryType for a coding-agent harness, pending maintainer review alongside the
+  # appId placeholder above.
+
+  hardenedRuntime: true
+  # mac-app.md §6.1/§6.2: required for notarization; paired with `entitlements` below.
+
+  entitlements: build/entitlements.mac.plist
+  entitlementsInherit: build/entitlements.mac.plist
+  # Points at Task 8's file (mac-app.md §6.2's `entitlements.mac.plist`, "a new file,
+  # maintainer-reviewed before first use"). That file does not exist yet as of this task — this
+  # config only names the path Task 8 will fill in; `dist` fails loudly, not silently, until it
+  # does.
+
+  extraResources:
+    - from: ../target/release/hephaestus
+      to: bin/hephaestus
+      # mac-app.md §5.2: places `target/release/hephaestus` at
+      # `Contents/Resources/bin/hephaestus` inside the `.app`, the path `resolveBinary`'s new
+      # third rung (Task 5, mac-app.md §5.1) looks for via `packaging.resourcesPath`. The source
+      # binary does not exist until a maintainer runs `cargo build --release -p hephaestus-cli`
+      # (§5.2's three-command sequence) — this task proves the map is correct, not that the
+      # binary is present (Task 1's own test 3).

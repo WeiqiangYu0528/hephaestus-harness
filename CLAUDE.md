@@ -316,7 +316,9 @@ rules in short form.)
   `web/src/runtime/methods.ts` by a written decision); item **10 (Electron) has run** — its
   result is recorded in the same README's Electron shell block (2026-08-31): the hypothesis held
   (zero changes under `crates/` or `web/src/`, the end-to-end milestone green,
-  `check_boundaries.py`'s electron half green). **Item 9 (diffs) has now run too**
+  `check_boundaries.py`'s electron half green). **The packaged mac app (gui.md §8 item 11) is now
+  in progress under [docs/plans/mac-app-plan.md](docs/plans/mac-app-plan.md).** **Item 9 (diffs)
+  has now run too**
   (diffs-plan.md Task 14) — its result is recorded in the same README's diffs block (2026-09-01):
   the new crate `hephaestus-vcs` (`ALLOWED["vcs"] = set()`, `EXTERNAL["vcs"] = set()`, `server`
   its only consumer) drives the `git` binary to snapshot the workspace at the turn boundary and

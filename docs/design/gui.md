@@ -293,6 +293,11 @@ Roughly, and each stage is separately mergeable:
     v1** (its §5.2, §6). Its claim is that it needs zero changes to `crates/`, `web/`, or the
     protocol, and that claim is the item's measurement. *(Amended 2026-08-31,
     electron-shell-plan.md Amendment 1.)*
+11. **The packaged mac app** around the same shell — its own spec,
+    [`mac-app.md`](mac-app.md), **in progress**, plan
+    [`mac-app-plan.md`](../plans/mac-app-plan.md). Turns item 10's dev-run shell into a
+    double-clickable `.app`: a packaging config, an icon, a scoped native menu, and a read-only
+    badge/notification seam, still zero changes to `crates/` or `web/`. *(Added 2026-09-03.)*
 
 *Amended 2026-08-23, same day: `models/list` and the workspace root moved from item 7 to item 3, and
 diffs left the v1 cut-line entirely (§1.4). Both defects were found by the web-client architect

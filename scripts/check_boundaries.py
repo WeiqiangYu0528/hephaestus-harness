@@ -652,16 +652,21 @@ def check_web(web_root: Path) -> tuple[list[str], str]:
 # enforcement mechanism that makes "not in v1" (no updater, no store, no tray helper, no PTY)
 # enforced rather than merely asserted — adding one means editing this set in the same commit as
 # a justification comment, exactly the discipline the Rust `EXTERNAL` map's `tungstenite` entry
-# sets at length. `devDependencies` are the four Task 1 installs, each pinned exactly (Constraint
-# 11) in `electron/package.json`: `electron` at the latest concrete 42.x release (major 42 is the
-# corpus convergence — gui.md §2.2, matching Claude.app 42.9.2 and opencode 42), and
-# `@playwright/test`/`typescript`/`@types/node` at the SAME versions `web/package.json` already
-# pins — one version of each shared tool in the repository, not a second one drifting alongside
-# it. Electron ships its own TypeScript definitions, so there is no `@types/electron` row (spec
-# §8.2).
+# sets at length. `devDependencies` were the four Task 1 (electron-shell-plan.md) installs, each
+# pinned exactly (Constraint 11) in `electron/package.json`: `electron` at the latest concrete
+# 42.x release (major 42 is the corpus convergence — gui.md §2.2, matching Claude.app 42.9.2 and
+# opencode 42), and `@playwright/test`/`typescript`/`@types/node` at the SAME versions
+# `web/package.json` already pins — one version of each shared tool in the repository, not a
+# second one drifting alongside it. Electron ships its own TypeScript definitions, so there is no
+# `@types/electron` row (spec §8.2). `electron-builder` is the fifth, added by mac-app.md's own
+# Task 1 (see the entry's own comment below).
 ELECTRON_EXTERNAL: dict[str, set[str]] = {
     "dependencies": set(),
-    "devDependencies": {"electron", "@playwright/test", "typescript", "@types/node"},
+    "devDependencies": {
+        "electron", "@playwright/test", "typescript", "@types/node",
+        "electron-builder",  # NEW — mac-app.md §1.1: packages the .app; build-time only,
+                              # never imported by electron/src/*.js, never inside the bundle.
+    },
 }
 
 # Seven strings, each the literal negation of a ruling above — spec §8.2's table, verbatim.

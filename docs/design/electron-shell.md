@@ -638,6 +638,13 @@ enforcement mechanism.
 | **Spell-check, context menus, find-in-page, zoom persistence** | Chromium defaults where they exist; none is worth main-process code in a shell whose thesis is that it has almost none |
 | **A terminal / PTY** | Already gui.md §7.5, and unchanged by having a shell — a shell is exactly the place this temptation appears, since `node-pty` is one `npm install` away (opencode carries seven `@lydell/node-pty-*` optional dependencies). The tool returns text, not a stream |
 
+**Amended 2026-09-03.** The "Custom native menus" row above is reopened, scoped, by
+[`mac-app.md`](mac-app.md) §3 for the packaged `.app` specifically — a menu exists, wired via
+`sendInputEvent` rather than a preload, adding no new capability to the page. The reading of this
+table's own conditional framing that licenses reopening a row is recorded as Assumption 8 in
+[`mac-app-assumptions.md`](../plans/mac-app-assumptions.md). This table itself is not rewritten;
+`mac-app.md` is where the ruling now lives.
+
 ---
 
 ## 8. Where the code lives, and the boundary discipline
