@@ -90,8 +90,19 @@ test.describe("subagents: the `task` tool end to end, against a real daemon and 
 
       // The baseline: everything the ordinary cold-load entry sequence put on the wire
       // (`runtime/entry.ts`'s own `initialize -> models/list -> session/list -> session/create
-      // -> stream/subscribe`) -- captured only once the composer is actually visible, i.e. once
-      // that sequence has fully settled, so it is a stable snapshot to diff against below.
+      // -> stream/subscribe`). The composer's own visibility is NOT proof that sequence has
+      // reached the daemon: `ui/App.tsx`'s "the composer is ALWAYS visible from cold load"
+      // ruling (2026-08-30) mounts it as soon as `entry` leaves `idle`, well before
+      // `stream/subscribe` is even sent, let alone parsed by the daemon's method-log observer --
+      // so "composer visible" and "entry sequence settled" are two different facts, and this
+      // spec used to conflate them. Alone, the daemon answers fast enough that the gap never
+      // showed; under the full suite's load it did, twice in a row, right after cb998c7 (a
+      // transcript layout effect that now runs on every content change shifted this exact
+      // timing) -- confirming the assumption was always a race that the suite's load exposed,
+      // not a new bug. So wait for the real fact this baseline needs -- `stream/subscribe`
+      // actually landed in the daemon's method log -- before taking the snapshot, rather than
+      // inferring it from an unrelated DOM signal.
+      await expect.poll(() => readMethodLog(daemon).includes("stream/subscribe")).toBe(true);
       const beforeSubmit = readMethodLog(daemon);
 
       // --- item 1: the parent's tool card appears with the description ----------------------
