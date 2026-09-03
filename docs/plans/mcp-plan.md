@@ -814,6 +814,26 @@ decision; mcp.md §0.1's prediction is answered item by item.
 Each names a section and its replacement or addition. None is applied by an early task; **Task 17
 applies them**, and any task that trips over one must cite it rather than working around it.
 
+**All seven applied 2026-09-03 by Task 17.** Where they landed, so a reader can check rather than
+trust: Amendment 1 → `docs/design/tools-crate.md` §2.1 (appended after memory's own amendment, as
+a delta over it, with the shared-file cross-check against subagents-plan.md Amendment 2 recorded);
+Amendment 2 → `tools-crate.md` §5; Amendment 3 → `docs/design/core-crate.md` §6, whose sentence is
+now marked superseded, **and its §6.1 `Policy` snippet gains `remember`** so the amendment's own
+citation resolves — the `crates/core/src/orchestrator.rs` half of Amendment 3 was **already
+applied by an implementation task** and was verified rather than re-applied; Amendment 4 →
+`docs/design/gateway-crate.md` §16 Q12; Amendment 5 → `docs/design.md` rows 2.8, 3.6, 4.1, 4.2
+(**eleven → twelve**, the cell's number read rather than assumed) and 3.3, plus `CLAUDE.md`'s
+crate-graph `mcp` row, `server`'s "May depend on" cell, **entry 3** in the enumerated
+dispatch-thread IO exception list (an append; the list already carried two and the invariant was
+not re-argued), the deferred-capabilities paragraph, and `AGENTS.md`'s new hard rule; Amendment 6
+→ `docs/experiments/README.md`, where the row splits into **MCP client** (with the result block)
+and **Hooks + extension API**; Amendment 7 → `docs/design/server-crate.md` §5. Two things Task 17
+found **already true and did not touch**: mcp.md §4.3's second bullet already reads as
+*state directory vs. config directory* (Amendment C's reword), and
+[memory.md](../design/memory.md) §4.2's "no field is added **for memory**" reword had already
+landed — read after Task 8 added `ToolContext::mcp` and confirmed still correct, with `memory.md`
+touched by **zero lines**, as mcp.md §10's rule requires.
+
 **Cross-checked against the sibling specs.** Amendments 5–7 are shared-file decisions the
 concurrent capability specs also want (mcp.md §10); Amendment 4 is a gap this plan **widens**
 rather than one it found.

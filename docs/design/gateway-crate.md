@@ -2301,6 +2301,15 @@ answer, in which case the flag should say so rather than be accepted in silence?
 answer that compares more than a path has to decide what configuration *identity* means, which is
 a wider ruling than this one field.
 
+*Widened 2026-09-03 (mcp-plan.md Task 17, Amendment 4), [mcp.md](mcp.md) §4 and
+mcp-plan.md Task 12.* `--mcp-config` joins `--config` in this gap, and raises its stakes: the
+ignored file is the one naming which third-party processes may run. An ignored provider config is
+a confusing turn failure; an ignored MCP config is a **permission** surface the user thought they
+had changed. v1's answer is a printed warning naming the gap rather than a silent ignore, which is
+honest and not a fix. The fix is `DaemonRecord` carrying the config paths — one field per path,
+plus a mismatch refusal at attach time in the same place the protocol/schema version refusal
+already lives (§8.3) — and it is owed to whichever item next touches the record.
+
 **Q13 — A `SIGKILL`ed or `SIGTERM`ed daemon leaves its registry record behind; recovery is by the
 next client's compare-and-delete, not by cleanup. → OPEN as a recorded, accepted gap rather than a
 defect. Surfaced by plan Task 18's own test suite and, independently and first, by the web

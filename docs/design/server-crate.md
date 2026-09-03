@@ -436,6 +436,15 @@ The usual objection to JSON-RPC — that its numeric codes flatten a typed error
 answered in §5.6: `code` is a **coarse routing category**, and the full typed value travels in
 `error.data`. Nothing is lost.
 
+*Confirmed 2026-09-03 (mcp-plan.md Task 17, Amendment 7), [mcp.md](mcp.md) §9.1.* The first
+sentence's "the extension API must be JSON-RPC because MCP is" is no longer a forward reference:
+`crates/mcp` speaks JSON-RPC 2.0 over NDJSON to stdio servers with the same envelope shape, the
+same `initialize`-first handshake, and the same batches-rejected decision this section made — and
+the note in §5.1 that "MCP dropped it in later revisions" is now checked against a real client
+rather than a spec reading. What did **not** follow, and is amended at design.md 3.6: sharing the
+envelope did not produce a shared Rust type vocabulary. MCP's own types are a third vocabulary
+translated at `crates/mcp`'s boundary, and that adapter is most of the crate.
+
 ### 5.1 Envelope
 
 ```rust

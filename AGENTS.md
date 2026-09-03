@@ -18,6 +18,14 @@ re-decide silently.
   comment naming the concrete failure that motivated it. No unexplained magic numbers.
 - **Deferred capabilities are experiments**: features listed in docs/experiments/
   require a hypothesis and measurement plan before implementation.
+- **No model-facing string in `tools` is a runtime value** (mcp.md §2.2(c), added
+  2026-09-03): `Tool::name`, `description`, `prompt_snippet` all return `&'static str`, and
+  `input_schema` is built from the crate's own `schema` module — never from a config file, a
+  server's response, or anything else read at run time. This is what makes a session's cache
+  prefix a function of its *configuration* rather than of what a third party happened to answer
+  today, and it is why an MCP server's tools reach the model through two fixed proxy tools
+  instead of being spliced into the catalog. A tool whose advertised text varies per run breaks
+  design.md 2.7 silently, with no test to catch it.
 - **A skill body is inert text** (skills.md Ruling S12, added 2026-09-03): a `SKILL.md`
   is repository-controlled content that reaches the model with the user's authority, and
   the harness only ever *substitutes `$ARGUMENTS` into it and appends it as a user

@@ -262,6 +262,29 @@ shared amendment lands **after** this one and is written as a delta over it: it 
 `catalog()`'s built-in list and its golden snapshot exactly as this amendment left them and
 appends the conditional constructor beside them.
 
+*Amended 2026-09-03 (mcp-plan.md Task 17, Amendment 1), [mcp.md](mcp.md) §2.2/§10 and
+[subagents.md](subagents.md) §8.4(a).* `catalog()`'s order is still fixed here and still asserted
+by its golden snapshot, whatever built-ins the list has grown to; **this amendment adds none and
+reorders none**. What it adds is the first *conditional* entries: a second constructor,
+`catalog_with(features)`, **appends** them **after the last built-in, never interleaved** — today
+`mcp_search` then `mcp_call`, in that order — and gets its own golden per feature combination
+(`crates/tools/tests/catalog_with.snapshot.txt`, beside the existing
+`crates/tools/tests/catalog.snapshot.txt`, which this change leaves byte-identical). Appending is
+the only position that leaves every existing tool's prefix contribution unchanged, and a fixed
+order is what keeps a session's cache prefix a function of its configuration rather than of link
+order. `task` is **not** in this list: it is `core`-owned and reaches the `Preamble` through
+`AgentIngredients::catalog()` (subagents.md §12.1), which is the other half of this amendment.
+**One list, and one reader:** `AgentIngredients::catalog()` is the only site the `Preamble` and the
+`Agent` are built from, pinned by a test asserting they name the same tools — without which a
+config-gated tool can be advertised at one site and unresolvable at the other.
+
+*Checked against the sibling wording rather than assumed, as mcp-plan.md Amendment 1's shared-file
+note requires:* subagents-plan.md Amendment 2 targets [server-crate.md](server-crate.md) §7's
+"Seams for `core`" and adds `catalog()` to the `AgentIngredients` description; this amendment
+targets this section. Different files, different sentences, and the two say the same thing — one
+list, one reader — so neither contradicts the other. server-crate.md §7 already carries its half
+(landed by mcp-plan.md Task 11, extended by subagents-plan.md Task 6).
+
 ---
 
 ## 3. Schema authoring
@@ -377,6 +400,15 @@ one fault-injection test per fallible tool** (Global Constraint 4).
 Deliberately absent: no `SearchOperations` (grep/glob are `FsOperations` walks plus `regex`,
 so a remote backend gets search for free), no `NetworkOperations` (no web tool — 3.3), no async
 variants, no capability negotiation. Adding those is a later extension's problem.
+
+*Amended 2026-09-03 (mcp-plan.md Task 17, Amendment 2), [mcp.md](mcp.md) §2.5.* `McpOperations`
+is the third member of this family — `roster` and `call`, both `&self`, both total, with
+`NoMcpServers` as the shipped honest default (`crates/tools/src/mcp.rs`). It is **not** the
+`NetworkOperations` the paragraph above refused: no tool gains a URL argument, design.md 3.3's
+"no web tool" stands, and a fetch capability arrives as somebody else's MCP server rather than as
+a seventh built-in. The impl lives in `server` (`crates/server/src/mcp_ops.rs`), not in `tools` —
+the identical direction §5.3 set for `sandbox`, and the reason `grep -rn 'hephaestus_mcp'
+crates/tools/src` returns nothing.
 
 ### 5.1 The `regex` dependency, and why not system `grep`
 

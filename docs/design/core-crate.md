@@ -342,8 +342,24 @@ the coding agent's purpose. Per-write gating is the blast-radius experiment.
 `Ask` consults the `Approver` and appends `ApprovalRequested` then `ApprovalDecided`;
 `AllowOnce`/`AllowAlways` run, `Deny`/`TimedOut`/`Cancelled` become
 `Synthetic{Denied|ApprovalTimeout|Aborted}`. A policy `Deny` appends the `Synthetic{Denied}`
-result directly, with no `ApprovalRequested` — nothing was asked. `AllowAlways` does not
-persist a rule in v1; a rule store is a deferred stateful-policy experiment.
+result directly, with no `ApprovalRequested` — nothing was asked.
+
+*Amended 2026-09-03 (mcp-plan.md Task 17, Amendment 3), [mcp.md](mcp.md) §6.5.* This paragraph
+read "`AllowAlways` does not persist a rule in v1; a rule store is a deferred stateful-policy
+experiment", and `crates/core/src/orchestrator.rs` carried the same sentence as a comment. It is
+superseded: `AllowAlways` calls `Policy::remember(call, cwd)` — a defaulted no-op trait method
+(§6.1), overridden today only where MCP approvals are wired. Global Constraint 18 is unweakened
+and the argument is worth restating rather than assuming: `remember` runs strictly after a
+decision that was already `Proceed`, and its return type is `()`, so the set of
+`(policy, approver)` outcomes reaching `Proceed` is byte-identical before and after. What changes
+is only what the NEXT call's `decide` says, which is `Policy`'s own business by design.md 2.5's
+framing. The first rule store is `server`-owned, not `core`-owned — mcp.md §6.4's `0600`
+`$HEPH_STATE_DIR/mcp-approvals.json`, reached through `PinningPolicy`
+(`crates/server/src/mcp_pins.rs`) wrapping `AllowlistPolicy`, because the write half needs a store
+`core`'s read-only `McpApprovals` seam does not expose. `AllowlistPolicy::remember` in this crate
+is therefore still a no-op, and `NoAsk::remember` is an **explicit** no-op with its own argument
+(subagents.md §12.1: pins flow down, never up). Recorded as a standing follow-up in mcp.md §13.2
+rather than presented as finished.
 
 **v1's served path uses a `DenyingApprover`.** Interactive approval needs the transport split
 (§1), so the live server supplies an approver whose `request` returns `Deny` without
@@ -360,6 +376,12 @@ when Approvals is served; the gate is fully live now.
 /// (blast-radius classifier, reviewer model) are alternative impls, not forks of the loop.
 pub trait Policy {
     fn decide(&self, call: &ToolCallRef, cwd: &Path) -> PolicyDecision;
+
+    /// Record that this call was approved with `AllowAlways`, so a later `decide` may answer
+    /// differently. Defaulted to a no-op (mcp.md §6.5, amendment above): every policy that
+    /// has no rule store inherits the v1 behaviour unchanged, and `remember` is called
+    /// strictly AFTER a decision that already reached `Proceed`, never as part of making one.
+    fn remember(&self, _call: &ToolCallRef, _cwd: &Path) {}
 }
 
 pub enum PolicyDecision {

@@ -93,6 +93,17 @@ hypothesis. `docs/experiments/README.md`'s stub is the one this spec must answer
 > `mcp_call` — on its first use of any MCP tool in a session; §2.3 prices that against what it
 > buys.
 
+**Answered 2026-09-03 (mcp-plan.md Task 17).** Item by item, with every number measured against
+`b239ca8` (the parent of the first commit adding `crates/mcp/Cargo.toml`) rather than against a
+literal, in `docs/experiments/README.md`'s **MCP client** row. The short form: the structural half
+is **confirmed on every count it pre-registered**, including the `crates/tui` / `crates/cli` zero
+that diffs.md got wrong and §8.3 re-predicted deliberately; the cache claim is confirmed as the
+*catalog arithmetic* it was stated as (two goldens, eight tools and ten, differing by exactly two)
+rather than as a live prompt-cache hit, which the skills row already recorded as unobservable on
+this machine; the hypothesis's own "one amended `ALLOWED` row" phrasing undercounts what §8.3
+itself enumerated, and that is recorded as a gap in the hypothesis rather than a cost overrun;
+and §13.2 carries six follow-ups the implementation left, two of them with repairs in flight.
+
 ---
 
 ## 1. Where the code lives
@@ -973,6 +984,17 @@ one.
 | `protocol::PROTOCOL_VERSION` | **+1** | 15 → 16 | One bump, not two: the event rides the wire inside `EventBody`, and **no method, notification, capability or error variant is added**, so there is no second vocabulary commit to bump for |
 | `server::DB_SCHEMA_VERSION` | **+0** | 2, unchanged | Nothing is stored in SQLite. The approval store is a plain file (§6.4) |
 
+**Measured at closure (2026-09-03, mcp-plan.md Task 17).** Both deltas **held**; one derived
+absolute did not, exactly as this table's own preamble warned it might. `events::SCHEMA_VERSION`
+**5 → 6** — derived value correct. `protocol::PROTOCOL_VERSION` **16 → 17**, not the derived
+"15 → 16": the derived column was written before the skills item's *second* bump, so **that cell
+is superseded and the delta it was decorating is what held**. Both bumps landed in one commit
+(`47bcae2`), which is the one-bump-per-commit rule read as one bump *per constant* — this item
+had exactly one of each and no second vocabulary commit to spread them over.
+`server::DB_SCHEMA_VERSION` **2 → 2**. `JournalEvent::VARIANTS` **31 → 34** across the range with
+this item's **+1**; the derived "34th" happens to be right, and is right by coincidence of
+landing order rather than by prediction.
+
 **The one new `JournalEvent` variant** (`VARIANTS` **+1**, `NAMES` gains
 `"mcp_server_observed"` in declaration order — the 34th under the endorsed order, *derived*, since
 the todo item appends one variant and the skills item two ahead of this spec):
@@ -1022,6 +1044,11 @@ Those literals are true at `4ef28f1` and false on the tree this spec lands on �
 adds `Request::ListSkills`, `Capability::Skills` and two `ErrorData` variants ahead of it. Derived
 under the endorsed order: 22, 3, 12, 17 — and this spec leaves every one of them exactly where it
 found it, which was always the claim.*
+
+*Measured at closure (2026-09-03): **22, 3, 12, 17** at `e575eab`, every derived absolute correct
+and every delta zero. Not inferred by subtraction — `crates/protocol/src/lib.rs` carries
+`protocol_census_unchanged_by_mcp_server_observed`, four assertions saying exactly that, beside
+`protocol_version_bumped_by_exactly_one_for_mcp_server_observed`.*
 
 An `mcp/status` method is the obvious thing to add and is deliberately not added. diffs.md §5.1
 made the same call for the same reason and it held: the live half rides `stream/event` because a
@@ -1402,3 +1429,120 @@ which means it silently ignores `McpServerObserved` — honest, and asymmetric w
 in exactly the way diffs.md Q10 already recorded for `WorkspaceSnapshotted`. The second row of a
 `NOT_PORTED` table pointing the other direction, and the first evidence that the asymmetry is a
 pattern rather than an incident.
+
+---
+
+### 13.1 Disposition at closure (2026-09-03, mcp-plan.md Task 17)
+
+Read against the shipped code, not against this spec's intentions. **Ten open at the start; two
+closed, one narrowed to a recorded residual, seven still open.**
+
+- **Q1 (fingerprint-scheme versioning)** — **open**, deliberately. `PinRecord` carries no scheme
+  version; adding one was named in mcp-plan.md's own "open questions this plan does not answer"
+  as a thing a task must raise rather than decide, and no task decided it.
+- **Q2 (who prunes `mcp-approvals.json`)** — **open**. `PinStore` has `pin` and no delete of any
+  kind; nothing expires.
+- **Q3 (is `mcp_search`'s ranking worth being a ranking)** — **open**, and unchanged by anything
+  measured here: the fixture exposes a handful of tools, which is exactly the size at which
+  ranking is theatre. It reopens with Q6, at the first real catalog.
+- **Q4 (should an MCP status affordance have its own capability)** — **CLOSED, as ruled**.
+  `Capability`'s arm count is **12** at both ends of this item (`Skills` was the twelfth, and it
+  is skills'); this item added none, and §8.2's argument survived contact with a working client:
+  `Capability` gates methods, this subsystem adds none, and `Capability::EventStream` already
+  carries `McpServerObserved`. The question about what `Capability` *is* remains, and it is
+  gateway/protocol's, not this spec's.
+- **Q5 (non-UTF-8 output from a server)** — **open**, and still unsaid: conversion is lossy and
+  nothing reports that it happened.
+- **Q6 (the measured cost of a handshake)** — **OPEN, and it is the one this record insists
+  cannot be closed here.** `MCP_HANDSHAKE_TIMEOUT`, `MCP_CALL_TIMEOUT`, `MAX_SEARCH_RESULTS` and
+  `MAX_MANIFEST_TOOLS` still carry `PROVENANCE: NONE` in `crates/mcp/src/constants.rs`, and they
+  must: the measurement is p50/p99 of `initialize` + `tools/list` for `npx`/`uvx`-launched
+  servers over ordinary use, and a fixture that answers in microseconds is not that. A number
+  produced from `crates/mcp/examples/fixture_server.rs` would be manufactured provenance, which
+  Global Constraint 10 exists to prevent. One datum the fixture *did* produce is recorded because
+  it is about the harness rather than about any server: a hung `--hang` fixture takes exactly
+  `MCP_HANDSHAKE_TIMEOUT` (15s) to give up, and `StdioConnection`'s `Drop` reaps the child — so
+  the timeout mechanism works; what is unmeasured is whether 15s is the right number.
+- **Q7 (a subagent's MCP access)** — **narrowed to its recorded residual, not closed.**
+  subagents.md §5.3's `NoAsk` ships (`crates/core/src/policy.rs`), it maps `Ask → Deny` carrying
+  the summary verbatim, and its `remember` is an **explicit** no-op with its own argument — so
+  every *unpinned* MCP call in a child is denied and no child can create a pin. The residual is
+  unchanged and unruled: a **pinned** `(server, tool)` is `Allow` and is therefore reachable from
+  an unwatched child. Neither spec has ruled whether a pin should carry a scope.
+- **Q8 (the ungated `log/events` / `stream/subscribe` schema gap)** — **open, and the streak is
+  longer than the three this question counted when it was written**: `events::SCHEMA_VERSION`
+  reached 4 with todo, 5 with skills and 6 with this item, each additive, each relying on the
+  same property. This bump is additive too, so nothing misreads today; the first non-additive one
+  turns a refusal into a silent misread.
+- **Q9 (should Hephaestus also be an MCP server)** — **open, and deliberately not opened here.**
+- **Q10 (does the TUI show MCP status)** — **CLOSED, in the direction §8.3 predicted.**
+  `crates/tui` changed by **zero lines** from this item, so it ignores `McpServerObserved`
+  entirely while `web/src/ui/Transcript.tsx` renders it. The asymmetry is now a **pattern rather
+  than an incident** — this is its second instance after diffs.md Q10's `WorkspaceSnapshotted` —
+  and whoever writes the reverse-direction `NOT_PORTED` table gateway/web-client.md §9 lacks has
+  two rows waiting for it.
+
+### 13.2 Follow-ups the implementation left, recorded rather than resolved
+
+These are not open *questions*; they are known, located debts. Each names its file so the next
+item does not have to re-find it.
+
+1. **`core::policy::AllowlistPolicy::remember` is a no-op, and the write half lives in `server`.**
+   `crates/server/src/mcp_pins.rs`'s `PinningPolicy` wraps `AllowlistPolicy` and carries the
+   pin-store writes, because `core`'s `McpApprovals` seam exposes only the read side (§6.5,
+   §6.6). This is a working seam, not a defect — but it means the sentence "`AllowAlways`
+   persists" is true of the *composed* policy and false of `AllowlistPolicy` alone, and a reader
+   of `core` sees only the no-op. Whoever gives `core` a rule store of its own collapses the
+   wrapper; until then the wrapper is the design, and core-crate.md §6 says so.
+2. **`crates/server/src/mcp_pins.rs` hand-copies `crates/gateway/src/registry.rs`'s directory and
+   file checks, and that duplication is STANDING — decided here, not deferred again.**
+   `PinStore::open`'s symlink / non-directory / permission-bits / owner checks are the same four
+   `open_daemons_dir_once` and `discover` already implement for `daemons/<key>.json`
+   (gateway-crate.md §6.7). mcp-plan.md Task 11 asked for reuse and could not have it: `gateway`
+   depends on `server`, so `ALLOWED["server"]` gaining `"gateway"` would be a **cycle**, and
+   extracting a shared crate was in no task's file list. Task 17's ruling is to **record it as a
+   deliberate, cited copy with the reason, not to call it resolved and not to leave it looking
+   like an oversight**: the module's own doc comment carries the citation, and the trigger for
+   extracting a fourth crate (`events`-only, no `hephaestus_mcp`/`hephaestus_core` types) is the
+   day a **third** consumer needs the same checks. Two copies that cite each other are cheaper
+   than a crate; three are not.
+3. **`RediscoveringNoProviders::with_mcp` — RESOLVED.** The provider-less production ingredients
+   type had no MCP constructor when Task 15 closed, so a daemon started with `--mcp-config` on a
+   provider-less build silently had no pool. The closeout commit `6d249cb` added it, sharing the
+   same bundle-opening path `LiveIngredients::with_mcp` uses. Recorded because it was raised as a
+   follow-up and a reader will look for its disposition.
+4. **The post-turn `McpServerObserved` append was written as a Global Constraint 9 violation and
+   rewritten before it landed** (mcp-plan.md Task 14, recorded at that task's closeout). The
+   first draft called `Pool::roster` from `dispatch_submit_turn` **after** `agent.run_turn`
+   returned — a live MCP round trip with no `Tool::execute` on the stack, i.e. exactly the
+   un-gated round trip Constraint 9 (core's Global Constraint 18, restated) forbids, and one that
+   would have needed a *second* entry in CLAUDE.md's dispatch-thread IO exception list rather
+   than the one this plan budgeted. The shipped version captures each `roster` call's own
+   `ServerEntry` **inside `mcp_search`'s already-gated `Tool::execute`** (`ObservingMcp`,
+   `crates/server/src/mcp_ops.rs`) and the post-turn block does zero IO of its own. The cost of
+   the honest version is a recorded gap: a server touched only via `mcp_call` has no captured
+   entry and is observed the next turn an `mcp_search` rosters it.
+5. **`mcp_call`'s policy check contacts the server before any Allow/Ask/Deny answer exists**
+   (found while writing Task 16's Layer-3 proof; **a repair is in flight at the time of writing
+   and this record does not claim it landed**). `PinStore::current_fingerprint(server,
+   Some(tool))` calls `Pool::roster(Some(server))` unconditionally — a real connection attempt —
+   because a tool's *current* schema is only knowable by asking. The server-level check
+   (`tool: None`, the `mcp_search` path) hashes the already-resolved `ServerSpec` and touches
+   nothing. Two consequences, both real: (i) §11's never-spawned proof is written against
+   `mcp_search`, and `mcp_call`'s equivalent follows the repair — an earlier draft of the test
+   drove `mcp_call`, took the full 15s handshake timeout, and passed only because
+   `StdioConnection::drop` reaped the hung child before the process-table scan ran, which is a
+   false-negative-shaped pass rather than a proof; (ii) it sits uneasily with Constraint 9, since
+   the round trip happens inside `Policy::decide` rather than inside a `Tool::execute` — the
+   spawn is still bounded by the gate's own call, but "nothing runs before approval" is not
+   literally true of a denied `mcp_call` the way it is of a denied `mcp_search`.
+6. **`PinStore::open` refuses the `0755` state directory `crates/cli` creates** (found in Task
+   16; **a repair is in flight at the time of writing**). `PinStore::open` rejects a containing
+   directory whose mode has any group/other bit (`mode & 0o077 != 0` →
+   `DirectoryReason::TooPermissive`), mirroring gateway's `LoosePermissions` ruling — refused,
+   not repaired. But `crates/cli/src/main.rs`'s state-dir resolution creates `$HEPH_STATE_DIR`
+   with plain `create_dir_all`, i.e. at the process umask (`0755` on an ordinary machine), and
+   only `daemons/` beneath it is created explicitly at `0700`. So on a fresh machine the pin
+   store is unopenable until the user chmods the directory. The fix belongs on the `cli` side
+   (create the state dir at `0700` the way `daemons/` already is), not in the refusal.
+

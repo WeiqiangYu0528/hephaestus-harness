@@ -111,11 +111,12 @@ capability, both tiers plus the wire method, cost **zero** change to `events::SC
 | `events` | Event vocabulary, `EventLog`, projection, closed-surface invariant | — |
 | `protocol` | JSON-RPC client API (+ future MCP-compatible extension API) | events |
 | `providers` | Anthropic + OpenAI-compatible, normalized into event vocabulary | events |
-| `tools` | read / write / edit / bash / grep / glob / todo (experiment, docs/design/todo.md) / memory (docs/design/memory.md) | events |
+| `tools` | read / write / edit / bash / grep / glob / todo (experiment, docs/design/todo.md) / memory (docs/design/memory.md), plus the two conditional MCP proxy tools mcp_search / mcp_call behind `catalog_with` (docs/design/mcp.md §2.2) — advertised only when servers are configured, and reaching `mcp` only through the `McpOperations` seam `server` implements | events |
 | `sandbox` | `confine(argv, policy) → argv' + Enforcement`; macOS Seatbelt, file writes only | — |
 | `vcs` | git snapshot capture and unified-diff rendering; drives the git binary, depends on nothing | — |
+| `mcp` | MCP client: stdio + HTTP JSON-RPC, tools only; drives child processes and `ureq` | events |
 | `core` | Turn/step loop, steering, orchestrator gate, recovery ladder | events, providers, tools, sandbox |
-| `server` | Owns the SQLite log (single writer), serves the protocol | core, protocol, events, vcs |
+| `server` | Owns the SQLite log (single writer), serves the protocol | core, protocol, events, vcs, mcp |
 | `tui` | ratatui client: chat-first transcript, session overlay, line editing | protocol, events |
 | `gateway` | The network edge: blocking WebSocket listener, Host/Origin fence + per-boot secret, per-project daemon registry, embedded web bundle — it *drives* `server::transport::serve`, it does not live inside `server` | server, protocol, events |
 | `cli` | `hephaestus` binary: REPL + TUI clients, and both halves of the daemon (start one, attach to one) | server, protocol, events, tui, gateway |
@@ -217,6 +218,9 @@ production type and its date:
    doc, `crates/server/src/dispatch.rs`).
 2. Skill resolution on `session/create` and `turn/submit` (`SkillSource` / `LiveSkillSource`,
    2026-09-02) — one `FsOperations` read of the skill roots (skills.md §5.2).
+3. MCP pool IO on `turn/submit` (`McpAdapter` / `mcp::Pool`, 2026-09-03) — a configured MCP
+   server's child-process spawn and NDJSON round trip, or a `ureq` POST, both **inside a
+   `Tool::execute` the dispatch thread is already blocked on** (mcp.md §2.5, §3).
 
 Every ingredients type in this crate's own tests keeps each trait's default no-op, so every
 existing `handle` test stays exactly as pure as the first sentence claims. The list is open for
@@ -300,7 +304,7 @@ rules in short form.)
   rather than a set-equality check, so a *new* protocol method fails until someone buckets it
   deliberately.
 - v1 is Unix-only (`tools` assumes a Unix host); there is no `cfg(windows)` fallback.
-- Deferred capabilities (MCP/extension protocol, skills,
+- Deferred capabilities (**the extension API proper — hooks and plugins**, skills,
   Linux sandboxing) are **experiments**: each needs a hypothesis and
   a measurement plan in [docs/experiments/README.md](docs/experiments/README.md) before any
   implementation. TUI (implemented — docs/design/tui-crate.md) has graduated all the way out:
@@ -404,6 +408,39 @@ rules in short form.)
   ask a human**: its `Policy` is the parent's wrapped in `NoAsk` (`Ask → Deny`, summary carried
   verbatim) with a `DenyingApprover` behind it, which is the spec's hardest ruling and not a
   simplification to be lifted casually (subagents.md §5.3, §13 Q1).
+
+  **MCP has now left the deferred list — and the row it left was split first, because only one
+  third of it was tested** (mcp-plan.md Tasks 1-17) — spec
+  [docs/design/mcp.md](docs/design/mcp.md), plan [docs/plans/mcp-plan.md](docs/plans/mcp-plan.md),
+  result recorded in the same README's **MCP client** row (2026-09-03). The old row claimed "one
+  subprocess/RPC contract can serve tools, hooks, and MCP servers without per-surface special
+  cases"; what shipped tests the **MCP third** of that, and mcp.md §9.2 argues the hook third is
+  not obviously true — a hook that rewrites a tool call's arguments in place (jcode's
+  `with_updated_hook_input`, claude-code's `updatedInput`) has no shape in MCP's vocabulary at
+  all. So **"MCP shipped" is the honest headline and "the extension protocol shipped" is not**:
+  hooks will share this subsystem's transport and process isolation and will need request shapes
+  of their own, and the row above keeps them deferred with that as their opening argument. What
+  ships is a new crate, `hephaestus-mcp` (`ALLOWED["mcp"] = {"events"}`,
+  `EXTERNAL["mcp"] = {"serde", "serde_json", "ureq"}`, `server` its only consumer), speaking
+  JSON-RPC 2.0 over NDJSON to stdio child processes and over `ureq` to HTTP endpoints, blocking
+  throughout — `cargo tree -p hephaestus-mcp -e normal` is **73 lines with zero occurrences of
+  `tokio`**. The model sees **exactly two** conditional tools, `mcp_search` and `mcp_call`,
+  appended last, no matter how many servers are configured. Version cost:
+  `events::SCHEMA_VERSION` **+1** and `protocol::PROTOCOL_VERSION` **+1** (5 → 6 and 16 → 17, in
+  one commit, `47bcae2`), `DB_SCHEMA_VERSION` **+0**, one new `JournalEvent` variant
+  (`McpServerObserved`), and **zero** new methods, notifications, `Capability` arms,
+  `ErrorData` variants, `SurfaceEvent` variants and external Rust dependencies — the workspace's
+  external dependency set is byte-identical before and after. `crates/providers`,
+  `crates/sandbox`, `crates/vcs`, `crates/gateway/src` (shipped code), `crates/tui` and
+  `crates/cli/src/render.rs` each changed by **zero lines from this item** — the prediction
+  diffs.md got wrong for `tui`, made again deliberately in mcp.md §8.3 with the reason the last
+  one failed, and held. Two findings are recorded rather than smoothed over, both with repairs
+  in flight at the time of writing: `mcp_call`'s own policy check contacts the server to
+  fingerprint the live tool schema **before** any Allow/Ask/Deny answer exists, so the
+  never-spawned Layer-3 proof covers `mcp_search` and `mcp_call`'s follows the repair; and
+  `PinStore::open` refuses the `0755` `$HEPH_STATE_DIR` that `crates/cli` creates with
+  `create_dir_all`, so the pin store is unopenable on a fresh machine until the state dir is
+  created at `0700` the way `daemons/` already is.
 
 ## Where the docs are
 
