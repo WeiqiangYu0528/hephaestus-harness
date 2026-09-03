@@ -396,6 +396,21 @@ impl ControlInbox {
     /// `dispatch_submit_turn` on a controls-bearing server right before `Agent::run_turn`. The
     /// three turn-scoped shares (plan Task 5) travel separately, as [`TurnShares`], on
     /// `LiveControls`/`ChannelApprover` — never through here; see [`TurnContext`]'s own doc.
+    ///
+    /// **Not re-entrant, and the turn context stays the PARENT's for a child's entire run**
+    /// (subagents-plan.md Task 9, subagents.md §9): `TurnDelegate::run` never calls this a
+    /// second time for a child turn — [`DelegatedControls`] polls the SAME `ControlInbox`, with
+    /// the SAME `TurnContext` this call captured for the parent, for as long as a child is
+    /// running. That is only sound because subagents.md §5.3 guarantees no child approval is
+    /// ever announced — a child's `Approver` is `DenyingApprover`, unreachable — so nothing
+    /// during a child's turn ever calls [`ControlInbox::request_approval`], which is the one
+    /// method that reads `self.turn` to decide WHICH session's subscribers to broadcast an
+    /// `approval/request` to. **If §5.3 is ever lifted** (a child's calls start reaching a
+    /// human), this stops being safe the instant a child approval fires: `begin_turn`/`end_turn`
+    /// must become re-entrant (a stack of `TurnContext`s, pushed when a delegate's own turn
+    /// starts and popped when it returns) so a mid-child approval prompt names the CHILD's
+    /// session, not the parent's — subagents.md §5.3's own "trigger that lifts it" already names
+    /// this as one of the two changes required.
     pub(crate) fn begin_turn(&mut self, session: SessionId, drain_mode: DrainMode) {
         self.turn = Some(TurnContext {
             session,
@@ -810,6 +825,18 @@ impl ControlInbox {
         );
     }
 
+    /// Pushes control events back onto the latch (subagents-plan.md Task 9, subagents.md §9):
+    /// [`DelegatedControls`] calls this for everything it consumes from a child's boundary poll
+    /// that belongs to the PARENT — an `Interrupt`/`Disconnected` (after ALSO returning it to
+    /// the child) or a `Steer` (INSTEAD of returning it). [`ControlInbox::poll_turn`] drains
+    /// `self.latched` first on every call, so whichever `TurnControls` polls next — the
+    /// parent's own [`LiveControls`] once the child settles and control returns to the parent's
+    /// step loop — sees the re-latched event before anything newly arrived on the channel,
+    /// preserving pipe order.
+    pub(crate) fn relatch(&mut self, events: impl IntoIterator<Item = ControlEvent>) {
+        self.latched.extend(events);
+    }
+
     /// Spec §6.4.5a in full — the blocking approval wait behind [`ChannelApprover`]. Mints
     /// the next `ApprovalId`, **broadcasts `Notification::ApprovalRequest` to every connection
     /// subscribed to the approval's session** (plan Task 6, spec §1.5's Ruling A4 — not just
@@ -1016,6 +1043,66 @@ impl TurnControls for LiveControls {
 
     fn steer_enqueued(&mut self, item: &SteerItemId) {
         self.inbox.borrow_mut().steer_enqueued(item, &self.shares);
+    }
+}
+
+/// The CHILD's `core::TurnControls` (subagents-plan.md Task 9, subagents.md §9): polls the SAME
+/// shared [`ControlInbox`] the parent's [`LiveControls`] does — through the identical
+/// `poll_turn`/`classify_mid_turn` seam, so `initialize` and `stream/subscribe` keep being
+/// served at the child's own step boundaries exactly as they are at the parent's (`ControlInbox`
+/// already has the mechanism: `latched`, drained at the top of every poll — re-latching is a
+/// `push`) — but consumes NOTHING that belongs to the parent; every event it takes out, it puts
+/// back:
+///
+/// - [`ControlEvent::Interrupt`]/[`ControlEvent::Disconnected`]: returned to the child
+///   (`core::turn`'s loop ends the child's turn `Aborted` at this boundary) **and** pushed back
+///   onto [`ControlInbox::latched`] via [`ControlInbox::relatch`], so the PARENT's own next
+///   boundary poll — `LiveControls`, once the child has settled and control has returned to the
+///   parent's step loop — sees the identical event and ends the parent too. One `turn/interrupt`
+///   in, one ack, two orderly aborts out, innermost first (subagents.md §9's table).
+/// - [`ControlEvent::Steer`]: **never** returned to the child — content typed into the PARENT's
+///   composer must never appear in a transcript the human watching the child cannot see.
+///   Re-latched immediately instead, so it reaches the parent's `SteeringQueues` at the
+///   parent's OWN next boundary through the ordinary path. `classify_mid_turn`'s `Request::
+///   Steer` arm already validated it against the running turn's context — which is the
+///   parent's, for the child's entire run ([`ControlInbox::begin_turn`]'s own doc) — the moment
+///   it was classified, regardless of which `TurnControls` was polling; re-latching only
+///   changes who ACTS on the already-queued `ControlEvent`, never who it was validated against
+///   or the FIFO correlation entry `classify_mid_turn` already pushed for it.
+pub(crate) struct DelegatedControls {
+    /// The SAME turn-scoped share [`LiveControls::inbox`] holds — see that field's own doc for
+    /// the sharing contract.
+    pub(crate) inbox: Rc<RefCell<ControlInbox>>,
+    /// The SAME turn-scoped store/subs/connections shares — see [`TurnShares`]'s own doc.
+    pub(crate) shares: TurnShares,
+}
+
+impl TurnControls for DelegatedControls {
+    fn poll(&mut self) -> Vec<ControlEvent> {
+        let events = self.inbox.borrow_mut().poll_turn(&self.shares);
+        let mut to_child = Vec::with_capacity(events.len());
+        let mut to_parent = Vec::new();
+        for event in events {
+            match event {
+                ControlEvent::Interrupt | ControlEvent::Disconnected => {
+                    to_parent.push(event.clone());
+                    to_child.push(event);
+                }
+                steer @ ControlEvent::Steer { .. } => to_parent.push(steer),
+            }
+        }
+        if !to_parent.is_empty() {
+            self.inbox.borrow_mut().relatch(to_parent);
+        }
+        to_child
+    }
+
+    fn steer_enqueued(&mut self, _item: &SteerItemId) {
+        // Never reached: `poll` never returns a `Steer` to the child (this type's own doc) —
+        // steers are re-latched, not delivered — so `core::turn`'s loop, the only caller of
+        // this callback (once per `ControlEvent::Steer` it was actually handed), never has one
+        // to report through a `DelegatedControls`. A no-op, mirroring `NoControls::
+        // steer_enqueued`'s own reasoning for the identical vacuous case.
     }
 }
 

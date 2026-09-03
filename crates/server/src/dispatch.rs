@@ -2573,6 +2573,12 @@ impl Server {
                 clock,
                 self.home_dir.clone(),
                 session.clone(),
+                // subagents-plan.md Task 9 (subagents.md §9): the SAME shared inbox `live`/
+                // `approver` above were just built from, so a child's `Agent` can be wired with
+                // `DelegatedControls` over it (`TurnDelegate::run`) rather than `NoControls` —
+                // `None` on a bare `Server` (`shared` itself is `None` there), exactly mirroring
+                // `live`'s own `shared.as_ref().map(...)` just above.
+                shared.as_ref().map(Rc::clone),
             );
             let mut sink = StoreSink::new(
                 Rc::clone(&store_share),

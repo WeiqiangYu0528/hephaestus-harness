@@ -9,13 +9,13 @@
 //! for that stack frame — every `Rc` clone it holds dies with the block, which is what keeps
 //! `unwrap_turn_share`'s `Rc::try_unwrap` (at the bottom of `dispatch_submit_turn`) total.
 //!
-//! **Stub, not the finished seam (revised for this closeout pass):** the child's `Agent` is
-//! wired with [`hephaestus_core::NoControls`], not `DelegatedControls` — subagents-plan.md
-//! Task 9 (`crates/server/src/controls.rs`) has not landed. A child therefore does not yet
-//! re-latch `turn/interrupt`/`turn/steer` back onto the parent while it runs (subagents.md §9);
-//! it still runs to completion synchronously exactly as this task's own tests require. The one
-//! seam this stub leaves for Task 9 is `TurnDelegate::run`'s `let mut controls = …` line, marked
-//! `// subagents Task 9: DelegatedControls`.
+//! **Task 9 landed (subagents.md §9):** the child's `Agent` is wired with
+//! `crate::controls::DelegatedControls`, not `NoControls`, on a controls-bearing server — the
+//! SAME shared `ControlInbox` the parent's own `LiveControls`/`ChannelApprover` poll, so
+//! `initialize`/`stream/subscribe` keep being served at the child's own step boundaries, and a
+//! mid-child `turn/interrupt`/`turn/steer` is re-latched onto the parent rather than acted on by
+//! the child (`DelegatedControls`'s own doc, `crates/server/src/controls.rs`, has the full
+//! table). A bare `Server` — no `ControlInbox` to share — still gets `NoControls`, unchanged.
 
 use std::cell::RefCell;
 use std::path::PathBuf;
@@ -84,6 +84,14 @@ pub(crate) struct TurnDelegate<'a, 'b> {
     /// `hephaestus_core::config::SUBAGENT_MAX_CHILDREN_PER_TURN`), so a linear scan over at most
     /// a handful of entries costs nothing, and `SessionId` does not implement `Ord`.
     child_depths: Vec<(SessionId, u32)>,
+    /// The parent's shared control inbox, when this server is controls-bearing — `None` on a
+    /// bare `Server` (`Server::new`/`with_ingredients`), which never has one to share in the
+    /// first place (`dispatch_submit_turn`'s own `self.controls.take().map` mirrors this
+    /// exactly: `shared` is `None` there too). Cloned once, at construction, from the SAME
+    /// `Rc<RefCell<ControlInbox>>` `LiveControls`/`ChannelApprover` hold for the parent's own
+    /// turn; `run` clones it again into a [`crate::controls::DelegatedControls`] for the
+    /// child's `Agent` (subagents-plan.md Task 9, subagents.md §9).
+    controls: Option<Rc<RefCell<crate::controls::ControlInbox>>>,
 }
 
 impl<'a, 'b> TurnDelegate<'a, 'b> {
@@ -100,6 +108,7 @@ impl<'a, 'b> TurnDelegate<'a, 'b> {
         clock: &'b dyn hephaestus_core::Clock,
         home_dir: Option<PathBuf>,
         parent: SessionId,
+        controls: Option<Rc<RefCell<crate::controls::ControlInbox>>>,
     ) -> Self {
         let cfg = ingredients.subagents();
         TurnDelegate {
@@ -115,6 +124,7 @@ impl<'a, 'b> TurnDelegate<'a, 'b> {
             cfg,
             spawned: 0,
             child_depths: Vec::new(),
+            controls,
         }
     }
 
@@ -323,12 +333,25 @@ impl Delegate for TurnDelegate<'_, '_> {
         // `None` here — no different from a session skills.md itself never touches).
         let mut compaction_hooks =
             ServerCompactionHooks::new(Rc::clone(&self.store), child.clone(), None);
-        // subagents Task 9: DelegatedControls (subagents.md §9) has not landed — see the module
-        // doc. `NoControls` is `Agent`'s own documented default-equivalent
-        // (`Agent::controls`'s doc: "`None` … equivalent to `crate::controls::NoControls`"),
-        // wired explicitly here (rather than left unset) so the seam this stub leaves for Task 9
-        // to fill is visible at the call site, not merely implied by an absence.
-        let mut controls = hephaestus_core::NoControls;
+        // subagents-plan.md Task 9, subagents.md §9: on a controls-bearing server the child's
+        // `Agent` gets `DelegatedControls` over the SAME shared `ControlInbox` the parent's own
+        // `LiveControls`/`ChannelApprover` poll (`self.controls`, cloned once at construction —
+        // see that field's own doc). A bare `Server` has no inbox to share (`self.controls:
+        // None`), so its children get `NoControls`, `Agent`'s own documented default-equivalent
+        // (`Agent::controls`'s doc: "`None` … equivalent to `crate::controls::NoControls`") —
+        // wired explicitly either way, rather than left unset, so the branch is visible at the
+        // call site, not merely implied by an absence.
+        let mut controls: Box<dyn hephaestus_core::TurnControls> = match &self.controls {
+            Some(inbox) => Box::new(crate::controls::DelegatedControls {
+                inbox: Rc::clone(inbox),
+                shares: crate::controls::TurnShares {
+                    store: Rc::clone(&self.store),
+                    subs: Rc::clone(&self.subs),
+                    connections: Rc::clone(&self.connections),
+                },
+            }),
+            None => Box::new(hephaestus_core::NoControls),
+        };
 
         let mut agent = match Agent::new(
             &mut sink,
@@ -347,7 +370,7 @@ impl Delegate for TurnDelegate<'_, '_> {
                 };
             }
         };
-        agent.set_controls(&mut controls);
+        agent.set_controls(&mut *controls);
         if let Some((ops, _)) = &mcp_handle {
             agent.set_mcp(&**ops);
         }
@@ -626,6 +649,7 @@ mod tests {
             clock,
             None,
             parent,
+            None,
         )
     }
 
