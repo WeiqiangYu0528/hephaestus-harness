@@ -1,0 +1,39 @@
+{
+  "turns": [
+    {
+      "steps": [
+        {
+          "blocks": ["Let me search the fixture server's tools."],
+          "tool_calls": [
+            {
+              "id": "search-1",
+              "name": "mcp_search",
+              "args": { "query": "echo", "server": "fixture" }
+            }
+          ],
+          "stop_reason": "tool_use"
+        },
+        {
+          "blocks": ["Found it -- calling echo now."],
+          "tool_calls": [
+            {
+              "id": "call-1",
+              "name": "mcp_call",
+              "args": {
+                "server": "fixture",
+                "tool": "echo",
+                "args": { "text": "hello from playwright" }
+              }
+            }
+          ],
+          "stop_reason": "tool_use"
+        },
+        {
+          "blocks": ["Done -- echoed the text back."],
+          "stop_reason": "end_turn"
+        }
+      ],
+      "when_exhausted": "panic"
+    }
+  ]
+}

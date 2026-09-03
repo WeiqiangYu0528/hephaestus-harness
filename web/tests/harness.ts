@@ -254,6 +254,14 @@ export async function spawnDaemon(options?: {
    * (`web/tests/e2e/subagent.spec.ts`'s own negative flow, the Constraint 17 proof); `true`
    * is that same file's positive flow. */
   readonly subagents?: boolean;
+  /** mcp-plan.md Task 16's own small necessary widening of this file (same shape as
+   * `subagents`'s own addition above): passed straight through as `scripted_daemon`'s `--mcp`
+   * (`--plan`-only; that file's own header doc has the full rationale). Omitted -- the default,
+   * matching every other spec's daemon -- leaves the catalog with no `mcp_search`/`mcp_call` at
+   * all and writes no `.mcp.json`; `true` writes a real `.mcp.json` at the daemon's own `cwd`
+   * (one healthy "fixture" server, one deliberately unreachable "dead" one) and wires a real
+   * `McpAdapter`/`PinStore` pool over it -- `web/tests/e2e/mcp.spec.ts`'s own flows. */
+  readonly mcp?: boolean;
 }): Promise<DaemonHandle> {
   const plan = options?.plan ?? DEFAULT_PLAN;
   const echo = options?.echo ?? false;
@@ -277,6 +285,9 @@ export async function spawnDaemon(options?: {
   }
   if (options?.subagents === true) {
     modeArgs.push("--subagents");
+  }
+  if (options?.mcp === true) {
+    modeArgs.push("--mcp");
   }
   const args = ["--db", dbPath, "--listen", "ws://127.0.0.1:0", ...modeArgs];
   if (options?.protocolVersion !== undefined) {

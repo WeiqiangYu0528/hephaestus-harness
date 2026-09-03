@@ -1,0 +1,24 @@
+{
+  "turns": [
+    {
+      "steps": [
+        {
+          "blocks": ["Let me check every configured server."],
+          "tool_calls": [
+            {
+              "id": "search-2",
+              "name": "mcp_search",
+              "args": { "query": "zzz-nonexistent-tool-zzz" }
+            }
+          ],
+          "stop_reason": "tool_use"
+        },
+        {
+          "blocks": ["Noted -- one server is down, the other is fine."],
+          "stop_reason": "end_turn"
+        }
+      ],
+      "when_exhausted": "panic"
+    }
+  ]
+}

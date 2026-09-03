@@ -218,6 +218,35 @@
 //! `turn/submit` round trip; a plan whose scripted call is refused before any child exists
 //! (`DepthExceeded`, above) queues only the parent's own turn, because `begin` returns before
 //! ever calling `ingredients.build` a second time.
+//!
+//! ## `--mcp` (mcp-plan.md Task 16), and why this file needed no `hephaestus-mcp` edge
+//!
+//! A bare, `--plan`-only flag (an error alongside `--echo`, the same shape as `--subagents`/
+//! `--git-init`). When present, `run` writes a REAL `.mcp.json` at the daemon process's own `cwd`
+//! — two servers, `"fixture"` (pointing at THIS repo's `crates/mcp/examples/fixture_server.rs`,
+//! built via `cargo build --example fixture_server -p hephaestus-mcp` if not already present next
+//! to this binary) and `"dead"` (a command that cannot exist, `McpStatus::Unreachable` once
+//! touched) — then wires a real `McpAdapter`/`PinStore` bundle over it. This crate's own
+//! `DEV_ALLOWED` row is `{"core"}` only (this file's own header note on `--subagents`), and stays
+//! that way: `setup_mcp` below never names `hephaestus_mcp` — it builds the bundle through a
+//! THROWAWAY `hephaestus_server::LiveIngredients::with_mcp(...).mcp()` call, the one public seam
+//! that produces `(Arc<dyn McpOperations>, Arc<PinStore>)` without this crate ever seeing
+//! `hephaestus_mcp::pool::Pool` (which `hephaestus_server` alone depends on and does not
+//! re-export) — no boundary edit, mcp-plan.md Task 16's own file list.
+//!
+//! `QueueIngredients::catalog`/`build`/`mcp` extend the SAME composition
+//! `LiveIngredients::catalog` uses (`catalog_with(CatalogFeatures { mcp: true })`'s tail, with
+//! `task` INSERTED ahead of it, at the base-catalog cut point, when both are on — base, `task`,
+//! `mcp_search`, `mcp_call`) — `build`'s own tools list now reads `self.catalog()` rather than
+//! the bare free function, so the two stay provably the same list Global Constraint 24 requires,
+//! mirroring `LiveIngredients`'s own precedent exactly.
+//!
+//! `dispatch_submit_turn` (`crates/server/src/dispatch.rs`, mcp-plan.md Task 11's own comment
+//! there) unconditionally REPLACES whatever `Policy` `AgentIngredients::build` returned with a
+//! fresh `PinningPolicy`-wrapped `AllowlistPolicy` whenever `AgentIngredients::mcp()` answers
+//! `Some` — so `QueueIngredients::build`'s own `Box::new(AllowlistPolicy::v1())` is exactly right
+//! (real approval/pin behaviour is wired centrally, not duplicated here), the identical shape
+//! `crates/server/tests/mcp.rs`'s own `McpFixtureIngredients` relies on.
 
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
@@ -225,15 +254,15 @@
 use std::collections::VecDeque;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 use hephaestus_core::ingredients::SubagentConfig;
 use hephaestus_core::{
-    AllowlistPolicy, Approver, CacheObservation, DenyingApprover, LocalFsOperations, Policy,
-    PrefixWitness, Provider, ProviderError, ProviderEvent, ProviderStream, RequestParams,
-    SUMMARIZER_PROMPT, SessionConfig, ShapedRequest, ShapingDiagnostics, TaskTool, Tool, Usage,
-    catalog,
+    AllowlistPolicy, Approver, CacheObservation, CatalogFeatures, DenyingApprover,
+    LocalFsOperations, Policy, PrefixWitness, Provider, ProviderError, ProviderEvent,
+    ProviderStream, RequestParams, SUMMARIZER_PROMPT, SessionConfig, ShapedRequest,
+    ShapingDiagnostics, TaskTool, Tool, Usage, catalog, catalog_with,
 };
 use hephaestus_events::{
     BlobSource, ContentBlock, DrainMode, ModelContext, StopReason, ToolCallId, ToolCallRef,
@@ -242,11 +271,17 @@ use hephaestus_gateway::listen::Endpoint;
 use hephaestus_gateway::{GatewayConfig, Listener, config, listen, registry};
 use hephaestus_protocol::ModelProfileView;
 use hephaestus_server::{
-    AgentIngredients, CoreSystemClock, EchoIngredients, LiveSkillSource, Server, SessionStore,
-    SkillSource, SystemClock,
+    AgentConfig, AgentIngredients, CoreSystemClock, Dialect, EchoIngredients, LiveIngredients,
+    LiveSkillSource, PinStore, Server, SessionStore, SkillSource, SystemClock, Timeouts,
+    load_mcp_config,
 };
 use serde::Deserialize;
 use serde_json::json;
+
+/// The `(McpOperations adapter, pin store)` pair `AgentIngredients::mcp` hands `dispatch_submit_
+/// turn` — this file's own header doc (the `--mcp` section) explains why it is built through a
+/// throwaway `LiveIngredients` rather than this crate naming `hephaestus_mcp` directly.
+type McpBundle = (Arc<dyn hephaestus_core::McpOperations>, Arc<PinStore>);
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -281,6 +316,9 @@ fn run(args: &[String]) -> Result<(), String> {
     // subagents-plan.md Task 11 (this file's own header doc has the full rationale): a bare,
     // `--plan`-only flag, the same shape as `--git-init`.
     let subagents = has_flag(args, "--subagents");
+    // mcp-plan.md Task 16 (this file's own header doc has the full rationale): a bare,
+    // `--plan`-only flag, the same shape as `--subagents`/`--git-init`.
+    let mcp = has_flag(args, "--mcp");
     // compaction-plan.md Task 14 (this file's own header doc has the full rationale): one flag,
     // two modes — `Some(N)` here, or `None` for every pre-existing `--plan` invocation.
     let compaction_window = match flag_value(args, "--compaction-window") {
@@ -299,6 +337,9 @@ fn run(args: &[String]) -> Result<(), String> {
     }
     if echo && subagents {
         return Err("--subagents requires --plan, not --echo".to_string());
+    }
+    if echo && mcp {
+        return Err("--mcp requires --plan, not --echo".to_string());
     }
 
     let bind = match listen::parse(&listen_value) {
@@ -319,6 +360,15 @@ fn run(args: &[String]) -> Result<(), String> {
 
     let db_abs = absolute_path(&cwd, Path::new(&db));
     let state_dir = resolve_state_dir()?;
+    // mcp-plan.md Task 16 (this file's own header doc has the full rationale): writes a real
+    // `.mcp.json` at `cwd` and wires a real `McpAdapter`/`PinStore` bundle over it, before the
+    // listener starts accepting — the same "before any request could possibly arrive" ordering
+    // `--git-init`'s own `init_fixture_repo` call above uses.
+    let mcp_bundle = if mcp {
+        Some(setup_mcp(&cwd, &state_dir)?)
+    } else {
+        None
+    };
 
     let config = GatewayConfig {
         bind,
@@ -380,7 +430,12 @@ fn run(args: &[String]) -> Result<(), String> {
         let turns = load_plan(Path::new(&plan_path))?;
         Server::with_controls(
             store,
-            Box::new(QueueIngredients::new(turns, compaction_window, subagents)),
+            Box::new(QueueIngredients::new(
+                turns,
+                compaction_window,
+                subagents,
+                mcp_bundle,
+            )),
             Box::new(CoreSystemClock),
         )
     };
@@ -451,6 +506,118 @@ fn run_git(dir: &Path, args: &[&str]) -> Result<(), String> {
         ));
     }
     Ok(())
+}
+
+// ---------------------------------------------------------------------------------------
+// `--mcp` (mcp-plan.md Task 16, this file's own header doc has the full rationale)
+// ---------------------------------------------------------------------------------------
+
+/// Finds the `fixture_server` example binary next to this one — `cargo build --example
+/// scripted_daemon -p hephaestus-gateway` and `cargo build --example fixture_server -p
+/// hephaestus-mcp` land in the SAME `target/<profile>/examples/` directory — building it first
+/// if it is not already there (`web/tests/harness.ts`'s own build step, or a bare `cargo build
+/// --workspace`, will usually have done this already; this is the honest fallback for whoever
+/// runs this binary directly).
+fn fixture_server_path() -> Result<PathBuf, String> {
+    let mut path =
+        std::env::current_exe().map_err(|e| format!("resolving this binary's own path: {e}"))?;
+    path.pop();
+    path.push("fixture_server");
+    if !path.is_file() {
+        let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_string());
+        let status = std::process::Command::new(cargo)
+            .args([
+                "build",
+                "--example",
+                "fixture_server",
+                "-p",
+                "hephaestus-mcp",
+            ])
+            .status()
+            .map_err(|e| format!("spawning `cargo build --example fixture_server`: {e}"))?;
+        if !status.success() {
+            return Err("cargo build --example fixture_server failed".to_string());
+        }
+    }
+    if !path.is_file() {
+        return Err(format!("fixture_server must exist at {}", path.display()));
+    }
+    Ok(path)
+}
+
+/// Writes a real `.mcp.json` at `cwd` — one healthy server ("fixture", the real
+/// `fixture_server` binary) and one deliberately unreachable one ("dead", a command that
+/// cannot exist — `McpStatus::Unreachable` once touched, the same shape
+/// `crates/server/tests/mcp.rs`'s own dead-server test uses) — then wires a real
+/// `McpAdapter`/`PinStore` bundle over it (this file's own header doc explains why through a
+/// throwaway `LiveIngredients` rather than this crate naming `hephaestus_mcp` directly).
+fn setup_mcp(cwd: &Path, state_dir: &Path) -> Result<McpBundle, String> {
+    let fixture = fixture_server_path()?;
+    let mcp_json = json!({
+        "mcpServers": {
+            "fixture": { "command": fixture.to_string_lossy() },
+            "dead": { "command": "/nonexistent/hephaestus-scripted-daemon-mcp-dead-server" }
+        }
+    });
+    let bytes =
+        serde_json::to_vec_pretty(&mcp_json).expect("a literal .mcp.json shape always serializes");
+    std::fs::write(cwd.join(".mcp.json"), bytes)
+        .map_err(|e| format!("writing {}/.mcp.json: {e}", cwd.display()))?;
+
+    // The real, production loader (`hephaestus_mcp::config::load`, re-exported): no scope this
+    // process itself needs to skip — `state_dir/mcp.json` (the user scope) simply does not
+    // exist for a fresh, per-test `HEPH_STATE_DIR`, and this binary takes no `--mcp-config`
+    // flag of its own, so `flag: None`. `env` is the real process environment — `${VAR}`
+    // interpolation (mcp.md §4.4) has nothing to resolve in either server definition above, so
+    // this is a faithful "no env needed" read rather than a stubbed one.
+    let config = load_mcp_config(cwd, state_dir, None, &|name| std::env::var(name).ok());
+
+    // A throwaway `AgentConfig`/`LiveIngredients` — never `build()`-called, never advertised as
+    // this daemon's own provider: it exists ONLY to reach `LiveIngredients::with_mcp`, the one
+    // public seam that opens exactly one `Pool`/`PinStore` pair (mcp.md §5.1's "one pool per
+    // daemon") without this crate naming `hephaestus_mcp::pool::Pool` itself.
+    let placeholder = AgentConfig {
+        provider: hephaestus_server::ProviderProfile {
+            dialect: Dialect::Openai,
+            base_url: "http://127.0.0.1:0".to_string(),
+            model: "scripted-daemon".to_string(),
+            api_key: String::new(),
+            max_output_tokens: 1,
+            temperature: None,
+            top_p: None,
+            stop_sequences: vec![],
+            context_window: None,
+        },
+        models: std::collections::BTreeMap::new(),
+        timeouts: Timeouts::default(),
+        subagents: SubagentConfig {
+            enabled: false,
+            max_depth: 0,
+            max_children_per_turn: 0,
+        },
+    };
+    // A SUBDIRECTORY of `state_dir`, not `state_dir.join("mcp-approvals.json")` directly (the
+    // literal path mcp.md §6.4 names, and what `crates/cli/src/main.rs` actually uses in
+    // production) — a REAL FINDING, flagged rather than silently worked around: `PinStore::
+    // open`'s `verify_or_create_dir` refuses a containing directory that carries any group/
+    // other permission bit, but `state_dir` itself (`$HEPH_STATE_DIR`, here a fresh per-test
+    // directory the harness `mkdirSync`s) is created with the process's ordinary umask-derived
+    // mode (0755 under this machine's own umask 022) — group/other-readable, so a bare
+    // `state_dir.join("mcp-approvals.json")` refuses to open on a FRESH state dir. Production
+    // `cli` (`ensure_daemons_dir_exists`, `crates/cli/src/main.rs`) creates that same
+    // `state_dir` via a plain `create_dir_all` too, with no `mode(0o700)` of its own — only
+    // `daemons/` (a CHILD of it) gets the restrictive mode — so this is reproducible outside
+    // this fixture, not an artifact of the test harness. A dedicated `mcp/` subdirectory sidesteps
+    // it HERE: `verify_or_create_dir`'s own `NotFound` branch creates a fresh directory at
+    // `mode(0o700)` regardless of its parent's mode, so this is stable independent of `state_dir`'s
+    // own permissions either way.
+    let pin_dir = state_dir.join("mcp");
+    let ingredients = LiveIngredients::new(placeholder, None)
+        .with_mcp(config, pin_dir.join("mcp-approvals.json"))
+        .map_err(|e| format!("opening the MCP pin store: {e}"))?;
+    ingredients
+        .mcp()
+        .ok_or_else(|| "LiveIngredients::with_mcp must wire an mcp() bundle".to_string())
 }
 
 // ---------------------------------------------------------------------------------------
@@ -901,15 +1068,26 @@ struct QueueIngredients {
     /// (`crates/server/src/dispatch.rs`) with one deliberate fixture-only departure — see the
     /// header doc for why the disabled case also zeroes `max_depth`/`max_children_per_turn`.
     subagents_enabled: bool,
+    /// `--mcp`'s own field (mcp-plan.md Task 16, this file's own header doc has the full
+    /// rationale): `Some` gates both `catalog()`'s `mcp_search`/`mcp_call` append and `mcp()`'s
+    /// answer, mirroring `LiveIngredients`'s own `self.mcp.is_some()` split
+    /// (`crates/server/src/dispatch.rs`).
+    mcp_bundle: Option<McpBundle>,
 }
 
 impl QueueIngredients {
-    fn new(turns: Vec<TurnPlan>, compaction_window: Option<u32>, subagents_enabled: bool) -> Self {
+    fn new(
+        turns: Vec<TurnPlan>,
+        compaction_window: Option<u32>,
+        subagents_enabled: bool,
+        mcp_bundle: Option<McpBundle>,
+    ) -> Self {
         QueueIngredients {
             turns: Mutex::new(turns.into_iter().collect()),
             compaction_window,
             skill_source: LiveSkillSource::new(Box::new(LocalFsOperations), None),
             subagents_enabled,
+            mcp_bundle,
         }
     }
 }
@@ -944,7 +1122,15 @@ impl AgentIngredients for QueueIngredients {
                 next_poll: AtomicU64::new(0),
                 summarizing: AtomicBool::new(false),
             })],
-            catalog(),
+            // Reuses `AgentIngredients::catalog` (below) rather than the bare free function, so
+            // this list and `catalog()`'s own answer are provably the same tail — the same
+            // `LiveIngredients::build` precedent (`crates/server/src/dispatch.rs`) Global
+            // Constraint 24 asks every `AgentIngredients` impl to hold to.
+            self.catalog(),
+            // mcp-plan.md Task 16: `dispatch_submit_turn` unconditionally REPLACES this with a
+            // fresh `PinningPolicy`-wrapped `AllowlistPolicy` whenever `AgentIngredients::mcp()`
+            // answers `Some` (this file's own header doc has the citation) — so a bare
+            // `AllowlistPolicy::v1()` here is exactly right either way, `--mcp` or not.
             Box::new(AllowlistPolicy::v1()),
             // Ignored by a controls-bearing `Server`: `Server::with_controls` substitutes the
             // real, transport-backed `ChannelApprover` regardless of what a build returns here
@@ -1011,16 +1197,22 @@ impl AgentIngredients for QueueIngredients {
         Some(&self.skill_source)
     }
 
-    /// subagents-plan.md Task 11 (this file's own header doc): the base catalog, plus `task`
-    /// when `--subagents` was given — mirroring `LiveIngredients::catalog`'s own
-    /// `if self.config.subagents.enabled { … }` split (`crates/server/src/dispatch.rs`). No MCP
-    /// tail exists in this file to interleave with (unlike production), so a plain trailing
-    /// `push` is the whole story — no insertion-point arithmetic to keep in step with a second
-    /// read site, because there is only this one.
+    /// subagents-plan.md Task 11 (this file's own header doc) / mcp-plan.md Task 16: the base
+    /// catalog, plus the MCP proxy pair when `--mcp` was given (`catalog_with`'s own tail,
+    /// appended first — mirrors `LiveIngredients::catalog`'s own composition order,
+    /// `crates/server/src/dispatch.rs`), plus `task` when `--subagents` was given, INSERTED at
+    /// the base-catalog cut point rather than pushed last — so `task` lands ahead of
+    /// `mcp_search`/`mcp_call` when both are on, byte-for-byte the same position `build()`
+    /// (above) puts it at, since it also now reads `self.catalog()`.
     fn catalog(&self) -> Vec<Box<dyn Tool>> {
-        let mut tools = catalog();
+        let mut tools = if self.mcp_bundle.is_some() {
+            catalog_with(CatalogFeatures { mcp: true })
+        } else {
+            catalog()
+        };
         if self.subagents_enabled {
-            tools.push(Box::new(TaskTool));
+            let base_len = catalog().len();
+            tools.insert(base_len, Box::new(TaskTool));
         }
         tools
     }
@@ -1041,5 +1233,14 @@ impl AgentIngredients for QueueIngredients {
                 max_children_per_turn: 0,
             }
         }
+    }
+
+    /// mcp-plan.md Task 16: `Some` exactly when `--mcp` wired a bundle (`setup_mcp`, above) —
+    /// the trait's own `None` default otherwise, mirroring `LiveIngredients::mcp`'s identical
+    /// split (`crates/server/src/dispatch.rs`).
+    fn mcp(&self) -> Option<McpBundle> {
+        self.mcp_bundle
+            .as_ref()
+            .map(|(ops, pins)| (Arc::clone(ops), Arc::clone(pins)))
     }
 }
