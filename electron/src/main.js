@@ -17,12 +17,21 @@
 // on a local poll tick. See `menu.js`'s own header for the two-channel mechanism this wiring
 // drives (`fireSlash`/`fireClickHook`/`fireApprovalKey`) and `MENU_STATE_POLL_MS`'s own
 // provenance comment for why the interval lives there and not in `constants.js`.
-import { app, Menu } from "electron";
+//
+// mac-app-plan.md Task 6 (mac-app.md §5.4) replaces this module's original one-shot `main()`
+// with a RE-RUNNABLE launch sequence (`runLaunchSequence`, below) — the same picker -> spawnGui
+// -> createWindow shape run once at startup and again, in the same process, from File > Switch
+// Project…. See that function's own doc for the three rungs (existing cwd -> most recent ->
+// native picker) and `switchProject`'s doc for how a close-then-reopen avoids tripping the
+// dev-shell's own "quit when the last window closes" ruling (electron-shell.md §4.2) on the
+// transient zero-window instant between closing the old window and opening the new one.
+import { app, dialog, Menu } from "electron";
 
 import { failureDocument } from "./failure.js";
 import { spawnGui } from "./gui.js";
 import { fireApprovalKey, fireClickHook, fireSlash, menuTemplate, MENU_STATE_POLL_MS, readMenuState } from "./menu.js";
 import { wire } from "./navigation.js";
+import { addRecentProject, chooseProjectDirectory, loadRecents, saveRecents } from "./project.js";
 import { createWindow } from "./window.js";
 
 /** Set by `installMenu` below; called from `window-all-closed` so the poll interval never
@@ -30,12 +39,32 @@ import { createWindow } from "./window.js";
  * window (§4.1) and therefore exactly one poll to ever stop — Task 3's own scope. */
 let stopMenuPoll = () => {};
 
+/** The shell's one window (§4.1), tracked here (not just a local in `main()`) so
+ * `switchProject` (Task 6) can close it. `null` before the first window opens and, briefly,
+ * while a switch is in flight between closing the old window and creating the new one. */
+/** @type {import("electron").BrowserWindow | null} */
+let currentWindow = null;
+
+/** True only DURING `switchProject`'s close-then-reopen below — see `window-all-closed`'s own
+ * comment for why this exists at all. */
+let switchingProject = false;
+
 // Lifecycle ruling 1 (electron-shell.md §4.2): quit when the last window closes, ON EVERY
 // PLATFORM including macOS. The dock-survives-last-window convention exists so a dockless app
 // can open a NEW window; this shell owns exactly one window for exactly one project (§4.1) and
 // has no second window to open, so the convention's own reason does not apply here.
 app.on("window-all-closed", () => {
   stopMenuPoll();
+  if (switchingProject) {
+    // mac-app.md §5.4: "Switch Project…" closes the current window and re-runs the SAME launch
+    // sequence in this process, producing a new single window rather than a second one — the
+    // window count reaching zero here, between `switchProject`'s `close()` and its own call
+    // into `runLaunchSequence`, is that close-then-reopen's own implementation detail, not a
+    // real "last window closed." `switchProject` quits explicitly if it ends with no window at
+    // all (the picker was canceled mid-switch), so this is never a silent way to keep the
+    // process alive with nothing to show for it.
+    return;
+  }
   app.quit();
 });
 
@@ -90,7 +119,9 @@ function openFailureWindow(failure) {
     message: failure.message,
     detail: failure.stderrTail,
   });
-  return createWindow(url);
+  const win = createWindow(url);
+  currentWindow = win;
+  return win;
 }
 
 /**
@@ -125,10 +156,17 @@ function installMenu(win) {
         }),
       );
     },
-    // File > Open Project… stays permanently `enabled: false` in this build (menu.js's own
-    // comment on that item) — mac-app-plan.md Task 6 wires a real picker and a real callback
-    // here; this one is unreachable until then.
-    onOpenProject: () => {},
+    // mac-app-plan.md Task 6: both File > Open Project… and File > Switch Project… drive the
+    // SAME close-current-window-and-rerun-the-launch-sequence action — see `switchProject`'s own
+    // doc below. One handler, not two, so there is exactly one code path for "get a new
+    // project's window" (mac-app.md §5.4's own "the shell still owns exactly one window at a
+    // time").
+    onOpenProject: () => {
+      switchProject();
+    },
+    onSwitchProject: () => {
+      switchProject();
+    },
     onSlash: (verb) => {
       fireSlash(win, verb).catch(() => {
         // The page's own affair to have failed silently at (no focusable composer right now) —
@@ -164,37 +202,191 @@ function installMenu(win) {
   stopMenuPoll = () => clearInterval(interval);
 }
 
-async function main() {
-  await app.whenReady();
+/**
+ * Attempts `spawnGui` against ONE candidate project directory and, on success, opens the
+ * shell's window for it — everything `main()`'s original single-shot body used to do inline
+ * (navigation wiring, crash handling, the menu, the "started a daemon for…" log lines), now
+ * shared by every rung of {@link runLaunchSequence} below. On success, also records `cwd` in
+ * the recents list (mac-app.md §5.4) — including the plain dev-shell `process.cwd()` rung,
+ * which costs nothing and means `electron .` usage builds up a usable recents list too.
+ *
+ * @param {string} cwd
+ * @returns {Promise<{ ok: true } | { ok: false, failure: import("./gui.js").GuiSpawnFailure }>}
+ */
+async function openProjectWindow(cwd) {
+  // mac-app.md §5.1: the packaging object is plain data — `resolveBinary`'s (via `gui.js`'s
+  // `spawnGui`) new third rung, tried between `$HEPHAESTUS_BIN` and `$PATH`. `gui.js` imports no
+  // Electron module; `app.isPackaged`/`process.resourcesPath` are read here, in `main.js`, and
+  // passed down the same way `env` already is.
+  const packaging = { isPackaged: app.isPackaged, resourcesPath: process.resourcesPath };
 
   /** @type {string} */
   let url;
   try {
-    // mac-app.md §5.1: the packaging object is plain data — `resolveBinary`'s (via `gui.js`'s
-    // `spawnGui`) new third rung, tried between `$HEPHAESTUS_BIN` and `$PATH`. `gui.js` imports
-    // no Electron module; `app.isPackaged`/`process.resourcesPath` are read here, in `main.js`,
-    // and passed down the same way `env` already is.
-    const packaging = { isPackaged: app.isPackaged, resourcesPath: process.resourcesPath };
-    url = await spawnGui({ cwd: process.cwd(), env: process.env, packaging });
+    url = await spawnGui({ cwd, env: process.env, packaging });
   } catch (error) {
-    const failure = /** @type {import("./gui.js").GuiSpawnFailure} */ (error);
-    const win = openFailureWindow(failure);
-    showCrashInstead(win);
-    installMenu(win);
-    return;
+    return { ok: false, failure: /** @type {import("./gui.js").GuiSpawnFailure} */ (error) };
   }
 
   // Global Constraint 3: never log `url` itself — only the cwd and the origin, matching spec
   // §3.2's own rule ("The shell logs 'started a daemon for <cwd>' and the origin, never the
   // fragment"). `new URL(url).origin` carries no credential; the fragment is not part of `origin`.
   const origin = new URL(url).origin;
-  console.log(`hephaestus: started a daemon for ${process.cwd()}`);
+  console.log(`hephaestus: started a daemon for ${cwd}`);
   console.log(`hephaestus: origin ${origin}`);
 
   const win = createWindow(url);
+  currentWindow = win;
   wire(win, origin);
   showCrashInstead(win);
   installMenu(win);
+
+  const userDataPath = app.getPath("userData");
+  saveRecents(userDataPath, addRecentProject(loadRecents(userDataPath), cwd));
+
+  return { ok: true };
+}
+
+/**
+ * The re-runnable launch sequence mac-app-plan.md Task 6 adds: picker -> `spawnGui` ->
+ * `createWindow`, callable both at startup and from File > Switch Project…/Open Project….
+ * Three rungs, first success wins:
+ *
+ *   1. `process.cwd()` — the dev-shell's own EXISTING behavior (`electron .`/`npm start` run
+ *      from inside a project directory), unchanged: tried first, and if `spawnGui` succeeds,
+ *      this counts as "a project already chosen" (mac-app.md §5.4) and the picker never shows.
+ *      Skipped when `options.skipCwdRung` is set.
+ *   2. The most recent entry in `recent-projects.json`, if any — lets a packaged app's ordinary
+ *      double-click reopen the last project without forcing the native picker on every launch.
+ *      (mac-app.md §5.4 names the recents list as a File > Open Recent submenu for explicitly
+ *      picking an OLDER entry; auto-trying the newest one first here is this task's own reading
+ *      of "no project is already chosen" for a packaged app's *normal*, repeat launch — recorded
+ *      here as a decision, not assumed uncontroversial.) Skipped when `options.skipRecentsRung`
+ *      is set.
+ *   3. The native picker (`chooseProjectDirectory`) — mac-app.md §5.4's own ruling, shown when
+ *      neither of the above produced a usable project: "no cwd argument" (rung 1 hit
+ *      `cwd-refused` — a packaged `.app`'s own launch cwd, or a dev-shell run from `/`/`$HOME`)
+ *      "/ no recent" (rung 2 was empty, or its own project no longer resolves, or was skipped).
+ *
+ * `switchProject` below passes BOTH `skipCwdRung` and `skipRecentsRung`: File > Switch
+ * Project…/Open Project… is an explicit request for a picker, and rung 2 alone is not enough to
+ * guarantee one — right after opening a project, THAT project IS `recents[0]` (`openProjectWindow`
+ * records it on every success, including rung 1), so skipping only the cwd rung would make
+ * "Switch Project…" silently reopen the very project being switched away from instead of asking.
+ * Skipping rung 2 as well is what actually forces the picker to show every time a human asks for
+ * one — found by hand while wiring this file's own by-hand smoke run (mac-app-plan.md Task 6):
+ * the naive `{ skipCwdRung: true }`-only version re-opened the same project's already-running
+ * daemon (proven harmless by `hephaestus gui`'s own find-or-start, Global Constraint 6 — but the
+ * picker never appeared, which is the whole point of the menu item).
+ *
+ * A rung-1 failure that is NOT `cwd-refused` (binary missing, spawn error, …) is a real error
+ * for an explicit project cwd and is shown as a failure window immediately, rather than falling
+ * through to what would look like a fresh first-run picker. A rung-3 (picker) failure — the
+ * guard can still refuse the human's own choice, e.g. their home directory — is also shown as a
+ * failure window: "the picker does not bypass §2.5's protection" (mac-app.md §5.4).
+ *
+ * @param {{ skipCwdRung?: boolean, skipRecentsRung?: boolean }} [options]
+ * @returns {Promise<boolean>} whether a window ended up open
+ */
+async function runLaunchSequence(options = {}) {
+  if (!options.skipCwdRung) {
+    const cwdResult = await openProjectWindow(process.cwd());
+    if (cwdResult.ok) {
+      return true;
+    }
+    if (cwdResult.failure.kind !== "cwd-refused") {
+      const win = openFailureWindow(cwdResult.failure);
+      showCrashInstead(win);
+      installMenu(win);
+      return true;
+    }
+    // Fall through: no USABLE cwd argument.
+  }
+
+  const userDataPath = app.getPath("userData");
+  const recents = options.skipRecentsRung ? [] : loadRecents(userDataPath);
+  if (recents.length > 0) {
+    const recentPath = /** @type {string} */ (recents[0]);
+    const recentResult = await openProjectWindow(recentPath);
+    if (recentResult.ok) {
+      return true;
+    }
+    // The most recent project no longer resolves, or is now refused — fall through to the
+    // picker rather than showing a failure window for a project the human did not just
+    // explicitly (re-)choose.
+  }
+
+  // A wrapper arrow, not `dialog.showOpenDialog` passed directly: Electron's own type carries a
+  // SECOND overload (`(browserWindow, options)`), and TypeScript's overloaded-function
+  // assignability check picks that one when comparing directly against `DialogFn`'s single
+  // one-argument signature. The wrapper selects the one-argument overload explicitly, which is
+  // the exact call mac-app.md §5.4 specifies (`dialog.showOpenDialog({ properties:
+  // ["openDirectory"] })`, no owning window passed).
+  const chosen = await chooseProjectDirectory((options) =>
+    dialog.showOpenDialog(/** @type {import("electron").OpenDialogOptions} */ (options)),
+  );
+  if (chosen === null) {
+    return false;
+  }
+  const chosenResult = await openProjectWindow(chosen);
+  if (!chosenResult.ok) {
+    const win = openFailureWindow(chosenResult.failure);
+    showCrashInstead(win);
+    installMenu(win);
+  }
+  return true;
+}
+
+/**
+ * File > Open Project…/Switch Project…'s handler (mac-app.md §5.4 "Switching projects without
+ * quitting"). Closes the CURRENT window first — which, unchanged, does not touch the daemon
+ * (§4.2's ruling holds exactly as written: nothing here signals any child process) — then
+ * re-runs {@link runLaunchSequence} with BOTH `skipCwdRung` and `skipRecentsRung` set: a menu
+ * click is an explicit request to SEE the picker, and `runLaunchSequence`'s own doc explains why
+ * skipping only the cwd rung is not enough (the project just closed is `recents[0]`, so rung 2
+ * would silently reopen it). `switchingProject` (module-level, above) suppresses
+ * `window-all-closed`'s own `app.quit()` for the transient zero-window instant between the
+ * `close()` below and the new window `runLaunchSequence` opens.
+ *
+ * Re-entrant-safe: a second click while a switch is already in flight is a no-op, not a second
+ * concurrent close-and-reopen racing the first.
+ *
+ * @returns {Promise<void>}
+ */
+async function switchProject() {
+  if (switchingProject) {
+    return;
+  }
+  switchingProject = true;
+  try {
+    stopMenuPoll();
+    const closing = currentWindow;
+    currentWindow = null;
+    if (closing !== null && !closing.isDestroyed()) {
+      closing.close();
+    }
+    const opened = await runLaunchSequence({ skipCwdRung: true, skipRecentsRung: true });
+    if (!opened) {
+      // The picker was canceled mid-switch: there is now no window at all, and
+      // `window-all-closed`'s own `app.quit()` was deliberately suppressed above for this
+      // close-then-reopen — quit explicitly by hand instead, rather than leaving the process
+      // alive with no window, no menu, and no way to reach it.
+      app.quit();
+    }
+  } finally {
+    switchingProject = false;
+  }
+}
+
+async function main() {
+  await app.whenReady();
+  const opened = await runLaunchSequence();
+  if (!opened) {
+    // First launch, no usable cwd, no recents, and the picker was canceled — nothing to show
+    // and no window was ever created, so `window-all-closed` will never fire for this run; quit
+    // explicitly instead of leaving the process alive with nothing open.
+    app.quit();
+  }
 }
 
 main().catch((error) => {

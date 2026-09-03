@@ -41,11 +41,13 @@ const READY_WITH_APPROVAL = { sessionStatus: "working", approval: "open" };
 // ---------------------------------------------------------------------------------------------
 
 test("menuTemplate", async (t) => {
-  await t.test("has exactly the six top-level menus, in order", () => {
+  await t.test("has exactly the seven top-level menus, in order", () => {
+    // mac-app-plan.md Task 6 inserted "Edit" between "File" and "Session" — the standard-role
+    // Edit menu that closes Task 3's own recorded gap (Cmd+C/V/A reliability).
     const template = menuTemplate(NO_SESSION);
     assert.deepEqual(
       template.map((m) => m.label),
-      ["Hephaestus", "File", "Session", "Approve", "View", "Help"],
+      ["Hephaestus", "File", "Edit", "Session", "Approve", "View", "Help"],
     );
   });
 
@@ -91,11 +93,43 @@ test("menuTemplate", async (t) => {
     }
   });
 
-  await t.test("File > Open Project… is disabled unconditionally, in every state", () => {
+  await t.test("File > Open Project… and Switch Project… are enabled unconditionally, in every state", () => {
+    // mac-app-plan.md Task 6 wired the stub; both items are main-process-only actions with no
+    // dependency on `state`, the same reasoning View's `[data-bench-toggle]` item already uses.
     for (const state of [NO_SESSION, READY_NO_APPROVAL, READY_WITH_APPROVAL]) {
       const template = menuTemplate(state);
       const file = findMenu(template, "File");
-      assert.equal(findItem(file, "Open Project…").enabled, false);
+      assert.equal(findItem(file, "Open Project…").enabled, true);
+      assert.equal(findItem(file, "Switch Project…").enabled, true);
+    }
+  });
+
+  await t.test("File > Open Project… and Switch Project… each call their own action", () => {
+    /** @type {string[]} */
+    const calls = [];
+    const template = menuTemplate(READY_NO_APPROVAL, {
+      onOpenProject: () => calls.push("open"),
+      onSwitchProject: () => calls.push("switch"),
+    });
+    const file = findMenu(template, "File");
+    /** @type {() => void} */ (findItem(file, "Open Project…").click)();
+    /** @type {() => void} */ (findItem(file, "Switch Project…").click)();
+    assert.deepEqual(calls, ["open", "switch"]);
+  });
+
+  await t.test("Edit menu carries the standard undo/redo/cut/copy/paste/selectAll roles, in order, with no hand-rolled click", () => {
+    // mac-app-plan.md Task 6 — closes Task 3's own recorded gap: with no Edit menu at all,
+    // macOS has nothing to route Cmd+C/Cmd+V/Cmd+A to in the composer.
+    const template = menuTemplate(READY_WITH_APPROVAL);
+    const edit = findMenu(template, "Edit");
+    const submenu = /** @type {import("electron").MenuItemConstructorOptions[]} */ (edit.submenu);
+    const roleItems = submenu.filter((item) => item.role !== undefined);
+    assert.deepEqual(
+      roleItems.map((i) => i.role),
+      ["undo", "redo", "cut", "copy", "paste", "selectAll"],
+    );
+    for (const item of roleItems) {
+      assert.equal(item.click, undefined, `role item "${item.role}" should not also carry a click`);
     }
   });
 

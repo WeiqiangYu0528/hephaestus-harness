@@ -143,6 +143,7 @@ export function slashSequence(verb) {
  * @typedef {{
  *   onAbout?: () => void,
  *   onOpenProject?: () => void,
+ *   onSwitchProject?: () => void,
  *   onSlash?: (verb: string) => void,
  *   onClickHook?: (selector: string) => void,
  *   onApprovalKey?: (key: { keyCode: string, modifiers: InputModifiers }) => void,
@@ -170,6 +171,13 @@ function orNoop(fn) {
  * Approve / View / Help. See this file's header AMENDMENT block for the two-channel mechanism
  * and {@link DROPPED_ITEMS} for what has neither channel and is left out.
  *
+ * mac-app-plan.md Task 6 (2026-09-03) adds two things that were not part of that original draft:
+ * `File`'s stub `Open Project…` is now wired (plus a new `Switch Project…` sibling — same
+ * handler, mac-app.md §5.4), and a standalone `Edit` menu (App / File / **Edit** / Session /
+ * Approve / View / Help) closes the gap Task 3's own report carried forward — with no Edit menu
+ * at all, macOS has no `role`-bearing menu item to route Cmd+C/Cmd+V/Cmd+A through to the
+ * composer's native text-editing commands.
+ *
  * ACCELERATORS — all four PROVENANCE: coordinator's choice, no peer precedent. `shortcuts.md`'s
  * own headline finding is that none of New/Compact/Sessions/Model/Skills/Toggle-Bench/Toggle-
  * Theme has an existing `web/src/` keybinding to copy (Constraint 19's usual source), so these
@@ -192,6 +200,7 @@ export function menuTemplate(state, actions = {}) {
 
   const onAbout = orNoop(actions.onAbout);
   const onOpenProject = orNoop(actions.onOpenProject);
+  const onSwitchProject = orNoop(actions.onSwitchProject);
   const onSlashRaw = actions.onSlash ?? (() => {});
   const onClickHookRaw = actions.onClickHook ?? (() => {});
   const onApprovalKeyRaw = actions.onApprovalKey ?? (() => {});
@@ -211,10 +220,37 @@ export function menuTemplate(state, actions = {}) {
     {
       label: "File",
       submenu: [
-        // Stub: mac-app-plan.md Task 6 wires this (the project picker). Permanently disabled in
-        // THIS build — `enabled: false` unconditionally, not gated on `state` at all, so it
-        // cannot flicker enabled by accident before Task 6 lands.
-        { label: "Open Project…", enabled: false, click: onOpenProject },
+        // mac-app-plan.md Task 6: was a permanently-disabled stub (`enabled: false`
+        // unconditionally); now wired to `main.js`'s re-runnable picker -> spawnGui ->
+        // createWindow launch sequence (mac-app.md §5.4). Enabled unconditionally — like
+        // Approve/View's `data-*` hooks, this is a main-process-only action with no dependency
+        // on `state` (it does not need a live session to make sense; if anything it is MOST
+        // useful when there is none).
+        { label: "Open Project…", enabled: true, click: onOpenProject },
+        // mac-app.md §5.4's own name ("Switching projects without quitting"): the SAME
+        // close-current-window-and-rerun-the-launch-sequence action `main.js` implements once —
+        // two menu entries, one handler, so there is exactly one code path for "get a new
+        // project's window" rather than two that could drift apart.
+        { label: "Switch Project…", enabled: true, click: onSwitchProject },
+      ],
+    },
+    {
+      label: "Edit",
+      submenu: [
+        // The Edit-menu gap Task 3's own report carried forward: with NO Edit menu at all,
+        // macOS's default key-equivalent dispatch has nothing to route Cmd+C/Cmd+V/Cmd+A to
+        // (there is no preload/`contextBridge` here — spec §5.2 — so these rely entirely on
+        // Chromium's native edit commands, which macOS wires through the FIRST RESPONDER only
+        // when the app's menu carries a matching role). All six are Electron's own built-in
+        // `role`s — no hand-rolled `click`, matching Task 3's own test 2 precedent ("every item
+        // with a `role` uses Electron's own role string").
+        { role: "undo" },
+        { role: "redo" },
+        { type: "separator" },
+        { role: "cut" },
+        { role: "copy" },
+        { role: "paste" },
+        { role: "selectAll" },
       ],
     },
     {
