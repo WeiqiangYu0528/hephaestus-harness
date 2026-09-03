@@ -1495,6 +1495,13 @@ alternative — children interleaved into the parent's log — makes "one sessio
 and makes the projection non-local. Subagents are deferred (design.md 2.9), so this is a
 vocabulary reservation, not an implementation; but the `parent` field must exist now or
 enabling subagents becomes a log-format break.
+*(Cashed 2026-09-01 by [subagents.md](subagents.md). The reservation was complete:
+`ChildSpawned`, `ChildSettled`, `ChildOutcome`, `ParentLink` and `SessionStarted.parent`
+needed no change, and the whole subsystem cost `SCHEMA_VERSION` nothing (subagents.md §11).
+The one thing this question did not settle — same SQLite file or its own — is ruled same-file
+in subagents.md §3, and the ruling is compatible with Q5's own words: `events` is
+`PRIMARY KEY (session, seq)`, so a second session in one file already has its own `EventLog`
+and its own `Seq` space.)*
 
 **Q6 — Machine-checking the `providers` half of the invariant.**
 `events` can guarantee that a `ModelContext` is always a projection. It cannot guarantee that

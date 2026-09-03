@@ -1202,7 +1202,7 @@ thread, no concurrent turns (Q1 stands).
 |---|---|
 | **Chosen: one inbound channel; dispatch-side classification; control consumed at the turn's seams** | The reader stays protocol-ignorant. Dispatch owns a `ControlInbox` (new `crates/server/src/controls.rs`): the inbound `Receiver`, a `VecDeque` of deferred non-control frames, a clone of the writer `Sender`, and the per-turn context (pending `ApprovalId`, the session's `DrainMode`). While a turn runs, the turn's two natural blocking points pull from the inbox — the approval wait (§6.4.5a) and the step-boundary poll (§6.4.5b–c). Control frames are acted on there; every other frame is deferred and served in arrival order after the turn. Ordering between control and non-control frames is thus exactly pipe order, observable in one place. |
 | **Rejected: reader-side classification onto three side channels + an atomic interrupt flag** | The reader gains protocol knowledge it otherwise doesn't need; ordering between a control frame and the non-control frame before it becomes a cross-channel race; the idle path forces dispatch to poll multiple channels with no `select` in `std::sync::mpsc`; and the atomic flag is redundant once the inbox exists — an `Interrupt` frame on the one channel wakes a blocked `recv_timeout` just as well. |
-| **Rejected: run the turn on its own thread, keep dispatch free** | Requires `SessionStore`/`Server` behind `Arc<Mutex<_>>` — the exact "single writer as a convention, not a type" regression §2.3 forbids — or a second store connection (two writers, §6.1 forbids). And it buys nothing: the turn's seams are precisely where control input is *consumable* anyway; between seams the loop is inside a provider stream or a tool, where a steer could not legally take effect regardless. Latency between seams is bounded by the provider/tool timeouts `core` already owns and is honest: an interrupt takes effect at the next step boundary, and a running `bash` completes (or hits `EXEC_TIMEOUT`) first. |
+| **Rejected: run the turn on its own thread, keep dispatch free** | Requires `SessionStore`/`Server` behind `Arc<Mutex<_>>` — the exact "single writer as a convention, not a type" regression §2.3 forbids — or a second store connection (two writers, §6.1 forbids). And it buys nothing: the turn's seams are precisely where control input is *consumable* anyway; between seams the loop is inside a provider stream or a tool, where a steer could not legally take effect regardless. Latency between seams is bounded by the provider/tool timeouts `core` already owns and is honest: an interrupt takes effect at the next step boundary, and a running `bash` completes (or hits `EXEC_TIMEOUT`) first. *This rejection is cited again, at child-session scope, by [subagents.md](subagents.md) §2.1 — which reaches the same conclusion for the same two reasons and rules nested-blocking rather than a second thread. The two are one ruling applied twice, and lifting either lifts both.* |
 
 *(Amended 2026-08-23: two more frames are consumed at the seams — `initialize` and
 `stream/subscribe` — because with N connections a five-minute turn would otherwise leave a
@@ -1475,6 +1475,22 @@ capability gate exactly as this section originally specified.)*
 
 *(Amended 2026-08-23: the shape held again. Multi-client added one notification —
 `approval/resolved` — and changed no request, no response, and no existing notification.)*
+
+**Amended 2026-09-03 (subagents-plan.md Task 12, Amendment 2 — a seam this section never named,
+added here because the defect it repairs is this section's business).** `AgentIngredients` — the
+trait `Server::with_ingredients` takes, through which `core` supplies the provider roster, the
+policy, the approver and the tool catalog — gains **`catalog()`**, and it is the single site the
+tool list is read from. Before it, `finish_create_session` built the `Preamble`'s tool snapshot
+and system prompt from `hephaestus_core::catalog()` while `dispatch_submit_turn` built the
+`Agent`'s tools from `ingredients.build(…)`; the two agreed **by coincidence**, nothing tested
+that they did, and the first configuration-dependent catalog (MCP's proxy pair, subagents' `task`)
+makes them able to disagree silently — advertising a tool the agent cannot resolve, which reaches
+the model as `unknown tool: task`. **The method is defaulted** (it returns
+`hephaestus_core::catalog()`), so no existing implementor changed. The defect predates both
+capabilities; mcp-plan.md Task 11 landed the method and subagents-plan.md Task 6 extended it, and
+the test that matters is the one the amendment was raised for — *the `Preamble`'s tools are
+exactly the `Agent`'s tools* (`crates/server/src/dispatch.rs`), run against the with-MCP catalog
+as well as the plain one.
 
 ---
 

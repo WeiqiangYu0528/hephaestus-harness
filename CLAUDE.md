@@ -300,7 +300,7 @@ rules in short form.)
   rather than a set-equality check, so a *new* protocol method fails until someone buckets it
   deliberately.
 - v1 is Unix-only (`tools` assumes a Unix host); there is no `cfg(windows)` fallback.
-- Deferred capabilities (subagents, MCP/extension protocol, skills,
+- Deferred capabilities (MCP/extension protocol, skills,
   Linux sandboxing) are **experiments**: each needs a hypothesis and
   a measurement plan in [docs/experiments/README.md](docs/experiments/README.md) before any
   implementation. TUI (implemented — docs/design/tui-crate.md) has graduated all the way out:
@@ -380,6 +380,30 @@ rules in short form.)
   inherits every invariant for free" claim held for every invariant except
   `no_tool_touches_a_path_it_was_not_given`, which needed a second, narrowly argued licence for
   `memory`'s `.git`-probe walk — a documented licence, not an exemption.
+
+  **Subagents have now left the deferred list too — by half, and the half is named**
+  (subagents-plan.md Tasks 1-12) — spec [docs/design/subagents.md](docs/design/subagents.md),
+  plan [docs/plans/subagents-plan.md](docs/plans/subagents-plan.md), result recorded in the same
+  README's Subagents row (2026-09-03). What ships is **nested-blocking** child sessions: a
+  `core`-owned `task` tool, advertised only when `[subagents] enabled` (default **off**), whose
+  child turn runs *inside* the parent's tool call on the dispatch thread, in the same SQLite file,
+  through the same `SessionStore`. **Background children remain deferred, and their trigger is
+  named rather than left to judgement**: gui.md §9 Q4's concurrent-turns pipeline (subagents.md
+  §2.4) — not a scheduling decision someone may take in passing. Its whole version cost is a
+  **delta of zero**: `events::SCHEMA_VERSION`, `protocol::PROTOCOL_VERSION` and
+  `DB_SCHEMA_VERSION` all unchanged by it, no new `JournalEvent` variant (events-crate.md §10
+  Q5's reservation was complete — `ChildSpawned`/`ChildSettled`/`ChildOutcome`/`ParentLink`/
+  `SessionStarted.parent` all already existed), no new method, capability, notification or
+  `ErrorData` variant, `SurfaceEvent::VARIANTS` still 5, no new crate and no
+  `scripts/check_boundaries.py` row, `catalog()` **+0** (`task` is pushed in
+  `core::ingredients::build_agent_parts` and never enters `crates/tools`). One sub-prediction came
+  out wrong and is recorded rather than smoothed over: `crates/cli/` was predicted to change by
+  zero lines and changed by **9** — a `subagents: Default::default()` in `env_only_config`'s
+  `AgentConfig` literal plus its eight-line comment, struct-literal exhaustiveness, the same
+  mechanism that cost compaction one line in `crates/gateway/` one item earlier. A child **cannot
+  ask a human**: its `Policy` is the parent's wrapped in `NoAsk` (`Ask → Deny`, summary carried
+  verbatim) with a `DenyingApprover` behind it, which is the spec's hardest ruling and not a
+  simplification to be lifted casually (subagents.md §5.3, §13 Q1).
 
 ## Where the docs are
 

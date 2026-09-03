@@ -1,5 +1,37 @@
 # Implementation Plan — subagents (the `Delegate` seam, the `task` tool, the child card)
 
+**Status: COMPLETE — 2026-09-03, with one measurement owed and named.** All twelve tasks landed
+(Tasks 1–5, 7 and 10 in `10b972d`; Tasks 6 and 8 in `058fb23`; Task 9 in `e6e3329`; Task 11's
+Playwright pair and its `scripted_daemon --subagents` fixture on top of it; Task 12 — this
+closure). **Every amendment is applied or verified.** Amendments 1, 3, 4, 6, 7 and 9 were written
+in Task 12 (design.md 3.3 and 2.9, events-crate.md §10 Q5, CLAUDE.md, server-crate.md §6.4.4,
+web-client.md §9); Amendment 2's *fix* landed early — `AgentIngredients::catalog()` by
+mcp-plan.md Task 11, extended by this plan's Task 6, with the drift test Constraint 18 requires —
+and Task 12 wrote its consequential edit into server-crate.md §7, which had never named the seam
+at all; Amendment 5 is the experiments README row's split plus its **Result block**. **Amendment 8
+is raised, not applied, by ruling** — mcp.md is a concurrent sibling's file and §10's own rule is
+that every shared file is the closure task's to touch — and Task 12 **verified** that mcp.md §10's
+Interactions table and its §13 Q7 already carry subagents.md §12.1's ruling in substance, adopted
+on mcp's own side at cross-review; this plan touched `mcp.md` by zero lines. Amendment 6's two
+negative checks were **checked rather than assumed**: CLAUDE.md's crate-graph table gains no row
+and no cell change (no new crate), and `AGENTS.md` gains no hard rule.
+
+**The one thing owed, stated here rather than left to a reader to discover.** Task 11's
+`web/tests/e2e/subagent.spec.ts` (two tests) has **not been observed green**. It is blocked
+outside this plan: the concurrent mcp-plan.md Task 14 has regenerated
+`web/src/wire/generated/kinds.ts` with a 34th journal kind (`mcp_server_observed`) while
+`web/src/projection/chat.ts`'s `JOURNAL_TABLE` does not yet carry its row, so that module's
+load-time `census(...)` throws, the web bundle never boots, and both tests fail at
+`[data-conn]` before reaching any subagent assertion. Nothing in `web/tests/` or `crates/` was
+changed to work around it. The server-side equivalent of every fact those two tests assert **is**
+proven — `crates/server/tests/subagents_e2e.rs` (2) and `subagents_controls_e2e.rs` (4) — so what
+is owed is measurement (2)'s client half, not the mechanism. The result — including the census
+read as a delta at both ends, Constraints 2/3 asserted rather than assumed, **one falsified
+sub-prediction** (`crates/cli/` was predicted to change by zero lines and changed by 9), and the
+half of the hypothesis that is **unanswerable by construction** and was **not** softened into a
+pending item — is the Subagents row of
+[docs/experiments/README.md](../experiments/README.md).
+
 Executable by implementer subagents working test-first. **Twelve tasks** in dependency order;
 each is self-contained given the Global Constraints plus that task's own text, and each is
 independently re-launchable from a partially-built tree. The tree compiles and

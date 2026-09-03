@@ -1481,6 +1481,17 @@ are v1.1 scope decisions that the **TUI does not have either** and that no clien
 turns away — there is nothing to partition against, and inventing a fourth deferral table to hold
 nothing would inflate a count that was never meant to carry it.
 
+**Amended 2026-09-03 (subagents-plan.md Task 12, Amendment 9) — a *web-only* affordance, which is
+the direction this table does not model.** Subagents' **child card** (the `task` tool card with
+its child row, `completed`/`failed` state and "watch" control, subagents.md §10.1) is a web
+affordance with **no TUI counterpart** — the same reverse-direction asymmetry diffs.md §10 Q10
+recorded for the **diff panel**, and the same reason: `ALL_TUI_AFFORDANCES` enumerates *TUI*
+affordances the web client lacks, not the converse, so neither belongs in `PORTED` or
+`NOT_PORTED` and the counts above are unchanged by this item (subagents contributed **zero** rows
+and zero `*Deferrals.ts` tables). Whether the TUI should gain a child affordance at all is open —
+subagents.md §13 Q7, which rules the omission deliberate for diffs.md §10 Q10's reason: the TUI's
+value is a fast terminal transcript, and a session-switching card is a GUI affordance.
+
 The initial table, walked from tui-crate.md §5.3's command list, §5.5's deferral list, and
 §5.1/§5.2/§5.8's affordances.
 
