@@ -360,4 +360,68 @@
     border-radius: 999px;
     border: 2px solid var(--surface-page);
   }
+
+  /* -----------------------------------------------------------------------------------------
+     THE SEQ RAIL (plan §Signature item 1, U3). `ui/Transcript.tsx` draws the spine, the ticks,
+     the hover figures and the strata band's own box with semantic utilities alone; the two
+     things a utility cannot express — a keyframed animation and a repeating gradient — live
+     here, beside `[data-sanitize-flag]` and `.ansi-*`, which are in this layer for the same
+     reason. Both ride the tokens above, and both are named for what they ARE on the rail, not
+     for how they look.
+     ----------------------------------------------------------------------------------------- */
+
+  /* The in-flight tick (`[data-live="true"]`): the ONE place on the page that pulses, and the
+     plan's whole licence for `--heat` in the transcript — heat means happening. A halo that
+     breathes outward and fades, 2 s, so it reads as a heartbeat rather than a blink; nothing
+     scales, nothing moves, so a long-running turn is not a distraction in peripheral vision. */
+  .seq-tick-live {
+    background: var(--heat);
+    animation: seq-tick-glow 2s var(--ease) infinite;
+  }
+  @keyframes seq-tick-glow {
+    0%,
+    100% {
+      box-shadow: 0 0 0 0 color-mix(in srgb, var(--heat) 60%, transparent);
+    }
+    50% {
+      box-shadow: 0 0 0 4px color-mix(in srgb, var(--heat) 0%, transparent);
+    }
+  }
+
+  /* The strata band — what a `data-chat-kind="compacted"` row becomes (plan §Signature item 1:
+     "a compaction folds the covered segment into a pleated strata band, so history visibly
+     compresses instead of scrolling away"). Pleats are a repeating gradient of soft, slanted
+     hairlines over the inset well: no image, no SVG, and it re-tints itself in the light theme
+     because every colour in it is a token. The 300 ms fold plays once, when the row lands. */
+  .strata-band {
+    background-color: var(--surface-well);
+    background-image: repeating-linear-gradient(
+      100deg,
+      color-mix(in srgb, var(--rule-strong) 60%, transparent) 0 1px,
+      transparent 1px 7px
+    );
+    animation: strata-fold var(--dur-slow) var(--ease) 1;
+  }
+  @keyframes strata-fold {
+    from {
+      transform: scaleY(0.15);
+      opacity: 0;
+    }
+    to {
+      transform: scaleY(1);
+      opacity: 1;
+    }
+  }
+
+  /* Both signature animations off, not merely shortened — the same explicit treatment
+     `.ansi-blink` above already takes, and necessary for the live tick specifically: the global
+     `animation-duration: 0.01ms !important` rule does not touch iteration count, so an INFINITE
+     animation would keep repainting forever at 0.01 ms a cycle. The live tick stays solid heat
+     and the strata band stays a band: state is still legible, nothing moves. */
+  @media (prefers-reduced-motion: reduce) {
+    .seq-tick-live,
+    .strata-band {
+      animation: none;
+    }
+  }
 }

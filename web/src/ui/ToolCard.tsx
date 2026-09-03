@@ -40,14 +40,14 @@ import { eyebrowFor, formatDuration } from "./toolStats";
 
 /** subagents.md §10.1 items 1-2's status-dot vocabulary, on the child row a `task` card grows
  * once it has seen its own `ChildSpawned` -- the state-is-tint grammar's dot form (this file's
- * own header doc), semantic tokens only (`ui/README.md`): `running` pulses `--accent` (the same
+ * own header doc), semantic tokens only (`ui/README.md`): `running` pulses `--heat` (the same
  * breathing-opacity idiom `Transcript.tsx`'s `compacting` row already uses -- no glow, no
- * gradient), `completed` is `--good`, `failed` is `--bad`, and `aborted` -- "no in-flight
+ * gradient; the 2 s glow belongs to the seq rail's live tick alone), `completed` is `--good`, `failed` is `--bad`, and `aborted` -- "no in-flight
  * vocabulary beyond 'working'" is the ONE thing `ChildStatus` adds over `ChildOutcome`, but
  * `aborted` itself is honestly neither a success nor a failure -- gets the neutral `--muted`,
  * the same middle ground `skipped` already occupies in {@link STATE_SURFACE} above. */
 const CHILD_DOT: Record<ChildInfo["status"], string> = {
-  running: "animate-pulse bg-accent",
+  running: "animate-pulse bg-heat",
   completed: "bg-good",
   failed: "bg-bad",
   aborted: "bg-muted",
@@ -64,7 +64,7 @@ const CHILD_SHORT_ID_CHARS = 8;
  * 1px border in the same hue. `skipped` is the one neutral: "did not run" is not a failure and
  * not a success, so it keeps the plain raised card. */
 const STATE_SURFACE: Record<ToolCardModel["state"]["kind"], string> = {
-  running: "border-accent bg-tint-accent",
+  running: "border-heat bg-tint-heat",
   ok: "border-good bg-tint-good",
   failed: "border-bad bg-tint-bad",
   skipped: "border-rule bg-surface-card",
@@ -73,7 +73,7 @@ const STATE_SURFACE: Record<ToolCardModel["state"]["kind"], string> = {
 /** Right-side status text colour -- the same hue as the border, so the card reads as ONE state
  * from edge to label (mockups: `▶ running · 12 s` in accent, `✓ exit 0` in good). */
 const STATE_TEXT: Record<ToolCardModel["state"]["kind"], string> = {
-  running: "text-accent",
+  running: "text-heat",
   ok: "text-good",
   failed: "text-bad",
   skipped: "text-muted",
@@ -156,11 +156,11 @@ export function ToolCard({ card, onWatch }: ToolCardProps): ReactElement {
       className={`flex flex-col gap-2.5 rounded-card border p-4 ${STATE_SURFACE[state.kind]}`}
     >
       <div className="flex items-center justify-between gap-3">
-        <span className="font-label text-[12px] tracking-[0.09em] text-muted uppercase [font-feature-settings:'tnum']">
+        <span className="font-label text-[12px] tracking-[0.09em] text-muted uppercase tnum">
           {eyebrowFor(card.index, name ?? "")}
         </span>
         <span
-          className={`font-label text-[11px] tracking-[0.05em] uppercase [font-feature-settings:'tnum'] ${STATE_TEXT[state.kind]}`}
+          className={`font-label text-[11px] tracking-[0.05em] uppercase tnum ${STATE_TEXT[state.kind]}`}
         >
           {statusTextFor(card)}
         </span>
@@ -225,7 +225,10 @@ export function ToolCard({ card, onWatch }: ToolCardProps): ReactElement {
                     type="button"
                     data-child-status={child.status}
                     onClick={() => onWatch(child.session)}
-                    className="shrink-0 font-label text-[11px] text-accent underline-offset-2 hover:underline"
+                    // Steel: switching the transcript to the child is structure ("where"), not
+                    // activity -- and the global `:focus-visible` ring in `index.css` is what
+                    // makes it keyboard-visible; nothing here suppresses an outline.
+                    className="shrink-0 rounded-chip font-label text-[11px] text-steel underline-offset-2 hover:underline"
                   >
                     watch
                   </button>

@@ -24,6 +24,31 @@ import type { VcsStatus } from "../wire/generated/VcsStatus";
 // below except the census one, so they default to 0.
 // ---------------------------------------------------------------------------------------
 
+/** Every item now carries the seq rail's coordinate (U3, `ChatItem`'s own `seq` doc), and the
+ * shape assertions below all predate it: they assert what a projection PRODUCES -- kinds,
+ * fields, order, in-place resolution -- and each one would otherwise have to restate a
+ * coordinate it is not about. So they compare against seq-stripped copies, and the coordinate
+ * itself is asserted on its own terms in "the seq rail's coordinate" block at the end of this
+ * file, where a wrong seq fails one focused test instead of thirty diffuse ones.
+ *
+ * `delete` on a fresh shallow copy, not a destructuring rest: `ChatItem` is a union, and the
+ * copy is only ever handed to `toEqual`, so a `Record<string, unknown>` is the honest type for
+ * it -- narrowing it back to a seq-less `ChatItem` variant would be a type-level claim this
+ * helper does not need to make. */
+function bare(log: ChatLog): Record<string, unknown>[] {
+  return log.items().map((item) => {
+    const copy: Record<string, unknown> = { ...item };
+    delete copy.seq;
+    return copy;
+  });
+}
+
+/** Every item's `seq`, in transcript order -- `undefined` for the client-authored rows no
+ * journal event backs (a pending echo, a reducer's notice). */
+function seqs(log: ChatLog): (number | undefined)[] {
+  return log.items().map((item) => item.seq);
+}
+
 function step(turn: number, s: number): StepId {
   return { turn: turn as never, step: s };
 }
@@ -211,7 +236,7 @@ describe("ChatLog.pushEvent -- a canned turn burst", () => {
     log.pushEvent(userMessage("human", "hello", 1));
     log.pushEvent(assistantMessage(step(0, 0), "sure, let me check", [call("c1", "bash"), call("c2", "read")], "", 2));
 
-    expect(log.items()).toEqual([
+    expect(bare(log)).toEqual([
       { kind: "session_start", tools: 2 },
       { kind: "user", text: "hello", echo: "confirmed", images: [] },
       { kind: "assistant", thinking: "", text: "sure, let me check", images: [] },
@@ -241,7 +266,7 @@ describe("tool-card resolution", () => {
   it("test 3: a ToolResult for an undeclared call becomes a notice, not a dropped frame", () => {
     const log = new ChatLog();
     log.pushEvent(toolResult("ghost", step(0, 0), { status: "ok", content: [] }));
-    expect(log.items()).toEqual([{ kind: "notice", text: "tool result for undeclared call ghost" }]);
+    expect(bare(log)).toEqual([{ kind: "notice", text: "tool result for undeclared call ghost" }]);
   });
 
   it("test 4: failed and synthetic results render their message and reason", () => {
@@ -381,14 +406,14 @@ describe("notice dedup (Fix 2a: a still-provider-less daemon must not stack one 
     log.push({ kind: "notice", text: "no provider is configured" });
     log.push({ kind: "notice", text: "no provider is configured" });
     log.push({ kind: "notice", text: "no provider is configured" });
-    expect(log.items()).toEqual([{ kind: "notice", text: "no provider is configured" }]);
+    expect(bare(log)).toEqual([{ kind: "notice", text: "no provider is configured" }]);
   });
 
   it("a DIFFERENT notice text still appends normally", () => {
     const log = new ChatLog();
     log.push({ kind: "notice", text: "no provider is configured" });
     log.push({ kind: "notice", text: "still checking…" });
-    expect(log.items()).toEqual([
+    expect(bare(log)).toEqual([
       { kind: "notice", text: "no provider is configured" },
       { kind: "notice", text: "still checking…" },
     ]);
@@ -399,7 +424,7 @@ describe("notice dedup (Fix 2a: a still-provider-less daemon must not stack one 
     log.push({ kind: "notice", text: "no provider is configured" });
     log.push({ kind: "notice", text: "still checking…" });
     log.push({ kind: "notice", text: "no provider is configured" });
-    expect(log.items()).toEqual([
+    expect(bare(log)).toEqual([
       { kind: "notice", text: "no provider is configured" },
       { kind: "notice", text: "still checking…" },
       { kind: "notice", text: "no provider is configured" },
@@ -410,7 +435,7 @@ describe("notice dedup (Fix 2a: a still-provider-less daemon must not stack one 
     const log = new ChatLog();
     log.push({ kind: "notice", text: "same text" });
     log.push({ kind: "warning", text: "same text" });
-    expect(log.items()).toEqual([
+    expect(bare(log)).toEqual([
       { kind: "notice", text: "same text" },
       { kind: "warning", text: "same text" },
     ]);
@@ -422,7 +447,7 @@ describe("streaming", () => {
     const log = new ChatLog();
     log.pushEvent(requestStarted(step(0, 0), 0));
     log.pushEvent(streamDeltaToolArgs(step(0, 0), 1));
-    expect(log.items()).toEqual([{ kind: "streaming", step: step(0, 0), thinking: "", text: "" }]);
+    expect(bare(log)).toEqual([{ kind: "streaming", step: step(0, 0), thinking: "", text: "" }]);
   });
 
   it("test 6: RequestFailed removes the streaming item WHOLE and leaves a warning", () => {
@@ -431,7 +456,7 @@ describe("streaming", () => {
     log.pushEvent(streamDeltaText(step(0, 0), "partial", 1));
     log.pushEvent(requestFailed(step(0, 0), "timed out", 2));
 
-    expect(log.items()).toEqual([{ kind: "warning", text: "request failed: timed out" }]);
+    expect(bare(log)).toEqual([{ kind: "warning", text: "request failed: timed out" }]);
   });
 
   it("accumulates text and thinking deltas in place, growing the same item", () => {
@@ -439,7 +464,7 @@ describe("streaming", () => {
     log.pushEvent(streamDeltaThinking(step(0, 0), "hm", 0));
     log.pushEvent(streamDeltaText(step(0, 0), "he", 1));
     log.pushEvent(streamDeltaText(step(0, 0), "llo", 2));
-    expect(log.items()).toEqual([{ kind: "streaming", step: step(0, 0), thinking: "hm", text: "hello" }]);
+    expect(bare(log)).toEqual([{ kind: "streaming", step: step(0, 0), thinking: "hm", text: "hello" }]);
   });
 
   it("test 11: replay equivalence -- deltas plus the AssistantMessage equal the AssistantMessage alone", () => {
@@ -463,7 +488,7 @@ describe("echo reconciliation", () => {
     log.pushPendingEcho("same text");
     log.pushEvent(userMessage("human", "same text"));
 
-    expect(log.items()).toEqual([
+    expect(bare(log)).toEqual([
       { kind: "user", text: "same text", echo: "confirmed", images: [] },
       { kind: "user", text: "same text", echo: "pending", images: [] },
     ]);
@@ -475,7 +500,7 @@ describe("echo reconciliation", () => {
     log.pushPendingEcho("the steer line");
     log.pushEvent(userMessage("steer", "the steer line"));
 
-    expect(log.items()).toEqual([
+    expect(bare(log)).toEqual([
       { kind: "user", text: "running turn's own submit", echo: "pending", images: [] },
       { kind: "user", text: "the steer line", echo: "confirmed", images: [] },
     ]);
@@ -488,7 +513,7 @@ describe("echo reconciliation", () => {
     const found = log.failPendingEchoMatching("the steer line");
 
     expect(found).toBe(true);
-    expect(log.items()).toEqual([
+    expect(bare(log)).toEqual([
       { kind: "user", text: "running turn's own submit", echo: "pending", images: [] },
       { kind: "user", text: "the steer line", echo: "failed", images: [] },
     ]);
@@ -516,7 +541,7 @@ describe("echo reconciliation", () => {
     const log = new ChatLog();
     log.pushPendingEcho("mine");
     log.pushEvent(userMessage("human", "someone else's message"));
-    expect(log.items()).toEqual([
+    expect(bare(log)).toEqual([
       { kind: "user", text: "mine", echo: "pending", images: [] },
       { kind: "user", text: "someone else's message", echo: "confirmed", images: [] },
     ]);
@@ -528,7 +553,7 @@ describe("echo reconciliation", () => {
     log.pushEvent(requestStarted(step(0, 0), 0)); // index 1 -- will be removed
     log.pushEvent(requestFailed(step(0, 0), "boom", 1)); // removes index 1, adds a warning at 1
     log.pushEvent(userMessage("human", "echo", 2)); // must still resolve index 0, not a stale index
-    expect(log.items()).toEqual([
+    expect(bare(log)).toEqual([
       { kind: "user", text: "echo", echo: "confirmed", images: [] },
       { kind: "warning", text: "request failed: boom" },
     ]);
@@ -591,7 +616,7 @@ describe("Shadow", () => {
     const log = new ChatLog();
     log.pushEvent(userMessage("human", "keep me", 0));
     log.pushEvent(shadow(1));
-    expect(log.items()).toEqual([
+    expect(bare(log)).toEqual([
       { kind: "user", text: "keep me", echo: "confirmed", images: [] },
       { kind: "compacted", cause: { cause: "pruning", nodes_pruned: 3 }, strategy: "prune" },
     ]);
@@ -677,7 +702,7 @@ describe("the compacting state (compaction.md §9.1 item 3, compaction-plan.md T
   it("a CompactionStarted with no matching terminator yields the compacting item", () => {
     const log = new ChatLog();
     log.pushEvent(compactionStarted(0));
-    expect(log.items()).toEqual([{ kind: "compacting" }]);
+    expect(bare(log)).toEqual([{ kind: "compacting" }]);
   });
 
   it("a later CompactionCompleted clears it, pushing nothing new of its own -- the Shadow already landed its own row", () => {
@@ -685,7 +710,7 @@ describe("the compacting state (compaction.md §9.1 item 3, compaction-plan.md T
     log.pushEvent(compactionStarted(0));
     log.pushEvent(shadowSummary(1200, 400, 1));
     log.pushEvent(compactionCompleted(1, 2));
-    expect(log.items()).toEqual([
+    expect(bare(log)).toEqual([
       { kind: "compacted", cause: { cause: "summary", model: "claude-x", tokens_before: 1200, tokens_after: 400 }, strategy: "summarize" },
     ]);
   });
@@ -694,7 +719,7 @@ describe("the compacting state (compaction.md §9.1 item 3, compaction-plan.md T
     const log = new ChatLog();
     log.pushEvent(compactionStarted(0));
     log.pushEvent(compactionRejected("net reclamation too small", 1));
-    expect(log.items()).toEqual([{ kind: "warning", text: "compaction rejected: net reclamation too small" }]);
+    expect(bare(log)).toEqual([{ kind: "warning", text: "compaction rejected: net reclamation too small" }]);
   });
 
   it("removeCompacting shifts pending-echo indices, mirroring removeStreaming's own porting hazard fix", () => {
@@ -726,7 +751,7 @@ describe("the compacted row's strategy field (compaction-plan.md Task 12)", () =
   it("a summary cause carries strategy 'summarize' and the tokens_before -> tokens_after delta", () => {
     const log = new ChatLog();
     log.pushEvent(shadowSummary(1200, 400, 0));
-    expect(log.items()[0]).toEqual({
+    expect(bare(log)[0]).toEqual({
       kind: "compacted",
       cause: { cause: "summary", model: "claude-x", tokens_before: 1200, tokens_after: 400 },
       strategy: "summarize",
@@ -767,7 +792,7 @@ describe("compaction pass grouping -- one compacted item per pass, not per Shado
     log.pushEvent(shadowPruning(9, 2));
     log.pushEvent(shadowPruning(9, 3));
     log.pushEvent(compactionCompleted(3, 4));
-    expect(log.items()).toEqual([{ kind: "compacted", cause: { cause: "pruning", nodes_pruned: 9 }, strategy: "prune" }]);
+    expect(bare(log)).toEqual([{ kind: "compacted", cause: { cause: "pruning", nodes_pruned: 9 }, strategy: "prune" }]);
   });
 
   it("a summarize pass folds to one item carrying the token delta", () => {
@@ -775,7 +800,7 @@ describe("compaction pass grouping -- one compacted item per pass, not per Shado
     log.pushEvent(compactionStarted(0, "summarize"));
     log.pushEvent(shadowSummary(1200, 400, 1));
     log.pushEvent(compactionCompleted(1, 2));
-    expect(log.items()).toEqual([
+    expect(bare(log)).toEqual([
       { kind: "compacted", cause: { cause: "summary", model: "claude-x", tokens_before: 1200, tokens_after: 400 }, strategy: "summarize" },
     ]);
   });
@@ -791,7 +816,7 @@ describe("compaction pass grouping -- one compacted item per pass, not per Shado
     log.pushEvent(shadowPruning(5, 5));
     log.pushEvent(compactionCompleted(5, 6));
 
-    expect(log.items()).toEqual([
+    expect(bare(log)).toEqual([
       { kind: "compacted", cause: { cause: "pruning", nodes_pruned: 3 }, strategy: "prune" },
       { kind: "compacted", cause: { cause: "pruning", nodes_pruned: 5 }, strategy: "prune" },
     ]);
@@ -801,7 +826,7 @@ describe("compaction pass grouping -- one compacted item per pass, not per Shado
     const log = new ChatLog();
     log.pushEvent(shadowOversizedOutput(0));
     log.pushEvent(shadowOversizedOutput(1));
-    expect(log.items()).toEqual([
+    expect(bare(log)).toEqual([
       { kind: "compacted", cause: { cause: "oversized_output", path: "/tmp/evicted.txt", bytes: 5000, tokens: 900 }, strategy: null },
       { kind: "compacted", cause: { cause: "oversized_output", path: "/tmp/evicted.txt", bytes: 5000, tokens: 900 }, strategy: null },
     ]);
@@ -813,7 +838,7 @@ describe("compaction pass grouping -- one compacted item per pass, not per Shado
     log.pushEvent(shadowPruning(2, 1));
     log.pushEvent(shadowOversizedOutput(2));
     log.pushEvent(compactionCompleted(2, 3));
-    expect(log.items()).toEqual([
+    expect(bare(log)).toEqual([
       { kind: "compacted", cause: { cause: "pruning", nodes_pruned: 2 }, strategy: "prune" },
       { kind: "compacted", cause: { cause: "oversized_output", path: "/tmp/evicted.txt", bytes: 5000, tokens: 900 }, strategy: null },
     ]);
@@ -824,15 +849,15 @@ describe("hidden journal events", () => {
   it("a TurnEnded with reason Completed is silent; a non-Completed reason renders a turn_note", () => {
     const log = new ChatLog();
     log.pushEvent(turnEnded(0, "completed", 0));
-    expect(log.items()).toEqual([]);
+    expect(bare(log)).toEqual([]);
     log.pushEvent(turnEnded(0, "aborted", 1));
-    expect(log.items()).toEqual([{ kind: "turn_note", turn: 0, reason: "aborted" }]);
+    expect(bare(log)).toEqual([{ kind: "turn_note", turn: 0, reason: "aborted" }]);
   });
 
   it("Metric and other bookkeeping kinds are hidden entirely", () => {
     const log = new ChatLog();
     log.pushEvent(metric());
-    expect(log.items()).toEqual([]);
+    expect(bare(log)).toEqual([]);
   });
 });
 
@@ -876,7 +901,7 @@ describe("WorkspaceSnapshotted projection (Task 11, diffs.md §3.2/§6.1 item 1)
     log.pushEvent(workspaceSnapshotted(2, captured, []));
 
     expect(log.length()).toBe(1);
-    expect(log.items()).toEqual([
+    expect(bare(log)).toEqual([
       {
         kind: "workspace_snapshotted",
         turn: 2,
@@ -908,7 +933,7 @@ describe("WorkspaceSnapshotted projection (Task 11, diffs.md §3.2/§6.1 item 1)
   it("a non-Captured status carries files: [] with a zero aggregate, and is still a present item", () => {
     const log = new ChatLog();
     log.pushEvent(workspaceSnapshotted(5, { status: "no_repository" }));
-    expect(log.items()).toEqual([
+    expect(bare(log)).toEqual([
       {
         kind: "workspace_snapshotted",
         turn: 5,
@@ -1068,7 +1093,7 @@ describe("child_spawned / child_settled -- the task tool card's child row (subag
   it("a call matching no tool card degrades to a standalone notice, not a throw (subagents.md §13 Q10)", () => {
     const log = new ChatLog();
     expect(() => log.pushEvent(childSpawned("ghost", "s-child-1"))).not.toThrow();
-    expect(log.items()).toEqual([{ kind: "notice", text: "child s-child-1 spawned by an unrecorded call ghost" }]);
+    expect(bare(log)).toEqual([{ kind: "notice", text: "child s-child-1 spawned by an unrecorded call ghost" }]);
   });
 
   it.each(["completed", "failed", "aborted"] as const)(
@@ -1099,7 +1124,7 @@ describe("child_spawned / child_settled -- the task tool card's child row (subag
   it("child_settled with no matching card is a defensive no-op, not a throw", () => {
     const log = new ChatLog();
     expect(() => log.pushEvent(childSettled("s-ghost", "completed"))).not.toThrow();
-    expect(log.items()).toEqual([]);
+    expect(bare(log)).toEqual([]);
   });
 
   it("a task call with no ChildSpawned yet carries child: null -- the row appears only once spawned", () => {
@@ -1187,7 +1212,7 @@ describe("the watermark (Task 16, spec §4.6)", () => {
     // seq 3 arriving after seq 6 was already applied -- strictly less than the watermark, still
     // dropped (the rule is "`seq` must be greater than the watermark," not merely "not equal").
     log.pushEvent(userMessage("human", "should not appear", 3));
-    expect(log.items()).toEqual([{ kind: "session_start", tools: 0 }, { kind: "user", text: "later", echo: "confirmed", images: [] }]);
+    expect(bare(log)).toEqual([{ kind: "session_start", tools: 0 }, { kind: "user", text: "later", echo: "confirmed", images: [] }]);
   });
 
   it("test: applying the whole event log twice yields one transcript, item for item", () => {
@@ -1219,5 +1244,106 @@ describe("the watermark (Task 16, spec §4.6)", () => {
     log.pushEvent(userMessage("human", "one", 1));
     log.pushEvent(userMessage("human", "two", 2));
     expect(log.items().map((i) => (i.kind === "user" ? i.text : i.kind))).toEqual(["session_start", "one", "two"]);
+  });
+});
+
+// ---------------------------------------------------------------------------------------
+// The seq rail's coordinate (U3, docs/plans/ui-product-pass.md §Signature item 1) -- the field
+// `ui/Transcript.tsx` renders as `data-seq` and as the tick's hover figure. Asserted here rather
+// than in the shape tests above (see `bare`'s own doc): what matters is WHICH event's coordinate
+// each row ends up with, and the rule -- "the event that put the item there, never a later one
+// that only updated it in place" -- is what keeps the rail monotone against its own reading
+// order.
+// ---------------------------------------------------------------------------------------
+
+describe("the seq rail's coordinate (U3)", () => {
+  it("stamps each item with the seq of the event that produced it, in transcript order", () => {
+    const log = new ChatLog();
+    log.pushEvent(preamble(1, 4));
+    log.pushEvent(userMessage("human", "hello", 5));
+    log.pushEvent(assistantMessage(step(0, 0), "sure", [call("c1", "bash")], "", 6));
+
+    // session_start, user, assistant, tool card -- the card is declared BY the assistant
+    // message, so it honestly shares that event's coordinate rather than inventing one.
+    expect(seqs(log)).toEqual([4, 5, 6, 6]);
+  });
+
+  it("is monotone non-decreasing down the transcript, which is the whole point of a rail", () => {
+    const log = new ChatLog();
+    log.pushEvent(preamble(0, 0));
+    log.pushEvent(requestStarted(step(0, 0), 1));
+    log.pushEvent(streamDeltaText(step(0, 0), "par", 2));
+    log.pushEvent(assistantMessage(step(0, 0), "partial then whole", [call("c1", "bash")], "", 3));
+    log.pushEvent(toolResult("c1", step(0, 0), { status: "ok", content: [{ type: "text", text: "done" }] }, 4));
+
+    const observed = seqs(log).map((s) => s ?? -1);
+    expect(observed).toEqual([...observed].sort((a, b) => a - b));
+  });
+
+  it("an item this client authored carries no coordinate at all -- absent, never a fabricated 0", () => {
+    const log = new ChatLog();
+    log.pushPendingEcho("typed but not yet sent");
+    log.push({ kind: "notice", text: "not connected" });
+
+    expect(seqs(log)).toEqual([undefined, undefined]);
+    // Absent, not present-and-undefined-by-accident: `data-seq={item.seq}` must emit no
+    // attribute for these rows (`ui/Transcript.tsx`), and a `0` would claim the Preamble's own
+    // coordinate for a row the log has never seen.
+    expect(log.items().map((i) => i.seq === undefined)).toEqual([true, true]);
+  });
+
+  it("a confirmed local echo adopts the UserMessage's seq -- the one restamp", () => {
+    const log = new ChatLog();
+    log.pushPendingEcho("hello");
+    expect(seqs(log)).toEqual([undefined]);
+
+    log.pushEvent(userMessage("human", "hello", 7));
+    expect(seqs(log)).toEqual([7]);
+  });
+
+  it("a streamed reply keeps the coordinate where it BEGAN, not where the AssistantMessage landed", () => {
+    const log = new ChatLog();
+    log.pushEvent(requestStarted(step(0, 0), 2));
+    log.pushEvent(streamDeltaText(step(0, 0), "hel", 3));
+    expect(seqs(log)).toEqual([2]);
+
+    log.pushEvent(assistantMessage(step(0, 0), "hello", [], "", 9));
+    // Still 2: the row's position was created at 2, and the transcript never moved it.
+    expect(seqs(log)).toEqual([2]);
+  });
+
+  it("resolving a tool card in place never restamps it", () => {
+    const log = new ChatLog();
+    log.pushEvent(assistantMessage(step(0, 0), "", [call("c1", "bash")], "", 1));
+    log.pushEvent(toolResult("c1", step(0, 0), { status: "ok", content: [{ type: "text", text: "ok" }] }, 8));
+
+    expect(seqs(log)).toEqual([1]);
+    expect(log.items()[0]).toMatchObject({ kind: "tool", card: { state: { kind: "ok" } } });
+  });
+
+  it("a folded compaction pass keeps its first shadow's coordinate across every later shadow", () => {
+    const log = new ChatLog();
+    log.pushEvent(compactionStarted(1));
+    log.pushEvent(shadow(2));
+    log.pushEvent(shadow(3));
+    log.pushEvent(shadow(4));
+    log.pushEvent(compactionCompleted(4, 5));
+
+    // One band, at the coordinate the fold started -- not three rows, and not slid forward to 4.
+    expect(log.items()).toHaveLength(1);
+    expect(seqs(log)).toEqual([2]);
+  });
+
+  it("survives the watermark: a re-delivered event neither duplicates a row nor changes its coordinate", () => {
+    const log = new ChatLog();
+    log.pushEvent(preamble(0, 3));
+    log.pushEvent(userMessage("human", "hello", 4));
+    const before = seqs(log);
+
+    log.pushEvent(preamble(0, 3));
+    log.pushEvent(userMessage("human", "hello", 4));
+
+    expect(seqs(log)).toEqual(before);
+    expect(seqs(log)).toEqual([3, 4]);
   });
 });

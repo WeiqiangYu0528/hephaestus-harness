@@ -159,7 +159,45 @@ export type EchoState = "confirmed" | "pending" | "failed";
 // territory) for a failed ordinary request.
 // ---------------------------------------------------------------------------------------
 
-export type ChatItem =
+/** THE SEQ RAIL'S COORDINATE (docs/plans/ui-product-pass.md §Signature item 1, U3): every item
+ * the transcript draws is a tick on a vertical spine, and `seq` is what the tick actually MEANS
+ * -- the `Seq` of the journal event this item was projected from, the same log-wide sequence
+ * number `EventLog::append` minted server-side. Not a display string and not an ordinal this
+ * module invents: `ui/Transcript.tsx` renders it as `data-seq` and (on hover) as the tick's own
+ * mono figure, and it is the one field that makes the rail an honest picture of the event log
+ * rather than a decorative gutter.
+ *
+ * ABSENT (the property omitted, never a fabricated `0`) for the items this CLIENT authors, which
+ * no journal event backs: a local echo before its confirming `UserMessage` lands
+ * ({@link ChatLog.pushPendingEcho}), and every `notice`/`warning`/`error` `runtime/reducer.ts`
+ * pushes for a request outcome. Absence -- rather than the `null` `durationMs`/`exitCode` use --
+ * is deliberate here: those two are always-present fields of a card that exists either way,
+ * whereas "this row is not in the log" is the same "absence, not a fourth enum member" shape
+ * `runtime/diffs.ts` already established, and it is what lets `data-seq={item.seq}` simply not
+ * emit the attribute (React drops an `undefined` prop) instead of printing a lie.
+ *
+ * WHICH event, when several touch one item: the one that PUT THE ITEM THERE -- the earliest
+ * event that owns the row's position. A streamed assistant reply keeps the `seq` of the
+ * `RequestStarted`/first delta that opened its streaming item, not the later `AssistantMessage`
+ * that fills it in; a compaction pass's folded `compacted` row keeps its first foldable
+ * `Shadow`'s. In-place resolution (a tool card flipping to `ok`, a child dot settling, an echo
+ * failing) never moves an item, so it never restamps one either. That is what keeps the rail
+ * MONOTONE top to bottom -- a rail whose numbers ran backwards against its own reading order
+ * would be worse than no rail. The one exception is a local echo being confirmed
+ * ({@link ChatLog.confirmOrPushUser}): the row stops being client-authored and becomes the
+ * `UserMessage` itself, so it takes that event's coordinate rather than staying blank. */
+type Stamped<T> = T extends unknown ? T & { readonly seq?: Seq | undefined } : never;
+
+/** A `ChatItem` as a CALLER writes one -- the same fourteen variants, minus the `seq`
+ * {@link ChatLog.push} stamps on it from whichever event is being projected. Distributive (the
+ * `T extends unknown` in {@link Stamped} and here), so each variant keeps its own discriminated
+ * shape rather than collapsing into one wide object; derived FROM `ChatItem`, so a fifteenth
+ * variant is still a compile error at every construction site. This is what lets
+ * `runtime/reducer.ts` keep writing `chat.push({ kind: "notice", text })` unchanged: an item this
+ * client authors has no seq to supply, and `push` stamps `undefined` for it. */
+export type UnstampedChatItem = ChatItem extends infer T ? (T extends ChatItem ? Omit<T, "seq"> : never) : never;
+
+export type ChatItem = Stamped<
   | { readonly kind: "user"; readonly text: string; readonly echo: EchoState; readonly images: readonly ChatImage[] }
   | {
       readonly kind: "origin_note";
@@ -239,7 +277,8 @@ export type ChatItem =
       readonly status: McpStatus;
       readonly definitionChanged: boolean;
       readonly toolNames: readonly string[];
-    };
+    }
+>;
 
 /** `WorkspaceSnapshotted.files` -> one `+A -R` pair (diffs.md §6.1 item 1's "N files changed,
  * +A -R" row). A binary file's `added`/`removed` is `None` on the wire (`FileChange`'s own doc:
@@ -510,6 +549,16 @@ export class ChatLog {
    * (`../t3code/packages/client-runtime/src/state/threads.ts:342`). */
   private highWaterSeq: Seq | null = null;
 
+  /** The `Seq` of the event {@link ChatLog.pushEvent} is CURRENTLY projecting, `undefined` at
+   * every other moment -- so a `push` from a projection arm is stamped with that event's own
+   * coordinate (the seq rail's tick, see `ChatItem`'s own `seq` doc) and a `push` from
+   * `runtime/reducer.ts`, which happens outside any `pushEvent` call, is honestly stamped with
+   * nothing. Held as a field rather than threaded through `applySurface`/`applyJournal` and
+   * every `push` call site: the alternative is an extra argument on roughly forty construction
+   * sites for a fact that is constant for the whole duration of one event's projection, and
+   * `pushEvent`'s own `finally` below is what guarantees it cannot leak past that duration. */
+  private currentSeq: Seq | undefined = undefined;
+
   /** The turn this card's index counter is currently scoped to, `null` before any tool call has
    * ever been dispatched -- part of the per-turn index (stat-line eyebrow): `nextToolIndex`
    * resets to 1 the moment a call is declared for a DIFFERENT turn than the last one that had
@@ -578,13 +627,23 @@ export class ChatLog {
    * of (spec §5.4), and every other kind already has its own in-place resolution mechanism
    * (tool-card resolution, streaming growth, echo reconciliation) that a blanket tail-dedup
    * would only get in the way of. A DIFFERENT text always appends normally, even at the tail
-   * -- this is exact-text dedup, never kind-based throttling. */
-  push(item: ChatItem): void {
+   * -- this is exact-text dedup, never kind-based throttling.
+   *
+   * Stamps the seq rail's coordinate (U3): whatever event is being projected right now
+   * ({@link ChatLog.currentSeq}), or nothing at all for an item this client authored. Callers
+   * pass an {@link UnstampedChatItem} and never supply a seq themselves -- there is exactly one
+   * place in this class that decides what an item's coordinate is, and this is it. */
+  push(item: UnstampedChatItem): void {
     const last = this.itemsArr[this.itemsArr.length - 1];
     if (item.kind === "notice" && last?.kind === "notice" && last.text === item.text) {
       return;
     }
-    this.itemsArr.push(item);
+    // The assertion is the seam between `UnstampedChatItem` and `ChatItem`: TypeScript cannot
+    // see that `Omit<T, "seq"> & { seq }` is `T` again for a UNION `T` (it widens the spread of
+    // a union to the union of its properties), so the reconstruction is asserted rather than
+    // inferred. Nothing is loosened by it -- `UnstampedChatItem` is derived from `ChatItem`, so
+    // a wrong `kind` or a missing field still fails at the call site, one line up.
+    this.itemsArr.push({ ...item, seq: this.currentSeq } as ChatItem);
   }
 
   /** INSTANT LOCAL ECHO (spec §5.3c): append `text` as a pending user item, shown immediately
@@ -596,6 +655,9 @@ export class ChatLog {
    * submit can consume it, so this is an ATTACHMENT MARKER, not a guess pending confirmation. */
   pushPendingEcho(text: string, images: readonly ChatImage[] = []): void {
     this.pendingEchoes.push(this.itemsArr.length);
+    // No `seq`: nothing has been appended to the log yet -- the whole point of an instant local
+    // echo is that it is on screen BEFORE the frame that will produce its `UserMessage` leaves
+    // (`ChatItem`'s own `seq` doc). Its tick is drawn hollow until the confirmation arrives.
     this.itemsArr.push({ kind: "user", text, echo: "pending", images });
   }
 
@@ -692,7 +754,11 @@ export class ChatLog {
     }
     const [index] = this.pendingEchoes.splice(position, 1);
     if (index !== undefined) {
-      this.itemsArr[index] = { kind: "user", text, echo: "confirmed", images };
+      // THE ONE RESTAMP (`ChatItem`'s own `seq` doc): every other in-place update keeps the
+      // coordinate the row already had, but this row stops being client-authored at this exact
+      // moment -- it becomes the `UserMessage` now confirming it -- so it takes that event's
+      // seq rather than staying blank on the rail.
+      this.itemsArr[index] = { kind: "user", text, echo: "confirmed", images, seq: this.currentSeq };
     }
   }
 
@@ -869,10 +935,19 @@ export class ChatLog {
       return;
     }
     this.highWaterSeq = event.seq;
-    if ("surface" in event.body) {
-      this.applySurface(event.body.surface, event.at);
-    } else {
-      this.applyJournal(event.body.journal, event.at);
+    // The seq rail's coordinate, in scope for exactly as long as this one event is being
+    // projected -- `finally`, not a trailing assignment, so a throwing arm (`assertNever`'s own
+    // `throw`, on a variant this build does not know) cannot leave a stale seq to be stamped
+    // onto a LATER client-authored notice.
+    this.currentSeq = event.seq;
+    try {
+      if ("surface" in event.body) {
+        this.applySurface(event.body.surface, event.at);
+      } else {
+        this.applyJournal(event.body.journal, event.at);
+      }
+    } finally {
+      this.currentSeq = undefined;
     }
   }
 
@@ -899,11 +974,16 @@ export class ChatLog {
         const images = imagesOf(surface.content);
         const streaming = this.findStreaming(surface.step);
         if (thinking.length > 0 || text.length > 0 || images.length > 0) {
-          const item: ChatItem = { kind: "assistant", thinking, text, images };
           if (streaming !== undefined) {
-            this.itemsArr[streaming] = item;
+            // Filled in where the streaming item already sat, KEEPING that item's own seq (see
+            // `ChatItem`'s `seq` doc): the row's position was created by the `RequestStarted` or
+            // first `StreamDelta` that opened it, and the rail's ticks have to read in the same
+            // order as the transcript itself. The reply's tick therefore marks where the reply
+            // BEGAN in the log, not where it finished -- which is also the coordinate a reader
+            // scrolling back would use to find it.
+            this.itemsArr[streaming] = { kind: "assistant", thinking, text, images, seq: this.itemsArr[streaming]?.seq };
           } else {
-            this.push(item);
+            this.push({ kind: "assistant", thinking, text, images });
           }
         } else if (streaming !== undefined) {
           // A call-only message never yields an empty Assistant item; a leftover streaming
@@ -967,7 +1047,11 @@ export class ChatLog {
         if (this.compactionPassOpen && foldable) {
           const openItem = this.openCompactedIndex !== null ? this.itemsArr[this.openCompactedIndex] : undefined;
           if (this.openCompactedIndex !== null && openItem?.kind === "compacted") {
-            this.itemsArr[this.openCompactedIndex] = { kind: "compacted", cause, strategy: strategyOf(cause) };
+            // Overwritten in place, keeping the FIRST foldable shadow's seq (`ChatItem`'s own
+            // `seq` doc): one pass is one strata band, and the band sits at the coordinate where
+            // the fold started -- restamping it to the pass's last shadow would slide the rail's
+            // number forward under a row that never moved.
+            this.itemsArr[this.openCompactedIndex] = { kind: "compacted", cause, strategy: strategyOf(cause), seq: openItem.seq };
           } else {
             this.push({ kind: "compacted", cause, strategy: strategyOf(cause) });
             this.openCompactedIndex = this.itemsArr.length - 1;

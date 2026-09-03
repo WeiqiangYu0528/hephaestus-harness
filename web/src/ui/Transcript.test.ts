@@ -9,12 +9,18 @@
 // the human wording that replaced it -- verbatim against `crates/tui/src/render.rs`'s
 // `shadow_cause_detail_uses_human_wording_not_log_jargon` test, so a wording change on either
 // side without the other is a defect, not a style choice.
+import type { ReactNode } from "react";
+import { isValidElement } from "react";
 import { describe, expect, it } from "vitest";
 
-import { causeText, mcpDefinitionChangedText, mcpStatusText, skillNoteLabel } from "./Transcript";
+import type { DiffRenderContext, ImageRenderContext } from "./Transcript";
+import { Transcript, causeText, isInFlight, mcpDefinitionChangedText, mcpStatusText, skillNoteLabel } from "./Transcript";
+import type { ChatItem } from "../runtime/store";
 import { sanitize } from "../runtime/store";
 import type { McpStatus } from "../wire/generated/McpStatus";
+import type { Seq } from "../wire/generated/Seq";
 import type { ShadowCause } from "../wire/generated/ShadowCause";
+import type { ToolCallId } from "../wire/generated/ToolCallId";
 
 describe("causeText -- human wording, no log jargon (compaction.md §9.1 item 4, defect fix 2026-09-02)", () => {
   it("a pruning cause names the tool-output count in plain words, plural by default", () => {
@@ -160,5 +166,125 @@ describe("mcpDefinitionChangedText -- the mcp_server_observed row's second line 
   it("the sanitizer fires on a bidi override (U+202E) inside a tool name", () => {
     const { flags } = sanitize(mcpDefinitionChangedText(["search‮gpj.exe"]), "strict");
     expect(flags.bidi).toBe(true);
+  });
+});
+
+// ---------------------------------------------------------------------------------------
+// THE SEQ RAIL (U3, docs/plans/ui-product-pass.md §Signature item 1). Two halves, tested two
+// ways: `isInFlight` is a total, pure predicate over `ChatItem` and is asserted directly, like
+// `causeText` above; the rail's MARKUP is asserted by calling `Transcript` as a plain function
+// and walking the element tree it returns -- the technique `ToolCard.test.ts` established for
+// this codebase (no jsdom, no renderer, Global Constraint 13 / `vitest.config.ts`'s
+// `environment: "node"` ruling). `Transcript` itself invokes no hooks (`SkillOriginNote`'s
+// `useState` lives inside a nested COMPONENT, referenced as an element and never called here),
+// so calling it directly is legitimate rather than a trick.
+// ---------------------------------------------------------------------------------------
+
+/** Every element under `node` whose props carry `attr`, depth-first -- `ToolCard.test.ts`'s own
+ * `findByAttr`, widened from "the first" to "all of them" because the rail's whole point is one
+ * tick PER ITEM. Nested function components (`ToolCard`, `DiffPanel`, `SkillOriginNote`) are
+ * left as unexpanded elements: the rail is drawn by `Transcript` itself, above them. */
+function collectByAttr(node: ReactNode, attr: string): Record<string, unknown>[] {
+  if (node === null || node === undefined || typeof node === "boolean" || typeof node === "string" || typeof node === "number") {
+    return [];
+  }
+  if (Array.isArray(node)) {
+    return (node as readonly ReactNode[]).flatMap((child) => collectByAttr(child, attr));
+  }
+  if (isValidElement(node)) {
+    const props = node.props as Record<string, unknown>;
+    const here = attr in props ? [props] : [];
+    return [...here, ...collectByAttr(props.children as ReactNode, attr)];
+  }
+  return [];
+}
+
+const NO_IMAGES: ImageRenderContext = { served: false, getObjectUrl: () => undefined };
+const NO_DIFFS: DiffRenderContext = { diffFor: () => undefined, onFetchDiff: () => undefined };
+
+function rows(items: readonly ChatItem[]): Record<string, unknown>[] {
+  const tree = Transcript({ items, imageContext: NO_IMAGES, diffContext: NO_DIFFS, onWatch: () => undefined });
+  return collectByAttr(tree, "data-seq");
+}
+
+type ToolItem = Extract<ChatItem, { kind: "tool" }>;
+
+const runningCard = (seq?: number): ToolItem => ({
+  kind: "tool",
+  seq: seq as Seq | undefined,
+  card: {
+    call: "c1" as ToolCallId,
+    name: "bash",
+    summary: "ls",
+    state: { kind: "running" },
+    index: 1,
+    durationMs: null,
+    exitCode: null,
+    child: null,
+  },
+});
+
+describe("isInFlight -- which tick glows (U3)", () => {
+  it("is true for exactly the three states the log itself calls unfinished", () => {
+    expect(isInFlight({ kind: "streaming", step: { turn: 0 as never, step: 0 }, thinking: "", text: "" })).toBe(true);
+    expect(isInFlight({ kind: "compacting" })).toBe(true);
+    expect(isInFlight(runningCard())).toBe(true);
+  });
+
+  it("is false once a tool card has resolved, in every terminal state", () => {
+    const resolved = (state: ToolItem["card"]["state"]): ToolItem => {
+      const base = runningCard(1);
+      return { ...base, card: { ...base.card, state } };
+    };
+    expect(isInFlight(resolved({ kind: "ok", preview: ["done"] }))).toBe(false);
+    expect(isInFlight(resolved({ kind: "failed", message: "boom" }))).toBe(false);
+    expect(isInFlight(resolved({ kind: "skipped", reason: "denied", message: "no" }))).toBe(false);
+  });
+
+  it("is false for a pending local echo -- unresolved is not the same fact as happening", () => {
+    expect(isInFlight({ kind: "user", text: "typed", echo: "pending", images: [] })).toBe(false);
+  });
+
+  it("is false for settled rows, including the compaction that has already landed", () => {
+    expect(isInFlight({ kind: "assistant", thinking: "", text: "hi", images: [] })).toBe(false);
+    expect(isInFlight({ kind: "session_start", tools: 3 })).toBe(false);
+    expect(isInFlight({ kind: "compacted", cause: { cause: "pruning", nodes_pruned: 2 }, strategy: "prune" })).toBe(false);
+    expect(isInFlight({ kind: "notice", text: "not connected" })).toBe(false);
+  });
+});
+
+describe("the seq rail's markup (U3)", () => {
+  it("draws exactly one tick row per item, in order", () => {
+    const items: ChatItem[] = [
+      { kind: "session_start", tools: 2, seq: 4 as Seq },
+      { kind: "user", text: "hello", echo: "confirmed", images: [], seq: 5 as Seq },
+      runningCard(6),
+    ];
+    expect(rows(items)).toHaveLength(3);
+    expect(rows(items).map((r) => r["data-seq"])).toEqual([4, 5, 6]);
+  });
+
+  it("omits data-seq entirely for a row no journal event backs -- absence, never a fabricated 0", () => {
+    const [row] = rows([{ kind: "user", text: "typed", echo: "pending", images: [] }]);
+    expect(row?.["data-seq"]).toBeUndefined();
+  });
+
+  it("marks only the in-flight row data-live, and leaves every settled row without the attribute", () => {
+    const items: ChatItem[] = [
+      { kind: "user", text: "hello", echo: "confirmed", images: [], seq: 1 as Seq },
+      runningCard(2),
+      { kind: "assistant", thinking: "", text: "done", images: [], seq: 3 as Seq },
+    ];
+    expect(rows(items).map((r) => r["data-live"])).toEqual([undefined, "true", undefined]);
+  });
+
+  it("keeps exactly one role=listitem per item -- the rail adds a wrapper, never a second item", () => {
+    const items: ChatItem[] = [
+      { kind: "session_start", tools: 0, seq: 0 as Seq },
+      { kind: "notice", text: "no provider is configured" },
+    ];
+    const tree = Transcript({ items, imageContext: NO_IMAGES, diffContext: NO_DIFFS, onWatch: () => undefined });
+    const listitems = collectByAttr(tree, "role").filter((props) => props.role === "listitem");
+    expect(listitems).toHaveLength(2);
   });
 });

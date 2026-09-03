@@ -145,7 +145,11 @@ describe("update", () => {
     expect(state.connection).toEqual({ type: "connecting" });
     expect(state.appliedCount).toBe(1);
     expect(state.seqHigh).toBe(3);
-    expect(state.chat.items()).toEqual([{ kind: "session_start", tools: 0 }]);
+    // `seq: 3` is the seq rail's coordinate (U3, `projection/chat.ts`'s `ChatItem.seq`): a row
+    // projected from an event carries that event's own seq -- here the `preambleEvent(3)` this
+    // case already names. Every OTHER chat assertion in this file is about a client-authored
+    // item (a pending echo, a notice, an error), which honestly carries no coordinate at all.
+    expect(state.chat.items()).toEqual([{ kind: "session_start", tools: 0, seq: 3 }]);
   });
 
   it("seqHigh only ever grows -- a lower seq arriving later does not regress it", () => {

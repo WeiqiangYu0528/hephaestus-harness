@@ -8,18 +8,25 @@
 // switch's residual `default` arm: a twelfth `ChatItem` kind is a TYPE ERROR on this object
 // literal, not merely an unreachable `assertNever` call.
 //
-// Done criterion (tui-crate-plan.md Task 11, ported): this component renders no `seq`, no
-// lane/slot coordinate, and no literal "origin" label -- `OriginNote` shows the origin's own
+// Done criterion (tui-crate-plan.md Task 11, ported), AMENDED by U3: this component renders no
+// lane/slot coordinate and no literal "origin" label -- `OriginNote` shows the origin's own
 // value (`"steer"`, `"follow_up"`, ...), which is what the reader needs, never the wire field
-// name that carries it.
+// name that carries it. The `seq` half of that criterion is deliberately lifted
+// (docs/plans/ui-product-pass.md §Signature item 1): the seq rail exists precisely BECAUSE this
+// client's transcript is an event log, and the number is now the thing that says so. It is
+// still never prose -- it is a `data-seq` attribute and a hover figure in the rail's own gutter,
+// outside every `[data-chat-kind]` element, so no reader (and no `innerText` assertion) meets a
+// bare integer in the middle of a sentence.
 //
-// Visual language (docs/plans/ui-redesign-plan.md T3, mockups
-// `docs/design/ui-redesign-mockups/*.dc.html`): a centered ~700px column; user turns are
-// right-aligned cards (raised in Claude Dark, outlined-unfilled in Classical -- the
-// `--surface-card` token carries that difference, not a conditional here); agent prose rides
-// `--font-body` with `text-align: var(--prose-align)`; thinking is a mono eyebrow over a muted
-// preview; system/meta rows are quiet mono micro-lines. Semantic utilities only -- no raw hex,
-// no forge/ember legacy classes (see `web/src/ui/README.md`).
+// Visual language (docs/plans/ui-product-pass.md, "The Ledger and the Forge"): a centered ~700px
+// column hanging off THE SEQ RAIL -- a spine at the column's left edge where every item is a
+// tick at its own journal coordinate, the in-flight tick alone carrying `data-live="true"` and
+// the rail's 2 s heat glow. Heat is rationed to that tick and to a running tool card; steel carries
+// the rail itself, its figures and every idle affordance (`web/src/ui/README.md`'s heat/steel
+// rule, binding). User turns are right-aligned raised cards; agent prose rides `--font-body`
+// with `text-align: var(--prose-align)`; thinking is a mono eyebrow over a muted preview;
+// system/meta rows are quiet mono micro-lines; a compaction is the strata band. Semantic
+// utilities only -- no raw hex, no forge/ember legacy classes (see `web/src/ui/README.md`).
 import type { ReactElement } from "react";
 import { useState } from "react";
 
@@ -95,9 +102,16 @@ const EYEBROW = "font-label text-[11px] tracking-[0.05em] uppercase text-muted";
  * Classical -- the `--prose-align` token carries the difference (plan §Architecture). */
 const PROSE = "font-body text-[15px] leading-[1.7] text-body [text-align:var(--prose-align)]";
 
-/** Quiet mono meta rows (session_start / compacted / turn_note): system facts, not speech --
- * tabular figures so counts read as figures (plan §Design grammar). */
-const META = "font-label text-[12px] text-muted [font-feature-settings:'tnum']";
+/** Quiet mono meta rows (session_start / turn_note / mcp): system facts, not speech -- tabular
+ * figures (`tnum`, the named utility U1 added for exactly this) so counts read as figures. */
+const META = "font-label text-[12px] text-muted tnum";
+
+/** The strata band's own sentence -- NOT `META`. A compaction row is a signature element, not a
+ * quiet fact: it sits on the pleated `--surface-well` band, where muted ink would fall under
+ * 4.5:1 in both themes, and what it says (how many outputs went, which model summarized them,
+ * the token delta) is the one line a reader scrolling back actually needs. Body ink, mono face,
+ * tabular figures. */
+const STRATA_TEXT = "font-label text-[12px] text-body tnum";
 
 /** What `Transcript` needs to decide, per image, whether to render a real `<img>` or the
  * inert placeholder (gui.md §8 item 7, batch G2, extending Task 10/11's original placeholder-only
@@ -339,9 +353,15 @@ function SkillOriginNote({
         onClick={() => setExpanded((prev) => !prev)}
         aria-expanded={expanded}
         aria-label={`toggle ${label}`}
-        className={`${EYEBROW} cursor-pointer hover:text-body`}
+        className={`${EYEBROW} cursor-pointer rounded-chip hover:text-body`}
       >
-        {expanded ? "▾" : "▸"} {label}
+        {/* Steel, not heat: an expand/collapse control is an idle affordance -- "where/what",
+            the exact half of the rule `--steel` owns (`web/src/ui/README.md`). The focus ring is
+            the global `:focus-visible` outline in `index.css`; nothing here suppresses it. */}
+        <span aria-hidden="true" className="text-steel">
+          {expanded ? "▾" : "▸"}
+        </span>{" "}
+        {label}
       </button>
       {expanded ? (
         <div className="max-w-[76%] rounded-card border border-rule bg-surface-card px-4 py-2.5 text-[14px] leading-[1.6] text-muted italic">
@@ -354,8 +374,15 @@ function SkillOriginNote({
 }
 
 /** The thinking block shared by `assistant` and `streaming`: a mono `⌄ thought` eyebrow over a
- * muted, smaller preview (plan T3; the projection carries no thinking DURATION, so the mockups'
- * `thought for 12 s` renders here without the figure -- no data is invented). */
+ * muted, smaller preview.
+ *
+ * U3 asks for `⌄ thought for Ns` and this still renders `⌄ thought`, unchanged, for the reason
+ * the pre-U1 comment here already gave: NOTHING on the wire carries a thinking duration.
+ * `ChatItem`'s `assistant`/`streaming` variants hold `thinking` text and nothing else, and there
+ * is no per-block timestamp pair to subtract (unlike a tool card's, which has a real
+ * `ToolCallDispatched` -> `ToolResult` anchor). Printing a figure here would mean timing the
+ * client's own render, which is not what the label would be claiming. Same rule as
+ * `ToolCard.exitCode`: the label degrades to what is true rather than inventing the segment. */
 function ThinkingBlock({ text }: { readonly text: string }): ReactElement {
   return (
     <div className="flex flex-col gap-1">
@@ -443,7 +470,7 @@ function buildRenderers(context: ImageRenderContext, diffContext: DiffRenderCont
           // The streaming cursor: a plain accent block, breathing via opacity only -- the
           // state-is-tint grammar has no glow and no gradient (plan §Design grammar), and
           // `prefers-reduced-motion` collapses the pulse via index.css's global rule.
-          <span aria-hidden="true" className="inline-block h-[1em] w-2 animate-pulse rounded-[1px] bg-accent align-middle" />
+          <span aria-hidden="true" className="inline-block h-[1em] w-2 animate-pulse rounded-[1px] bg-heat align-middle" />
         )}
       </div>
     ),
@@ -470,8 +497,20 @@ function buildRenderers(context: ImageRenderContext, diffContext: DiffRenderCont
       // already says what happened in plain words, so a trailing "(prune)"/"(summarize)" was
       // log-vocabulary redundant with it) -- it stays a `data-strategy` attribute only, for a
       // test or a stylesheet to key off of.
-      <div role="listitem" data-chat-kind="compacted" data-strategy={item.strategy ?? "none"} className={META}>
-        context compacted — {sanitize(causeText(item.cause), "strict").text}
+      //
+      // U3 (plan §Signature item 1): this row IS the strata band -- the one place the transcript
+      // shows history compressing rather than scrolling away. The pleats and the 300 ms fold are
+      // `.strata-band` (`index.css`, beside the other things a utility cannot express); the box
+      // is ordinary utilities. Every word of the sentence, its `data-chat-kind` and its
+      // `data-strategy` are unchanged from the quiet row this replaces -- the band is a
+      // treatment, not a new message.
+      <div
+        role="listitem"
+        data-chat-kind="compacted"
+        data-strategy={item.strategy ?? "none"}
+        className="strata-band overflow-hidden rounded-chip border border-rule px-3 py-2"
+      >
+        <span className={STRATA_TEXT}>context compacted — {sanitize(causeText(item.cause), "strict").text}</span>
       </div>
     ),
     // compaction-plan.md Task 12 (compaction.md §9.1 item 3): the quiet, honest in-progress
@@ -484,7 +523,7 @@ function buildRenderers(context: ImageRenderContext, diffContext: DiffRenderCont
     // own `"compacting"` doc): this row says what is happening, not a generic busy indicator.
     compacting: () => (
       <div role="listitem" data-chat-kind="compacting" aria-busy="true" className={`${META} flex items-center gap-1.5`}>
-        <span aria-hidden="true" className="inline-block h-1.5 w-1.5 animate-pulse rounded-full bg-accent" />
+        <span aria-hidden="true" className="inline-block h-1.5 w-1.5 animate-pulse rounded-full bg-heat" />
         compacting context…
       </div>
     ),
@@ -506,14 +545,17 @@ function buildRenderers(context: ImageRenderContext, diffContext: DiffRenderCont
     // Constraint 20 names, so every one of those crosses the sanitizer at this render surface
     // before it ever reaches markup; `dangerouslySetInnerHTML` is never reached (Constraint 20's
     // ban, unconditionally true of this whole file). The second line renders only when
-    // `definitionChanged` is `true` (§2.7's re-ask evidence) -- `role="alert"` and `text-accent`
+    // `definitionChanged` is `true` (§2.7's re-ask evidence) -- `role="alert"` and the ⚠ glyph
     // match `warning`'s own treatment below, since a definition drift is exactly that: a fact
     // worth a person's attention, not a passive status line.
     mcp_server_observed: (item) => (
       <div role="listitem" data-chat-kind="mcp_server_observed" data-mcp-status={item.status.status} className={META}>
         <div>{sanitize(`${item.server}: ${mcpStatusText(item.status)}`, "strict").text}</div>
         {item.definitionChanged ? (
-          <div role="alert" className="text-accent">
+          <div role="alert" className="text-body">
+            <span aria-hidden="true" className="text-bad">
+              ⚠{" "}
+            </span>
             {sanitize(mcpDefinitionChangedText(item.toolNames), "strict").text}
           </div>
         ) : null}
@@ -529,13 +571,21 @@ function buildRenderers(context: ImageRenderContext, diffContext: DiffRenderCont
       // server-authored `error`/`detail` field -- "every error message" is one of Task 12's own
       // named `strict` surfaces, verbatim.
       <div role="listitem" data-chat-kind="warning" className="text-[14px] leading-relaxed">
-        <span role="alert" className="text-accent">
-          {/* `font-label` (the mono system stack, not the self-hosted display/body faces): a
-              glyph marker, not prose, and a system font never needs a network fetch for a
-              codepoint outside its base subset (T5 finding: Classical's self-hosted `Lora`
-              lazy-loads a `symbols` subset chunk for `⚠`/`✕`, which failed a real
-              `context.setOffline` window in `tests/e2e/reconnect.spec.ts`). */}
-          <span aria-hidden="true" className="font-label">
+        {/* Severity reads from the GLYPH and from how much of the line is coloured, never from
+            heat: `--heat` means "happening right now" and a warning is a fact that has already
+            happened (`web/src/ui/README.md`'s heat/steel rule, and U3's own "heat only on the
+            live tick and running tool state"). So a warning marks itself with a `--bad` ⚠ and
+            keeps its sentence in body ink; an `error` below takes `--bad` for the whole line.
+            One ladder, two rungs, no third accent invented for the middle. */}
+        <span role="alert" className="text-body">
+          {/* The glyph rides `--font-label`, whose stack ends in the platform mono
+              (`index.css`'s `@theme`) -- a marker, not prose, and one that must still draw when
+              a self-hosted face has not arrived. (The T5 incident that first motivated this:
+              the pre-U1 identity's self-hosted serif lazy-loaded a `symbols` subset chunk for
+              `⚠`/`✕`, which failed a real `context.setOffline` window in
+              `tests/e2e/reconnect.spec.ts`. That face is gone with that identity; the reason to
+              keep glyphs on a stack with real fallbacks is not.) */}
+          <span aria-hidden="true" className="font-label text-bad">
             ⚠{" "}
           </span>
           {sanitize(item.text, "strict").text}
@@ -571,21 +621,104 @@ export interface TranscriptProps {
   readonly onWatch: (session: SessionId) => void;
 }
 
+/** WHICH TICK IS LIVE (plan §Signature item 1: "the current/in-flight tick carries
+ * `data-live="true"` and glows"). Derived from the item ALONE -- no turn state is threaded in --
+ * because the three things that can honestly be called in flight are all visible in the
+ * projection itself: a `streaming` reply the server has not closed, the `compacting` placeholder
+ * between a `CompactionStarted` and its terminator, and a tool card still `running`. Each of
+ * those is cleared by an event, so the glow stops because the LOG says it stopped, never because
+ * a timer expired.
+ *
+ * A pending local echo is deliberately NOT live, though it is "unresolved": nothing is happening
+ * in the harness yet -- the frame may not even have left (`ChatLog.pushPendingEcho`'s own doc) --
+ * and heat means happening, not waiting (`web/src/ui/README.md`'s rule). Its tick is drawn
+ * hollow instead, which is the truer statement: this row is not in the log yet.
+ *
+ * Exported so `Transcript.test.ts` can assert it directly: this is the one predicate that decides
+ * where the rail's glow appears, and it is a total, pure function of a `ChatItem` -- the same
+ * shape `causeText`/`mcpStatusText` above are exported for. (The older breathing-opacity dots on
+ * the `streaming` cursor and the `compacting` row are untouched by U3: they are the pre-existing
+ * in-flight idiom this codebase shares with `ToolCard.tsx`'s child dot and `BenchPanel.tsx`, so
+ * retiring them in favour of the rail alone -- which the plan's "nothing else moves" arguably
+ * asks for -- is a call for the pass's close, not for one file to make unilaterally.) */
+export function isInFlight(item: ChatItem): boolean {
+  if (item.kind === "tool") {
+    return item.card.state.kind === "running";
+  }
+  return item.kind === "streaming" || item.kind === "compacting";
+}
+
 export function Transcript({ items, imageContext, diffContext, onWatch }: TranscriptProps): ReactElement {
   const renderTable = buildRenderers(imageContext, diffContext, onWatch);
   return (
     <section aria-label="transcript" role="list" className="slim-scroll flex-1 overflow-y-auto bg-surface-page px-6 py-6">
-      {/* The mockups' centered reading column (~700px, both themes). */}
-      <div className="mx-auto flex w-full max-w-[700px] flex-col gap-4">
+      {/* The centered reading column (~700px, both themes), hanging off the seq rail: the rail
+          occupies the row's own left gutter (`pl-6` = 24px, the plan's "cards hang at x + 24")
+          and the spine is drawn per row rather than once for the column -- which is what makes
+          it continuous through a virtualized-looking list without any row knowing its
+          neighbours. Row spacing is `pb-4` INSIDE each row, not `gap-4` between them, for the
+          same reason: a flex gap would cut the spine into dashes. */}
+      <div className="mx-auto flex w-full max-w-[700px] flex-col">
         {items.map((item, index) => {
           // The cast narrows `renderTable`'s per-key handler back to the general shape TypeScript
           // can call with a runtime-computed key -- `renderTable` itself stays a real mapped type
           // (Global Constraint 16(a)), so a missing/extra key is still a compile error on
           // `buildRenderers`'s own object literal; only the CALL SITE needs this widening.
           const render = renderTable[item.kind] as (i: ChatItem) => ReactElement;
-          // Chat items have no stable id of their own (a tool card resolving in place keeps its
-          // POSITION, not a generated key).
-          return <div key={index}>{render(item)}</div>;
+          const live = isInFlight(item);
+          // `data-seq` is simply absent for a row no journal event backs (`ChatItem.seq`'s own
+          // doc: React drops an `undefined` attribute), so "no coordinate" is readable in the
+          // DOM as absence rather than as a `0` that would name the Preamble.
+          return (
+            // Chat items have no stable id of their own (a tool card resolving in place keeps its
+            // POSITION, not a generated key).
+            // `role="presentation"` keeps `role="list"` -> `role="listitem"` ownership intact
+            // across the rail's wrapper: the wrapper is pure layout, and without it the list's
+            // own children would be anonymous generics rather than its items.
+            <div
+              key={index}
+              role="presentation"
+              data-seq={item.seq}
+              data-live={live ? "true" : undefined}
+              className="group relative pb-4 pl-6"
+            >
+              {/* THE SPINE -- one hairline, full row height so consecutive rows join. Dashed for
+                  exactly one row kind: a compaction is where the log stops being continuous in
+                  the model's view (a `Shadow` range replaced by a summary), so the rail says so
+                  in its own vocabulary rather than leaving the strata band to carry the whole
+                  fact on its own. */}
+              <span
+                aria-hidden="true"
+                className={`absolute top-0 bottom-0 left-[10px] ${
+                  item.kind === "compacted" ? "w-0 border-l border-dashed border-rule-strong" : "w-px bg-rule"
+                }`}
+              />
+              {/* THE TICK, at the row's first line. Three states, and each one is a fact:
+                  live = heat, breathing (`.seq-tick-live`, `index.css`); in the log =
+                  solid steel; authored by this client, not (yet) in the log = a hollow steel
+                  ring. It yields to the figure on hover so the two never overprint. */}
+              <span
+                aria-hidden="true"
+                className={`absolute top-[7px] left-[7px] h-1.5 w-1.5 rounded-[1px] group-hover:opacity-0 ${
+                  live ? "seq-tick-live" : item.seq !== undefined ? "bg-steel" : "border border-steel bg-surface-page"
+                }`}
+              />
+              {/* THE FIGURE: the item's own journal `Seq`, in the rail's gutter and on hover
+                  only -- the transcript stays prose at rest, and the coordinate is there the
+                  moment a reader goes looking for it. Steel (structure, never activity), mono,
+                  tabular, and painted over the spine so it reads as a label on the rail rather
+                  than a number floating beside the text. */}
+              {item.seq !== undefined ? (
+                <span
+                  aria-hidden="true"
+                  className="pointer-events-none absolute top-[2px] left-0 w-6 bg-surface-page text-center font-label text-[10px] leading-[14px] text-steel tnum opacity-0 transition-opacity group-hover:opacity-100"
+                >
+                  {item.seq}
+                </span>
+              ) : null}
+              {render(item)}
+            </div>
+          );
         })}
       </div>
     </section>
