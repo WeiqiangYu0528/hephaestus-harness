@@ -49,8 +49,9 @@ use std::collections::BTreeSet;
 use std::thread;
 
 use hephaestus_events::{
-    AssistantMessage, ContentBlock, EventBody, JournalEvent, LatencyPhase, MetricSample, Recovery,
-    Seq, StepId, StopReason, SurfaceEvent, Timestamp, ToolCallId, ToolCallRef,
+    AssistantMessage, ContentBlock, ErrorClass, EventBody, JournalEvent, Lane, LatencyPhase,
+    MetricSample, ModelContext, NodeBody, Recovery, Seq, StepId, StopReason, SurfaceEvent,
+    SurfaceKey, Timestamp, ToolCallId, ToolCallRef, ToolOutcome,
 };
 use hephaestus_providers::{
     CacheObservation, PrefixWitness, Provider, ProviderError, ProviderEvent, Usage,
@@ -110,6 +111,14 @@ pub struct StepOutcome {
     /// call [`crate::recovery::void_batch`] when this is `true` and must NOT when it is `false`
     /// — Global Constraint 6 (paired results) depends on getting this exactly right.
     pub batch_invalidated: bool,
+    /// The accumulated `additionalContext` every `PostToolUse` handler returned for this
+    /// step's batch, in call order (hooks.md §4.2.1, hooks-plan.md Task 6). **Appends nothing
+    /// itself** — `post_tool_use` never writes to the surface; `turn.rs` injects this as one
+    /// `UserMessage { origin: Synthetic }` at the NEXT step that actually opens, at
+    /// `next_prelude_slot` computed live there, never here (there is no step N+1 to inject
+    /// into yet at the point this struct is built). Empty when the batch was invalidated (no
+    /// call in it ever reached `post_tool_use`) or when no hook returned any context.
+    pub hook_context: Vec<ContentBlock>,
 }
 
 /// What a step can fail with. Task 7's recovery ladder consumes this.
@@ -133,6 +142,60 @@ impl std::fmt::Display for StepError {
 }
 
 impl std::error::Error for StepError {}
+
+/// Reconstructs the `ToolOutcome` a just-completed call's `ToolResult` carries, for
+/// [`ToolHooks::post_tool_use`] (hooks.md §4.2.1, hooks-plan.md Task 6). Read from the
+/// just-appended `ModelContext` rather than from `record_result`'s own return value
+/// (`crates/core/src/eviction.rs::record_result` returns only a `Seq` — Task 6's file list is
+/// `step.rs`/`turn.rs`/`hooks.rs`/`compaction.rs`, and does not include `eviction.rs` or
+/// `dispatch.rs`).
+///
+/// **Exact for the common cases, approximate for one field.** `NodeBody::ToolResult` carries
+/// the outcome's `content` verbatim for `Ok` (`crates/events/src/projection.rs`'s
+/// `tool_result_body`: `Ok { content } => (content.clone(), false)`), and for `Failed` carries
+/// its `message` verbatim too (wrapped as the node's one `Text` block) — both round-trip
+/// exactly. What projection does NOT carry is `Failed`'s `ErrorClass`: `is_error` is a bare
+/// `bool`, so a reconstructed `Failed` always reports `ErrorClass::ToolFailure` regardless of
+/// the real cause (`Timeout`, `SandboxDenied`, …) — a recorded, narrow gap. **Never
+/// `Synthetic`**: this function's one caller only reaches calls that were NOT denied by the
+/// gate and were NOT part of an invalidated batch, and neither `orchestrator::gate`'s `deny()`
+/// nor `recovery::void_batch` — the only two `Synthetic` producers in this crate — is on that
+/// path; every call `record_result` itself ever logs is `Ok` or `Failed`, never `Synthetic`.
+fn tool_outcome_for(ctx: &ModelContext, step: StepId, slot: u16) -> ToolOutcome {
+    let key = SurfaceKey::node(step, Lane::Results, slot);
+    match ctx.nodes().iter().find(|node| node.key() == key).map(|node| node.body()) {
+        Some(NodeBody::ToolResult {
+            content, is_error, ..
+        }) => {
+            if *is_error {
+                let message = content
+                    .iter()
+                    .filter_map(|block| match block {
+                        ContentBlock::Text { text } => Some(text.as_str()),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+                    .join("");
+                ToolOutcome::Failed {
+                    class: ErrorClass::ToolFailure,
+                    message,
+                }
+            } else {
+                ToolOutcome::Ok {
+                    content: content.clone(),
+                }
+            }
+        }
+        // Unreachable in practice (Global Constraint 6: every non-denied, non-invalidated call
+        // gets exactly one `ToolResult` at its declared slot, appended above before this
+        // function's one caller runs) — degraded rather than panicking, per this crate's own
+        // honesty-states doctrine (hooks-plan.md Global Constraint 16).
+        _ => ToolOutcome::Failed {
+            class: ErrorClass::Internal,
+            message: "no ToolResult node found for this call's declared slot".to_string(),
+        },
+    }
+}
 
 /// Runs one model request end to end. See the module docs for the ordering rule this
 /// implements and for why `tools`/`tool_ctx` were added beyond the plan's literal signature.
@@ -354,6 +417,11 @@ pub fn run_step<'a>(
         )
         .map_err(StepError::Sink)?;
 
+        // hooks-plan.md Task 6: the accumulated `PostToolUse` `additionalContext` for this
+        // step's batch — stays empty when the batch was invalidated (no call in it ever ran, so
+        // `post_tool_use` never fires for any of them below).
+        let mut hook_context: Vec<ContentBlock> = Vec::new();
+
         if !invalidated {
             // Flush the buffered ToolCallDispatched events, in slot order — every Seq minted
             // here is necessarily greater than the AssistantMessage's, which just landed
@@ -361,6 +429,9 @@ pub fn run_step<'a>(
             // speculatively running: the deferred, mutating tools, starting now for the first
             // time.
             let mut unresolved: Vec<ToolCallRef> = Vec::new();
+            // hooks-plan.md Task 6: every call the gate denied — `PostToolUse` never fires for
+            // one of these below (a denied call never ran; there is nothing to observe).
+            let mut denied: BTreeSet<ToolCallId> = BTreeSet::new();
             for call in &calls {
                 sink.append(
                     clock.now(),
@@ -397,6 +468,7 @@ pub fn run_step<'a>(
                         GateOutcome::Denied => {
                             // `orchestrator::gate` already appended the paired
                             // `Synthetic` `ToolResult` for this call; nothing more to do.
+                            denied.insert(call.id.clone());
                         }
                         GateOutcome::Proceed => {
                             // subagents.md §8.1's ruling: a `task` call is NEVER dispatched
@@ -473,6 +545,23 @@ pub fn run_step<'a>(
                 )
                 .map_err(StepError::Sink)?;
             }
+
+            // hooks.md §4.2, §4.2.1, hooks-plan.md Task 6: `PostToolUse`, once per call that
+            // actually executed (declared, not denied by the gate), in slot order, after every
+            // paired `ToolResult` in this batch has landed above. `calls` is already sorted by
+            // slot (the `calls.sort_by_key(|c| c.slot)` above). It appends no `UserMessage` —
+            // that happens one file over, at `turn.rs`'s own step boundary. No calls, no
+            // re-projection: an empty batch has nothing for `PostToolUse` to observe.
+            if !calls.is_empty() {
+                let post_batch_ctx = sink.context().map_err(StepError::Sink)?;
+                for call in calls.iter().filter(|call| !denied.contains(&call.id)) {
+                    let outcome = tool_outcome_for(&post_batch_ctx, step, call.slot);
+                    let mut context = hooks
+                        .post_tool_use(sink, clock, call, &outcome, step)
+                        .map_err(StepError::Sink)?;
+                    hook_context.append(&mut context);
+                }
+            }
         }
 
         // Instrument the cache: this is the only point with both the observed
@@ -545,6 +634,7 @@ pub fn run_step<'a>(
             calls,
             usage,
             batch_invalidated: invalidated,
+            hook_context,
         })
     })
 }
@@ -3314,4 +3404,391 @@ mod tests {
     // tripping an unused-import lint if none of the above happens to need it directly.
     #[allow(dead_code)]
     fn _unused(_: AppendError) {}
+
+    // ---- hooks-plan.md Task 6: PostToolUse at the batch drain ----
+
+    /// A `Tool` whose `execute` always fails, for a controlled `ToolOutcome::Failed` case
+    /// alongside `ImmediateTool`'s controlled `Ok`.
+    struct FailingTool;
+
+    impl Tool for FailingTool {
+        fn name(&self) -> &'static str {
+            "failer"
+        }
+        fn description(&self) -> &'static str {
+            "stub"
+        }
+        fn input_schema(&self) -> serde_json::Value {
+            serde_json::json!({"type": "object", "properties": {}, "required": [], "additionalProperties": false})
+        }
+        fn prompt_snippet(&self) -> &'static str {
+            "stub"
+        }
+        fn execute(
+            &self,
+            _ctx: &ToolContext<'_>,
+            _args: serde_json::Value,
+        ) -> Result<ToolOutput, ToolFailure> {
+            Err(ToolFailure::failed("boom"))
+        }
+        fn render_call(&self, _args: &serde_json::Value) -> String {
+            "stub call".to_string()
+        }
+        fn render_result(&self, _args: &serde_json::Value, _result: ResultView<'_>) -> String {
+            "stub result".to_string()
+        }
+    }
+
+    /// A `ToolHooks` double whose `post_tool_use` records every `(ToolCallId, ToolOutcome)` it
+    /// was invoked with, in call order, and answers `context_per_call` every time. Every other
+    /// method is `NoToolHooks`'s own no-op.
+    struct RecordingPostToolUseHooks {
+        calls: Mutex<Vec<(ToolCallId, ToolOutcome)>>,
+        context_per_call: Vec<ContentBlock>,
+    }
+
+    impl RecordingPostToolUseHooks {
+        fn new(context_per_call: Vec<ContentBlock>) -> Self {
+            RecordingPostToolUseHooks {
+                calls: Mutex::new(Vec::new()),
+                context_per_call,
+            }
+        }
+    }
+
+    impl ToolHooks for RecordingPostToolUseHooks {
+        fn pre_tool_use(
+            &mut self,
+            _sink: &mut dyn EventSink,
+            _clock: &dyn Clock,
+            _call: &ToolCallRef,
+            _cwd: &Path,
+            _step: StepId,
+        ) -> Result<crate::hooks::HookNarrowing, SinkError> {
+            Ok(crate::hooks::HookNarrowing::Unchanged)
+        }
+
+        fn post_tool_use(
+            &mut self,
+            _sink: &mut dyn EventSink,
+            _clock: &dyn Clock,
+            call: &ToolCallRef,
+            outcome: &ToolOutcome,
+            _at: StepId,
+        ) -> Result<Vec<ContentBlock>, SinkError> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push((call.id.clone(), outcome.clone()));
+            Ok(self.context_per_call.clone())
+        }
+
+        fn stop(
+            &mut self,
+            _sink: &mut dyn EventSink,
+            _clock: &dyn Clock,
+            _turn: hephaestus_events::TurnId,
+            _stop_hook_active: bool,
+        ) -> Result<Option<Vec<ContentBlock>>, SinkError> {
+            Ok(None)
+        }
+
+        fn on_approval_requested(
+            &mut self,
+            _sink: &mut dyn EventSink,
+            _clock: &dyn Clock,
+            _call: &ToolCallRef,
+            _summary: &str,
+            _step: StepId,
+        ) -> Result<(), SinkError> {
+            Ok(())
+        }
+
+        fn on_approval_decided(
+            &mut self,
+            _sink: &mut dyn EventSink,
+            _clock: &dyn Clock,
+            _call: &ToolCallRef,
+            _decision: hephaestus_events::ApprovalDecision,
+            _step: StepId,
+        ) -> Result<(), SinkError> {
+            Ok(())
+        }
+
+        fn on_subagent_start(
+            &mut self,
+            _sink: &mut dyn EventSink,
+            _clock: &dyn Clock,
+            _child: &SessionId,
+            _call: &ToolCallId,
+            _step: StepId,
+        ) -> Result<(), SinkError> {
+            Ok(())
+        }
+
+        fn on_subagent_stop(
+            &mut self,
+            _sink: &mut dyn EventSink,
+            _clock: &dyn Clock,
+            _child: &SessionId,
+            _outcome: &ChildOutcome,
+            _step: StepId,
+        ) -> Result<(), SinkError> {
+            Ok(())
+        }
+
+        fn gates_pre_tool_use(&self) -> bool {
+            false
+        }
+    }
+
+    /// `post_tool_use` fires once per EXECUTED call — slot 0 (`Ok`) and slot 1 (`Failed`) — in
+    /// slot order, after both `ToolResult`s have landed; the reconstructed `ToolOutcome`
+    /// matches exactly for `Ok` (content) and for `Failed`'s `message` (only its `ErrorClass` is
+    /// approximated, `tool_outcome_for`'s own documented gap); `StepOutcome.hook_context` is
+    /// the concatenation of every call's returned `additionalContext`, in that same order.
+    #[test]
+    fn post_tool_use_fires_once_per_executed_call_in_slot_order_with_the_real_outcome() {
+        let step = StepId::new(0, 0);
+        let mut sink = sink_with_preamble_and_step(step);
+        let clock = FixedClock::new(0);
+        let mut w = None;
+
+        let dir = std::env::temp_dir().join("hephaestus-core-step-test-post-tool-use-order");
+        std::fs::create_dir_all(&dir).unwrap();
+        let fs = hephaestus_tools::LocalFsOperations;
+        let exec = hephaestus_tools::LocalExecOperations::new().unwrap();
+        let ctx = tool_context(&dir, &fs, &exec);
+        let cfg = session_config(&dir);
+        let policy = FixedPolicy(PolicyDecision::Allow);
+        let mut approver = RecordingApprover::new(hephaestus_events::ApprovalDecision::AllowOnce);
+        let tools: Vec<Box<dyn Tool>> =
+            vec![Box::new(ImmediateTool("succeeder")), Box::new(FailingTool)];
+
+        let call_ok = tool_call("t0", 0, "succeeder");
+        let call_failed = tool_call("t1", 1, "failer");
+        let events = vec![
+            tool_call_parsed(0, call_ok.clone()),
+            tool_call_parsed(1, call_failed.clone()),
+            Ok(finished(StopReason::ToolUse, None, false)),
+        ];
+        let provider = ScriptedProvider::new(witness(&[]), events);
+
+        let mut hooks = RecordingPostToolUseHooks::new(vec![ContentBlock::text("noted")]);
+
+        let outcome = run_step(
+            &mut sink,
+            &clock,
+            &provider,
+            &tools,
+            &ctx,
+            &policy,
+            &mut approver,
+            &mut hooks,
+            &mut w,
+            false,
+            step,
+            &cfg,
+            &mut None,
+        )
+        .unwrap();
+
+        let recorded = hooks.calls.into_inner().unwrap();
+        assert_eq!(
+            recorded,
+            vec![
+                (
+                    ToolCallId::new("t0"),
+                    ToolOutcome::Ok {
+                        content: vec![ContentBlock::text("succeeder ran")],
+                    },
+                ),
+                (
+                    ToolCallId::new("t1"),
+                    ToolOutcome::Failed {
+                        class: hephaestus_events::ErrorClass::ToolFailure,
+                        message: "boom".to_string(),
+                    },
+                ),
+            ],
+            "post_tool_use must fire once per call, in slot order, with the real ToolOutcome"
+        );
+
+        assert_eq!(
+            outcome.hook_context,
+            vec![ContentBlock::text("noted"), ContentBlock::text("noted")],
+            "hook_context accumulates every call's additionalContext, in call order"
+        );
+        assert_eq!(hephaestus_events::validate(sink.log()), Ok(()));
+    }
+
+    /// A call the gate denied never reaches `post_tool_use` — it never ran, so there is
+    /// nothing for the hook to observe.
+    #[test]
+    fn post_tool_use_never_fires_for_a_denied_call() {
+        let step = StepId::new(0, 0);
+        let mut sink = sink_with_preamble_and_step(step);
+        let clock = FixedClock::new(0);
+        let mut w = None;
+
+        let dir = std::env::temp_dir().join("hephaestus-core-step-test-post-tool-use-denied");
+        std::fs::create_dir_all(&dir).unwrap();
+        let fs = hephaestus_tools::LocalFsOperations;
+        let exec = hephaestus_tools::LocalExecOperations::new().unwrap();
+        let ctx = tool_context(&dir, &fs, &exec);
+        let cfg = session_config(&dir);
+        let policy = FixedPolicy(PolicyDecision::Deny {
+            reason: "no".to_string(),
+        });
+        let mut approver = RecordingApprover::new(hephaestus_events::ApprovalDecision::AllowOnce);
+        let tools: Vec<Box<dyn Tool>> = vec![Box::new(ImmediateTool("succeeder"))];
+
+        let call = tool_call("t0", 0, "succeeder");
+        let events = vec![
+            tool_call_parsed(0, call.clone()),
+            Ok(finished(StopReason::ToolUse, None, false)),
+        ];
+        let provider = ScriptedProvider::new(witness(&[]), events);
+
+        let mut hooks = RecordingPostToolUseHooks::new(vec![ContentBlock::text("noted")]);
+
+        let outcome = run_step(
+            &mut sink,
+            &clock,
+            &provider,
+            &tools,
+            &ctx,
+            &policy,
+            &mut approver,
+            &mut hooks,
+            &mut w,
+            false,
+            step,
+            &cfg,
+            &mut None,
+        )
+        .unwrap();
+
+        assert!(
+            hooks.calls.into_inner().unwrap().is_empty(),
+            "a denied call never ran; post_tool_use must not fire for it"
+        );
+        assert!(outcome.hook_context.is_empty());
+    }
+
+    /// A voided (`ToolBatchInvalidated`) batch never reaches `post_tool_use` for any of its
+    /// calls — none of them produced a real, paired `ToolResult` inside this step
+    /// (`recovery::void_batch` pairs them afterward, in `turn.rs`, with `Synthetic {
+    /// TruncatedBatch }`, which `post_tool_use` never sees either).
+    #[test]
+    fn post_tool_use_never_fires_when_the_batch_is_invalidated() {
+        let step = StepId::new(0, 0);
+        let mut sink = sink_with_preamble_and_step(step);
+        let clock = FixedClock::new(0);
+        let mut w = None;
+
+        let dir = std::env::temp_dir().join("hephaestus-core-step-test-post-tool-use-invalidated");
+        std::fs::create_dir_all(&dir).unwrap();
+        let fs = hephaestus_tools::LocalFsOperations;
+        let exec = hephaestus_tools::LocalExecOperations::new().unwrap();
+        let ctx = tool_context(&dir, &fs, &exec);
+        let cfg = session_config(&dir);
+        let policy = FixedPolicy(PolicyDecision::Allow);
+        let mut approver = RecordingApprover::new(hephaestus_events::ApprovalDecision::AllowOnce);
+        let tools: Vec<Box<dyn Tool>> = vec![Box::new(ImmediateTool("succeeder"))];
+
+        let call = tool_call("t0", 0, "succeeder");
+        let events = vec![
+            tool_call_parsed(0, call.clone()),
+            Ok(ProviderEvent::ToolBatchInvalidated {
+                reason: BatchInvalidation::LengthStop,
+            }),
+            Ok(finished(StopReason::MaxTokens, None, false)),
+        ];
+        let provider = ScriptedProvider::new(witness(&[]), events);
+
+        let mut hooks = RecordingPostToolUseHooks::new(vec![ContentBlock::text("noted")]);
+
+        let outcome = run_step(
+            &mut sink,
+            &clock,
+            &provider,
+            &tools,
+            &ctx,
+            &policy,
+            &mut approver,
+            &mut hooks,
+            &mut w,
+            false,
+            step,
+            &cfg,
+            &mut None,
+        )
+        .unwrap();
+
+        assert!(
+            hooks.calls.into_inner().unwrap().is_empty(),
+            "an invalidated batch never really ran; post_tool_use must not fire"
+        );
+        assert!(outcome.hook_context.is_empty());
+        assert!(outcome.batch_invalidated);
+    }
+
+    /// A configured `ToolHooks` whose `post_tool_use` always answers empty context (the
+    /// fail-open shape a real, broken hook subprocess degrades to at `server`'s layer,
+    /// hooks-plan.md Global Constraint 16) changes nothing about the batch: every call still
+    /// gets its real, paired `ToolResult`, exactly as with `NoToolHooks`.
+    #[test]
+    fn a_post_tool_use_hook_returning_no_context_changes_nothing_about_the_batch() {
+        let step = StepId::new(0, 0);
+        let mut sink = sink_with_preamble_and_step(step);
+        let clock = FixedClock::new(0);
+        let mut w = None;
+
+        let dir = std::env::temp_dir().join("hephaestus-core-step-test-post-tool-use-fail-open");
+        std::fs::create_dir_all(&dir).unwrap();
+        let fs = hephaestus_tools::LocalFsOperations;
+        let exec = hephaestus_tools::LocalExecOperations::new().unwrap();
+        let ctx = tool_context(&dir, &fs, &exec);
+        let cfg = session_config(&dir);
+        let policy = FixedPolicy(PolicyDecision::Allow);
+        let mut approver = RecordingApprover::new(hephaestus_events::ApprovalDecision::AllowOnce);
+        let tools: Vec<Box<dyn Tool>> = vec![Box::new(ImmediateTool("succeeder"))];
+
+        let call = tool_call("t0", 0, "succeeder");
+        let events = vec![
+            tool_call_parsed(0, call.clone()),
+            Ok(finished(StopReason::ToolUse, None, false)),
+        ];
+        let provider = ScriptedProvider::new(witness(&[]), events);
+
+        let mut hooks = RecordingPostToolUseHooks::new(Vec::new());
+
+        let outcome = run_step(
+            &mut sink,
+            &clock,
+            &provider,
+            &tools,
+            &ctx,
+            &policy,
+            &mut approver,
+            &mut hooks,
+            &mut w,
+            false,
+            step,
+            &cfg,
+            &mut None,
+        )
+        .unwrap();
+
+        assert_eq!(hooks.calls.into_inner().unwrap().len(), 1);
+        assert!(outcome.hook_context.is_empty());
+        assert_eq!(
+            tool_result_outcome(&sink),
+            ToolOutcome::Ok {
+                content: vec![ContentBlock::text("succeeder ran")],
+            }
+        );
+        assert_eq!(hephaestus_events::validate(sink.log()), Ok(()));
+    }
 }

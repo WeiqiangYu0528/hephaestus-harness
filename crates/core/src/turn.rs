@@ -401,6 +401,25 @@ impl<'a> Agent<'a> {
         Ok(outcome)
     }
 
+    /// Runs the `Stop` batch (hooks.md §3.1, §4.2, hooks-plan.md Task 6): `hooks` falls back to
+    /// a throwaway [`NoToolHooks`] when the caller never wired one via
+    /// [`Agent::set_tool_hooks`] — the same "resolve to a concrete default" shape
+    /// [`Agent::run_compaction_pass`] uses for `compaction_hooks`, one field over.
+    fn run_stop_hook(
+        &mut self,
+        turn: TurnId,
+        stop_hook_active: bool,
+    ) -> Result<Option<Vec<ContentBlock>>, TurnError> {
+        let block = match self.tool_hooks.as_deref_mut() {
+            Some(hooks) => hooks.stop(self.sink, self.clock, turn, stop_hook_active)?,
+            None => {
+                let mut hooks = NoToolHooks;
+                hooks.stop(self.sink, self.clock, turn, stop_hook_active)?
+            }
+        };
+        Ok(block)
+    }
+
     /// Enqueues operator input onto one of the two steering channels (design.md 2.4, core spec
     /// §11). `server` (Task 10) calls this from `turn/steer`/a follow-up submission; core's own
     /// tests use it to simulate one arriving. Durable the instant this returns — see
@@ -452,6 +471,24 @@ impl<'a> Agent<'a> {
         let mut step_num: u32 = 0;
         let mut reopen_as_follow_up = false;
         let reason: TurnEndReason;
+        // hooks.md §4.2.1, hooks-plan.md Task 6: the previous step's `PostToolUse`
+        // `additionalContext`, carried across one loop iteration and injected at the TOP of
+        // the next step that actually opens (below), after that step's own
+        // injections/drain_steer/drain_follow_up — never at the step that ran the hook, since
+        // step N+1 does not exist yet at that point. Dropped, not orphaned, if the turn ends
+        // before another step opens (a recorded gap, hooks.md §4.2.1): `HookSettled` is already
+        // in the log with `decision: Context`, so the log stays honest.
+        let mut pending_hook_context: Vec<ContentBlock> = Vec::new();
+        // hooks.md §3.1, §4.2, hooks-plan.md Task 6: consecutive `Stop` blocks honored before
+        // the turn ends anyway rather than reopening forever.
+        //
+        // PROVENANCE: mirrors `hephaestus_hooks::constants::HOOK_STOP_BLOCK_CAP` (claude-code's
+        // CHANGELOG naming its own `CLAUDE_CODE_STOP_HOOK_BLOCK_CAP` override, default 8) — not
+        // imported, because `ALLOWED["core"]` does not name `hooks` (hooks-plan.md Global
+        // Constraint 4: only `server` may depend on `crates/hooks`), so `core` carries its own
+        // copy of the same default rather than a dependency edge that does not exist.
+        const HOOK_STOP_BLOCK_CAP: u32 = 8;
+        let mut consecutive_stop_blocks: u32 = 0;
         // Wrapped in `Option` so the ONE draw below (`.take()`, gated on `step_num == 0`) is
         // the only place in this function that can ever reach the `Vec` a caller passed in:
         // after that draw the slot is `None`, and `step_num` never returns to 0 within a
@@ -553,16 +590,40 @@ impl<'a> Agent<'a> {
             }
             reopen_as_follow_up = false;
 
+            // hooks.md §4.2.1: injected HERE — after this step's own drain above, at
+            // `next_prelude_slot` recomputed live off THIS step's own just-appended state.
+            // `compaction::next_prelude_slot` is the same live slot-finder
+            // `Agent::run_compaction_pass`'s own `hooks.after` call uses one branch earlier in
+            // this same loop (Task 8's `pub(crate)` visibility change is what lets this module
+            // call it a second time). A compaction pass and a `PostToolUse` context on the same
+            // step boundary both land, in that order, because compaction's own injection
+            // already happened above (before `StepStarted`) and this reads the live projection
+            // strictly after it.
+            if !pending_hook_context.is_empty() {
+                let ctx = self.sink.context()?;
+                let slot = compaction::next_prelude_slot(&ctx, step);
+                self.append(EventBody::Surface(SurfaceEvent::UserMessage(UserMessage {
+                    step,
+                    slot,
+                    origin: UserOrigin::Synthetic,
+                    content: std::mem::take(&mut pending_hook_context),
+                })))?;
+            }
+
             let attempt = self.run_step_with_recovery(step)?;
             step_num += 1;
 
-            let outcome = match attempt {
+            let mut outcome = match attempt {
                 StepAttempt::Aborted => {
                     reason = TurnEndReason::Aborted;
                     break;
                 }
                 StepAttempt::Ran(outcome) => outcome,
             };
+            // Carried into the NEXT iteration's injection above — never appended here, where
+            // step N+1 does not exist yet (hooks.md §4.2.1's ruling, the reason this task
+            // exists).
+            pending_hook_context = std::mem::take(&mut outcome.hook_context);
 
             // `TokenHistory` bookkeeping (compaction.md §2.3, §2.4, compaction-plan.md Task 8):
             // the same `Some(usage)` condition `step.rs` uses to decide whether to append
@@ -590,6 +651,42 @@ impl<'a> Agent<'a> {
             }
 
             let stop_reason = terminal_reason(outcome.stop_reason, outcome.calls.is_empty());
+            // hooks.md §3.1, §4.2, hooks-plan.md Task 6: the `Stop` batch, immediately before
+            // `has_pending_follow_up()` below — a block enqueues a follow-up through the
+            // EXISTING `SteeringQueues::enqueue`, so the check right after this picks it up the
+            // same way it already picks up an operator's own follow-up. No new mechanism, no
+            // new event.
+            if stop_reason == TurnEndReason::Completed {
+                let block =
+                    self.run_stop_hook(turn, consecutive_stop_blocks > 0)?;
+                if let Some(content) = block {
+                    if consecutive_stop_blocks < HOOK_STOP_BLOCK_CAP {
+                        consecutive_stop_blocks += 1;
+                        self.queues.enqueue(
+                            self.sink,
+                            self.clock,
+                            SteerChannel::FollowUp,
+                            content,
+                        )?;
+                    } else {
+                        // hooks.md §3.1, §4.2: the cap is reached — the turn ends instead of
+                        // reopening a ninth time. `Recovery::Abort`/`RecoveryApplied` is the
+                        // EXISTING generic "the harness deviated from the naive behaviour, and
+                        // here is why" event (`step.rs` already reuses it for a shaping
+                        // diagnostic) — no new `JournalEvent` variant for this notice.
+                        self.append(EventBody::Journal(JournalEvent::RecoveryApplied {
+                            recovery: Recovery::Abort,
+                            detail: format!(
+                                "Stop hook block cap ({HOOK_STOP_BLOCK_CAP}) reached; ending \
+                                 the turn instead of reopening it again"
+                            ),
+                        }))?;
+                        consecutive_stop_blocks = 0;
+                    }
+                } else {
+                    consecutive_stop_blocks = 0;
+                }
+            }
             if stop_reason == TurnEndReason::Completed && self.queues.has_pending_follow_up() {
                 reopen_as_follow_up = true;
                 continue;
@@ -800,6 +897,7 @@ mod tests {
     use hephaestus_tools::{CallOutcome, ResultView, Roster, ServerEntry, ToolFailure, ToolOutput};
 
     use crate::approver::RecordingApprover;
+    use crate::hooks::HookNarrowing;
     use crate::policy::{AllowlistPolicy, PolicyDecision};
     use crate::sink::{FixedClock, MemorySink};
 
@@ -3197,5 +3295,685 @@ mod tests {
             .unwrap();
 
         assert_eq!(read_probe_output(&sink), "servers=2");
+    }
+
+    // ---- hooks-plan.md Task 6: PostToolUse injection at the next step boundary, and Stop ----
+
+    /// A `ToolHooks` double whose `post_tool_use` always answers a fixed `additionalContext`
+    /// and whose `stop` always answers `None` (never blocks). Everything else is `NoToolHooks`'s
+    /// own no-op — standing in for a real `PostToolUse` handler without a process.
+    struct ContextReturningHooks {
+        context: Vec<ContentBlock>,
+    }
+
+    impl ToolHooks for ContextReturningHooks {
+        fn pre_tool_use(
+            &mut self,
+            _sink: &mut dyn EventSink,
+            _clock: &dyn Clock,
+            _call: &ToolCallRef,
+            _cwd: &Path,
+            _step: StepId,
+        ) -> Result<HookNarrowing, SinkError> {
+            Ok(HookNarrowing::Unchanged)
+        }
+
+        fn post_tool_use(
+            &mut self,
+            _sink: &mut dyn EventSink,
+            _clock: &dyn Clock,
+            _call: &ToolCallRef,
+            _outcome: &ToolOutcome,
+            _at: StepId,
+        ) -> Result<Vec<ContentBlock>, SinkError> {
+            Ok(self.context.clone())
+        }
+
+        fn stop(
+            &mut self,
+            _sink: &mut dyn EventSink,
+            _clock: &dyn Clock,
+            _turn: TurnId,
+            _stop_hook_active: bool,
+        ) -> Result<Option<Vec<ContentBlock>>, SinkError> {
+            Ok(None)
+        }
+
+        fn on_approval_requested(
+            &mut self,
+            _sink: &mut dyn EventSink,
+            _clock: &dyn Clock,
+            _call: &ToolCallRef,
+            _summary: &str,
+            _step: StepId,
+        ) -> Result<(), SinkError> {
+            Ok(())
+        }
+
+        fn on_approval_decided(
+            &mut self,
+            _sink: &mut dyn EventSink,
+            _clock: &dyn Clock,
+            _call: &ToolCallRef,
+            _decision: ApprovalDecision,
+            _step: StepId,
+        ) -> Result<(), SinkError> {
+            Ok(())
+        }
+
+        fn on_subagent_start(
+            &mut self,
+            _sink: &mut dyn EventSink,
+            _clock: &dyn Clock,
+            _child: &SessionId,
+            _call: &ToolCallId,
+            _step: StepId,
+        ) -> Result<(), SinkError> {
+            Ok(())
+        }
+
+        fn on_subagent_stop(
+            &mut self,
+            _sink: &mut dyn EventSink,
+            _clock: &dyn Clock,
+            _child: &SessionId,
+            _outcome: &hephaestus_events::ChildOutcome,
+            _step: StepId,
+        ) -> Result<(), SinkError> {
+            Ok(())
+        }
+
+        fn gates_pre_tool_use(&self) -> bool {
+            false
+        }
+    }
+
+    /// A `ToolHooks` double whose `stop` answers a scripted sequence of `Some(block)`/`None`,
+    /// one entry consumed per call, and records `stop_hook_active` as seen on each call — used
+    /// to drive the `Stop`-block reopen loop and the consecutive-block cap without a process.
+    /// `post_tool_use` is `NoToolHooks`'s own no-op (empty), since these tests are about `Stop`
+    /// alone.
+    struct ScriptedStopHooks {
+        script: Mutex<VecDeque<bool>>,
+        block_content: Vec<ContentBlock>,
+        stop_hook_active_seen: Mutex<Vec<bool>>,
+    }
+
+    impl ScriptedStopHooks {
+        fn new(script: Vec<bool>, block_content: Vec<ContentBlock>) -> Self {
+            ScriptedStopHooks {
+                script: Mutex::new(script.into_iter().collect()),
+                block_content,
+                stop_hook_active_seen: Mutex::new(Vec::new()),
+            }
+        }
+    }
+
+    impl ToolHooks for ScriptedStopHooks {
+        fn pre_tool_use(
+            &mut self,
+            _sink: &mut dyn EventSink,
+            _clock: &dyn Clock,
+            _call: &ToolCallRef,
+            _cwd: &Path,
+            _step: StepId,
+        ) -> Result<HookNarrowing, SinkError> {
+            Ok(HookNarrowing::Unchanged)
+        }
+
+        fn post_tool_use(
+            &mut self,
+            _sink: &mut dyn EventSink,
+            _clock: &dyn Clock,
+            _call: &ToolCallRef,
+            _outcome: &ToolOutcome,
+            _at: StepId,
+        ) -> Result<Vec<ContentBlock>, SinkError> {
+            Ok(Vec::new())
+        }
+
+        fn stop(
+            &mut self,
+            _sink: &mut dyn EventSink,
+            _clock: &dyn Clock,
+            _turn: TurnId,
+            stop_hook_active: bool,
+        ) -> Result<Option<Vec<ContentBlock>>, SinkError> {
+            self.stop_hook_active_seen
+                .lock()
+                .unwrap()
+                .push(stop_hook_active);
+            let block = self
+                .script
+                .lock()
+                .unwrap()
+                .pop_front()
+                .expect("ScriptedStopHooks exhausted: the turn called stop() more times than scripted");
+            Ok(if block {
+                Some(self.block_content.clone())
+            } else {
+                None
+            })
+        }
+
+        fn on_approval_requested(
+            &mut self,
+            _sink: &mut dyn EventSink,
+            _clock: &dyn Clock,
+            _call: &ToolCallRef,
+            _summary: &str,
+            _step: StepId,
+        ) -> Result<(), SinkError> {
+            Ok(())
+        }
+
+        fn on_approval_decided(
+            &mut self,
+            _sink: &mut dyn EventSink,
+            _clock: &dyn Clock,
+            _call: &ToolCallRef,
+            _decision: ApprovalDecision,
+            _step: StepId,
+        ) -> Result<(), SinkError> {
+            Ok(())
+        }
+
+        fn on_subagent_start(
+            &mut self,
+            _sink: &mut dyn EventSink,
+            _clock: &dyn Clock,
+            _child: &SessionId,
+            _call: &ToolCallId,
+            _step: StepId,
+        ) -> Result<(), SinkError> {
+            Ok(())
+        }
+
+        fn on_subagent_stop(
+            &mut self,
+            _sink: &mut dyn EventSink,
+            _clock: &dyn Clock,
+            _child: &SessionId,
+            _outcome: &hephaestus_events::ChildOutcome,
+            _step: StepId,
+        ) -> Result<(), SinkError> {
+            Ok(())
+        }
+
+        fn gates_pre_tool_use(&self) -> bool {
+            false
+        }
+    }
+
+    /// `SurfaceEvent::VARIANTS` is still 5 (hooks-plan.md Global Constraint 8, re-asserted at
+    /// the point of this task's own closure test, as its own text requires).
+    #[test]
+    fn surface_event_variants_still_five() {
+        assert_eq!(SurfaceEvent::VARIANTS, 5);
+    }
+
+    /// The `PostToolUse` context from step 0 (a real tool call) lands on step 1 — the next step
+    /// that actually opens — AFTER step 1's own drain (a pre-queued steer occupies slot 0), at
+    /// `next_prelude_slot` computed live: asserted on the `SurfaceKey` directly, never on "slot
+    /// 0" (hooks.md §4.2.1, hooks-plan.md Task 6).
+    #[test]
+    fn post_tool_use_context_lands_on_the_next_step_after_its_own_drain_at_the_next_free_slot() {
+        let mut sink = sink_with_preamble();
+        let clock = FixedClock::new(0);
+        let dir = temp_dir("post-tool-use-injection");
+        let cfg = session_config(&dir);
+        let tools: Vec<Box<dyn Tool>> = vec![Box::new(NoOpTool {
+            name: "read",
+            body: "contents".to_string(),
+        })];
+
+        let call = tool_call("t0", 0, "read");
+        let scripts = vec![
+            vec![
+                tool_call_parsed(0, call),
+                finished(StopReason::ToolUse, false),
+            ],
+            vec![
+                content_finished_event(),
+                finished(StopReason::EndTurn, true),
+            ],
+        ];
+        let provider: Box<dyn Provider> = Box::new(SequencedProvider::new(witness(), scripts));
+        let policy: Box<dyn Policy> = Box::new(AllowlistPolicy::v1());
+        let approver: Box<dyn Approver> =
+            Box::new(RecordingApprover::new(ApprovalDecision::AllowOnce));
+
+        // A pre-queued steer occupies step (0,1)'s prelude slot 0 — this is what makes the
+        // assertion below "the SurfaceKey, not slot 0" meaningful (Task 6's own test list).
+        let steer_content = vec![ContentBlock::text("also check the fixtures")];
+        let mut controls = ScriptedControls::new(vec![
+            vec![],
+            vec![ControlEvent::Steer {
+                channel: SteerChannel::Steer,
+                content: steer_content.clone(),
+            }],
+        ]);
+
+        let hook_context = vec![ContentBlock::text("the read touched a secret file")];
+        let mut hooks = ContextReturningHooks {
+            context: hook_context.clone(),
+        };
+
+        let mut agent = Agent::new(
+            &mut sink,
+            &clock,
+            vec![provider],
+            tools,
+            policy,
+            approver,
+            cfg,
+        )
+        .unwrap();
+        agent.set_controls(&mut controls);
+        agent.set_tool_hooks(&mut hooks);
+
+        let reason = agent
+            .run_turn(
+                TurnId(0),
+                TurnTrigger::UserInput,
+                vec![],
+                vec![ContentBlock::text("go")],
+            )
+            .unwrap();
+        assert_eq!(reason, TurnEndReason::Completed);
+
+        let synthetic_msgs: Vec<&UserMessage> = sink
+            .log()
+            .events()
+            .iter()
+            .filter_map(|e| match &e.body {
+                EventBody::Surface(SurfaceEvent::UserMessage(m))
+                    if m.origin == UserOrigin::Synthetic =>
+                {
+                    Some(m)
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            synthetic_msgs.len(),
+            1,
+            "exactly one PostToolUse-injected UserMessage"
+        );
+        assert_eq!(synthetic_msgs[0].step, StepId::new(0, 1));
+        assert_eq!(
+            synthetic_msgs[0].slot, 1,
+            "slot 0 is the pre-queued steer's; the injection lands at the NEXT free slot, \
+             computed live — not hardcoded to 0"
+        );
+        assert_eq!(synthetic_msgs[0].content, hook_context);
+
+        assert_turn_validates_clean(&sink);
+    }
+
+    /// A `PostToolUse` context (from step 0's tool call, which ALSO ends the turn — a scripted
+    /// edge case a real provider would not produce, but nothing in `run_step` forbids) and an
+    /// operator's own pending follow-up land on the SAME step boundary without colliding: the
+    /// follow-up drains first (the existing `drain_follow_up` path), the hook context second, at
+    /// the next free slot (hooks-plan.md Task 6's own test list).
+    #[test]
+    fn post_tool_use_context_and_a_pending_follow_up_on_the_same_step_do_not_collide() {
+        let mut sink = sink_with_preamble();
+        let clock = FixedClock::new(0);
+        let dir = temp_dir("post-tool-use-and-follow-up");
+        let cfg = session_config(&dir);
+        let tools: Vec<Box<dyn Tool>> = vec![Box::new(NoOpTool {
+            name: "read",
+            body: "contents".to_string(),
+        })];
+
+        let call = tool_call("t0", 0, "read");
+        // Step 0 both runs a tool call AND ends the turn (`EndTurn`, not `ToolUse`) — so its
+        // `PostToolUse` context is produced, but the OUTER loop (not the inner one) is what
+        // opens step 1, driven by the pre-queued follow-up below.
+        let scripts = vec![
+            vec![tool_call_parsed(0, call), finished(StopReason::EndTurn, true)],
+            vec![
+                content_finished_event(),
+                finished(StopReason::EndTurn, true),
+            ],
+        ];
+        let provider: Box<dyn Provider> = Box::new(SequencedProvider::new(witness(), scripts));
+        let policy: Box<dyn Policy> = Box::new(AllowlistPolicy::v1());
+        let approver: Box<dyn Approver> =
+            Box::new(RecordingApprover::new(ApprovalDecision::AllowOnce));
+
+        let hook_context = vec![ContentBlock::text("the read touched a secret file")];
+        let mut hooks = ContextReturningHooks {
+            context: hook_context.clone(),
+        };
+
+        let mut agent = Agent::new(
+            &mut sink,
+            &clock,
+            vec![provider],
+            tools,
+            policy,
+            approver,
+            cfg,
+        )
+        .unwrap();
+        agent.set_tool_hooks(&mut hooks);
+
+        let follow_up_content = vec![ContentBlock::text("one more thing")];
+        agent
+            .enqueue_steer(SteerChannel::FollowUp, follow_up_content.clone())
+            .unwrap();
+
+        let reason = agent
+            .run_turn(
+                TurnId(0),
+                TurnTrigger::UserInput,
+                vec![],
+                vec![ContentBlock::text("go")],
+            )
+            .unwrap();
+        assert_eq!(reason, TurnEndReason::Completed);
+        assert_eq!(turn_started_count(&sink), 1, "the SAME turn reopens");
+
+        let step1_msgs: Vec<&UserMessage> = sink
+            .log()
+            .events()
+            .iter()
+            .filter_map(|e| match &e.body {
+                EventBody::Surface(SurfaceEvent::UserMessage(m)) if m.step == StepId::new(0, 1) => {
+                    Some(m)
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            step1_msgs.len(),
+            2,
+            "the follow-up and the hook context both land on step 1, no collision"
+        );
+        assert_eq!(step1_msgs[0].slot, 0);
+        assert_eq!(step1_msgs[0].origin, UserOrigin::FollowUp);
+        assert_eq!(step1_msgs[0].content, follow_up_content);
+        assert_eq!(step1_msgs[1].slot, 1);
+        assert_eq!(step1_msgs[1].origin, UserOrigin::Synthetic);
+        assert_eq!(step1_msgs[1].content, hook_context);
+
+        assert_turn_validates_clean(&sink);
+    }
+
+    /// A `PostToolUse` hook whose turn ends before another step opens (step 0's tool call ends
+    /// the turn outright, `EndTurn` with no pending follow-up) never gets its context injected —
+    /// the recorded gap hooks.md §4.2.1 names. `step_started_count == 1` is the proof that no
+    /// second step ever opened for it to land on.
+    #[test]
+    fn post_tool_use_context_on_the_turns_last_step_is_never_injected() {
+        let mut sink = sink_with_preamble();
+        let clock = FixedClock::new(0);
+        let dir = temp_dir("post-tool-use-dropped");
+        let cfg = session_config(&dir);
+        let tools: Vec<Box<dyn Tool>> = vec![Box::new(NoOpTool {
+            name: "read",
+            body: "contents".to_string(),
+        })];
+
+        let call = tool_call("t0", 0, "read");
+        let scripts = vec![vec![
+            tool_call_parsed(0, call),
+            finished(StopReason::EndTurn, true),
+        ]];
+        let provider: Box<dyn Provider> = Box::new(SequencedProvider::new(witness(), scripts));
+        let policy: Box<dyn Policy> = Box::new(AllowlistPolicy::v1());
+        let approver: Box<dyn Approver> =
+            Box::new(RecordingApprover::new(ApprovalDecision::AllowOnce));
+
+        let mut hooks = ContextReturningHooks {
+            context: vec![ContentBlock::text("never seen")],
+        };
+
+        let mut agent = Agent::new(
+            &mut sink,
+            &clock,
+            vec![provider],
+            tools,
+            policy,
+            approver,
+            cfg,
+        )
+        .unwrap();
+        agent.set_tool_hooks(&mut hooks);
+
+        let reason = agent
+            .run_turn(
+                TurnId(0),
+                TurnTrigger::UserInput,
+                vec![],
+                vec![ContentBlock::text("go")],
+            )
+            .unwrap();
+        assert_eq!(reason, TurnEndReason::Completed);
+        assert_eq!(step_started_count(&sink), 1, "no second step ever opened");
+        assert!(
+            sink.log().events().iter().all(|e| !matches!(
+                &e.body,
+                EventBody::Surface(SurfaceEvent::UserMessage(m)) if m.origin == UserOrigin::Synthetic
+            )),
+            "the dropped context must never surface as a UserMessage anywhere"
+        );
+
+        assert_turn_validates_clean(&sink);
+    }
+
+    /// A `Stop` block reopens the SAME `TurnId` — proven on the event stream (`turn_started_count
+    /// == 1`), never on a return value — and the drained message carries `UserOrigin::FollowUp`,
+    /// hooks.md §3.1 Gap 2's attribution gap, pinned rather than left to be discovered.
+    /// `stop_hook_active` is `false` on the first call and `true` on the second.
+    #[test]
+    fn a_stop_block_reopens_the_same_turn_and_the_drained_message_carries_follow_up_origin() {
+        let mut sink = sink_with_preamble();
+        let clock = FixedClock::new(0);
+        let dir = temp_dir("stop-block-reopens");
+        let cfg = session_config(&dir);
+        let tools: Vec<Box<dyn Tool>> = vec![];
+        let scripts = vec![
+            vec![content_finished_event(), finished(StopReason::EndTurn, true)],
+            vec![content_finished_event(), finished(StopReason::EndTurn, true)],
+        ];
+        let provider: Box<dyn Provider> = Box::new(SequencedProvider::new(witness(), scripts));
+        let policy: Box<dyn Policy> = Box::new(AllowlistPolicy::v1());
+        let approver: Box<dyn Approver> =
+            Box::new(RecordingApprover::new(ApprovalDecision::AllowOnce));
+
+        let block_content = vec![ContentBlock::text("keep going, you're not done")];
+        let mut hooks = ScriptedStopHooks::new(vec![true, false], block_content.clone());
+
+        let mut agent = Agent::new(
+            &mut sink,
+            &clock,
+            vec![provider],
+            tools,
+            policy,
+            approver,
+            cfg,
+        )
+        .unwrap();
+        agent.set_tool_hooks(&mut hooks);
+
+        let reason = agent
+            .run_turn(
+                TurnId(0),
+                TurnTrigger::UserInput,
+                vec![],
+                vec![ContentBlock::text("go")],
+            )
+            .unwrap();
+        assert_eq!(reason, TurnEndReason::Completed);
+        assert_eq!(step_started_count(&sink), 2, "the block reopened once");
+        assert_eq!(turn_started_count(&sink), 1, "the SAME TurnId, not a new turn");
+        assert_eq!(turn_ended_count(&sink), 1);
+
+        let step1_user_msgs: Vec<&UserMessage> = sink
+            .log()
+            .events()
+            .iter()
+            .filter_map(|e| match &e.body {
+                EventBody::Surface(SurfaceEvent::UserMessage(m)) if m.step == StepId::new(0, 1) => {
+                    Some(m)
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(step1_user_msgs.len(), 1);
+        assert_eq!(
+            step1_user_msgs[0].origin,
+            UserOrigin::FollowUp,
+            "Gap 2: harness-generated Stop-block text is attributed as a human follow-up"
+        );
+        assert_eq!(step1_user_msgs[0].content, block_content);
+
+        assert_eq!(
+            hooks.stop_hook_active_seen.into_inner().unwrap(),
+            vec![false, true],
+            "stop_hook_active is false on the first Stop check and true on the second"
+        );
+
+        assert_turn_validates_clean(&sink);
+    }
+
+    /// A single non-block resets the consecutive-block counter, and the cap still applies
+    /// afterward: 2 blocks, a non-block (which the turn survives ONLY because a follow-up was
+    /// already pending from elsewhere), then 9 more blocks — the first 8 of that second run are
+    /// honored (the reset means they start counting from 0 again) and the 9th is refused with a
+    /// notice, ending the turn (hooks-plan.md Task 6's own test list).
+    #[test]
+    fn a_non_block_resets_the_counter_and_the_cap_still_applies_after_the_reset() {
+        let mut sink = sink_with_preamble();
+        let clock = FixedClock::new(0);
+        let dir = temp_dir("stop-block-reset-then-cap");
+        let cfg = session_config(&dir);
+        let tools: Vec<Box<dyn Tool>> = vec![];
+
+        // 12 steps: block, block, non-block, then 9 more blocks (the last of which is refused
+        // by the cap rather than honored).
+        let scripts: Vec<Vec<Result<ProviderEvent, ProviderError>>> = (0..12)
+            .map(|_| vec![content_finished_event(), finished(StopReason::EndTurn, true)])
+            .collect();
+        let provider: Box<dyn Provider> = Box::new(SequencedProvider::new(witness(), scripts));
+        let policy: Box<dyn Policy> = Box::new(AllowlistPolicy::v1());
+        let approver: Box<dyn Approver> =
+            Box::new(RecordingApprover::new(ApprovalDecision::AllowOnce));
+
+        let block_content = vec![ContentBlock::text("keep going")];
+        let script = {
+            let mut s = vec![true, true, false];
+            s.extend(std::iter::repeat_n(true, 9));
+            s
+        };
+        let mut hooks = ScriptedStopHooks::new(script, block_content);
+
+        let mut agent = Agent::new(
+            &mut sink,
+            &clock,
+            vec![provider],
+            tools,
+            policy,
+            approver,
+            cfg,
+        )
+        .unwrap();
+        agent.set_tool_hooks(&mut hooks);
+
+        // The non-block (3rd call) would otherwise end the turn outright; pre-queuing a
+        // follow-up keeps the SAME turn open into the second run of blocks, which is what lets
+        // this test tell "the counter reset" apart from "the turn just ended."
+        agent
+            .enqueue_steer(SteerChannel::FollowUp, vec![ContentBlock::text("continue")])
+            .unwrap();
+
+        let reason = agent
+            .run_turn(
+                TurnId(0),
+                TurnTrigger::UserInput,
+                vec![],
+                vec![ContentBlock::text("go")],
+            )
+            .unwrap();
+        assert_eq!(reason, TurnEndReason::Completed);
+        assert_eq!(
+            step_started_count(&sink),
+            12,
+            "2 blocks + 1 reset (kept alive by the pre-queued follow-up) + 8 honored blocks \
+             (the reset counter, under the 8 cap) + 1 step whose own Stop call is refused = 12"
+        );
+        assert_eq!(turn_started_count(&sink), 1, "the SAME turn throughout");
+
+        let notices = journal_kinds(&sink)
+            .into_iter()
+            .filter(|k| *k == "recovery_applied")
+            .count();
+        assert_eq!(
+            notices, 1,
+            "exactly one notice, for the 9th consecutive block refused by the cap"
+        );
+    }
+
+    /// Nine consecutive blocks, no reset: the first eight are honored (eight reopenings), the
+    /// ninth is refused with a notice and the turn ends instead of reopening a ninth time
+    /// (hooks.md §3.1, §4.2, hooks-plan.md Task 6 — `HOOK_STOP_BLOCK_CAP` is 8).
+    #[test]
+    fn nine_consecutive_stop_blocks_end_the_turn_after_the_eighth_with_a_notice() {
+        let mut sink = sink_with_preamble();
+        let clock = FixedClock::new(0);
+        let dir = temp_dir("stop-block-nine-consecutive");
+        let cfg = session_config(&dir);
+        let tools: Vec<Box<dyn Tool>> = vec![];
+
+        let scripts: Vec<Vec<Result<ProviderEvent, ProviderError>>> = (0..9)
+            .map(|_| vec![content_finished_event(), finished(StopReason::EndTurn, true)])
+            .collect();
+        let provider: Box<dyn Provider> = Box::new(SequencedProvider::new(witness(), scripts));
+        let policy: Box<dyn Policy> = Box::new(AllowlistPolicy::v1());
+        let approver: Box<dyn Approver> =
+            Box::new(RecordingApprover::new(ApprovalDecision::AllowOnce));
+
+        let block_content = vec![ContentBlock::text("keep going")];
+        let mut hooks = ScriptedStopHooks::new(vec![true; 9], block_content);
+
+        let mut agent = Agent::new(
+            &mut sink,
+            &clock,
+            vec![provider],
+            tools,
+            policy,
+            approver,
+            cfg,
+        )
+        .unwrap();
+        agent.set_tool_hooks(&mut hooks);
+
+        let reason = agent
+            .run_turn(
+                TurnId(0),
+                TurnTrigger::UserInput,
+                vec![],
+                vec![ContentBlock::text("go")],
+            )
+            .unwrap();
+        assert_eq!(reason, TurnEndReason::Completed);
+        assert_eq!(
+            step_started_count(&sink),
+            9,
+            "8 honored reopenings + the initial step = 9 steps; the 9th Stop call is refused"
+        );
+        assert_eq!(turn_started_count(&sink), 1);
+        assert_eq!(
+            journal_kinds(&sink)
+                .into_iter()
+                .filter(|k| *k == "recovery_applied")
+                .count(),
+            1
+        );
+
+        assert_turn_validates_clean(&sink);
     }
 }

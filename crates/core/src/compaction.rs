@@ -1115,7 +1115,11 @@ fn step_after(ctx: &ModelContext, step: StepId) -> Option<StepId> {
 /// computed for (it sits strictly after every range either tier acts on), so pre- and post-pass
 /// occupancy agree here in practice — reading post-pass is the literal, always-correct answer
 /// rather than one that merely happens not to have drifted yet.
-fn next_prelude_slot(ctx: &ModelContext, step: StepId) -> u16 {
+// hooks-plan.md Task 6: `pub(crate)`, not private — `turn.rs`'s own step boundary calls this a
+// second time, to compute the free slot for a `PostToolUse` hook's injected `UserMessage`
+// (hooks.md §4.2.1). No second slot-finder is written; this is the same live computation
+// `Agent::run_compaction_pass`'s call site above already uses.
+pub(crate) fn next_prelude_slot(ctx: &ModelContext, step: StepId) -> u16 {
     ctx.nodes()
         .iter()
         .filter_map(|node| match node.key() {
