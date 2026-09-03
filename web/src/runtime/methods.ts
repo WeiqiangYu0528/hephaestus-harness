@@ -42,7 +42,15 @@ import { REQUEST_METHODS } from "../wire/generated/kinds";
  * (`TurnEnded` -> the `WorkspaceSnapshotted` manifest, on the notification path that has no slot
  * at all -> the `turn/submit` reply that frees THIS slot) is what makes bucketing `turn/diff`
  * here cost nothing in practice: the manifest is already on screen by the time the slot frees for
- * a user to click "View diff" at all. */
+ * a user to click "View diff" at all.
+ *
+ * `skill/list` (skills.md §10.2, skills-plan.md Task 11): bucketed here for the identical
+ * reasoning as `turn/diff`/`turn/compact` -- it rides the ordinary in-flight slot like every
+ * other read, and has none of the deadlock shape that puts a method in `CONTROL` (nothing on
+ * the server blocks waiting for a client to ask for a skill list). No client code path sends
+ * it yet (the composer's `/` menu is Task 16's own job), so `methods.test.ts`'s layer-1 walk
+ * carves it out by name, the same way it already does for `blob/get`/`turn/diff`/
+ * `turn/compact`. */
 export const SLOT_BOUND = [
   "initialize",
   "models/list",
@@ -57,6 +65,7 @@ export const SLOT_BOUND = [
   "blob/get",
   "turn/diff",
   "turn/compact",
+  "skill/list",
 ] as const;
 
 /** PROVENANCE: NONE -- not a measured value, a closed list (Amendment 3's own table): the three

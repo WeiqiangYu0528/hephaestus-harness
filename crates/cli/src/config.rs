@@ -12,6 +12,17 @@
 //! zero-config discovery (`core::discover`, provider-wiring spec §3.9): a running Ollama,
 //! then `ANTHROPIC_API_KEY`, then `OPENAI_API_KEY`, merged into one synthesized
 //! `AgentConfig`. Explicit beats discovered, always.
+//!
+//! [`load_mcp`]/[`load_mcp_with_env`] are this file's second, unrelated loader (mcp.md §4.2,
+//! mcp-plan.md Task 12): `.mcp.json`'s three scopes, resolved through the `hephaestus-mcp`
+//! crate's own `load` — reached ONLY via `hephaestus_server`'s re-export (`McpConfig`,
+//! `load_mcp_config`), never a direct dependency (Global Constraint 5: `cli` never names that
+//! crate; `crate_source_never_names_the_mcp_crate` in `main.rs`'s own tests is the proof). The
+//! one thing `cli` adds on top of that crate's own `load` (which never fails — an unparseable
+//! *scope* file just contributes nothing, its own `read_scope` doc) is the SAME hard stop
+//! `load_with_env` already gives a broken `./hephaestus.toml`: a `.mcp.json` that EXISTS but
+//! fails to parse is the same class of mistake as a bad `--config`, not a silent "this scope
+//! contributes nothing".
 
 use std::path::{Path, PathBuf};
 
@@ -119,6 +130,82 @@ pub fn load_or_discover(
         discovered: discovery.sources,
         warnings: discovery.warnings,
     })
+}
+
+/// Loads `.mcp.json` across all three scopes (mcp.md §4.2), the real-environment wrapper over
+/// [`load_mcp_with_env`] — the same `load`/`load_with_env` split this file already uses for
+/// [`load`]/[`load_with_env`] above.
+pub fn load_mcp(
+    cwd: &Path,
+    state_dir: &Path,
+    flag: Option<&Path>,
+) -> Result<hephaestus_server::McpConfig, String> {
+    load_mcp_with_env(cwd, state_dir, flag, &|key| std::env::var(key).ok())
+}
+
+/// [`load_mcp`] with the environment injected — mirrors [`load_with_env`]'s own reason (testable
+/// without mutating process env) and is the seam `${VAR}`/`${VAR:-default}` interpolation
+/// (mcp.md §4.4) reads through, unchanged from `hephaestus-mcp`'s own `load`.
+///
+/// Checks all three scope files for a hard parse failure BEFORE calling
+/// `hephaestus_server::load_mcp_config` (this module's own doc: that function's own `read_scope`
+/// silently treats an unparseable scope as empty, which is right for "a server entry is
+/// malformed" — §4.4's "an unset variable fails only its own server" — but wrong for "the whole
+/// file is not JSON", the same class of mistake `load_with_env` already stops hard on for a
+/// broken `./hephaestus.toml`). A MISSING file at any scope is never an error (mcp.md §4.2); only
+/// an EXISTING-but-unparseable one is.
+pub fn load_mcp_with_env(
+    cwd: &Path,
+    state_dir: &Path,
+    flag: Option<&Path>,
+    env: &dyn Fn(&str) -> Option<String>,
+) -> Result<hephaestus_server::McpConfig, String> {
+    check_mcp_scope_parses(&state_dir.join("mcp.json"))?;
+    check_mcp_scope_parses(&cwd.join(".mcp.json"))?;
+    if let Some(flag) = flag {
+        check_mcp_scope_parses(flag)?;
+    }
+    Ok(hephaestus_server::load_mcp_config(
+        cwd, state_dir, flag, env,
+    ))
+}
+
+/// A missing `path` is fine (the ordinary case at every scope nobody configured) — only an
+/// EXISTING file that is not a JSON object is a hard stop. Deliberately shallow: this checks
+/// only the top-level shape (valid JSON, and an object, so `{"mcpServers": {...}}` can exist),
+/// never individual server entries — a malformed entry (missing `command`/`url`, a bad
+/// `${VAR}`) is `hephaestus-mcp`'s own `resolve`'s job, and it already turns that into one
+/// server's `McpStatus::Disabled` rather than a load failure (mcp.md §4.4), which this function
+/// must not override.
+fn check_mcp_scope_parses(path: &Path) -> Result<(), String> {
+    if !path.exists() {
+        return Ok(());
+    }
+    let contents = std::fs::read_to_string(path)
+        .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
+    let value: serde_json::Value = serde_json::from_str(&contents)
+        .map_err(|e| format!("failed to parse {}: {e}", path.display()))?;
+    if !value.is_object() {
+        return Err(format!(
+            "failed to parse {}: expected a JSON object (`{{\"mcpServers\": {{...}}}}`), got {}",
+            path.display(),
+            json_kind(&value)
+        ));
+    }
+    Ok(())
+}
+
+/// A short, human-readable name for `value`'s JSON type, for [`check_mcp_scope_parses`]'s error
+/// text.
+fn json_kind(value: &serde_json::Value) -> &'static str {
+    match value {
+        serde_json::Value::Null => "null",
+        serde_json::Value::Bool(_) => "a boolean",
+        serde_json::Value::Number(_) => "a number",
+        serde_json::Value::String(_) => "a string",
+        serde_json::Value::Array(_) => "an array",
+        serde_json::Value::Object(_) => "an object",
+    }
 }
 
 /// Fails loud on a `[models.<name>]` key that resolution can never reach (provider-wiring
@@ -402,5 +489,149 @@ mod tests {
         assert!(err.contains("failed to parse"), "{err}");
 
         let _ = std::fs::remove_file(&path);
+    }
+
+    // ---- `load_mcp`/`load_mcp_with_env` (mcp-plan.md Task 12) -----------------------------
+
+    /// A fresh, collision-free temp directory for one test's `cwd`/`state_dir` stand-in — same
+    /// `std::process::id()`-plus-label uniqueness convention as [`temp_toml`] above, applied to
+    /// a directory instead of a single file (`.mcp.json` needs to sit alongside whatever else
+    /// might live in "the project directory", not be a bare path of its own).
+    fn temp_mcp_dir(label: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "hephaestus-cli-mcp-test-{label}-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp mcp test dir");
+        dir
+    }
+
+    fn write_json(dir: &Path, name: &str, contents: &str) -> PathBuf {
+        let path = dir.join(name);
+        std::fs::write(&path, contents).expect("write temp json file");
+        path
+    }
+
+    /// Absent at every one of the three scopes: silent, never an error, and the resolved
+    /// `Config.servers` is empty (mcp.md §4.2's own "absent at every scope means no MCP, and
+    /// `McpStatus::NotConfigured`, never an error" — `servers.is_empty()` is that case, per
+    /// `Config`'s own doc).
+    #[test]
+    fn load_mcp_missing_everywhere_is_silent_and_empty() {
+        let cwd = temp_mcp_dir("missing-cwd");
+        let state = temp_mcp_dir("missing-state");
+
+        let cfg = load_mcp_with_env(&cwd, &state, None, &no_env)
+            .expect("absent scopes at every level must not be an error");
+        assert!(cfg.servers.is_empty(), "{:?}", cfg.servers.keys());
+
+        let _ = std::fs::remove_dir_all(&cwd);
+        let _ = std::fs::remove_dir_all(&state);
+    }
+
+    /// A well-formed project-scope `.mcp.json` loads normally — proof this crate's wrapper adds
+    /// nothing on the happy path (whole-replacement, transport inference, interpolation are all
+    /// `hephaestus-mcp`'s own `load`, already tested there).
+    #[test]
+    fn load_mcp_well_formed_project_scope_loads() {
+        let cwd = temp_mcp_dir("well-formed-cwd");
+        let state = temp_mcp_dir("well-formed-state");
+        write_json(
+            &cwd,
+            ".mcp.json",
+            r#"{"mcpServers": {"fetch": {"command": "uvx", "args": ["mcp-server-fetch"]}}}"#,
+        );
+
+        let cfg =
+            load_mcp_with_env(&cwd, &state, None, &no_env).expect("a well-formed file must load");
+        assert_eq!(cfg.servers.len(), 1);
+        assert!(cfg.servers.get("fetch").expect("present").is_ok());
+
+        let _ = std::fs::remove_dir_all(&cwd);
+        let _ = std::fs::remove_dir_all(&state);
+    }
+
+    /// A `.mcp.json` that EXISTS but is not valid JSON at all STOPS HARD (Task 12) — the same
+    /// class of mistake `broken_file_is_err_not_discovery` above already stops hard on for a
+    /// broken `./hephaestus.toml`, and unlike `hephaestus-mcp`'s own `load`, which would
+    /// silently treat this as "the project scope contributes nothing" (its own `read_scope`
+    /// doc).
+    #[test]
+    fn load_mcp_broken_project_scope_stops_hard() {
+        let cwd = temp_mcp_dir("broken-project-cwd");
+        let state = temp_mcp_dir("broken-project-state");
+        write_json(&cwd, ".mcp.json", "this is not { valid json at all");
+
+        let err = load_mcp_with_env(&cwd, &state, None, &no_env)
+            .expect_err("a broken .mcp.json must be Err, not silently empty");
+        assert!(err.contains(".mcp.json"), "{err}");
+        assert!(err.contains("failed to parse"), "{err}");
+
+        let _ = std::fs::remove_dir_all(&cwd);
+        let _ = std::fs::remove_dir_all(&state);
+    }
+
+    /// The user-scope twin of the test above — `$HEPH_STATE_DIR/mcp.json`, broken, also stops
+    /// hard, naming that file specifically (not the project scope).
+    #[test]
+    fn load_mcp_broken_state_scope_stops_hard() {
+        let cwd = temp_mcp_dir("broken-state-cwd");
+        let state = temp_mcp_dir("broken-state-state");
+        write_json(&state, "mcp.json", "{ this is also not valid json");
+
+        let err = load_mcp_with_env(&cwd, &state, None, &no_env)
+            .expect_err("a broken user-scope mcp.json must be Err");
+        assert!(err.contains("mcp.json"), "{err}");
+
+        let _ = std::fs::remove_dir_all(&cwd);
+        let _ = std::fs::remove_dir_all(&state);
+    }
+
+    /// The `--mcp-config PATH` flag scope's own twin: valid JSON, but not an object at the top
+    /// level (`["not", "an", "object"]`) — `RawFile` could never deserialize from this either,
+    /// so it is the same class of mistake as the syntax-broken cases above, not a per-server
+    /// one.
+    #[test]
+    fn load_mcp_broken_flag_scope_stops_hard() {
+        let cwd = temp_mcp_dir("broken-flag-cwd");
+        let state = temp_mcp_dir("broken-flag-state");
+        let flag_path = write_json(&cwd, "custom.mcp.json", "[not, an, object]");
+
+        let err = load_mcp_with_env(&cwd, &state, Some(&flag_path), &no_env)
+            .expect_err("a --mcp-config file that is not a JSON object must be Err");
+        assert!(err.contains("custom.mcp.json"), "{err}");
+
+        let _ = std::fs::remove_dir_all(&cwd);
+        let _ = std::fs::remove_dir_all(&state);
+    }
+
+    /// An unset `${VAR}` disables only that server, naming the variable (mcp.md §4.4) — the
+    /// exact fixture shape `main.rs`'s own startup-line test reads through `load_mcp_with_env`
+    /// again, one layer up.
+    #[test]
+    fn load_mcp_unset_var_disables_only_that_server() {
+        let cwd = temp_mcp_dir("unset-var-cwd");
+        let state = temp_mcp_dir("unset-var-state");
+        write_json(
+            &cwd,
+            ".mcp.json",
+            r#"{"mcpServers": {
+                "linear": {"command": "run", "args": ["${LINEAR_TOKEN}"]},
+                "fine": {"command": "ok"}
+            }}"#,
+        );
+
+        let cfg = load_mcp_with_env(&cwd, &state, None, &no_env)
+            .expect("the file itself is well-formed — only one server is disabled");
+        match cfg.servers.get("linear").expect("present") {
+            Err(hephaestus_events::McpStatus::Disabled { reason }) => {
+                assert!(reason.contains("LINEAR_TOKEN"), "{reason}");
+            }
+            other => panic!("expected Disabled, got {other:?}"),
+        }
+        assert!(cfg.servers.get("fine").expect("present").is_ok());
+
+        let _ = std::fs::remove_dir_all(&cwd);
+        let _ = std::fs::remove_dir_all(&state);
     }
 }

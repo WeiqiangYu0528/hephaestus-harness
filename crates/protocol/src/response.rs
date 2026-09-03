@@ -250,14 +250,103 @@ pub enum Response {
         /// What the pass did.
         outcome: CompactionOutcome,
     },
+    /// Answers `skill/list` (docs/design/skills.md §7.2, verbatim field list).
+    Skills {
+        /// Every skill the session's project would offer, in catalog order.
+        listed: Vec<SkillView>,
+        /// Every candidate directory the scan found but did not list, with why.
+        skipped: Vec<SkillSkippedView>,
+        /// The outcome of scanning each of the six ranked roots, in rank order.
+        roots: Vec<ScannedRootView>,
+        /// The digest of the catalog frozen at this session's first turn (skills.md §4.5's
+        /// honesty field) — `None` when the session has not had its first `turn/submit` yet
+        /// (the catalog is authored there, not at `session/create`; skills.md §4.4), so there
+        /// is nothing frozen to digest.
+        catalog_digest_at_session_start: Option<String>,
+        /// The digest of the catalog a fresh scan would render RIGHT NOW. Compared against
+        /// `catalog_digest_at_session_start`, this is what lets a client say "a skill was
+        /// added since this session started, and the model has not seen it yet" (skills.md
+        /// §4.5, Global Constraint 19's live-vs-frozen split).
+        catalog_digest_now: String,
+    },
+}
+
+/// One skill the session's project would offer, as `skill/list` reports it (docs/design/
+/// skills.md §7.2, verbatim field list). The WIRE copy of `hephaestus_core::skills::Skill`,
+/// minus nothing this layer can reach: `protocol` depends only on `events`
+/// (`scripts/check_boundaries.py`'s `ALLOWED["protocol"]`), so `core::instructions::Root`
+/// (`core::skills::SkillRoot`) is not nameable here — `root` is carried as its rank, `u8`, the
+/// same convention `events::SkillRecord`/`ScannedRootRecord`/`SkillSkipRecord` already use for
+/// the identical reason (their own doc comments, `crates/events/src/journal.rs`).
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, TS)]
+pub struct SkillView {
+    /// The frontmatter `name`, already validated against the containing directory's name and
+    /// the slug regex (skills.md Ruling S3).
+    pub name: String,
+    /// The frontmatter `description`.
+    pub description: String,
+    /// Which of the six ranked roots this skill was found under, by rank (0 = highest
+    /// precedence) — see this struct's own doc for why a rank, not a named enum.
+    pub root: u8,
+    /// The skill's own directory — `<root>/<name>/`.
+    pub path: String,
+    /// Every frontmatter key this skill's `SKILL.md` declared other than `name`/`description`,
+    /// in the order the hand-rolled parser encountered them (skills.md §2.2, Ruling S4) — read
+    /// and recorded, never interpreted (§2.3).
+    pub unparsed_keys: Vec<String>,
+    /// Whether `disallowed-tools` specifically was among `unparsed_keys` (skills.md Ruling
+    /// S5): the key is read, recorded, and never honoured, and the harness says so loudly
+    /// rather than pretending it does not exist.
+    pub disallowed_tools_present: bool,
+}
+
+/// One candidate directory the scan found but did not list, and why — `skill/list`'s
+/// "name-or-dirname" shape (docs/design/skills.md §7.2, verbatim field list). The WIRE copy of
+/// `hephaestus_core::skills::SkillSkipped`, `reason` rendered to text the same way
+/// `events::SkillSkipRecord::reason` already is (`hephaestus_core::reason_label`) — a closed
+/// reason vocabulary lives in `core::skills::SkipReason`, matched exhaustively at the one
+/// production call site that renders it; this wire shape carries the rendered label, not a
+/// second copy of the enum.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, TS)]
+pub struct SkillSkippedView {
+    /// The best name available for display: the frontmatter `name` when the parser reached
+    /// one, otherwise the candidate directory's own name.
+    pub name: String,
+    /// Which of the six ranked roots this candidate was found under, by rank — see
+    /// [`SkillView::root`]'s own doc.
+    pub root: u8,
+    /// The candidate directory's path.
+    pub path: String,
+    /// Why it was skipped, human-readable.
+    pub reason: String,
+}
+
+/// The outcome of scanning one of the six ranked roots, as `skill/list` reports it
+/// (docs/design/skills.md §3.2, §7.2, verbatim field list). The WIRE copy of
+/// `hephaestus_core::skills::ScannedRoot`, minus `entries_seen` — `skill/list`'s own field
+/// list (§7.2) omits it; `JournalEvent::SkillIndexed`'s `ScannedRootRecord` is where that count
+/// is provenance, not a client-facing fact. A missing root directory is not a skip — it is
+/// `exists: false`, a value (Global Constraint 12, skills-plan.md).
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, TS)]
+pub struct ScannedRootView {
+    /// Which of the six ranked roots this is, by rank — see [`SkillView::root`]'s own doc.
+    pub root: u8,
+    /// The root directory's path.
+    pub path: String,
+    /// Whether the directory exists at all. `false` is a value, never a skip.
+    pub exists: bool,
+    /// `true` when `SKILL_DIR_SCAN_MAX_ENTRIES` stopped the scan of this root before it
+    /// reached the end of the directory listing — an honesty flag, not a failure.
+    pub truncated: bool,
 }
 
 impl Response {
     /// The number of members in the closed set (web-client-plan.md Task 10/11 coordinator
-    /// addendum item 5's kinds.ts census mandate). current+1 over the pre-Task-9 value of 19
-    /// (compaction-plan.md Task 9, Global Constraint 23 — a delta, captured here rather than
-    /// remembered from an earlier spec): `Compacted` is the only addition.
-    pub const VARIANTS: usize = 20;
+    /// addendum item 5's kinds.ts census mandate). current+1 over the pre-Task-11 value of 20
+    /// (skills-plan.md Task 11, docs/design/skills.md §7.2, Global Constraint 17 — a delta,
+    /// captured here rather than remembered from an earlier spec): `Skills` is the only
+    /// addition.
+    pub const VARIANTS: usize = 21;
 
     /// The wire discriminant of every member, in declaration order — the `#[serde(tag =
     /// "type")]` value each variant serializes as. Matches `response_tag_values_are_pinned`'s
@@ -283,6 +372,7 @@ impl Response {
         "blob",
         "turn_diff",
         "compacted",
+        "skills",
     ];
 
     /// The wire discriminant of this value. Exhaustive match, no `_` arm.
@@ -308,6 +398,7 @@ impl Response {
             Response::Blob { .. } => "blob",
             Response::TurnDiff { .. } => "turn_diff",
             Response::Compacted { .. } => "compacted",
+            Response::Skills { .. } => "skills",
         }
     }
 }
@@ -615,6 +706,30 @@ mod tests {
                     tokens_after: None,
                 },
             },
+            Response::Skills {
+                listed: vec![SkillView {
+                    name: "code-review".to_string(),
+                    description: "Review a diff for correctness bugs.".to_string(),
+                    root: 0,
+                    path: "/repo/.hephaestus/skills/code-review".to_string(),
+                    unparsed_keys: vec!["disallowed-tools".to_string()],
+                    disallowed_tools_present: true,
+                }],
+                skipped: vec![SkillSkippedView {
+                    name: "broken-one".to_string(),
+                    root: 1,
+                    path: "/repo/.claude/skills/broken-one".to_string(),
+                    reason: "frontmatter has no `name`".to_string(),
+                }],
+                roots: vec![ScannedRootView {
+                    root: 0,
+                    path: "/repo/.hephaestus/skills".to_string(),
+                    exists: true,
+                    truncated: false,
+                }],
+                catalog_digest_at_session_start: Some("aaaa".to_string()),
+                catalog_digest_now: "bbbb".to_string(),
+            },
         ]
     }
 
@@ -651,8 +766,8 @@ mod tests {
         let variants = all_variants();
         assert_eq!(
             variants.len(),
-            19,
-            "Response has 19 variants (Models is exercised separately)"
+            20,
+            "Response has 20 variants (Models is exercised separately)"
         );
         let json = serde_json::to_string(&variants).unwrap();
         let round_tripped: Vec<Response> = serde_json::from_str(&json).unwrap();
@@ -715,6 +830,7 @@ mod tests {
             "blob",
             "turn_diff",
             "compacted",
+            "skills",
         ];
         let variants = all_variants();
         assert_eq!(variants.len(), expected_tags.len());
@@ -939,5 +1055,66 @@ mod tests {
                 }]
             })
         );
+    }
+
+    /// skills.md §7.1: `skill/list` sends `params: {"session": "s1"}`, and `Response::Skills`
+    /// carries exactly the five fields §7.2's shape names — round-tripped both ways, and with
+    /// `catalog_digest_at_session_start` proven in both its honest states (skills.md §4.5's
+    /// field): `None` before the session's first turn, `Some` once one landed.
+    #[test]
+    fn skill_list_serde_shape() {
+        let request_json = serde_json::to_value(Request::ListSkills {
+            session: SessionId::new("s1"),
+        })
+        .unwrap();
+        assert_eq!(
+            request_json,
+            serde_json::json!({"method": "skill/list", "params": {"session": "s1"}})
+        );
+        let round_tripped: Request = serde_json::from_value(request_json).unwrap();
+        assert_eq!(
+            round_tripped,
+            Request::ListSkills {
+                session: SessionId::new("s1")
+            }
+        );
+
+        for catalog_digest_at_session_start in [None, Some("aaaa".to_string())] {
+            let response = Response::Skills {
+                listed: vec![SkillView {
+                    name: "code-review".to_string(),
+                    description: "Review a diff.".to_string(),
+                    root: 0,
+                    path: "/repo/.hephaestus/skills/code-review".to_string(),
+                    unparsed_keys: vec![],
+                    disallowed_tools_present: false,
+                }],
+                skipped: vec![],
+                roots: vec![],
+                catalog_digest_at_session_start: catalog_digest_at_session_start.clone(),
+                catalog_digest_now: "bbbb".to_string(),
+            };
+            let value = serde_json::to_value(&response).unwrap();
+            let mut keys: Vec<&str> = value
+                .as_object()
+                .unwrap()
+                .keys()
+                .map(String::as_str)
+                .collect();
+            keys.sort();
+            assert_eq!(
+                keys,
+                vec![
+                    "catalog_digest_at_session_start",
+                    "catalog_digest_now",
+                    "listed",
+                    "roots",
+                    "skipped",
+                    "type",
+                ]
+            );
+            let round_tripped: Response = serde_json::from_value(value).unwrap();
+            assert_eq!(round_tripped, response);
+        }
     }
 }

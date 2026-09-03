@@ -49,7 +49,8 @@ use hephaestus_protocol::{
     Capabilities, Capability, ClientMessage, ContextView, ErrorData, EventDraft,
     JsonRpcNotification, JsonRpcResponse, JsonRpcVersion, ModelProfileView, NoSnapshotReason,
     Notification, Outcome, PROTOCOL_VERSION, RepairAction, Request, RequestId, Response, RpcError,
-    ServerMessage, SessionErrorKind, SkillInvocation, VersionKind,
+    ScannedRootView, ServerMessage, SessionErrorKind, SkillInvocation, SkillSkippedView, SkillView,
+    VersionKind,
 };
 // `HiddenFilter` is named directly only inside this module's own tests (fixture literals for
 // `Request::ListSessions { hidden, .. }`) — production code just threads the `hidden` field
@@ -217,6 +218,22 @@ pub trait AgentIngredients: Send + Sync {
         Arc<crate::mcp_pins::PinStore>,
     )> {
         None
+    }
+
+    /// The subagent limits this build enforces (subagents.md §6.3, subagents-plan.md Task 8):
+    /// `[subagents]`'s `enabled`/`max_depth`/`max_children_per_turn`, read straight off the
+    /// `AgentConfig` this build wraps. `Copy` (`hephaestus_core::ingredients::SubagentConfig`
+    /// derives it), so handing one out costs nothing. Default: `SubagentConfig::default()` —
+    /// `enabled: false` (Constraint 17) — kept by every ingredients type in this file's own
+    /// tests and by [`NoProvidersConfigured`]/[`RediscoveringNoProviders`]/[`EchoIngredients`]
+    /// themselves, the identical "every OTHER build is untouched" shape
+    /// [`AgentIngredients::mcp`] and [`AgentIngredients::skills`] already carry. Overridden by
+    /// [`LiveIngredients`] to return the real parsed table. `server::delegate::TurnDelegate`
+    /// (subagents-plan.md Task 8) is this method's one reader — built beside
+    /// `LiveControls`/`ChannelApprover` in `dispatch_submit_turn`, needing the real numbers to
+    /// enforce a session's own children's depth and budget.
+    fn subagents(&self) -> hephaestus_core::ingredients::SubagentConfig {
+        hephaestus_core::ingredients::SubagentConfig::default()
     }
 }
 
@@ -680,12 +697,35 @@ impl AgentIngredients for LiveIngredients {
     /// directly rather than re-deriving `build`'s own tail-append (above): both answer the
     /// identical question ("this build's tool list") from the identical builder, which is the
     /// whole property Constraint 24 exists to guarantee.
+    ///
+    /// subagents-plan.md Task 6 (subagents.md §8.4(a), Global Constraint 18): EXTENDS the
+    /// mcp-authored body above with `task`, composing with it rather than replacing it, when
+    /// `[subagents] enabled`. The insertion point matters: `task` must land at the SAME position
+    /// `build()` (above) puts it at — `hephaestus_core::build_agent_parts` pushes `task` onto the
+    /// base catalog BEFORE `build()` appends the mcp tail after it, so a plain `push` here (which
+    /// would put `task` LAST, after `mcp_search`/`mcp_call`) would silently disagree with `build`
+    /// the moment both features are on. `tools.insert(base_len, task)` — at the same cut point
+    /// `build()`'s own `split_off(hephaestus_core::catalog().len())` uses — is what keeps the two
+    /// read sites byte-for-byte, tool-for-tool, ORDER-for-order identical, which is the whole
+    /// point of Constraint 18's test.
     fn catalog(&self) -> Vec<Box<dyn Tool>> {
-        if self.mcp.is_some() {
+        let mut tools = if self.mcp.is_some() {
             hephaestus_core::catalog_with(hephaestus_core::CatalogFeatures { mcp: true })
         } else {
             hephaestus_core::catalog()
+        };
+        if self.config.subagents.enabled {
+            let base_len = hephaestus_core::catalog().len();
+            tools.insert(base_len, Box::new(hephaestus_core::TaskTool));
         }
+        tools
+    }
+
+    /// The one override in this file: the REAL `[subagents]` table this build's `AgentConfig`
+    /// parsed, not the trait's `SubagentConfig::default()` (see [`AgentIngredients::subagents`]'s
+    /// own doc) — every other `AgentIngredients` impl in this file keeps that default.
+    fn subagents(&self) -> hephaestus_core::ingredients::SubagentConfig {
+        self.config.subagents
     }
 
     /// The one override in this file: `Some` exactly when [`LiveIngredients::with_mcp`] wired a
@@ -1914,6 +1954,11 @@ impl Server {
 
             Request::PutBlob { data } => self.dispatch_put_blob(id, data, emit),
             Request::GetBlob { hash } => self.dispatch_get_blob(id, hash, emit),
+
+            // skills-plan.md Task 11 (docs/design/skills.md §7.2): `Capability::Skills` is
+            // served in BOTH capability splits UNCONDITIONALLY, the identical `Diffs`/
+            // `Compaction` story two arms above — every real `Server` reaches this arm.
+            Request::ListSkills { session } => self.dispatch_list_skills(id, session, emit),
         }
     }
 
@@ -2092,37 +2137,7 @@ impl Server {
         // comment), so the `Preamble` authored below and the tools an `Agent` is actually built
         // with can never drift apart.
         let tools = self.ingredients.catalog();
-        // memory-plan Task 4: `load_instructions` supersedes `read_project_instructions` here —
-        // same `&dyn FsOperations` seam, plus the injected home directory (`self.home_dir`,
-        // `Server::with_home_dir`) so the global root `~/.config/hephaestus/` (memory.md §2.3)
-        // joins the chain when one was injected. `None` (every bare construction, every test
-        // that predates this task) reproduces today's project-only chain exactly — the
-        // single-file shortcut in `load_instructions` is what keeps that byte-identical
-        // (`crates/core/src/instructions.rs`'s own `single_file_output_is_byte_identical_to_the_old_function`).
-        let instructions = hephaestus_core::instructions::load_instructions(
-            &hephaestus_core::LocalFsOperations,
-            self.home_dir.as_deref(),
-            Path::new(cwd),
-        );
-        // memory-plan Task 5's server half: `read_memory` is the fourth layer, read once here
-        // (never re-read mid-session, same freeze discipline `load_instructions` above already
-        // established for project instructions — memory.md §5.3's "next session" wording is
-        // exactly this). Calls the layered assembler directly rather than through the
-        // `assemble_system_prompt` wrapper `finish_create_session` used before this task: that
-        // wrapper exists ONLY to keep `core`'s tree green while this call site still passed
-        // `memory: None` (`crates/core/src/prompt.rs`'s own doc on the wrapper). Note for the
-        // coordinator: the wrapper itself is core's file and is not deleted here — a later
-        // closeout removes it once every caller has moved off it.
-        let memory =
-            hephaestus_core::read_memory(&hephaestus_core::LocalFsOperations, Path::new(cwd));
-        let prompt = hephaestus_core::assemble_system_prompt_layered(
-            hephaestus_core::HARNESS_IDENTITY,
-            &hephaestus_core::PromptLayers {
-                instructions: instructions.text,
-                memory,
-            },
-            &tools,
-        );
+        let prompt = build_system_prompt(Path::new(cwd), self.home_dir.as_deref(), &tools);
 
         // The sink emits each appended event as a `stream/event` AT APPEND TIME
         // (spec §6.4.2) — for a watched session the notification precedes the response
@@ -2285,13 +2300,9 @@ impl Server {
                         .collect();
                     return emit(error_data(
                         Some(id),
-                        // skills Task 11: becomes ErrorData::UnknownSkill { name, known }
-                        ErrorData::BadFrame {
-                            detail: format!(
-                                "unknown skill: {} (known: {})",
-                                invocation.name,
-                                known.join(", ")
-                            ),
+                        ErrorData::UnknownSkill {
+                            name: invocation.name.clone(),
+                            known,
                         },
                     ));
                 };
@@ -2304,12 +2315,9 @@ impl Server {
                     other => {
                         return emit(error_data(
                             Some(id),
-                            // skills Task 11: becomes ErrorData::SkillUnreadable { name, reason }
-                            ErrorData::BadFrame {
-                                detail: format!(
-                                    "skill {:?} unreadable: {other:?}",
-                                    invocation.name
-                                ),
+                            ErrorData::SkillUnreadable {
+                                name: invocation.name.clone(),
+                                reason: format!("{other:?}"),
                             },
                         ));
                     }
@@ -2549,6 +2557,23 @@ impl Server {
                 catalog: frozen_skills_catalog,
                 calls: RefCell::new(Vec::new()),
             };
+            // subagents-plan.md Task 8 (subagents.md §8.4(c)-(d)): built beside `live`/
+            // `compaction_hooks` above, for the identical reason — it must outlive the `Agent`
+            // borrow `set_delegate` takes below. Holds its own clone of every turn-scoped share
+            // `StoreSink` (just below) also holds, plus shared reborrows of `self.ingredients`/
+            // `clock` — everything `TurnDelegate::begin`/`run` need to create and run a child
+            // session without opening a second `rusqlite::Connection` or a second thread.
+            let mut turn_delegate = crate::delegate::TurnDelegate::new(
+                Rc::clone(&store_share),
+                Rc::clone(&subs_share),
+                Rc::clone(&connections_share),
+                Rc::clone(&emit_share),
+                self.local_writer.clone(),
+                self.ingredients.as_ref(),
+                clock,
+                self.home_dir.clone(),
+                session.clone(),
+            );
             let mut sink = StoreSink::new(
                 Rc::clone(&store_share),
                 Rc::clone(&subs_share),
@@ -2571,6 +2596,16 @@ impl Server {
                         agent.set_mcp(&**ops);
                     }
                     agent.set_compaction_hooks(&mut compaction_hooks);
+                    // subagents-plan.md Task 8 (subagents.md §8.4(d)): beside the existing
+                    // `agent.set_controls(live)` above. On a bare `Server::new` there is no
+                    // `AgentIngredients::subagents().enabled`, so `task` is never in `tools` in
+                    // the first place (Constraint 17) — this setter still runs unconditionally,
+                    // exactly like `set_compaction_hooks`/`set_mcp` above it, because a `task`
+                    // call reaching an agent with no delegate wired falls back to `core`'s own
+                    // "this server does not run subagents" `ToolFailure`
+                    // (`crate::delegate`'s own module doc references this precedent) rather than
+                    // ever being routed here.
+                    agent.set_delegate(&mut turn_delegate);
                     Ok(agent.run_turn(turn, TurnTrigger::UserInput, injections, content))
                 }
                 Err(policy_err) => Err(ErrorData::Storage {
@@ -2666,6 +2701,90 @@ impl Server {
             Ok(Err(turn_err)) => emit(error_data(Some(id), map_sink_error(turn_err.sink, session))),
             Err(data) => emit(error_data(Some(id), data)),
         }
+    }
+
+    /// `skill/list` (skills-plan.md Task 11/12, docs/design/skills.md §7.2). Reads the
+    /// session's cwd off its OWN summary, never off the client (Global Constraint 24 — the
+    /// `log/export` lesson, gateway-crate.md §9): the wire shape (`request.rs`'s own test)
+    /// carries no path field at all. Scans LIVE, fresh, every call — the same "never the frozen
+    /// catalog" rule `dispatch_submit_turn`'s resolution step follows (Global Constraint 19,
+    /// skills.md §4.5): `catalog_digest_now` is always this instant's truth.
+    /// `catalog_digest_at_session_start` is read from the session's frozen catalog
+    /// (`SessionStore::skills_catalog`) — `None` before the session's first `turn/submit` has
+    /// run (the catalog is authored there, skills.md §4.4, not at `session/create`), `Some` of
+    /// that frozen text's own digest afterward. A build with `ingredients.skills() == None`
+    /// answers with an honestly empty index (`SkillIndex::default()`) rather than an error —
+    /// `Capability::Skills` being served describes the BUILD ("this binary can read
+    /// directories"), and an empty answer is the honest one for a build that serves no skills
+    /// at all (skills.md §7.2, mirroring `dispatch_submit_turn`'s identical fallback).
+    fn dispatch_list_skills(
+        &mut self,
+        id: RequestId,
+        session: SessionId,
+        emit: &mut dyn FnMut(ServerMessage),
+    ) {
+        let summary = match self.store_mut().session_summary(&session) {
+            Ok(summary) => summary,
+            Err(e) => return emit(store_error(Some(id), e, Some(&session))),
+        };
+        let cwd = Path::new(&summary.cwd);
+        let index = match self.ingredients.skills() {
+            Some(source) => source.index(cwd),
+            None => SkillIndex::default(),
+        };
+
+        let listed: Vec<SkillView> = index
+            .listed_sorted()
+            .into_iter()
+            .map(|skill| SkillView {
+                name: skill.name.clone(),
+                description: skill.description.clone(),
+                root: skill.root.rank(),
+                path: skill.path.display().to_string(),
+                unparsed_keys: skill.unparsed_keys.clone(),
+                disallowed_tools_present: skill.disallowed_tools_present,
+            })
+            .collect();
+        let skipped: Vec<SkillSkippedView> = index
+            .skipped
+            .iter()
+            .map(|skip| SkillSkippedView {
+                name: skip.name.clone(),
+                root: skip.root.rank(),
+                path: skip.path.display().to_string(),
+                reason: hephaestus_core::reason_label(&skip.reason).to_string(),
+            })
+            .collect();
+        let roots: Vec<ScannedRootView> = index
+            .roots_scanned
+            .iter()
+            .map(|root| ScannedRootView {
+                root: root.root.rank(),
+                path: root.path.display().to_string(),
+                exists: root.exists,
+                truncated: root.truncated,
+            })
+            .collect();
+
+        let catalog_now = render_catalog(&index);
+        let catalog_digest_now = hex_sha256(catalog_now.as_deref().unwrap_or("").as_bytes());
+        let frozen_catalog = match self.store_mut().skills_catalog(&session) {
+            Ok(catalog) => catalog,
+            Err(e) => return emit(store_error(Some(id), e, Some(&session))),
+        };
+        let catalog_digest_at_session_start =
+            frozen_catalog.map(|catalog| hex_sha256(catalog.as_bytes()));
+
+        emit(ok(
+            Some(id),
+            Response::Skills {
+                listed,
+                skipped,
+                roots,
+                catalog_digest_at_session_start,
+                catalog_digest_now,
+            },
+        ));
     }
 
     /// `turn/compact` (compaction-plan.md Task 10; docs/design/compaction.md §6): the first
@@ -3161,7 +3280,12 @@ impl Server {
 ///
 /// `NoHooks` stays what `Agent`'s own tests, every non-served construction, and the manual
 /// `turn/compact` path (`Server::dispatch_compact`, which runs off any turn) all use.
-struct ServerCompactionHooks {
+// subagents-plan.md Task 8: `pub(crate)`, not private — `server::delegate::TurnDelegate` builds
+// one of these for the child session too (compaction.md §8.4 item 1: a child compacts its own
+// log, on the same hooks implementor the parent's construction uses), through
+// `ServerCompactionHooks::new` below rather than a struct literal, since `calls` (test-only
+// observability) has no reason to be constructible from outside this module.
+pub(crate) struct ServerCompactionHooks {
     /// The turn-scoped store share, read by `after` to reach the session's raw journal events
     /// (todo's `TodoUpdated` mirror included) without ever widening `EventSink` for todo's sake
     /// — todo.md §5.4's own request, honoured literally by compaction.md §8.1: `EventSink`
@@ -3195,6 +3319,24 @@ struct ServerCompactionHooks {
         reason = "read only by this struct's own #[cfg(test)] assertions"
     )]
     calls: RefCell<Vec<(StepId, u16)>>,
+}
+
+impl ServerCompactionHooks {
+    /// subagents-plan.md Task 8: the constructor `server::delegate::TurnDelegate::run` calls
+    /// for the child session's own hooks — `calls` starts empty, same as every literal
+    /// construction in `dispatch_submit_turn`/this module's own tests.
+    pub(crate) fn new(
+        store: Rc<RefCell<SessionStore>>,
+        session: SessionId,
+        catalog: Option<String>,
+    ) -> Self {
+        ServerCompactionHooks {
+            store,
+            session,
+            catalog,
+            calls: RefCell::new(Vec::new()),
+        }
+    }
 }
 
 impl hephaestus_core::CompactionHooks for ServerCompactionHooks {
@@ -3484,6 +3626,48 @@ fn fan_out_appended(
     }
     let events = collect_appended_events(store, session, seqs);
     fan_out_events(&events, subs, connections, local_writer, session, emit);
+}
+
+/// The system prompt assembly `finish_create_session` performed inline before subagents-plan.md
+/// Task 8, factored out so `server::delegate::TurnDelegate::begin` can build a CHILD session's
+/// system prompt identically. subagents.md §4.2's ruling is what makes this worth sharing rather
+/// than restating: "project instructions are inherited, by construction rather than by copying —
+/// `read_project_instructions` runs against the child's `cwd`, which is the parent's `cwd`, so
+/// the child assembles the same system prompt from the same files. Nothing is passed down; the
+/// same inputs produce the same result." Calling this same function with the same `cwd`/
+/// `home_dir` is exactly that construction — a fresh read, not a copy.
+///
+/// `pub(crate)`, not private: this module's own `finish_create_session` and `delegate.rs`'s
+/// `TurnDelegate::begin` are the two callers, and the two-catalog-read-sites drift Constraint 18
+/// exists to close is exactly what a THIRD, hand-rolled prompt assembly for children would risk.
+pub(crate) fn build_system_prompt(
+    cwd: &Path,
+    home_dir: Option<&Path>,
+    tools: &[Box<dyn Tool>],
+) -> SystemPrompt {
+    // memory-plan Task 4: `load_instructions` supersedes `read_project_instructions` here — same
+    // `&dyn FsOperations` seam, plus the injected home directory so the global root
+    // `~/.config/hephaestus/` (memory.md §2.3) joins the chain when one was injected. `None`
+    // reproduces the project-only chain exactly — the single-file shortcut in
+    // `load_instructions` is what keeps that byte-identical
+    // (`crates/core/src/instructions.rs`'s own `single_file_output_is_byte_identical_to_the_old_function`).
+    let instructions = hephaestus_core::instructions::load_instructions(
+        &hephaestus_core::LocalFsOperations,
+        home_dir,
+        cwd,
+    );
+    // memory-plan Task 5's server half: `read_memory` is the fourth layer, read once here (never
+    // re-read mid-session, same freeze discipline `load_instructions` above already established
+    // for project instructions — memory.md §5.3's "next session" wording is exactly this).
+    let memory = hephaestus_core::read_memory(&hephaestus_core::LocalFsOperations, cwd);
+    hephaestus_core::assemble_system_prompt_layered(
+        hephaestus_core::HARNESS_IDENTITY,
+        &hephaestus_core::PromptLayers {
+            instructions: instructions.text,
+            memory,
+        },
+        tools,
+    )
 }
 
 /// `Rc::try_unwrap` plus the `unreachable!` every turn-scoped share ends with (plan Task 5):
@@ -3839,7 +4023,10 @@ fn request_carries_image(request: &Request) -> bool {
         | Request::GetBlob { .. }
         // `TurnDiff` carries `session`, `turn`, and `paths: Vec<String>` — no `ContentBlock`
         // anywhere in its shape (diffs-plan.md Task 8).
-        | Request::TurnDiff { .. } => false,
+        | Request::TurnDiff { .. }
+        // `ListSkills` carries only `session` (skills-plan.md Task 11) — no `ContentBlock`
+        // anywhere in its shape either.
+        | Request::ListSkills { .. } => false,
     }
 }
 
@@ -3915,6 +4102,15 @@ fn describe(data: &ErrorData) -> String {
             turn,
             reason,
         } => format!("session {session:?}, turn {turn:?}: no snapshot ({reason:?})"),
+        // Task 11 (skills-plan.md) added both variants to this exhaustive match;
+        // `dispatch_submit_turn`'s skill-resolution step is the dispatch path that
+        // actually constructs them.
+        ErrorData::UnknownSkill { name, known } => {
+            format!("unknown skill {name:?} (known: {})", known.join(", "))
+        }
+        ErrorData::SkillUnreadable { name, reason } => {
+            format!("skill {name:?} unreadable: {reason}")
+        }
     }
 }
 
@@ -4039,7 +4235,10 @@ fn sessionless_sentinel() -> SessionId {
 /// same `unwrap_turn_share` dance the other three fields already use. Constraint 9's
 /// discipline now names a fourth field: the emit borrow is taken LAST, after the store borrow
 /// has already been dropped, and is never held across one — see `flush_appended`.
-struct StoreSink<'a> {
+// subagents-plan.md Task 8: `pub(crate)`, not private — `server::delegate::TurnDelegate`
+// (`crates/server/src/delegate.rs`) is a second constructor of this type, over the identical
+// four shares, for the child session's own sink.
+pub(crate) struct StoreSink<'a> {
     store: Rc<RefCell<SessionStore>>,
     subs: Rc<RefCell<Subscriptions>>,
     /// Plan Task 4 (its own `&'a mut` promoted to `Rc<RefCell<_>>` by Task 5, for the same
@@ -4061,7 +4260,7 @@ struct StoreSink<'a> {
 
 impl<'a> StoreSink<'a> {
     #[allow(clippy::too_many_arguments)]
-    fn new(
+    pub(crate) fn new(
         store: Rc<RefCell<SessionStore>>,
         subs: Rc<RefCell<Subscriptions>>,
         connections: Rc<RefCell<Connections>>,
@@ -4447,6 +4646,190 @@ mod tests {
         assert_eq!(
             &catalog_names[..base_len],
             &tool_names(&hephaestus_core::catalog())[..]
+        );
+    }
+
+    // ---- subagents-plan.md Task 6: `LiveIngredients::catalog()` EXTENDS the mcp-authored body
+    // above with `task`, composing rather than replacing (subagents.md §8.4(a), Global
+    // Constraint 18). ----
+
+    /// `openai_agent_config` with `[subagents] enabled = true` — every other field (including
+    /// `max_depth`/`max_children_per_turn`) at [`hephaestus_core::ingredients::SubagentConfig`]'s
+    /// own defaults.
+    fn openai_agent_config_with_subagents() -> AgentConfig {
+        let mut cfg = openai_agent_config();
+        cfg.subagents = hephaestus_core::ingredients::SubagentConfig {
+            enabled: true,
+            ..Default::default()
+        };
+        cfg
+    }
+
+    /// The delta this task adds, isolated from mcp's own composition: subagents ON, no
+    /// `.mcp.json` configured. `catalog()` must be exactly the base catalog plus `task`, last —
+    /// N+1 over N, N computed here rather than hardcoded (Task 6's own test list).
+    #[test]
+    fn live_ingredients_catalog_appends_task_when_subagents_enabled() {
+        let off = LiveIngredients::new(openai_agent_config(), None);
+        let on = LiveIngredients::new(openai_agent_config_with_subagents(), None);
+
+        let off_names = tool_names(&off.catalog());
+        let on_names = tool_names(&on.catalog());
+
+        assert_eq!(on_names.len(), off_names.len() + 1);
+        assert_eq!(&on_names[..off_names.len()], &off_names[..]);
+        assert_eq!(on_names.last().map(String::as_str), Some("task"));
+    }
+
+    /// The Constraint 18 test itself, subagents flavor: **the `Preamble`'s tools snapshot names
+    /// exactly the tools `Agent::new` is built with**, for `LiveIngredients` with subagents on
+    /// (no MCP configured) — the direct sibling of `preamble_tools_equal_agent_tools_with_no_mcp_configured`
+    /// above.
+    #[test]
+    fn preamble_tools_equal_agent_tools_with_subagents_enabled() {
+        let ingredients = LiveIngredients::new(openai_agent_config_with_subagents(), None);
+        let cwd = std::env::temp_dir();
+        let (_, built_tools, _, _, _) = ingredients
+            .build(&cwd, "none")
+            .expect("openai dialect constructs cleanly");
+        assert_eq!(tool_names(&ingredients.catalog()), tool_names(&built_tools));
+    }
+
+    /// **The composition test neither plan can write alone** (Task 6's own words): with MCP
+    /// servers configured AND subagents on, `catalog()` and `build()` still agree exactly, and
+    /// the snapshot contains the MCP proxy tools AND `task` — `task` landing at the SAME
+    /// position `build()` puts it (right after the base catalog, before the mcp tail), because
+    /// `hephaestus_core::build_agent_parts` pushes `task` before `LiveIngredients::build`
+    /// appends the mcp tail after it.
+    #[test]
+    fn preamble_tools_equal_agent_tools_with_mcp_and_subagents_enabled() {
+        let dir = McpPinsTempDir::new("preamble-agent-agreement-subagents");
+        let ingredients = LiveIngredients::new(openai_agent_config_with_subagents(), None)
+            .with_mcp(
+                hephaestus_mcp::config::Config {
+                    servers: BTreeMap::new(),
+                },
+                dir.path.join("mcp-approvals.json"),
+            )
+            .expect("PinStore::open must succeed on a fresh temp directory");
+        let cwd = std::env::temp_dir();
+        let (_, built_tools, _, _, _) = ingredients
+            .build(&cwd, "none")
+            .expect("openai dialect constructs cleanly");
+
+        let catalog_names = tool_names(&ingredients.catalog());
+        let built_names = tool_names(&built_tools);
+        assert_eq!(
+            catalog_names, built_names,
+            "catalog() and build() must agree with both MCP and subagents on"
+        );
+        assert!(catalog_names.contains(&"mcp_search".to_string()));
+        assert!(catalog_names.contains(&"mcp_call".to_string()));
+        assert!(catalog_names.contains(&"task".to_string()));
+
+        let base_len = hephaestus_core::catalog().len();
+        assert_eq!(
+            catalog_names.len(),
+            base_len + 3,
+            "base catalog plus task plus the two mcp proxies"
+        );
+        assert_eq!(catalog_names[base_len], "task");
+        assert_eq!(&catalog_names[base_len + 1..], &["mcp_search", "mcp_call"]);
+    }
+
+    /// The golden claim (Task 6's own test list): a provider-less `AgentIngredients` — every
+    /// type in this file's own tests except `LiveIngredients` — authors a `Preamble` tool list
+    /// byte-identical to the one it authored on the commit before this subsystem began. Every
+    /// such type keeps `AgentIngredients::catalog`'s own unconditional default
+    /// (`hephaestus_core::catalog()`), so the delta this task claims is zero for them BY
+    /// CONSTRUCTION — asserted here as a fact about the default rather than retyped per type,
+    /// since `NoProvidersConfigured`/`RediscoveringNoProviders`/`EchoIngredients` all decline to
+    /// override `catalog()` at all.
+    #[test]
+    fn provider_less_ingredients_catalog_is_untouched_by_this_task() {
+        let no_providers = NoProvidersConfigured;
+        assert_eq!(
+            tool_names(&no_providers.catalog()),
+            tool_names(&hephaestus_core::catalog())
+        );
+
+        let echo = EchoIngredients;
+        assert_eq!(
+            tool_names(&echo.catalog()),
+            tool_names(&hephaestus_core::catalog())
+        );
+    }
+
+    /// The full round trip, over the wire (`session/create` -> `log/events`), never a private
+    /// `server.store` reach-through: a session created against a `[subagents] enabled = true`
+    /// `LiveIngredients` gets a `Preamble` whose tool list is exactly the subagents-OFF list
+    /// plus `task` at the end (N+1 over N, both read off a second, subagents-disabled
+    /// `LiveIngredients` in the SAME test rather than hardcoded), and whose system prompt
+    /// contains `task`'s own `prompt_snippet` (asserted via `INJECTION_FRAMING`, the sentence
+    /// subagents.md §7.3 requires and `task_tool.rs`'s own test already pins as a substring of
+    /// that snippet).
+    #[test]
+    fn session_created_with_subagents_enabled_gets_task_appended_to_preamble_and_prompt() {
+        let off_names = tool_names(&LiveIngredients::new(openai_agent_config(), None).catalog());
+
+        let mut server = Server::with_ingredients(
+            SessionStore::open(Path::new(":memory:"), Box::new(FixedClock::new(1_000))).unwrap(),
+            Box::new(LiveIngredients::new(
+                openai_agent_config_with_subagents(),
+                None,
+            )),
+            Box::new(hephaestus_core::FixedClock::new(0)),
+        );
+
+        server.handle(initialize(1));
+
+        let cwd = std::env::temp_dir();
+        let out = server.handle(msg(
+            2,
+            Request::CreateSession {
+                cwd: cwd.to_string_lossy().into_owned(),
+                model: "none".to_string(),
+                parent: None,
+                forked_from: None,
+            },
+        ));
+        let session = match expect_result(&out) {
+            Response::SessionCreated { summary } => summary.id,
+            other => panic!("expected SessionCreated, got {other:?}"),
+        };
+
+        let out = server.handle(msg(
+            3,
+            Request::GetEvents {
+                session: session.clone(),
+                from_seq: Seq(0),
+                limit: 10,
+                kinds: None,
+            },
+        ));
+        let events = match expect_result(&out) {
+            Response::Events { events, .. } => events,
+            other => panic!("expected Events, got {other:?}"),
+        };
+        let preamble = events
+            .iter()
+            .find_map(|e| match &e.body {
+                EventBody::Surface(SurfaceEvent::Preamble(p)) => Some(p),
+                _ => None,
+            })
+            .expect("session/create appends exactly one Preamble");
+
+        let on_names: Vec<String> = preamble.tools.iter().map(|t| t.name.clone()).collect();
+        assert_eq!(on_names.len(), off_names.len() + 1);
+        assert_eq!(&on_names[..off_names.len()], &off_names[..]);
+        assert_eq!(on_names.last().map(String::as_str), Some("task"));
+
+        assert!(
+            preamble
+                .system_prompt
+                .0
+                .contains(hephaestus_core::INJECTION_FRAMING),
+            "the system prompt must carry the task tool's own prompt_snippet"
         );
     }
 
@@ -4838,14 +5221,14 @@ mod tests {
                 }],
             },
         ));
-        let detail = match expect_error(&out) {
-            // skills Task 11: becomes ErrorData::UnknownSkill { name, known }
-            ErrorData::BadFrame { detail } => detail,
-            other => panic!("expected BadFrame, got {other:?}"),
+        let (name, known) = match expect_error(&out) {
+            ErrorData::UnknownSkill { name, known } => (name, known),
+            other => panic!("expected UnknownSkill, got {other:?}"),
         };
+        assert_eq!(name, "no-such-skill");
         assert!(
-            detail.contains("no-such-skill"),
-            "expected the unknown name in the error detail: {detail}"
+            known.is_empty(),
+            "no skills exist under `repo`, so `known` must be empty: {known:?}"
         );
 
         let after = skill_test_events(&mut server, 5, &session);

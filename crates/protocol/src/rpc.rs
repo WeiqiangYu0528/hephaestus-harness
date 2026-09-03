@@ -280,6 +280,12 @@ pub enum Capability {
     /// reads two object ids out of a stored event and shells out to `git`; a bare `Server::new`
     /// answers it as honestly as a `Server::with_controls` can.
     Diffs,
+    /// `skill/list` (skills-plan.md Task 11, docs/design/skills.md §7.2). Served in BOTH
+    /// splits, unconditionally — the exact `Diffs` reasoning restated (skills.md §7.2 quotes
+    /// it verbatim): the test this passes is "this binary can read directories," a fact about
+    /// the build, not about whether the control inbox exists. A bare `Server::new` answers
+    /// `skill/list` as honestly as a `Server::with_controls` does.
+    Skills,
 }
 
 impl Capabilities {
@@ -336,6 +342,11 @@ impl Capabilities {
                 // declared call), cleared by compaction-plan.md Task 1 eight tasks before this
                 // flip, not anything about threading.
                 Capability::Compaction,
+                // `Skills` (skills.md §7.2, skills-plan.md Task 11): served in BOTH splits —
+                // the fifth capability on that axis. `skill/list` needs no control inbox: it
+                // scans the ranked skill roots off the session's own cwd, a build that can read
+                // a directory, i.e. every build.
+                Capability::Skills,
             ],
             not_yet_served: vec![Capability::Steering, Capability::Approvals],
         }
@@ -377,6 +388,9 @@ impl Capabilities {
                 // `Compaction` (compaction.md §6.3, compaction-plan.md Task 9): served in BOTH
                 // splits, same reasoning as `v1_without_loop`'s copy of this comment.
                 Capability::Compaction,
+                // `Skills` (skills.md §7.2, skills-plan.md Task 11): served in BOTH splits,
+                // same reasoning as `v1_without_loop`'s copy of this comment.
+                Capability::Skills,
             ],
             not_yet_served: vec![],
         }
@@ -644,10 +658,12 @@ mod tests {
                 Capability::Blobs,
                 Capability::Diffs,
                 Capability::Compaction,
+                Capability::Skills,
             ]
         );
         // Compaction moved into `served` (compaction.md §6.3, compaction-plan.md Task 9);
-        // `Steering` and `Approvals` are the only capabilities this split still owes.
+        // `Skills` joined it (skills.md §7.2, skills-plan.md Task 11); `Steering` and
+        // `Approvals` are the only capabilities this split still owes.
         assert_eq!(
             caps.not_yet_served,
             vec![Capability::Steering, Capability::Approvals]
@@ -665,6 +681,7 @@ mod tests {
             Capability::Models,
             Capability::Blobs,
             Capability::Diffs,
+            Capability::Skills,
         ]
         .into_iter()
         .collect();
@@ -749,6 +766,10 @@ mod tests {
             assert!(
                 caps.serves(Capability::Compaction),
                 "Compaction must be served in every split (compaction.md §6.3, Task 9)"
+            );
+            assert!(
+                caps.serves(Capability::Skills),
+                "Skills must be served in every split (skills.md §7.2, Task 11)"
             );
             let served: BTreeSet<Capability> = caps.served.iter().copied().collect();
             let not_yet: BTreeSet<Capability> = caps.not_yet_served.iter().copied().collect();
@@ -859,6 +880,40 @@ mod tests {
             universe(&with),
             universe(&without),
             "both splits must partition the same capability universe, Compaction included"
+        );
+
+        for caps in [&with, &without] {
+            let served: BTreeSet<Capability> = caps.served.iter().copied().collect();
+            let not_yet: BTreeSet<Capability> = caps.not_yet_served.iter().copied().collect();
+            assert!(served.is_disjoint(&not_yet));
+        }
+    }
+
+    /// skills-plan.md Task 11, same discipline as
+    /// `compaction_capability_is_served_in_both_splits_and_never_not_yet_served`: `Skills` is
+    /// served in both splits (skills.md §7.2), and `Skills` never appears in `not_yet_served`
+    /// in either split.
+    #[test]
+    fn skills_capability_is_served_in_both_splits_and_never_not_yet_served() {
+        let with = Capabilities::v1_with_controls();
+        let without = Capabilities::v1_without_loop();
+
+        assert!(with.serves(Capability::Skills));
+        assert!(without.serves(Capability::Skills));
+        assert!(!with.not_yet_served.contains(&Capability::Skills));
+        assert!(!without.not_yet_served.contains(&Capability::Skills));
+
+        let universe = |caps: &Capabilities| -> BTreeSet<Capability> {
+            caps.served
+                .iter()
+                .chain(caps.not_yet_served.iter())
+                .copied()
+                .collect()
+        };
+        assert_eq!(
+            universe(&with),
+            universe(&without),
+            "both splits must partition the same capability universe, Skills included"
         );
 
         for caps in [&with, &without] {

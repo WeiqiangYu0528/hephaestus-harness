@@ -18,7 +18,7 @@ import type { AppEvent, AppState, Effect } from "./reducer";
 // `ui/` for anything else, per `UI_RUNTIME_ALLOWED_MODULES`).
 export type { Connected } from "./connection";
 
-export type { AppEvent, AppState, BannerContent, ConnectionStatus, EntryNotice, EntryState, SessionStatus, TurnState } from "./reducer";
+export type { AppEvent, AppState, BannerContent, ConnectionStatus, EntryNotice, EntryState, SessionStatus, SkillsCatalog, TurnState } from "./reducer";
 export {
   attemptsOf,
   bannerFor,
@@ -38,7 +38,7 @@ export {
 // need `runtime/commands.ts`'s pure classifier -- re-exported here for the same Constraint-14
 // reason as every other `runtime/` value `ui/` reaches (this file is the only legal path).
 export type { ParsedCommand } from "./commands";
-export { parseCommand, resolveModel } from "./commands";
+export { BUILTIN_SLASH_VERBS, parseCommand, resolveModel, resolveSlashLine } from "./commands";
 export type { ChatImage, ChatItem, ChildInfo, ChildStatus, EchoState, ToolCard, ToolCardState } from "../projection/chat";
 export { entryNoticeFor } from "./entry";
 // `ui/` may reach `projection/` for TYPES only (Global Constraint 14's `ui/` row) -- `renderAnsi`

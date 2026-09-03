@@ -151,6 +151,35 @@
 //! and every `JournalEvent::TodoUpdated` mirror on the wire is the real tool's real output, not a
 //! stand-in — the same "only the model is scripted" discipline this file's own top-of-file doc
 //! states for every other plan-driven flow.
+//!
+//! ## Skills (skills-plan.md Task 17), and why this file needed no new flag either
+//!
+//! `QueueIngredients::skills` overrides `AgentIngredients::skills`'s no-op default (skills.md
+//! §5.2, Ruling S10) unconditionally — no `--skills-dir` flag, no mode switch — the same "reuse
+//! what's already there" shape the `todo` tool paragraph above documents. `LiveIngredients`
+//! (`crates/server/src/dispatch.rs`) is the production type this ports: `LiveSkillSource::new`
+//! over `LocalFsOperations`, `home: None`. `home: None` is the deliberate choice, not an
+//! oversight — `LiveSkillSource`'s own doc records that a `None` home yields the three
+//! PROJECT-scoped roots only (`<project_root(cwd)>/.hephaestus|.claude|.agents/skills/`),
+//! never the three global ones under `$HOME` (`core::instructions::RootChain`'s own doc). This
+//! process's real `$HOME` may hold a real person's real `~/.claude/skills/` (this is a shared
+//! dev machine, not a container); leaking that into a scripted, deterministic test daemon would
+//! make the catalog depend on whoever's laptop CI happens to run on. Every `SkillSource::index`
+//! call this file's `dispatch_submit_turn`/`dispatch_list_skills` (`crates/server/src/
+//! dispatch.rs`) makes resolves against `summary.cwd` — which is always THIS process's own
+//! `cwd` (`Server::set_workspace`, this file's own `run`, above) — so a Playwright test seeds
+//! `<cwd>/.hephaestus/skills/<name>/SKILL.md` before spawning (`web/tests/harness.ts`'s new
+//! `cwd` option, `web/tests/e2e/skills.spec.ts`) and the daemon needs no awareness that it is
+//! being tested for skills at all: `index`/`read_body` scan whatever is really on disk, fresh,
+//! exactly as `LiveSkillSource`'s own doc promises.
+//!
+//! This is safe for every OTHER plan-driven spec unchanged: `REPO_ROOT` (this checkout's own
+//! working tree, `web/tests/harness.ts`'s default `daemonCwd`) has no `.hephaestus/skills/`,
+//! `.claude/skills/` or `.agents/skills/` directory, and neither does any `workspace: "git"` /
+//! `"plain"` fixture directory `spawnDaemon` mints fresh per call — so `index` always returns an
+//! honestly empty `SkillIndex` for them, `render_catalog` appends no prelude message at all
+//! (skills.md §4.3's "when the index is empty, no catalog message is appended" rule), and every
+//! existing turn's own event sequence is byte-for-byte what it was before this override existed.
 
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
@@ -162,9 +191,9 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use hephaestus_core::{
-    AllowlistPolicy, Approver, CacheObservation, DenyingApprover, Policy, PrefixWitness, Provider,
-    ProviderError, ProviderEvent, ProviderStream, RequestParams, SUMMARIZER_PROMPT, SessionConfig,
-    ShapedRequest, ShapingDiagnostics, Tool, Usage, catalog,
+    AllowlistPolicy, Approver, CacheObservation, DenyingApprover, LocalFsOperations, Policy,
+    PrefixWitness, Provider, ProviderError, ProviderEvent, ProviderStream, RequestParams,
+    SUMMARIZER_PROMPT, SessionConfig, ShapedRequest, ShapingDiagnostics, Tool, Usage, catalog,
 };
 use hephaestus_events::{
     BlobSource, ContentBlock, DrainMode, ModelContext, StopReason, ToolCallId, ToolCallRef,
@@ -173,7 +202,8 @@ use hephaestus_gateway::listen::Endpoint;
 use hephaestus_gateway::{GatewayConfig, Listener, config, listen, registry};
 use hephaestus_protocol::ModelProfileView;
 use hephaestus_server::{
-    AgentIngredients, CoreSystemClock, EchoIngredients, Server, SessionStore, SystemClock,
+    AgentIngredients, CoreSystemClock, EchoIngredients, LiveSkillSource, Server, SessionStore,
+    SkillSource, SystemClock,
 };
 use serde::Deserialize;
 use serde_json::json;
@@ -813,6 +843,12 @@ struct QueueIngredients {
     /// doc): `Some(N)` sets `SessionConfig::context_window` and drops the reserve
     /// (`max_output_tokens`) to `0`; `None` is every OTHER `--plan` invocation, unchanged.
     compaction_window: Option<u32>,
+    /// skills-plan.md Task 17 (this file's own header doc has the full rationale): the
+    /// production `LiveSkillSource` shape, over `LocalFsOperations` and `home: None` so this
+    /// process's real `$HOME` is never consulted. Built once in `new` (construction is lazy —
+    /// no IO happens until `SkillSource::index`/`read_body` is actually called, matching every
+    /// other `AgentIngredients` field in this file).
+    skill_source: LiveSkillSource,
 }
 
 impl QueueIngredients {
@@ -820,6 +856,7 @@ impl QueueIngredients {
         QueueIngredients {
             turns: Mutex::new(turns.into_iter().collect()),
             compaction_window,
+            skill_source: LiveSkillSource::new(Box::new(LocalFsOperations), None),
         }
     }
 }
@@ -908,5 +945,16 @@ impl AgentIngredients for QueueIngredients {
             dialect: "anthropic".to_string(),
             base_url: "http://127.0.0.1:0".to_string(),
         }]
+    }
+
+    /// skills-plan.md Task 17 (this file's own header doc has the full rationale): always
+    /// `Some`, mirroring `LiveIngredients::skills` (`crates/server/src/dispatch.rs`) — the
+    /// production override this ports. Never `None`: `dispatch_submit_turn`'s own fallback for
+    /// a `None` build (`SkillIndex::default()`, an honestly empty index for every requested
+    /// name) exists for a build that serves NO skills at all, which this daemon is not — it can
+    /// always read directories, it simply usually finds none (this file's own header doc
+    /// explains why that is safe for every other plan-driven spec).
+    fn skills(&self) -> Option<&dyn SkillSource> {
+        Some(&self.skill_source)
     }
 }

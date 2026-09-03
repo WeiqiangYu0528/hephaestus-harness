@@ -601,6 +601,7 @@ fn capability_tag(c: Capability) -> &'static str {
         Capability::Models => "models",
         Capability::Blobs => "blobs",
         Capability::Diffs => "diffs",
+        Capability::Skills => "skills",
     }
 }
 
@@ -793,6 +794,21 @@ pub fn render_error(err: &RpcError, session: Option<&str>) -> String {
             format!(
                 "{ERR}{} no_snapshot\n   turn {}: {reason:?}\n",
                 err.code, turn.0
+            )
+        }
+        // Task 11 (skills-plan.md), skills.md §7.2: `known` is the "did you mean" list a
+        // fresh scan just found — shown so the user does not have to re-ask.
+        ErrorData::UnknownSkill { name, known } => {
+            format!(
+                "{ERR}{} unknown_skill\n   skill {name:?} not found\n   known: {}\n",
+                err.code,
+                known.join(", ")
+            )
+        }
+        ErrorData::SkillUnreadable { name, reason } => {
+            format!(
+                "{ERR}{} skill_unreadable\n   skill {name:?}: {reason}\n",
+                err.code
             )
         }
     }

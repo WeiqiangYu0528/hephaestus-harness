@@ -146,12 +146,12 @@ describe("the real partition: SLOT_BOUND ∪ CONTROL ∪ NEVER = REQUEST_METHODS
     expect(partitionInvariants()).toEqual({ overlaps: [], unbucketed: [], phantom: [] });
   });
 
-  it("the arithmetic: 13 + 3 + 5 = 21 = REQUEST_METHODS.length (re-bucketed, compaction-plan.md Task 12: turn/compact moved NEVER -> SLOT_BOUND, was 12 + 3 + 6 = 21)", () => {
-    expect(SLOT_BOUND.length).toBe(13);
+  it("the arithmetic: 14 + 3 + 5 = 22 = REQUEST_METHODS.length (skills-plan.md Task 11 adds skill/list to SLOT_BOUND, was 13 + 3 + 5 = 21)", () => {
+    expect(SLOT_BOUND.length).toBe(14);
     expect(CONTROL.length).toBe(3);
     expect(NEVER.length).toBe(5);
-    expect(SLOT_BOUND.length + CONTROL.length + NEVER.length).toBe(21);
-    expect(REQUEST_METHODS.length).toBe(21);
+    expect(SLOT_BOUND.length + CONTROL.length + NEVER.length).toBe(22);
+    expect(REQUEST_METHODS.length).toBe(22);
   });
 
   it("REQUEST_METHODS itself has no duplicate entries (a prerequisite for the partition to mean anything)", () => {
@@ -178,15 +178,21 @@ describe("the real partition: SLOT_BOUND ∪ CONTROL ∪ NEVER = REQUEST_METHODS
     expect(NEVER).not.toContain("turn/compact");
   });
 
+  it("SLOT_BOUND names skill/list, and NEVER does not -- skills-plan.md Task 11's decision (skills.md §10.2: an ordinary read, not a CONTROL method), recorded here rather than a default", () => {
+    expect(SLOT_BOUND).toContain("skill/list");
+    expect(CONTROL).not.toContain("skill/list");
+    expect(NEVER).not.toContain("skill/list");
+  });
+
   it("NEVER contains no log/* method beyond the four inspectors + log/append", () => {
     for (const method of NEVER.filter((m) => m.startsWith("log/"))) {
       expect(["log/append", "log/events", "log/eventsBySeq", "log/context"]).toContain(method);
     }
   });
 
-  it("reachableOnTheWire() is exactly SLOT_BOUND ∪ CONTROL, sixteen methods, disjoint from NEVER", () => {
+  it("reachableOnTheWire() is exactly SLOT_BOUND ∪ CONTROL, seventeen methods, disjoint from NEVER", () => {
     const wire = reachableOnTheWire();
-    expect(wire.size).toBe(16);
+    expect(wire.size).toBe(17);
     for (const method of [...SLOT_BOUND, ...CONTROL]) {
       expect(wire.has(method)).toBe(true);
     }
@@ -207,8 +213,8 @@ describe("the real partition: SLOT_BOUND ∪ CONTROL ∪ NEVER = REQUEST_METHODS
 // separately and would NOT count toward the slot-bound measurement even if one appeared.
 // ---------------------------------------------------------------------------------------
 
-describe("the layer-1 walk reaches all SLOT_BOUND methods except blob/get, turn/diff, and turn/compact, and nothing beyond them", () => {
-  it("drives a full session lifecycle (paste-to-attach included) and collects exactly SLOT_BOUND minus blob/get, turn/diff, and turn/compact from send_request effects", () => {
+describe("the layer-1 walk reaches all SLOT_BOUND methods except blob/get, turn/diff, turn/compact, and skill/list, and nothing beyond them", () => {
+  it("drives a full session lifecycle (paste-to-attach included) and collects exactly SLOT_BOUND minus blob/get, turn/diff, turn/compact, and skill/list from send_request effects", () => {
     const sentRequestMethods: string[] = [];
     const sentControlMethods: string[] = [];
 
@@ -325,14 +331,17 @@ describe("the layer-1 walk reaches all SLOT_BOUND methods except blob/get, turn/
     // file, not exercised by a session-lifecycle walk with no diff panel in it. `turn/compact` is
     // SLOT_BOUND too (compaction-plan.md Task 12) but this walk never dispatches `compact` --
     // that is the `/compact` command's own intent, exercised by `reducer.test.ts`'s own
-    // "compact" describe block instead. All three carved out BY NAME, deliberately, rather than
-    // silently loosening the assertion.
+    // "compact" describe block instead. `skill/list` is SLOT_BOUND too (skills-plan.md Task 11)
+    // but no reducer case sends it yet -- the composer's `/` menu that would is Task 16's own
+    // file. All four carved out BY NAME, deliberately, rather than silently loosening the
+    // assertion.
     const expectedReached = new Set(SLOT_BOUND);
     expectedReached.delete("blob/get");
     expectedReached.delete("turn/diff");
     expectedReached.delete("turn/compact");
+    expectedReached.delete("skill/list");
     expect(reached).toEqual(expectedReached);
-    // Nothing beyond the thirteen went out as an ORDINARY request, and no CONTROL method was
+    // Nothing beyond the fourteen went out as an ORDINARY request, and no CONTROL method was
     // produced by any of the above (none of switch/new/close/submit ever should be).
     for (const method of sentRequestMethods) {
       expect(SLOT_BOUND).toContain(method);

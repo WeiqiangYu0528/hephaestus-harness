@@ -29,8 +29,11 @@ import type { CompactionOutcome } from "../wire/generated/CompactionOutcome";
 import type { Event } from "../wire/generated/Event";
 import type { ModelProfileView } from "../wire/generated/ModelProfileView";
 import type { RpcError } from "../wire/generated/RpcError";
+import type { ScannedRootView } from "../wire/generated/ScannedRootView";
 import type { SessionId } from "../wire/generated/SessionId";
 import type { SessionSummary } from "../wire/generated/SessionSummary";
+import type { SkillSkippedView } from "../wire/generated/SkillSkippedView";
+import type { SkillView } from "../wire/generated/SkillView";
 import type { TodoItem } from "../wire/generated/TodoItem";
 import type { ToolCallId } from "../wire/generated/ToolCallId";
 import type { TurnEndReason } from "../wire/generated/TurnEndReason";
@@ -2328,5 +2331,214 @@ describe("compact (compaction.md §9.1 item 2, compaction-plan.md Task 12)", () 
     const [state] = update(awaiting, { type: "rpc_reply", outcome: { ok: false, error } });
     expect(state.pendingIntent).toBeNull();
     expect(state.chat.items().some((i) => i.kind === "error")).toBe(true);
+  });
+});
+
+// ---------------------------------------------------------------------------------------
+// `open_skill_menu` / `awaiting_skills` (skills.md §10.2, skills-plan.md Task 16): the
+// composer's own `/` menu's own ordinary-slot request, mirroring `compact`'s own describe
+// block above (SLOT_BOUND, refused rather than queued when busy, no `pendingIntent` extra
+// fields to correlate a reply against).
+// ---------------------------------------------------------------------------------------
+
+function skillView(overrides: Partial<SkillView> = {}): SkillView {
+  return {
+    name: "code-review",
+    description: "review a diff for correctness bugs",
+    root: 0,
+    path: "/repo/.hephaestus/skills/code-review",
+    unparsed_keys: [],
+    disallowed_tools_present: false,
+    ...overrides,
+  };
+}
+
+function skillSkipped(overrides: Partial<SkillSkippedView> = {}): SkillSkippedView {
+  return { name: "broken-skill", root: 0, path: "/repo/.hephaestus/skills/broken-skill", reason: "missing frontmatter name", ...overrides };
+}
+
+function scannedRoot(overrides: Partial<ScannedRootView> = {}): ScannedRootView {
+  return { root: 0, path: "/repo/.hephaestus/skills", exists: true, truncated: false, ...overrides };
+}
+
+describe("open_skill_menu (skills.md §10.2, skills-plan.md Task 16)", () => {
+  it("sends skill/list on the ordinary slot and installs the pendingIntent", () => {
+    const [state, effects] = update(readyState(), { type: "open_skill_menu" });
+    expect(effects).toEqual([{ type: "send_request", body: { method: "skill/list", params: { session: sessionId("s1") } } }]);
+    expect(state.pendingIntent).toEqual({ kind: "awaiting_skills" });
+  });
+
+  it("issues exactly ONE skill/list per dispatched open, never a second while the first is still in flight", () => {
+    const [afterFirstOpen] = update(readyState(), { type: "open_skill_menu" });
+    // The menu is dispatched a SECOND time before the first reply lands (mirroring a human
+    // reopening the popover quickly) -- `isOrdinarySlotBusy` refuses it, so only the first open
+    // ever put a request on the wire.
+    const [state, effects] = update(afterFirstOpen, { type: "open_skill_menu" });
+    expect(effects).toEqual([]);
+    expect(state.pendingIntent).toEqual({ kind: "awaiting_skills" });
+    expect(state.chat.items().some((i) => i.kind === "notice" && i.text.includes("already in flight"))).toBe(true);
+  });
+
+  it("is a no-op with no session yet", () => {
+    const [state, effects] = update(initialState(), { type: "open_skill_menu" });
+    expect(effects).toEqual([]);
+    expect(state.pendingIntent).toBeNull();
+  });
+
+  it("a skills reply populates state.skills (listed, skipped, roots, both digests) and clears pendingIntent", () => {
+    const awaiting: AppState = { ...readyState(), pendingIntent: { kind: "awaiting_skills" } };
+    const [state, effects] = update(awaiting, {
+      type: "rpc_reply",
+      outcome: {
+        ok: true,
+        value: {
+          type: "skills",
+          listed: [skillView()],
+          skipped: [skillSkipped()],
+          roots: [scannedRoot()],
+          catalog_digest_at_session_start: "digest-a",
+          catalog_digest_now: "digest-a",
+        },
+      },
+    });
+    expect(effects).toEqual([]);
+    expect(state.pendingIntent).toBeNull();
+    expect(state.skills).toEqual({
+      listed: [skillView()],
+      skipped: [skillSkipped()],
+      roots: [scannedRoot()],
+      catalogDigestAtSessionStart: "digest-a",
+      catalogDigestNow: "digest-a",
+    });
+  });
+
+  it("a re-open after the catalog changed reports the two digests apart -- the UI's own callout condition", () => {
+    const awaiting: AppState = { ...readyState(), pendingIntent: { kind: "awaiting_skills" } };
+    const [state] = update(awaiting, {
+      type: "rpc_reply",
+      outcome: {
+        ok: true,
+        value: {
+          type: "skills",
+          listed: [skillView(), skillView({ name: "release-notes", path: "/repo/.hephaestus/skills/release-notes" })],
+          skipped: [],
+          roots: [scannedRoot()],
+          catalog_digest_at_session_start: "old-digest",
+          catalog_digest_now: "new-digest",
+        },
+      },
+    });
+    expect(state.skills?.catalogDigestAtSessionStart).toBe("old-digest");
+    expect(state.skills?.catalogDigestNow).toBe("new-digest");
+    expect(state.skills?.catalogDigestAtSessionStart).not.toBe(state.skills?.catalogDigestNow);
+  });
+
+  it("a reply of the wrong shape (not skills) is a defensive no-op, same as every other PendingIntent arm", () => {
+    const awaiting: AppState = { ...readyState(), pendingIntent: { kind: "awaiting_skills" } };
+    const [state] = update(awaiting, { type: "rpc_reply", outcome: { ok: true, value: { type: "sessions", sessions: [] } } });
+    expect(state.pendingIntent).toEqual({ kind: "awaiting_skills" });
+    expect(state.skills).toBeNull();
+  });
+
+  it("an RpcError reply renders the generic chat error and clears pendingIntent, leaving skills untouched", () => {
+    const awaiting: AppState = { ...readyState(), pendingIntent: { kind: "awaiting_skills" } };
+    const error: RpcError = { code: -32600, message: "bad frame", data: null };
+    const [state] = update(awaiting, { type: "rpc_reply", outcome: { ok: false, error } });
+    expect(state.pendingIntent).toBeNull();
+    expect(state.skills).toBeNull();
+    expect(state.chat.items().some((i) => i.kind === "error")).toBe(true);
+  });
+
+  it("a session switch clears a previously-populated catalog -- a stale roster must not populate the new session's menu", () => {
+    const withCatalog: AppState = {
+      ...readyState(),
+      skills: { listed: [skillView()], skipped: [], roots: [scannedRoot()], catalogDigestAtSessionStart: "d", catalogDigestNow: "d" },
+    };
+    const summary: SessionSummary = {
+      id: sessionId("s2"),
+      cwd: "/repo",
+      model: "m",
+      created_at: 0 as never,
+      updated_at: 0 as never,
+      next_seq: 0 as never,
+      closed: false,
+      parent: null,
+      forked_from: null,
+      last_turn: null,
+      last_step: null,
+      hidden: false,
+    };
+    const [state] = update(withCatalog, { type: "switch_session", target: sessionId("s2") });
+    // The switch chain's first step is an unsubscribe; drive it through to installation the same
+    // way the switch/model describe blocks elsewhere in this file do, via the two-reply chain.
+    const [afterUnsub] = update(state, {
+      type: "rpc_reply",
+      outcome: { ok: true, value: { type: "unsubscribed", session: sessionId("s1") } },
+    });
+    const [afterResume] = update(afterUnsub, {
+      type: "rpc_reply",
+      outcome: { ok: true, value: { type: "session_resumed", summary, repaired: [] } },
+    });
+    expect(afterResume.skills).toBeNull();
+  });
+});
+
+// ---------------------------------------------------------------------------------------
+// `submit_skill` (skills.md §7.1/§7.2, §10.1, skills-plan.md Task 16): `/skill <name> [args]`,
+// or its `/<name>` sugar, already resolved by `ui/App.tsx`'s `resolveSlashLine` before this
+// event is ever dispatched -- `turn/submit` with EMPTY content and one `SkillInvocation`.
+// ---------------------------------------------------------------------------------------
+
+describe("submit_skill", () => {
+  it("sends turn/submit with empty content and one SkillInvocation, and marks the turn running", () => {
+    const [state, effects] = update(readyState(), { type: "submit_skill", name: "code-review", arguments: "src/auth.rs" });
+    expect(effects).toEqual([
+      {
+        type: "send_request",
+        body: {
+          method: "turn/submit",
+          params: { session: sessionId("s1"), content: [], skills: [{ name: "code-review", arguments: "src/auth.rs" }] },
+        },
+      },
+    ]);
+    expect(state.turn).toBe("running");
+  });
+
+  it("carries null arguments through verbatim when none were given", () => {
+    const [, effects] = update(readyState(), { type: "submit_skill", name: "release-notes", arguments: null });
+    expect(effects).toEqual([
+      {
+        type: "send_request",
+        body: {
+          method: "turn/submit",
+          params: { session: sessionId("s1"), content: [], skills: [{ name: "release-notes", arguments: null }] },
+        },
+      },
+    ]);
+  });
+
+  it("pushes NO pending echo -- there is no human text to locally echo (crates/tui/src/app.rs's own submit_skill, ported)", () => {
+    const [state] = update(readyState(), { type: "submit_skill", name: "code-review", arguments: null });
+    expect(state.chat.items().some((i) => i.kind === "user")).toBe(false);
+  });
+
+  it("refuses while the ordinary slot is busy, without sending turn/submit", () => {
+    const busy: AppState = { ...readyState(), turn: "running" };
+    const [state, effects] = update(busy, { type: "submit_skill", name: "code-review", arguments: null });
+    expect(effects).toEqual([]);
+    expect(state.chat.items().some((i) => i.kind === "notice" && i.text.includes("already in flight"))).toBe(true);
+  });
+
+  it("is refused, not sent, with no session yet", () => {
+    const [state, effects] = update(initialState(), { type: "submit_skill", name: "code-review", arguments: null });
+    expect(effects).toEqual([]);
+    expect(state.turn).toBe("idle");
+  });
+
+  it("is refused when disconnected", () => {
+    const disconnected: AppState = { ...readyState(), connection: { type: "reconnecting", attempt: 1, retryInSeconds: 2 } };
+    const [state, effects] = update(disconnected, { type: "submit_skill", name: "code-review", arguments: null });
+    expect(effects).toEqual([]);
+    expect(state.chat.items().some((i) => i.kind === "notice" && i.text.includes("not connected"))).toBe(true);
   });
 });

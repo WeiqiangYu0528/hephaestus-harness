@@ -4,4 +4,4 @@
 /**
  * One capability named in docs/design/server-crate.md §5.3.
  */
-export type Capability = "sessions" | "append" | "event_stream" | "projection" | "turn_execution" | "steering" | "approvals" | "compaction" | "models" | "blobs" | "diffs";
+export type Capability = "sessions" | "append" | "event_stream" | "projection" | "turn_execution" | "steering" | "approvals" | "compaction" | "models" | "blobs" | "diffs" | "skills";

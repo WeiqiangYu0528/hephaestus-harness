@@ -125,11 +125,14 @@ fn main() -> ExitCode {
     match parse_invocation(&args) {
         // spec §8.3, plan Task 18: the default is now discover-or-start-then-attach;
         // `--no-daemon` is the named escape hatch back to today's in-process pipes, verbatim.
-        Invocation::Tui if no_daemon_flag(&args) => {
-            run_tui(&db_path(&args), config_path(&args), continue_flag(&args))
-        }
+        Invocation::Tui if no_daemon_flag(&args) => run_tui(
+            &db_path(&args),
+            config_path(&args),
+            mcp_config_path(&args),
+            continue_flag(&args),
+        ),
         Invocation::Tui => run_attach(&args),
-        Invocation::Repl => run_repl(&db_path(&args), config_path(&args)),
+        Invocation::Repl => run_repl(&db_path(&args), config_path(&args), mcp_config_path(&args)),
         Invocation::Serve => run_serve(&args),
         Invocation::Gui => run_gui(&args),
         Invocation::Help => {
@@ -172,6 +175,24 @@ fn config_path(args: &[String]) -> Option<PathBuf> {
     let mut rest = args.iter();
     while let Some(arg) = rest.next() {
         if arg == "--config"
+            && let Some(path) = rest.next()
+        {
+            return Some(PathBuf::from(path));
+        }
+    }
+    None
+}
+
+/// Reads `--mcp-config PATH` out of `args` — `config_path`'s own twin, copied bare-argv-scan
+/// shape and all (mcp-plan.md Task 12, mcp.md §4.2's third and highest-precedence scope). Same
+/// "`None` means let the loader fall back to its own defaults" meaning as `config_path`'s own
+/// doc: here, "fall back" means "the user (`$HEPH_STATE_DIR/mcp.json`) and project
+/// (`./.mcp.json`) scopes only, no flag scope at all" — never "no MCP config anywhere", which is
+/// a fact about the FILESYSTEM (`config::load_mcp`'s job), not about this flag.
+fn mcp_config_path(args: &[String]) -> Option<PathBuf> {
+    let mut rest = args.iter();
+    while let Some(arg) = rest.next() {
+        if arg == "--mcp-config"
             && let Some(path) = rest.next()
         {
             return Some(PathBuf::from(path));
@@ -571,6 +592,72 @@ fn load_config(config_flag: Option<&Path>) -> Result<Option<AgentConfig>, ExitCo
     }
 }
 
+/// Loads `.mcp.json` across its three scopes (`config::load_mcp`, mcp.md §4.2) and prints the
+/// SAME shape of startup line `load_config`'s `discovered:` lines already establish — one line
+/// per configured server, naming its transport, or its reason if disabled — mcp-plan.md Task 12.
+/// Called from every subcommand that builds a real `Server`, at the SAME point `load_config`
+/// already is, so these lines land on a normal stderr before any terminal takes over the screen
+/// (`run_tui`'s own ordering comment applies here unchanged). Silent when nothing is configured
+/// at any scope (mcp.md §4.2 — "never an error"): [`mcp_startup_lines`] naturally returns nothing
+/// for an empty `servers` map, so this prints nothing rather than an empty-handed status line.
+///
+/// A present-but-unparseable `.mcp.json` at any scope is `config::load_mcp`'s own hard stop
+/// (`crates/cli/src/config.rs`'s doc: "the same class of mistake as a bad `--config`") — reported
+/// and turned into `ExitCode::FAILURE` here, the same shape as `load_config`'s own `Err` arm.
+fn load_mcp_and_report(
+    cwd: &Path,
+    state_dir: &Path,
+    flag: Option<&Path>,
+) -> Result<hephaestus_server::McpConfig, ExitCode> {
+    match config::load_mcp(cwd, state_dir, flag) {
+        Ok(cfg) => {
+            for line in mcp_startup_lines(&cfg) {
+                eprintln!("{line}");
+            }
+            Ok(cfg)
+        }
+        Err(e) => {
+            eprintln!("failed to load MCP config: {e}");
+            Err(ExitCode::FAILURE)
+        }
+    }
+}
+
+/// The lines [`load_mcp_and_report`] prints, as plain data — split out so the shape is an
+/// ordinary unit test (this file's own tests, below), the same "a unit test on the message
+/// builder is fine" split [`mcp_config_ignored_warning`] uses for the attach-time warning.
+/// Iterates `cfg.servers` in its own `BTreeMap` order (mcp.md §4.4's determinism), one line per
+/// server:
+///
+/// - Configured: `mcp: NAME: DEBUG`, where `DEBUG` is `McpServerSpec`'s own hand-written,
+///   credential-redacted `Debug` (`crates/mcp/src/config.rs`'s `impl fmt::Debug for ServerSpec`)
+///   — deliberately printed as-is rather than re-derived: that impl exists specifically so a
+///   consumer can print a server's definition safely (command/args/url in full, `env`/`headers`
+///   VALUES always `<redacted>`), and it already begins `ServerSpec { transport: "Stdio", … }` /
+///   `"Http"`, which is where "naming its transport" comes from. This crate has no other way to
+///   even ask which transport a server resolved to: `hephaestus_server` re-exports `McpConfig`/
+///   `McpServerSpec`/`load_mcp_config` (Task 11) but not the `Transport` enum itself, so this
+///   crate cannot name or match it directly (Global Constraint 5 — `cli` never names the `mcp`
+///   crate, and there is no re-exported alias to match on either).
+/// - Disabled: `mcp: NAME: disabled — REASON`, naming the reason (mcp.md §4.4's own worked
+///   example format, e.g. an unset `${VAR}`).
+/// - Any other `McpStatus` (none of `hephaestus-mcp`'s own `resolve` ever produces one at config
+///   load time — every `Err` it returns is `Disabled`, `crates/mcp/src/config.rs`'s own `resolve`
+///   body — but this is not an exhaustive `match`, so a future status added there costs nothing
+///   here): its own `Debug`, so nothing is ever silently dropped.
+fn mcp_startup_lines(cfg: &hephaestus_server::McpConfig) -> Vec<String> {
+    cfg.servers
+        .iter()
+        .map(|(name, result)| match result {
+            Ok(spec) => format!("mcp: {name}: {spec:?}"),
+            Err(hephaestus_events::McpStatus::Disabled { reason }) => {
+                format!("mcp: {name}: disabled — {reason}")
+            }
+            Err(other) => format!("mcp: {name}: {other:?}"),
+        })
+        .collect()
+}
+
 /// Builds the `Server` for `store` — ALWAYS with the control inbox (`Server::with_controls`,
 /// server spec §6.4.6's construction-decides rule; server-split-plan.md Task 9): every
 /// production server runs under `serve`'s reader/writer split, so every `hephaestus`
@@ -595,10 +682,45 @@ fn load_config(config_flag: Option<&Path>) -> Result<Option<AgentConfig>, ExitCo
 /// two consumers that must agree. `None` when `$HOME` is unset or empty: every constructor and
 /// setter here already treats that as "no global layer" rather than an error (memory.md §2.7,
 /// Global Constraint 17).
-fn server_for(store: SessionStore, cfg: Option<AgentConfig>, workspace: PathBuf) -> Server {
+///
+/// mcp-plan.md Task 12: `mcp_config` (`load_mcp_and_report`'s own return value, resolved and
+/// reported BEFORE this is called, same ordering as `cfg`) wires into the `Some(cfg)` branch via
+/// `LiveIngredients::with_mcp(mcp_config, mcp_pin_path)` — but ONLY when `mcp_config.servers` is
+/// non-empty, so the "no `.mcp.json` anywhere" case is byte-identical to every build before this
+/// task (`with_mcp`'s own doc: "the off path is untouched"). This is fallible (`with_mcp` opens
+/// the approval pin store, real file IO — mode/ownership verification), which is why this
+/// function returns a `Result` now rather than a bare `Server`; every call site resolves it
+/// BEFORE any pipe or thread exists, the same "fail before any resource needs cleanup" shape
+/// `open_store`/`load_config` already have.
+///
+/// **A known gap, not fixed here (out of this task's own file list, `crates/cli/src/*` only):**
+/// the `None` branch (`RediscoveringNoProviders`, no provider configured at startup) has no
+/// equivalent wiring — its own `rediscover()` rebuilds a bare `LiveIngredients::new(cfg, home)`
+/// with no MCP pool at all when a provider eventually appears (`crates/server/src/dispatch.rs`),
+/// exactly the way it threads `home` through today but with no matching `with_mcp` call to
+/// mirror. A `.mcp.json` configured on a daemon that started provider-less stays unwired until
+/// restart. Recording this here rather than silently leaving it undiscoverable: fixing it needs
+/// a setter on `RediscoveringNoProviders` itself (crates/server, not this file's to touch).
+fn server_for(
+    store: SessionStore,
+    cfg: Option<AgentConfig>,
+    workspace: PathBuf,
+    mcp_config: hephaestus_server::McpConfig,
+    mcp_pin_path: PathBuf,
+) -> Result<Server, String> {
     let home = home_env().map(PathBuf::from);
     let ingredients: Box<dyn hephaestus_server::AgentIngredients> = match cfg {
-        Some(cfg) => Box::new(LiveIngredients::new(cfg, home.clone())),
+        Some(cfg) => {
+            let live = LiveIngredients::new(cfg, home.clone());
+            if mcp_config.servers.is_empty() {
+                Box::new(live)
+            } else {
+                Box::new(
+                    live.with_mcp(mcp_config, mcp_pin_path)
+                        .map_err(|e| format!("failed to open the MCP approval pin store: {e}"))?,
+                )
+            }
+        }
         None => {
             let rediscovering = RediscoveringNoProviders::new();
             let rediscovering = match home.clone() {
@@ -617,7 +739,7 @@ fn server_for(store: SessionStore, cfg: Option<AgentConfig>, workspace: PathBuf)
     // same value the TUI already resolves for `session/create` (`hephaestus_tui::run`'s own
     // cwd, kept separate — the TUI ignores this field, it has a filesystem of its own).
     server.set_workspace(workspace);
-    server
+    Ok(server)
 }
 
 /// Bound on any single message this process prints to stderr before a `--listen` value has
@@ -694,7 +816,9 @@ fn run_serve(args: &[String]) -> ExitCode {
     match endpoint {
         // stdio:// (the default, and a bare `hephaestus serve`): byte-identical to every
         // commit before this task (spec §10) — no `Listener`, no accept/dispatch threads.
-        Endpoint::Stdio => run_serve_stdio(&db_path(args), config_path(args)),
+        Endpoint::Stdio => {
+            run_serve_stdio(&db_path(args), config_path(args), mcp_config_path(args))
+        }
         Endpoint::Ws(bind) => run_serve_ws(bind, args),
     }
 }
@@ -709,7 +833,16 @@ fn run_serve(args: &[String]) -> ExitCode {
 /// server can echo it on `Response::Initialized.workspace` (gui.md §7.6). This is the one
 /// deliberate exception to the identity claim above — it changes what the server ADVERTISES,
 /// not the stdio framing or dispatch behavior the claim is actually about.
-fn run_serve_stdio(db_path: &Path, config_flag: Option<PathBuf>) -> ExitCode {
+///
+/// Amended again by mcp-plan.md Task 12: this transport had never needed `$HEPH_STATE_DIR`
+/// before (no daemon registry entry for `stdio://`) — it does now, purely to resolve
+/// `.mcp.json`'s user scope and the approval pin store path, the same `resolve_state_dir` call
+/// `run_serve_ws`/`run_repl`/`run_tui` already make.
+fn run_serve_stdio(
+    db_path: &Path,
+    config_flag: Option<PathBuf>,
+    mcp_config_flag: Option<PathBuf>,
+) -> ExitCode {
     let store = match open_store(db_path) {
         Ok(store) => store,
         Err(code) => return code,
@@ -725,7 +858,30 @@ fn run_serve_stdio(db_path: &Path, config_flag: Option<PathBuf>) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let mut server = server_for(store, cfg, workspace);
+    let state_dir = match resolve_state_dir() {
+        Ok(dir) => dir,
+        Err(e) => {
+            eprintln!("{e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let mcp_config = match load_mcp_and_report(&workspace, &state_dir, mcp_config_flag.as_deref()) {
+        Ok(cfg) => cfg,
+        Err(code) => return code,
+    };
+    let mut server = match server_for(
+        store,
+        cfg,
+        workspace,
+        mcp_config,
+        state_dir.join("mcp-approvals.json"),
+    ) {
+        Ok(server) => server,
+        Err(e) => {
+            eprintln!("{e}");
+            return ExitCode::FAILURE;
+        }
+    };
     match serve_stdio(&mut server) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
@@ -779,6 +935,10 @@ fn run_serve_ws(bind: SocketAddr, args: &[String]) -> ExitCode {
     // `cwd` is about to move into `config` below; `workspace` is the same canonicalized path,
     // kept around for `server_for` (gui.md §7.6, spec §4.6, Task 9).
     let workspace = cwd.clone();
+    // `state_dir` is about to move into `config` below too; mcp-plan.md Task 12 needs it again
+    // afterward, for `.mcp.json`'s user scope and the approval pin store path — the same
+    // "kept around, read twice" shape `workspace`'s own comment just above already has.
+    let state_dir_for_mcp = state_dir.clone();
     // Kept around (not just inlined into `config` below) for `assets::build_id` after the
     // server is built (batch G3, maintainer ruling 2026-08-30) — the same value, read twice
     // for two different reasons, mirroring `workspace`'s own "kept around" comment just above.
@@ -819,7 +979,25 @@ fn run_serve_ws(bind: SocketAddr, args: &[String]) -> ExitCode {
         Ok(cfg) => cfg,
         Err(code) => return code,
     };
-    let mut server = server_for(store, cfg, workspace);
+    let mcp_config_flag = mcp_config_path(args);
+    let mcp_config =
+        match load_mcp_and_report(&workspace, &state_dir_for_mcp, mcp_config_flag.as_deref()) {
+            Ok(cfg) => cfg,
+            Err(code) => return code,
+        };
+    let mut server = match server_for(
+        store,
+        cfg,
+        workspace,
+        mcp_config,
+        state_dir_for_mcp.join("mcp-approvals.json"),
+    ) {
+        Ok(server) => server,
+        Err(e) => {
+            eprintln!("{e}");
+            return ExitCode::FAILURE;
+        }
+    };
     // batch G3 (maintainer ruling 2026-08-30): this daemon's own report of the web bundle it
     // would serve, wired beside `server_for`'s own `set_workspace` call -- embedded `ASSETS`
     // table lookup when `--assets` was not given, `DIR/build-id` fresh off disk otherwise
@@ -938,6 +1116,7 @@ fn spawn_daemon(
     exe: &Path,
     db: &Path,
     config_flag: Option<&Path>,
+    mcp_config_flag: Option<&Path>,
     idle_shutdown_raw: Option<&str>,
     log_path: &Path,
 ) -> Result<SocketAddr, SpawnError> {
@@ -963,6 +1142,15 @@ fn spawn_daemon(
         .arg(db);
     if let Some(config_flag) = config_flag {
         command.arg("--config").arg(config_flag);
+    }
+    // mcp-plan.md Task 12: forwarded exactly like `--config` just above — a FRESHLY spawned
+    // daemon really does read this (it parses `--mcp-config` on its own `serve` startup, the
+    // same as any other `hephaestus serve --listen …` invocation would). The gap this task
+    // widens (Amendment 4) is the OTHER case — attaching to a daemon that was already running
+    // before this invocation, which never runs this function at all; see
+    // `mcp_config_ignored_warning`.
+    if let Some(mcp_config_flag) = mcp_config_flag {
+        command.arg("--mcp-config").arg(mcp_config_flag);
     }
     if let Some(idle_shutdown_raw) = idle_shutdown_raw {
         command.arg("--idle-shutdown").arg(idle_shutdown_raw);
@@ -1243,6 +1431,32 @@ fn browser_url(record: &DaemonRecord) -> Result<String, String> {
     Ok(format!("http://{authority}/#k={}", record.secret))
 }
 
+/// mcp-plan.md Task 12, Amendment 4: the message `run_gui`/`run_attach` print when they attach
+/// to a daemon that predates this invocation (`spawn` never ran) WITH `--mcp-config` set —
+/// `None` when the flag was not given, so there is nothing to warn about. This is the exact gap
+/// gateway-crate.md §16 Q12 already records for `--config` ("an attaching client's `--config` is
+/// silently ignored when a daemon is already running, because `DaemonRecord` carries `db` but
+/// not `config`") — `--mcp-config` joins it and raises the stakes (an ignored MCP config is a
+/// *permission* surface, not a provider-selection one) — so v1's answer, ruled by mcp.md §4 and
+/// recorded in `docs/plans/mcp-plan.md`'s Amendment 4, is a printed warning naming the gap
+/// rather than a silent ignore, which is honest without being a fix: the real fix needs
+/// `DaemonRecord` to carry the config paths at all, owed to whichever item next touches that
+/// record (Amendment 4's own text).
+///
+/// Split from the `eprintln!` call sites as a pure message builder — the coordinator's own
+/// note on this task: "a unit test on the message builder is fine" — rather than a full
+/// integration test spinning up a real daemon.
+fn mcp_config_ignored_warning(mcp_config_flag: Option<&Path>) -> Option<String> {
+    let path = mcp_config_flag?;
+    Some(format!(
+        "hephaestus: attaching to an already-running daemon — --mcp-config {} was NOT applied \
+         (the daemon serves whatever MCP config it started with; gateway-crate.md §16 Q12, \
+         widened by mcp-plan.md Task 12); kill the daemon and run `hephaestus` again to start \
+         a fresh one that reads this file",
+        path.display()
+    ))
+}
+
 /// The platform opener spec §8.2 names: `open` on macOS, `xdg-open` everywhere else this crate
 /// ships (v1 is Unix-only, CLAUDE.md). Never invoked when `--no-open` is set —
 /// [`opener_invocation`] is the gate.
@@ -1295,16 +1509,31 @@ fn run_gui(args: &[String]) -> ExitCode {
         }
     };
     let config_flag = config_path(args);
+    let mcp_config_flag = mcp_config_path(args);
     let log_path = state_dir
         .join("daemons")
         .join(format!("{}.log", registry::key_for_cwd(&cwd_string)));
 
+    // mcp-plan.md Task 12, Amendment 4: tracks whether `spawn` below actually ran, so the
+    // attach-time warning fires ONLY when we are attaching to a daemon that predates this
+    // invocation — see this function's own use of it, just below, and `run_attach`'s twin.
+    let spawned = std::cell::Cell::new(false);
     let record = discover_or_start(
         &cwd_string,
         &db_string,
         || registry::discover(&state_dir, &cwd_string, &db_string),
         |raw| registry::remove_if_unchanged(&state_dir, &cwd_string, raw),
-        || spawn_daemon(&exe, &db_abs, config_flag.as_deref(), None, &log_path),
+        || {
+            spawned.set(true);
+            spawn_daemon(
+                &exe,
+                &db_abs,
+                config_flag.as_deref(),
+                mcp_config_flag.as_deref(),
+                None,
+                &log_path,
+            )
+        },
         // Q5 instrumentation (spec §11, §16 — `DISCOVERY_ATTEMPTS`' `PROVENANCE: NONE.`):
         // stderr only, never stdout, so it can never be mistaken for the URL a script captures.
         |attempt, reason| eprintln!("hephaestus gui: attempt {attempt}: {reason}"),
@@ -1317,6 +1546,15 @@ fn run_gui(args: &[String]) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+
+    // mcp-plan.md Task 12: `spawn_daemon` (above) already forwarded `--mcp-config` when IT
+    // started the daemon — this only fires for the OTHER path, attaching to one that was
+    // already running before this invocation, where the flag had no way to reach it at all.
+    if !spawned.get()
+        && let Some(warning) = mcp_config_ignored_warning(mcp_config_flag.as_deref())
+    {
+        eprintln!("{warning}");
+    }
 
     let url = match browser_url(&record) {
         Ok(url) => url,
@@ -1350,18 +1588,24 @@ fn run_gui(args: &[String]) -> ExitCode {
 /// (docs/design/cli-crate.md §2).
 ///
 /// 1. Opens the `SessionStore`.
-/// 2. Loads the config on this (main) thread (`load_config`) — any parse error is reported and
-///    exits here, before any pipe or thread exists to clean up.
+/// 2. Loads the config on this (main) thread (`load_config`, then `load_mcp_and_report` —
+///    mcp-plan.md Task 12) — any parse error, or a failure opening the MCP approval pin store,
+///    is reported and exits here, before any pipe or thread exists to clean up.
 /// 3. Two `std::io::pipe()` pairs: A client→server, B server→client.
-/// 4. Spawns the server thread running `serve` over pipe A's read end / pipe B's write end;
-///    the loaded `AgentConfig` (plain `Send` data — a `String`/`u32`/`Option<f32>`/`Vec<String>`
-///    struct, no interior mutability) `move`s into the closure, which builds the real
-///    `LiveIngredients` there via `server_for` (provider-wiring plan Task 4).
+/// 4. Builds the real `Server` on this same (main) thread (`server_for`, provider-wiring plan
+///    Task 4; mcp-plan.md Task 12 made this fallible, which is why it now runs BEFORE the thread
+///    rather than inside its closure — the closure just moves the already-built `Server` in and
+///    calls `serve`), then spawns the server thread running `serve` over pipe A's read end /
+///    pipe B's write end.
 /// 5. Builds a `Connection` over pipe B's read end / pipe A's write end, hands off to
 ///    `repl::handshake` then `repl::run` over `stdin()`/`stdout()`.
 /// 6. On `quit` or stdin EOF: drops the client's writer (pipe A's write end), which EOFs the
 ///    server's reader and lets `serve` return; joins the thread.
-fn run_repl(db_path: &Path, config_flag: Option<PathBuf>) -> ExitCode {
+fn run_repl(
+    db_path: &Path,
+    config_flag: Option<PathBuf>,
+    mcp_config_flag: Option<PathBuf>,
+) -> ExitCode {
     println!("hephaestus 0.1.0-dev — event-sourced agent harness (pre-1.0)");
 
     let store = match open_store(db_path) {
@@ -1375,6 +1619,30 @@ fn run_repl(db_path: &Path, config_flag: Option<PathBuf>) -> ExitCode {
     };
     let workspace = match canonical_cwd() {
         Ok(cwd) => cwd,
+        Err(e) => {
+            eprintln!("{e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let state_dir = match resolve_state_dir() {
+        Ok(dir) => dir,
+        Err(e) => {
+            eprintln!("{e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let mcp_config = match load_mcp_and_report(&workspace, &state_dir, mcp_config_flag.as_deref()) {
+        Ok(cfg) => cfg,
+        Err(code) => return code,
+    };
+    let mut server = match server_for(
+        store,
+        cfg,
+        workspace,
+        mcp_config,
+        state_dir.join("mcp-approvals.json"),
+    ) {
+        Ok(server) => server,
         Err(e) => {
             eprintln!("{e}");
             return ExitCode::FAILURE;
@@ -1397,13 +1665,11 @@ fn run_repl(db_path: &Path, config_flag: Option<PathBuf>) -> ExitCode {
     };
 
     // The single `std::thread::spawn` in this crate (Global Constraint 7): the server, running
-    // exactly the `serve` loop it would run out of process, on the far end of both pipes.
-    // `cfg` moves in already-loaded; the thread only builds the `Server` from it, never touches
-    // argv/env/fs itself.
-    let server_thread = std::thread::spawn(move || {
-        let mut server = server_for(store, cfg, workspace);
-        serve(&mut server, BufReader::new(a_read), b_write)
-    });
+    // exactly the `serve` loop it would run out of process, on the far end of both pipes. The
+    // already-built `server` moves in; the closure only runs the loop, never touches argv/env/fs
+    // itself.
+    let server_thread =
+        std::thread::spawn(move || serve(&mut server, BufReader::new(a_read), b_write));
 
     let mut conn = Connection::new(BufReader::new(b_read), a_write);
     let stdout = std::io::stdout();
@@ -1443,10 +1709,16 @@ fn run_repl(db_path: &Path, config_flag: Option<PathBuf>) -> ExitCode {
 /// the server's reader exactly as `shut_down` does — so all that is left here is joining
 /// the server thread.
 ///
-/// Ordering matters: `load_config` runs BEFORE `hephaestus_tui::run` takes the terminal, so
-/// its stderr hints ("no provider configured", a parse error) print onto a normal screen,
-/// not into raw mode / the alternate screen.
-fn run_tui(db_path: &Path, config_flag: Option<PathBuf>, continue_session: bool) -> ExitCode {
+/// Ordering matters: `load_config` (and, mcp-plan.md Task 12, `load_mcp_and_report`) run
+/// BEFORE `hephaestus_tui::run` takes the terminal, so their stderr hints ("no provider
+/// configured", a parse error, a disabled MCP server) print onto a normal screen, not into
+/// raw mode / the alternate screen.
+fn run_tui(
+    db_path: &Path,
+    config_flag: Option<PathBuf>,
+    mcp_config_flag: Option<PathBuf>,
+    continue_session: bool,
+) -> ExitCode {
     let store = match open_store(db_path) {
         Ok(store) => store,
         Err(code) => return code,
@@ -1458,6 +1730,30 @@ fn run_tui(db_path: &Path, config_flag: Option<PathBuf>, continue_session: bool)
     };
     let workspace = match canonical_cwd() {
         Ok(cwd) => cwd,
+        Err(e) => {
+            eprintln!("{e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let state_dir = match resolve_state_dir() {
+        Ok(dir) => dir,
+        Err(e) => {
+            eprintln!("{e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let mcp_config = match load_mcp_and_report(&workspace, &state_dir, mcp_config_flag.as_deref()) {
+        Ok(cfg) => cfg,
+        Err(code) => return code,
+    };
+    let mut server = match server_for(
+        store,
+        cfg,
+        workspace,
+        mcp_config,
+        state_dir.join("mcp-approvals.json"),
+    ) {
+        Ok(server) => server,
         Err(e) => {
             eprintln!("{e}");
             return ExitCode::FAILURE;
@@ -1480,16 +1776,12 @@ fn run_tui(db_path: &Path, config_flag: Option<PathBuf>, continue_session: bool)
     };
 
     // The crate's one server thread (Global Constraint 7; the TUI's own two threads —
-    // reader and input — are spawned inside `hephaestus_tui::run`, tui-crate.md §3). `cfg`
-    // moves in already-loaded, exactly as in `run_repl`; `server_for` builds the real
-    // `LiveIngredients` from it (provider-wiring plan Task 4). `workspace` is this same
-    // process's canonicalized cwd — the TUI resolves its OWN copy for `session/create`
-    // inside `hephaestus_tui::run`, independently; this one only reaches
-    // `Response::Initialized.workspace` (gui.md §7.6), which the TUI ignores (Task 10).
-    let server_thread = std::thread::spawn(move || {
-        let mut server = server_for(store, cfg, workspace);
-        serve(&mut server, BufReader::new(a_read), b_write)
-    });
+    // reader and input — are spawned inside `hephaestus_tui::run`, tui-crate.md §3). The
+    // already-built `server` (`server_for`, provider-wiring plan Task 4; mcp-plan.md Task 12
+    // made it fallible, hence built here rather than inside the closure, exactly as `run_repl`
+    // now does too) moves in; the closure only runs the loop.
+    let server_thread =
+        std::thread::spawn(move || serve(&mut server, BufReader::new(a_read), b_write));
 
     let exit = match hephaestus_tui::run(
         BufReader::new(b_read),
@@ -1576,17 +1868,30 @@ fn run_attach(args: &[String]) -> ExitCode {
         }
     };
     let config_flag = config_path(args);
+    let mcp_config_flag = mcp_config_path(args);
     let log_path = state_dir
         .join("daemons")
         .join(format!("{}.log", registry::key_for_cwd(&cwd_string)));
 
+    // mcp-plan.md Task 12, Amendment 4: `run_gui`'s own tracking cell, ported verbatim.
+    let spawned = std::cell::Cell::new(false);
     // The exact call shape `run_gui` uses (coordinator instruction: port it, don't reinvent).
     let record = discover_or_start(
         &cwd_string,
         &db_string,
         || registry::discover(&state_dir, &cwd_string, &db_string),
         |raw| registry::remove_if_unchanged(&state_dir, &cwd_string, raw),
-        || spawn_daemon(&exe, &db_abs, config_flag.as_deref(), None, &log_path),
+        || {
+            spawned.set(true);
+            spawn_daemon(
+                &exe,
+                &db_abs,
+                config_flag.as_deref(),
+                mcp_config_flag.as_deref(),
+                None,
+                &log_path,
+            )
+        },
         |attempt, reason| eprintln!("hephaestus: attempt {attempt}: {reason}"),
     );
 
@@ -1597,6 +1902,15 @@ fn run_attach(args: &[String]) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+
+    // mcp-plan.md Task 12: the gateway-crate.md §16 Q12 gap, widened — an already-running
+    // daemon (this invocation did not just spawn it) never sees a freshly-passed
+    // `--mcp-config` at all (`DaemonRecord` carries no config path, §16 Q12's own reason).
+    if !spawned.get()
+        && let Some(warning) = mcp_config_ignored_warning(mcp_config_flag.as_deref())
+    {
+        eprintln!("{warning}");
+    }
 
     if let Err(e) = version_gate(&record) {
         eprintln!("{e}");
@@ -2213,7 +2527,14 @@ mod tests {
         .expect("chmod script executable");
 
         let log_path = dir.join("fake.log");
-        let result = spawn_daemon(&script, Path::new("/unused.db"), None, None, &log_path);
+        let result = spawn_daemon(
+            &script,
+            Path::new("/unused.db"),
+            None,
+            None,
+            None,
+            &log_path,
+        );
 
         match result {
             Err(SpawnError::Died { log_tail, status }) => {
@@ -2243,7 +2564,14 @@ mod tests {
         let missing_exe = dir.join("does-not-exist");
         let log_path = dir.join("fake.log");
 
-        let result = spawn_daemon(&missing_exe, Path::new("/unused.db"), None, None, &log_path);
+        let result = spawn_daemon(
+            &missing_exe,
+            Path::new("/unused.db"),
+            None,
+            None,
+            None,
+            &log_path,
+        );
         assert!(
             matches!(result, Err(SpawnError::CouldNotStart(_))),
             "{result:?}"
@@ -2284,7 +2612,14 @@ mod tests {
             "test setup must start with no daemons/"
         );
 
-        let result = spawn_daemon(&script, Path::new("/unused.db"), None, None, &log_path);
+        let result = spawn_daemon(
+            &script,
+            Path::new("/unused.db"),
+            None,
+            None,
+            None,
+            &log_path,
+        );
 
         // Must reach the CHILD (and thus `Died`, carrying the script's own stderr) rather than
         // failing to even open the log file (`CouldNotStart`, the pre-fix behavior).
@@ -2343,7 +2678,14 @@ mod tests {
         .expect("chmod script executable");
 
         let log_path = dir.join("fake.log");
-        let result = spawn_daemon(&script, Path::new("/unused.db"), None, None, &log_path);
+        let result = spawn_daemon(
+            &script,
+            Path::new("/unused.db"),
+            None,
+            None,
+            None,
+            &log_path,
+        );
         assert_eq!(
             result.ok(),
             Some("127.0.0.1:65500".parse().unwrap()),
@@ -3003,5 +3345,173 @@ mod tests {
 
         let err = result.expect_err("every other RegistryError must be fatal (Amendment A21)");
         assert!(err.contains("not a regular file"), "{err:?}");
+    }
+
+    // ---- `--mcp-config PATH` (mcp-plan.md Task 12) -----------------------------------------
+
+    /// `mcp_config_path` parses like `config_path` — same three-test shape as
+    /// `config_flag_parsed_from_argv`/`config_flag_absent_from_argv_is_none`/
+    /// `config_flag_with_no_value_is_none` above, copied flag and all.
+    #[test]
+    fn mcp_config_flag_parsed_from_argv() {
+        let args: Vec<String> = vec![
+            "--mcp-config".to_string(),
+            "/tmp/custom.mcp.json".to_string(),
+        ];
+        assert_eq!(
+            mcp_config_path(&args),
+            Some(PathBuf::from("/tmp/custom.mcp.json"))
+        );
+    }
+
+    #[test]
+    fn mcp_config_flag_absent_from_argv_is_none() {
+        let args: Vec<String> = vec!["--db".to_string(), "./somewhere.db".to_string()];
+        assert_eq!(mcp_config_path(&args), None);
+    }
+
+    #[test]
+    fn mcp_config_flag_with_no_value_is_none() {
+        let args: Vec<String> = vec!["--mcp-config".to_string()];
+        assert_eq!(mcp_config_path(&args), None);
+    }
+
+    /// Same "the flag scans read the whole argv" property `flag_scans_ignore_a_leading_verb`
+    /// already pins for every other flag — `--mcp-config` gets no special treatment.
+    #[test]
+    fn mcp_config_flag_scan_ignores_a_leading_verb() {
+        assert_eq!(
+            mcp_config_path(&argv(&["serve", "--mcp-config", "m.json"])),
+            Some(PathBuf::from("m.json"))
+        );
+    }
+
+    // ---- MCP startup lines (mcp-plan.md Task 12, mcp.md §4.2/§4.4) ------------------------
+
+    /// A missing `.mcp.json` at every scope produces zero startup lines — mcp.md §4.2's "never
+    /// an error" extends to "never a status line" too: nothing configured, nothing to report.
+    #[test]
+    fn mcp_startup_lines_are_empty_when_nothing_is_configured() {
+        let cfg = hephaestus_server::McpConfig {
+            servers: std::collections::BTreeMap::new(),
+        };
+        assert!(mcp_startup_lines(&cfg).is_empty());
+    }
+
+    /// The exact shape this task's own test list asks for: "the startup lines name a disabled
+    /// server and its reason (a fixture with an unset `${VAR}`)". Round-trips through
+    /// `config::load_mcp_with_env` (not a hand-built fixture) because `McpServerSpec`'s inner
+    /// `Transport` is not reachable from this crate to construct one directly (Global
+    /// Constraint 5 — see `mcp_startup_lines`'s own doc) — a real temp `.mcp.json` is the only
+    /// way to get a real `McpConfig` here at all, disabled server included.
+    #[test]
+    fn mcp_startup_lines_name_a_disabled_server_and_its_reason() {
+        let dir = std::env::temp_dir().join(format!(
+            "hephaestus-cli-main-mcp-startup-lines-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).expect("create test dir");
+        std::fs::write(
+            dir.join(".mcp.json"),
+            r#"{"mcpServers": {
+                "linear": {"command": "run", "args": ["${LINEAR_TOKEN}"]},
+                "fetch": {"command": "uvx", "args": ["mcp-server-fetch"]}
+            }}"#,
+        )
+        .expect("write fixture .mcp.json");
+        let state_dir = dir.join("state"); // never written -- absent user scope
+
+        let cfg = config::load_mcp_with_env(&dir, &state_dir, None, &|_| None)
+            .expect("the fixture file is well-formed JSON");
+        let lines = mcp_startup_lines(&cfg);
+
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        let linear_line = lines
+            .iter()
+            .find(|line| line.contains("linear"))
+            .expect("a line naming the disabled server");
+        assert!(linear_line.contains("disabled"), "{linear_line}");
+        assert!(
+            linear_line.contains("LINEAR_TOKEN"),
+            "the line must name the unset variable: {linear_line}"
+        );
+        let fetch_line = lines
+            .iter()
+            .find(|line| line.contains("fetch"))
+            .expect("a line naming the configured server");
+        assert!(
+            fetch_line.contains("Stdio"),
+            "a configured server's line must name its transport: {fetch_line}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ---- the attach-time `--mcp-config` warning (mcp-plan.md Task 12, Amendment 4) --------
+
+    /// No `--mcp-config` at all: nothing was silently ignored, so there is nothing to warn
+    /// about.
+    #[test]
+    fn mcp_config_ignored_warning_is_none_without_the_flag() {
+        assert_eq!(mcp_config_ignored_warning(None), None);
+    }
+
+    /// `Some(--mcp-config)` names both the path and the gap (gateway-crate.md §16 Q12, widened).
+    #[test]
+    fn mcp_config_ignored_warning_names_the_flag_and_the_gap() {
+        let path = PathBuf::from("/tmp/custom.mcp.json");
+        let warning =
+            mcp_config_ignored_warning(Some(&path)).expect("Some(--mcp-config) must warn");
+        assert!(warning.contains("/tmp/custom.mcp.json"), "{warning}");
+        assert!(warning.contains("--mcp-config"), "{warning}");
+        assert!(warning.contains("already-running"), "{warning}");
+    }
+
+    // ---- Global Constraint 5: `cli` never names the mcp crate ------------------------------
+
+    /// A grep-shaped test, mirroring `crates/tools/src/mcp.rs`'s own
+    /// `crate_source_never_names_the_mcp_crate`: walk every `.rs` file under this crate's own
+    /// `src/` (which — unlike that crate's single-module scan — is `main.rs` itself plus every
+    /// library module `lib.rs` declares, `config.rs` included) and assert none of them names the
+    /// mcp crate as a Rust path. `cli` reaches every MCP-config type ONLY through `server`'s
+    /// re-export (`hephaestus_server::{McpConfig, McpServerSpec, load_mcp_config}`,
+    /// `hephaestus_events::McpStatus` directly — `events` is an ordinary, already-allowed
+    /// dependency) — Global Constraint 5 of mcp-plan.md, `ALLOWED["cli"]` unchanged
+    /// (`scripts/check_boundaries.py`).
+    ///
+    /// The needle is built by concatenation, deliberately, so this assertion's own source text
+    /// is not itself a match for the substring it searches for.
+    #[test]
+    fn crate_source_never_names_the_mcp_crate() {
+        let needle = ["hephaestus", "_mcp"].concat();
+
+        let src_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut offenders: Vec<String> = Vec::new();
+        let mut stack = vec![src_dir];
+        while let Some(dir) = stack.pop() {
+            let entries = std::fs::read_dir(&dir).expect("crate src/ must be readable");
+            for entry in entries {
+                let entry = entry.expect("directory entry must be readable");
+                let path = entry.path();
+                if path.is_dir() {
+                    stack.push(path);
+                    continue;
+                }
+                if path.extension().and_then(|ext| ext.to_str()) != Some("rs") {
+                    continue;
+                }
+                let contents =
+                    std::fs::read_to_string(&path).expect("source file must be valid UTF-8");
+                if contents.contains(&needle) {
+                    offenders.push(path.display().to_string());
+                }
+            }
+        }
+
+        assert!(
+            offenders.is_empty(),
+            "found {needle} in: {offenders:?} — crates/cli/src must never name the mcp crate \
+             (Global Constraint 5 of mcp-plan.md, docs/design/mcp.md §4)"
+        );
     }
 }

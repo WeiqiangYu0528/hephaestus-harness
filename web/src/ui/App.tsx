@@ -16,13 +16,14 @@ import { DATA_ATTRIBUTES } from "../constants";
 import type { AppState, ParsedCommand, Store } from "../runtime/store";
 import {
   attemptsOf,
+  BUILTIN_SLASH_VERBS,
   blobsServed,
   canStopButton,
   diffKey,
   echoAttribute,
   entryNoticeFor,
   noComposerNoticeFor,
-  parseCommand,
+  resolveSlashLine,
   sessionStatus,
   turnIsRunning,
 } from "../runtime/store";
@@ -100,9 +101,16 @@ function dispatchCommand(parsed: ParsedCommand, store: Store, openPanel: (panel:
       store.dispatch({ type: "compact" });
       return;
     case "ui":
-      if (parsed.target !== "sessions") {
+      // "sessions" (the always-visible sidebar) and "skills" (skills.md §10.2: the composer's
+      // own `/` menu, already open the instant the draft starts with "/" -- `ui/Composer.tsx`)
+      // are both presentation state this shell never owns a panel for; only `activePanel`'s own
+      // two members reach `openPanel`.
+      if (parsed.target !== "sessions" && parsed.target !== "skills") {
         openPanel(parsed.target);
       }
+      return;
+    case "skill":
+      store.dispatch({ type: "submit_skill", name: parsed.name, arguments: parsed.arguments });
       return;
     case "dropped":
       store.dispatch({
@@ -214,7 +222,14 @@ export function App({ store }: AppProps): ReactElement {
    * ChatLog"), so checking it immediately after the synchronous `dispatch` call above sees
    * the reducer's own decision for exactly this text, with no extra store API needed. */
   function handleSubmit(text: string): boolean {
-    const parsed = parseCommand(text);
+    // skills.md §10.1 (skills-plan.md Task 16): `resolveSlashLine`, not bare `parseCommand` --
+    // the `/name` sugar needs the live `skill/list` catalog (`state.skills?.listed`, `null`
+    // before the composer's own `/` menu has ever opened this session, in which case the sugar
+    // simply has no names to match yet -- every OTHER classification is unaffected, since
+    // built-in verbs are resolved unconditionally regardless of the catalog, this function's own
+    // `builtins`-first ordering).
+    const knownSkills = state.skills?.listed.map((s) => s.name) ?? [];
+    const parsed = resolveSlashLine(text, BUILTIN_SLASH_VERBS, knownSkills);
     if (parsed.kind === "not_a_command") {
       store.dispatch({ type: "submit_turn", text });
       return state.chat.tailIsPendingEcho(text);
@@ -252,6 +267,8 @@ export function App({ store }: AppProps): ReactElement {
         models={models}
         currentModelName={currentModelName}
         onSwitchModel={modelChip.onSwitchModel}
+        skillsCatalog={state.skills}
+        onOpenSkillMenu={() => store.dispatch({ type: "open_skill_menu" })}
       />
     </>
   );

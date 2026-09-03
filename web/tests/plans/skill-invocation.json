@@ -1,0 +1,13 @@
+{
+  "turns": [
+    {
+      "steps": [
+        {
+          "blocks": ["Reviewed the skill body and the substituted arguments."],
+          "stop_reason": "end_turn"
+        }
+      ],
+      "when_exhausted": "panic"
+    }
+  ]
+}

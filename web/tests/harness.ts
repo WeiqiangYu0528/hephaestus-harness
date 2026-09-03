@@ -166,10 +166,11 @@ export interface DaemonHandle {
   readonly stateDir: string;
   /** The daemon PROCESS's own working directory -- `std::env::current_dir()` on the Rust side,
    * which becomes `SessionConfig.cwd` and therefore `hephaestus_vcs`'s snapshot root (diffs.md
-   * §2.3). `REPO_ROOT` unless `spawnDaemon` was given a `workspace` option (diffs-plan.md Task
-   * 13), in which case it is a fresh, per-call temp directory -- never this actual monorepo
-   * checkout, which is itself a git repository and must never receive a scripted turn's real
-   * filesystem writes. */
+   * §2.3), and the root `LiveSkillSource::index`/`read_body` resolve `project_root(cwd)` against
+   * (skills.md §3.1, skills-plan.md Task 17). `REPO_ROOT` unless `spawnDaemon` was given a
+   * `workspace` or `cwd` option (diffs-plan.md Task 13, skills-plan.md Task 17), in which case
+   * it is a fresh, per-call temp directory -- never this actual monorepo checkout, which is
+   * itself a git repository and must never receive a scripted turn's real filesystem writes. */
   readonly cwd: string;
   /** `--method-log PATH`'s destination (web-client-plan.md Task 18, layer 2), or `null` when
    * `spawnDaemon` was not asked for one -- `crates/gateway/examples/scripted_daemon.rs`'s own
@@ -232,6 +233,19 @@ export async function spawnDaemon(options?: {
    * `SessionConfig::context_window` at `None`, `compaction.spec.ts`'s own flow (b) (the
    * no-window daemon `/compact` renders `NoContextWindow` against). */
   readonly compactionWindow?: number;
+  /** skills-plan.md Task 17's own small necessary widening of this file (same shape as
+   * `workspace`'s own addition above, a prior task's own file for a flow this fixture had no
+   * other way to reach): an explicit daemon-process working directory the CALLER creates and
+   * owns. `web/tests/e2e/skills.spec.ts` seeds `<cwd>/.hephaestus/skills/<name>/SKILL.md`
+   * before calling `spawnDaemon` at all -- `LiveSkillSource::index`/`read_body`
+   * (`crates/server/src/dispatch.rs`) scan whatever is REALLY on disk, fresh, at
+   * `session/create`/`turn/submit` time (skills.md §4.5), so the fixture only has to exist
+   * before the daemon's first REQUEST, not before its `spawn` -- but a directory `spawnDaemon`
+   * itself minted AFTER the caller already built a fixture tree around a path it chose would be
+   * a different, unrelated directory. Takes precedence over `workspace` when both are given
+   * (a caller should pass at most one); unlike `workspace`'s own `workspaceDir`, this function
+   * never `mkdirSync`s or `rmSync`s it -- the caller's fixture, the caller's cleanup. */
+  readonly cwd?: string;
 }): Promise<DaemonHandle> {
   const plan = options?.plan ?? DEFAULT_PLAN;
   const echo = options?.echo ?? false;
@@ -244,7 +258,7 @@ export async function spawnDaemon(options?: {
   if (workspaceDir !== null) {
     mkdirSync(workspaceDir, { recursive: true });
   }
-  const daemonCwd = workspaceDir ?? REPO_ROOT;
+  const daemonCwd = options?.cwd ?? workspaceDir ?? REPO_ROOT;
 
   const modeArgs = echo ? ["--echo"] : ["--plan", plan];
   if (workspace === "git") {

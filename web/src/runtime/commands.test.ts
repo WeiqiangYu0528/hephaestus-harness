@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import { parseCommand, resolveModel } from "./commands";
+import { BUILTIN_SLASH_VERBS, parseCommand, resolveModel, resolveSlashLine } from "./commands";
 import type { ModelProfileView } from "../wire/generated/ModelProfileView";
 
 function model(overrides: Partial<ModelProfileView> = {}): ModelProfileView {
@@ -59,6 +59,73 @@ describe("parseCommand", () => {
 
   it("leading/trailing whitespace around the whole line does not defeat detection", () => {
     expect(parseCommand("  /new  ")).toEqual({ kind: "new" });
+  });
+
+  // skills-plan.md Task 16 (skills.md §10.1): `/skill <name> [args]`, the canonical form.
+  it("/skill <name> [args] carries the name and the verbatim argument string", () => {
+    expect(parseCommand("/skill code-review src/auth.rs")).toEqual({
+      kind: "skill",
+      name: "code-review",
+      arguments: "src/auth.rs",
+    });
+    // No arguments at all: `null`, never `""` (skills.md §7.2's own distinction).
+    expect(parseCommand("/skill code-review")).toEqual({ kind: "skill", name: "code-review", arguments: null });
+  });
+
+  it("/skill with no name is unknown, the same shape /model's own missing-argument rule uses", () => {
+    expect(parseCommand("/skill")).toEqual({ kind: "unknown", raw: "/skill" });
+    expect(parseCommand("/skill   ")).toEqual({ kind: "unknown", raw: "/skill" });
+  });
+
+  it("/skills becomes UI: the composer's own `/` menu (skills.md §10.2)", () => {
+    expect(parseCommand("/skills")).toEqual({ kind: "ui", target: "skills" });
+  });
+});
+
+// skills-plan.md Task 16 (skills.md §10.1): the `/name` sugar's own resolver --
+// `crates/tui/src/command.rs::parse`'s resolution order, ported: built-ins first, always; then
+// a known skill name; then unknown.
+describe("resolveSlashLine", () => {
+  it("plain text is not a command", () => {
+    expect(resolveSlashLine("hello", BUILTIN_SLASH_VERBS, [])).toEqual({ kind: "not_a_command" });
+  });
+
+  // Test (3): `/status` parses as the BUILT-IN even when a skill is literally named `status` --
+  // built-ins always win, and `/skill status` is the escape hatch (the pinning test).
+  it("/status is the built-in EVEN WHEN a skill named status exists", () => {
+    const known = ["status", "wire", "quit"];
+    expect(resolveSlashLine("/status", BUILTIN_SLASH_VERBS, known)).toEqual({ kind: "ui", target: "status" });
+    // The escape hatch: `/skill status` reaches the skill a bare `/status` cannot.
+    expect(resolveSlashLine("/skill status", BUILTIN_SLASH_VERBS, known)).toEqual({
+      kind: "skill",
+      name: "status",
+      arguments: null,
+    });
+  });
+
+  // Test (2): `/code-review x` with `code-review` known parses to the EXACT SAME `ParsedCommand`
+  // as spelling it out with `/skill`.
+  it("a known skill name is sugar for /skill <name>, byte-identical either way", () => {
+    const known = ["code-review", "release-notes"];
+    const sugar = resolveSlashLine("/code-review x", BUILTIN_SLASH_VERBS, known);
+    const spelled = resolveSlashLine("/skill code-review x", BUILTIN_SLASH_VERBS, known);
+    expect(sugar).toEqual(spelled);
+    expect(sugar).toEqual({ kind: "skill", name: "code-review", arguments: "x" });
+    // No arguments: still sugar, still `null`.
+    expect(resolveSlashLine("/release-notes", BUILTIN_SLASH_VERBS, known)).toEqual({
+      kind: "skill",
+      name: "release-notes",
+      arguments: null,
+    });
+  });
+
+  // Test (4): `/nope` with an EMPTY known list is unknown.
+  it("/nope with no known skills is unknown", () => {
+    expect(resolveSlashLine("/nope", BUILTIN_SLASH_VERBS, [])).toEqual({ kind: "unknown", raw: "/nope" });
+  });
+
+  it("an unknown verb that is also not a known skill names itself, verbatim", () => {
+    expect(resolveSlashLine("/nope", BUILTIN_SLASH_VERBS, ["code-review"])).toEqual({ kind: "unknown", raw: "/nope" });
   });
 });
 

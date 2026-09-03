@@ -221,4 +221,8 @@ data: string, } } | { "method": "blob/get", "params": {
 /**
  * The content address to fetch.
  */
-hash: BlobHash, } });
+hash: BlobHash, } } | { "method": "skill/list", "params": { 
+/**
+ * The session whose project directory is scanned.
+ */
+session: SessionId, } });

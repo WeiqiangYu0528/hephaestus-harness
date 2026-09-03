@@ -140,7 +140,16 @@ pub use view::*;
 /// Global Constraint 17, never bumped ahead of the change that needs it. There is deliberately
 /// no `skill/invoke` (Ruling S13): the skills and the human's message are one submission, one
 /// turn, one atomic validation.
-pub const PROTOCOL_VERSION: u32 = 15;
+///
+/// 15 -> 16 (skills-plan.md Task 11, docs/design/skills.md §7.1/§7.2/§7.3, Global Constraint
+/// 17 — the second of the two predicted commits): `Request::ListSkills` (`skill/list`),
+/// `Response::Skills`, `Capability::Skills` (served in BOTH capability splits unconditionally,
+/// joining `Models`/`Blobs`/`Diffs`/`Compaction` — the `Diffs` reasoning applies verbatim: a
+/// fact about the build, "this binary can read directories," not about the control inbox), and
+/// `ErrorData::UnknownSkill`/`SkillUnreadable`. A client built before this change has no arm
+/// for the method, no `Skills` capability to check before calling it, and no way to decode
+/// either new error.
+pub const PROTOCOL_VERSION: u32 = 16;
 
 #[cfg(test)]
 mod tests {
@@ -160,13 +169,30 @@ mod tests {
     fn protocol_version_bumped_by_exactly_one_for_skills_field() {
         let before = 14;
         assert_eq!(
+            before + 1,
+            15,
+            "historical record of skills-plan.md Task 10's own bump, kept as a delta rather \
+             than rewritten now that Task 11 has moved the constant again"
+        );
+    }
+
+    /// The second of skills.md §7.3's two predicted commits: `PROTOCOL_VERSION` moves by
+    /// exactly one again, for `skill/list`/`Response::Skills`/`Capability::Skills`/the two new
+    /// `ErrorData` variants. `before` is the value this constant carried immediately before
+    /// this task landed (skills-plan.md Task 10's own result, captured in that task's commit),
+    /// so this asserts the DELTA, not an absolute post-bump number — the same discipline as
+    /// `protocol_version_bumped_by_exactly_one_for_skills_field` above, one bump later.
+    #[test]
+    fn protocol_version_bumped_by_exactly_one_for_skill_list() {
+        let before = 15;
+        assert_eq!(
             crate::PROTOCOL_VERSION,
             before + 1,
-            "skills-plan.md Task 10 (docs/design/skills.md §7.3) is a single one-bump commit: \
-             Request::SubmitTurn gains `skills: Vec<SkillInvocation>`, and UserOrigin::Skill / \
-             JournalEvent::SkillIndexed / JournalEvent::SkillExpanded ride the wire inside \
-             EventBody, so the event-vocabulary-plus-field commit is the only one that changes \
-             the wire here -- the method half (skill/list) is a separate later bump"
+            "skills-plan.md Task 11 (docs/design/skills.md §7.3) is the second of the two \
+             predicted one-bump commits: Request::ListSkills (skill/list), Response::Skills, \
+             Capability::Skills, and ErrorData::UnknownSkill/SkillUnreadable land in this \
+             commit, and Global Constraint 17 forbids bumping ahead of the change that needs it \
+             -- so this bump could not have landed with Task 10's"
         );
     }
 }

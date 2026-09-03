@@ -34,6 +34,7 @@ use crate::render::{TurnStatus, compaction_outcome_sentence, turn_end_reason_tag
 use crate::screens;
 use crate::screens::approval::{PendingApproval, decision_label};
 use crate::screens::session::SessionState;
+use crate::screens::skills::{SkillEntry, SkillsOverlayState, SkippedSkillEntry};
 use crate::transcript::{Block, BlockBody, Transcript};
 
 /// One tick, in milliseconds: 250 ms, the ratatui starter template's default tick rate,
@@ -1711,6 +1712,43 @@ impl<W: Write> App<W> {
                 outcome,
             } => {
                 self.push_notice(compaction_outcome_sentence(&outcome));
+            }
+            // `skill/list`'s answer (skills-plan.md Task 11/12, docs/design/skills.md §7.2):
+            // no code path sends `Request::ListSkills` yet — the `/skills` overlay opens on
+            // whatever `App::known_skills` already holds, with no wire request, per
+            // `screens/skills.rs`'s own doc (Task 16/a later composer task wires the fetch) —
+            // so this is the identical shape `Response::TurnDiff` landed in at diffs-plan.md
+            // Task 8: a forced compile-time arm with no caller yet (CLAUDE.md's own note on
+            // that precedent). Feeds `known_skills` unconditionally (the shared name catalog
+            // `command::parse`'s `/name` sugar and the overlay both resolve against) and, when
+            // the overlay is already open, replaces its data with the real listed/skipped
+            // entries rather than the names-only placeholder `Command::Skills` built it with.
+            Response::Skills {
+                listed,
+                skipped,
+                roots: _,
+                catalog_digest_at_session_start: _,
+                catalog_digest_now: _,
+            } => {
+                self.known_skills = listed.iter().map(|skill| skill.name.clone()).collect();
+                if self.ui.skills_overlay.is_some() {
+                    let entries = listed
+                        .into_iter()
+                        .map(|skill| SkillEntry {
+                            name: skill.name,
+                            description: skill.description,
+                        })
+                        .collect();
+                    let skipped_entries = skipped
+                        .into_iter()
+                        .map(|skip| SkippedSkillEntry {
+                            name: skip.name,
+                            reason: skip.reason,
+                        })
+                        .collect();
+                    self.ui.skills_overlay =
+                        Some(SkillsOverlayState::new(entries, skipped_entries));
+                }
             }
         }
     }

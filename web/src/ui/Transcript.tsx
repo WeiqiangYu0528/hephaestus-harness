@@ -21,6 +21,7 @@
 // preview; system/meta rows are quiet mono micro-lines. Semantic utilities only -- no raw hex,
 // no forge/ember legacy classes (see `web/src/ui/README.md`).
 import type { ReactElement } from "react";
+import { useState } from "react";
 
 import type { AnsiLine, ChatImage, ChatItem, DiffFetchState } from "../runtime/store";
 import { escapedNoticeFor, renderAnsi, sanitize, turnNoteText } from "../runtime/store";
@@ -225,6 +226,82 @@ export function causeText(cause: ShadowCause): string {
   }
 }
 
+/** Pulls `name` out of a `<skill name="…" …>` wrapper's opening tag (skills.md §5.3) --
+ * `crates/tui/src/render.rs::skill_name_from_wrapper`, ported. `null` for anything else (the
+ * catalog message, §4.3's `<available_skills>`, carries no such wrapper; so does a malformed
+ * one) -- callers treat that as "not a named body," never guess at one. */
+function skillNameFromWrapper(text: string): string | null {
+  const prefix = '<skill name="';
+  if (!text.startsWith(prefix)) {
+    return null;
+  }
+  const rest = text.slice(prefix.length);
+  const end = rest.indexOf('"');
+  return end === -1 ? null : rest.slice(0, end);
+}
+
+/** A byte count as `"N.N KB"` (skills.md §10.1's own `2.1 KB` example) -- one decimal place,
+ * binary kilobytes (1024), `crates/tui/src/render.rs::format_kb` ported. The BYTE length, not
+ * `string.length` (UTF-16 code units) -- `TextEncoder` is what makes this match the Rust source's
+ * own `text.len()` (UTF-8 bytes) for any non-ASCII skill body. */
+function formatKb(bytes: number): string {
+  return `${(bytes / 1024).toFixed(1)} KB`;
+}
+
+/** The collapsed header for a `UserOrigin::Skill` origin note (skills.md §10.1, skills-plan.md
+ * Task 16): `skill: <name> (<size>)` for one expanded body -- the name pulled off the wrapper --
+ * or `skill catalog (<size>)` for the one `<available_skills>` message §4.3 renders (no wrapper).
+ * `crates/tui/src/render.rs::skill_note_label`, ported verbatim; `text` is the message's FULL
+ * content either way, so this is a summary line, never a truncation of anything discarded. */
+export function skillNoteLabel(text: string): string {
+  const size = formatKb(new TextEncoder().encode(text).length);
+  const name = skillNameFromWrapper(text);
+  return name !== null ? `skill: ${name} (${size})` : `skill catalog (${size})`;
+}
+
+/** A `UserOrigin::Skill` origin note (skills.md §10.1, §10.2, skills-plan.md Task 16): renders
+ * COLLAPSED by default -- `▸ skill: <name> (<size>)` -- with the full, SANITIZED body reachable
+ * by a click, `data-origin="skill"` naming the kind for a test. The TUI's own `OriginNote` arm
+ * (`crates/tui/src/render.rs`) collapses identically but has no expand affordance at all (a
+ * terminal has no click); this is the web-only enhancement web-client.md §7.3/skills.md §10.2
+ * both anticipate -- a catalog or an expanded body can run to hundreds of tokens, so showing it
+ * unconditionally would bury the transcript, but a GUI can offer to show it on demand where a
+ * TUI cannot. The body reuses `ProseText` (the same sanitizer profile every other user-authored
+ * transcript surface gets, `"prose"`) -- skill bodies are untrusted repository-controlled input
+ * reaching a render surface (skills.md §10.2's own words), so S1/S3(-ZWJ) apply exactly as they
+ * do to a typed message; `dangerouslySetInnerHTML` is never reached (Global Constraint 22). */
+function SkillOriginNote({
+  text,
+  images,
+  context,
+}: {
+  readonly text: string;
+  readonly images: readonly ChatImage[];
+  readonly context: ImageRenderContext;
+}): ReactElement {
+  const [expanded, setExpanded] = useState(false);
+  const label = skillNoteLabel(text);
+  return (
+    <div role="listitem" data-chat-kind="origin_note" data-origin="skill" className="flex flex-col items-end gap-1">
+      <button
+        type="button"
+        onClick={() => setExpanded((prev) => !prev)}
+        aria-expanded={expanded}
+        aria-label={`toggle ${label}`}
+        className={`${EYEBROW} cursor-pointer hover:text-body`}
+      >
+        {expanded ? "▾" : "▸"} {label}
+      </button>
+      {expanded ? (
+        <div className="max-w-[76%] rounded-card border border-rule bg-surface-card px-4 py-2.5 text-[14px] leading-[1.6] text-muted italic">
+          <ProseText text={text} />
+          <ChatImages images={images} context={context} />
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
 /** The thinking block shared by `assistant` and `streaming`: a mono `⌄ thought` eyebrow over a
  * muted, smaller preview (plan T3; the projection carries no thinking DURATION, so the mockups'
  * `thought for 12 s` renders here without the figure -- no data is invented). */
@@ -280,15 +357,21 @@ function buildRenderers(context: ImageRenderContext, diffContext: DiffRenderCont
         </div>
       </div>
     ),
-    origin_note: (item) => (
-      <div role="listitem" data-chat-kind="origin_note" className="flex flex-col items-end gap-1">
-        <span className={EYEBROW}>{item.origin}</span>
-        <div className="max-w-[76%] rounded-card border border-rule bg-surface-card px-4 py-2.5 text-[14px] leading-[1.6] text-muted italic">
-          <ProseText text={item.text} />
-          <ChatImages images={item.images} context={context} />
+    origin_note: (item) =>
+      // skills.md §10.1/§10.2 (skills-plan.md Task 16): `UserOrigin::Skill` renders collapsed,
+      // through its own component -- every OTHER origin (`project_instructions`/`synthetic`/
+      // `follow_up`) keeps the generic always-expanded treatment below, unchanged.
+      item.origin === "skill" ? (
+        <SkillOriginNote text={item.text} images={item.images} context={context} />
+      ) : (
+        <div role="listitem" data-chat-kind="origin_note" className="flex flex-col items-end gap-1">
+          <span className={EYEBROW}>{item.origin}</span>
+          <div className="max-w-[76%] rounded-card border border-rule bg-surface-card px-4 py-2.5 text-[14px] leading-[1.6] text-muted italic">
+            <ProseText text={item.text} />
+            <ChatImages images={item.images} context={context} />
+          </div>
         </div>
-      </div>
-    ),
+      ),
     assistant: (item) => (
       <div role="listitem" data-chat-kind="assistant" className="flex flex-col gap-2.5">
         {item.thinking.length > 0 ? <ThinkingBlock text={item.thinking} /> : null}

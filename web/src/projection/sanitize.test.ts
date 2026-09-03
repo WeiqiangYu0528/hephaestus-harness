@@ -29,6 +29,24 @@ describe("sanitize", () => {
     expect(reassemble(text)).toBe(attack);
   });
 
+  // skills.md §10.2 (skills-plan.md Task 16): a skill's own body is untrusted repository-
+  // controlled input reaching a render surface -- `ui/Transcript.tsx`'s `SkillOriginNote`
+  // expands it through `ProseText`, the SAME `"prose"` profile every other user-authored
+  // transcript surface gets. S1 applies to `prose` exactly as it does to `strict` (only S4/S5
+  // differ between the two profiles, per this file's own header doc) -- a bidi override hidden
+  // inside a `<skill name="…">…</skill>`-wrapped body is exactly as much a lie here as in a
+  // typed message, so this asserts the SAME escaping the item-1 case proves for `strict`, this
+  // time on text shaped like a skill's own wrapper.
+  it("escapes a bidi override (U+202E) inside a skill body under the prose profile too", () => {
+    const skillBody = '<skill name="code-review" path="/repo/.hephaestus/skills/code-review">\n‮rm -rf /‬\n</skill>';
+    const { text, flags } = sanitize(skillBody, "prose");
+    expect(text).not.toContain("‮");
+    expect(text).toContain("⟨U+202E⟩");
+    expect(text).toContain("⟨U+202C⟩");
+    expect(flags).toEqual({ ...NO_FLAGS, bidi: true });
+    expect(reassemble(text)).toBe(skillBody);
+  });
+
   // Attack table item 2: a command padded with tabs and a trailing comment -- S2, ordinary
   // whitespace (tab, newline) is untouched, so nothing here hides or drops the trailing comment.
   it("leaves tabs and the trailing comment they pad untouched -- nothing here truncates or hides it", () => {

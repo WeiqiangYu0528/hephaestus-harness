@@ -128,4 +128,20 @@ turn: TurnId,
  * `impl<T: TS> TS for Box<T>` emits the identical TypeScript type — the boxing is a
  * Rust-side layout fact, invisible on the wire.
  */
-reason: NoSnapshotReason, };
+reason: NoSnapshotReason, } | { "kind": "unknown_skill", 
+/**
+ * The name that did not resolve.
+ */
+name: string, 
+/**
+ * Every name a fresh scan of this session's project DID find, for "did you mean".
+ */
+known: Array<string>, } | { "kind": "skill_unreadable", 
+/**
+ * The skill whose body could not be read.
+ */
+name: string, 
+/**
+ * Why, human-readable (the same convention `Storage::detail` already uses).
+ */
+reason: string, };

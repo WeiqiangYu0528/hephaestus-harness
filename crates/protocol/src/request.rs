@@ -229,6 +229,17 @@ pub enum Request {
         /// The content address to fetch.
         hash: BlobHash,
     },
+
+    /// Lists the skills a session's project would offer (docs/design/skills.md §7.1/§7.2,
+    /// Ruling S13). Takes a `session`, never a `cwd` (Global Constraint 24 — the same lesson
+    /// `log/export` cost this protocol, gateway-crate.md §9): the server reads the session's
+    /// cwd off its own summary, so no client ever hands the daemon a filesystem path. Answers
+    /// `Response::Skills`.
+    #[serde(rename = "skill/list")]
+    ListSkills {
+        /// The session whose project directory is scanned.
+        session: SessionId,
+    },
 }
 
 /// Which sessions `session/list` returns, with respect to `session/delete` (Task 12; the
@@ -302,6 +313,7 @@ impl Request {
             Request::Compact { .. } => Some(Capability::Compaction),
             Request::ApprovalResponse { .. } => Some(Capability::Approvals),
             Request::PutBlob { .. } | Request::GetBlob { .. } => Some(Capability::Blobs),
+            Request::ListSkills { .. } => Some(Capability::Skills),
         }
     }
 
@@ -340,6 +352,7 @@ impl Request {
             // same shape as `models/list` (spec §2.4).
             Request::PutBlob { .. } => None,
             Request::GetBlob { .. } => None,
+            Request::ListSkills { session } => Some(session),
         }
     }
 
@@ -367,6 +380,7 @@ impl Request {
             Request::ApprovalResponse { .. } => "approval/respond",
             Request::PutBlob { .. } => "blob/put",
             Request::GetBlob { .. } => "blob/get",
+            Request::ListSkills { .. } => "skill/list",
         }
     }
 
@@ -396,6 +410,7 @@ impl Request {
         "approval/respond",
         "blob/put",
         "blob/get",
+        "skill/list",
     ];
 
     /// Membership in [`Request::METHODS`]. Transport uses this to tell `-32601` (no such
@@ -574,13 +589,19 @@ mod tests {
                 },
                 "blob/get",
             ),
+            (
+                Request::ListSkills {
+                    session: SessionId::new("s1"),
+                },
+                "skill/list",
+            ),
         ]
     }
 
     #[test]
     fn every_request_variant_round_trips() {
         let variants = all_variants();
-        assert_eq!(variants.len(), 21, "Request has 21 variants");
+        assert_eq!(variants.len(), 22, "Request has 22 variants");
         let requests: Vec<Request> = variants.into_iter().map(|(r, _)| r).collect();
         let json = serde_json::to_string(&requests).unwrap();
         let round_tripped: Vec<Request> = serde_json::from_str(&json).unwrap();
@@ -698,7 +719,9 @@ mod tests {
         // Every other method lands in the served set (docs/design/server-crate.md §5.3):
         // `Sessions`, `Append`, `EventStream`, `Projection`, `Models`, `Blobs`, `Diffs`
         // (diffs.md §5.3 — served in BOTH splits, unconditionally, joining `Models` and
-        // `Blobs` as the third such capability).
+        // `Blobs` as the third such capability), and `Skills` (skills.md §7.2 — served in
+        // BOTH splits unconditionally too, the same `Diffs` reasoning: a fact about the
+        // build, not about the control inbox).
         let served: BTreeSet<Capability> = [
             Capability::Sessions,
             Capability::Append,
@@ -707,6 +730,7 @@ mod tests {
             Capability::Models,
             Capability::Blobs,
             Capability::Diffs,
+            Capability::Skills,
         ]
         .into_iter()
         .collect();
@@ -921,6 +945,35 @@ mod tests {
             "SkillInvocation must carry exactly name and arguments -- no path field \
              (Global Constraint 24)"
         );
+    }
+
+    /// Global Constraint 24, restated at `skill/list` itself (not just `SkillInvocation`):
+    /// `Request::ListSkills` carries exactly `session` and no `cwd`/`path` field — the server
+    /// reads the project directory off the session's own summary (skills.md §7.1's
+    /// `log/export` lesson, gateway-crate.md §9), so a client can never hand the daemon a
+    /// filesystem path here either.
+    #[test]
+    fn list_skills_carries_a_session_and_no_path_field() {
+        let request = Request::ListSkills {
+            session: SessionId::new("s1"),
+        };
+        let value = serde_json::to_value(&request).unwrap();
+        let params = value.get("params").expect("skill/list carries params");
+        let mut keys: Vec<&str> = params
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        keys.sort();
+        assert_eq!(
+            keys,
+            vec!["session"],
+            "Request::ListSkills must carry exactly `session` -- no cwd/path field \
+             (Global Constraint 24)"
+        );
+        let round_tripped: Request = serde_json::from_value(value).unwrap();
+        assert_eq!(round_tripped, request);
     }
 
     #[test]

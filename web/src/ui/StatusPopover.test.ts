@@ -44,4 +44,20 @@ describe("statusFacts -- Task 15 test 4: set-equality against Connected, not spo
     expect(facts.served).toEqual([]);
     expect(facts.notYetServed).toEqual([]);
   });
+
+  // skills.md §10.2 (skills-plan.md Task 16): "`Capability::Skills` gates the composer's skill
+  // menu... greyed out with a reason when not served, per gui.md's capability-gating-both-
+  // directions behaviour." No code in `StatusPopover.tsx` names "skills" at all -- the
+  // set-equality test above already proves this passthrough carries ANY served capability
+  // verbatim, including this one; this case just makes that concrete rather than leaving a
+  // reader to infer it.
+  it("carries the skills capability through, served or not, the same passthrough as every other", () => {
+    const served = statusFacts(connected({ capabilities: { served: ["skills"], not_yet_served: [] } }));
+    expect(served.served).toContain("skills");
+    expect(served.notYetServed).not.toContain("skills");
+
+    const notYetServed = statusFacts(connected({ capabilities: { served: [], not_yet_served: ["skills"] } }));
+    expect(notYetServed.notYetServed).toContain("skills");
+    expect(notYetServed.served).not.toContain("skills");
+  });
 });

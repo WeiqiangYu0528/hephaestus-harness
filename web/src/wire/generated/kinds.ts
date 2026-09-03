@@ -74,6 +74,7 @@ export const REQUEST_METHODS = [
   "approval/respond",
   "blob/put",
   "blob/get",
+  "skill/list",
 ] as const;
 
 /** Mirrors `Notification::METHODS` (`crates/protocol/src/rpc.rs`). */
@@ -127,6 +128,8 @@ export const ERROR_DATA_KINDS = [
   "steer_rejected",
   "unknown_blob",
   "no_snapshot",
+  "unknown_skill",
+  "skill_unreadable",
 ] as const;
 
 /** Mirrors `Response::NAMES` (`crates/protocol/src/response.rs`), declaration order. */
@@ -151,9 +154,10 @@ export const RESPONSE_KINDS = [
   "blob",
   "turn_diff",
   "compacted",
+  "skills",
 ] as const;
 
 /** Mirrors `PROTOCOL_VERSION` (`crates/protocol/src/lib.rs`) -- the client pins the
  * protocol version it speaks and never writes this number down a second time by hand
  * (Global Constraint 6). */
-export const PROTOCOL_VERSION = 15;
+export const PROTOCOL_VERSION = 16;

@@ -10,12 +10,29 @@
 // `ui/App.tsx` is the one place that decides whether `Composer` or `ApprovalTakeover` renders,
 // so this file has no approval-awareness of its own at all.
 import type { ClipboardEvent, KeyboardEvent, ReactElement } from "react";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 
-import { turnRunningPlaceholder } from "../runtime/store";
+import { BUILTIN_SLASH_VERBS, turnRunningPlaceholder } from "../runtime/store";
+import type { SkillsCatalog } from "../runtime/store";
 import type { ModelProfileView } from "../wire/generated/ModelProfileView";
 import { ModelChip } from "./ModelChip";
+import { buildSkillMenuEntries, catalogChanged, fillTextFor, selectableIndices, SkillMenu } from "./SkillMenu";
 import { StopButton } from "./StopButton";
+
+/** The draft's own leading slash-command token, lowercased -- `""` before anything is typed
+ * after the `/`, `null` when the draft does not start with `/` at all (skills.md §10.2's own
+ * trigger: "when the draft starts with `/`"). Only the FIRST whitespace-delimited token is ever
+ * used as the menu's filter query -- once arguments follow, the query stays fixed on the command
+ * already typed, which is exactly what makes a picked row's own fill text (`/<name> `) filter
+ * back down to itself instead of the whole roster. */
+function menuQueryFor(text: string): string | null {
+  const trimmed = text.trimStart();
+  if (!trimmed.startsWith("/")) {
+    return null;
+  }
+  const firstToken = trimmed.slice(1).split(/\s/, 1)[0] ?? "";
+  return firstToken.toLowerCase();
+}
 
 /** What a pasted image resolves to before it ever reaches the reducer (gui.md §8 item 7, batch
  * G2): browser-only facts `runtime/reducer.ts`'s `paste_image` case cannot compute itself (no
@@ -108,6 +125,14 @@ export interface ComposerProps {
    * `AppEvent` `/model <name>` already produces (`ui/ModelChip.tsx`'s `modelChipHandlers`),
    * never a second path. */
   readonly onSwitchModel: (name: string) => void;
+  /** skills-plan.md Task 16 (skills.md §10.2): the last `skill/list` reply for the active
+   * session, `null` before the `/` menu has ever opened this session -- threaded down from
+   * `state.skills` (`ui/App.tsx`, Constraint 14). */
+  readonly skillsCatalog: SkillsCatalog | null;
+  /** Dispatches `open_skill_menu` (`runtime/reducer.ts`) -- called every time the `/` menu
+   * transitions from closed to open, never on every keystroke while it stays open (this file's
+   * own `useEffect`, keyed on that transition). */
+  readonly onOpenSkillMenu: () => void;
 }
 
 export function Composer({
@@ -120,8 +145,55 @@ export function Composer({
   models,
   currentModelName,
   onSwitchModel,
+  skillsCatalog,
+  onOpenSkillMenu,
 }: ComposerProps): ReactElement {
   const [text, setText] = useState("");
+  // The `/` menu's own local UI state (skills.md §10.2, skills-plan.md Task 16) -- deliberately
+  // NOT store state, the same reasoning `ui/ModelChip.tsx`'s own `ModelMenuState` doc gives for
+  // its menu: opening/highlighting never puts a byte on the wire by itself (only the eventual
+  // FETCH does, via `onOpenSkillMenu`, and the eventual SUBMIT does, via `onSubmit`'s own
+  // `/skill` classification in `ui/App.tsx`) -- so there is nothing here a layer-1 test over the
+  // wire needs to see beyond that fetch. `dismissed` is what lets a PICK close the popover
+  // without lying about `text` no longer starting with "/" -- reset on every edit
+  // (`handleChange` below), so backspacing back to a bare "/" reopens it.
+  const [menuDismissed, setMenuDismissed] = useState(false);
+  const [highlightIndex, setHighlightIndex] = useState(0);
+  const menuQuery = menuQueryFor(text);
+  const menuVisible = menuQuery !== null && !menuDismissed;
+  const menuEntries = menuVisible ? buildSkillMenuEntries(menuQuery, skillsCatalog) : [];
+  const menuSelectable = selectableIndices(menuEntries);
+
+  // Fetches (or refreshes) the catalog every time the menu OPENS -- a closed-to-open transition,
+  // never a re-render while it stays open (skills.md §10.2: "fetch... lazily on first open per
+  // session... and refresh on each open"). `onOpenSkillMenu`'s own identity is deliberately left
+  // out of the dependency array: it dispatches through the store (referentially stable across a
+  // no-op notification tick, `runtime/store.ts`'s own `Store` doc), and including a prop that is
+  // NOT the trigger this effect cares about would refire it on every unrelated re-render instead
+  // of only on the transition -- the same "effect keyed on the STATE that matters, not on every
+  // callback identity" shape `ui/ModelChip.tsx`'s own `useEffect` already uses for `menu.open`.
+  useEffect(() => {
+    if (menuVisible) {
+      onOpenSkillMenu();
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [menuVisible]);
+
+  // The highlighted row resets to the first SELECTABLE entry every time the filtered list
+  // changes shape -- typing narrows `menuQuery`, which narrows `menuEntries`, which can leave a
+  // stale `highlightIndex` pointing at a row that no longer exists (or, worse, silently landing
+  // on a DIFFERENT row at the same index). Adjusted DURING RENDER (React's own "you might not
+  // need an effect" pattern -- a `setState` call here, guarded by comparing against the LAST
+  // key this render actually saw, re-renders immediately before the browser paints, with no
+  // effect involved at all) rather than a `useEffect`: `react-hooks/set-state-in-effect` bans
+  // calling `setState` synchronously from an effect body precisely because this render-time
+  // adjustment is the correct replacement for it.
+  const menuResetKey = `${menuQuery ?? ""}:${menuSelectable.length}`;
+  const [lastMenuResetKey, setLastMenuResetKey] = useState(menuResetKey);
+  if (menuResetKey !== lastMenuResetKey) {
+    setLastMenuResetKey(menuResetKey);
+    setHighlightIndex(menuSelectable[0] ?? 0);
+  }
 
   function handlePaste(event: ClipboardEvent<HTMLTextAreaElement>): void {
     const clipboardData = event.clipboardData;
@@ -154,7 +226,46 @@ export function Composer({
     }
   }
 
+  /** Fills the draft with `entries[index]`'s own text (skills.md §10.2) and dismisses the menu --
+   * a PICK, never a submit: the human still has to press Enter again on the filled line (spec
+   * §10.2's own wording, "selecting fills..."), exactly like `ui/ModelChip.tsx`'s own row click
+   * only STAGES a pick rather than switching immediately. */
+  function pickMenuEntry(index: number): void {
+    const entry = menuEntries[index];
+    if (entry === undefined || entry.kind === "skipped") {
+      return; // a skipped row, or an out-of-range index -- never reachable from the rendered
+      // menu itself (`SkillMenu.tsx`'s own `MenuRow` never wires a click to a skipped row), kept
+      // as a defensive no-op rather than a throw, this codebase's own convention.
+    }
+    setText(fillTextFor(entry, BUILTIN_SLASH_VERBS));
+    setMenuDismissed(true);
+  }
+
   function handleKeyDown(event: KeyboardEvent<HTMLTextAreaElement>): void {
+    // The `/` menu's own keyboard vocabulary (skills.md §10.2) -- checked FIRST, ahead of the
+    // ordinary Enter/Esc handling below, mirroring `session.rs:86-94`'s "an open overlay's own
+    // close check belongs above" ordering this file's own Escape comment already anticipates.
+    if (menuVisible && menuSelectable.length > 0) {
+      if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+        event.preventDefault();
+        const direction = event.key === "ArrowDown" ? 1 : -1;
+        const position = menuSelectable.indexOf(highlightIndex);
+        const from = position === -1 ? 0 : position;
+        const next = (from + direction + menuSelectable.length) % menuSelectable.length;
+        setHighlightIndex(menuSelectable[next] ?? highlightIndex);
+        return;
+      }
+      if (event.key === "Enter" && !event.shiftKey && !event.ctrlKey && !event.metaKey) {
+        event.preventDefault();
+        pickMenuEntry(highlightIndex);
+        return;
+      }
+      if (event.key === "Escape") {
+        event.preventDefault();
+        setMenuDismissed(true);
+        return;
+      }
+    }
     // Plain Enter sends; Shift+Enter is the browser-native newline (spec §6.3's table) -- left
     // entirely to the textarea's own default by simply not matching this branch.
     if (event.key === "Enter" && !event.shiftKey && !event.ctrlKey && !event.metaKey) {
@@ -164,9 +275,9 @@ export function Composer({
     }
     if (event.key === "Escape") {
       // The WEB order (spec §6.3, deliberately inverted from the TUI's composer-clear-first
-      // precedence): a running turn ALWAYS takes `Esc` before the draft does. There is no open
-      // overlay in this batch to close first (Task 15's own scope fence) -- when one exists,
-      // its own close check belongs ABOVE this one, mirroring `session.rs:86-94`'s ordering.
+      // precedence): a running turn ALWAYS takes `Esc` before the draft does. The `/` menu's own
+      // close check runs ABOVE this one (see this function's own top), mirroring
+      // `session.rs:86-94`'s ordering.
       if (running) {
         event.preventDefault();
         onInterrupt();
@@ -196,14 +307,32 @@ export function Composer({
       }}
       className="flex flex-col gap-2.5 border-t border-rule bg-surface-page p-3"
     >
-      <div className="flex items-end gap-2">
+      <div className="relative flex items-end gap-2">
+        {/* skills.md §10.2 (skills-plan.md Task 16): the composer's own `/` menu, anchored to
+            this row so it floats ABOVE the textarea -- the same upward-popover idiom
+            `ui/ModelChip.tsx`'s own menu already uses one row over. */}
+        {menuVisible ? (
+          <SkillMenu
+            entries={menuEntries}
+            highlightIndex={highlightIndex}
+            showCatalogChangedCallout={catalogChanged(skillsCatalog)}
+            onHover={setHighlightIndex}
+            onPick={pickMenuEntry}
+          />
+        ) : null}
         {/* The "zero keystrokes of ceremony" Done criterion (Task 10) means the composer IS the
             landing focus target -- unaffected by Task 13's "no autofocus" ruling, which binds the
             APPROVAL TAKEOVER's own buttons only (a different component, rendered instead of this
             one, never alongside it). */}
         <textarea
           value={text}
-          onChange={(event) => setText(event.target.value)}
+          onChange={(event) => {
+            setText(event.target.value);
+            // Any edit re-arms the menu (skills.md §10.2): a human backspacing back to a bare
+            // "/" after dismissing the menu with a pick expects it to reopen, not stay closed
+            // forever for the rest of the session.
+            setMenuDismissed(false);
+          }}
           onKeyDown={handleKeyDown}
           onPaste={handlePaste}
           placeholder={running ? turnRunningPlaceholder(turnRunningSince) : undefined}

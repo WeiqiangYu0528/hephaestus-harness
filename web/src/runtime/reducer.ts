@@ -42,8 +42,11 @@ import type { Event } from "../wire/generated/Event";
 import type { ModelProfileView } from "../wire/generated/ModelProfileView";
 import type { RpcError } from "../wire/generated/RpcError";
 import type { Seq } from "../wire/generated/Seq";
+import type { ScannedRootView } from "../wire/generated/ScannedRootView";
 import type { SessionId } from "../wire/generated/SessionId";
 import type { SessionSummary } from "../wire/generated/SessionSummary";
+import type { SkillSkippedView } from "../wire/generated/SkillSkippedView";
+import type { SkillView } from "../wire/generated/SkillView";
 import type { TodoItem } from "../wire/generated/TodoItem";
 import type { TurnEndReason } from "../wire/generated/TurnEndReason";
 import type { TurnId } from "../wire/generated/TurnId";
@@ -127,7 +130,31 @@ export type PendingIntent =
    * `awaiting_turn_diff`, the reply carries everything this reducer needs (`Response::Compacted`
    * names the session itself), so there is nothing to remember between the request and its
    * reply. */
-  | { readonly kind: "awaiting_compact" };
+  | { readonly kind: "awaiting_compact" }
+  /** The composer's own `/` menu's first-open-per-open fetch (skills.md §10.2, skills-plan.md
+   * Task 16): a `skill/list` sent from the `open_skill_menu` case occupies the SAME ordinary
+   * slot every other `PendingIntent` does -- no new bypass (Global Constraint 7: skills.md
+   * §10.2 buckets `skill/list` `SLOT_BOUND`, not `CONTROL`, for the identical "no deadlock shape"
+   * reasoning `turn/diff`/`turn/compact` already state). No extra fields: the reply names
+   * everything this reducer needs, mirroring `awaiting_compact`'s own shape rather than
+   * `awaiting_turn_diff`'s (which has to remember which `(session, turn)` it was asked about --
+   * `skill/list` takes no such correlating argument beyond the session already implied by
+   * `entry.kind === "ready"`). */
+  | { readonly kind: "awaiting_skills" };
+
+/** The composer's own `/` menu's data (skills.md §7.2, §10.2, skills-plan.md Task 16): the last
+ * `skill/list` reply for the ACTIVE session, verbatim -- `null` before the menu has ever been
+ * opened for this session (Global Constraint 10: no fabricated "zero skills" placeholder). Reset
+ * to `null` on a session switch ({@link installSessionForSwitch}), for the identical reason
+ * {@link AppState.todos}/{@link AppState.tokens} already are: a stale catalog from a session no
+ * longer on screen must not populate the new one's menu. */
+export interface SkillsCatalog {
+  readonly listed: readonly SkillView[];
+  readonly skipped: readonly SkillSkippedView[];
+  readonly roots: readonly ScannedRootView[];
+  readonly catalogDigestAtSessionStart: string | null;
+  readonly catalogDigestNow: string;
+}
 
 /** The five-state session status vocabulary (spec §6.2, gui.md §4.4; t3code's
  * `Sidebar.logic.ts:475-499`, the precedent this port keeps verbatim down to the resolution
@@ -300,6 +327,11 @@ export interface AppState {
    * mirror the log, exactly like {@link AppState.tokens}. `ui/TodoPanel.tsx` is the one place
    * this drives a render decision. */
   readonly todos: readonly TodoItem[] | null;
+  /** skills-plan.md Task 16 (skills.md §7.2, §10.2): the last `skill/list` reply for the ACTIVE
+   * session -- see {@link SkillsCatalog}'s own doc for the `null`-before-first-open and
+   * reset-on-switch rules. `ui/SkillMenu.tsx` (via `ui/Composer.tsx`) is the one place this
+   * drives a render decision. */
+  readonly skills: SkillsCatalog | null;
 }
 
 /** THE single source of truth for "is a turn running right now" (F9 fix): the union of this
@@ -431,7 +463,24 @@ export type AppEvent =
    * `null` means "the harness decides the cut and runs the escalation" (compaction.md §6.1),
    * exactly what a `/compact` command sends per that ruling. Carries no argument: the harness
    * owns the cut, so there is nothing for a human to type. */
-  | { readonly type: "compact" };
+  | { readonly type: "compact" }
+  /** The composer's own `/` menu opening (skills.md §10.2, skills-plan.md Task 16): dispatched by
+   * `ui/Composer.tsx` every time the menu transitions from closed to open (the first time the
+   * draft starts with `/` for this session, and again on every re-open) -- issues `skill/list` on
+   * the ordinary slot. Deliberately unconditional: this event's OWN job is only to ask; whether
+   * that ask actually goes on the wire (session ready, slot free) is this reducer's decision,
+   * exactly like `fetch_turn_diff`/`compact` above. */
+  | { readonly type: "open_skill_menu" }
+  /** `/skill <name> [args]` or its `/<name>` sugar, once RESOLVED against the known catalog by
+   * `ui/App.tsx`'s own `resolveSlashLine` (skills.md §10.1, §7.1/§7.2, skills-plan.md Task 16):
+   * `turn/submit` with EMPTY `content` and exactly one `SkillInvocation` -- the minimal legal
+   * submission (`crates/tui/src/app.rs`'s own `submit_skill`, ported: "there is no human text to
+   * locally echo... the server's confirming `UserMessage { origin: Skill }` is what renders").
+   * Unlike `submit_turn`, this is its OWN event rather than a fourth branch there: a skill
+   * invocation is never steered and never queued (the TUI source's own choice, restated by this
+   * event's reducer case) -- there is no typed line to echo pending, so there is nothing to queue
+   * either. */
+  | { readonly type: "submit_skill"; readonly name: string; readonly arguments: string | null };
 
 /** What `update` hands back as data, for `runtime/effects.ts`'s `performEffect` to carry out.
  * `send_control` is Task 13/14's own addition -- the CONTROL path's analogue of `send_request`,
@@ -650,6 +699,7 @@ export function initialState(): AppState {
     buildStampStale: false,
     diffs: new Map(),
     todos: null,
+    skills: null,
   };
 }
 
@@ -747,6 +797,9 @@ function installSessionForSwitch(state: AppState, summary: SessionSummary, model
     // must not paint the new one's panel -- same reasoning as `tokens`/`lastTurnEndReason` just
     // above.
     todos: null,
+    // skills-plan.md Task 16: a stale catalog from the session just left must not populate the
+    // new one's `/` menu -- same reasoning as `todos` immediately above.
+    skills: null,
     pendingIntent: null,
     // A staged attachment belongs to the composer that staged it, exactly like `pendingIntent`
     // above -- unlike the composer's own TEXT draft (`ui/Composer.tsx`'s own local state,
@@ -1013,6 +1066,25 @@ function advanceIntent(state: AppState, intent: PendingIntent, outcome: Outcome)
       }
       state.chat.push({ kind: "notice", text: compactionOutcomeSentence(response.outcome) });
       return [{ ...state, pendingIntent: null }, []];
+    }
+    // The composer's own `/` menu's own reply (skills.md §10.2, skills-plan.md Task 16): a plain
+    // passthrough into {@link AppState.skills} -- no chat item, no notice, exactly like
+    // `awaiting_blob_put`'s own "quiet" reply above (this is menu-populating data, not a
+    // user-visible event in its own right).
+    case "awaiting_skills": {
+      if (response.type !== "skills") {
+        // Unreachable against a real server, the same defensive-no-op shape every other
+        // `response.type !== ...` guard in this file uses.
+        return [state, []];
+      }
+      const skills: SkillsCatalog = {
+        listed: response.listed,
+        skipped: response.skipped,
+        roots: response.roots,
+        catalogDigestAtSessionStart: response.catalog_digest_at_session_start,
+        catalogDigestNow: response.catalog_digest_now,
+      };
+      return [{ ...state, pendingIntent: null, skills }, []];
     }
     default:
       return assertNever(intent);
@@ -2012,6 +2084,70 @@ export function update(state: AppState, event: AppEvent): [AppState, Effect[]] {
       const session = state.entry.summary.id;
       const effects = requestEffects([{ method: "turn/compact", params: { session, range: null, strategy: null } }]);
       return [{ ...applied, pendingIntent: { kind: "awaiting_compact" } }, effects];
+    }
+
+    // The composer's own `/` menu opening (skills.md §10.2, skills-plan.md Task 16): `skill/list`
+    // on the ordinary slot, refused (never queued) when it is busy -- the same stance
+    // `fetch_turn_diff`/`compact` above already take, since `skill/list` is bucketed `SLOT_BOUND`
+    // too (`runtime/methods.ts`), not `CONTROL`. A silent no-op with no session yet: the menu
+    // simply has nothing to show until one exists.
+    case "open_skill_menu": {
+      const applied = { ...state, appliedCount: state.appliedCount + 1 };
+      if (state.entry.kind !== "ready") {
+        return [applied, []];
+      }
+      if (isOrdinarySlotBusy(applied)) {
+        state.chat.push({
+          kind: "notice",
+          text: "a request is already in flight — try again once it finishes (one request at a time, v1)",
+        });
+        return [applied, []];
+      }
+      const session = state.entry.summary.id;
+      const effects = requestEffects([{ method: "skill/list", params: { session } }]);
+      return [{ ...applied, pendingIntent: { kind: "awaiting_skills" } }, effects];
+    }
+
+    // `/skill <name> [args]` or its `/<name>` sugar, already resolved against the known catalog
+    // by `ui/App.tsx`'s own `resolveSlashLine` (skills.md §10.1, skills-plan.md Task 16):
+    // `turn/submit` with EMPTY content and one `SkillInvocation` -- `crates/tui/src/app.rs`'s own
+    // `submit_skill`, ported. Deliberately its own refuse-rather-than-steer-or-queue branch
+    // (that source's own comment: "there is no human text to locally echo"), unlike
+    // `submit_turn`'s three-way branch -- a skill invocation is always a FRESH ordinary submit,
+    // refused outright when the slot is busy (own OR a bystander's turn, `turnIsRunning`) rather
+    // than queued, since there is no pending echo for a later drain to re-send.
+    case "submit_skill": {
+      const applied = { ...state, appliedCount: state.appliedCount + 1 };
+      if (state.connection.type !== "connected") {
+        state.chat.push({
+          kind: "notice",
+          text: "not connected — nothing was sent. Your message stays in the composer; try again once reconnected.",
+        });
+        return [applied, []];
+      }
+      if (state.entry.kind !== "ready") {
+        const notice = entryNoticeFor(state.entry);
+        if (notice !== null) {
+          state.chat.push({ kind: "notice", text: notice.sentence });
+        } else {
+          state.chat.push({ kind: "notice", text: "no session yet — still connecting" });
+        }
+        return [applied, []];
+      }
+      if (turnIsRunning(state) || isOrdinarySlotBusy(applied)) {
+        state.chat.push({
+          kind: "notice",
+          text: "a request is already in flight — try again once it finishes (one request at a time, v1)",
+        });
+        return [applied, []];
+      }
+      const session = state.entry.summary.id;
+      return [
+        { ...applied, turn: "running" },
+        requestEffects([
+          { method: "turn/submit", params: { session, content: [], skills: [{ name: event.name, arguments: event.arguments }] } },
+        ]),
+      ];
     }
 
     default:

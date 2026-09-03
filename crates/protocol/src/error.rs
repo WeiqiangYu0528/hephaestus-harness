@@ -184,6 +184,31 @@ pub enum ErrorData {
         /// Rust-side layout fact, invisible on the wire.
         reason: Box<NoSnapshotReason>,
     },
+    /// `turn/submit.skills` (or `skill/list`'s own resolution logic) naming a skill this
+    /// session's project does not have (docs/design/skills.md §7.1/§7.2, Ruling S13). Carries
+    /// `known` — the full list of names a fresh scan DID find — because the client that asked
+    /// is the client that will render "did you mean"; returning it costs nothing (it is
+    /// already in hand from the same scan) and saves a round trip at exactly the moment the
+    /// user is confused. Deliberately NOT `-32602`: the params decoded perfectly, the name
+    /// just names nothing — the same charter as `UnknownSeq`/`UnknownBlob`/`NoSnapshot`.
+    UnknownSkill {
+        /// The name that did not resolve.
+        name: String,
+        /// Every name a fresh scan of this session's project DID find, for "did you mean".
+        known: Vec<String>,
+    },
+    /// `turn/submit.skills` naming a skill that resolved (it IS in a fresh scan) but whose
+    /// `SKILL.md` could not be read live — a race between the scan and the read, permissions,
+    /// or any other IO failure (docs/design/skills.md §5.3). Distinct from `UnknownSkill`: the
+    /// name is good, the harness simply could not produce the body it names. Categorized under
+    /// `STORAGE` (unlike `UnknownSkill`'s `NOT_FOUND`): this IS an IO failure reading a file,
+    /// not a lookup miss against a set of known names.
+    SkillUnreadable {
+        /// The skill whose body could not be read.
+        name: String,
+        /// Why, human-readable (the same convention `Storage::detail` already uses).
+        reason: String,
+    },
 }
 
 /// Why `turn/diff` could not derive a diff for the named turn (docs/design/diffs.md §5.5).
@@ -207,8 +232,11 @@ pub enum NoSnapshotReason {
 
 impl ErrorData {
     /// The number of members in the closed set (web-client-plan.md Task 10/11 coordinator
-    /// addendum item 5's kinds.ts census mandate).
-    pub const VARIANTS: usize = 15;
+    /// addendum item 5's kinds.ts census mandate). current+2 over the pre-Task-11 value of 15
+    /// (skills-plan.md Task 11, docs/design/skills.md §7.2, Global Constraint 17 — a delta,
+    /// captured here rather than remembered from an earlier spec): `UnknownSkill` and
+    /// `SkillUnreadable` are the two additions.
+    pub const VARIANTS: usize = 17;
 
     /// The wire discriminant of every member, in declaration order — the `#[serde(tag =
     /// "kind")]` value each variant serializes as.
@@ -228,6 +256,8 @@ impl ErrorData {
         "steer_rejected",
         "unknown_blob",
         "no_snapshot",
+        "unknown_skill",
+        "skill_unreadable",
     ];
 
     /// The wire discriminant of this value. Exhaustive match, no `_` arm.
@@ -248,6 +278,8 @@ impl ErrorData {
             ErrorData::SteerRejected { .. } => "steer_rejected",
             ErrorData::UnknownBlob { .. } => "unknown_blob",
             ErrorData::NoSnapshot { .. } => "no_snapshot",
+            ErrorData::UnknownSkill { .. } => "unknown_skill",
+            ErrorData::SkillUnreadable { .. } => "skill_unreadable",
         }
     }
 }
@@ -314,6 +346,14 @@ mod error_data_census_tests {
                 turn: TurnId(0),
                 reason: Box::new(NoSnapshotReason::NoSuchTurn),
             },
+            ErrorData::UnknownSkill {
+                name: "no-such-skill".to_string(),
+                known: vec!["code-review".to_string()],
+            },
+            ErrorData::SkillUnreadable {
+                name: "code-review".to_string(),
+                reason: "NotFound".to_string(),
+            },
         ];
         let kinds: Vec<&'static str> = values.iter().map(ErrorData::kind).collect();
         assert_eq!(kinds, ErrorData::NAMES);
@@ -376,6 +416,14 @@ impl ErrorData {
             // `UnknownSeq`/`UnknownBlob`, "the session exists; the thing asked for inside it
             // does not".
             ErrorData::NoSnapshot { .. } => codes::NOT_FOUND,
+            // Task 11 (skills-plan.md), skills.md §7.2: no new numeric code — same charter as
+            // `UnknownSeq`/`UnknownBlob`/`NoSnapshot`, "the params decoded fine; the name just
+            // names nothing".
+            ErrorData::UnknownSkill { .. } => codes::NOT_FOUND,
+            // Distinct from `UnknownSkill`: the name resolved, the body simply could not be
+            // read — an IO failure, not a lookup miss, so it reuses `STORAGE` rather than
+            // `NOT_FOUND` (this variant's own doc comment has the full reasoning).
+            ErrorData::SkillUnreadable { .. } => codes::STORAGE,
         }
     }
 }
@@ -523,6 +571,14 @@ mod tests {
                     status: VcsStatus::NoRepository,
                 }),
             },
+            ErrorData::UnknownSkill {
+                name: "no-such-skill".to_string(),
+                known: vec!["code-review".to_string(), "release-notes".to_string()],
+            },
+            ErrorData::SkillUnreadable {
+                name: "code-review".to_string(),
+                reason: "PermissionDenied".to_string(),
+            },
         ]
     }
 
@@ -645,6 +701,26 @@ mod tests {
             }
             .code(),
             -32008
+        );
+        // Task 11 (skills-plan.md): `UnknownSkill` reuses `NOT_FOUND` — same charter as
+        // `UnknownSeq`/`UnknownBlob`/`NoSnapshot` (skills.md §7.2).
+        assert_eq!(
+            ErrorData::UnknownSkill {
+                name: "no-such-skill".to_string(),
+                known: vec![],
+            }
+            .code(),
+            -32008
+        );
+        // `SkillUnreadable` reuses `STORAGE` — an IO failure reading a resolved skill's body,
+        // not a lookup miss (this variant's own doc comment has the full reasoning).
+        assert_eq!(
+            ErrorData::SkillUnreadable {
+                name: "code-review".to_string(),
+                reason: "PermissionDenied".to_string(),
+            }
+            .code(),
+            -32005
         );
     }
 
@@ -919,6 +995,20 @@ mod tests {
                     reason: Box::new(NoSnapshotReason::NoSuchTurn),
                 },
             ),
+            (
+                "unknown_skill",
+                ErrorData::UnknownSkill {
+                    name: "no-such-skill".to_string(),
+                    known: vec!["code-review".to_string()],
+                },
+            ),
+            (
+                "skill_unreadable",
+                ErrorData::SkillUnreadable {
+                    name: "code-review".to_string(),
+                    reason: "PermissionDenied".to_string(),
+                },
+            ),
         ];
 
         for (expected_tag, data) in &expected_tags {
@@ -1002,6 +1092,56 @@ mod tests {
                 } => assert_eq!(*round_tripped_reason, reason),
                 other => panic!("wrong variant: {other:?}"),
             }
+        }
+    }
+
+    /// Task 11 (skills-plan.md), skills.md §7.2: `UnknownSkill` and `SkillUnreadable` each
+    /// serialize under their own `"kind"` and round-trip carrying their real fields (`known`'s
+    /// list identity, `reason`'s text) — a round trip alone would not catch a rename of the
+    /// tag, and a bare tag pin alone would not prove the fields survive.
+    #[test]
+    fn unknown_skill_and_skill_unreadable_round_trip_under_their_own_kind() {
+        let unknown = ErrorData::UnknownSkill {
+            name: "no-such-skill".to_string(),
+            known: vec!["code-review".to_string(), "release-notes".to_string()],
+        };
+        let value = serde_json::to_value(&unknown).unwrap();
+        assert_eq!(
+            value.get("kind").and_then(|v| v.as_str()),
+            Some("unknown_skill")
+        );
+        assert_eq!(
+            value.get("name").and_then(|v| v.as_str()),
+            Some("no-such-skill")
+        );
+        let round_tripped: ErrorData = serde_json::from_value(value).unwrap();
+        assert_eq!(round_tripped, unknown);
+        match round_tripped {
+            ErrorData::UnknownSkill { known, .. } => {
+                assert_eq!(
+                    known,
+                    vec!["code-review".to_string(), "release-notes".to_string()]
+                );
+            }
+            other => panic!("wrong variant: {other:?}"),
+        }
+
+        let unreadable = ErrorData::SkillUnreadable {
+            name: "code-review".to_string(),
+            reason: "PermissionDenied".to_string(),
+        };
+        let value = serde_json::to_value(&unreadable).unwrap();
+        assert_eq!(
+            value.get("kind").and_then(|v| v.as_str()),
+            Some("skill_unreadable")
+        );
+        let round_tripped: ErrorData = serde_json::from_value(value).unwrap();
+        assert_eq!(round_tripped, unreadable);
+        match round_tripped {
+            ErrorData::SkillUnreadable { reason, .. } => {
+                assert_eq!(reason, "PermissionDenied");
+            }
+            other => panic!("wrong variant: {other:?}"),
         }
     }
 }

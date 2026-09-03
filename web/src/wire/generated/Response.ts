@@ -9,9 +9,12 @@ import type { Event } from "./Event";
 import type { ModelProfileView } from "./ModelProfileView";
 import type { ObjectId } from "./ObjectId";
 import type { RepairAction } from "./RepairAction";
+import type { ScannedRootView } from "./ScannedRootView";
 import type { Seq } from "./Seq";
 import type { SessionId } from "./SessionId";
 import type { SessionSummary } from "./SessionSummary";
+import type { SkillSkippedView } from "./SkillSkippedView";
+import type { SkillView } from "./SkillView";
 import type { SteerChannel } from "./SteerChannel";
 import type { SteerItemId } from "./SteerItemId";
 import type { TurnEndReason } from "./TurnEndReason";
@@ -271,4 +274,30 @@ session: SessionId,
 /**
  * What the pass did.
  */
-outcome: CompactionOutcome, };
+outcome: CompactionOutcome, } | { "type": "skills", 
+/**
+ * Every skill the session's project would offer, in catalog order.
+ */
+listed: Array<SkillView>, 
+/**
+ * Every candidate directory the scan found but did not list, with why.
+ */
+skipped: Array<SkillSkippedView>, 
+/**
+ * The outcome of scanning each of the six ranked roots, in rank order.
+ */
+roots: Array<ScannedRootView>, 
+/**
+ * The digest of the catalog frozen at this session's first turn (skills.md §4.5's
+ * honesty field) — `None` when the session has not had its first `turn/submit` yet
+ * (the catalog is authored there, not at `session/create`; skills.md §4.4), so there
+ * is nothing frozen to digest.
+ */
+catalog_digest_at_session_start: string | null, 
+/**
+ * The digest of the catalog a fresh scan would render RIGHT NOW. Compared against
+ * `catalog_digest_at_session_start`, this is what lets a client say "a skill was
+ * added since this session started, and the model has not seen it yet" (skills.md
+ * §4.5, Global Constraint 19's live-vs-frozen split).
+ */
+catalog_digest_now: string, };

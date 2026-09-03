@@ -9,6 +9,10 @@
 pub mod blob;
 mod compaction_map;
 pub mod controls;
+// subagents-plan.md Task 8: crate-private — `TurnDelegate` is `pub(crate)`, built and consumed
+// entirely inside `dispatch_submit_turn` (`crates/server/src/dispatch.rs`); no external caller
+// needs to name it, the same visibility `compaction_map` above already has.
+mod delegate;
 pub mod dispatch;
 pub mod mcp_ops;
 pub mod mcp_pins;

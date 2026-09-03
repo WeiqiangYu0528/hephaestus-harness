@@ -11,7 +11,7 @@
 // side without the other is a defect, not a style choice.
 import { describe, expect, it } from "vitest";
 
-import { causeText } from "./Transcript";
+import { causeText, skillNoteLabel } from "./Transcript";
 import type { ShadowCause } from "../wire/generated/ShadowCause";
 
 describe("causeText -- human wording, no log jargon (compaction.md §9.1 item 4, defect fix 2026-09-02)", () => {
@@ -54,5 +54,47 @@ describe("causeText -- human wording, no log jargon (compaction.md §9.1 item 4,
       causeText({ cause: "oversized_output", path: "/p", bytes: 1, tokens: 1 }),
     ];
     expect(new Set(texts).size).toBe(3);
+  });
+});
+
+// skills.md §10.1 (skills-plan.md Task 16): the collapsed header a `UserOrigin::Skill` origin
+// note renders (`ui/Transcript.tsx`'s `SkillOriginNote`) -- tested at the pure-function level,
+// the same "no DOM, no renderer" discipline `causeText`'s own header doc states, since
+// `vitest.config.ts` runs this suite under `environment: "node"` (Global Constraint 13).
+// `crates/tui/src/render.rs`'s own `skill_note_label` tests are the parity oracle: both sides
+// must agree the worked example (2150 bytes -> "2.1 KB") comes out identically.
+describe("skillNoteLabel -- the collapsed `▸ skill: <name> (<KB>)` header (skills.md §10.1)", () => {
+  it("pulls the name off a <skill name=\"…\"> wrapper and reports the WHOLE text's own byte size", () => {
+    const body = '<skill name="code-review" path="/repo/.hephaestus/skills/code-review">\nbody text here\n</skill>';
+    const label = skillNoteLabel(body);
+    expect(label.startsWith("skill: code-review (")).toBe(true);
+    expect(label.endsWith(" KB)")).toBe(true);
+  });
+
+  it("falls back to \"skill catalog (<KB>)\" for the wrapper-less <available_skills> message", () => {
+    const catalog = "<available_skills>\n- code-review: review a diff\n</available_skills>";
+    const label = skillNoteLabel(catalog);
+    expect(label.startsWith("skill catalog (")).toBe(true);
+    expect(label.endsWith(" KB)")).toBe(true);
+  });
+
+  // `crates/tui/src/render.rs`'s own worked example, ported verbatim: 2150 bytes / 1024 =
+  // 2.0996… -> "2.1 KB".
+  it("matches the TUI's own worked example: 2150 bytes -> 2.1 KB", () => {
+    const wrapper = '<skill name="code-review" path="/x"></skill>';
+    const body = "a".repeat(2150 - wrapper.length);
+    const text = `<skill name="code-review" path="/x">${body}</skill>`;
+    expect(new TextEncoder().encode(text).length).toBe(2150);
+    expect(skillNoteLabel(text)).toBe("skill: code-review (2.1 KB)");
+  });
+
+  it("uses the BYTE length, not the UTF-16 code-unit length, for a non-ASCII body", () => {
+    // Each "é" is one UTF-16 code unit but two UTF-8 bytes -- a label computed off
+    // `string.length` instead of the byte count would under-report the size.
+    const body = '<skill name="x" path="/x">' + "é".repeat(600) + "</skill>";
+    expect(body.length).toBeLessThan(new TextEncoder().encode(body).length);
+    const label = skillNoteLabel(body);
+    const kb = new TextEncoder().encode(body).length / 1024;
+    expect(label).toBe(`skill: x (${kb.toFixed(1)} KB)`);
   });
 });
