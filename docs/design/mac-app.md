@@ -600,6 +600,29 @@ maintainer-only steps below are for the day the maintainer wants the `.app` to s
 moved, AirDropped to a second machine, or (per `gui.md` §6.3) meet the bar the shipped peer apps
 meet.
 
+**Recorded here (mac-app-plan.md Task 8): the default `npm --prefix electron run dist` must
+produce this unsigned build even on a machine whose login Keychain already holds a signing
+identity** — found on this exact build machine, carried from Task 5's report: a personal "Apple
+Development" identity in the Keychain makes electron-builder auto-discover it and attempt to
+codesign, which failed before `build/entitlements.mac.plist` existed (Task 8 adds that file) and
+would otherwise sign the "unsigned" build silently, undermining this section's own "no signing
+needed for that test to pass" claim. The fix, verified against electron-builder's own
+documentation (<https://www.electron.build/docs/features/code-signing/code-signing-mac/>) while
+wiring Task 8: set `CSC_IDENTITY_AUTO_DISCOVERY=false` **on the invoking shell**, not baked into
+`electron/package.json`'s `dist` script itself —
+`CSC_IDENTITY_AUTO_DISCOVERY=false npm --prefix electron run dist` — which disables the Keychain
+auto-discovery this machine was hitting without touching `mac.identity`/`electron-builder.yml`
+(the alternative, `mac.identity: null`, was rejected: a config-level `identity: null` overrides
+`CSC_NAME` at signing time, which would also silently defeat §6.2's own preferred env-var-driven
+signed build). Leaving the variable off the shared `dist` script, rather than hard-coding it
+there, is what keeps §6.2's `npm --prefix electron run dist` command (run with `CSC_NAME`/
+`APPLE_ID`/etc. set and `CSC_IDENTITY_AUTO_DISCOVERY` left unset) working unmodified for the
+maintainer's own signed build — a script-level `CSC_IDENTITY_AUTO_DISCOVERY=false` prefix would
+apply to every invocation of that script, signed build included, with no way for the maintainer to
+override it short of editing the script back out. The build this repo's own agents and CI run
+(never the maintainer's signed release) is therefore always
+`CSC_IDENTITY_AUTO_DISCOVERY=false npm --prefix electron run dist`, not the bare script.
+
 ### 6.2 Exact commands (run by the maintainer, in this order)
 
 **Prerequisite, one-time, maintainer's Apple ID:**
@@ -627,9 +650,32 @@ npm --prefix electron run dist              # builds, signs, and (per config) no
 
 **Or, by hand, if not delegating to electron-builder's automation:**
 
+**Amendment (mac-app-plan.md Task 8, 2026-09-04):** the sign step below originally read
+`codesign --deep --force --options runtime …`. `--deep` on the SIGNING command (as opposed to the
+VERIFY command two steps down, where it is the correct, recommended flag) is corrected here after
+checking Apple's own guidance while wiring this task — an Apple DTS engineer's own words, on the
+Apple Developer Forums: *"don't include the `--deep` flag"* for signing, citing
+["`--deep` Considered Harmful"](https://developer.apple.com/forums/thread/129980). `--deep`
+re-signs nested content with the OUTER bundle's flags/entitlements in one pass, which papers over
+a wrong signature on a nested Framework or helper app rather than catching it — the correct shape
+signs hierarchically, innermost first (nested `.framework`s and helper `.app`s each individually,
+their own entitlements, before the top-level `.app`), which is exactly what electron-builder's own
+signing automation (the preferred path just above) already does when `CSC_NAME` is set — this is
+the strongest reason to prefer that path over the by-hand one below, not a merely stylistic
+preference. The by-hand sequence below is corrected to drop `--deep` from the sign step; it does
+NOT enumerate Electron's own nested-bundle layout (the exact set of helper `.app`s and
+`.framework`s Electron 42 ships changes across Electron versions and is not this document's to
+pin) — a maintainer taking the by-hand path for a bundle with nested content they need to sign
+individually should reach for `@electron/osx-sign` (the library electron-builder itself uses
+internally) rather than hand-rolling the hierarchy, or simply use the preferred env-var path
+above, which needs no such hand-rolling at all.
+
 ```bash
-# 1. sign, hardened runtime, with the entitlements file electron-builder.yml already points at
-codesign --deep --force --options runtime \
+# 1. sign, hardened runtime, with the entitlements file electron-builder.yml already points at.
+# NO --deep (see the amendment above) -- correct only for a bundle with no nested content needing
+# its OWN signature; a bundle that does needs the hierarchical (innermost-first) approach instead,
+# e.g. via `@electron/osx-sign`, or the preferred electron-builder env-var path above.
+codesign --force --options runtime \
   --entitlements electron/build/entitlements.mac.plist \
   --sign "Developer ID Application: <Maintainer Name> (<TEAM_ID>)" \
   "dist/mac-arm64/Hephaestus.app"

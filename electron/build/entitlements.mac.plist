@@ -1,0 +1,39 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  mac-app-plan.md Task 8; docs/design/mac-app.md §6.2's own text. Referenced by
+  electron-builder.yml's `mac.entitlements`/`mac.entitlementsInherit` (Task 1), consumed only by
+  the MAINTAINER-ONLY `codesign --entitlements` step in mac-app.md §6.2 — never applied by any
+  automated task (Constraint 20: "no task executes codesign"). This file exists, and is reviewed,
+  before that command is ever run for real.
+
+  Hardened runtime's default posture is "deny everything not explicitly entitled." This app
+  needs NOTHING beyond that default: no JIT, no unsigned executable memory, no DYLD
+  environment-variable injection, no debugging of other processes, no camera/microphone/
+  location/contacts, no Apple Events automation of other apps. Each key below is listed EXPLICIT
+  and FALSE rather than simply omitted, so a future reader sees the deliberate "no" recorded
+  rather than wondering whether a key's absence means "not considered."
+
+  `com.apple.security.app-sandbox` is DELIBERATELY ABSENT, not merely false. gui.md §6.3 already
+  ruled the app itself is NOT sandboxed, matching Claude.app's and ChatGPT.app's own entitlements
+  per the forensics cited there: an agent that reads/writes arbitrary files under a project
+  directory the user chose (electron-shell.md §2.5's cwd guard is the ONLY boundary — it is not
+  a sandbox) cannot be sandboxed and still do its job. Do not "helpfully" add the sandbox
+  entitlement back without reopening gui.md §6.3 by name.
+-->
+<plist version="1.0">
+  <dict>
+    <key>com.apple.security.cs.allow-jit</key>
+    <false/>
+    <key>com.apple.security.cs.allow-unsigned-executable-memory</key>
+    <false/>
+    <key>com.apple.security.cs.allow-dyld-environment-variables</key>
+    <false/>
+    <key>com.apple.security.cs.disable-library-validation</key>
+    <false/>
+    <key>com.apple.security.cs.debugger</key>
+    <false/>
+    <key>com.apple.security.automation.apple-events</key>
+    <false/>
+  </dict>
+</plist>

@@ -13,10 +13,27 @@
 // via `$HEPHAESTUS_BIN`, set inline on the `npm run e2e` invocation itself. Wiring a `cargo
 // build` into this config would make Playwright itself the thing invoking a workspace-adjacent
 // cargo command on every run, which is not this task's to decide.
+//
+// `testIgnore` (mac-app-plan.md Task 8): `packaged.spec.ts` needs its own multi-minute-capable
+// launch (packaging is a build step, and the FIRST launch of a freshly-built, unsigned `.app` can
+// stall under Gatekeeper for several minutes even when built-and-run-locally) and depends on
+// `npm --prefix electron run dist` having already been run BY HAND -- neither property is true of
+// the ordinary `npm run e2e` a developer runs while iterating on the dev-run shell
+// (`electron-shell.md` §9.4's own precedent for the two suites staying separate rather than
+// merged). Excluded from THIS config entirely; run via `npm --prefix electron run e2e:packaged`
+// (`electron/package.json`), which points at a SEPARATE config file,
+// `playwright.packaged.config.ts` -- not merely a directly-named file argument against this one.
+// MEASURED BY HAND while wiring this file, and recorded because it corrects an earlier draft of
+// this same comment: `testIgnore` excludes a match EVEN WHEN that file is named explicitly on the
+// command line (`playwright test tests/e2e/packaged.spec.ts --list` against this config still
+// resolves to zero tests) -- it is not only a default-glob filter, which is why a second config
+// file exists instead of a `testIgnore` bypass. See `playwright.packaged.config.ts`'s own header
+// for why a second config file was chosen over a `projects` array on this one.
 import { defineConfig } from "@playwright/test";
 
 export default defineConfig({
   testDir: "./tests/e2e",
+  testIgnore: ["**/packaged.spec.ts"],
   fullyParallel: true,
   forbidOnly: !!process.env.CI,
   retries: 0,

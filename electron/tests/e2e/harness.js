@@ -46,10 +46,16 @@ function uniqueTempPath(label) {
  * silently mismatch on macOS, the same reason `../gui.test.js`'s `makeTempDir` returns a
  * realpath.
  *
+ * Exported (mac-app-plan.md Task 8) so `packaged.spec.ts` can build its OWN temp project/state
+ * pair without `createTempProject`'s `HEPHAESTUS_BIN` env override -- that spec deliberately
+ * leaves `$HEPHAESTUS_BIN` unset (see its own header comment) to prove `resolveBinary`'s bundled
+ * rung (mac-app.md §5.1) is what actually gets exercised, which `createTempProject` below cannot
+ * do since setting `HEPHAESTUS_BIN` is its entire point for `shell.spec.ts`.
+ *
  * @param {string} label
  * @returns {string}
  */
-function makeTempDir(label) {
+export function makeTempDir(label) {
   const path = uniqueTempPath(label);
   mkdirSync(path, { recursive: true });
   return realpathSync(path);
@@ -216,7 +222,13 @@ export function createTempProject() {
 /** Reads the daemon's own registry record for `project.projectDir` -- throws if the shell never
  * published one, which is a real defect a caller should not swallow.
  *
- * @param {TempProject} project
+ * Typed over `Pick<TempProject, "projectDir" | "stateDir">`, not the full `TempProject`, on
+ * purpose (mac-app-plan.md Task 8): this function reads only those two fields, and
+ * `packaged.spec.ts` builds its own project/state pair via {@link makeTempDir} directly (no
+ * `binary`/`env`, since it deliberately never calls `createTempProject`) -- narrowing the
+ * parameter type here is what lets that object type-check without a synthetic cast.
+ *
+ * @param {Pick<TempProject, "projectDir" | "stateDir">} project
  * @returns {RegistryRecord}
  */
 export function readProjectRegistryRecord(project) {
@@ -228,7 +240,9 @@ export function readProjectRegistryRecord(project) {
  * it, escalates after a bounded deadline, and removes the temp project directory (and its
  * `hephaestus.db`) and the temp state directory (and its registry entry) with failures ignored.
  *
- * @param {TempProject} project
+ * Narrowed the same way {@link readProjectRegistryRecord} is, and for the same reason.
+ *
+ * @param {Pick<TempProject, "projectDir" | "stateDir">} project
  * @returns {Promise<void>}
  */
 export async function teardownTempProject(project) {
