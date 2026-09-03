@@ -46,16 +46,68 @@
 //! and the test proving it *partitions* the real catalog lives in `server`, the one crate that
 //! sees both `hephaestus_hooks` and `hephaestus_tools` (hooks-plan.md Task 10).
 //!
-//! # This task (hooks-plan.md Task 1)
+//! # What exists today
 //!
-//! Lands the crate scaffold and the seven fixture hook binaries under `examples/` — nothing
-//! else. No `hooks.json` loader (`config.rs`, Task 2), no stdin payload builders or tool-name
-//! table (`payload.rs`/`names.rs`, Task 3), no runner or verdict fold (`runner.rs`/
-//! `verdict.rs`, Task 4). Those modules do not exist yet, so this crate currently has no public
-//! surface of its own beyond what `hephaestus_events::hooks` already provides (re-exported at
-//! that crate's root) — which is enough for the seven fixtures below, since they are
-//! dependency-free binaries by design (hooks.md §11: "mocking a process would test a fiction;
-//! the whole contract is what a process does").
+//! Task 1 landed the crate scaffold and the seven fixture hook binaries under `examples/`.
+//! Task 2 adds [`config`]: the `hooks.json` loader, the handler triage, and the matcher
+//! grammar (hooks.md §5.1). No stdin payload builders or tool-name table yet
+//! (`payload.rs`/`names.rs`, Task 3), no runner or verdict fold yet (`runner.rs`/`verdict.rs`,
+//! Task 4).
+//!
+//! # `hook_point_wire_name`, and why it lives here rather than in `config.rs` or `payload.rs`
+//!
+//! `config.rs` (Task 2) needs "which `HookPoint` does the JSON key `\"PreToolUse\"` name" to
+//! parse `hooks.json`; `payload.rs` (Task 3) needs the same table the other direction — "what
+//! string does `HookPoint::PreToolUse` write as `hook_event_name` on a hook's stdin" — and both
+//! must agree on the exact same eleven strings or a configured handler and the payload it
+//! receives would disagree about which point fired. One table, read both ways, avoids two
+//! copies drifting apart; it sits here because both modules' file lists name `lib.rs` for
+//! "module wiring" and neither may open the other's file (hooks-plan.md Tasks 2, 3). The eleven
+//! strings are claude-code's own event-name spelling (hooks.md §3.1's table; four of the eleven
+//! — `PostCompact`, `ApprovalDecided`, `SubagentStart`, and `Notification`'s repurposed meaning
+//! — have no claude-code counterpart and follow its PascalCase convention by analogy, §3.1's own
+//! "four names of divergence" accounting).
+use hephaestus_events::HookPoint;
+
+/// The wire spelling of `point` — the JSON object key it is configured under in `hooks.json`
+/// (hooks.md §5.1) and the value it writes as `hook_event_name` on a hook's stdin
+/// (hooks.md §5.2). Declaration order matches `HookPoint`'s own (`HookPoint::NAMES`'s sibling
+/// table, in PascalCase rather than snake_case — that table is the wire form of the *journal*
+/// event; this is the wire form hook authors actually configure and read).
+pub fn hook_point_wire_name(point: HookPoint) -> &'static str {
+    match point {
+        HookPoint::PreToolUse => "PreToolUse",
+        HookPoint::PostToolUse => "PostToolUse",
+        HookPoint::UserPromptSubmit => "UserPromptSubmit",
+        HookPoint::SessionStart => "SessionStart",
+        HookPoint::Stop => "Stop",
+        HookPoint::PostCompact => "PostCompact",
+        HookPoint::Notification => "Notification",
+        HookPoint::ApprovalDecided => "ApprovalDecided",
+        HookPoint::SessionEnd => "SessionEnd",
+        HookPoint::SubagentStart => "SubagentStart",
+        HookPoint::SubagentStop => "SubagentStop",
+    }
+}
+
+/// Every `HookPoint`, in `HookPoint`'s own declaration order — the fixed roster `config.rs`
+/// walks to build an always-eleven-entries [`config::HookConfig`], and the census
+/// [`hook_point_wire_name`]'s own test proves the exhaustive match above against.
+pub(crate) const ALL_POINTS: [HookPoint; HookPoint::VARIANTS] = [
+    HookPoint::PreToolUse,
+    HookPoint::PostToolUse,
+    HookPoint::UserPromptSubmit,
+    HookPoint::SessionStart,
+    HookPoint::Stop,
+    HookPoint::PostCompact,
+    HookPoint::Notification,
+    HookPoint::ApprovalDecided,
+    HookPoint::SessionEnd,
+    HookPoint::SubagentStart,
+    HookPoint::SubagentStop,
+];
+
+pub mod config;
 
 #[cfg(test)]
 mod tests {
@@ -258,5 +310,41 @@ mod tests {
         drop(stdin);
         let status = child.wait().expect("allow must exit");
         assert_eq!(status.code(), Some(0));
+    }
+
+    // ---- hook_point_wire_name: eleven distinct strings, in HookPoint's own declaration order,
+    // agreeing with ALL_POINTS (config.rs and payload.rs's shared table) ----
+
+    #[test]
+    fn hook_point_wire_name_is_distinct_for_all_eleven_points_in_declaration_order() {
+        let wire_names: Vec<&str> = super::ALL_POINTS
+            .iter()
+            .map(|&p| super::hook_point_wire_name(p))
+            .collect();
+        assert_eq!(wire_names.len(), hephaestus_events::HookPoint::VARIANTS);
+        let mut sorted = wire_names.clone();
+        sorted.sort_unstable();
+        sorted.dedup();
+        assert_eq!(
+            sorted.len(),
+            wire_names.len(),
+            "hook_point_wire_name must be distinct for every point: {wire_names:?}"
+        );
+        assert_eq!(
+            wire_names,
+            vec![
+                "PreToolUse",
+                "PostToolUse",
+                "UserPromptSubmit",
+                "SessionStart",
+                "Stop",
+                "PostCompact",
+                "Notification",
+                "ApprovalDecided",
+                "SessionEnd",
+                "SubagentStart",
+                "SubagentStop",
+            ]
+        );
     }
 }
