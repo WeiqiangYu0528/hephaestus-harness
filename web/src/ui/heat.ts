@@ -10,14 +10,15 @@
 // `sidebarRowFields` already use.
 //
 // THE HONEST `unknown` (the plan's own ruling, verbatim: "the gauge never guesses a budget it
-// wasn't given"). `body_budget` -- the model's configured context window -- is NOT on the wire
-// today: nothing in `wire/generated/` carries it (`CompactionUnavailable`'s `"no_context_window"`
-// variant is the closest the protocol comes, and that is an outcome, not a number). The plan
-// records exposing it as a protocol question to be RAISED with the maintainer, not assumed by an
-// implementing agent -- so today every call from `ui/App.tsx` passes `bodyBudget: null` and the
-// shipped state is `unknown`, rendered as a dashed outline reading "no window". That is the
-// behaviour, not a placeholder. The moment a budget does arrive, this file already computes the
-// other four states and nothing about the markup changes.
+// wasn't given"). `body_budget` -- the model's configured context window -- IS on the wire now
+// (ctx-window-plan.md Tasks 1-3, PROTOCOL_VERSION 17->18: `SessionSummary.context_window`), but
+// it is still honestly `null` for any session on a model whose window is unconfigured or
+// undiscovered -- that is the ORDINARY state for such a model, not a degraded one, and
+// `ui/App.tsx` passes it straight through rather than guessing a default. When `bodyBudget` is
+// `null` (or `bodyTokens` hasn't sampled yet -- no turn has run), the shipped state is `unknown`,
+// rendered as a dashed outline reading "no window". That is the behaviour, not a placeholder.
+// Whenever a real budget IS known, this file already computes the other four states and nothing
+// about the markup changes.
 //
 // Global Constraint 10 applies throughout: `null` in, `unknown` out -- never a fabricated 0 %, and
 // never a default 200 k window standing in for a fact the client was not told.
@@ -55,8 +56,8 @@ export interface HeatInput {
    * hot within a few turns of any budget arriving. See `ui/App.tsx`'s own comment for the exact
    * sum and how it compares to `crates/core/src/compaction.rs`'s `body_tokens`. */
   readonly bodyTokens: number | null;
-  /** The configured context window, or `null` when the client was never told one -- which is
-   * every case today (this file's own header doc). */
+  /** The configured context window, or `null` when the client was never told one -- ordinary for
+   * a model with no known window, not a degraded state (this file's own header doc). */
   readonly bodyBudget: number | null;
   /** Whether a compaction is the most recent thing that happened on this session -- the plan's
    * `quenched`: "a visible drop... when a compaction lands". Computed by `ui/App.tsx` from the

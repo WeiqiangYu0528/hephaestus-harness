@@ -419,15 +419,16 @@ export function App({ store }: AppProps): ReactElement {
   // ui-product-pass.md U2 (Signature item 2): everything the composer's heat gauge reads, decided
   // HERE because this is the one component that holds `AppState` (Constraint 14) -- `ui/heat.ts`
   // turns it into a state, `ui/Composer.tsx` draws it, and neither of those files ever touches the
-  // store. Two of the three inputs are honestly `null` today, each for its own reason, and both
-  // are threaded as real values rather than hard-coded downstream so that this is the ONE file
-  // that changes when either fact reaches the client:
+  // store. Each of the three inputs is threaded as a real value rather than hard-coded downstream
+  // so that this is the ONE file that changes when a new fact reaches the client:
   //
-  //   - `bodyBudget` -- the configured context window. Not on the wire at all: it lives in
-  //     `SessionConfig` server-side, and nothing in `wire/generated/` carries it. The plan
-  //     ("What the heat gauge reads") records exposing it as a protocol question to be RAISED
-  //     with the maintainer, not assumed by an implementing agent, so the shipped state is the
-  //     honest `unknown` and the gauge reads "no window".
+  //   - `bodyBudget` -- the configured context window. IS on the wire now (ctx-window-plan.md
+  //     Tasks 1-3, PROTOCOL_VERSION 17->18): `SessionSummary.context_window: number | null`
+  //     (`wire/generated/SessionSummary.ts`), threaded onto `AppState.entry.summary` and
+  //     `AppState.sessions[i]` for free since both are typed straight off that generated type.
+  //     `null` is the ordinary answer for a discovered model with no known window, not a
+  //     degraded or not-yet-loaded value -- so the gauge still reads `unknown` ("no window") for
+  //     those sessions, honestly, rather than guessing a default.
   //   - `bodyTokens` -- how much the live context body currently holds. `AppState.tokens` is NOT
   //     this number and must not be passed as it: the reducer folds every `MetricSample::Tokens`
   //     into a running SESSION TOTAL (`input += input + cache_read + cache_write`), which after a
@@ -449,10 +450,14 @@ export function App({ store }: AppProps): ReactElement {
   //     for (there is no client-visible `TokenHistory.preamble_tokens` equivalent). So the sum
   //     below is this client's own honest proxy for "how full the body is," not a bit-identical
   //     mirror of the server's compaction trigger: it runs a bit HOT relative to core's number
-  //     (it counts the preamble's own tokens and every cache token core nets out), never cold.
-  //     `bodyBudget` reaching the wire (the open protocol question just below) would let a future
-  //     pass reconcile the two properly; approximating `preamble_tokens` client-side is not
-  //     attempted here.
+  //     (it counts the preamble's own tokens and every cache token core nets out), never cold --
+  //     so the gauge goes hot AT OR BEFORE core's real trigger, never after: it can startle early,
+  //     it cannot give false comfort. Named follow-up, explicitly out of scope here
+  //     (ctx-window-plan.md §(b)): add a `firstTokens` companion to `AppState.latestTokens`
+  //     (captured once per session, never overwritten, same reset-on-switch discipline) and swap
+  //     `bodyTokens` to `latestTokens.input - firstTokens.input`, moving this proxy from "honest,
+  //     documented hot bias" to bit-parity with core's own `body_tokens` arithmetic -- zero wire
+  //     cost, a `runtime/reducer.ts` + `App.tsx` change only.
   //
   // `justCompacted` is real and computable today: the chat projection's newest item being a
   // `compacted` row is exactly "a compaction is the most recent thing that happened".
@@ -460,7 +465,7 @@ export function App({ store }: AppProps): ReactElement {
   const latestTokens = state.latestTokens;
   const heat = {
     bodyTokens: latestTokens === null ? null : latestTokens.input + latestTokens.cache_read + latestTokens.cache_write,
-    bodyBudget: null,
+    bodyBudget: state.entry.kind === "ready" ? state.entry.summary.context_window : null,
     justCompacted: chatItems.at(-1)?.kind === "compacted",
     sessionTokens: state.tokens,
   };

@@ -151,9 +151,10 @@ const HEAT_FILL_CLASS: { readonly [K in Exclude<HeatState, "unknown">]: string }
  *     (`scripts/check_boundaries.py` confines timers to `runtime/`), and `prefers-reduced-motion`
  *     already collapses `--dur-slow` to 0.01 ms in `index.css` -- the reading stays exact either
  *     way, only the travel to it disappears.
- *   - With NO budget (every render today, this file's `contextWindow` prop): a DASHED, empty
- *     outline reading "no window". The dashes are the point -- an unfilled solid track looks like
- *     a reading of zero, and this gauge is not reading zero, it has nothing to read.
+ *   - With NO budget (a session on a model with no known context window, or a session with no
+ *     token sample yet -- `heat.ts`'s `usable()` gate needs both): a DASHED, empty outline
+ *     reading "no window". The dashes are the point -- an unfilled solid track looks like a
+ *     reading of zero, and this gauge is not reading zero, it has nothing to read.
  *
  * `role="img"` with an `aria-label` naming the state in words, because the bar's meaning is
  * carried entirely by colour and width; the visible mono figure beside it is the same fact for

@@ -3,13 +3,14 @@
 **Status: complete 2026-09-04**, with one named exception carried forward as owed rather than
 silently skipped. Tasks 1-8 (commits `21da16a`, `f1d3b60`, `847ed3f`, `eb07466`, `be826f6`,
 `3f9d159`, `1336c58`, `4d971ba`) and Task 9's own documentation half (this commit) have all
-landed. **Task 9's *other* half — the coordinator's own eight-step hand-run smoke with
-screenshots (mac-app.md §8.3) — has not run as part of this commit** (a docs-only closure pass,
-per this task's own brief, is not the coordinator driving the real `.app`) and is carried forward
-as **owed**, the same honesty this repository gives the todo tool's unmeasured completion rate
-rather than a claim of "done" resting on green tests alone. What Task 8's own by-hand check
-already covers is named where it's cited below (§8.3 step 2 only: a locally-built, locally-run
-`.app` showed no Gatekeeper dialog); steps 1 and 3-8 remain unrun. **Separately, and permanently,
+landed. **Task 9's *other* half — the coordinator's own hand-run smoke with screenshots
+(mac-app.md §8.3) — did not run as part of this commit, but has since run and closed the gap**
+(2026-09-04 ~00:50, recorded in `docs/experiments/README.md`'s Mac desktop app result block,
+item 8): `dist/mac-arm64/Hephaestus.app` launched via its own executable on a real project against
+a live Ollama model, `data-conn="connected"`, session ready, one live turn ran a real `bash` tool
+call to completion, zero console errors, three window screenshots reviewed by the coordinator.
+One product finding (no transcript auto-scroll) came out of it and is recorded there as a web
+follow-up, not a mac-app defect. **Separately, and permanently,
 except the seven maintainer-only items** listed in their own section below, which no task ever
 runs and which remain owed to the maintainer's own machine, own Apple ID, and own judgment
 (Apple Developer Program enrollment, the signing identity, notarization credentials, the actual
@@ -444,11 +445,12 @@ argument" claim and §3.3's stale "v1.1 follow-on" claim were found during this 
 and corrected in place rather than left for a second one. `git diff --stat c8b3de9..HEAD -- crates
 web/src` reconfirmed empty; every cross-reference resolves (`grep -rln "mac-app.md" docs/
 CLAUDE.md` lists `gui.md`, `mac-app.md`, `electron-shell.md`, `mac-app-assumptions.md`,
-`docs/experiments/README.md`, `mac-app-plan.md` — six files, all accounted for). **Not done here,
-and not claimed:** mac-app.md
-§8.3's eight-step hand-run smoke with screenshots — a docs-only closure pass is not the
-"coordinator drives the real product" step this task's own text requires, and it is carried
-forward as owed rather than backfilled with Task 8's own narrower by-hand check.
+`docs/experiments/README.md`, `mac-app-plan.md` — six files, all accounted for). **Not done here
+at the time of writing, but since closed:** mac-app.md §8.3's hand-run smoke with screenshots — a
+docs-only closure pass was not the "coordinator drives the real product" step this task's own
+text requires, so it was carried forward as owed rather than backfilled with Task 8's own
+narrower by-hand check; the coordinator has since run it by hand (2026-09-04 ~00:50,
+`docs/experiments/README.md` item 8) and it is no longer owed.
 `cargo test --workspace`/`check_boundaries.py`/`npm run check`/`test`/`e2e` were **not re-run** by
 this docs pass either (brief scope: git and `ls` only, no builds) — Task 8's own commit
 (`4d971ba`) already recorded them green at its own gate ("check, 92 tests, e2e, e2e:packaged,

@@ -352,6 +352,13 @@ isolating the preamble by shaping a request containing only it and asking the pr
 it — is a real extra round trip per session, for a correction smaller than the noise between two
 providers' tokenizers.
 
+**The web client's own approximation of this formula is a documented over-estimate, never an
+under-estimate.** `web/src/ui/App.tsx`'s heat gauge runs `bodyTokens = input + cache_read +
+cache_write` (no `preamble_tokens` subtraction) against the raw `bodyBudget = window` (no
+`reserve` subtraction) — both omissions push the same way, so the client's gauge goes hot AT OR
+BEFORE this formula's real trigger, never after (`App.tsx`'s own comment argues the direction in
+full; ctx-window-plan.md §(b)).
+
 ### 2.5 The reactive trigger, exactly
 
 `crates/core/src/recovery.rs` today:
@@ -1357,6 +1364,19 @@ and the reasons are §8.1–§8.6:
 - **Note 2:** MCP after memory is right for §8.5's reason — the out-of-process hook contract
   should be derived from a seam with two real in-process consumers, not from one. And subagents
   last is right for §8.4 item 3: it is the capability most likely to re-open §4.7.
+
+### 8.8 web-client.md — the first thing to put `SessionConfig::context_window` on the wire
+
+This spec's formula (§2.4) reads `window = cfg.context_window` on the server side from the day
+`turn/submit` first served the preventive/reactive triggers — but nothing in the protocol ever
+exposed that fact to a client, so the web client's heat gauge (`ui-product-pass.md`, "Signature"
+item 2) shipped permanently `unknown` ("no window"), honestly, rather than guessing. **ctx-window-
+plan.md Tasks 1-5 are the first thing in this project's history to put `SessionConfig::context_
+window` on the wire at all** — one field, `SessionSummary.context_window: Option<u32>`,
+`PROTOCOL_VERSION` 17 → 18, `events::SCHEMA_VERSION` and `server::DB_SCHEMA_VERSION` both
+unchanged. It is not this spec's own field (this spec never needed one — the server always had
+`window` locally) and it changes nothing about §2.4's formula; it only lets a client compute its
+own honest approximation of it, per §2.4's note above.
 
 ---
 

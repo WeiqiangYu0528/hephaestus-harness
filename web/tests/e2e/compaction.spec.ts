@@ -117,6 +117,49 @@ test.describe("compaction: the automatic pass (Task 14)", () => {
   });
 });
 
+test.describe("compaction: the heat gauge lights up once a window and usage both arrive (ctx-window-plan.md Task 5)", () => {
+  test("unknown until the first token sample, then never unknown again", async ({ page }) => {
+    // Same daemon shape as the automatic-pass flow above (`--compaction-window 200`,
+    // `COMPACTION_FIRES_PLAN`) -- this test does not need the pass to fire, only that a real
+    // `context_window` rides `SessionSummary` (ctx-window-plan.md Tasks 1-3) and that the plan's
+    // first step reports a `usage_input` (`plans/compaction-fires.json`'s own `20`), which is
+    // what makes `MetricSample::Tokens` land and `AppState.latestTokens` stop being `null`.
+    const daemon = await spawnDaemon({ plan: COMPACTION_FIRES_PLAN, compactionWindow: 200 });
+    try {
+      await page.goto(daemonUrl(daemon));
+      const root = page.locator("[data-conn]");
+      await expect(root).toHaveAttribute("data-conn", "connected");
+
+      // Right after connect and session ready: the window IS known (`context_window: 200` rode
+      // `SessionCreated`), but no turn has run yet, so `AppState.latestTokens` is still `null`
+      // -- `heat.ts`'s `usable()` gate needs BOTH facts, so the honest reading is still
+      // `unknown`, not a fabricated 0%. This is the assertion `heat.ts`'s own header doc and
+      // ctx-window-plan.md §(d) item 5 call out: a known budget alone does not light the gauge.
+      const gauge = page.locator("[data-heat-gauge]");
+      await expect(gauge).toHaveAttribute("data-heat-state", "unknown");
+
+      await submit(page, "read the files");
+
+      // The first `MetricSample::Tokens` (the plan's first step, `usage_input: 20`) is what
+      // flips `bodyTokens` from `null` to real -- both gauge inputs are now real, so the state
+      // leaves `unknown` for good. Which of the four fillable states it lands on is not the
+      // point here (the automatic-pass test above already pins the compaction outcome); only
+      // that it is one of them.
+      await expect(gauge).not.toHaveAttribute("data-heat-state", "unknown", { timeout: 15_000 });
+      const state = await gauge.getAttribute("data-heat-state");
+      expect(["cold", "warm", "hot", "quenched"]).toContain(state);
+
+      // And it stays lit: even once the automatic pass fires and finishes (same fixture, same
+      // window, as the automatic-pass test proves), the gauge never falls back to `unknown` --
+      // a compaction changes which of the four states shows, never whether one does.
+      await expect(root).toHaveAttribute("data-turn", "idle", { timeout: 15_000 });
+      await expect(gauge).not.toHaveAttribute("data-heat-state", "unknown");
+    } finally {
+      await daemon.stop();
+    }
+  });
+});
+
 test.describe("compaction: the manual path on a no-window daemon (Task 14)", () => {
   test("/compact renders the NoContextWindow sentence and no control", async ({ page }) => {
     // NOT the shared `daemon` fixture -- see this file's header doc for why `echo.json`'s

@@ -785,6 +785,13 @@ pub struct SessionSummary {
     /// because a turn can be open with no step in it yet.
     pub last_step: Option<StepId>,
     pub parent: Option<ParentLink>, pub forked_from: Option<ParentLink>,
+    /// The model's configured context window, in tokens, or `None` when unconfigured — the
+    /// ordinary state for a discovered model with no known window, not a degraded one
+    /// (ctx-window-plan.md Tasks 1-3, `PROTOCOL_VERSION` 17 → 18). Derived at response time from
+    /// the session's already-stored `model` plus server config
+    /// (`AgentIngredients::context_window`) — never persisted, so `DB_SCHEMA_VERSION` is
+    /// unchanged by it.
+    pub context_window: Option<u32>,
 }
 
 /// What crash recovery appended, so a UI can report what it healed (§4).
@@ -1447,6 +1454,14 @@ Additive deltas — real protocol changes, not smuggled:
 | `ErrorData::SteerRejected { session, requested, configured }` → new code `-32009` | §6.4.5b's drain-mode ruling; a tenth category because its client action ("fix the steer and resend") matches none of the nine. |
 | `Capabilities::v1_with_controls()` | §6.4.6. |
 | `PROTOCOL_VERSION` 0 → 1 | `protocol/src/lib.rs:24`'s own rule: "bumped on ANY change to the protocol vocabulary". (`TurnSubmitted` skipped this; the skip was wrong by the constant's own doc, and this amendment stops repeating it. Both clients compile against the same constant, so the bump costs nothing in-repo.) |
+
+Later, unrelated deltas recorded the same way rather than left to accumulate silently — additive,
+`events::SCHEMA_VERSION` and `server::DB_SCHEMA_VERSION` both `+0`, same discipline as this
+table's four rows above:
+
+| Delta | Why |
+|---|---|
+| `SessionSummary.context_window: Option<u32>` (§5.5) | ctx-window-plan.md Tasks 1-3: the configured context window, exposed so the web client's heat gauge can compute a real budget instead of staying `unknown` forever. `PROTOCOL_VERSION` 17 → 18. Never persisted — derived at response time from the session's stored `model` via `AgentIngredients::context_window` (a new trait method, default body reuses `build`, `LiveIngredients` overrides it with a direct profile lookup). |
 
 Interrupt semantics, restated once for clients: an interrupt is honored at the **next step
 boundary** — a mid-flight provider stream or tool call completes first (`EXEC_TIMEOUT` bounds

@@ -43,6 +43,7 @@ function session(overrides: Partial<SessionSummary> = {}): SessionSummary {
     last_turn: null,
     last_step: null,
     hidden: false,
+    context_window: null,
     ...overrides,
   };
 }

@@ -154,12 +154,15 @@ readiness. The web client already sees `MetricSample::Tokens` on the event strea
 configured context window — is **not** currently on the wire: `SessionConfig`'s window lives
 server-side and is not one of the fields a client-visible metric or response carries.
 
-Until that changes, the gauge shows `data-heat-state="unknown"` ("no window") rather than
-guessing or hard-coding a default budget. **This is the one place this pass may need a small
-protocol change (one field, exposing the configured window to the client) — that change is to be
-raised with the maintainer, not assumed or landed unilaterally by an implementing agent.** If it
-lands, `PROTOCOL_VERSION` moves by the usual one bump; if it does not, the gauge's honest
-`unknown` state is the shipped behavior, not a placeholder.
+**Closed, not open — this landed** (ctx-window-plan.md Tasks 1-5, this batch): `body_budget`
+IS on the wire now, as `SessionSummary.context_window: Option<u32>`
+(`crates/protocol/src/response.rs`), riding the three existing summary-carrying `Response`
+variants (`SessionCreated`, `SessionResumed`, `Sessions`) rather than a new one.
+`PROTOCOL_VERSION` moved by the usual one bump, 17 → 18. `ui/App.tsx`'s comment at (what were)
+lines 426-430 carries the same correction in code — `bodyBudget` is no longer hard-`null`.
+`null` remains the ordinary, honest answer for any session on a model whose window is
+unconfigured or undiscovered, so the gauge still shows `data-heat-state="unknown"` for those
+sessions — that is the honest reading, not a placeholder either way.
 
 ## Tasks
 
@@ -215,12 +218,14 @@ reason), and the Settings sheet's new theme names all read as one instrument.
   it should say "binary."
 - Send stays enabled during a turn (that is how steering works) without saying so.
 
-**Open protocol question, raised not landed** — restated from
-["What the heat gauge reads"](#what-the-heat-gauge-reads) above: the gauge ships
-`data-heat-state="unknown"` ("no window") because `SessionConfig`'s context window is not on the
-wire. One field, one `PROTOCOL_VERSION` bump, the maintainer's call. The client already keeps the
-latest token sample (`AppState.latestTokens`, landed in the closer commit `5b81857`), so a budget
-lights the gauge the day the field arrives — nothing else in the client needs to change.
+**Protocol question, landed not raised** — restated from
+["What the heat gauge reads"](#what-the-heat-gauge-reads) above: the gauge shipped
+`data-heat-state="unknown"` ("no window") for every session because `SessionConfig`'s context
+window was not on the wire. It now is (ctx-window-plan.md Tasks 1-5, `PROTOCOL_VERSION` 17 → 18,
+this batch): `SessionSummary.context_window`, threaded onto `ui/App.tsx`'s `bodyBudget`. The
+client already kept the latest token sample (`AppState.latestTokens`, landed in the closer commit
+`5b81857`), so nothing else in the client needed to change for a real budget to light the gauge —
+exactly as predicted here.
 
 **Environment notes for the maintainer** — neither a client defect nor this pass's to fix: the
 Browser pane's synthetic Enter does not reach React (the Send button works; Playwright's Enter

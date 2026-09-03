@@ -108,6 +108,7 @@ function readyState(): AppState {
     last_turn: null,
     last_step: null,
     hidden: false,
+    context_window: null,
   };
   return {
     ...initialState(),
@@ -1315,6 +1316,7 @@ function summary(overrides: Partial<SessionSummary> = {}): SessionSummary {
     last_turn: null,
     last_step: null,
     hidden: false,
+    context_window: null,
     ...overrides,
   };
 }
@@ -1603,6 +1605,42 @@ describe("close_session (spec §6.2: keeps the list open and refreshes it)", () 
     expect(afterList.pendingIntent).toBeNull();
     // Closing does not navigate away: the active session's own entry is untouched.
     expect(afterList.entry).toEqual(readyState().entry);
+  });
+});
+
+describe("ctx-window-plan.md Tasks 1-3/4: context_window lands on state.entry.summary and state.sessions[i]", () => {
+  it("session_created carries the configured context_window onto state.entry.summary", () => {
+    // Routes through `advanceIntent`'s "awaiting_create" arm (the same arm the switch-model
+    // chain below exercises) rather than `entry.ts`'s own bootstrap `advance`, which is what a
+    // `session_created` reply hits when `pendingIntent` is null -- setting the intent directly
+    // isolates the summary passthrough this test is actually about.
+    const state: AppState = { ...readyState(), pendingIntent: { kind: "awaiting_create", isModelSwitch: false } };
+    const created = summary({ id: sessionId("s3"), context_window: 1000 });
+    const [afterCreated] = update(state, { type: "rpc_reply", outcome: { ok: true, value: { type: "session_created", summary: created } } });
+    expect(afterCreated.entry.kind).toBe("ready");
+    expect(afterCreated.entry.kind === "ready" && afterCreated.entry.summary.context_window).toBe(1000);
+  });
+
+  it("session_resumed carries the configured context_window onto state.entry.summary", () => {
+    const target = sessionId("s2");
+    const state: AppState = { ...readyState(), pendingIntent: { kind: "awaiting_resume", fromSeq: 0 as never } };
+    const [afterResumed] = update(state, {
+      type: "rpc_reply",
+      outcome: { ok: true, value: { type: "session_resumed", summary: summary({ id: target, context_window: 200_000 }), repaired: [] } },
+    });
+    expect(afterResumed.entry.kind).toBe("ready");
+    expect(afterResumed.entry.kind === "ready" && afterResumed.entry.summary.context_window).toBe(200_000);
+  });
+
+  it("session/list carries the configured context_window per session, independently, including null", () => {
+    const state = readyState();
+    const rows = [
+      summary({ id: sessionId("s1"), context_window: 1000 }),
+      summary({ id: sessionId("s2"), context_window: null }),
+    ];
+    const [afterList] = update(state, { type: "rpc_reply", outcome: { ok: true, value: { type: "sessions", sessions: rows } } });
+    expect(afterList.sessions.find((s) => s.id === sessionId("s1"))?.context_window).toBe(1000);
+    expect(afterList.sessions.find((s) => s.id === sessionId("s2"))?.context_window).toBeNull();
   });
 });
 
@@ -2645,6 +2683,7 @@ describe("open_skill_menu (skills.md §10.2, skills-plan.md Task 16)", () => {
       last_turn: null,
       last_step: null,
       hidden: false,
+      context_window: null,
     };
     const [state] = update(withCatalog, { type: "switch_session", target: sessionId("s2") });
     // The switch chain's first step is an unsubscribe; drive it through to installation the same

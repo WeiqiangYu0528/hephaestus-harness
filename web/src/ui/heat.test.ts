@@ -97,6 +97,29 @@ describe("heatReading -- the honest unknown (the plan: the gauge never guesses a
   });
 });
 
+describe("heatReading -- the real App.tsx composition, now that bodyBudget is a real wire value (ctx-window-plan.md Task 4)", () => {
+  // A 1000-token budget, not the abstracted BUDGET=100 above -- this is `App.tsx`'s own shape
+  // once `SessionSummary.context_window` is real: `bodyBudget` is the session's configured
+  // window, `bodyTokens` is `latestTokens.input + cache_read + cache_write` (App.tsx's own sum).
+  const bodyBudget = 1000;
+
+  it("55% of a real 1000-token budget reads cold", () => {
+    expect(heatReading({ bodyTokens: 550, bodyBudget, justCompacted: false }).state).toBe("cold");
+  });
+
+  it("70% of a real 1000-token budget reads warm", () => {
+    expect(heatReading({ bodyTokens: 700, bodyBudget, justCompacted: false }).state).toBe("warm");
+  });
+
+  it("90% of a real 1000-token budget reads hot", () => {
+    expect(heatReading({ bodyTokens: 900, bodyBudget, justCompacted: false }).state).toBe("hot");
+  });
+
+  it("a known budget alone does not light the gauge -- usage is needed too, honestly unknown until the first sample", () => {
+    expect(heatReading({ bodyTokens: null, bodyBudget, justCompacted: false }).state).toBe("unknown");
+  });
+});
+
 describe("heatLabel", () => {
   it("says the plan's own words -- 'no window' -- when there is no budget", () => {
     expect(heatLabel(heatReading({ bodyTokens: 1, bodyBudget: null, justCompacted: false }))).toBe("no window");

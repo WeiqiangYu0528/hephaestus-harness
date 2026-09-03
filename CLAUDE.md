@@ -449,6 +449,49 @@ rules in short form.)
   `create_dir_all`, so the pin store is unopenable on a fresh machine until the state dir is
   created at `0700` the way `daemons/` already is.
 
+  **The model's context window is now on the wire** (ctx-window-plan.md Tasks 1-5), the
+  maintainer's ruling delivered verbatim: "put the configured context window on the wire so the
+  heat gauge lights up — one field, one version bump." `SessionSummary` gains
+  `context_window: Option<u32>` (`crates/protocol/src/response.rs`), riding the three EXISTING
+  summary-carrying `Response` variants (`SessionCreated`, `SessionResumed`, `Sessions`) rather
+  than a new one. Version cost: `protocol::PROTOCOL_VERSION` **+1** (17 → 18),
+  `events::SCHEMA_VERSION` **+0**, `server::DB_SCHEMA_VERSION` **+0** — the field is never
+  persisted, derived at response time from the session's already-stored `model` via a new
+  `AgentIngredients::context_window` trait method (default body reuses `build`; `LiveIngredients`
+  overrides it with a direct `resolve_profile` lookup). The web client's heat gauge
+  (ui-product-pass.md, "Signature" item 2) is the reason: its `unknown` state ("no window") is no
+  longer the gauge's *only* real state — `ui/App.tsx`'s `bodyBudget` reads the real field now,
+  and the gauge's own honest proxy (`bodyTokens = input + cache_read + cache_write` against the
+  raw window, no `preamble_tokens`/`reserve` subtraction) runs hot at or before
+  `crates/core/src/compaction.rs`'s real trigger, never after (compaction.md §2.4). The plan's
+  tui/cli forced-fixture-line prediction (five `context_window: None,` struct-literal sites,
+  `SessionSummary` being a plain struct rather than an exhaustively-matched enum) held on the
+  **total** — five sites, all `#[cfg(test)]`, zero production lines — but not on its own
+  per-crate split: it predicted `crates/tui/` +5 / `crates/cli/` +1 (six), and the Rust commit's
+  own message corrected this on the spot to the true count, `crates/tui/` **+4** /
+  `crates/cli/` **+1** (`crates/tui/src/app.rs`, `screens/approval.rs`, `screens/model_picker.rs`,
+  `screens/session.rs`, `crates/cli/src/render.rs`, one line each).
+
+  **A falsified sub-prediction, recorded rather than smoothed over.** The plan predicted **zero**
+  changes to test-only `AgentIngredients` implementors, reasoning that the trait's default
+  `context_window` body reusing `build` was "cheap, not free" but still safe everywhere, since
+  every test double's own `build()` already sets `context_window` deliberately. That reasoning
+  missed a real class of fixture: several scripted `AgentIngredients` (`QueueIngredients` in
+  `memory_e2e.rs`/`todo_e2e.rs`/`subagents_e2e.rs`/`subagents_controls_e2e.rs`/`diffs_e2e.rs`/
+  `mcp.rs`/`streaming_e2e.rs`/`compaction_e2e.rs`/`tui/tests/end_to_end.rs`, plus
+  `gateway/examples/scripted_daemon.rs`'s own `QueueIngredients`) implement `build` with a real
+  side effect — `pop_front` on a scripted turn queue. The default body calling `build` to answer
+  `context_window` would silently DRAIN one scripted turn on every `session/create`,
+  `session/resume` and `session/list` — not only on `turn/submit`, where popping is safe — and
+  desync the whole fixture. Twelve such fixtures (one production override on `LiveIngredients`
+  plus twelve test-only overrides across ten files, `git show --stat 6eb3caa9`) now override
+  `context_window` directly rather than through `build`. Read honestly: `build` is documented
+  lazy/no-IO but is **not** side-effect-free for fixtures, and a trait default that calls it is a
+  footgun for any embedder whose own `build` has effects. Named follow-up, not landed here:
+  consider making `context_window` a **required** trait method instead of a defaulted one, so
+  every implementor answers it explicitly rather than inheriting a body that assumes purity it
+  cannot guarantee — the maintainer's call, not a default an implementing agent should re-decide.
+
 ## Where the docs are
 
 - [docs/design.md](docs/design.md) — the decision table for the whole system, with provenance
