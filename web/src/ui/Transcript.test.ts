@@ -350,3 +350,39 @@ describe("TranscriptList's jump-to-latest affordance (follow-live auto-scroll, d
     expect(collectByAttr(tree, "data-jump-latest")).toHaveLength(1);
   });
 });
+
+// DEFENSIVE, ruled-out candidate from the follow-live auto-scroll defect investigation: the
+// coordinator's report raised the possibility that `ui/Transcript.tsx`'s `scrollContainerRef`/
+// `onScroll` might land on a DIFFERENT element than the one that actually scrolls -- App.tsx
+// owning the real `overflow-y-auto` container around a Transcript that measures something else,
+// which would make `scrollHeight <= clientHeight` always read "at bottom" with nothing to act on.
+// That was NOT this defect (the real cause was `ui/scrollFollow.ts`'s `transcriptContentSignal`,
+// see that file and its own test's header docs), but the two are cheap to tell apart structurally
+// and worth pinning so a future refactor cannot reintroduce the wrong-element version silently:
+// `TranscriptList`'s returned tree IS the `<section>` carrying `overflow-y-auto`, and
+// `scrollContainerRef`/`onScroll` are props on that exact same root element, not on some child or
+// ancestor.
+describe("TranscriptList wires the scroll ref/handler to the element that actually scrolls (defensive, follow-live auto-scroll)", () => {
+  it("the returned root element is the overflow-y-auto section, and scrollContainerRef/onScroll are props on THAT element", () => {
+    const scrollContainerRef = { current: null };
+    const onScroll = (): void => undefined;
+    const tree = TranscriptList({
+      items: [{ kind: "notice", text: "no provider is configured" }],
+      imageContext: NO_IMAGES,
+      diffContext: NO_DIFFS,
+      onWatch: () => undefined,
+      scrollContainerRef,
+      onScroll,
+    });
+
+    expect(isValidElement(tree)).toBe(true);
+    expect(tree.type).toBe("section");
+    const props = tree.props as Record<string, unknown>;
+    expect(typeof props.className).toBe("string");
+    expect(props.className as string).toContain("overflow-y-auto");
+    // The SAME ref object and the SAME handler passed in -- not a copy, not a wrapper, and not
+    // attached to any nested element instead of the root.
+    expect(props.ref).toBe(scrollContainerRef);
+    expect(props.onScroll).toBe(onScroll);
+  });
+});

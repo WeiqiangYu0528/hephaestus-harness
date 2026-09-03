@@ -15,6 +15,7 @@
 // component whose real logic is plain data in, plain data out. `ui/Transcript.tsx`'s own effect
 // stays thin: measure the DOM, call `followDecision`, act on the answer.
 import { AUTO_SCROLL_NEAR_BOTTOM_PX } from "../constants";
+import type { ChatItem } from "../runtime/store";
 
 /** What the scroll container currently reports, refreshed on every `scroll` event (and after
  * every render that might have changed its content height) -- `ui/Transcript.tsx`'s own
@@ -83,6 +84,46 @@ export function followDecision({ atBottom, userScrolledUp, newItemsArrived }: Fo
     return "scroll_to_bottom";
   }
   return userScrolledUp ? "hold" : "scroll_to_bottom";
+}
+
+/** A comparable fingerprint of the transcript's own content -- item count plus a full
+ * serialization of the LAST item (`""` when `items` is empty) -- that changes value exactly when
+ * real content arrived: a new {@link ChatItem} appended (`items.length` changes), or the tail
+ * item's own fields growing in place (a `streaming` row's `thinking`/`text` fed another delta, a
+ * `tool` row's card resolving, a `user` row's echo confirming -- the JSON changes even though
+ * `length` does not).
+ *
+ * WHY THIS EXISTS (defect fix, coordinator's in-product report: two full turns landed with the
+ * transcript still scrolled to the top, `scrollTop: 0` against a `scrollHeight` 199px taller than
+ * the viewport, on a reader who had never scrolled): `ui/Transcript.tsx`'s arrival effect used to
+ * key off `items` itself, `useLayoutEffect(() => {...}, [items])`, on the assumption that a real
+ * arrival gives it a new array reference. That assumption is false for THIS app's actual chat
+ * projection -- `projection/chat.ts`'s `ChatLog.items()` returns `this.itemsArr` directly, and
+ * every mutation (`push`, an index-assignment for in-place growth) mutates that SAME array in
+ * place and never reassigns it; `runtime/reducer.ts`'s own comment on `AppState.chat` says as
+ * much ("mutated in place... kept as a class instance... `appliedCount`'s own increment is what
+ * tells `useSyncExternalStore` a new snapshot exists despite `chat`'s reference being
+ * unchanged"). So `state.chat.items()` in `ui/App.tsx` hands `Transcript` the IDENTICAL array
+ * object on every render, forever -- `items !== previousItems` is never true after the first
+ * mount, so `[items]` as a dependency array fires exactly once (mount) and never again, no matter
+ * how many turns complete. This function gives the effect a PRIMITIVE to depend on instead: two
+ * renders whose signal strings are unequal are two renders where a reader would see something new
+ * on screen, and `Object.is` on a string compares by VALUE, not by the mutated container's
+ * identity -- which is what makes it survive `ChatLog`'s "same array, mutated forever" contract
+ * where `items` itself cannot.
+ *
+ * Scoped to the LAST item deliberately, not the whole array (`scrollFollow.test.ts`'s own
+ * dedicated coverage explains why this is enough): the reported defect and the streaming-delta
+ * case this module's header doc already names are both "the live edge moved," and the live edge
+ * is always the tail row. Full-array serialization on every render would cost O(transcript
+ * length) per frame for no behavioral gain this bug, or the plan's own scope, asks for; a middle
+ * row resolving in place (a tool call whose result arrived after later rows were already
+ * appended) is a real but separate case, out of scope here exactly as `followDecision`'s own
+ * `newItemsArrived` doc scopes "content changed" to the two arrivals this component's effect
+ * actually asks about. */
+export function transcriptContentSignal(items: readonly ChatItem[]): string {
+  const last = items[items.length - 1];
+  return `${items.length}:${last === undefined ? "" : JSON.stringify(last)}`;
 }
 
 /** Whether a scroll container's own reported distance from its bottom edge (`scrollHeight -

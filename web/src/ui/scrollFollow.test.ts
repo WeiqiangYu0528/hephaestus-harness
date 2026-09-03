@@ -7,7 +7,9 @@
 import { describe, expect, it } from "vitest";
 
 import { AUTO_SCROLL_NEAR_BOTTOM_PX } from "../constants";
-import { followDecision, isNearBottom, shouldShowJumpToLatest } from "./scrollFollow";
+import type { ChatItem } from "../runtime/store";
+import type { Seq } from "../wire/generated/Seq";
+import { followDecision, isNearBottom, shouldShowJumpToLatest, transcriptContentSignal } from "./scrollFollow";
 
 describe("followDecision -- the standard chat behaviour", () => {
   it("holds when nothing arrived, regardless of scroll position", () => {
@@ -35,6 +37,66 @@ describe("followDecision -- the standard chat behaviour", () => {
 
   it("a false userScrolledUp with atBottom false still follows -- 'has never scrolled' covers a momentary measurement gap too", () => {
     expect(followDecision({ atBottom: false, userScrolledUp: false, newItemsArrived: true })).toBe("scroll_to_bottom");
+  });
+
+  it("DEFENSIVE: the exact state observed in the wild (coordinator's in-product report) -- a reader who never scrolled, `atBottom` momentarily reading false because the arrival just made the container taller than the viewport, two turns' worth of content arrived -- must scroll, not hold. This decision was never wrong (it is the same case the test immediately above already proves); the defect was that `ui/Transcript.tsx` never called `followDecision` at all after the first turn, because its arrival effect depended on `items`' own array identity and `ChatLog.items()` (`projection/chat.ts`) hands back the SAME mutated array forever -- `transcriptContentSignal`'s own describe block below pins that half.", () => {
+    expect(followDecision({ atBottom: false, userScrolledUp: false, newItemsArrived: true })).toBe("scroll_to_bottom");
+  });
+});
+
+describe("transcriptContentSignal -- a comparable primitive for a chat log whose array reference never changes", () => {
+  const userItem = (text: string, seq: number): ChatItem => ({ kind: "user", text, echo: "confirmed", images: [], seq: seq as Seq });
+  const streamingItem = (thinking: string, text: string): ChatItem => ({
+    kind: "streaming",
+    step: { turn: 0 as never, step: 0 },
+    thinking,
+    text,
+  });
+
+  it("is stable across two calls when nothing changed", () => {
+    const items: ChatItem[] = [userItem("hello", 1)];
+    expect(transcriptContentSignal(items)).toBe(transcriptContentSignal(items));
+  });
+
+  it("reports a distinct signal for an empty transcript", () => {
+    expect(transcriptContentSignal([])).toBe("0:");
+  });
+
+  it("DEFENSIVE, reproduces the actual defect's shape: `ChatLog.items()`'s own contract is ONE array object, mutated in place by `.push()`, NEVER reassigned (`projection/chat.ts`'s `itemsArr`/`push()`) -- so the array reference a caller holds is identical before and after a real arrival. A signal keyed on that reference alone (what `ui/Transcript.tsx` used to do: `useLayoutEffect(..., [items])`) would never change and would never re-fire the arrival effect after the first turn, which is exactly the bug the coordinator observed. This function must still report a NEW value even though `items === items` throughout.", () => {
+    const items: ChatItem[] = [userItem("first turn", 1)];
+    const before = transcriptContentSignal(items);
+    const sameArrayReference = items;
+
+    // Mimics `ChatLog.push` verbatim: mutate the SAME array in place, never reassign it.
+    items.push(userItem("second turn", 2));
+
+    expect(items).toBe(sameArrayReference); // the reference truly never changed...
+    expect(transcriptContentSignal(items)).not.toBe(before); // ...but the signal still moved.
+  });
+
+  it("DEFENSIVE: also catches the tail item growing in place with `items.length` unchanged -- a streaming delta (`ChatLog.appendDelta`'s own `this.itemsArr[index] = { ...item, text: item.text + fragment }`), the case candidate (d) names.", () => {
+    const items: ChatItem[] = [streamingItem("", "")];
+    const before = transcriptContentSignal(items);
+
+    // Mimics `appendDelta`: replace the LAST element in place with more content; the array's own
+    // `.length` never changes, only what is at the tail index.
+    items[items.length - 1] = streamingItem("thinking so far", "the answer so ");
+    const afterFirstDelta = transcriptContentSignal(items);
+    expect(afterFirstDelta).not.toBe(before);
+
+    items[items.length - 1] = streamingItem("thinking so far", "the answer so far, more");
+    const afterSecondDelta = transcriptContentSignal(items);
+    expect(afterSecondDelta).not.toBe(afterFirstDelta);
+  });
+
+  it("changes when a new item is appended even by a caller that keeps handing back the same array (App.tsx's own `state.chat.items()` shape)", () => {
+    const items: ChatItem[] = [userItem("a", 1)];
+    const first = transcriptContentSignal(items);
+    items.push(userItem("b", 2));
+    const second = transcriptContentSignal(items);
+    items.push(userItem("c", 3));
+    const third = transcriptContentSignal(items);
+    expect(new Set([first, second, third]).size).toBe(3);
   });
 });
 

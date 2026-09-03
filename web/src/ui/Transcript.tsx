@@ -40,7 +40,7 @@ import type { ShadowCause } from "../wire/generated/ShadowCause";
 import type { TurnId } from "../wire/generated/TurnId";
 import { DiffPanel } from "./DiffPanel";
 import { Markdown } from "./Markdown";
-import { followDecision, isNearBottom, shouldShowJumpToLatest } from "./scrollFollow";
+import { followDecision, isNearBottom, shouldShowJumpToLatest, transcriptContentSignal } from "./scrollFollow";
 import { ToolCard } from "./ToolCard";
 
 /** Task 12 (spec §7.3): assistant/user message text is `prose` -- S1/S3(-ZWJ) still apply (a
@@ -878,17 +878,28 @@ export function Transcript(props: TranscriptProps): ReactElement {
     measureScroll();
   }, [measureScroll]);
 
-  // THE ARRIVAL EFFECT: fires whenever `items` is a new reference -- an appended row, or an
-  // existing `streaming`/`compacting` row's own content growing in place (both are "content
-  // changed" from a reader's point of view, `scrollFollow.ts`'s own `FollowInput.newItemsArrived`
-  // doc) -- and asks the pure decision the one question it exists to answer. `useLayoutEffect`,
-  // not `useEffect`: the scroll must move BEFORE the browser paints the newly taller content, or
-  // a reader who is following would see one frame of the old (too-short) scroll position first.
-  // Depends on `items` alone (see the refs' own comment above for why `atBottomRef`/
-  // `userScrolledUpRef` are refs, not effect dependencies) -- on the very first run (mount), the
-  // fresh-mount defaults above make `followDecision` answer `"scroll_to_bottom"`, which is what
-  // makes "start at the bottom" a consequence of this ONE effect rather than a second, special-
-  // cased mount effect.
+  // THE ARRIVAL EFFECT: fires whenever the transcript's own content actually changed -- an
+  // appended row, or an existing `streaming`/`compacting` row's own content growing in place
+  // (both are "content changed" from a reader's point of view, `scrollFollow.ts`'s own
+  // `FollowInput.newItemsArrived` doc) -- and asks the pure decision the one question it exists to
+  // answer. `useLayoutEffect`, not `useEffect`: the scroll must move BEFORE the browser paints the
+  // newly taller content, or a reader who is following would see one frame of the old (too-short)
+  // scroll position first.
+  //
+  // Depends on `transcriptContentSignal(items)`, NOT `items` itself (defect fix,
+  // `scrollFollow.ts`'s own header doc on `transcriptContentSignal` has the full account): `items`
+  // is `AppState.chat.items()`, and `ChatLog` (`projection/chat.ts`) hands back the SAME array
+  // object every time and mutates it in place, so `items` is never a new reference after the
+  // first mount -- `[items]` as a dependency looked correct and silently fired exactly once,
+  // which is how two full turns landed with the transcript still scrolled to the top and no
+  // `[data-jump-latest]` either (the button never got a chance to appear because this effect,
+  // not a scroll event, is what a reader who never scrolled needed to fire). The signal is a
+  // plain string, compared by VALUE, so it survives the mutated array doing what it always does.
+  // Still reads `atBottomRef`/`userScrolledUpRef` as refs rather than effect dependencies (see the
+  // refs' own comment above for why) -- on the very first run (mount), the fresh-mount defaults
+  // above make `followDecision` answer `"scroll_to_bottom"`, which is what makes "start at the
+  // bottom" a consequence of this ONE effect rather than a second, special-cased mount effect.
+  const contentSignal = transcriptContentSignal(items);
   useLayoutEffect(() => {
     const decision = followDecision({
       atBottom: atBottomRef.current,
@@ -899,7 +910,7 @@ export function Transcript(props: TranscriptProps): ReactElement {
       scrollToBottom();
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [items]);
+  }, [contentSignal]);
 
   return (
     <TranscriptList
