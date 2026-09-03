@@ -299,6 +299,15 @@ below builds, read-only, for the badge — reusing it to grey out a menu item is
 follow-on, named here as a gap rather than built, because it would be the first place this
 document's read-only poll starts influencing something other than the Dock).
 
+**Corrected (mac-app-plan.md Task 7, landed before this "v1.1" label would have implied):** the
+gap named above closed inside v1 itself, not a later follow-on. Task 7's `badge.js` poll
+(`applyBadgeState`'s own read of `data-session-status`/`data-approval`) is the **one** poll
+`main.js` runs, and it drives both the Dock badge and the Session/Help/Approve menu items'
+`enabled` flags in the same tick — greying out e.g. Compact/Sessions/Model/Skills when no session
+is active, and Approve items when nothing is pending. No second poll was added; this document's
+own "read-only poll starts influencing something other than the Dock" framing undersold how soon
+that would happen.
+
 ### 3.4 Amendment (Task 3, 2026-09-03) — the mechanism, widened
 
 Task 2's own inventory (`shortcuts.md`) found that `web/src/`'s entire keyboard surface is four
@@ -786,13 +795,23 @@ itself; this new spec exercises the **packaged path specifically**:
 2. Launch the **built `.app`'s own executable** (`Hephaestus.app/Contents/MacOS/Hephaestus`), not
    `electron .` — this is the whole point of the new spec: it proves packaging did not silently
    change behavior `shell.spec.ts` already proved for the dev-run form.
-3. Because the built app has no cwd argument the way `_electron.launch({ args: [...] })` supplies
-   one, this spec cannot rely on §5.4's real `dialog.showOpenDialog` (Playwright cannot drive a
-   native macOS open panel) — it instead sets an **environment-only escape hatch for the test**,
-   `HEPH_PACKAGED_TEST_PROJECT_DIR`, read by `main.js` **only** to skip the dialog and go straight
-   to `spawnGui` with that path, documented in the test file itself as test-only wiring, the same
-   category as `gui.test.js`'s own `$HEPHAESTUS_BIN`/`$HEPH_STATE_DIR` overrides — never read by
-   `electron .`'s own dev-run path, never a second way to launch the shipped app.
+3. **Corrected (mac-app-plan.md Task 8, 2026-09-04): the claim below that "the built app has no
+   cwd argument" was measured false while wiring `packaged.spec.ts`.** `_electron.launch({
+   executablePath, cwd, env })` DOES honor `cwd` for a packaged executable — Playwright spawns the
+   given `executablePath` with `options.cwd` exactly as it does for the Electron-resolved case
+   `shell.spec.ts` already uses, and `process.cwd()` read back inside the launched app matched the
+   temp project directory exactly (measured by a throwaway probe script, not assumed). The spec
+   therefore uses the **same** `cwd` mechanism `shell.spec.ts` already uses (rung 1 of `main.js`'s
+   `runLaunchSequence`, §5.4) rather than the `HEPH_PACKAGED_TEST_PROJECT_DIR` escape hatch this
+   section originally proposed — no new `main.js`-read env var was added, and Task 8's file list
+   stayed `electron/tests/**`/`electron/playwright*.config.ts`/`electron/package.json` scripts
+   only, with zero changes under `electron/src/`. ~~Because the built app has no cwd argument the
+   way `_electron.launch({ args: [...] })` supplies one, this spec cannot rely on §5.4's real
+   `dialog.showOpenDialog` (Playwright cannot drive a native macOS open panel) — it instead sets an
+   environment-only escape hatch for the test, `HEPH_PACKAGED_TEST_PROJECT_DIR`, read by `main.js`
+   only to skip the dialog and go straight to `spawnGui` with that path~~ (struck through rather
+   than deleted, so a reader comparing this document against `mac-app-plan.md`'s own prediction can
+   see exactly what changed and why).
 4. Asserts the same three things `shell.spec.ts` assertions 1-3 assert (the seam, first light,
    the unprivileged renderer) — proving packaging changed *how the binary and picker are found*,
    not *what the shell does once it has a URL*.
@@ -852,6 +871,33 @@ has not performed (§3.1) — the count above is this document's best estimate, 
 figure, and the plan's own Task 6 (documentation closure) is where the real count gets recorded
 against this prediction, the same way `electron-shell-plan.md` Task 6 recorded electron-shell.md
 §0's real `git diff --stat` against its own prediction.
+
+### 9.1 Measured (mac-app-plan.md Task 9, 2026-09-04)
+
+`git diff --stat c8b3de9..4d971ba` (the pre-registration commit through Task 8's landing, the
+whole plan's own span) against the table above:
+
+| Surface | Predicted | Measured |
+|---|---|---|
+| `crates/`, `web/src/` | Zero | **Held.** `git diff --stat c8b3de9..HEAD -- crates web/src` is empty — zero lines. Constraint 1 unbroken across all eight tasks. |
+| `PROTOCOL_VERSION` | Zero | **Held** — no new method, notification, or capability; nothing under `crates/protocol` changed (subsumed by the `crates/` zero above). |
+| `electron/` (whole directory) | ~9 new, ~2-3 extended (implied by the `src/`/`build/`/`package.json` rows) | **20 files touched: 12 new, 8 modified**, +6,032/−158 lines. New: `build/entitlements.mac.plist`, `build/icon.svg`, `build/make-icon.sh`, `electron-builder.yml`, `playwright.packaged.config.ts`, `src/badge.js`, `src/menu.js`, `src/project.js`, `tests/badge.test.js`, `tests/e2e/packaged.spec.ts`, `tests/menu.test.js`, `tests/project.test.js`. Modified: `.gitignore`, `package-lock.json`, `package.json`, `playwright.config.ts`, `src/gui.js`, `src/main.js`, `tests/e2e/harness.js`, `tests/gui.test.js`. |
+| `electron/src/` new/extended | New: `menu.js`, `badge.js`, `project.js`. Extended: `gui.js`, `main.js`, **`failure.js`** | **Held for the three new files and `gui.js`/`main.js`. `failure.js` is a falsified sub-prediction: it changed by zero lines.** Task 3's own amendment (§3.4) routed Help through the composer's slash-verb channel (`sendInputEvent` typing `/status` or similar) rather than the second-window `helpDocument` variant this section originally sketched, so the predicted fourth `failure.js` export was never needed. |
+| `electron/package.json` | +1 devDependency, +1 script | **+1 devDependency held exactly** (`electron-builder` at `26.15.6`, the exact pin predicted in §1.1). **+1 script undercounted: measured +3** (`predist`, `dist`, and `e2e:packaged` — the last one not named in this table because §8.2's decision to keep the packaged suite in its own config, rather than folding it into the default `e2e` glob, was the implementer's own call per the plan's Task 8 text, made after this table was written). `dependencies` stays `{}` as predicted. |
+| `scripts/check_boundaries.py` | +1 devDependency row, +2 forbidden-identifier rows | **+1 devDependency row held** (`electron-builder`, with the exact comment sketched above). **+2 forbidden-identifier rows is a falsified sub-prediction: measured +0.** `ELECTRON_FORBIDDEN` still holds the original seven strings from `electron-shell.md` §8.2 — `contextBridge` and `ipcRenderer` were never added, across Tasks 1-8. The property they would have enforced (`grep -c "contextBridge\|ipcRenderer" electron/src/**/*.js` is 0) holds by inspection today, but it is enforced by nobody rereading this table, not by the boundary script — a real gap against this document's own §7, not a smoothed-over detail. |
+| Docs | This document, plan, `ASSUMPTIONS.md`; on ratification, `electron-shell.md` §7 and `docs/experiments/README.md` | **Held** — all landed in this same task (Task 9). |
+| `.app` size | Not predicted (no row existed for it) | **295 MB**, unsigned `--dir` build (Task 8's report); the bundled `hephaestus` binary inside it is byte-identical to the standalone `cargo build --release` output — **19,232,896 bytes**, first measured in Task 5's report and reconfirmed unchanged through Task 8. |
+| Test count | Not predicted | **92** `node --test` cases at Task 8's own gate (`npm --prefix electron run test`), up from the original shell's 42; `e2e` and `e2e:packaged` both green in the same gate run, `packaged.spec.ts` asserting 7 menu labels install correctly against the built `.app`. |
+
+**Two more findings recorded here rather than smoothed over, both surfaced by this task's own
+closure pass rather than by an implementing task's own report:**
+
+- **§8.2 item 3's "no cwd argument" claim was itself false**, measured while wiring Task 8 —
+  corrected in place at §8.2 above (struck through, not deleted) rather than repeated here as a
+  version-accounting line, since it is a mechanism correction, not a file-count one.
+- **§3.3's "menu enable/disable is a natural v1.1 follow-on, named here as a gap rather than
+  built" undersold its own timeline** — Task 7 built exactly that inside v1, driven by the same
+  poll §4 already required; corrected in place at §3.3 above.
 
 ---
 
@@ -919,8 +965,14 @@ cost), and nothing about packaging changes that argument.
 
 **Q9 — Is `sips`/`iconutil`'s SVG rasterization reliable enough across the macOS versions the
 maintainer might build on, or does §2.2's pipeline need the `qlmanage` fallback on day one rather
-than as a contingency?** Untested by this document; Task 4 of the plan is where this gets found
-out, not guessed here.
+than as a contingency?** **Resolved (Task 4, 2026-09-03): `sips` cannot read SVG at all on this
+build machine's macOS 26** — the fallback is not a contingency, it is day one's own path.
+`make-icon.sh` rasterizes via `qlmanage -t -s 1024 -o . icon.svg` first, then `sips` for the rest
+of the size ladder from that one PNG, exactly the fallback sequence §2.2 sketched. One more finding
+from the same task, not anticipated by §2.2: `iconutil` does **not** fail on an incomplete
+iconset (a missing size silently produces a `.icns` short a resolution rather than erroring), so
+`make-icon.sh` checks the iconset directory is complete itself before calling `iconutil`, rather
+than trusting `iconutil`'s own exit code the way §2.2's sketch implicitly did.
 
 ---
 

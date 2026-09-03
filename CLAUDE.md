@@ -25,6 +25,7 @@ npm --prefix electron run check           # electron shell: tsc --noEmit over ch
 npm --prefix electron run test            # electron shell: node --test, pure functions only
 npm --prefix electron run e2e             # electron shell: Playwright _electron against the real binary
 npm --prefix electron start               # electron shell: `electron .` from a project directory
+npm --prefix electron run dist            # electron shell: package the .app (mac-app.md §5.2) — maintainer/CI only, never an agent's default
 ```
 
 None of the `npm` lines above are invoked from cargo, and cargo never invokes `npm`: `cargo test
@@ -35,6 +36,10 @@ failure). `npm run e2e` needs `npm --prefix web run build` and
 both. The electron lines are the same story one crate over: `electron/` is not a Cargo workspace
 member either, `npm --prefix electron run e2e` needs `$HEPHAESTUS_BIN` pointed at a built
 `hephaestus` binary, and nothing under `crates/` calls into `electron/` in either direction.
+`npm --prefix electron run dist` is not invoked from cargo, and cargo never invokes it either —
+except this one script, which invokes `cargo build` *itself*, by hand, documented as the one
+sanctioned exception (mac-app.md §5.2): it packages the `.app`, and it is run by the maintainer
+(or CI building a release), never by an agent as part of its own ordinary gate.
 
 Live provider tests hit real endpoints. They are `#[ignore]`d **and** env-gated, and skip
 loudly (stderr) rather than failing when the gate is closed:

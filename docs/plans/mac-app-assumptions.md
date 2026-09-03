@@ -1,5 +1,13 @@
 # Assumptions taken on the maintainer's behalf
 
+**Dispositions (mac-app-plan.md Task 9, 2026-09-04).** All eight tasks that could act on these
+assumptions have now landed; each entry below is re-marked **held** (the code shipped exactly what
+the assumption predicted), **amended** (the code shipped something the assumption's own text
+already anticipated might need to change, and it did), or **awaiting ratification** (a fact this
+coordinator still cannot observe, unchanged by anything landing in code). A disposition line is
+added to the top of each numbered item; the item's own original text is otherwise untouched, so a
+reader can see the prediction and the outcome side by side rather than a rewritten prediction.
+
 The maintainer's order was one sentence — *"You can work on the mac desktop app task!"* — given
 while away. Everything below is a decision this coordinator made in order to produce
 [mac-app.md](../design/mac-app.md) and [mac-app-plan.md](mac-app-plan.md) without stopping to ask, per the
@@ -10,6 +18,12 @@ this one was picked over them. Ordered roughly by how load-bearing a wrong guess
 ---
 
 ## 1. Target chip: `arm64` only, not universal2
+
+**Disposition: AWAITING RATIFICATION.** Shipped exactly as assumed — Task 5 built and bundled
+`arm64` only, and the universal2 path remains documented (§5.3) but unbuilt. Nothing about landing
+the code answers the one question this item cannot answer from the repository: whether the
+maintainer's own hardware, or any machine they intend to hand this `.app` to, is Intel. Still #1
+on the ratify-first list below.
 
 **Assumption.** The packaged app ships an Apple-Silicon-only `hephaestus` binary; Intel Macs are
 unsupported in v1.
@@ -36,6 +50,18 @@ this app to, is Intel, this flips immediately and cheaply.**
 ---
 
 ## 2. Native menu items reach the renderer via `sendInputEvent`, not a preload
+
+**Disposition: AMENDED, and confirmed working after the amendment.** The item's own "confidence:
+medium" text named this the most likely design assumption to need reversing, and it did need
+reversing in part: Task 2's inventory found no existing shortcuts for the Session/View items to
+simulate at all (see mac-app-plan.md Task 2's own "falsified premise" note), so Task 3 widened the
+mechanism to two channels — composer slash-verb typing and `data-*` hook clicks, both still via
+`sendInputEvent`/read-only `executeJavaScript`, never a preload — rather than reaching for the
+bridge this item's own "if F4 fires" clause named as the fallback. **F4 itself did not fire** for
+either exercised channel in Task 3's manual run; the approval-key path (`a`/`Shift+A`/`d`, real
+`sendInputEvent`, no synthesis needed) remained F4's most likely site and was exercised
+successfully by Task 7's own by-hand check ("a real approval badged 1, allow-once cleared it").
+No preload was ever built; `electron-shell.md` §1.3 item 3 stands unchanged.
 
 **Assumption.** Menu-to-page communication (mac-app.md §3) is done by simulating the exact
 keystroke an existing web-client shortcut already binds, via Electron's `webContents.sendInputEvent`
@@ -96,6 +122,14 @@ per `shortcuts.md` §5. Full text: `scratchpad/mac-app/AMENDMENT-task3.md`.
 
 ## 3. Dock badge and notifications observe the page via a read-only DOM poll, not a bridge
 
+**Disposition: HELD.** Task 7 shipped exactly this — `badge.js`'s `applyBadgeState` (pure) plus
+one `pollLoop` reading `data-session-status`/`data-approval`/`data-turn-end-reason` via
+`executeJavaScript`, no bridge, no `web/src/` change, `check_boundaries.py` green. Confirmed by
+hand: "a real approval badged 1, allow-once cleared it, one notification on turn end" (Task 7's
+own report). The poll interval item flags as low-medium confidence stays exactly that: **1500ms,
+still `PROVENANCE: NONE`** in `electron/src/badge.js` — no task measured or revised it, and none
+was asked to.
+
 **Assumption.** `badge.js` (mac-app.md §4) learns "an approval is pending" / "a turn just ended"
 by periodically calling `webContents.executeJavaScript` to **read** existing `data-*` test
 attributes — never by the renderer pushing state to the main process.
@@ -120,6 +154,12 @@ on the *poll interval* (1500ms, mac-app.md §4.3), which is explicitly recorded 
 
 ## 4. Packaging tool: `electron-builder`, not `@electron/forge` or `@electron/packager`
 
+**Disposition: HELD.** `electron-builder` landed at `26.15.6` — the exact pin this item named,
+verified against `npm view` at Task 1's implementation time as instructed. `dependencies` stays
+`{}`; the tool lives only in `devDependencies`, exactly as designed. No maintainer preference to
+the contrary has surfaced, so this remains the lowest-risk-to-have-guessed item on the ratify list
+below, unchanged.
+
 **Assumption.** `electron-builder`, pinned to `26.15.6`.
 
 **Alternatives considered.** `@electron/forge` (Electron's own official tool) and
@@ -142,6 +182,13 @@ overrule, not because the coordinator expects it to be wrong.
 ---
 
 ## 5. Project picker: Electron's native `dialog.showOpenDialog`, not a custom in-app screen
+
+**Disposition: HELD.** Task 6 shipped exactly this — `chooseProjectDirectory` takes an injected
+`dialogFn`, the recents list is a plain JSON file under `userData` (realpath-deduped, capped —
+see item 6's own honesty below for the cap's provenance), and "Switch Project…" re-runs the
+picker → `spawnGui` → `createWindow` sequence in the same process. Confirmed by hand: "switching
+opened a second daemon while the first stayed alive" was the failure mode checked for and it did
+**not** happen (Task 6's own report, checked by pid). No second renderer surface was built.
 
 **Assumption.** First-launch (and "Switch Project…") project selection uses the OS's own folder
 picker, called from the main process — no new renderer UI, no `web/src/` change.
@@ -172,6 +219,15 @@ as given, which they are (unamended) throughout this whole document.
 
 ## 6. Icon pipeline: `sips`/`iconutil`, committing only the SVG source
 
+**Disposition: AMENDED on the specific point this item's own "confidence: medium" flagged.** The
+overall shape held (`icon.svg` committed, `.icns`/iconset gitignored, generated by a new script,
+zero new npm dependency) — but the *rasterization step itself* needed the `qlmanage` fallback on
+day one rather than as a contingency: `sips` cannot read SVG at all on this build machine's
+macOS 26, resolving mac-app.md §12 Q9 (see that document's own updated Q9 for the mechanism and
+one more finding, `iconutil`'s silent tolerance of an incomplete iconset, that neither this item
+nor §2.2 anticipated). A "medium confidence" call this item flagged in advance, resolved cleanly
+and quickly (Task 4, same day) rather than surfacing as a surprise later.
+
 **Assumption.** `electron/build/icon.svg` is hand-authored and committed; `.icns`/intermediate
 PNGs are generated at package time by a new shell script and gitignored.
 
@@ -197,6 +253,11 @@ fallback) actually works on the implementer's machine, rather than this document
 
 ## 7. `CFBundleIdentifier` placeholder: `dev.hephaestus.app`
 
+**Disposition: AWAITING RATIFICATION.** `electron-builder.yml`'s `appId` shipped with this exact
+placeholder (Task 1) and nothing since has changed it — by design, since only the maintainer can
+pick the real one. Listed among the maintainer-only items in mac-app-plan.md (item 6) as a
+standing "owed," not something any task could close.
+
 **Assumption.** Wherever mac-app.md needs to show a concrete `appId`/bundle identifier string, it
 uses `dev.hephaestus.app` as an explicitly-labeled placeholder.
 
@@ -209,6 +270,13 @@ worse than leaving it explicitly unresolved.
 ---
 
 ## 8. Menu scope amends `electron-shell.md` §7's "no custom native menus" ruling, rather than treating it as untouchable
+
+**Disposition: HELD, and extended.** The reading held up under implementation: `electron-shell.md`
+§7 now carries disposition notes for all **three** rows this document's §"Amendments this plan
+requires" named as reopenable (menus, badge/notifications, the bundled binary), not only the
+"Custom native menus" row this item's own text focused on — applied at Task 9 (2026-09-04). No
+row was rewritten; each note points at `mac-app.md` by section, matching this item's own textual-
+reading argument rather than reopening the table itself.
 
 **Assumption.** This document treats "custom native menus," "dock badge, progress bar," and
 "native notifications" — three rows §7 explicitly rules **out** of v1 — as reopenable by a
@@ -228,6 +296,12 @@ this document contradicts it rather than fulfills its own stated conditions.
 ---
 
 ## Top three for the maintainer to ratify first
+
+**Still open (Task 9, 2026-09-04): all three below are unchanged by every task landing.** Code
+having shipped on top of an assumption does not ratify the assumption — #1 and #4 remain facts/
+preferences only the maintainer can supply, and #2, though it did resolve well in practice (item
+2's own disposition above), was never the kind of thing a clean test run settles either. Nothing
+below was reordered or removed; this is a status check, not a re-litigation.
 
 If only three of the above get a look before any implementation starts, these are the ones with
 the highest cost if wrong, in order:

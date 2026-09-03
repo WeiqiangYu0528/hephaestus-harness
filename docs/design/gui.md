@@ -294,10 +294,15 @@ Roughly, and each stage is separately mergeable:
     protocol, and that claim is the item's measurement. *(Amended 2026-08-31,
     electron-shell-plan.md Amendment 1.)*
 11. **The packaged mac app** around the same shell — its own spec,
-    [`mac-app.md`](mac-app.md), **in progress**, plan
+    [`mac-app.md`](mac-app.md), **run**, plan
     [`mac-app-plan.md`](../plans/mac-app-plan.md). Turns item 10's dev-run shell into a
     double-clickable `.app`: a packaging config, an icon, a scoped native menu, and a read-only
-    badge/notification seam, still zero changes to `crates/` or `web/`. *(Added 2026-09-03.)*
+    badge/notification seam, still zero changes to `crates/` or `web/`. *(Added 2026-09-03; landed
+    2026-09-04 — mac-app-plan.md Tasks 1-8 all green, `git diff --stat` confirms zero lines under
+    `crates/`/`web/src/`, the .app's own bundled binary byte-identical to the release build. The
+    maintainer-only signing/notarization recipe (§6) and the coordinator's own eight-step hand-run
+    smoke (§8.3) remain owed, listed in the plan's own "Maintainer-only items" section and Task 9's
+    own report respectively — not claimed done by this line.)*
 
 *Amended 2026-08-23, same day: `models/list` and the workspace root moved from item 7 to item 3, and
 diffs left the v1 cut-line entirely (§1.4). Both defects were found by the web-client architect

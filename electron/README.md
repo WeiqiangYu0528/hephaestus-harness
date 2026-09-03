@@ -21,3 +21,30 @@ HEPHAESTUS_BIN=<repo>/target/debug/hephaestus \
 `<repo>` is this repository's root and `<project-dir>` is any directory you want a daemon for —
 never `/` or `$HOME` (electron-shell.md §2.5). `HEPHAESTUS_BIN` may be omitted if `hephaestus` is
 already on `PATH`.
+
+## Packaging (mac-app.md — a double-clickable `.app`, run by the maintainer, not by an agent)
+
+```bash
+cargo build --release -p hephaestus-cli          # 1. the binary electron-builder will bundle
+npm --prefix web run build                       # 2. web/dist, which the SAME binary embeds
+npm --prefix electron run dist                    # 3. predist (icon) + electron-builder -> dist/mac-arm64/Hephaestus.app
+```
+
+This produces an **unsigned** `.app` by default — fine for local use on the machine that built it
+(mac-app.md §6.1: macOS does not quarantine a file a process created itself, so a locally-built,
+locally-run `.app` typically launches with no Gatekeeper dialog at all). If the build machine's
+own login Keychain holds a signing identity, `electron-builder` will auto-discover it and try to
+sign anyway unless told not to — the unsigned build this repository's own agents and CI run is
+therefore always:
+
+```bash
+CSC_IDENTITY_AUTO_DISCOVERY=false npm --prefix electron run dist
+```
+
+**Signing and notarization are entirely out of scope for this script and for any agent.** They
+require a paid Apple Developer Program membership, a private signing key that must never enter
+this repository or an agent's working directory, and the maintainer's own Apple ID credentials —
+see [`docs/design/mac-app.md`](../docs/design/mac-app.md) §6 for the exact command sequence.
+**§6 is documentation only: no task, script, or agent in this repository runs `codesign`,
+`notarytool`, or reads a Keychain identity** — that is a step the maintainer runs by hand, on
+their own machine, at a time of their own choosing.

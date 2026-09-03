@@ -1,15 +1,30 @@
-# Implementation Plan — the mac desktop app (DRAFT, coordinator-authored, not yet approved)
+# Implementation Plan — the mac desktop app
 
-**Status: approved 2026-09-03** under the maintainer's standing order ("You can work on the mac
-desktop app task!"), assumptions recorded in
-[docs/plans/mac-app-assumptions.md](mac-app-assumptions.md) — maintainer ratification of the top
-three requested at handover.
+**Status: complete 2026-09-04**, with one named exception carried forward as owed rather than
+silently skipped. Tasks 1-8 (commits `21da16a`, `f1d3b60`, `847ed3f`, `eb07466`, `be826f6`,
+`3f9d159`, `1336c58`, `4d971ba`) and Task 9's own documentation half (this commit) have all
+landed. **Task 9's *other* half — the coordinator's own eight-step hand-run smoke with
+screenshots (mac-app.md §8.3) — has not run as part of this commit** (a docs-only closure pass,
+per this task's own brief, is not the coordinator driving the real `.app`) and is carried forward
+as **owed**, the same honesty this repository gives the todo tool's unmeasured completion rate
+rather than a claim of "done" resting on green tests alone. What Task 8's own by-hand check
+already covers is named where it's cited below (§8.3 step 2 only: a locally-built, locally-run
+`.app` showed no Gatekeeper dialog); steps 1 and 3-8 remain unrun. **Separately, and permanently,
+except the seven maintainer-only items** listed in their own section below, which no task ever
+runs and which remain owed to the maintainer's own machine, own Apple ID, and own judgment
+(Apple Developer Program enrollment, the signing identity, notarization credentials, the actual
+`codesign`/`notarytool` sequence, the universal2 decision, the `CFBundleIdentifier` choice, and
+distributing the built `.app` off the build machine). Assumptions recorded in
+[docs/plans/mac-app-assumptions.md](mac-app-assumptions.md) — each now carries its own
+held/amended/awaiting-ratification disposition; **the top three requested at handover (arm64-only,
+`CFBundleIdentifier`, and whether the maintainer already has an `electron-builder` preference) are
+still awaiting the maintainer's own look**, unchanged by this task landing the code that assumed
+them. **Approved 2026-09-03** under the maintainer's standing order ("You can work on the mac
+desktop app task!"), the same authority `electron-shell-plan.md` was produced under.
 
-**Status: research-and-plan only, produced under the maintainer's order ("You can work on the mac
-desktop app task!") while the maintainer is away. Nothing below has been executed against the
-repo. Every task is written so it is executable by an implementer once (and only once) the
-maintainer has ratified [ASSUMPTIONS.md](mac-app-assumptions.md), the same way `electron-shell-plan.md`
-is executable given its own spec.**
+*(Superseded status lines, kept for the record rather than deleted: this plan was originally
+drafted, then approved 2026-09-03, and is now closed out above — the same three-stage history
+`electron-shell-plan.md` itself shows.)*
 
 Spec: **[mac-app.md](../design/mac-app.md)** — its rulings are the ones this plan sequences; this plan does
 not reopen them. Where a task surfaces a contradiction, it goes in
@@ -165,6 +180,18 @@ actually install would be a `web/` defect worth reporting, not silently trusted 
 **Done:** a table of `{ menu item, accelerator, keyCode, modifiers, source file/line in web/src/ }`
 exists in this task's report; every row is either consumed by Task 3's `menu.js` or explicitly
 marked "no existing shortcut — dropped from v1" per Constraint 19.
+
+**Done (2026-09-03), and its own premise falsified — recorded plainly, not smoothed over:** the
+inventory (`scratchpad/mac-app/shortcuts.md`) found **only four bare key bindings** in the whole
+live web client, and **none** of them mapped to the Session/View menu items mac-app.md §3.2
+sketched (New Session, Compact, Sessions, Model, Skills, Toggle Bench, Toggle Theme). Assumption 2
+and mac-app.md §3.1 had both implicitly assumed a shortcut sheet rich enough to synthesize a
+useful menu from existed to be enumerated — Task 2's own job was reading it, not inventing it, and
+what it found "invent nothing" would have left an almost-empty Session/View menu. This is the
+falsified sub-prediction Task 3's own amendment (§3.4) exists to answer: the mechanism widened
+(composer slash-verb typing, `data-*` hook clicks) rather than the keymap being invented, keeping
+Constraint 19 intact while making the menu useful. Full inventory: `scratchpad/mac-app/shortcuts.md`
+(coordinator-local, not committed to this repository).
 
 ---
 
@@ -406,6 +433,27 @@ scripts/check_boundaries.py`, `npm --prefix web run check`, `npm --prefix electr
 check`/`test`/`e2e` (both suites) all green; the eight-step smoke completed with screenshots
 attached to the task's report.
 
+**Done, docs half, 2026-09-04:** eight files landed — the four the list above names (`CLAUDE.md`,
+`docs/design/electron-shell.md`, `docs/experiments/README.md`, `electron/README.md`), plus four
+this closure pass's own brief added: `docs/design/gui.md` (§8 item 11 marked landed),
+`docs/plans/mac-app-assumptions.md` (all eight assumptions re-marked
+held/amended/awaiting-ratification), `docs/plans/mac-app-plan.md` (this file — the Amendment
+dispositions table, the status line, this Task 9 record, Task 2's falsified-premise note, and the
+environment note above), and `docs/design/mac-app.md` itself, because §8.2's falsified "no cwd
+argument" claim and §3.3's stale "v1.1 follow-on" claim were found during this same closure pass
+and corrected in place rather than left for a second one. `git diff --stat c8b3de9..HEAD -- crates
+web/src` reconfirmed empty; every cross-reference resolves (`grep -rln "mac-app.md" docs/
+CLAUDE.md` lists `gui.md`, `mac-app.md`, `electron-shell.md`, `mac-app-assumptions.md`,
+`docs/experiments/README.md`, `mac-app-plan.md` — six files, all accounted for). **Not done here,
+and not claimed:** mac-app.md
+§8.3's eight-step hand-run smoke with screenshots — a docs-only closure pass is not the
+"coordinator drives the real product" step this task's own text requires, and it is carried
+forward as owed rather than backfilled with Task 8's own narrower by-hand check.
+`cargo test --workspace`/`check_boundaries.py`/`npm run check`/`test`/`e2e` were **not re-run** by
+this docs pass either (brief scope: git and `ls` only, no builds) — Task 8's own commit
+(`4d971ba`) already recorded them green at its own gate ("check, 92 tests, e2e, e2e:packaged,
+boundaries"), and nothing this task touched is code that gate exercises.
+
 ---
 
 ## Maintainer-only items — listed separately, never run by any task above
@@ -427,6 +475,27 @@ attached to the task's report.
 7. **Distributing the built `.app` anywhere off the build machine** (AirDrop, a second Mac, a
    backup) — the `xattr -cr` Gatekeeper override (§6.1) is the maintainer's own call to make on
    their own machine, not a step any task automates.
+
+---
+
+## Environment note (Task 9, 2026-09-04) — not applied, recorded for whoever reads this next
+
+Agent worktrees for this repository appear under `.claude/worktrees/` **inside the repo tree**
+(e.g. `.claude/worktrees/agent-<id>/`), and `.claude/` is untracked — `git status --short` shows
+it as a bare `?? .claude/` — because nothing in `.gitignore` names it. This is an observation
+about the environment this plan's tasks ran in, not a claim about the product: no task above wrote
+to `.claude/`, and this plan's own `git diff --stat` measurements (§0, §9) are restricted to
+tracked paths, so an untracked worktree directory does not contaminate any of the deltas recorded
+above. **Suggested, not applied** (this task edits documentation only): a `.gitignore` line —
+
+```
+.claude/worktrees/
+```
+
+— would keep a `git status` run during or after an agent session from showing this directory as
+untracked noise, the same tidiness `/target`, `.codegraph/`, and `.superpowers/` already get in
+the same file. Left for the maintainer or a future task to apply, per this task's own no-code-edit
+scope.
 
 ---
 
@@ -466,15 +535,14 @@ downstream.
 
 ## Amendment dispositions
 
-**Not yet applied — this plan has not been executed.** This table is a placeholder in the same
-shape `electron-shell-plan.md`'s own dispositions table uses, to be filled in by Task 9's report
-once real commits exist to cite, not before.
+Filled in by Task 9 (2026-09-04), now that real commits exist to cite, in the same shape
+`electron-shell-plan.md`'s own dispositions table uses.
 
 | # | Disposition | Where it landed |
 |---|---|---|
-| **1** | *(pending)* | *(pending)* |
-| **2** | *(pending)* | *(pending)* |
-| **3** | *(pending)* | *(pending)* |
+| **1** | **Landed.** A scoped native menu exists, wired via `sendInputEvent`/`executeJavaScript` per the widened two-channel mechanism §3.4 records — no preload, no `contextBridge`, no `web/src/` change. | Task 3 (`847ed3f`, File/Session/View/Help), extended by Task 6 (`3f9d159`, the standard Edit menu closing the gap Task 3 carried forward) and Task 7 (`1336c58`, `enabled` flags driven by the badge poll), proven against the built `.app` by Task 8 (`4d971ba`, 7 menu labels asserted in `packaged.spec.ts`); applied to `electron-shell.md` §7 at Task 9 (this commit) |
+| **2** | **Landed.** A read-only Dock badge + macOS notification poll exists (`applyBadgeState`), reading `data-session-status`/`data-approval`/`data-turn-end-reason` — no progress bar (nothing in the client exposes fractional progress). | Task 7 (`1336c58`); applied to `electron-shell.md` §7 at Task 9 (this commit) |
+| **3** | **Landed.** `resolveBinary`'s third rung resolves the bundled `Contents/Resources/bin/hephaestus` when packaged, falling through to `$PATH` when absent; the bundled binary is byte-identical to the standalone release build (19,232,896 bytes). | Task 5 (`be826f6`); proven inside a real built `.app` by Task 8 (`4d971ba`); applied to `electron-shell.md` §7 at Task 9 (this commit) |
 
 Task 3 (2026-09-03): §3.4 landed — the shell drives the page through the composer's slash verbs
 and the page's data-* hooks; Task 2's inventory (scratchpad-resident) found no bare key bindings

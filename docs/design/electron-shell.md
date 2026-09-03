@@ -645,6 +645,18 @@ table's own conditional framing that licenses reopening a row is recorded as Ass
 [`mac-app-assumptions.md`](../plans/mac-app-assumptions.md). This table itself is not rewritten;
 `mac-app.md` is where the ruling now lives.
 
+**Amended 2026-09-04 (mac-app-plan.md Task 9), the same reading, two more rows.** The "Native
+notifications, dock badge, progress bar" row above is reopened, scoped, by [`mac-app.md`](mac-app.md)
+§4 — a read-only Dock badge and notification poll exist (`badge.js`'s `applyBadgeState`, reading
+`data-*` attributes the page already renders for its own Playwright suite), never a progress bar
+(nothing in the client exposes fractional progress today, so that half of the row stands as
+written). The "A bundled `hephaestus` binary in app resources" row above has arrived at its own
+named trigger firing — `resolveBinary`'s third rung (`mac-app.md` §5.1, landed
+`mac-app-plan.md` Task 5) resolves `Contents/Resources/bin/hephaestus` when packaged, falling
+through to `$PATH` when it is absent, and the bundled binary is byte-identical to the standalone
+release build. Neither row is rewritten here, matching the menu row's own precedent above —
+`mac-app.md` is where both rulings now live.
+
 ---
 
 ## 8. Where the code lives, and the boundary discipline
