@@ -425,15 +425,34 @@ export function App({ store }: AppProps): ReactElement {
   //     this number and must not be passed as it: the reducer folds every `MetricSample::Tokens`
   //     into a running SESSION TOTAL (`input += input + cache_read + cache_write`), which after a
   //     few turns exceeds any window several times over and would peg the bar permanently hot the
-  //     day a budget arrived. The latest sample's own `input` is what the plan means, and the
-  //     reducer does not retain it -- a `runtime/reducer.ts` change outside this task's file
-  //     ownership, raised in this task's report rather than taken here.
+  //     day a budget arrived. `AppState.latestTokens` (added alongside this change,
+  //     `runtime/reducer.ts`) closes that gap: it holds only the NEWEST sample, gated to the
+  //     active session, reset on switch -- see that field's own doc. Below, `bodyTokens` sums its
+  //     `input + cache_read + cache_write`: every token the model actually processed to serve the
+  //     latest request, cache hits included, since a cached token still occupies the window even
+  //     though the provider bills/reports it separately from fresh `input`.
+  //
+  //     THIS IS NOT the same quantity as `crates/core/src/compaction.rs`'s own `body_tokens`
+  //     (`readiness()`, checked by grepping `core` for `body_tokens` before writing this): core
+  //     computes `latest_input - preamble_tokens`, where `latest_input` is `MetricSample::Tokens`'
+  //     bare `input` field ALONE -- Anthropic's wire `input_tokens` already excludes
+  //     `cache_creation_input_tokens`/`cache_read_input_tokens` (`crates/providers/src/wire/
+  //     anthropic.rs`), so core's own number never included the cache terms this sum adds -- and
+  //     it then subtracts the session's frozen preamble cost, a fact this client has no wire field
+  //     for (there is no client-visible `TokenHistory.preamble_tokens` equivalent). So the sum
+  //     below is this client's own honest proxy for "how full the body is," not a bit-identical
+  //     mirror of the server's compaction trigger: it runs a bit HOT relative to core's number
+  //     (it counts the preamble's own tokens and every cache token core nets out), never cold.
+  //     `bodyBudget` reaching the wire (the open protocol question just below) would let a future
+  //     pass reconcile the two properly; approximating `preamble_tokens` client-side is not
+  //     attempted here.
   //
   // `justCompacted` is real and computable today: the chat projection's newest item being a
   // `compacted` row is exactly "a compaction is the most recent thing that happened".
   const chatItems = state.chat.items();
+  const latestTokens = state.latestTokens;
   const heat = {
-    bodyTokens: null,
+    bodyTokens: latestTokens === null ? null : latestTokens.input + latestTokens.cache_read + latestTokens.cache_write,
     bodyBudget: null,
     justCompacted: chatItems.at(-1)?.kind === "compacted",
     sessionTokens: state.tokens,

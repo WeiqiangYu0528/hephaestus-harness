@@ -154,8 +154,10 @@ function MenuRow({
 /** The popover itself -- positioned by the caller (`ui/Composer.tsx` wraps it in a `relative`
  * container and places this `absolute bottom-full`, the same upward-popover idiom
  * `ui/ModelChip.tsx`'s own menu already uses, since both float above a composer-row anchor).
- * No `bg-surface-card` (Classical's own token is transparent -- `ui/StatusPopover.tsx`'s own
- * documented reasoning, restated here verbatim since this is the third popover to need it). */
+ * No `bg-surface-card` (`ui/README.md`'s floating-panel convention -- `ui/StatusPopover.tsx`'s
+ * own documented reasoning, restated here verbatim since this is the third popover to need it:
+ * `--surface-card` is a filled colour in both themes now, but the page surface still reads as
+ * the more neutral base for a panel floating over the transcript). */
 export function SkillMenu({ entries, highlightIndex, showCatalogChangedCallout, onHover, onPick }: SkillMenuProps): ReactElement {
   return (
     <div

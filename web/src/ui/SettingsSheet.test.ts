@@ -27,10 +27,16 @@ describe("SettingsSheet's exported tables are total records over THEME_CHOICES",
     }
   });
 
-  it("uses the maintainer's own words for each caption", () => {
+  // The original pin here read `dark: "warm dark"` / `light: "editorial light"` -- the
+  // maintainer's own words for the FIRST identity ("the warm document look," cream + serif +
+  // terracotta). That identity was superseded 2026-09-03 by docs/plans/ui-product-pass.md ("The
+  // Ledger and the Forge"), the plan of record: dark is now "iron at night," light its twin
+  // "workbench daylight" (ui-product-pass.md's palette table). This pin follows the new plan's
+  // own words rather than the old ones.
+  it("uses the product pass's own words for each caption", () => {
     expect(THEME_CAPTION.system).toBe("follows your OS");
-    expect(THEME_CAPTION.dark).toBe("warm dark");
-    expect(THEME_CAPTION.light).toBe("editorial light");
+    expect(THEME_CAPTION.dark).toBe("graphite and incandescent heat");
+    expect(THEME_CAPTION.light).toBe("the same instrument in daylight");
   });
 });
 

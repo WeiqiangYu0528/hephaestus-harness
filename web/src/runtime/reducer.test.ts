@@ -1425,6 +1425,9 @@ describe("switch_session (spec §6.2, the three-request chain)", () => {
       ...before,
       queuedSubmit: "leftover",
       tokens: { input: 5, output: 5 },
+      // ui-product-pass.md's heat gauge: a stale latest-sample must not follow the human into
+      // the new session either -- same reasoning as `tokens` immediately above.
+      latestTokens: { input: 5, output: 5, cache_read: 0, cache_write: 0 },
       lastTurnEndReason: "error",
       // todo-plan.md Task 7: a stale plan from the session being left must not follow the human
       // into the new one -- the same reasoning `tokens`/`lastTurnEndReason` are reset for here.
@@ -1442,6 +1445,7 @@ describe("switch_session (spec §6.2, the three-request chain)", () => {
     expect(afterResume.chat.items()).toEqual([]);
     expect(afterResume.queuedSubmit).toBeNull();
     expect(afterResume.tokens).toBeNull();
+    expect(afterResume.latestTokens).toBeNull();
     expect(afterResume.lastTurnEndReason).toBeNull();
     expect(afterResume.todos).toBeNull();
     // `AppState` has no composer field at all -- grep-proof: the type itself has nothing named
@@ -1561,6 +1565,55 @@ describe("token metrics (Task 15 test 9, app.rs:1002-1003/2585 ported)", () => {
 
     // Never rendered in the transcript.
     expect(state.chat.items()).toEqual([]);
+  });
+});
+
+describe("AppState.latestTokens -- the heat gauge's own selector (ui-product-pass.md, distinct from the tokens fold)", () => {
+  it("is null before any tokens sample has ever arrived", () => {
+    expect(readyState().latestTokens).toBeNull();
+  });
+
+  it("holds the NEWEST sample verbatim, not a fold -- unlike `tokens`, a second sample REPLACES the first rather than adding to it", () => {
+    let state = readyState();
+    [state] = update(state, { type: "stream_event", event: metricTokensEvent(1, { input: 10, output: 5, cache_read: 2, cache_write: 3 }) });
+    expect(state.latestTokens).toEqual({ input: 10, output: 5, cache_read: 2, cache_write: 3 });
+
+    [state] = update(state, { type: "stream_event", event: metricTokensEvent(2, { input: 1, output: 1, cache_read: 0, cache_write: 0 }) });
+    expect(state.latestTokens).toEqual({ input: 1, output: 1, cache_read: 0, cache_write: 0 });
+    // The fold, by contrast, keeps accumulating -- the two fields answer different questions.
+    expect(state.tokens).toEqual({ input: 16, output: 6 });
+  });
+
+  it("a tokens sample for a session other than the one on screen (a stray fan-out frame) does not leak in -- unlike `tokens`, which folds any session's sample", () => {
+    const state = readyState();
+    const foreign: Event = {
+      seq: 1 as never,
+      session: sessionId("s2"),
+      at: 0 as never,
+      body: { journal: { type: "metric", sample: { metric: "tokens", model: "m", input: 99, output: 99, cache_read: 99, cache_write: 99 } } },
+    };
+
+    const [next] = update(state, { type: "stream_event", event: foreign });
+
+    expect(next.latestTokens).toBeNull();
+    // The fold has no such guard (a recorded, pre-existing gap, out of this field's scope): a
+    // foreign sample still folds into `tokens` today.
+    expect(next.tokens).toEqual({ input: 99 + 99 + 99, output: 99 });
+  });
+
+  it("a same-session sample after a foreign one still lands -- the guard is per-event, not sticky", () => {
+    const state = readyState();
+    const foreign: Event = {
+      seq: 1 as never,
+      session: sessionId("s2"),
+      at: 0 as never,
+      body: { journal: { type: "metric", sample: { metric: "tokens", model: "m", input: 99, output: 99, cache_read: 99, cache_write: 99 } } },
+    };
+    const [afterForeign] = update(state, { type: "stream_event", event: foreign });
+
+    const [afterOwn] = update(afterForeign, { type: "stream_event", event: metricTokensEvent(2, { input: 4, output: 2, cache_read: 1, cache_write: 0 }) });
+
+    expect(afterOwn.latestTokens).toEqual({ input: 4, output: 2, cache_read: 1, cache_write: 0 });
   });
 });
 
@@ -1716,7 +1769,11 @@ describe("reattachment (spec §4.5 item 5, §4.6): initialize (already done) -> 
   it("reattach preserves the transcript -- unlike a switch, it never resets chat/turn/tokens", () => {
     const seenUpTo = { ...readyState(), seqHigh: 5 };
     seenUpTo.chat.push({ kind: "notice", text: "kept across the drop" });
-    const withTokens: AppState = { ...seenUpTo, tokens: { input: 3, output: 4 } };
+    const withTokens: AppState = {
+      ...seenUpTo,
+      tokens: { input: 3, output: 4 },
+      latestTokens: { input: 3, output: 4, cache_read: 1, cache_write: 0 },
+    };
 
     const [afterConnected] = update(withTokens, { type: "connected", connected: connected() });
     const [afterResume] = update(afterConnected, {
@@ -1725,6 +1782,7 @@ describe("reattachment (spec §4.5 item 5, §4.6): initialize (already done) -> 
     });
     expect(afterResume.chat.items()).toEqual([{ kind: "notice", text: "kept across the drop" }]);
     expect(afterResume.tokens).toEqual({ input: 3, output: 4 });
+    expect(afterResume.latestTokens).toEqual({ input: 3, output: 4, cache_read: 1, cache_write: 0 });
   });
 
   it("a reconnect whose entry never reached ready restarts the entry sequence instead of reattaching", () => {

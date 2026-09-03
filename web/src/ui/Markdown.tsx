@@ -69,8 +69,9 @@ function mergeClassName(own: string, incoming: string | undefined): string {
 const CODE = "rounded-chip bg-surface-well px-1 py-0.5 font-label text-[0.9em]";
 
 /** Fenced blocks additionally get padding and horizontal scroll (design grammar), and MUST stay
- * start-aligned even under Classical's justified `--prose-align` (design grammar's own carve-out
- * -- code is data, not prose, and justifying a command would insert stretched gaps into it). The
+ * start-aligned even under "workbench daylight"'s (light theme's) justified `--prose-align`
+ * (design grammar's own carve-out -- code is data, not prose, and justifying a command would
+ * insert stretched gaps into it). The
  * `[&>code]:!...` resets undo `CODE`'s inline-chip box on the nested `<code>` this `<pre>` always
  * wraps (mdast-util-to-hast never emits a bare `<pre>` for anything but a fenced/indented code
  * block), so the box is drawn exactly once, on the `<pre>`, never twice. */

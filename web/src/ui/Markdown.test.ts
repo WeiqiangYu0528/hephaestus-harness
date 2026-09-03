@@ -130,8 +130,8 @@ describe("Markdown -- bold, italic, inline code, lists, and fenced code render t
     const preClassName = pres[0]!.props.className as string;
     expect(preClassName).toContain("bg-surface-well");
     expect(preClassName).toContain("overflow-x-auto");
-    // Code stays start-aligned even in Classical's justified `--prose-align` (the task's own
-    // binding) -- an explicit opt-out, not an inherited default.
+    // Code stays start-aligned even in "workbench daylight"'s (light theme's) justified
+    // `--prose-align` (the task's own binding) -- an explicit opt-out, not an inherited default.
     expect(preClassName).toContain("[text-align:start]");
     const codes = findAll(pres[0]!.children, "code");
     expect(codes).toHaveLength(1);

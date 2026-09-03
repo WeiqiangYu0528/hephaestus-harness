@@ -21,8 +21,8 @@ import { THEME_CHOICES } from "./theme";
  * PROVENANCE: NONE -- display copy, not a tuned value; there is nothing to measure. */
 export const THEME_LABEL: { readonly [K in ThemeChoice]: string } = {
   system: "System",
-  dark: "Claude Dark",
-  light: "Classical",
+  dark: "Iron at night",
+  light: "Workbench daylight",
 };
 
 /** One muted line naming what each choice actually is -- sentence case, no glyph, no emoji
@@ -32,8 +32,8 @@ export const THEME_LABEL: { readonly [K in ThemeChoice]: string } = {
  * PROVENANCE: NONE -- display copy, not a tuned value; there is nothing to measure. */
 export const THEME_CAPTION: { readonly [K in ThemeChoice]: string } = {
   system: "follows your OS",
-  dark: "warm dark",
-  light: "editorial light",
+  dark: "graphite and incandescent heat",
+  light: "the same instrument in daylight",
 };
 
 export interface SettingsSheetProps {
@@ -98,9 +98,10 @@ export function SettingsSheet({ theme, onThemeChange, onClose }: SettingsSheetPr
       // Same shell as `ShortcutSheet.tsx`: no shadow (elevation is the 1px rule), a ruled card
       // on the raised surface, fixed to the same corner the other two panels use (they are
       // mutually exclusive, so the position is never contested). `bg-surface-page`, not
-      // `bg-surface-card`, deliberately -- the same `ui/StatusPopover.tsx` reasoning: Classical's
-      // `--surface-card` is transparent, and a see-through floating panel over the transcript
-      // would be illegible in exactly one theme.
+      // `bg-surface-card`, deliberately -- `ui/README.md`'s floating-panel convention
+      // (`ui/StatusPopover.tsx`'s own documented reasoning): `--surface-card` is a filled colour
+      // in both themes now, but the page surface still reads as the more neutral base for a panel
+      // floating over the transcript.
       className="slim-scroll fixed inset-y-6 right-4 z-20 w-96 overflow-y-auto rounded-card border border-rule bg-surface-page p-5"
     >
       <div className="mb-4 flex items-center justify-between">

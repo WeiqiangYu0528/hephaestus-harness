@@ -98,8 +98,9 @@ function AssistantProseText({ text }: { readonly text: string }): ReactElement {
  * micro-label treatment (plan §Design grammar: `--font-label`, uppercase, tracked). */
 const EYEBROW = "font-label text-[11px] tracking-[0.05em] uppercase text-muted";
 
-/** Agent prose (assistant + streaming): body face, start-aligned in Claude Dark, justified in
- * Classical -- the `--prose-align` token carries the difference (plan §Architecture). */
+/** Agent prose (assistant + streaming): body face, start-aligned under "iron at night" (dark),
+ * justified under "workbench daylight" (light) -- the `--prose-align` token carries the
+ * difference (ui-product-pass.md's palette table names the two identities). */
 const PROSE = "font-body text-[15px] leading-[1.7] text-body [text-align:var(--prose-align)]";
 
 /** Quiet mono meta rows (session_start / turn_note / mcp): system facts, not speech -- tabular

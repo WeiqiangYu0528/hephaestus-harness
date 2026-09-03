@@ -49,8 +49,11 @@ export const HEAT_HOT_PERCENT = 85;
  * `AppState`, never something this module could look up for itself (Constraint 14). */
 export interface HeatInput {
   /** How many tokens the live context body currently holds, or `null` when no sample has ever
-   * arrived. Today `ui/App.tsx` derives this from `AppState.tokens`, the fold of every
-   * `MetricSample::Tokens` on the active session (`runtime/reducer.ts`). */
+   * arrived. `ui/App.tsx` derives this from `AppState.latestTokens` -- the NEWEST
+   * `MetricSample::Tokens` on the active session, not the running fold (`AppState.tokens`):
+   * `runtime/reducer.ts`'s own doc on `latestTokens` explains why the fold would peg this gauge
+   * hot within a few turns of any budget arriving. See `ui/App.tsx`'s own comment for the exact
+   * sum and how it compares to `crates/core/src/compaction.rs`'s `body_tokens`. */
   readonly bodyTokens: number | null;
   /** The configured context window, or `null` when the client was never told one -- which is
    * every case today (this file's own header doc). */
@@ -132,9 +135,11 @@ export function formatTokenCount(tokens: number): string {
   return `${value.toFixed(1).replace(/\.0$/, "")}${suffix}`;
 }
 
-/** The mono readout beside the bar: what this session has actually spent, from the ONE token
- * fact the client really has (`AppState.tokens`, the running fold of every `MetricSample::Tokens`
- * on the active session -- `runtime/reducer.ts`'s own accumulation, `app.rs:1002-1003` ported).
+/** The mono readout beside the bar: what this session has actually spent, from `AppState.tokens`,
+ * the running fold of every `MetricSample::Tokens` on the active session (`runtime/reducer.ts`'s
+ * own accumulation, `app.rs:1002-1003` ported) -- deliberately the fold, not `AppState.latestTokens`
+ * (which feeds the bar's own fill instead, `HeatInput.bodyTokens`'s own doc): a spend-to-date total
+ * and a live body size are different numbers answering different questions.
  *
  * DELIBERATELY NOT CALLED "context": this is a session TOTAL, not the live body size, and the two
  * are different numbers (the fold counts every request's input again, cache reads included).

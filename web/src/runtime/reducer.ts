@@ -276,6 +276,26 @@ export interface AppState {
    * transcript (`token_metrics_accumulate_and_do_not_render_in_chat`, `app.rs:2585`, ported) --
    * `ui/StatusBar.tsx` is the one place these numbers may surface. */
   readonly tokens: { readonly input: number; readonly output: number } | null;
+  /** The LATEST `MetricSample::Tokens` sample seen for the ACTIVE session -- distinct from
+   * {@link tokens}, which is the running FOLD across every sample the session has ever produced.
+   * Added for `ui-product-pass.md`'s heat gauge (`ui/heat.ts`'s `HeatInput.bodyTokens`, wired by
+   * `ui/App.tsx`): the gauge wants "how big is the live context body right now," and the fold
+   * instead answers "how many tokens has this session spent lifetime-to-date, cache hits counted
+   * every single time" -- a strictly larger, ever-growing number that would peg the gauge at 100%
+   * within a few turns of any budget arriving on the wire.
+   *
+   * `input`/`output`/`cache_read`/`cache_write` are the sample's own four fields
+   * (`wire/generated/MetricSample.ts`'s `"tokens"` variant), carried verbatim -- no accumulation,
+   * no derived arithmetic here; `ui/App.tsx` is where a sum becomes the gauge's `bodyTokens` (see
+   * its own comment for the exact sum and how it compares to `crates/core/src/compaction.rs`'s
+   * own `body_tokens`). `null` before the first sample lands on this session, matching every
+   * other honest-absence field in this interface (Global Constraint 10). Reset to `null` on a
+   * session switch, for the same reason {@link tokens} is ({@link installSessionForSwitch}), and
+   * -- UNLIKE {@link tokens}, which folds any `"tokens"` metric regardless of which session it
+   * names -- gated to the ACTIVE session the same way {@link todos} is: a stray fan-out sample
+   * naming a session this tab does not have open must not paint this tab's gauge with a number
+   * that belongs to a session no one is looking at. */
+  readonly latestTokens: { readonly input: number; readonly output: number; readonly cache_read: number; readonly cache_write: number } | null;
   /** Paste-to-attach's staging slot (gui.md §8 item 7, batch G2): the ONE image, already fully
    * resolved (a real `hash` back from `blob_stored`), waiting for the next ordinary `submit_turn`
    * to carry it -- `null` when nothing is staged. A single slot, not a list (v1 scope decision,
@@ -705,6 +725,7 @@ export function initialState(): AppState {
     lastTurnEndReason: null,
     lastRequestFailed: false,
     tokens: null,
+    latestTokens: null,
     pendingAttachment: null,
     blobObjectUrls: new Map(),
     blobsRequested: new Set(),
@@ -806,6 +827,9 @@ function installSessionForSwitch(state: AppState, summary: SessionSummary, model
     lastTurnEndReason: null,
     lastRequestFailed: false,
     tokens: null,
+    // ui-product-pass.md's heat gauge: a stale latest-sample from the session just left must not
+    // paint the new one's gauge -- same reasoning as `tokens`/`lastTurnEndReason` just above.
+    latestTokens: null,
     // todo-plan.md Task 7 (docs/design/todo.md §6.2): a stale plan from the session just left
     // must not paint the new one's panel -- same reasoning as `tokens`/`lastTurnEndReason` just
     // above.
@@ -1549,6 +1573,7 @@ export function update(state: AppState, event: AppEvent): [AppState, Effect[]] {
       let queuedSubmit = state.queuedSubmit;
       let lastTurnEndReason = state.lastTurnEndReason;
       let tokens = state.tokens;
+      let latestTokens = state.latestTokens;
       let todos = state.todos;
       let blobsRequested = state.blobsRequested;
       let pendingIntent = state.pendingIntent;
@@ -1683,6 +1708,24 @@ export function update(state: AppState, event: AppEvent): [AppState, Effect[]] {
         const before = tokens ?? { input: 0, output: 0 };
         tokens = { input: before.input + sample.input + sample.cache_read + sample.cache_write, output: before.output + sample.output };
       }
+      // ui-product-pass.md's heat gauge (`AppState.latestTokens`'s own doc): the newest sample
+      // wins, verbatim, no accumulation -- the opposite shape of the fold immediately above.
+      // Gated to the ACTIVE session, the same `event.event.session === state.entry.summary.id`
+      // check the `todo_updated` block just below uses (and the same precedent this file already
+      // has for "a stray fan-out frame naming a session other than the one on screen must not
+      // touch this tab's state"): UNLIKE `tokens` just above, which folds any `"tokens"` sample
+      // regardless of session, a live gauge reading a stray sample from a session no one has open
+      // would show a number that belongs to nothing on screen.
+      if (
+        "journal" in body &&
+        body.journal.type === "metric" &&
+        body.journal.sample.metric === "tokens" &&
+        state.entry.kind === "ready" &&
+        event.event.session === state.entry.summary.id
+      ) {
+        const sample = body.journal.sample;
+        latestTokens = { input: sample.input, output: sample.output, cache_read: sample.cache_read, cache_write: sample.cache_write };
+      }
       // todo-plan.md Task 7 (docs/design/todo.md §6.2): the newest mirror wins -- no fetch, no
       // request, no method (there is none to call). Gated to the ACTIVE session, the same
       // `event.event.session === state.entry.summary.id` check the `TurnEnded` fan-out guard
@@ -1708,6 +1751,7 @@ export function update(state: AppState, event: AppEvent): [AppState, Effect[]] {
           queuedSubmit,
           lastTurnEndReason,
           tokens,
+          latestTokens,
           todos,
           blobsRequested,
           pendingIntent,
