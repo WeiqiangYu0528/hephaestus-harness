@@ -370,6 +370,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "hephaestus-hooks"
+version = "0.1.0"
+dependencies = [
+ "hephaestus-events",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "hephaestus-mcp"
 version = "0.1.0"
 dependencies = [

@@ -8,6 +8,7 @@ members = [
     "crates/sandbox",
     "crates/vcs",
     "crates/mcp",
+    "crates/hooks",
     "crates/protocol",
     "crates/server",
     "crates/tui",

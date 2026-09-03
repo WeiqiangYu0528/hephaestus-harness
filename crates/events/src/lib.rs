@@ -11,6 +11,7 @@
 pub mod content;
 pub mod error;
 pub mod event;
+pub mod hooks;
 pub mod ids;
 pub mod journal;
 pub mod log;
@@ -26,6 +27,7 @@ pub mod validate;
 pub use content::*;
 pub use error::*;
 pub use event::*;
+pub use hooks::*;
 pub use ids::*;
 pub use journal::*;
 pub use log::*;

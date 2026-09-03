@@ -48,6 +48,20 @@ ALLOWED: dict[str, set[str]] = {
     # lives in `core` (tools-crate.md §5.3). `ALLOWED["server"]` gains "mcp" in mcp-plan.md
     # Task 11 (see that row's own comment, below).
     "mcp": {"events"},
+    # hooks.md §1.1: a new crate depending on `events` and nothing else. NOT `set()` like
+    # `vcs`'s row above, for the same reason `mcp`'s row just above is not: the two
+    # `JournalEvent` bodies this crate's own runner appends (`HookInvoked`/`HookSettled`,
+    # hooks-plan.md Task 7) are built from vocabulary declared ahead of them in
+    # `hephaestus_events::hooks` (`HookPoint`/`HookOutcome`/`HookDecision`/`HookHandlerId`, Task
+    # 1) — the identical "declare the shared vocabulary in `events`, consume it from here rather
+    # than defining a crate-local twin" move `mcp`'s row above already made for
+    # `McpStatus`/`McpStage`. `hooks` may name `events` and no other `hephaestus-` crate: in
+    # particular it may NOT name `core`, `tools` or `mcp` (hooks-plan.md Global Constraint 4) —
+    # not even `mcp`, whose stdio mechanisms this crate re-implements as a copied PATTERN, never
+    # an import (hooks.md §1.2). `ALLOWED["server"]` gains "hooks" in hooks-plan.md Task 10 (see
+    # that row's own comment, below), not here — `server` is this crate's only internal
+    # consumer (hooks-plan.md Global Constraint 5).
+    "hooks": {"events"},
     "core": {"events", "providers", "tools", "sandbox"},
     # server gained vcs in diffs-plan.md Task 7 (diffs.md §1.1's ruling): server is the CALLER —
     # it brackets a turn with two `vcs::capture` calls and maps the result into the
@@ -166,6 +180,17 @@ EXTERNAL: dict[str, set[str]] = {
     # no `wait-timeout` (the stdio timeout is hand-rolled `try_wait` polling, Global
     # Constraint 1).
     "mcp": {"serde", "serde_json", "ureq"},
+    # hooks-plan.md Global Constraint 3: `serde`/`serde_json` and NOTHING else, ever. Two names
+    # are refused BY NAME, both cited so a future task cannot reintroduce either quietly: no
+    # `regex` -- the matcher grammar (exact name, `*`, `|`-alternation, everything else warned
+    # once and never matching -- hooks.md §5.1) is a hand-written splitter doing three jobs in
+    # about thirty lines, not a crate; no `wait-timeout` -- the hook subprocess timeout is
+    # hand-rolled `try_wait` polling, copied as a PATTERN from `crates/mcp/src/stdio.rs` and
+    # never imported (`ALLOWED["hooks"]` forbids naming `mcp` at all), the identical discipline
+    # `EXTERNAL["mcp"]`'s own row above already applies to itself for the same
+    # no-async-runtime reason (Global Constraint 1). No `shlex`, no `tempfile` either -- the
+    # argv split's quote-stripping is hand-written too (hooks-plan.md Global Constraint 3).
+    "hooks": {"serde", "serde_json"},
     # toml is DEV-ONLY in core (ingredients tests parse the on-disk TOML shape directly,
     # provider-wiring spec §3 (amended 2026-08-21)); this map covers dev-deps too, so it is
     # named here — the config LOADER still lives in cli alone.
