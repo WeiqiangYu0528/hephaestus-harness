@@ -31,6 +31,8 @@ import type { ApprovalDecision } from "../wire/generated/ApprovalDecision";
 import type { BlobHash } from "../wire/generated/BlobHash";
 import type { SessionId } from "../wire/generated/SessionId";
 import { ApprovalTakeover } from "./ApprovalTakeover";
+import { BenchPanel } from "./BenchPanel";
+import { benchDataFor } from "./bench/selectors";
 import { BuildStampBanner } from "./BuildStampBanner";
 import { Composer } from "./Composer";
 import { ConnectionBanner } from "./ConnectionBanner";
@@ -43,7 +45,6 @@ import { StatusBar } from "./StatusBar";
 import { StatusPopover } from "./StatusPopover";
 import { applyTheme, loadTheme, saveTheme } from "./theme";
 import type { ThemeChoice } from "./theme";
-import { TodoPanel } from "./TodoPanel";
 import { Transcript } from "./Transcript";
 import type { DiffRenderContext, ImageRenderContext } from "./Transcript";
 import { useStore } from "./useStore";
@@ -250,13 +251,16 @@ export function App({ store }: AppProps): ReactElement {
   // `entry.kind !== "ready"` (Constraint 2's own row this file's own comment already explains),
   // so `ModelChip` renders nothing for exactly the "model chip hidden since roster empty" half
   // of the ruling with no extra branching needed here.
+  // ui-product-pass.md U4: the bench's own data, computed ONCE per render from state this shell
+  // already holds -- `benchDataFor` is pure and issues nothing (`ui/bench/selectors.ts`).
+  const bench = benchDataFor(state);
+
   const composer = (
     <>
-      {/* todo-plan.md Task 7 (docs/design/todo.md §6.2): a compact card above the composer --
-          this layout has no right-side column to prefer instead. `TodoPanel` auto-hides itself
-          (no active session, no list, or every item done/cancelled), so this mounts
-          unconditionally rather than duplicating that predicate here. */}
-      <TodoPanel todos={state.todos} />
+      {/* `TodoPanel` no longer mounts here: ui-product-pass.md U4 moves it into the bench as the
+          PLAN panel (`ui/BenchPanel.tsx`), which is the right-hand column todo-plan.md Task 7's
+          own placement note said did not exist yet. Same component, same auto-hide, same hooks
+          -- one mount, in its new home. */}
       <Composer
         running={turnIsRunning(state)}
         canStop={canStopButton(state)}
@@ -342,6 +346,15 @@ export function App({ store }: AppProps): ReactElement {
             </>
           )}
         </div>
+        {/* ui-product-pass.md U4: the bench, third column of the plan's shell. Mounted here as a
+            plain flex sibling of the transcript column -- U2 replaces this row with the plan's
+            real three-column grid (and the below-1100px collapse toggle); until then the panel
+            carries its own `min-[1100px]:flex` gate so the narrow-window behaviour is already
+            the plan's. It renders AFTER the transcript column in DOM order deliberately: the
+            Changes panel mounts the same `ui/DiffPanel.tsx` the transcript does, and
+            `tests/e2e/diff.spec.ts` scopes its assertions to the FIRST
+            `[data-chat-kind="workspace_snapshotted"]`, which stays the transcript's own row. */}
+        <BenchPanel {...bench} diffContext={diffContext} onWatchChild={onWatchChild} />
       </div>
     </div>
   );

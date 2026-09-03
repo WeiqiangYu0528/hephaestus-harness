@@ -25,20 +25,25 @@
 // text uses) -- before it is ever interpolated into markup. No `dangerouslySetInnerHTML`, no
 // markdown, no highlighter.
 //
-// Placement (`ui/App.tsx`): a compact card in the normal document flow, above the composer --
-// this layout has no right-side column to prefer instead, and Constraint: follow the existing
-// layout, do not add a new one. Because it sits INLINE (not floating over the transcript), it
-// uses `bg-surface-card`, not `bg-surface-page` -- `web/src/ui/README.md`'s "floating panels use
-// `bg-surface-page`" rule is about a panel laid OVER other content, where Classical's transparent
-// `--surface-card` would let the transcript show through and become illegible; a card stacked in
-// the ordinary flow, like every other row `Transcript.tsx` already renders in this same column,
-// has nothing under it to bleed through, so the ordinary card token is the right one, matching
-// `DiffPanel.tsx`'s own expanded-file-list card.
+// Placement, REVISED (docs/plans/ui-product-pass.md U4): this is now the bench's PLAN panel --
+// the first of the five stacked instruments in the right-hand column (`ui/BenchPanel.tsx`),
+// where the original placement note's "this layout has no right-side column to prefer instead"
+// no longer holds: the product pass adds exactly that column, and the plan's own Layout section
+// names this component as what fills its first slot. Nothing about the DATA or the BEHAVIOUR
+// changes -- same mirror, same auto-hide, same four statuses, same non-interactivity, same
+// `data-todo-panel`/`data-todo-status` hooks and the same "N of M done" wording
+// (`web/tests/e2e/todo.spec.ts` asserts all four, and they are load-bearing). What changes is
+// the chrome: the panel now draws `bench/Section.tsx`'s shared instrument frame (mono eyebrow,
+// tabular figure, soft divider) instead of its own bordered card, so it reads as one instrument
+// in a stack rather than a card floating in the transcript column. No `bg-surface-card` fill any
+// more, for that same reason -- the bench column is one face, and a fill per panel would draw
+// five boxes inside one box.
 import type { ReactElement } from "react";
 
 import { sanitize, todoListIsLive, todoProgress } from "../runtime/store";
 import type { TodoItem } from "../wire/generated/TodoItem";
 import type { TodoStatus } from "../wire/generated/TodoStatus";
+import { BenchSection } from "./bench/Section";
 
 /** The panel's own glyph per status -- decorative only (`aria-hidden`), never the ASCII markers
  * `hephaestus_events::render_todo_list` prints for the model (todo.md §6.2 item 2: "not the
@@ -114,7 +119,7 @@ function TodoRow({ item }: { readonly item: TodoItem }): ReactElement {
   return (
     <li
       data-todo-status={item.status}
-      className={`flex items-start gap-2 text-[13px] leading-[1.5] ${ROW_EMPHASIS[item.status]}`}
+      className={`flex items-start gap-2 text-[12px] leading-[1.45] ${ROW_EMPHASIS[item.status]}`}
     >
       <span aria-hidden="true" className={`${STATUS_COLOR[item.status]} shrink-0 font-label`}>
         {STATUS_GLYPH[item.status]}
@@ -126,19 +131,24 @@ function TodoRow({ item }: { readonly item: TodoItem }): ReactElement {
   );
 }
 
-/** The panel itself (todo.md §6.2): a compact, auto-hiding, non-interactive card. */
+/** The panel itself (todo.md §6.2, restyled as the bench's PLAN instrument by U4): compact,
+ * auto-hiding, non-interactive. Returning `null` when the list is not live is the whole of
+ * todo.md §6.2 item 1 and is what `web/tests/e2e/todo.spec.ts` asserts with
+ * `expect(panel).toHaveCount(0)` -- `ui/BenchPanel.tsx` reads the SAME predicate
+ * ({@link todoPanelVisible}) to decide whether to draw the panel's empty state in this slot
+ * instead, so the two never both render and never both stay silent. */
 export function TodoPanel({ todos }: TodoPanelProps): ReactElement | null {
   if (todos === null || !todoPanelVisible(todos)) {
     return null;
   }
   return (
-    <div data-todo-panel className="mx-auto w-full max-w-[700px] shrink-0 px-6 pb-3">
-      <div className="flex flex-col gap-2 rounded-card border border-rule bg-surface-card px-4 py-3">
-        <div className="flex items-center justify-between">
-          <span className="font-label text-[11px] uppercase tracking-[0.05em] text-muted">Plan</span>
-          <span className="font-label text-[11px] text-muted [font-feature-settings:'tnum']">{todoProgressLine(todos)}</span>
-        </div>
-        <ul className="flex flex-col gap-1.5">
+    // `data-todo-panel` stays on the OUTERMOST element this component renders (the e2e spec
+    // scopes its row and progress-text assertions to it) -- a wrapper around the shared
+    // instrument frame, rather than an attribute threaded through `BenchSection`'s props, so
+    // `bench/Section.tsx` stays a frame and knows nothing about the todo domain.
+    <div data-todo-panel>
+      <BenchSection name="plan" label="Plan" figure={todoProgressLine(todos)}>
+        <ul className="flex flex-col gap-1">
           {todos.map((item, i) => (
             // Todo items have no other stable identity than their position (todo.md §2.1: order
             // is identity, no `id`) -- the same "no id" ruling `render_todo_list`'s own 1-based
@@ -146,7 +156,7 @@ export function TodoPanel({ todos }: TodoPanelProps): ReactElement | null {
             <TodoRow key={i} item={item} />
           ))}
         </ul>
-      </div>
+      </BenchSection>
     </div>
   );
 }
