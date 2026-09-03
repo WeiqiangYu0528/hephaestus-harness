@@ -4,8 +4,12 @@ Status: drafted 2026-09-03 by the coordinator under the maintainer's standing or
 current UI is far away from what I need. We need something unique, cool"); supersedes the
 visual identity half of [ui-redesign-plan.md](ui-redesign-plan.md) (approved 2026-08-30); keeps
 its architecture (one semantic token layer themed twice, no raw hex, semantic utilities only).
-**Maintainer review requested at handover** — the direction below is a proposal made under
-delegated authority, and the maintainer may redirect it.
+**Landed 2026-09-03** — U1 `666c5e2`, U3 `c5ee5bf`, U4 `684ce75`, U2 `476bbfc`, closer `5b81857`,
+plus a same-evening fix-up pass `8bda748` — and reviewed by the coordinator against the installed
+binary; the [review record](#coordinators-review-2026-09-03-evening) is below. **Maintainer
+review still requested** — the direction was a proposal made under delegated authority, and the
+maintainer may redirect it; the one open protocol question the review below raises is a flag for
+that review, not a decision taken in its place.
 
 ## What it is, for whom, doing what
 
@@ -183,6 +187,45 @@ above, which if approved is its own small change outside these tasks' file owner
   `docs/design/web-client.md` visual-identity pointer to this file, commit, `sh install.sh`, and
   an in-product review before handoff. Gate: `npm --prefix web run check`,
   `python3 scripts/check_boundaries.py`, plus `npm run e2e`.
+
+## Coordinator's review (2026-09-03, evening)
+
+Reviewed the installed binary (`hephaestus gui`) in the Browser pane, in both themes, against a
+live local model (Ollama `qwen3.8:27b-mlx`) running a real `bash` tool call, at 1440px wide,
+1000×700 (the bench collapses to a BENCH toggle) and 600×800 (the sidebar becomes the SESSIONS
+sheet).
+
+**Verdict: the identity lands.** Graphite/heat/steel, heat rationed to the WORKING badge, the
+live tick, and Send; the seq rail, thought eyebrows, the tinted tool card, the ledger row
+(`seq 0–73 · 1 turn`), the bench's live SKILLS panel (listed + skipped, each with its frontmatter
+reason), and the Settings sheet's new theme names all read as one instrument.
+
+**Fix-ups found and landed the same evening, `8bda748`:**
+
+- A submit could race a fresh session's first events — the running-turn capture failed and the
+  user's own echo could land before `session_start`.
+- The composer's focus ring read as an error state.
+- The ledger's model chip truncated at 232px.
+- The shortcut sheet and the `/` menu leaked the parity table's spec notes instead of plain help
+  sentences.
+
+**Recorded, not fixed:**
+
+- The CHANGES figure prints `+? −? · 2 files changed, ? ?` when the diff's counts are unknown —
+  it should say "binary."
+- Send stays enabled during a turn (that is how steering works) without saying so.
+
+**Open protocol question, raised not landed** — restated from
+["What the heat gauge reads"](#what-the-heat-gauge-reads) above: the gauge ships
+`data-heat-state="unknown"` ("no window") because `SessionConfig`'s context window is not on the
+wire. One field, one `PROTOCOL_VERSION` bump, the maintainer's call. The client already keeps the
+latest token sample (`AppState.latestTokens`, landed in the closer commit `5b81857`), so a budget
+lights the gauge the day the field arrives — nothing else in the client needs to change.
+
+**Environment notes for the maintainer** — neither a client defect nor this pass's to fix: the
+Browser pane's synthetic Enter does not reach React (the Send button works; Playwright's Enter
+does); and the Gatekeeper first-launch stall returns when `cargo` is spawned from the Claude
+desktop app — worth adding to Developer Tools.
 
 ## Non-goals
 

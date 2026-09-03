@@ -1130,6 +1130,28 @@ clears `data-theme` on `<html>` (`ui/theme.ts`'s `applyTheme`) and persists the 
 `localStorage` key — a client-local, web-only affordance with no protocol method and no TUI
 counterpart.
 
+**Visual identity superseded 2026-09-03 by
+[docs/plans/ui-product-pass.md](../plans/ui-product-pass.md), the identity of record; the
+architecture this section describes — one semantic token layer, themed twice, no raw hex,
+semantic utilities only, per the 08-30 ui-redesign-plan — remains binding and is what the
+product pass built on rather than replaced.**
+
+*(Amended 2026-09-03.)* The shipped identity is now **"The Ledger and the Forge"**: graphite
+surfaces themed twice as "iron at night" (dark, default) and "workbench daylight" (light), a
+`--heat` accent rationed to live activity and the primary action, a `--steel` accent for
+structure, `--accent` kept as `--heat`'s alias so every existing utility keeps compiling, and
+Bricolage Grotesque (display) over IBM Plex Sans/Mono (body/label). The signature elements are
+the **seq rail** — a tick per event down the transcript's left edge, tool cards hanging off it,
+a compaction folding into a pleated strata band — and the **heat gauge** — the composer's
+context-budget bar, `data-heat-state` one of `cold | warm | hot | quenched | unknown`. The shell
+gained a third column, the **bench** (Plan/Changes/Skills/MCP/Children as one stacked instrument
+group) — the layout change the 08-30 plan had left a non-goal and this pass explicitly lifted.
+The Settings sheet's theme picker now offers System / **Iron at night** / **Workbench daylight**
+in place of Claude Dark/Classical; the mechanism above — the `data-theme` attribute, one
+`localStorage` key, client-local, no protocol method — is unchanged. `Claude Dark Design System/`
+and `Classical/`, and the mockups under `ui-redesign-mockups/`, remain committed as the record of
+the identity they specced; they are no longer the client's shipped look.
+
 ---
 
 ## 7. Approvals
