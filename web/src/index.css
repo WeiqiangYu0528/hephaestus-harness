@@ -68,6 +68,13 @@
   --tint-heat: var(--tint-accent); /* the plan table's own parenthetical name for the same role */
   --tint-good: color-mix(in srgb, var(--good) 14%, var(--surface-card));
   --tint-bad: color-mix(in srgb, var(--bad) 14%, var(--surface-card));
+  /* observability-plan.md Task 2, §12 Amendment 4: a settled Tools-lane span is `--tint-heat`
+     fill with a `--rule-strong` border (the heat ration, observability.md §4.3) -- the Model
+     lane needs its own tint for the identical "settled state is a tint, not a full-strength
+     border" treatment, and none existed. Same `color-mix` formula as `--tint-heat`, 14% (not
+     12%) to match `--tint-good`/`--tint-bad`'s own strength rather than inventing a third
+     percentage. */
+  --tint-steel: color-mix(in srgb, var(--steel) 14%, var(--surface-card));
 
   /* `--accent` stays a valid alias of `--heat` (U1: "keep every existing utility name
      compiling") — every pre-existing `bg-accent`/`text-accent`/`border-accent`/`var(--accent)`
@@ -128,6 +135,7 @@
     --tint-heat: var(--tint-accent);
     --tint-good: color-mix(in srgb, var(--good) 14%, var(--surface-card));
     --tint-bad: color-mix(in srgb, var(--bad) 14%, var(--surface-card));
+    --tint-steel: color-mix(in srgb, var(--steel) 14%, var(--surface-card));
 
     --accent: var(--heat);
     --accent-hover: color-mix(in srgb, var(--heat) 70%, var(--heat-core) 30%);
@@ -172,6 +180,7 @@
   --tint-heat: var(--tint-accent);
   --tint-good: color-mix(in srgb, var(--good) 14%, var(--surface-card));
   --tint-bad: color-mix(in srgb, var(--bad) 14%, var(--surface-card));
+  --tint-steel: color-mix(in srgb, var(--steel) 14%, var(--surface-card));
 
   --accent: var(--heat);
   --accent-hover: color-mix(in srgb, var(--heat) 70%, var(--heat-core) 30%);
@@ -236,6 +245,7 @@
   --color-rule-strong: var(--rule-strong);
   --color-tint-accent: var(--tint-accent);
   --color-tint-heat: var(--tint-heat);
+  --color-tint-steel: var(--tint-steel);
   --color-tint-good: var(--tint-good);
   --color-tint-bad: var(--tint-bad);
 }
