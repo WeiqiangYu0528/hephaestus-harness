@@ -1,0 +1,16 @@
+<svg viewBox="0 0 1024 1024" xmlns="http://www.w3.org/2000/svg">
+  <!-- Hephaestus app icon — mac-app.md §2.2. Hand-authored, no external references, no text. -->
+  <!-- Graphite squircle ground, ~10% inset padding (Apple HIG rounded-square convention). -->
+  <rect x="100" y="100" width="824" height="824" rx="185" ry="185" fill="#1c2126"/>
+  <!-- Steel arc: the heat gauge's fill arc, abstracted to one stroke, behind the tick. A short
+       diagonal sweep (upper-right to lower-left) rather than a near-closed ring — an earlier
+       draft wrapped nearly all the way around and read as a literal power-button glyph, which
+       is exactly the borrowed, off-vocabulary iconography mac-app.md §2.2 rules out. -->
+  <path d="M806.4,342 A340,340 0 0 1 342,806.4"
+        fill="none" stroke="#6fa8dc" stroke-width="44" stroke-linecap="round" opacity="0.4"/>
+  <!-- The seq-rail's live tick, just left of center, in the heat color. Wide and short-armed
+       on purpose: one bold shape that still reads at 16px. -->
+  <rect x="425" y="292" width="110" height="440" rx="55" ry="55" fill="#ff7a1a"/>
+  <!-- The live tick's glowing head, in the heat-core color. -->
+  <circle cx="480" cy="292" r="72" fill="#ffd6a5"/>
+</svg>
