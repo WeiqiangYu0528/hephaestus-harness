@@ -507,7 +507,15 @@ export function Composer({
           autoFocus
           aria-label="message"
           rows={1}
-          className="max-h-40 min-h-[2.5rem] flex-1 resize-none rounded-card border border-rule bg-surface-card px-3 py-2 font-body text-sm text-body transition-colors duration-(--dur-fast) ease-(--ease) placeholder:font-body placeholder:text-muted placeholder:italic"
+          // U-fixup item 3: the global `:focus-visible` ring (`index.css`) is a 2px `--heat`
+          // outline -- right for a button or a link, but on a field this LARGE it read as an
+          // error state (01-cold-load.png / 02-tool-card.png), and heat is reserved for
+          // happening/do (`ui/README.md`'s own rule) -- a field merely being focused is neither.
+          // Quieted here, on this one element, rather than in the global rule: a 1px `--steel`
+          // border shift (steel is "where/what," exactly what a focused field IS) plus a soft
+          // inset in the same colour, standing in for the outline this element alone suppresses.
+          // Send (below) stays the one heat-filled control on this page.
+          className="max-h-40 min-h-[2.5rem] flex-1 resize-none rounded-card border border-rule bg-surface-card px-3 py-2 font-body text-sm text-body transition-colors duration-(--dur-fast) ease-(--ease) placeholder:font-body placeholder:text-muted placeholder:italic focus-visible:border-steel focus-visible:shadow-[inset_0_0_0_3px_color-mix(in_srgb,var(--steel)_14%,transparent)] focus-visible:outline-none"
         />
         {/* THE ONE HEAT-FILLED CONTROL ON THIS PAGE (ui-product-pass.md's heat rule: heat means
             happening/do, and Send is the do). Token-driven (`--btn-primary-*`, index.css): solid

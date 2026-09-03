@@ -242,35 +242,25 @@ function SidebarRow({ summary, active, status, nowMs, onSwitch, onClose }: Sideb
     >
       <button type="button" onClick={onSwitch} aria-pressed={active} className="min-w-0 flex-1 px-3.5 py-2.5 text-left">
         {/* Line 1: the session NAME (cwd basename -- the one field that legitimately can be long,
-            so the one field that truncates) and its model chip. */}
-        <span className="flex items-baseline gap-2">
-          {/* 13px, so `--text-muted` is above the size this row's own contrast note fences off
-              (see line 2 below) -- a closed session's name stays visibly dimmer than a live
-              one's, which is the one place on this row muted ink still earns its keep. */}
-          <span
-            className={
-              "min-w-0 flex-1 truncate font-body text-[13px] " + (fields.closed ? "text-muted" : active ? "font-semibold text-strong" : "text-body")
-            }
-          >
-            {fields.cwd}
-            {fields.closed ? <span className="font-label text-[11px] text-body"> (closed)</span> : null}
-          </span>
-          {/* The model chip: a quiet mono pill in steel -- WHERE/WHAT, never heat, even on the
-              active row. It sits on the name's line because a session's model is the fact least
-              likely to change, and it yields to the name (`shrink-0` + its own truncation) rather
-              than pushing the ledger figures below onto a third line. */}
-          <span
-            data-session-model={fields.model}
-            className="max-w-[40%] shrink-0 truncate rounded-chip border border-rule px-1.5 py-px font-label text-[10px] text-steel"
-          >
-            {fields.model}
-          </span>
+            so the one field that truncates) alone -- U-fixup item 4: it used to share this line
+            with the model chip, capped at `max-w-[40%]` of the row's own ~204px content width at
+            the plan's 232px column, which clipped a perfectly ordinary model name down to
+            "scripted-d…". Full width fixes the name's own truncation range too, which is a
+            second, unrelated improvement from the same change. */}
+        <span
+          className={
+            "block min-w-0 truncate font-body text-[13px] " + (fields.closed ? "text-muted" : active ? "font-semibold text-strong" : "text-body")
+          }
+        >
+          {fields.cwd}
+          {fields.closed ? <span className="font-label text-[11px] text-body"> (closed)</span> : null}
         </span>
         {/* Line 2: the LEDGER line. `seq a-b` leads, in mono steel (the plan: seq numbers are
             steel), because the span is what makes this a ledger rather than a list of names --
             it says how much log this session actually IS. The turn count follows, and the model
             age closes the line at the right edge. Together with line 1 this is the plan's own
-            row anatomy ("name, `seq 0-1,204`, turn count, model chip") in two lines rather than
+            row anatomy ("name, `seq 0-1,204`, turn count, model chip") spread over three lines
+            (U-fixup item 4 moved the model chip below this one, its own doc has why) rather than
             one unreadable one.
             `tnum` so the figures line up column-wise down the rail.
             INK: `--text-body`, not `--text-muted`, at these sizes -- U3's contrast finding is
@@ -297,6 +287,19 @@ function SidebarRow({ summary, active, status, nowMs, onSwitch, onClose }: Sideb
             </span>
           </span>
           <span className="shrink-0 whitespace-nowrap text-body">{fields.relativeTime}</span>
+        </span>
+        {/* Line 3: the model chip, on its own row (U-fixup item 4) -- a quiet mono pill in steel
+            -- WHERE/WHAT, never heat, even on the active row -- now given the row's FULL content
+            width instead of the `max-w-[40%]` share of line 1 it used to fight the session name
+            for, which is what was clipping a normal model name down to "scripted-d…" at the
+            plan's 232px column. `w-fit` keeps the chip sized to its own text rather than
+            stretching a short name's border across the row; `truncate` stays as a defensive cap
+            for a pathological model name, not the ordinary case anymore. */}
+        <span
+          data-session-model={fields.model}
+          className="mt-1 block w-fit max-w-full truncate rounded-chip border border-rule px-1.5 py-px font-label text-[10px] text-steel"
+        >
+          {fields.model}
         </span>
         {fields.parentShortId !== null ? (
           <span className="mt-0.5 block truncate font-label text-[10px] text-steel">child of {fields.parentShortId}</span>

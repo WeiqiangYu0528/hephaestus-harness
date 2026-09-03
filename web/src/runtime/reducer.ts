@@ -210,6 +210,20 @@ export interface AppState {
    * too: a `null` here must always agree with there being no `pending` echo still waiting on a
    * queued (as opposed to in-flight) submit. */
   readonly queuedSubmit: string | null;
+  /** UI fix-up (2026-09-03, items 1+2 of the same batch, one root cause): the ONE draft a
+   * `submit_turn` arrived with before it was safe to act on it -- either `entry.kind` was not
+   * yet `"ready"` (no session known at all: item 2's defect, a submit silently swallowed while
+   * the entry sequence was still in flight, with nothing ever retrying it), or it WAS `"ready"`
+   * but this client's own subscription had not yet delivered the backlog that existed at the
+   * moment the session became known -- the session's own opening `Preamble`/`session_start` row
+   * foremost among it (item 1's defect: {@link ChatLog.pushPendingEcho} appends at the log's
+   * TAIL unconditionally, so an echo pushed into that window lands ahead of a `session_start`
+   * that has not arrived yet, even though it happened first on the server). `null` whenever
+   * nothing is deferred. UNLIKE {@link queuedSubmit}, no echo is pushed at queue time -- pushing
+   * one here is exactly the bug being fixed, since the chat log has nowhere safe to put it yet
+   * ({@link sessionCaughtUpToReady}'s own doc). {@link flushQueuedBeforeReady} is the one place
+   * that both pushes the (now-safe) echo and clears this field. */
+  readonly queuedBeforeReady: string | null;
   /** `App::steers_in_flight` (`app.rs:982`): the text of every `turn/steer` sent whose CONTROL
    * reply has not yet landed, oldest first -- a control reply carries no correlation to which
    * text it was answering, so this is what lets a rejected steer fail the RIGHT pending echo
@@ -718,6 +732,7 @@ export function initialState(): AppState {
     turnRunning: false,
     turnRunningSince: null,
     queuedSubmit: null,
+    queuedBeforeReady: null,
     steersInFlight: [],
     sessions: [],
     pendingIntent: null,
@@ -752,7 +767,7 @@ function textContent(text: string): ContentBlock[] {
 }
 
 /** `textContent` plus `attachment` (gui.md §8 item 7, batch G2), if one is staged: the shape an
- * ORDINARY `turn/submit` sends (`submit_turn`'s branch 4, the only caller). The image block
+ * ORDINARY `turn/submit` sends (`submit_turn`'s branch 4). The image block
  * echoes `attachment`'s own hash/mime/width/height back verbatim -- these are ALREADY the
  * server's own `blob_stored` values (Ruling B4), never re-measured here. A mid-turn steer or a
  * queued line still calls bare `textContent` instead: this batch's scope decision, not a
@@ -819,6 +834,7 @@ function installSessionForSwitch(state: AppState, summary: SessionSummary, model
     entry: { kind: "ready", models, summary },
     turn: "idle",
     queuedSubmit: null,
+    queuedBeforeReady: null,
     chat: new ChatLog(),
     seqHigh: null,
     steersInFlight: [],
@@ -886,6 +902,57 @@ function entrySequenceInFlight(entry: EntryState): boolean {
  * that is not a submit. */
 function isOrdinarySlotBusy(state: Pick<AppState, "turn" | "pendingIntent" | "entry">): boolean {
   return state.turn === "running" || state.pendingIntent !== null || entrySequenceInFlight(state.entry);
+}
+
+/** UI fix-up (2026-09-03, items 1+2): whether it is actually safe to append a NEW
+ * client-authored item at the chat log's tail -- `entry.kind === "ready"` names a SESSION, but
+ * says nothing about whether THIS client has finished receiving the backlog that already
+ * existed when that session became known. `SessionSummary.next_seq` ("the `Seq` the next
+ * append will mint") is read off `entry.summary` at the moment `entry` became ready either
+ * way -- `runtime/entry.ts`'s own cold-start sequence sets it from the `session_created`/
+ * `session_resumed` reply that immediately preceded the `stream/subscribe` that made it ready,
+ * and `advanceIntent`'s switch/new/resume chain (`installSessionForSwitch`) sets it from that
+ * SAME reply a step earlier still (before `stream/subscribe` is even sent) -- so both paths are
+ * covered by the identical check, with no need to fix either's own "ready" timing: an event
+ * with `seq >= next_seq` did not exist yet when the session became known, so this client is
+ * caught up with everything that DID exist once its own `seqHigh` (Task 16's watermark, mirrored
+ * onto `AppState` by the `stream_event` case) reaches `next_seq - 1`.
+ *
+ * A brand new session's own `Preamble` (the transcript's `session_start` row) is always seq 0,
+ * so `next_seq` is always at least 1 by the time any client can observe the session at all --
+ * catching up therefore always means seeing AT LEAST that one event first, which is exactly
+ * what keeps a fresh local echo from ever landing ahead of it (item 1's own defect). Monotonic
+ * once true (`seqHigh` only ever grows), so there is nothing to cache: reading `next_seq` fresh
+ * off `entry.summary` each call is exactly as correct as capturing a target once. */
+function sessionCaughtUpToReady(state: Pick<AppState, "entry" | "seqHigh">): boolean {
+  return state.entry.kind === "ready" && (state.seqHigh ?? -1) >= state.entry.summary.next_seq - 1;
+}
+
+/** UI fix-up (2026-09-03): sends the ONE draft a `submit_turn` deferred into
+ * {@link AppState.queuedBeforeReady} because it was not yet safe to act on, the instant it
+ * becomes safe -- mirrors `submit_turn`'s own ordinary-submit branch (push the pending echo,
+ * fire `turn/submit`, occupy the slot) rather than duplicating a second copy of that shape.
+ * A no-op (returning the two fields unchanged) when nothing is queued or {@link
+ * sessionCaughtUpToReady} still reads `false` -- callers pass this straight through into their
+ * own return value either way, so a still-not-safe call costs nothing beyond reading two
+ * fields. Mutates `state.chat` in place on the safe path, exactly like every other branch in
+ * this file that pushes an echo. */
+function flushQueuedBeforeReady(state: AppState): [Pick<AppState, "queuedBeforeReady" | "turn">, Effect[]] {
+  if (state.queuedBeforeReady === null || !sessionCaughtUpToReady(state) || state.entry.kind !== "ready") {
+    return [{ queuedBeforeReady: state.queuedBeforeReady, turn: state.turn }, []];
+  }
+  const text = state.queuedBeforeReady;
+  const session = state.entry.summary.id;
+  state.chat.pushPendingEcho(text);
+  return [
+    { queuedBeforeReady: null, turn: "running" },
+    // Bare `textContent`, not `contentBlocksFor`: a draft deferred here was typed before any
+    // session existed, long before `pendingAttachment` could have been staged against one
+    // (`AppState.pendingAttachment`'s own doc -- `blob/put` needs a session to attach to), the
+    // same "no attachment" shape a mid-turn steer or `queuedSubmit`'s own queued line already
+    // uses for the identical reason.
+    requestEffects([{ method: "turn/submit", params: { session, content: textContent(text) } }]),
+  ];
 }
 
 /** `App::switch_session` (`app.rs:819-840`) and `App::create_session_chain`
@@ -1359,6 +1426,15 @@ function applyTransportLoss(state: AppState): AppState {
       text: "the connection dropped before that skill invocation could be sent — try again once reconnected",
     });
   }
+  // UI fix-up (2026-09-03): {@link AppState.queuedBeforeReady} has no pending echo of its own
+  // either, the identical reason `queuedSkillSubmit` just above needs its own notice -- the
+  // whole point of deferring it was that nothing was on screen for it yet.
+  if (state.queuedBeforeReady !== null) {
+    state.chat.push({
+      kind: "warning",
+      text: "the connection dropped before the session was ready — your message was not sent; try again once reconnected",
+    });
+  }
 
   // A `turn/diff` fetch mid-flight cannot complete either. Unlike `no_snapshot` (a resolved,
   // permanent answer -- `advanceTurnDiff`'s own doc), a `loading` entry is NOT resolved, so it
@@ -1376,6 +1452,7 @@ function applyTransportLoss(state: AppState): AppState {
     ...state,
     turn: "idle",
     queuedSubmit: null,
+    queuedBeforeReady: null,
     approvals: [],
     pendingIntent: null,
     queuedSkillSubmit: null,
@@ -1558,7 +1635,14 @@ export function update(state: AppState, event: AppEvent): [AppState, Effect[]] {
           sessions = sortedSessions(upsertSession(state.sessions, response.summary));
         }
       }
-      return [{ ...applied, entry: entryState, sessions }, requestEffects(requests)];
+      const afterEntry: AppState = { ...applied, entry: entryState, sessions };
+      // UI fix-up (2026-09-03): covers the (rare in practice, but not provably impossible) case
+      // where this reply is what flips `entry.kind` to `"ready"` and this client is ALREADY
+      // caught up the instant it does -- {@link flushQueuedBeforeReady} is a no-op otherwise, so
+      // this costs nothing on the ordinary path where catching up still needs the backlog's own
+      // `stream_event`s (`stream_event`'s own call to the same function, below).
+      const [flushed, flushEffects] = flushQueuedBeforeReady(afterEntry);
+      return [{ ...afterEntry, ...flushed }, [...requestEffects(requests), ...flushEffects]];
     }
 
     case "stream_event": {
@@ -1740,15 +1824,24 @@ export function update(state: AppState, event: AppEvent): [AppState, Effect[]] {
       ) {
         todos = body.journal.todos;
       }
+      // UI fix-up (2026-09-03, item 1): THE common flush site -- `seqHigh` (just computed above)
+      // is exactly what {@link sessionCaughtUpToReady} reads, so the event that finally closes
+      // the gap (ordinarily this session's own `Preamble`, seq 0, the very first event any
+      // client ever sees for it) is what fires a draft deferred by `submit_turn`'s own
+      // ready-but-not-caught-up branch. `chat.pushEvent(event.event)` above already applied
+      // THIS event to the log first, so a flush firing here always lands the echo AFTER it --
+      // never in the same tick as, let alone ahead of, the row that made it safe.
+      const [flushed, flushEffects] = flushQueuedBeforeReady({ ...state, seqHigh, turn, queuedBeforeReady: state.queuedBeforeReady });
       return [
         {
           ...state,
           approvals,
           seqHigh,
-          turn,
+          turn: flushed.turn,
           turnRunning,
           turnRunningSince,
           queuedSubmit,
+          queuedBeforeReady: flushed.queuedBeforeReady,
           lastTurnEndReason,
           tokens,
           latestTokens,
@@ -1757,7 +1850,7 @@ export function update(state: AppState, event: AppEvent): [AppState, Effect[]] {
           pendingIntent,
           appliedCount: state.appliedCount + 1,
         },
-        drainEffects,
+        [...drainEffects, ...flushEffects],
       ];
     }
 
@@ -1794,18 +1887,52 @@ export function update(state: AppState, event: AppEvent): [AppState, Effect[]] {
         // comment here ("the composer should not be visible either") assumed -- it now has to
         // decide honestly rather than stay silent. `entryNoticeFor` already renders exactly one
         // sentence for each of the three TERMINAL entry states (`no_workspace`/`no_provider`/
-        // `failed`) and `null` for every in-flight one (`idle`/`awaiting_*`) -- so this reuses
-        // that SAME sentence verbatim (never a second, freshly-invented wording for the same
-        // missing fact, Global Constraint 10) as a `notice` chat item when there is one, and
-        // stays the prior silent no-op when there is not (an in-flight state has a session
-        // arriving imminently, which is not this ruling's concern). No `pushPendingEcho` runs
-        // either way, so `ui/Composer.tsx`'s own accept/refuse signal
-        // (`state.chat.tailIsPendingEcho`) reports a refusal and the typed draft survives.
+        // `failed`) -- these never become ready, so there is nothing to defer TOWARD, and this
+        // reuses that SAME sentence verbatim (never a second, freshly-invented wording for the
+        // same missing fact, Global Constraint 10) as a `notice` chat item. No `pushPendingEcho`
+        // runs, so `ui/Composer.tsx`'s own accept/refuse signal (`state.chat.tailIsPendingEcho`)
+        // reports a refusal and the typed draft survives.
         const notice = entryNoticeFor(state.entry);
         if (notice !== null) {
           state.chat.push({ kind: "notice", text: notice.sentence });
+          return [applied, []];
         }
-        return [applied, []]; // no session yet -- nothing to send.
+        // UI fix-up (2026-09-03, item 2): an IN-FLIGHT entry state (`idle`/`awaiting_*`) DOES
+        // have a session arriving imminently -- the old behavior here was a silent no-op that
+        // dropped the keystroke forever the instant the entry sequence had not finished a fresh
+        // daemon's first few round trips yet (the failing `screenshots.spec.ts` case this batch
+        // fixes: composer filled and Enter pressed the moment `data-conn` reads "connected",
+        // well before `data-session-status` leaves "none"). Deferred into
+        // {@link AppState.queuedBeforeReady} instead, exactly like branch 3's `queuedSubmit`
+        // below queues a line that arrived while the slot was busy -- {@link
+        // flushQueuedBeforeReady} sends it the instant it is finally safe to (see that
+        // function's own doc for what "safe" means here). No echo yet: unlike `queuedSubmit`,
+        // there is no session to hang a chat item off of at all.
+        if (state.queuedBeforeReady === null) {
+          return [{ ...applied, queuedBeforeReady: event.text }, []];
+        }
+        state.chat.push({
+          kind: "notice",
+          text: "a line is already queued — the session is still starting",
+        });
+        return [applied, []];
+      }
+      // UI fix-up (2026-09-03, item 1): `entry.kind === "ready"` names a session, but says
+      // nothing about whether THIS client has finished receiving the backlog that already
+      // existed when it became known -- including the session's own opening `Preamble`
+      // (`session_start`'s own row). Submitting into that window is exactly how a local echo
+      // ends up ahead of `session_start` in the transcript ({@link sessionCaughtUpToReady}'s own
+      // doc): deferred into the SAME queue as the "not ready at all" case just above, for the
+      // identical reason and with the identical "one at a time" notice.
+      if (!sessionCaughtUpToReady(state)) {
+        if (state.queuedBeforeReady === null) {
+          return [{ ...applied, queuedBeforeReady: event.text }, []];
+        }
+        state.chat.push({
+          kind: "notice",
+          text: "a line is already queued — the session is still starting",
+        });
+        return [applied, []];
       }
       const session = state.entry.summary.id;
 

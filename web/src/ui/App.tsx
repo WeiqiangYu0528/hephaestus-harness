@@ -387,7 +387,14 @@ export function App({ store }: AppProps): ReactElement {
     const parsed = resolveSlashLine(text, BUILTIN_SLASH_VERBS, knownSkills);
     if (parsed.kind === "not_a_command") {
       store.dispatch({ type: "submit_turn", text });
-      return state.chat.tailIsPendingEcho(text);
+      // UI fix-up (2026-09-03, items 1+2): a submit deferred into `queuedBeforeReady` (the
+      // session not ready yet, or ready but not yet caught up to its own backlog) pushes no
+      // pending echo -- `tailIsPendingEcho` alone would read this as refused and leave the
+      // draft sitting in the box even though the line WAS accepted, just not sendable yet. This
+      // reads the reducer's own fresh decision (`store.getSnapshot()`, not the stale `state`
+      // this closure captured before the dispatch above) rather than adding a second signal
+      // `ui/Composer.tsx` would have to know about.
+      return state.chat.tailIsPendingEcho(text) || store.getSnapshot().queuedBeforeReady === text;
     }
     dispatchCommand(parsed, store, (panel) => setActivePanel(panel));
     return true;

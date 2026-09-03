@@ -7,6 +7,7 @@
 import type { ReactElement } from "react";
 
 import { NOT_PORTED, PORTED } from "../notported/tables";
+import { SLASH_HELP } from "./slashHelp";
 
 export interface Shortcut {
   readonly keys: string;
@@ -85,7 +86,7 @@ export function ShortcutSheet({ onClose }: ShortcutSheetProps): ReactElement {
             <dt>
               <kbd className="rounded-chip bg-surface-well px-1.5 py-0.5 font-label text-xs text-body">{s.keys}</kbd>
             </dt>
-            <dd className="font-body text-muted">{s.does}</dd>
+            <dd className="min-w-0 font-body break-words text-muted">{s.does}</dd>
           </div>
         ))}
       </dl>
@@ -94,22 +95,44 @@ export function ShortcutSheet({ onClose }: ShortcutSheetProps): ReactElement {
           the sheet's one display-face heading is the title above. */}
       <section aria-label="ported from the TUI" className="mt-5 border-t border-rule pt-3">
         <h2 className="mb-2 font-label text-xs tracking-[0.07em] text-body uppercase">ported from the TUI</h2>
-        <dl data-testid="ported-table" className="grid grid-cols-[auto_1fr] gap-x-3 gap-y-1 text-sm">
-          {sortedTableEntries(PORTED).map(([affordance, webForm]) => (
-            <div key={affordance} className="contents">
-              <dt className="font-body text-body">{affordance}</dt>
-              <dd className="font-body text-good">{webForm}</dd>
-            </div>
-          ))}
+        {/* U-fixup item 5: STACKED rows (label, then value on its own line), not the two-column
+            grid this used before -- that grid's `auto` label column sizes to the WIDEST label
+            across every row it shares (CSS Grid tracks one column's width across the whole
+            grid), and this table's own longest labels (`behavior:capability-gating-both-
+            directions`, `key:overlay-enter-switch`, …) squeezed every row's value column down to
+            a sliver, clipping "compact the context now" into a near-vertical ribbon even after
+            wrapping was turned on. Stacking gives every value the sheet's FULL content width
+            regardless of its own label's length -- the actual fix for "the sheet's content must
+            wrap inside its width," not merely `break-words` layered onto a column too narrow to
+            use it. */}
+        <dl data-testid="ported-table" className="flex flex-col gap-y-2 text-sm">
+          {sortedTableEntries(PORTED).map(([affordance, webForm]) => {
+            // `PORTED`'s own value is the parity proof's prose -- spec citations, backticked
+            // wire method names, why a row moved between tables -- fine for `tables.ts`'s own
+            // reader, but not for a human here looking for what a command DOES. `SLASH_HELP`
+            // (`./slashHelp.ts`) carries that one plain sentence for every slash verb; every
+            // OTHER row (`key:*`/`behavior:*`, which has no plain-English verb of its own to
+            // summarize) keeps rendering `PORTED`'s own value, unchanged, in the parity
+            // register (`text-good`) it always has.
+            const help = Object.prototype.hasOwnProperty.call(SLASH_HELP, affordance)
+              ? SLASH_HELP[affordance as keyof typeof SLASH_HELP]
+              : null;
+            return (
+              <div key={affordance}>
+                <dt className="font-label text-xs text-body">{affordance}</dt>
+                <dd className={"break-words " + (help !== null ? "text-body" : "text-good")}>{help ?? webForm}</dd>
+              </div>
+            );
+          })}
         </dl>
       </section>
       <section aria-label="not ported from the TUI" className="mt-4 border-t border-rule pt-3">
         <h2 className="mb-2 font-label text-xs tracking-[0.07em] text-body uppercase">not ported</h2>
-        <dl data-testid="not-ported-table" className="grid grid-cols-[auto_1fr] gap-x-3 gap-y-1 text-sm">
+        <dl data-testid="not-ported-table" className="flex flex-col gap-y-2 text-sm">
           {sortedTableEntries(NOT_PORTED).map(([affordance, reason]) => (
-            <div key={affordance} className="contents">
-              <dt className="font-body text-body">{affordance}</dt>
-              <dd className="font-body text-muted">{reason}</dd>
+            <div key={affordance}>
+              <dt className="font-label text-xs text-body">{affordance}</dt>
+              <dd className="break-words text-muted">{reason}</dd>
             </div>
           ))}
         </dl>

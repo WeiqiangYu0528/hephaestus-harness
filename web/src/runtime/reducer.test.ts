@@ -257,11 +257,127 @@ describe("update", () => {
       ]);
     });
 
-    it("a non-terminal in-flight entry state (e.g. awaiting_models) stays a silent no-op -- unaffected by this ruling", () => {
+    // UI fix-up (2026-09-03, item 2): superseded -- a non-terminal in-flight entry state used
+    // to be a silent no-op that dropped the keystroke forever (the failing `screenshots.spec.ts`
+    // case this batch fixes: the composer accepted "keep working forever" the instant
+    // `data-conn` read "connected", well before `data-session-status` left "none", and the
+    // message simply vanished). It now defers the ONE draft into `queuedBeforeReady` instead --
+    // no wire effect yet, no echo yet (there is no session to hang one off), but nothing is
+    // lost. See the "a submit that arrives before the session is ready" describe block below
+    // for the full deferred-then-flushed round trip, shared with item 1.
+    it("a non-terminal in-flight entry state (e.g. awaiting_models) queues the draft rather than dropping it", () => {
       const state: AppState = { ...readyState(), entry: { kind: "awaiting_models" } };
       const [after, effects] = update(state, { type: "submit_turn", text: "hello" });
       expect(effects).toEqual([]);
       expect(after.chat.items()).toEqual([]);
+      expect(after.queuedBeforeReady).toBe("hello");
+    });
+
+    it("a second submit while one is already queued before-ready is refused with a visible notice, not silently dropped or double-queued", () => {
+      const state: AppState = { ...readyState(), entry: { kind: "awaiting_models" }, queuedBeforeReady: "first" };
+      const [after, effects] = update(state, { type: "submit_turn", text: "second" });
+      expect(effects).toEqual([]);
+      expect(after.queuedBeforeReady).toBe("first"); // unchanged -- the second never overwrites it.
+      expect(after.chat.items()).toEqual([
+        { kind: "notice", text: "a line is already queued — the session is still starting" },
+      ]);
+    });
+  });
+
+  // UI fix-up (2026-09-03, items 1+2, one root cause): a `submit_turn` that arrives before this
+  // client's own subscription has finished delivering the backlog that existed when the session
+  // became known -- most concretely, before the session's own opening `Preamble` (the
+  // transcript's `session_start` row) has landed -- must neither be dropped (item 2) nor push a
+  // local echo that lands AHEAD of that row (item 1, the ordering defect in
+  // `test-results/design/02-tool-card.png`: the local echo used to be pushed straight onto the
+  // chat log's tail regardless of what had or had not arrived yet). Both share the exact same
+  // fix: defer into `queuedBeforeReady`, with no echo, until `sessionCaughtUpToReady` reads
+  // `true`, then flush -- exercised here end to end, entry transition through to the
+  // `stream_event` that finally makes it safe.
+  describe("a submit that arrives before the session is ready (item 1's ordering fix, item 2's drop fix)", () => {
+    it("submit_turn while entry is ready but this client has not yet caught up to the session's own backlog defers, with no echo", () => {
+      // `next_seq: 1` (unlike `readyState()`'s own `next_seq: 0` fixture): one event -- the
+      // session's own `Preamble` -- already exists server-side, but `seqHigh` is still `null`,
+      // so this client has not seen it yet.
+      const notCaughtUp: AppState = {
+        ...readyState(),
+        entry: { kind: "ready", models: [], summary: summary({ next_seq: 1 as never }) },
+      };
+      const [after, effects] = update(notCaughtUp, { type: "submit_turn", text: "run the command" });
+      expect(effects).toEqual([]);
+      expect(after.queuedBeforeReady).toBe("run the command");
+      // THE PIN: no pending echo lands on the tail -- that is exactly how it would have jumped
+      // ahead of `session_start` once the Preamble event finally arrived.
+      expect(after.chat.items()).toEqual([]);
+      expect(after.turn).toBe("idle");
+    });
+
+    it("session_start precedes the first user message after a submit + confirmation -- the deferred draft flushes once its own Preamble event lands, never before", () => {
+      const notCaughtUp: AppState = {
+        ...readyState(),
+        entry: { kind: "ready", models: [], summary: summary({ next_seq: 1 as never }) },
+      };
+      const [queued] = update(notCaughtUp, { type: "submit_turn", text: "run the command" });
+      expect(queued.chat.items()).toEqual([]); // still nothing on screen -- see the test above.
+
+      // The Preamble event this client was actually waiting for now arrives.
+      const [flushed, effects] = update(queued, { type: "stream_event", event: preambleEvent(0) });
+
+      // THE PIN (this task's own headline assertion): `session_start` -- projected from the
+      // Preamble that just arrived -- is item 0; the deferred draft's own pending echo -- pushed
+      // by THIS SAME reducer call, only after `chat.pushEvent` folded the Preamble in -- is item
+      // 1. Never the other order.
+      expect(flushed.chat.items()).toEqual([
+        { kind: "session_start", tools: 0, seq: 0 },
+        { kind: "user", text: "run the command", echo: "pending", images: [] },
+      ]);
+      expect(flushed.queuedBeforeReady).toBeNull();
+      expect(flushed.turn).toBe("running");
+      expect(effects).toEqual([
+        {
+          type: "send_request",
+          body: { method: "turn/submit", params: { session: sessionId("s1"), content: [{ type: "text", text: "run the command" }] } },
+        },
+      ]);
+
+      // The server's own confirming `UserMessage` reconciles the echo IN PLACE -- it does not
+      // become a second row, and `session_start` still precedes it.
+      const confirmEvent: Event = {
+        seq: 1 as never,
+        session: sessionId("s1"),
+        at: 0 as never,
+        body: {
+          surface: {
+            type: "user_message",
+            step: 0 as never,
+            slot: 0,
+            origin: "human",
+            content: [{ type: "text", text: "run the command" }],
+          },
+        },
+      };
+      const [confirmed] = update(flushed, { type: "stream_event", event: confirmEvent });
+      expect(confirmed.chat.items()).toEqual([
+        { kind: "session_start", tools: 0, seq: 0 },
+        { kind: "user", text: "run the command", echo: "confirmed", images: [], seq: 1 },
+      ]);
+    });
+
+    it("a transport drop clears a deferred draft with a visible notice, rather than silently forgetting it or sending it late", () => {
+      const notCaughtUp: AppState = {
+        ...readyState(),
+        entry: { kind: "ready", models: [], summary: summary({ next_seq: 1 as never }) },
+        queuedBeforeReady: "run the command",
+        connection: { type: "connected" },
+      };
+      const [after] = update(notCaughtUp, { type: "connection_status", status: { type: "connecting" } });
+      expect(after.queuedBeforeReady).toBeNull();
+      expect(after.chat.items()).toEqual([
+        {
+          kind: "warning",
+          text: "the connection dropped before the session was ready — your message was not sent; try again once reconnected",
+        },
+      ]);
     });
   });
 

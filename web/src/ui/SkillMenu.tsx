@@ -10,6 +10,7 @@
 import type { ReactElement } from "react";
 
 import { PORTED } from "../notported/tables";
+import { SLASH_HELP } from "./slashHelp";
 import type { SkillsCatalog } from "../runtime/store";
 
 /** One row of the menu: a built-in slash command (name + `PORTED`'s own description, rendered on
@@ -24,15 +25,20 @@ export type SkillMenuEntry =
 /** The built-in commands this menu offers, one row per `PORTED` slash-command key EXCEPT
  * `/skill` itself -- that form takes a required name no bare pick can supply, and the menu's own
  * skill ROWS are exactly that escape hatch's usual reason to exist (`/skill status` for a skill
- * literally named `status`, `resolveSlashLine`'s own doc). Sourced from `PORTED`
- * (`notported/tables.ts`) rather than a second, hand-typed list, so a future slash command that
- * lands in `PORTED` appears here automatically instead of needing a second edit -- the same
- * "one array, not a hand-typed union kept in sync by discipline" reasoning
- * `notported/affordances.ts`'s own header doc states for `ALL_TUI_AFFORDANCES`. */
+ * literally named `status`, `resolveSlashLine`'s own doc). The KEYS are still sourced from
+ * `PORTED` (`notported/tables.ts`) rather than a second, hand-typed list, so a future slash
+ * command that lands in `PORTED` appears here automatically instead of needing a second edit --
+ * the same "one array, not a hand-typed union kept in sync by discipline" reasoning
+ * `notported/affordances.ts`'s own header doc states for `ALL_TUI_AFFORDANCES`. The
+ * DESCRIPTION, though, is `SLASH_HELP`'s plain sentence (U-fixup item 5), not `PORTED`'s own
+ * value -- this menu is a human surface exactly like `ui/ShortcutSheet.tsx`'s "ported from the
+ * TUI" section, which reads from the same record for the identical reason (that file's own
+ * doc). `SLASH_HELP` is a TOTAL record over every `PORTED` slash verb, so this lookup can never
+ * silently fall back to nothing for a row this function actually emits. */
 function builtinMenuEntries(): readonly SkillMenuEntry[] {
-  return Object.entries(PORTED)
-    .filter(([affordance]) => affordance.startsWith("/") && affordance !== "/skill")
-    .map(([affordance, description]) => ({ kind: "builtin" as const, command: affordance.slice(1), description }));
+  return Object.keys(PORTED)
+    .filter((affordance): affordance is keyof typeof SLASH_HELP => affordance.startsWith("/") && affordance !== "/skill")
+    .map((affordance) => ({ kind: "builtin" as const, command: affordance.slice(1), description: SLASH_HELP[affordance] }));
 }
 
 /** The full, unfiltered row list -- builtins first, then every LISTED skill, then every SKIPPED
