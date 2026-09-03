@@ -1737,7 +1737,11 @@ listener, real SQLite file, real approval gate, real turn loop.
   tests, where frames can be delivered one at a time. An assertion about a paint count would have
   been a test of the scheduler, not of the client.
 - **Flow 5 — landed weakened, and the weakening is a recorded decision.** No `--plan` daemon can
-  advertise `v1_without_loop`, and there is deliberately no injection hook that would let a test
+  advertise `v1_without_loop` — still true (amended 2026-09-04, server-collapse-plan.md Task 2:
+  now true of every daemon, not only `--plan`, since no `Server` constructor produces
+  `v1_without_loop` any more; `--echo` advertises it by an explicit
+  `set_capabilities(v1_without_loop())` call rather than by construction) — and there is
+  deliberately no injection hook that would let a test
   push an `approval/request` a real server would never send. The e2e proves what it *can* prove
   on the wire — an echo-mode session shows no takeover, `data-approval` stays `none`, no Stop
   button, and no control frame is ever sent — and Constraint 2's actual inbound gate, including

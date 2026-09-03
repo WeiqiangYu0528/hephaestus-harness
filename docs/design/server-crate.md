@@ -551,9 +551,22 @@ pub enum Capability {
 
 impl Capabilities {
     pub fn v1_without_loop() -> Self;
+    pub fn v1_with_controls() -> Self;
     pub fn serves(&self, cap: Capability) -> bool;
 }
 ```
+
+*(`v1_with_controls` named explicitly here, and `v1_without_loop` re-labeled — amended
+2026-09-04, server-collapse-plan.md Task 2: every `Server` constructor (`new`,
+`with_ingredients`, and the now-deleted `with_controls` folded into both) produces
+`v1_with_controls`; `not_yet_served` is empty by construction, §6.4.6. `v1_without_loop` is
+unchanged as a value — `served` = `{Sessions, Append, EventStream, Projection, TurnExecution}`,
+`not_yet_served` = `{Steering, Approvals}` — but no constructor produces it any more: it
+survives only as a peer/fixture shape, hand-built afterward via the `Server::set_capabilities`
+test seam. `scripted_daemon --echo` is the one production build that still advertises it,
+explicitly rather than by construction; the rest of its 36 call sites across 5 crates are
+client-side fixtures in `tui`/`cli`/`protocol` testing behaviour against a peer that does not
+serve `Steering`/`Approvals`.)*
 
 *(`Export` removed 2026-08-23: gateway-crate.md §9 takes `log/export` out of the protocol
 outright — not narrowed to `not_yet_served`, REMOVED, the first deletion `PROTOCOL_VERSION`'s
@@ -1316,8 +1329,30 @@ supplies `ChannelApprover` (in `server::controls`), which on `request(prompt)`:
    window** (reports/codex.md §3) — that constant times out a *model* reviewer, not a human;
    a person who steps away mid-session would come back to a silently denied tool call.
    Timeout returns `ApprovalDecision::TimedOut` — the gate denies, so the fail-safe stance is
-   preserved: **no path ever runs an unapproved call**, and `DenyingApprover` remains the
-   default for any `Server` without a live inbox (§6.4.6).
+   preserved: **no path ever runs an unapproved call**, and the ingredients-built approver
+   (`DenyingApprover` unless a real one is configured) remains the fallback for any `Server`
+   without a live connection (§6.4.6; the fallback guard added just below).
+
+   *Amended 2026-09-04 (server-collapse-plan.md Task 1) — a guard now precedes step 1 above,
+   checked at Ask time rather than at turn start (a connection can attach mid-turn):
+   `ControlInbox::request_approval` first checks whether anyone could possibly hear the
+   broadcast in step 2 at all — no attached `LOCAL` writer AND an idle `Connections`. If so it
+   mints no `ApprovalId`, broadcasts nothing, and returns `fallback.request(prompt)`
+   immediately — `fallback` being the approver `dispatch_submit_turn` built from ingredients
+   before substituting `ChannelApprover` in, no longer discarded the way it was before every
+   `Server` owned a control inbox. The argument: an `ApprovalId` is learnable only through the
+   `approval/request` notification below, which reaches only a subscribed connection, and with
+   none present and no way for one to arrive (a late joiner can only appear as a real
+   `Inbound::Connected` from a transport this server has none of) there is no one to time out
+   waiting for — waiting the full 30 minutes for an answer nobody could hear is fail-*stuck*,
+   not fail-safe. One genuine production behaviour change follows: a controls-bearing daemon
+   whose last connection left mid-turn now denies a subsequent `Ask` instantly via
+   `DenyingApprover` (`SyntheticReason::Denied`) instead of stalling 30 minutes and denying via
+   `ApprovalTimeout` — strictly better, still fail-closed, and the turn was going to abort at
+   the next boundary poll anyway (§6.4.3's disconnect row). Test:
+   `an_ask_with_no_connection_to_ask_falls_back_to_the_built_approver_immediately`
+   (`controls.rs`), which asserts an elapsed-time bound so a regression fails loudly instead of
+   stalling CI for 30 minutes.*
 4. While blocked: a matching `approval/respond` clears the registry, emits
    `Response::ApprovalRecorded { approval }` (new variant), and returns the decision; a
    mismatched id answers `-32007` and keeps waiting; a `turn/steer` is buffered in the inbox
@@ -1396,13 +1431,32 @@ capability the protocol defines, and making one table-driven test vacuous for th
 which is why `every_seam_answers_not_yet_served` (`crates/server/src/dispatch.rs`) asserts the
 emptiness by name rather than leaving a loop that iterates zero times.*
 
-**Which split a `Server` advertises is decided by how it was constructed.** `serve` builds the
-control inbox and constructs the `Server` with it → `v1_with_controls`. A `Server` built bare
-(`Server::new`/`with_ingredients` — every pure-`handle` test, and any embedder that drives
-`handle` without threads) has no inbox, keeps `DenyingApprover` as its served-path approver,
-and honestly advertises `v1_without_loop` exactly as today. This keeps the advertisement true
-build-by-build — the same honesty mechanism as `Enforcement::Unenforced` — and leaves every
-existing capability test green.
+*Amended 2026-09-04 (server-collapse-plan.md Task 2): there is only one construction outcome
+now, so "decided by how it was constructed" — the rest of this subsection's original text,
+below — is retired. Every `Server` — `new`, `with_ingredients`, and the now-deleted
+`with_controls` folded into both (21 call sites rewritten to `with_ingredients`) — owns a
+`ControlInbox` and advertises `Capabilities::v1_with_controls()`. `not_yet_served` is empty by
+construction for every build, not only the controls-bearing one that earned that description
+above.*
+
+**Why the old rule was wrong.** "Bare = no loop" was already false in the tree before this
+change: `crates/gateway/examples/scripted_daemon.rs`'s `--echo` mode and
+`crates/tui/tests/end_to_end.rs`'s `ServerUnder::Echo` both ran a bare-constructed `Server`
+behind a real `serve` and the full §6.4.3 reader/writer thread split — a live inbound channel,
+a live writer thread, a dispatch loop — and still advertised `Steering`/`Approvals`
+`not_yet_served`. So the advertisement was under-claiming, not honest: "bare" never actually
+meant "no loop," only "no `ControlInbox`," and a `ControlInbox` is cheap enough (one
+`mpsc::channel` plus eight small fields, `ControlInbox::new`) that every embedder can afford
+one. The one genuine cost — a live `Ask` blocking `APPROVAL_TIMEOUT` with nobody attached to
+answer it — is removed by `ChannelApprover`'s fallback (§6.4.5a's amendment above) rather than
+by refusing to serve the capability at all.
+
+A caller that still wants to advertise `v1_without_loop` — a deliberately degraded peer, or a
+fixture exercising how a client behaves against one — builds normally and then calls the
+existing test seam `Server::set_capabilities(Capabilities::v1_without_loop())` afterward;
+`scripted_daemon --echo` is the one production example, downgrading explicitly rather than by
+construction. `Capabilities::v1_without_loop()` itself is kept as a value (§5.2): no
+constructor produces it, but it remains a peer/fixture shape.
 
 **Worked example — the `bash date` scenario, replayed under the split** (the exact failure
 that motivated this amendment; client already initialized and subscribed):
@@ -1462,6 +1516,7 @@ table's four rows above:
 | Delta | Why |
 |---|---|
 | `SessionSummary.context_window: Option<u32>` (§5.5) | ctx-window-plan.md Tasks 1-3: the configured context window, exposed so the web client's heat gauge can compute a real budget instead of staying `unknown` forever. `PROTOCOL_VERSION` 17 → 18. Never persisted — derived at response time from the session's stored `model` via `AgentIngredients::context_window` (a new trait method, default body reuses `build`, `LiveIngredients` overrides it with a direct profile lookup). |
+| Every `Server` collapsed onto `Capabilities::v1_with_controls()` (§6.4.6) | server-collapse-plan.md Tasks 1-2, 2026-09-04: `Server::with_controls` deleted, folded into `new`/`with_ingredients` (21 call sites rewritten); `not_yet_served` empty by construction for every build; `ChannelApprover` gains a `fallback: Box<dyn Approver>` so a genuine `Ask` with no connection to hear it denies immediately instead of blocking `APPROVAL_TIMEOUT`. `protocol::PROTOCOL_VERSION` **+0**, `events::SCHEMA_VERSION` **+0**, `server::DB_SCHEMA_VERSION` **+0** — `Capabilities` the struct and `Capability`'s 12 arms are unchanged; only which split a given build advertises (now always the same one) changed. |
 
 Interrupt semantics, restated once for clients: an interrupt is honored at the **next step
 boundary** — a mid-flight provider stream or tool call completes first (`EXEC_TIMEOUT` bounds

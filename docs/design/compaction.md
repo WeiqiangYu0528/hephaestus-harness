@@ -1040,6 +1040,12 @@ walk meaningful against `v1_without_loop` (whose list keeps `Steering` and `Appr
 milestone worth naming: **the controls-bearing build becomes the first in this project's history
 that serves every capability the protocol defines.**
 
+*Amended 2026-09-04 (server-collapse-plan.md Task 2): the premise above — a `v1_without_loop`
+build for the walk to stay meaningful against — expires. Every `Server` now advertises
+`v1_with_controls`, so `every_seam_answers_not_yet_served` was rewritten to hand-build a
+capability set via `Server::set_capabilities` instead of walking a real constructor's split;
+see server-crate.md §6.4.6's own amendment for the replacement text.*
+
 ### 6.4 Idle versus mid-turn, and why `turn/compact` is not a control frame
 
 `turn/compact` is not one of the three control methods (`approval/respond`, `turn/steer`,

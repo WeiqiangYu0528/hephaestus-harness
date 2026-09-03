@@ -705,6 +705,12 @@ Response::TurnDiff {
 > `Capabilities::v1_with_controls` alike, joining `Models` and `Blobs` as the third such
 > capability.
 
+*Amended 2026-09-04 (server-collapse-plan.md Task 2): "both construction splits" now survives
+only because `v1_without_loop` survives as a fixture value — no `Server` constructor produces
+it any more, every one produces `v1_with_controls` (server-crate.md §6.4.6). The claim above
+was never about which constructor you call, only about which capability values `Diffs` sits in;
+it is unaffected by the collapse and stays true for that reason alone.*
+
 The rule server-crate.md §6.4.6 sets is that *what a `Server` serves is decided by how it was
 constructed*, and the axis is the control inbox. `turn/diff` needs no inbox: it reads two object
 ids out of a stored event and shells out. A bare `Server::new` can answer it as honestly as a

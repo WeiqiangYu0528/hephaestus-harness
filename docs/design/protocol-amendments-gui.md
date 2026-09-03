@@ -1558,13 +1558,20 @@ Three concrete uses, all of them pre-creation or presentational:
 
 ## 5. Capability audit
 
-`crates/protocol/src/rpc.rs:201-297` defines nine capabilities and two splits chosen by
-constructor (`v1_without_loop` for a bare `Server::new`/`with_ingredients`, `v1_with_controls`
-for `Server::with_controls`, which is every production build — `cli::server_for`,
-`main.rs:221-227`). The gate is one uniform path, before routing, off `Request::capability()`
-(`dispatch.rs:462-467`).
+`crates/protocol/src/rpc.rs:201-297` defines nine capabilities and two split values,
+`v1_without_loop` and `v1_with_controls`. *(Amended 2026-09-04, server-collapse-plan.md Task
+2: no longer "chosen by constructor" — every constructor (`Server::new`,
+`Server::with_ingredients`, and the now-deleted `Server::with_controls` folded into both)
+produces `v1_with_controls`, which is therefore every production build unconditionally,
+`cli::server_for` (`main.rs:221-227`) included. `v1_without_loop` survives only as a value a
+caller hand-builds afterward via the `Server::set_capabilities` test seam —
+`scripted_daemon --echo` is the one production example.)* The gate is one uniform path, before
+routing, off `Request::capability()` (`dispatch.rs:462-467`).
 
 ### 5.1 Where each new method lands
+
+*(The `v1_without_loop` column below describes the value, not a real build any more —
+amended 2026-09-04, same note as §5's opening paragraph.)*
 
 | New method / push | Capability | `v1_without_loop` | `v1_with_controls` | New? |
 |---|---|---|---|---|

@@ -1069,6 +1069,12 @@ false on landing: compaction lands **two** items before this spec in the endorse
 **both** `v1_without_loop` and `v1_with_controls`. The conflict is live from compaction's landing
 onward, and nothing here may be deferred against a dormancy that no longer exists.)**
 
+*(Amended 2026-09-04, server-collapse-plan.md Task 2: "both" splits survives only because
+`v1_without_loop` survives as a fixture value — no `Server` constructor produces it any more,
+every one produces `v1_with_controls` unconditionally, server-crate.md §6.4.6. The hazard this
+subsection rules on is unaffected — `Capability::Compaction` sits in `served` for both values
+exactly as it did the day this was written.)*
+
 The catalog `UserMessage` sits at step `(0,0)`, at the very front of the transcript — **inside the
 first range any `Shadow::Replace` compaction pass would cover.** Compacting it away silently
 removes the model's knowledge that skills exist, with no error and no notice.

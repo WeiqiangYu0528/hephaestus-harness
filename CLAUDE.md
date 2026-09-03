@@ -239,26 +239,33 @@ threads and N entries in two `BTreeMap`s, never N things running at once, and `h
 `(state, frame) -> Vec<frames>` contract and `SessionStore`'s single-writer property are
 unchanged by it.
 
-Capabilities are advertised at `initialize` as served vs. `not_yet_served`, and **which split
-a `Server` advertises is decided by how it was constructed** (`docs/design/server-crate.md`
-§6.4.6). Every production server (`hephaestus serve`/`repl`/`tui`) is built with the control
-inbox (`Server::with_controls`) and runs under the §6.4 reader/writer thread split: a turn's
-events stream at append time, and `Steering` (mid-turn `turn/steer`/`turn/interrupt`, consumed
-at the step-boundary poll) and `Approvals` (`ChannelApprover` blocks the gate on the client's
-`approval/respond`, 30-minute fail-closed timeout) are **served**. A bare
-`Server::new`/`with_ingredients` — the pure-`handle` testing path — has no inbox, keeps
-`DenyingApprover` as its served-path approver, and honestly still advertises those two
-`not_yet_served`. `Blobs` (`blob/put`/`blob/get`), `Models` (`models/list`), `Diffs`
-(`turn/diff`) and — since 2026-09-02 — `Compaction` (`turn/compact`) are neither of the above:
-all four are served in BOTH capability splits unconditionally, since none depends on the control
-inbox — a blob is content-addressed and session-less, the model roster is asked before any
-session exists, a diff is an ordinary read, and a manual compaction is an ordinary request served
-at a turn boundary. **`Compaction` was the last member of `v1_with_controls().not_yet_served`, so
-serving it empties that list**: the controls-bearing build is now the first in this project's
-history that serves every capability the protocol defines (`v1_without_loop` still holds
-`Steering` and `Approvals`, which is what keeps the table-driven seam test meaningful — the
-emptiness of the other split is asserted by name in `every_seam_answers_not_yet_served` rather
-than left as a loop that iterates zero times).
+Capabilities are advertised at `initialize` as served vs. `not_yet_served`. **Since
+server-collapse-plan.md Task 2 (2026-09-04) every `Server` — `new`, `with_ingredients`, and the
+now-deleted `with_controls` folded into both (21 call sites rewritten) — owns the control inbox
+and advertises `Capabilities::v1_with_controls()`; `not_yet_served` is empty by construction**
+(`docs/design/server-crate.md` §6.4.6). Every server runs under the §6.4 reader/writer thread
+split: a turn's events stream at append time, and `Steering` (mid-turn
+`turn/steer`/`turn/interrupt`, consumed at the step-boundary poll) and `Approvals`
+(`ChannelApprover` blocks the gate on the client's `approval/respond`, 30-minute fail-closed
+timeout) are **served** everywhere. A genuine `Ask` with nobody attached to hear it — no
+control writer and an idle `Connections` — no longer waits out that timeout: `ChannelApprover`
+falls back to the ingredients-built approver (`DenyingApprover` unless a real one is configured)
+and returns its decision immediately, minting no `ApprovalId`. `Blobs` (`blob/put`/`blob/get`),
+`Models` (`models/list`), `Diffs` (`turn/diff`) and — since 2026-09-02 — `Compaction`
+(`turn/compact`) were already served in BOTH of the old capability splits unconditionally, since
+none depended on the control inbox — a blob is content-addressed and session-less, the model
+roster is asked before any session exists, a diff is an ordinary read, and a manual compaction
+is an ordinary request served at a turn boundary; that "served in both" history stands even
+though there is now only one split for a real build to advertise. Because there is only one
+split, the old table-driven proof that `-32000 NotYetServed` (never `-32601`) actually fires
+had nothing left to walk against a real build: `every_seam_answers_not_yet_served` now
+hand-builds a capability set via the `Server::set_capabilities` test seam (`Steering`/
+`Approvals` moved back to `not_yet_served`) and proves the gate against that instead, alongside
+a sibling assertion that a real build's own `initialize` reply carries an empty
+`not_yet_served`. `Capabilities::v1_without_loop` is unchanged as a value but survives only as
+a peer/fixture shape — no constructor produces it any more; `scripted_daemon --echo` is the one
+production build that still advertises it, explicitly via `set_capabilities` rather than by
+construction.
 
 ## Invariants and conventions
 
