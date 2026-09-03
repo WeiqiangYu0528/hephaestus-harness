@@ -38,11 +38,22 @@
 //! `mcp::fingerprint` canonicalizes, hashed with the `sha2` `server` already depends on
 //! (mcp.md §1.3, §6.3) — never the `mcp` crate's job (`fingerprint.rs`'s own doc: "this module
 //! does not hash"). A server-level check (`tool: None`) reads straight off the resolved
-//! [`ServerSpec`] this store was constructed with — no live connection needed. A tool-level
-//! check touches the live [`hephaestus_mcp::pool::Pool`] (the same one [`crate::mcp_ops::
-//! McpAdapter`] wraps — mcp.md §5.1's "one pool per daemon," never a second one spun up just
-//! to check a pin) because a tool's current schema is only known by asking the server, exactly
-//! what running the call is about to do anyway once the gate answers `Allow`.
+//! [`ServerSpec`] this store was constructed with — no live connection needed.
+//!
+//! **A tool-level check (`tool: Some(_)`) never connects either, as of the amendment below —
+//! it did until an adversarial test caught it.** `current_fingerprint`'s own `Some(tool_name)`
+//! arm still exists and still touches the live [`hephaestus_mcp::pool::Pool`] (the same one
+//! [`crate::mcp_ops::McpAdapter`] wraps), but [`McpApprovals::status`]'s tool-level answer no
+//! longer calls it — see [`status_from_entry`](PinStore::status_from_entry)'s own doc for why
+//! and mcp-plan.md's Task 16 finding (`crates/server/tests/mcp.rs`'s own header comment on
+//! `mcp_search_denied_by_policy_never_spawns_the_fixture_process` has the full account): `Policy
+//! ::decide` — which is what calls `status` — runs strictly BEFORE `orchestrator::gate` returns
+//! `Proceed` (mcp-plan.md Global Constraint 9/18, restating core's Global Constraint 18), so a
+//! tool-level `status` call that connected there was a real, un-gated MCP round trip reachable
+//! on a `Deny` path, not merely a redundant one. `current_fingerprint`'s live arm is kept for
+//! [`PinningPolicy::remember`] alone, which runs strictly AFTER an operator's own `AllowAlways`
+//! — a narrower, deliberately un-widened exception, flagged rather than also closed here (this
+//! module's own doc comment on `remember`, and this task's own report).
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -397,6 +408,12 @@ impl PinStore {
     /// fingerprint at all (an unconfigured server, a misconfigured one, or a tool the server
     /// does not currently advertise) — always `Unknown`, never `Pinned`/`Unpinned`, since no
     /// fingerprint exists yet to report either of those about.
+    ///
+    /// **`tool: Some(_)` connects to the live [`Pool`] and is reached from exactly ONE place as
+    /// of this module's amendment: [`PinningPolicy::remember`], strictly after an operator's own
+    /// `AllowAlways`.** [`McpApprovals::status`]/[`Self::status_from_entry`] never call this arm
+    /// — see the module's top doc comment for the finding that made this exception explicit
+    /// rather than implicit.
     fn current_fingerprint(
         &self,
         server: &str,
@@ -441,6 +458,100 @@ impl PinStore {
                     tool_entry.description.as_deref(),
                     &tool_entry.input_schema,
                 ))))
+            }
+        }
+    }
+
+    /// The fingerprint for one tool's CURRENT definition, computed from data the caller ALREADY
+    /// has in hand — never a live call of this method's own. [`Self::observe`] and
+    /// [`Self::fingerprint_from_entry`] are its two callers, over a live `roster` response
+    /// either fetched moments ago inside the caller's own gated `Tool::execute`
+    /// (`fingerprint_from_entry`) or handed in post-turn (`observe`'s own doc on why it takes
+    /// `entry` rather than fetching one itself). A free function, not a method — it touches
+    /// none of `PinStore`'s own fields.
+    fn tool_fingerprint(
+        server: &str,
+        tool_name: &str,
+        description: &str,
+        input_schema: &serde_json::Value,
+    ) -> McpFingerprint {
+        McpFingerprint::new(hex_sha256(&tool_bytes(
+            server,
+            tool_name,
+            Some(description),
+            input_schema,
+        )))
+    }
+
+    /// [`Self::tool_fingerprint`] for `tool_name`, read out of an ALREADY-FETCHED [`ServerEntry`]
+    /// — the shape [`Self::status_from_entry`] needs and never connects to get (this module's
+    /// top doc comment, this task's own finding). `Err(McpApproval::Unknown)` when `entry` does
+    /// not currently advertise `tool_name` at all — the same "nothing to fingerprint" shape
+    /// [`Self::current_fingerprint`]'s own `Err` arms use.
+    fn fingerprint_from_entry(
+        &self,
+        server: &str,
+        tool_name: &str,
+        entry: &ServerEntry,
+    ) -> Result<McpFingerprint, McpApproval> {
+        let tool_entry = entry
+            .tools
+            .iter()
+            .find(|t| t.name == tool_name)
+            .ok_or_else(|| McpApproval::Unknown {
+                detail: format!("MCP server {server:?} advertises no tool named {tool_name:?}"),
+            })?;
+        Ok(Self::tool_fingerprint(
+            server,
+            tool_name,
+            &tool_entry.description,
+            &tool_entry.input_schema,
+        ))
+    }
+
+    /// `true` when the store already holds a pin recorded for `(server, tool)` BY NAME — never a
+    /// freshly recomputed fingerprint, and never a live connection. This is
+    /// [`McpApprovals::status`]'s fallback for a tool-level query with no in-turn [`ServerEntry`]
+    /// to check freshness against: `decide` cannot connect to verify a pin is still fresh
+    /// (mcp-plan.md Global Constraint 9/18), so freshness is instead re-verified LAZILY, the
+    /// next time an `mcp_search` observes this server (`Self::observe`'s own re-ask evidence,
+    /// `JournalEvent::McpServerObserved`), rather than on every single `mcp_call`. **Flagged in
+    /// this task's own report as a candidate mcp.md §6.3 amendment**: that section's "a call
+    /// whose definition has since mutated re-asks" is now precise only up to the server's next
+    /// `mcp_search`, not literally true of every `mcp_call` — the necessary consequence of a
+    /// constraint that forbids `decide` from connecting at all, not a shortcut chosen in
+    /// isolation.
+    fn matches_a_stored_pin(&self, server: &str, tool: &str) -> bool {
+        let records = self.records.lock().expect("pin store mutex poisoned");
+        records
+            .values()
+            .any(|record| record.server == server && record.tool.as_deref() == Some(tool))
+    }
+
+    /// `mcp_call`'s tool-level decision when this turn's own `mcp_search` already rostered
+    /// `server` — [`TurnScopedApprovals`]'s own freshness-checked path, taking the already-
+    /// fetched `entry` rather than calling [`Pool::roster`] itself, exactly the shape
+    /// [`Self::observe`] already uses and for the identical reason (that method's own doc:
+    /// mcp-plan.md Global Constraint 9, "every MCP round trip happens inside a `Tool::execute`").
+    /// `Err`-shaped answers collapse into [`McpApproval::Unknown`] via
+    /// [`Self::fingerprint_from_entry`] when `entry` does not name `tool_name` at all.
+    pub(crate) fn status_from_entry(
+        &self,
+        server: &str,
+        tool_name: &str,
+        entry: &ServerEntry,
+    ) -> McpApproval {
+        let fingerprint = match self.fingerprint_from_entry(server, tool_name, entry) {
+            Ok(fingerprint) => fingerprint,
+            Err(approval) => return approval,
+        };
+        let records = self.records.lock().expect("pin store mutex poisoned");
+        if records.contains_key(&fingerprint) {
+            McpApproval::Pinned
+        } else {
+            McpApproval::Unpinned {
+                summary: self.describe(server, Some(tool_name)),
+                fingerprint,
             }
         }
     }
@@ -503,12 +614,12 @@ impl PinStore {
             .tools
             .iter()
             .map(|tool| {
-                let fingerprint = McpFingerprint::new(hex_sha256(&tool_bytes(
+                let fingerprint = Self::tool_fingerprint(
                     server,
                     &tool.name,
-                    Some(tool.description.as_str()),
+                    &tool.description,
                     &tool.input_schema,
-                )));
+                );
                 McpToolDigest {
                     name: tool.name.clone(),
                     fingerprint,
@@ -548,8 +659,43 @@ impl PinStore {
 }
 
 impl McpApprovals for PinStore {
+    /// `tool: None` (`mcp_search`'s question) is unchanged: `current_fingerprint(server, None)`
+    /// only ever hashes the already-resolved [`ServerSpec`], never connects.
+    ///
+    /// `tool: Some(_)` (`mcp_call`'s question) is the amended half (this module's top doc
+    /// comment, this task's own finding) — **never connects either, and this bare method has no
+    /// per-turn data to check freshness against**, so it answers from exactly two sources, in
+    /// order:
+    ///
+    /// 1. [`Self::matches_a_stored_pin`] — a prior pin already on file for this exact
+    ///    `(server, tool)` name, trusted without recomputing anything (that method's own doc has
+    ///    the argument for why this is the necessary shape, not a shortcut).
+    /// 2. Otherwise `Ask`, off the SERVER-level fingerprint — still zero connection
+    ///    (`current_fingerprint(server, None)`) — because this method has nothing sound to say
+    ///    about the TOOL itself.
+    ///
+    /// [`Self::status_from_entry`] is the freshness-checked THIRD path — reached only through
+    /// [`TurnScopedApprovals`], which has this turn's own captured [`ServerEntry`] to check
+    /// against, never through this bare trait method.
     fn status(&self, server: &str, tool: Option<&str>) -> McpApproval {
-        let fingerprint = match self.current_fingerprint(server, tool) {
+        if let Some(tool_name) = tool {
+            if self.matches_a_stored_pin(server, tool_name) {
+                return McpApproval::Pinned;
+            }
+            return match self.current_fingerprint(server, None) {
+                Ok(fingerprint) => McpApproval::Unpinned {
+                    summary: format!(
+                        "{} (no mcp_search ran this turn to confirm tool {tool_name:?}'s \
+                         current definition, so only a previously-pinned exact name match \
+                         would have answered Pinned without asking)",
+                        self.describe(server, None)
+                    ),
+                    fingerprint,
+                },
+                Err(approval) => approval,
+            };
+        }
+        let fingerprint = match self.current_fingerprint(server, None) {
             Ok(fingerprint) => fingerprint,
             Err(approval) => return approval,
         };
@@ -562,6 +708,53 @@ impl McpApprovals for PinStore {
                 fingerprint,
             }
         }
+    }
+}
+
+/// The `Arc<dyn McpApprovals>` `crate::dispatch::Server::dispatch_submit_turn` wires into
+/// [`AllowlistPolicy::with_mcp_approvals`] in place of a bare `Arc<PinStore>` (mcp-plan.md
+/// Global Constraint 9/18, this task's own finding). Adds exactly one thing a bare `PinStore`
+/// cannot have: THIS TURN's own captured MCP roster data — the identical
+/// `Arc<Mutex<BTreeMap<String, ServerEntry>>>` [`crate::mcp_ops::ObservingMcp`] records into
+/// during `mcp_search`'s own gated `Tool::execute` (`ObservingMcp::entries_handle`), shared
+/// rather than duplicated, so an `mcp_call` for a server this turn's own `mcp_search` already
+/// touched gets the freshness-checked answer ([`PinStore::status_from_entry`]) with zero
+/// additional connection — the entry was fetched moments ago, inside the one place this data is
+/// legitimately fetched at all. A server this turn's own `mcp_search` never touched falls
+/// through to [`PinStore::status`]'s own two no-connection paths unchanged.
+pub struct TurnScopedApprovals {
+    pins: Arc<PinStore>,
+    entries: Arc<Mutex<BTreeMap<String, ServerEntry>>>,
+}
+
+impl TurnScopedApprovals {
+    /// Wraps `pins` with `entries` — see this type's own doc for why the two must be the SAME
+    /// turn's own (a stale or foreign `entries` handle would answer a fresher-looking `Pinned`
+    /// for a definition this turn's own `mcp_search` never actually confirmed). `entries` is
+    /// typically [`crate::mcp_ops::ObservingMcp::entries_handle`]'s return value, constructed
+    /// once per turn alongside the `ObservingMcp` itself
+    /// (`crate::dispatch::Server::dispatch_submit_turn`'s own comment on why the two are built
+    /// together).
+    #[must_use]
+    pub fn new(pins: Arc<PinStore>, entries: Arc<Mutex<BTreeMap<String, ServerEntry>>>) -> Self {
+        TurnScopedApprovals { pins, entries }
+    }
+}
+
+impl McpApprovals for TurnScopedApprovals {
+    fn status(&self, server: &str, tool: Option<&str>) -> McpApproval {
+        if let Some(tool_name) = tool {
+            let entry = self
+                .entries
+                .lock()
+                .expect("turn-scoped mcp entries mutex poisoned")
+                .get(server)
+                .cloned();
+            if let Some(entry) = entry {
+                return self.pins.status_from_entry(server, tool_name, &entry);
+            }
+        }
+        self.pins.status(server, tool)
     }
 }
 
@@ -638,6 +831,17 @@ impl Policy for PinningPolicy {
         let Some((server, tool)) = Self::pin_target(call) else {
             return;
         };
+        // `current_fingerprint`'s tool-level arm connects to the live `Pool` when `tool` is
+        // `Some(_)` (that method's own doc). This is the ONE place this module still does that
+        // — deliberately not widened by this task's own amendment to `status`/
+        // `status_from_entry`, and flagged rather than quietly carried over: `remember` runs
+        // strictly after the OPERATOR's own `AllowAlways` (mcp.md §6.5's ordering argument,
+        // this struct's own doc), not before an unmade decision, so it is not the "a `Deny`
+        // must never spawn or connect" defect this task's finding is about — but it is still,
+        // by the letter of mcp-plan.md Global Constraint 9/18, a round trip outside a
+        // `Tool::execute`, since it runs here, inside `orchestrator::gate`, strictly before the
+        // `GateOutcome::Proceed` that licenses one. Reported, not fixed, in this task's own
+        // report.
         let Ok(fingerprint) = self.pins.current_fingerprint(&server, tool.as_deref()) else {
             // The definition vanished between `decide`'s `Ask` and this `AllowAlways` (the
             // server was removed from config, or a tool disappeared from its roster) — nothing
@@ -866,14 +1070,20 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    // ---- a tool-level pin, via the real fixture server ----
+    // ---- a tool-level pin, via `status_from_entry` — the freshness-checked path
+    // (`TurnScopedApprovals`'s own), the "in-turn entry used" path of this task's three ----
 
     #[test]
-    fn a_tool_level_pin_round_trips_through_the_live_roster() {
+    fn a_tool_level_pin_round_trips_through_status_from_entry() {
         let dir = temp_dir("tool-roundtrip");
         let store = store_with(vec![("fixture", fixture_spec())], &dir);
+        // `live_entry` stands in for what `ObservingMcp::entry` would have captured during
+        // this turn's own `mcp_search` `Tool::execute` — the test's own connection, not
+        // `status_from_entry`'s (that method's own doc: it takes `entry` rather than fetching
+        // one, mcp-plan.md Global Constraint 9).
+        let entry = live_entry(&store.pool, "fixture");
 
-        let fingerprint = match store.status("fixture", Some("echo")) {
+        let fingerprint = match store.status_from_entry("fixture", "echo", &entry) {
             McpApproval::Unpinned { fingerprint, .. } => fingerprint,
             other => panic!("expected Unpinned before pinning, got {other:?}"),
         };
@@ -888,13 +1098,170 @@ mod tests {
             )
             .expect("pin must succeed");
 
-        assert_eq!(store.status("fixture", Some("echo")), McpApproval::Pinned);
+        assert_eq!(
+            store.status_from_entry("fixture", "echo", &entry),
+            McpApproval::Pinned
+        );
         // A different tool on the same server stays unpinned — the pin is per-tool, not
         // per-server.
-        match store.status("fixture", Some("add")) {
+        match store.status_from_entry("fixture", "add", &entry) {
             McpApproval::Unpinned { .. } => {}
             other => panic!("expected Unpinned for a different tool, got {other:?}"),
         }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn status_from_entry_is_unknown_for_a_tool_the_entry_does_not_advertise() {
+        let dir = temp_dir("tool-entry-unknown");
+        let store = store_with(vec![("fixture", fixture_spec())], &dir);
+        let entry = live_entry(&store.pool, "fixture");
+        assert!(matches!(
+            store.status_from_entry("fixture", "no-such-tool", &entry),
+            McpApproval::Unknown { .. }
+        ));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // ---- `McpApprovals::status`'s tool-level branch, with NO in-turn entry — the other two of
+    // this task's three paths. Neither ever calls `self.pool` (mcp-plan.md Global Constraint
+    // 9/18, `crates/server/tests/mcp.rs`'s `mcp_search_denied_by_policy_never_spawns_the_
+    // fixture_process`'s own header comment has the finding this closes): the adversarial,
+    // process-table-level proof that `mcp_call`'s `decide()` path never spawns lives in that
+    // file, over the SAME fixture binary this module's own tests already use; these are the
+    // decision-logic proofs, one per path. ----
+
+    #[test]
+    fn status_for_a_pinned_tool_with_no_in_turn_entry_trusts_the_stored_pin_without_connecting() {
+        let dir = temp_dir("call-pinned-no-entry");
+        let store = store_with(vec![("fixture", fixture_spec())], &dir);
+        // A STAND-IN fingerprint, not one `hex_sha256(&tool_bytes(..))` could ever have
+        // produced — proof that `status`'s no-entry tool-level branch matches by `(server,
+        // tool)` NAME alone (`matches_a_stored_pin`'s own doc), never by recomputing a real one,
+        // which is what would require the live connection this task's finding forbids here.
+        store
+            .pin(
+                McpFingerprint::new("not-a-real-hash-stand-in"),
+                PinRecord {
+                    server: "fixture".to_string(),
+                    tool: Some("echo".to_string()),
+                    pinned_at: Timestamp(1),
+                },
+            )
+            .expect("pin must succeed");
+
+        assert_eq!(store.status("fixture", Some("echo")), McpApproval::Pinned);
+        // A tool NEVER pinned, same server, same no-entry path: falls through to path 3, Ask.
+        match store.status("fixture", Some("add")) {
+            McpApproval::Unpinned { .. } => {}
+            other => panic!("expected Unpinned for a never-pinned tool, got {other:?}"),
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn status_for_an_unpinned_tool_with_no_in_turn_entry_asks_off_the_server_level_fingerprint() {
+        let dir = temp_dir("call-no-entry-ask");
+        let store = store_with(vec![("fixture", fixture_spec())], &dir);
+
+        let server_level_fingerprint = match store.status("fixture", None) {
+            McpApproval::Unpinned { fingerprint, .. } => fingerprint,
+            other => panic!("expected the server itself to be Unpinned too, got {other:?}"),
+        };
+        match store.status("fixture", Some("echo")) {
+            McpApproval::Unpinned { fingerprint, .. } => {
+                assert_eq!(
+                    fingerprint, server_level_fingerprint,
+                    "with no in-turn entry and no stored pin, the tool-level Ask reuses the \
+                     SERVER-level fingerprint — the only one computable with zero connection"
+                );
+            }
+            other => panic!("expected Unpinned, got {other:?}"),
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn status_for_a_tool_on_an_unconfigured_server_with_no_in_turn_entry_is_unknown() {
+        let dir = temp_dir("call-no-entry-unconfigured");
+        let store = store_with(vec![], &dir);
+        assert!(matches!(
+            store.status("nope", Some("echo")),
+            McpApproval::Unknown { .. }
+        ));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // ---- `TurnScopedApprovals`: prefers the in-turn entry when one exists, falls back to
+    // `PinStore::status` (the no-entry paths above) otherwise ----
+
+    #[test]
+    fn turn_scoped_approvals_prefers_the_in_turn_entry_when_one_is_recorded() {
+        let dir = temp_dir("turn-scoped-with-entry");
+        let store = Arc::new(store_with(vec![("fixture", fixture_spec())], &dir));
+        let entry = live_entry(&store.pool, "fixture");
+
+        // A STAND-IN pin, keyed under the NAME-MATCH shape `PinStore::status`'s no-entry path
+        // would accept — proves `TurnScopedApprovals` does NOT take that shortcut when an entry
+        // IS available: it must recompute from `entry` and find this stand-in un-pinned.
+        store
+            .pin(
+                McpFingerprint::new("not-a-real-hash-stand-in"),
+                PinRecord {
+                    server: "fixture".to_string(),
+                    tool: Some("echo".to_string()),
+                    pinned_at: Timestamp(1),
+                },
+            )
+            .expect("pin must succeed");
+
+        let entries: Arc<Mutex<BTreeMap<String, ServerEntry>>> =
+            Arc::new(Mutex::new(Map::from([(
+                "fixture".to_string(),
+                entry.clone(),
+            )])));
+        let approvals = TurnScopedApprovals::new(Arc::clone(&store), entries);
+
+        match approvals.status("fixture", Some("echo")) {
+            McpApproval::Unpinned { fingerprint, .. } => {
+                // Pin THIS fingerprint (the real, entry-derived one) and confirm it then reads
+                // Pinned — round-tripping through the entry-aware path end to end.
+                store
+                    .pin(
+                        fingerprint,
+                        PinRecord {
+                            server: "fixture".to_string(),
+                            tool: Some("echo".to_string()),
+                            pinned_at: Timestamp(2),
+                        },
+                    )
+                    .expect("pin must succeed");
+            }
+            other => panic!(
+                "expected Unpinned (the stand-in must not satisfy the entry-derived check), got \
+                 {other:?}"
+            ),
+        }
+        assert_eq!(
+            approvals.status("fixture", Some("echo")),
+            McpApproval::Pinned
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn turn_scoped_approvals_falls_back_to_pin_store_status_with_no_entry() {
+        let dir = temp_dir("turn-scoped-no-entry");
+        let store = Arc::new(store_with(vec![("fixture", fixture_spec())], &dir));
+        let entries: Arc<Mutex<BTreeMap<String, ServerEntry>>> = Arc::new(Mutex::new(Map::new()));
+        let approvals = TurnScopedApprovals::new(Arc::clone(&store), entries);
+
+        assert_eq!(
+            approvals.status("fixture", Some("echo")),
+            store.status("fixture", Some("echo")),
+            "with no entry recorded for \"fixture\" this turn, TurnScopedApprovals must answer \
+             exactly what the bare PinStore's own no-entry path answers"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 

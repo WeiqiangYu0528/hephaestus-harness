@@ -2517,13 +2517,30 @@ impl Server {
         // them. Every OTHER `AgentIngredients` impl (every test double, and `LiveIngredients`
         // with no `.mcp.json`) answers `mcp_handle: None` here, so `policy` is untouched for
         // them — this is the one branch this task adds to an otherwise-unchanged path.
-        let policy: Box<dyn Policy> = match &mcp_handle {
-            Some((_, pins)) => Box::new(crate::mcp_pins::PinningPolicy::new(
-                AllowlistPolicy::v1()
-                    .with_mcp_approvals(Arc::clone(pins) as Arc<dyn hephaestus_core::McpApprovals>),
-                Arc::clone(pins),
-                Timestamp(commit_timestamp_ms),
-            )),
+        //
+        // mcp-plan.md Task 16's own finding: the `Arc<dyn McpApprovals>` wired in is
+        // `crate::mcp_pins::TurnScopedApprovals`, NOT a bare `Arc::clone(pins)` — a bare
+        // `PinStore` has no per-turn data, and `AllowlistPolicy::decide`'s `mcp_call` branch ran
+        // a LIVE connection to answer a tool-level pin question before this fix, reachable even
+        // on a `Deny`. `TurnScopedApprovals` shares `observing_mcp`'s own entries map (built
+        // just above, alongside `mcp_handle`, for exactly this reason — that binding's own
+        // comment), so an `mcp_call` for a server this turn's own `mcp_search` already rostered
+        // gets the freshness-checked answer with zero additional connection, and one with no
+        // in-turn entry gets `PinStore::status`'s own two no-connection paths (`mcp_pins.rs`'s
+        // module doc has the full account).
+        let policy: Box<dyn Policy> = match mcp_handle.as_ref().zip(observing_mcp.as_ref()) {
+            Some(((_, pins), observing)) => {
+                let turn_approvals: Arc<dyn hephaestus_core::McpApprovals> =
+                    Arc::new(crate::mcp_pins::TurnScopedApprovals::new(
+                        Arc::clone(pins),
+                        observing.entries_handle(),
+                    ));
+                Box::new(crate::mcp_pins::PinningPolicy::new(
+                    AllowlistPolicy::v1().with_mcp_approvals(turn_approvals),
+                    Arc::clone(pins),
+                    Timestamp(commit_timestamp_ms),
+                ))
+            }
             None => policy,
         };
         let commit_timestamp = i64::try_from(commit_timestamp_ms / 1000).unwrap_or(i64::MAX);

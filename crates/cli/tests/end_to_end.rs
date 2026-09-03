@@ -874,6 +874,93 @@ fn ready_line_is_exact_and_stdout_stays_silent_for_the_daemons_lifetime() {
     );
 }
 
+/// mcp-plan.md Task 16's second finding: a FRESH `HEPH_STATE_DIR` (this test's own — never
+/// pre-created, exactly like every other test in this section) plus `--mcp-config` used to
+/// refuse to start at all. `hephaestus_gateway::registry`'s own bootstrap (`Listener::bind`,
+/// reached before `server_for`'s `PinStore::open`) creates `HEPH_STATE_DIR` with a plain,
+/// loose `fs::create_dir_all` — by design, since it only ever needs to tighten its OWN
+/// `daemons/` subdirectory — but mcp.md §6.4 puts `mcp-approvals.json` DIRECTLY in that same
+/// directory, so `PinStore::open`'s `LoosePermissions` refusal (deliberately unchanged by this
+/// task: `crates/server/src/mcp_pins.rs`'s own doc) fired on every real daemon start that also
+/// passed `--mcp-config`, on a fresh machine. `server_for`'s new `ensure_pins_dir_is_owner_only`
+/// call is the fix under test here — a real subprocess, a real `--listen`, a real
+/// `--mcp-config` file, proving the daemon reaches its ready line rather than exiting early.
+#[test]
+fn a_fresh_state_dir_with_an_mcp_config_starts() {
+    let db_path = unique_temp_path("mcp-fresh-state-db", "db");
+    let state_dir = unique_temp_path("mcp-fresh-state", "dir");
+    assert!(
+        !state_dir.exists(),
+        "this test's own point is a HEPH_STATE_DIR that does not exist yet: {state_dir:?}"
+    );
+    let mcp_config_path = unique_temp_path("mcp-fresh-state-config", "json");
+    // The server named here is never contacted (`mcp::pool::Pool` is lazy, mcp.md §5.1) — this
+    // test is about the STATE DIRECTORY the pin store opens, not about a working MCP server, so
+    // a command that does not exist is exactly as good as a real one for this purpose.
+    std::fs::write(
+        &mcp_config_path,
+        r#"{"mcpServers": {"probe": {"command": "does-not-exist-and-is-never-run"}}}"#,
+    )
+    .expect("write a minimal --mcp-config file");
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_hephaestus"))
+        .arg("serve")
+        .arg("--listen")
+        .arg("ws://127.0.0.1:0")
+        .arg("--db")
+        .arg(&db_path)
+        .arg("--mcp-config")
+        .arg(&mcp_config_path)
+        .env("HEPH_STATE_DIR", &state_dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn the daemon");
+
+    let stdout = BufReader::new(child.stdout.take().expect("piped stdout"));
+    let mut guard = DaemonGuard {
+        child,
+        db_path: db_path.clone(),
+        state_dir: state_dir.clone(),
+    };
+
+    // The point of the test: this must NOT time out and must NOT be an early-exit stderr
+    // message from a refused `PinStore::open` — it must be the real ready line.
+    let (ready_line, _reader) =
+        read_ready_line_or_panic(stdout, gateway_config::DAEMON_START_TIMEOUT);
+    assert!(
+        ready_line.starts_with(DAEMON_READY_PREFIX),
+        "expected the real ready line, got: {ready_line:?}"
+    );
+
+    // The state directory itself — not a `daemons/` subdirectory — is what `PinStore::open`
+    // checks (mcp.md §6.4: the pin file lives directly in it), so THIS is the mode
+    // `ensure_pins_dir_is_owner_only` had to bring to `0700` for `PinStore::open` to accept it.
+    use std::os::unix::fs::PermissionsExt;
+    let state_dir_mode = std::fs::metadata(&state_dir)
+        .expect("HEPH_STATE_DIR must exist once the daemon is up")
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(
+        state_dir_mode, 0o700,
+        "HEPH_STATE_DIR must be owner-only once a PinStore-backed daemon has opened it"
+    );
+    let pin_file_mode = std::fs::metadata(state_dir.join("mcp-approvals.json"))
+        .expect("PinStore::open must have created mcp-approvals.json")
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(
+        pin_file_mode, 0o600,
+        "PinStore::open's own file mode (mcp_pins.rs's doc comment) must be unaffected by this fix"
+    );
+
+    let _ = guard.child.kill();
+    let _ = std::fs::remove_file(&mcp_config_path);
+}
+
 // =============================================================================================
 // `hephaestus gui` (gateway-crate.md §8.2, §6.5, §5.6; plan Task 15, test 3).
 //

@@ -28,12 +28,19 @@
 //! test run. A companion control test spawns the identical fixture binary directly (bypassing
 //! the gate entirely) and proves the SAME scan mechanism actually detects it — so the negative
 //! result in the real test is a finding about the world, not a scan that would say "not found"
-//! no matter what. **A recorded finding, not routed around**: this suite drives `mcp_search`
-//! rather than `mcp_call` for this proof — `mcp_call`'s OWN policy check performs a real
-//! connection attempt (to fingerprint the tool's live schema) before any Allow/Ask/Deny answer
-//! exists at all, which a same-process-table check after the call returns cannot honestly rule
-//! out. `mcp_search_denied_by_policy_never_spawns_the_fixture_process`'s own doc comment has the
-//! full account, including the 15-second wall-clock evidence that surfaced it.
+//! no matter what. **A recorded finding, fixed rather than routed around**: this suite originally
+//! drove `mcp_search` rather than `mcp_call` for this proof, because `mcp_call`'s OWN policy
+//! check performed a real connection attempt (to fingerprint the tool's live schema) before any
+//! Allow/Ask/Deny answer existed at all, which a same-process-table check after the call returns
+//! could not honestly rule out — `mcp_search_denied_by_policy_never_spawns_the_fixture_process`'s
+//! own doc comment has the full account, including the 15-second wall-clock evidence that
+//! surfaced it. **That finding's own fix landed in the same task that added this sentence**
+//! (`crates/server/src/mcp_pins.rs`'s `PinStore::status`/`status_from_entry`/
+//! `TurnScopedApprovals`, wired in `crate::dispatch::Server::dispatch_submit_turn`): `mcp_call`'s
+//! tool-level `status` check no longer ever connects, so
+//! `mcp_call_denied_by_policy_never_spawns_the_fixture_process`, just below the `mcp_search`
+//! version, is now the direct `mcp_call` analogue of this same proof, using the identical
+//! marker/process-table mechanism.
 #![allow(clippy::too_many_lines)]
 
 use std::collections::{BTreeMap, VecDeque};
@@ -1246,5 +1253,107 @@ fn mcp_search_denied_by_policy_never_spawns_the_fixture_process() {
         !process_table_contains(&marker),
         "the fixture process was spawned despite the Deny — Global Constraint 18 violated \
          (found marker {marker:?} in the live process table)"
+    );
+}
+
+/// **The `mcp_call` analogue of the proof just above — Task 16's second finding, now closed.**
+/// Before this task's own fix, `AllowlistPolicy::decide_mcp_call` (`crates/core/src/policy.rs`)
+/// -> `PinStore::status(server, Some(tool))` (`crates/server/src/mcp_pins.rs`) called
+/// `current_fingerprint`'s tool-level arm UNCONDITIONALLY — a real `Pool::roster(Some(server))`
+/// connection attempt, made BEFORE any Allow/Ask/Deny answer existed at all, on every single
+/// `mcp_call`, `Deny` included. `status`'s tool-level branch no longer does that (this task's
+/// own `matches_a_stored_pin`/server-level-fingerprint fallback, `mcp_pins.rs`'s module doc has
+/// the full account): with no `mcp_search` run this turn and no prior pin for `(fixture, echo)`,
+/// `decide_mcp_call` asks off the SERVER-level fingerprint alone — zero connection — so a `Deny`
+/// here must leave the fixture process exactly as unspawned as the `mcp_search` version does.
+/// Same mechanism, same two assertions, same `--hang` + unique-marker fixture spec — the ONLY
+/// difference from the test above is the tool name and its arguments.
+#[test]
+fn mcp_call_denied_by_policy_never_spawns_the_fixture_process() {
+    let work = WorkDir::new("layer3-call-deny");
+    let pins_dir = PinsDir::new("layer3-call-deny");
+    let marker = unique_marker("call-denied");
+
+    let mut servers = BTreeMap::new();
+    servers.insert(
+        "fixture".to_string(),
+        Ok(fixture_spec(&["--hang", marker.as_str()])),
+    );
+    let bundle = mcp_bundle(servers, pins_dir.file());
+
+    // No preceding `mcp_search` in this turn (or any prior turn — a fresh session) on purpose:
+    // this is exactly the "no in-turn entry" shape `mcp_pins.rs`'s own `status`'s tool-level
+    // branch has to answer with zero connection, the case that was broken before this task.
+    let turn: TurnScript = vec![
+        tool_use_step(call(
+            "call-1",
+            "mcp_call",
+            serde_json::json!({ "server": "fixture", "tool": "echo", "args": {} }),
+        )),
+        end_turn_step("acknowledged the refusal"),
+    ];
+
+    let mut server = server_with(McpFixtureIngredients::repeating(
+        vec![turn],
+        bundle,
+        ApprovalDecision::Deny,
+    ));
+    server.handle(initialize_msg(1));
+    let session = create_session_at(&mut server, 2, &work.path);
+
+    let out = submit_turn(&mut server, 3, &session, "call please");
+    match expect_response(&out) {
+        Response::TurnSubmitted { reason, .. } => {
+            assert_eq!(
+                *reason,
+                hephaestus_events::TurnEndReason::Completed,
+                "a denied call must not stall the turn"
+            );
+        }
+        other => panic!("expected TurnSubmitted, got {other:?}"),
+    }
+
+    // ---- Assertion 1: the gate genuinely ran — one Ask (unpinned "fixture"/"echo"), decided
+    // Deny — and the result is Synthetic, not Ok. ----
+    let events = all_events(&mut server, 4, &session);
+    let journal = journal_events(&events);
+    assert_eq!(
+        approval_requested_calls(&journal).len(),
+        1,
+        "mcp_call against an unpinned (server, tool) must Ask exactly once: {journal:?}"
+    );
+    assert_eq!(
+        approval_decisions(&journal),
+        vec![ApprovalDecision::Deny],
+        "the approver's own canned Deny must be the one logged"
+    );
+
+    let results = tool_results(&events);
+    let call_result = results
+        .into_iter()
+        .find(|r| r.call == ToolCallId::new("call-1"))
+        .expect("a ToolResult exists for call-1");
+    match &call_result.outcome {
+        ToolOutcome::Synthetic { reason, message } => {
+            assert_eq!(*reason, hephaestus_events::SyntheticReason::Denied);
+            assert!(
+                message.contains("denied by approver"),
+                "orchestrator::gate's own denial wording must reach the ToolResult verbatim: \
+                 {message:?}"
+            );
+        }
+        other => panic!("expected Synthetic, got {other:?}"),
+    }
+
+    // ---- Assertion 2: Global Constraint 18 itself, for `mcp_call` this time — observed on the
+    // process table, not inferred from a call graph. `Tool::execute` (the only thing that could
+    // reach `Pool::call` and spawn the fixture) is provably never invoked for this call, AND
+    // `PinStore::status`'s own (formerly connecting) tool-level branch never spawned it either
+    // on its way to the Ask this test's Assertion 1 just confirmed. ----
+    assert!(
+        !process_table_contains(&marker),
+        "the fixture process was spawned despite the Deny — Global Constraint 18 violated, and \
+         Task 16's second finding has regressed (found marker {marker:?} in the live process \
+         table)"
     );
 }

@@ -153,7 +153,14 @@ pub struct ObservingMcp<'a> {
     /// gap (that server is observed the next time a `roster` call — i.e. `mcp_search` — touches
     /// it), never as a reason to fetch one itself. A `BTreeMap`, for the same determinism reason
     /// `touched` is a `BTreeSet`.
-    entries: std::sync::Mutex<std::collections::BTreeMap<String, ServerEntry>>,
+    ///
+    /// **`Arc`-wrapped, not a bare `Mutex`, since mcp-plan.md Task 16's own finding** —
+    /// `crate::mcp_pins::TurnScopedApprovals` (`AllowlistPolicy::with_mcp_approvals`'s own
+    /// per-turn wrapper, wired in `crate::dispatch::Server::dispatch_submit_turn`) needs to read
+    /// the SAME map an in-flight `mcp_search` is still populating, from `Policy::decide` calls
+    /// that run on the identical stack, interleaved with this turn's own tool dispatch — see
+    /// [`Self::entries_handle`]'s own doc.
+    entries: Arc<std::sync::Mutex<std::collections::BTreeMap<String, ServerEntry>>>,
 }
 
 impl<'a> ObservingMcp<'a> {
@@ -164,7 +171,7 @@ impl<'a> ObservingMcp<'a> {
         ObservingMcp {
             inner,
             touched: std::sync::Mutex::new(std::collections::BTreeSet::new()),
-            entries: std::sync::Mutex::new(std::collections::BTreeMap::new()),
+            entries: Arc::new(std::sync::Mutex::new(std::collections::BTreeMap::new())),
         }
     }
 
@@ -192,6 +199,21 @@ impl<'a> ObservingMcp<'a> {
             .expect("observed-entry mutex poisoned")
             .get(server)
             .cloned()
+    }
+
+    /// A cheap `Arc` clone of the SAME shared entries map [`Self::entry`] reads from — the seam
+    /// `crate::mcp_pins::TurnScopedApprovals` needs (mcp-plan.md Global Constraint 9/18, Task
+    /// 16's own finding: `AllowlistPolicy::decide` must never itself connect to the live `Pool`
+    /// to answer an `mcp_call`'s tool-level pin question, so it instead reads whatever THIS
+    /// TURN's own `mcp_search` already recorded here). `crate::dispatch::Server::
+    /// dispatch_submit_turn` calls this once, right after constructing `self`, and hands the
+    /// clone to `TurnScopedApprovals::new` — a second recording mechanism was deliberately not
+    /// built; both readers share the one map this struct's `roster` already populates.
+    #[must_use]
+    pub fn entries_handle(
+        &self,
+    ) -> Arc<std::sync::Mutex<std::collections::BTreeMap<String, ServerEntry>>> {
+        Arc::clone(&self.entries)
     }
 }
 
@@ -487,6 +509,30 @@ mod tests {
             .cloned()
             .expect("alpha is configured");
         assert_eq!(observing.entry("alpha"), Some(alpha_from_roster));
+    }
+
+    #[test]
+    fn entries_handle_shares_the_same_map_entry_reads_from() {
+        // mcp-plan.md Task 16's own finding: `crate::mcp_pins::TurnScopedApprovals` reads
+        // through this handle while `roster` is still populating it over the course of the SAME
+        // turn — this is the test that pins "shares", not "snapshots".
+        let pool = Arc::new(Pool::new(two_server_config()));
+        let adapter = McpAdapter::new(pool);
+        let observing = ObservingMcp::new(&adapter);
+        let handle = observing.entries_handle();
+        assert!(
+            handle.lock().unwrap().is_empty(),
+            "nothing has been rostered yet"
+        );
+
+        observing.roster(Some("alpha"));
+
+        let alpha_from_entry = observing.entry("alpha").expect("alpha was just rostered");
+        assert_eq!(
+            handle.lock().unwrap().get("alpha"),
+            Some(&alpha_from_entry),
+            "the handle taken BEFORE `roster` ran must still see what it wrote"
+        );
     }
 
     #[test]

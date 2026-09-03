@@ -40,7 +40,7 @@
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::SocketAddr;
-use std::os::unix::fs::DirBuilderExt;
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, ExitStatus, Stdio};
@@ -707,6 +707,20 @@ fn server_for(
     mcp_config: hephaestus_server::McpConfig,
     mcp_pin_path: PathBuf,
 ) -> Result<Server, String> {
+    // mcp-plan.md Task 16's second finding: `PinStore::open` (below, via `with_mcp`) refuses a
+    // state directory looser than `0700` rather than repairing it, and `$HEPH_STATE_DIR` is
+    // routinely ALREADY loose by the time this runs (`run_serve_ws`'s own `Listener::bind`
+    // bootstraps it that way) — `ensure_pins_dir_is_owner_only`'s own doc has the full account.
+    // Only when an MCP config is actually in play: an MCP-less server never calls `with_mcp`,
+    // so preparing this directory for it would be pure side effect with no corresponding use.
+    if !mcp_config.servers.is_empty()
+        && let Err(e) = ensure_pins_dir_is_owner_only(&mcp_pin_path)
+    {
+        return Err(format!(
+            "failed to prepare the MCP approval pin store's directory ({}): {e}",
+            mcp_pin_path.display()
+        ));
+    }
     let home = home_env().map(PathBuf::from);
     let ingredients: Box<dyn hephaestus_server::AgentIngredients> = match cfg {
         Some(cfg) => {
@@ -1260,6 +1274,75 @@ fn ensure_daemons_dir_exists(log_path: &Path) -> std::io::Result<()> {
         // already reached `Listener::bind`) created it between the `exists()` check above and
         // this `create` call.
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
+/// Ensures `pin_path`'s parent directory (`$HEPH_STATE_DIR` itself — mcp.md §6.4's ruling puts
+/// `mcp-approvals.json` DIRECTLY in the state directory, no dedicated subdirectory the way
+/// `daemons/` has one) exists and is owner-only (`0700`) BEFORE `server_for`'s own
+/// `PinStore::open` call ever runs (`crates/server/src/mcp_pins.rs`).
+///
+/// **Task 16's second finding, and why this side has to give.** `PinStore::open`'s own
+/// directory check is deliberately UNCHANGED by this task (refused, not repaired — that
+/// module's own top doc comment, mirroring `hephaestus_gateway::registry`'s identical
+/// `LoosePermissions` ruling) — so on a daemon started with `--listen` (`run_serve_ws`), by the
+/// time `server_for` reaches `PinStore::open`, `Listener::bind` has ALREADY run
+/// `hephaestus_gateway::registry`'s own bootstrap (`open_daemons_dir_once`'s `NotFound` branch),
+/// which creates `$HEPH_STATE_DIR` with a PLAIN `fs::create_dir_all` — loose, deliberately,
+/// under whatever umask the shell has, since that function only ever needs to tighten its OWN
+/// subdirectory (`daemons/`), never the root above it. `mcp.md §6.4`'s choice to put the pin
+/// file directly in the root, rather than a subdirectory of its own, is what turns that
+/// (previously harmless) looseness into a hard failure the moment `--mcp-config` is also given
+/// — measured empirically: a fresh `HEPH_STATE_DIR` plus `--listen` plus `--mcp-config` refused
+/// with `LoosePermissions` every time, on every one of the four call sites that build a
+/// `PinStore`-backed server (`run_serve_stdio`, `run_serve_ws`, `run_repl`, `run_tui` — all four
+/// funnel through `server_for`, this function's one caller). `ensure_daemons_dir_exists`, just
+/// above, already made the identical choice for `daemons/` on the SAME two-tier shape (loose
+/// root, tight subdirectory) — this function is that same discipline, applied to the ONE
+/// directory `PinStore` needs tight because mcp.md put the file straight in it.
+///
+/// `Ok(())` leaves an ALREADY-`0700`-or-tighter directory untouched (the common repeat-run
+/// case), creates a MISSING one straight at `0700` (mirroring `ensure_daemons_dir_exists`'s own
+/// `DirBuilder` call, tolerating the identical benign `AlreadyExists` race), and CHMODS an
+/// EXISTING, too-permissive, ordinary directory down to `0700` — but never touches a symlink or
+/// a non-directory (nothing to chmod into correctness) and never chases an `EPERM` from
+/// attempting to chmod a directory this process does not own (silently ignored: `PinStore::
+/// open`'s own `WrongOwner`/`TooPermissive` check still runs right after this and reports
+/// exactly that, honestly, rather than this function inventing a second, duplicate diagnosis of
+/// the same fact — `mcp_pins.rs`'s own module doc names this exact duplication trade-off for
+/// its own four checks and makes the same call).
+fn ensure_pins_dir_is_owner_only(pin_path: &Path) -> std::io::Result<()> {
+    let Some(dir) = pin_path.parent() else {
+        return Ok(());
+    };
+    match std::fs::symlink_metadata(dir) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Ok(());
+            }
+            let mode = meta.permissions().mode() & 0o777;
+            if mode & 0o077 != 0 {
+                // Best-effort: an `EPERM` here (a directory this process does not own) is left
+                // for `PinStore::open`'s own `WrongOwner`/`TooPermissive` refusal to report,
+                // rather than surfaced a second time from here.
+                let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+            }
+            Ok(())
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            if let Some(parent) = dir.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            match std::fs::DirBuilder::new().mode(0o700).create(dir) {
+                Ok(()) => Ok(()),
+                // Benign race: a concurrent invocation (or `Listener::bind`'s own bootstrap,
+                // for `run_serve_ws`) created it between the `symlink_metadata` above and this
+                // `create` call.
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+                Err(e) => Err(e),
+            }
+        }
         Err(e) => Err(e),
     }
 }
