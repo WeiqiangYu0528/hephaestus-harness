@@ -50,10 +50,14 @@
 //!
 //! Task 1 landed the crate scaffold and the seven fixture hook binaries under `examples/`.
 //! Task 2 added [`config`]: the `hooks.json` loader, the handler triage, and the matcher
-//! grammar (hooks.md §5.1). Task 3 adds [`payload`] (the eleven stdin payload builders,
+//! grammar (hooks.md §5.1). Task 3 added [`payload`] (the eleven stdin payload builders,
 //! hooks.md §5.2) and [`names`] (the tool-name table, hooks.md §5.4) — the fourth vocabulary
-//! this crate translates at its own boundary, mcp.md:1123-1128's third one being MCP's. No
-//! runner or verdict fold yet (`runner.rs`/`verdict.rs`, Task 4).
+//! this crate translates at its own boundary, mcp.md:1123-1128's third one being MCP's.
+//! Task 4 adds [`runner`] (the process, the scrubbed environment, kill-and-reap, the
+//! detached-observer reaper) and [`verdict`] (exit code + stdout → `HookVerdict`, and the
+//! `Deny > Ask > Allow` fold) plus [`constants`] (every timeout/bound, provenance-commented) —
+//! this crate's whole public surface as this plan leaves it, with nothing yet depending on it
+//! (`ALLOWED["server"]` does not gain `"hooks"` until hooks-plan.md Task 10).
 //!
 //! # `hook_point_wire_name`, and why it lives here rather than in `config.rs` or `payload.rs`
 //!
@@ -109,14 +113,17 @@ pub(crate) const ALL_POINTS: [HookPoint; HookPoint::VARIANTS] = [
 ];
 
 pub mod config;
+pub mod constants;
 pub mod names;
 pub mod payload;
+pub mod runner;
+pub mod verdict;
 
 #[cfg(test)]
 mod tests {
     use std::io::Write as _;
     use std::path::PathBuf;
-    use std::process::{Command, Stdio};
+    use std::process::Stdio;
     use std::time::Duration;
 
     // ---- the crate uses no non-deterministic map type anywhere (hooks-plan.md Global
@@ -193,7 +200,7 @@ mod tests {
         path.push(name);
         if !path.is_file() {
             let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_string());
-            let status = Command::new(&cargo)
+            let status = crate::runner::new_command(&cargo)
                 .args(["build", "--example", name, "-p", "hephaestus-hooks"])
                 .status()
                 .unwrap_or_else(|e| panic!("cargo build --example {name} must run: {e}"));
@@ -204,7 +211,7 @@ mod tests {
     }
 
     fn run_example(name: &str) -> std::process::Output {
-        Command::new(example_path(name))
+        crate::runner::new_command(example_path(name))
             .stdin(Stdio::null())
             .output()
             .unwrap_or_else(|e| panic!("fixture `{name}` must run: {e}"))
@@ -254,7 +261,7 @@ mod tests {
         // needs `slow` to have — then kill and reap it here rather than leaving a child behind
         // (hooks-plan.md Global Constraint 21: every child is reaped, `kill()` without `wait()`
         // is a defect).
-        let mut child = Command::new(example_path("slow"))
+        let mut child = crate::runner::new_command(example_path("slow"))
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -300,7 +307,7 @@ mod tests {
 
     #[test]
     fn a_fixture_that_ignores_stdin_does_not_block_on_a_write_then_close() {
-        let mut child = Command::new(example_path("allow"))
+        let mut child = crate::runner::new_command(example_path("allow"))
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
