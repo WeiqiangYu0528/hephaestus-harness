@@ -26,7 +26,7 @@
 //! ## Flags
 //!
 //! `--db PATH --listen ws://127.0.0.1:PORT [--plan FILE] [--echo] [--protocol-version N]
-//! [--method-log PATH] [--assets DIR] [--git-init] [--compaction-window N]`
+//! [--method-log PATH] [--assets DIR] [--git-init] [--compaction-window N] [--subagents]`
 //!
 //! ## Two flags, wired through deliberate seams (web-client-plan.md Task 2/W4a)
 //!
@@ -180,6 +180,44 @@
 //! honestly empty `SkillIndex` for them, `render_catalog` appends no prelude message at all
 //! (skills.md §4.3's "when the index is empty, no catalog message is appended" rule), and every
 //! existing turn's own event sequence is byte-for-byte what it was before this override existed.
+//!
+//! ## `--subagents` (subagents-plan.md Task 11), and why the JSON plan needed no new shape
+//!
+//! A bare, `--plan`-only flag (an error alongside `--echo`, mirroring `--compaction-window`'s own
+//! exclusivity check) — no value, the same shape as `--git-init`. It changes exactly two things
+//! `QueueIngredients` answers, mirroring `LiveIngredients`'s own production split
+//! (`crates/server/src/dispatch.rs`, subagents.md §8.4(a)/Constraint 17) member for member:
+//! `catalog()` appends [`hephaestus_core::TaskTool`] iff the flag was given, and `subagents()`
+//! reports [`SubagentConfig::enabled`] to match. **Absent (the default) is a bare
+//! `SubagentConfig::default()` in every OTHER field too, except one deliberate departure**: this
+//! file pairs `enabled: false` with `max_depth: 0, max_children_per_turn: 0`, not the library's
+//! own defaults (`max_depth: 1`). `server::delegate::TurnDelegate::begin` (the production
+//! `Delegate` every controls-bearing server wires unconditionally, `crates/server/src/
+//! dispatch.rs`) has no SEPARATE `cfg.enabled` check of its own — `enabled` gates the catalog
+//! and nothing else; depth and budget are independent numbers, so a TOML that merely omits
+//! `[subagents]` (`enabled: false, max_depth: 1` — the library default) would let a scripted
+//! call that bypasses the catalog gate (which is exactly what `web/tests/e2e/subagent.spec.ts`'s
+//! negative flow deliberately does, to prove the gate is real) actually succeed at spawning a
+//! child, depth 1 not exceeding a default max of 1 — the opposite of what that flow tests.
+//! Zeroing both numbers here closes that gap for THIS fixture only (no `core`/`server` line
+//! changes anywhere): `TurnDelegate::begin`'s own, unmodified depth check (step 1, subagents.md
+//! §6.1) is what actually refuses the call, naming the limit it hit
+//! (`DelegateRefusal::DepthExceeded::render`), which is exactly the deterministic `Failed`
+//! result subagents-plan.md line 613's "Constraint 17 proof" needs.
+//!
+//! No new `PlanFile`/`StepSpec` shape, and no dedicated "subagent mode": a `task` call is an
+//! ordinary `tool_calls` entry (`{"name": "task", "args": {"description", "prompt"}}`) like any
+//! other tool, and `QueueIngredients::build`'s existing `turns` queue already serves whatever
+//! calls `AgentIngredients::build` in whatever order they arrive — `dispatch_submit_turn`'s own
+//! call for the parent's turn, then (only once a scripted `task` call actually spawns a child)
+//! `TurnDelegate::begin`'s validation call and `TurnDelegate::run`'s real one, exactly the shape
+//! `crates/server/tests/subagents_e2e.rs`'s own `SubagentQueueIngredients` already proved at the
+//! `server`-crate layer — so a plan file that wants one delegated child queues THREE `turns`
+//! entries (the parent's own two-step turn, one throwaway single-step turn for the discarded
+//! validation build, then the child's own turn) for what is still exactly ONE client
+//! `turn/submit` round trip; a plan whose scripted call is refused before any child exists
+//! (`DepthExceeded`, above) queues only the parent's own turn, because `begin` returns before
+//! ever calling `ingredients.build` a second time.
 
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
@@ -190,10 +228,12 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
+use hephaestus_core::ingredients::SubagentConfig;
 use hephaestus_core::{
     AllowlistPolicy, Approver, CacheObservation, DenyingApprover, LocalFsOperations, Policy,
     PrefixWitness, Provider, ProviderError, ProviderEvent, ProviderStream, RequestParams,
-    SUMMARIZER_PROMPT, SessionConfig, ShapedRequest, ShapingDiagnostics, Tool, Usage, catalog,
+    SUMMARIZER_PROMPT, SessionConfig, ShapedRequest, ShapingDiagnostics, TaskTool, Tool, Usage,
+    catalog,
 };
 use hephaestus_events::{
     BlobSource, ContentBlock, DrainMode, ModelContext, StopReason, ToolCallId, ToolCallRef,
@@ -238,6 +278,9 @@ fn run(args: &[String]) -> Result<(), String> {
     };
     let method_log_path = flag_value(args, "--method-log").map(PathBuf::from);
     let git_init = has_flag(args, "--git-init");
+    // subagents-plan.md Task 11 (this file's own header doc has the full rationale): a bare,
+    // `--plan`-only flag, the same shape as `--git-init`.
+    let subagents = has_flag(args, "--subagents");
     // compaction-plan.md Task 14 (this file's own header doc has the full rationale): one flag,
     // two modes — `Some(N)` here, or `None` for every pre-existing `--plan` invocation.
     let compaction_window = match flag_value(args, "--compaction-window") {
@@ -253,6 +296,9 @@ fn run(args: &[String]) -> Result<(), String> {
     }
     if echo && compaction_window.is_some() {
         return Err("--compaction-window requires --plan, not --echo".to_string());
+    }
+    if echo && subagents {
+        return Err("--subagents requires --plan, not --echo".to_string());
     }
 
     let bind = match listen::parse(&listen_value) {
@@ -334,7 +380,7 @@ fn run(args: &[String]) -> Result<(), String> {
         let turns = load_plan(Path::new(&plan_path))?;
         Server::with_controls(
             store,
-            Box::new(QueueIngredients::new(turns, compaction_window)),
+            Box::new(QueueIngredients::new(turns, compaction_window, subagents)),
             Box::new(CoreSystemClock),
         )
     };
@@ -849,14 +895,21 @@ struct QueueIngredients {
     /// no IO happens until `SkillSource::index`/`read_body` is actually called, matching every
     /// other `AgentIngredients` field in this file).
     skill_source: LiveSkillSource,
+    /// `--subagents`'s own field (subagents-plan.md Task 11, this file's own header doc has the
+    /// full rationale): gates both `catalog()`'s `task` append and `subagents()`'s reported
+    /// config, mirroring `LiveIngredients`'s own `self.config.subagents.enabled` split
+    /// (`crates/server/src/dispatch.rs`) with one deliberate fixture-only departure — see the
+    /// header doc for why the disabled case also zeroes `max_depth`/`max_children_per_turn`.
+    subagents_enabled: bool,
 }
 
 impl QueueIngredients {
-    fn new(turns: Vec<TurnPlan>, compaction_window: Option<u32>) -> Self {
+    fn new(turns: Vec<TurnPlan>, compaction_window: Option<u32>, subagents_enabled: bool) -> Self {
         QueueIngredients {
             turns: Mutex::new(turns.into_iter().collect()),
             compaction_window,
             skill_source: LiveSkillSource::new(Box::new(LocalFsOperations), None),
+            subagents_enabled,
         }
     }
 }
@@ -956,5 +1009,37 @@ impl AgentIngredients for QueueIngredients {
     /// explains why that is safe for every other plan-driven spec).
     fn skills(&self) -> Option<&dyn SkillSource> {
         Some(&self.skill_source)
+    }
+
+    /// subagents-plan.md Task 11 (this file's own header doc): the base catalog, plus `task`
+    /// when `--subagents` was given — mirroring `LiveIngredients::catalog`'s own
+    /// `if self.config.subagents.enabled { … }` split (`crates/server/src/dispatch.rs`). No MCP
+    /// tail exists in this file to interleave with (unlike production), so a plain trailing
+    /// `push` is the whole story — no insertion-point arithmetic to keep in step with a second
+    /// read site, because there is only this one.
+    fn catalog(&self) -> Vec<Box<dyn Tool>> {
+        let mut tools = catalog();
+        if self.subagents_enabled {
+            tools.push(Box::new(TaskTool));
+        }
+        tools
+    }
+
+    /// subagents-plan.md Task 11: `--subagents`'s own reported config — see this file's header
+    /// doc for why the disabled arm zeroes `max_depth`/`max_children_per_turn` rather than
+    /// leaving them at `SubagentConfig::default()`'s own numbers.
+    fn subagents(&self) -> SubagentConfig {
+        if self.subagents_enabled {
+            SubagentConfig {
+                enabled: true,
+                ..SubagentConfig::default()
+            }
+        } else {
+            SubagentConfig {
+                enabled: false,
+                max_depth: 0,
+                max_children_per_turn: 0,
+            }
+        }
     }
 }

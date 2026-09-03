@@ -11,7 +11,9 @@
 // side without the other is a defect, not a style choice.
 import { describe, expect, it } from "vitest";
 
-import { causeText, skillNoteLabel } from "./Transcript";
+import { causeText, mcpDefinitionChangedText, mcpStatusText, skillNoteLabel } from "./Transcript";
+import { sanitize } from "../runtime/store";
+import type { McpStatus } from "../wire/generated/McpStatus";
 import type { ShadowCause } from "../wire/generated/ShadowCause";
 
 describe("causeText -- human wording, no log jargon (compaction.md §9.1 item 4, defect fix 2026-09-02)", () => {
@@ -96,5 +98,67 @@ describe("skillNoteLabel -- the collapsed `▸ skill: <name> (<KB>)` header (ski
     const label = skillNoteLabel(body);
     const kb = new TextEncoder().encode(body).length / 1024;
     expect(label).toBe(`skill: x (${kb.toFixed(1)} KB)`);
+  });
+});
+
+// mcp-plan.md Task 15 (mcp.md §5.3, §8.3): `mcpStatusText`/`mcpDefinitionChangedText`, tested the
+// same "no DOM, no renderer" way `causeText`'s own suite above is (`vitest.config.ts`'s
+// `environment: "node"` ruling, Global Constraint 13).
+describe("mcpStatusText -- one sentence per McpStatus variant, mirroring mcp.md §5.3's table (mcp-plan.md Task 15)", () => {
+  it("ready names the tool count and the server's own self-reported name/version", () => {
+    const status: McpStatus = { status: "ready", tools: 3, server_name: "acme-server", server_version: "1.2.0" };
+    expect(mcpStatusText(status)).toBe("ready (3 tools) — acme-server 1.2.0");
+  });
+
+  it("not_configured, disabled, not_approved, unreachable, handshake_failed, unsupported_transport, protocol_error, and timeout each get their own sentence", () => {
+    expect(mcpStatusText({ status: "not_configured" })).toContain("no MCP servers are configured");
+    expect(mcpStatusText({ status: "disabled", reason: "HEPH_ACME_TOKEN is unset" })).toBe("disabled — HEPH_ACME_TOKEN is unset");
+    expect(mcpStatusText({ status: "not_approved", fingerprint: "f".repeat(64) as never })).toContain("not approved");
+    expect(mcpStatusText({ status: "unreachable", detail: "connection refused" })).toBe("unreachable — connection refused");
+    expect(mcpStatusText({ status: "handshake_failed", detail: "timed out mid-frame" })).toBe("handshake failed — timed out mid-frame");
+    expect(mcpStatusText({ status: "unsupported_transport", detail: "text/event-stream" })).toBe("unsupported transport — text/event-stream");
+    expect(mcpStatusText({ status: "protocol_error", detail: "not valid JSON-RPC" })).toBe("protocol error — not valid JSON-RPC");
+    expect(mcpStatusText({ status: "timeout", stage: "spawn" })).toBe("timed out at spawn");
+  });
+
+  it("all nine variants render distinct text -- the projection never collapses two statuses into the same sentence", () => {
+    const statuses: McpStatus[] = [
+      { status: "ready", tools: 1, server_name: "s", server_version: "1" },
+      { status: "not_configured" },
+      { status: "disabled", reason: "r" },
+      { status: "not_approved", fingerprint: "f".repeat(64) as never },
+      { status: "unreachable", detail: "d" },
+      { status: "handshake_failed", detail: "d" },
+      { status: "unsupported_transport", detail: "d" },
+      { status: "protocol_error", detail: "d" },
+      { status: "timeout", stage: "spawn" },
+    ];
+    const texts = statuses.map(mcpStatusText);
+    expect(new Set(texts).size).toBe(9);
+  });
+
+  // Constraint 20: `detail` is server-supplied text reaching a review surface -- the sanitizer
+  // applies to `mcpStatusText`'s output at the exact same render step `causeText`'s own output
+  // crosses it at (`buildRenderers`'s `mcp_server_observed` arm, `strict` profile).
+  it("the sanitizer fires on a bidi override (U+202E) inside a detail", () => {
+    const status: McpStatus = { status: "unreachable", detail: "connection refused ‮gpj.exe" };
+    const { flags } = sanitize(mcpStatusText(status), "strict");
+    expect(flags.bidi).toBe(true);
+  });
+});
+
+describe("mcpDefinitionChangedText -- the mcp_server_observed row's second line (mcp.md §2.7's re-ask evidence)", () => {
+  it("names the fact plainly when no tools are known (every non-Ready status)", () => {
+    expect(mcpDefinitionChangedText([])).toBe("definition changed since it was approved");
+  });
+
+  it("names what the server currently advertises when tool names are known", () => {
+    expect(mcpDefinitionChangedText(["search", "fetch"])).toBe("definition changed since it was approved (now advertises: search, fetch)");
+  });
+
+  // Constraint 20: tool names are server-supplied text reaching a review surface too.
+  it("the sanitizer fires on a bidi override (U+202E) inside a tool name", () => {
+    const { flags } = sanitize(mcpDefinitionChangedText(["search‮gpj.exe"]), "strict");
+    expect(flags.bidi).toBe(true);
   });
 });

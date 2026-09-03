@@ -115,6 +115,113 @@ fn map_call_result(result: hephaestus_mcp::pool::CallResult) -> CallOutcome {
     }
 }
 
+/// Wraps another [`McpOperations`] implementation and additionally records the name of every
+/// server a `roster`/`call` touched, PLUS the last `ServerEntry` any `roster` call actually
+/// returned for it — the per-turn bookkeeping `dispatch_submit_turn` needs (mcp-plan.md Task
+/// 14, docs/design/mcp.md §6.3/§8) to know which servers to consider for
+/// `JournalEvent::McpServerObserved`, and what to say about each, once `agent.run_turn`
+/// returns. Built fresh per turn (`crate::dispatch::Server::dispatch_submit_turn` constructs
+/// one beside `mcp_handle`, the SAME per-turn-construction shape `PinningPolicy` already uses)
+/// and wired into `Agent` via `Agent::set_mcp` in place of the bare adapter — never shared
+/// across sessions or turns, so neither field can ever mix two turns' worth of observations.
+/// `&self`-only, like `McpAdapter` itself: the interior mutability lives in the two fields that
+/// need it.
+///
+/// **Why `entries` exists at all, and why it is filled here and nowhere later:** mcp-plan.md
+/// Global Constraint 9 (core's Global Constraint 18, restated) — *"every MCP round trip
+/// happens inside a `Tool::execute` that `core::step` dispatched after `orchestrator::gate`
+/// returned `Proceed`"* — is unweakened by this task. `dispatch_submit_turn`'s post-turn append
+/// runs strictly AFTER `agent.run_turn` has already returned: no `Tool::execute` is on the
+/// stack there, so it may not itself call `Pool::roster`/`Pool::call` (directly or through
+/// `PinStore`) to learn a server's live status and tools — that would be a second, un-gated MCP
+/// round trip with no entry in CLAUDE.md's dispatch-thread IO exceptions list, and mcp-plan.md
+/// Global Constraint 7 revised that list to gain exactly one entry for this whole plan (Task
+/// 17's pool IO, scoped to inside a `Tool::execute`), not two. Capturing each `roster` call's
+/// own `ServerEntry` HERE — inside `mcp_search`'s own gated `Tool::execute`, the one place this
+/// data is legitimately being fetched anyway — is what lets the post-turn code answer honestly
+/// with zero IO of its own.
+pub struct ObservingMcp<'a> {
+    inner: &'a dyn McpOperations,
+    /// Every server name `roster`/`call` touched since construction. A `BTreeSet`, never a
+    /// `HashSet` (CLAUDE.md's determinism rule) — `touched()` below hands back a sorted,
+    /// reproducible list rather than one whose order depends on hashing.
+    touched: std::sync::Mutex<std::collections::BTreeSet<String>>,
+    /// The last `ServerEntry` a `roster` call actually returned for each server it named, keyed
+    /// by name — see this struct's own doc comment for why. `call()` does NOT populate this (a
+    /// `tools/call` response carries no roster): a server touched only via `mcp_call` this turn
+    /// has no entry here, which `dispatch_submit_turn`'s post-turn loop treats as a recorded
+    /// gap (that server is observed the next time a `roster` call — i.e. `mcp_search` — touches
+    /// it), never as a reason to fetch one itself. A `BTreeMap`, for the same determinism reason
+    /// `touched` is a `BTreeSet`.
+    entries: std::sync::Mutex<std::collections::BTreeMap<String, ServerEntry>>,
+}
+
+impl<'a> ObservingMcp<'a> {
+    /// Wraps `inner`. Spawns and contacts nothing on its own — construction is exactly as lazy
+    /// as `McpAdapter::new`'s own (mcp.md §5.1), and both `touched` and `entries` start empty.
+    #[must_use]
+    pub fn new(inner: &'a dyn McpOperations) -> Self {
+        ObservingMcp {
+            inner,
+            touched: std::sync::Mutex::new(std::collections::BTreeSet::new()),
+            entries: std::sync::Mutex::new(std::collections::BTreeMap::new()),
+        }
+    }
+
+    /// Every server name a `roster`/`call` touched since construction, sorted (never a
+    /// `HashSet`'s iteration order) — read once, after `agent.run_turn` returns, so
+    /// `dispatch_submit_turn` knows exactly which servers to consider observing.
+    #[must_use]
+    pub fn touched(&self) -> Vec<String> {
+        self.touched
+            .lock()
+            .expect("touched-server mutex poisoned")
+            .iter()
+            .cloned()
+            .collect()
+    }
+
+    /// The `ServerEntry` a `roster` call most recently returned for `server`, if any `roster`
+    /// call named it since construction — `None` when `server` was only ever touched via
+    /// `call`, or not touched at all. See the `entries` field's own doc for why this is a
+    /// lookup into already-captured data rather than a fresh live call.
+    #[must_use]
+    pub fn entry(&self, server: &str) -> Option<ServerEntry> {
+        self.entries
+            .lock()
+            .expect("observed-entry mutex poisoned")
+            .get(server)
+            .cloned()
+    }
+}
+
+impl McpOperations for ObservingMcp<'_> {
+    fn roster(&self, filter: Option<&str>) -> Roster {
+        let roster = self.inner.roster(filter);
+        let mut touched = self.touched.lock().expect("touched-server mutex poisoned");
+        let mut entries = self.entries.lock().expect("observed-entry mutex poisoned");
+        for entry in &roster.servers {
+            touched.insert(entry.name.clone());
+            entries.insert(entry.name.clone(), entry.clone());
+        }
+        roster
+    }
+
+    fn call(
+        &self,
+        server: &str,
+        tool: &str,
+        args: serde_json::Value,
+        timeout: Duration,
+    ) -> CallOutcome {
+        self.touched
+            .lock()
+            .expect("touched-server mutex poisoned")
+            .insert(server.to_string());
+        self.inner.call(server, tool, args, timeout)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -316,5 +423,126 @@ mod tests {
             outcome,
             CallOutcome::Failed(McpStatus::Unreachable { .. })
         ));
+    }
+
+    // ---- ObservingMcp: mcp-plan.md Task 14's per-turn touched-server recorder ----
+
+    fn two_server_config() -> hephaestus_mcp::config::Config {
+        let mut servers = std::collections::BTreeMap::new();
+        servers.insert(
+            "alpha".to_string(),
+            Err(McpStatus::Disabled {
+                reason: "no command or url".to_string(),
+            }),
+        );
+        servers.insert(
+            "beta".to_string(),
+            Err(McpStatus::Disabled {
+                reason: "no command or url".to_string(),
+            }),
+        );
+        hephaestus_mcp::config::Config { servers }
+    }
+
+    #[test]
+    fn a_fresh_observing_mcp_has_touched_nothing() {
+        let pool = Arc::new(Pool::new(two_server_config()));
+        let adapter = McpAdapter::new(pool);
+        let observing = ObservingMcp::new(&adapter);
+        assert!(observing.touched().is_empty());
+        assert_eq!(observing.entry("alpha"), None, "no roster call has run yet");
+    }
+
+    #[test]
+    fn roster_records_the_name_of_every_server_it_returned() {
+        let pool = Arc::new(Pool::new(two_server_config()));
+        let adapter = McpAdapter::new(pool);
+        let observing = ObservingMcp::new(&adapter);
+        let roster = observing.roster(None);
+        assert_eq!(
+            roster.servers.len(),
+            2,
+            "the roster call itself still works"
+        );
+        assert_eq!(
+            observing.touched(),
+            vec!["alpha".to_string(), "beta".to_string()],
+            "both servers the roster returned are recorded, sorted"
+        );
+    }
+
+    #[test]
+    fn roster_records_the_entry_it_returned_for_every_server() {
+        // mcp-plan.md Task 14, Global Constraint 9: `entry()` is what lets the post-turn
+        // `McpServerObserved` append answer without a second, un-gated MCP round trip of its
+        // own — so whatever `roster` legitimately fetched here must be recoverable afterward.
+        let pool = Arc::new(Pool::new(two_server_config()));
+        let adapter = McpAdapter::new(pool);
+        let observing = ObservingMcp::new(&adapter);
+        let roster = observing.roster(None);
+        let alpha_from_roster = roster
+            .servers
+            .iter()
+            .find(|entry| entry.name == "alpha")
+            .cloned()
+            .expect("alpha is configured");
+        assert_eq!(observing.entry("alpha"), Some(alpha_from_roster));
+    }
+
+    #[test]
+    fn call_does_not_record_an_entry_for_the_server_it_touched() {
+        // `tools/call` carries no roster (this struct's own doc comment) — `call()` records the
+        // NAME (`touched()`) but must not invent an `entry()` no live roster call produced.
+        let pool = Arc::new(Pool::new(two_server_config()));
+        let adapter = McpAdapter::new(pool);
+        let observing = ObservingMcp::new(&adapter);
+        observing.call(
+            "alpha",
+            "echo",
+            serde_json::json!({}),
+            Duration::from_secs(1),
+        );
+        assert_eq!(observing.touched(), vec!["alpha".to_string()]);
+        assert_eq!(observing.entry("alpha"), None);
+    }
+
+    #[test]
+    fn a_filtered_roster_records_only_the_matched_server() {
+        let pool = Arc::new(Pool::new(two_server_config()));
+        let adapter = McpAdapter::new(pool);
+        let observing = ObservingMcp::new(&adapter);
+        observing.roster(Some("alpha"));
+        assert_eq!(observing.touched(), vec!["alpha".to_string()]);
+    }
+
+    #[test]
+    fn call_records_its_target_server_even_when_the_call_fails() {
+        let pool = Arc::new(Pool::new(two_server_config()));
+        let adapter = McpAdapter::new(pool);
+        let observing = ObservingMcp::new(&adapter);
+        let outcome = observing.call(
+            "alpha",
+            "echo",
+            serde_json::json!({}),
+            Duration::from_secs(1),
+        );
+        assert!(matches!(outcome, CallOutcome::Failed(_)));
+        assert_eq!(observing.touched(), vec!["alpha".to_string()]);
+    }
+
+    #[test]
+    fn repeated_touches_of_the_same_server_still_record_it_exactly_once() {
+        let pool = Arc::new(Pool::new(two_server_config()));
+        let adapter = McpAdapter::new(pool);
+        let observing = ObservingMcp::new(&adapter);
+        observing.roster(Some("alpha"));
+        observing.roster(Some("alpha"));
+        observing.call(
+            "alpha",
+            "echo",
+            serde_json::json!({}),
+            Duration::from_secs(1),
+        );
+        assert_eq!(observing.touched(), vec!["alpha".to_string()]);
     }
 }

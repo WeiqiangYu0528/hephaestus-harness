@@ -22,6 +22,7 @@ import type { ContentBlock } from "../wire/generated/ContentBlock";
 import type { Event } from "../wire/generated/Event";
 import type { FileChange } from "../wire/generated/FileChange";
 import type { JournalEvent } from "../wire/generated/JournalEvent";
+import type { McpStatus } from "../wire/generated/McpStatus";
 import type { RpcError } from "../wire/generated/RpcError";
 import type { Seq } from "../wire/generated/Seq";
 import type { SessionId } from "../wire/generated/SessionId";
@@ -218,6 +219,26 @@ export type ChatItem =
       readonly omitted_files: number;
       readonly added: number | null;
       readonly removed: number | null;
+    }
+  /** `JournalEvent::McpServerObserved` (mcp-plan.md Task 15, mcp.md §5.3/§8.3): one row per
+   * configured server per `mcp_search` call, honoring §5.3's "every configured server appears in
+   * every footer, matched or not, healthy or not" -- the chat transcript gets the same honesty.
+   * `status` is carried through verbatim (never collapsed into a pre-built string here -- Global
+   * Constraint 14's `projection/` row bans presentation, so the `McpStatus` -> sentence mapping
+   * is `ui/Transcript.tsx`'s `mcpStatusText`, exactly where `causeText`/`ShadowCause` already
+   * live for the identical reason). `toolNames` is `tools`' names only, never the fingerprint or
+   * the schema (`McpToolDigest`'s own doc: "a digest, never a schema") -- extracted here, at
+   * projection time, so `ui/` never has to reach into a `McpToolDigest[]` itself to find a
+   * string. `definitionChanged` is mcp.md §2.7's re-ask evidence, computed ONCE here rather than
+   * re-derived at render time: `true` only when `pinned` is `Some` AND unequal to `observed` --
+   * `pinned === null` (never approved, `NotApproved`'s own job to say) and `pinned === observed`
+   * (approved and unchanged, honestly silent) both stay `false`. */
+  | {
+      readonly kind: "mcp_server_observed";
+      readonly server: string;
+      readonly status: McpStatus;
+      readonly definitionChanged: boolean;
+      readonly toolNames: readonly string[];
     };
 
 /** `WorkspaceSnapshotted.files` -> one `+A -R` pair (diffs.md §6.1 item 1's "N files changed,
@@ -386,6 +407,15 @@ function descriptionOf(args: unknown): string {
 // screen, which is the same "shown" test `compaction_started`'s move to "shown" already applied
 // (it also only ever mutates/pushes in service of one visible row). 23 - 2 = 21 hidden,
 // 10 + 2 = 12 shown.
+//
+// mcp-plan.md Task 15 (mcp.md §5.3, §8.3): `JournalEvent::VARIANTS` 33 -> 34 --
+// `mcp_server_observed` is a FOURTEENTH non-hidden arm, and the one mcp.md §8.3 itself predicted
+// would cost `crates/tui/` zero lines despite being "shown" here: it has no `chat.rs` precedent
+// at all (the TUI never gained an MCP status view), the same asymmetry `WorkspaceSnapshotted`
+// had before it. It pushes exactly one row per event: the configured server's name plus its
+// `McpStatus` as one sentence (mirrored off §5.3's own table, `ui/Transcript.tsx`'s
+// `mcpStatusText`), and one further line when `pinned` is `Some` and differs from `observed`
+// (§2.7's re-ask evidence). 21 hidden (unchanged), 12 + 1 = 13 shown.
 // ---------------------------------------------------------------------------------------
 
 const JOURNAL_TABLE: { readonly [K in JournalEvent["type"]]: "hidden" | "shown" } = {
@@ -440,6 +470,9 @@ const JOURNAL_TABLE: { readonly [K in JournalEvent["type"]]: "hidden" | "shown" 
   // provenance-only, the same "logged but not re-rendered" shape `todo_updated` has above.
   skill_indexed: "hidden",
   skill_expanded: "hidden",
+  // mcp-plan.md Task 15 (mcp.md §5.3, §8.3): pushes one row per event -- see this table's own
+  // header comment (the paragraph starting "mcp-plan.md Task 15") for the accounting.
+  mcp_server_observed: "shown",
 };
 census(JOURNAL_TABLE, JOURNAL_KINDS, "chat.ts JOURNAL_TABLE");
 
@@ -1124,10 +1157,26 @@ export class ChatLog {
         this.removeCompacting();
         this.push({ kind: "warning", text: `compaction rejected: ${journal.reason}` });
         return;
+      // mcp-plan.md Task 15 (mcp.md §5.3, §8.3): one row per event, every field carried through
+      // verbatim -- `status`/`server`/`tools` reach `ui/Transcript.tsx` unsanitized (Global
+      // Constraint 14's `projection/` row does no presentation and no escaping; Constraint 20's
+      // sanitizer runs at the render surface, the same layer `causeText`'s server-authored model
+      // name and path already cross it at). `definitionChanged` is the one piece of judgment this
+      // projection makes: `Some(f)` with `f != observed` is mcp.md §2.7's re-ask evidence, `None`
+      // (never approved) and an unequal-free `Some` (approved and unchanged) both read `false`.
+      case "mcp_server_observed":
+        this.push({
+          kind: "mcp_server_observed",
+          server: journal.server,
+          status: journal.status,
+          definitionChanged: journal.pinned !== null && journal.pinned !== journal.observed,
+          toolNames: journal.tools.map((tool) => tool.name),
+        });
+        return;
       // Every kind below is hidden from the chat view by ruling (`JOURNAL_TABLE` above is the
       // total record proving this list, plus `tool_call_dispatched`, `compaction_completed`,
       // `todo_updated`, `skill_indexed` and `skill_expanded` above, is exactly `HIDDEN_JOURNAL_COUNT`
-      // entries, and this switch names every one of them explicitly so a 34th variant is a
+      // entries, and this switch names every one of them explicitly so a 35th variant is a
       // compile error here too).
       case "session_started":
       case "session_ended":
@@ -1149,7 +1198,7 @@ export class ChatLog {
     }
     // No `default` arm here (Task 11's own "Done" criterion) -- every case above returns (or, for
     // `stream_delta`, terminates via its own inner `assertNever`), so `journal` narrows to
-    // `never` here on its own; a 34th `JournalEvent` variant is a compile error at THIS
+    // `never` here on its own; a 35th `JournalEvent` variant is a compile error at THIS
     // call.
     assertNever(journal);
   }

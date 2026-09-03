@@ -2413,6 +2413,15 @@ impl Server {
         // rest of this function, so no borrow of `self.ingredients` is still alive by the time
         // this function's later `self.store.take()`-style field moves happen.
         let mcp_handle = self.ingredients.mcp();
+        // mcp-plan.md Task 14 (mcp.md §6.3, §8): wraps `mcp_handle`'s ops in a per-turn recorder
+        // so this turn's own `mcp_search`/`mcp_call` calls are known once `agent.run_turn`
+        // returns — declared at this scope (not inside the `let outcome = { .. }` block below)
+        // so it survives past that block, exactly like `mcp_handle` itself does. `None` exactly
+        // when `mcp_handle` is `None`, so every OTHER build (no `.mcp.json` configured) is
+        // untouched by this task.
+        let observing_mcp = mcp_handle
+            .as_ref()
+            .map(|(ops, _)| crate::mcp_ops::ObservingMcp::new(&**ops));
 
         // diffs-plan.md Task 7 (diffs.md §2.8, §4.5): the baseline capture happens IMMEDIATELY
         // before `Agent::new` below — nothing between here and there touches the workspace, so
@@ -2594,12 +2603,15 @@ impl Server {
                         agent.set_controls(live);
                     }
                     // mcp-plan.md Task 11: wires the live pool beside `set_controls` above,
-                    // exactly where `Agent::set_mcp`'s own doc comment says it belongs. `ops`
-                    // is an owned `Arc` (from `mcp_handle`, read once above), so `&**ops`
-                    // borrows it for exactly `agent`'s own lifetime — the same shape `clock`'s
-                    // borrow above already has.
-                    if let Some((ops, _)) = &mcp_handle {
-                        agent.set_mcp(&**ops);
+                    // exactly where `Agent::set_mcp`'s own doc comment says it belongs.
+                    // Revised at mcp-plan.md Task 14: wired through `observing_mcp` (built
+                    // above, beside `mcp_handle`) rather than the bare adapter directly, so
+                    // every `mcp_search`/`mcp_call` this turn makes is recorded for the
+                    // post-turn `McpServerObserved` append below — `observing_mcp` borrows
+                    // `mcp_handle`'s own `ops` internally, so this changes nothing about which
+                    // live pool actually answers the call.
+                    if let Some(observing) = &observing_mcp {
+                        agent.set_mcp(observing);
                     }
                     agent.set_compaction_hooks(&mut compaction_hooks);
                     // subagents-plan.md Task 8 (subagents.md §8.4(d)): beside the existing
@@ -2638,6 +2650,79 @@ impl Server {
         // `StoreSink`'s own clone of `emit_share` died with the block above too — same total
         // unwrap as the three fields just above (plan Task 7).
         let emit = unwrap_turn_share(emit_share);
+
+        // mcp-plan.md Task 14 (mcp.md §6.3, §8): the servers THIS turn's `mcp_search`/
+        // `mcp_call` calls actually touched, drained from `observing_mcp` (built above, beside
+        // `mcp_handle`) — independent of how the turn ended (unlike `WorkspaceSnapshotted` just
+        // below, this observation is not bracketed by a `TurnStarted`/`TurnEnded` pair, and a
+        // tool can have run before a later sink error or interruption ended the turn some other
+        // way), so this reads `outcome` not at all. Appended via `notify_subscribers` — the
+        // SAME fan-out `WorkspaceSnapshotted` uses below — never `StoreSink`, which is dead by
+        // now.
+        //
+        // Global Constraint 9 (mcp-plan.md): every MCP round trip happens inside a
+        // `Tool::execute` — `agent.run_turn` has already returned above, so this loop makes NO
+        // live call of its own. `PinStore::observe` takes the `ServerEntry` `observing_mcp`
+        // already captured DURING the turn's own `mcp_search` `Tool::execute` (`ObservingMcp`'s
+        // own doc comment); a server `touched()` names but with no captured `entry` (touched
+        // only via `mcp_call`, which returns no roster) is a recorded gap, observed the next
+        // turn a `mcp_search` actually rosters it, exactly like `PinStore::observe`'s other
+        // documented gap (a server with nothing to fingerprint at all).
+        if let Some((_, pins)) = &mcp_handle {
+            let touched = observing_mcp
+                .as_ref()
+                .map(crate::mcp_ops::ObservingMcp::touched)
+                .unwrap_or_default();
+            let mut mcp_drafts = Vec::new();
+            for server in touched {
+                let Some(entry) = observing_mcp.as_ref().and_then(|o| o.entry(&server)) else {
+                    continue;
+                };
+                let Ok(observed) = pins.observe(&server, &entry) else {
+                    // `PinStore::observe`'s own doc: a server with nothing to fingerprint at
+                    // all (e.g. `Disabled` at config time) is left unobserved — a recorded
+                    // gap, not an oversight.
+                    continue;
+                };
+                // "the FIRST time a session touches that server, and AGAIN whenever the
+                // observed fingerprint differs from the pinned one" (mcp.md §6.3, §8), read as
+                // "differs from what THIS session last recorded observing": a server this
+                // session has never seen always gets one, and a repeat call with an unchanged
+                // definition gets none.
+                let previously_observed = self.store().log(&session).ok().and_then(|log| {
+                    log.events()
+                        .iter()
+                        .rev()
+                        .find_map(|event| match &event.body {
+                            EventBody::Journal(JournalEvent::McpServerObserved {
+                                server: recorded_server,
+                                observed: recorded_observed,
+                                ..
+                            }) if recorded_server == &server => Some(recorded_observed.clone()),
+                            _ => None,
+                        })
+                });
+                if previously_observed.as_ref() == Some(&observed.observed) {
+                    continue;
+                }
+                mcp_drafts.push(EventDraft {
+                    at: Timestamp(commit_timestamp_ms),
+                    body: EventBody::Journal(JournalEvent::McpServerObserved {
+                        server,
+                        status: observed.status,
+                        observed: observed.observed,
+                        pinned: observed.pinned,
+                        tools: observed.tools,
+                    }),
+                });
+            }
+            if !mcp_drafts.is_empty() {
+                match self.store_mut().append(&session, &mcp_drafts) {
+                    Ok(seqs) => self.notify_subscribers(&session, &seqs, emit),
+                    Err(e) => return emit(store_error(Some(id), e, Some(&session))),
+                }
+            }
+        }
 
         // diffs-plan.md Task 7 (diffs.md §2.8, §4.4): the head capture happens IMMEDIATELY
         // after `agent.run_turn` returns and the store shares are unwrapped, just above — and
@@ -4766,6 +4851,499 @@ mod tests {
         );
     }
 
+    // =====================================================================================
+    // mcp-plan.md Task 14 (docs/design/mcp.md §6.3, §8): `JournalEvent::McpServerObserved`
+    // appended after a real turn touches a real MCP server, over `crates/mcp`'s own fixture
+    // server (the same binary `mcp_pins.rs`'s own tests spawn) rather than a mock — mcp.md
+    // §0.1 measurement 2's own standard, applied here too.
+    // =====================================================================================
+
+    /// Finds (building if necessary) the `fixture_server` example binary — copied verbatim from
+    /// `mcp_pins.rs`'s own `fixture_path` (private to that module, so this is a second, cited
+    /// copy rather than a shared call; both exist only under `#[cfg(test)]`).
+    fn mcp_fixture_path() -> PathBuf {
+        let mut path = std::env::current_exe().expect("current_exe");
+        path.pop();
+        if path.ends_with("deps") {
+            path.pop();
+        }
+        path.push("examples");
+        path.push("fixture_server");
+        if !path.is_file() {
+            let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_string());
+            let status = std::process::Command::new(cargo)
+                .args([
+                    "build",
+                    "--example",
+                    "fixture_server",
+                    "-p",
+                    "hephaestus-mcp",
+                ])
+                .status()
+                .expect("cargo build --example fixture_server must run");
+            assert!(
+                status.success(),
+                "cargo build --example fixture_server failed"
+            );
+        }
+        assert!(path.is_file(), "fixture_server must exist at {path:?}");
+        path
+    }
+
+    /// One fixture server's `ServerSpec`, over stdio, with `extra_args` appended after the
+    /// bare command — the knob `mcp_re_asks_after_the_pinned_definition_mutates` (below) uses
+    /// to give the SAME binary a different server-level fingerprint (`--mutate-schema` also
+    /// changes what it serves, but the fingerprint moves because the ARGS list moved —
+    /// `crates/mcp/src/fingerprint.rs`'s own `server_bytes` covers `command`+`args`, never a
+    /// tool's schema).
+    fn mcp_fixture_spec(extra_args: &[&str]) -> hephaestus_mcp::config::ServerSpec {
+        hephaestus_mcp::config::ServerSpec {
+            transport: hephaestus_mcp::config::Transport::Stdio {
+                command: mcp_fixture_path().to_str().expect("utf8 path").to_string(),
+                args: extra_args.iter().map(|s| s.to_string()).collect(),
+                env: BTreeMap::new(),
+            },
+        }
+    }
+
+    /// The `(ops, pins)` shape `AgentIngredients::mcp` returns, named here because
+    /// `McpTestIngredients::current` below wraps it in an `Arc<Mutex<_>>` — nesting that trips
+    /// `clippy::type_complexity` when the tuple is spelled out inline (mcp-plan.md Task 14).
+    type McpBundle = (
+        Arc<dyn hephaestus_core::McpOperations>,
+        Arc<crate::mcp_pins::PinStore>,
+    );
+
+    /// Builds one `Arc<Pool>`/`Arc<McpAdapter>`/`Arc<PinStore>` bundle over `servers` — the
+    /// same construction `LiveIngredients::with_mcp` does, inlined here because these tests
+    /// need a SCRIPTED `Provider` (deterministic, no real model call), which `LiveIngredients`
+    /// itself cannot supply (`LiveIngredients::build` always builds real provider dialects off
+    /// an `AgentConfig`).
+    fn mcp_bundle(
+        servers: BTreeMap<
+            String,
+            Result<hephaestus_mcp::config::ServerSpec, hephaestus_events::McpStatus>,
+        >,
+        pin_path: PathBuf,
+    ) -> McpBundle {
+        let pool = Arc::new(hephaestus_mcp::pool::Pool::new(
+            hephaestus_mcp::config::Config {
+                servers: servers.clone(),
+            },
+        ));
+        let ops: Arc<dyn hephaestus_core::McpOperations> =
+            Arc::new(crate::mcp_ops::McpAdapter::new(Arc::clone(&pool)));
+        let pins = Arc::new(
+            crate::mcp_pins::PinStore::open(pin_path, pool, servers)
+                .expect("PinStore::open must succeed on a fresh temp directory"),
+        );
+        (ops, pins)
+    }
+
+    /// A scripted, two-step `Provider`, mirroring `McProvider`'s own `Mutex<VecDeque<_>>` shape
+    /// (a single `Provider` instance drives every step of one turn, `stream` called once per
+    /// step — never one `Provider` per step): step 0 calls `mcp_search` with an EMPTY
+    /// (unscoped) `server` filter — `crates/core/src/policy.rs::decide_mcp_search`'s own ruling
+    /// means an unscoped search always `Ask`s, whatever is pinned — then `Finished{ToolUse}`;
+    /// step 1 ends the turn. Every test below wires `RecordingApprover::new(ApprovalDecision::
+    /// AllowOnce)` as the `Approver`, so the `Ask` always proceeds without a live approval
+    /// channel — `AllowOnce` specifically, never `AllowAlways`, so nothing here pins anything by
+    /// way of the ordinary gate (Task 14's tests pin, when they need one, directly through
+    /// `PinStore::pin`).
+    struct McpSearchThenEndProvider {
+        script: Mutex<VecDeque<Vec<Result<ProviderEvent, ProviderError>>>>,
+    }
+
+    impl McpSearchThenEndProvider {
+        /// `call_id` must be unique for the whole SESSION, not just this turn —
+        /// `ToolCallId`s are append-invariant-checked session-wide (`AppendError::
+        /// DuplicateResult`), so a test driving more than one turn through this provider
+        /// passes a fresh id per turn.
+        fn new(call_id: &str) -> Self {
+            let usage = Some(Usage {
+                input: 1,
+                output: 1,
+                cache_read: 0,
+                cache_write: 0,
+            });
+            let cache = CacheObservation {
+                hit: false,
+                unreported: false,
+            };
+            let script = vec![
+                vec![
+                    Ok(ProviderEvent::ToolCallParsed {
+                        block: 0,
+                        call: ToolCallRef {
+                            id: ToolCallId::new(call_id),
+                            slot: 0,
+                            name: "mcp_search".to_string(),
+                            args: serde_json::json!({"query": ""}),
+                        },
+                    }),
+                    Ok(ProviderEvent::Finished {
+                        stop_reason: StopReason::ToolUse,
+                        usage,
+                        cache,
+                    }),
+                ],
+                vec![
+                    Ok(ProviderEvent::BlockFinished {
+                        block: 0,
+                        content: ContentBlock::text("done"),
+                    }),
+                    Ok(ProviderEvent::Finished {
+                        stop_reason: StopReason::EndTurn,
+                        usage,
+                        cache,
+                    }),
+                ],
+            ];
+            McpSearchThenEndProvider {
+                script: Mutex::new(script.into_iter().collect()),
+            }
+        }
+    }
+
+    impl Provider for McpSearchThenEndProvider {
+        fn name(&self) -> &str {
+            "mcp-search-test"
+        }
+
+        fn shape(
+            &self,
+            _ctx: &hephaestus_events::ModelContext,
+            _params: &RequestParams,
+            _blobs: &dyn hephaestus_events::BlobSource,
+        ) -> Result<ShapedRequest, ProviderError> {
+            Ok(ShapedRequest {
+                body: serde_json::json!({}),
+                witness: PrefixWitness {
+                    provider: "mcp-search-test".to_string(),
+                    model: "mcp-search-test".to_string(),
+                    system_digest: 0,
+                    tools_digest: 0,
+                    params_digest: 0,
+                    message_digests: vec![],
+                },
+                diagnostics: ShapingDiagnostics::default(),
+            })
+        }
+
+        fn stream<'a>(
+            &'a self,
+            _request: &ShapedRequest,
+        ) -> Result<ProviderStream<'a>, ProviderError> {
+            let script = self
+                .script
+                .lock()
+                .unwrap()
+                .pop_front()
+                .expect("McpSearchThenEndProvider exhausted: more steps than scripted");
+            Ok(Box::new(script.into_iter()))
+        }
+    }
+
+    /// `AgentIngredients` for these tests: a fresh two-step `mcp_search`-then-`EndTurn` script
+    /// every `build()` call (one call per turn, per `AgentIngredients`'s own "construction is
+    /// lazy" doc — so the SAME `Server`/session can submit this turn more than once), a
+    /// `RecordingApprover` that always `AllowOnce`s, and an `mcp()` that answers whatever
+    /// `current` currently holds — an `Arc<Mutex<_>>` the test itself can swap between
+    /// `server.handle` calls (`mcp_re_asks_after_the_pinned_definition_mutates`'s own use of
+    /// this), so a single `Server`/session can be re-pointed at a reconfigured server WITHOUT
+    /// reopening the store or resuming the session.
+    struct McpTestIngredients {
+        current: Arc<Mutex<McpBundle>>,
+        /// One `build()` call per turn — bumped each time so every turn's `ToolCallId` is
+        /// unique for the whole session (`McpSearchThenEndProvider::new`'s own doc).
+        next_call_id: std::sync::atomic::AtomicU64,
+    }
+
+    impl AgentIngredients for McpTestIngredients {
+        fn build(
+            &self,
+            cwd: &Path,
+            _model: &str,
+        ) -> Result<
+            (
+                Vec<Box<dyn Provider>>,
+                Vec<Box<dyn Tool>>,
+                Box<dyn Policy>,
+                Box<dyn Approver>,
+                SessionConfig,
+            ),
+            String,
+        > {
+            let call_n = self
+                .next_call_id
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Ok((
+                vec![Box::new(McpSearchThenEndProvider::new(&format!(
+                    "mcp-search-call-{call_n}"
+                )))],
+                hephaestus_core::catalog_with(hephaestus_core::CatalogFeatures { mcp: true }),
+                Box::new(AllowlistPolicy::v1()),
+                Box::new(RecordingApprover::new(ApprovalDecision::AllowOnce)),
+                SessionConfig {
+                    cwd: cwd.to_path_buf(),
+                    params: RequestParams {
+                        model: "mcp-search-test".to_string(),
+                        max_output_tokens: 1024,
+                        temperature: None,
+                        top_p: None,
+                        stop_sequences: vec![],
+                    },
+                    eviction_dir: cwd.join(".hephaestus-evicted"),
+                    drain_mode: DrainMode::OneAtATime,
+                    context_window: None,
+                },
+            ))
+        }
+
+        fn roster(&self) -> Vec<ModelProfileView> {
+            vec![]
+        }
+
+        fn mcp(&self) -> Option<McpBundle> {
+            let current = self.current.lock().expect("mcp bundle mutex poisoned");
+            Some((Arc::clone(&current.0), Arc::clone(&current.1)))
+        }
+    }
+
+    /// Every `JournalEvent::McpServerObserved` in `session`'s log, in log order — the direct
+    /// read this test file's own precedent (`server.store.as_ref().unwrap().log(session)`,
+    /// `submit_turn_appends_a_turn` above) already establishes for a private-field reach-through
+    /// from inside this same module.
+    fn mcp_observed_events(server: &Server, session: &SessionId) -> Vec<JournalEvent> {
+        server
+            .store
+            .as_ref()
+            .expect("no turn in progress")
+            .log(session)
+            .expect("session is loaded")
+            .events()
+            .iter()
+            .filter_map(|event| match &event.body {
+                EventBody::Journal(je @ JournalEvent::McpServerObserved { .. }) => Some(je.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Tests 1 and 2 (mcp-plan.md Task 14's own list): a session that calls `mcp_search`
+    /// (unscoped — it touches every configured server) against two configured servers appends
+    /// exactly two `McpServerObserved` events, one per server; a SECOND `mcp_search` in the
+    /// SAME session, against the SAME unchanged servers, appends none.
+    #[test]
+    fn mcp_search_against_two_servers_appends_two_events_then_none_on_repeat() {
+        let dir = McpPinsTempDir::new("two-servers");
+        let mut servers = BTreeMap::new();
+        servers.insert("alpha".to_string(), Ok(mcp_fixture_spec(&[])));
+        servers.insert("beta".to_string(), Ok(mcp_fixture_spec(&[])));
+        let (ops, pins) = mcp_bundle(servers, dir.path.join("mcp-approvals.json"));
+        let current = Arc::new(Mutex::new((ops, pins)));
+
+        let mut server = Server::with_ingredients(
+            SessionStore::open(Path::new(":memory:"), Box::new(FixedClock::new(1_000))).unwrap(),
+            Box::new(McpTestIngredients {
+                current: Arc::clone(&current),
+                next_call_id: std::sync::atomic::AtomicU64::new(0),
+            }),
+            Box::new(hephaestus_core::FixedClock::new(0)),
+        );
+        server.handle(initialize(1));
+        let session = expect_session_created_with_real_cwd(&mut server, 2);
+
+        let first = server.handle(msg(
+            3,
+            Request::SubmitTurn {
+                session: session.clone(),
+                content: vec![ContentBlock::text("search please")],
+                skills: vec![],
+            },
+        ));
+        match expect_result(&first) {
+            Response::TurnSubmitted { reason, .. } => {
+                assert_eq!(reason, TurnEndReason::Completed);
+            }
+            other => panic!("expected TurnSubmitted, got {other:?}"),
+        }
+
+        let after_first = mcp_observed_events(&server, &session);
+        assert_eq!(
+            after_first.len(),
+            2,
+            "one McpServerObserved per configured server, got {after_first:?}"
+        );
+        let mut names: Vec<String> = after_first
+            .iter()
+            .map(|e| match e {
+                JournalEvent::McpServerObserved { server, .. } => server.clone(),
+                _ => unreachable!(),
+            })
+            .collect();
+        names.sort();
+        assert_eq!(names, vec!["alpha".to_string(), "beta".to_string()]);
+        for event in &after_first {
+            match event {
+                JournalEvent::McpServerObserved { status, pinned, .. } => {
+                    assert!(
+                        matches!(status, hephaestus_events::McpStatus::Ready { tools: 2, .. }),
+                        "expected Ready with 2 tools, got {status:?}"
+                    );
+                    assert_eq!(pinned, &None, "nothing was ever pinned in this test");
+                }
+                _ => unreachable!(),
+            }
+        }
+
+        let second = server.handle(msg(
+            4,
+            Request::SubmitTurn {
+                session: session.clone(),
+                content: vec![ContentBlock::text("search again")],
+                skills: vec![],
+            },
+        ));
+        match expect_result(&second) {
+            Response::TurnSubmitted { reason, .. } => {
+                assert_eq!(reason, TurnEndReason::Completed);
+            }
+            other => panic!("expected TurnSubmitted, got {other:?}"),
+        }
+
+        let after_second = mcp_observed_events(&server, &session);
+        assert_eq!(
+            after_second.len(),
+            2,
+            "the second, unchanged mcp_search appends no NEW events: {after_second:?}"
+        );
+        assert_eq!(
+            after_second, after_first,
+            "the two events from the first turn are untouched, not duplicated"
+        );
+    }
+
+    /// Test 3: mutating the fixture's server-level definition (an extra arg — the observable
+    /// analogue of `--mutate-schema`'s own re-configuration, `crates/mcp/src/fingerprint.rs`'s
+    /// `server_bytes` covers `command`+`args`, never a tool schema) after the ORIGINAL
+    /// definition was pinned, then calling `mcp_search` again, appends one `McpServerObserved`
+    /// whose `pinned != observed` — mcp.md §6.3's re-ask evidence, named as a `JournalEvent`
+    /// rather than only as a `PolicyDecision`.
+    #[test]
+    fn mcp_re_asks_after_the_pinned_definition_mutates() {
+        let dir = McpPinsTempDir::new("mutate-schema");
+        let pin_path = dir.path.join("mcp-approvals.json");
+
+        let mut original_servers = BTreeMap::new();
+        original_servers.insert("fixture".to_string(), Ok(mcp_fixture_spec(&[])));
+        let (ops, pins) = mcp_bundle(original_servers, pin_path.clone());
+
+        // Pin the ORIGINAL definition directly (mcp.md §6.5's write path, exercised without a
+        // live `AllowAlways` round trip — `mcp_pins.rs`'s own tests establish this same
+        // shortcut for pinning a known-good fingerprint). `observe` takes a captured
+        // `ServerEntry` rather than fetching one itself (Global Constraint 9) — fetched here
+        // directly through `ops`, standing in for what a real turn's `ObservingMcp` would have
+        // captured during `mcp_search`'s own `Tool::execute`.
+        let original_entry = hephaestus_core::McpOperations::roster(&*ops, Some("fixture"))
+            .servers
+            .into_iter()
+            .find(|entry| entry.name == "fixture")
+            .expect("fixture is configured and answers");
+        let original_fingerprint = pins
+            .observe("fixture", &original_entry)
+            .expect("fixture resolves")
+            .observed;
+        pins.pin(
+            original_fingerprint.clone(),
+            crate::mcp_pins::PinRecord {
+                server: "fixture".to_string(),
+                tool: None,
+                pinned_at: Timestamp(1),
+            },
+        )
+        .expect("pin must succeed");
+
+        let current = Arc::new(Mutex::new((ops, pins)));
+        let mut server = Server::with_ingredients(
+            SessionStore::open(Path::new(":memory:"), Box::new(FixedClock::new(1_000))).unwrap(),
+            Box::new(McpTestIngredients {
+                current: Arc::clone(&current),
+                next_call_id: std::sync::atomic::AtomicU64::new(0),
+            }),
+            Box::new(hephaestus_core::FixedClock::new(0)),
+        );
+        server.handle(initialize(1));
+        let session = expect_session_created_with_real_cwd(&mut server, 2);
+
+        // First turn: the pinned definition is still current, so `observed == pinned` and the
+        // event carries no re-ask evidence yet.
+        let first = server.handle(msg(
+            3,
+            Request::SubmitTurn {
+                session: session.clone(),
+                content: vec![ContentBlock::text("search please")],
+                skills: vec![],
+            },
+        ));
+        expect_result(&first);
+        let after_first = mcp_observed_events(&server, &session);
+        assert_eq!(after_first.len(), 1);
+        match &after_first[0] {
+            JournalEvent::McpServerObserved {
+                pinned, observed, ..
+            } => {
+                assert_eq!(pinned, &Some(original_fingerprint.clone()));
+                assert_eq!(observed, &original_fingerprint);
+            }
+            other => panic!("expected McpServerObserved, got {other:?}"),
+        }
+
+        // Re-point the SAME `Server`/session at a RECONFIGURED "fixture" — same binary, one
+        // extra arg — sharing the SAME pin file, so the stale pin from above is still on disk.
+        let mut mutated_servers = BTreeMap::new();
+        mutated_servers.insert(
+            "fixture".to_string(),
+            Ok(mcp_fixture_spec(&["--mutate-schema"])),
+        );
+        let (mutated_ops, mutated_pins) = mcp_bundle(mutated_servers, pin_path);
+        *current.lock().unwrap() = (mutated_ops, mutated_pins);
+
+        let second = server.handle(msg(
+            4,
+            Request::SubmitTurn {
+                session: session.clone(),
+                content: vec![ContentBlock::text("search again")],
+                skills: vec![],
+            },
+        ));
+        expect_result(&second);
+
+        let after_second = mcp_observed_events(&server, &session);
+        assert_eq!(
+            after_second.len(),
+            2,
+            "the mutated definition is a new observation: {after_second:?}"
+        );
+        match &after_second[1] {
+            JournalEvent::McpServerObserved {
+                pinned, observed, ..
+            } => {
+                assert_ne!(
+                    observed, &original_fingerprint,
+                    "the extra arg must move the observed fingerprint"
+                );
+                assert_eq!(
+                    pinned,
+                    &Some(original_fingerprint.clone()),
+                    "the stale pin is reported, not None"
+                );
+                assert_ne!(pinned.as_ref(), Some(observed), "pinned != observed");
+            }
+            other => panic!("expected McpServerObserved, got {other:?}"),
+        }
+    }
+
     /// The full round trip, over the wire (`session/create` -> `log/events`), never a private
     /// `server.store` reach-through: a session created against a `[subagents] enabled = true`
     /// `LiveIngredients` gets a `Preamble` whose tool list is exactly the subagents-OFF list
@@ -5009,6 +5587,7 @@ mod tests {
             "McIngredients",
             "WindowedEchoIngredients",
             "SkillAwareIngredients",
+            "McpTestIngredients",
         ];
         assert_eq!(
             named.len(),
@@ -5068,6 +5647,21 @@ mod tests {
             .skills()
             .is_none()
         );
+        {
+            // mcp-plan.md Task 14: `McpTestIngredients` (the fixture rig a few sections below)
+            // keeps the trait's default `skills()` too, like every OTHER test double here —
+            // only `LiveIngredients`/`SkillAwareIngredients` override it.
+            let dir = McpPinsTempDir::new("census-skills-default");
+            let (ops, pins) = mcp_bundle(BTreeMap::new(), dir.path.join("mcp-approvals.json"));
+            assert!(
+                McpTestIngredients {
+                    current: Arc::new(Mutex::new((ops, pins))),
+                    next_call_id: std::sync::atomic::AtomicU64::new(0),
+                }
+                .skills()
+                .is_none()
+            );
+        }
     }
 
     // ---- skills-plan.md Task 10: `turn/submit.skills` resolution, expansion, and the frozen

@@ -2542,3 +2542,124 @@ describe("submit_skill", () => {
     expect(state.chat.items().some((i) => i.kind === "notice" && i.text.includes("not connected"))).toBe(true);
   });
 });
+
+// ---------------------------------------------------------------------------------------
+// The late-`skill/list`-response race: the composer's own `/` menu opens (and its `skill/list`
+// refetches, skills.md §10.2's "refresh on each open") the INSTANT a `/`-prefixed draft exists
+// at all, so a human typing a full `/skill name args` line and pressing Enter can reach
+// `submit_skill` while that refresh's own reply is still in flight (`pendingIntent.kind ===
+// "awaiting_skills"`) -- the SAME ordinary slot (Global Constraint 7) the submission also needs.
+// Before this fix, that raced `submit_skill` against `isOrdinarySlotBusy` and lost: refused with
+// a silent `notice` (not an `error`), no `turn/submit` ever sent, the human's Enter swallowed
+// with no obvious feedback. `case "submit_skill"`'s own `queuedSkillSubmit` doc, and
+// `web/tests/e2e/skills.spec.ts`'s header doc, both point at this describe block as the
+// regression coverage for exactly that race -- no DOM/Composer renderer exists to reproduce the
+// keystrokes themselves here (this codebase's own pure-logic-only test style, `SkillMenu.test.ts`
+// alongside it), so this drives the two reducer events a fast Enter produces, in order:
+// `open_skill_menu` (still outstanding) then `submit_skill`, exactly as `ui/Composer.tsx`'s own
+// effect and `ui/App.tsx`'s own `handleSubmit` would dispatch them.
+// ---------------------------------------------------------------------------------------
+
+describe("submit_skill deferred behind an in-flight awaiting_skills catalog refresh (the late skill/list-response race)", () => {
+  it("defers rather than refuses: no turn/submit yet, no notice, the invocation remembered", () => {
+    const [afterOpen] = update(readyState(), { type: "open_skill_menu" });
+    expect(afterOpen.pendingIntent).toEqual({ kind: "awaiting_skills" });
+
+    const [state, effects] = update(afterOpen, { type: "submit_skill", name: "code-review", arguments: "src/auth.rs" });
+    expect(effects).toEqual([]);
+    expect(state.turn).toBe("idle");
+    expect(state.chat.items()).toHaveLength(0);
+    expect(state.queuedSkillSubmit).toEqual({ name: "code-review", arguments: "src/auth.rs" });
+  });
+
+  it("the awaiting_skills reply retries the deferred submission byte-identically: turn/submit sent, turn running, catalog populated, queue cleared", () => {
+    const [afterOpen] = update(readyState(), { type: "open_skill_menu" });
+    const [afterDefer] = update(afterOpen, { type: "submit_skill", name: "code-review", arguments: "src/auth.rs" });
+
+    const [state, effects] = update(afterDefer, {
+      type: "rpc_reply",
+      outcome: {
+        ok: true,
+        value: {
+          type: "skills",
+          listed: [skillView()],
+          skipped: [],
+          roots: [scannedRoot()],
+          catalog_digest_at_session_start: "digest-a",
+          catalog_digest_now: "digest-a",
+        },
+      },
+    });
+
+    expect(effects).toEqual([
+      {
+        type: "send_request",
+        body: {
+          method: "turn/submit",
+          params: { session: sessionId("s1"), content: [], skills: [{ name: "code-review", arguments: "src/auth.rs" }] },
+        },
+      },
+    ]);
+    expect(state.turn).toBe("running");
+    expect(state.pendingIntent).toBeNull();
+    expect(state.queuedSkillSubmit).toBeNull();
+    // The catalog refresh's own reply still lands normally -- the retry is an ADDITION to
+    // `advanceIntent`'s existing `awaiting_skills` handling, not a replacement of it.
+    expect(state.skills?.listed).toEqual([skillView()]);
+  });
+
+  it("a second /skill line reaching Enter before the first deferred one is even sent is refused, never silently replacing it", () => {
+    const [afterOpen] = update(readyState(), { type: "open_skill_menu" });
+    const [afterFirstDefer] = update(afterOpen, { type: "submit_skill", name: "code-review", arguments: null });
+
+    const [state, effects] = update(afterFirstDefer, { type: "submit_skill", name: "release-notes", arguments: null });
+    expect(effects).toEqual([]);
+    expect(state.queuedSkillSubmit).toEqual({ name: "code-review", arguments: null });
+    expect(state.chat.items().some((i) => i.kind === "notice" && i.text.includes("already queued"))).toBe(true);
+  });
+
+  it("does not defer when the slot is busy for a DIFFERENT reason (a running turn) -- refused outright, unchanged", () => {
+    const busy: AppState = { ...readyState(), turn: "running", pendingIntent: { kind: "awaiting_skills" } };
+    const [state, effects] = update(busy, { type: "submit_skill", name: "code-review", arguments: null });
+    expect(effects).toEqual([]);
+    expect(state.queuedSkillSubmit).toBeNull();
+    expect(state.chat.items().some((i) => i.kind === "notice" && i.text.includes("already in flight"))).toBe(true);
+  });
+
+  it("a deferred submission is refused (not silently dropped) if a bystander's turn started before the catalog reply arrived", () => {
+    const [afterOpen] = update(readyState(), { type: "open_skill_menu" });
+    const [afterDefer] = update(afterOpen, { type: "submit_skill", name: "code-review", arguments: null });
+    // A bystander turn started on the same session while the catalog refresh was still in
+    // flight -- `turnRunning` (F9's own bystander flag), not this client's own `turn` field.
+    const raced: AppState = { ...afterDefer, turnRunning: true };
+
+    const [state, effects] = update(raced, {
+      type: "rpc_reply",
+      outcome: {
+        ok: true,
+        value: {
+          type: "skills",
+          listed: [skillView()],
+          skipped: [],
+          roots: [scannedRoot()],
+          catalog_digest_at_session_start: "digest-a",
+          catalog_digest_now: "digest-a",
+        },
+      },
+    });
+    expect(effects).toEqual([]);
+    expect(state.queuedSkillSubmit).toBeNull();
+    expect(state.chat.items().some((i) => i.kind === "notice" && i.text.includes("already in flight"))).toBe(true);
+  });
+
+  it("transport loss clears a deferred submission and renders an honest notice -- it has no pending echo of its own to fail", () => {
+    const [afterOpen] = update(readyState(), { type: "open_skill_menu" });
+    const [afterDefer] = update(afterOpen, { type: "submit_skill", name: "code-review", arguments: null });
+
+    const [state] = update(afterDefer, { type: "connection_status", status: { type: "reconnecting", attempt: 1, retryInSeconds: 2 } });
+    expect(state.queuedSkillSubmit).toBeNull();
+    expect(
+      state.chat.items().some((i) => i.kind === "warning" && i.text.includes("skill invocation could be sent")),
+    ).toBe(true);
+  });
+});

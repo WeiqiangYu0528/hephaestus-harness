@@ -1,11 +1,15 @@
 import { describe, expect, it } from "vitest";
 
 import { HIDDEN_JOURNAL_COUNT, SHOWN_JOURNAL_COUNT, ChatLog, exitCodeOf } from "./chat";
+import { sanitize } from "./sanitize";
 import { JOURNAL_KINDS } from "../wire/generated/kinds";
 import type { ChildOutcome } from "../wire/generated/ChildOutcome";
 import type { Event } from "../wire/generated/Event";
 import type { EventBody } from "../wire/generated/EventBody";
 import type { FileChange } from "../wire/generated/FileChange";
+import type { McpFingerprint } from "../wire/generated/McpFingerprint";
+import type { McpStatus } from "../wire/generated/McpStatus";
+import type { McpToolDigest } from "../wire/generated/McpToolDigest";
 import type { ObjectId } from "../wire/generated/ObjectId";
 import type { SessionId } from "../wire/generated/SessionId";
 import type { StepId } from "../wire/generated/StepId";
@@ -175,6 +179,29 @@ function workspaceSnapshotted(turnNum: number, status: VcsStatus, files: FileCha
     },
     seqNum,
   );
+}
+
+function fingerprint(hex: string): McpFingerprint {
+  return hex as McpFingerprint;
+}
+
+function toolDigest(name: string, fingerprintHex: string): McpToolDigest {
+  return { name, fingerprint: fingerprint(fingerprintHex) };
+}
+
+/** `JournalEvent::McpServerObserved` (mcp-plan.md Task 15, mcp.md §5.3/§8.3) -- `observed`/
+ * `pinned` default to a fixed 64-hex fingerprint pair that is EQUAL (`pinned === observed`, the
+ * "approved and unchanged" case) unless a test overrides one of them, and `tools` defaults to
+ * empty (every non-`Ready` status carries none, per `McpToolDigest`'s own doc). */
+function mcpServerObserved(
+  server: string,
+  status: McpStatus,
+  observed: McpFingerprint = fingerprint("a".repeat(64)),
+  pinned: McpFingerprint | null = fingerprint("a".repeat(64)),
+  tools: McpToolDigest[] = [],
+  seqNum = 0,
+): Event {
+  return evt({ journal: { type: "mcp_server_observed", server, status, observed, pinned, tools } }, seqNum);
 }
 
 describe("ChatLog.pushEvent -- a canned turn burst", () => {
@@ -896,6 +923,91 @@ describe("WorkspaceSnapshotted projection (Task 11, diffs.md §3.2/§6.1 item 1)
   });
 });
 
+// ---------------------------------------------------------------------------------------
+// `McpServerObserved` (mcp-plan.md Task 15, mcp.md §5.3/§8.3). Required test 1: the projection
+// maps every `McpStatus` variant to a distinct rendered state. Required test 2: a `pinned !=
+// observed` event renders the definition-changed line (a `pinned == observed` one does not).
+// Required test 3: the sanitizer fires on a `detail` carrying U+202E -- proven directly against
+// the raw field this projection carries through, the same "no DOM, no renderer" layer-1
+// discipline `WorkspaceSnapshotted`'s own tests above already establish.
+// ---------------------------------------------------------------------------------------
+
+describe("McpServerObserved projection (mcp-plan.md Task 15, mcp.md §5.3/§8.3)", () => {
+  it("test: every McpStatus variant projects to a distinct, distinguishable mcp_server_observed item", () => {
+    const statuses: McpStatus[] = [
+      { status: "ready", tools: 3, server_name: "acme-server", server_version: "1.2.0" },
+      { status: "not_configured" },
+      { status: "disabled", reason: "HEPH_ACME_TOKEN is unset" },
+      { status: "not_approved", fingerprint: fingerprint("f".repeat(64)) },
+      { status: "unreachable", detail: "connection refused" },
+      { status: "handshake_failed", detail: "initialize timed out mid-frame" },
+      { status: "unsupported_transport", detail: "text/event-stream" },
+      { status: "protocol_error", detail: "response was not valid JSON-RPC" },
+      { status: "timeout", stage: "spawn" },
+    ];
+
+    const rendered = statuses.map((status, i) => {
+      const log = new ChatLog();
+      log.pushEvent(mcpServerObserved("acme", status, fingerprint("a".repeat(64)), fingerprint("a".repeat(64)), [], i));
+      return log.items()[0];
+    });
+
+    // Every item carries its own distinct status through unchanged -- the projection does not
+    // collapse any two of the nine into the same rendered shape.
+    for (const [i, item] of rendered.entries()) {
+      expect(item).toMatchObject({ kind: "mcp_server_observed", server: "acme", status: statuses[i] });
+    }
+    const distinctStatusTags = new Set(rendered.map((item) => (item?.kind === "mcp_server_observed" ? item.status.status : undefined)));
+    expect(distinctStatusTags.size).toBe(9);
+  });
+
+  it("pinned differing from observed sets definitionChanged true", () => {
+    const status: McpStatus = { status: "ready", tools: 1, server_name: "acme-server", server_version: "1.0.0" };
+    const log = new ChatLog();
+    log.pushEvent(mcpServerObserved("acme", status, fingerprint("a".repeat(64)), fingerprint("b".repeat(64))));
+    expect(log.items()[0]).toMatchObject({ kind: "mcp_server_observed", definitionChanged: true });
+  });
+
+  it("pinned equal to observed leaves definitionChanged false -- approved and unchanged is honest silence", () => {
+    const status: McpStatus = { status: "ready", tools: 1, server_name: "acme-server", server_version: "1.0.0" };
+    const log = new ChatLog();
+    log.pushEvent(mcpServerObserved("acme", status, fingerprint("a".repeat(64)), fingerprint("a".repeat(64))));
+    expect(log.items()[0]).toMatchObject({ kind: "mcp_server_observed", definitionChanged: false });
+  });
+
+  it("pinned: null (never approved) also leaves definitionChanged false -- NotApproved's own status already says that", () => {
+    const status: McpStatus = { status: "not_approved", fingerprint: fingerprint("a".repeat(64)) };
+    const log = new ChatLog();
+    log.pushEvent(mcpServerObserved("acme", status, fingerprint("a".repeat(64)), null));
+    expect(log.items()[0]).toMatchObject({ kind: "mcp_server_observed", definitionChanged: false });
+  });
+
+  it("carries tool names through, extracted from the McpToolDigest array, never the fingerprint or a schema", () => {
+    const status: McpStatus = { status: "ready", tools: 2, server_name: "acme-server", server_version: "1.0.0" };
+    const log = new ChatLog();
+    log.pushEvent(
+      mcpServerObserved(
+        "acme",
+        status,
+        fingerprint("a".repeat(64)),
+        fingerprint("a".repeat(64)),
+        [toolDigest("search", "c".repeat(64)), toolDigest("fetch", "d".repeat(64))],
+      ),
+    );
+    expect(log.items()[0]).toMatchObject({ kind: "mcp_server_observed", toolNames: ["search", "fetch"] });
+  });
+
+  it("the sanitizer fires on a detail carrying U+202E, a bidi override", () => {
+    const status: McpStatus = { status: "unreachable", detail: `connection refused ‮gpj.exe` };
+    const log = new ChatLog();
+    log.pushEvent(mcpServerObserved("acme", status));
+    const item = log.items()[0];
+    expect(item).toMatchObject({ kind: "mcp_server_observed", status });
+    const detail = item?.kind === "mcp_server_observed" && item.status.status === "unreachable" ? item.status.detail : "";
+    expect(sanitize(detail, "strict").flags.bidi).toBe(true);
+  });
+});
+
 describe("test 8: the JournalEvent census", () => {
   // diffs-plan.md Task 11: `WorkspaceSnapshotted` is the 30th `JournalEvent` variant
   // (`JournalEvent::VARIANTS` 29 -> 30, diffs.md §4.2) and an EIGHTH non-hidden arm -- 30 - 8 = 22
@@ -909,11 +1021,13 @@ describe("test 8: the JournalEvent census", () => {
   // 31 -> 33) -- 33 - 10 = 23 hidden, 10 shown. subagents-plan.md Task 10 (subagents.md §10.1)
   // flips `child_spawned`/`child_settled` from "hidden" to "shown" -- `JournalEvent::VARIANTS`
   // stays 33 (both variants were already reserved), so this is a pure 2-count shift:
-  // 23 - 2 = 21 hidden, 10 + 2 = 12 shown.
-  it("JOURNAL_KINDS has 33 entries and this module's own table matches it exactly, 21 hidden", () => {
-    expect(JOURNAL_KINDS.length).toBe(33);
+  // 23 - 2 = 21 hidden, 10 + 2 = 12 shown. mcp-plan.md Task 15 (mcp.md §5.3, §8.3) adds
+  // `mcp_server_observed` as a FOURTEENTH non-hidden arm (`JournalEvent::VARIANTS` 33 -> 34) --
+  // 21 hidden unchanged, 12 + 1 = 13 shown.
+  it("JOURNAL_KINDS has 34 entries and this module's own table matches it exactly, 21 hidden", () => {
+    expect(JOURNAL_KINDS.length).toBe(34);
     expect(HIDDEN_JOURNAL_COUNT).toBe(21);
-    expect(SHOWN_JOURNAL_COUNT).toBe(12);
+    expect(SHOWN_JOURNAL_COUNT).toBe(13);
     expect(HIDDEN_JOURNAL_COUNT + SHOWN_JOURNAL_COUNT).toBe(JOURNAL_KINDS.length);
   });
 });

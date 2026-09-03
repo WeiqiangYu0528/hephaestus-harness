@@ -8,6 +8,9 @@ import type { Delta } from "./Delta";
 import type { DrainMode } from "./DrainMode";
 import type { FileChange } from "./FileChange";
 import type { HarnessError } from "./HarnessError";
+import type { McpFingerprint } from "./McpFingerprint";
+import type { McpStatus } from "./McpStatus";
+import type { McpToolDigest } from "./McpToolDigest";
 import type { MetricSample } from "./MetricSample";
 import type { ParentLink } from "./ParentLink";
 import type { Recovery } from "./Recovery";
@@ -397,4 +400,28 @@ step: StepId,
  * own slot index unstable, so an investigator reading a log needs this mapping written
  * down rather than inferred.
  */
-slot: number, };
+slot: number, } | { "type": "mcp_server_observed", 
+/**
+ * The configured name, from `.mcp.json`'s `mcpServers` key.
+ */
+server: string, 
+/**
+ * What happened. Every non-`Ready` variant is an honest label, never an error (§5.2).
+ */
+status: McpStatus, 
+/**
+ * The definition fingerprint observed now.
+ */
+observed: McpFingerprint, 
+/**
+ * The fingerprint currently pinned, when one is. `Some(f)` with `f != observed` is the
+ * re-ask evidence §2.7 relies on; `None` means this definition was never approved.
+ */
+pinned: McpFingerprint | null, 
+/**
+ * Tool names and their schema digests, bounded by `MAX_MANIFEST_TOOLS`. Empty for
+ * every non-`Ready` status. The DIGEST, not the schema — the schema's text lives in
+ * the `mcp_search` `ToolResult` that carries it, and storing it twice is what §2.7
+ * refuses.
+ */
+tools: Array<McpToolDigest>, };

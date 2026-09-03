@@ -332,6 +332,18 @@ export interface AppState {
    * reset-on-switch rules. `ui/SkillMenu.tsx` (via `ui/Composer.tsx`) is the one place this
    * drives a render decision. */
   readonly skills: SkillsCatalog | null;
+  /** A `/skill <name> [args]` (or its `/<name>` sugar) submitted while the composer's own `/`
+   * menu had its own `skill/list` refresh in flight (`pendingIntent.kind === "awaiting_skills"`)
+   * -- the ONE genuinely racy busy-reason `case "submit_skill"` defers rather than refuses,
+   * since opening (or re-opening on every edit, skills.md §10.2) the menu that a `/`-prefixed
+   * line always shows is what puts that refresh on the SAME ordinary slot (Global Constraint 7)
+   * this submission also needs, and a human typing a full line quickly can easily win that race
+   * against Enter -- a silent refusal there would be a submission dropped through no fault of
+   * the human's own. Mirrors `queuedSubmit`'s own "one at a time, replaced not queued twice"
+   * shape; consumed (reset to `null`) the instant `advanceIntent`'s own `awaiting_skills` arm
+   * retries it, or a session switch/transport loss makes retrying it meaningless
+   * ({@link installSessionForSwitch}, `applyTransportLoss`). `null` when nothing is deferred. */
+  readonly queuedSkillSubmit: { readonly name: string; readonly arguments: string | null } | null;
 }
 
 /** THE single source of truth for "is a turn running right now" (F9 fix): the union of this
@@ -700,6 +712,7 @@ export function initialState(): AppState {
     diffs: new Map(),
     todos: null,
     skills: null,
+    queuedSkillSubmit: null,
   };
 }
 
@@ -800,6 +813,10 @@ function installSessionForSwitch(state: AppState, summary: SessionSummary, model
     // skills-plan.md Task 16: a stale catalog from the session just left must not populate the
     // new one's `/` menu -- same reasoning as `todos` immediately above.
     skills: null,
+    // A skill invocation deferred behind the session just left's own catalog refresh belongs to
+    // that session's composer, exactly like `queuedSubmit` above -- retrying it against the NEW
+    // session would invoke a skill the human never meant to send here.
+    queuedSkillSubmit: null,
     pendingIntent: null,
     // A staged attachment belongs to the composer that staged it, exactly like `pendingIntent`
     // above -- unlike the composer's own TEXT draft (`ui/Composer.tsx`'s own local state,
@@ -876,6 +893,55 @@ function startChain(
   }
   const effects = requestEffects([nextStep]);
   return [{ ...state, pendingIntent: whenNotSubscribed }, effects];
+}
+
+/** The wire half of `/skill <name> [args]` (or its `/<name>` sugar), already resolved against
+ * the known catalog by `ui/App.tsx`'s own `resolveSlashLine` (skills.md §10.1, skills-plan.md
+ * Task 16): `turn/submit` with EMPTY content and one `SkillInvocation` -- `crates/tui/src/
+ * app.rs`'s own `submit_skill`, ported. Deliberately its own refuse-rather-than-steer-or-queue
+ * checks (that source's own comment: "there is no human text to locally echo"), unlike
+ * `submit_turn`'s three-way branch -- a skill invocation is always a FRESH ordinary submit,
+ * refused outright when the slot is busy (own OR a bystander's turn, `turnIsRunning`) rather
+ * than queued, since there is no pending echo for a later drain to re-send.
+ *
+ * Factored out of `case "submit_skill"` so a submission DEFERRED behind the composer's own `/`
+ * menu's in-flight catalog refresh (`case "submit_skill"`'s own `queuedSkillSubmit` doc; the
+ * race: the menu opens, and its `skill/list` refetches, the instant a `/`-prefixed draft exists
+ * at all, so a fully-typed `/skill name args` line can reach Enter before that refresh's own
+ * reply frees the ordinary slot, Global Constraint 7) can be retried BYTE-IDENTICALLY the moment
+ * `advanceIntent`'s own `awaiting_skills` arm frees it, rather than a second, drifting copy of
+ * these checks living there. `applied` is the caller's own already-`appliedCount`-bumped state
+ * (this function never bumps it a second time) -- mutates `applied.chat` in place for a refusal
+ * notice, exactly like every other caller in this file. */
+function sendSkillInvocation(applied: AppState, name: string, args: string | null): [AppState, Effect[]] {
+  if (applied.connection.type !== "connected") {
+    applied.chat.push({
+      kind: "notice",
+      text: "not connected — nothing was sent. Your message stays in the composer; try again once reconnected.",
+    });
+    return [applied, []];
+  }
+  if (applied.entry.kind !== "ready") {
+    const notice = entryNoticeFor(applied.entry);
+    if (notice !== null) {
+      applied.chat.push({ kind: "notice", text: notice.sentence });
+    } else {
+      applied.chat.push({ kind: "notice", text: "no session yet — still connecting" });
+    }
+    return [applied, []];
+  }
+  if (turnIsRunning(applied) || isOrdinarySlotBusy(applied)) {
+    applied.chat.push({
+      kind: "notice",
+      text: "a request is already in flight — try again once it finishes (one request at a time, v1)",
+    });
+    return [applied, []];
+  }
+  const session = applied.entry.summary.id;
+  return [
+    { ...applied, turn: "running" },
+    requestEffects([{ method: "turn/submit", params: { session, content: [], skills: [{ name, arguments: args }] } }]),
+  ];
 }
 
 /** `App::switch_session`'s own no-op guard: switching to the session already on screen does
@@ -1084,7 +1150,19 @@ function advanceIntent(state: AppState, intent: PendingIntent, outcome: Outcome)
         catalogDigestAtSessionStart: response.catalog_digest_at_session_start,
         catalogDigestNow: response.catalog_digest_now,
       };
-      return [{ ...state, pendingIntent: null, skills }, []];
+      const withCatalog: AppState = { ...state, pendingIntent: null, skills };
+      // The race `case "submit_skill"`'s own `queuedSkillSubmit` doc names: THIS reply is what
+      // frees the ordinary slot a deferred `/skill` submission was waiting on -- retried here,
+      // byte-identically, via the SAME {@link sendSkillInvocation} `case "submit_skill"` itself
+      // calls, so the human's Enter press is honored the instant it is safe to, with no second
+      // keystroke required. `queuedSkillSubmit` is cleared first regardless of the outcome below
+      // (a stale queue entry must never survive past its one retry, the same "consumed, not
+      // re-armed" shape `submit_turn`'s own drain gives `queuedSubmit`).
+      if (withCatalog.queuedSkillSubmit === null) {
+        return [withCatalog, []];
+      }
+      const queued = withCatalog.queuedSkillSubmit;
+      return sendSkillInvocation({ ...withCatalog, queuedSkillSubmit: null }, queued.name, queued.arguments);
     }
     default:
       return assertNever(intent);
@@ -1246,6 +1324,17 @@ function applyTransportLoss(state: AppState): AppState {
   if (pendingIntentNotice !== null) {
     state.chat.push({ kind: "warning", text: pendingIntentNotice });
   }
+  // A skill invocation deferred behind the SAME in-flight catalog refresh `pendingIntentNotice`
+  // just covered (`case "submit_skill"`'s own `queuedSkillSubmit` doc) never got a pending echo
+  // of its own to fail above -- "there is no human text to locally echo" for a skill invocation,
+  // this file's own `submit_skill` comment -- so it needs its own honest notice rather than
+  // silently vanishing when {@link AppState.queuedSkillSubmit} is reset to `null` below.
+  if (state.queuedSkillSubmit !== null) {
+    state.chat.push({
+      kind: "warning",
+      text: "the connection dropped before that skill invocation could be sent — try again once reconnected",
+    });
+  }
 
   // A `turn/diff` fetch mid-flight cannot complete either. Unlike `no_snapshot` (a resolved,
   // permanent answer -- `advanceTurnDiff`'s own doc), a `loading` entry is NOT resolved, so it
@@ -1265,6 +1354,7 @@ function applyTransportLoss(state: AppState): AppState {
     queuedSubmit: null,
     approvals: [],
     pendingIntent: null,
+    queuedSkillSubmit: null,
     diffs,
   };
 }
@@ -2109,45 +2199,34 @@ export function update(state: AppState, event: AppEvent): [AppState, Effect[]] {
     }
 
     // `/skill <name> [args]` or its `/<name>` sugar, already resolved against the known catalog
-    // by `ui/App.tsx`'s own `resolveSlashLine` (skills.md §10.1, skills-plan.md Task 16):
-    // `turn/submit` with EMPTY content and one `SkillInvocation` -- `crates/tui/src/app.rs`'s own
-    // `submit_skill`, ported. Deliberately its own refuse-rather-than-steer-or-queue branch
-    // (that source's own comment: "there is no human text to locally echo"), unlike
-    // `submit_turn`'s three-way branch -- a skill invocation is always a FRESH ordinary submit,
-    // refused outright when the slot is busy (own OR a bystander's turn, `turnIsRunning`) rather
-    // than queued, since there is no pending echo for a later drain to re-send.
+    // by `ui/App.tsx`'s own `resolveSlashLine` (skills.md §10.1, skills-plan.md Task 16) -- the
+    // wire send itself is {@link sendSkillInvocation}, shared with the deferred retry below.
     case "submit_skill": {
       const applied = { ...state, appliedCount: state.appliedCount + 1 };
-      if (state.connection.type !== "connected") {
-        state.chat.push({
-          kind: "notice",
-          text: "not connected — nothing was sent. Your message stays in the composer; try again once reconnected.",
-        });
-        return [applied, []];
-      }
-      if (state.entry.kind !== "ready") {
-        const notice = entryNoticeFor(state.entry);
-        if (notice !== null) {
-          state.chat.push({ kind: "notice", text: notice.sentence });
-        } else {
-          state.chat.push({ kind: "notice", text: "no session yet — still connecting" });
+      // THE ONE DEFERRED-RATHER-THAN-REFUSED busy reason: the composer's own `/` menu opens (and
+      // its `skill/list` refetches, skills.md §10.2's "refresh on each open") the INSTANT a `/`-
+      // prefixed draft exists at all -- so a fully-typed `/skill name args` line reaching Enter
+      // races that refresh for the SAME ordinary slot (Global Constraint 7), and can lose even
+      // though the human did nothing wrong. Recognized narrowly, by pendingIntent KIND, not by
+      // `isOrdinarySlotBusy` generally: a running turn (this client's own or a bystander's) still
+      // refuses outright immediately below, unchanged from before -- only the menu's own
+      // background, no-user-visible-consequence-of-its-own fetch (this file's own `awaiting_skills`
+      // reply doc: "no chat item, no notice") is worth waiting out rather than dropping the
+      // submission and making the human notice and retype it.
+      if (!turnIsRunning(applied) && applied.pendingIntent?.kind === "awaiting_skills") {
+        if (applied.queuedSkillSubmit !== null) {
+          // A second `/skill` line reaching Enter before the FIRST deferred one has even been
+          // sent -- refused with a notice, never silently replacing it, the identical stance
+          // `submit_turn`'s own "a line is already queued" branch takes for its one slot.
+          applied.chat.push({
+            kind: "notice",
+            text: "a skill invocation is already queued — wait for the in-flight request (one request at a time, v1)",
+          });
+          return [applied, []];
         }
-        return [applied, []];
+        return [{ ...applied, queuedSkillSubmit: { name: event.name, arguments: event.arguments } }, []];
       }
-      if (turnIsRunning(state) || isOrdinarySlotBusy(applied)) {
-        state.chat.push({
-          kind: "notice",
-          text: "a request is already in flight — try again once it finishes (one request at a time, v1)",
-        });
-        return [applied, []];
-      }
-      const session = state.entry.summary.id;
-      return [
-        { ...applied, turn: "running" },
-        requestEffects([
-          { method: "turn/submit", params: { session, content: [], skills: [{ name: event.name, arguments: event.arguments }] } },
-        ]),
-      ];
+      return sendSkillInvocation(applied, event.name, event.arguments);
     }
 
     default:

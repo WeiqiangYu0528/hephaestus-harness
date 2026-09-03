@@ -1,0 +1,44 @@
+{
+  "turns": [
+    {
+      "steps": [
+        {
+          "tool_calls": [
+            {
+              "id": "task-1",
+              "name": "task",
+              "args": {
+                "description": "audit the retry ladder",
+                "prompt": "Summarize the retry ladder in one sentence."
+              }
+            }
+          ],
+          "stop_reason": "tool_use"
+        },
+        {
+          "blocks": ["Delegated the audit and got the child's answer back."],
+          "stop_reason": "end_turn"
+        }
+      ],
+      "when_exhausted": "panic"
+    },
+    {
+      "steps": [
+        {
+          "blocks": ["unused -- TurnDelegate::begin's validation build never streams this"],
+          "stop_reason": "end_turn"
+        }
+      ],
+      "when_exhausted": "panic"
+    },
+    {
+      "steps": [
+        {
+          "blocks": ["Retries are classified by ErrorClass and run a fixed recovery ladder."],
+          "stop_reason": "end_turn"
+        }
+      ],
+      "when_exhausted": "panic"
+    }
+  ]
+}

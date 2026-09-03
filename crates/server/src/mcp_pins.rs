@@ -55,8 +55,10 @@ use std::sync::{Arc, Mutex};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use hephaestus_core::{AllowlistPolicy, McpApproval, McpApprovals, Policy, PolicyDecision};
-use hephaestus_events::{McpFingerprint, McpStatus, Timestamp, ToolCallRef};
+use hephaestus_core::{
+    AllowlistPolicy, McpApproval, McpApprovals, Policy, PolicyDecision, ServerEntry,
+};
+use hephaestus_events::{McpFingerprint, McpStatus, McpToolDigest, Timestamp, ToolCallRef};
 use hephaestus_mcp::config::ServerSpec;
 use hephaestus_mcp::fingerprint::{server_bytes, tool_bytes};
 use hephaestus_mcp::pool::Pool;
@@ -73,6 +75,21 @@ pub struct PinRecord {
     pub tool: Option<String>,
     /// When the operator's `AllowAlways` produced this pin.
     pub pinned_at: Timestamp,
+}
+
+/// What [`PinStore::observe`] learned about one server — the fields `JournalEvent::
+/// McpServerObserved` needs beyond the server's own name, which the caller (`crate::dispatch`)
+/// already has (mcp-plan.md Task 14, docs/design/mcp.md §8).
+pub(crate) struct ObservedServer {
+    /// The server's current `McpStatus`, straight off the live roster.
+    pub(crate) status: McpStatus,
+    /// The server-level definition fingerprint observed just now.
+    pub(crate) observed: McpFingerprint,
+    /// The server-level fingerprint currently pinned, when one is (mcp.md §6.3's re-ask
+    /// evidence) — see [`PinStore::observe`]'s own doc for exactly which record this is.
+    pub(crate) pinned: Option<McpFingerprint>,
+    /// One digest per tool the live roster reported, empty for every non-`Ready` status.
+    pub(crate) tools: Vec<McpToolDigest>,
 }
 
 /// Why [`PinStore::open`] refused. Mirrors `gateway::registry::RegistryError`'s split between
@@ -445,6 +462,75 @@ impl PinStore {
         }
     }
 
+    /// Everything `JournalEvent::McpServerObserved` needs to know about `server` (mcp-plan.md
+    /// Task 14, docs/design/mcp.md §8, §6.3), given the `ServerEntry` a live `roster` call
+    /// ALREADY returned for it: its current `McpStatus`, its tools' digests (empty whenever
+    /// `entry.tools` is, which `hephaestus_mcp::pool`'s own invariant makes true of every
+    /// non-`Ready` status), the server-level fingerprint OBSERVED right now, and whatever
+    /// server-level fingerprint is currently PINNED for it — the record with the latest
+    /// `pinned_at` among every `(server, tool: None)` entry this store holds, so a STALE pin
+    /// left over from before a definition change is still reported rather than silently
+    /// dropped. `None` when no such record exists at all; `Some(f)` is not necessarily
+    /// `observed` (mcp.md §6.3: "`Some(f)` with `f != observed` is the re-ask evidence").
+    ///
+    /// **Takes `entry` rather than calling [`Pool::roster`] itself, on purpose** — mcp-plan.md
+    /// Global Constraint 9: "every MCP round trip happens inside a `Tool::execute`". This
+    /// method is called from `crate::dispatch::Server::dispatch_submit_turn`'s post-turn append
+    /// block, strictly AFTER `agent.run_turn` has returned and no `Tool::execute` is on the
+    /// stack — a live call from there would be the un-gated round trip that constraint forbids.
+    /// The caller supplies the `ServerEntry` its own `ObservingMcp::entry` captured DURING the
+    /// turn's `mcp_search`, which is the one place this data was legitimately fetched. `tools`'
+    /// per-tool fingerprints pass `Some(tool.description.as_str())` unconditionally, never
+    /// `None`, because `entry: &hephaestus_core::ServerEntry` already collapsed "no
+    /// description" and "" together at the `crate::mcp_ops` boundary
+    /// (`mcp_ops::map_tool_entry`'s own doc comment) — a deliberate, pre-existing choice this
+    /// method inherits rather than re-litigates.
+    ///
+    /// `Err` only when [`Self::current_fingerprint`]'s own `Err` fires — a server this store's
+    /// resolved config has nothing to fingerprint at all (a `Disabled`/misconfigured server has
+    /// no `ServerSpec` to hash in the first place, per that method's own doc). `crate::dispatch`'s
+    /// post-turn append (mcp-plan.md Task 14) leaves such servers, AND any server touched only
+    /// via `mcp_call` with no `entry` captured this turn, unobserved — a recorded gap, not an
+    /// oversight.
+    pub(crate) fn observe(
+        &self,
+        server: &str,
+        entry: &ServerEntry,
+    ) -> Result<ObservedServer, McpApproval> {
+        let observed = self.current_fingerprint(server, None)?;
+
+        let tools = entry
+            .tools
+            .iter()
+            .map(|tool| {
+                let fingerprint = McpFingerprint::new(hex_sha256(&tool_bytes(
+                    server,
+                    &tool.name,
+                    Some(tool.description.as_str()),
+                    &tool.input_schema,
+                )));
+                McpToolDigest {
+                    name: tool.name.clone(),
+                    fingerprint,
+                }
+            })
+            .collect();
+
+        let records = self.records.lock().expect("pin store mutex poisoned");
+        let pinned = records
+            .iter()
+            .filter(|(_, record)| record.server == server && record.tool.is_none())
+            .max_by_key(|(_, record)| record.pinned_at.0)
+            .map(|(fingerprint, _)| fingerprint.clone());
+
+        Ok(ObservedServer {
+            status: entry.status.clone(),
+            observed,
+            pinned,
+            tools,
+        })
+    }
+
     /// Pins `fingerprint` to `record` and persists the whole store, mode preserved (the file
     /// was created `0600` and an ordinary write never changes an existing inode's mode).
     /// `core::policy::AllowlistPolicy::remember`'s missing write path (this module's top doc
@@ -638,6 +724,20 @@ mod tests {
         }));
         PinStore::open(dir.join("mcp-approvals.json"), pool, config_servers)
             .expect("PinStore::open must succeed on a fresh directory")
+    }
+
+    /// A live `ServerEntry` for `server`, fetched through `crate::mcp_ops::McpAdapter` exactly
+    /// as `ObservingMcp::roster` would capture one during a real `mcp_search` `Tool::execute`
+    /// (`observe`'s own doc: it takes this rather than fetching it itself, mcp-plan.md Global
+    /// Constraint 9) — a test-only stand-in for that capture, over the SAME `pool` `store`
+    /// wraps, since these tests exercise `observe` directly rather than through a whole turn.
+    fn live_entry(pool: &Arc<Pool>, server: &str) -> ServerEntry {
+        let adapter = crate::mcp_ops::McpAdapter::new(Arc::clone(pool));
+        hephaestus_core::McpOperations::roster(&adapter, Some(server))
+            .servers
+            .into_iter()
+            .find(|entry| entry.name == server)
+            .expect("server is configured and answered")
     }
 
     // ---- the pin file is created 0600 ----
@@ -848,5 +948,119 @@ mod tests {
         policy.remember(&call, Path::new("/tmp"));
         let records = store.records.lock().unwrap();
         assert!(records.is_empty());
+    }
+
+    // ---- PinStore::observe: mcp-plan.md Task 14 ----
+
+    #[test]
+    fn observe_reports_ready_status_and_tool_digests_with_no_pin() {
+        let dir = temp_dir("observe-unpinned");
+        let store = store_with(vec![("fixture", fixture_spec())], &dir);
+
+        let entry = live_entry(&store.pool, "fixture");
+        let observed = store.observe("fixture", &entry).expect("fixture resolves");
+        assert!(matches!(observed.status, McpStatus::Ready { tools: 2, .. }));
+        assert_eq!(observed.pinned, None, "nothing has been pinned yet");
+        let mut names: Vec<&str> = observed.tools.iter().map(|t| t.name.as_str()).collect();
+        names.sort();
+        assert_eq!(names, vec!["add", "echo"]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn observe_reports_the_server_level_fingerprint_pinned_when_it_matches_observed() {
+        let dir = temp_dir("observe-pinned-matching");
+        let store = store_with(vec![("fixture", fixture_spec())], &dir);
+
+        let entry = live_entry(&store.pool, "fixture");
+        let observed = store.observe("fixture", &entry).expect("fixture resolves");
+        store
+            .pin(
+                observed.observed.clone(),
+                PinRecord {
+                    server: "fixture".to_string(),
+                    tool: None,
+                    pinned_at: Timestamp(10),
+                },
+            )
+            .expect("pin must succeed");
+
+        let observed_again = store.observe("fixture", &entry).expect("fixture resolves");
+        assert_eq!(observed_again.pinned, Some(observed.observed.clone()));
+        assert_eq!(observed_again.observed, observed.observed);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn observe_reports_a_stale_pin_that_differs_from_the_current_observation() {
+        // mcp.md §6.3's re-ask evidence: pin the server at its ORIGINAL definition, then
+        // observe it again under a DIFFERENT `ServerSpec` (an extra arg — the same shape the
+        // fixture server's `--mutate-schema` flag gives a real re-configuration) — `observe`
+        // must still report the stale pin, not `None`, so a caller can tell the pin is wrong
+        // rather than merely absent.
+        let dir = temp_dir("observe-stale-pin");
+        let original = store_with(vec![("fixture", fixture_spec())], &dir);
+        let original_entry = live_entry(&original.pool, "fixture");
+        let original_fingerprint = original
+            .observe("fixture", &original_entry)
+            .expect("fixture resolves")
+            .observed;
+        original
+            .pin(
+                original_fingerprint.clone(),
+                PinRecord {
+                    server: "fixture".to_string(),
+                    tool: None,
+                    pinned_at: Timestamp(10),
+                },
+            )
+            .expect("pin must succeed");
+        drop(original);
+
+        let mut mutated_spec = fixture_spec();
+        if let hephaestus_mcp::config::Transport::Stdio { args, .. } = &mut mutated_spec.transport {
+            args.push("--mutate-schema".to_string());
+        }
+        let mut servers: Map<String, Result<ServerSpec, McpStatus>> = Map::new();
+        servers.insert("fixture".to_string(), Ok(mutated_spec));
+        let pool = Arc::new(Pool::new(hephaestus_mcp::config::Config {
+            servers: servers.clone(),
+        }));
+        let mutated = PinStore::open(dir.join("mcp-approvals.json"), pool, servers)
+            .expect("PinStore::open must succeed reopening the same pin file");
+
+        let mutated_entry = live_entry(&mutated.pool, "fixture");
+        let observed = mutated
+            .observe("fixture", &mutated_entry)
+            .expect("fixture still resolves");
+        assert_ne!(
+            observed.observed, original_fingerprint,
+            "the extra arg must move the server-level fingerprint"
+        );
+        assert_eq!(
+            observed.pinned,
+            Some(original_fingerprint),
+            "the stale pin is reported, not silently dropped"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn observe_errs_for_a_server_with_nothing_to_fingerprint() {
+        let dir = temp_dir("observe-unconfigured");
+        let store = store_with(vec![], &dir);
+        // `current_fingerprint` (the first thing `observe` does) fails before `entry` is ever
+        // read, since `store`'s resolved config has nothing named "nope" to hash — so this
+        // placeholder, unlike every other test's `live_entry`, is never inspected.
+        let placeholder = ServerEntry {
+            name: "nope".to_string(),
+            status: McpStatus::NotConfigured,
+            tools: Vec::new(),
+        };
+        assert!(matches!(
+            store.observe("nope", &placeholder),
+            Err(McpApproval::Unknown { .. })
+        ));
+        let _ = fs::remove_dir_all(&dir);
     }
 }

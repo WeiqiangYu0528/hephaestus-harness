@@ -246,6 +246,14 @@ export async function spawnDaemon(options?: {
    * (a caller should pass at most one); unlike `workspace`'s own `workspaceDir`, this function
    * never `mkdirSync`s or `rmSync`s it -- the caller's fixture, the caller's cleanup. */
   readonly cwd?: string;
+  /** subagents-plan.md Task 11's own small necessary widening of this file (same shape as
+   * `workspace`'s/`compactionWindow`'s own additions above): passed straight through as
+   * `scripted_daemon`'s `--subagents` (`--plan`-only; that file's own header doc has the full
+   * rationale). Omitted -- the default, matching every other spec's daemon -- leaves
+   * `SubagentConfig::enabled` `false` and `task` out of the catalog entirely
+   * (`web/tests/e2e/subagent.spec.ts`'s own negative flow, the Constraint 17 proof); `true`
+   * is that same file's positive flow. */
+  readonly subagents?: boolean;
 }): Promise<DaemonHandle> {
   const plan = options?.plan ?? DEFAULT_PLAN;
   const echo = options?.echo ?? false;
@@ -266,6 +274,9 @@ export async function spawnDaemon(options?: {
   }
   if (options?.compactionWindow !== undefined) {
     modeArgs.push("--compaction-window", String(options.compactionWindow));
+  }
+  if (options?.subagents === true) {
+    modeArgs.push("--subagents");
   }
   const args = ["--db", dbPath, "--listen", "ws://127.0.0.1:0", ...modeArgs];
   if (options?.protocolVersion !== undefined) {

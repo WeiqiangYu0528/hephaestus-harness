@@ -1,0 +1,26 @@
+{
+  "turns": [
+    {
+      "steps": [
+        {
+          "tool_calls": [
+            {
+              "id": "task-blocked-1",
+              "name": "task",
+              "args": {
+                "description": "try to delegate anyway",
+                "prompt": "please help"
+              }
+            }
+          ],
+          "stop_reason": "tool_use"
+        },
+        {
+          "blocks": ["Understood -- I will do this myself."],
+          "stop_reason": "end_turn"
+        }
+      ],
+      "when_exhausted": "panic"
+    }
+  ]
+}

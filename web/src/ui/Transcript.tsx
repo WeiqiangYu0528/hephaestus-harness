@@ -26,6 +26,7 @@ import { useState } from "react";
 import type { AnsiLine, ChatImage, ChatItem, DiffFetchState } from "../runtime/store";
 import { escapedNoticeFor, renderAnsi, sanitize, turnNoteText } from "../runtime/store";
 import type { BlobHash } from "../wire/generated/BlobHash";
+import type { McpStatus } from "../wire/generated/McpStatus";
 import type { SessionId } from "../wire/generated/SessionId";
 import type { ShadowCause } from "../wire/generated/ShadowCause";
 import type { TurnId } from "../wire/generated/TurnId";
@@ -224,6 +225,56 @@ export function causeText(cause: ShadowCause): string {
     default:
       return "unknown cause";
   }
+}
+
+/** `McpStatus` -> the status sentence an `mcp_server_observed` row shows, mirroring mcp.md
+ * §5.3's table (the `mcp_search` tool result's own footer line) minus its leading `<name>: ` --
+ * the row this feeds already renders the server's own configured name as a separate field
+ * (`buildRenderers`'s `mcp_server_observed` arm), so repeating it inline would say the same fact
+ * twice. `crates/mcp` never builds this exact string itself (§5.3's table describes a MODEL-
+ * VISIBLE tool result body, a completely different surface); this is the chat transcript's own
+ * rendering of the identical `McpStatus`, in the same words, so a reader who has seen one surface
+ * recognizes the other. Mirrors `causeText`'s own doc shape immediately above -- a pure,
+ * exported, DOM-free mapping over a closed wire enum, tested the same way (`Transcript.test.ts`).
+ * No `assertNever` (this file's own header doc: `ui/` may import `wire/generated/*` for TYPES
+ * only, and `wire/assertNever` is a VALUE) -- a `default` arm is the honest substitute here, the
+ * same shape `causeText`'s own `default` arm immediately above already uses for the identical
+ * reason. */
+export function mcpStatusText(status: McpStatus): string {
+  switch (status.status) {
+    case "ready":
+      return `ready (${status.tools} tools) — ${status.server_name} ${status.server_version}`;
+    case "not_configured":
+      return "no MCP servers are configured — see .mcp.json";
+    case "disabled":
+      return `disabled — ${status.reason}`;
+    case "not_approved":
+      return "not approved — call it to review and approve this server's definition";
+    case "unreachable":
+      return `unreachable — ${status.detail}`;
+    case "handshake_failed":
+      return `handshake failed — ${status.detail}`;
+    case "unsupported_transport":
+      return `unsupported transport — ${status.detail}`;
+    case "protocol_error":
+      return `protocol error — ${status.detail}`;
+    case "timeout":
+      return `timed out at ${status.stage}`;
+    default:
+      return "unknown status";
+  }
+}
+
+/** The `mcp_server_observed` row's second line (mcp.md §2.7's re-ask evidence,
+ * `projection/chat.ts`'s `definitionChanged`): named plainly, and naming what the server
+ * currently advertises when there is anything to name, so a person deciding whether to re-approve
+ * sees what they would be approving right beside the fact that prompts the question -- the same
+ * "review surface" `ChatItem`'s own doc on this kind promises. `toolNames` is empty for every
+ * non-`Ready` status (`JournalEvent::McpServerObserved`'s own doc: "Empty for every non-`Ready`
+ * status"), so the parenthetical is omitted rather than printed as an empty `()`. */
+export function mcpDefinitionChangedText(toolNames: readonly string[]): string {
+  const suffix = toolNames.length > 0 ? ` (now advertises: ${toolNames.join(", ")})` : "";
+  return `definition changed since it was approved${suffix}`;
 }
 
 /** Pulls `name` out of a `<skill name="…" …>` wrapper's opening tag (skills.md §5.3) --
@@ -445,6 +496,27 @@ function buildRenderers(context: ImageRenderContext, diffContext: DiffRenderCont
     workspace_snapshotted: (item) => (
       <div role="listitem">
         <DiffPanel item={item} diffState={diffContext.diffFor(item.turn)} onViewDiff={() => diffContext.onFetchDiff(item.turn)} />
+      </div>
+    ),
+    // mcp-plan.md Task 15 (mcp.md §5.3, §8.3, Constraint 20): the same quiet meta-row idiom as
+    // `session_start`/`compacted`/`turn_note` (`META`) -- a system fact about a configured
+    // server, not speech. `sanitize(..., "strict")` runs on BOTH lines: the first line embeds
+    // `server_name`/`server_version`/`reason`/`detail` (`mcpStatusText`, all server- or config-
+    // authored), and `mcpDefinitionChangedText` embeds `toolNames` -- the exact field list
+    // Constraint 20 names, so every one of those crosses the sanitizer at this render surface
+    // before it ever reaches markup; `dangerouslySetInnerHTML` is never reached (Constraint 20's
+    // ban, unconditionally true of this whole file). The second line renders only when
+    // `definitionChanged` is `true` (§2.7's re-ask evidence) -- `role="alert"` and `text-accent`
+    // match `warning`'s own treatment below, since a definition drift is exactly that: a fact
+    // worth a person's attention, not a passive status line.
+    mcp_server_observed: (item) => (
+      <div role="listitem" data-chat-kind="mcp_server_observed" data-mcp-status={item.status.status} className={META}>
+        <div>{sanitize(`${item.server}: ${mcpStatusText(item.status)}`, "strict").text}</div>
+        {item.definitionChanged ? (
+          <div role="alert" className="text-accent">
+            {sanitize(mcpDefinitionChangedText(item.toolNames), "strict").text}
+          </div>
+        ) : null}
       </div>
     ),
     notice: (item) => (
