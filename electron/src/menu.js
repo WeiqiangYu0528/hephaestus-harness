@@ -72,17 +72,13 @@
 // direction, so this file names its seven verbs directly, literal strings, verified by hand
 // against `commands.ts`'s own table (this task's own report) rather than a shared import.
 
-/** PROVENANCE: NONE — how often `main.js`'s poll re-reads `[data-session-status]`/
- * `[data-approval]` to recompute the menu's `enabled` flags. This is the "read-only poll of
- * `[data-session-status]`" the coordinator's brief names as "reuse the poll shape Task 7 will
- * formalize, but keep it local and minimal here" — Task 7 (mac-app-plan.md, `badge.js`) is where
- * a real, provenanced interval belongs; this one exists only to keep a menu's enabled/disabled
- * state from going stale for more than about a second while the human is looking at the menu
- * bar, which is a far less latency-sensitive job than a dock badge. Kept here rather than in
- * `constants.js` because this task's ownership is `menu.js`/`main.js`/`menu.test.js` only —
- * folding this into `constants.js`'s single auditable list is Task 9's own closing job, named
- * here as a recorded gap rather than silently reached past this task's file list. */
-export const MENU_STATE_POLL_MS = 1000;
+// mac-app-plan.md Task 7 (2026-09-04): the local `MENU_STATE_POLL_MS`/`setInterval` this
+// constant's own retired comment predicted Task 7 would formalize is now GONE from here —
+// `badge.js`'s `pollLoop` is the one sanctioned timer in the app (the coordinator's brief:
+// "there must be exactly one setInterval in the app"), and `main.js`'s
+// `startLiveWindowPolling` drives THIS file's own `readMenuState` from that single tick instead
+// of a second, separate interval. `readMenuState` itself is unchanged below — still a plain
+// read-only `executeJavaScript` call, just called by a different clock now.
 
 // ---------------------------------------------------------------------------------------------
 // slashSequence — pure
