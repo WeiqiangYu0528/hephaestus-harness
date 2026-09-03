@@ -149,7 +149,19 @@ pub use view::*;
 /// `ErrorData::UnknownSkill`/`SkillUnreadable`. A client built before this change has no arm
 /// for the method, no `Skills` capability to check before calling it, and no way to decode
 /// either new error.
-pub const PROTOCOL_VERSION: u32 = 16;
+///
+/// 16 -> 17 (mcp-plan.md Task 13, docs/design/mcp.md §8, §8.2, Global Constraint 14): one
+/// bump, not two, and no second vocabulary commit to bump for — `events::SCHEMA_VERSION` 5 ->
+/// 6's `JournalEvent::McpServerObserved` rides the wire inside `EventBody` (`Notification::
+/// Event`, `Request::SubmitTurn`'s log, `stream/event`) the same way `WorkspaceSnapshotted` and
+/// `TodoUpdated` did before it, so the event-vocabulary change is itself a protocol change even
+/// though `Request`, `Notification`, `Capability` and `ErrorData` gain nothing here (mcp.md
+/// §8.2's ruling: no `mcp/status` method, because the live half rides `stream/event` and
+/// rehydrates through `log/events` for free, and no capability, because `Capability::
+/// EventStream` already carries this event). This spec's delta to the protocol census is zero
+/// on every other axis: `Request::METHODS` +0, `Notification::METHODS` +0, `Capability`'s arm
+/// count +0, `ErrorData::VARIANTS` +0.
+pub const PROTOCOL_VERSION: u32 = 17;
 
 #[cfg(test)]
 mod tests {
@@ -176,23 +188,83 @@ mod tests {
         );
     }
 
-    /// The second of skills.md §7.3's two predicted commits: `PROTOCOL_VERSION` moves by
+    /// The second of skills.md §7.3's two predicted commits: `PROTOCOL_VERSION` moved by
     /// exactly one again, for `skill/list`/`Response::Skills`/`Capability::Skills`/the two new
     /// `ErrorData` variants. `before` is the value this constant carried immediately before
-    /// this task landed (skills-plan.md Task 10's own result, captured in that task's commit),
-    /// so this asserts the DELTA, not an absolute post-bump number — the same discipline as
-    /// `protocol_version_bumped_by_exactly_one_for_skills_field` above, one bump later.
+    /// that task landed (skills-plan.md Task 10's own result, captured in that task's commit).
+    ///
+    /// *Amended by mcp-plan.md Task 13:* mcp-plan.md Task 13 has since moved the constant
+    /// again (16 -> 17), so this can no longer assert against the LIVE `crate::PROTOCOL_
+    /// VERSION` — the same turn `protocol_version_bumped_by_exactly_one_for_skills_field`
+    /// took one bump earlier. Kept as a static historical record of Task 11's own delta,
+    /// exactly as that test's own comment predicted it would be.
     #[test]
     fn protocol_version_bumped_by_exactly_one_for_skill_list() {
         let before = 15;
         assert_eq!(
+            before + 1,
+            16,
+            "historical record of skills-plan.md Task 11's own bump, kept as a delta rather \
+             than rewritten now that mcp-plan.md Task 13 has moved the constant again"
+        );
+    }
+
+    /// mcp-plan.md Task 13 (docs/design/mcp.md §8, Global Constraint 14): `PROTOCOL_VERSION`
+    /// moves by exactly one, once, for `JournalEvent::McpServerObserved` riding the wire inside
+    /// `EventBody` — the same shape as `WorkspaceSnapshotted` (10 -> 11) and `TodoUpdated`
+    /// (13 -> 14) before it. `before` is the value this constant carried immediately before
+    /// this task landed (skills-plan.md Task 11's own result), so this asserts the DELTA, not
+    /// an absolute post-bump number — the same discipline as the two tests above.
+    #[test]
+    fn protocol_version_bumped_by_exactly_one_for_mcp_server_observed() {
+        let before = 16;
+        assert_eq!(
             crate::PROTOCOL_VERSION,
             before + 1,
-            "skills-plan.md Task 11 (docs/design/skills.md §7.3) is the second of the two \
-             predicted one-bump commits: Request::ListSkills (skill/list), Response::Skills, \
-             Capability::Skills, and ErrorData::UnknownSkill/SkillUnreadable land in this \
-             commit, and Global Constraint 17 forbids bumping ahead of the change that needs it \
-             -- so this bump could not have landed with Task 10's"
+            "mcp-plan.md Task 13 (docs/design/mcp.md §8) bumps PROTOCOL_VERSION by exactly one \
+             for JournalEvent::McpServerObserved riding the wire inside EventBody -- one bump, \
+             not two, since no method/notification/capability/error variant is added (mcp.md \
+             §8.2)"
+        );
+    }
+
+    /// mcp-plan.md Task 13's own claim (docs/design/mcp.md §8.2), as a test: this task's delta
+    /// to the protocol census is zero on every axis but `PROTOCOL_VERSION` itself.
+    /// `Request::METHODS`, `Notification::METHODS`, `Capability`'s arm count and
+    /// `ErrorData::VARIANTS` are asserted against the values this task's own investigation
+    /// found on HEAD before landing (skills-plan.md Task 11's result) — a DELTA of zero, not a
+    /// fresh literal, exactly as Global Constraint 17 requires for every one of these four.
+    /// `Capability`'s arm count has no dedicated `VARIANTS` constant of its own, so
+    /// `Capabilities::v1_with_controls().served` stands in for it: Task 9 (compaction-plan.md)
+    /// made `not_yet_served` empty in that split and `v1_with_controls_partitions_the_same_
+    /// universe` (`rpc.rs`) pins `served` as the FULL set ever since, so its length already is
+    /// the total arm count.
+    #[test]
+    fn protocol_census_unchanged_by_mcp_server_observed() {
+        let baseline_request_methods = 22;
+        let baseline_notification_methods = 3;
+        let baseline_capability_arms = 12;
+        let baseline_error_data_variants = 17;
+
+        assert_eq!(
+            crate::Request::METHODS.len(),
+            baseline_request_methods,
+            "mcp-plan.md Task 13's delta to Request::METHODS must be zero (mcp.md §8.2)"
+        );
+        assert_eq!(
+            crate::Notification::METHODS.len(),
+            baseline_notification_methods,
+            "mcp-plan.md Task 13's delta to Notification::METHODS must be zero (mcp.md §8.2)"
+        );
+        assert_eq!(
+            crate::Capabilities::v1_with_controls().served.len(),
+            baseline_capability_arms,
+            "mcp-plan.md Task 13's delta to Capability's arm count must be zero (mcp.md §8.2)"
+        );
+        assert_eq!(
+            crate::ErrorData::VARIANTS,
+            baseline_error_data_variants,
+            "mcp-plan.md Task 13's delta to ErrorData::VARIANTS must be zero (mcp.md §8.2)"
         );
     }
 }

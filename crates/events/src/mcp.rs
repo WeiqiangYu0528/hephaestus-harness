@@ -138,22 +138,27 @@ mod tests {
     use super::*;
 
     /// Baseline captured off the actual tree at the start of mcp-plan.md Task 2 (matching
-    /// Task 1's completion note, per Constraint 15): `events::SCHEMA_VERSION` is 5 and
-    /// `JournalEvent::VARIANTS` is 33. This task's own delta against both must be zero — no
-    /// `JournalEvent` variant and no version bump land here (Task 13 lands both, together).
+    /// Task 1's completion note, per Constraint 15): `events::SCHEMA_VERSION` was 5 and
+    /// `JournalEvent::VARIANTS` was 33, and Task 2's own delta against both was zero — no
+    /// `JournalEvent` variant and no version bump landed there.
+    ///
+    /// *Amended by mcp-plan.md Task 13 (docs/design/mcp.md §8):* this is that task, landing
+    /// both bumps together as promised. Asserted here as the DELTA over Task 2's baseline
+    /// (exactly one bump each, for `JournalEvent::McpServerObserved`), not as a bare literal —
+    /// the same discipline `protocol::PROTOCOL_VERSION`'s own tests use (Global Constraint 18).
     #[test]
-    fn schema_version_and_journal_event_variants_unchanged_by_this_task() {
+    fn schema_version_and_journal_event_variants_bumped_by_exactly_one_for_mcp_server_observed() {
         let baseline_schema_version = 5;
         let baseline_journal_event_variants = 33;
         assert_eq!(
             crate::SCHEMA_VERSION,
-            baseline_schema_version,
-            "mcp-plan.md Task 2 must not move SCHEMA_VERSION; that is Task 13's bump"
+            baseline_schema_version + 1,
+            "mcp-plan.md Task 13 bumps SCHEMA_VERSION by exactly one, for McpServerObserved"
         );
         assert_eq!(
             crate::journal::JournalEvent::VARIANTS,
-            baseline_journal_event_variants,
-            "mcp-plan.md Task 2 must not move JournalEvent::VARIANTS; that is Task 13's variant"
+            baseline_journal_event_variants + 1,
+            "mcp-plan.md Task 13 adds exactly one JournalEvent variant: McpServerObserved"
         );
     }
 

@@ -10,6 +10,7 @@ use ts_rs::TS;
 use crate::content::ContentBlock;
 use crate::error::{HarnessError, Recovery};
 use crate::ids::{ObjectId, Seq, SessionId, SteerItemId, StepId, ToolCallId, TurnId};
+use crate::mcp::{McpFingerprint, McpStatus, McpToolDigest};
 use crate::metrics::MetricSample;
 use crate::surface::{StopReason, SyntheticReason};
 use crate::surface_key::SurfaceRange;
@@ -354,6 +355,26 @@ pub enum JournalEvent {
         /// down rather than inferred.
         slot: u16,
     },
+
+    /// What one MCP server was, and what it answered, the first time a session touched it —
+    /// and again whenever its observed fingerprint stops matching the pinned one (docs/design/
+    /// mcp.md §6.3). Appended by `server`. Never model-visible.
+    McpServerObserved {
+        /// The configured name, from `.mcp.json`'s `mcpServers` key.
+        server: String,
+        /// What happened. Every non-`Ready` variant is an honest label, never an error (§5.2).
+        status: McpStatus,
+        /// The definition fingerprint observed now.
+        observed: McpFingerprint,
+        /// The fingerprint currently pinned, when one is. `Some(f)` with `f != observed` is the
+        /// re-ask evidence §2.7 relies on; `None` means this definition was never approved.
+        pinned: Option<McpFingerprint>,
+        /// Tool names and their schema digests, bounded by `MAX_MANIFEST_TOOLS`. Empty for
+        /// every non-`Ready` status. The DIGEST, not the schema — the schema's text lives in
+        /// the `mcp_search` `ToolResult` that carries it, and storing it twice is what §2.7
+        /// refuses.
+        tools: Vec<McpToolDigest>,
+    },
 }
 
 impl JournalEvent {
@@ -371,7 +392,11 @@ impl JournalEvent {
     /// per Global Constraint 18): `SkillIndexed` and `SkillExpanded`. Neither is a sixth
     /// surface variant; `project()` continues to ignore both (skills.md §9's hard-constraint
     /// check).
-    pub const VARIANTS: usize = 33;
+    ///
+    /// 33 -> 34 (mcp-plan.md Task 13, docs/design/mcp.md §8 — a delta, never a literal, per
+    /// Global Constraint 18): `McpServerObserved`. Not a sixth surface variant either
+    /// (mcp.md §8.1); `project()` continues to ignore it.
+    pub const VARIANTS: usize = 34;
 
     /// The wire discriminant of every member, in declaration order — mirrors
     /// `SurfaceEvent::NAMES`. `JournalEvent` had `kind()` and a census
@@ -412,6 +437,7 @@ impl JournalEvent {
         "todo_updated",
         "skill_indexed",
         "skill_expanded",
+        "mcp_server_observed",
     ];
 
     /// Stable string for the SQLite `kind` column. Exhaustive match, no `_` arm.
@@ -450,6 +476,7 @@ impl JournalEvent {
             JournalEvent::TodoUpdated { .. } => "todo_updated",
             JournalEvent::SkillIndexed { .. } => "skill_indexed",
             JournalEvent::SkillExpanded { .. } => "skill_expanded",
+            JournalEvent::McpServerObserved { .. } => "mcp_server_observed",
         }
     }
 
@@ -1057,13 +1084,27 @@ mod tests {
                 step: StepId::new(1, 2),
                 slot: 1,
             },
+            JournalEvent::McpServerObserved {
+                server: "fixture-server".to_string(),
+                status: McpStatus::Ready {
+                    tools: 2,
+                    server_name: "fixture".to_string(),
+                    server_version: "0.1.0".to_string(),
+                },
+                observed: McpFingerprint::new("observed-fingerprint"),
+                pinned: Some(McpFingerprint::new("observed-fingerprint")),
+                tools: vec![McpToolDigest {
+                    name: "echo".to_string(),
+                    fingerprint: McpFingerprint::new("tool-fingerprint"),
+                }],
+            },
         ]
     }
 
     #[test]
     fn every_journal_variant_round_trips() {
         let events = all_variants();
-        assert_eq!(events.len(), 33, "JournalEvent has 33 variants");
+        assert_eq!(events.len(), 34, "JournalEvent has 34 variants");
         let json = serde_json::to_string(&events).unwrap();
         let round_tripped: Vec<JournalEvent> = serde_json::from_str(&json).unwrap();
         assert_eq!(round_tripped, events);
@@ -1234,6 +1275,165 @@ mod tests {
             let round_tripped: JournalEvent = serde_json::from_str(&json).unwrap();
             assert_eq!(round_tripped, event, "{event:?} did not round-trip");
         }
+    }
+
+    /// mcp-plan.md Task 13 (docs/design/mcp.md §8): `McpServerObserved` round-trips for every
+    /// `McpStatus` variant (nine of them, mcp.md §5.2), and for both `pinned` shapes the doc
+    /// comment names as significant — `pinned: None` (never approved) and `pinned` carrying a
+    /// fingerprint that differs from `observed` (the re-ask evidence §2.7 relies on).
+    #[test]
+    fn mcp_server_observed_round_trips_every_status_and_pinned_shape() {
+        let statuses = vec![
+            McpStatus::Ready {
+                tools: 2,
+                server_name: "fixture".to_string(),
+                server_version: "0.1.0".to_string(),
+            },
+            McpStatus::NotConfigured,
+            McpStatus::Disabled {
+                reason: "MCP_TOKEN is unset".to_string(),
+            },
+            McpStatus::NotApproved {
+                fingerprint: McpFingerprint::new("deadbeef"),
+            },
+            McpStatus::Unreachable {
+                detail: "connection refused".to_string(),
+            },
+            McpStatus::HandshakeFailed {
+                detail: "no response to initialize".to_string(),
+            },
+            McpStatus::UnsupportedTransport {
+                detail: "text/event-stream".to_string(),
+            },
+            McpStatus::ProtocolError {
+                detail: "not valid JSON-RPC".to_string(),
+            },
+            McpStatus::Timeout {
+                stage: crate::mcp::McpStage::ListTools,
+            },
+        ];
+        assert_eq!(
+            statuses.len(),
+            9,
+            "mcp.md §5.2 declares exactly nine McpStatus variants"
+        );
+
+        for status in statuses {
+            for pinned in [None, Some(McpFingerprint::new("a-different-fingerprint"))] {
+                let event = JournalEvent::McpServerObserved {
+                    server: "fixture-server".to_string(),
+                    status: status.clone(),
+                    observed: McpFingerprint::new("observed-fingerprint"),
+                    pinned: pinned.clone(),
+                    tools: vec![McpToolDigest {
+                        name: "echo".to_string(),
+                        fingerprint: McpFingerprint::new("tool-fingerprint"),
+                    }],
+                };
+                let json = serde_json::to_string(&event).unwrap();
+                let round_tripped: JournalEvent = serde_json::from_str(&json).unwrap();
+                assert_eq!(
+                    round_tripped, event,
+                    "McpServerObserved must serde-round-trip byte-for-byte, got json: {json}"
+                );
+            }
+        }
+    }
+
+    /// mcp.md §2.7's fingerprint claim, as a test: `pinned` carrying a fingerprint that
+    /// DIFFERS from `observed` is the re-ask evidence the spec relies on, and must round-trip
+    /// exactly as written — no normalization collapses the two onto each other.
+    #[test]
+    fn mcp_server_observed_pinned_differs_from_observed_round_trips() {
+        let event = JournalEvent::McpServerObserved {
+            server: "fixture-server".to_string(),
+            status: McpStatus::NotApproved {
+                fingerprint: McpFingerprint::new("observed-fingerprint"),
+            },
+            observed: McpFingerprint::new("observed-fingerprint"),
+            pinned: Some(McpFingerprint::new("stale-pinned-fingerprint")),
+            tools: vec![],
+        };
+        let json = serde_json::to_string(&event).unwrap();
+        let round_tripped: JournalEvent = serde_json::from_str(&json).unwrap();
+        assert_eq!(round_tripped, event);
+        if let JournalEvent::McpServerObserved {
+            observed, pinned, ..
+        } = round_tripped
+        {
+            assert_ne!(
+                Some(observed),
+                pinned,
+                "the whole point of the fixture: pinned must differ from observed"
+            );
+        } else {
+            panic!("round-tripped into the wrong variant");
+        }
+    }
+
+    /// mcp.md §8.1's claim, as a test (the same shape as `project_ignores_todo_updated` and
+    /// `project_ignores_skill_indexed`): `project()` ignores `McpServerObserved`. A
+    /// `ModelContext` built over a log containing one is identical to one built without it —
+    /// `McpServerObserved` is not a sixth surface variant.
+    #[test]
+    fn project_ignores_mcp_server_observed() {
+        let mut with_observation = EventLog::new(SessionId::new("s1"));
+        let mut without_observation = EventLog::new(SessionId::new("s1"));
+
+        for log in [&mut with_observation, &mut without_observation] {
+            log.append(
+                Timestamp(0),
+                crate::event::EventBody::Journal(JournalEvent::TurnStarted {
+                    turn: TurnId(1),
+                    trigger: TurnTrigger::UserInput,
+                }),
+            )
+            .unwrap();
+        }
+
+        with_observation
+            .append(
+                Timestamp(42),
+                crate::event::EventBody::Journal(JournalEvent::McpServerObserved {
+                    server: "fixture-server".to_string(),
+                    status: McpStatus::Ready {
+                        tools: 1,
+                        server_name: "fixture".to_string(),
+                        server_version: "0.1.0".to_string(),
+                    },
+                    observed: McpFingerprint::new("observed-fingerprint"),
+                    pinned: None,
+                    tools: vec![McpToolDigest {
+                        name: "echo".to_string(),
+                        fingerprint: McpFingerprint::new("tool-fingerprint"),
+                    }],
+                }),
+            )
+            .unwrap();
+
+        assert_eq!(project(&with_observation), project(&without_observation));
+    }
+
+    /// mcp-plan.md Task 13: `EventLog::append` accepts `McpServerObserved` with no new
+    /// `AppendError` arm — same shape as `append_accepts_todo_updated` — a journal event
+    /// carries no log-relative invariant beyond opening a call
+    /// (`EventLog::validate_journal`'s own doc), and this variant opens none.
+    #[test]
+    fn append_accepts_mcp_server_observed() {
+        let mut log = EventLog::new(SessionId::new("s1"));
+        let seq = log
+            .append(
+                Timestamp(0),
+                crate::event::EventBody::Journal(JournalEvent::McpServerObserved {
+                    server: "fixture-server".to_string(),
+                    status: McpStatus::NotConfigured,
+                    observed: McpFingerprint::new("observed-fingerprint"),
+                    pinned: None,
+                    tools: vec![],
+                }),
+            )
+            .unwrap();
+        assert_eq!(seq, Seq::ZERO);
     }
 
     /// docs/design/skills.md §9's hard-constraint check, as a test (skills-plan.md Task 7 Test

@@ -1000,12 +1000,16 @@ mod tests {
     }
 
     #[test]
-    fn schema_version_is_five() {
-        // `SCHEMA_VERSION` is a wire fact, not an implementation detail. This bump (4 -> 5,
-        // adding `UserOrigin::Skill`, `JournalEvent::SkillIndexed` and
-        // `JournalEvent::SkillExpanded` — docs/design/skills.md §4.4, §8.2, §9, skills-plan.md
-        // Task 7, Global Constraint 18) was deliberate: a session created under schema 4 is now
+    fn schema_version_bumped_by_exactly_one_for_mcp_server_observed() {
+        // `SCHEMA_VERSION` is a wire fact, not an implementation detail, but Global Constraint
+        // 18 forbids asserting it as a bare literal once a later task has moved it again — the
+        // same discipline `protocol::PROTOCOL_VERSION`'s own tests use. `before` is the value
+        // this constant carried immediately before mcp-plan.md Task 13 landed
+        // (skills-plan.md Task 7's own result, docs/design/skills.md §4.4, §8.2, §9): this
+        // bump (5 -> 6, adding `JournalEvent::McpServerObserved` — docs/design/mcp.md §8,
+        // Global Constraint 18) is deliberate: a session created under schema 5 is now
         // correctly rejected on load (docs/design.md 4.5).
-        assert_eq!(crate::SCHEMA_VERSION, 5);
+        let before = 5;
+        assert_eq!(crate::SCHEMA_VERSION, before + 1);
     }
 }

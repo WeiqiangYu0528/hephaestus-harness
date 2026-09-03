@@ -74,4 +74,14 @@ pub use validate::*;
 /// body still decodes fine under v5 types, but a pre-existing session's own header names schema
 /// 4 and is rejected outright on `session/resume` regardless — every local session becomes
 /// unresumable, the known, documented cost of this bump (skills.md §9).
-pub const SCHEMA_VERSION: u32 = 5;
+///
+/// 5 -> 6: `JournalEvent::McpServerObserved`, plus its supporting vocabulary `McpStatus`,
+/// `McpStage`, `McpToolDigest` and `McpFingerprint` (`events::mcp`, declared ahead of this
+/// bump by mcp-plan.md Task 2 but not reachable from any `JournalEvent` variant until now)
+/// (docs/design/mcp.md §8; mcp-plan.md Task 13, Global Constraint 18 — alone at its position,
+/// exactly as §8.1's hard-constraint check requires: the closed surface stays at five, and
+/// `project()` continues to ignore the new journal event). Purely additive, so a v5 body still
+/// decodes fine under v6 types, but a pre-existing session's own header names schema 5 and is
+/// rejected outright on `session/resume` regardless — every local session becomes unresumable,
+/// the known, documented cost of this bump (mcp.md §8).
+pub const SCHEMA_VERSION: u32 = 6;
