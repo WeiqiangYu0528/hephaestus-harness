@@ -9,8 +9,9 @@
 // directory, spec §2.5, not anything a caller can override). That is what makes every export
 // below testable with plain `node --test` — no browser, no daemon, no network.
 import { spawn } from "node:child_process";
+import { existsSync } from "node:fs";
 import { homedir } from "node:os";
-import { resolve as resolvePath } from "node:path";
+import { join as joinPath, resolve as resolvePath } from "node:path";
 
 import { GUI_SPAWN_TIMEOUT_MS, STDERR_RING_BUFFER_CHARS } from "./constants.js";
 
@@ -161,26 +162,76 @@ export function parseGuiOutput(line) {
 // resolveBinary
 // ---------------------------------------------------------------------------------------
 
-/** @typedef {{ ok: true, command: string, source: "HEPHAESTUS_BIN" | "PATH" }} ResolvedBinaryOk */
+/** @typedef {{ ok: true, command: string, source: "HEPHAESTUS_BIN" | "BUNDLED" | "PATH" }} ResolvedBinaryOk */
 /** @typedef {{ ok: false, kind: "not-found", message: string }} ResolvedBinaryFail */
 /** @typedef {ResolvedBinaryOk | ResolvedBinaryFail} ResolvedBinary */
 
+/** @typedef {{ isPackaged: boolean, resourcesPath: string }} Packaging */
+
 /**
- * Pure. Resolution order, first hit wins (spec §2.3): `$HEPHAESTUS_BIN`, then `hephaestus` on
- * `$PATH`. Nothing else — no `target/debug` guessing, no `which` heuristics (spec §2.3's own
- * words), no bundled copy. This function never touches the filesystem: rung 2 returns the bare
- * command name `"hephaestus"` and lets the OS's own `execvp`-style `$PATH` search — which
- * `child_process.spawn` performs for a bare command with no path separator — resolve it at
- * spawn time. Re-implementing that search here (a "which heuristic") would be a second,
- * driftable copy of what the OS already does, which is exactly the ruling spec §2.3 refuses.
+ * Builds `resolveBinary`'s `"not-found"` message. Unpackaged (or `packaging` omitted/
+ * `isPackaged: false`), this is byte-identical to the original two-rung message
+ * (mac-app-plan.md Task 5's own "byte-identical behavior" requirement) — the bundled-rung
+ * clause is spliced in only when a bundled path was actually checked.
+ *
+ * @param {Packaging | undefined} packaging
+ * @param {string | undefined} checkedBundledPath
+ * @returns {string}
+ */
+function buildNotFoundMessage(packaging, checkedBundledPath) {
+  if (!(packaging && packaging.isPackaged) || checkedBundledPath === undefined) {
+    return (
+      "could not find the hephaestus binary: $HEPHAESTUS_BIN is not set, and $PATH is not " +
+      "set either so there is nowhere to look for `hephaestus` on it — build it " +
+      "(`cargo build -p hephaestus-cli`) and set $HEPHAESTUS_BIN, or install it on $PATH " +
+      "(spec §2.3)"
+    );
+  }
+  return (
+    "could not find the hephaestus binary: $HEPHAESTUS_BIN is not set, no bundled binary was " +
+    `found at ${checkedBundledPath}, and $PATH is not set either so there is nowhere to look ` +
+    "for `hephaestus` on it — build it (`cargo build -p hephaestus-cli`) and set " +
+    "$HEPHAESTUS_BIN, or install it on $PATH (spec §2.3, mac-app.md §5.1)"
+  );
+}
+
+/**
+ * Pure function of its two arguments (mac-app.md §5.1's own words) — resolution order, first
+ * hit wins: `$HEPHAESTUS_BIN` (spec §2.3, unchanged, still first — an explicit override must
+ * still win) → the bundled binary at `<packaging.resourcesPath>/bin/hephaestus`, only when
+ * `packaging.isPackaged` (mac-app.md §5.1's new third rung, tried between the existing two) →
+ * `hephaestus` on `$PATH` (spec §2.3, unchanged, still last). Nothing else — no `target/debug`
+ * guessing, no `which` heuristics (spec §2.3's own words).
+ *
+ * Rung 1 and rung 3 still never touch the filesystem — rung 3 returns the bare command name
+ * `"hephaestus"` and lets the OS's own `execvp`-style `$PATH` search (which `child_process.spawn`
+ * performs for a bare command with no path separator) resolve it at spawn time; re-implementing
+ * that search here would be a second, driftable copy of what the OS already does, which is
+ * exactly the ruling spec §2.3 refuses. Rung 2 is the one place this function reads the
+ * filesystem at all — an `existsSync` check for "does a file exist at the known bundled path,"
+ * not a `which` heuristic, because the path itself is not searched for, only confirmed.
+ *
+ * `gui.js` imports no Electron module (electron-shell-plan.md Task 2's own rule, preserved):
+ * `packaging` is plain data the caller (`main.js`) computes from `app.isPackaged`/
+ * `process.resourcesPath` and passes in, the same way `env` already is.
  *
  * @param {NodeJS.ProcessEnv} env
+ * @param {Packaging} [packaging]
  * @returns {ResolvedBinary}
  */
-export function resolveBinary(env) {
+export function resolveBinary(env, packaging) {
   const fromEnvVar = env.HEPHAESTUS_BIN;
   if (typeof fromEnvVar === "string" && fromEnvVar.length > 0) {
     return { ok: true, command: fromEnvVar, source: "HEPHAESTUS_BIN" };
+  }
+
+  /** @type {string | undefined} */
+  let checkedBundledPath;
+  if (packaging && packaging.isPackaged) {
+    checkedBundledPath = joinPath(packaging.resourcesPath, "bin", "hephaestus");
+    if (existsSync(checkedBundledPath)) {
+      return { ok: true, command: checkedBundledPath, source: "BUNDLED" };
+    }
   }
 
   const path = env.PATH;
@@ -191,11 +242,7 @@ export function resolveBinary(env) {
   return {
     ok: false,
     kind: "not-found",
-    message:
-      "could not find the hephaestus binary: $HEPHAESTUS_BIN is not set, and $PATH is not " +
-      "set either so there is nowhere to look for `hephaestus` on it — build it " +
-      "(`cargo build -p hephaestus-cli`) and set $HEPHAESTUS_BIN, or install it on $PATH " +
-      "(spec §2.3)",
+    message: buildNotFoundMessage(packaging, checkedBundledPath),
   };
 }
 
@@ -250,6 +297,7 @@ function cwdGuardMessage(resolved) {
  *   db?: string,
  *   config?: string,
  *   env: NodeJS.ProcessEnv,
+ *   packaging?: Packaging,
  * }} SpawnGuiOptions
  */
 
@@ -281,7 +329,7 @@ export function spawnGui(options) {
     );
   }
 
-  const resolvedBinary = resolveBinary(options.env);
+  const resolvedBinary = resolveBinary(options.env, options.packaging);
   if (!resolvedBinary.ok) {
     return Promise.reject(
       /** @type {GuiSpawnFailure} */ ({

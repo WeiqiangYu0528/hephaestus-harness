@@ -7,7 +7,7 @@
 // than importing it -- `electron/`'s import rule forbids reaching into `web/` at all (Global
 // Constraint 5), so the ~30 lines below are duplicated, not shared (spec §9.4).
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { test } from "node:test";
@@ -242,6 +242,108 @@ test("resolveBinary", async (t) => {
     assert.equal(result.kind, "not-found");
     assert.match(result.message, /HEPHAESTUS_BIN/);
     assert.match(result.message, /PATH/);
+  });
+
+  // -------------------------------------------------------------------------------------
+  // mac-app-plan.md Task 5 -- resolveBinary's third rung (the bundled binary). Each case
+  // constructs a fake `packaging` object and a REAL temp file (mac-app.md §5.1's own words:
+  // "testable with plain `node --test` — the third rung's test constructs a fake `packaging`
+  // object and a temp file, exactly as the existing tests construct a fake `env`"). No
+  // Electron, no `electron-builder` invocation.
+  // -------------------------------------------------------------------------------------
+
+  await t.test("packaged: $HEPHAESTUS_BIN still wins even when the bundled binary exists", () => {
+    const resourcesPath = makeTempDir("resolve-bin-hephaestus-bin-wins");
+    const binDir = join(resourcesPath, "bin");
+    mkdirSync(binDir, { recursive: true });
+    writeFileSync(join(binDir, "hephaestus"), "#!/bin/sh\n");
+    try {
+      const result = resolveBinary(
+        { HEPHAESTUS_BIN: "/opt/x/hephaestus", PATH: "/usr/bin:/bin" },
+        { isPackaged: true, resourcesPath },
+      );
+      if (!result.ok) {
+        throw new Error(`expected ok, got: ${result.message}`);
+      }
+      assert.equal(result.source, "HEPHAESTUS_BIN");
+      assert.equal(result.command, "/opt/x/hephaestus");
+    } finally {
+      removeTree(resourcesPath);
+    }
+  });
+
+  await t.test("packaged: the bundled binary wins over $PATH when $HEPHAESTUS_BIN is unset", () => {
+    const resourcesPath = makeTempDir("resolve-bin-bundled-wins");
+    const binDir = join(resourcesPath, "bin");
+    mkdirSync(binDir, { recursive: true });
+    const bundledPath = join(binDir, "hephaestus");
+    writeFileSync(bundledPath, "#!/bin/sh\n");
+    try {
+      const result = resolveBinary({ PATH: "/usr/bin:/bin" }, { isPackaged: true, resourcesPath });
+      if (!result.ok) {
+        throw new Error(`expected ok, got: ${result.message}`);
+      }
+      assert.equal(result.source, "BUNDLED");
+      assert.equal(result.command, bundledPath);
+    } finally {
+      removeTree(resourcesPath);
+    }
+  });
+
+  await t.test("packaged: an absent bundled binary falls through to $PATH, not a hard failure", () => {
+    const resourcesPath = makeTempDir("resolve-bin-absent-falls-through");
+    // Deliberately no `bin/hephaestus` written under `resourcesPath` -- the whole point of this
+    // case (mac-app-plan.md Task 5 test 3).
+    try {
+      const result = resolveBinary({ PATH: "/usr/bin:/bin" }, { isPackaged: true, resourcesPath });
+      if (!result.ok) {
+        throw new Error(`expected ok, got: ${result.message}`);
+      }
+      assert.equal(result.source, "PATH");
+      assert.equal(result.command, "hephaestus");
+    } finally {
+      removeTree(resourcesPath);
+    }
+  });
+
+  await t.test("packaged: neither rung hit names all three rungs in the error", () => {
+    const resourcesPath = makeTempDir("resolve-bin-none-hit");
+    try {
+      const result = resolveBinary({}, { isPackaged: true, resourcesPath });
+      if (result.ok) {
+        throw new Error("expected a failure");
+      }
+      assert.equal(result.kind, "not-found");
+      assert.match(result.message, /HEPHAESTUS_BIN/);
+      assert.match(result.message, /PATH/);
+      // The third rung -- the bundled path actually checked -- is named too, not just the
+      // original two (mac-app-plan.md Task 5 test 3's own words).
+      assert.ok(
+        result.message.includes(join(resourcesPath, "bin", "hephaestus")),
+        `message did not name the checked bundled path: ${result.message}`,
+      );
+    } finally {
+      removeTree(resourcesPath);
+    }
+  });
+
+  await t.test("packaging.isPackaged: false is byte-identical to the unpackaged two-rung result", () => {
+    const env = { HEPHAESTUS_BIN: "/opt/x/hephaestus", PATH: "/usr/bin:/bin" };
+    const withoutPackaging = resolveBinary(env);
+    const explicitlyUnpackaged = resolveBinary(env, {
+      isPackaged: false,
+      resourcesPath: "/nonexistent",
+    });
+    assert.deepEqual(withoutPackaging, explicitlyUnpackaged);
+
+    /** @type {NodeJS.ProcessEnv} */
+    const envNotFound = {};
+    const withoutPackagingNotFound = resolveBinary(envNotFound);
+    const explicitlyUnpackagedNotFound = resolveBinary(envNotFound, {
+      isPackaged: false,
+      resourcesPath: "/nonexistent",
+    });
+    assert.deepEqual(withoutPackagingNotFound, explicitlyUnpackagedNotFound);
   });
 });
 

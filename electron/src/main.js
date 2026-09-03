@@ -170,7 +170,12 @@ async function main() {
   /** @type {string} */
   let url;
   try {
-    url = await spawnGui({ cwd: process.cwd(), env: process.env });
+    // mac-app.md §5.1: the packaging object is plain data — `resolveBinary`'s (via `gui.js`'s
+    // `spawnGui`) new third rung, tried between `$HEPHAESTUS_BIN` and `$PATH`. `gui.js` imports
+    // no Electron module; `app.isPackaged`/`process.resourcesPath` are read here, in `main.js`,
+    // and passed down the same way `env` already is.
+    const packaging = { isPackaged: app.isPackaged, resourcesPath: process.resourcesPath };
+    url = await spawnGui({ cwd: process.cwd(), env: process.env, packaging });
   } catch (error) {
     const failure = /** @type {import("./gui.js").GuiSpawnFailure} */ (error);
     const win = openFailureWindow(failure);
