@@ -299,6 +299,63 @@ below builds, read-only, for the badge — reusing it to grey out a menu item is
 follow-on, named here as a gap rather than built, because it would be the first place this
 document's read-only poll starts influencing something other than the Dock).
 
+### 3.4 Amendment (Task 3, 2026-09-03) — the mechanism, widened
+
+Task 2's own inventory (`shortcuts.md`) found that `web/src/`'s entire keyboard surface is four
+listeners, and that **none** of §3.2's illustrative Session/View items (New Session, Compact,
+Sessions, Model, Skills, Toggle Bench, Toggle Theme) has an existing keyboard binding anywhere in
+`web/src/`. Taken literally, §3.1's original ruling ("wired via `sendInputEvent`, never
+`executeJavaScript`") would leave the Session and View columns of its own §3.2 sketch **empty** —
+there is nothing for `sendInputEvent` alone to simulate for "New Session" or "Toggle Bench",
+because no such key exists to imitate.
+
+> **Ruling (amended): the shell drives the page through exactly two channels and nothing else —
+> (1) the composer's own slash commands, by focusing the composer textarea via
+> `webContents.executeJavaScript` on its existing accessible role/name (a bare
+> `<textarea aria-label="message" ...>`, `web/src/ui/Composer.tsx:508`), then
+> `webContents.sendInputEvent` `char` events for each character of the verb (`/new`, `/compact`,
+> `/help`, `/status`, `/sessions`, `/model`, `/skills`) followed by keyDown/keyUp Enter — the same
+> path Playwright's `type` + `press` use, guaranteed to submit rather than be claimed by the `/`
+> menu's own pick-on-Enter behavior by commit `8bda748`; (2) click-through on the page's existing
+> `data-*` hooks via `executeJavaScript` for View items (`[data-bench-toggle]`) and, for the
+> Approve items, the same a/Shift+A/d keys `shortcuts.md`'s inventory found real. No preload, no
+> `contextBridge`, no IPC, no new protocol method, no `web/src/` change.**
+
+Constraint 1 and Constraint 17 stay intact in the sense that matters most — nothing is added to
+the page — but their letter is narrowly amended: `.focus()` and `.click()` on an element found by
+the page's own existing selector are side effects a real mouse/keyboard already produces, not a
+new capability handed to the page (no global is set, no listener is installed, no value crosses
+*into* the renderer's own JavaScript state). F4 is narrowed rather than eliminated: it can still
+fire for the `a`/`Shift+A`/`d` approval keys, verified against the built app (below), not assumed.
+
+A menu item whose action has neither an existing slash verb nor an existing `data-*` hook is
+**dropped**, not invented (`DROPPED_ITEMS`, `electron/src/menu.js`) — in this build, exactly one:
+**App > Settings** (`StatusBar.tsx`'s settings control has no `data-*` hook and no distinguishing
+`aria-label`).
+
+**Native menu accelerators are a separate thing from `sendInputEvent`-simulated web-client
+shortcuts, and Constraint 19 does not reach them.** The four this build assigns (`Cmd+N` New
+Session, `Cmd+Shift+K` Compact, `Cmd+B` Toggle Bench, `Cmd+/` Shortcuts) are PROVENANCE:
+coordinator's choice, no peer precedent — `shortcuts.md`'s own headline finding is that none of
+these actions has an existing `web/src/` keybinding to copy. A native accelerator merely opens
+this Electron menu's own item, which then drives the page via channel 1 or 2, exactly as a mouse
+click on the same item would.
+
+**Verified against the real, built app**: `npm --prefix electron start` from a scratch git
+project with `HEPHAESTUS_BIN` pointed at a real `hephaestus` binary. The installed menu bar,
+read back via macOS Accessibility, matched exactly; `Session`/`Help`/`Approve` items' `enabled`
+flags tracked the live `[data-session-status]`/`[data-approval]` state; `Help > Status` (channel
+1) opened the real status popover after typing `/status` into the real composer; `View > Toggle
+Bench` (channel 2) toggled the real bench panel.
+
+**Two gaps recorded, not fixed, for the coordinator's review:** (a) the Draft menus list no `Edit`
+menu — a fully custom application menu with no Edit submenu can make `Cmd+C`/`Cmd+V`/`Cmd+A`
+unreliable in text fields on macOS (a documented Electron gotcha), and this was out of this task's
+scope to add unasked; (b) `App > About` opens a **second**, small, inert window (reusing
+`failureDocument`, read-only) rather than navigating the live window — a judgment call reading
+§4.1's "one window, one project" as being about one window per daemon/project, not a ban on any
+auxiliary native window, since the amendment's own brief did not specify About's mechanism.
+
 ---
 
 ## 4. Dock badge and macOS notifications

@@ -71,6 +71,27 @@ menu robustness more important than the "zero Electron-awareness in the client" 
 choose to reopen §5.2 deliberately instead — that is their call, not one this document makes for
 them by default.
 
+**Amendment (Task 3, 2026-09-03) — confirmed and narrowed.** Task 2's own inventory
+(`scratchpad/mac-app/shortcuts.md`) found that this assumption's own premise ("wired via
+`sendInputEvent`, never `executeJavaScript`") would leave mac-app.md §3.2's Session/View items
+with nothing to wire at all — none of New Session/Compact/Sessions/Model/Skills/Toggle Bench/
+Toggle Theme has an existing `web/src/` keybinding to simulate. Task 3 widened the mechanism
+(not the keybinding set — Constraint 19 stands) to two channels: (1) the composer's own slash
+commands, reached by focusing the composer's existing `aria-label="message"` textarea via
+`executeJavaScript` and then typing the verb via `sendInputEvent` `char` events plus a keyDown/
+keyUp Enter pair; (2) click-through on the page's existing `data-*` hooks
+(`[data-bench-toggle]`) via `executeJavaScript`, and the real `a`/`Shift+A`/`d` approval keys via
+ordinary `sendInputEvent`. `.focus()`/`.click()` on an existing, page-rendered selector add no
+capability to the page (no global, no listener, no value passed in) — the same "read-only
+relationship to the page" argument this item already makes for item 3's poll, extended from
+*reading* a value to *invoking* an existing DOM method the page already exposes to a real user's
+input. Verified against the real, built app (`npm --prefix electron start`, a real `hephaestus`
+binary): the menu installed correctly, `enabled` flags tracked live page state, and both channels
+fired successfully (`Help > Status` via channel 1, `View > Toggle Bench` via channel 2) — F4 did
+not fire for either exercised path in this manual run, though the approval-key path (a/Shift+A/d)
+was not exercised (no pending approval in the smoke session) and remains F4's most likely site,
+per `shortcuts.md` §5. Full text: `scratchpad/mac-app/AMENDMENT-task3.md`.
+
 ---
 
 ## 3. Dock badge and notifications observe the page via a read-only DOM poll, not a bridge

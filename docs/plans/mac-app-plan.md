@@ -200,6 +200,9 @@ Playwright job, same split `navigation.js`'s `classifyNavigation`/`wire` already
 items Task 2's table produced, checked by hand (Task 7 automates assertion 1 only — that the menu
 *exists* and *fires input events*, not every item's exact label, per §"Testing" below).
 
+Done 2026-09-03 (847ed3f); gaps carried to Task 6: an Edit menu with the standard roles (Cmd+C/V/A
+reliability), and About as a second window.
+
 ---
 
 ## Task 4: the icon
@@ -472,3 +475,7 @@ once real commits exist to cite, not before.
 | **1** | *(pending)* | *(pending)* |
 | **2** | *(pending)* | *(pending)* |
 | **3** | *(pending)* | *(pending)* |
+
+Task 3 (2026-09-03): §3.4 landed — the shell drives the page through the composer's slash verbs
+and the page's data-* hooks; Task 2's inventory (scratchpad-resident) found no bare key bindings
+for the Session/View items; App > Settings dropped (no hook); commit 847ed3f.
