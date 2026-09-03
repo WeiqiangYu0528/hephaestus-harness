@@ -2085,6 +2085,55 @@ describe("paste_image", () => {
     expect(state.pendingIntent).toEqual({ kind: "awaiting_blob_put", mime: "image/png", width: 4, height: 2 });
     expect(state.pendingAttachment).toBeNull(); // not staged until blob_stored actually confirms it.
   });
+
+  // The 2026-09-04 drag-and-drop/file-picker batch, item 4's own scope decision: `pendingAttachment`
+  // stays a single slot -- a second image (from a paste, a drop, or the file-picker button; the
+  // reducer cannot tell which and does not need to) while one is already STAGED replaces it,
+  // with a notice, rather than being refused or silently swapped.
+  it("replaces an already-staged attachment with a notice, rather than refusing or swapping silently", () => {
+    const withStaged: AppState = { ...readyStateWithBlobs(), pendingAttachment: { hash: hash("old"), mime: "image/png", width: 9, height: 9 } };
+    const [state, effects] = update(withStaged, pasteEvent({ base64: "bmV3" }));
+    expect(effects).toEqual([{ type: "send_request", body: { method: "blob/put", params: { data: "bmV3" } } }]);
+    expect(state.pendingIntent).toEqual({ kind: "awaiting_blob_put", mime: "image/png", width: 4, height: 2 });
+    // The OLD attachment is still there until the NEW blob/put resolves and overwrites it --
+    // this event only starts the upload, it does not itself clear the old one.
+    expect(state.pendingAttachment).toEqual({ hash: hash("old"), mime: "image/png", width: 9, height: 9 });
+    expect(state.chat.items().some((i) => i.kind === "notice" && i.text.includes("replacing the already-staged image"))).toBe(true);
+  });
+
+  it("still refuses (no notice, no blob/put) when a THIRD image arrives while a replacement upload is already in flight", () => {
+    const uploadInFlight: AppState = {
+      ...readyStateWithBlobs(),
+      pendingIntent: { kind: "awaiting_blob_put", mime: "image/png", width: 4, height: 2 },
+      pendingAttachment: { hash: hash("old"), mime: "image/png", width: 9, height: 9 },
+    };
+    const [state, effects] = update(uploadInFlight, pasteEvent());
+    expect(effects).toEqual([]);
+    expect(state.chat.items().some((i) => i.kind === "notice" && i.text.includes("already in flight"))).toBe(true);
+    expect(state.chat.items().some((i) => i.kind === "notice" && i.text.includes("replacing the already-staged image"))).toBe(false);
+  });
+});
+
+describe("discard_pending_attachment (the preview strip's own remove control)", () => {
+  it("clears a staged attachment, client-side only -- no wire effect", () => {
+    const withStaged: AppState = { ...readyStateWithBlobs(), pendingAttachment: { hash: hash("h1"), mime: "image/png", width: 9, height: 9 } };
+    const [state, effects] = update(withStaged, { type: "discard_pending_attachment" });
+    expect(effects).toEqual([]);
+    expect(state.pendingAttachment).toBeNull();
+  });
+
+  it("is a defensive no-op when nothing is staged", () => {
+    const [state, effects] = update(readyStateWithBlobs(), { type: "discard_pending_attachment" });
+    expect(effects).toEqual([]);
+    expect(state.pendingAttachment).toBeNull();
+  });
+
+  it("never touches an in-flight upload -- only the confirmed pendingAttachment slot", () => {
+    const uploadInFlight: AppState = { ...readyStateWithBlobs(), pendingIntent: { kind: "awaiting_blob_put", mime: "image/png", width: 4, height: 2 } };
+    const [state, effects] = update(uploadInFlight, { type: "discard_pending_attachment" });
+    expect(effects).toEqual([]);
+    expect(state.pendingIntent).toEqual({ kind: "awaiting_blob_put", mime: "image/png", width: 4, height: 2 });
+  });
 });
 
 describe("blob/put's reply (advanceIntent's awaiting_blob_put arm)", () => {
@@ -2092,16 +2141,31 @@ describe("blob/put's reply (advanceIntent's awaiting_blob_put arm)", () => {
     return { ...readyStateWithBlobs(), pendingIntent: { kind: "awaiting_blob_put", mime: "image/png", width: 4, height: 2 } };
   }
 
-  it("on blob_stored, stages pendingAttachment from the SERVER's own echoed facts (Ruling B4), clears pendingIntent", () => {
+  it("on blob_stored, stages pendingAttachment from the SERVER's own echoed facts (Ruling B4), clears pendingIntent, and fetches the thumbnail for the preview strip", () => {
     const [state, effects] = update(withBlobPutInFlight(), {
       type: "rpc_reply",
       outcome: { ok: true, value: { type: "blob_stored", hash: hash("h1"), mime: "image/png", width: 9, height: 9, size: 123 } },
     });
-    expect(effects).toEqual([]);
+    // The pre-send preview strip (the 2026-09-04 drag-and-drop batch) wants a real thumbnail the
+    // instant the attachment stages -- reusing `ui/Transcript.tsx`'s own `fetch_blob`/
+    // `blobObjectUrls` path rather than growing a second one, mirroring `stream_event`'s own
+    // image-introduction arm exactly.
+    expect(effects).toEqual([{ type: "fetch_blob", hash: hash("h1") }]);
+    expect(state.blobsRequested.has(hash("h1"))).toBe(true);
     expect(state.pendingIntent).toBeNull();
     // Width/height come from the RESPONSE (9x9), not from the client's own measurement (4x2)
     // staged on the intent -- proving this is an echo of the server's facts, not a re-assertion
     // of the client's own claim.
+    expect(state.pendingAttachment).toEqual({ hash: hash("h1"), mime: "image/png", width: 9, height: 9 });
+  });
+
+  it("does not re-emit fetch_blob when the confirmed hash was already requested (e.g. it also appears earlier in the transcript)", () => {
+    const seeded: AppState = { ...withBlobPutInFlight(), blobsRequested: new Set([hash("h1")]) };
+    const [state, effects] = update(seeded, {
+      type: "rpc_reply",
+      outcome: { ok: true, value: { type: "blob_stored", hash: hash("h1"), mime: "image/png", width: 9, height: 9, size: 123 } },
+    });
+    expect(effects).toEqual([]);
     expect(state.pendingAttachment).toEqual({ hash: hash("h1"), mime: "image/png", width: 9, height: 9 });
   });
 

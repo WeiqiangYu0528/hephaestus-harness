@@ -482,6 +482,17 @@ export type AppEvent =
       readonly width: number;
       readonly height: number;
     }
+  /** The pre-send preview strip's own remove (×) control (the 2026-09-04 drag-and-drop/
+   * file-picker batch): discards a STAGED `pendingAttachment` client-side only -- no wire call
+   * (the blob already sits on the server, content-addressed and harmless to leave there
+   * unreferenced, the same reasoning an unused `blob/put` from a discarded paste already relied
+   * on before this control existed). Pure and total: dispatched with nothing staged is a
+   * defensive no-op, the same shape every other "nothing to do" case in this file takes, rather
+   * than a throw. Never touches `pendingIntent` -- while a `blob/put` is still in flight
+   * (`awaiting_blob_put`) there is nothing staged YET to discard; the strip's own "uploading…"
+   * state (`attachmentStripStateFor`) renders no remove control for exactly that reason, so this
+   * event is unreachable from the UI mid-upload, but the guard is written honestly anyway. */
+  | { readonly type: "discard_pending_attachment" }
   /** `runtime/blobs.ts`'s `fetch_blob` effect resolved -- `objectUrl` is ready for `<img src>`. */
   | { readonly type: "blob_fetched"; readonly hash: BlobHash; readonly objectUrl: string }
   /** `runtime/blobs.ts`'s `fetch_blob` effect rejected (a non-2xx response or a network failure).
@@ -1206,7 +1217,18 @@ function advanceIntent(state: AppState, intent: PendingIntent, outcome: Outcome)
       // mime, width, height), never from `intent`'s client-measured ones -- `intent.mime`/
       // `.width`/`.height` are only ever read by a status line, never by this state transition.
       const attachment: ChatImage = { hash: response.hash, mime: response.mime, width: response.width, height: response.height };
-      return [{ ...state, pendingIntent: null, pendingAttachment: attachment }, []];
+      // Pre-send preview strip (the 2026-09-04 drag-and-drop/file-picker batch): the strip wants
+      // a real thumbnail the instant the attachment stages, not only once it later rides a real
+      // chat item -- so this fetches the SAME way `stream_event`'s own image-introduction arm
+      // does (`blobsRequested`'s own dedup set, `fetch_blob` effect), reusing `ui/Transcript.tsx`'s
+      // whole blob-URL path (`ImageRenderContext`/`AppState.blobObjectUrls`) rather than growing
+      // a second one. `blobsServed` is not re-checked here: reaching `awaiting_blob_put` at all
+      // already proves a `blob/put` was constructed, which `paste_image`'s own Refusal 2 gates on
+      // the identical capability.
+      const alreadyRequested = state.blobsRequested.has(attachment.hash);
+      const blobsRequested = alreadyRequested ? state.blobsRequested : new Set(state.blobsRequested).add(attachment.hash);
+      const effects: Effect[] = alreadyRequested ? [] : [{ type: "fetch_blob", hash: attachment.hash }];
+      return [{ ...state, pendingIntent: null, pendingAttachment: attachment, blobsRequested }, effects];
     }
     // `/compact`'s own reply (compaction.md §9.1 item 2, compaction-plan.md Task 12): every
     // `CompactionOutcome` variant renders its own sentence ({@link compactionOutcomeSentence}) as
@@ -1982,9 +2004,13 @@ export function update(state: AppState, event: AppEvent): [AppState, Effect[]] {
       ];
     }
 
-    // Paste-to-attach (gui.md §8 item 7, batch G2): `ui/Composer.tsx`'s paste handler already
-    // measured `decodedByteLength`/`mime`/`width`/`height` and base64-encoded the file by the
-    // time this reducer ever sees it -- everything below is refusal ordering, never IO.
+    // Paste-to-attach (gui.md §8 item 7, batch G2), widened to drag-and-drop and the file-picker
+    // button (the "review it like ChatGPT / Claude Code desktop does" ask, 2026-09-04):
+    // `ui/Composer.tsx`'s paste/drop/file-input handlers all funnel into this SAME event --
+    // `imageFromDataTransfer`/`imageFromFile` already measured `decodedByteLength`/`mime`/
+    // `width`/`height` and base64-encoded the file by the time this reducer ever sees it, so
+    // this case has no way to tell which of the three input methods produced it (nor does it
+    // need to) -- everything below is refusal ordering, never IO.
     case "paste_image": {
       const applied = { ...state, appliedCount: state.appliedCount + 1 };
       // Refusal 1: the 12 MiB pre-check (`MAX_BLOB_BYTES_CLIENT`'s own doc cites
@@ -2017,6 +2043,20 @@ export function update(state: AppState, event: AppEvent): [AppState, Effect[]] {
         });
         return [applied, []];
       }
+      // Multi-image scope decision (the 2026-09-04 drag-and-drop/file-picker batch, item 4):
+      // `pendingAttachment` stays a SINGLE slot in this pass -- widening it (or `ContentBlock`)
+      // to carry more than one image is a named follow-up, not decided here. A second attach
+      // while one is already staged (not merely in flight -- that case is Refusal 3 above) simply
+      // REPLACES it once this new `blob/put` resolves (`awaiting_blob_put`'s own arm below
+      // already overwrites `pendingAttachment` unconditionally), with a notice so the swap is
+      // never silent -- the same "say what happened" stance every other refusal above already
+      // takes, even though this path is an accept, not a refusal.
+      if (state.pendingAttachment !== null) {
+        state.chat.push({
+          kind: "notice",
+          text: "replacing the already-staged image — only one image can be attached to a message at a time",
+        });
+      }
       return [
         {
           ...applied,
@@ -2024,6 +2064,16 @@ export function update(state: AppState, event: AppEvent): [AppState, Effect[]] {
         },
         requestEffects([{ method: "blob/put", params: { data: event.base64 } }]),
       ];
+    }
+
+    // The pre-send preview strip's own remove control (this event's own doc, above) -- pure,
+    // client-side only, no wire call.
+    case "discard_pending_attachment": {
+      const applied = { ...state, appliedCount: state.appliedCount + 1 };
+      if (applied.pendingAttachment === null) {
+        return [applied, []]; // nothing staged -- a defensive no-op (this event's own doc).
+      }
+      return [{ ...applied, pendingAttachment: null }, []];
     }
 
     // `runtime/blobs.ts`'s `fetch_blob` effect settled (gui.md §8 item 7, batch G2) -- neither

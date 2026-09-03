@@ -31,6 +31,7 @@ import type { ApprovalDecision } from "../wire/generated/ApprovalDecision";
 import type { BlobHash } from "../wire/generated/BlobHash";
 import type { SessionId } from "../wire/generated/SessionId";
 import { ApprovalTakeover } from "./ApprovalTakeover";
+import { attachmentStripStateFor } from "./attachment";
 import { BenchPanel } from "./BenchPanel";
 import { benchDataFor } from "./bench/selectors";
 import { BuildStampBanner } from "./BuildStampBanner";
@@ -339,6 +340,12 @@ export function App({ store }: AppProps): ReactElement {
     served: blobsServed(state.connected),
     getObjectUrl: (hash: BlobHash) => state.blobObjectUrls.get(hash),
   };
+  // The pre-send preview strip's own precomputed state (the 2026-09-04 drag-and-drop/file-picker
+  // batch): the same "`ui/App.tsx` narrows it, `ui/Composer.tsx` renders it" split `imageContext`
+  // just above already uses (Constraint 14) -- `ui/attachment.ts`'s `attachmentStripStateFor` is
+  // the pure decision, this is its one call site. `imageContext` itself is reused verbatim for
+  // the strip's own thumbnail, rather than a second `ImageRenderContext` built just for it.
+  const attachment = attachmentStripStateFor(state);
   // Task 12's own precomputed context (diffs.md §6.1 item 3): `ui/Transcript.tsx`/
   // `ui/DiffPanel.tsx` never import `AppState.diffs` or a session id themselves (Constraint 14)
   // -- this is the one place that reads both and hands the component the narrow lookup/dispatch
@@ -483,6 +490,9 @@ export function App({ store }: AppProps): ReactElement {
         onSubmit={handleSubmit}
         onInterrupt={() => store.dispatch({ type: "interrupt_turn" })}
         onAttachImage={(image) => store.dispatch({ type: "paste_image", ...image })}
+        attachment={attachment}
+        imageContext={imageContext}
+        onRemoveAttachment={() => store.dispatch({ type: "discard_pending_attachment" })}
         models={models}
         currentModelName={currentModelName}
         onSwitchModel={modelChip.onSwitchModel}

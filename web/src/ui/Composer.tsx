@@ -15,17 +15,31 @@
 // plan's second signature element; every decision it makes is in `ui/heat.ts` (pure, tested with
 // no DOM), and only its markup is here. Nothing about the `/` menu, `decideEnterAction`, the
 // Enter/Escape ordering or the queued-submit contract changed with it.
-import type { ClipboardEvent, KeyboardEvent, ReactElement } from "react";
-import { useEffect, useState } from "react";
+//
+// The 2026-09-04 batch (the maintainer's ask: "when we drop an image, can we review it like
+// ChatGPT / Claude Code desktop does?") widens paste-to-attach three ways -- drag-and-drop onto
+// this form, a file-picker button beside Send, and a pre-send preview strip above the textarea --
+// while staying INSIDE `runtime/reducer.ts`'s existing contract (one `blob/put` per image through
+// the ordinary slot, `AppState.pendingAttachment`'s single-slot shape, refusals unchanged). All
+// three input methods decode down to the SAME `PastedImage` shape and dispatch the SAME
+// `paste_image` event this file already had -- the reducer has no way to tell which produced it,
+// and does not need to (`runtime/reducer.ts`'s own updated header comment on that case). The
+// preview strip's own decision (empty/uploading/staged) lives in `ui/attachment.ts`, the same
+// "pure decision file beside the component that renders it" split `ui/heat.ts` already
+// established one file over.
+import type { ChangeEvent, ClipboardEvent, DragEvent, KeyboardEvent, ReactElement } from "react";
+import { useEffect, useRef, useState } from "react";
 
 import { BUILTIN_SLASH_VERBS, turnRunningPlaceholder } from "../runtime/store";
 import type { SkillsCatalog } from "../runtime/store";
 import type { ModelProfileView } from "../wire/generated/ModelProfileView";
+import type { AttachmentStripState } from "./attachment";
 import type { HeatInput, HeatReading, HeatState } from "./heat";
 import { heatLabel, heatReading, tokenReadout } from "./heat";
 import { ModelChip } from "./ModelChip";
 import { buildSkillMenuEntries, catalogChanged, fillTextFor, selectableIndices, SkillMenu } from "./SkillMenu";
 import { StopButton } from "./StopButton";
+import type { ImageRenderContext } from "./Transcript";
 
 /** The draft's own leading slash-command token, lowercased -- `""` before anything is typed
  * after the `/`, `null` when the draft does not start with `/` at all (skills.md §10.2's own
@@ -118,14 +132,18 @@ function toBase64(bytes: Uint8Array): string {
   return btoa(binary);
 }
 
-/** The one image file (if any) a paste event carried, browser-only work isolated to this single
- * function so the rest of this component -- and every layer-1 test -- stays free of it. `null`
- * for a paste carrying no image (ordinary text), or one this browser's own `createImageBitmap`
- * cannot decode (treated as "not an image" rather than surfaced as an error: the paste falls
- * through to the textarea's own default handling exactly as if no image had been present). */
-async function pastedImageFrom(clipboardData: DataTransfer): Promise<PastedImage | null> {
-  const file = [...clipboardData.items].map((item) => item.getAsFile()).find((candidate): candidate is File => candidate !== null && candidate.type.startsWith("image/"));
-  if (file === undefined) {
+/** Decodes one already-selected image `File` into a {@link PastedImage} -- browser-only work
+ * isolated to this single function so the rest of this component -- and every layer-1 test --
+ * stays free of it. `null` for a file this browser's own `createImageBitmap` cannot decode
+ * (treated as "not an image" rather than surfaced as an error, mirroring the paste path's own
+ * long-standing stance: a paste/drop/pick that turns out not to be a real image falls through
+ * untouched rather than showing an error for something the human never asked this control to
+ * handle). The shared base every one of the three input methods (paste, drag-and-drop, and the
+ * file-picker button) bottoms out at -- {@link imageFromDataTransfer} is the paste/drop-specific
+ * wrapper that finds the file inside a `DataTransfer` first; the file-picker's own `<input
+ * type="file">` change handler calls this directly, since it already has a `File`. */
+async function imageFromFile(file: File): Promise<PastedImage | null> {
+  if (!file.type.startsWith("image/")) {
     return null;
   }
   let width: number;
@@ -140,6 +158,35 @@ async function pastedImageFrom(clipboardData: DataTransfer): Promise<PastedImage
   }
   const bytes = new Uint8Array(await file.arrayBuffer());
   return { base64: toBase64(bytes), decodedByteLength: bytes.length, mime: file.type, width, height };
+}
+
+/** The one image file (if any) a paste or drop carried -- a native `paste` event's own
+ * `clipboardData` and a native `drop` event's own `dataTransfer` are both plain `DataTransfer`
+ * objects, so this single function serves both `handlePaste` and `handleDrop` below (the
+ * "reuse `pastedImageFrom`'s decode path via a shared `imageFromDataTransfer(dt)`" ask this
+ * batch's own brief names verbatim -- this IS that function, `pastedImageFrom` renamed and
+ * widened to the drop case it already had every ingredient for). `null` for a `DataTransfer`
+ * carrying no image (ordinary text, or a non-image file) -- `imageFromFile`'s own doc explains
+ * why that is a silent fall-through, not an error. */
+async function imageFromDataTransfer(dataTransfer: DataTransfer): Promise<PastedImage | null> {
+  const file = [...dataTransfer.items].map((item) => item.getAsFile()).find((candidate): candidate is File => candidate !== null && candidate.type.startsWith("image/"));
+  if (file === undefined) {
+    return null;
+  }
+  return imageFromFile(file);
+}
+
+/** Whether a drag/drop event's `DataTransfer.types` set names a file drop worth intercepting --
+ * checked BEFORE anything else, both for the drop-target styling (`handleDragOver`) and for the
+ * drop handler's own `preventDefault` (`handleDrop`): a drag carrying only text (e.g. dragging a
+ * text selection into the textarea) must fall through to the textarea's own default handling
+ * completely untouched, never merely decoded-and-found-not-an-image the way a genuine file drop
+ * that turns out not to be an image does. Pure and DOM-free -- `types` is `DataTransfer.types`,
+ * a plain readonly array of strings by the time it reaches here, never the `DataTransfer`/
+ * `DragEvent` itself, so `Composer.test.ts` asserts this directly with no synthetic drag event
+ * at all. */
+export function isFileDrop(types: readonly string[]): boolean {
+  return types.includes("Files");
 }
 
 /** THE HEAT GAUGE (ui-product-pass.md, Signature item 2) -- the fill's colour per state.
@@ -235,6 +282,87 @@ function HeatGauge({ reading, readout }: { readonly reading: HeatReading; readon
   );
 }
 
+/** THE PRE-SEND PREVIEW STRIP (this batch's own brief, item 3: "review it like ChatGPT / Claude
+ * Code desktop does"). Renders above the textarea, driven entirely by `ui/attachment.ts`'s
+ * `attachmentStripStateFor` decision -- this component only draws the three states, it decides
+ * nothing itself.
+ *
+ *   - `"empty"`: renders nothing at all (no empty strip taking up a row for no reason).
+ *   - `"uploading"`: a quiet placeholder -- the client's OWN measured facts (mime/dimensions),
+ *     since `blob_stored` has not answered yet, no remove control (there is nothing staged to
+ *     discard yet -- `runtime/reducer.ts`'s `discard_pending_attachment` doc names this same
+ *     reasoning).
+ *   - `"staged"`: a real thumbnail once its `fetch_blob` resolves (`imageContext`, the SAME
+ *     `served`/`getObjectUrl` shape `ui/Transcript.tsx`'s `ChatImages` already renders from --
+ *     reused, not duplicated), a caption naming dimensions/mime, and the remove (×) control
+ *     (`data-attachment-remove`) that dispatches `onRemove`.
+ *
+ * Quiet by design (the brief's own words: "heat is spent only on Send; the strip uses the
+ * surface/rule tokens") -- `surface-well`/`rule`, no `--heat` or `--steel` anywhere in this
+ * component. */
+function AttachmentStrip({
+  attachment,
+  imageContext,
+  onRemove,
+}: {
+  readonly attachment: AttachmentStripState;
+  readonly imageContext: ImageRenderContext;
+  readonly onRemove: () => void;
+}): ReactElement | null {
+  if (attachment.kind === "empty") {
+    return null;
+  }
+  if (attachment.kind === "uploading") {
+    return (
+      <div data-attachment-strip data-attachment-state="uploading" className="flex items-center gap-2 rounded-card border border-dashed border-rule-strong bg-surface-well px-2 py-1.5">
+        <span aria-hidden="true" className="h-10 w-10 shrink-0 animate-pulse rounded-chip bg-surface-card" />
+        <span className="min-w-0 flex-1 truncate font-label text-xs text-muted">
+          uploading… {attachment.width}×{attachment.height} {attachment.mime}
+        </span>
+      </div>
+    );
+  }
+  const { image } = attachment;
+  // Reuses `ui/Transcript.tsx`'s own served/unserved/in-flight decision verbatim
+  // (`ChatImages`'s own doc) -- `imageContext.served` is `false` only when `Blobs` itself is
+  // unserved (unreachable in practice, `blobsServed`'s own doc), and `getObjectUrl` returns
+  // `undefined` for the brief window between staging and the `fetch_blob` this reducer now kicks
+  // off the instant `blob_stored` confirms the attachment (`runtime/reducer.ts`'s
+  // `awaiting_blob_put` reply arm).
+  const objectUrl = imageContext.served ? imageContext.getObjectUrl(image.hash) : undefined;
+  return (
+    <div data-attachment-strip data-attachment-state="staged" className="flex items-center gap-2 rounded-card border border-rule bg-surface-well px-2 py-1.5">
+      {objectUrl !== undefined ? (
+        <img
+          data-chat-image="served"
+          src={objectUrl}
+          width={image.width}
+          height={image.height}
+          alt={`${image.mime} image, ${image.width}x${image.height}`}
+          className="h-10 w-10 shrink-0 rounded-chip border border-rule object-cover"
+        />
+      ) : (
+        <span aria-hidden="true" data-chat-image="placeholder" className="flex h-10 w-10 shrink-0 items-center justify-center rounded-chip border border-dashed border-rule-strong font-label text-[9px] text-muted">
+          img
+        </span>
+      )}
+      <span className="min-w-0 flex-1 truncate font-label text-xs text-muted">
+        {image.width}×{image.height} · {image.mime}
+      </span>
+      <button
+        type="button"
+        onClick={onRemove}
+        data-attachment-remove
+        aria-label="remove attached image"
+        title="remove attached image"
+        className="shrink-0 rounded-control border border-rule px-2 py-1 font-label text-xs text-muted transition-colors duration-(--dur-fast) ease-(--ease) hover:border-steel hover:text-body"
+      >
+        ×
+      </button>
+    </div>
+  );
+}
+
 export interface ComposerProps {
   /** `turnIsRunning(state)` (F9 fix) -- true whenever a turn is genuinely running, whether THIS
    * client's own slot is occupied or another connected client started it. */
@@ -263,6 +391,21 @@ export interface ComposerProps {
    * (`runtime/reducer.ts`'s own case), not this component's -- it always calls this the instant
    * it has a decoded image, regardless of connection/capability state. */
   readonly onAttachImage: (image: PastedImage) => void;
+  /** The pre-send preview strip's own state (the 2026-09-04 batch) -- empty/uploading/staged,
+   * precomputed by `ui/App.tsx` from `AppState.pendingIntent`/`.pendingAttachment` via
+   * `ui/attachment.ts`'s `attachmentStripStateFor`, the same "`ui/App.tsx` narrows it, this
+   * component renders it" split `heat` above already uses (Constraint 14). */
+  readonly attachment: AttachmentStripState;
+  /** The staged attachment's own thumbnail -- the SAME `ImageRenderContext`
+   * `ui/Transcript.tsx`'s `ChatImages` already reads (`served`/`getObjectUrl`), reused verbatim
+   * rather than duplicated: the strip's thumbnail is resolved through the identical
+   * `fetch_blob`/`AppState.blobObjectUrls` path a served image in the transcript already uses
+   * (`runtime/reducer.ts`'s `awaiting_blob_put` reply arm now fetches it the instant the
+   * attachment stages, for exactly this). */
+  readonly imageContext: ImageRenderContext;
+  /** The strip's own remove (×) control -- dispatches `discard_pending_attachment`
+   * (`runtime/reducer.ts`): clears the staged attachment client-side only, no wire call. */
+  readonly onRemoveAttachment: () => void;
   /** `ui/ModelChip.tsx`'s own gate (Constraint 2): the roster `runtime/entry.ts` fetched at
    * entry, verbatim -- an empty array (unreachable in practice once `entry.kind === "ready"`,
    * `ModelChip`'s own doc explains why) renders no chip at all, never a placeholder one. */
@@ -307,6 +450,9 @@ export function Composer({
   onSubmit,
   onInterrupt,
   onAttachImage,
+  attachment,
+  imageContext,
+  onRemoveAttachment,
   models,
   currentModelName,
   onSwitchModel,
@@ -315,6 +461,14 @@ export function Composer({
   heat,
 }: ComposerProps): ReactElement {
   const [text, setText] = useState("");
+  // The drag-and-drop drop-target visual (`data-drop-active`, this batch's own brief) -- purely
+  // local render state, the same "never store state" reasoning `menuDismissed` above already
+  // gives: hovering a drag over the form puts no byte on the wire by itself, only an eventual
+  // `onAttachImage` (via `handleDrop`) does.
+  const [dropActive, setDropActive] = useState(false);
+  // The file-picker button's own hidden `<input type="file">` -- `handleAttachClick` forwards
+  // the click to it rather than this component owning any native file-picker UI of its own.
+  const fileInputRef = useRef<HTMLInputElement>(null);
   // The `/` menu's own local UI state (skills.md §10.2, skills-plan.md Task 16) -- deliberately
   // NOT store state, the same reasoning `ui/ModelChip.tsx`'s own `ModelMenuState` doc gives for
   // its menu: opening/highlighting never puts a byte on the wire by itself (only the eventual
@@ -377,12 +531,78 @@ export function Composer({
     const clipboardData = event.clipboardData;
     // Fire-and-forget: `createImageBitmap`/`file.arrayBuffer()` are both async, and a paste
     // handler cannot await before deciding whether to preventDefault a SYNCHRONOUS default paste
-    // -- so this reads the clipboard's file list synchronously (`pastedImageFrom` only awaits
-    // decoding, never the item list itself) before anything else can clear it, and only ever
-    // acts (or preventDefaults) once decoding resolves, well after the browser's own default
+    // -- so this reads the clipboard's file list synchronously (`imageFromDataTransfer` only
+    // awaits decoding, never the item list itself) before anything else can clear it, and only
+    // ever acts (or preventDefaults) once decoding resolves, well after the browser's own default
     // paste (plain text, if any) already ran. An image-bearing paste with no accompanying text
     // representation leaves nothing for the default handler to insert either way.
-    void pastedImageFrom(clipboardData).then((image) => {
+    void imageFromDataTransfer(clipboardData).then((image) => {
+      if (image !== null) {
+        onAttachImage(image);
+      }
+    });
+  }
+
+  /** The drop-target styling's own gate (this batch's own brief: "a visible drop-target state").
+   * Checked before `preventDefault` -- a plain HTML5 drag needs `dragover` prevented for `drop`
+   * to fire at all, but ONLY when this is actually a file drag; a text drag (e.g. dragging a
+   * selection) must reach the textarea's own native drop handling completely untouched, per
+   * `isFileDrop`'s own doc. */
+  function handleDragOver(event: DragEvent<HTMLFormElement>): void {
+    if (!isFileDrop([...event.dataTransfer.types])) {
+      return;
+    }
+    event.preventDefault();
+    setDropActive(true);
+  }
+
+  /** `dragenter`/`dragleave` fire on every element boundary crossed, not just the form's own
+   * outer edge -- `relatedTarget` outside `currentTarget` is the standard DOM test for "the drag
+   * actually left the form," rather than merely crossing into a child element (the skill menu,
+   * the textarea, the Send button) still inside it, which would otherwise flicker the outline off
+   * and back on as the pointer moves across ordinary children. */
+  function handleDragLeave(event: DragEvent<HTMLFormElement>): void {
+    if (!(event.relatedTarget instanceof Node) || !event.currentTarget.contains(event.relatedTarget)) {
+      setDropActive(false);
+    }
+  }
+
+  function handleDrop(event: DragEvent<HTMLFormElement>): void {
+    setDropActive(false);
+    const dataTransfer = event.dataTransfer;
+    if (!isFileDrop([...dataTransfer.types])) {
+      // Not a file drop at all (e.g. dragged text) -- falls through to the browser's own default
+      // handling completely untouched, this batch's own brief, item 1.
+      return;
+    }
+    event.preventDefault();
+    void imageFromDataTransfer(dataTransfer).then((image) => {
+      if (image !== null) {
+        onAttachImage(image);
+      }
+      // A file drop that decodes to `null` (a non-image file) is the SAME silent fall-through
+      // `imageFromFile`'s own doc already gives a non-image paste -- `preventDefault` above still
+      // stops the browser's own "navigate to the dropped file" default, which is never wanted
+      // here regardless of what the file turns out to be.
+    });
+  }
+
+  /** The file-picker button's own click target -- forwards to the hidden `<input type="file">`
+   * rather than this component building any native picker UI of its own. */
+  function handleAttachClick(): void {
+    fileInputRef.current?.click();
+  }
+
+  function handleFileInputChange(event: ChangeEvent<HTMLInputElement>): void {
+    const file = event.target.files?.[0];
+    // Reset synchronously, before the async decode below, so picking the SAME file a second time
+    // (e.g. re-attaching after a remove) still fires a `change` event -- the input's own value
+    // otherwise would not change, and no event fires at all.
+    event.target.value = "";
+    if (file === undefined) {
+      return;
+    }
+    void imageFromFile(file).then((image) => {
       if (image !== null) {
         onAttachImage(image);
       }
@@ -506,8 +726,24 @@ export function Composer({
         event.preventDefault();
         submit();
       }}
-      className="flex flex-col gap-2.5 border-t border-rule bg-surface-page p-3"
+      onDragOver={handleDragOver}
+      onDragLeave={handleDragLeave}
+      onDrop={handleDrop}
+      // `data-drop-active` (this batch's own brief, mechanism 3: Playwright targets attributes,
+      // never scraped copy or a class-list scan) -- present only while dragging an image over
+      // this form, absent otherwise, the same "attribute presence carries the boolean" idiom
+      // `data-jump-latest` already uses in `ui/Transcript.tsx`. The visual itself is a token-
+      // styled steel dashed outline (`--steel`, `border-dashed`) plus a faint steel tint -- steel,
+      // not heat: this is a "where a drop would land" affordance, not a happening/do action
+      // (`ui/README.md`'s own heat rule, the same reasoning `HeatGauge`'s unknown-state dashed
+      // outline already uses one file over).
+      data-drop-active={dropActive || undefined}
+      className={
+        "flex flex-col gap-2.5 border-t border-rule bg-surface-page p-3 transition-colors duration-(--dur-fast) ease-(--ease)" +
+        (dropActive ? " outline outline-2 -outline-offset-2 outline-dashed outline-steel bg-[color-mix(in_srgb,var(--steel)_6%,var(--surface-page))]" : "")
+      }
     >
+      <AttachmentStrip attachment={attachment} imageContext={imageContext} onRemove={onRemoveAttachment} />
       <div className="relative flex items-end gap-2">
         {/* skills.md §10.2 (skills-plan.md Task 16): the composer's own `/` menu, anchored to
             this row so it floats ABOVE the textarea -- the same upward-popover idiom
@@ -553,6 +789,32 @@ export function Composer({
           // inset in the same colour, standing in for the outline this element alone suppresses.
           // Send (below) stays the one heat-filled control on this page.
           className="max-h-40 min-h-[2.5rem] flex-1 resize-none rounded-card border border-rule bg-surface-card px-3 py-2 font-body text-sm text-body transition-colors duration-(--dur-fast) ease-(--ease) placeholder:font-body placeholder:text-muted placeholder:italic focus-visible:border-steel focus-visible:shadow-[inset_0_0_0_3px_color-mix(in_srgb,var(--steel)_14%,transparent)] focus-visible:outline-none"
+        />
+        {/* The file-picker button (this batch's own brief, item 2): a bordered, plain control --
+            same "not the primary, so not heat" stance `StopButton` already takes -- beside Send.
+            The real picker UI is the hidden native `<input type="file">` just below; this button
+            only forwards a click to it (`handleAttachClick`). Refusals (oversized, unserved,
+            slot busy) are the REDUCER's decision either way, mirrored verbatim from paste/drop --
+            this button is never disabled for any of them, the same "always call through, let the
+            reducer say no" stance `onAttachImage`'s own doc already states for paste. */}
+        <button
+          type="button"
+          onClick={handleAttachClick}
+          data-attach-image
+          aria-label="attach image"
+          title="attach image"
+          className="h-10 shrink-0 rounded-control border border-rule-strong px-3 font-label text-sm text-body transition-colors duration-(--dur-fast) ease-(--ease) hover:border-steel hover:text-steel"
+        >
+          <span aria-hidden="true">📎</span>
+        </button>
+        <input
+          ref={fileInputRef}
+          type="file"
+          accept="image/*"
+          onChange={handleFileInputChange}
+          hidden
+          tabIndex={-1}
+          aria-hidden="true"
         />
         {/* THE ONE HEAT-FILLED CONTROL ON THIS PAGE (ui-product-pass.md's heat rule: heat means
             happening/do, and Send is the do). Token-driven (`--btn-primary-*`, index.css): solid
