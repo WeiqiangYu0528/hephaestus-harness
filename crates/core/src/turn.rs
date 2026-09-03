@@ -186,8 +186,17 @@ fn terminal_reason(stop: StopReason, calls_empty: bool) -> TurnEndReason {
 /// `steering` (both channels), and `session`/`eviction`/`policy`/`sandboxed` underneath those.
 ///
 /// Holds the per-session seams (`sink`, `clock`, the provider list, the tool catalog, the
-/// policy, the approver, `cfg`) plus the per-turn/per-session state carried ACROSS steps and
-/// turns: the steering queues, the cache-prefix witness, and the provider rotation index.
+/// policy, the approver, `cfg`) plus state carried across STEPS within one turn: the steering
+/// queues, the cache-prefix witness, and the provider rotation index.
+///
+/// **Correction (2026-09-03, skills.md's own Skills experiment row in
+/// [docs/experiments/README.md](../../../docs/experiments/README.md)):** this doc used to claim
+/// that state is carried "across steps and turns" — false for every production caller. Both
+/// `server::dispatch_submit_turn` and `server::delegate::TurnDelegate::run` construct a fresh
+/// `Agent` (via [`Agent::new`]) for every `turn/submit`/child turn, so nothing on `self` — the
+/// cache-prefix `witness` above all — is ever actually observed across two separate turns; it
+/// is observed across the steps of ONE turn and then dropped with the `Agent` when that turn
+/// ends. See the `witness` field's own doc, just below, for the measured consequence.
 pub struct Agent<'a> {
     sink: &'a mut dyn EventSink,
     clock: &'a dyn Clock,
@@ -200,6 +209,18 @@ pub struct Agent<'a> {
     approver: Box<dyn Approver>,
     cfg: SessionConfig,
     queues: SteeringQueues,
+    /// The cache-prefix witness a step's `Provider::shape` call produces and the next step's
+    /// `attribute_cache_break` compares against — but only ever the NEXT STEP OF THE SAME TURN.
+    /// **Measured gap (skills.md's Skills experiment, docs/experiments/README.md's Skills row,
+    /// 2026-09-03):** `dispatch_submit_turn` and `TurnDelegate::run` each build a fresh `Agent`
+    /// (`Agent::new` always starts this field at `None`) per `turn/submit`/child turn, so a
+    /// SECOND turn in the same session never sees a first turn's witness — every second-turn
+    /// cache-break observed in that measurement reports `break_reason: "first_request"`, never
+    /// a hit, regardless of what the provider's own cache actually did. Not restructured here:
+    /// this is a recorded, open question (docs/design/core-crate.md's open questions), not a
+    /// bug fixed in passing — see that doc for why threading a witness across `Agent`
+    /// boundaries needs its own decision (server would have to persist and re-inject it, which
+    /// is a different shape of change than anything this field's existing callers expect).
     witness: Option<PrefixWitness>,
     /// The turn-boundary control seam (server spec §6.4.5c, server-split-plan.md Task 6):
     /// `None` (the default — equivalent to [`crate::controls::NoControls`]) unless the caller

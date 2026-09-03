@@ -321,6 +321,17 @@ pub struct RediscoveringNoProviders {
     /// [`RediscoveringNoProviders::with_home_dir`], mirroring `Server::with_home_dir`'s own
     /// "constructor stays IO-free, a setter carries the injected value" shape.
     home: Option<PathBuf>,
+    /// The SAME live MCP bundle a [`LiveIngredients`] built at startup would carry — set via
+    /// [`RediscoveringNoProviders::with_mcp`]. `None` from [`RediscoveringNoProviders::new`]
+    /// (no `.mcp.json`, the common case). Closes the gap `cli::server_for`'s own doc used to
+    /// record: a daemon that started provider-less used to rebuild a bare `LiveIngredients`
+    /// with NO mcp pool the moment a provider appeared, silently dropping `mcp_search`/
+    /// `mcp_call` even though `.mcp.json` was configured from the start. `rediscover` clones
+    /// this `Some` bundle onto every freshly-built `LiveIngredients` it returns — cloning an
+    /// `Arc`-backed bundle is cheap and, more importantly, never re-opens
+    /// [`PinStore::open`](crate::mcp_pins::PinStore::open), which would fail (or worse, race) on
+    /// a second call over the same pin file.
+    mcp: Option<McpBundle>,
 }
 
 impl RediscoveringNoProviders {
@@ -334,6 +345,7 @@ impl RediscoveringNoProviders {
             env: Box::new(|key| std::env::var(key).ok()),
             transport: Box::new(discovery_transport()),
             home: None,
+            mcp: None,
         }
     }
 
@@ -343,6 +355,23 @@ impl RediscoveringNoProviders {
     pub fn with_home_dir(mut self, dir: PathBuf) -> Self {
         self.home = Some(dir);
         self
+    }
+
+    /// Wires the SAME live MCP pool `cli::server_for` would give a `LiveIngredients` built with
+    /// a provider from the start — closing the gap this type's own doc used to record: the
+    /// `.mcp.json` `cli` resolved BEFORE deciding there was no provider yet is not thrown away,
+    /// it is opened once, here, and cloned onto every `LiveIngredients` [`rediscover`](
+    /// AgentIngredients::rediscover) builds afterward. `pin_path` is the same resolved
+    /// `$HEPH_STATE_DIR/mcp-approvals.json` [`LiveIngredients::with_mcp`] takes. Fallible for the
+    /// same reason that one is: [`PinStore::open`](crate::mcp_pins::PinStore::open) does real
+    /// file IO.
+    pub fn with_mcp(
+        mut self,
+        mcp_config: hephaestus_mcp::config::Config,
+        pin_path: PathBuf,
+    ) -> Result<Self, crate::mcp_pins::PinStoreError> {
+        self.mcp = Some(McpBundle::open(mcp_config, pin_path)?);
+        Ok(self)
     }
 
     /// Test/injection constructor — the same injectable-env/`Transport` seam
@@ -356,6 +385,7 @@ impl RediscoveringNoProviders {
             env,
             transport,
             home: None,
+            mcp: None,
         }
     }
 }
@@ -398,10 +428,26 @@ impl AgentIngredients for RediscoveringNoProviders {
     /// source whose listing failed) are dropped here rather than surfaced: this is a quiet
     /// background retry on an existing connection, not the one-time startup report `cli`
     /// already prints to stderr before any client could be connected to hear about it.
+    ///
+    /// The rebuilt [`LiveIngredients`] carries `self.mcp` forward (cloned, never re-opened —
+    /// see [`RediscoveringNoProviders::with_mcp`]'s doc), so a daemon started with `--mcp-config`
+    /// and no provider still gets a catalog with `mcp_search`/`mcp_call` once a provider
+    /// appears — this used to be dropped silently (`cli::server_for`'s own doc recorded the
+    /// gap); fixed rather than left. `subagents` needs no equivalent threading: it is not a
+    /// side channel like MCP, it lives ON `cfg` itself (`AgentConfig::subagents`), and
+    /// `discover_config`'s own `synthesize` always answers `SubagentConfig::default()` (`enabled:
+    /// false`) — the SAME thing an equivalent hand-written zero-`[subagents]`-table TOML would
+    /// parse to (`crates/core/src/discovery.rs`'s `synthesize`), so `LiveIngredients::subagents`
+    /// reading `self.config.subagents` off the freshly discovered `cfg` already answers
+    /// correctly with no separate wiring needed.
     fn rediscover(&self) -> Option<Box<dyn AgentIngredients>> {
         let (cfg, _warnings) = discover_config(self.env.as_ref(), self.transport.as_ref());
         cfg.map(|cfg| {
-            Box::new(LiveIngredients::new(cfg, self.home.clone())) as Box<dyn AgentIngredients>
+            let mut live = LiveIngredients::new(cfg, self.home.clone());
+            if let Some(bundle) = &self.mcp {
+                live.mcp = Some(bundle.clone());
+            }
+            Box::new(live) as Box<dyn AgentIngredients>
         })
     }
 }
@@ -586,10 +632,34 @@ pub struct LiveIngredients {
 /// One live MCP pool, shared by its [`McpAdapter`](crate::mcp_ops::McpAdapter) wrapper and its
 /// [`PinStore`](crate::mcp_pins::PinStore) wrapper — never two `Pool`s for one configured set of
 /// servers (mcp.md §5.1's "one pool per daemon"). Both `ops` and `pins` are `Arc`s so
-/// [`AgentIngredients::mcp`]'s per-call clone is cheap and carries no borrow of `self`.
+/// [`AgentIngredients::mcp`]'s per-call clone is cheap and carries no borrow of `self`; `Clone`
+/// on the bundle itself is the same "cheap, no re-open" property one level up — it is how
+/// [`RediscoveringNoProviders::rediscover`] hands a freshly-built [`LiveIngredients`] the SAME
+/// pool a provider-less daemon already opened, rather than calling
+/// [`PinStore::open`](crate::mcp_pins::PinStore::open) a second time (server-crate.md's
+/// `RediscoveringNoProviders` gap, closed).
+#[derive(Clone)]
 struct McpBundle {
     ops: Arc<dyn hephaestus_core::McpOperations>,
     pins: Arc<crate::mcp_pins::PinStore>,
+}
+
+impl McpBundle {
+    /// The one place `Pool::new` + `PinStore::open` run (mcp.md §5.1: exactly one `Arc<Pool>`
+    /// per configured set of servers) — shared by [`LiveIngredients::with_mcp`] and
+    /// [`RediscoveringNoProviders::with_mcp`] so both callers open the SAME kind of bundle the
+    /// SAME way, rather than one of them hand-rolling a second copy of this construction.
+    fn open(
+        mcp_config: hephaestus_mcp::config::Config,
+        pin_path: PathBuf,
+    ) -> Result<Self, crate::mcp_pins::PinStoreError> {
+        let servers = mcp_config.servers.clone();
+        let pool = Arc::new(hephaestus_mcp::pool::Pool::new(mcp_config));
+        let ops: Arc<dyn hephaestus_core::McpOperations> =
+            Arc::new(crate::mcp_ops::McpAdapter::new(Arc::clone(&pool)));
+        let pins = Arc::new(crate::mcp_pins::PinStore::open(pin_path, pool, servers)?);
+        Ok(McpBundle { ops, pins })
+    }
 }
 
 impl LiveIngredients {
@@ -624,12 +694,7 @@ impl LiveIngredients {
         mcp_config: hephaestus_mcp::config::Config,
         pin_path: PathBuf,
     ) -> Result<Self, crate::mcp_pins::PinStoreError> {
-        let servers = mcp_config.servers.clone();
-        let pool = Arc::new(hephaestus_mcp::pool::Pool::new(mcp_config));
-        let ops: Arc<dyn hephaestus_core::McpOperations> =
-            Arc::new(crate::mcp_ops::McpAdapter::new(Arc::clone(&pool)));
-        let pins = Arc::new(crate::mcp_pins::PinStore::open(pin_path, pool, servers)?);
-        self.mcp = Some(McpBundle { ops, pins });
+        self.mcp = Some(McpBundle::open(mcp_config, pin_path)?);
         Ok(self)
     }
 }
@@ -6339,6 +6404,71 @@ mod tests {
                 panic!("the rebuilt ingredients must build real per-turn parts now, got Err({e})")
             }
         }
+    }
+
+    /// Closeout item 1: `RediscoveringNoProviders::rediscover` used to rebuild a bare
+    /// `LiveIngredients::new(cfg, home)` with NO mcp pool at all, silently dropping
+    /// `mcp_search`/`mcp_call` even though `--mcp-config` was set from the very start of a
+    /// provider-less daemon's life (`cli::server_for`'s own doc used to record this as "a
+    /// known gap, not fixed here"). Proves the fix, the same shape as
+    /// `provider_less_daemon_rediscovers_and_serves_once_a_source_appears` above but with an mcp
+    /// bundle wired from construction (`RediscoveringNoProviders::with_mcp`, mirroring
+    /// `LiveIngredients::with_mcp`): once a provider is discovered, the rebuilt ingredients'
+    /// `catalog()` still names `mcp_search`/`mcp_call`, not just the base catalog.
+    #[test]
+    fn provider_less_daemon_with_mcp_configured_rediscovers_with_the_mcp_pool_still_wired() {
+        let dir = McpPinsTempDir::new("rediscover-carries-mcp");
+        let transport = ScriptedDiscoveryTransport::new();
+        let ingredients = RediscoveringNoProviders::with_env_and_transport(
+            fake_env(&[]),
+            Box::new(transport.clone()),
+        )
+        .with_mcp(
+            hephaestus_mcp::config::Config {
+                servers: BTreeMap::new(),
+            },
+            dir.path.join("mcp-approvals.json"),
+        )
+        .expect("PinStore::open must succeed on a fresh temp directory");
+        let mut server = Server::with_ingredients(
+            SessionStore::open(Path::new(":memory:"), Box::new(FixedClock::new(1_000))).unwrap(),
+            Box::new(ingredients),
+            Box::new(hephaestus_core::FixedClock::new(0)),
+        );
+        server.handle(initialize(1));
+
+        let still_nothing = server.handle(msg(2, Request::ListModels {}));
+        match expect_result(&still_nothing) {
+            Response::Models { models } => assert!(models.is_empty(), "nothing reachable yet"),
+            other => panic!("expected Models, got {other:?}"),
+        }
+
+        // The maintainer's own repro from Fix 1, one item earlier: a source starts answering
+        // BETWEEN two `models/list` calls, on the same daemon.
+        transport.set(
+            "http://127.0.0.1:11434/v1/models",
+            r#"{"data":[{"id":"qwen3:8b"}]}"#,
+        );
+
+        let now_live = server.handle(msg(3, Request::ListModels {}));
+        match expect_result(&now_live) {
+            Response::Models { models } => {
+                assert!(!models.is_empty(), "must now be discovered")
+            }
+            other => panic!("expected Models, got {other:?}"),
+        }
+
+        // The one assertion this test exists for: the rebuilt ingredients' catalog carries the
+        // mcp proxy pair, proving `self.mcp` survived the rebuild rather than being dropped.
+        let catalog_names = tool_names(&server.ingredients.catalog());
+        assert!(
+            catalog_names.iter().any(|n| n == "mcp_search"),
+            "rebuilt ingredients must carry mcp_search, got {catalog_names:?}"
+        );
+        assert!(
+            catalog_names.iter().any(|n| n == "mcp_call"),
+            "rebuilt ingredients must carry mcp_call, got {catalog_names:?}"
+        );
     }
 
     /// Task 9 test 6: the default `[provider]` profile is first (named by its own model tag,

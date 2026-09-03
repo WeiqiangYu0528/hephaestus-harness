@@ -1,9 +1,8 @@
 //! `memory` (docs/design/memory.md §4): one curated `MEMORY.md` per project, edited through
 //! `add`/`replace`/`remove` — hermes' shape (§4.3), never append-only, never whole-file
-//! rewrite. **Not yet registered in [`crate::catalog`]**: memory-plan.md Task 7 is the one that
-//! appends `Memory` to `catalog()`, the one file this task does not touch, so the catalog
-//! snapshot test does not move until that task runs (mirrors `todo.rs`'s own note about its own
-//! landing).
+//! rewrite. **Registered in [`crate::catalog`]**, appended last (memory-plan.md Task 7,
+//! `catalog.rs`'s own `catalog_appends_memory_last_with_the_existing_prefix_unchanged` test) —
+//! mirrors `todo.rs`'s own note about its landing, which ran the same way one item earlier.
 //!
 //! **No `path` parameter, ever** (memory.md §4.6, Global Constraint 16). The target is derived
 //! entirely from `ctx.cwd`: `<project_root(ctx.cwd)>/.hephaestus/MEMORY.md`, where

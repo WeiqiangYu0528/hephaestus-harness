@@ -254,7 +254,7 @@ describe("R3: 30s live resets the ladder", () => {
 
 describe("R4: blocked failures", () => {
   it.each<[string, HandshakeOutcome]>([
-    ["version_mismatch", { type: "version_mismatch", found: 3, expected: 4 }],
+    ["version_mismatch", { type: "version_mismatch", source: "server", found: 3, expected: 4 }],
     ["rejected", { type: "rejected", error: { code: -32001, message: "no session", data: null } }],
     [
       "closed before the WS layer ever opened (the bad-secret/fence shape)",
@@ -280,6 +280,48 @@ describe("R4: blocked failures", () => {
     clock.advance(10_000_000);
     expect(queue.attempts.length).toBe(1);
     expect(statuses.filter((s) => s.type === "cannot_connect")).toHaveLength(1);
+  });
+
+  // Regression coverage for a real, once-shipped bug (fixed 2026-09-03): `found`/`expected`
+  // carry OPPOSITE meanings depending on which side produced the mismatch
+  // (`connection.ts`'s `HandshakeOutcome` doc on `version_mismatch`), and the message used to
+  // print them as if only one convention existed -- correct for `source: "client"`, backwards
+  // for `source: "server"`. One test per source, both reading the message off the resulting
+  // `cannot_connect` status rather than re-deriving the wording.
+  it("source: server -- prints this build's version (found) and the server's own (expected), not swapped", async () => {
+    const clock = fakeClock();
+    const queue = connectQueue();
+    const { supervisor, statuses } = newSupervisor({ clock, connect: queue.connect });
+
+    supervisor.start();
+    const first = queue.attempts[0];
+    if (!first) throw new Error("expected a first attempt");
+    // `ErrorData::VersionMismatch`, written by the server from its own point of view: `found`
+    // is what the server found in the request (this build's declared version, 3); `expected`
+    // is what the server itself expects (4).
+    first.resolveHandshake({ type: "version_mismatch", source: "server", found: 3, expected: 4 });
+    await flush();
+
+    const cannotConnect = statuses.find((s): s is Extract<ConnectionStatus, { type: "cannot_connect" }> => s.type === "cannot_connect");
+    expect(cannotConnect?.reason).toBe("protocol version mismatch: this build speaks 3, the server speaks 4");
+  });
+
+  it("source: client -- prints this build's version (expected) and the server's own (found), not swapped", async () => {
+    const clock = fakeClock();
+    const queue = connectQueue();
+    const { supervisor, statuses } = newSupervisor({ clock, connect: queue.connect });
+
+    supervisor.start();
+    const first = queue.attempts[0];
+    if (!first) throw new Error("expected a first attempt");
+    // This module's own comparison of a SUCCESSFUL reply's `protocol_version` against
+    // `PROTOCOL_VERSION`: `found` is what this build found in the reply (the server's version,
+    // 5); `expected` is this build's own constant (4).
+    first.resolveHandshake({ type: "version_mismatch", source: "client", found: 5, expected: 4 });
+    await flush();
+
+    const cannotConnect = statuses.find((s): s is Extract<ConnectionStatus, { type: "cannot_connect" }> => s.type === "cannot_connect");
+    expect(cannotConnect?.reason).toBe("protocol version mismatch: this build speaks 4, the server speaks 5");
   });
 });
 

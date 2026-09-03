@@ -693,14 +693,13 @@ fn mcp_startup_lines(cfg: &hephaestus_server::McpConfig) -> Vec<String> {
 /// BEFORE any pipe or thread exists, the same "fail before any resource needs cleanup" shape
 /// `open_store`/`load_config` already have.
 ///
-/// **A known gap, not fixed here (out of this task's own file list, `crates/cli/src/*` only):**
-/// the `None` branch (`RediscoveringNoProviders`, no provider configured at startup) has no
-/// equivalent wiring — its own `rediscover()` rebuilds a bare `LiveIngredients::new(cfg, home)`
-/// with no MCP pool at all when a provider eventually appears (`crates/server/src/dispatch.rs`),
-/// exactly the way it threads `home` through today but with no matching `with_mcp` call to
-/// mirror. A `.mcp.json` configured on a daemon that started provider-less stays unwired until
-/// restart. Recording this here rather than silently leaving it undiscoverable: fixing it needs
-/// a setter on `RediscoveringNoProviders` itself (crates/server, not this file's to touch).
+/// **A gap this used to record rather than fix, now closed:** the `None` branch
+/// (`RediscoveringNoProviders`, no provider configured at startup) mirrors the `Some` branch's
+/// `with_mcp` wiring below — `RediscoveringNoProviders::with_mcp` (`crates/server/src/dispatch.rs`)
+/// opens the SAME kind of MCP bundle and `rediscover()` clones it onto every `LiveIngredients` it
+/// builds afterward, so a `.mcp.json` configured on a daemon that started provider-less is no
+/// longer unwired until restart — the moment a provider appears, the rebuilt ingredients carry
+/// the pool too.
 fn server_for(
     store: SessionStore,
     cfg: Option<AgentConfig>,
@@ -726,6 +725,13 @@ fn server_for(
             let rediscovering = match home.clone() {
                 Some(dir) => rediscovering.with_home_dir(dir),
                 None => rediscovering,
+            };
+            let rediscovering = if mcp_config.servers.is_empty() {
+                rediscovering
+            } else {
+                rediscovering
+                    .with_mcp(mcp_config, mcp_pin_path)
+                    .map_err(|e| format!("failed to open the MCP approval pin store: {e}"))?
             };
             Box::new(rediscovering)
         }

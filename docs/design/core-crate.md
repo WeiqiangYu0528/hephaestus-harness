@@ -930,3 +930,23 @@ openclaw's `ToolLoopIntervention`) rather than a step ceiling.
 side-car write failed," but it is a stretch — the result went out *larger*, not reduced. A
 dedicated observability event (or a `MetricSample` variant) would read honestly. Not worth a
 `SCHEMA_VERSION` bump in v1; recorded so the reuse is a decision, not drift.
+
+**Q8 — `PrefixWitness` is turn-scoped in every production path, never session-scoped.**
+`Agent::witness` (§9's cache instrumentation) is carried across the *steps* of one turn — that
+part works and is what §9 measures — but `Agent::new` always starts it `None`, and both
+production constructors (`server::dispatch_submit_turn`, one per `turn/submit`;
+`server::delegate::TurnDelegate::run`, one per child turn) build a fresh `Agent` per turn. So a
+session's SECOND turn never sees the first turn's witness, no matter what the provider's own
+cache did. This is a **measured** gap, not a guess: the Skills experiment's cache measurement
+(docs/experiments/README.md's Skills row, 2026-09-03) tried to observe a second turn reporting a
+cache hit against the catalog `UserMessage` and could not — every second-turn cache-break
+observed reports `break_reason: "first_request"`, because the witness that would let
+`attribute_cache_break` compare against the *previous* turn's shape simply does not exist yet at
+that point. It predates skills, and no provider choice changes it. **Not restructured here**:
+fixing it means deciding where a cross-turn witness lives and who re-injects it into a freshly
+built `Agent` — `core` holds no state between `Agent` values today (Global Constraint: `core`
+holds no `EventLog`, no session-lifetime state of its own), so the natural owner is `server`
+(the one thing already alive for a session's whole lifetime), which would need to persist the
+witness alongside the session and hand it to `Agent::new` (or a new setter) on the next turn's
+construction — a real design decision (what invalidates a carried-forward witness on a
+compaction or a provider swap, for one), not a bug fix in passing.

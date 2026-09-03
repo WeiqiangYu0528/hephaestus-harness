@@ -141,20 +141,24 @@ pub fn assemble_system_prompt(
 pub const SUMMARIZER_PROMPT: &str = "You are compacting an AI coding agent's conversation history to free up context space. Read the conversation below and produce a summary that preserves everything a continuing agent would need to keep working, using exactly these six sections, in this order, each as its own heading:\n\nGoal: what the user originally asked for.\nConstraints: rules, preferences, or limits the agent must keep respecting.\nProgress: what has been done so far, concretely.\nDecisions: choices made and why, so they are not silently re-litigated.\nNextSteps: what remains to be done.\nCriticalContext: anything else a continuation depends on — file paths, commands, error messages, open threads.\n\nReproduce identifiers verbatim: UUIDs, hashes, IP addresses, file paths, and similar tokens must be copied exactly as they appear in the conversation, never paraphrased or approximated. Do not invent information that is not in the conversation below. Do not call any tool.";
 
 /// **Superseded by [`instructions::load_instructions`]** (memory-plan Task 2's coordinator
-/// decoupling from Task 4, which lands the injected-home call site in `server`). Kept as a thin
-/// wrapper rather than removed, so this crate's tree — and `server`'s one existing call site,
-/// `finish_create_session` in `crates/server/src/dispatch.rs`, a sibling task's file that this
-/// task does not touch — stay green without a two-task, one-commit landing.
+/// decoupling from Task 4, which landed the injected-home call site in `server`) but
+/// **deliberately kept, not deleted** — memory-plan Task 4 was pre-registered to remove this
+/// wrapper once `finish_create_session` switched to calling [`instructions::load_instructions`]
+/// directly, and that switch happened, but the removal did not: `crates/server/tests/
+/// memory_e2e.rs` uses this function as the byte-identity ORACLE for its no-home regression
+/// test — asserting that a session with no injected home directory reads project instructions
+/// exactly as this narrower, older function always did. Deleting the wrapper would have meant
+/// re-deriving that oracle from `load_instructions` itself, which is the thing under test and so
+/// cannot also be its own reference implementation. CLAUDE.md's memory block records this as one
+/// of memory-plan's two sub-predictions that came out wrong (2026-09-03): "removed" was the
+/// prediction, "kept as a thin wrapper, repurposed as a test oracle" is the result.
 ///
-/// **Behaviour is unchanged for that one caller.** `server` calls this with a single-directory
-/// `cwd` and no home directory, which is exactly the shape [`instructions::load_instructions`]
-/// treats as its "exactly one file found" shortcut (or "no file found" — `None`): raw,
-/// untrimmed, uncapped content, identical to what this function always read directly. The
-/// tests below (`agents_md_wins_over_claude_md` and friends) are the proof; they are unchanged
-/// from before this function became a wrapper.
-///
-/// **memory-plan Task 4 deletes this wrapper**, switching `finish_create_session` to call
-/// [`instructions::load_instructions`] directly with the server's injected home directory.
+/// **Behaviour is unchanged for `server`'s one production caller.** `server` calls this with a
+/// single-directory `cwd` and no home directory, which is exactly the shape
+/// [`instructions::load_instructions`] treats as its "exactly one file found" shortcut (or "no
+/// file found" — `None`): raw, untrimmed, uncapped content, identical to what this function
+/// always read directly. The tests below (`agents_md_wins_over_claude_md` and friends) are the
+/// proof; they are unchanged from before this function became a wrapper.
 pub fn read_project_instructions(fs: &dyn FsOperations, cwd: &Path) -> Option<String> {
     instructions::load_instructions(fs, None, cwd).text
 }

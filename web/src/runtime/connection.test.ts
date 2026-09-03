@@ -85,7 +85,12 @@ describe("ConnectionRuntime handshake", () => {
     });
 
     const outcome = await runtime.handshake;
-    expect(outcome).toEqual({ type: "version_mismatch", found: PROTOCOL_VERSION + 1, expected: PROTOCOL_VERSION });
+    expect(outcome).toEqual({
+      type: "version_mismatch",
+      source: "client",
+      found: PROTOCOL_VERSION + 1,
+      expected: PROTOCOL_VERSION,
+    });
     expect(closeSpy).toHaveBeenCalledTimes(1);
   });
 
@@ -106,7 +111,7 @@ describe("ConnectionRuntime handshake", () => {
     });
 
     const outcome = await runtime.handshake;
-    expect(outcome).toEqual({ type: "version_mismatch", found: 3, expected: PROTOCOL_VERSION });
+    expect(outcome).toEqual({ type: "version_mismatch", source: "server", found: 3, expected: PROTOCOL_VERSION });
     expect(closeSpy).toHaveBeenCalledTimes(1);
   });
 

@@ -301,12 +301,21 @@ export class Supervisor {
       case "connected":
         this.handleConnected(outcome.connected);
         return;
-      case "version_mismatch":
+      case "version_mismatch": {
         // Global Constraint 6: fail closed, no N-1 window, no retry ever scheduled.
-        this.enterBlocked(
-          `protocol version mismatch: this build speaks ${outcome.expected}, the server speaks ${outcome.found}`,
-        );
+        //
+        // `found`/`expected` swap meaning by `source` (`connection.ts`'s `HandshakeOutcome` doc,
+        // on the `version_mismatch` variant, has the full rationale) -- a real bug, fixed
+        // 2026-09-03: this used to print `expected` as "this build" and `found` as "the server"
+        // unconditionally, which is only correct for `source: "client"`. For `source: "server"`
+        // (`ErrorData::VersionMismatch`, written by the SERVER from its own point of view) it is
+        // backwards: `found` is what the server found in our request -- this build's version --
+        // and `expected` is what the server itself expects.
+        const [thisBuild, theServer] =
+          outcome.source === "server" ? [outcome.found, outcome.expected] : [outcome.expected, outcome.found];
+        this.enterBlocked(`protocol version mismatch: this build speaks ${thisBuild}, the server speaks ${theServer}`);
         return;
+      }
       case "rejected":
         // A well-formed JSON-RPC error answering `initialize` itself -- a definitive,
         // structured rejection (R4's "auth rejection" category), never a transport ambiguity.

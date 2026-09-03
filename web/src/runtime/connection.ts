@@ -46,7 +46,20 @@ export interface Connected {
  * consume later). */
 export type HandshakeOutcome =
   | { readonly type: "connected"; readonly connected: Connected }
-  | { readonly type: "version_mismatch"; readonly found: number; readonly expected: number }
+  /** `found`/`expected` swap meaning depending on `source` -- the two construction sites below
+   * (`handleHandshakeFrame`) disagree, because they read two different reporters. `source:
+   * "server"` (the error path, `versionMismatchFromError`) carries `ErrorData::VersionMismatch`
+   * verbatim off the wire: the SERVER wrote it, from ITS OWN point of view, so `found` is what
+   * the server found in the request -- this build's declared version -- and `expected` is what
+   * the server itself expects. `source: "client"` (the success path, a few lines below) is
+   * this module's OWN comparison of a successful reply's `protocol_version` against
+   * `PROTOCOL_VERSION`, so `found` is what this build found in the reply -- the server's
+   * version -- and `expected` is this build's own constant. A renderer (`runtime/supervisor.ts`)
+   * MUST branch on `source` before printing either number as "this build" or "the server" --
+   * treating the two sources as if they shared one convention prints them swapped for
+   * whichever source does not match the assumption (a real, once-shipped bug, fixed
+   * 2026-09-03). */
+  | { readonly type: "version_mismatch"; readonly source: "server" | "client"; readonly found: number; readonly expected: number }
   | { readonly type: "rejected"; readonly error: RpcError }
   | { readonly type: "malformed"; readonly detail: string }
   /** Task 9's own fix for a real gap this module shipped with: before this variant existed, a
@@ -267,7 +280,12 @@ export class ConnectionRuntime {
     if (!routed.outcome.ok) {
       const mismatch = versionMismatchFromError(routed.outcome.error);
       if (mismatch) {
-        this.settleHandshake({ type: "version_mismatch", found: mismatch.found, expected: mismatch.expected });
+        this.settleHandshake({
+          type: "version_mismatch",
+          source: "server",
+          found: mismatch.found,
+          expected: mismatch.expected,
+        });
       } else {
         this.settleHandshake({ type: "rejected", error: routed.outcome.error });
       }
@@ -294,6 +312,7 @@ export class ConnectionRuntime {
     if (response.protocol_version !== PROTOCOL_VERSION) {
       this.settleHandshake({
         type: "version_mismatch",
+        source: "client",
         found: response.protocol_version,
         expected: PROTOCOL_VERSION,
       });

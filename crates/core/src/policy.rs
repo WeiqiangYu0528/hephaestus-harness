@@ -29,10 +29,16 @@ pub trait Policy: Send + Sync {
     /// (or an `Approver`) already reached `Proceed` (mcp.md §6.5). A defaulted no-op: `decide`'s
     /// RETURN VALUE is the seam (design.md 2.5), and `remember` cannot manufacture a decision —
     /// its return type is `()` — so every existing `impl Policy`, including every test double,
-    /// compiles unchanged and behaves exactly as before this method existed. `AllowlistPolicy`
-    /// does not override it either: pinning a `remember`ed MCP call needs a store that can be
-    /// WRITTEN to, and `McpApprovals` (this module's collaborator) only exposes the read side
-    /// (`status`) in Task 10 — a write path is Task 11's, over the on-disk store (mcp.md §6.4).
+    /// compiles unchanged and behaves exactly as before this method existed. **`AllowlistPolicy`
+    /// (this crate, below) never overrides it and never will**: pinning a `remember`ed MCP call
+    /// needs a store that can be WRITTEN to, and `McpApprovals` (this module's collaborator,
+    /// `mcp_approvals.rs`) only exposes the read side (`status`) — `core` has no seam that opens
+    /// or writes a file (Global Constraint 4) and never will, so the write half cannot live here
+    /// by construction. It lives one crate up: `crates/server::mcp_pins::PinningPolicy` wraps an
+    /// inner `Policy` (`AllowlistPolicy` in production), delegates `decide` to it unchanged, and
+    /// overrides ONLY `remember` to persist an `AllowAlways`-shaped pin to the on-disk store
+    /// (mcp.md §6.4). This is the intended, permanent split, not a gap: read-side policy in
+    /// `core`, write-side persistence in `server`.
     fn remember(&self, _call: &ToolCallRef, _cwd: &Path) {}
 }
 
@@ -73,6 +79,14 @@ pub const MCP_CALL_TOOL_NAME: &str = "mcp_call";
 /// The v1 allowlist policy: parses `bash` command lines against a small, structurally-checked
 /// allowlist; every other tool is allowed unconditionally — except `mcp_search`/`mcp_call`
 /// (mcp.md §6.2), which default to `Ask` exactly as `bash` does, via `mcp_approvals`.
+///
+/// **`remember` (`impl Policy` below) is left at [`Policy::remember`]'s no-op default and stays
+/// that way.** This type owns the read half of MCP approvals (`decide`, over `McpApprovals`'s
+/// `status`); the write half — persisting an `AllowAlways` pin so a later `decide` sees it —
+/// needs real file IO, which `core` never performs (Global Constraint 4). That half is
+/// `crates/server::mcp_pins::PinningPolicy`, which wraps an `AllowlistPolicy`, delegates
+/// `decide` straight through, and overrides `remember` to do the write. See
+/// [`Policy::remember`]'s own doc for the fuller rationale.
 pub struct AllowlistPolicy {
     /// Programs allowlisted regardless of arguments — every one below has no flag capable of
     /// mutating the filesystem or persistent state, so a bare name is sound to allowlist on its
