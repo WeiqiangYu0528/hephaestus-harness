@@ -73,11 +73,21 @@ describe("heatReading -- the honest unknown (the plan: the gauge never guesses a
       state: "unknown",
       fill: null,
       percent: null,
+      reason: "no_window",
     });
   });
 
   it("reads unknown before the first token sample, rather than a fabricated 0 %", () => {
     expect(heatReading({ bodyTokens: null, bodyBudget: 200_000, justCompacted: false }).state).toBe("unknown");
+  });
+
+  it("names its reason: no_window when the budget itself is unknown, no_usage when only the sample is missing (defect fix)", () => {
+    expect(heatReading({ bodyTokens: 120_000, bodyBudget: null, justCompacted: false })).toMatchObject({ reason: "no_window" });
+    expect(heatReading({ bodyTokens: null, bodyBudget: 200_000, justCompacted: false })).toMatchObject({ reason: "no_usage" });
+  });
+
+  it("no_window wins over no_usage when BOTH facts are missing -- the more fundamental gap", () => {
+    expect(heatReading({ bodyTokens: null, bodyBudget: null, justCompacted: false })).toMatchObject({ reason: "no_window" });
   });
 
   it("unknown OUTRANKS quenched: a drop needs a fill to drop from", () => {
@@ -121,8 +131,12 @@ describe("heatReading -- the real App.tsx composition, now that bodyBudget is a 
 });
 
 describe("heatLabel", () => {
-  it("says the plan's own words -- 'no window' -- when there is no budget", () => {
+  it("says the plan's own words -- 'no window' -- when the budget itself is unknown", () => {
     expect(heatLabel(heatReading({ bodyTokens: 1, bodyBudget: null, justCompacted: false }))).toBe("no window");
+  });
+
+  it("says 'no usage yet' -- not 'no window' -- when a real budget IS known but no sample has arrived (defect fix)", () => {
+    expect(heatLabel(heatReading({ bodyTokens: null, bodyBudget: 200_000, justCompacted: false }))).toBe("no usage yet");
   });
 
   it("says the percent when there is one", () => {

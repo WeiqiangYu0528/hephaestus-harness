@@ -14,7 +14,7 @@ import { isValidElement } from "react";
 import { describe, expect, it } from "vitest";
 
 import type { DiffRenderContext, ImageRenderContext } from "./Transcript";
-import { Transcript, causeText, isInFlight, mcpDefinitionChangedText, mcpStatusText, skillNoteLabel } from "./Transcript";
+import { TranscriptList, causeText, isInFlight, latestSeq, mcpDefinitionChangedText, mcpStatusText, skillNoteLabel } from "./Transcript";
 import type { ChatItem } from "../runtime/store";
 import { sanitize } from "../runtime/store";
 import type { McpStatus } from "../wire/generated/McpStatus";
@@ -172,12 +172,21 @@ describe("mcpDefinitionChangedText -- the mcp_server_observed row's second line 
 // ---------------------------------------------------------------------------------------
 // THE SEQ RAIL (U3, docs/plans/ui-product-pass.md §Signature item 1). Two halves, tested two
 // ways: `isInFlight` is a total, pure predicate over `ChatItem` and is asserted directly, like
-// `causeText` above; the rail's MARKUP is asserted by calling `Transcript` as a plain function
-// and walking the element tree it returns -- the technique `ToolCard.test.ts` established for
-// this codebase (no jsdom, no renderer, Global Constraint 13 / `vitest.config.ts`'s
-// `environment: "node"` ruling). `Transcript` itself invokes no hooks (`SkillOriginNote`'s
-// `useState` lives inside a nested COMPONENT, referenced as an element and never called here),
-// so calling it directly is legitimate rather than a trick.
+// `causeText` above; the rail's MARKUP is asserted by calling `TranscriptList` as a plain
+// function and walking the element tree it returns -- the technique `ToolCard.test.ts`
+// established for this codebase (no jsdom, no renderer, Global Constraint 13 /
+// `vitest.config.ts`'s `environment: "node"` ruling). `TranscriptList` itself invokes no hooks
+// (`SkillOriginNote`'s `useState` lives inside a nested COMPONENT, referenced as an element and
+// never called here), so calling it directly is legitimate rather than a trick.
+//
+// `TranscriptList` is the renamed half of a defect-fix split (follow-live auto-scroll): the
+// EXPORTED `Transcript` -- what `ui/App.tsx` actually renders -- now owns the scroll-follow
+// hooks (`useRef`/`useState`/`useLayoutEffect`, `ui/scrollFollow.ts`'s own header doc on why
+// that logic is a separate pure module) and is therefore Playwright's territory exactly the way
+// `ui/ModelChip.tsx`'s own stateful component already is (`ModelChip.test.ts`'s header doc: the
+// menu state MACHINE is pure functions tested directly; the `useState`-holding component itself
+// is never called as a plain function there either). `TranscriptList` is what stayed hook-free,
+// renamed so the two are never confused at a glance.
 // ---------------------------------------------------------------------------------------
 
 /** Every element under `node` whose props carry `attr`, depth-first -- `ToolCard.test.ts`'s own
@@ -203,7 +212,7 @@ const NO_IMAGES: ImageRenderContext = { served: false, getObjectUrl: () => undef
 const NO_DIFFS: DiffRenderContext = { diffFor: () => undefined, onFetchDiff: () => undefined };
 
 function rows(items: readonly ChatItem[]): Record<string, unknown>[] {
-  const tree = Transcript({ items, imageContext: NO_IMAGES, diffContext: NO_DIFFS, onWatch: () => undefined });
+  const tree = TranscriptList({ items, imageContext: NO_IMAGES, diffContext: NO_DIFFS, onWatch: () => undefined });
   return collectByAttr(tree, "data-seq");
 }
 
@@ -283,8 +292,61 @@ describe("the seq rail's markup (U3)", () => {
       { kind: "session_start", tools: 0, seq: 0 as Seq },
       { kind: "notice", text: "no provider is configured" },
     ];
-    const tree = Transcript({ items, imageContext: NO_IMAGES, diffContext: NO_DIFFS, onWatch: () => undefined });
+    const tree = TranscriptList({ items, imageContext: NO_IMAGES, diffContext: NO_DIFFS, onWatch: () => undefined });
     const listitems = collectByAttr(tree, "role").filter((props) => props.role === "listitem");
     expect(listitems).toHaveLength(2);
+  });
+});
+
+describe("latestSeq -- the newest stamped Seq in the log (follow-live auto-scroll's own 'jump to latest' figure)", () => {
+  it("is undefined for a log with no stamped row at all", () => {
+    expect(latestSeq([{ kind: "notice", text: "not connected" }])).toBeUndefined();
+  });
+
+  it("is the newest, not the first", () => {
+    const items: ChatItem[] = [
+      { kind: "session_start", tools: 2, seq: 1 as Seq },
+      { kind: "user", text: "hello", echo: "confirmed", images: [], seq: 5 as Seq },
+    ];
+    expect(latestSeq(items)).toBe(5);
+  });
+
+  it("skips a trailing client-authored row with no seq of its own and reports the last STAMPED one", () => {
+    const items: ChatItem[] = [
+      { kind: "user", text: "hello", echo: "confirmed", images: [], seq: 3 as Seq },
+      { kind: "user", text: "typed", echo: "pending", images: [] },
+    ];
+    expect(latestSeq(items)).toBe(3);
+  });
+});
+
+describe("TranscriptList's jump-to-latest affordance (follow-live auto-scroll, defect fix)", () => {
+  const items: ChatItem[] = [{ kind: "user", text: "hello", echo: "confirmed", images: [], seq: 7 as Seq }];
+
+  it("renders no [data-jump-latest] element when jumpToLatest is left undefined -- the plain layer-1 call shape", () => {
+    const tree = TranscriptList({ items, imageContext: NO_IMAGES, diffContext: NO_DIFFS, onWatch: () => undefined });
+    expect(collectByAttr(tree, "data-jump-latest")).toHaveLength(0);
+  });
+
+  it("renders no [data-jump-latest] element when jumpToLatest.visible is false", () => {
+    const tree = TranscriptList({
+      items,
+      imageContext: NO_IMAGES,
+      diffContext: NO_DIFFS,
+      onWatch: () => undefined,
+      jumpToLatest: { visible: false, onClick: () => undefined },
+    });
+    expect(collectByAttr(tree, "data-jump-latest")).toHaveLength(0);
+  });
+
+  it("renders [data-jump-latest] and names the newest seq when jumpToLatest.visible is true", () => {
+    const tree = TranscriptList({
+      items,
+      imageContext: NO_IMAGES,
+      diffContext: NO_DIFFS,
+      onWatch: () => undefined,
+      jumpToLatest: { visible: true, onClick: () => undefined },
+    });
+    expect(collectByAttr(tree, "data-jump-latest")).toHaveLength(1);
   });
 });

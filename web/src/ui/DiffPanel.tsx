@@ -140,7 +140,17 @@ function honestyLineForVcsStatus(status: VcsStatus): string {
  * non-empty `Captured` manifest, "no file changes this turn" for an empty one (a positive
  * statement, not an absent panel -- Task 11's own "Tests first" item 2), and the shared honesty
  * sentence for every other status. Exported so a test can assert every §3.4 state's wording
- * directly, with no component render involved. */
+ * directly, with no component render involved.
+ *
+ * DEFECT FIX (coordinator's in-product review, "Recorded, not fixed"): the line count itself
+ * (`item.files.length`) IS scoped to this turn -- `bench/selectors.ts`'s own header comment on
+ * `changesFigure` records the investigation (`crates/server/src/dispatch.rs`'s baseline/head
+ * capture, freshly taken per turn, never reused) -- so "N files changed" needed no relabeling.
+ * What needed fixing was the trailing `+A -R`: this used to fall back to a bare `?`/`?` for an
+ * all-binary manifest (`aggregateOf`'s own null/null pair, `projection/chat.ts`), which read as
+ * two unrelated unknowns rather than the one fact it is. "binary" -- one word, matching this
+ * same file's own per-file `fileDelta` convention for the identical null/null shape one level
+ * down -- replaces it, and is never combined with a number the way `+? -?` was. */
 export function diffCollapsedLine(item: WorkspaceSnapshottedItem): string {
   if (item.status.status !== "captured") {
     return honestyLineForVcsStatus(item.status);
@@ -148,10 +158,11 @@ export function diffCollapsedLine(item: WorkspaceSnapshottedItem): string {
   if (item.files.length === 0) {
     return "no file changes this turn";
   }
-  const added = item.added === null ? "?" : `+${item.added}`;
-  const removed = item.removed === null ? "?" : `-${item.removed}`;
   const fileWord = item.files.length === 1 ? "file" : "files";
-  return `${item.files.length} ${fileWord} changed, ${added} ${removed}`;
+  if (item.added === null || item.removed === null) {
+    return `${item.files.length} ${fileWord} changed — binary`;
+  }
+  return `${item.files.length} ${fileWord} changed, +${item.added} -${item.removed}`;
 }
 
 /** §5.5's three `NoSnapshotReason` sentences, for a resolved `turn/diff` reply that could not

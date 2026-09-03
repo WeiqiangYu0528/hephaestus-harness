@@ -65,6 +65,19 @@ export interface HeatInput {
   readonly justCompacted: boolean;
 }
 
+/** WHY `unknown` HAS TWO CAUSES (defect fix, coordinator's in-product review): `heatLabel` used
+ * to print the plan's own words -- "no window" -- for BOTH of `usable()`'s two failure paths
+ * below, which is a lie in the second one: a session on a model WITH a known, real
+ * `bodyBudget` but no token sample yet (no turn has run since connecting) has a window, it
+ * simply has not been read yet. `reason` names which fact is missing, so `heatLabel` can say
+ * the true one -- "no window" only when `bodyBudget` itself is `null`, "no usage yet" when the
+ * budget is known and only the sample is missing. `data-heat-state` stays `"unknown"` for BOTH
+ * (unchanged markup contract, `ui/Composer.tsx`'s `HeatGauge`) -- this is a LABEL distinction,
+ * not a new gauge state; the bar still draws no fill either way, for the identical reason
+ * `heatReading`'s own doc gives (`unknown` outranks `quenched`: a drop needs a fill to drop
+ * from, and neither cause here has one). */
+export type UnknownReason = "no_window" | "no_usage";
+
 /** What the gauge draws -- a DISCRIMINATED UNION, not a record of three independently-nullable
  * fields, so "there is no fill" and "the state is `unknown`" are the same fact by construction.
  * That is what lets the markup narrow once (`fill === null`) and then index a
@@ -72,7 +85,7 @@ export interface HeatInput {
  * default: a bar with a width always has a colour, and a bar with neither is the dashed
  * "no window" outline. */
 export type HeatReading =
-  | { readonly state: "unknown"; readonly fill: null; readonly percent: null }
+  | { readonly state: "unknown"; readonly fill: null; readonly percent: null; readonly reason: UnknownReason }
   | {
       readonly state: Exclude<HeatState, "unknown">;
       /** `0`–`1`, clamped, for the bar's own width. */
@@ -97,8 +110,15 @@ function usable(value: number | null, positiveOnly: boolean): value is number {
  * drop. Claiming otherwise would be the exact fabrication the `unknown` state exists to refuse.
  * (`ui/Transcript.tsx`'s strata band is where a compaction with no budget stays visible.) */
 export function heatReading({ bodyTokens, bodyBudget, justCompacted }: HeatInput): HeatReading {
-  if (!usable(bodyBudget, true) || !usable(bodyTokens, false)) {
-    return { state: "unknown", fill: null, percent: null };
+  // Checked as two SEPARATE gates, not one `||` (defect fix, above): `reason` needs to know
+  // WHICH one failed, and `bodyBudget` is checked first because it is the more fundamental of
+  // the two facts -- a model with no known window has nothing for a token sample to be a
+  // fraction OF, so "no window" wins even when a stale sample happens to be present.
+  if (!usable(bodyBudget, true)) {
+    return { state: "unknown", fill: null, percent: null, reason: "no_window" };
+  }
+  if (!usable(bodyTokens, false)) {
+    return { state: "unknown", fill: null, percent: null, reason: "no_usage" };
   }
   const fill = Math.min(1, bodyTokens / bodyBudget);
   const percent = Math.round(fill * 100);
@@ -114,11 +134,16 @@ export function heatReading({ bodyTokens, bodyBudget, justCompacted }: HeatInput
   return { state: "cold", fill, percent };
 }
 
-/** The gauge's own visible label: the percent when there is one, and the plan's exact words --
- * "no window" -- when there is not. Sentence case, no punctuation, no apology: it is a reading,
- * not an error message. */
+/** The gauge's own visible label: the percent when there is one; otherwise ONE of two honest
+ * sentences, per `reading.reason` -- the plan's own words, "no window", when `bodyBudget` itself
+ * is unknown, and "no usage yet" when a real window IS configured but no token sample has
+ * arrived (`HeatReading`'s own doc: two different missing facts, never conflated into the same
+ * sentence). Sentence case, no punctuation, no apology: it is a reading, not an error message. */
 export function heatLabel(reading: HeatReading): string {
-  return reading.percent === null ? "no window" : `${reading.percent}%`;
+  if (reading.percent !== null) {
+    return `${reading.percent}%`;
+  }
+  return reading.reason === "no_window" ? "no window" : "no usage yet";
 }
 
 /** A token count in the compact form the plan's own sketch uses (`200k`): whole tokens under a

@@ -101,8 +101,8 @@ describe("changesFigure -- +A -B, or an honest absence", () => {
     expect(changesFigure(snapshot(1, 4, 2, 3))).toBe("+12 -6");
   });
 
-  it("prints ? -- never 0 -- for an all-binary manifest whose counts are genuinely unknown", () => {
-    expect(changesFigure(snapshot(1, null, null, 2))).toBe("+? -?");
+  it("prints 'binary' -- never '?', never 0 -- for an all-binary manifest whose counts are genuinely unknown (defect fix)", () => {
+    expect(changesFigure(snapshot(1, null, null, 2))).toBe("binary");
   });
 
   it("is null for a non-captured status: there is no count to state, only a sentence", () => {

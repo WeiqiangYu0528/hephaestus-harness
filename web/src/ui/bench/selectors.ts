@@ -24,6 +24,29 @@ import type { TodoItem } from "../../wire/generated/TodoItem";
 
 // ---------------------------------------------------------------------------------------
 // CHANGES -- the newest `workspace_snapshotted` item (diffs.md §6.1, projected with no request).
+//
+// WHAT `item.files`/`item.added`/`item.removed` ACTUALLY ARE (coordinator's in-product review,
+// "Recorded, not fixed": investigated here rather than assumed, per the fix's own instruction to
+// read the wire before choosing the words). `projection/chat.ts`'s `workspace_snapshotted` case
+// carries `crates/events`' `WorkspaceSnapshotted` verbatim, and `crates/server/src/dispatch.rs`'s
+// `dispatch_submit_turn` is its one producer: the BASELINE capture runs immediately before
+// `Agent::new` (nothing touches the workspace between the two) and the HEAD capture runs
+// immediately after the turn ends, with an explicit ruling against reuse -- "this turn's OWN base
+// is captured fresh here, never reused from a previous turn's head... a user's own edits between
+// turns must never be attributed to the turn that follows them" (`dispatch.rs`'s own comment).
+// So this manifest genuinely IS scoped to the one turn that produced it, not to "the working
+// tree" in the sense of everything currently different from the last commit -- the "working
+// tree" mislabel this fix was asked to consider does not apply, and adding it would itself be
+// dishonest. What DOES explain a plain-text turn (no tool call) still showing files changed:
+// `hephaestus_vcs::capture` stages the WHOLE worktree (`git add -A`) on both sides, and the
+// daemon's own SQLite session file (`--db`, default `./hephaestus.db`, plus its `-wal`/`-shm`
+// sidecars under WAL mode) ordinarily lives inside that same worktree and is written to on every
+// turn -- so an untracked database file the agent never touched can legitimately differ between
+// the turn's baseline and head captures. That is a real scoping gap (the daemon's own state
+// should not be inside the snapshot it takes of the user's repository), but it is a Rust-side,
+// `crates/vcs`/`crates/server` fix, out of this web-only pass's reach (no `cargo`) -- recording
+// it here rather than papering over it with client-side wording is the honest thing this comment
+// can do about it.
 // ---------------------------------------------------------------------------------------
 
 /** The one `ChatItem` variant the Changes panel reads. Named here (rather than importing
@@ -47,22 +70,33 @@ export function latestChanges(items: readonly ChatItem[]): BenchChanges | null {
 
 /** The Changes eyebrow's figure -- `+A -B`, the aggregate `projection/chat.ts` already computed
  * (`aggregateOf`). `null` for every non-`Captured` status (there is no count to state, and the
- * panel prints that status's own honest sentence instead), and `?` for a known-unknown count --
- * an all-binary manifest, whose `added`/`removed` are `null` on purpose because "reporting `0`
- * would be a lie" (`FileChange`'s own doc). `+0 -0` for an empty captured manifest is the one
- * place a zero is the truth rather than a lie, the same carve-out `aggregateOf` itself makes.
- * ASCII `-`, not U+2212: the plan's sketch draws a typographic minus, but every figure in this
- * client renders in the self-hosted IBM Plex Mono, whose non-ASCII glyphs arrive in a SEPARATE
- * `@fontsource` subset chunk -- the same lazy chunk that failed a real offline window in
- * `tests/e2e/reconnect.spec.ts` (`ui/Transcript.tsx`'s own note on `⚠`/`✕`). `ui/DiffPanel.tsx`'s
- * own `diffCollapsedLine` already prints ASCII for the identical reason. */
+ * panel prints that status's own honest sentence instead). `+0 -0` for an empty captured
+ * manifest is the one place a zero is the truth rather than a lie, the same carve-out
+ * `aggregateOf` itself makes. ASCII `-`, not U+2212: the plan's sketch draws a typographic
+ * minus, but every figure in this client renders in the self-hosted IBM Plex Mono, whose
+ * non-ASCII glyphs arrive in a SEPARATE `@fontsource` subset chunk -- the same lazy chunk that
+ * failed a real offline window in `tests/e2e/reconnect.spec.ts` (`ui/Transcript.tsx`'s own note
+ * on `⚠`/`✕`). `ui/DiffPanel.tsx`'s own `diffCollapsedLine` already prints ASCII for the
+ * identical reason.
+ *
+ * DEFECT FIX (coordinator's in-product review, "Recorded, not fixed"): this used to print `+?`/
+ * `-?` for a known-unknown count -- a bare `?` reads as an error rendered wrong, not as a
+ * deliberate word, and worse, the bench eyebrow and `ui/DiffPanel.tsx`'s own collapsed line
+ * (rendered directly beneath it inside the same panel, `ui/BenchPanel.tsx`'s "changes" section)
+ * printed their two independent placeholders side by side as the illegible "+? −? · N files
+ * changed, ? ?". `aggregateOf`'s own doc is exact about when this happens: `added`/`removed`
+ * are `null` TOGETHER, and only when EVERY file in a non-empty manifest is binary (a numstat `-`
+ * column, "reporting `0` would be a lie" -- `FileChange`'s own doc) -- so "binary" is the one
+ * honest word for that state, the same word `ui/DiffPanel.tsx`'s own per-file `fileDelta` already
+ * uses for the identical null/null shape one level down. */
 export function changesFigure(item: BenchChanges | null): string | null {
   if (item === null || item.status.status !== "captured") {
     return null;
   }
-  const added = item.added === null ? "+?" : `+${item.added}`;
-  const removed = item.removed === null ? "-?" : `-${item.removed}`;
-  return `${added} ${removed}`;
+  if (item.added === null || item.removed === null) {
+    return "binary";
+  }
+  return `+${item.added} -${item.removed}`;
 }
 
 // ---------------------------------------------------------------------------------------

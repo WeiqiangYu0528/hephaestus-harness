@@ -564,12 +564,30 @@ export function App({ store }: AppProps): ReactElement {
                 // doc). Reuses the T16 reconnect-restart path, not a new sequence.
                 onCheckAgain={state.entry.kind === "no_provider" ? () => store.dispatch({ type: "retry_entry" }) : undefined}
               />
-              <Transcript items={chatItems} imageContext={imageContext} diffContext={diffContext} onWatch={onWatchChild} />
+              {/* `key={activeId}` (defect fix, follow-live auto-scroll, `ui/Transcript.tsx`):
+                  switching sessions must start the transcript at the bottom, with no memory of
+                  the PREVIOUS session's scroll position or "reader scrolled up" flag -- keying
+                  by the active session id (falling back to a fixed string with no session at
+                  all, so the key is never `null` itself) makes React unmount the old instance
+                  and mount a fresh one on every switch, which is what gives `Transcript`'s own
+                  refs their honest "never scrolled" starting state for free, rather than a
+                  second prop this component would otherwise need just to be told the same fact
+                  its own mount already knows. */}
+              <Transcript key={activeId ?? "no-session"} items={chatItems} imageContext={imageContext} diffContext={diffContext} onWatch={onWatchChild} />
               {composer}
             </>
           ) : (
             <>
-              <Transcript items={chatItems} imageContext={imageContext} diffContext={diffContext} onWatch={onWatchChild} />
+              {/* `key={activeId}` (defect fix, follow-live auto-scroll, `ui/Transcript.tsx`):
+                  switching sessions must start the transcript at the bottom, with no memory of
+                  the PREVIOUS session's scroll position or "reader scrolled up" flag -- keying
+                  by the active session id (falling back to a fixed string with no session at
+                  all, so the key is never `null` itself) makes React unmount the old instance
+                  and mount a fresh one on every switch, which is what gives `Transcript`'s own
+                  refs their honest "never scrolled" starting state for free, rather than a
+                  second prop this component would otherwise need just to be told the same fact
+                  its own mount already knows. */}
+              <Transcript key={activeId ?? "no-session"} items={chatItems} imageContext={imageContext} diffContext={diffContext} onWatch={onWatchChild} />
               {pending !== undefined ? (
                 // Task 13's ruling: the composer is not disabled beside a takeover, it is GONE --
                 // this branch is the whole enforcement of that; `Composer` is never mounted

@@ -134,14 +134,14 @@ describe("diffCollapsedLine -- one sentence per §3.4 honesty state", () => {
     expect(diffCollapsedLine(item)).toBe("2 files changed, +1 -2");
   });
 
-  it("Captured, non-empty manifest, an all-binary aggregate renders '?' rather than a lying 0", () => {
+  it("Captured, non-empty manifest, an all-binary aggregate renders 'binary' -- never '?', never a lying 0 (defect fix)", () => {
     const item = snapshotItem(
       { status: "captured", root: "/proj", base: "a".repeat(40) as never, head: "b".repeat(40) as never },
       [fileChange("img.png", null, null)],
       null,
       null,
     );
-    expect(diffCollapsedLine(item)).toBe("1 file changed, ? ?");
+    expect(diffCollapsedLine(item)).toBe("1 file changed — binary");
   });
 
   it("Captured, empty manifest: a positive statement, not an absent panel", () => {

@@ -27,18 +27,20 @@
 // with `text-align: var(--prose-align)`; thinking is a mono eyebrow over a muted preview;
 // system/meta rows are quiet mono micro-lines; a compaction is the strata band. Semantic
 // utilities only -- no raw hex, no forge/ember legacy classes (see `web/src/ui/README.md`).
-import type { ReactElement } from "react";
-import { useState } from "react";
+import type { ReactElement, Ref } from "react";
+import { useCallback, useLayoutEffect, useRef, useState } from "react";
 
 import type { AnsiLine, ChatImage, ChatItem, DiffFetchState } from "../runtime/store";
 import { escapedNoticeFor, renderAnsi, sanitize, turnNoteText } from "../runtime/store";
 import type { BlobHash } from "../wire/generated/BlobHash";
 import type { McpStatus } from "../wire/generated/McpStatus";
+import type { Seq } from "../wire/generated/Seq";
 import type { SessionId } from "../wire/generated/SessionId";
 import type { ShadowCause } from "../wire/generated/ShadowCause";
 import type { TurnId } from "../wire/generated/TurnId";
 import { DiffPanel } from "./DiffPanel";
 import { Markdown } from "./Markdown";
+import { followDecision, isNearBottom, shouldShowJumpToLatest } from "./scrollFollow";
 import { ToolCard } from "./ToolCard";
 
 /** Task 12 (spec §7.3): assistant/user message text is `prose` -- S1/S3(-ZWJ) still apply (a
@@ -649,10 +651,67 @@ export function isInFlight(item: ChatItem): boolean {
   return item.kind === "streaming" || item.kind === "compacting";
 }
 
-export function Transcript({ items, imageContext, diffContext, onWatch }: TranscriptProps): ReactElement {
+/** THE NEWEST STAMPED `Seq` in the log (defect fix, follow-live auto-scroll: the "jump to
+ * latest" affordance's own "· seq N" figure, `ui/scrollFollow.ts`'s header doc). A reverse scan,
+ * the same direction `bench/selectors.ts`'s `latestChanges` already scans in for the identical
+ * "the newest one, not the first" reason -- `undefined` for a log with no stamped row yet (a
+ * brand-new session whose only items so far are client-authored echoes, `ChatItem.seq`'s own
+ * doc on why a row can lack one at all). Exported so `Transcript.test.ts` can assert it with no
+ * DOM, the same shape `isInFlight` immediately above already uses. */
+export function latestSeq(items: readonly ChatItem[]): Seq | undefined {
+  for (let i = items.length - 1; i >= 0; i -= 1) {
+    const seq = items[i]?.seq;
+    if (seq !== undefined) {
+      return seq;
+    }
+  }
+  return undefined;
+}
+
+/** Everything {@link TranscriptList} needs beyond {@link TranscriptProps} in order to render the
+ * follow-live scroll container and the "jump to latest" affordance -- all three OPTIONAL, and
+ * all three plain data, never a hook call. This is what keeps `TranscriptList` itself hook-free
+ * (`Transcript.test.ts`'s own header doc: "calling it directly is legitimate rather than a
+ * trick") while still letting the real, mounted tree get real scroll behaviour: `Transcript`
+ * below owns every hook this needs and hands the RESULTS down as these three props, the same
+ * "the wrapper owns state, the leaf only renders it" split `ui/Transcript.tsx`'s own
+ * `ImageRenderContext`/`DiffRenderContext` already establish for `ui/App.tsx` one layer up. */
+export interface TranscriptListProps extends TranscriptProps {
+  /** The scroll container's own DOM node. `undefined` in a layer-1 test (`rows()` in
+   * `Transcript.test.ts`) -- React accepts `ref={undefined}` on a host element exactly as
+   * happily as it accepts a real `RefObject`, so no test needs to fabricate one. */
+  readonly scrollContainerRef?: Ref<HTMLElement | null> | undefined;
+  /** The `<section>`'s own `onScroll`. `undefined` in a layer-1 test, for the identical reason. */
+  readonly onScroll?: (() => void) | undefined;
+  /** The "↓ latest" affordance: `visible` and its click handler, computed by `ui/scrollFollow.ts`
+   * one layer up. `undefined`/`null` (a layer-1 test passes neither) renders no button at all --
+   * the honest markup for a render with no real scroll container to be near the bottom of. */
+  readonly jumpToLatest?: { readonly visible: boolean; readonly onClick: () => void } | undefined;
+}
+
+/** THE TRANSCRIPT'S MARKUP -- rail, rows, and (when asked) the "jump to latest" affordance. Calls
+ * NO HOOK OF ITS OWN, which is what makes `Transcript.test.ts` calling this directly as a plain
+ * function (`TranscriptList({ items, imageContext, diffContext, onWatch })`, every scroll prop
+ * left `undefined`) legitimate rather than a trick -- the same discipline that file's own header
+ * doc already states, ported onto the renamed function (Global Constraint 13,
+ * `vitest.config.ts`'s `environment: "node"`). `ui/App.tsx` never renders this directly; it
+ * renders {@link Transcript} below, which supplies the three scroll props from real hooks. */
+export function TranscriptList({ items, imageContext, diffContext, onWatch, scrollContainerRef, onScroll, jumpToLatest }: TranscriptListProps): ReactElement {
   const renderTable = buildRenderers(imageContext, diffContext, onWatch);
+  // Computed unconditionally (cheap: a reverse scan that stops at the first stamped row, the
+  // same cost every other "newest one" lookup in this codebase already pays) rather than only
+  // when the button is visible -- keeping it outside the JSX below is what lets the button
+  // markup read the value once instead of calling `latestSeq` twice.
+  const newestSeq = latestSeq(items);
+
   return (
-    <section aria-label="transcript" role="list" className="slim-scroll flex-1 overflow-y-auto bg-surface-page px-6 py-6">
+    <section
+      ref={scrollContainerRef}
+      onScroll={onScroll}
+      aria-label="transcript"
+      role="list"
+      className="slim-scroll relative flex-1 overflow-y-auto bg-surface-page px-6 py-6"
+    >
       {/* The centered reading column (~700px, both themes), hanging off the seq rail: the rail
           occupies the row's own left gutter (`pl-6` = 24px, the plan's "cards hang at x + 24")
           and the spine is drawn per row rather than once for the column -- which is what makes
@@ -722,6 +781,132 @@ export function Transcript({ items, imageContext, diffContext, onWatch }: Transc
           );
         })}
       </div>
+      {/* "↓ latest · seq N" (defect fix, follow-live auto-scroll): the reader scrolled up to
+          read history, so nothing above yanked them back down (`followDecision`'s own "hold"
+          branch) -- this is the one control that resumes following, appearing only once a real
+          scroll-away is observed (`shouldShowJumpToLatest`'s own doc on why a fresh mount never
+          flashes it) and disappearing the instant the reader is back at the bottom by hand.
+          `data-jump-latest` is this affordance's own hook, mirroring every other Playwright
+          target in this file (`data-seq`/`data-live`/`data-chat-kind`). Positioned over the
+          column rather than inside it -- `absolute` against the `relative` `<section>` above --
+          so it floats at a fixed spot regardless of scroll position, the same "overlay, not a
+          row" treatment `ui/ApprovalTakeover.tsx` gives its own floating controls. The tick
+          reuses `.seq-tick-live` VERBATIM (`index.css`) -- the exact heat glow the rail's own
+          `data-live` tick draws (this file's own "THE TICK" comment above) -- rather than
+          inventing a second glowing dot: "something is live at the bottom, past what you can
+          see" is the identical fact either mark is making. */}
+      {jumpToLatest?.visible === true ? (
+        <button
+          type="button"
+          data-jump-latest
+          onClick={jumpToLatest.onClick}
+          className="absolute bottom-4 left-1/2 z-10 flex -translate-x-1/2 items-center gap-1.5 rounded-chip border border-rule-strong bg-surface-card px-3 py-1.5 font-label text-[11px] text-body shadow-sm transition-colors duration-(--dur-fast) ease-(--ease) hover:border-steel"
+        >
+          <span aria-hidden="true" className="seq-tick-live h-1.5 w-1.5 shrink-0 rounded-[1px]" />
+          <span aria-hidden="true">↓</span> latest
+          {newestSeq !== undefined ? <span className="tnum text-muted"> · seq {newestSeq}</span> : null}
+        </button>
+      ) : null}
     </section>
+  );
+}
+
+/** THE HOOK-OWNING WRAPPER (defect fix, follow-live auto-scroll, coordinator's in-product
+ * review: "`ui/Transcript.tsx` has NO scroll handling at all... a session opened with history
+ * starts at the top, and new turns append below the fold"). `ui/App.tsx` renders THIS -- keyed
+ * by the active session id, so a session switch mounts a fresh instance with no memory of the
+ * previous one's scroll position (its own comment there has the full account) -- and
+ * {@link TranscriptList} above is what every layer-1 markup test calls instead, with every
+ * scroll prop left `undefined`. The decision itself is `ui/scrollFollow.ts`'s pure
+ * `followDecision`; everything here is measurement and DOM plumbing, kept thin on purpose. */
+export function Transcript(props: TranscriptProps): ReactElement {
+  const { items } = props;
+
+  // `atBottomRef`/`userScrolledUpRef` mirror `showJumpToLatest` (real React state, so ITS change
+  // re-renders the button) but stay refs themselves so the arrival effect below can depend on
+  // `items` ALONE: reading state inside that effect would either need `atBottom`/`userScrolledUp`
+  // in its dependency array (re-running it on every scroll, not only on every arrival) or an
+  // intentional lint suppression papering over a real staleness bug -- a ref read at call time is
+  // neither, and is exactly the pattern `ui/Composer.tsx`'s own skill-menu effect already uses
+  // for "fire on this ONE transition, read fresh state when it does" (that file's own comment on
+  // `onOpenSkillMenu`'s effect). Fresh `true`/`false` on EVERY MOUNT is exactly "on session
+  // switch / first load, start at the bottom" (the plan's own words) -- `ui/App.tsx`'s `key`
+  // prop on `<Transcript>` is what makes that a fresh mount rather than a prop update.
+  const scrollRef = useRef<HTMLElement | null>(null);
+  const atBottomRef = useRef(true);
+  const userScrolledUpRef = useRef(false);
+  const [showJumpToLatest, setShowJumpToLatest] = useState(false);
+
+  /** Re-measures the scroll container and updates every piece of state `scrollFollow.ts`'s pure
+   * functions need -- the one place `scrollHeight`/`scrollTop`/`clientHeight` are ever read in
+   * this file. Called from the DOM `onScroll` handler (a real user scroll, a wheel, a keyboard
+   * PageDown, or the browser's own response to THIS component's own `scrollToBottom` call below)
+   * and, once, right after `scrollToBottom` itself -- `Element.scrollTo({ behavior: "auto" })`
+   * updates `scrollTop` synchronously, so calling this immediately afterward (rather than only
+   * waiting on the async `scroll` event) means `atBottomRef`/`showJumpToLatest` are correct
+   * before the next paint, with no separate "was this scroll mine" bookkeeping needed. */
+  const measureScroll = useCallback(() => {
+    const el = scrollRef.current;
+    if (el === null) {
+      return;
+    }
+    const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
+    const atBottom = isNearBottom(distanceFromBottom);
+    atBottomRef.current = atBottom;
+    // Sticky only in the sense that a `false` reading here is what SETS it -- the moment the
+    // reader is back at/near the bottom, this clears it in the same measurement, matching
+    // `followDecision`'s own doc on why it re-derives the "atBottom wins" precedence rather than
+    // trusting a caller to have cleared this first.
+    userScrolledUpRef.current = !atBottom;
+    setShowJumpToLatest(shouldShowJumpToLatest({ atBottom, userScrolledUp: userScrolledUpRef.current }));
+  }, []);
+
+  /** Jumps to the live edge -- the "↓ latest" button's own click handler AND the mechanism
+   * `followDecision === "scroll_to_bottom"` drives below. `behavior: "auto"` (an unconditional
+   * instant jump) needs no `prefers-reduced-motion` branch to respect it: the plan's own Motion
+   * section names exactly three animated things on this page (the live tick's heat glow, the
+   * strata fold, the gauge's quench drop, `web/src/index.css`'s own header comment on that
+   * block) and this is deliberately not a fourth -- an instant jump has no motion for a reduced-
+   * motion preference to reduce in the first place, which is the honest way to satisfy that
+   * requirement rather than adding a `matchMedia` branch with nothing on the other side of it. */
+  const scrollToBottom = useCallback(() => {
+    const el = scrollRef.current;
+    if (el === null) {
+      return;
+    }
+    el.scrollTo({ top: el.scrollHeight, behavior: "auto" });
+    measureScroll();
+  }, [measureScroll]);
+
+  // THE ARRIVAL EFFECT: fires whenever `items` is a new reference -- an appended row, or an
+  // existing `streaming`/`compacting` row's own content growing in place (both are "content
+  // changed" from a reader's point of view, `scrollFollow.ts`'s own `FollowInput.newItemsArrived`
+  // doc) -- and asks the pure decision the one question it exists to answer. `useLayoutEffect`,
+  // not `useEffect`: the scroll must move BEFORE the browser paints the newly taller content, or
+  // a reader who is following would see one frame of the old (too-short) scroll position first.
+  // Depends on `items` alone (see the refs' own comment above for why `atBottomRef`/
+  // `userScrolledUpRef` are refs, not effect dependencies) -- on the very first run (mount), the
+  // fresh-mount defaults above make `followDecision` answer `"scroll_to_bottom"`, which is what
+  // makes "start at the bottom" a consequence of this ONE effect rather than a second, special-
+  // cased mount effect.
+  useLayoutEffect(() => {
+    const decision = followDecision({
+      atBottom: atBottomRef.current,
+      userScrolledUp: userScrolledUpRef.current,
+      newItemsArrived: true,
+    });
+    if (decision === "scroll_to_bottom") {
+      scrollToBottom();
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [items]);
+
+  return (
+    <TranscriptList
+      {...props}
+      scrollContainerRef={scrollRef}
+      onScroll={measureScroll}
+      jumpToLatest={{ visible: showJumpToLatest, onClick: scrollToBottom }}
+    />
   );
 }

@@ -53,6 +53,32 @@ function menuQueryFor(text: string): string | null {
  * threaded through for symmetry with the caller's own state shape even though today's rule does
  * not need its value; a future refinement (e.g. "only pick on an exact, unambiguous match") has
  * somewhere to read it from without a second parameter object. */
+/** `data-turn`'s own two values (`ui/App.tsx`'s `DATA_ATTRIBUTES.turn`, `runtime/reducer.ts`'s
+ * `turnIsRunning`) -- named here, not imported from `runtime/store`'s `TurnState`, because this
+ * function only ever needs the two-value shape a `boolean` already carries at every call site
+ * (`Composer`'s own `running` prop) and Constraint 14 lets `ui/` read `runtime/store`'s exported
+ * TYPES freely either way; spelling it out locally keeps this pure function's own signature
+ * legible without a reader having to go check what `TurnState` names elsewhere. */
+export type ComposerTurnState = "idle" | "running";
+
+/** The primary button's own visible word (defect fix, coordinator's in-product review, "Recorded,
+ * not fixed": "Send stays enabled during a turn (that is how steering works) without saying
+ * so."). The composer's `onSubmit` already dispatches the identical `submit_turn` intent either
+ * way (this file's own header doc) -- what changes here is only the WORD, so the control keeps
+ * legible about which of the two things pressing it will actually do: `runtime/reducer.ts`'s own
+ * `turnIsRunning` reducer branch turns an ordinary submit into a `turn/steer` the instant a turn
+ * is running, and the button should say so rather than keep reading "Send" for an action that no
+ * longer sends a first message. Pure and total over the same two-value shape `data-turn` itself
+ * carries, so a test can pin the mapping with no DOM (`Composer.test.ts`, mirroring
+ * `decideEnterAction`'s own split). The button's `aria-label` (below, at the call site) stays
+ * the SAME string regardless -- a stable accessible name across a state change is the standard
+ * a screen-reader user (and any test that looks a control up by role+name) can rely on; the
+ * WORDING distinction lives in the visible text node instead, which sighted users already read
+ * fresh on every render. */
+export function composerPrimaryLabel(turnState: ComposerTurnState): string {
+  return turnState === "running" ? "Steer" : "Send";
+}
+
 export function decideEnterAction({
   menuOpen,
   userNavigated,
@@ -167,7 +193,17 @@ function HeatGauge({ reading, readout }: { readonly reading: HeatReading; readon
       data-heat-state={reading.state}
       className="flex min-w-0 shrink-0 items-center gap-2"
       role="img"
-      aria-label={reading.percent === null ? "context heat: no context window is configured, so there is no budget to measure" : `context heat: ${label} of the context window`}
+      aria-label={
+        reading.percent !== null
+          ? `context heat: ${label} of the context window`
+          : // Defect fix (heat.ts's `UnknownReason`): the spoken description now names the SAME
+            // fact the visible `label` above already switched to -- a screen reader must never
+            // hear "no context window is configured" for a session that has a real, known
+            // budget and is merely waiting on its first token sample.
+            reading.reason === "no_window"
+            ? "context heat: no context window is configured, so there is no budget to measure"
+            : "context heat: a context window is configured, but no usage has been reported yet"
+      }
     >
       <span className="font-label text-[10px] tracking-[0.14em] text-body uppercase">Heat</span>
       {reading.fill === null ? (
@@ -527,9 +563,14 @@ export function Composer({
             plain, which is what keeps this one legible as the primary. */}
         <button
           type="submit"
+          // The visible word switches with the turn (`composerPrimaryLabel`, above); the
+          // accessible name does not -- "send message" names what this control's ROLE in the
+          // form always is (the one control that dispatches the draft), stable across the state
+          // change the same way `aria-label="message"` on the textarea never changes either.
+          aria-label="send message"
           className="h-10 shrink-0 rounded-control border border-(--btn-primary-border) bg-(--btn-primary-bg) px-4 text-sm font-[600] text-(--btn-primary-fg) transition-colors duration-(--dur-fast) ease-(--ease) hover:border-(--accent-hover) hover:bg-[linear-gradient(color-mix(in_srgb,var(--accent)_12%,transparent),color-mix(in_srgb,var(--accent)_12%,transparent))] disabled:opacity-40"
         >
-          Send
+          {composerPrimaryLabel(running ? "running" : "idle")}
         </button>
         {canStop ? <StopButton onStop={onInterrupt} /> : null}
       </div>

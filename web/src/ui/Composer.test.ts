@@ -8,7 +8,17 @@
 // Constraint 13).
 import { describe, expect, it } from "vitest";
 
-import { decideEnterAction } from "./Composer";
+import { composerPrimaryLabel, decideEnterAction } from "./Composer";
+
+describe("composerPrimaryLabel -- the primary button's word, defect fix (coordinator's in-product review)", () => {
+  it("reads 'Send' while idle", () => {
+    expect(composerPrimaryLabel("idle")).toBe("Send");
+  });
+
+  it("reads 'Steer' while a turn is running -- the button still dispatches submit_turn either way, only the word changes", () => {
+    expect(composerPrimaryLabel("running")).toBe("Steer");
+  });
+});
 
 describe("decideEnterAction -- the `/` menu's Enter policy", () => {
   it("submits a fully typed line when the menu is closed, regardless of navigation", () => {

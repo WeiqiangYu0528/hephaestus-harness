@@ -113,6 +113,21 @@ export const ARGUMENT_BLOCK_STYLE = {
   maxHeight: "16em",
 } as const;
 
+// ---------------------------------------------------------------------------------------
+// `ui/Transcript.tsx`'s follow-live auto-scroll (defect fix, coordinator's in-product review:
+// "a session opened with history starts at the top, and new turns append below the fold" -- the
+// transcript had no scroll handling at all). `ui/scrollFollow.ts` is the pure decision module;
+// this constant is the one number it needs.
+// ---------------------------------------------------------------------------------------
+
+/** PROVENANCE: NONE -- not a measured value, a chosen bound (`MAX_STEPS_PER_TURN`'s precedent,
+ * `crates/core/src/config.rs:42-48`). How close to the scroll container's bottom edge still
+ * counts as "at the bottom" for follow purposes -- generous enough that ordinary sub-pixel
+ * rounding and a scrollbar's own hit-testing slop never falsely read as "the reader scrolled
+ * away," small enough that it never reads as "at the bottom" while a whole extra line of text is
+ * still hidden below the fold. Named directly in the plan's own text ("within ~48px"). */
+export const AUTO_SCROLL_NEAR_BOTTOM_PX = 48;
+
 /** The takeover's document-level keydown listener options (`ui/ApprovalTakeover.tsx`'s own
  * ruling, Task 13: "a DOCUMENT-level listener in the CAPTURE phase, so it is checked before any
  * other handler in the tree could see the key"). Pulled out as a named, exported constant (F7
