@@ -1,19 +1,20 @@
 import { StrictMode } from "react";
 import { createRoot } from "react-dom/client";
 
-// Self-hosted webfonts (docs/plans/ui-redesign-plan.md, T1): the daemon serves offline, so the
-// two design systems' display/body faces ship as @fontsource woff2 bundles rather than a
-// runtime fonts.googleapis.com request. Source Serif 4 is Claude Dark's display serif;
-// Cormorant Garamond (headings) + Lora (body, incl. italic) are the Classical light twin's
-// pair. Exactly the weights the plan names — nothing speculative.
-import "@fontsource/source-serif-4/400.css";
-import "@fontsource/source-serif-4/600.css";
-import "@fontsource/source-serif-4/700.css";
-import "@fontsource/cormorant-garamond/400.css";
-import "@fontsource/cormorant-garamond/600.css";
-import "@fontsource/lora/400.css";
-import "@fontsource/lora/400-italic.css";
-import "@fontsource/lora/600.css";
+// Self-hosted webfonts (docs/plans/ui-product-pass.md, "Type" — U1, superseding the three
+// serif faces ui-redesign-plan.md T1 originally installed for the pre-redesign identity): the
+// daemon serves offline, so "the Ledger and the Forge"'s three faces ship as @fontsource woff2
+// bundles rather than a runtime fonts.googleapis.com request. Bricolage Grotesque Variable is
+// the display face (session titles, gauge numbers, weight 600–700 read off the single variable
+// file); IBM Plex Sans is body (400/500/600); IBM Plex Mono is label/mono (seq numbers,
+// eyebrows, tool indexes, gauge readout — 400/500). Exactly the weights the plan names —
+// nothing speculative.
+import "@fontsource-variable/bricolage-grotesque";
+import "@fontsource/ibm-plex-sans/400.css";
+import "@fontsource/ibm-plex-sans/500.css";
+import "@fontsource/ibm-plex-sans/600.css";
+import "@fontsource/ibm-plex-mono/400.css";
+import "@fontsource/ibm-plex-mono/500.css";
 import "./index.css";
 import { fetchBlob } from "./runtime/blobs";
 import { ConnectionRuntime, clientIdentity, openSocket, socketUrl, subprotocols } from "./runtime/connection";

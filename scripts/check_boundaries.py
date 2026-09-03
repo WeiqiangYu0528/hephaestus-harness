@@ -308,11 +308,15 @@ WEB_EXTERNAL: dict[str, set[str]] = {
     # stays banned by lint (Global Constraint 22). A `dependencies` entry, not `devDependencies`
     # -- `projection/ansi.ts` imports it at runtime, in the shipped bundle, not merely at build
     # or test time.
-    # The three `@fontsource/*` packages (ui-redesign-plan.md T1): self-hosted woff2 webfonts
-    # for the Claude Dark / Classical token layer -- the daemon serves offline, so no runtime
-    # fonts.googleapis.com request is allowed anywhere in `web/src`. `dependencies`, not
-    # `devDependencies`: `main.tsx` imports their CSS at runtime, in the shipped bundle
-    # (Vite inlines the @font-face rules and copies the woff2 files into `web/dist`).
+    # The three self-hosted webfont packages (ui-product-pass.md U1, superseding the three
+    # `@fontsource/*` packages ui-redesign-plan.md T1 originally installed for Claude Dark /
+    # Classical): `@fontsource-variable/bricolage-grotesque` (display, optical-size variable),
+    # `@fontsource/ibm-plex-sans` (body, 400/500/600) and `@fontsource/ibm-plex-mono`
+    # (label/mono, 400/500) for the "iron at night" / "workbench daylight" token layer -- the
+    # daemon serves offline, so no runtime fonts.googleapis.com request is allowed anywhere in
+    # `web/src`. `dependencies`, not `devDependencies`: `main.tsx` imports their CSS at runtime,
+    # in the shipped bundle (Vite inlines the @font-face rules and copies the woff2 files into
+    # `web/dist`).
     # `react-markdown` + `remark-gfm` (web-client.md §11.2, reopened 2026-08-30): the maintainer's
     # own screenshot evidence showed `**Ingest**`/`` `raw/` ``/`- ` rendering as literal
     # punctuation in assistant prose -- a legibility bug the old "markdown is not rendered in v1"
@@ -334,9 +338,9 @@ WEB_EXTERNAL: dict[str, set[str]] = {
         "react",
         "react-dom",
         "anser",
-        "@fontsource/source-serif-4",
-        "@fontsource/cormorant-garamond",
-        "@fontsource/lora",
+        "@fontsource-variable/bricolage-grotesque",
+        "@fontsource/ibm-plex-sans",
+        "@fontsource/ibm-plex-mono",
         "react-markdown",
         "remark-gfm",
     },

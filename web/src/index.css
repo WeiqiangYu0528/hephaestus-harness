@@ -4,14 +4,18 @@
 @import "tailwindcss";
 
 /* ===========================================================================================
-   SEMANTIC TOKEN LAYER — docs/plans/ui-redesign-plan.md (T1; the plan's role table is binding,
-   value for value).
+   SEMANTIC TOKEN LAYER — docs/plans/ui-product-pass.md ("The Ledger and the Forge", U1; the
+   plan's palette table is binding, value for value). Architecture inherited unchanged from
+   docs/plans/ui-redesign-plan.md's Architecture section: ONE semantic token layer, themed
+   twice, `@theme` maps it to Tailwind utilities, components use semantic utilities only — no
+   raw hex in any `.tsx`.
 
-   The web client's visual identity is Claude Dark (dark, the default, on `:root`) with
-   Classical as its light twin. Every value below traces to one of the two source systems in
-   the repo root — `Claude Dark Design System/tokens/*.css` and `Classical/styles.css` — or to
-   the plan table's two recorded extensions (`--bad` light; `--good` light = accent-700).
-   Nothing here is invented.
+   The web client's visual identity is dark "iron at night" (the default, on `:root`) with light
+   "workbench daylight" as its twin. Two accents, ONE rule that keeps them from muddling:
+   **heat means happening/do — the live tick, the gauge fill, the primary action. steel means
+   where/what — structure, links, seq numbers, idle affordances.** `--accent` stays an alias of
+   `--heat` so every pre-existing `bg-accent`/`text-accent`/`border-accent`/`var(--accent)` use
+   keeps compiling unchanged.
 
    The light theme is applied TWICE, verbatim, so a future `data-theme` attribute wins in both
    directions with no toggle UI existing yet (the attribute is the seam a later `/theme`
@@ -25,172 +29,191 @@
    (`bg-surface-card text-body border-rule` …) and never a raw hex — see `web/src/ui/README.md`.
    =========================================================================================== */
 
-/* -- Claude Dark (the identity, the default) ------------------------------------------------ */
+/* -- iron at night (the identity, the default) ---------------------------------------------- */
 :root {
   color-scheme: dark;
 
-  /* surfaces — "paper at night": page, raised card, inset well, ~4% lightness apart, so
-     hierarchy comes from the 1px rule between them, not from contrast (Claude Dark readme). */
-  --surface-page: #131210;
-  --surface-card: #1a1917;
-  --surface-well: #1e1c19;
+  /* surfaces — graphite, deliberately not near-black (self-critique: not the second AI
+     default). Page / raised card / inset well, so hierarchy comes from the 1px rule between
+     them, not from contrast. */
+  --surface-page: #1c2126;
+  --surface-card: #232a30;
+  --surface-well: #2b3339;
 
-  /* ink — warm off-white at three strengths */
-  --text-body: #e7e3da;
-  --text-strong: #f5f2eb;
-  --text-muted: #a29b8f;
+  /* ink — cool off-white at three strengths */
+  --text-body: #e6eaee;
+  --text-strong: #f7f9fb;
+  --text-muted: #8d98a4;
 
-  /* the one accent — terracotta */
-  --accent: #e08a5e;
-  --accent-hover: #f0a47c;
+  /* the two accents (the heat/steel rule, above). --heat is incandescent — live activity and
+     the primary action ONLY; --heat-core is its white-hot centre (the gauge's "hot" fill, the
+     hover ring toward). --steel is cool structure — links, seq numbers, idle affordances. */
+  --heat: #ff7a1a;
+  --heat-core: #ffd6a5;
+  --steel: #6fa8dc;
 
-  /* status — olive and rose, deliberately not saturated green/red */
-  --good: #b3be7a;
-  --bad: #e08585;
+  /* status — patina tones, not RGB primaries (self-critique) */
+  --good: #5fbf9f;
+  --bad: #e5533d;
 
-  /* lines — elevation IS the rule, never a shadow */
-  --rule: #2c2a26;
-  --rule-strong: #423e38;
+  /* lines — elevation IS the rule, never a shadow; soft, never a stark 1px-black hairline
+     (self-critique: not the third AI default) */
+  --rule: #2f3841;
+  --rule-strong: #3f4a55;
 
-  /* tinted fills — the house pattern: state colour mixed over the raised surface
-     (`Claude Dark Design System/tokens/semantic.css`); borders take the full-strength colour */
-  --tint-accent: color-mix(in srgb, var(--accent) 12%, #1a1917);
-  --tint-good: color-mix(in srgb, var(--good) 14%, #1a1917);
-  --tint-bad: color-mix(in srgb, var(--bad) 14%, #1a1917);
+  /* tinted fills — state colour mixed over the raised surface; borders take the full-strength
+     colour. Derived via `color-mix()` against this theme's OWN `--surface-card`, not
+     hard-coded, so the mix stays correct if a card value is retuned later. */
+  --tint-accent: color-mix(in srgb, var(--heat) 12%, var(--surface-card));
+  --tint-heat: var(--tint-accent); /* the plan table's own parenthetical name for the same role */
+  --tint-good: color-mix(in srgb, var(--good) 14%, var(--surface-card));
+  --tint-bad: color-mix(in srgb, var(--bad) 14%, var(--surface-card));
 
-  /* selection — Claude Dark's own `--selection` */
-  --selection: #3a322a;
+  /* `--accent` stays a valid alias of `--heat` (U1: "keep every existing utility name
+     compiling") — every pre-existing `bg-accent`/`text-accent`/`border-accent`/`var(--accent)`
+     use keeps resolving, unchanged, to the one incandescent accent. */
+  --accent: var(--heat);
+  /* derived, not a fourth hand-picked hex: a step from `--heat` toward its own white-hot core,
+     the same relationship the gauge's `hot` state animates toward. */
+  --accent-hover: color-mix(in srgb, var(--heat) 70%, var(--heat-core) 30%);
+
+  /* selection — a heat tint over the well, so it reads as "marked", not as a status colour */
+  --selection: color-mix(in srgb, var(--heat) 20%, var(--surface-well));
 
   /* structural per-theme variation rides tokens, not TSX conditionals (plan §Architecture):
-     the primary/Send button is solid terracotta with page-dark text in Claude Dark … */
-  --btn-primary-bg: var(--accent);
-  --btn-primary-fg: #131210; /* Claude Dark `--text-on-accent`: the page colour */
-  --btn-primary-border: transparent;
+     the primary/Send button is solid heat with page-dark text … */
+  --btn-primary-bg: var(--heat);
+  --btn-primary-fg: #1c2126; /* this theme's own surface-page colour */
+  --btn-primary-border: var(--heat);
 
-  /* … and prose is start-aligned (Classical justifies) */
+  /* … and prose stays start-aligned (no theme currently asks for justified body copy — the
+     Classical twin's justify rule was part of the visual identity this pass supersedes; see
+     U1's report for this deviation). */
   --prose-align: start;
 
-  /* motion — short, plain ease, no bounce (Claude Dark tokens/motion.css: .15s/.2s/.3s);
-     150ms hover / 200ms state / 300ms reveals; nothing scales or lifts on hover */
+  /* motion — short, plain ease, no bounce; 150ms hover / 200ms state / 300ms reveals; nothing
+     scales or lifts on hover. Theme-independent (only `prefers-reduced-motion` below touches
+     these). */
   --dur-fast: 150ms;
   --dur-base: 200ms;
   --dur-slow: 300ms;
   --ease: ease;
 }
 
-/* -- Classical (the light twin) — OS preference, unless pinned dark ------------------------- */
+/* -- workbench daylight (the light twin) — OS preference, unless pinned dark ---------------- */
 /* KEEP IN STEP with the `:root[data-theme="light"]` block below: same values, verbatim. */
 @media (prefers-color-scheme: light) {
   :root:not([data-theme="dark"]) {
     color-scheme: light;
 
-    --surface-page: #f3f2f2;
-    --surface-card: transparent; /* Classical cards are bordered, unfilled */
-    --surface-well: #eae9e9;
+    --surface-page: #efece6;
+    --surface-card: #f7f5f0;
+    --surface-well: #e6e2da;
 
-    --text-body: #201f1d;
-    --text-strong: #201f1d; /* weight does the work in light */
-    --text-muted: color-mix(in srgb, #201f1d 55%, transparent);
+    --text-body: #1f2428;
+    --text-strong: #1f2428;
+    --text-muted: #6b7480;
 
-    --accent: #b68235;
-    --accent-hover: #a06f24; /* accent-600: one ramp step past the base */
+    --heat: #d9531e;
+    --heat-core: #ffb37a;
+    --steel: #3d6f9e;
 
-    --good: #7d5411; /* accent-700 — Classical is mono; status stays in the ramp */
-    --bad: #8c3b2e; /* plan table's deliberate extension: deep madder, stroke/text only, never fill */
+    --good: #2e8b6e;
+    --bad: #b3402e;
 
-    --rule: color-mix(in srgb, #201f1d 16%, transparent); /* Classical `--color-divider` */
-    --rule-strong: color-mix(in srgb, #201f1d 45%, transparent);
+    --rule: #d9d3c8;
+    --rule-strong: #b9b1a4;
 
-    --tint-accent: #fff3e4; /* accent-100 */
-    --tint-good: #fff3e4; /* mono palette: same as the accent tint */
-    --tint-bad: color-mix(in srgb, #8c3b2e 10%, transparent);
+    --tint-accent: color-mix(in srgb, var(--heat) 12%, var(--surface-card));
+    --tint-heat: var(--tint-accent);
+    --tint-good: color-mix(in srgb, var(--good) 14%, var(--surface-card));
+    --tint-bad: color-mix(in srgb, var(--bad) 14%, var(--surface-card));
 
-    --selection: color-mix(in srgb, var(--accent) 30%, transparent);
+    --accent: var(--heat);
+    --accent-hover: color-mix(in srgb, var(--heat) 70%, var(--heat-core) 30%);
 
-    --btn-primary-bg: transparent; /* Classical never fills a button */
-    --btn-primary-fg: var(--accent);
-    --btn-primary-border: var(--accent);
+    --selection: color-mix(in srgb, var(--heat) 20%, var(--surface-well));
 
-    --prose-align: justify;
+    --btn-primary-bg: var(--heat);
+    --btn-primary-fg: #efece6; /* this theme's own surface-page colour */
+    --btn-primary-border: var(--heat);
 
-    /* type + radii twins (the dark values live in the `@theme` block below) */
-    --font-display: "Cormorant Garamond", ui-serif, Georgia, serif;
-    --font-body: "Lora", Georgia, serif;
-    --radius-card: 4px;
-    --radius-control: 4px;
-    --radius-chip: 2px;
+    --prose-align: start;
+
+    /* type + radii are IDENTICAL in both themes for this pass (plan's palette table: same
+       `--font-*` row, same `--radius-*` row) — nothing to override here. */
   }
 }
 
-/* -- Classical, explicitly pinned — wins over a dark OS ------------------------------------- */
+/* -- workbench daylight, explicitly pinned — wins over a dark OS ---------------------------- */
 /* KEEP IN STEP with the media-query block above: same values, verbatim. */
 :root[data-theme="light"] {
   color-scheme: light;
 
-  --surface-page: #f3f2f2;
-  --surface-card: transparent; /* Classical cards are bordered, unfilled */
-  --surface-well: #eae9e9;
+  --surface-page: #efece6;
+  --surface-card: #f7f5f0;
+  --surface-well: #e6e2da;
 
-  --text-body: #201f1d;
-  --text-strong: #201f1d; /* weight does the work in light */
-  --text-muted: color-mix(in srgb, #201f1d 55%, transparent);
+  --text-body: #1f2428;
+  --text-strong: #1f2428;
+  --text-muted: #6b7480;
 
-  --accent: #b68235;
-  --accent-hover: #a06f24; /* accent-600: one ramp step past the base */
+  --heat: #d9531e;
+  --heat-core: #ffb37a;
+  --steel: #3d6f9e;
 
-  --good: #7d5411; /* accent-700 — Classical is mono; status stays in the ramp */
-  --bad: #8c3b2e; /* plan table's deliberate extension: deep madder, stroke/text only, never fill */
+  --good: #2e8b6e;
+  --bad: #b3402e;
 
-  --rule: color-mix(in srgb, #201f1d 16%, transparent); /* Classical `--color-divider` */
-  --rule-strong: color-mix(in srgb, #201f1d 45%, transparent);
+  --rule: #d9d3c8;
+  --rule-strong: #b9b1a4;
 
-  --tint-accent: #fff3e4; /* accent-100 */
-  --tint-good: #fff3e4; /* mono palette: same as the accent tint */
-  --tint-bad: color-mix(in srgb, #8c3b2e 10%, transparent);
+  --tint-accent: color-mix(in srgb, var(--heat) 12%, var(--surface-card));
+  --tint-heat: var(--tint-accent);
+  --tint-good: color-mix(in srgb, var(--good) 14%, var(--surface-card));
+  --tint-bad: color-mix(in srgb, var(--bad) 14%, var(--surface-card));
 
-  --selection: color-mix(in srgb, var(--accent) 30%, transparent);
+  --accent: var(--heat);
+  --accent-hover: color-mix(in srgb, var(--heat) 70%, var(--heat-core) 30%);
 
-  --btn-primary-bg: transparent; /* Classical never fills a button */
-  --btn-primary-fg: var(--accent);
-  --btn-primary-border: var(--accent);
+  --selection: color-mix(in srgb, var(--heat) 20%, var(--surface-well));
 
-  --prose-align: justify;
+  --btn-primary-bg: var(--heat);
+  --btn-primary-fg: #efece6; /* this theme's own surface-page colour */
+  --btn-primary-border: var(--heat);
 
-  /* type + radii twins (the dark values live in the `@theme` block below) */
-  --font-display: "Cormorant Garamond", ui-serif, Georgia, serif;
-  --font-body: "Lora", Georgia, serif;
-  --radius-card: 4px;
-  --radius-control: 4px;
-  --radius-chip: 2px;
+  --prose-align: start;
+
+  /* type + radii are IDENTICAL in both themes for this pass — nothing to override here. */
 }
 
 /* ===========================================================================================
    TAILWIND UTILITY MAPPING — one `@theme` derives every utility class from the semantic layer
    above, so components write `bg-surface-card text-body border-rule rounded-card font-label`
    and the theme swap needs no component change. `static` so every variable is emitted even
-   before T2–T4 use it.
+   before U2–U4 use it.
 
    `--font-*` and `--radius-*` are defined HERE (their Tailwind namespace key IS the semantic
-   token; a self-referencing `var()` would be a cycle) with the Claude Dark values; the two
-   light blocks above override them.
+   token; a self-referencing `var()` would be a cycle) — and, unlike the pre-U1 identity, are
+   the SAME in both themes (the plan's palette table: one `--font-*` row, one `--radius-*` row),
+   so no light-theme override block is needed for either.
    =========================================================================================== */
 @theme static {
-  /* type roles: display serif for the wordmark/headings/big numbers, body for prose, mono
-     (`--font-label`) for eyebrows/badges/data values — stacks verbatim from
-     `Claude Dark Design System/tokens/typography.css` (fallbacks included), with
-     "Source Serif 4" self-hosted via @fontsource (imported in `main.tsx`). */
-  --font-display:
-    "Source Serif 4", ui-serif, "Iowan Old Style", "Palatino Linotype", Palatino, Georgia,
-    "Times New Roman", serif;
-  --font-body:
-    ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial,
+  /* type roles: display (Bricolage Grotesque Variable, self-hosted via @fontsource-variable,
+     imported in `main.tsx`) for the wordmark/session titles/gauge numbers, body (IBM Plex Sans)
+     for prose, mono (`--font-label`, IBM Plex Mono) for eyebrows/badges/data values/seq
+     numbers/tool indexes — stacks per docs/plans/ui-product-pass.md's Type section, with a
+     system fallback chain so an unhosted glyph never falls back to nothing. */
+  --font-display: "Bricolage Grotesque Variable", ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto,
+    "Helvetica Neue", Arial, sans-serif;
+  --font-body: "IBM Plex Sans", ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial,
     sans-serif;
-  --font-label:
-    ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, "Liberation Mono", monospace;
-  --font-mono:
-    ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, "Liberation Mono", monospace;
+  --font-label: "IBM Plex Mono", ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, "Liberation Mono",
+    monospace;
+  --font-mono: "IBM Plex Mono", ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, "Liberation Mono",
+    monospace;
 
-  /* radii — 8/6/4 (Claude Dark tokens/radius-shadow.css); the light twin flattens to 4/4/2 */
+  /* radii — 8/6/4, identical in both themes for this pass */
   --radius-card: 8px;
   --radius-control: 6px;
   --radius-chip: 4px;
@@ -204,14 +227,25 @@
   --color-muted: var(--text-muted);
   --color-accent: var(--accent);
   --color-accent-hover: var(--accent-hover);
+  --color-heat: var(--heat);
+  --color-heat-core: var(--heat-core);
+  --color-steel: var(--steel);
   --color-good: var(--good);
   --color-bad: var(--bad);
   --color-rule: var(--rule);
   --color-rule-strong: var(--rule-strong);
   --color-tint-accent: var(--tint-accent);
+  --color-tint-heat: var(--tint-heat);
   --color-tint-good: var(--tint-good);
   --color-tint-bad: var(--tint-bad);
+}
 
+/* Tabular figures wherever a number stands as a figure (plan §Design grammar / U1: "a
+   `font-feature-settings: 'tnum'` utility for figures") — a named utility so U2–U4 can write
+   `tnum` instead of repeating the arbitrary-property form the pre-U1 components used. */
+@utility tnum {
+  font-feature-settings: "tnum";
+  font-variant-numeric: tabular-nums;
 }
 
 @layer base {
@@ -227,14 +261,13 @@
     -webkit-font-smoothing: antialiased;
     -moz-osx-font-smoothing: grayscale;
   }
-  /* Claude Dark base.css: `<b>` carries the load-bearing term in strong ink (in the light twin
-     `--text-strong` equals the body ink and weight alone does the work). */
+  /* `<b>`/`<strong>` carry the load-bearing term in strong ink. */
   b,
   strong {
     color: var(--text-strong);
   }
-  /* Visible keyboard focus everywhere, one consistent accent ring (both systems agree on this
-     exact rule), restored — never suppressed — on every focusable element. */
+  /* Visible keyboard focus everywhere, one consistent accent (heat) ring, restored — never
+     suppressed — on every focusable element. */
   :focus-visible {
     outline: 2px solid var(--accent);
     outline-offset: 2px;
@@ -244,7 +277,9 @@
   }
 }
 
-/* prefers-reduced-motion collapses every duration (both systems carry this same rule). */
+/* prefers-reduced-motion collapses every duration, including the signature elements' own
+   animations (the live tick's heat glow, the strata fold, the gauge's quench drop — U2/U3's
+   own files animate against these same tokens, so collapsing them here is sufficient). */
 @media (prefers-reduced-motion: reduce) {
   :root {
     --dur-fast: 0.01ms;
