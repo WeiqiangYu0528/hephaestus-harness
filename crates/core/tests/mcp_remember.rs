@@ -12,8 +12,8 @@ use std::path::Path;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use hephaestus_core::{
-    ApprovalDecision, EventSink, FixedClock, GateOutcome, MemorySink, Policy, PolicyDecision,
-    RecordingApprover, gate,
+    ApprovalDecision, EventSink, FixedClock, GateOutcome, MemorySink, NoToolHooks, Policy,
+    PolicyDecision, RecordingApprover, gate,
 };
 use hephaestus_events::{
     AssistantMessage, EventBody, JournalEvent, Preamble, SessionId, StepId, StopReason,
@@ -123,6 +123,7 @@ fn remember_calls_for(approver_decision: ApprovalDecision) -> u32 {
         &clock,
         &policy,
         &mut approver,
+        &mut NoToolHooks,
         Path::new("/tmp"),
         &call,
         step,
@@ -173,6 +174,7 @@ fn gate_never_calls_remember_on_a_bare_allow() {
         &clock,
         &policy,
         &mut approver,
+        &mut NoToolHooks,
         Path::new("/tmp"),
         &call,
         step,

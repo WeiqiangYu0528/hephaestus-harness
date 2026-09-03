@@ -24,6 +24,7 @@ pub mod delegate;
 pub mod discovery;
 pub mod dispatch;
 pub mod eviction;
+pub mod hooks;
 pub mod ingredients;
 pub mod instructions;
 pub mod mcp_approvals;
@@ -62,6 +63,7 @@ pub use discovery::{
     DiscoveredSource, Discovery, OLLAMA_BASE_URL, discover, discover_config, discovery_transport,
 };
 pub use eviction::{estimate_tokens, record_result};
+pub use hooks::{HookNarrowing, NoToolHooks, ToolHooks};
 pub use hephaestus_providers::{
     CacheObservation, PrefixWitness, Provider, ProviderError, ProviderEvent, ProviderStream,
     RequestParams, ShapedRequest, ShapingDiagnostics, Transport, Usage,

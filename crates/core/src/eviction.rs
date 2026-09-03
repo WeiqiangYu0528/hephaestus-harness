@@ -1293,6 +1293,7 @@ mod tests {
             &clock,
             &policy,
             &mut approver,
+            &mut crate::hooks::NoToolHooks,
             dir.path(),
             &call,
             step,

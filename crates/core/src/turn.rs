@@ -73,6 +73,7 @@ use crate::compaction::{
 use crate::config::{EXEC_TIMEOUT, MAX_STEPS_PER_TURN, SessionConfig};
 use crate::controls::{ControlEvent, TurnControls};
 use crate::delegate::Delegate;
+use crate::hooks::{NoToolHooks, ToolHooks};
 use crate::policy::Policy;
 use crate::recovery::{backoff, recovery_for, void_batch};
 use crate::sandboxed::SandboxedExec;
@@ -260,6 +261,12 @@ pub struct Agent<'a> {
     /// `set_mcp` behaves byte-identically to before this seam existed — the same shape as
     /// `controls`, `compaction_hooks`, and `delegate` above it.
     mcp: Option<&'a dyn McpOperations>,
+    /// The `ToolHooks` seam (hooks.md §4.2, hooks-plan.md Task 5): `None` (the default —
+    /// equivalent to [`crate::hooks::NoToolHooks`]) unless the caller wires one via
+    /// [`Agent::set_tool_hooks`]. Passed to [`crate::step::run_step`] once per step and to
+    /// [`crate::dispatch::run_delegated`] for an inline `task` call, mirroring
+    /// `compaction_hooks`'s own `as_deref_mut()` reborrow shape.
+    tool_hooks: Option<&'a mut dyn ToolHooks>,
 }
 
 impl<'a> Agent<'a> {
@@ -301,6 +308,7 @@ impl<'a> Agent<'a> {
             compaction_hooks: None,
             delegate: None,
             mcp: None,
+            tool_hooks: None,
         })
     }
 
@@ -339,6 +347,15 @@ impl<'a> Agent<'a> {
     /// live transport behaves byte-identically to before this seam existed."
     pub fn set_mcp(&mut self, mcp: &'a dyn McpOperations) {
         self.mcp = Some(mcp);
+    }
+
+    /// Wires the `ToolHooks` seam (hooks.md §4.2, hooks-plan.md Task 5). A separate setter —
+    /// not an `Agent::new` parameter, for the exact reason [`Agent::set_compaction_hooks`] is
+    /// one — so every existing constructor call site compiles unchanged and an `Agent` that
+    /// never calls this behaves byte-identically to one wired with
+    /// [`crate::hooks::NoToolHooks`].
+    pub fn set_tool_hooks(&mut self, hooks: &'a mut dyn ToolHooks) {
+        self.tool_hooks = Some(hooks);
     }
 
     /// Runs one compaction pass in-line (compaction.md §4.7 site (a)): using the turn's own
@@ -624,6 +641,13 @@ impl<'a> Agent<'a> {
                 mcp: self.mcp.unwrap_or(&hephaestus_tools::NoMcpServers),
             };
             let provider_index = self.provider_index;
+            // hooks.md §4.2, hooks-plan.md Task 5: resolved to a concrete `&mut dyn ToolHooks`
+            // here, the same "fall back to a throwaway no-op" shape
+            // `Agent::run_compaction_pass` uses for `compaction_hooks` — `run_step` and `gate`
+            // beneath it never see an `Option`.
+            let mut fallback_hooks = NoToolHooks;
+            let hooks: &mut dyn ToolHooks =
+                self.tool_hooks.as_deref_mut().unwrap_or(&mut fallback_hooks);
             let result = run_step(
                 self.sink,
                 self.clock,
@@ -632,6 +656,7 @@ impl<'a> Agent<'a> {
                 &tool_ctx,
                 self.policy.as_ref(),
                 self.approver.as_mut(),
+                hooks,
                 &mut self.witness,
                 after_transport_retry,
                 step,

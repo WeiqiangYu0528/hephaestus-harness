@@ -18,6 +18,7 @@ use hephaestus_tools::{FsOperations, ResultView, Tool, ToolContext, ToolFailure,
 use crate::config::SessionConfig;
 use crate::delegate::{Delegate, DelegateRequest};
 use crate::eviction::record_result;
+use crate::hooks::ToolHooks;
 use crate::sink::{Clock, EventSink, SinkError};
 use crate::task_tool::{INJECTION_FRAMING, TaskTool};
 
@@ -121,9 +122,12 @@ pub fn discard(running: RunningCall<'_, '_>) {
 ///    every declared call still gets exactly one `ToolResult`) and returns. **No `ChildSpawned`
 ///    is appended** — mirroring `orchestrator::gate`'s own rule that a `Deny` appends no
 ///    `ApprovalRequested`: nothing was asked there, nothing was spawned here.
-/// 2. `sink.append(JournalEvent::ChildSpawned { child, call })` — into the PARENT's log.
+/// 2. `sink.append(JournalEvent::ChildSpawned { child, call })` — into the PARENT's log,
+///    immediately followed by `hooks.on_subagent_start(...)` (`SubagentStart`, hooks.md §3.1,
+///    §4.2, hooks-plan.md Task 5) — detached, no return channel for a decision.
 /// 3. `delegate.run(&child, brief)`.
-/// 4. `sink.append(JournalEvent::ChildSettled { child, outcome })` — parent's log.
+/// 4. `sink.append(JournalEvent::ChildSettled { child, outcome })` — parent's log, immediately
+///    followed by `hooks.on_subagent_stop(...)` (`SubagentStop`), the same shape.
 /// 5. `record_result(...)`, through the ordinary eviction sequence (Task 5) — exactly the path
 ///    every other tool's result takes.
 ///
@@ -153,6 +157,11 @@ pub fn run_delegated(
     sink: &mut dyn EventSink,
     clock: &dyn Clock,
     delegate: &mut Option<&mut dyn Delegate>,
+    // The `ToolHooks` seam (hooks.md §3.1, §4.2, hooks-plan.md Task 5): `on_subagent_start`/
+    // `on_subagent_stop` fire from HERE, immediately after this function's own `ChildSpawned`/
+    // `ChildSettled` appends — `server` never observes either event (this doc's own point 2/4),
+    // so `dispatch.rs` is the only place these two observer calls can be made.
+    hooks: &mut dyn ToolHooks,
     fs: &dyn FsOperations,
     cfg: &SessionConfig,
     step: StepId,
@@ -216,6 +225,9 @@ pub fn run_delegated(
             call: call.id.clone(),
         }),
     )?;
+    // `SubagentStart` (hooks.md §3.1, §4.2): detached, no return channel for a decision — v1
+    // cannot block a child's spawn (subagents.md §5.3's `NoAsk`, hooks.md §3.1's "No for v1").
+    hooks.on_subagent_start(sink, clock, &child, &call.id, step)?;
 
     let brief = vec![ContentBlock::text(prompt)];
     let result = delegate.run(&child, brief);
@@ -227,6 +239,8 @@ pub fn run_delegated(
             outcome: result.outcome,
         }),
     )?;
+    // `SubagentStop`, the same shape.
+    hooks.on_subagent_stop(sink, clock, &child, &result.outcome, step)?;
 
     // subagents.md §7.4: `Completed` is the tool call's own success; `Failed` and `Aborted`
     // both fail the PARENT's tool call — never an `Ok` result carrying bad news

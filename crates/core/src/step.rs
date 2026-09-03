@@ -63,6 +63,7 @@ use crate::config::{SessionConfig, TASK_TOOL_NAME};
 use crate::delegate::Delegate;
 use crate::dispatch::{self, Pending, UnknownTool};
 use crate::eviction::record_result;
+use crate::hooks::ToolHooks;
 use crate::orchestrator::{self, GateOutcome};
 use crate::policy::{Policy, PolicyDecision};
 use crate::recovery;
@@ -73,8 +74,16 @@ use crate::sink::{Clock, EventSink, SinkError};
 /// one this catalog does not know — is treated as mutating and starts only after the message
 /// is durably logged. Spec §13 Q2 records the case for a future `Tool::side_effect_free()`
 /// declaration instead of this fixed set.
-pub fn speculation_safe(tool_name: &str) -> bool {
-    matches!(tool_name, "read" | "grep" | "glob")
+///
+/// **`hooks` (hooks.md §4.4, hooks-plan.md Task 5, ruling by default awaiting ratification —
+/// hooks.md §13.1 Q1): configuring any `PreToolUse` handler makes this answer `false` for
+/// EVERY tool, never just the mutating ones.** A speculatively-started call skips `gate`
+/// entirely (the `if !started_ids.contains(&call.id)` guard below), so a hook wired into `gate`
+/// would never see a `read`/`grep`/`glob` that started early — a silent hole in a permission
+/// mechanism. `hooks.gates_pre_tool_use()` is the one thing this function consults on `hooks`;
+/// it never spawns a process itself.
+pub fn speculation_safe(tool_name: &str, hooks: &dyn ToolHooks) -> bool {
+    !hooks.gates_pre_tool_use() && matches!(tool_name, "read" | "grep" | "glob")
 }
 
 /// What one step produced, for the turn loop (Task 9) to act on.
@@ -136,6 +145,12 @@ pub fn run_step<'a>(
     tool_ctx: &'a ToolContext<'a>,
     policy: &dyn Policy,
     approver: &mut dyn Approver,
+    // The `ToolHooks` seam (hooks.md §4.2, hooks-plan.md Task 5): forced onto this signature
+    // because `gate` (called below) needs one and `gate` is called from here — never
+    // `Option`-wrapped, the caller (`turn::Agent::run_step_with_recovery`) already resolved it
+    // to a concrete `NoToolHooks` fallback, `witness`'s and `delegate`'s own precedent one
+    // parameter over.
+    hooks: &mut dyn ToolHooks,
     witness: &mut Option<PrefixWitness>,
     after_transport_retry: bool,
     step: StepId,
@@ -239,7 +254,7 @@ pub fn run_step<'a>(
                     // so a `task` call can never start before its `AssistantMessage` lands. See
                     // `speculation_never_starts_task_before_the_assistant_message_lands` below.
                     if !invalidated
-                        && speculation_safe(&call.name)
+                        && speculation_safe(&call.name, &*hooks)
                         && matches!(policy.decide(&call, tool_ctx.cwd), PolicyDecision::Allow)
                         && let Some(tool) = find(tools, &call.name)
                     {
@@ -372,6 +387,7 @@ pub fn run_step<'a>(
                         clock,
                         policy,
                         approver,
+                        hooks,
                         tool_ctx.cwd,
                         call,
                         step,
@@ -432,6 +448,7 @@ pub fn run_step<'a>(
                             sink,
                             clock,
                             delegate,
+                            hooks,
                             tool_ctx.fs,
                             cfg,
                             step,
@@ -556,6 +573,7 @@ mod tests {
     use crate::compaction::{CompactionOutcome, SummaryBreaker, summarize};
     use crate::config::EVICTION_THRESHOLD_BYTES;
     use crate::delegate::{DelegateRefusal, DelegateRequest, DelegateResult};
+    use crate::hooks::NoToolHooks;
     use crate::policy::AllowlistPolicy;
     use crate::sink::{FixedClock, MemorySink};
 
@@ -1025,6 +1043,7 @@ mod tests {
             &ctx,
             &policy,
             &mut approver,
+            &mut NoToolHooks,
             &mut w,
             false,
             step,
@@ -1081,6 +1100,7 @@ mod tests {
             &ctx,
             &policy,
             &mut approver,
+            &mut NoToolHooks,
             &mut w,
             false,
             step,
@@ -1185,6 +1205,7 @@ mod tests {
             &ctx,
             &policy,
             &mut approver,
+            &mut NoToolHooks,
             &mut w,
             false,
             step,
@@ -1259,6 +1280,7 @@ mod tests {
             &ctx,
             &policy,
             &mut approver,
+            &mut NoToolHooks,
             &mut w,
             false,
             step,
@@ -1278,7 +1300,7 @@ mod tests {
             "write started at {:?}, before the AssistantMessage landed at {landed_at:?}",
             instants[0],
         );
-        assert!(!speculation_safe("write"));
+        assert!(!speculation_safe("write", &NoToolHooks));
     }
 
     // ---- 6: deltas_are_all_appended ----
@@ -1316,6 +1338,7 @@ mod tests {
             &ctx,
             &policy,
             &mut approver,
+            &mut NoToolHooks,
             &mut w,
             false,
             step,
@@ -1382,6 +1405,7 @@ mod tests {
             &ctx,
             &policy,
             &mut approver,
+            &mut NoToolHooks,
             &mut w,
             false,
             step,
@@ -1441,6 +1465,7 @@ mod tests {
             &ctx,
             &policy,
             &mut approver,
+            &mut NoToolHooks,
             &mut w,
             false,
             step,
@@ -1497,6 +1522,7 @@ mod tests {
             &ctx,
             &policy,
             &mut approver,
+            &mut NoToolHooks,
             &mut w,
             true,
             step,
@@ -1555,6 +1581,7 @@ mod tests {
             &ctx,
             &policy,
             &mut approver,
+            &mut NoToolHooks,
             &mut w,
             false,
             step,
@@ -1688,6 +1715,7 @@ mod tests {
             &ctx,
             &policy,
             &mut approver,
+            &mut NoToolHooks,
             &mut w,
             false,
             StepId::new(0, 4),
@@ -1736,6 +1764,7 @@ mod tests {
             &ctx,
             &policy,
             &mut approver,
+            &mut NoToolHooks,
             &mut w,
             false,
             StepId::new(0, 5),
@@ -1805,6 +1834,7 @@ mod tests {
             &ctx,
             &policy,
             &mut approver,
+            &mut NoToolHooks,
             &mut w,
             false,
             step,
@@ -1864,6 +1894,7 @@ mod tests {
             &ctx,
             &policy,
             &mut approver,
+            &mut NoToolHooks,
             &mut w,
             false,
             step,
@@ -1963,6 +1994,7 @@ mod tests {
             &ctx,
             &policy,
             &mut approver,
+            &mut NoToolHooks,
             &mut w,
             false,
             step,
@@ -2036,6 +2068,7 @@ mod tests {
             &ctx,
             &policy,
             &mut approver,
+            &mut NoToolHooks,
             &mut w,
             false,
             step,
@@ -2121,6 +2154,7 @@ mod tests {
             &ctx,
             &policy,
             &mut approver,
+            &mut NoToolHooks,
             &mut w,
             false,
             step,
@@ -2199,6 +2233,7 @@ mod tests {
             &ctx,
             &policy,
             &mut approver,
+            &mut NoToolHooks,
             &mut w,
             false,
             step,
@@ -2278,6 +2313,7 @@ mod tests {
             &ctx,
             &policy,
             &mut approver,
+            &mut NoToolHooks,
             &mut w,
             false,
             step,
@@ -2380,6 +2416,7 @@ mod tests {
             &ctx,
             &policy,
             &mut approver,
+            &mut NoToolHooks,
             &mut w,
             false,
             step,
@@ -2548,6 +2585,7 @@ mod tests {
             &ctx,
             &rig.policy,
             &mut rig.approver,
+            &mut NoToolHooks,
             &mut w,
             false,
             step,
@@ -2595,6 +2633,7 @@ mod tests {
             &ctx,
             &rig.policy,
             &mut rig.approver,
+            &mut NoToolHooks,
             &mut w,
             false,
             step,
@@ -2685,6 +2724,7 @@ mod tests {
             &ctx,
             &rig.policy,
             &mut rig.approver,
+            &mut NoToolHooks,
             &mut w,
             false,
             step,
@@ -2770,6 +2810,7 @@ mod tests {
             &ctx,
             &rig.policy,
             &mut rig.approver,
+            &mut NoToolHooks,
             &mut w,
             false,
             step,
@@ -2829,6 +2870,7 @@ mod tests {
             &ctx,
             &rig.policy,
             &mut rig.approver,
+            &mut NoToolHooks,
             &mut w,
             false,
             step,
@@ -2891,6 +2933,7 @@ mod tests {
             &ctx,
             &rig.policy,
             &mut rig.approver,
+            &mut NoToolHooks,
             &mut w,
             false,
             step,
@@ -2979,6 +3022,7 @@ mod tests {
             &ctx,
             &rig.policy,
             &mut rig.approver,
+            &mut NoToolHooks,
             &mut w,
             false,
             step,
@@ -3057,6 +3101,7 @@ mod tests {
             &ctx,
             &rig.policy,
             &mut rig.approver,
+            &mut NoToolHooks,
             &mut w,
             false,
             step,
@@ -3083,10 +3128,113 @@ mod tests {
     #[test]
     fn speculation_safe_is_false_for_task() {
         assert!(
-            !speculation_safe(TASK_TOOL_NAME),
+            !speculation_safe(TASK_TOOL_NAME, &NoToolHooks),
             "a `task` call must never start before its AssistantMessage lands (subagents.md \
              §8.3) — speculation_safe is untouched by Task 4, and this pins that it already \
              excludes \"task\""
+        );
+    }
+
+    // ---- hooks-plan.md Task 5, hooks.md §4.4: configuring any PreToolUse handler makes
+    // speculation_safe answer false for EVERY tool, not just the mutating ones ----
+
+    /// A `ToolHooks` double whose only interesting answer is `gates_pre_tool_use() == true` —
+    /// standing in for "some `PreToolUse` handler is configured," without spawning a process.
+    struct GatingHooks;
+
+    impl ToolHooks for GatingHooks {
+        fn pre_tool_use(
+            &mut self,
+            _sink: &mut dyn EventSink,
+            _clock: &dyn Clock,
+            _call: &ToolCallRef,
+            _cwd: &std::path::Path,
+            _step: StepId,
+        ) -> Result<crate::hooks::HookNarrowing, SinkError> {
+            Ok(crate::hooks::HookNarrowing::Unchanged)
+        }
+
+        fn post_tool_use(
+            &mut self,
+            _sink: &mut dyn EventSink,
+            _clock: &dyn Clock,
+            _call: &ToolCallRef,
+            _outcome: &ToolOutcome,
+            _at: StepId,
+        ) -> Result<Vec<ContentBlock>, SinkError> {
+            Ok(Vec::new())
+        }
+
+        fn stop(
+            &mut self,
+            _sink: &mut dyn EventSink,
+            _clock: &dyn Clock,
+            _turn: hephaestus_events::TurnId,
+            _stop_hook_active: bool,
+        ) -> Result<Option<Vec<ContentBlock>>, SinkError> {
+            Ok(None)
+        }
+
+        fn on_approval_requested(
+            &mut self,
+            _sink: &mut dyn EventSink,
+            _clock: &dyn Clock,
+            _call: &ToolCallRef,
+            _summary: &str,
+            _step: StepId,
+        ) -> Result<(), SinkError> {
+            Ok(())
+        }
+
+        fn on_approval_decided(
+            &mut self,
+            _sink: &mut dyn EventSink,
+            _clock: &dyn Clock,
+            _call: &ToolCallRef,
+            _decision: hephaestus_events::ApprovalDecision,
+            _step: StepId,
+        ) -> Result<(), SinkError> {
+            Ok(())
+        }
+
+        fn on_subagent_start(
+            &mut self,
+            _sink: &mut dyn EventSink,
+            _clock: &dyn Clock,
+            _child: &SessionId,
+            _call: &ToolCallId,
+            _step: StepId,
+        ) -> Result<(), SinkError> {
+            Ok(())
+        }
+
+        fn on_subagent_stop(
+            &mut self,
+            _sink: &mut dyn EventSink,
+            _clock: &dyn Clock,
+            _child: &SessionId,
+            _outcome: &ChildOutcome,
+            _step: StepId,
+        ) -> Result<(), SinkError> {
+            Ok(())
+        }
+
+        fn gates_pre_tool_use(&self) -> bool {
+            true
+        }
+    }
+
+    #[test]
+    fn speculation_safe_consults_gates_pre_tool_use() {
+        assert!(
+            speculation_safe("read", &NoToolHooks),
+            "no PreToolUse handler configured: read stays speculation-safe"
+        );
+        assert!(
+            !speculation_safe("read", &GatingHooks),
+            "hooks.md §4.4: ANY configured PreToolUse handler makes speculation_safe false for \
+             EVERY tool, including the side-effect-free three — a speculatively-started call \
+             skips `gate` entirely, so a hook wired into `gate` would never see it"
         );
     }
 
@@ -3117,6 +3265,7 @@ mod tests {
             &ctx,
             &rig.policy,
             &mut rig.approver,
+            &mut NoToolHooks,
             &mut w,
             false,
             step,
